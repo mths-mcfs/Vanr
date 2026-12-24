@@ -1648,10 +1648,17 @@ async function pollOneComposio(
       pendingFailures.add(item.id);
       for (const rem of fresh.slice(i + 1)) pendingCarry.add(rem.id);
       await save(
-        cursorWithMeta(cursor, account.id, "INBOX", {
-          ...plan.partialContinuation,
-          pendingIds: nextPendingList(),
-        }),
+        cursorWithMeta(
+          cursor,
+          account.id,
+          "INBOX",
+          plan.metaFor({
+            hasPendingFailures: true,
+            hasPendingCarry: pendingCarry.size > 0,
+            isFinalStep: false,
+            pendingIds: nextPendingList(),
+          }),
+        ),
       );
       log.warn("desk.email_fetch_failed", { bridgeId: bridge.id, messageId: item.id, err });
       return ingested;

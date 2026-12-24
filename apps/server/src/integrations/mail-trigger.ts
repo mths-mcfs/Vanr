@@ -317,10 +317,17 @@ export async function pollComposio(
   }
   const persistPendingOnly = () =>
     saveCursor(
-      cursorWithMeta(existing, account.id, trigger.folder, {
-        ...plan.partialContinuation,
-        pendingIds: nextPendingList(),
-      }),
+      cursorWithMeta(
+        existing,
+        account.id,
+        trigger.folder,
+        plan.metaFor({
+          hasPendingFailures: true,
+          hasPendingCarry: pendingCarry.size > 0,
+          isFinalStep: false,
+          pendingIds: nextPendingList(),
+        }),
+      ),
     );
   if (steps.length === 0) {
     if (fetchFailed || plan.hasFailures) await persistPendingOnly();

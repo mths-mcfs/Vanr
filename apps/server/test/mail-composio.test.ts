@@ -4862,7 +4862,7 @@ describe("Composio mail runtime", () => {
         listPendingTargetId: "100",
         historyPendingTargetId: null,
         pendingIds: ["f2"],
-        recentDeliveredIds: ["f1", "f2"],
+        recentDeliveredIds: ["f1"],
       });
       expect(listCalls).toBe(1);
       expect(historyCalls).toBe(0);
@@ -5203,6 +5203,7 @@ describe("Composio mail runtime", () => {
       let historyCalls = 0;
       let listCalls = 0;
       let profileCalls = 0;
+      const fullReads: string[] = [];
       const fetchFn = Object.assign(
         async (_input: string | URL | Request, init?: RequestInit) => {
           const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
@@ -5367,6 +5368,377 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.externalMessages.bridgeId, bridgeId));
       expect(delivered.map((m) => m.externalMessageId).sort()).toEqual(
         msgs.map((m) => `email:${gmailAcct.id}:-:${m.id}`),
+      );
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R9 B1: historyDrainOnly preserves frozen snapshot watermark and seenAtWatermark into fallback messages.list",
+    async () => {
+      const t = await team();
+      const baseMs = Date.parse("2026-11-15T10:00:00Z");
+      const gmailAddr = `r9b1-${++n}@gmail.com`;
+      const gmailAcct = await accountOf(t.workspaceId, t.admin.user.id, gmailAddr, "gmail");
+      const msgs = [
+        { id: "r9b1_s0", ts: baseMs },
+        { id: "r9b1_a", ts: baseMs + 10_000 },
+        { id: "r9b1_b", ts: baseMs + 5_000 },
+      ];
+      const byId = new Map(msgs.map((m) => [m.id, m]));
+      const listQueries: string[] = [];
+      let profileCalls = 0;
+      const fetchFn = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
+          const url = new URL(callBody.endpoint ?? "");
+          if (url.pathname.endsWith("/profile")) {
+            profileCalls++;
+            return Response.json({ status: 200, data: { emailAddress: gmailAddr, historyId: "200" } });
+          }
+          if (url.pathname.endsWith("/messages")) {
+            listQueries.push(url.searchParams.get("q") ?? "");
+            return Response.json({
+              status: 200,
+              data: { messages: [{ id: "r9b1_s0" }, { id: "r9b1_a" }, { id: "r9b1_b" }] },
+            });
+          }
+          if (url.pathname.endsWith("/history")) {
+            if (url.searchParams.get("pageToken") === "p2") {
+              return Response.json({ status: 404, data: { error: { code: 404 } } });
+            }
+            return Response.json({
+              status: 200,
+              data: {
+                historyId: "105",
+                history: [{ messagesAdded: [{ message: { id: "r9b1_a" } }] }],
+                nextPageToken: "p2",
+              },
+            });
+          }
+          const id = url.pathname.split("/").at(-1) ?? "";
+          const m = byId.get(id);
+          if (!m) return Response.json({ status: 404, data: {} });
+          return Response.json({
+            status: 200,
+            data: {
+              id: m.id,
+              labelIds: ["INBOX"],
+              historyId: "105",
+              internalDate: String(m.ts),
+              payload: {
+                headers: [
+                  { name: "From", value: "a@b.test" },
+                  { name: "Subject", value: m.id },
+                  { name: "Date", value: new Date(m.ts).toUTCString() },
+                ],
+              },
+            },
+          });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      const deps = { ...server.deps, fetchExternal: fetchFn } as AppDeps;
+      const startCur = {
+        accountId: gmailAcct.id,
+        folder: "INBOX",
+        uidValidity: null,
+        lastUid: baseMs,
+        watermarkMs: baseMs,
+        seenAtWatermark: ["r9b1_s0"],
+        historyId: "100",
+      };
+
+      // Poll 1: history p1 returns A (T + 10s), p2 returns 404 -> A drained, snapshot T and seen S preserved.
+      const delivered: string[] = [];
+      const b1 = await pollComposioFolder(deps, gmailAcct, "INBOX", startCur, { maxItems: 5 });
+      expect(b1.gmailMode).toBe("history");
+      expect(b1.historyDrainOnly).toBe(true);
+      expect(b1.items.map((m) => m.id)).toEqual(["r9b1_a"]);
+      expect(b1.snapshotWatermarkMs).toBe(baseMs);
+      expect(b1.snapshotSeenAtWatermark).toEqual(["r9b1_s0"]);
+      expect(b1.recentDeliveredIds).toEqual(["r9b1_a"]);
+      delivered.push(...b1.items.map((m) => m.id));
+      const rawCur1 = advanceComposioCursor(
+        startCur,
+        gmailAcct.id,
+        "INBOX",
+        { id: "r9b1_a", timestampMs: baseMs + 10_000 },
+        planComposioContinuation(startCur, b1).metaFor({
+          hasPendingFailures: false,
+          hasPendingCarry: false,
+          isFinalStep: true,
+          pendingIds: [],
+        }),
+      );
+      const cur1 = parseComposioCursor(
+        rawCur1 as unknown as Record<string, unknown>,
+        gmailAcct.id,
+        "INBOX",
+      );
+      if (!cur1) throw new Error("cursor missing after historyDrainOnly");
+      expect(cur1).toMatchObject({
+        historyId: null,
+        watermarkMs: baseMs + 10_000,
+        snapshotWatermarkMs: baseMs,
+        snapshotSeenAtWatermark: ["r9b1_s0"],
+        recentDeliveredIds: ["r9b1_a"],
+      });
+      expect(cur1.historyDrainOnly).toBeUndefined();
+
+      // Poll 2: fallback queries from frozen T, skips s0 (seenAtWatermark) and A (recentDeliveredIds), delivers B (T + 5s).
+      const b2 = await pollComposioFolder(deps, gmailAcct, "INBOX", cur1, { maxItems: 5 });
+      expect(profileCalls).toBe(1);
+      expect(b2.gmailMode).toBe("list");
+      expect(listQueries).toEqual([`after:${Math.floor(baseMs / 1000) - 1}`]);
+      expect(b2.items.map((m) => m.id)).toEqual(["r9b1_b"]);
+      expect(b2.historyId).toBe("200");
+      expect(b2.snapshotWatermarkMs).toBeNull();
+      expect(b2.snapshotSeenAtWatermark).toEqual([]);
+      expect(b2.recentDeliveredIds).toEqual(["r9b1_a", "r9b1_b"]);
+      delivered.push(...b2.items.map((m) => m.id));
+      expect(delivered).toEqual(["r9b1_a", "r9b1_b"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R9 SF1: historyDrainOnly tracks delivered IDs into fallback so A is never duplicated on metadata or readMessage 503",
+    async () => {
+      configureDeskLimitsForTest({ mailMaxPerPoll: 5, mailPollMs: 60_000 });
+      const t = await team();
+      const baseMs = Date.parse("2026-11-15T10:00:00Z");
+      const gmailAddr = `r9sf1-${++n}@gmail.com`;
+      const gmailAcct = await accountOf(t.workspaceId, t.admin.user.id, gmailAddr, "gmail");
+      let msgs = [
+        {
+          id: "r9s_a",
+          threadId: "th_r9s_a",
+          ts: baseMs + 10_000,
+          raw: rawFrom({
+            from: "Joao <joao@client.test>",
+            to: gmailAddr,
+            subject: "R9S A",
+            text: "Body A",
+            messageId: "<r9s_a@client.test>",
+            auth: "mx.google.com; dmarc=pass header.from=client.test; dkim=pass header.d=client.test",
+          }),
+        },
+        {
+          id: "r9s_b",
+          threadId: "th_r9s_b",
+          ts: baseMs + 5_000,
+          raw: rawFrom({
+            from: "Joao <joao@client.test>",
+            to: gmailAddr,
+            subject: "R9S B",
+            text: "Body B",
+            messageId: "<r9s_b@client.test>",
+            auth: "mx.google.com; dmarc=pass header.from=client.test; dkim=pass header.d=client.test",
+          }),
+        },
+      ];
+      let failBMetaOnce = true;
+      let failBFullOnce = false;
+      let historyCalls = 0;
+      let listCalls = 0;
+      let profileCalls = 0;
+      const fullReads: string[] = [];
+      const fetchFn = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
+          const url = new URL(callBody.endpoint ?? "");
+          if (url.pathname.endsWith("/profile")) {
+            profileCalls++;
+            return Response.json({ status: 200, data: { emailAddress: gmailAddr, historyId: "200" } });
+          }
+          if (url.pathname.endsWith("/messages")) {
+            listCalls++;
+            return Response.json({
+              status: 200,
+              data: { messages: msgs.map((m) => ({ id: m.id })) },
+            });
+          }
+          if (url.pathname.endsWith("/history")) {
+            historyCalls++;
+            if (url.searchParams.get("pageToken") === "p2") {
+              return Response.json({ status: 404, data: { error: { code: 404 } } });
+            }
+            return Response.json({
+              status: 200,
+              data: {
+                historyId: "105",
+                history: [{ messagesAdded: msgs.map((m) => ({ message: { id: m.id } })) }],
+                nextPageToken: "p2",
+              },
+            });
+          }
+          const id = url.pathname.split("/").at(-1) ?? "";
+          const m = msgs.find((row) => row.id === id);
+          if (!m) return Response.json({ status: 404, data: {} });
+          if (url.searchParams.get("format") === "metadata") {
+            if (id === "r9s_b" && failBMetaOnce) {
+              failBMetaOnce = false;
+              return Response.json({ status: 503, data: { error: { code: 503 } } });
+            }
+            return Response.json({
+              status: 200,
+              data: {
+                id: m.id,
+                labelIds: ["INBOX"],
+                historyId: "105",
+                internalDate: String(m.ts),
+                payload: {
+                  headers: [
+                    { name: "From", value: "joao@client.test" },
+                    { name: "Subject", value: m.id },
+                    { name: "Date", value: new Date(m.ts).toUTCString() },
+                  ],
+                },
+              },
+            });
+          }
+          if (id === "r9s_b" && failBFullOnce) {
+            failBFullOnce = false;
+            return Response.json({ status: 503, data: { error: { code: 503 } } });
+          }
+          fullReads.push(id);
+          return Response.json({
+            status: 200,
+            data: {
+              id: m.id,
+              threadId: m.threadId,
+              labelIds: ["INBOX"],
+              internalDate: String(m.ts),
+              raw: Buffer.from(m.raw).toString("base64url"),
+            },
+          });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      const deps = { ...server.deps, fetchExternal: fetchFn } as AppDeps;
+      const deskSector = await seedDeskSector(server, t.workspaceId);
+      const bridgeRes = await call(t.admin, "POST", `${ws(t.workspaceId)}/desk/bridges`, {
+        platform: "email",
+        provider: "email_imap",
+        label: "R9SF1Desk",
+        mailConnectionId: gmailAcct.id,
+        sectorId: deskSector,
+        autoReplyEnabled: false,
+        allowlist: ["joao@client.test"],
+        deskConfig: { debounceMs: 0 },
+      });
+      const bridgeId: string = bridgeRes.body.bridge.id;
+      const resetBridge = () =>
+        server.deps.db
+          .update(schema.externalBridges)
+          .set({
+            mailCursorJson: {
+              accountId: gmailAcct.id,
+              folder: "INBOX",
+              uidValidity: null,
+              lastUid: baseMs,
+              watermarkMs: baseMs,
+              seenAtWatermark: [] as string[],
+              historyId: "100",
+            },
+          })
+          .where(eq(schema.externalBridges.id, bridgeId));
+      const readCur = async () => {
+        const [b] = await server.deps.db
+          .select()
+          .from(schema.externalBridges)
+          .where(eq(schema.externalBridges.id, bridgeId));
+        return b?.mailCursorJson as Record<string, unknown> | null;
+      };
+      const deliveredIds = async () => {
+        const rows = await server.deps.db
+          .select()
+          .from(schema.externalMessages)
+          .where(eq(schema.externalMessages.bridgeId, bridgeId));
+        return rows.map((m) => m.externalMessageId);
+      };
+
+      // Sub-case 1: A (T + 10s), B (T + 5s); metadata of B fails 503 once while A succeeds.
+      await resetBridge();
+      expect(await pollDeskEmailBridges(deps, { force: true })).toBe(1);
+      expect(historyCalls).toBe(2);
+      expect(listCalls).toBe(0);
+      expect(await readCur()).toMatchObject({
+        historyId: null,
+        historyDrainOnly: true,
+        snapshotWatermarkMs: baseMs,
+        pendingIds: ["r9s_b"],
+        recentDeliveredIds: ["r9s_a"],
+      });
+      // Poll 2: B recovers, advancing watermark to T + 5s while preserving snapshot T and recentDeliveredIds [A, B].
+      expect(await pollDeskEmailBridges(deps, { force: true })).toBe(1);
+      expect(listCalls).toBe(0);
+      const afterMetaDrain = await readCur();
+      expect(afterMetaDrain).toMatchObject({
+        historyId: null,
+        watermarkMs: baseMs + 5_000,
+        snapshotWatermarkMs: baseMs,
+        recentDeliveredIds: ["r9s_a", "r9s_b"],
+      });
+      expect(afterMetaDrain?.historyDrainOnly).toBeUndefined();
+      // Poll 3: fallback returns [A, B]; both are excluded -> exact [A, B] delivered, zero duplicates or re-reads.
+      expect(await pollDeskEmailBridges(deps, { force: true })).toBe(0);
+      expect(profileCalls).toBe(1);
+      expect(listCalls).toBe(1);
+      const afterMetaFallback = await readCur();
+      expect(afterMetaFallback).toMatchObject({
+        historyId: "200",
+        recentDeliveredIds: ["r9s_a", "r9s_b"],
+      });
+      expect(afterMetaFallback?.snapshotWatermarkMs).toBeUndefined();
+      expect(fullReads).toEqual(["r9s_a", "r9s_b"]);
+      expect((await deliveredIds()).sort()).toEqual(
+        ["r9s_a", "r9s_b"].map((id) => `email:${gmailAcct.id}:-:${id}`),
+      );
+
+      // Sub-case 2: A (T + 5s) delivers while readMessage(B) (T + 10s) fails 503 once -> B must NOT enter recentDeliveredIds early.
+      await server.deps.db
+        .delete(schema.externalMessages)
+        .where(eq(schema.externalMessages.bridgeId, bridgeId));
+      msgs = [
+        { ...msgs[0]!, ts: baseMs + 5_000 },
+        { ...msgs[1]!, ts: baseMs + 10_000 },
+      ];
+      await resetBridge();
+      failBMetaOnce = false;
+      failBFullOnce = true;
+      historyCalls = 0;
+      listCalls = 0;
+      profileCalls = 0;
+      fullReads.length = 0;
+      expect(await pollDeskEmailBridges(deps, { force: true })).toBe(1);
+      expect(await readCur()).toMatchObject({
+        historyId: null,
+        historyDrainOnly: true,
+        snapshotWatermarkMs: baseMs,
+        pendingIds: ["r9s_b"],
+        recentDeliveredIds: ["r9s_a"],
+      });
+      expect(await pollDeskEmailBridges(deps, { force: true })).toBe(1);
+      expect(listCalls).toBe(0);
+      expect(await readCur()).toMatchObject({
+        historyId: null,
+        snapshotWatermarkMs: baseMs,
+        recentDeliveredIds: ["r9s_a", "r9s_b"],
+      });
+      expect(await pollDeskEmailBridges(deps, { force: true })).toBe(0);
+      expect(profileCalls).toBe(1);
+      expect(listCalls).toBe(1);
+      const afterFullFallback = await readCur();
+      expect(afterFullFallback).toMatchObject({
+        historyId: "200",
+        recentDeliveredIds: ["r9s_a", "r9s_b"],
+      });
+      expect(afterFullFallback?.snapshotWatermarkMs).toBeUndefined();
+      expect(fullReads).toEqual(["r9s_a", "r9s_b"]);
+      expect((await deliveredIds()).sort()).toEqual(
+        ["r9s_a", "r9s_b"].map((id) => `email:${gmailAcct.id}:-:${id}`),
       );
     },
     SERVER_TEST_MS,

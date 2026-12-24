@@ -254,9 +254,6 @@ export function planComposioContinuation(
       ? {
           ...batchMeta,
           historyDrainOnly: false,
-          snapshotWatermarkMs: null,
-          snapshotSeenAtWatermark: [],
-          recentDeliveredIds: [],
         }
       : batchMeta;
   return {
@@ -266,9 +263,17 @@ export function planComposioContinuation(
     continuationMeta,
     partialContinuation,
     metaFor({ hasPendingFailures, hasPendingCarry, isFinalStep, pendingIds }) {
+      const base =
+        hasPendingFailures || hasPendingCarry || !isFinalStep ? partialContinuation : continuationMeta;
+      if (!pendingIds.length || !base.recentDeliveredIds?.length) return { pendingIds, ...base };
+      const pendingSet = new Set(pendingIds);
+      const prevRecentSet = new Set(existing?.recentDeliveredIds ?? []);
       return {
         pendingIds,
-        ...(hasPendingFailures || hasPendingCarry || !isFinalStep ? partialContinuation : continuationMeta),
+        ...base,
+        recentDeliveredIds: base.recentDeliveredIds.filter(
+          (id) => prevRecentSet.has(id) || !pendingSet.has(id),
+        ),
       };
     },
   };

@@ -121,6 +121,7 @@ async function pollGmailFolder(
       cursor?.listPageToken ||
       cursor?.listMaxHistoryId ||
       cursor?.listPendingTargetId ||
+      cursor?.snapshotWatermarkMs != null ||
       (cursor?.historyPageOffset ?? 0) > 0 ||
       (cursor?.listPageOffset ?? 0) > 0 ||
       prevPending.length > 0,
@@ -306,7 +307,7 @@ async function pollGmailFolder(
         ? !ignoredSet.has(summary.id) &&
           !seenAtWatermarkSet.has(summary.id) &&
           !recentDeliveredSet.has(summary.id)
-        : isNewAfterCursor(summary, filterCursor, ignoredSet);
+        : !recentDeliveredSet.has(summary.id) && isNewAfterCursor(summary, filterCursor, ignoredSet);
       if (accept) items.push(summary);
     } catch (err) {
       if (isProviderNotFoundError(err)) continue;
@@ -318,9 +319,10 @@ async function pollGmailFolder(
   );
   const hasPendingWork = overflowIds.length > 0 || failedIds.length > 0;
   const outHistoryDrainOnly = historyDrainOnly && (hasPendingWork || items.length > 0);
+  const keepSnapshotForFallback = hasRemainingPagination || hasPendingWork || historyDrainOnly;
   let outSnapshotWatermarkMs: number | null = null;
   let outSnapshotSeenAtWatermark: string[] = [];
-  if (!hasRemainingPagination && !hasPendingWork && !outHistoryDrainOnly) {
+  if (!keepSnapshotForFallback) {
     if (historyPendingTargetId) {
       historyId = historyPendingTargetId;
       historyPendingTargetId = null;
@@ -334,11 +336,12 @@ async function pollGmailFolder(
     outSnapshotSeenAtWatermark = snapshot.seenAtWatermark;
   }
   sortSummaries(items);
-  const outRecentDeliveredIds = inFallbackList
-    ? [...new Set([...prevRecentDelivered, ...items.map((m) => m.id)])].slice(0, MAX_RECENT_DELIVERED)
-    : hasRemainingPagination || hasPendingWork || outHistoryDrainOnly
-      ? prevRecentDelivered
-      : [];
+  const outRecentDeliveredIds =
+    inFallbackList || historyDrainOnly
+      ? [...new Set([...prevRecentDelivered, ...items.map((m) => m.id)])].slice(0, MAX_RECENT_DELIVERED)
+      : hasRemainingPagination || hasPendingWork
+        ? prevRecentDelivered
+        : [];
   return {
     ...EMPTY_BATCH_FIELDS,
     gmailMode: usedHistory ? "history" : "list",
