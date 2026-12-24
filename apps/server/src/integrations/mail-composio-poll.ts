@@ -232,10 +232,16 @@ async function pollGmailFolder(
           inFallbackList = false;
           historyDrainOnly = true;
         } else {
+          const hasPriorHistoryPagination = Boolean(
+            cursor?.historyStartId ||
+              cursor?.historyPageToken ||
+              cursor?.historyPendingTargetId ||
+              (cursor?.historyPageOffset ?? 0) > 0,
+          );
           usedHistory = false;
           inFallbackList = true;
           historyDrainOnly = false;
-          prevRecentDelivered = [];
+          if (!hasPriorHistoryPagination) prevRecentDelivered = [];
         }
       }
     }
@@ -337,11 +343,9 @@ async function pollGmailFolder(
   }
   sortSummaries(items);
   const outRecentDeliveredIds =
-    inFallbackList || historyDrainOnly
+    inFallbackList || historyDrainOnly || hasRemainingPagination || hasPendingWork
       ? [...new Set([...prevRecentDelivered, ...items.map((m) => m.id)])].slice(0, MAX_RECENT_DELIVERED)
-      : hasRemainingPagination || hasPendingWork
-        ? prevRecentDelivered
-        : [];
+      : [];
   return {
     ...EMPTY_BATCH_FIELDS,
     gmailMode: usedHistory ? "history" : "list",
