@@ -23,6 +23,7 @@ import {
   unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
+import type { NetworkPolicyFrame } from "../../runner-protocol";
 import { agents } from "./agents";
 import { createdAt, ts, updatedAt } from "./columns";
 import type { BlockedLoad } from "./json";
@@ -269,12 +270,15 @@ export const agentEnvironments = pgTable("agent_environments", {
   /**
    * The agent works on the cloud provider's machine instead of a paired runner. The machine
    * (`cloudSandboxId`) pauses on its own after the workspace's idle time; `cloudSince` is the start of the open
-   * session (null = paused) and `cloudSeenAt` the last use, which tells when the provider paused it.
+   * session (null = paused), `cloudSeenAt` the last use, `cloudPauseAt` the confirmed provider auto-pause
+   * deadline for the open session, and `cloudNetwork` the network policy last confirmed on `cloudSandboxId`.
    */
   cloud: boolean("cloud").notNull().default(false),
   cloudSandboxId: text("cloud_sandbox_id"),
   cloudSince: ts("cloud_since"),
   cloudSeenAt: ts("cloud_seen_at"),
+  cloudPauseAt: ts("cloud_pause_at"),
+  cloudNetwork: jsonb("cloud_network").$type<NetworkPolicyFrame>(),
   /** The month's budget in minutes of a running cloud machine; null = the workspace's default. */
   monthlyMinutes: integer("monthly_minutes"),
   /** Who stopped the environment, when the agent's owner or an admin did: it stays stopped until one of them starts it. */

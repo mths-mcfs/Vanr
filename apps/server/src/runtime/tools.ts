@@ -35,6 +35,7 @@ import {
 import { newId } from "@vanr/engine/ids";
 import { contentSha256, memoryWriteNeedsReview, untrustedSources } from "@vanr/engine/memory";
 import type { SearchResultBlock, ToolImage, ToolSpec } from "@vanr/engine/models/types";
+import { storableText } from "@vanr/engine/props";
 import type { SourceKind, Viewer } from "@vanr/engine/search";
 import { parseQuery, textOf } from "@vanr/engine/search-query";
 import { PLAN_STEP_STATUSES, PLAN_TOOL } from "@vanr/engine/work-state";
@@ -2215,8 +2216,9 @@ export async function runTool(
         await ctx.settleApproval(approvalId, { ok: false, text: "Failed while planning" });
         throw err;
       }
-      await ctx.settleApproval(approvalId, { ok: false, text: err.message });
-      return { content: err.message, isError: true };
+      const text = storableText(err.message);
+      await ctx.settleApproval(approvalId, { ok: false, text });
+      return { content: text, isError: true };
     }
     // An approval covers the effect it was granted for: the same payload, and the same class and scope. A plain
     // move that became a delete while the person decided is not what they approved.
@@ -2265,9 +2267,9 @@ export async function runTool(
     const out = await tool.run(execCtx, input, { payload: plan.payload, approved: approvalId !== null });
     res =
       typeof out === "string"
-        ? { content: out, isError: false }
+        ? { content: storableText(out), isError: false }
         : {
-            content: out.content,
+            content: storableText(out.content),
             isError: !!out.isError,
             ...(out.searchResults?.length ? { searchResults: out.searchResults } : {}),
             ...(out.images?.length ? { images: out.images } : {}),
@@ -2293,7 +2295,7 @@ export async function runTool(
       if (approvalId) await ctx.settleApproval(approvalId, { ok: false, text: "Failed while running" });
       throw err;
     }
-    res = { content: err.message, isError: true };
+    res = { content: storableText(err.message), isError: true };
     reached = err.reached;
   }
   if (once && !res.isError) await settleEffect(ctx, once.key, "done", res);

@@ -8,19 +8,31 @@ import { fakeProvider } from "@vanr/engine/models/fake";
 import type { ModelProvider, ModelRequest } from "@vanr/engine/models/types";
 import { and, asc, eq, getTableName } from "drizzle-orm";
 import { createAssignment, wake } from "../src/assignments/engine";
+import { trailEntry } from "../src/control";
 import { closeCloud, cloudCall, cloudUsageOf } from "../src/runners/cloud";
-import { cloudProviderFor, type E2BSdk } from "../src/runners/cloud-provider";
+import { cloudProviderFor, E2BProvider, type E2BSdk } from "../src/runners/cloud-provider";
 import { cloudToolsFor } from "../src/runners/cloud-tools";
 import * as runtimeTools from "../src/runtime/tools";
 import type { RunningServer } from "../src/server";
 import { FakeCloud } from "./fake-cloud";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer, waitFor } from "./harness";
+import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 import { call, ws } from "./route-calls";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { racing, seedAgent, toolRun } from "./tool-run";
 
-const { agentEnvironments, assignmentCommands, cloudUsage, effectKeys, messageDispatches, runEvents, runs } =
-  schema;
+const {
+  agentEnvironments,
+  agents,
+  approvals,
+  assignmentCommands,
+  cloudUsage,
+  effectKeys,
+  messageDispatches,
+  networkRequests,
+  runEvents,
+  runs,
+} = schema;
 const MIN = 60_000;
 let clock = Date.parse("2026-10-22T10:00:00.000Z");
 const cloud = new FakeCloud(() => clock);
@@ -210,15 +222,21 @@ describe("the cloud environment", () => {
     const headless = await cloudProviderFor({ cloud: { apiKey: "e2b_xyz", template: "base" } }, loadSdk);
     expect(headless).toMatchObject({ name: "e2b", hasScreen: false });
 
-    const boom = new Error("Cannot find package 'e2b'");
-    await expect(
-      cloudProviderFor({ cloud: { apiKey: "e2b_abc", template: "desktop" } }, async () => {
-        throw boom;
-      }),
-    ).rejects.toMatchObject({
-      message: expect.stringContaining("e2b"),
-      cause: boom,
-    });
+    const sentinel = ["provider", "fixture", "value"].join("-");
+    const sentinelB64 = Buffer.from(sentinel).toString("base64");
+    const sentinelEnc = encodeURIComponent(`key=${sentinel}`);
+    const inner = new Error(`nested failure with ${sentinelB64} and ${sentinelEnc}`);
+    const boom = new Error(`Cannot find package 'e2b' for ${sentinel}`, { cause: inner });
+    const loadErr = await cloudProviderFor({ cloud: { apiKey: sentinel, template: "desktop" } }, async () => {
+      throw boom;
+    }).catch((e) => e);
+    expect(loadErr).toBeInstanceOf(Error);
+    expect(loadErr.message).toContain("e2b");
+    expect(loadErr.message).not.toContain(sentinel);
+    expect(loadErr.message).not.toContain(sentinelB64);
+    expect(loadErr.message).not.toContain(encodeURIComponent(sentinel));
+    expect(loadErr.stack ?? "").not.toContain(sentinel);
+    expect(loadErr.cause).toBeUndefined();
   });
 
   test(
@@ -733,6 +751,10 @@ describe("the cloud environment, review attacks", () => {
                 txConfigs.push(config ?? null);
                 const isSnap =
                   config?.isolationLevel === "repeatable read" && config?.accessMode === "read only";
+                if (isSnap && !closedBetweenReads) {
+                  closedBetweenReads = true;
+                  await closeCloud(server.deps, t.lia.id, "pause");
+                }
                 return realDb.transaction((tx) => {
                   const proxyTx = new Proxy(tx, {
                     get(tObj, tProp) {
@@ -755,34 +777,6 @@ describe("the cloud environment, review attacks", () => {
                   });
                   return fn(proxyTx);
                 }, config);
-              };
-            }
-            if (prop === "select") {
-              return (...args: Parameters<typeof realDb.select>) => {
-                const q = Reflect.apply(obj.select, obj, args) as {
-                  from: (
-                    table: unknown,
-                    ...rest: unknown[]
-                  ) => {
-                    where: (...w: unknown[]) => Promise<unknown>;
-                  };
-                };
-                const origFrom = q.from.bind(q);
-                q.from = (table: unknown, ...rest: unknown[]) => {
-                  const name = tableNameOf(table);
-                  const fromQ = origFrom(table, ...rest);
-                  const origWhere = fromQ.where.bind(fromQ);
-                  fromQ.where = async (...whereArgs: unknown[]) => {
-                    const out = await origWhere(...whereArgs);
-                    if (!closedBetweenReads && name === "agent_environments") {
-                      closedBetweenReads = true;
-                      await closeCloud(server.deps, t.lia.id, "pause");
-                    }
-                    return out;
-                  };
-                  return fromQ;
-                };
-                return q;
               };
             }
             const val = Reflect.get(obj, prop, obj);
@@ -885,6 +879,662 @@ describe("the cloud environment, review attacks", () => {
       expect(String(step?.data.terminal ?? "").includes("\0")).toBe(false);
       expect(String(step?.data.content ?? "")).toBe("hithere!");
       expect(String(step?.data.content ?? "").includes("\0")).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "BLOCKER 1: cloudUsageOf serializes behind an in-flight admission keepAlive and never closes the session early",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, cloudIdleMinutes: 10 });
+      await t.toCloud();
+      await exec(t, "true");
+      const id = await machineOf(t.lia.id);
+      const t0 = clock;
+      clock = t0 + 9 * MIN;
+
+      const entered = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      let blockedOnce = false;
+      const origKeepAlive = cloud.keepAlive.bind(cloud);
+      const spy = spyOn(cloud, "keepAlive").mockImplementation(async (sbxId, idleMs) => {
+        if (!blockedOnce) {
+          blockedOnce = true;
+          // Apply on provider at T0+9m, then delay the response past T0+10m while `cloudUsageOf` races in.
+          const res = await origKeepAlive(sbxId, idleMs);
+          entered.resolve();
+          await gate.promise;
+          return res;
+        }
+        return origKeepAlive(sbxId, idleMs);
+      });
+      try {
+        const op = exec(t, "echo admitted");
+        await entered.promise;
+        // Deadline expires while `keepAlive` is still in flight and `inflight` is still 0.
+        clock = t0 + 11 * MIN;
+        let usageSettled = false;
+        const usagePromise = cloudUsageOf(server.deps, t.workspaceId, t.lia.id).then((res) => {
+          usageSettled = true;
+          return res;
+        });
+        await Bun.sleep(30);
+        // Without `oneAtATime` on `cloudUsageOf`, this settles early and closes the session!
+        expect(usageSettled).toBe(false);
+        const [midRow] = await server.deps.db
+          .select()
+          .from(agentEnvironments)
+          .where(eq(agentEnvironments.agentId, t.lia.id));
+        expect(midRow?.cloudSince).not.toBeNull();
+        expect(
+          await server.deps.db.select().from(cloudUsage).where(eq(cloudUsage.agentId, t.lia.id)),
+        ).toEqual([]);
+
+        gate.resolve();
+        const [opResult, view] = await Promise.all([op, usagePromise]);
+        expect(opResult.stdout).toContain("admitted");
+        expect(view).toMatchObject({ state: "running", usedMonthMinutes: 11 });
+        expect(cloud.stateOf(id)).toBe("running");
+
+        // After the session finally idles out past T0 + 11m + 10m = T0 + 21m, exact minutes are billed once.
+        clock = t0 + 25 * MIN;
+        expect(await t.usage()).toMatchObject({ state: "paused", usedMonthMinutes: 21 });
+        const [used] = await server.deps.db.select().from(cloudUsage).where(eq(cloudUsage.agentId, t.lia.id));
+        expect(used?.seconds).toBe(21 * 60);
+      } finally {
+        gate.resolve();
+        spy.mockRestore();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "BLOCKER 2: cloudPauseAt is persisted across fresh deps/restarts when cloudIdleMinutes changes, with legacy null fallback",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, cloudIdleMinutes: 10 });
+      await t.toCloud();
+      const t0 = clock;
+      await exec(t, "true");
+      const [afterOpen] = await server.deps.db
+        .select()
+        .from(agentEnvironments)
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+      expect(afterOpen?.cloudPauseAt?.getTime()).toBe(t0 + 10 * MIN);
+
+      // Lower idle minutes mid-session and read through a brand-new deps object (simulating process restart).
+      await t.settings({ cloudIdleMinutes: 2 });
+      const restartedDeps = { ...server.deps };
+      clock = t0 + 3 * MIN;
+      expect(await cloudUsageOf(restartedDeps, t.workspaceId, t.lia.id)).toMatchObject({
+        state: "running",
+        usedMonthMinutes: 3,
+      });
+      clock = t0 + 12 * MIN;
+      expect(await cloudUsageOf(restartedDeps, t.workspaceId, t.lia.id)).toMatchObject({
+        state: "paused",
+        usedMonthMinutes: 10,
+      });
+      const [afterClose] = await server.deps.db
+        .select()
+        .from(agentEnvironments)
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+      expect(afterClose?.cloudPauseAt).toBeNull();
+      expect(afterClose?.cloudSince).toBeNull();
+
+      // Legacy row with cloudPauseAt = null falls back to cloudSeenAt + idleMs.
+      const legacy = await setup();
+      await legacy.settings({ enabled: true, cloudIdleMinutes: 4 });
+      await legacy.toCloud();
+      const legacyStart = clock;
+      await exec(legacy, "true");
+      await server.deps.db
+        .update(agentEnvironments)
+        .set({ cloudPauseAt: null, cloudSince: new Date(legacyStart), cloudSeenAt: new Date(legacyStart) })
+        .where(eq(agentEnvironments.agentId, legacy.lia.id));
+      clock = legacyStart + 5 * MIN;
+      expect(await cloudUsageOf({ ...server.deps }, legacy.workspaceId, legacy.lia.id)).toMatchObject({
+        state: "paused",
+        usedMonthMinutes: 4,
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "BLOCKER 3: E2BProvider never calls Sandbox.connect without an explicit capped timeoutMs",
+    async () => {
+      const connectCalls: { id: string; opts: Record<string, unknown> }[] = [];
+      const setTimeoutCalls: { id: string; ms: number }[] = [];
+      const fakeSbx = {
+        sandboxId: "sbx_cap",
+        commands: {
+          run: async () => ({
+            exitCode: 0,
+            stdout: "X=1\nY=2\n",
+            stderr: "",
+            disconnect: async () => {},
+            kill: async () => true,
+            wait: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+          }),
+        },
+        files: {
+          read: async () =>
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode("ok"));
+                controller.close();
+              },
+            }),
+          getInfo: async () => ({ size: 2 }),
+          write: async () => {},
+          list: async () => [],
+          exists: async () => false,
+        },
+      } as unknown as Awaited<ReturnType<E2BSdk["Sandbox"]["connect"]>>;
+      const sdk: E2BSdk = {
+        ALL_TRAFFIC: "0.0.0.0/0",
+        Sandbox: {
+          create: async () => fakeSbx,
+          connect: async (id, opts) => {
+            connectCalls.push({ id, opts });
+            return fakeSbx;
+          },
+          setTimeout: async (id, ms) => {
+            setTimeoutCalls.push({ id, ms });
+          },
+          updateNetwork: async () => {},
+          betaPause: async () => true,
+          kill: async () => true,
+        },
+      };
+
+      // Fresh provider (simulating restart with empty handle cache) and 1 minute remaining budget.
+      const p1 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop" });
+      await p1.call("sbx_cap", "exec", { command: "echo hi" }, { connectTimeoutMs: 60_000 });
+      expect(connectCalls[0]).toEqual({ id: "sbx_cap", opts: { apiKey: "e2b_cap_key", timeoutMs: 60_000 } });
+      expect(setTimeoutCalls[0]).toEqual({ id: "sbx_cap", ms: 60_000 });
+
+      // Direct read without connectTimeoutMs still passes an explicit bounded timeoutMs (never undefined).
+      const p2 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop" });
+      await p2.call("sbx_cap", "read", { path: "a.txt" }, {});
+      expect(connectCalls[1]?.opts.timeoutMs).toBe(60_000);
+
+      // Exhausted budget refuses before calling Sandbox.connect.
+      const p3 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop" });
+      const beforeExhausted = connectCalls.length;
+      await expect(
+        p3.call(
+          "sbx_cap",
+          "write",
+          { path: "a.txt", content: "x", encoding: "utf8", append: false },
+          {
+            connectTimeoutMs: 0,
+          },
+        ),
+      ).rejects.toThrow("no time left");
+      expect(connectCalls.length).toBe(beforeExhausted);
+
+      // resume also caps an already-running sandbox via setTimeout.
+      const p4 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop" });
+      expect(await p4.resume("sbx_cap", 45_000)).toBe(true);
+      expect(connectCalls.at(-1)?.opts.timeoutMs).toBe(45_000);
+      expect(setTimeoutCalls.at(-1)).toEqual({ id: "sbx_cap", ms: 45_000 });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "BLOCKER 4: tightening network reconciles active sandboxes immediately, kills paused sandboxes on resume, and fails closed even while busy",
+    async () => {
+      // (a) Running machine in `open` -> workspace switches to `off` -> paused immediately.
+      const t = await setup();
+      await t.settings({ enabled: true, network: "open" });
+      await t.toCloud();
+      await exec(t, "echo open-ok");
+      const firstId = await machineOf(t.lia.id);
+      expect(cloud.stateOf(firstId)).toBe("running");
+      expect((await t.settings({ network: "off" })).status).toBe(200);
+      expect(cloud.stateOf(firstId)).toBe("paused");
+      expect((await t.usage()).state).toBe("paused");
+
+      // (b) Paused machine in `open`, policy is now `off` -> next admission kills & recreates with `off` (never resumes).
+      const beforeLog = cloud.log.length;
+      const recreated = await exec(t, "echo fresh-off");
+      const secondId = await machineOf(t.lia.id);
+      expect(secondId).not.toBe(firstId);
+      const delta = cloud.log.slice(beforeLog);
+      expect(delta).toContain(`kill ${firstId}`);
+      expect(delta).not.toContain(`resume ${firstId}`);
+      expect(cloud.vms.get(secondId)?.network).toEqual({ mode: "off", domains: [] });
+      expect(recreated.stderr).toContain("new network policy");
+
+      // (c) Removing an allowed domain on a running allowlist machine reconciles immediately.
+      await t.settings({ network: "allowlist", permittedDomains: [] });
+      const nrId = newId("nr");
+      await server.deps.db.insert(networkRequests).values({
+        id: nrId,
+        workspaceId: t.workspaceId,
+        agentId: t.lia.id,
+        domain: "api.example.com",
+        status: "allowed",
+        context: "curl",
+        decidedBy: t.ana.user.id,
+        decidedAt: new Date(clock),
+        createdAt: new Date(clock),
+      });
+      await exec(t, "echo with-domain");
+      const allowId = await machineOf(t.lia.id);
+      expect(cloud.stateOf(allowId)).toBe("running");
+      expect((await call(t.ana, "DELETE", `${t.w}/network-requests/${nrId}`)).status).toBe(200);
+      expect(cloud.stateOf(allowId)).toBe("paused");
+
+      // (d) setNetwork failure ALWAYS pauses fail-closed even when another op is in flight (`busy === true`).
+      await t.settings({ network: "allowlist", permittedDomains: ["ok.example.com"] });
+      const slowBefore = execCount();
+      const longOp = exec(t, "sleep 0.2");
+      await execStarted(slowBefore);
+      const activeId = await machineOf(t.lia.id);
+      expect(cloud.stateOf(activeId)).toBe("running");
+      cloud.refusing.add("network");
+      try {
+        await expect(exec(t, "echo must-fail")).rejects.toThrow("provider unavailable");
+      } finally {
+        cloud.refusing.delete("network");
+      }
+      expect(cloud.stateOf(activeId)).toBe("paused");
+      await Promise.allSettled([longOp]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "BLOCKER 5: real execute_code strips NUL bytes before settleEffect and approval persistence without mocking runTool",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true });
+      await t.toCloud();
+      const tools = await cloudToolsFor({ deps: server.deps, agent: t.lia });
+      const run = await toolRun(server, {
+        workspaceId: t.workspaceId,
+        agent: t.lia,
+        channelId: t.general,
+        asker: t.ana,
+        tools,
+      });
+
+      // Routine persistence (`settleEffect` -> `effect_keys.output`).
+      const effectKey = `routine:${newId("rr")}`;
+      const routineOut = await run.call("execute_code", { command: "printf 'ok\\0done'" }, { effectKey });
+      expect(routineOut.isError).toBe(false);
+      expect(routineOut.content).toContain("okdone");
+      expect(routineOut.content).not.toContain("\0");
+      const [ek] = await server.deps.db
+        .select()
+        .from(effectKeys)
+        .where(eq(effectKeys.workspaceId, t.workspaceId));
+      expect(ek?.status).toBe("done");
+      expect(ek?.output?.content).toContain("okdone");
+      expect(ek?.output?.content).not.toContain("\0");
+
+      // Approval persistence (`approvals.result` + `approvals.trail`).
+      await t.settings({ requireApproval: true });
+      const runWithApproval = async (command: string) => {
+        let apvId = "";
+        const res = await run.call(
+          "execute_code",
+          { command },
+          {
+            requestApproval: async (req) => {
+              apvId = newId("apv");
+              await server.deps.db.insert(approvals).values({
+                id: apvId,
+                workspaceId: t.workspaceId,
+                agentId: t.lia.id,
+                channelId: t.general,
+                threadId: null,
+                runId: newId("run"),
+                tool: req.tool,
+                scope: req.card.scope ?? `tool:${req.tool}`,
+                title: req.preview.title,
+                detail: req.preview.body ?? "",
+                effect: req.effect,
+                gateReason: req.gateReason,
+                flags: [],
+                preview: req.preview,
+                input: req.input,
+                payloadHash: req.payloadHash,
+                editable: req.editable,
+                requesterUserId: t.ana.user.id,
+                expiresAt: new Date(clock + 60 * MIN),
+                trail: [],
+              });
+              return { id: apvId, decision: "approved" as const, reason: null, byName: t.ana.user.name };
+            },
+            settleApproval: async (id, result) => {
+              const done = new Date(clock);
+              const entry = result.ok
+                ? trailEntry(done, "executed", "Done")
+                : trailEntry(done, "failed", "Failed", { error: result.text.slice(0, 200) });
+              await server.deps.db
+                .update(approvals)
+                .set({ appliedAt: done, result, trail: [entry] })
+                .where(eq(approvals.id, id));
+            },
+          },
+        );
+        const [row] = await server.deps.db.select().from(approvals).where(eq(approvals.id, apvId));
+        return { res, row };
+      };
+
+      const okApv = await runWithApproval("printf 'ok\\0approved'");
+      expect(okApv.res.isError).toBe(false);
+      expect(okApv.row?.result?.text).toContain("okapproved");
+      expect(okApv.row?.result?.text).not.toContain("\0");
+
+      const errApv = await runWithApproval("printf 'bad\\0err' >&2; exit 1");
+      expect(errApv.res.isError).toBe(true);
+      expect(errApv.row?.result?.text).toContain("baderr");
+      expect(errApv.row?.result?.text).not.toContain("\0");
+      expect(JSON.stringify(errApv.row?.trail ?? [])).not.toContain("\\u0000");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "SF1 & SF2: admission revalidates snapshot row/signal, cleans deadlines on failure, and bills ambiguous resume worst-case",
+    async () => {
+      const t = await setup();
+      await t.settings({ enabled: true, cloudIdleMinutes: 10 });
+      await t.toCloud();
+
+      // SF1: aborted signal refuses before creating any sandbox.
+      const ac = new AbortController();
+      ac.abort();
+      const beforeCreate = cloud.log.length;
+      await expect(
+        cloudCall(server.deps, {
+          workspaceId: t.workspaceId,
+          agentId: t.lia.id,
+          op: "exec",
+          args: { command: "echo aborted" },
+          signal: ac.signal,
+        }),
+      ).rejects.toThrow("stopped before");
+      expect(cloud.log.length).toBe(beforeCreate);
+
+      // SF1: row removed between initial read and usageSnapshot refuses instead of falling back to stale `found`.
+      const realDb = server.deps.db;
+      let stoppedBetween = false;
+      const racingDb = new Proxy(realDb, {
+        get(target, prop) {
+          if (prop === "transaction") {
+            return async (
+              fn: (tx: Parameters<Parameters<typeof realDb.transaction>[0]>[0]) => Promise<unknown>,
+              config?: Parameters<typeof realDb.transaction>[1],
+            ) => {
+              if (
+                !stoppedBetween &&
+                config?.isolationLevel === "repeatable read" &&
+                config?.accessMode === "read only"
+              ) {
+                stoppedBetween = true;
+                await realDb
+                  .update(agentEnvironments)
+                  .set({ cloud: false })
+                  .where(eq(agentEnvironments.agentId, t.lia.id));
+              }
+              return target.transaction(fn, config);
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      await expect(
+        cloudCall(
+          { ...server.deps, db: racingDb },
+          {
+            workspaceId: t.workspaceId,
+            agentId: t.lia.id,
+            op: "exec",
+            args: { command: "echo stale" },
+          },
+        ),
+      ).rejects.toThrow("no environment");
+      expect(stoppedBetween).toBe(true);
+      await realDb
+        .update(agentEnvironments)
+        .set({ cloud: true })
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+
+      // SF2: failed long create cleans up `deadlines`, so a subsequent shorter op gets idleMinutes (not 30m).
+      const createSpy = spyOn(cloud, "create").mockRejectedValueOnce(new Error("create boom"));
+      try {
+        await expect(exec(t, "echo fail-create", 30 * MIN)).rejects.toThrow("create boom");
+      } finally {
+        createSpy.mockRestore();
+      }
+      await exec(t, "echo short");
+      const id = await machineOf(t.lia.id);
+      expect(cloud.vms.get(id)?.pauseAt).toBe(clock + 10 * MIN);
+
+      // SF2: ambiguous resume failure where pause also fails records worst-case billing window.
+      await closeCloud(server.deps, t.lia.id, "pause");
+      await server.deps.db
+        .update(agentEnvironments)
+        .set({ cloudSince: null, cloudPauseAt: null })
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+      const tResume = clock;
+      const resumeSpy = spyOn(cloud, "resume").mockRejectedValueOnce(new Error("resume timeout"));
+      cloud.refusing.add("pause");
+      try {
+        await expect(exec(t, "echo ambig", 15 * MIN)).rejects.toThrow("resume timeout");
+      } finally {
+        cloud.refusing.delete("pause");
+        resumeSpy.mockRestore();
+      }
+      const [ambigRow] = await server.deps.db
+        .select()
+        .from(agentEnvironments)
+        .where(eq(agentEnvironments.agentId, t.lia.id));
+      expect(ambigRow?.cloudSince?.getTime()).toBe(tResume);
+      // `cloudCall` adds EXEC_MARGIN_MS (1m) to exec's timeoutMs (15m + 1m = 16m).
+      expect(ambigRow?.cloudPauseAt?.getTime()).toBe(tResume + 16 * MIN);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "SF3: E2BProvider redacts apiKey from SDK errors and nested causes on every operation",
+    async () => {
+      const sampleVal = ["provider", "redacted", "value"].join("-");
+      const sampleB64 = Buffer.from(sampleVal).toString("base64");
+      const leaky = () =>
+        new Error(`HTTP 500 for ${sampleVal}`, {
+          cause: new Error(`bearer ${sampleB64}`),
+        });
+      const sdk: E2BSdk = {
+        ALL_TRAFFIC: "0.0.0.0/0",
+        Sandbox: {
+          create: async () => {
+            throw leaky();
+          },
+          connect: async () => {
+            throw leaky();
+          },
+          setTimeout: async () => {
+            throw leaky();
+          },
+          updateNetwork: async () => {
+            throw leaky();
+          },
+          betaPause: async () => {
+            throw leaky();
+          },
+          kill: async () => {
+            throw leaky();
+          },
+        },
+      };
+      const p = new E2BProvider(sdk, { apiKey: sampleVal, template: "desktop" });
+      const attempts = [
+        p.create({ idleMs: 60_000, network: { mode: "off", domains: [] }, metadata: {} }),
+        p.resume("sbx_1", 60_000),
+        p.keepAlive("sbx_1", 60_000),
+        p.setNetwork("sbx_1", { mode: "off", domains: [] }),
+        p.pause("sbx_1"),
+        p.kill("sbx_1"),
+        p.call("sbx_1", "exec", { command: "true" }, { connectTimeoutMs: 60_000 }),
+      ];
+      for (const promise of attempts) {
+        const err = await promise.catch((e) => e);
+        expect(err).toBeInstanceOf(Error);
+        expect(err.message).toContain("[redacted]");
+        expect(err.message).not.toContain(sampleVal);
+        expect(err.message).not.toContain(sampleB64);
+        expect(err.stack ?? "").not.toContain(sampleVal);
+        expect(err.cause).toBeUndefined();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
+
+describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("cloud concurrency on real Postgres"), () => {
+  test(
+    "SF4: REPEATABLE READ snapshot resists concurrent closeSession and setAgentRunner waits for archive lock",
+    async () => {
+      const pgServer = await startTestServer({
+        env: { DATABASE_URL: await testDatabaseUrl("cloud") },
+        now: () => new Date(clock),
+        cloud,
+      });
+      try {
+        const t = await setup(pgServer);
+        await t.settings({ enabled: true, cloudIdleMinutes: 10 });
+        await t.toCloud();
+        await cloudCall(pgServer.deps, {
+          workspaceId: t.workspaceId,
+          agentId: t.lia.id,
+          op: "exec",
+          args: { command: "true" },
+        });
+        clock += 5 * MIN;
+        await pgServer.deps.db
+          .update(agentEnvironments)
+          .set({ status: "stopped" })
+          .where(eq(agentEnvironments.agentId, t.lia.id));
+
+        // 2-connection barrier: open REPEATABLE READ READ ONLY snapshot, read agent_environments,
+        // commit closeCloud on another connection, then finish reading cloud_usage -> zero double-count.
+        const realDb = pgServer.deps.db;
+        const snapEntered = Promise.withResolvers<void>();
+        const releaseSnap = Promise.withResolvers<void>();
+        let intercepted = false;
+        const wrappedDb = new Proxy(realDb, {
+          get(target, prop) {
+            if (prop === "transaction") {
+              return async (
+                fn: (tx: Parameters<Parameters<typeof realDb.transaction>[0]>[0]) => Promise<unknown>,
+                config?: Parameters<typeof realDb.transaction>[1],
+              ) => {
+                if (
+                  !intercepted &&
+                  config?.isolationLevel === "repeatable read" &&
+                  config?.accessMode === "read only"
+                ) {
+                  intercepted = true;
+                  return realDb.transaction(async (tx) => {
+                    const proxyTx = new Proxy(tx, {
+                      get(tObj, tProp) {
+                        if (tProp === "select") {
+                          return (...args: Parameters<typeof tx.select>) => {
+                            const q = Reflect.apply(tObj.select, tObj, args) as {
+                              from: (
+                                table: unknown,
+                                ...a: unknown[]
+                              ) => {
+                                where: (...w: unknown[]) => Promise<unknown>;
+                              };
+                            };
+                            const origFrom = q.from.bind(q);
+                            q.from = (table: unknown, ...rest: unknown[]) => {
+                              let tbl = "";
+                              try {
+                                tbl = getTableName(table as Parameters<typeof getTableName>[0]);
+                              } catch {}
+                              const fromQ = origFrom(table, ...rest);
+                              const origWhere = fromQ.where.bind(fromQ);
+                              fromQ.where = async (...wArgs: unknown[]) => {
+                                const res = await origWhere(...wArgs);
+                                if (tbl === "agent_environments") {
+                                  snapEntered.resolve();
+                                  await releaseSnap.promise;
+                                }
+                                return res;
+                              };
+                              return fromQ;
+                            };
+                            return q;
+                          };
+                        }
+                        const v = Reflect.get(tObj, tProp, tObj);
+                        return typeof v === "function" ? v.bind(tObj) : v;
+                      },
+                    });
+                    return fn(proxyTx);
+                  }, config);
+                }
+                return target.transaction(fn, config);
+              };
+            }
+            const v = Reflect.get(target, prop, target);
+            return typeof v === "function" ? v.bind(target) : v;
+          },
+        });
+        const usagePromise = cloudUsageOf({ ...pgServer.deps, db: wrappedDb }, t.workspaceId, t.lia.id);
+        await snapEntered.promise;
+        expect(await closeCloud(pgServer.deps, t.lia.id, "pause")).toBe(true);
+        releaseSnap.resolve();
+        const view = await usagePromise;
+        expect(view).toMatchObject({ usedTodayMinutes: 5, usedMonthMinutes: 5 });
+
+        // 2-connection barrier: setAgentRunner waits behind archive FOR UPDATE and rejects with 409 agent.archived.
+        const t2 = await setup(pgServer);
+        await t2.settings({ enabled: true });
+        const lockHeld = Promise.withResolvers<void>();
+        const releaseArchive = Promise.withResolvers<void>();
+        const archiveTx = pgServer.deps.db.transaction(async (tx) => {
+          await tx.select().from(agents).where(eq(agents.id, t2.lia.id)).for("update");
+          lockHeld.resolve();
+          await releaseArchive.promise;
+          await tx
+            .update(agents)
+            .set({ archivedAt: new Date(clock), isPrimary: false })
+            .where(eq(agents.id, t2.lia.id));
+        });
+        await lockHeld.promise;
+        let targetDone = false;
+        const chooseCloud = t2.toCloud().then((res) => {
+          targetDone = true;
+          return res;
+        });
+        await Bun.sleep(50);
+        expect(targetDone).toBe(false);
+        releaseArchive.resolve();
+        const [, choseRes] = await Promise.all([archiveTx, chooseCloud]);
+        expect({ status: choseRes.status, code: choseRes.body.error?.code }).toEqual({
+          status: 409,
+          code: "agent.archived",
+        });
+      } finally {
+        await pgServer.stop();
+      }
     },
     SERVER_TEST_MS,
   );

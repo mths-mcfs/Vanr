@@ -1,11 +1,11 @@
 // The session and the bill of the agent's cloud machine. The machine opens on first use, stays on while the agent
-// works and pauses on its own after the workspace's idle time (the provider does that; here we only work out when
-// it did). Each closed session becomes minutes per day in `cloud_usage`; before every op the server checks the
-// workspace's daily limit and the agent's monthly budget.
+// works and pauses on its own after the workspace's idle time (the provider does that; here we persist the
+// confirmed deadline in `cloud_pause_at`). Each closed session becomes minutes per day in `cloud_usage`; before
+// every op the server checks the workspace's daily limit, the agent's monthly budget, and the network policy.
 import type { CloudEnvironmentUsage } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import type { OpArgs } from "@vanr/engine/runner-protocol";
-import { and, eq, like, sql } from "drizzle-orm";
+import type { NetworkPolicyFrame, OpArgs } from "@vanr/engine/runner-protocol";
+import { and, eq, isNotNull, isNull, like, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
 import { ToolInputError } from "../runtime/tools";
@@ -20,7 +20,7 @@ import {
 } from "./cloud-provider";
 import { networkPolicyFor } from "./network";
 
-const { agentEnvironments, cloudUsage, sandboxPolicies } = schema;
+const { agents, agentEnvironments, cloudUsage, sandboxPolicies } = schema;
 
 const MIN = 60_000;
 /** Slack past the command's time before the automatic pause (a command can't pause halfway). */
@@ -37,6 +37,35 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 const dayOf = (d: Date) => d.toISOString().slice(0, 10);
 const monthOf = (d: Date) => d.toISOString().slice(0, 7);
+
+const isNotFoundError = (err: unknown) => {
+  const name = (err as { name?: string })?.name;
+  return name === "NotFoundError" || name === "SandboxNotFoundError";
+};
+
+function normalizeDomains(domains: readonly string[]): string[] {
+  return [...new Set(domains.map((d) => d.trim().toLowerCase()))].sort();
+}
+
+export function sameNetworkPolicy(a: NetworkPolicyFrame | null, b: NetworkPolicyFrame): boolean {
+  if (!a || a.mode !== b.mode) return false;
+  if (a.mode !== "allowlist") return true;
+  const da = normalizeDomains(a.domains);
+  const db = normalizeDomains(b.domains);
+  return da.length === db.length && da.every((d, i) => d === db[i]);
+}
+
+/** True when `next` may forbid traffic that `prev` (or an unknown legacy policy) allowed. */
+export function isNetworkTightened(prev: NetworkPolicyFrame | null, next: NetworkPolicyFrame): boolean {
+  if (!prev) return true;
+  if (sameNetworkPolicy(prev, next)) return false;
+  if (next.mode === "open") return false;
+  if (prev.mode === "open") return true;
+  if (next.mode === "off") return true;
+  if (prev.mode === "off") return false;
+  const allowed = new Set(normalizeDomains(next.domains));
+  return normalizeDomains(prev.domains).some((d) => !allowed.has(d));
+}
 
 async function readCloudLimits(
   db: Db | Tx,
@@ -76,52 +105,42 @@ const inflight = new Map<string, number>();
 const busy = (agentId: string) => (inflight.get(agentId) ?? 0) > 0;
 /** The furthest pause deadline an op in progress was given, per agent: a later, shorter op doesn't move it closer. */
 const deadlines = new Map<string, number>();
-/**
- * The auto-pause deadline last confirmed with the provider for an active session, so changing `cloudIdleMinutes`
- * mid-session doesn't alter when `settle` closes and bills a VM still running under its previous timeout.
- */
-const appliedDeadlines = new Map<string, { sandboxId: string; since: number; pauseAt: number }>();
 
-const setAppliedDeadline = (agentId: string, sandboxId: string, since: Date, pauseAt: number) => {
-  appliedDeadlines.set(agentId, { sandboxId, since: since.getTime(), pauseAt });
-};
-
-const pauseDeadlineFor = (row: EnvironmentRow, idleMs: number) => {
-  const entry = appliedDeadlines.get(row.agentId);
-  if (
-    entry &&
-    entry.sandboxId === row.cloudSandboxId &&
-    row.cloudSince &&
-    entry.since === row.cloudSince.getTime()
-  )
-    return entry.pauseAt;
-  return (row.cloudSeenAt?.getTime() ?? 0) + idleMs;
-};
+/** Confirmed persisted deadline when present; legacy rows (`cloudPauseAt IS NULL`) fall back to `cloudSeenAt + idleMs`. */
+const pauseDeadlineFor = (row: EnvironmentRow, idleMs: number) =>
+  row.cloudPauseAt ? row.cloudPauseAt.getTime() : (row.cloudSeenAt?.getTime() ?? 0) + idleMs;
 
 /**
  * Closes the session that started at `since` and charges `since`..`until`, once: whoever comes later (another screen
  * read, another command at the same time) finds the session already closed and doesn't charge again.
+ * When `expectedPauseAt` is supplied, the close also requires `cloud_pause_at` to match so a concurrently extended
+ * deadline is never closed out from under an admission.
  */
 async function closeSession(
   deps: AppDeps,
   row: EnvironmentRow,
   since: Date,
   until: Date,
+  expectedPauseAt: Date | null | "any",
 ): Promise<EnvironmentRow | null> {
-  const closed = await deps.db.transaction(async (tx) => {
+  return deps.db.transaction(async (tx) => {
+    const conds = [eq(agentEnvironments.agentId, row.agentId), eq(agentEnvironments.cloudSince, since)];
+    if (expectedPauseAt !== "any") {
+      conds.push(
+        expectedPauseAt === null
+          ? isNull(agentEnvironments.cloudPauseAt)
+          : eq(agentEnvironments.cloudPauseAt, expectedPauseAt),
+      );
+    }
     const [updated] = await tx
       .update(agentEnvironments)
-      .set({ cloudSince: null, updatedAt: deps.now() })
-      .where(and(eq(agentEnvironments.agentId, row.agentId), eq(agentEnvironments.cloudSince, since)))
+      .set({ cloudSince: null, cloudPauseAt: null, updatedAt: deps.now() })
+      .where(and(...conds))
       .returning();
     if (!updated) return null;
     await charge(tx, row.workspaceId, row.agentId, since, until);
     return updated;
   });
-  if (closed && appliedDeadlines.get(row.agentId)?.since === since.getTime()) {
-    appliedDeadlines.delete(row.agentId);
-  }
-  return closed;
 }
 
 /** An open session whose automatic pause has passed: closes it and charges up to the pause. */
@@ -130,11 +149,11 @@ async function settleIfOpen(
   workspaceId: string,
   row: EnvironmentRow,
 ): Promise<EnvironmentRow> {
-  if (!row.cloudSince || !row.cloudSeenAt || busy(row.agentId)) return row;
+  if (!row.cloudSince || (!row.cloudPauseAt && !row.cloudSeenAt) || busy(row.agentId)) return row;
   const limits = await readCloudLimits(deps.db, workspaceId, row.monthlyMinutes);
   const pausedAt = pauseDeadlineFor(row, limits.idleMinutes * MIN);
   if (deps.now().getTime() < pausedAt) return row;
-  const closed = await closeSession(deps, row, row.cloudSince, new Date(pausedAt));
+  const closed = await closeSession(deps, row, row.cloudSince, new Date(pausedAt), row.cloudPauseAt);
   if (closed) return closed;
   const [fresh] = await deps.db
     .select()
@@ -167,17 +186,21 @@ async function readUsed(db: Db | Tx, row: EnvironmentRow | undefined, agentId: s
 }
 
 /**
- * Reads the session row, limits, and consolidated usage from one REPEATABLE READ READ ONLY snapshot, so a
- * concurrent `closeSession` never leaves the open session and the newly charged interval both counted.
+ * Reads the session row, agent active state, limits, and consolidated usage from one REPEATABLE READ READ ONLY
+ * snapshot, so a concurrent `closeSession` never leaves the open session and the newly charged interval both counted.
  */
 async function usageSnapshot(deps: AppDeps, workspaceId: string, agentId: string) {
   const now = deps.now();
   return deps.db.transaction(
     async (tx) => {
       const [row] = await tx.select().from(agentEnvironments).where(eq(agentEnvironments.agentId, agentId));
+      const [agent] = await tx
+        .select({ workspaceId: agents.workspaceId, archivedAt: agents.archivedAt })
+        .from(agents)
+        .where(eq(agents.id, agentId));
       const limits = await readCloudLimits(tx, workspaceId, row?.monthlyMinutes ?? null);
       const usage = await readUsed(tx, row, agentId, now);
-      return { row, limits, now, ...usage };
+      return { row, agent, limits, now, ...usage };
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
   );
@@ -211,6 +234,7 @@ async function closeNow(deps: AppDeps, row: EnvironmentRow, how: "pause" | "kill
     ? await (how === "pause" ? deps.cloud.pause(id) : deps.cloud.kill(id)).then(
         () => true,
         (err) => {
+          if (how === "kill" && isNotFoundError(err)) return true;
           log.warn(`cloud.${how}_failed`, { err, agentId });
           return false;
         },
@@ -219,12 +243,85 @@ async function closeNow(deps: AppDeps, row: EnvironmentRow, how: "pause" | "kill
   if (!done) return false;
   const current = await settleIfOpen(deps, row.workspaceId, row);
   const now = deps.now();
-  if (current.cloudSince) await closeSession(deps, current, current.cloudSince, now);
+  if (current.cloudSince) {
+    const closed = await closeSession(deps, current, current.cloudSince, now, "any");
+    if (!closed) {
+      const [fresh] = await deps.db
+        .select()
+        .from(agentEnvironments)
+        .where(eq(agentEnvironments.agentId, agentId));
+      if (fresh?.cloudSince && fresh.cloudSandboxId === id) {
+        await closeSession(deps, fresh, fresh.cloudSince, now, "any");
+      }
+    }
+  }
   await deps.db
     .update(agentEnvironments)
-    .set({ cloudSince: null, ...(how === "kill" ? { cloudSandboxId: null } : {}), updatedAt: now })
+    .set({
+      cloudSince: null,
+      cloudPauseAt: null,
+      ...(how === "kill" ? { cloudSandboxId: null, cloudNetwork: null } : {}),
+      updatedAt: now,
+    })
     .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
   return true;
+}
+
+/**
+ * Reconciles a cloud agent's machine against the current effective network policy.
+ * - Widening on a running machine applies `setNetwork` immediately and updates `cloudNetwork`; on failure it
+ *   pauses (or kills) fail-closed.
+ * - Tightening (or unknown legacy `cloudNetwork`) on a running machine pauses immediately (falling back to kill)
+ *   and preserves the previous `cloudNetwork` so the next admission kills and recreates cleanly.
+ * - Paused machines are not woken; tightening is enforced by killing and recreating on the next admission.
+ */
+export function reconcileCloudNetwork(deps: AppDeps, workspaceId: string, agentId: string): Promise<boolean> {
+  return oneAtATime(agentId, async () => {
+    const [row] = await deps.db
+      .select()
+      .from(agentEnvironments)
+      .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.workspaceId, workspaceId)));
+    if (!row?.cloud || !row.cloudSandboxId) return true;
+    const network = await networkPolicyFor(deps, { workspaceId, agentId, sectorId: null });
+    if (sameNetworkPolicy(row.cloudNetwork, network)) return true;
+    if (!row.cloudSince) return true;
+    if (isNetworkTightened(row.cloudNetwork, network)) {
+      return (await closeNow(deps, row, "pause")) || (await closeNow(deps, row, "kill"));
+    }
+    if (!deps.cloud) return false;
+    try {
+      await deps.cloud.setNetwork(row.cloudSandboxId, network);
+      await deps.db
+        .update(agentEnvironments)
+        .set({ cloudNetwork: network, updatedAt: deps.now() })
+        .where(
+          and(
+            eq(agentEnvironments.agentId, agentId),
+            eq(agentEnvironments.cloudSandboxId, row.cloudSandboxId),
+          ),
+        );
+      return true;
+    } catch (err) {
+      log.warn("cloud.reconcile_network_failed", { err, agentId });
+      return (await closeNow(deps, row, "pause")) || (await closeNow(deps, row, "kill"));
+    }
+  });
+}
+
+/** Reconciles every cloud sandbox in `workspaceId` after a workspace network/sandbox policy update. */
+export async function reconcileWorkspaceCloudNetwork(deps: AppDeps, workspaceId: string): Promise<boolean> {
+  const rows = await deps.db
+    .select({ agentId: agentEnvironments.agentId })
+    .from(agentEnvironments)
+    .where(
+      and(
+        eq(agentEnvironments.workspaceId, workspaceId),
+        eq(agentEnvironments.cloud, true),
+        isNotNull(agentEnvironments.cloudSandboxId),
+      ),
+    );
+  const results = await Promise.all(rows.map((r) => reconcileCloudNetwork(deps, workspaceId, r.agentId)));
+  return results.every(Boolean);
 }
 
 /** What the screen shows: the machine's state and the minutes used against the day's limit and the month's budget. */
@@ -233,11 +330,14 @@ export async function cloudUsageOf(
   workspaceId: string,
   agentId: string,
 ): Promise<CloudEnvironmentUsage> {
-  const [found] = await deps.db
-    .select()
-    .from(agentEnvironments)
-    .where(eq(agentEnvironments.agentId, agentId));
-  if (found) await settleIfOpen(deps, workspaceId, found);
+  // Serialize settlement with admission (`withCloud`) and `endOp` so an in-flight `keepAlive` is never closed.
+  await oneAtATime(agentId, async () => {
+    const [found] = await deps.db
+      .select()
+      .from(agentEnvironments)
+      .where(eq(agentEnvironments.agentId, agentId));
+    if (found) await settleIfOpen(deps, workspaceId, found);
+  });
   const snap = await usageSnapshot(deps, workspaceId, agentId);
   return {
     state: !snap.row?.cloudSandboxId ? "none" : snap.row.cloudSince ? "running" : "paused",
@@ -251,9 +351,8 @@ export async function cloudUsageOf(
 }
 
 /**
- * Opening the session (checking the limit, starting or creating the machine), closing it and an op's end are one at
- * a time per agent, in this process: two calls at once without an open session would create two machines, one left
- * running with no owner, and a close that read the id before an open wrote it would leave that machine on.
+ * Opening the session (checking the limit, starting or creating the machine), closing it, settling usage,
+ * reconciling network policies and an op's end are one at a time per agent, in this process.
  */
 const opening = new Map<string, Promise<unknown>>();
 async function oneAtATime<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
@@ -272,29 +371,40 @@ async function oneAtATime<T>(agentId: string, fn: () => Promise<T>): Promise<T> 
  * A session on the agent's machine: checks the limit, opens the session (creates or starts the machine again),
  * applies the workspace's and the agent's network, runs `fn` and moves the automatic pause back to the idle time.
  * `opMs`: how long the op may take (the machine doesn't pause in the middle of it). `note`: the machine was gone
- * and was made again.
+ * or replaced under a tightened network policy.
  */
 async function withCloud<T>(
   deps: AppDeps,
-  input: { workspaceId: string; agentId: string; opMs: number },
-  fn: (provider: ComputerProvider, id: string) => Promise<T>,
+  input: { workspaceId: string; agentId: string; opMs: number; signal?: AbortSignal },
+  fn: (provider: ComputerProvider, id: string, remainingMs: () => number) => Promise<T>,
 ): Promise<{ data: T; note: string | null }> {
   const provider = deps.cloud;
   if (!provider) throw new ToolInputError("This installation has no cloud environment.");
-  const { workspaceId, agentId } = input;
-  const { id, note } = await oneAtATime(agentId, async () => {
+  const { workspaceId, agentId, signal } = input;
+  const { id, note, deadlineAt } = await oneAtATime(agentId, async () => {
+    if (signal?.aborted) throw new ToolInputError("The run was stopped before the cloud command started.");
     const [found] = await deps.db
       .select()
       .from(agentEnvironments)
       .where(eq(agentEnvironments.agentId, agentId));
-    if (!found?.cloud)
+    if (!found || found.workspaceId !== workspaceId || !found.cloud)
       throw new ToolInputError("You have no environment. Ask a person to give you one in your settings.");
     // Read in the same turn as every other admission: an op that waited behind environment_stop doesn't run.
     if (found.status === "stopped")
       throw new ToolInputError("Your environment is stopped. Call environment_start first.");
-    const settled = await settleIfOpen(deps, workspaceId, found);
+    if (found.status === "archived") throw new ToolInputError("Not done: this agent was archived.");
+    await settleIfOpen(deps, workspaceId, found);
     const snap = await usageSnapshot(deps, workspaceId, agentId);
-    const row = snap.row ?? settled;
+    // Revalidate the authoritative snapshot row (never fall back to the stale pre-settle `found` row).
+    const row = snap.row;
+    if (!row || row.workspaceId !== workspaceId || !row.cloud)
+      throw new ToolInputError("You have no environment. Ask a person to give you one in your settings.");
+    if (row.status === "stopped")
+      throw new ToolInputError("Your environment is stopped. Call environment_start first.");
+    if (row.status === "archived") throw new ToolInputError("Not done: this agent was archived.");
+    if (!snap.agent || snap.agent.workspaceId !== workspaceId || snap.agent.archivedAt !== null)
+      throw new ToolInputError("Not done: this agent was archived.");
+    if (signal?.aborted) throw new ToolInputError("The run was stopped before the cloud command started.");
     const { limits, now } = snap;
     const idleMs = limits.idleMinutes * MIN;
     const monthly = snap.month >= limits.monthlyMinutes * 60;
@@ -316,41 +426,192 @@ async function withCloud<T>(
       Math.min(limits.monthlyMinutes * 60 - snap.month, limits.dailyMinutes * 60 - snap.day) * 1000;
     const promised = Math.max(0, (deadlines.get(agentId) ?? 0) - now.getTime());
     const awake = Math.min(Math.max(idleMs, input.opMs, promised), leftMs);
-    deadlines.set(agentId, now.getTime() + awake);
-    if (!row.cloudSince) {
-      if (id && !(await provider.resume(id, awake))) {
-        id = null;
-        note = "Your cloud environment was made again: the files from before are gone.";
-      }
-      if (!id) id = await provider.create({ idleMs: awake, network, metadata: { workspaceId, agentId } });
-      await deps.db
-        .update(agentEnvironments)
-        .set({ cloudSandboxId: id, cloudSince: now, cloudSeenAt: now, updatedAt: now })
-        .where(eq(agentEnvironments.agentId, agentId));
-      setAppliedDeadline(agentId, id, now, now.getTime() + awake);
-    } else if (id) {
-      await provider.keepAlive(id, awake);
-      setAppliedDeadline(agentId, id, row.cloudSince, now.getTime() + awake);
-    }
-    if (!id) throw new Error("cloud sandbox missing");
-    // The network may have changed since the last time (a domain allowed, a workspace that turned it off).
+    if (awake <= 0)
+      throw new ToolInputError("Your cloud environment has no time left under its daily or monthly budget.");
+    const deadlineAt = now.getTime() + awake;
+    const prevDeadline = deadlines.get(agentId);
+    let admitted = false;
+    deadlines.set(agentId, deadlineAt);
     try {
-      await provider.setNetwork(id, network);
-    } catch (err) {
-      // Left on with the rules from before, what was running inside would go on under them: paused again.
-      const [fresh] = await deps.db
-        .select()
-        .from(agentEnvironments)
-        .where(eq(agentEnvironments.agentId, agentId));
-      if (fresh && !busy(agentId)) await closeNow(deps, fresh, "pause");
-      throw err;
+      const createFresh = async () => {
+        const freshId = await provider.create({ idleMs: awake, network, metadata: { workspaceId, agentId } });
+        try {
+          await deps.db
+            .update(agentEnvironments)
+            .set({
+              cloudSandboxId: freshId,
+              cloudSince: now,
+              cloudSeenAt: now,
+              cloudPauseAt: new Date(deadlineAt),
+              cloudNetwork: null,
+              updatedAt: now,
+            })
+            .where(eq(agentEnvironments.agentId, agentId));
+        } catch (dbErr) {
+          await provider.kill(freshId).catch(() => {});
+          throw dbErr;
+        }
+        return freshId;
+      };
+
+      if (!row.cloudSince) {
+        if (id && isNetworkTightened(row.cloudNetwork, network)) {
+          // Never resume processes under a previously more permissive (or unknown) network policy.
+          await provider.kill(id).catch((err) => {
+            if (!isNotFoundError(err)) throw err;
+          });
+          await deps.db
+            .update(agentEnvironments)
+            .set({
+              cloudSandboxId: null,
+              cloudSince: null,
+              cloudPauseAt: null,
+              cloudNetwork: null,
+              updatedAt: now,
+            })
+            .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
+          id = null;
+          note =
+            "Your cloud environment was made again with the new network policy: the files from before are gone.";
+        } else if (id) {
+          let resumed: boolean;
+          try {
+            resumed = await provider.resume(id, awake);
+          } catch (err) {
+            // Ambiguous resume failure: try pausing; if pause also fails, record worst-case billing window.
+            const paused = await provider.pause(id).then(
+              () => true,
+              (pauseErr) => isNotFoundError(pauseErr),
+            );
+            if (!paused) {
+              log.warn("cloud.resume_ambiguous", { err, agentId });
+              await deps.db
+                .update(agentEnvironments)
+                .set({
+                  cloudSince: now,
+                  cloudSeenAt: now,
+                  cloudPauseAt: new Date(deadlineAt),
+                  updatedAt: now,
+                })
+                .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
+            }
+            throw err;
+          }
+          if (!resumed) {
+            id = null;
+            note = "Your cloud environment was made again: the files from before are gone.";
+          }
+        }
+        if (!id) {
+          id = await createFresh();
+        } else {
+          await deps.db
+            .update(agentEnvironments)
+            .set({
+              cloudSandboxId: id,
+              cloudSince: now,
+              cloudSeenAt: now,
+              cloudPauseAt: new Date(deadlineAt),
+              updatedAt: now,
+            })
+            .where(eq(agentEnvironments.agentId, agentId));
+        }
+      } else if (id && row.cloudNetwork !== null && isNetworkTightened(row.cloudNetwork, network)) {
+        // Active sandbox with tighter policy: close/kill immediately and create a clean one.
+        if (!(await closeNow(deps, row, "kill"))) {
+          throw new Error("Could not replace the cloud sandbox after a network policy restriction.");
+        }
+        note =
+          "Your cloud environment was made again with the new network policy: the files from before are gone.";
+        id = await createFresh();
+      } else if (id) {
+        try {
+          await provider.keepAlive(id, awake);
+          await deps.db
+            .update(agentEnvironments)
+            .set({ cloudPauseAt: new Date(deadlineAt), cloudSeenAt: now, updatedAt: now })
+            .where(
+              and(
+                eq(agentEnvironments.agentId, agentId),
+                eq(agentEnvironments.cloudSandboxId, id),
+                eq(agentEnvironments.cloudSince, row.cloudSince),
+              ),
+            );
+        } catch (err) {
+          if (isNotFoundError(err)) {
+            await closeSession(deps, row, row.cloudSince, now, "any");
+            await deps.db
+              .update(agentEnvironments)
+              .set({ cloudSandboxId: null, cloudNetwork: null, updatedAt: now })
+              .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
+            note = "Your cloud environment was made again: the files from before are gone.";
+            id = await createFresh();
+          } else {
+            const paused = !busy(agentId) && (await closeNow(deps, row, "pause"));
+            if (!paused) {
+              // Ambiguous keepAlive failure: preserve worst-case deadline so we never underbill.
+              const worstCase = new Date(Math.max(row.cloudPauseAt?.getTime() ?? 0, deadlineAt));
+              log.warn("cloud.keep_alive_ambiguous", { err, agentId });
+              await deps.db
+                .update(agentEnvironments)
+                .set({ cloudPauseAt: worstCase, updatedAt: now })
+                .where(
+                  and(
+                    eq(agentEnvironments.agentId, agentId),
+                    eq(agentEnvironments.cloudSandboxId, id),
+                    eq(agentEnvironments.cloudSince, row.cloudSince),
+                  ),
+                );
+            }
+            throw err;
+          }
+        }
+      }
+      if (!id) throw new Error("cloud sandbox missing");
+      // The network may have changed since the last time (a domain allowed, a workspace that turned it off).
+      try {
+        await provider.setNetwork(id, network);
+        await deps.db
+          .update(agentEnvironments)
+          .set({ cloudNetwork: network, updatedAt: deps.now() })
+          .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
+      } catch (err) {
+        // Fail closed even when another op is in flight: never let processes continue under stale rules.
+        const [fresh] = await deps.db
+          .select()
+          .from(agentEnvironments)
+          .where(eq(agentEnvironments.agentId, agentId));
+        if (fresh && fresh.cloudSandboxId === id) {
+          const paused = await closeNow(deps, fresh, "pause");
+          if (!paused) await closeNow(deps, fresh, "kill");
+        }
+        throw err;
+      }
+      if (signal?.aborted) {
+        if (!busy(agentId)) {
+          const [fresh] = await deps.db
+            .select()
+            .from(agentEnvironments)
+            .where(eq(agentEnvironments.agentId, agentId));
+          if (fresh && fresh.cloudSandboxId === id) await closeNow(deps, fresh, "pause");
+        }
+        throw new ToolInputError("The run was stopped before the cloud command started.");
+      }
+      // Counts the op before letting go of the turn: whoever comes next doesn't close the session as idle mid-op.
+      inflight.set(agentId, (inflight.get(agentId) ?? 0) + 1);
+      admitted = true;
+      return { id, note, deadlineAt };
+    } finally {
+      if (!admitted) {
+        if (!busy(agentId)) deadlines.delete(agentId);
+        else if (prevDeadline !== undefined) deadlines.set(agentId, prevDeadline);
+        else deadlines.delete(agentId);
+      }
     }
-    // Counts the op before letting go of the turn: whoever comes next doesn't close the session as idle mid-op.
-    inflight.set(agentId, (inflight.get(agentId) ?? 0) + 1);
-    return { id, note };
   });
+  const remainingMs = () => Math.max(0, deadlineAt - deps.now().getTime());
   try {
-    return { data: await fn(provider, id), note };
+    return { data: await fn(provider, id, remainingMs), note };
   } finally {
     // In the agent's turn: an op admitted meanwhile sets its own deadline after this one, not before.
     await oneAtATime(agentId, () => endOp(deps, provider, { workspaceId, agentId, id })).catch((err) =>
@@ -389,11 +650,41 @@ async function endOp(
   if (leftMs < idleMs) await closeNow(deps, row, "pause");
   else {
     const keepAt = deps.now().getTime();
-    const ok = await provider.keepAlive(id, idleMs).then(
-      () => true,
-      () => false,
-    );
-    if (ok) setAppliedDeadline(agentId, id, row.cloudSince, keepAt + idleMs);
+    try {
+      await provider.keepAlive(id, idleMs);
+      await deps.db
+        .update(agentEnvironments)
+        .set({ cloudPauseAt: new Date(keepAt + idleMs), updatedAt: new Date(keepAt) })
+        .where(
+          and(
+            eq(agentEnvironments.agentId, agentId),
+            eq(agentEnvironments.cloudSandboxId, id),
+            eq(agentEnvironments.cloudSince, row.cloudSince),
+          ),
+        );
+    } catch (err) {
+      if (isNotFoundError(err)) {
+        await closeSession(deps, row, row.cloudSince, new Date(keepAt), "any");
+        await deps.db
+          .update(agentEnvironments)
+          .set({ cloudSandboxId: null, cloudNetwork: null, updatedAt: new Date(keepAt) })
+          .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
+      } else {
+        // Ambiguous failure: preserve worst-case deadline rather than shrinking below what may have applied.
+        const worstCase = new Date(Math.max(row.cloudPauseAt?.getTime() ?? 0, keepAt + idleMs));
+        log.warn("cloud.end_keep_alive_ambiguous", { err, agentId });
+        await deps.db
+          .update(agentEnvironments)
+          .set({ cloudPauseAt: worstCase, updatedAt: new Date(keepAt) })
+          .where(
+            and(
+              eq(agentEnvironments.agentId, agentId),
+              eq(agentEnvironments.cloudSandboxId, id),
+              eq(agentEnvironments.cloudSince, row.cloudSince),
+            ),
+          );
+      }
+    }
   }
 }
 
@@ -403,10 +694,11 @@ export async function cloudCall<O extends CloudOp>(
   input: { workspaceId: string; agentId: string; op: O; args: OpArgs<O>; timeoutMs?: number } & CloudCallOpts,
 ): Promise<CloudResults[O]> {
   const opMs = input.op === "exec" ? (input.timeoutMs ?? 60_000) + EXEC_MARGIN_MS : 0;
-  const { data, note } = await withCloud(deps, { ...input, opMs }, (provider, id) =>
+  const { data, note } = await withCloud(deps, { ...input, opMs }, (provider, id, remainingMs) =>
     provider.call(id, input.op, input.args, {
       ...(input.onOutput ? { onOutput: input.onOutput } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
+      connectTimeoutMs: remainingMs(),
     }),
   );
   // The machine was made again: the command says so on stderr, as the runner warns about a read-only folder.
@@ -424,8 +716,11 @@ export async function cloudScreen(
 ): Promise<ScreenResult> {
   const opMs = ((input.action.duration ?? 0) + 30) * 1000 + EXEC_MARGIN_MS;
   try {
-    const { data, note } = await withCloud(deps, { ...input, opMs }, (provider, id) =>
-      provider.screen(id, input.action, input.signal ? { signal: input.signal } : {}),
+    const { data, note } = await withCloud(deps, { ...input, opMs }, (provider, id, remainingMs) =>
+      provider.screen(id, input.action, {
+        ...(input.signal ? { signal: input.signal } : {}),
+        connectTimeoutMs: remainingMs(),
+      }),
     );
     return note ? { ...data, text: `${note}\n${data.text}` } : data;
   } catch (err) {

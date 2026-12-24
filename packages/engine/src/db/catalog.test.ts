@@ -173,6 +173,27 @@ const uploadSessionsIssueId: MigrationDelta = {
   ],
 };
 
+const cloudPauseAt: MigrationDelta = {
+  columns: [
+    {
+      table: "agent_environments",
+      name: "cloud_network",
+      type: "jsonb",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "agent_environments",
+      name: "cloud_pause_at",
+      type: "timestamp with time zone",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+  ],
+};
+
 /** What each migration after the initial one changes, in the order of the journal. */
 const additions: MigrationDelta[] = [
   basesRelations,
@@ -204,6 +225,7 @@ const additions: MigrationDelta[] = [
   searchTitleTrgmGistIdx,
   wikiOfficialVersionPinning,
   uploadSessionsIssueId,
+  cloudPauseAt,
 ];
 
 const sections = [

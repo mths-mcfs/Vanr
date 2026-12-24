@@ -11,6 +11,7 @@ import type {
   OpArgs,
   ReadResult,
 } from "@vanr/engine/runner-protocol";
+import { outsideText } from "../integrations/outside-text";
 import { ToolInputError } from "../runtime/tools";
 
 export type CloudOp = "exec" | "read" | "write" | "list";
@@ -26,6 +27,8 @@ export interface CloudCallOpts {
   /** A piece of the command's output, in order (it goes to the live terminal). */
   onOutput?: (chunk: string) => void;
   signal?: AbortSignal;
+  /** Remaining budget-capped TTL (ms) to pass if the provider must reconnect to the sandbox. */
+  connectTimeoutMs?: number;
 }
 
 /** A screen action, in the API toolset's fields (`action` is the name of the tool the model called). */
@@ -67,7 +70,11 @@ export interface ComputerProvider {
   kill(id: string): Promise<void>;
   call<O extends CloudOp>(id: string, op: O, args: OpArgs<O>, opts: CloudCallOpts): Promise<CloudResults[O]>;
   /** An action on the machine's screen (already checked by `screenProblem`). */
-  screen(id: string, action: ScreenAction, opts: { signal?: AbortSignal }): Promise<ScreenResult>;
+  screen(
+    id: string,
+    action: ScreenAction,
+    opts: { signal?: AbortSignal; connectTimeoutMs?: number },
+  ): Promise<ScreenResult>;
 }
 
 /** The screen action failed on the machine (xdotool failed, time ran out): the model reads it and tries another way. */
@@ -399,6 +406,53 @@ const notFound = (err: unknown) => {
 const DISPLAY = ":0";
 const SCREEN_ENV = { DISPLAY };
 const SHOT_PATH = "/tmp/agent-screen.png";
+/** Fallback connect timeout (ms) when a direct caller omits `connectTimeoutMs`, keeping TTL below E2B's 5m default. */
+const DEFAULT_CONNECT_MS = 60_000;
+const SAFE_CLOUD_ERROR_NAMES = new Set([
+  "NotFoundError",
+  "SandboxNotFoundError",
+  "TimeoutError",
+  "SandboxError",
+  "SandboxNotRunningError",
+  "SandboxUnreachableError",
+  "AuthenticationError",
+  "RateLimitError",
+  "ServiceBusyError",
+  "InvalidArgumentError",
+]);
+
+/** Collects sanitized error text across `err` and any nested `cause` chain without attaching raw causes. */
+export function sanitizeCloudError(err: unknown, apiKey: string): Error {
+  // Own domain errors (never carrying SDK causes or the API key) keep their exact message verbatim.
+  if ((err instanceof ToolInputError || err instanceof ScreenActionError) && err.cause === undefined) {
+    return err;
+  }
+  const parts: string[] = [];
+  const seen = new Set<unknown>();
+  let cur: unknown = err;
+  for (let depth = 0; depth < 6 && cur !== undefined && cur !== null; depth++) {
+    if (seen.has(cur)) break;
+    seen.add(cur);
+    const piece = outsideText(cur, [apiKey]);
+    if (piece && parts[parts.length - 1] !== piece) parts.push(piece);
+    cur = cur instanceof Error ? cur.cause : undefined;
+  }
+  const message = parts.join(": ") || "Cloud provider error";
+  if (err instanceof ToolInputError) {
+    const out = new ToolInputError(message);
+    out.reached = err.reached;
+    return out;
+  }
+  if (err instanceof ScreenActionError) return new ScreenActionError(message);
+  const out = new Error(message);
+  if (err instanceof Error && SAFE_CLOUD_ERROR_NAMES.has(err.name)) out.name = err.name;
+  return out;
+}
+
+function assertPositiveTimeout(ms: number): number {
+  if (!Number.isFinite(ms) || ms <= 0) throw new ToolInputError("Your cloud environment has no time left.");
+  return Math.ceil(ms);
+}
 
 export class E2BProvider implements ComputerProvider {
   readonly name = "e2b";
@@ -432,60 +486,92 @@ export class E2BProvider implements ComputerProvider {
     return { apiKey: this.opts.apiKey };
   }
 
-  private async handle(id: string): Promise<E2BSandbox> {
+  private async guard<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      throw sanitizeCloudError(err, this.opts.apiKey);
+    }
+  }
+
+  private async handle(id: string, connectTimeoutMs?: number): Promise<E2BSandbox> {
     const known = this.handles.get(id);
     if (known) return known;
-    const sbx = await this.sdk.Sandbox.connect(id, this.api);
+    const explicit = connectTimeoutMs !== undefined;
+    const timeoutMs = assertPositiveTimeout(explicit ? connectTimeoutMs : DEFAULT_CONNECT_MS);
+    // Always pass an explicit timeoutMs: omitting it lets E2B extend the sandbox TTL to 5 minutes.
+    const sbx = await this.sdk.Sandbox.connect(id, { ...this.api, timeoutMs });
+    if (explicit) {
+      // `Sandbox.connect` only extends a running sandbox's timeout; enforce the exact cap with `setTimeout`.
+      await this.sdk.Sandbox.setTimeout(id, timeoutMs, this.api);
+    }
     this.handles.set(id, sbx);
     return sbx;
   }
 
   async create(input: { idleMs: number; network: NetworkPolicyFrame; metadata: Record<string, string> }) {
-    const sbx = await this.sdk.Sandbox.create(this.opts.template, {
-      ...this.api,
-      timeoutMs: input.idleMs,
-      metadata: input.metadata,
-      // Idle pauses (with memory), it doesn't delete: the agent's files stay for the next session.
-      lifecycle: { onTimeout: "pause", autoResume: false },
-      network: e2bNetwork(input.network, this.sdk.ALL_TRAFFIC),
+    return this.guard(async () => {
+      const timeoutMs = assertPositiveTimeout(input.idleMs);
+      const sbx = await this.sdk.Sandbox.create(this.opts.template, {
+        ...this.api,
+        timeoutMs,
+        metadata: input.metadata,
+        // Idle pauses (with memory), it doesn't delete: the agent's files stay for the next session.
+        lifecycle: { onTimeout: "pause", autoResume: false },
+        network: e2bNetwork(input.network, this.sdk.ALL_TRAFFIC),
+      });
+      this.handles.set(sbx.sandboxId, sbx);
+      return sbx.sandboxId;
     });
-    this.handles.set(sbx.sandboxId, sbx);
-    return sbx.sandboxId;
   }
 
   async resume(id: string, idleMs: number) {
-    try {
-      const sbx = await this.sdk.Sandbox.connect(id, { ...this.api, timeoutMs: idleMs });
-      this.handles.set(id, sbx);
-      return true;
-    } catch (err) {
-      if (!notFound(err)) throw err;
-      this.handles.delete(id);
-      return false;
-    }
+    return this.guard(async () => {
+      const timeoutMs = assertPositiveTimeout(idleMs);
+      try {
+        const sbx = await this.sdk.Sandbox.connect(id, { ...this.api, timeoutMs });
+        // Enforce the exact cap if the sandbox was already running with a longer timeout.
+        await this.sdk.Sandbox.setTimeout(id, timeoutMs, this.api);
+        this.handles.set(id, sbx);
+        return true;
+      } catch (err) {
+        this.handles.delete(id);
+        if (!notFound(err)) throw err;
+        return false;
+      }
+    });
   }
 
   async keepAlive(id: string, idleMs: number) {
-    await this.sdk.Sandbox.setTimeout(id, idleMs, this.api);
+    return this.guard(async () => {
+      const timeoutMs = assertPositiveTimeout(idleMs);
+      await this.sdk.Sandbox.setTimeout(id, timeoutMs, this.api);
+    });
   }
 
   async setNetwork(id: string, network: NetworkPolicyFrame) {
-    await this.sdk.Sandbox.updateNetwork(id, e2bNetwork(network, this.sdk.ALL_TRAFFIC), this.api);
+    return this.guard(async () => {
+      await this.sdk.Sandbox.updateNetwork(id, e2bNetwork(network, this.sdk.ALL_TRAFFIC), this.api);
+    });
   }
 
   async pause(id: string) {
-    this.handles.delete(id);
-    // `false` is "already paused"; a machine that no longer exists isn't running either (the next op makes another).
-    await this.sdk.Sandbox.betaPause(id, this.api).catch((err) => {
-      if (!notFound(err)) throw err;
+    return this.guard(async () => {
+      this.handles.delete(id);
+      // `false` is "already paused"; a machine that no longer exists isn't running either (the next op makes another).
+      await this.sdk.Sandbox.betaPause(id, this.api).catch((err) => {
+        if (!notFound(err)) throw err;
+      });
     });
   }
 
   async kill(id: string) {
-    this.handles.delete(id);
-    this.displays.delete(id);
-    // `false` is "not found": gone either way.
-    await this.sdk.Sandbox.kill(id, this.api);
+    return this.guard(async () => {
+      this.handles.delete(id);
+      this.displays.delete(id);
+      // `false` is "not found": gone either way.
+      await this.sdk.Sandbox.kill(id, this.api);
+    });
   }
 
   /** Starts Xvfb and XFCE on the first screen action (the same commands as E2B's desktop SDK). */
@@ -520,33 +606,40 @@ export class E2BProvider implements ComputerProvider {
     this.displays.add(id);
   }
 
-  async screen(id: string, a: ScreenAction): Promise<ScreenResult> {
-    const sbx = await this.handle(id);
-    await this.display(id, sbx);
-    if (a.action === "screenshot") {
-      await sbx.commands.run(`rm -f ${SHOT_PATH} && scrot --pointer ${SHOT_PATH}`, { envs: SCREEN_ENV });
-      const bytes = await readUpTo(await sbx.files.read(SHOT_PATH, { format: "stream" }), SHOT_MAX + 1);
-      if (bytes.length > SHOT_MAX) throw new ScreenActionError("The screenshot is too large to send.");
-      const size = pngSize(bytes);
-      if (!size) throw new Error("The screenshot is not a PNG.");
-      return {
-        text: `Screenshot ${size.width}x${size.height}`,
-        image: { mediaType: "image/png", data: Buffer.from(bytes).toString("base64"), ...size },
-      };
-    }
-    const timeoutMs = ((a.duration ?? 0) + 30) * 1000;
-    try {
-      const out = await sbx.commands.run(screenCommand(a), { envs: SCREEN_ENV, timeoutMs });
-      return { text: a.action === "cursor_position" ? cursorText(out.stdout) : "OK" };
-    } catch (err) {
-      const exit = exitOf(err);
-      if (exit)
-        throw new ScreenActionError(
-          `${a.action} failed: ${(exit.stderr || exit.stdout).trim().slice(0, 500)}`,
-        );
-      if (isTimeout(err)) throw new ScreenActionError(`${a.action} timed out.`);
-      throw err;
-    }
+  async screen(
+    id: string,
+    a: ScreenAction,
+    opts?: { signal?: AbortSignal; connectTimeoutMs?: number },
+  ): Promise<ScreenResult> {
+    return this.guard(async () => {
+      const fallbackMs = Math.min(((a.duration ?? 0) + 30) * 1000, DEFAULT_CONNECT_MS);
+      const sbx = await this.handle(id, opts?.connectTimeoutMs ?? fallbackMs);
+      await this.display(id, sbx);
+      if (a.action === "screenshot") {
+        await sbx.commands.run(`rm -f ${SHOT_PATH} && scrot --pointer ${SHOT_PATH}`, { envs: SCREEN_ENV });
+        const bytes = await readUpTo(await sbx.files.read(SHOT_PATH, { format: "stream" }), SHOT_MAX + 1);
+        if (bytes.length > SHOT_MAX) throw new ScreenActionError("The screenshot is too large to send.");
+        const size = pngSize(bytes);
+        if (!size) throw new Error("The screenshot is not a PNG.");
+        return {
+          text: `Screenshot ${size.width}x${size.height}`,
+          image: { mediaType: "image/png", data: Buffer.from(bytes).toString("base64"), ...size },
+        };
+      }
+      const timeoutMs = ((a.duration ?? 0) + 30) * 1000;
+      try {
+        const out = await sbx.commands.run(screenCommand(a), { envs: SCREEN_ENV, timeoutMs });
+        return { text: a.action === "cursor_position" ? cursorText(out.stdout) : "OK" };
+      } catch (err) {
+        const exit = exitOf(err);
+        if (exit)
+          throw new ScreenActionError(
+            `${a.action} failed: ${(exit.stderr || exit.stdout).trim().slice(0, 500)}`,
+          );
+        if (isTimeout(err)) throw new ScreenActionError(`${a.action} timed out.`);
+        throw err;
+      }
+    });
   }
 
   async call<O extends CloudOp>(
@@ -555,7 +648,18 @@ export class E2BProvider implements ComputerProvider {
     args: OpArgs<O>,
     opts: CloudCallOpts,
   ): Promise<CloudResults[O]> {
-    return (await this.run(await this.handle(id), op, args, opts)) as CloudResults[O];
+    return this.guard(async () => {
+      const fallbackMs =
+        op === "exec"
+          ? Math.min(((args as OpArgs<"exec">).timeoutSeconds ?? 60) * 1000, DEFAULT_CONNECT_MS)
+          : DEFAULT_CONNECT_MS;
+      return (await this.run(
+        await this.handle(id, opts.connectTimeoutMs ?? fallbackMs),
+        op,
+        args,
+        opts,
+      )) as CloudResults[O];
+    });
   }
 
   private async run(
@@ -722,9 +826,10 @@ export async function cloudProviderFor(
   try {
     sdk = await loadSdk();
   } catch (err) {
-    throw new Error("E2B cloud provider is configured, but the `e2b` package could not be loaded.", {
-      cause: err,
-    });
+    const safe = sanitizeCloudError(err, config.cloud.apiKey);
+    throw new Error(
+      `E2B cloud provider is configured, but the \`e2b\` package could not be loaded: ${safe.message}`,
+    );
   }
   return new E2BProvider(sdk, { apiKey: config.cloud.apiKey, template: config.cloud.template });
 }
