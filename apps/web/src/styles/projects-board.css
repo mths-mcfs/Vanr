@@ -357,4 +357,32 @@
     align-items: center;
     gap: var(--vr-space-2);
   }
+
+  /* ---------- narrow screens ---------- */
+
+  @media (max-width: 720px) {
+    .project-board {
+      gap: var(--vr-space-3);
+      scroll-snap-type: x proximity;
+    }
+
+    .project-board__column {
+      flex: 0 0 min(18.5rem, 84vw);
+      scroll-snap-align: start;
+    }
+  }
+
+  @media (max-width: 40rem) {
+    .project-board-card__assignee {
+      margin-inline-start: 0;
+    }
+
+    .project-board-card__assignee-name {
+      max-width: 7rem;
+    }
+
+    .project-board__quick-add-actions {
+      flex-wrap: wrap;
+    }
+  }
 }

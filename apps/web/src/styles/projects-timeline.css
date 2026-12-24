@@ -642,4 +642,53 @@
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
   }
+
+  /* ---------- narrow screens ---------- */
+
+  @media (max-width: 720px) {
+    .project-timeline__controls {
+      flex-direction: column;
+      align-items: stretch;
+      gap: var(--vr-space-2);
+    }
+
+    .project-timeline__range {
+      padding-inline-start: 0;
+    }
+
+    .project-timeline__grid {
+      min-width: 44rem;
+    }
+
+    .project-timeline__grid[data-zoom="month"] {
+      min-width: 64rem;
+    }
+
+    .project-timeline__header,
+    .project-timeline__today-overlay,
+    .project-timeline__row,
+    .project-timeline__empty-grid {
+      grid-template-columns: 10.5rem minmax(0, 1fr);
+    }
+
+    .project-timeline__unscheduled-item {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: var(--vr-space-2);
+    }
+  }
+
+  @media (max-width: 40rem) {
+    .project-timeline__reschedule {
+      min-width: 0;
+    }
+
+    .project-timeline__date-fields {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .project-timeline__reschedule-actions {
+      flex-wrap: wrap;
+    }
+  }
 }

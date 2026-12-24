@@ -257,4 +257,45 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
+
+  /* ---------- narrow screens ---------- */
+
+  @media (max-width: 40rem) {
+    .decision-page .decision-fact .vr-row__value {
+      text-align: start;
+    }
+
+    .decision-note,
+    .decision-form,
+    .decision-link,
+    .decision-preview {
+      padding-inline: var(--vr-space-4);
+    }
+
+    .decision-note--action,
+    .decision-form__note[data-tone="danger"] {
+      flex-direction: column;
+      align-items: flex-start;
+    }
+
+    .decision-inline {
+      flex-direction: column;
+      align-items: stretch;
+      padding-inline: var(--vr-space-4);
+    }
+
+    .decision-dismiss {
+      margin-inline-end: 0;
+    }
+
+    .decision-form__row {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .decision-diff__head {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: var(--vr-space-1);
+    }
+  }
 }
