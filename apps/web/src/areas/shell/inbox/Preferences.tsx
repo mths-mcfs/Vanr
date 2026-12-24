@@ -2,9 +2,8 @@
 // quiet (do not disturb and daily quiet hours), muted channels and the rules that sort notices. Push
 // and email by kind live in a sub-view (`?view=kinds`), one group per kind. "Do not disturb" saves at
 // once; the rest is a draft until Save, kept across both views.
-import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
-import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
+import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
   NotificationKind,
   NotificationRule,
@@ -120,7 +119,7 @@ export function PreferencesScreen() {
           namespace="inbox"
         />
       ) : (
-        <PreferencesForm workspaceId={workspaceId} saved={saved.data} />
+        <PreferencesForm workspaceId={workspaceId} saved={saved.data} refetchSaved={() => saved.refetch()} />
       )}
     </>
   );
@@ -131,7 +130,29 @@ function withoutVersion(settings: NotificationSettings | NotificationSettingsVie
   return plain;
 }
 
-function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: NotificationSettingsView }) {
+function stableJson(value: unknown): string {
+  return JSON.stringify(value, (_key, each: unknown) =>
+    each !== null && typeof each === "object" && !Array.isArray(each)
+      ? Object.fromEntries(Object.entries(each).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : each,
+  );
+}
+
+function sameNonDndSettings(a: NotificationSettingsView, b: NotificationSettingsView): boolean {
+  const { dndUntil: _da, ...restA } = withoutVersion(a);
+  const { dndUntil: _db, ...restB } = withoutVersion(b);
+  return stableJson(restA) === stableJson(restB);
+}
+
+function PreferencesForm({
+  workspaceId,
+  saved,
+  refetchSaved,
+}: {
+  workspaceId: string;
+  saved: NotificationSettingsView;
+  refetchSaved: () => Promise<{ data?: NotificationSettingsView }>;
+}) {
   const t = useMessages("inbox");
   const common = useMessages("common");
   const { locale } = useLocale();
@@ -139,7 +160,6 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
   const outcome = useOutcome("inbox");
   const describe = useErrorMessage("inbox");
   const client = useVanrClient();
-  const queryClient = useQueryClient();
   const { me } = useSession();
   const { view } = useSearch(View, NO_VIEW);
   const channels = useApiQuery("listChannels", { workspaceId });
@@ -202,18 +222,37 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
   const save = useApiMutation("setNotificationSettings", { invalidates });
   const quiet = useApiMutation("setNotificationSettings", { invalidates });
 
-  // The version the server last confirmed; sent back as expectedVersion on full preference saves.
+  // Track the latest server-confirmed view separately from the exact snapshot the current draft started from.
   const savedPlain = withoutVersion(saved);
-  const confirmed = useRef(savedPlain);
-  const confirmedVersion = useRef(saved.version);
+  const confirmedRef = useRef<NotificationSettingsView>(saved);
+  const draftBaseRef = useRef<NotificationSettingsView>(saved);
+  const draftRef = useRef<NotificationSettings | null>(null);
+  const reconcileOnSyncRef = useRef(false);
+  const replaceDraft = useCallback((next: NotificationSettings | null) => {
+    draftRef.current = next;
+    setDraft(next);
+  }, []);
   useEffect(() => {
-    confirmed.current = withoutVersion(saved);
-    confirmedVersion.current = saved.version;
-  }, [saved]);
+    confirmedRef.current = saved;
+    if (reconcileOnSyncRef.current) {
+      reconcileOnSyncRef.current = false;
+      draftBaseRef.current = saved;
+      replaceDraft(null);
+      return;
+    }
+    if (draftRef.current === null) {
+      draftBaseRef.current = saved;
+    }
+  }, [saved, replaceDraft]);
   const busy = save.isPending || quiet.isPending;
   const s = draft ?? savedPlain;
-  const set = (patch: Partial<NotificationSettings>) => setDraft({ ...s, ...patch });
-  const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(savedPlain);
+  const set = (patch: Partial<NotificationSettings>) => {
+    if (draftRef.current === null) {
+      draftBaseRef.current = confirmedRef.current;
+    }
+    replaceDraft({ ...s, ...patch });
+  };
+  const dirty = draft !== null && stableJson(draft) !== stableJson(withoutVersion(draftBaseRef.current));
   const time = (iso: string) =>
     new Intl.DateTimeFormat(locale, { weekday: "short", hour: "2-digit", minute: "2-digit" }).format(
       new Date(iso),
@@ -228,7 +267,14 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
       )}
       <div className="prefs__save">
         {dirty && (
-          <Button variant="quiet" onClick={() => setDraft(null)}>
+          <Button
+            variant="quiet"
+            onClick={() => {
+              draftBaseRef.current = confirmedRef.current;
+              reconcileOnSyncRef.current = false;
+              replaceDraft(null);
+            }}
+          >
             {t("prefs.discard")}
           </Button>
         )}
@@ -240,22 +286,27 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
             const sent = draft;
             save.mutate(
               // The emails follow the interface language.
-              { workspaceId, body: { ...s, locale, expectedVersion: confirmedVersion.current } },
+              { workspaceId, body: { ...s, locale, expectedVersion: draftBaseRef.current.version } },
               {
                 onSuccess: (next) => {
-                  confirmed.current = withoutVersion(next);
-                  confirmedVersion.current = next.version;
+                  confirmedRef.current = next;
+                  draftBaseRef.current = next;
+                  reconcileOnSyncRef.current = false;
                   // An edit made while this was saving stays a draft.
+                  if (draftRef.current === sent) draftRef.current = null;
                   setDraft((current) => (current === sent ? null : current));
                   outcome.done(t("prefs.saved"));
                 },
                 onError: (error) => {
                   if (isApiError(error) && error.status === 409) {
-                    void queryClient.invalidateQueries({
-                      queryKey: prefixKey(client, {
-                        method: "getNotificationSettings",
-                        args: { workspaceId },
-                      }),
+                    reconcileOnSyncRef.current = true;
+                    void refetchSaved().then((result) => {
+                      if (!mountedRef.current || !reconcileOnSyncRef.current) return;
+                      if (result.data === undefined) return;
+                      reconcileOnSyncRef.current = false;
+                      confirmedRef.current = result.data;
+                      draftBaseRef.current = result.data;
+                      replaceDraft(null);
                     });
                   }
                 },
@@ -337,9 +388,14 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
       { workspaceId, body: { dndUntil } },
       {
         onSuccess: (next) => {
-          confirmed.current = withoutVersion(next);
-          confirmedVersion.current = next.version;
-          setDraft((current) => (current === null ? null : { ...current, dndUntil: next.dndUntil }));
+          confirmedRef.current = next;
+          // Only advance the draft base version when nothing outside dndUntil changed on the server.
+          if (draftRef.current === null || sameNonDndSettings(draftBaseRef.current, next)) {
+            draftBaseRef.current = next;
+          }
+          if (draftRef.current !== null) {
+            replaceDraft({ ...draftRef.current, dndUntil: next.dndUntil });
+          }
           outcome.done(
             until === null ? t("prefs.dndOffDone") : t("prefs.dndOnDone", { time: time(dndUntil ?? "") }),
           );
@@ -372,7 +428,10 @@ function PreferencesForm({ workspaceId, saved }: { workspaceId: string; saved: N
     }
     syncedOnceRef.current = true;
     setDevicePush("subscribed");
-    setDraft((current) => ({ ...(current ?? confirmed.current), push: true }));
+    if (draftRef.current === null) {
+      draftBaseRef.current = confirmedRef.current;
+    }
+    replaceDraft({ ...(draftRef.current ?? withoutVersion(confirmedRef.current)), push: true });
   };
 
   const onEnableDevice = async () => {

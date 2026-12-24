@@ -603,10 +603,14 @@ export class FakeConnections {
           const refused = checkVersion(params.version, versionOf(this.grants.get(agent.id) ?? []));
           if (refused) return refused;
         }
+        const special = (s: string) =>
+          s === "*" || s === "connector:*" || s.startsWith("tool:") || s.startsWith("deny:");
         let next = [...(this.grants.get(agent.id) ?? [])];
-        if (typeof params.all === "boolean") {
-          next = next.filter((g) => !(g.connectionId === "" && g.scope === "*"));
-          if (params.all) next.push({ connectionId: "", scope: "*" });
+        if (params.scopes !== undefined) {
+          const validated = valid(scope.workspaceId, params.scopes);
+          if (!Array.isArray(validated)) return validated;
+          next = next.filter((g) => special(g.scope));
+          next.push(...validated.filter((g) => !special(g.scope)));
         }
         if (typeof params.connectors === "object" && params.connectors !== null) {
           // As on the server, a connection that is not active is refused, never stored.
@@ -621,8 +625,46 @@ export class FakeConnections {
             if (on) next.push({ connectionId, scope: "connector:*" });
           }
         }
-        this.grants.set(agent.id, next);
-        return reply(200, accessView(scope.workspaceId, next));
+        if (params.tools !== undefined) {
+          if (typeof params.tools !== "object" || params.tools === null) {
+            return fail(400, "validation", "Invalid body");
+          }
+          const tools = params.tools as { allow?: unknown; deny?: unknown };
+          if (
+            !Array.isArray(tools.allow) ||
+            !Array.isArray(tools.deny) ||
+            tools.allow.length > 200 ||
+            tools.deny.length > 200
+          ) {
+            return fail(400, "validation", "Invalid body");
+          }
+          next = next.filter(
+            (g) => !(g.connectionId === "" && (g.scope.startsWith("tool:") || g.scope.startsWith("deny:"))),
+          );
+          const name = /^[\w.-]{1,96}$/;
+          for (const tool of tools.allow) {
+            if (typeof tool !== "string" || !name.test(tool)) {
+              return fail(400, "access.unknown_scope", "Bad tool name");
+            }
+            next.push({ connectionId: "", scope: `tool:${tool}` });
+          }
+          for (const tool of tools.deny) {
+            if (typeof tool !== "string" || !name.test(tool)) {
+              return fail(400, "access.unknown_scope", "Bad tool name");
+            }
+            next.push({ connectionId: "", scope: `deny:${tool}` });
+          }
+        }
+        if (typeof params.all === "boolean") {
+          next = next.filter((g) => !(g.connectionId === "" && g.scope === "*"));
+          if (params.all) next.push({ connectionId: "", scope: "*" });
+        }
+        const unique = new Map(next.map((g) => [`${g.connectionId}|${g.scope}`, g]));
+        const saved = [...unique.values()].sort((a, b) =>
+          (a.connectionId + a.scope).localeCompare(b.connectionId + b.scope),
+        );
+        this.grants.set(agent.id, saved);
+        return reply(200, accessView(scope.workspaceId, saved));
       }, true),
 
       listMailProviders: within(() => reply(200, FAKE_MAIL_PROVIDERS)),

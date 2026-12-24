@@ -132,6 +132,80 @@ describe("notification preferences", () => {
     expect(Object.keys(quietCall?.params ?? {}).sort()).toEqual(["dndUntil", "workspaceId"]);
   });
 
+  test("dirty draft keeps its base version after DND returns another tab's mute, gets 409, and reconciles (#93)", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+    const quietSwitch = await screen.findByRole("switch", { name: "Quiet hours every day" });
+    const initial = await app.runtime.api.client.api.getNotificationSettings({
+      workspaceId: "workspace_birchwood",
+    });
+    const v1 = initial.version;
+    // Tab A edits quiet hours on v1 (draft becomes dirty).
+    await app.user.click(quietSwitch);
+    expect(screen.getByRole("switch", { name: "Quiet hours every day" }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
+    // Tab B mutes #print-queue, advancing the server to v2.
+    server.notificationSettings.set("workspace_birchwood/usr_ana", {
+      ...DEFAULT_NOTIFICATION_SETTINGS,
+      channels: { ch_print: { push: false, email: false } },
+    });
+    // Tab A enables DND, which returns v3 including Tab B's mute.
+    await app.user.click(screen.getByRole("button", { name: "Turn on" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "For an hour" }));
+    await waitFor(() => expect(saved(server)?.dndUntil).not.toBeNull());
+    const afterDnd = await app.runtime.api.client.api.getNotificationSettings({
+      workspaceId: "workspace_birchwood",
+    });
+    expect(afterDnd.version).not.toBe(v1);
+    // Tab A clicks Save: must send v1 (not v3!), hit 409, preserve #print-queue, and reconcile UI.
+    await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeDefined());
+    const saveCall = server.calls.findLast((c) => c.method === "setNotificationSettings");
+    expect(saveCall?.params.expectedVersion).toBe(v1);
+    expect(saveCall?.params.expectedVersion).not.toBe(afterDnd.version);
+    expect(saved(server)?.channels).toEqual({ ch_print: { push: false, email: false } });
+    expect(saved(server)?.quietHours.enabled).toBe(false);
+    // Reconciled draft shows the server's muted channel and resets quiet hours until the user edits again.
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("list", { name: "Muted channels" })).getByText("#print-queue"),
+      ).toBeDefined(),
+    );
+    expect(screen.getByRole("switch", { name: "Quiet hours every day" }).getAttribute("aria-checked")).toBe(
+      "false",
+    );
+    expect(screen.getByRole("button", { name: "Save preferences" }).hasAttribute("disabled")).toBe(true);
+    // A fresh edit after reconciliation saves against v3 and preserves #print-queue.
+    await app.user.click(screen.getByRole("switch", { name: "Quiet hours every day" }));
+    await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
+    expect(await screen.findByText("Preferences saved.")).toBeDefined();
+    expect(saved(server)?.channels).toEqual({ ch_print: { push: false, email: false } });
+    expect(saved(server)?.quietHours.enabled).toBe(true);
+  });
+
+  test("single tab editing quiet hours then enabling DND saves cleanly with the DND version (#93)", async () => {
+    const server = newServer();
+    const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
+    await app.user.click(await screen.findByRole("switch", { name: "Quiet hours every day" }));
+    const initial = await app.runtime.api.client.api.getNotificationSettings({
+      workspaceId: "workspace_birchwood",
+    });
+    await app.user.click(screen.getByRole("button", { name: "Turn on" }));
+    await app.user.click(await screen.findByRole("menuitem", { name: "For an hour" }));
+    await waitFor(() => expect(saved(server)?.dndUntil).not.toBeNull());
+    const afterDnd = await app.runtime.api.client.api.getNotificationSettings({
+      workspaceId: "workspace_birchwood",
+    });
+    expect(afterDnd.version).not.toBe(initial.version);
+    await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
+    expect(await screen.findByText("Preferences saved.")).toBeDefined();
+    const saveCall = server.calls.findLast((c) => c.method === "setNotificationSettings");
+    expect(saveCall?.params.expectedVersion).toBe(afterDnd.version);
+    expect(saved(server)?.quietHours.enabled).toBe(true);
+    expect(saved(server)?.dndUntil).not.toBeNull();
+  });
+
   test("an edit made while Save is on its way stays a draft", async () => {
     const server = newServer();
     const held = server.hold("setNotificationSettings");

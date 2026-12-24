@@ -6,6 +6,7 @@ import type { RunTerminalReason } from "@vanr/contract";
 import { newId } from "@vanr/engine/ids";
 import {
   type AgentRef,
+  BROWSER_FILL_EXPECT_FEATURE,
   CODE_MODE_FEATURE,
   featureFor,
   type HarnessEvent,
@@ -200,13 +201,31 @@ interface CallOptions {
  * the field), the op, or refuse the sector acting with no agent, so the request never goes out: it fails closed
  * until the runner updates itself.
  */
-function missingFeature(has: (feature: string) => boolean, op: RunnerOp, opts: CallOptions): string | null {
+function missingFeature(
+  has: (feature: string) => boolean,
+  op: RunnerOp,
+  args: Record<string, unknown>,
+  opts: CallOptions,
+): string | null {
   const needed = [
     featureFor(op),
+    (op === "browser.inspect" && args.action === "fill") ||
+    (op === "browser.act" && args.action === "fill" && args.expect !== undefined)
+      ? BROWSER_FILL_EXPECT_FEATURE
+      : null,
     opts.sector ? SECTOR_SCOPE_FEATURE : null,
     opts.sector && opts.sector.agentId === null ? SECTOR_PRINCIPAL_FEATURE : null,
   ];
   return needed.find((f): f is string => f !== null && !has(f)) ?? null;
+}
+
+function missingFeatureError(feature: string): RunnerCallError {
+  return new RunnerCallError(
+    "not_allowed",
+    feature === BROWSER_FILL_EXPECT_FEATURE
+      ? "This runner is too old to guard browser_fill against page changes (missing browser.fill_expect.1). Ask whoever paired it to update it."
+      : `This runner's version cannot do this yet (${feature}); it updates itself when it can`,
+  );
 }
 
 /** Room past a validation's own time limit for its snapshot and its answer. */
@@ -439,12 +458,8 @@ export class RunnerHub {
     // A request whose caller already gave up never goes out.
     if (opts.signal?.aborted) throw canceled();
     if (!this.isOnline(runnerId)) throw new RunnerCallError("offline", "The runner is offline");
-    const missing = missingFeature((f) => this.has(runnerId, f), op, opts);
-    if (missing)
-      throw new RunnerCallError(
-        "not_allowed",
-        `This runner's version cannot do this yet (${missing}); it updates itself when it can`,
-      );
+    const missing = missingFeature((f) => this.has(runnerId, f), op, args as Record<string, unknown>, opts);
+    if (missing) throw missingFeatureError(missing);
     const invalid = invalidRequest(runnerId, op, opts);
     if (invalid) throw new RunnerCallError("bad_request", invalid);
     const authorized = opts.authorized ?? this.authorization(runnerId, opts.agent?.id);
@@ -483,10 +498,10 @@ export class RunnerHub {
           return;
         }
         // The runner may have reconnected as an older version while the call waited for its slot.
-        const gone = missingFeature((f) => this.has(runnerId, f), op, opts);
+        const gone = missingFeature((f) => this.has(runnerId, f), op, args as Record<string, unknown>, opts);
         if (gone) {
           clearTimeout(timer);
-          reject(new RunnerCallError("not_allowed", `This runner's version cannot do this yet (${gone})`));
+          reject(missingFeatureError(gone));
           return;
         }
         this.pending.set(id, {

@@ -63,14 +63,17 @@ export async function pairFake(
   const token = await post("/api/v1/runner-pairings/token", { deviceCode: pairing.deviceCode });
   const paired = { runnerId: token.runnerId as string, credential: token.token as string };
   const browser = opts.browser ?? false;
-  const connect = async (answer: Answerer = opts.answer ?? doing) => {
+  const connect = async (
+    answer: Answerer = opts.answer ?? doing,
+    connectOpts: { legacyBrowser?: boolean } = {},
+  ) => {
     const minted = await mintSession(server.url, paired.credential);
     if (minted.status !== 200) throw new Error(`no session: ${minted.status}`);
     paired.credential = minted.body.credential;
     let self: ProtocolRunner | null = null;
     const runner = await connectProtocolRunner(server.url, minted.body.session, {
       browser,
-      legacyBrowser: opts.legacyBrowser,
+      legacyBrowser: connectOpts.legacyBrowser ?? opts.legacyBrowser,
       answer: (req) => answer(req, self as ProtocolRunner),
     });
     self = runner;
