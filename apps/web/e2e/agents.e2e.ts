@@ -238,3 +238,30 @@ test("an owner gives the Principal Agent a new look, and the same face shows in 
   await draws(page.locator(".vr-identity .vr-sigil"), look);
   await ownDefs();
 });
+
+test("legacy agent routes redirect to the Principal Agent, whose handle stays fixed with no archive", async ({
+  page,
+  t,
+  seedUser,
+  signIn,
+  apiAs,
+}) => {
+  const owner = await seedUser({ workspace: "Principal Redirect Journey" });
+  const workspaceId = owner.workspace.id;
+  const agent = await principalAgent(await apiAs(owner), owner, { name: "Harbor Guide" });
+
+  await signIn(owner);
+  for (const legacy of [
+    `/workspace/${workspaceId}/agents`,
+    `/workspace/${workspaceId}/agents/new`,
+    `/workspace/${workspaceId}/dm/agent/${agent.id}`,
+  ]) {
+    await page.goto(legacy);
+    await expect(page).toHaveURL(new RegExp(`/workspace/${workspaceId}/agent$`));
+    await expect(page.getByRole("textbox", { name: t("chat", "principal.hint") })).toBeVisible();
+  }
+
+  await page.goto(`/workspace/${workspaceId}/settings/agent?view=profile`);
+  await expect(page.getByText(t("agents", "settings.handle", { handle: agent.handle }))).toBeVisible();
+  await expect(page.getByRole("button", { name: /archive/i })).toHaveCount(0);
+});

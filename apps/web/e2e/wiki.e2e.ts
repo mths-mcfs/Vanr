@@ -1,4 +1,5 @@
 // The wiki journeys. Each one checks what the people see, in the project's language.
+import { inflateRawSync } from "node:zlib";
 import type { APIRequestContext } from "@playwright/test";
 import type { SeededMember } from "./fixtures.ts";
 import { expect, test } from "./fixtures.ts";
@@ -1069,4 +1070,126 @@ test("a shared address with ?at= opens the page at that heading", async ({
   // Still there once everything settled: nothing put the page back at the top.
   await page.waitForTimeout(1500);
   await expect(heading).toBeInViewport();
+});
+
+function crc32(data: Buffer): number {
+  let c = 0xffffffff;
+  for (const byte of data) {
+    c ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makeStoreZip(entries: { name: string; content: string }[]): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const name = Buffer.from(entry.name, "utf8");
+    const data = Buffer.from(entry.content, "utf8");
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    locals.push(local, name, data);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(central, name);
+    offset += local.length + name.length + data.length;
+  }
+  const centralBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, centralBuf, eocd]);
+}
+
+function readZipEntries(zip: Buffer): Map<string, string> {
+  const out = new Map<string, string>();
+  let eocd = -1;
+  for (let i = zip.length - 22; i >= Math.max(0, zip.length - 65_557); i -= 1) {
+    if (zip.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("missing zip end of central directory");
+  const count = zip.readUInt16LE(eocd + 10);
+  let cursor = zip.readUInt32LE(eocd + 16);
+  for (let i = 0; i < count; i += 1) {
+    if (zip.readUInt32LE(cursor) !== 0x02014b50) throw new Error("invalid central directory entry");
+    const method = zip.readUInt16LE(cursor + 10);
+    const compressedSize = zip.readUInt32LE(cursor + 20);
+    const nameLen = zip.readUInt16LE(cursor + 28);
+    const extraLen = zip.readUInt16LE(cursor + 30);
+    const commentLen = zip.readUInt16LE(cursor + 32);
+    const localOffset = zip.readUInt32LE(cursor + 42);
+    const name = zip.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
+    const localNameLen = zip.readUInt16LE(localOffset + 26);
+    const localExtraLen = zip.readUInt16LE(localOffset + 28);
+    const start = localOffset + 30 + localNameLen + localExtraLen;
+    const raw = zip.subarray(start, start + compressedSize);
+    const content = method === 0 ? raw : inflateRawSync(raw);
+    out.set(name, content.toString("utf8"));
+    cursor += 46 + nameLen + extraLen + commentLen;
+  }
+  return out;
+}
+
+test("a wiki vault imports from a zip and exports back with its pages intact", async ({
+  page,
+  t,
+  seedUser,
+  signIn,
+}) => {
+  const owner = await seedUser({ workspace: "Vault Roundtrip" });
+  const zip = makeStoreZip([
+    { name: "Overview.md", content: "# Overview\nMain vault index note." },
+    { name: "Guides/Setup.md", content: "# Setup\nKeep the boiler pressure steady." },
+  ]);
+
+  await signIn(owner);
+  await page.goto(`/workspace/${owner.workspace.id}/wiki`);
+  await page.getByTestId("wiki-import").setInputFiles({
+    name: "vault.zip",
+    mimeType: "application/zip",
+    buffer: zip,
+  });
+  await expect(
+    page.getByText(t("wiki", "import.vaultDone", { created: 2, skipped: 0, attachments: 0 })),
+  ).toBeVisible();
+
+  const tree = page.getByRole("navigation", { name: t("wiki", "index.tree") });
+  await tree.getByRole("link", { name: "Setup", exact: true }).click();
+  await expect(page.getByText("Keep the boiler pressure steady.")).toBeVisible();
+
+  await page.goto(`/workspace/${owner.workspace.id}/wiki`);
+  await page.getByRole("button", { name: t("wiki", "index.more") }).click();
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("menuitem", { name: t("wiki", "export.action") }).click(),
+  ]);
+  const stream = await download.createReadStream();
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) chunks.push(chunk as Buffer);
+  const exported = [...readZipEntries(Buffer.concat(chunks)).entries()];
+  expect(exported.find(([path]) => path.endsWith("Overview.md"))?.[1]).toContain("Main vault index note.");
+  expect(exported.find(([path]) => path.endsWith("Setup.md"))?.[1]).toContain(
+    "Keep the boiler pressure steady.",
+  );
 });

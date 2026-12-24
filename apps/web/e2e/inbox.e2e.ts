@@ -82,3 +82,48 @@ test("a channel muted in the preferences stays muted", async ({ page, t, seedUse
     page.getByRole("button", { name: t("inbox", "prefs.unmute", { channel: "#general" }) }),
   ).toBeVisible();
 });
+
+test("manifest, service worker, and push notification preferences are served and wired", async ({
+  page,
+  t,
+  seedUser,
+  signIn,
+}) => {
+  const owner = await seedUser({ workspace: "PWA Push Journey" });
+  await signIn(owner);
+  await page.goto(`/workspace/${owner.workspace.id}/notifications/settings`);
+
+  const manifestHref = await page.locator('head link[rel="manifest"]').getAttribute("href");
+  expect(manifestHref).toBe("/manifest.webmanifest");
+
+  const manifestRes = await page.request.get("/manifest.webmanifest");
+  expect(manifestRes.status()).toBe(200);
+  const manifest = (await manifestRes.json()) as {
+    name?: string;
+    short_name?: string;
+    start_url?: string;
+    display?: string;
+    icons?: { src: string; sizes?: string; type?: string }[];
+  };
+  expect(manifest.name).toBe("Vanr");
+  expect(manifest.short_name).toBe("Vanr");
+  expect(manifest.start_url).toBe("/");
+  expect(manifest.display).toBe("standalone");
+  expect((manifest.icons ?? []).length).toBeGreaterThan(0);
+
+  for (const iconSrc of new Set((manifest.icons ?? []).map((icon) => icon.src))) {
+    const iconRes = await page.request.get(iconSrc);
+    expect(iconRes.status(), `icon ${iconSrc}`).toBe(200);
+    expect(iconRes.headers()["content-type"]).toMatch(/^image\//);
+  }
+
+  const swRes = await page.request.get("/sw.js");
+  expect(swRes.status()).toBe(200);
+  const swText = await swRes.text();
+  expect(swText).toContain('addEventListener("push"');
+  expect(swText).toContain('addEventListener("notificationclick"');
+
+  await expect(page.getByRole("switch", { name: t("inbox", "prefs.push") })).toBeVisible();
+  await page.getByRole("link", { name: new RegExp(t("inbox", "prefs.kinds")) }).click();
+  await expect(page.getByRole("switch", { name: t("inbox", "prefs.byPush") }).first()).toBeVisible();
+});

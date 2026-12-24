@@ -634,4 +634,75 @@ test.describe("chat", () => {
     await expect(unseen).toBeVisible({ timeout: 15_000 });
     expect(Math.abs((await scroller.evaluate((el) => el.scrollTop)) - topAfterSmallWheel)).toBeLessThan(5);
   });
+
+  test("read only once the tab is visible", async ({ page, t, seedUser, signIn, apiAs }) => {
+    const owner = await seedUser({ workspace: "Visibility Read Journey" });
+    const colleague = await seedUser({ joins: { by: owner } });
+    const ownerApi = await apiAs(owner);
+    const colleagueApi = await apiAs(colleague);
+    const base = `/api/v1/workspaces/${owner.workspace.id}`;
+    const { general } = await channelsOf(ownerApi, owner);
+    const unreadInGeneral = async () => {
+      const listed = (await (await ownerApi.get(`${base}/channels`)).json()) as {
+        channels: { id: string; unreadCount: number }[];
+      };
+      return listed.channels.find((channel) => channel.id === general)?.unreadCount ?? -1;
+    };
+
+    await page.addInitScript(() => {
+      let state: DocumentVisibilityState = "hidden";
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => state,
+      });
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        get: () => state !== "visible",
+      });
+      (window as unknown as { __setVisibility: (next: DocumentVisibilityState) => void }).__setVisibility = (
+        next,
+      ) => {
+        state = next;
+        document.dispatchEvent(new Event("visibilitychange"));
+      };
+    });
+
+    const readPath = `/api/v1/workspaces/${owner.workspace.id}/channels/${general}/read`;
+    let readPosts = 0;
+    page.on("request", (req) => {
+      if (req.method() === "POST" && new URL(req.url()).pathname === readPath) readPosts += 1;
+    });
+
+    await signIn(owner);
+    await page.goto(`/workspace/${owner.workspace.id}/channel/${general}`);
+    const log = page.getByRole("log", { name: t("chat", "thread.log") });
+    await expect(log).toBeVisible();
+
+    const sent = await colleagueApi.post(`${base}/channels/${general}/messages`, {
+      data: { body: "Press check ready", clientId: `vis-${Date.now()}` },
+    });
+    expect(sent.ok()).toBe(true);
+    await expect(log.getByText("Press check ready")).toBeVisible();
+
+    // Let React effects flush while the tab remains hidden.
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+    );
+    expect(readPosts).toBe(0);
+    expect(await unreadInGeneral()).toBe(1);
+
+    const [readResponse] = await Promise.all([
+      page.waitForResponse(
+        (res) => res.request().method() === "POST" && new URL(res.url()).pathname === readPath,
+      ),
+      page.evaluate(() =>
+        (window as unknown as { __setVisibility: (next: DocumentVisibilityState) => void }).__setVisibility(
+          "visible",
+        ),
+      ),
+    ]);
+    expect(readResponse.ok()).toBe(true);
+    await expect.poll(unreadInGeneral).toBe(0);
+  });
 });
