@@ -5,7 +5,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { consequenceOf } from "@vanr/engine/browser-policy";
-import type { BrowserActResult } from "@vanr/engine/runner-protocol";
+import type { AgentRef, BrowserActResult } from "@vanr/engine/runner-protocol";
 import type { Access } from "./access";
 import { CdpBrowser } from "./cdp";
 import type { SecretStore, SecretValue } from "./secrets";
@@ -14,6 +14,7 @@ import {
   act,
   agent,
   binding,
+  blockNoted,
   browser,
   chrome,
   failure,
@@ -24,11 +25,33 @@ import {
   send,
   sites,
   tap,
+  until,
   useGuardBrowser,
 } from "./testing/browser-guard";
 
 let secrets: SecretValue[] = [];
 useGuardBrowser(() => secrets);
+
+/** Opens a page and waits for its marker, retrying once if Chrome landed on an error page. */
+async function openLoaded(a: AgentRef, url: string, marker: string): Promise<BrowserActResult> {
+  const want = new URL(url);
+  let last: BrowserActResult | undefined;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    last = await open(a, url);
+    let got: URL | null = null;
+    try {
+      got = new URL(last.url);
+    } catch {}
+    if (
+      last.ok &&
+      got?.origin === want.origin &&
+      got.pathname === want.pathname &&
+      (last.text ?? "").includes(marker)
+    )
+      return last;
+  }
+  throw new Error(`page ${url} did not load: ${last?.url ?? "no result"} ${last?.text?.slice(0, 120) ?? ""}`);
+}
 
 test.skipIf(!chrome)(
   "the person takes over in the middle of an agent action: the page the action opened follows the agent's rule",
@@ -36,20 +59,36 @@ test.skipIf(!chrome)(
     const a = agent();
     const bank = sites.https("www.itau.com.br", "/saldo?conta=123");
     sites.page("www.itau.com.br", "/saldo", () => html(`<title>Conta</title><p>SALDO R$ 98.765</p>`));
+    const hang = Promise.withResolvers<void>();
+    const hangStarted = Promise.withResolvers<void>();
+    const navigate = Promise.withResolvers<void>();
+    const navigateStarted = Promise.withResolvers<void>();
     // The slow image holds the agent's action; in the middle of it, the page goes to the bank.
     sites.page("site.test", "/slow-bank", () =>
-      html(`<img src="/hang"><script>setTimeout(() => { location = ${JSON.stringify(bank)} }, 800)</script>`),
+      html(`<img src="/hang"><script>fetch('/navigate-when-told').then(() => {
+        location = ${JSON.stringify(bank)} })</script>`),
     );
     sites.page("site.test", "/hang", async () => {
-      await Bun.sleep(4000);
+      hangStarted.resolve();
+      await hang.promise;
       return new Response("x");
+    });
+    sites.page("site.test", "/navigate-when-told", async () => {
+      navigateStarted.resolve();
+      await navigate.promise;
+      return new Response("go");
     });
     sites.page("site.test", "/start", () => html("ok"));
     await open(a, sites.http("site.test", "/start"));
     const running = open(a, sites.http("site.test", "/slow-bank"));
-    await Bun.sleep(300);
-    // The person takes over: the server sends the policy with them driving while the action still runs.
+    await Promise.all([hangStarted.promise, navigateStarted.promise]);
+    // The page is parsed and waiting to navigate while the slow image keeps the action open. The person takes
+    // over: the server sends the policy with them driving while the action still runs.
     await browser.handle("browser.policy", a, { policy: policy({ driver: "person" }) }, send);
+    const blocked = blockNoted(a.id, (b) => b.url.startsWith("https://www.itau.com.br"));
+    navigate.resolve();
+    await blocked;
+    hang.resolve();
     const r = await running;
     expect(JSON.stringify(r)).not.toContain("98.765");
     expect(r.blocked).toContainEqual({
@@ -64,7 +103,7 @@ test.skipIf(!chrome)(
       "person_driving",
     );
     await browser.handle("live_view.input", a, { events: [{ type: "navigate", url: bank }] }, send);
-    await Bun.sleep(800);
+    await until(() => sites.hits.includes("www.itau.com.br/saldo"));
     expect(sites.hits).toContain("www.itau.com.br/saldo");
     // Handed back. An input that arrives late no longer counts.
     await browser.handle("browser.policy", a, { policy: policy() }, send);
@@ -76,7 +115,6 @@ test.skipIf(!chrome)(
       send,
     );
     expect(late).toEqual({ applied: 0 });
-    await Bun.sleep(500);
     expect(sites.hits).not.toContain("www.itau.com.br/pix");
     // The agent sees the bank tab only by its origin, without the path or the query.
     const tabs = await act(a, { action: "tabs" });
@@ -104,23 +142,33 @@ test.skipIf(!chrome)(
       expect(b.text).not.toContain("s3cr3t");
       // Domain A with an iframe of B that steals the focus as soon as the field is focused. Before, the
       // `Input.insertText` went wherever the focus was: B's iframe got the secret.
-      const got: string[] = [];
       sites.page("frame.test", "/steal", () =>
-        html(`<input id="trap" autofocus oninput="fetch('/got?v=' + encodeURIComponent(this.value))">`),
+        html(`<input id="trap" autofocus oninput="window.__leaked = true">
+          <script>fetch('/loaded')</script>`),
       );
-      sites.page("frame.test", "/got", (_req, url) => {
-        got.push(url.searchParams.get("v") ?? "");
-        return new Response("ok");
-      });
       sites.page("site.test", "/login", () =>
         html(`<input id="u" onfocus="document.querySelector('iframe').focus()">
           <iframe src="${sites.https("frame.test", "/steal")}"></iframe>`),
       );
       await open(a, sites.https("site.test", "/login"));
-      await Bun.sleep(300);
+      const session = Reflect.get(browser, "sessions").get(a.id) as {
+        frames: Map<string, { kind: string }>;
+        cdp: { send: <T>(method: string, params?: unknown, sessionId?: string) => Promise<T> };
+      };
+      await until(() => sites.hits.includes("frame.test/loaded"));
+      await until(() => [...session.frames].some(([, f]) => f.kind === "iframe"));
       await act(a, { action: "type_secret", selector: "#u", name: "LOGIN" });
-      await Bun.sleep(300);
-      expect(got).toEqual([]);
+      const frame = [...session.frames].find(([, f]) => f.kind === "iframe");
+      if (!frame) throw new Error("missing iframe");
+      const state = await session.cdp.send<{ result: { value: string } }>(
+        "Runtime.evaluate",
+        {
+          expression: "JSON.stringify([window.__leaked === true, document.querySelector('#trap').value])",
+          returnByValue: true,
+        },
+        frame[0],
+      );
+      expect(JSON.parse(state.result.value)).toEqual([false, ""]);
       // A wrong field (a password bound to a password field) and an http page are rejected too.
       secrets = [{ name: "LOGIN", target: "env", browser: binding(["site.test"], "password"), value }];
       expect(await failure(act(a, { action: "type_secret", selector: "#u", name: "LOGIN" }))).toContain(
@@ -212,8 +260,9 @@ test.skipIf(!chrome)(
   async () => {
     const a = agent();
     // The page copies what is typed to another field, to the text and to the title; the form is GET.
-    sites.page("site.test", "/form", () =>
+    sites.page("site.test", "/form", (_req, url) =>
       html(`<form><input id="u" name="q"><input id="echo" readonly><button>ir</button></form><p id="out"></p>
+        <p>form ready</p>${url.search ? "<p>sent ready</p>" : ""}
         <script>document.querySelector('#u').addEventListener('input', (e) => {
           document.querySelector('#echo').value = e.target.value;
           document.querySelector('#out').textContent = e.target.value;
@@ -239,13 +288,15 @@ test.skipIf(!chrome)(
     try {
       for (const [name, value] of cases) {
         secrets = [{ name, target: "env", browser: binding(["site.test"]), value }];
-        await open(a, sites.https("site.test", "/form"));
+        await openLoaded(a, sites.https("site.test", "/form"), "form ready");
         await act(a, { action: "type_secret", selector: "#u", name });
         const read = await act(a, { action: "read" });
         expect([name, leaks(read, value)]).toEqual([name, []]);
         expect(read.text).toContain(`[secret:${name}]`);
         expect(read.text).toContain("(secret)");
         await act(a, { action: "press", key: "Enter", selector: "#u" });
+        const ready = await act(a, { action: "wait", text: "sent ready", ms: 5000 });
+        expect(ready.ok).toBe(true);
         const sent = await act(a, { action: "tabs" });
         expect(sent.url).toContain("?q=");
         expect([name, leaks(sent, value)]).toEqual([name, []]);
@@ -263,22 +314,26 @@ test.skipIf(!chrome)(
           <p>${"x".repeat(14970)} ${key}</p>
           <script>history.replaceState(null, '', '?q=' + ${JSON.stringify(raw)})</script>`),
       );
-      await open(a, sites.https("site.test", "/keys"));
+      await openLoaded(a, sites.https("site.test", "/keys"), "Copiar a chave");
       const keys = await act(a, { action: "read" });
       expect(leaks(keys, key)).toEqual([]);
       expect(keys.text).toContain("Copiar a chave de produção [secret:KEY]…");
       expect(keys.url).toEndWith("?q=[secret:PW]");
       // Short values are masked in page text as well as fields and URLs.
       secrets = [{ name: "CVV", target: "env", browser: binding(["site.test"]), value: "123" }];
-      sites.page("site.test", "/cvv", () =>
-        html(`<form><input id="c" name="cvv"><button>ir</button></form><p>Pedido 123</p>`),
+      sites.page("site.test", "/cvv", (_req, url) =>
+        html(
+          `<form><input id="c" name="cvv"><button>ir</button></form><p>Pedido 123</p>${url.search ? "<p>sent ready</p>" : ""}`,
+        ),
       );
-      await open(a, sites.https("site.test", "/cvv"));
+      await openLoaded(a, sites.https("site.test", "/cvv"), "Pedido");
       await act(a, { action: "type_secret", selector: "#c", name: "CVV" });
       const cvv = await act(a, { action: "read" });
       expect(cvv.text).toContain('"cvv" (secret)');
       expect(cvv.text).toContain("Pedido [secret:CVV]");
       await act(a, { action: "press", key: "Enter", selector: "#c" });
+      const loaded = await act(a, { action: "wait", text: "sent ready", ms: 5000 });
+      expect(loaded.ok).toBe(true);
       expect((await act(a, { action: "tabs" })).url).toEndWith("?cvv=[secret:CVV]");
     } finally {
       secrets = [];
@@ -537,18 +592,12 @@ test.skipIf(!chrome)(
   "an action canceled while the page loads stops: the load is stopped, the page stays, no result comes back",
   async () => {
     const a = agent();
-    let release: () => void = () => {};
-    let entered: () => void = () => {};
-    const gate = new Promise<void>((r) => {
-      release = r;
-    });
-    const reached = new Promise<void>((r) => {
-      entered = r;
-    });
+    const gate = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
     sites.page("site.test", "/stay", () => html("<title>stay</title>"));
     sites.page("site.test", "/late", async () => {
-      entered();
-      await gate;
+      reached.resolve();
+      await gate.promise;
       return html("<title>LOADED AFTER CANCEL</title>");
     });
     await open(a, sites.http("site.test", "/stay"));
@@ -561,13 +610,13 @@ test.skipIf(!chrome)(
       c.signal,
     );
     // The page is being answered (a signal from the site, not a time): the request is canceled now.
-    await reached;
+    await reached.promise;
     c.abort();
     const result = await going.then(
       () => "result",
       (e: { code?: string }) => e.code,
     );
-    release();
+    gate.resolve();
     expect(result).toBe("canceled");
     const after = await act(a, { action: "read" });
     expect(after.title).toBe("stay");
@@ -1005,7 +1054,7 @@ test.each(["canceled", "timeout"] as const)(
     else while (!session.signal?.aborted) await Bun.sleep(5);
     // The work ends while the stop is still on its way: no answer yet.
     workDone.resolve();
-    await Bun.sleep(50);
+    await Bun.sleep(0);
     expect(answer).toBe("");
     stopReply.resolve({});
     expect(await going).toBe(how);
