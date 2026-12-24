@@ -18,14 +18,14 @@
 //   asks a person, its recipients, subject and text in the step's input; with outside content in the run, only to
 //   workspace domains or the grant's own recipient list) and `data_source:<sourceId>` (tables and a
 //   read-only SQL query, K0). Any other action on them, a reply included, is K3 and refused.
-// - mutate_workspace writes a wiki page, a precedent, an issue or a row of a Base the sector may write, inside the
-//   motor's transaction; other targets fail.
+// - mutate_workspace writes a wiki page, a precedent, an issue, a row of a Base or a calendar event, inside the
+//   motor's transaction (mutations.ts); any other target or operation fails closed.
 // - The runner (runner-port.ts): `business_ci` checks (`validate.run`) and the staged writes of a `connector_action`
 //   on `runner:<runnerId>`, on a folder granted to the sector, run by the sector itself with no agent (G11).
 // The effect policy narrows the gate with the same connection: its tool's class, an `approval` tool asks a person,
 // and a destination is only one the sector holds a credential for. A runner write is K2, always asks a person, and
 // reaches only a folder the sector holds a live `runner_folder` grant of, on a runner it holds a live grant of.
-import type { ActorRef, EffectClass, MemoryKind, SectorBudgetPort, SectorGrantMode } from "@vanr/contract";
+import type { ActorRef, EffectClass, SectorBudgetPort, SectorGrantMode } from "@vanr/contract";
 import { effectiveFilter } from "@vanr/engine/bases/view";
 import { type BusinessCIFinding, worstOutcome } from "@vanr/engine/business-ci";
 import { type Db, schema } from "@vanr/engine/db";
@@ -33,12 +33,9 @@ import { type GateCall, gate } from "@vanr/engine/effects";
 import { DEFAULT_MODEL, utilityModel, utilityModelFor } from "@vanr/engine/models/catalog";
 import type { ModelProvider } from "@vanr/engine/models/types";
 import { RUNNER_WRITE_ACTION, runnerOfService } from "@vanr/engine/process-spec";
-import type { PropDef } from "@vanr/engine/props";
 import { and, asc, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
-import { memoryTxWriter } from "../agent-memory";
 import { queryRows } from "../bases/query";
-import { createRowTx } from "../bases/write";
 import {
   BUSINESS_CI_ESTIMATE_USD,
   type BusinessCIPorts,
@@ -51,7 +48,6 @@ import {
 } from "../ci/evaluator";
 import type { AppDeps, SectorCompleteInput } from "../context";
 import { runHeadlessVerificationDebate } from "../debates";
-import { HttpError } from "../http";
 import type { ConnectionRow } from "../integrations/access";
 import { SENSITIVE_TOOL } from "../integrations/catalog";
 import { mcpFor, secretsSentBy } from "../integrations/connectors";
@@ -64,12 +60,9 @@ import {
   unknownMailAction,
 } from "../integrations/sector-mail";
 import { redactToolOutput } from "../integrations/tools";
-import { createIssueTx } from "../issues";
-import { createIssueBody } from "../routes/issues";
 import { authorizeSectorPrincipal } from "../runners/sector-scope";
 import { BusinessCIReviewCache, REVIEWER_MODEL } from "../runtime/reviewer";
 import { type SectorRow, sectorCredentials, sectorIn, sectorStopped } from "../sectors";
-import { wikiTxWriter } from "../wiki-official";
 import { quickJsCodeExecutor } from "./code-executor";
 import {
   type AgentTaskPort,
@@ -85,24 +78,13 @@ import {
   StepError,
   type StepResult,
   toolPoliciesFor,
-  type WorkspaceMutationPort,
 } from "./motor";
+import { mutationPort } from "./mutations";
 import { runnerPort } from "./runner-port";
-import type { Tx } from "./service";
 import { factsOf, inputSummary, policyVerdict, stricter } from "./simulate";
 import { runSectorAgentTaskWorker, runSectorFanOut, type SectorConnectorReader } from "./worker-loop";
 
-const {
-  agents,
-  connections,
-  credentials,
-  dbDatabases,
-  dbTables,
-  dbViews,
-  knowledgePages,
-  members,
-  sectorGrants,
-} = schema;
+const { connections, credentials, dbTables, dbViews } = schema;
 
 /** The most rows a `query_base` step hands on; a bigger step output fails the step (MAX_STEP_OUTPUT_BYTES). */
 const QUERY_ROWS_MAX = 200;
@@ -817,222 +799,6 @@ function businessCiPort(getDeps: () => AppDeps, budget: SectorBudgetPort): Busin
         outcome: worstOutcome(verdicts.map((v) => v.outcome)),
         findings: verdicts.flatMap((v) => v.findings),
       };
-    },
-  };
-}
-
-// ---- workspace writes ----
-
-const wikiCreateInput = z
-  .object({
-    title: z.string().trim().min(1).max(300),
-    body: z.string().max(200_000),
-    docKind: z.enum(["doc", "faq_external", "policy"]).optional(),
-    version: z.number().int().min(0).optional(),
-  })
-  .strict();
-const wikiUpdateInput = wikiCreateInput.extend({ pageId: z.string().trim().min(1).max(64) }).strict();
-
-const KINDS = ["decision", "fact", "lesson", "preference"] as const satisfies readonly MemoryKind[];
-const memoryInput = z
-  .object({
-    kind: z.enum(KINDS),
-    text: z.string().trim().min(1).max(20_000),
-    path: z.string().min(1).max(500).nullable().optional(),
-    scope: z.enum(["sector", "process"]).default("process"),
-  })
-  .strict();
-
-/** An issue a process opens: its text and its labels, no assignee, delegate, channel or parent (it reaches no one). */
-const issueCreateInput = createIssueBody
-  .pick({ title: true, description: true, criteria: true, priority: true, dueDate: true, labels: true })
-  .strict();
-
-/** A row of a Base the sector may write; `props` by column name or id, only the table's own writable columns. */
-const rowCreateInput = z
-  .object({
-    baseId: z.string().trim().min(1).max(64),
-    tableId: z.string().trim().min(1).max(64).optional(),
-    props: z.record(z.string().min(1).max(200), z.unknown()).default({}),
-    body: z.string().max(100_000).optional(),
-  })
-  .strict();
-
-/**
- * Whether the sector may write the Base: one in no restricted page, owned by the sector or granted to it in `write`
- * mode and not revoked. A workspace-wide Base the sector only reads, or one granted in `read`/`use`, is not.
- */
-export async function baseWritable(
-  tx: Tx,
-  where: { workspaceId: string; sectorId: string },
-  databaseId: string,
-): Promise<boolean> {
-  const [base] = await tx
-    .select({ sectorId: dbDatabases.sectorId, pageId: dbDatabases.pageId })
-    .from(dbDatabases)
-    .where(and(eq(dbDatabases.workspaceId, where.workspaceId), eq(dbDatabases.id, databaseId)));
-  if (!base) return false;
-  if (base.pageId) {
-    const [page] = await tx
-      .select({ access: knowledgePages.access, deletedAt: knowledgePages.deletedAt })
-      .from(knowledgePages)
-      .where(and(eq(knowledgePages.workspaceId, where.workspaceId), eq(knowledgePages.id, base.pageId)));
-    if (!page || page.deletedAt || page.access !== null) return false;
-  }
-  if (base.sectorId === where.sectorId) return true;
-  const [grant] = await tx
-    .select({ id: sectorGrants.id })
-    .from(sectorGrants)
-    .where(
-      and(
-        eq(sectorGrants.workspaceId, where.workspaceId),
-        eq(sectorGrants.sectorId, where.sectorId),
-        eq(sectorGrants.resourceKind, "database"),
-        eq(sectorGrants.resourceId, databaseId),
-        eq(sectorGrants.mode, "write"),
-        isNull(sectorGrants.revokedAt),
-      ),
-    )
-    .limit(1);
-  return !!grant;
-}
-
-/** The run's starter is still there: a member of the workspace, or an agent of it that isn't archived. */
-async function actorActive(tx: Tx, workspaceId: string, actor: ActorRef): Promise<boolean> {
-  if (actor.type === "person") {
-    const [m] = await tx
-      .select({ id: members.userId })
-      .from(members)
-      .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, actor.id)));
-    return !!m;
-  }
-  const [a] = await tx
-    .select({ id: agents.id })
-    .from(agents)
-    .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, actor.id), isNull(agents.archivedAt)));
-  return !!a;
-}
-
-/** The row's values by column id: every key names one of the table's own columns, none that reads another Base. */
-function rowProps(defs: readonly PropDef[], props: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(props)) {
-    const def = defs.find((d) => d.id === key) ?? defs.find((d) => d.name === key);
-    if (!def) throw new StepError("process.mutation_invalid", `The table has no column "${key}"`);
-    if (readsOtherBases(def))
-      throw new StepError("process.mutation_invalid", `The column "${def.name}" reads another Base`);
-    out[def.id] = value;
-  }
-  return out;
-}
-
-function parse<T>(schemaOf: z.ZodType<T>, input: unknown): T {
-  const parsed = schemaOf.safeParse(input);
-  if (!parsed.success) throw new StepError("process.mutation_invalid", z.prettifyError(parsed.error));
-  return parsed.data;
-}
-
-function mutationPort(getDeps: () => AppDeps): WorkspaceMutationPort {
-  return {
-    async apply(tx, ctx) {
-      const deps = getDeps();
-      const actor = ctx.actor;
-      if (!actor) throw new StepError("process.mutation_actor", "A run nobody started writes nothing");
-      try {
-        if (ctx.target === "wiki_page" && ctx.operation !== "delete") {
-          const update = ctx.operation === "update";
-          const input: { pageId?: string } & z.infer<typeof wikiCreateInput> = update
-            ? parse(wikiUpdateInput, ctx.input)
-            : parse(wikiCreateInput, ctx.input);
-          const page = await wikiTxWriter(deps).writePage(tx, {
-            actor,
-            workspaceId: ctx.workspaceId,
-            // A new page goes into the run's sector; an update leaves the page where it is (a company-wide
-            // policy stays company-wide).
-            ...(update ? {} : { sectorId: ctx.sectorId }),
-            pageId: input.pageId ?? null,
-            title: input.title,
-            body: input.body,
-            ...(input.docKind ? { docKind: input.docKind } : {}),
-            ...(input.version !== undefined ? { version: input.version } : {}),
-          });
-          return { output: { ...page.value }, afterCommit: page.afterCommit };
-        }
-        if (ctx.target === "memory" && ctx.operation === "create") {
-          const input = parse(memoryInput, ctx.input);
-          const memory = await memoryTxWriter(deps).writePrecedent(tx, {
-            actor,
-            workspaceId: ctx.workspaceId,
-            sectorId: ctx.sectorId,
-            processId: input.scope === "process" ? ctx.processId : null,
-            kind: input.kind,
-            path: input.path ?? null,
-            text: input.text,
-          });
-          return { output: { ...memory.value }, afterCommit: memory.afterCommit };
-        }
-        if (ctx.target === "issue" && ctx.operation === "create") {
-          const input = parse(issueCreateInput, ctx.input);
-          if (!(await actorActive(tx, ctx.workspaceId, actor)))
-            throw new StepError(
-              "process.mutation_actor",
-              "Whoever started the run is no longer in the workspace",
-            );
-          const issue = await createIssueTx(deps, tx, {
-            ...input,
-            workspaceId: ctx.workspaceId,
-            author: actor,
-            source: null,
-            processRunId: ctx.runId,
-          });
-          const { id, number, title } = issue.row;
-          return { output: { id, number, title }, afterCommit: issue.afterCommit };
-        }
-        if (ctx.target === "base_row" && ctx.operation === "create") {
-          const input = parse(rowCreateInput, ctx.input);
-          if (!(await baseWritable(tx, ctx, input.baseId)))
-            throw new StepError("process.base_not_writable", "The sector may not write this Base");
-          if (!(await actorActive(tx, ctx.workspaceId, actor)))
-            throw new StepError(
-              "process.mutation_actor",
-              "Whoever started the run is no longer in the workspace",
-            );
-          // The Base's own table: the one named, or its first.
-          const [table] = await tx
-            .select()
-            .from(dbTables)
-            .where(
-              and(
-                eq(dbTables.workspaceId, ctx.workspaceId),
-                eq(dbTables.databaseId, input.baseId),
-                input.tableId ? eq(dbTables.id, input.tableId) : undefined,
-              ),
-            )
-            .orderBy(asc(dbTables.createdAt))
-            .limit(1)
-            // Locked before its columns are read: a schema saved meanwhile waits for this write.
-            .for("update");
-          if (!table) throw new StepError("process.base_not_found", "The Base has no such table");
-          const created = await createRowTx(deps, tx, table.id, {
-            props: rowProps(table.defs, input.props),
-            ...(input.body !== undefined ? { body: input.body } : {}),
-            actor,
-            processRunId: ctx.runId,
-          });
-          return {
-            output: { id: created.row.id, baseId: input.baseId, tableId: table.id },
-            afterCommit: created.afterCommit,
-          };
-        }
-      } catch (err) {
-        // A refusal of the write (access, version, size) rolls the transaction back: nothing happened.
-        if (err instanceof HttpError) throw new StepError(`process.mutation_${err.code}`, err.message);
-        throw err;
-      }
-      throw new StepError(
-        "process.mutation_unsupported",
-        `A process can't ${ctx.operation} a ${ctx.target.replace("_", " ")} yet`,
-      );
     },
   };
 }
