@@ -47,6 +47,7 @@ import { cliEnv, noPlanEnv } from "./cli";
 import { evaluate } from "./code-eval";
 import { type CodeModeExtraOptions, runCodeMode } from "./code-mode";
 import type { LedgerRun } from "./op-ledger";
+import { killProcessTreeResult, type ProcessTreeKillResult, processGroupAlive } from "./process-tree";
 import {
   type CommandSandbox,
   fsPolicy,
@@ -256,25 +257,19 @@ export async function execOp(
   if (!statSync(cwd).isDirectory()) throw new RunnerError("bad_request", `${args.cwd} is not a folder`);
   const network = args.network ?? NO_NETWORK;
   const folders = [root, ...ctx.access.foldersFor(ctx.agent)];
-  const win = process.platform === "win32";
-  if (win && requireSandbox) {
-    throw new RunnerError("sandbox_not_ready", "Live OS sandbox is not available on Windows");
-  }
-  const wrapped = win
-    ? null
-    : await sandboxed(ctx, {
-        command: args.command,
-        readable: [...folders, ...extraReadable],
-        writable: args.writable ?? folders,
-        liberated: folders.slice(1),
-        // Without an agent the root is the work folder itself, already the whole reach.
-        denyRead: [...(args.denyRead ?? []), ...(ctx.agent ? [ctx.access.workRoot()] : [])],
-        denyWrite: args.denyWrite,
-        domains: domainsFor(network),
-        network,
-        signal: ctx.signal,
-        requireSandbox,
-      });
+  const wrapped = await sandboxed(ctx, {
+    command: args.command,
+    readable: [...folders, ...extraReadable],
+    writable: args.writable ?? folders,
+    liberated: folders.slice(1),
+    // Without an agent the root is the work folder itself, already the whole reach.
+    denyRead: [...(args.denyRead ?? []), ...(ctx.agent ? [ctx.access.workRoot()] : [])],
+    denyWrite: args.denyWrite,
+    domains: domainsFor(network),
+    network,
+    signal: ctx.signal,
+    requireSandbox,
+  });
   const secrets = ctx.agent
     ? await ctx.secrets.materialize(ctx.agent, root, ctx.signal).catch((err) => {
         wrapped?.release();
@@ -335,17 +330,29 @@ export async function execOp(
       const flusher = setInterval(flush, STREAM_EVERY_MS);
       let pid: number | undefined;
       let killOne: (signal: NodeJS.Signals) => void = () => {};
-      const kill = (signal: NodeJS.Signals) => {
+      let killTimer: ReturnType<typeof setTimeout> | null = null;
+      const kill = (signal: NodeJS.Signals): ProcessTreeKillResult => {
         try {
-          if (pid && !win) process.kill(-pid, signal);
-          else killOne(signal);
+          if (!pid) return { delivered: false, terminal: false };
+          const result = killProcessTreeResult(pid, signal);
+          if (!result.delivered) {
+            killOne(signal);
+            return { delivered: true, terminal: process.platform === "win32" || signal === "SIGKILL" };
+          }
+          return result;
         } catch {
           // already exited
+          return { delivered: false, terminal: false };
         }
       };
       const stop = () => {
-        kill("SIGTERM");
-        setTimeout(() => kill("SIGKILL"), args.killGraceMs ?? 3000).unref();
+        const result = kill("SIGTERM");
+        if (result.terminal || process.platform === "win32" || killTimer) return;
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          kill("SIGKILL");
+        }, args.killGraceMs ?? 3000);
+        killTimer.unref();
       };
       const timer = setTimeout(() => {
         timedOut = true;
@@ -366,6 +373,10 @@ export async function execOp(
       const close = (code: number | null) => {
         inputOpen = false;
         clearTimeout(timer);
+        if (killTimer && (pid === undefined || !processGroupAlive(pid))) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
         clearInterval(flusher);
         ctx.signal.removeEventListener("abort", onAbort);
         flush();
@@ -505,7 +516,7 @@ export async function execOp(
           inputOpen = false;
           // What the terminal still had buffered arrives before the end; a background process that holds the
           // terminal doesn't hold the result.
-          await Promise.race([ended, Bun.sleep(200)]);
+          await Promise.race([ended, new Promise<void>((resolve) => setTimeout(resolve, 200))]);
           const rest = decoder.decode();
           if (rest) pushPtyChunk(rest);
           if (!readySeen && readyBuf) {
@@ -519,11 +530,21 @@ export async function execOp(
         });
         return;
       }
-      const child = spawn(
-        win ? "cmd" : "/bin/sh",
-        win ? ["/d", "/s", "/c", args.command] : ["-c", wrapped?.command ?? args.command],
-        { cwd, env, detached: !win, stdio: ["ignore", "pipe", "pipe"] },
-      );
+      const plan = wrapped
+        ? { file: "/bin/sh", args: ["-c", wrapped.command], detached: true }
+        : process.platform === "win32"
+          ? {
+              file: process.env.ComSpec || "cmd.exe",
+              args: ["/d", "/s", "/c", args.command],
+              detached: false,
+            }
+          : { file: "/bin/sh", args: ["-c", args.command], detached: true };
+      const child = spawn(plan.file, plan.args, {
+        cwd,
+        env,
+        detached: plan.detached,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
       pid = child.pid;
       killOne = (signal) => child.kill(signal);
       child.stdout.setEncoding("utf8");

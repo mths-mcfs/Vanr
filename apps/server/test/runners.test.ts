@@ -583,6 +583,27 @@ describe("runners", () => {
     expect(createHash("sha256").update(bytes).digest("hex")).toBe(sha as string);
     expect(res.headers.get("x-content-sha256")).toBe(sha as string);
 
+    const ps1Res = await fetch(`${server.url}/api/v1/runners/install.ps1`);
+    expect(ps1Res.status).toBe(200);
+    expect(ps1Res.headers.get("content-type")).toContain("text/plain");
+    expect(ps1Res.headers.get("cache-control")).toBe("no-store");
+    const ps1 = await ps1Res.text();
+    expect(ps1).toContain(`$BundleSha256 = '${sha as string}'`);
+    expect(ps1).toContain("Invoke-WebRequest");
+    expect(ps1).toContain("Register-ScheduledTask");
+    expect(ps1).toContain('$TaskName = "VanrRunner-$env:USERNAME"');
+    expect(ps1).toContain("New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME");
+    expect(ps1).toContain("New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero)");
+    expect(ps1).toContain("run vanr-runner inside WSL2 (Linux)");
+    expect(ps1).toContain("$HomeDir = $env:VANR_RUNNER_HOME");
+    expect(ps1).toContain("$Launcher = Join-Path $BinDir ($RunnerName + '.ps1')");
+    expect(ps1).toContain("[System.Text.UTF8Encoding]::new($true)");
+    expect(ps1).toContain("-EncodedCommand");
+    expect(ps1).not.toContain("-Encoding ASCII");
+    expect(ps1).toContain("chcp 65001 >nul");
+    expect(ps1).toContain("$Server = '");
+    expect(ps1).toContain("'pair', '--server', $Server");
+
     // Asynchronous: the script downloads from this same process (spawnSync would hang the test server).
     const run = async (text: string, home: string) => {
       const proc = Bun.spawn(["sh", "-s", "--", "--no-pair", "--no-service"], {

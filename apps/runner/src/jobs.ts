@@ -29,6 +29,7 @@ import { ensureDir, writePrivate } from "./config";
 import { maybe } from "./lines";
 import { agentEnv, domainsFor, sandboxed } from "./ops";
 import { assemble, assembleSnapshot, type Masks } from "./outbound";
+import { killProcessTreeResult, type ProcessTreeKillResult, processGroupAlive } from "./process-tree";
 import {
   type AgentCli,
   agentCli,
@@ -112,8 +113,17 @@ export function executorCommand(
   input: { prompt: string; cwd: string; model?: string; session?: string; allow?: string[]; deny?: string[] },
   bins: { claude: string; codex: string },
   cliKind: AgentCli["kind"] | null,
+  platform: NodeJS.Platform = process.platform,
 ): { cmd: string; args: string[]; stdin: string | null } {
-  if (executor === "shell") return { cmd: "/bin/sh", args: ["-c", input.prompt], stdin: null };
+  if (executor === "shell") {
+    if (platform === "win32")
+      return {
+        cmd: process.env.ComSpec || "cmd.exe",
+        args: ["/d", "/s", "/c", input.prompt],
+        stdin: null,
+      };
+    return { cmd: "/bin/sh", args: ["-c", input.prompt], stdin: null };
+  }
   if (executor === "claude_code") {
     const args = [
       "-p",
@@ -969,7 +979,10 @@ export class Jobs {
     this.save();
     ensureDir(jobDir);
     const logPath = join(jobDir, "output.log");
-    const child = spawn(wrapped ? "/bin/sh" : cmd, wrapped ? ["-c", wrapped.command] : argv, {
+    const plan = wrapped
+      ? { file: "/bin/sh", args: ["-c", wrapped.command], detached: true }
+      : { file: cmd, args: argv, detached: process.platform !== "win32" };
+    const child = spawn(plan.file, plan.args, {
       cwd,
       // A shell job does not use the plan of whoever paired; Claude Code and Codex do (checked above).
       env: agentEnv(root, {
@@ -977,7 +990,7 @@ export class Jobs {
         internal: args.executor === "shell" ? noPlanEnv(root) : (cli?.env ?? {}),
       }),
       stdio: [stdin === null ? "ignore" : "pipe", "pipe", "pipe"],
-      detached: process.platform !== "win32",
+      detached: plan.detached,
     });
     let lastSent = 0;
     let tailLine = "";
@@ -1066,17 +1079,29 @@ export class Jobs {
     };
     child.stdout?.setEncoding("utf8").on("data", take);
     child.stderr?.setEncoding("utf8").on("data", take);
-    const kill = (signal: NodeJS.Signals) => {
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    const kill = (signal: NodeJS.Signals): ProcessTreeKillResult => {
       try {
-        if (child.pid && process.platform !== "win32") process.kill(-child.pid, signal);
-        else child.kill(signal);
+        if (!child.pid) return { delivered: false, terminal: false };
+        const result = killProcessTreeResult(child.pid, signal);
+        if (!result.delivered) {
+          child.kill(signal);
+          return { delivered: true, terminal: process.platform === "win32" || signal === "SIGKILL" };
+        }
+        return result;
       } catch {
         // already exited
+        return { delivered: false, terminal: false };
       }
     };
     const stop = () => {
-      kill("SIGTERM");
-      setTimeout(() => kill("SIGKILL"), 10_000).unref();
+      const result = kill("SIGTERM");
+      if (result.terminal || process.platform === "win32" || killTimer) return;
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        kill("SIGKILL");
+      }, 10_000);
+      killTimer.unref();
     };
     // The job now holds its slot as a running one.
     this.starting.delete(args.jobId);
@@ -1106,6 +1131,10 @@ export class Jobs {
     child.on("error", (e) => guarded(`error: ${e.message}`));
     child.on("close", (code) => {
       clearTimeout(timer);
+      if (killTimer && (!child.pid || !processGroupAlive(child.pid))) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
       clearInterval(progress);
       this.running.delete(args.jobId);
       try {

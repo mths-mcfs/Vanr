@@ -33,6 +33,7 @@ export function runnerBundle(): Promise<RunnerBundle> {
 }
 
 const shellQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+const powershellQuote = (s: string) => `'${s.replace(/'/g, "''")}'`;
 
 /**
  * The server address the script pairs with: an http(s) URL, without credentials and without control
@@ -202,5 +203,138 @@ PLIST_END
 else
   echo "Start it with: $BIN_DIR/$NAME start"
 fi
+`;
+}
+
+/**
+ * Windows installer (PowerShell): same URL/sha256 contract as install.sh, installs the bundle,
+ * checks Node 22+/Bun, pairs the runner and registers a per-user logon scheduled task.
+ */
+export function installPowerShellScript(input: { server: string; sha256: string }): string {
+  const server = installServerUrl(input.server);
+  if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new Error("The bundle sha256 must be 64 hex characters");
+  const homeVar = safeName(`${PRODUCT.slug.toUpperCase()}_RUNNER_HOME`);
+  const runnerDir = safeName(PRODUCT.runnerDir);
+  const runnerName = safeName(PRODUCT.runnerName);
+  const quotedServer = powershellQuote(server);
+  return `# Installs ${runnerName} on this computer and pairs it with ${quotedServer}.
+# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 [-Name NAME] [-Dir FOLDER] [-NoExec] [-NoService] [-NoPair]
+param(
+  [string]$Name = '',
+  [string]$Dir = '',
+  [switch]$NoExec,
+  [switch]$NoService,
+  [switch]$NoPair
+)
+$ErrorActionPreference = 'Stop'
+$Server = ${quotedServer}
+$BundleSha256 = '${input.sha256}'
+$RunnerName = ${powershellQuote(runnerName)}
+$DirName = ${powershellQuote(runnerDir)}
+$HomeDir = $env:${homeVar}
+if ([string]::IsNullOrWhiteSpace($HomeDir)) { $HomeDir = Join-Path $HOME $DirName }
+$env:${homeVar} = $HomeDir
+$Bundle = Join-Path $HomeDir ($RunnerName + '.mjs')
+$BinDir = Join-Path $HomeDir 'bin'
+$Launcher = Join-Path $BinDir ($RunnerName + '.ps1')
+function Fail([string]$Message) { Write-Error ($RunnerName + ': ' + $Message); exit 1 }
+function Sha256Of([string]$Path) { (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant() }
+
+$Node = Get-Command node.exe -ErrorAction SilentlyContinue
+if (-not $Node) { $Node = Get-Command node -ErrorAction SilentlyContinue }
+$Runtime = $null
+if ($Node) {
+  $Major = (& $Node.Source -p "process.versions.node.split('.')[0]" 2>$null)
+  if ($LASTEXITCODE -eq 0 -and $Major -match '^[0-9]+$' -and [int]$Major -ge 22) { $Runtime = $Node.Source }
+}
+if (-not $Runtime) {
+  $Bun = Get-Command bun.exe -ErrorAction SilentlyContinue
+  if (-not $Bun) { $Bun = Get-Command bun -ErrorAction SilentlyContinue }
+  if ($Bun) { $Runtime = $Bun.Source }
+}
+if (-not $Runtime) {
+  $BunPath = Join-Path $HOME '.bun\\bin\\bun.exe'
+  if (Test-Path $BunPath) { $Runtime = $BunPath }
+}
+if (-not $Runtime) { Fail 'needs Node.js 22+ or Bun (https://nodejs.org or https://bun.sh)' }
+
+New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+$Tmp = $Bundle + '.download'
+if (Test-Path $Tmp) { Remove-Item -Force $Tmp }
+try {
+  Invoke-WebRequest -UseBasicParsing -Uri ($Server + '/runner/' + $RunnerName + '.mjs') -OutFile $Tmp
+} catch {
+  if (Test-Path $Tmp) { Remove-Item -Force $Tmp }
+  Fail ('download failed: ' + $_.Exception.Message)
+}
+$Got = Sha256Of $Tmp
+if ($Got -ne $BundleSha256) {
+  Remove-Item -Force $Tmp
+  Fail ("checksum mismatch: expected $BundleSha256, got $Got. Nothing was installed.")
+}
+Move-Item -Force $Tmp $Bundle
+$HomeB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($HomeDir))
+$RuntimeB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Runtime))
+$BundleB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Bundle))
+$LauncherText = @(
+  "\`$env:${homeVar} = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$HomeB64'))",
+  "\`$RuntimePath = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$RuntimeB64'))",
+  "\`$BundlePath = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$BundleB64'))",
+  '& $RuntimePath $BundlePath @args'
+)
+[System.IO.File]::WriteAllLines($Launcher, [string[]]$LauncherText, [System.Text.UTF8Encoding]::new($true))
+Write-Host ('Installed ' + $RunnerName + ' in ' + $BinDir + ' (sha256 ok).')
+
+Write-Host 'No native Windows sandbox yet: for sandboxed commands, validation and ACP harnesses, run vanr-runner inside WSL2 (Linux) with bubblewrap (bwrap) and socat.'
+
+if (-not $NoPair) {
+  $ConfigPath = Join-Path $HomeDir 'config.json'
+  $Already = $false
+  if (Test-Path $ConfigPath) {
+    try { $Already = ((Get-Content -Raw -Path $ConfigPath) -match '"token"') } catch { $Already = $false }
+  }
+  if ($Already) {
+    Write-Host 'This computer is already connected. To pair again: run the runner with pair --new.'
+  } else {
+    $PairArgs = @($Bundle, 'pair', '--server', $Server)
+    if (-not [string]::IsNullOrWhiteSpace($Name)) { $PairArgs += @('--name', $Name) }
+    if (-not [string]::IsNullOrWhiteSpace($Dir)) { $PairArgs += @('--dir', $Dir) }
+    if ($NoExec) { $PairArgs += '--no-exec' }
+    & $Runtime @PairArgs
+    if ($LASTEXITCODE -ne 0) { Fail 'pairing did not finish' }
+  }
+}
+
+$PowerShell = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+$LauncherB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Launcher))
+$StartCmd = "& ([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$LauncherB64'))) start"
+$EncodedStart = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($StartCmd))
+$LaunchArgs = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $EncodedStart
+if (-not $NoService) {
+  $TaskName = "VanrRunner-$env:USERNAME"
+  try {
+    $Action = New-ScheduledTaskAction -Execute $PowerShell -Argument $LaunchArgs
+    $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+    Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Description 'Vanr runner' -Force -ErrorAction Stop | Out-Null
+    Write-Host ('Running at logon as scheduled task ' + $TaskName + '.')
+  } catch {
+    $Startup = [Environment]::GetFolderPath('Startup')
+    if (-not [string]::IsNullOrWhiteSpace($Startup)) {
+      $Cmd = Join-Path $Startup ($RunnerName + '.cmd')
+      $StartupText = @(
+        '@echo off',
+        'chcp 65001 >nul',
+        ('"' + $PowerShell + '" ' + $LaunchArgs)
+      )
+      [System.IO.File]::WriteAllLines($Cmd, [string[]]$StartupText, [System.Text.UTF8Encoding]::new($false))
+      Write-Host ('Scheduled task unavailable; created ' + $Cmd)
+    } else {
+      Write-Host ('Start it with: "' + $PowerShell + '" ' + $LaunchArgs)
+    }
+  }
+} else {
+  Write-Host ('Start it with: "' + $PowerShell + '" ' + $LaunchArgs)
+}
 `;
 }

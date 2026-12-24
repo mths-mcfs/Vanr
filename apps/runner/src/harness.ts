@@ -17,6 +17,7 @@ import { type AcpConfig, ensureDir, writePrivate } from "./config";
 import { maybe, parseLine } from "./lines";
 import { MCP_SERVER_NAME, MCP_SOCKET_ENV, MCP_TOKEN_ENV, type McpBridge, type ToolOutcome } from "./mcp";
 import { sandboxed } from "./ops";
+import { killProcessTreeResult, type ProcessTreeKillResult, processGroupAlive } from "./process-tree";
 import {
   type AgentAcpState,
   type AgentCli,
@@ -581,30 +582,45 @@ export class Harnesses {
       throw new RunnerError("canceled", "Canceled");
     }
     return new Promise<HarnessTurnResult>((resolve, reject) => {
-      const child = spawn(wrapped ? "/bin/sh" : input.cmd, wrapped ? ["-c", wrapped.command] : input.argv, {
+      const plan = wrapped
+        ? { file: "/bin/sh", args: ["-c", wrapped.command], detached: true }
+        : { file: input.cmd, args: input.argv, detached: process.platform !== "win32" };
+      const child = spawn(plan.file, plan.args, {
         cwd: input.cwd,
         env: input.env,
         stdio: ["pipe", "pipe", "pipe"],
-        detached: process.platform !== "win32",
+        detached: plan.detached,
       });
       const state = newState();
       const parse = input.executor === "claude_code" ? claudeLine : codexLine;
       let stderr = "";
       let buffer = "";
       let stopped = false;
-      const kill = (signal: NodeJS.Signals) => {
+      let killTimer: ReturnType<typeof setTimeout> | null = null;
+      const kill = (signal: NodeJS.Signals): ProcessTreeKillResult => {
         try {
-          if (child.pid && process.platform !== "win32") process.kill(-child.pid, signal);
-          else child.kill(signal);
+          if (!child.pid) return { delivered: false, terminal: false };
+          const result = killProcessTreeResult(child.pid, signal);
+          if (!result.delivered) {
+            child.kill(signal);
+            return { delivered: true, terminal: process.platform === "win32" || signal === "SIGKILL" };
+          }
+          return result;
         } catch {
           // already exited
+          return { delivered: false, terminal: false };
         }
       };
       const stop = () => {
         if (stopped) return;
         stopped = true;
-        kill("SIGTERM");
-        setTimeout(() => kill("SIGKILL"), 5000).unref();
+        const result = kill("SIGTERM");
+        if (result.terminal || process.platform === "win32") return;
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          kill("SIGKILL");
+        }, 5000);
+        killTimer.unref();
       };
       this.children.add(stop);
       const timer = setTimeout(() => {
@@ -643,6 +659,10 @@ export class Harnesses {
       });
       child.on("close", (code) => {
         clearTimeout(timer);
+        if (killTimer && (!child.pid || !processGroupAlive(child.pid))) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
         io.signal.removeEventListener("abort", onAbort);
         this.children.delete(stop);
         if (buffer.trim()) onLine(buffer.trim());

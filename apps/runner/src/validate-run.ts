@@ -35,7 +35,11 @@ import { PRODUCT } from "@vanr/product";
 import { inside, RunnerError, real, realExisting } from "./access";
 import { forceRemoveTree, openDirectorySafe, readBoundedFromFd } from "./code-mode/fs-safe";
 import { which } from "./jobs";
+import { killProcessTree } from "./process-tree";
 import { maskBytes, maskSecrets } from "./secrets";
+
+const WINDOWS_SANDBOX_REASON =
+  "No native Windows sandbox yet; run vanr-runner inside WSL2 (Linux) for sandboxed commands, validation, and ACP harnesses";
 
 export const SNAPSHOT_MAX_FILES = 20_000;
 export const SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
@@ -117,6 +121,7 @@ export interface Spawnable {
   /** Opened just before the spawn, as fd 3 of the child. */
   fd3?: string;
   cwd?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 const PERL = "/usr/bin/perl";
@@ -143,7 +148,7 @@ const launch = (vars: Record<string, string>, argv: string[]) => {
  * runner-chosen toolchain folders (outside `/usr`) mounted read-only in every run; never a per-request input.
  */
 export async function openValidator(
-  opts: { bwrapPath?: string | null; trustedToolDirs?: string[] } = {},
+  opts: { bwrapPath?: string | null; trustedToolDirs?: string[]; platform?: NodeJS.Platform } = {},
 ): Promise<Validator> {
   const engine = pickEngine(opts);
   const toolDirs = (opts.trustedToolDirs ?? []).map((d) => realExisting(d));
@@ -285,15 +290,17 @@ function cleanEnv(given: Record<string, string>, masks: [string, string][]): Rec
   return { LANG: "C.UTF-8", ...given };
 }
 
-function pickEngine(opts: { bwrapPath?: string | null }): Engine {
+function pickEngine(opts: { bwrapPath?: string | null; platform?: NodeJS.Platform }): Engine {
   const unavailable = (reason: string): Engine => ({
     status: { state: "unavailable", engine: null, reason },
     command: () => {
       throw new RunnerError("sandbox_not_ready", reason);
     },
   });
+  const platform = opts.platform ?? process.platform;
+  if (platform === "win32") return unavailable(WINDOWS_SANDBOX_REASON);
   if (!existsSync(PERL)) return unavailable(`${PERL} is missing: it starts the check inside the sandbox`);
-  if (process.platform === "linux") {
+  if (platform === "linux") {
     const bwrap = opts.bwrapPath ?? process.env[BWRAP_ENV] ?? which("bwrap");
     if (!bwrap) return unavailable("Install bubblewrap (bwrap) to validate in a sandbox");
     if (!SECCOMP_ARCH[process.arch]) return unavailable(`No Unix-socket filter for ${process.arch}`);
@@ -302,14 +309,14 @@ function pickEngine(opts: { bwrapPath?: string | null }): Engine {
       command: bwrapCommand(bwrap),
     };
   }
-  if (process.platform === "darwin") {
+  if (platform === "darwin") {
     if (!existsSync(SANDBOX_EXEC)) return unavailable("sandbox-exec is missing");
     return {
       status: { state: "on", engine: "seatbelt", reason: null },
       command: seatbeltCommand,
     };
   }
-  return unavailable(`No validation sandbox for ${process.platform} yet`);
+  return unavailable(`No validation sandbox for ${platform} yet`);
 }
 
 const SYSTEM_DIRS = ["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"];
@@ -447,9 +454,9 @@ export async function execute(
     return await new Promise<Ran>((done, fail) => {
       const child = spawn(cmd.file, cmd.args, {
         stdio: ["ignore", "pipe", "pipe", fd3 ?? "ignore", "pipe"],
-        env: {},
+        env: cmd.env ?? {},
         ...(cmd.cwd ? { cwd: cmd.cwd } : {}),
-        detached: true,
+        detached: process.platform !== "win32",
       });
       let ended: Ran["ended"] = "exit";
       let truncated = false;
@@ -469,10 +476,12 @@ export async function execute(
         launch = (launch + s).slice(0, 16);
       });
       const killGroup = () => {
-        try {
-          if (child.pid) process.kill(-child.pid, "SIGKILL");
-        } catch {
-          child.kill("SIGKILL");
+        if (!child.pid || !killProcessTree(child.pid, "SIGKILL")) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // already exited
+          }
         }
       };
       const stop = (why: Ran["ended"]) => {

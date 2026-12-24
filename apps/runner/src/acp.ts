@@ -13,7 +13,14 @@ import { classifyHarnessError } from "./harness";
 import { maybe, parseLine } from "./lines";
 import { exposedName, MCP_SERVER_NAME, MCP_SOCKET_ENV, MCP_TOKEN_ENV } from "./mcp";
 import { sandboxed } from "./ops";
-import { type CommandSandbox, type PolicyContext, SESSION_ENV, shellLine } from "./sandbox";
+import { killProcessTreeResult, type ProcessTreeKillResult, processTreeAlive } from "./process-tree";
+import {
+  type CommandSandbox,
+  type PolicyContext,
+  SESSION_ENV,
+  shellLine,
+  WINDOWS_SANDBOX_REASON,
+} from "./sandbox";
 
 export const ACP_PROTOCOL_VERSION = 1;
 export const ACP_CLIENT_NAME = "vanr-runner";
@@ -544,7 +551,7 @@ function acpEnv(
 export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult> {
   if (input.io.signal.aborted) throw new RunnerError("canceled", "Canceled");
   if (process.platform === "win32") {
-    throw new RunnerError("sandbox_not_ready", "Live OS sandbox is not available on Windows");
+    throw new RunnerError("sandbox_not_ready", WINDOWS_SANDBOX_REASON);
   }
 
   const mcpServer = buildAcpMcpServerEntry(input.mcp);
@@ -620,38 +627,34 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
 
   const groupAlive = (): boolean => {
     if (pgid === null) return false;
-    try {
-      process.kill(-pgid, 0);
-      return true;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code === "EPERM";
-    }
+    return processTreeAlive(pgid);
   };
 
   const markExited = () => {
     if (exited) return;
     exited = true;
     if (cancelTimer) clearTimeout(cancelTimer);
+    if (killTimer) clearTimeout(killTimer);
     if (shutdownTimer) clearTimeout(shutdownTimer);
     cancelTimer = null;
+    killTimer = null;
     shutdownTimer = null;
     resolveClosed();
   };
 
-  const killGroup = (signal: NodeJS.Signals) => {
-    if (exited && !pgid) return;
-    try {
-      if (pgid) process.kill(-pgid, signal);
-      else child.kill(signal);
-    } catch {
-      if (!exited) {
-        try {
-          child.kill(signal);
-        } catch {
-          // already exited
-        }
+  const killGroup = (signal: NodeJS.Signals): ProcessTreeKillResult => {
+    if (exited && !pgid) return { delivered: false, terminal: false };
+    const result = pgid ? killProcessTreeResult(pgid, signal) : { delivered: false, terminal: false };
+    if (!result.delivered) {
+      try {
+        child.kill(signal);
+        return { delivered: true, terminal: process.platform === "win32" || signal === "SIGKILL" };
+      } catch {
+        // already exited
+        return { delivered: false, terminal: false };
       }
     }
+    return result;
   };
 
   const writeJson = (payload: unknown): boolean => {
@@ -685,13 +688,15 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
         // ignore closed stdin
       }
       termSentAt = Date.now();
-      killGroup("SIGTERM");
-      killTimer = setTimeout(() => {
-        killTimer = null;
-        sigkillSent = true;
-        killGroup("SIGKILL");
-      }, killGraceMs);
-      killTimer.unref();
+      const result = killGroup("SIGTERM");
+      if (!result.terminal && process.platform !== "win32") {
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          sigkillSent = true;
+          killGroup("SIGKILL");
+        }, killGraceMs);
+        killTimer.unref();
+      }
     }
     if (terminalError) rejectAllPending(terminalError);
   };
@@ -911,7 +916,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
         if (Date.now() >= deadline) break;
         killGroup("SIGKILL");
       }
-      await Bun.sleep(20);
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
     }
   };
 

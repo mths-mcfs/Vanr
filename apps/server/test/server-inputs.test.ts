@@ -16,7 +16,7 @@ import { errorBody, HttpError, handOverBody, JSON_BODY_LIMIT, readJson } from ".
 import { log } from "../src/logger";
 import { createMailer } from "../src/mailer";
 import { createProviderLookup } from "../src/models";
-import { installScript } from "../src/runners/install";
+import { installPowerShellScript, installScript } from "../src/runners/install";
 import { FirstUserPlace, SIGNUP_QUEUE_LIMITS } from "../src/signup-queue";
 import { LEDGER_LIMITS, postgresLedger } from "../src/usage-ledger";
 
@@ -230,6 +230,103 @@ describe("install script", () => {
         "# Usage: curl -fsSL 'https://ok.test/a'\\''b/api/v1/runners/install.sh' | sh -s -- [--name NAME] [--dir FOLDER] [--no-exec] [--no-service] [--no-pair]",
     );
     expect(() => installScript({ server: "https://ok.test", sha256: "abc'; id" })).toThrow();
+  });
+});
+
+describe("PowerShell install script", () => {
+  const sha = "a".repeat(64);
+  test.each([
+    "https://ok.test\nid #",
+    "https://ok.test\rid",
+    "https://ok.test/\u0000",
+    "ftp://ok.test",
+    "javascript:alert(1)",
+    "https://user:pass@ok.test",
+    "https://ok.test/?x=$(id)",
+    "not a url",
+  ])("%p is rejected as the server URL", (server) => {
+    expect(() => installPowerShellScript({ server, sha256: sha })).toThrow();
+  });
+
+  test.each(["abc", "a".repeat(63), `${"a".repeat(64)}' ; exit 1`, "g".repeat(64)])(
+    "invalid sha256 %p is rejected",
+    (bad) => {
+      expect(() => installPowerShellScript({ server: "https://ok.test", sha256: bad })).toThrow();
+    },
+  );
+
+  test("server URL is single-quoted with PowerShell doubling and cannot break out of the string", () => {
+    const ps = installPowerShellScript({ server: "https://ok.test/a'b", sha256: sha });
+    expect(ps).toContain("$Server = 'https://ok.test/a''b'");
+    expect(ps).not.toContain("a'b'");
+    expect(ps).toContain(`$BundleSha256 = '${sha}'`);
+    expect(ps).toContain("Register-ScheduledTask");
+    expect(ps).toContain("New-ScheduledTaskAction");
+    expect(ps).toContain('$TaskName = "VanrRunner-$env:USERNAME"');
+    expect(ps).toContain("New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME");
+    expect(ps).toContain("New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero)");
+    expect(ps).toContain("Invoke-WebRequest");
+    expect(ps).toContain("Get-FileHash -Algorithm SHA256");
+    expect(ps).toContain("process.versions.node");
+    expect(ps).toContain("'pair', '--server', $Server");
+    expect(ps).toContain("$env:VANR_RUNNER_HOME");
+    expect(ps).toContain("$HomeDir = $env:VANR_RUNNER_HOME");
+    expect(ps).toContain(
+      "if ([string]::IsNullOrWhiteSpace($HomeDir)) { $HomeDir = Join-Path $HOME $DirName }",
+    );
+    expect(ps).toContain("$env:VANR_RUNNER_HOME = $HomeDir");
+    expect(ps).toContain("$Launcher = Join-Path $BinDir ($RunnerName + '.ps1')");
+    expect(ps).toContain(
+      "$HomeB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($HomeDir))",
+    );
+    expect(ps).toContain(
+      "$RuntimeB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Runtime))",
+    );
+    expect(ps).toContain(
+      "$BundleB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Bundle))",
+    );
+    expect(ps).toContain(
+      `\`$env:VANR_RUNNER_HOME = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$HomeB64'))`,
+    );
+    expect(ps).toContain(
+      "[System.IO.File]::WriteAllLines($Launcher, [string[]]$LauncherText, [System.Text.UTF8Encoding]::new($true))",
+    );
+    expect(ps).not.toContain("-Encoding ASCII");
+    expect(ps).not.toContain("Set-Content -Path $Launcher");
+    expect(ps).toContain("chcp 65001 >nul");
+    expect(ps).toContain("[System.IO.File]::WriteAllLines");
+    expect(ps).toContain("[System.Text.UTF8Encoding]::new($false)");
+    expect(ps).toContain("run vanr-runner inside WSL2 (Linux)");
+    // Every scheduled-task construction call must sit inside the try block that falls back to Startup.
+    const serviceAt = ps.indexOf('if (-not $NoService) {\n  $TaskName = "VanrRunner-$env:USERNAME"');
+    const tryAt = ps.indexOf("  try {\n", serviceAt);
+    const catchAt = ps.indexOf("  } catch {", tryAt);
+    expect(serviceAt).toBeGreaterThan(-1);
+    expect(tryAt).toBeGreaterThan(serviceAt);
+    expect(catchAt).toBeGreaterThan(tryAt);
+    for (const call of [
+      "New-ScheduledTaskAction",
+      "New-ScheduledTaskTrigger",
+      "New-ScheduledTaskSettingsSet",
+      "Register-ScheduledTask",
+    ]) {
+      const at = ps.indexOf(call, tryAt);
+      expect(at).toBeGreaterThan(tryAt);
+      expect(at).toBeLessThan(catchAt);
+    }
+    // Both launch paths use -EncodedCommand so %VAR% and typographic/non-ASCII paths never break execution.
+    expect(ps).toContain(
+      "$LauncherB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Launcher))",
+    );
+    expect(ps).toContain(
+      "$EncodedStart = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($StartCmd))",
+    );
+    expect(ps).toContain(
+      "$LaunchArgs = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + $EncodedStart",
+    );
+    expect(ps).toContain("$Action = New-ScheduledTaskAction -Execute $PowerShell -Argument $LaunchArgs");
+    expect(ps).toContain(`('"' + $PowerShell + '" ' + $LaunchArgs)`);
+    expect(ps).not.toContain('-File "' + "$Launcher");
   });
 });
 

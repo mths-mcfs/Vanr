@@ -34,6 +34,10 @@ import { PRODUCT } from "@vanr/product";
 import { agentDir, inside, type Principal, protectedUnder, RunnerError } from "./access";
 import { which } from "./jobs";
 
+/** Native Windows has no OS sandbox yet: sandboxed work stays fail-closed until run inside WSL2 (Linux). */
+export const WINDOWS_SANDBOX_REASON =
+  "No native Windows sandbox yet; run vanr-runner inside WSL2 (Linux) for sandboxed commands, validation, and ACP harnesses";
+
 export type NetworkMode = "off" | "allowlist" | "open";
 export interface FsPolicy {
   denyRead: string[];
@@ -1915,6 +1919,8 @@ export interface SandboxOptions {
   socatPath?: string | null;
   bwrapPath?: string | null;
   log?: (line: string) => void;
+  /** Injectable platform so the fail-closed Windows path is testable off Windows. */
+  platform?: NodeJS.Platform;
 }
 
 /** `srt` is one per process: every runner of this process (several, in the tests) uses the same one. */
@@ -1932,6 +1938,15 @@ export const sandboxOff = (): CommandSandbox => ({
 /** The sandbox of this environment: turned off by the person, or the process's `srt`. */
 export async function openSandbox(opts: SandboxOptions): Promise<CommandSandbox> {
   if (opts.disabled) return sandboxOff();
+  if ((opts.platform ?? process.platform) === "win32") {
+    return {
+      status: () => ({ state: "unavailable", engine: null, reason: WINDOWS_SANDBOX_REASON }),
+      wrap: async () => {
+        throw new RunnerError("sandbox_not_ready", WINDOWS_SANDBOX_REASON);
+      },
+      close: async () => {},
+    };
+  }
   shared ??= SrtSandbox.create(opts);
   return shared;
 }
