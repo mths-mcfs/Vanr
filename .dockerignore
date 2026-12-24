@@ -30,6 +30,7 @@ coverage
 **/*.sqlite*
 **/*.db
 **/*.sql
+!packages/engine/drizzle/*.sql
 **/*.dump
 **/backup*
 **/backups

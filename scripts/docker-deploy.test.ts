@@ -3,7 +3,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RUNNER_VERSION } from "../apps/runner/src/config";
+import { RUNNER_UPDATE_PUBLIC_KEYS } from "../apps/runner/src/update";
 import { loadConfig } from "../apps/server/src/config";
+import { generateUpdateKeys, signManifest, verifyManifest } from "../packages/engine/src/runner-update";
 
 const root = join(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -227,6 +229,21 @@ test(".dockerignore ignores nested environment files, data, keys, databases and 
   expect(dockerignoreIgnores("README.md")).toBe(false);
 });
 
+test(".dockerignore keeps every Drizzle migration referenced by the journal in the build context", () => {
+  const journal = JSON.parse(read("packages/engine/drizzle/meta/_journal.json")) as {
+    entries: Array<{ tag: string }>;
+  };
+  expect(journal.entries.length).toBeGreaterThan(0);
+  for (const entry of journal.entries) {
+    const path = `packages/engine/drizzle/${entry.tag}.sql`;
+    expect(dockerignoreIgnores(path)).toBe(false);
+  }
+  expect(dockerignoreIgnores("packages/engine/drizzle/meta/_journal.json")).toBe(false);
+  for (const path of ["dump.sql", "backups/prod.sql", "apps/server/scratch.sql"]) {
+    expect(dockerignoreIgnores(path)).toBe(true);
+  }
+});
+
 test("apps/runner/package.json version matches RUNNER_VERSION", () => {
   expect(runnerPackage.version).toBe(RUNNER_VERSION);
   expect(RUNNER_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
@@ -395,6 +412,24 @@ describe(".github/workflows/release.yml", () => {
     expect(publishRun).toContain("signManifest");
     expect(publishRun).toContain("verifyManifest");
     expect(publishRun).toContain("if (!signingKey)");
+    expect(publishRun).toContain('from "./apps/runner/src/update.ts"');
+    expect(publishRun).toContain("RUNNER_UPDATE_PUBLIC_KEYS.includes(signingPublicKey)");
+    expect(publishRun).toContain("RUNNER_UPDATE_PUBLIC_KEYS.some((key) => verifyManifest(manifest, key))");
+    expect(publishRun).not.toContain("verifyManifest(manifest, publicKeyFor(signingKey))");
+  });
+
+  test("rejects signatures made with a key that is not pinned in RUNNER_UPDATE_PUBLIC_KEYS", () => {
+    expect(RUNNER_UPDATE_PUBLIC_KEYS.length).toBeGreaterThan(0);
+    const wrong = generateUpdateKeys();
+    const signed = { version: "99.0.0", sha256: "a".repeat(64), size: 123 };
+    const manifest = {
+      ...signed,
+      url: "/runner/vanr-runner.mjs",
+      signature: signManifest(signed, wrong.seed),
+    };
+    expect(verifyManifest(manifest, wrong.publicKey)).toBe(true);
+    expect(RUNNER_UPDATE_PUBLIC_KEYS.includes(wrong.publicKey)).toBe(false);
+    expect(RUNNER_UPDATE_PUBLIC_KEYS.some((key) => verifyManifest(manifest, key))).toBe(false);
   });
 
   test("never interpolates GitHub expressions inside run scripts", () => {

@@ -106,6 +106,7 @@ jobs:
           import { createHash } from "node:crypto";
           import { readFileSync, writeFileSync } from "node:fs";
           import { RUNNER_VERSION } from "./apps/runner/src/config.ts";
+          import { RUNNER_UPDATE_PUBLIC_KEYS } from "./apps/runner/src/update.ts";
           import { publicKeyFor, signManifest, verifyManifest } from "./packages/engine/src/runner-update.ts";
 
           const pkg = JSON.parse(readFileSync("apps/runner/package.json", "utf8"));
@@ -134,14 +135,20 @@ jobs:
           }
           const signingKey = process.env.RUNNER_SIGNING_KEY?.trim();
           if (!signingKey) throw new Error("RUNNER_SIGNING_KEY is required to sign a runner release");
+          const signingPublicKey = publicKeyFor(signingKey);
+          if (!RUNNER_UPDATE_PUBLIC_KEYS.includes(signingPublicKey)) {
+            throw new Error(
+              `RUNNER_SIGNING_KEY derives public key ${signingPublicKey}, which is not pinned in RUNNER_UPDATE_PUBLIC_KEYS; refusing to publish an update the runner would reject`,
+            );
+          }
           const signed = { version: RUNNER_VERSION, sha256, size: bytes.byteLength };
           const manifest = {
             ...signed,
             url: "/runner/vanr-runner.mjs",
             signature: signManifest(signed, signingKey),
           };
-          if (!verifyManifest(manifest, publicKeyFor(signingKey))) {
-            throw new Error("signed runner manifest failed verification");
+          if (!RUNNER_UPDATE_PUBLIC_KEYS.some((key) => verifyManifest(manifest, key))) {
+            throw new Error("signed runner manifest failed verification against RUNNER_UPDATE_PUBLIC_KEYS");
           }
           writeFileSync("dist/runner/vanr-runner.mjs.sha256", `${sha256}  vanr-runner.mjs\n`);
           writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
