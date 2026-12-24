@@ -155,12 +155,25 @@ const parseCustomModels = (raw: unknown): T.CustomModelSpec[] | null => {
     ) {
       return null;
     }
+    if (
+      (rec.vision !== undefined && typeof rec.vision !== "boolean") ||
+      (rec.reasoning !== undefined && typeof rec.reasoning !== "boolean") ||
+      (rec.utility !== undefined && typeof rec.utility !== "boolean")
+    ) {
+      return null;
+    }
+    const vision = rec.vision;
+    const reasoning = rec.reasoning;
+    const utility = rec.utility;
     out.push({
       id,
       ...(label ? { label } : {}),
       ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(inputPricePerMillion !== undefined ? { inputPricePerMillion } : {}),
       ...(outputPricePerMillion !== undefined ? { outputPricePerMillion } : {}),
+      ...(vision !== undefined ? { vision } : {}),
+      ...(reasoning !== undefined ? { reasoning } : {}),
+      ...(utility !== undefined ? { utility } : {}),
     });
   }
   return out;

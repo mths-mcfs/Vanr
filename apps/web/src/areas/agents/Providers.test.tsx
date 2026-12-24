@@ -166,6 +166,74 @@ describe("workspace AI providers settings", () => {
     expect(server.agentWork.credentials[0]?.customModels?.map((m) => m.id)).toEqual(["llama3.2", "qwen2.5"]);
   });
 
+  test("an admin toggles vision, reasoning, and utility flags and sees validation errors on blur", async () => {
+    const app = await renderApp({ path: PROVIDERS, signedInAs: "usr_jonas" });
+    await app.user.click(await screen.findByRole("button", { name: "Add provider" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add provider" });
+    await chooseOption(
+      app,
+      within(dialog).getByRole("combobox", { name: /Provider/ }),
+      "Custom OpenAI-compatible",
+    );
+    await app.user.type(within(dialog).getByLabelText("Label"), "Vision Gateway");
+    const urlInput = within(dialog).getByLabelText(/Base URL/);
+    await app.user.click(urlInput);
+    await app.user.tab();
+    expect(await within(dialog).findByText("Enter a valid http:// or https:// URL.")).toBeDefined();
+    await app.user.type(urlInput, "http://localhost:11434/v1");
+
+    const modelRows = within(dialog).getAllByRole("listitem");
+    const firstRow = modelRows[0] as HTMLElement;
+    const contextInput = within(firstRow).getByLabelText("Context window (optional)");
+    await app.user.type(within(firstRow).getByLabelText(/Model ID/), "llava");
+    await app.user.type(contextInput, "512");
+    await app.user.tab();
+    expect(
+      await within(dialog).findByText("Context window must be a whole number from 1,024 to 2,000,000."),
+    ).toBeDefined();
+    await app.user.clear(contextInput);
+    await app.user.type(contextInput, "8192");
+
+    await app.user.click(within(firstRow).getByRole("checkbox", { name: "Vision" }));
+    await app.user.click(within(firstRow).getByRole("checkbox", { name: "Reasoning" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Add model" }));
+
+    const secondRow = within(dialog).getAllByRole("listitem")[1] as HTMLElement;
+    await app.user.type(within(secondRow).getByLabelText(/Model ID/), "tiny-util");
+    await app.user.click(within(secondRow).getByRole("checkbox", { name: "Utility" }));
+    await app.user.click(within(dialog).getByRole("button", { name: "Add provider" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    const stored = app.server.agentWork.credentials.find((cred) => cred.label === "Vision Gateway");
+    expect(stored?.customModels).toEqual([
+      { id: "llava", contextWindow: 8192, vision: true, reasoning: true },
+      { id: "tiny-util", utility: true },
+    ]);
+
+    const active = await screen.findByRole("list", { name: "Active credentials" });
+    await app.user.click(within(active).getByRole("button", { name: "Update configuration" }));
+    const editDialog = await screen.findByRole("dialog", { name: "Update Vision Gateway" });
+    const editRows = within(editDialog).getAllByRole("listitem");
+    expect(
+      within(editRows[0] as HTMLElement)
+        .getByRole("checkbox", { name: "Vision" })
+        .getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(
+      within(editRows[1] as HTMLElement)
+        .getByRole("checkbox", { name: "Utility" })
+        .getAttribute("aria-checked"),
+    ).toBe("true");
+    await app.user.click(within(editRows[0] as HTMLElement).getByRole("checkbox", { name: "Vision" }));
+    await app.user.click(within(editDialog).getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
+    expect(app.server.agentWork.credentials[0]?.customModels).toEqual([
+      { id: "llava", contextWindow: 8192, reasoning: true },
+      { id: "tiny-util", utility: true },
+    ]);
+  });
+
   test("a member without manage_credentials sees the locked state and never calls listCredentials", async () => {
     const app = await renderApp({ path: PROVIDERS, signedInAs: "usr_iris" });
     expect(await screen.findByText("This section is for admins")).toBeDefined();

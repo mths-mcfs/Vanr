@@ -1074,6 +1074,9 @@ export function registerAgents(app: Hono<AppEnv>) {
       contextWindow: z.number().int().min(1024).max(2_000_000).optional(),
       inputPricePerMillion: z.number().finite().min(0).optional(),
       outputPricePerMillion: z.number().finite().min(0).optional(),
+      vision: z.boolean().optional(),
+      reasoning: z.boolean().optional(),
+      utility: z.boolean().optional(),
     })
     .strict();
 
@@ -1099,6 +1102,9 @@ export function registerAgents(app: Hono<AppEnv>) {
         ...(item.outputPricePerMillion !== undefined
           ? { outputPricePerMillion: item.outputPricePerMillion }
           : {}),
+        ...(item.vision !== undefined ? { vision: item.vision } : {}),
+        ...(item.reasoning !== undefined ? { reasoning: item.reasoning } : {}),
+        ...(item.utility !== undefined ? { utility: item.utility } : {}),
       });
     }
     return out;

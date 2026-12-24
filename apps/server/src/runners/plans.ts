@@ -5,6 +5,7 @@
 // person's messages, routines and assignments run on the plan. Not even the API fallback serves another person.
 import {
   type AgentHarness,
+  type CredentialProvider,
   HARNESS_EXECUTORS,
   type HarnessExecutor,
   type HarnessOption,
@@ -35,9 +36,22 @@ export interface ExecutorSpec {
   readonly models: { value: string; label: string; recommended?: boolean }[];
 }
 
-const DEFAULT_ONLY_MODELS = (): { value: string; label: string; recommended?: boolean }[] => [
-  { value: "", label: "Default", recommended: true },
+const DEFAULT_MODEL_OPTION = { value: "", label: "Default", recommended: true } as const;
+
+const modelsFromProviders = (
+  ...providers: readonly CredentialProvider[]
+): { value: string; label: string; recommended?: boolean }[] => [
+  DEFAULT_MODEL_OPTION,
+  ...MODELS.filter((m) => providers.includes(m.provider)).map((m) => ({ value: m.id, label: m.label })),
 ];
+
+const ACP_MODELS = modelsFromProviders("anthropic", "openai", "google");
+
+/**
+ * Safe CLI/ACP model identifier: non-empty IDs must start with an alphanumeric character (blocking flag
+ * injection such as `-m` or `--evil`) and contain no whitespace, control characters, or shell metacharacters.
+ */
+export const HARNESS_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,119}$/;
 
 export const EXECUTOR_SPECS: Record<Executor, ExecutorSpec> = {
   claude_code: {
@@ -46,7 +60,7 @@ export const EXECUTOR_SPECS: Record<Executor, ExecutorSpec> = {
     requiresFeature: null,
     acceptedLogins: ["subscription"],
     models: [
-      { value: "", label: "Default", recommended: true },
+      DEFAULT_MODEL_OPTION,
       { value: "opus", label: "Opus" },
       { value: "sonnet", label: "Sonnet" },
       { value: "haiku", label: "Haiku" },
@@ -57,56 +71,56 @@ export const EXECUTOR_SPECS: Record<Executor, ExecutorSpec> = {
     tool: "codex",
     requiresFeature: null,
     acceptedLogins: ["subscription"],
-    models: DEFAULT_ONLY_MODELS(),
+    models: modelsFromProviders("openai"),
   },
   antigravity: {
     label: "Antigravity",
     tool: "antigravity",
     requiresFeature: ACP_HARNESS_FEATURE,
     acceptedLogins: ["subscription"],
-    models: DEFAULT_ONLY_MODELS(),
+    models: modelsFromProviders("google"),
   },
   acp: {
     label: "ACP Agent",
     tool: "acp",
     requiresFeature: ACP_HARNESS_FEATURE,
     acceptedLogins: ["configured"],
-    models: DEFAULT_ONLY_MODELS(),
+    models: ACP_MODELS,
   },
   opencode: {
     label: "OpenCode",
     tool: "opencode",
     requiresFeature: ACP_HARNESS_FEATURE,
     acceptedLogins: ["subscription"],
-    models: DEFAULT_ONLY_MODELS(),
+    models: ACP_MODELS,
   },
   cursor: {
     label: "Cursor",
     tool: "cursor",
     requiresFeature: ACP_HARNESS_FEATURE,
     acceptedLogins: ["subscription"],
-    models: DEFAULT_ONLY_MODELS(),
+    models: ACP_MODELS,
   },
   cline: {
     label: "Cline",
     tool: "cline",
     requiresFeature: ACP_HARNESS_FEATURE,
     acceptedLogins: ["subscription"],
-    models: DEFAULT_ONLY_MODELS(),
+    models: ACP_MODELS,
   },
   copilot: {
     label: "GitHub Copilot",
     tool: "copilot",
     requiresFeature: ACP_HARNESS_FEATURE,
     acceptedLogins: ["subscription"],
-    models: DEFAULT_ONLY_MODELS(),
+    models: ACP_MODELS,
   },
   hermes: {
     label: "Hermes",
     tool: "hermes",
     requiresFeature: ACP_HARNESS_FEATURE,
     acceptedLogins: ["configured"],
-    models: DEFAULT_ONLY_MODELS(),
+    models: ACP_MODELS,
   },
 };
 
@@ -121,7 +135,8 @@ export const EXECUTOR_MODELS: Record<Executor, { value: string; label: string; r
   ) as Record<Executor, { value: string; label: string; recommended?: boolean }[]>;
 
 export const executorModelOk = (executor: Executor, model: string) =>
-  EXECUTOR_MODELS[executor].some((m) => m.value === model);
+  EXECUTOR_MODELS[executor].some((m) => m.value === model) ||
+  (executor !== "claude_code" && HARNESS_MODEL_ID_RE.test(model));
 
 /** Why this runner doesn't do for the executor (null: it does, it only has to be online). */
 export function executorProblem(

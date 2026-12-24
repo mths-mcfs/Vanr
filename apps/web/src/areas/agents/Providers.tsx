@@ -12,6 +12,7 @@ import {
 import {
   Button,
   Callout,
+  Checkbox,
   Chip,
   ConfirmDialog,
   Dialog,
@@ -47,6 +48,9 @@ type ModelDraft = {
   contextWindow: string;
   inputPrice: string;
   outputPrice: string;
+  vision: boolean;
+  reasoning: boolean;
+  utility: boolean;
 };
 
 const emptyModelDraft = (key: number): ModelDraft => ({
@@ -56,6 +60,9 @@ const emptyModelDraft = (key: number): ModelDraft => ({
   contextWindow: "",
   inputPrice: "",
   outputPrice: "",
+  vision: false,
+  reasoning: false,
+  utility: false,
 });
 
 const draftsFromSpecs = (specs: CustomModelSpec[] | undefined): ModelDraft[] => {
@@ -67,6 +74,9 @@ const draftsFromSpecs = (specs: CustomModelSpec[] | undefined): ModelDraft[] => 
     contextWindow: spec.contextWindow !== undefined ? String(spec.contextWindow) : "",
     inputPrice: spec.inputPricePerMillion !== undefined ? String(spec.inputPricePerMillion) : "",
     outputPrice: spec.outputPricePerMillion !== undefined ? String(spec.outputPricePerMillion) : "",
+    vision: Boolean(spec.vision),
+    reasoning: Boolean(spec.reasoning),
+    utility: Boolean(spec.utility),
   }));
 };
 
@@ -136,6 +146,9 @@ function parseCustomModelDrafts(
       ...(contextWindow !== undefined && { contextWindow }),
       ...(inputPricePerMillion !== undefined && { inputPricePerMillion }),
       ...(outputPricePerMillion !== undefined && { outputPricePerMillion }),
+      ...(row.vision && { vision: true }),
+      ...(row.reasoning && { reasoning: true }),
+      ...(row.utility && { utility: true }),
     });
   }
   return { ok: true, models };
@@ -398,27 +411,33 @@ function CustomModelsEditor({
   disabled,
   error,
   onChange,
+  onTouch,
 }: {
   rows: ModelDraft[];
   disabled: boolean;
   error?: string;
   onChange: (next: ModelDraft[]) => void;
+  onTouch?: () => void;
 }) {
   const t = useMessages("agents");
-  const updateRow = (key: number, patch: Partial<ModelDraft>) =>
+  const updateRow = (key: number, patch: Partial<ModelDraft>) => {
+    onTouch?.();
     onChange(rows.map((row) => (row.key === key ? { ...row, ...patch } : row)));
+  };
   const addRow = () => {
     if (rows.length >= CUSTOM_MODELS_MAX) return;
+    onTouch?.();
     const nextKey = Math.max(0, ...rows.map((row) => row.key)) + 1;
     onChange([...rows, emptyModelDraft(nextKey)]);
   };
   const removeRow = (key: number) => {
     if (rows.length <= 1) return;
+    onTouch?.();
     onChange(rows.filter((row) => row.key !== key));
   };
 
   return (
-    <fieldset className="agent-fieldset provider-models">
+    <fieldset className="agent-fieldset provider-models" onBlur={() => onTouch?.()}>
       <legend className="agent-fieldset__legend">{t("providers.customModels.title")}</legend>
       <p className="agent-section__help">{t("providers.customModels.hint")}</p>
       <ul className="provider-models__list">
@@ -473,6 +492,24 @@ function CustomModelsEditor({
                   onChange={(event) => updateRow(row.key, { outputPrice: event.target.value })}
                 />
               </Field>
+              <Checkbox
+                label={t("providers.customModels.vision")}
+                checked={row.vision}
+                disabled={disabled}
+                onCheckedChange={(checked) => updateRow(row.key, { vision: checked === true })}
+              />
+              <Checkbox
+                label={t("providers.customModels.reasoning")}
+                checked={row.reasoning}
+                disabled={disabled}
+                onCheckedChange={(checked) => updateRow(row.key, { reasoning: checked === true })}
+              />
+              <Checkbox
+                label={t("providers.customModels.utility")}
+                checked={row.utility}
+                disabled={disabled}
+                onCheckedChange={(checked) => updateRow(row.key, { utility: checked === true })}
+              />
             </div>
             {rows.length > 1 && (
               <Button
@@ -534,8 +571,10 @@ function AddProviderDialog({
   const [baseUrl, setBaseUrl] = useState("");
   const [models, setModels] = useState<ModelDraft[]>(() => [emptyModelDraft(1)]);
   const [touched, setTouched] = useState(false);
+  const [modelsTouched, setModelsTouched] = useState(false);
 
   const create = useApiMutation("createCredential", {
+    gcTime: 0,
     invalidates: refetchAll,
     onSuccess: (created) => {
       outcome.done(t("providers.added", { label: created.label }));
@@ -560,6 +599,7 @@ function AddProviderDialog({
   const submit = (event: FormEvent) => {
     event.preventDefault();
     setTouched(true);
+    setModelsTouched(true);
     if (!ready) return;
     if (isCustom && parsedModels?.ok) {
       create.mutate({
@@ -675,13 +715,17 @@ function AddProviderDialog({
                   spellCheck={false}
                   disabled={create.isPending}
                   onChange={(event) => setBaseUrl(event.target.value)}
+                  onBlur={() => setTouched(true)}
                 />
               </Field>
               <CustomModelsEditor
                 rows={models}
                 disabled={create.isPending}
-                {...(touched && parsedModels !== null && !parsedModels.ok && { error: parsedModels.error })}
+                {...(modelsTouched &&
+                  parsedModels !== null &&
+                  !parsedModels.ok && { error: parsedModels.error })}
                 onChange={setModels}
+                onTouch={() => setModelsTouched(true)}
               />
             </>
           )}
@@ -713,8 +757,10 @@ function RotateCredentialDialog({
   const [baseUrl, setBaseUrl] = useState(credential.baseUrl ?? "");
   const [models, setModels] = useState<ModelDraft[]>(() => draftsFromSpecs(credential.customModels));
   const [touched, setTouched] = useState(false);
+  const [modelsTouched, setModelsTouched] = useState(false);
 
   const rotate = useApiMutation("rotateCredential", {
+    gcTime: 0,
     invalidates: refetchAll,
     onSuccess: (updated) => {
       outcome.done(t("providers.rotated", { label: updated.label }));
@@ -736,6 +782,7 @@ function RotateCredentialDialog({
   const submit = (event: FormEvent) => {
     event.preventDefault();
     setTouched(true);
+    setModelsTouched(true);
     if (!ready) return;
     if (isCustom && parsedModels?.ok) {
       rotate.mutate({
@@ -818,13 +865,17 @@ function RotateCredentialDialog({
                   spellCheck={false}
                   disabled={rotate.isPending}
                   onChange={(event) => setBaseUrl(event.target.value)}
+                  onBlur={() => setTouched(true)}
                 />
               </Field>
               <CustomModelsEditor
                 rows={models}
                 disabled={rotate.isPending}
-                {...(touched && parsedModels !== null && !parsedModels.ok && { error: parsedModels.error })}
+                {...(modelsTouched &&
+                  parsedModels !== null &&
+                  !parsedModels.ok && { error: parsedModels.error })}
                 onChange={setModels}
+                onTouch={() => setModelsTouched(true)}
               />
             </>
           )}
