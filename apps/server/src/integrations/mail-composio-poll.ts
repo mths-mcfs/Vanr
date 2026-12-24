@@ -117,6 +117,7 @@ async function pollGmailFolder(
   const hasActiveGmailEnum = Boolean(
     cursor?.historyStartId ||
       cursor?.historyPendingTargetId ||
+      cursor?.historyDrainOnly ||
       cursor?.listPageToken ||
       cursor?.listMaxHistoryId ||
       cursor?.listPendingTargetId ||
@@ -133,6 +134,7 @@ async function pollGmailFolder(
   let historyPageOffset = cursor?.historyPageOffset ?? 0;
   let historyTargetId: string | null = cursor?.historyTargetId ?? null;
   let historyPendingTargetId: string | null = cursor?.historyPendingTargetId ?? null;
+  let historyDrainOnly = Boolean(cursor?.historyDrainOnly && prevPending.length > 0);
   let listPageToken: string | null = cursor?.listPageToken ?? null;
   let listPageOffset = cursor?.listPageOffset ?? 0;
   let listMaxHistoryId: string | null = cursor?.listMaxHistoryId ?? null;
@@ -143,15 +145,15 @@ async function pollGmailFolder(
       listPageOffset > 0 ||
       listMaxHistoryId ||
       listPendingTargetId ||
-      (!cursor?.historyId && !historyStartId && !historyPendingTargetId),
+      (!cursor?.historyId && !historyStartId && !historyPendingTargetId && !historyDrainOnly),
   );
   let historyId: string | null = inFallbackList ? null : (cursor?.historyId ?? null);
   let usedHistory = !inFallbackList;
-  const shouldFetch = prevPending.length < maxItems && !historyPendingTargetId && !listPendingTargetId;
+  const shouldFetch =
+    prevPending.length < maxItems && !historyPendingTargetId && !listPendingTargetId && !historyDrainOnly;
   if (shouldFetch) {
     const startId = !inFallbackList ? (cursor?.historyStartId ?? cursor?.historyId ?? null) : null;
     if (startId) {
-      const beforeHistoryLen = ids.length;
       try {
         let pageToken: string | undefined = cursor?.historyStartId
           ? (cursor.historyPageToken ?? undefined)
@@ -213,9 +215,6 @@ async function pollGmailFolder(
         }
       } catch (err) {
         if (!(err instanceof HttpError && err.status === 404 && err.code === "mail.not_found")) throw err;
-        for (const rolled of ids.splice(beforeHistoryLen)) seenIds.delete(rolled);
-        usedHistory = false;
-        inFallbackList = true;
         historyId = null;
         historyStartId = null;
         historyPageToken = null;
@@ -226,7 +225,17 @@ async function pollGmailFolder(
         listPageOffset = 0;
         listMaxHistoryId = null;
         listPendingTargetId = null;
-        prevRecentDelivered = [];
+        if (ids.length > 0) {
+          // Drain already-collected history IDs under history rules before entering fallback messages.list.
+          usedHistory = true;
+          inFallbackList = false;
+          historyDrainOnly = true;
+        } else {
+          usedHistory = false;
+          inFallbackList = true;
+          historyDrainOnly = false;
+          prevRecentDelivered = [];
+        }
       }
     }
     if (!usedHistory) {
@@ -308,9 +317,10 @@ async function pollGmailFolder(
     historyStartId || historyPageToken || historyPageOffset > 0 || listPageToken || listPageOffset > 0,
   );
   const hasPendingWork = overflowIds.length > 0 || failedIds.length > 0;
+  const outHistoryDrainOnly = historyDrainOnly && (hasPendingWork || items.length > 0);
   let outSnapshotWatermarkMs: number | null = null;
   let outSnapshotSeenAtWatermark: string[] = [];
-  if (!hasRemainingPagination && !hasPendingWork) {
+  if (!hasRemainingPagination && !hasPendingWork && !outHistoryDrainOnly) {
     if (historyPendingTargetId) {
       historyId = historyPendingTargetId;
       historyPendingTargetId = null;
@@ -326,7 +336,7 @@ async function pollGmailFolder(
   sortSummaries(items);
   const outRecentDeliveredIds = inFallbackList
     ? [...new Set([...prevRecentDelivered, ...items.map((m) => m.id)])].slice(0, MAX_RECENT_DELIVERED)
-    : hasRemainingPagination || hasPendingWork
+    : hasRemainingPagination || hasPendingWork || outHistoryDrainOnly
       ? prevRecentDelivered
       : [];
   return {
@@ -342,6 +352,7 @@ async function pollGmailFolder(
     historyPageOffset,
     historyTargetId,
     historyPendingTargetId,
+    historyDrainOnly: outHistoryDrainOnly,
     listPageToken,
     listPageOffset,
     listMaxHistoryId,

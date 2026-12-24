@@ -2446,6 +2446,7 @@ describe("Composio mail runtime", () => {
         historyPageOffset: 0,
         historyTargetId: null,
         historyPendingTargetId: null,
+        historyDrainOnly: false,
         listPageToken: null,
         listPageOffset: 0,
         listMaxHistoryId: null,
@@ -5030,6 +5031,343 @@ describe("Composio mail runtime", () => {
       );
       expect(finalCur.historyId).toBe("101");
       expect(finalCur.recentDeliveredIds).toBeUndefined();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R8 B1a: expired history pageToken 404 while draining pendingIds keeps history mode and delivers older mail before fallback",
+    async () => {
+      const t = await team();
+      const baseMs = Date.parse("2026-11-15T10:00:00Z");
+      const gmailAddr = `r8b1a-${++n}@gmail.com`;
+      const gmailAcct = await accountOf(t.workspaceId, t.admin.user.id, gmailAddr, "gmail");
+      const msgs = [1, 2].map((idx) => ({
+        id: `r8a_m${idx}`,
+        ts: baseMs - (5 - idx) * 1000,
+      }));
+      const byId = new Map(msgs.map((m) => [m.id, m]));
+      let listCalls = 0;
+      let profileCalls = 0;
+      let p2Hits = 0;
+      const fetchFn = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
+          const url = new URL(callBody.endpoint ?? "");
+          if (url.pathname.endsWith("/profile")) {
+            profileCalls++;
+            return Response.json({ status: 200, data: { emailAddress: gmailAddr, historyId: "200" } });
+          }
+          if (url.pathname.endsWith("/messages")) {
+            listCalls++;
+            return Response.json({ status: 200, data: { messages: [] } });
+          }
+          if (url.pathname.endsWith("/history")) {
+            if (url.searchParams.get("pageToken") === "p2") {
+              p2Hits++;
+              return Response.json({ status: 404, data: { error: { code: 404 } } });
+            }
+            return Response.json({
+              status: 200,
+              data: {
+                historyId: "105",
+                history: [{ messagesAdded: msgs.map((m) => ({ message: { id: m.id } })) }],
+                nextPageToken: "p2",
+              },
+            });
+          }
+          const id = url.pathname.split("/").at(-1) ?? "";
+          const m = byId.get(id);
+          if (!m) return Response.json({ status: 404, data: {} });
+          return Response.json({
+            status: 200,
+            data: {
+              id: m.id,
+              labelIds: ["INBOX"],
+              historyId: "105",
+              internalDate: String(m.ts),
+              payload: {
+                headers: [
+                  { name: "From", value: "a@b.test" },
+                  { name: "Subject", value: m.id },
+                  { name: "Date", value: new Date(m.ts).toUTCString() },
+                ],
+              },
+            },
+          });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      const deps = { ...server.deps, fetchExternal: fetchFn } as AppDeps;
+      const startCur = {
+        accountId: gmailAcct.id,
+        folder: "INBOX",
+        uidValidity: null,
+        lastUid: baseMs,
+        watermarkMs: baseMs,
+        seenAtWatermark: [] as string[],
+        historyId: "100",
+      };
+
+      // Poll 1: history.list returns [m1, m2] older than watermark + p2; simulate interruption after saving m1.
+      const b1 = await pollComposioFolder(deps, gmailAcct, "INBOX", startCur, { maxItems: 2 });
+      expect(b1.items.map((m) => m.id)).toEqual(["r8a_m1", "r8a_m2"]);
+      expect(b1.historyPageToken).toBe("p2");
+      const curAfterM1 = advanceComposioCursor(
+        startCur,
+        gmailAcct.id,
+        "INBOX",
+        { id: "r8a_m1", timestampMs: msgs[0]!.ts },
+        planComposioContinuation(startCur, b1).metaFor({
+          hasPendingFailures: false,
+          hasPendingCarry: true,
+          isFinalStep: false,
+          pendingIds: ["r8a_m2"],
+        }),
+      );
+      expect(curAfterM1).toMatchObject({
+        pendingIds: ["r8a_m2"],
+        historyStartId: "100",
+        historyPageToken: "p2",
+      });
+
+      // Poll 2: p2 returns provider 404 while draining m2; must NOT fall back on this poll and MUST deliver m2.
+      const b2 = await pollComposioFolder(deps, gmailAcct, "INBOX", curAfterM1, { maxItems: 2 });
+      expect(p2Hits).toBe(1);
+      expect(listCalls).toBe(0);
+      expect(profileCalls).toBe(0);
+      expect(b2.gmailMode).toBe("history");
+      expect(b2.items.map((m) => m.id)).toEqual(["r8a_m2"]);
+      expect(b2.historyId).toBeNull();
+      expect(b2.historyStartId).toBeNull();
+      expect(b2.historyPageToken).toBeNull();
+      expect(b2.historyDrainOnly).toBe(true);
+
+      const rawCurAfterM2 = advanceComposioCursor(
+        curAfterM1,
+        gmailAcct.id,
+        "INBOX",
+        { id: "r8a_m2", timestampMs: msgs[1]!.ts },
+        planComposioContinuation(curAfterM1, b2).metaFor({
+          hasPendingFailures: false,
+          hasPendingCarry: false,
+          isFinalStep: true,
+          pendingIds: [],
+        }),
+      );
+      const curAfterM2 = parseComposioCursor(
+        rawCurAfterM2 as unknown as Record<string, unknown>,
+        gmailAcct.id,
+        "INBOX",
+      );
+      expect(curAfterM2?.historyId).toBeNull();
+      expect(curAfterM2?.pendingIds ?? []).toEqual([]);
+      expect(curAfterM2?.historyDrainOnly).toBeUndefined();
+
+      // Poll 3: with pendingIds empty, enters clean fallback messages.list and commits new historyId 200.
+      if (!curAfterM2) throw new Error("cursor missing");
+      const b3 = await pollComposioFolder(deps, gmailAcct, "INBOX", curAfterM2, { maxItems: 2 });
+      expect(b3.gmailMode).toBe("list");
+      expect(profileCalls).toBe(1);
+      expect(listCalls).toBe(1);
+      expect(b3.items).toEqual([]);
+      expect(b3.historyId).toBe("200");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R8 B1b: page 2 404 after page 1 plus transient 503 on metadata or full read preserves historyDrainOnly until m2 delivers",
+    async () => {
+      configureDeskLimitsForTest({ mailMaxPerPoll: 5, mailPollMs: 60_000 });
+      const t = await team();
+      const baseMs = Date.parse("2026-11-15T10:00:00Z");
+      const gmailAddr = `r8b1b-${++n}@gmail.com`;
+      const gmailAcct = await accountOf(t.workspaceId, t.admin.user.id, gmailAddr, "gmail");
+      const msgs = [1, 2].map((idx) => ({
+        id: `r8b_m${idx}`,
+        threadId: `th_r8b_${idx}`,
+        ts: baseMs - (5 - idx) * 1000,
+        raw: rawFrom({
+          from: "Joao <joao@client.test>",
+          to: gmailAddr,
+          subject: `R8B ${idx}`,
+          text: `Body ${idx}`,
+          messageId: `<r8b_m${idx}@client.test>`,
+          auth: "mx.google.com; dmarc=pass header.from=client.test; dkim=pass header.d=client.test",
+        }),
+      }));
+      const byId = new Map(msgs.map((m) => [m.id, m]));
+      let failM2MetaOnce = true;
+      let failM2FullOnce = false;
+      let historyCalls = 0;
+      let listCalls = 0;
+      let profileCalls = 0;
+      const fetchFn = Object.assign(
+        async (_input: string | URL | Request, init?: RequestInit) => {
+          const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
+          const url = new URL(callBody.endpoint ?? "");
+          if (url.pathname.endsWith("/profile")) {
+            profileCalls++;
+            return Response.json({ status: 200, data: { emailAddress: gmailAddr, historyId: "200" } });
+          }
+          if (url.pathname.endsWith("/messages")) {
+            listCalls++;
+            return Response.json({ status: 200, data: { messages: [] } });
+          }
+          if (url.pathname.endsWith("/history")) {
+            historyCalls++;
+            if (url.searchParams.get("pageToken") === "p2") {
+              return Response.json({ status: 404, data: { error: { code: 404 } } });
+            }
+            return Response.json({
+              status: 200,
+              data: {
+                historyId: "105",
+                history: [{ messagesAdded: msgs.map((m) => ({ message: { id: m.id } })) }],
+                nextPageToken: "p2",
+              },
+            });
+          }
+          const id = url.pathname.split("/").at(-1) ?? "";
+          const m = byId.get(id);
+          if (!m) return Response.json({ status: 404, data: {} });
+          if (url.searchParams.get("format") === "metadata") {
+            if (id === "r8b_m2" && failM2MetaOnce) {
+              failM2MetaOnce = false;
+              return Response.json({ status: 503, data: { error: { code: 503 } } });
+            }
+            return Response.json({
+              status: 200,
+              data: {
+                id: m.id,
+                labelIds: ["INBOX"],
+                historyId: "105",
+                internalDate: String(m.ts),
+                payload: {
+                  headers: [
+                    { name: "From", value: "joao@client.test" },
+                    { name: "Subject", value: m.id },
+                    { name: "Date", value: new Date(m.ts).toUTCString() },
+                  ],
+                },
+              },
+            });
+          }
+          if (id === "r8b_m2" && failM2FullOnce) {
+            failM2FullOnce = false;
+            return Response.json({ status: 503, data: { error: { code: 503 } } });
+          }
+          return Response.json({
+            status: 200,
+            data: {
+              id: m.id,
+              threadId: m.threadId,
+              labelIds: ["INBOX"],
+              internalDate: String(m.ts),
+              raw: Buffer.from(m.raw).toString("base64url"),
+            },
+          });
+        },
+        { preconnect: () => {} },
+      ) as typeof fetch;
+      const deps = { ...server.deps, fetchExternal: fetchFn } as AppDeps;
+      const deskSector = await seedDeskSector(server, t.workspaceId);
+      const bridgeRes = await call(t.admin, "POST", `${ws(t.workspaceId)}/desk/bridges`, {
+        platform: "email",
+        provider: "email_imap",
+        label: "R8B1bDesk",
+        mailConnectionId: gmailAcct.id,
+        sectorId: deskSector,
+        autoReplyEnabled: false,
+        allowlist: ["joao@client.test"],
+        deskConfig: { debounceMs: 0 },
+      });
+      const bridgeId: string = bridgeRes.body.bridge.id;
+      const resetBridge = () =>
+        server.deps.db
+          .update(schema.externalBridges)
+          .set({
+            mailCursorJson: {
+              accountId: gmailAcct.id,
+              folder: "INBOX",
+              uidValidity: null,
+              lastUid: baseMs,
+              watermarkMs: baseMs,
+              seenAtWatermark: [] as string[],
+              historyId: "100",
+            },
+          })
+          .where(eq(schema.externalBridges.id, bridgeId));
+      const readCur = async () => {
+        const [b] = await server.deps.db
+          .select()
+          .from(schema.externalBridges)
+          .where(eq(schema.externalBridges.id, bridgeId));
+        return b?.mailCursorJson as Record<string, unknown> | null;
+      };
+
+      // Sub-case 1: metadata 503 on m2 right after page 2 404.
+      await resetBridge();
+      expect(await pollDeskEmailBridges(deps, { force: true })).toBe(1);
+      expect(historyCalls).toBe(2);
+      expect(listCalls).toBe(0);
+      expect(profileCalls).toBe(0);
+      expect(await readCur()).toMatchObject({
+        historyId: null,
+        historyStartId: null,
+        historyPageToken: null,
+        historyDrainOnly: true,
+        pendingIds: ["r8b_m2"],
+      });
+
+      // Poll 2: drains m2 strictly under historyDrainOnly without touching history.list or messages.list.
+      expect(await pollDeskEmailBridges(deps, { force: true })).toBe(1);
+      expect(historyCalls).toBe(2);
+      expect(listCalls).toBe(0);
+      const afterMetaDrain = await readCur();
+      expect(afterMetaDrain?.historyId).toBeNull();
+      expect(afterMetaDrain?.historyDrainOnly).toBeUndefined();
+      expect(afterMetaDrain?.pendingIds ?? []).toEqual([]);
+
+      // Poll 3: enters fallback cleanly and commits new historyId 200.
+      expect(await pollDeskEmailBridges(deps, { force: true })).toBe(0);
+      expect(profileCalls).toBe(1);
+      expect(listCalls).toBe(1);
+      expect(await readCur()).toMatchObject({ historyId: "200" });
+
+      // Sub-case 2: full readMessage 503 on m2 right after page 2 404 (metadata succeeded for both).
+      await server.deps.db
+        .delete(schema.externalMessages)
+        .where(eq(schema.externalMessages.bridgeId, bridgeId));
+      await resetBridge();
+      failM2MetaOnce = false;
+      failM2FullOnce = true;
+      historyCalls = 0;
+      listCalls = 0;
+      profileCalls = 0;
+      expect(await pollDeskEmailBridges(deps, { force: true })).toBe(1);
+      expect(listCalls).toBe(0);
+      expect(await readCur()).toMatchObject({
+        historyId: null,
+        historyDrainOnly: true,
+        pendingIds: ["r8b_m2"],
+      });
+      expect(await pollDeskEmailBridges(deps, { force: true })).toBe(1);
+      expect(historyCalls).toBe(2);
+      expect(listCalls).toBe(0);
+      expect((await readCur())?.historyDrainOnly).toBeUndefined();
+      expect(await pollDeskEmailBridges(deps, { force: true })).toBe(0);
+      expect(profileCalls).toBe(1);
+      expect(listCalls).toBe(1);
+      expect(await readCur()).toMatchObject({ historyId: "200" });
+      const delivered = await server.deps.db
+        .select()
+        .from(schema.externalMessages)
+        .where(eq(schema.externalMessages.bridgeId, bridgeId));
+      expect(delivered.map((m) => m.externalMessageId).sort()).toEqual(
+        msgs.map((m) => `email:${gmailAcct.id}:-:${m.id}`),
+      );
     },
     SERVER_TEST_MS,
   );

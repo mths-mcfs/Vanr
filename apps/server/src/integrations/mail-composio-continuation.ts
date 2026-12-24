@@ -8,6 +8,7 @@ export const EMPTY_BATCH_FIELDS = {
   historyPageOffset: 0,
   historyTargetId: null,
   historyPendingTargetId: null,
+  historyDrainOnly: false,
   listPageToken: null,
   listPageOffset: 0,
   listMaxHistoryId: null,
@@ -34,6 +35,7 @@ const holdOf = (existing: ComposioCursor | null): ComposioCursorMeta =>
         historyPageOffset: existing.historyPageOffset ?? 0,
         historyTargetId: existing.historyTargetId ?? null,
         historyPendingTargetId: existing.historyPendingTargetId ?? null,
+        historyDrainOnly: Boolean(existing.historyDrainOnly),
         listPageToken: existing.listPageToken ?? null,
         listPageOffset: existing.listPageOffset ?? 0,
         listMaxHistoryId: existing.listMaxHistoryId ?? null,
@@ -135,6 +137,14 @@ function planPartialContinuation(
     snapshotSeenAtWatermark: snap.seen,
     recentDeliveredIds,
   };
+  if (batchResult.historyDrainOnly) {
+    return {
+      ...EMPTY_BATCH_FIELDS,
+      historyId: null,
+      historyDrainOnly: true,
+      ...gmailSnap,
+    };
+  }
   if (batchResult.listPendingTargetId) {
     return {
       ...EMPTY_BATCH_FIELDS,
@@ -189,7 +199,12 @@ function planPartialContinuation(
       ...gmailSnap,
     };
   }
-  return { ...holdContinuation, historyId: existing?.historyId ?? null, ...gmailSnap };
+  return {
+    ...holdContinuation,
+    historyId: existing?.historyId ?? null,
+    historyDrainOnly: false,
+    ...gmailSnap,
+  };
 }
 
 export interface ComposioContinuationPlan {
@@ -233,7 +248,17 @@ export function planComposioContinuation(
     ...batchMeta
   } = batchResult;
   const partialContinuation = planPartialContinuation(existing, batchResult, holdContinuation);
-  const continuationMeta: ComposioCursorMeta = hasFailures ? partialContinuation : batchMeta;
+  const continuationMeta: ComposioCursorMeta = hasFailures
+    ? partialContinuation
+    : batchResult.historyDrainOnly
+      ? {
+          ...batchMeta,
+          historyDrainOnly: false,
+          snapshotWatermarkMs: null,
+          snapshotSeenAtWatermark: [],
+          recentDeliveredIds: [],
+        }
+      : batchMeta;
   return {
     hasFailures,
     baselineMeta,

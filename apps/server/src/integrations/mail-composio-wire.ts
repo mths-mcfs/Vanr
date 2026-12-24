@@ -35,6 +35,7 @@ export interface ComposioCursor {
   historyPageOffset?: number;
   historyTargetId?: string | null;
   historyPendingTargetId?: string | null;
+  historyDrainOnly?: boolean;
   listPageToken?: string | null;
   listPageOffset?: number;
   listMaxHistoryId?: string | null;
@@ -73,6 +74,7 @@ export interface ComposioPollBatch {
   historyPageOffset: number;
   historyTargetId: string | null;
   historyPendingTargetId: string | null;
+  historyDrainOnly: boolean;
   listPageToken: string | null;
   listPageOffset: number;
   listMaxHistoryId: string | null;
@@ -173,6 +175,7 @@ export function parseComposioCursor(
     ...(historyPageOffset > 0 ? { historyPageOffset } : {}),
     historyTargetId: optStr(raw.historyTargetId),
     historyPendingTargetId: optStr(raw.historyPendingTargetId),
+    ...(raw.historyDrainOnly === true ? { historyDrainOnly: true } : {}),
     listPageToken: optStr(raw.listPageToken),
     ...(listPageOffset > 0 ? { listPageOffset } : {}),
     listMaxHistoryId: optStr(raw.listMaxHistoryId),
@@ -197,6 +200,7 @@ export interface ComposioCursorMeta {
   historyPageOffset?: number;
   historyTargetId?: string | null;
   historyPendingTargetId?: string | null;
+  historyDrainOnly?: boolean;
   listPageToken?: string | null;
   listPageOffset?: number;
   listMaxHistoryId?: string | null;
@@ -238,6 +242,10 @@ export function advanceComposioCursor(
   const ignoredIds =
     meta && Object.hasOwn(meta, "ignoredIds") ? optIdList(meta.ignoredIds) : (prev?.ignoredIds ?? []);
   const historyPageOffset = pickInt("historyPageOffset", prev?.historyPageOffset);
+  const historyDrainOnly =
+    meta && Object.hasOwn(meta, "historyDrainOnly")
+      ? meta.historyDrainOnly === true
+      : prev?.historyDrainOnly === true;
   const listPageOffset = pickInt("listPageOffset", prev?.listPageOffset);
   const deltaPageOffset = pickInt("deltaPageOffset", prev?.deltaPageOffset);
   const snapshotWatermarkMs =
@@ -269,6 +277,7 @@ export function advanceComposioCursor(
     ...(historyPageOffset > 0 ? { historyPageOffset } : {}),
     historyTargetId: pick("historyTargetId", prev?.historyTargetId),
     historyPendingTargetId: pick("historyPendingTargetId", prev?.historyPendingTargetId),
+    ...(historyDrainOnly ? { historyDrainOnly: true } : {}),
     listPageToken: pick("listPageToken", prev?.listPageToken),
     ...(listPageOffset > 0 ? { listPageOffset } : {}),
     listMaxHistoryId: pick("listMaxHistoryId", prev?.listMaxHistoryId),
