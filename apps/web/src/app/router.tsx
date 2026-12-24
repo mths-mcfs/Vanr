@@ -89,7 +89,6 @@ export function createAppRouter(
   layouts: () => Promise<{
     Root: ComponentType;
     Frame: ComponentType;
-    Reserved: ComponentType<{ id: RouteId }>;
     RouteFailed: ComponentType<{ error: unknown; reset: () => void }>;
     NotFound: ComponentType;
     Pending: ComponentType;
@@ -100,12 +99,12 @@ export function createAppRouter(
   const failed = lazyRouteComponent(async () => ({ default: (await layouts()).RouteFailed }));
   const screen = (id: RouteId) =>
     lazyRouteComponent(async () => {
-      const [built, { Reserved }] = await Promise.all([
+      const [built] = await Promise.all([
         loadScreen(id),
-        layouts(),
         preloadCatalogs(namespacesOf(id), deps.language.current),
       ]);
-      return { default: built ?? (() => <Reserved id={id} />) };
+      if (!built) throw new Error(`No screen built for route ${id}`);
+      return { default: built };
     });
 
   const root = createRootRoute({

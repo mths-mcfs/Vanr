@@ -9,13 +9,13 @@ import { newId } from "@vanr/engine/ids";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import { emptyUsage, ModelError, type ModelRequest } from "@vanr/engine/models/types";
 import { and, eq } from "drizzle-orm";
+import { textProvider } from "../test/debate-benchmark";
 import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "../test/harness";
 import { wrapQuery } from "../test/lock-double";
 import { swapPrincipal } from "../test/principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
 import type { AgentRow } from "./agents";
 import type { AppDeps } from "./context";
-import { textProvider } from "./debate-benchmark";
 import {
   agentCanSeeDebate,
   answerRound,

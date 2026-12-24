@@ -682,7 +682,7 @@ function messageChunks(
         ? `/workspace/${m.workspaceId}/threads/${m.threadId}`
         : `/workspace/${m.workspaceId}/c/${ch.id}`,
       authorId: actorKey({ type: m.authorKind, id: m.authorId }),
-      updatedAt: created,
+      updatedAt: m.editedAt ? m.editedAt.toISOString() : created,
       createdAt: created,
       facets: { has, is, mentions: unique(mentions) },
       ...(typeof meta.untrusted === "string" && meta.untrusted ? { untrusted: meta.untrusted } : {}),
@@ -1066,9 +1066,25 @@ export async function unindex(tx: Db, deps: Pick<AppDeps, "search">, ref: Source
   await deps.search.withDb(tx).remove(ref);
 }
 
+async function reindexStale(
+  deps: Pick<AppDeps, "db" | "search">,
+  kind: IndexedKind,
+  candidates: readonly { id: string; chunks: ChunkInput[] }[],
+): Promise<number> {
+  let stale: string[];
+  try {
+    stale = await deps.search.staleSources(kind, candidates);
+  } catch {
+    stale = candidates.map((c) => c.id);
+  }
+  if (!stale.length) return 0;
+  await reindexMany(deps, kind, stale);
+  return stale.length;
+}
+
 /**
- * Replays live files, including stale chunks left by failed version or extraction indexing, and recovers
- * missing base rows.
+ * Replays live files and wiki pages, including stale chunks left by failed indexing, recovers missing
+ * base rows, and retries failed message edits.
  */
 export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch = 500): Promise<number> {
   // Reconcile stored vectors first so pre-upgrade untagged Voyage rows are tagged in-place before
@@ -1085,23 +1101,55 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
       .orderBy(files.id)
       .limit(batch);
     if (!rows.length) break;
-    const candidates = rows.map(({ file, version, projectVisibility }) => ({
-      id: file.id,
-      chunks: fileChunks(file, version, projectVisibility),
-    }));
-    let stale: string[];
-    try {
-      stale = await deps.search.staleSources("file", candidates);
-    } catch {
-      stale = candidates.map((c) => c.id);
-    }
-    if (stale.length) {
-      await reindexMany(deps, "file", stale);
-      n += stale.length;
-    }
+    n += await reindexStale(
+      deps,
+      "file",
+      rows.map(({ file, version, projectVisibility }) => ({
+        id: file.id,
+        chunks: fileChunks(file, version, projectVisibility),
+      })),
+    );
     const last = rows.at(-1);
     if (last) after = last.file.id;
     if (rows.length < batch) break;
+  }
+  let wikiAfter = "";
+  for (;;) {
+    const rows = await deps.db
+      .select()
+      .from(knowledgePages)
+      .where(and(isNull(knowledgePages.deletedAt), sql`${knowledgePages.id} > ${wikiAfter}`))
+      .orderBy(asc(knowledgePages.id))
+      .limit(batch);
+    if (!rows.length) break;
+    n += await reindexStale(
+      deps,
+      "wiki",
+      rows.map((page) => ({ id: page.id, chunks: wikiPageChunks(page) })),
+    );
+    const last = rows.at(-1);
+    if (last) wikiAfter = last.id;
+    if (rows.length < batch) break;
+  }
+  let trashedWikiAfter = "";
+  for (;;) {
+    const ids = rowsOf(
+      await deps.db.execute(sql`
+        select p.id from ${knowledgePages} p
+        where p.id > ${trashedWikiAfter}
+          and p.deleted_at is not null
+          and exists (
+            select 1 from ${searchChunks} c
+            where c.source_kind = 'wiki' and c.source_id = p.id
+          )
+        order by p.id
+        limit ${batch}`),
+    ).map((r) => String(r.id));
+    if (!ids.length) break;
+    await reindexMany(deps, "wiki", ids);
+    trashedWikiAfter = ids.at(-1) ?? trashedWikiAfter;
+    n += ids.length;
+    if (ids.length < batch) break;
   }
   let rowAfter = "";
   for (;;) {
@@ -1178,6 +1226,30 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
     if (!ids.length) break;
     await reindexMany(deps, "message", ids);
     msgAfter = ids.at(-1) ?? msgAfter;
+    n += ids.length;
+    if (ids.length < batch) break;
+  }
+  // Retry failed reindexes after message edits: stored chunks still point at an older edit.
+  let editedMsgAfter = "";
+  for (;;) {
+    const ids = rowsOf(
+      await deps.db.execute(sql`
+        select m.id from ${messages} m
+        where m.id > ${editedMsgAfter}
+          and m.edited_at is not null
+          and m.deleted_at is null
+          and (m.meta->'retracted' is null or m.meta->'retracted' = 'false'::jsonb or m.meta->'retracted' = 'null'::jsonb)
+          and exists (
+            select 1 from ${searchChunks} c
+            where c.source_kind = 'message' and c.source_id = m.id
+              and c.updated_at is distinct from coalesce(m.edited_at, m.created_at)
+          )
+        order by m.id
+        limit ${batch}`),
+    ).map((r) => String(r.id));
+    if (!ids.length) break;
+    await reindexMany(deps, "message", ids);
+    editedMsgAfter = ids.at(-1) ?? editedMsgAfter;
     n += ids.length;
     if (ids.length < batch) break;
   }

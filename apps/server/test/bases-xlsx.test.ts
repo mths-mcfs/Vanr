@@ -13,6 +13,7 @@ import {
   exportBaseName,
   exportCsv,
   exportXlsx,
+  importXlsx,
   numFmtHasTime,
   parseXlsxBuffer,
   parseXlsxGrid,
@@ -1373,3 +1374,46 @@ describe("bases XLSX export and import", () => {
     SERVER_TEST_MS,
   );
 });
+
+test(
+  "XLSX import reports skipped cell row, column and reason while preserving skipped count",
+  async () => {
+    const ana = await signedIn(server, "Ana", email("diag"));
+    const { workspaceId } = await seedWorkspace(server, ana, "XLSX diagnostics");
+    const api = basesApi(ana.browser);
+    const base = await api.create(workspaceId, { title: "XLSX diagnostics" });
+    const table = base.tables[0];
+    if (!table) throw new Error("no table");
+    const saved = await api.saveSchema(workspaceId, base.id, table.id, {
+      parentVersion: table.schemaVersion,
+      defs: [...table.defs, { id: "amount", name: "Amount", type: "number" }],
+    });
+    const [tableRow] = await server.deps.db
+      .select()
+      .from(schema.dbTables)
+      .where(eq(schema.dbTables.id, saved.id));
+    if (!tableRow) throw new Error("no table row");
+    const bytes = await makeWorkbookBytes([
+      ["Name", "Amount"],
+      ["Good", 2],
+      ["Bad", "nope"],
+      ["Also", 3],
+      ["Worse", "?"],
+    ]);
+    const out = await importXlsx(server.deps, tableRow, bytes, { type: "person", id: ana.user.id });
+    expect(out.skipped).toBe(2);
+    expect(out.skippedCells).toEqual([
+      { row: 3, column: "Amount", reason: "invalid" },
+      { row: 5, column: "Amount", reason: "invalid" },
+    ]);
+    const many = await makeWorkbookBytes([
+      ["Name", "Amount"],
+      ...Array.from({ length: 60 }, (_, i) => [`Row ${i}`, "bad"]),
+    ]);
+    const capped = await importXlsx(server.deps, tableRow, many, { type: "person", id: ana.user.id });
+    expect(capped.skipped).toBe(60);
+    expect(capped.skippedCells).toHaveLength(50);
+    expect(capped.skippedCells?.at(-1)).toEqual({ row: 51, column: "Amount", reason: "invalid" });
+  },
+  SERVER_TEST_MS,
+);

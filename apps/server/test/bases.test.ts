@@ -13,6 +13,7 @@ import { newId } from "@vanr/engine/ids";
 import type { Props } from "@vanr/engine/props";
 import { and, eq, sql } from "drizzle-orm";
 import { MAX_ROWS, type TableRow } from "../src/bases/core";
+import { importCsv } from "../src/bases/io";
 import { queryRows } from "../src/bases/query";
 import { BASE_UNDOERS } from "../src/bases/undo";
 import {
@@ -1573,6 +1574,49 @@ describe("bases: adversarial review (each reproduced attack becomes a test)", ()
       expect(options.map((o) => o.name)).toEqual(["Alpha", "Beta, gamma"]);
       const [row] = (await ana.api.query(workspaceId, fresh.id, ft.id)).rows;
       expect(row?.props.tags).toEqual(options.map((o) => o.id));
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "CSV import reports skipped cell row, column and reason while preserving skipped count",
+    async () => {
+      const { workspaceId, ana } = await team();
+      const base = await ana.api.create(workspaceId, { title: "CSV diagnostics" });
+      const table = base.tables[0];
+      if (!table) throw new Error("no table");
+      const saved = await ana.api.saveSchema(workspaceId, base.id, table.id, {
+        parentVersion: table.schemaVersion,
+        defs: [...table.defs, { id: "amount", name: "Amount", type: "number" }],
+      });
+      const [tableRow] = await server.deps.db
+        .select()
+        .from(schema.dbTables)
+        .where(eq(schema.dbTables.id, saved.id));
+      if (!tableRow) throw new Error("no table row");
+      const actor = { type: "person" as const, id: ana.user.id };
+      const clean = await importCsv(server.deps, tableRow, "Name,Amount\nGood,2\n", actor);
+      expect(clean.skipped).toBe(0);
+      expect(clean.skippedCells).toBeUndefined();
+
+      const diagnostics = await importCsv(
+        server.deps,
+        tableRow,
+        "Name,Amount\nGood,2\nBad,nope\nAlso,3\nWorse,?\n",
+        actor,
+      );
+      expect(diagnostics.skipped).toBe(2);
+      expect(diagnostics.skippedCells).toEqual([
+        { row: 3, column: "Amount", reason: "invalid" },
+        { row: 5, column: "Amount", reason: "invalid" },
+      ]);
+
+      const many = Array.from({ length: 60 }, (_, i) => `Row ${i},bad`).join("\n");
+      const capped = await importCsv(server.deps, tableRow, `Name,Amount\n${many}\n`, actor);
+      expect(capped.skipped).toBe(60);
+      expect(capped.skippedCells).toHaveLength(50);
+      expect(capped.skippedCells?.[0]).toEqual({ row: 2, column: "Amount", reason: "invalid" });
+      expect(capped.skippedCells?.at(-1)).toEqual({ row: 51, column: "Amount", reason: "invalid" });
     },
     SERVER_TEST_MS,
   );

@@ -7,10 +7,9 @@ import { Frame } from "../frame/Frame.tsx";
 import { useMessages } from "../i18n/react.tsx";
 import { AppLink } from "./navigation.tsx";
 import { StandalonePage } from "./Standalone.tsx";
-import { ReservedScreen, useErrorMessage } from "./screens.tsx";
+import { useErrorMessage } from "./screens.tsx";
 
 export { Frame };
-export const Reserved = ReservedScreen;
 
 export function Pending() {
   const t = useMessages("common");

@@ -57,7 +57,7 @@ export function toEval(row: EvalRow, seesSpend: boolean): AgentEval {
   };
 }
 
-const fold = (s: string) => s.normalize("NFKC").toLocaleLowerCase("pt-BR");
+const fold = (s: string) => s.normalize("NFKC").toLowerCase();
 
 /** Checks the answer against the case: every required snippet shows up, no forbidden one does. */
 export function checkReply(

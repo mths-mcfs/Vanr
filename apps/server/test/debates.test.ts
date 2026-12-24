@@ -6,7 +6,6 @@ import { schema } from "@vanr/engine/db";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import type { ModelRequest } from "@vanr/engine/models/types";
 import { and, eq, sql } from "drizzle-orm";
-import { textProvider } from "../src/debate-benchmark";
 import {
   type DebatePostRow,
   debateById,
@@ -16,6 +15,7 @@ import {
   transcript,
 } from "../src/debates";
 import type { RunningServer } from "../src/server";
+import { textProvider } from "./debate-benchmark";
 import {
   Browser,
   type RealtimeFrame,
