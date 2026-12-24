@@ -3,9 +3,11 @@ import { evaluateRow, planFormulas } from "../formula";
 import type { PropDef } from "../props";
 import {
   checkFilter,
+  compileFilter,
   effectiveFilter,
   type Filter,
   type FilterCondition,
+  filterKind,
   pruneFilter,
   type RowView,
   resolveDay,
@@ -123,4 +125,60 @@ test("quick filters choose the operator from the property family", () => {
     expect(filter).toEqual({ prop, value, op });
     expect(filter && checkFilter(filter, defs)).toEqual([]);
   }
+});
+
+test("formula and rollup lists filter with contains, not_contains, empty and not_empty", () => {
+  const defs: PropDef[] = [
+    {
+      id: "tags",
+      name: "Tags",
+      type: "formula",
+      formula: { expression: 'prop("M")', resultType: "list" },
+    },
+    {
+      id: "scores",
+      name: "Scores",
+      type: "rollup",
+      rollup: { relationPropId: "r", targetPropId: "s", fn: "show_original", resultType: "list" },
+    },
+  ];
+  expect(filterKind(defs[0] as PropDef)).toBe("list");
+  expect(filterKind(defs[1] as PropDef)).toBe("list");
+
+  for (const op of ["contains", "not_contains", "empty", "not_empty"]) {
+    const condition = op === "contains" || op === "not_contains" ? { value: "alpha" } : {};
+    expect(checkFilter({ prop: "tags", op, ...condition } as Filter, defs)).toEqual([]);
+  }
+  expect(checkFilter({ prop: "tags", op: "has", value: "alpha" } as Filter, defs)).toEqual([
+    "bad_op:tags:has",
+  ]);
+  expect(checkFilter({ prop: "tags", op: "contains", value: true } as Filter, defs)).toEqual([
+    "bad_value:tags:contains",
+  ]);
+
+  const row: RowView = {
+    ...ROW,
+    props: {},
+    computed: { tags: ["Alpha", "Done", 7], scores: [10, 20] },
+  };
+  const ctx = { now: 0 };
+  const cases: [Filter, boolean][] = [
+    [{ prop: "tags", op: "contains", value: "alpha" }, true],
+    [{ prop: "tags", op: "contains", value: "DO" }, true],
+    [{ prop: "tags", op: "contains", value: 7 }, true],
+    [{ prop: "tags", op: "contains", value: 8 }, false],
+    [{ prop: "tags", op: "not_contains", value: "beta" }, true],
+    [{ prop: "tags", op: "not_contains", value: "Done" }, false],
+    [{ prop: "scores", op: "contains", value: "2" }, true],
+    [{ prop: "scores", op: "empty" }, false],
+    [{ prop: "scores", op: "not_empty" }, true],
+  ];
+  for (const [filter, expected] of cases) {
+    expect(rowMatches(filter, defs, row, ctx)).toBe(expected);
+    expect(compileFilter(filter, defs, ctx)(row)).toBe(expected);
+  }
+  const emptyRow: RowView = { ...ROW, props: {}, computed: { tags: [], scores: { err: "bad" } } };
+  expect(rowMatches({ prop: "tags", op: "empty" }, defs, emptyRow, ctx)).toBe(true);
+  expect(rowMatches({ prop: "scores", op: "empty" }, defs, emptyRow, ctx)).toBe(true);
+  expect(rowMatches({ prop: "tags", op: "not_contains", value: "a" }, defs, emptyRow, ctx)).toBe(true);
 });

@@ -6,11 +6,11 @@ import { newId } from "@vanr/engine/ids";
 import { PRICES } from "@vanr/engine/models/prices";
 import { estimateUsd, utf8Bytes } from "@vanr/engine/usage";
 import { eq } from "drizzle-orm";
+import { arithmeticItems, report, simulatedPanel } from "../test/debate-benchmark";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
 import { swapPrincipal } from "../test/principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
 import type { AgentRow } from "./agents";
-import { arithmeticItems, report, simulatedPanel } from "./debate-benchmark";
 import {
   challengeContext,
   type DebatePostRow,

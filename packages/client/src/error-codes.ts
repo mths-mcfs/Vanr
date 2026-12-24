@@ -343,6 +343,7 @@ export const SERVER_ERROR_CODES = [
   "too_large",
   "too_long",
   "too_many_columns",
+  "too_many_connections",
   "too_many_nodes",
   "too_many_props",
   "too_many_rows",
@@ -391,6 +392,7 @@ export const SERVER_ERROR_CODES = [
   "wiki.stale_draft",
   "wiki.title_chars",
   "wiki.too_large",
+  "wiki.too_many_connections",
   "work_tag.duplicate",
   "workspace.budget",
 ] as const;

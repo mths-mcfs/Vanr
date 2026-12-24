@@ -6,7 +6,6 @@ import { Button, ErrorState, Skeleton } from "@vanr/ui";
 import { createContext, type ReactNode, useContext, useEffect, useMemo } from "react";
 import type { Namespace } from "../i18n/catalogs.ts";
 import { useLookup, useMessages } from "../i18n/react.tsx";
-import { ROUTES, type RouteId } from "../routes.ts";
 
 const PRODUCT = "Vanr";
 
@@ -89,25 +88,6 @@ export function ScreenError({
         description={describe(error)}
         {...(onRetry !== undefined && { action: <Button onClick={onRetry}>{t("action.retry")}</Button> })}
       />
-    </div>
-  );
-}
-
-const SHELL_AREAS: readonly string[] = ["account", "shell"];
-
-/** The screen of a route whose area has not built it yet: what the area is, and that it is not here. */
-export function ReservedScreen({ id }: { id: RouteId }) {
-  const shell = useLookup("shell");
-  const common = useMessages("common");
-  const { area } = ROUTES[id];
-  const purpose = useLookup(SHELL_AREAS.includes(area) ? "common" : area)("area.purpose");
-  const title = shell(`route.${id}`) ?? "";
-  useDocumentTitle(title);
-  return (
-    <div className="page">
-      <h1 className="page__title">{title}</h1>
-      {purpose !== undefined && <p className="page__lead">{purpose}</p>}
-      <p className="page__muted">{common("screen.reserved")}</p>
     </div>
   );
 }

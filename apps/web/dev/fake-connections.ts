@@ -5,10 +5,10 @@
 // Never part of the production build.
 import type * as T from "@vanr/contract";
 import { can } from "@vanr/contract";
-import { quoted, tableName } from "../src/areas/agents/table-name.ts";
 import { FAKE_CATALOG } from "./fake-agent-access.ts";
 import type { FakeAgentRow } from "./fake-agents.ts";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
+import { quoted, tableName } from "./table-name.ts";
 
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
 type Shared = T.Connection & { workspaceId: string; pending?: boolean };

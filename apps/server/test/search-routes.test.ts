@@ -236,6 +236,110 @@ describe("search: every kind the index accepts", () => {
     expect(await ids(ana, workspaceId, "oldword")).toEqual([]);
   });
 
+  test("backfillSearch recovers and refreshes live wiki pages after failed indexing, and keeps trashed pages out", async () => {
+    const { workspaceId, ana } = await team();
+    const pageId = newId("kp");
+    const slug = `recovered-wiki-${pageId}`;
+    const fixed = new Date("2026-01-01T00:00:00Z");
+    await server.deps.db.insert(schema.knowledgePages).values({
+      id: pageId,
+      workspaceId,
+      slug,
+      title: "Recovered wiki",
+      body: "Saffron recovery marker for the wiki.",
+      updatedBy: { type: "person", id: ana.user.id },
+      createdAt: fixed,
+      updatedAt: fixed,
+    });
+    const failed = spyOn(server.deps.search, "withDb").mockImplementationOnce(() => {
+      throw new Error("index unavailable");
+    });
+    try {
+      await reindex(server.deps, { kind: "wiki", id: pageId });
+    } finally {
+      failed.mockRestore();
+    }
+    expect(await ids(ana, workspaceId, "saffron")).toEqual([]);
+
+    await backfillSearch(server.deps);
+    expect(await ids(ana, workspaceId, "saffron")).toEqual([`wiki:${slug}`]);
+
+    // A failed reindex after an edit leaves stale chunks; the next backfill refreshes them.
+    await server.deps.db
+      .update(schema.knowledgePages)
+      .set({ body: "Turmeric refreshed marker for the wiki.", updatedAt: new Date("2026-02-01T00:00:00Z") })
+      .where(eq(schema.knowledgePages.id, pageId));
+    await backfillSearch(server.deps);
+    expect(await ids(ana, workspaceId, "turmeric")).toEqual([`wiki:${slug}`]);
+    expect(await ids(ana, workspaceId, "saffron")).toEqual([]);
+
+    // Pages in the trash never come back, even when stale chunks remain from before the trash write.
+    const trashedSlug = `trashed-wiki-${pageId}`;
+    const trashedId = newId("kp");
+    await server.deps.db.insert(schema.knowledgePages).values({
+      id: trashedId,
+      workspaceId,
+      slug: trashedSlug,
+      title: "Trashed wiki",
+      body: "Cardamom trashed marker for the wiki.",
+      updatedBy: { type: "person", id: ana.user.id },
+    });
+    await reindex(server.deps, { kind: "wiki", id: trashedId });
+    expect(await ids(ana, workspaceId, "cardamom")).toEqual([`wiki:${trashedSlug}`]);
+    await server.deps.db
+      .update(schema.knowledgePages)
+      .set({ deletedAt: new Date("2026-02-02T00:00:00Z") })
+      .where(eq(schema.knowledgePages.id, trashedId));
+    const trashedUnindexedId = newId("kp");
+    await server.deps.db.insert(schema.knowledgePages).values({
+      id: trashedUnindexedId,
+      workspaceId,
+      slug: `fresh-trash-${pageId}`,
+      title: "Fresh trash",
+      body: "Nutmeg never indexed trash marker.",
+      updatedBy: { type: "person", id: ana.user.id },
+      deletedAt: new Date("2026-02-02T00:00:00Z"),
+    });
+    await backfillSearch(server.deps);
+    expect(await ids(ana, workspaceId, "cardamom")).toEqual([]);
+    expect(await ids(ana, workspaceId, "nutmeg")).toEqual([]);
+  });
+
+  test("backfillSearch retries a message edit whose reindex failed (#105)", async () => {
+    const { workspaceId, general, ana } = await team();
+    const id = newId("msg");
+    await server.deps.db.insert(schema.messages).values({
+      id,
+      workspaceId,
+      channelId: general,
+      authorKind: "person",
+      authorId: ana.user.id,
+      body: "Oldword pumpkin note",
+      meta: {},
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    await reindex(server.deps, { kind: "message", id });
+    expect(await ids(ana, workspaceId, "oldword")).toEqual([`message:${id}`]);
+
+    const failed = spyOn(server.deps.search, "withDb").mockImplementationOnce(() => {
+      throw new Error("index unavailable");
+    });
+    try {
+      const edited = await ana.browser.json(`${W(workspaceId)}/messages/${id}`, "PATCH", {
+        body: "Newword pumpkin note",
+      });
+      expect(edited.status).toBe(200);
+    } finally {
+      failed.mockRestore();
+    }
+    expect(await ids(ana, workspaceId, "newword")).toEqual([]);
+    expect(await ids(ana, workspaceId, "oldword")).toEqual([`message:${id}`]);
+
+    await backfillSearch(server.deps);
+    expect(await ids(ana, workspaceId, "newword")).toEqual([`message:${id}`]);
+    expect(await ids(ana, workspaceId, "oldword")).toEqual([]);
+  });
+
   test("a second backfill over files the index already holds rewrites nothing", async () => {
     const { workspaceId, ana } = await team();
     const file = await body(

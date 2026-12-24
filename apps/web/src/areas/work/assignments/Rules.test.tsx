@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import type { Assignment, AssignmentEvent } from "@vanr/contract";
 import { newServer, newTestRuntime, renderApp } from "../../../../test/app.tsx";
 import { AppProviders } from "../../../app/context.tsx";
-import { SuggestionActions } from "../cards.ts";
+import { SuggestionActions } from "../cards/AssignmentCards.tsx";
 import { AssignmentPanel } from "./Panel.tsx";
 import { Summary } from "./PanelParts.tsx";
 
