@@ -3,13 +3,13 @@
 // - Anchored comment: a person comments on a passage, kept as a quote with a little of what comes before
 //   and after (TextQuoteSelector). The anchor is found again on every read; if the passage is gone from the
 //   text, the comment is an "orphan" (it stays on the list, without a place). Asking an agent to act on a
-//   comment goes through the asker's DM with the agent, and comes with the chat and runtime slices: until
-//   then a comment with `agentId` is rejected at the entry, before anything is written.
+//   comment validates that the agent is active in the workspace and both the commenter and the agent can read
+//   the page, persists the comment with `agentId`, and then sends the request in the commenter's DM with the
+//   agent after the commit.
 // - Proposal: old/new changes that don't touch the page until a person accepts them. Each change is decided
 //   on its own; an accepted one lands on the current text with the safe edit's rule (the passage must
-//   appear exactly once). If it is gone or ambiguous, the change becomes `stale` and changes nothing. The
-//   agent tool that proposes (`propose_wiki_edit`) comes with the agent tools; `createProposal` is what it
-//   calls.
+//   appear exactly once). If it is gone or ambiguous, the change becomes `stale` and changes nothing.
+//   `createProposal` is what the agent tool `propose_wiki_edit` calls.
 import type { ActorRef, WikiAnnotations, WikiComment, WikiCommentInput, WikiProposal } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -17,8 +17,12 @@ import { newId } from "@vanr/engine/ids";
 import { anchorAt, LOCATE_CANDIDATES, locate, MIN_CONTEXT_SHARE, MIN_SIDE } from "@vanr/engine/wiki/anchor";
 import { applyEdits, editFailureMessage, type TextEdit } from "@vanr/engine/wiki-edit";
 import { and, asc, count, eq, isNull } from "drizzle-orm";
+import { channelInWorkspace, openDm } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { conflict, forbidden, HttpError, notFound } from "./http";
+import { log } from "./logger";
+import { type PostEffects, postMessage } from "./messages";
+import { requireCanTalk } from "./runners/plans";
 import {
   type Author,
   canEditPage,
@@ -34,7 +38,7 @@ import {
 import { canReadPage, type WikiViewer } from "./wiki-access";
 import { logChange } from "./wiki-changes";
 
-const { pageAnnotations, knowledgePages } = schema;
+const { agents, members, pageAnnotations, knowledgePages } = schema;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type AnnotationRow = typeof pageAnnotations.$inferSelect;
 type Anchor = NonNullable<AnnotationRow["anchor"]>;
@@ -123,14 +127,157 @@ export const annotationLock = {
   },
 };
 
-const agentNotAvailable = () =>
-  new HttpError(503, "not_available", "Asking an agent to act on a comment is not available yet", {
-    feature: "wiki_comment_agent",
-  });
+/** Fail-closed check that `agentId` is active in `workspaceId`, accepts `userId`, and can read `page`. */
+async function requireCommentAgent(
+  db: Db,
+  page: WikiRow,
+  userId: string,
+  agentId: string,
+  shareLock = false,
+): Promise<string> {
+  const query = db
+    .select()
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.workspaceId, page.workspaceId)));
+  const [agent] = shareLock ? await query.for("share") : await query;
+  if (!agent || agent.archivedAt) throw notFound("Agent not found");
+  await requireCanTalk(db, agent, userId);
+  if (!(await canReadPage(db, { workspaceId: page.workspaceId, userId, agentId: agent.id }, page)))
+    throw new HttpError(403, "wiki.comment.agent_no_access", "This agent does not have access to this page");
+  return agent.id;
+}
+
+function commentAgentMessage(page: WikiRow, comment: AnnotationRow): string {
+  const url = `/workspace/${encodeURIComponent(page.workspaceId)}/wiki/${encodeURIComponent(page.slug)}`;
+  const lines = [
+    `Wiki comment on **${page.title}**`,
+    `Page: ${url} (slug: \`${page.slug}\`, id: \`${page.id}\`, version: ${page.version})`,
+    `Comment id: \`${comment.id}\`${comment.parentId ? ` (reply in thread \`${comment.parentId}\`)` : ""}`,
+  ];
+  if (comment.anchor) {
+    const state = locate(page.body, comment.anchor) === null ? " (no longer found verbatim on the page)" : "";
+    const quote = comment.anchor.quote.replace(/\r?\n/g, "\n> ");
+    lines.push("", `Quoted passage${state}:`, `> ${quote}`);
+  }
+  lines.push(
+    "",
+    "Comment:",
+    comment.body,
+    "",
+    `Please read the page (\`${page.slug}\`) and act on this comment. If edits are needed, use \`propose_wiki_edit\` (or reply here if clarification is needed).`,
+  );
+  return lines.join("\n");
+}
 
 /**
- * A new comment (or reply). The count and the insert run in one transaction on the page's row, locked: two
- * comments that land together on a page one short of the ceiling don't both get in.
+ * Sends a committed comment request to the commenter's DM with the agent. Runs strictly outside the comment
+ * transaction; failures are logged and leave `page_annotations.message_id` unset instead of rolling back the
+ * comment. Access is re-checked right before posting so a concurrent restriction never leaks page details.
+ */
+async function dispatchCommentToAgent(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  comment: AnnotationRow,
+  agentId: string,
+): Promise<void> {
+  const { pageId } = comment;
+  let postedMessageId: string | null = null;
+  try {
+    const [current] = await deps.db
+      .select()
+      .from(knowledgePages)
+      .where(
+        and(
+          eq(knowledgePages.id, pageId),
+          eq(knowledgePages.workspaceId, me.workspaceId),
+          isNull(knowledgePages.deletedAt),
+        ),
+      );
+    if (!current) {
+      log.warn("wiki.comment_agent_skipped", { commentId: comment.id, pageId, agentId, reason: "missing" });
+      return;
+    }
+    const [member] = await deps.db
+      .select({ userId: members.userId })
+      .from(members)
+      .where(and(eq(members.workspaceId, me.workspaceId), eq(members.userId, me.userId)));
+    if (!member) {
+      log.warn("wiki.comment_agent_skipped", {
+        commentId: comment.id,
+        pageId,
+        agentId,
+        reason: "author_not_member",
+      });
+      return;
+    }
+    try {
+      await requireCommentAgent(deps.db, current, me.userId, agentId);
+    } catch (err) {
+      log.warn("wiki.comment_agent_skipped", {
+        commentId: comment.id,
+        pageId,
+        agentId,
+        reason: err instanceof HttpError ? err.code : "access_denied",
+      });
+      return;
+    }
+    const channelId = await openDm(deps.db, {
+      workspaceId: me.workspaceId,
+      userId: me.userId,
+      other: { type: "agent", id: agentId },
+    });
+    const channel = await channelInWorkspace(deps.db, me.workspaceId, channelId);
+    if (!channel) throw new Error("DM channel missing after openDm");
+    const then: PostEffects = async (message) => {
+      try {
+        await deps.runtime.onPersonMessage({ workspaceId: me.workspaceId, channel, message });
+        return true;
+      } catch (err) {
+        log.error("wiki.comment_agent_route_failed", {
+          commentId: comment.id,
+          pageId,
+          agentId,
+          messageId: message.id,
+          err,
+        });
+        return false;
+      }
+    };
+    await postMessage(deps, {
+      workspaceId: me.workspaceId,
+      channel,
+      author: { type: "person", id: me.userId },
+      body: commentAgentMessage(current, comment),
+      clientId: `wiki-comment:${comment.id}`,
+      mentions: false,
+      onCommitted: (msg) => {
+        postedMessageId = msg.id;
+      },
+      then,
+    });
+  } catch (err) {
+    log.error("wiki.comment_agent_failed", { commentId: comment.id, pageId, agentId, err });
+  } finally {
+    if (postedMessageId) {
+      await deps.db
+        .update(pageAnnotations)
+        .set({ messageId: postedMessageId })
+        .where(eq(pageAnnotations.id, comment.id))
+        .catch((err) =>
+          log.error("wiki.comment_agent_link_failed", {
+            commentId: comment.id,
+            messageId: postedMessageId,
+            err,
+          }),
+        );
+    }
+  }
+}
+
+/**
+ * A new comment (or reply). The count, agent access check and insert run in one transaction on the page's
+ * row, locked: two comments that land together on a page one short of the ceiling don't both get in. Any DM
+ * dispatch to `agentId` runs strictly after the transaction commits.
  */
 export async function createComment(
   deps: AppDeps,
@@ -138,9 +285,6 @@ export async function createComment(
   page: WikiRow,
   input: WikiCommentInput,
 ): Promise<WikiComment> {
-  // Asking an agent needs the DM and the runtime (the chat and runtime slices): rejected before any read
-  // or write, so a comment never exists without the request it promised.
-  if (input.agentId !== undefined) throw agentNotAvailable();
   rejectNul(input);
   const author: ActorRef = { type: "person", id: me.userId };
   const at = deps.now();
@@ -148,6 +292,10 @@ export async function createComment(
     const locked = await pageLock.row(tx, page.id);
     if (!locked || locked.deletedAt) throw notFound("Page not found");
     await memberOnly(author)(tx, locked);
+    const agentId =
+      input.agentId !== undefined
+        ? await requireCommentAgent(tx, locked, me.userId, input.agentId, true)
+        : null;
     let root: AnnotationRow | null = null;
     if (input.parentId) {
       const [parent] = await tx
@@ -180,6 +328,7 @@ export async function createComment(
         author,
         body: input.body,
         anchor: root || !input.anchor ? null : anchorOn(locked.body, input.anchor),
+        agentId,
         status: "open",
         createdAt: at,
         updatedAt: at,
@@ -196,6 +345,7 @@ export async function createComment(
     return { created, page: locked };
   });
   deps.wikiLive.annotationsChanged(row.page, { action: "comment_created", annotationId: row.created.id });
+  if (row.created.agentId) await dispatchCommentToAgent(deps, me, row.created, row.created.agentId);
   return toComment(row.created, row.page.body);
 }
 

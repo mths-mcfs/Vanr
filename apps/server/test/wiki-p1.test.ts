@@ -966,25 +966,286 @@ describe("anchored comments", () => {
     expect(long.status).toBe(400);
   });
 
-  test("asking an agent to act on a comment is rejected at the entry, with nothing written (until the chat and the runtime)", async () => {
-    const { workspaceId, ana, lia } = await team();
+  test("asking an agent to act on a comment validates access fail-closed and dispatches in the commenter's DM after commit", async () => {
+    const { workspaceId, ana, beto, lia } = await team();
+    const other = await team();
     const page = await ana.api.wiki.createWikiPage(workspaceId, {
       title: "Onboarding",
       body: "Day one: badge.",
     });
-    const err = await apiError(
+    const row = await rowOf(workspaceId, page.slug);
+
+    // 1. Agent from another workspace is rejected with 404 and writes nothing.
+    const foreignErr = await apiError(
       ana.api.wiki.createWikiPageComment(workspaceId, page.slug, {
-        body: "Add the laptop.",
-        anchor: { quote: "badge", prefix: "one: ", suffix: "." },
+        body: "Review this.",
+        agentId: other.lia,
+      }),
+    );
+    expect(foreignErr.status).toBe(404);
+
+    // 2. Archived agent is rejected with 404 and writes nothing.
+    const archived = newId("agt");
+    await db()
+      .insert(schema.agents)
+      .values({
+        id: archived,
+        workspaceId,
+        name: "Old",
+        handle: `old${++n}`,
+        model: "claude-haiku-5-5",
+        ownerUserId: ana.user.id,
+        appearance: { color: "gray", eyes: "round", adornment: "none" },
+        archivedAt: new Date(),
+      });
+    const archivedErr = await apiError(
+      ana.api.wiki.createWikiPageComment(workspaceId, page.slug, {
+        body: "Review this.",
+        agentId: archived,
+      }),
+    );
+    expect(archivedErr.status).toBe(404);
+
+    // 3. Restricted private page without the agent: rejected fail-closed (403), nothing written, no DM opened.
+    const secret = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "Payroll secret",
+      body: "Top secret salary band.",
+    });
+    const { slug: secretSlug } = await ana.api.wiki.setWikiPageAccess(
+      workspaceId,
+      secret.slug,
+      restrictPrivate,
+    );
+    const privateErr = await apiError(
+      ana.api.wiki.createWikiPageComment(workspaceId, secretSlug, {
+        body: "Check salary band.",
+        anchor: { quote: "salary band", prefix: "Top secret ", suffix: "." },
         agentId: lia,
       }),
     );
-    expect([err.status, err.code]).toEqual([503, "not_available"]);
-    const row = await rowOf(workspaceId, page.slug);
+    expect([privateErr.status, privateErr.code]).toEqual([403, "wiki.comment.agent_no_access"]);
+    const secretRow = await rowOf(workspaceId, secretSlug);
+    expect(
+      await db().select().from(schema.pageAnnotations).where(eq(schema.pageAnnotations.pageId, secretRow.id)),
+    ).toEqual([]);
+    const dmsBefore = await db()
+      .select()
+      .from(schema.channels)
+      .where(and(eq(schema.channels.workspaceId, workspaceId), eq(schema.channels.kind, "dm")));
+    expect(dmsBefore).toEqual([]);
+
+    // 4. Restricted channel page where the agent is not a member: rejected fail-closed (403).
+    const hiddenChannel = await seedChannel(server, workspaceId, {
+      name: `ops-priv-${++n}`,
+      visibility: "private",
+      members: [ana],
+    });
+    const chPage = await ana.api.wiki.createWikiPage(workspaceId, {
+      title: "Incident runbook",
+      body: "Private runbook steps.",
+    });
+    const { slug: chSlug } = await ana.api.wiki.setWikiPageAccess(workspaceId, chPage.slug, {
+      kind: "channel",
+      channelId: hiddenChannel,
+    });
+    const chErr = await apiError(
+      ana.api.wiki.createWikiPageComment(workspaceId, chSlug, {
+        body: "Summarize.",
+        agentId: lia,
+      }),
+    );
+    expect([chErr.status, chErr.code]).toEqual([403, "wiki.comment.agent_no_access"]);
+
+    // 5. Agent outside the commenter's talk audience: rejected with 403.
+    await db().update(schema.agents).set({ visibilityMode: "owner" }).where(eq(schema.agents.id, lia));
+    const audienceErr = await apiError(
+      beto.api.wiki.createWikiPageComment(workspaceId, page.slug, {
+        body: "Please update.",
+        agentId: lia,
+      }),
+    );
+    expect(audienceErr.status).toBe(403);
+    await db().update(schema.agents).set({ visibilityMode: "everyone" }).where(eq(schema.agents.id, lia));
+
+    // Nothing was written on `page` by any rejected attempt above.
     expect(
       await db().select().from(schema.pageAnnotations).where(eq(schema.pageAnnotations.pageId, row.id)),
     ).toEqual([]);
-    expect((await ana.api.wiki.listWikiChanges(workspaceId)).map((c) => c.action)).toEqual(["create"]);
+    expect(
+      (await ana.api.wiki.listWikiChanges(workspaceId))
+        .filter((c) => c.slug === page.slug)
+        .map((c) => c.action),
+    ).toEqual(["create"]);
+
+    // 6. Happy path: comment persists with `agentId`, DM is opened between `ana` and `lia`, and message links back.
+    const routed: { workspaceId: string; channelId: string; body: string }[] = [];
+    const origRoute = server.deps.runtime.onPersonMessage.bind(server.deps.runtime);
+    server.deps.runtime.onPersonMessage = async (input) => {
+      routed.push({
+        workspaceId: input.workspaceId,
+        channelId: input.channel.id,
+        body: input.message.body,
+      });
+    };
+    try {
+      const created = await ana.api.wiki.createWikiPageComment(workspaceId, page.slug, {
+        body: "Add the laptop.",
+        anchor: { quote: "badge", prefix: "one: ", suffix: "." },
+        agentId: lia,
+      });
+      expect(created.agentId).toBe(lia);
+      const [stored] = await db()
+        .select()
+        .from(schema.pageAnnotations)
+        .where(eq(schema.pageAnnotations.id, created.id));
+      expect(stored?.agentId).toBe(lia);
+      expect(stored?.messageId).toBeTruthy();
+      expect(routed.length).toBe(1);
+      const dm = routed[0];
+      expect(dm?.workspaceId).toBe(workspaceId);
+      expect(dm?.body).toContain("Onboarding");
+      expect(dm?.body).toContain(`/workspace/${workspaceId}/wiki/${page.slug}`);
+      expect(dm?.body).toContain(row.id);
+      expect(dm?.body).toContain("> badge");
+      expect(dm?.body).toContain("Add the laptop.");
+      expect(dm?.body).toContain("propose_wiki_edit");
+      const [dmMsg] = await db()
+        .select()
+        .from(schema.messages)
+        .where(eq(schema.messages.id, stored?.messageId ?? ""));
+      expect(dmMsg?.channelId).toBe(dm?.channelId);
+      expect(dmMsg?.clientId).toBe(`wiki-comment:${created.id}`);
+      expect(dmMsg?.effectsPending).toBe(false);
+
+      // 7. Private page where agent IS explicitly allowed succeeds too.
+      const shared = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Shared secret",
+        body: "For Ana and Lia.",
+      });
+      const { slug: sharedSlug } = await ana.api.wiki.setWikiPageAccess(workspaceId, shared.slug, {
+        kind: "private",
+        userIds: [],
+        agentIds: [lia],
+      });
+      const okPrivate = await ana.api.wiki.createWikiPageComment(workspaceId, sharedSlug, {
+        body: "Polish this.",
+        agentId: lia,
+      });
+      expect(okPrivate.agentId).toBe(lia);
+      expect(routed.length).toBe(2);
+
+      // 8. Post-commit revocation between commit and dispatch skips sending the DM message.
+      const revoking = await ana.api.wiki.createWikiPage(workspaceId, {
+        title: "Revoke mid-flight",
+        body: "Sensitive detail.",
+      });
+      const { slug: revSlug } = await ana.api.wiki.setWikiPageAccess(workspaceId, revoking.slug, {
+        kind: "private",
+        userIds: [],
+        agentIds: [lia],
+      });
+      const revRow = await rowOf(workspaceId, revSlug);
+      const origDb = server.deps.db;
+      let revokeAfterTx = true;
+      server.deps.db = new Proxy(origDb, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return async (...args: Parameters<typeof origDb.transaction>) => {
+              const out = await target.transaction(...args);
+              if (revokeAfterTx) {
+                revokeAfterTx = false;
+                await origDb
+                  .update(schema.knowledgePages)
+                  .set({ access: { kind: "private", principals: [userKey(ana.user.id)] } })
+                  .where(eq(schema.knowledgePages.id, revRow.id));
+              }
+              return out;
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      let revCommentId = "";
+      try {
+        const revComment = await ana.api.wiki.createWikiPageComment(workspaceId, revSlug, {
+          body: "Should not leak after revoke.",
+          agentId: lia,
+        });
+        revCommentId = revComment.id;
+      } finally {
+        server.deps.db = origDb;
+      }
+      expect(routed.length).toBe(2);
+      const [revStored] = await db()
+        .select()
+        .from(schema.pageAnnotations)
+        .where(eq(schema.pageAnnotations.id, revCommentId));
+      expect(revStored?.agentId).toBe(lia);
+      expect(revStored?.messageId).toBeNull();
+
+      // 8b. Post-commit workspace membership removal on a public page skips sending the DM message.
+      let removeMemberAfterTx = true;
+      server.deps.db = new Proxy(origDb, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return async (...args: Parameters<typeof origDb.transaction>) => {
+              const out = await target.transaction(...args);
+              if (removeMemberAfterTx) {
+                removeMemberAfterTx = false;
+                await origDb
+                  .delete(schema.members)
+                  .where(
+                    and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)),
+                  );
+              }
+              return out;
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      let removedMemberCommentId = "";
+      try {
+        const removedComment = await beto.api.wiki.createWikiPageComment(workspaceId, page.slug, {
+          body: "Should not dispatch after leaving workspace.",
+          agentId: lia,
+        });
+        removedMemberCommentId = removedComment.id;
+      } finally {
+        server.deps.db = origDb;
+      }
+      expect(routed.length).toBe(2);
+      const [removedStored] = await db()
+        .select()
+        .from(schema.pageAnnotations)
+        .where(eq(schema.pageAnnotations.id, removedMemberCommentId));
+      expect(removedStored?.agentId).toBe(lia);
+      expect(removedStored?.messageId).toBeNull();
+
+      // 9. Post-commit runtime failure does not fail the comment request and leaves messageId linked.
+      server.deps.runtime.onPersonMessage = async () => {
+        throw new Error("runtime temporarily down");
+      };
+      const survived = await ana.api.wiki.createWikiPageComment(workspaceId, page.slug, {
+        body: "Even if runtime fails.",
+        agentId: lia,
+      });
+      expect(survived.agentId).toBe(lia);
+      const [survivedRow] = await db()
+        .select()
+        .from(schema.pageAnnotations)
+        .where(eq(schema.pageAnnotations.id, survived.id));
+      expect(survivedRow?.messageId).toBeTruthy();
+      const [unsettled] = await db()
+        .select()
+        .from(schema.messages)
+        .where(eq(schema.messages.id, survivedRow?.messageId ?? ""));
+      expect(unsettled?.effectsPending).toBe(true);
+    } finally {
+      server.deps.runtime.onPersonMessage = origRoute;
+    }
   });
 
   test("attack: a restricted page's annotations are 404 to whoever doesn't read it, and so is another workspace's id", async () => {

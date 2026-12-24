@@ -5,6 +5,7 @@ import {
   IcsIncompleteError,
   icsText,
   mergeIntervals,
+  readBusyFromIcs,
   ruleFromRrule,
   toIcs,
 } from "./ics";
@@ -69,8 +70,10 @@ describe("incoming ICS: busy time only", () => {
     expect(iso(busyFromIcs(text, range))).toEqual([["2026-11-12T10:00:00.000Z", "2026-11-12T11:00:00.000Z"]]);
   });
 
-  test("an RRULE the engine can't repeat makes the file incomplete; garbage doesn't break it; interval cap", () => {
-    expect(ruleFromRrule("FREQ=DAILY;BYHOUR=9", new Date(), "UTC")).toBeNull();
+  test("an RRULE the engine can't repeat throws in strict mode and is skipped in resilient mode; garbage doesn't break it; interval cap", () => {
+    expect(ruleFromRrule("FREQ=WEEKLY;BYWEEKNO=45", new Date(), "UTC")).toBeNull();
+    expect(ruleFromRrule("FREQ=DAILY;BYSECOND=30", new Date(), "UTC")).toBeNull();
+    expect(ruleFromRrule("FREQ=HOURLY;BYMINUTE=30", new Date(), "UTC")).toBeNull();
     expect(ruleFromRrule("FREQ=MONTHLY;BYDAY=1MO,2TU", new Date(), "UTC")).toBeNull();
     expect(ruleFromRrule("FREQ=MONTHLY;BYDAY=-1FR", new Date("2026-11-27T10:00:00Z"), "UTC")).toMatchObject({
       freq: "monthly",
@@ -78,15 +81,135 @@ describe("incoming ICS: busy time only", () => {
       bySetPos: [-1],
     });
     const odd = cal(
-      "UID:o\r\nDTSTART:20261103T090000Z\r\nDTEND:20261103T100000Z\r\nRRULE:FREQ=DAILY;BYHOUR=9",
+      "UID:good\r\nDTSTART:20261102T140000Z\r\nDTEND:20261102T150000Z",
+      "UID:o\r\nDTSTART:20261103T090000Z\r\nDTEND:20261103T100000Z\r\nRRULE:FREQ=WEEKLY;BYWEEKNO=45",
+      "UID:good2\r\nDTSTART:20261104T140000Z\r\nDTEND:20261104T150000Z",
     );
-    // Counting only its first time would show the other days as free.
+    // Strict mode (default) rejects the whole file so busy times aren't shown as free.
     expect(() => busyFromIcs(odd, range)).toThrow(IcsIncompleteError);
+    expect(() => readBusyFromIcs(odd, range, { strict: true })).toThrow(IcsIncompleteError);
+    // Resilient mode keeps valid events and reports the skipped one.
+    const resilient = readBusyFromIcs(odd, range);
+    expect(iso(resilient.intervals)).toEqual([
+      ["2026-11-02T14:00:00.000Z", "2026-11-02T15:00:00.000Z"],
+      ["2026-11-04T14:00:00.000Z", "2026-11-04T15:00:00.000Z"],
+    ]);
+    expect(resilient.skipped).toEqual([{ uid: "o", reason: "unsupported_rrule" }]);
+    expect(iso(busyFromIcs(odd, range, { strict: false }))).toEqual(iso(resilient.intervals));
     expect(busyFromIcs("this is not ics\r\nBEGIN:VEVENT\r\nDTSTART:quebrado\r\nEND:VEVENT", range)).toEqual(
       [],
     );
     const daily = cal("UID:d\r\nDTSTART:20261101T090000Z\r\nDTEND:20261101T100000Z\r\nRRULE:FREQ=DAILY");
     expect(busyFromIcs(daily, range, { limit: 5 }).length).toBe(5);
+  });
+
+  test("resilient mode skips truncated series and invalid RDATE while keeping other events, and still throws on budget", () => {
+    const text = cal(
+      "UID:keep\r\nDTSTART:20261105T100000Z\r\nDTEND:20261105T110000Z",
+      "UID:long\r\nDTSTART:20100104T090000Z\r\nDTEND:20100104T100000Z\r\nRRULE:FREQ=DAILY;COUNT=7300",
+      "UID:bad-rdate\r\nDTSTART:20261102T090000Z\r\nRDATE;VALUE=PERIOD:20261105T090000Z/soon",
+    );
+    const res = readBusyFromIcs(text, range);
+    expect(iso(res.intervals)).toEqual([["2026-11-05T10:00:00.000Z", "2026-11-05T11:00:00.000Z"]]);
+    expect(res.skipped.map((s) => s.uid)).toEqual(["long", "bad-rdate"]);
+    expect(res.skipped[1]?.reason).toBe("invalid_rdate");
+    const endless = cal("UID:e\r\nDTSTART:20261001T090000Z\r\nRRULE:FREQ=DAILY");
+    expect(() => readBusyFromIcs(endless, range, { steps: 5 })).toThrow(RecurrenceBudgetError);
+  });
+
+  test("BYHOUR, BYMINUTE, multi-positional BYDAY and DTSTART with non-zero seconds", () => {
+    // BYHOUR and BYMINUTE expand into local times and skip times before DTSTART on the first day.
+    const hm = cal(
+      "UID:hm\r\nDTSTART:20261102T093000Z\r\nDTEND:20261102T100000Z\r\nRRULE:FREQ=DAILY;BYHOUR=9,14;BYMINUTE=15,45;COUNT=4",
+    );
+    expect(iso(busyFromIcs(hm, range)).map(([s]) => s)).toEqual([
+      "2026-11-02T09:45:00.000Z",
+      "2026-11-02T14:15:00.000Z",
+      "2026-11-02T14:45:00.000Z",
+      "2026-11-03T09:15:00.000Z",
+    ]);
+    // BYHOUR alone inherits DTSTART's minute; BYMINUTE alone inherits DTSTART's hour; invalid values stay null.
+    expect(ruleFromRrule("FREQ=DAILY;BYHOUR=0,9", new Date("2026-11-02T09:20:00Z"), "UTC")).toMatchObject({
+      freq: "daily",
+      times: ["00:20", "09:20"],
+    });
+    expect(ruleFromRrule("FREQ=DAILY;BYMINUTE=0,30", new Date("2026-11-02T09:20:00Z"), "UTC")).toMatchObject({
+      freq: "daily",
+      times: ["09:00", "09:30"],
+    });
+    expect(ruleFromRrule("FREQ=DAILY;BYHOUR=24", new Date("2026-11-02T09:00:00Z"), "UTC")).toBeNull();
+    expect(ruleFromRrule("FREQ=DAILY;BYMINUTE=-1", new Date("2026-11-02T09:00:00Z"), "UTC")).toBeNull();
+    expect(ruleFromRrule("FREQ=DAILY;BYHOUR=", new Date("2026-11-02T09:00:00Z"), "UTC")).toBeNull();
+    // Multi-positional BYDAY across distinct weekdays (1MO, 2TU) and COUNT across the merged stream.
+    // Nov 2026: 1st MO = Nov 2, 2nd TU = Nov 10. Dec 2026: 1st MO = Dec 7, 2nd TU = Dec 8.
+    const multi = cal(
+      "UID:mp\r\nDTSTART:20261102T100000Z\r\nDTEND:20261102T110000Z\r\nRRULE:FREQ=MONTHLY;BYDAY=1MO,2TU;COUNT=3",
+    );
+    const wide = { from: new Date("2026-11-01T00:00:00Z"), to: new Date("2027-01-01T00:00:00Z") };
+    expect(iso(busyFromIcs(multi, wide)).map(([s]) => s)).toEqual([
+      "2026-11-02T10:00:00.000Z",
+      "2026-11-10T10:00:00.000Z",
+      "2026-12-07T10:00:00.000Z",
+    ]);
+    // Same-weekday multi-positional BYDAY (1MO,3MO) works in both ruleFromRrule and busyFromIcs.
+    const sameWd = cal(
+      "UID:sw\r\nDTSTART:20261102T100000Z\r\nDTEND:20261102T110000Z\r\nRRULE:FREQ=MONTHLY;BYDAY=1MO,3MO",
+    );
+    expect(iso(busyFromIcs(sameWd, range)).map(([s]) => s)).toEqual([
+      "2026-11-02T10:00:00.000Z",
+      "2026-11-16T10:00:00.000Z",
+    ]);
+    // Yearly without BYMONTH stays unsupported for positional BYDAY (single and multi-day), as do weekly/daily.
+    for (const [uid, rule] of [
+      ["yp", "FREQ=YEARLY;BYDAY=1MO,2TU"],
+      ["ys", "FREQ=YEARLY;BYDAY=1MO"],
+      ["yms", "FREQ=YEARLY;BYDAY=1MO,3MO"],
+      ["ws", "FREQ=WEEKLY;BYDAY=1MO"],
+      ["ds", "FREQ=DAILY;BYDAY=1MO"],
+      ["bsp-pos", "FREQ=MONTHLY;BYDAY=2MO;BYSETPOS=1"],
+    ] as const) {
+      expect(ruleFromRrule(rule, new Date("2026-11-02T10:00:00Z"), "UTC")).toBeNull();
+      const ev = cal(`UID:${uid}\r\nDTSTART:20261102T100000Z\r\nRRULE:${rule}`);
+      expect(() => busyFromIcs(ev, wide)).toThrow(IcsIncompleteError);
+      expect(readBusyFromIcs(ev, wide).skipped).toEqual([{ uid, reason: "unsupported_rrule" }]);
+    }
+    // Yearly WITH BYMONTH and positional BYDAY is accepted (Nov 2026: 1st Monday = Nov 2).
+    const yearlyWithMonth = "FREQ=YEARLY;BYMONTH=11;BYDAY=1MO";
+    expect(ruleFromRrule(yearlyWithMonth, new Date("2026-11-02T10:00:00Z"), "UTC")).toMatchObject({
+      freq: "yearly",
+      byMonth: [11],
+      weekdays: ["MO"],
+      bySetPos: [1],
+    });
+    expect(
+      iso(
+        busyFromIcs(
+          cal(`UID:ym\r\nDTSTART:20261102T100000Z\r\nDTEND:20261102T110000Z\r\nRRULE:${yearlyWithMonth}`),
+          wide,
+        ),
+      ).map(([s]) => s),
+    ).toEqual(["2026-11-02T10:00:00.000Z"]);
+    // BYSETPOS combined with BYHOUR/BYMINUTE or daily/weekly is rejected in strict mode and skipped when resilient.
+    for (const [uid, rule] of [
+      ["bsp-h", "FREQ=MONTHLY;BYDAY=MO;BYHOUR=9;BYSETPOS=1"],
+      ["bsp-m", "FREQ=MONTHLY;BYDAY=MO;BYMINUTE=30;BYSETPOS=1"],
+      ["bsp-d", "FREQ=DAILY;BYSETPOS=1"],
+      ["bsp-w", "FREQ=WEEKLY;BYDAY=MO,WE;BYSETPOS=1"],
+      ["cnt-0", "FREQ=DAILY;COUNT=0"],
+    ] as const) {
+      expect(ruleFromRrule(rule, new Date("2026-11-02T10:00:00Z"), "UTC")).toBeNull();
+      const ev = cal(`UID:${uid}\r\nDTSTART:20261102T100000Z\r\nRRULE:${rule}`);
+      expect(() => busyFromIcs(ev, wide)).toThrow(IcsIncompleteError);
+      expect(readBusyFromIcs(ev, wide).skipped).toEqual([{ uid, reason: "unsupported_rrule" }]);
+    }
+    // DTSTART with non-zero seconds preserves the exact second offset and respects UNTIL.
+    const secs = cal(
+      "UID:s\r\nDTSTART:20261102T090030Z\r\nDTEND:20261102T090050Z\r\nRRULE:FREQ=DAILY;UNTIL=20261104T090029Z",
+    );
+    expect(iso(busyFromIcs(secs, range))).toEqual([
+      ["2026-11-02T09:00:30.000Z", "2026-11-02T09:00:50.000Z"],
+      ["2026-11-03T09:00:30.000Z", "2026-11-03T09:00:50.000Z"],
+    ]);
   });
 
   test("attack: 2 MB of series with COUNT since 1990 stop at the budget or don't walk at all", () => {
@@ -168,9 +291,15 @@ describe("incoming ICS: busy time only", () => {
     ]);
   });
 
-  test("a series starting at a second the engine can't repeat makes the file incomplete", () => {
-    const text = cal("UID:s\r\nDTSTART:20261102T090030Z\r\nDTEND:20261102T090050Z\r\nRRULE:FREQ=DAILY");
-    expect(() => busyFromIcs(text, range)).toThrow(IcsIncompleteError);
+  test("a series starting at a second with non-zero offset preserves its seconds", () => {
+    const text = cal(
+      "UID:s\r\nDTSTART:20261102T090030Z\r\nDTEND:20261102T090050Z\r\nRRULE:FREQ=DAILY;COUNT=2",
+    );
+    expect(iso(busyFromIcs(text, range))).toEqual([
+      ["2026-11-02T09:00:30.000Z", "2026-11-02T09:00:50.000Z"],
+      ["2026-11-03T09:00:30.000Z", "2026-11-03T09:00:50.000Z"],
+    ]);
+    expect(ruleFromRrule("FREQ=DAILY", new Date("2026-11-02T09:00:30Z"), "UTC")).toBeNull();
   });
 
   test("a daily whole-day event lasts its local day across New York's spring clock change", () => {
@@ -328,5 +457,62 @@ describe("outgoing ICS", () => {
       ["2026-11-05T00:00:00.000Z", "2026-11-06T00:00:00.000Z"],
     ]);
     expect(icsText("a\u0007b")).toBe("ab");
+  });
+
+  test("serializes optional RRULE cleanly, omits invalid or injected RRULE values, and round-trips through busyFromIcs", () => {
+    const out = toIcs({
+      name: "Recurring",
+      now: new Date("2026-10-22T00:00:00Z"),
+      events: [
+        {
+          uid: "rec_1@vanr",
+          start: new Date("2026-11-02T10:00:00Z"),
+          end: new Date("2026-11-02T11:00:00Z"),
+          rrule: "RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=3\r\nSUMMARY:Injected",
+          title: "Standup",
+        },
+        {
+          uid: "dup_1@vanr",
+          start: new Date("2026-11-03T10:00:00Z"),
+          end: new Date("2026-11-03T11:00:00Z"),
+          rrule: "RRULE:RRULE:FREQ=WEEKLY;COUNT=2",
+          title: "Double prefix",
+        },
+        {
+          uid: "space_1@vanr",
+          start: new Date("2026-11-04T10:00:00Z"),
+          end: new Date("2026-11-04T11:00:00Z"),
+          rrule: "FREQ=WEEKLY; BYDAY=MO",
+          title: "Malformed space",
+        },
+        {
+          uid: "plain_1@vanr",
+          start: new Date("2026-11-05T15:00:00Z"),
+          end: new Date("2026-11-05T16:00:00Z"),
+          title: "One-off",
+        },
+      ],
+    });
+    expect(out).not.toContain("RRULE:");
+    expect(out).not.toContain("SUMMARY:Injected");
+    const clean = toIcs({
+      name: "Clean",
+      now: new Date("2026-10-22T00:00:00Z"),
+      events: [
+        {
+          uid: "rec_2@vanr",
+          start: new Date("2026-11-02T10:00:00Z"),
+          end: new Date("2026-11-02T11:00:00Z"),
+          rrule: "FREQ=WEEKLY;BYDAY=MO,WE;COUNT=3",
+          title: "Standup",
+        },
+      ],
+    });
+    expect(clean).toContain("RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=3\r\n");
+    expect(iso(busyFromIcs(clean, range)).map(([s]) => s)).toEqual([
+      "2026-11-02T10:00:00.000Z",
+      "2026-11-04T10:00:00.000Z",
+      "2026-11-09T10:00:00.000Z",
+    ]);
   });
 });
