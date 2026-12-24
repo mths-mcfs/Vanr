@@ -36,6 +36,11 @@ jobs:
       - run: bun run typecheck
       # The component gallery is the visual proof sheet for @vanr/ui; it must keep building.
       - run: bun run --cwd packages/ui gallery:build
+      # The runner bundle is published as a single .mjs file; smoke test its CLI entrypoint.
+      - run: bun run --cwd apps/runner build
+      - run: node apps/runner/dist/vanr-runner.mjs version
+      # Electrobun packages the desktop app headless on Linux (no display or external SDK needed).
+      - run: bun run --cwd apps/desktop build
 
   test:
     runs-on: ubuntu-latest

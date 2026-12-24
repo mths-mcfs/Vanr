@@ -1,0 +1,89 @@
+# Self-hosted Vanr: server + web UI + runner bundle behind a reverse proxy, with Postgres and pgvector.
+#
+#   cp .env.example .env
+#   # fill in POSTGRES_PASSWORD, BETTER_AUTH_SECRET, PUBLIC_URL and TRUSTED_ORIGINS
+#   docker compose up -d --build
+#
+# Postgres is reachable only on the Compose network; Vanr publishes its port on loopback by default.
+name: vanr
+
+services:
+  postgres:
+    # Same image and digest as the CI Postgres/pgvector service.
+    image: pgvector/pgvector:0.8.6-pg18@sha256:2ba9ca5f2e7daa0f0e7723cba1ee9167bab54efd3640516a44ac1a928dd67e7a
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-vanr}"
+      POSTGRES_USER: "${POSTGRES_USER:-vanr}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+    volumes:
+      # Postgres 18 keeps its PGDATA under /var/lib/postgresql/18/docker; mount the parent volume.
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+
+  vanr:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: vanr:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      EDITION: selfhost
+      PORT: "4400"
+      DATA_DIR: /data
+      WEB_DIST: /app/apps/web/dist
+      # POSTGRES_PASSWORD is required above and URL-embedded here; use a URL-safe password.
+      DATABASE_URL: "postgres://${POSTGRES_USER:-vanr}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-vanr}"
+      PUBLIC_URL: "${PUBLIC_URL:?set PUBLIC_URL in .env}"
+      TRUSTED_ORIGINS: "${TRUSTED_ORIGINS:?set TRUSTED_ORIGINS in .env}"
+      # BETTER_AUTH_SECRET is both the Better Auth secret and the HKDF master secret that seals stored
+      # credentials/integration secrets; apps/server/src/config.ts has no separate SECRETS_KEY variable.
+      BETTER_AUTH_SECRET: "${BETTER_AUTH_SECRET:?set BETTER_AUTH_SECRET in .env}"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-}"
+      # Optional settings with safe defaults (all from apps/server/src/config.ts).
+      MAIL_PROVIDER: "${MAIL_PROVIDER:-file}"
+      MAIL_FROM: "${MAIL_FROM:-no-reply@example.com}"
+      SIGNUP_OPEN: "${SIGNUP_OPEN:-false}"
+      AUTH_RATE_LIMIT: "${AUTH_RATE_LIMIT:-true}"
+      ALLOW_PRIVATE_NETWORKS: "${ALLOW_PRIVATE_NETWORKS:-true}"
+      ALLOW_PLAINTEXT_INTEGRATIONS: "${ALLOW_PLAINTEXT_INTEGRATIONS:-false}"
+      TOOL_SEARCH: "${TOOL_SEARCH:-auto}"
+      CONNECTOR_TASK_INLINE_MS: "${CONNECTOR_TASK_INLINE_MS:-15000}"
+      UNDO_SEND_SECONDS: "${UNDO_SEND_SECONDS:-30}"
+      FAKE_MODEL_DELAY_MS: "${FAKE_MODEL_DELAY_MS:-40}"
+      GITHUB_API_URL: "${GITHUB_API_URL:-https://api.github.com}"
+      GITHUB_WEB_URL: "${GITHUB_WEB_URL:-https://github.com}"
+      LOCAL_RERANK_PROTOCOL: "${LOCAL_RERANK_PROTOCOL:-cohere}"
+      E2B_TEMPLATE: "${E2B_TEMPLATE:-desktop}"
+      COMPOSIO_API_URL: "${COMPOSIO_API_URL:-https://backend.composio.dev}"
+      AGENTMAIL_API_URL: "${AGENTMAIL_API_URL:-https://api.agentmail.to/v0}"
+      DURABLE_VERSION: "${DURABLE_VERSION:-1}"
+      DURABLE_POOL: "${DURABLE_POOL:-4}"
+      DEBATE_DEFAULT_MODE: "${DEBATE_DEFAULT_MODE:-debate}"
+      DEBATE_CAP_PCT: "${DEBATE_CAP_PCT:-5}"
+    # Optional settings that reject an empty string (URLs, enums, min(1) keys) come from .env via env_file.
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - vanr_data:/data
+    ports:
+      # Loopback only: put a TLS reverse proxy (Caddy, nginx, Traefik) in front for PUBLIC_URL.
+      - "127.0.0.1:${VANR_PORT:-4400}:4400"
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  postgres_data:
+  vanr_data:
