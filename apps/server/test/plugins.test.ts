@@ -22,11 +22,15 @@ import {
   runPluginScript,
 } from "../src/plugins/sandbox";
 import { createPluginToken, patchPlugin, uninstallPlugin } from "../src/plugins/service";
-import { createSectorConnectorReader, processEffectPolicy } from "../src/processes/executors";
-import type { ProcessMotor } from "../src/processes/motor";
+import {
+  createSectorConnectorReader,
+  processEffectPolicy,
+  processExecutors,
+} from "../src/processes/executors";
+import { ProcessMotor } from "../src/processes/motor";
 import { DEFAULT_POLICY, insertRoutine } from "../src/routines";
 import { BUILTIN_TOOLS } from "../src/runtime/tools";
-import { grantToSector, sectorAccess } from "../src/sectors";
+import { grantToSector, sectorAccess, sectorBudget } from "../src/sectors";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
 import { testDatabaseUrl } from "./postgres";
@@ -2620,29 +2624,214 @@ describe("R2-B hardening: authorization snapshots, untrusted cards, staged hooks
     expect(discoveredAfterKeyDrop.status).toBe("reauth_required");
     await expect(refreshCustom(server.deps, connRow)).rejects.toThrow(/paused|missing credentials/i);
 
-    const retryApprovalProcId = newId("prc");
+    const patchBackToApproval = await call(admin, "PATCH", `${w}/plugins/${instId}`, {
+      manifest: {
+        ...mutManifest,
+        version: "2.1.0",
+        tools: (mutManifest.tools ?? []).map((t) =>
+          t.name === "approve_op" ? { ...t, access: "approval" as const } : t,
+        ),
+      },
+    });
+    expect(patchBackToApproval.status).toBe(200);
+
+    const budget = sectorBudget(server.deps.db);
+    const timeoutBase = processExecutors(() => server.deps, budget);
+    let delaySnapshotAfterApproval = false;
+    let timeoutExecutorCalls = 0;
+    const timeoutMotor = new ProcessMotor(() => server.deps, {
+      budget,
+      budgetForTx: sectorBudget,
+      executors: {
+        ...timeoutBase.executors,
+        connector: {
+          async execute(ctx) {
+            timeoutExecutorCalls += 1;
+            const real = timeoutBase.executors.connector;
+            if (!real) throw new Error("missing connector executor");
+            return real.execute(ctx);
+          },
+        },
+      },
+      effects: {
+        ...timeoutBase.effects,
+        async pluginSnapshot(input) {
+          if (delaySnapshotAfterApproval) {
+            await Bun.sleep(150);
+          }
+          return timeoutBase.effects.pluginSnapshot?.(input) ?? null;
+        },
+      },
+    });
+
+    const timeoutProcId = newId("prc");
     await server.deps.db.insert(schema.processes).values({
-      id: retryApprovalProcId,
+      id: timeoutProcId,
       workspaceId,
       sectorId: sector.id,
-      name: "Retry Approval Pin",
+      name: "Timeout Approval Pin",
       status: "active",
       version: 1,
     });
     await server.deps.db.insert(schema.processVersions).values({
       id: newId("prv"),
       workspaceId,
-      processId: retryApprovalProcId,
+      processId: timeoutProcId,
       n: 1,
       spec: {
         version: 1,
-        name: "Retry Approval Pin",
+        name: "Timeout Approval Pin",
         triggers: [{ kind: "manual" }],
-        entry: "act_retry",
+        entry: "act_timeout",
         steps: [
           {
-            id: "act_retry",
-            title: "Retryable approved op",
+            id: "act_timeout",
+            title: "Timeout-prone approved op",
+            kind: "connector_action",
+            caps: { maxAttempts: 3, timeoutMs: 60 },
+            config: {
+              service: `plugin:${instId}`,
+              action: "approve_op",
+              effect: "K2",
+              input: {},
+            },
+          },
+        ],
+        edges: [],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+
+    try {
+      await timeoutMotor.start();
+      const timeoutLaunch = await timeoutMotor.launch({
+        workspaceId,
+        processId: timeoutProcId,
+        startedBy: { type: "person", id: admin.user.id },
+        input: {},
+        trigger: "manual",
+      });
+      if (!timeoutLaunch.ok) throw new Error(`timeout launch failed: ${timeoutLaunch.reason}`);
+      await timeoutMotor.idle();
+      const [timeoutDec] = await server.deps.db
+        .select()
+        .from(schema.decisionItems)
+        .where(
+          and(
+            eq(schema.decisionItems.processRunId, timeoutLaunch.run.id),
+            eq(schema.decisionItems.status, "pending"),
+          ),
+        );
+      expect(timeoutDec).toBeTruthy();
+      if (!timeoutDec) throw new Error("missing timeout decision");
+
+      await server.deps.db
+        .update(schema.decisionItems)
+        .set({
+          status: "resolved",
+          resolution: { choice: "approve", note: null },
+          resolvedBy: admin.user.id,
+          resolvedAt: clock,
+        })
+        .where(eq(schema.decisionItems.id, timeoutDec.id));
+      delaySnapshotAfterApproval = true;
+      await timeoutMotor.wake(timeoutLaunch.run.id, "decision");
+      await Bun.sleep(20);
+      await call(admin, "PATCH", `${w}/plugins/${instId}`, {
+        manifest: {
+          ...mutManifest,
+          version: "2.2.0",
+          tools: (mutManifest.tools ?? []).map((t) =>
+            t.name === "approve_op" ? { ...t, access: "write" as const } : t,
+          ),
+        },
+      });
+      await waitFor(async () => {
+        const [r] = await server.deps.db
+          .select({ status: schema.processRuns.status })
+          .from(schema.processRuns)
+          .where(eq(schema.processRuns.id, timeoutLaunch.run.id));
+        return r?.status === "failed";
+      });
+      await timeoutMotor.idle();
+      const [timeoutRun] = await server.deps.db
+        .select({ status: schema.processRuns.status, errorCode: schema.processRuns.errorCode })
+        .from(schema.processRuns)
+        .where(eq(schema.processRuns.id, timeoutLaunch.run.id));
+      expect(timeoutRun).toEqual({ status: "failed", errorCode: "process.step_timeout" });
+      const timeoutSteps = await server.deps.db
+        .select({ attempt: schema.processRunSteps.attempt })
+        .from(schema.processRunSteps)
+        .where(eq(schema.processRunSteps.runId, timeoutLaunch.run.id));
+      expect(timeoutSteps).toEqual([{ attempt: 1 }]);
+      expect(timeoutExecutorCalls).toBe(0);
+    } finally {
+      await timeoutMotor.stop();
+    }
+
+    const patchApprovalAgain = await call(admin, "PATCH", `${w}/plugins/${instId}`, {
+      manifest: {
+        ...mutManifest,
+        version: "2.3.0",
+        tools: (mutManifest.tools ?? []).map((t) =>
+          t.name === "approve_op" ? { ...t, access: "approval" as const } : t,
+        ),
+      },
+    });
+    expect(patchApprovalAgain.status).toBe(200);
+
+    const driftBase = processExecutors(() => server.deps, budget);
+    let driftExecutorCalls = 0;
+    const driftMotor = new ProcessMotor(() => server.deps, {
+      budget,
+      budgetForTx: sectorBudget,
+      executors: {
+        ...driftBase.executors,
+        connector: {
+          async execute(ctx) {
+            driftExecutorCalls += 1;
+            await call(admin, "PATCH", `${w}/plugins/${instId}`, {
+              manifest: {
+                ...mutManifest,
+                version: "2.4.0",
+                tools: (mutManifest.tools ?? []).map((t) =>
+                  t.name === "approve_op" ? { ...t, access: "write" as const } : t,
+                ),
+              },
+            });
+            const real = driftBase.executors.connector;
+            if (!real) throw new Error("missing connector executor");
+            return real.execute(ctx);
+          },
+        },
+      },
+      effects: driftBase.effects,
+    });
+
+    const driftProcId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: driftProcId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "Drift Approval Pin",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId: driftProcId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "Drift Approval Pin",
+        triggers: [{ kind: "manual" }],
+        entry: "act_drift",
+        steps: [
+          {
+            id: "act_drift",
+            title: "Post-auth drift approved op",
             kind: "connector_action",
             caps: { maxAttempts: 3 },
             config: {
@@ -2658,55 +2847,62 @@ describe("R2-B hardening: authorization snapshots, untrusted cards, staged hooks
       specHash: "0",
       author: { type: "person", id: admin.user.id },
     });
-    const patchBackToApproval = await call(admin, "PATCH", `${w}/plugins/${instId}`, {
-      manifest: {
-        ...mutManifest,
-        version: "2.1.0",
-        tools: (mutManifest.tools ?? []).map((t) =>
-          t.name === "approve_op" ? { ...t, access: "approval" as const } : t,
-        ),
-      },
-    });
-    expect(patchBackToApproval.status).toBe(200);
-    const retryLaunch = await motor.launch({
-      workspaceId,
-      processId: retryApprovalProcId,
-      startedBy: { type: "person", id: admin.user.id },
-      input: {},
-      trigger: "manual",
-    });
-    if (!retryLaunch.ok) throw new Error(`retry launch failed: ${retryLaunch.reason}`);
-    await motor.idle();
-    const [retryDec] = await server.deps.db
-      .select()
-      .from(schema.decisionItems)
-      .where(
-        and(
-          eq(schema.decisionItems.processRunId, retryLaunch.run.id),
-          eq(schema.decisionItems.status, "pending"),
-        ),
-      );
-    expect(retryDec).toBeTruthy();
-    if (!retryDec) throw new Error("missing retry decision");
-    await call(admin, "PATCH", `${w}/plugins/${instId}`, { status: "paused" });
-    await call(admin, "POST", `${w}/decisions/${retryDec.id}/resolve`, {
-      choice: "approve",
-      payloadHash: retryDec.payload.payloadHash,
-    });
-    await motor.wake(retryLaunch.run.id, "decision");
-    await waitFor(async () => {
-      const [r] = await server.deps.db
-        .select({ status: schema.processRuns.status })
+
+    try {
+      await driftMotor.start();
+      const driftLaunch = await driftMotor.launch({
+        workspaceId,
+        processId: driftProcId,
+        startedBy: { type: "person", id: admin.user.id },
+        input: {},
+        trigger: "manual",
+      });
+      if (!driftLaunch.ok) throw new Error(`drift launch failed: ${driftLaunch.reason}`);
+      await driftMotor.idle();
+      const [driftDec] = await server.deps.db
+        .select()
+        .from(schema.decisionItems)
+        .where(
+          and(
+            eq(schema.decisionItems.processRunId, driftLaunch.run.id),
+            eq(schema.decisionItems.status, "pending"),
+          ),
+        );
+      expect(driftDec).toBeTruthy();
+      if (!driftDec) throw new Error("missing drift decision");
+      await server.deps.db
+        .update(schema.decisionItems)
+        .set({
+          status: "resolved",
+          resolution: { choice: "approve", note: null },
+          resolvedBy: admin.user.id,
+          resolvedAt: clock,
+        })
+        .where(eq(schema.decisionItems.id, driftDec.id));
+      await driftMotor.wake(driftLaunch.run.id, "decision");
+      await waitFor(async () => {
+        const [r] = await server.deps.db
+          .select({ status: schema.processRuns.status })
+          .from(schema.processRuns)
+          .where(eq(schema.processRuns.id, driftLaunch.run.id));
+        return r?.status === "failed";
+      });
+      await driftMotor.idle();
+      const [driftRun] = await server.deps.db
+        .select({ status: schema.processRuns.status, errorCode: schema.processRuns.errorCode })
         .from(schema.processRuns)
-        .where(eq(schema.processRuns.id, retryLaunch.run.id));
-      return r?.status === "failed";
-    });
-    const retrySteps = await server.deps.db
-      .select({ attempt: schema.processRunSteps.attempt, status: schema.processRunSteps.status })
-      .from(schema.processRunSteps)
-      .where(eq(schema.processRunSteps.runId, retryLaunch.run.id));
-    expect(retrySteps).toHaveLength(1);
-    expect(retrySteps[0]?.attempt).toBe(1);
+        .where(eq(schema.processRuns.id, driftLaunch.run.id));
+      expect(driftRun).toEqual({ status: "failed", errorCode: "process.effect_failed" });
+      const driftSteps = await server.deps.db
+        .select({ attempt: schema.processRunSteps.attempt })
+        .from(schema.processRunSteps)
+        .where(eq(schema.processRunSteps.runId, driftLaunch.run.id));
+      expect(driftSteps).toEqual([{ attempt: 1 }]);
+      expect(driftExecutorCalls).toBe(1);
+    } finally {
+      await driftMotor.stop();
+    }
+
     const ranKv = await server.deps.db
       .select()
       .from(schema.pluginKv)

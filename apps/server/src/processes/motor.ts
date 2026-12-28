@@ -717,7 +717,12 @@ export async function stepNext(deps: AppDeps, cfg: MotorConfig, runId: string): 
     const failed = rows.find((r) => r.status === "failed");
     if (failed) {
       const step = stepOf(spec, failed.stepId);
-      if (step && failed.output?.retryable === true && failed.attempt < maxAttempts(spec, step)) {
+      if (
+        step &&
+        !(failed.decisionItemId !== null && step.kind === "connector_action") &&
+        failed.output?.retryable === true &&
+        failed.attempt < maxAttempts(spec, step)
+      ) {
         const a = await execAction(
           deps,
           cfg,
@@ -1518,7 +1523,7 @@ export async function stepExecute(
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
-        reject(timedOut(step, limit, effect));
+        reject(timedOut(step, limit, effect, row));
       }, limit);
     });
     let result: KindResult;
@@ -1599,7 +1604,7 @@ interface EffectProgress {
 }
 
 /** Timeouts after claiming an effect key fail as `process.effect_unknown` (non-retryable). */
-function timedOut(step: ProcessStep, limit: number, effect: EffectProgress): StepError {
+function timedOut(step: ProcessStep, limit: number, effect: EffectProgress, row: StepRow): StepError {
   if (step.kind === "connector_action" && effect.claimed)
     return new StepError(
       "process.effect_unknown",
@@ -1607,6 +1612,8 @@ function timedOut(step: ProcessStep, limit: number, effect: EffectProgress): Ste
     );
   if (step.kind === "mutate_workspace")
     return new StepError("process.step_timeout", `The workspace write ran past ${limit} ms`);
+  if (step.kind === "connector_action" && row.decisionItemId !== null)
+    return new StepError("process.step_timeout", `The approved action ran past ${limit} ms`, false);
   return new StepError("process.step_timeout", `The step ran past ${limit} ms`, true);
 }
 
@@ -1949,7 +1956,8 @@ async function suspendStep(
   item: DecisionInput,
   output?: Record<string, unknown>,
 ): Promise<"waiting"> {
-  if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit", true);
+  if (ctx.signal.aborted)
+    throw new StepError("process.step_timeout", "The step ran past its limit", !row.decisionItemId);
   await deps.db.transaction(async (tx) => {
     if (!(await lockLiveRun(tx, run.id))) throw new StepError("process.run_ended", "The run ended");
     const [mine] = await tx
@@ -2181,7 +2189,8 @@ async function connectorEffect(
   const { db } = deps;
   const key = effectKeyOf(run, step);
   const tool = `${step.config.service}.${step.config.action}`;
-  if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit", true);
+  if (ctx.signal.aborted)
+    throw new StepError("process.step_timeout", "The step ran past its limit", !row.decisionItemId);
   const claimed = await db.transaction(async (tx) => {
     const [mine] = await tx
       .insert(effectKeys)
@@ -2365,7 +2374,8 @@ async function stagedEffect(
     const now = await port.diff(ctx, pin);
     if (!samePin(now.pin, pin))
       throw new StepError("process.staging_changed", "The staged files are no longer the ones approved");
-    if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit", true);
+    if (ctx.signal.aborted)
+      throw new StepError("process.step_timeout", "The step ran past its limit", !row.decisionItemId);
   } catch (err) {
     if (pin) await discardStaging(deps, cfg, run, row.id, pin);
     throw runnerStepError(err);
