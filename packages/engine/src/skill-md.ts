@@ -1,5 +1,3 @@
-// Agent Skills SKILL.md frontmatter parser, validator, and writer.
-
 const SKILL_FIELDS = [
   "name",
   "description",
@@ -19,7 +17,6 @@ type ParsedSkillMd =
 const isMapping = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** Splits the YAML frontmatter from the body. Errors use the reference validator's text. */
 export function parseSkillMd(text: string): ParsedSkillMd {
   const src = text.replace(/^﻿/, "").replace(/\r\n/g, "\n");
   if (!src.startsWith("---\n") && src !== "---")
@@ -67,7 +64,6 @@ function validateSkillDescription(description: unknown): string[] {
     : [];
 }
 
-/** All the frontmatter rules. Empty list = valid. */
 export function validateSkillFrontmatter(fm: Record<string, unknown>, dirName?: string): string[] {
   const out: string[] = [];
   const extra = Object.keys(fm).filter((k) => !(SKILL_FIELDS as readonly string[]).includes(k));
@@ -94,7 +90,6 @@ export function validateSkillFrontmatter(fm: Record<string, unknown>, dirName?: 
   return out;
 }
 
-/** Standard name from the name the workspace gave ("Tom de voz" → "tom-de-voz"). */
 export function skillSlug(name: string): string {
   const s = name
     .normalize("NFKD")
@@ -108,10 +103,8 @@ export function skillSlug(name: string): string {
   return s || "skill";
 }
 
-/** Safe one-line YAML value: double-quoted, escaped. */
 const yamlString = (v: string) => JSON.stringify(v);
 
-/** The skill's SKILL.md, valid by the standard (name in the standard's format, description required). */
 export function toSkillMd(skill: {
   name: string;
   description: string;
@@ -124,7 +117,6 @@ export function toSkillMd(skill: {
   return lines.join("\n");
 }
 
-/** Problems of a stored skill, as it would come out in SKILL.md. */
 export function skillProblems(skill: { name: string; description: string; body: string }): string[] {
   const parsed = parseSkillMd(toSkillMd(skill));
   if (!parsed.ok) return parsed.problems;

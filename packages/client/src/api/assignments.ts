@@ -44,7 +44,6 @@ export const assignments = {
     "/api/v1/workspaces/:workspaceId/assignments/:assignmentId",
     C.Assignment,
   ).body<{ resumeJobs: boolean }>(),
-  /** null when the thread has no assignment. */
   getThreadAssignment: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/threads/:threadId/assignment",
@@ -56,10 +55,8 @@ export const assignments = {
     s.field("jobs", s.array(C.Job)),
   ),
   getJobOutput: e("GET", "/api/v1/workspaces/:workspaceId/jobs/:jobId/output", C.JobOutput).query<{
-    /** Only the last lines. */
     tail?: number;
   }>(),
-  /** `action` is an AssignmentAction; stopping also reports how many jobs it canceled. */
   runActionOnAssignment: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/assignments/:assignmentId/:action",
@@ -141,7 +138,6 @@ export const assignments = {
     "/api/v1/workspaces/:workspaceId/assignments/:assignmentId/join-requests",
     C.AssignmentJoinRequest,
   ),
-  /** `action` is accept or decline; accepting takes the participant's role. */
   runActionOnAssignmentJoinRequest: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/assignments/:assignmentId/join-requests/:joinRequestId/:action",
@@ -214,13 +210,11 @@ export const assignments = {
     "/api/v1/workspaces/:workspaceId/assignments/:assignmentId/reviews",
     s.field("reviews", s.array(C.AssignmentReview)),
   ),
-  /** `action` is approve or changes. */
   runActionOnAssignmentReview: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/assignments/:assignmentId/reviews/:reviewId/:action",
     C.AssignmentReview,
   ).body<{ note?: string }>(),
-  /** `action` is accept or decline. */
   runActionOnAssignmentSuggestion: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/assignments/:assignmentId/suggestions/:suggestionId/:action",
@@ -262,7 +256,6 @@ export const assignments = {
     "/api/v1/workspaces/:workspaceId/assignments/:assignmentId/proofs",
     s.field("proofs", s.array(C.AssignmentProof)),
   ),
-  /** Without `after`: the latest events (or the ones before `before`); with it, what came since. */
   listAssignmentEvents: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/assignments/:assignmentId/events",

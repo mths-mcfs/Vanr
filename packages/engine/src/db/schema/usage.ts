@@ -1,4 +1,3 @@
-// Usage ledger, atomic scope-locked budget counters (FOR UPDATE), and effect-gate telemetry.
 import { sql } from "drizzle-orm";
 import {
   bigint,
@@ -35,7 +34,6 @@ export const usageLines = pgTable(
     channelId: text("channel_id"),
     assignmentId: text("assignment_id"),
     runId: text("run_id"),
-    /** Reservation that paid for the call (null: recorded without a cap, e.g. the runner plan). */
     reservationId: text("reservation_id"),
     seq: integer("seq").notNull().default(0),
     source: text("source").notNull(),
@@ -59,13 +57,12 @@ export const usageLines = pgTable(
     at: ts("at").notNull(),
     /** Sector the call was for. The ledger keeps it: a sector with spend is archived, not deleted. */
     sectorId: text("sector_id"),
-    /** True when the ledger updated `budget_counters` directly; raw SQL inserts default to false and emit a delta. */
+    /** False on raw SQL inserts, which emit a delta instead of updating counters directly. */
     counted: boolean("counted").notNull().default(false),
     createdAt: createdAt(),
   },
   (t) => [
     index("usage_lines_workspace_idx").on(t.workspaceId, t.at),
-    // Seed for the sector counter.
     index("usage_lines_sector_idx").on(t.sectorId, t.at).where(sql`sector_id is not null`),
     foreignKey({
       name: "usage_lines_sector_tenant_fk",
@@ -74,7 +71,6 @@ export const usageLines = pgTable(
     }).onDelete("restrict"),
     index("usage_lines_agent_idx").on(t.agentId, t.at),
     index("usage_lines_run_idx").on(t.runId),
-    // Seed for the channel counter (the month's spend before the counter existed).
     index("usage_lines_channel_idx").on(t.channelId, t.at),
     uniqueIndex("usage_lines_reservation_uq")
       .on(t.reservationId, t.seq)
@@ -100,7 +96,6 @@ export const usageReservations = pgTable(
   (t) => [index("usage_reservations_open_idx").on(t.expiresAt).where(sql`status = 'open'`)],
 );
 
-/** One row per reservation scope, to add up the open reservations of a scope. */
 export const usageReservationScopes = pgTable(
   "usage_reservation_scopes",
   {
@@ -116,7 +111,6 @@ export const usageReservationScopes = pgTable(
   ],
 );
 
-/** Recorded spend by scope (`agent:ag_1`) and period (`2026-10` or `total`). */
 export const budgetCounters = pgTable(
   "budget_counters",
   {
@@ -128,7 +122,7 @@ export const budgetCounters = pgTable(
   (t) => [primaryKey({ columns: [t.scope, t.period] })],
 );
 
-/** Lock-free append-only deltas for `workspace:*` and `sector:*` counters from direct SQL writes to `usage_lines`. */
+/** Lock-free delta queue for raw SQL writes to `usage_lines`. */
 export const usageCounterDeltas = pgTable(
   "usage_counter_deltas",
   {
@@ -141,7 +135,7 @@ export const usageCounterDeltas = pgTable(
   (t) => [index("usage_counter_deltas_workspace_id_idx").on(t.workspaceId)],
 );
 
-/** Lock-free append-only recheck queue for `runs.id` whose `usage_lines` were deleted or reparented. */
+/** Recheck queue for runs whose `usage_lines` were deleted or reparented. */
 export const usageRunRecheck = pgTable(
   "usage_run_recheck",
   {
@@ -151,10 +145,6 @@ export const usageRunRecheck = pgTable(
   (t) => [index("usage_run_recheck_run_id_idx").on(t.runId)],
 );
 
-/**
- * Gate telemetry: one row per tool call that went through it (class, decision, reason, flags). The outcome
- * of the request and the decision time come from the linked approval.
- */
 export const gateDecisions = pgTable(
   "gate_decisions",
   {
@@ -168,10 +158,8 @@ export const gateDecisions = pgTable(
     reason: text("reason"),
     flags: jsonb("flags").$type<string[]>().notNull().default([]),
     approvalId: text("approval_id"),
-    /** Who requested the run (null for routines) and the action's credential, for audit and revocation. */
     initiatedBy: text("initiated_by"),
     credential: jsonb("credential").$type<CredentialRef | null>(),
-    /** Who resolved the request without a person: an "always allow" rule or the model reviewer. */
     by: text("by", { enum: ["rule", "reviewer"] }),
     ruleId: text("rule_id"),
     sectorId: text("sector_id"),

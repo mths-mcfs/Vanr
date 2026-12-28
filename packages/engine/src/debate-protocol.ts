@@ -1,4 +1,3 @@
-// Pure debate protocol: blind round 0, anonymized shuffled claims, plurality vote, stopping, synthesis, and paired stats.
 import type {
   DebateCalibration,
   DebateClaim,
@@ -11,7 +10,6 @@ import type {
   DebateSynthesis,
 } from "@vanr/contract";
 
-/** Deterministic generator from a text (mulberry32 over an FNV-1a hash). */
 export function seededRng(seed: string): () => number {
   let h = 0x811c9dc5;
   for (let i = 0; i < seed.length; i++) {
@@ -28,7 +26,6 @@ export function seededRng(seed: string): () => number {
   };
 }
 
-/** Fisher–Yates: a shuffled copy. */
 export function shuffled<T>(items: readonly T[], rng: () => number): T[] {
   const out = [...items];
   for (let i = out.length - 1; i > 0; i--) {
@@ -40,10 +37,6 @@ export function shuffled<T>(items: readonly T[], rng: () => number): T[] {
 
 const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
-/**
- * One pseudonym per participant (A, B, C...), drawn at random: the letter tells neither the speaking order nor
- * the creation order. More than 26 participants get a number (A2, B2...).
- */
 export function assignPseudonyms(ids: readonly string[], rng: () => number): Record<string, string> {
   const unique = [...new Set(ids)];
   const labels = unique.map((_, i) => {
@@ -58,7 +51,6 @@ export const ANSWER_MAX = 200;
 export const REASON_MAX = 500;
 const EVIDENCE_MAX = 5;
 
-/** The format the prompt asks of the agent at the end of its message. */
 export const POSITION_FORMAT =
   'End your message with one line of JSON: {"answer": string (your position in at most 15 words), ' +
   '"confidence": number from 0 to 1, "reason": string (why you changed your answer since your last ' +
@@ -68,7 +60,6 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 
 const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
 
-/** Removes accents, case and punctuation; a number becomes its canonical form ("42.0" = "42"). */
 export function normalizeAnswer(answer: string): string {
   const plain = answer
     .normalize("NFKD")
@@ -88,10 +79,6 @@ export function normalizeAnswer(answer: string): string {
   return plain;
 }
 
-/**
- * Answer key. With options, the answer becomes the equal option (ignoring case and accents), the only option
- * quoted inside it, or the option letter ("B", "b)"); otherwise, `other:<answer>`.
- */
 export function answerKey(answer: string, options: readonly string[] = []): string {
   const norm = normalizeAnswer(answer);
   // No answer means no vote (empty key), with or without options.
@@ -113,17 +100,12 @@ export function answerKey(answer: string, options: readonly string[] = []): stri
   return `other:${norm}`;
 }
 
-/** Display label of a key (the option as written, or the answer). */
 function keyLabel(key: string, options: readonly string[], fallback: string): string {
   const m = /^option:(\d+)$/.exec(key);
   if (m) return options[Number(m[1])] ?? fallback;
   return fallback;
 }
 
-/**
- * Reads the agent's message: the argument as text and the claim in the trailing JSON. Without JSON, the first
- * sentence becomes the answer and confidence stays null. The body shown is the text without the JSON.
- */
 export function parsePosition(
   text: string,
   options: readonly string[] = [],
@@ -180,7 +162,6 @@ export function parsePosition(
   };
 }
 
-/** Simple majority (plurality): one vote per participant, no confidence weight. */
 export function majority(
   votes: readonly { member: string; key: string; answer: string; confidence: number | null }[],
   options: readonly string[] = [],
@@ -223,19 +204,11 @@ export function majority(
   };
 }
 
-/**
- * After a round closes: go on to another one or to the synthesis. An extra round only with divergence; in a
- * challenge round, if nobody changed their claim, stop (more rounds do not pay off).
- */
 export function afterRound(input: {
   round: number;
-  /** Challenge rounds requested after round 0. */
   roundLimit: number;
-  /** Claims (keys) of this round, by participant. */
   current: ReadonlyMap<string, string>;
-  /** Those of the previous round; null in round 0. */
   previous: ReadonlyMap<string, string> | null;
-  /** Some turn of this round ran out of the debate's budget. */
   budgetHit: boolean;
   dissent?: readonly string[];
 }): { next: true } | { next: false; reason: DebateEndReason } {
@@ -256,7 +229,6 @@ export function afterRound(input: {
   return { next: true };
 }
 
-/** The structured part of a debate synthesis (`DebateSynthesis.structured`). */
 export type DivergenceSynthesis = DebateSynthesis["structured"];
 
 export const DESTINATIONS_MAX = 5;
@@ -302,7 +274,6 @@ const strings = (v: unknown, max = 30): string[] | undefined =>
         .map((x) => x.trim())
     : undefined;
 
-/** Reads the JSON synthesis; if the model answered in text (or the JSON was cut off), the text becomes the summary. */
 export function parseDivergenceSynthesis(text: string): DivergenceSynthesis {
   const json = /\{[\s\S]*\}/.exec(text)?.[0];
   if (json) {
@@ -362,10 +333,6 @@ export function parseDivergenceSynthesis(text: string): DivergenceSynthesis {
   return { summary: text.trim() };
 }
 
-/**
- * Synthesis without a model (the cap ran out before it): the decision is the last round's majority and each
- * group that lost becomes one side of the disagreement.
- */
 export function voteSynthesis(final: DebateMajority): DivergenceSynthesis {
   const [top, ...rest] = final.groups;
   return {
@@ -386,18 +353,13 @@ export function voteSynthesis(final: DebateMajority): DivergenceSynthesis {
 
 export interface PairedComparison {
   n: number;
-  /** Accuracy of each method (0 to 1). */
   accA: number;
   accB: number;
-  /** accA − accB. */
   diff: number;
-  /** 95% interval of the difference (normal over the paired differences). */
   ci95: [number, number];
-  /** Items where the two methods disagree on correctness. */
   discordant: number;
 }
 
-/** Compares two methods on the same items (right or wrong), with the interval of the paired difference. */
 export function pairedComparison(a: readonly boolean[], b: readonly boolean[]): PairedComparison {
   if (a.length !== b.length) throw new Error("paired samples must have the same length");
   const n = a.length;
@@ -420,7 +382,6 @@ export function pairedComparison(a: readonly boolean[], b: readonly boolean[]): 
 /** Minimum items for the normal interval to mean anything (with 2 equal items it gives [1, 1]). */
 export const BENCHMARK_MIN_ITEMS = 30;
 
-/** A debate with rounds stays default only if its 95% CI beats vote above zero on >= `BENCHMARK_MIN_ITEMS` items. */
 export function benchmarkDefault(debateVsVote: PairedComparison): "debate" | "vote" {
   return debateVsVote.n >= BENCHMARK_MIN_ITEMS && debateVsVote.ci95[0] > 0 ? "debate" : "vote";
 }
@@ -436,10 +397,7 @@ export const LENSES = [
   "Take the perspective of the people affected by the decision and what they would need.",
 ] as const;
 
-/**
- * Each agent's lens follows its pseudonym, which stays secret while the debate is anonymous. Dealing them by the
- * agents' listed order would let a reader recompute who started from which lens and link the round-0 posts.
- */
+/** Lenses follow secret pseudonyms so round-0 posts cannot be linked by agent order. */
 export function lensesFor(
   debateId: string,
   agentIds: readonly string[],
@@ -471,10 +429,6 @@ export function calibrationTable(
   return table;
 }
 
-/**
- * Calibrated confidence: the hit rate seen in the stated confidence's band, pulled towards the stated one when the
- * band has little history. Without a table, the stated one; without a stated one, null.
- */
 export function calibrated(confidence: number | null, table: DebateCalibration | undefined): number | null {
   if (confidence === null || !Number.isFinite(confidence)) return null;
   const c = Math.min(1, Math.max(0, confidence));

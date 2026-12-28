@@ -159,7 +159,7 @@ test("modified Enter and Space retain purchase and form consequences", () => {
 test("consequential action: purchase, publish, delete and form submit escalate; search and navigation do not", () => {
   const post = { method: "post", action: "https://loja.test/pedido", search: false };
   const get = { method: "get", action: "https://loja.test/busca", search: true };
-  // Without `method` the browser says GET, but the page's JavaScript sends it as it likes (an SPA comment box).
+  // Missing method reads as GET, but SPA scripts submit it as a mutation.
   const spa = { method: "get", action: "https://loja.test/post", search: false };
   const cases: [ElementFacts | null, AimedAction, string | undefined, string | null][] = [
     [el({ label: "Finalizar compra" }), "click", undefined, "purchase"],
@@ -182,7 +182,6 @@ test("consequential action: purchase, publish, delete and form submit escalate; 
     [el({ label: "Confirmar pagamento" }), "press", " ", "purchase"],
     [el({ tag: "input", type: "text", editable: true, form: post }), "press", " ", null],
     [null, "upload", undefined, "upload"],
-    // Non-search forms, non-control focused elements, and action labels.
     [el({ type: "submit", label: "OK", form: spa, submits: true }), "click", undefined, "submit"],
     [
       el({ tag: "input", type: "text", editable: true, label: "nome", form: spa }),

@@ -8,7 +8,6 @@ export interface ApproveBody {
   /** Hash of the effect shown to the person; approving an effect that has one requires it. */
   payloadHash?: string;
   reason?: string;
-  /** Turns the decision into an "always allow" rule. */
   remember?: boolean;
 }
 
@@ -49,7 +48,6 @@ export const control = {
     s.field("proposals", s.array(C.Proposal)),
   ),
   acceptProposal: e("POST", "/api/v1/workspaces/:workspaceId/proposals/:proposalId/accept", C.Proposal).body<{
-    /** The text as the person edited it before accepting. */
     text?: string;
   }>(),
   rejectProposal: e("POST", "/api/v1/workspaces/:workspaceId/proposals/:proposalId/reject", C.Proposal),
@@ -106,13 +104,11 @@ export const control = {
     "/api/v1/workspaces/:workspaceId/agents/:agentId/browser/log/:entryId/shot",
     DOWNLOAD,
   ),
-  /** The agent's open intervention, if any. */
   listAgentBrowserInterventions: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/agents/:agentId/browser/interventions",
     s.field("intervention", s.nullable(C.BrowserIntervention)),
   ),
-  /** A person takes over the agent's browser (in the middle of `runId`, when given). */
   startAgentBrowserIntervention: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/agents/:agentId/browser/interventions/start",
@@ -133,7 +129,6 @@ export const control = {
     "/api/v1/workspaces/:workspaceId/browser-interventions/:interventionId/complete",
     C.BrowserIntervention,
   ).body<{ note?: string }>(),
-  /** "I couldn't": the reason tells the agent what to do next (`other` when left out). */
   failBrowserIntervention: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/browser-interventions/:interventionId/fail",

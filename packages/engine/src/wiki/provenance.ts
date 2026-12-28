@@ -1,5 +1,3 @@
-// Per-line and per-block authorship provenance for wiki pages, derived from revision history
-// (page_revisions) and optional live Hocuspocus session steps.
 import type {
   ActorRef,
   WikiPageProvenance,
@@ -21,7 +19,6 @@ export interface RevisionSnapshot {
   body: string;
   author: ProvenanceAuthor;
   createdAt: string;
-  /** Optional ordered intermediate author steps from a multi-author published collaborative draft. */
   subSteps?: readonly LiveProvenanceStep[];
 }
 
@@ -295,7 +292,6 @@ function parseAtxHeading(s: string): string | null {
     if (after !== 32 && after !== 9) return null;
   }
   let content = s.slice(hashes).replace(/^[ \t]+|[ \t]+$/g, "");
-  // Strip optional closing sequence of `#` preceded by space/tab (or covering entire content).
   let end = content.length;
   while (end > 0 && content.charCodeAt(end - 1) === 35) end--;
   if (end < content.length) {
@@ -386,7 +382,6 @@ function parseFootnoteDefStart(s: string): { label: string; afterPos: number } |
   return { label: s.slice(2, i).toLowerCase(), afterPos: i + 2 };
 }
 
-/** Splits a GFM table row into raw cell strings (preserving escapes for later `\|` unescaping). */
 function splitTableRow(line: string): { cells: string[]; hasPipe: boolean } {
   const trimmed = line.replace(/^[ \t]+|[ \t]+$/g, "");
   let start = 0;
@@ -454,10 +449,6 @@ function normalizeRefLabel(label: string): string {
     .toLowerCase();
 }
 
-/**
- * Peels zero or more leading CommonMark link reference definitions (`[label]: dest [title]`)
- * from a paragraph's lines, returning the peeled definitions and remaining lines.
- */
 function peelLinkDefinitions(
   lines: readonly string[],
   startLine: number,
@@ -618,7 +609,7 @@ function tryParseLinkDefinitionAt(
           tp += 2;
           continue;
         }
-        if (q === 40 && c === 40) break; // unescaped '(' inside '(...)'
+        if (q === 40 && c === 40) break;
         if (c === closeCh) {
           tp++;
           validTitle = true;
@@ -637,7 +628,6 @@ function tryParseLinkDefinitionAt(
   }
 
   if (defEnd < 0) {
-    // No valid title; only valid if destination ended cleanly at EOL.
     if (destEol < 0) return null;
     defEnd = destEnd;
     endEol = destEol;
@@ -685,9 +675,6 @@ function isBlockRaw(text: string): boolean {
   return false;
 }
 
-/**
- * CommonMark + GFM open-block stack machine (O(N) single pass over lines).
- */
 function parseDocumentBlocks(rawLines: readonly string[]): {
   doc: Extract<BlockNode, { kind: "doc" }>;
   refDefs: Set<string>;
@@ -706,7 +693,6 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
 
   const finalizeNode = (node: BlockNode, parent: ContainerNode) => {
     if (node.kind === "paragraph") {
-      // Peel any leading link reference definitions into standalone definition blocks.
       const peeled = peelLinkDefinitions(node.lines, node.startLine, refDefs);
       if (peeled !== null) {
         const children = parent.children;
@@ -738,7 +724,6 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
       return;
     }
     if (node.kind === "indented_code") {
-      // Strip trailing blank lines from code content; keep lastContentLine as endLine.
       while (node.lines.length > 0 && isBlank(node.lines[node.lines.length - 1] ?? "")) {
         node.lines.pop();
       }
@@ -775,7 +760,6 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
     const lineNum = lineIdx + 1;
     const cur = makeCursor(rawLines[lineIdx] ?? "");
 
-    // Match open blocks from root down the stack.
     let matched = 1;
     let lineConsumed = false;
 
@@ -900,7 +884,6 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
     let allMatched = matched === stack.length;
     let tip = stack[stack.length - 1] as BlockNode;
 
-    // Handle blank line: close unmatched blocks and any paragraph/table at tip.
     if (cur.blank) {
       closeFrom(matched);
       continue;
@@ -988,7 +971,6 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
       }
     }
 
-    // Try to open new blocks on the remaining line.
     let closedUnmatched = false;
     const ensureClosedUnmatched = () => {
       if (!closedUnmatched) {
@@ -1235,7 +1217,6 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
 
     if (openedLeaf) continue;
 
-    // Continue open table (when enclosing containers matched) or paragraph, or start a new paragraph.
     if (!closedUnmatched && allMatched && tip.kind === "table") {
       const row = splitTableRow(restOfLine(cur));
       tip.rows.push(row.cells);
@@ -1312,8 +1293,6 @@ function groupTogglesInContainer(root: ContainerNode): void {
   }
 }
 
-// Inline text extractor (CommonMark 6.2 emphasis + GFM + wikiSyntax).
-
 const NAMED_ENTITIES: Record<string, string> = {
   amp: "&",
   lt: "<",
@@ -1368,7 +1347,6 @@ function decodeEntity(s: string, start: number): { value: string; end: number } 
   const body = s.slice(start + 1, semi);
   if (body.length === 0) return null;
   if (body.charCodeAt(0) === 35) {
-    // Numeric character reference
     let cp: number;
     if (body.charCodeAt(1) === 120 || body.charCodeAt(1) === 88) {
       if (!/^#[xX][0-9a-fA-F]{1,6}$/.test(body)) return null;
@@ -1429,7 +1407,6 @@ const INLINE_HTML_CLOSE_RE = /<\/[A-Za-z][A-Za-z0-9-]*\s*>/y;
 const AUTOLINK_EMAIL_RE =
   /<([a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)>/y;
 
-/** Matches a CommonMark URI autolink `<scheme:path>` starting at `pos`. Returns index after `>` or -1. */
 function matchAutolinkUri(s: string, pos: number): number {
   const n = s.length;
   let i = pos + 1;
@@ -1457,7 +1434,7 @@ function matchAutolinkUri(s: string, pos: number): number {
   i++;
   while (i < n) {
     const c = s.charCodeAt(i);
-    if (c === 62) return i + 1; // '>'
+    if (c === 62) return i + 1;
     if (c <= 32 || c === 60) return -1;
     i++;
   }
@@ -1500,11 +1477,9 @@ function matchInlineHtml(s: string, pos: number): number {
   return -1;
 }
 
-/** Matches `remarkWikiSyntax`'s inline atoms (`[[...]]`, `![[...]]`, `\[[...]]`, `%%...%%`, `==...==`, `[!callout]`, `$...$`). */
 function matchWikiInlineAtom(s: string, pos: number): { text: string; end: number } | null {
   const c = s.charCodeAt(pos);
 
-  // `\[[...]]` -> wikiRaw verbatim
   if (c === 92 && s.charCodeAt(pos + 1) === 91 && s.charCodeAt(pos + 2) === 91) {
     let i = pos + 3;
     while (i < s.length) {
@@ -1520,7 +1495,6 @@ function matchWikiInlineAtom(s: string, pos: number): { text: string; end: numbe
     return null;
   }
 
-  // `![[...]]` or `[[...]]` -> wikiLink (extract alias after first `|` or inner)
   const isEmbed = c === 33 && s.charCodeAt(pos + 1) === 91 && s.charCodeAt(pos + 2) === 91;
   const isLink = c === 91 && s.charCodeAt(pos + 1) === 91;
   if (isEmbed || isLink) {
@@ -1544,7 +1518,6 @@ function matchWikiInlineAtom(s: string, pos: number): { text: string; end: numbe
     return null;
   }
 
-  // `[!callout][+-]?` -> wikiRaw verbatim
   if (c === 91 && s.charCodeAt(pos + 1) === 33) {
     let i = pos + 2;
     while (i < s.length) {
@@ -1561,7 +1534,6 @@ function matchWikiInlineAtom(s: string, pos: number): { text: string; end: numbe
     return null;
   }
 
-  // `%%...%%` (single line) -> wikiRaw verbatim
   if (c === 37 && s.charCodeAt(pos + 1) === 37) {
     const nl = s.indexOf("\n", pos + 2);
     const close = s.indexOf("%%", pos + 2);
@@ -1571,7 +1543,6 @@ function matchWikiInlineAtom(s: string, pos: number): { text: string; end: numbe
     return null;
   }
 
-  // `$...$` (`$(?=\S)[^$\n]*?\S$(?!\d)`) -> wikiRaw verbatim
   if (c === 36 && pos + 2 < s.length) {
     const nextCh = s.charCodeAt(pos + 1);
     if (nextCh === 32 || nextCh === 9 || nextCh === 10 || nextCh === 36) return null;
@@ -1595,7 +1566,6 @@ function matchWikiInlineAtom(s: string, pos: number): { text: string; end: numbe
   return null;
 }
 
-/** Parses an inline link destination + optional title starting right after `](`. Returns index after `)` or -1. */
 function matchInlineLinkTail(s: string, start: number): number {
   const n = s.length;
   let pos = start;
@@ -1641,7 +1611,6 @@ function matchInlineLinkTail(s: string, start: number): number {
   while (pos < n && (s.charCodeAt(pos) === 32 || s.charCodeAt(pos) === 9 || s.charCodeAt(pos) === 10)) pos++;
   if (pos < n && s.charCodeAt(pos) === 41) return pos + 1;
 
-  // Optional title (must have whitespace between dest and title)
   if (pos > afterDest && pos < n) {
     const q = s.charCodeAt(pos);
     if (q === 34 || q === 39 || q === 40) {
@@ -1671,7 +1640,6 @@ function matchInlineLinkTail(s: string, start: number): number {
   return -1;
 }
 
-/** Matches a reference label `[...]` starting at `pos`. Returns `{ label, end }` or null. */
 function matchRefLabel(s: string, pos: number): { label: string; end: number } | null {
   if (s.charCodeAt(pos) !== 91) return null;
   let i = pos + 1;
@@ -1804,10 +1772,6 @@ function hasInlineTextAtom(
   return flush();
 }
 
-/**
- * CommonMark section 6.2 emphasis + GFM strikethrough + wiki highlight delimiter resolution in O(N) time
- * using a doubly-linked delimiter list and per-key `openersBottom` tracking.
- */
 function processEmphasis(
   tokens: InlineToken[],
   delimIndices: number[],
@@ -1905,8 +1869,7 @@ function processEmphasis(
     closer.srcStart += useDelims;
     if (closer.remLen > 0) closer.remAfter = true;
 
-    // Mirror Milkdown's opaque `wiki_raw` preservation for highlights wrapping inline atoms
-    // and emphasis/strong/delete wrapping a `wiki_mention`.
+    // Mirror Milkdown's opaque preservation for highlights/marks wrapping inline atoms or mentions.
     const hasMention = hasInOpenRange(tracker.mentions, openerTokIdx, closerTokIdx);
     const hasDirectAtom =
       hasMention ||
@@ -1957,10 +1920,6 @@ function processEmphasis(
   delimIndices.length = bottomDelimIdx;
 }
 
-/**
- * Extracts normalized-ready plain text from an inline Markdown string, matching Milkdown's
- * CommonMark + GFM + wikiSyntax ProseMirror output.
- */
 function extractInlineText(
   s: string,
   refDefs: ReadonlySet<string>,
@@ -2516,11 +2475,7 @@ function blockNodeType(node: BlockNode): WikiProvenanceBlockType {
   }
 }
 
-/**
- * Splits normalized markdown into top-level block ranges (1-based inclusive) using a pure-JS,
- * synchronous, browser-safe CommonMark + GFM + wikiSyntax parser so block boundaries, types,
- * and text hashes stay 1-to-1 aligned with the rendered Milkdown editor document.
- */
+/** Pure-JS CommonMark+GFM+wiki parser aligned 1:1 with Milkdown block hashes. */
 export function splitMarkdownBlocks(markdown: string): BlockRange[] {
   const norm = normalizeEol(markdown);
   if (isBlank(norm)) return [];
@@ -2556,7 +2511,6 @@ interface RemovedBlockRun {
   used: boolean;
 }
 
-/** Splits lines (with matching stamps) into contiguous non-blank runs for move detection. */
 function collectNonBlankRuns(lines: readonly string[], stamps: readonly LineStamp[]): RemovedBlockRun[] {
   const runs: RemovedBlockRun[] = [];
   let i = 0;
@@ -2586,10 +2540,6 @@ function collectNonBlankRuns(lines: readonly string[], stamps: readonly LineStam
   return runs;
 }
 
-/**
- * Advances line stamps across an edit while preserving original authorship for unchanged
- * blocks or lines that moved to another position in the document.
- */
 function advanceLineStamps(
   prevBody: string,
   prevStamps: readonly LineStamp[],
@@ -2702,10 +2652,6 @@ function cloneAuthor(author: ProvenanceAuthor): ProvenanceAuthor {
     : { type: author.type, id: author.id };
 }
 
-/**
- * Derives per-line and per-block authorship provenance from committed page revisions
- * (including any multi-author sub-steps from published collaborative drafts) plus optional live steps.
- */
 export function deriveWikiProvenance(
   revisions: readonly RevisionSnapshot[],
   liveSteps: readonly LiveProvenanceStep[] = [],

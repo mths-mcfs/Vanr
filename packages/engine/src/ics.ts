@@ -1,8 +1,6 @@
-// Pure RFC 5545 reader (busy times only; drops title/location/description) and outgoing feed writer.
 import type { RecurrenceRule, Weekday } from "@vanr/contract";
 import { isTimezone, localParts, occurrences, RecurrenceTruncatedError, zonedTime } from "./recurrence";
 
-/** The file has a repeat the reader can't follow to the end: its busy times would be partly missing. */
 export class IcsIncompleteError extends Error {}
 
 export interface Interval {
@@ -24,12 +22,7 @@ export interface BusyFromIcsOptions {
   timezone?: string;
   limit?: number;
   steps?: number;
-  /** The caller's budget (a test reads what is left); without it, `steps` or the default. */
   budget?: { steps: number };
-  /**
-   * When `true`, an event whose repeat can't be followed (or hits the walk cap) throws `IcsIncompleteError`.
-   * When `false`, that event is recorded in `skipped` and the rest of the file still imports.
-   */
   strict?: boolean;
 }
 
@@ -39,13 +32,11 @@ interface Prop {
   value: string;
 }
 
-/** Joins folded lines (CRLF + space) and splits name, parameters and value. */
 function props(text: string): Prop[] {
   const lines = text.replace(/\r\n[ \t]|\n[ \t]/g, "").split(/\r?\n/);
   const out: Prop[] = [];
   for (const line of lines) {
     if (!line) continue;
-    // The value starts at the first ":" outside quotes.
     let quoted = false;
     let colon = -1;
     for (let i = 0; i < line.length; i++) {
@@ -73,7 +64,6 @@ interface When {
   allDay: boolean;
 }
 
-/** An iCalendar date or date-time. Without `Z` or a known zone, the fallback zone applies. */
 function parseWhen(p: Prop, fallbackTz: string): When | null {
   const v = p.value.trim();
   const date = /^(\d{4})(\d{2})(\d{2})$/.exec(v);
@@ -96,7 +86,6 @@ const tzOf = (p: Prop, fallback: string) => {
   return tz && isTimezone(tz) ? tz : fallback;
 };
 
-/** DURATION (P1D, PT1H30M, P1W...) in milliseconds. */
 function parseDuration(v: string): number | null {
   const m = /^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(v.trim());
   if (!m) return null;
@@ -105,10 +94,6 @@ function parseDuration(v: string): number | null {
   return sign === "-" ? -ms : ms;
 }
 
-/**
- * Where a DURATION from `start` ends: its weeks and days are local days in `tz` (23 or 25 hours across a clock
- * change), its hours, minutes and seconds exact time. Null for one that can't be read or goes backwards.
- */
 function durationEnd(start: number, v: string, tz: string): number | null {
   const m = /^(\+)?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(v.trim());
   if (!m) return null;
@@ -147,7 +132,6 @@ const SUPPORTED = new Set([
 
 interface ParsedRrule {
   rules: RecurrenceRule[];
-  /** Sub-minute offset of DTSTART (0..59999 ms), preserved when re-shifting expanded occurrences. */
   secOffsetMs: number;
   /** Total COUNT across all sub-rules when a rule expands into multiple sub-rules (e.g. `1MO,2TU`). */
   count?: number;
@@ -251,19 +235,15 @@ function parseRrule(value: string, start: Date, tz: string): ParsedRrule | null 
     base.weekdays = days;
     return { rules: [base], secOffsetMs };
   }
-  // Reject positional BYDAY when combined with BYSETPOS (avoid silently overwriting it) or outside monthly
-  // and yearly-with-BYMONTH (`recurrence.ts` restricts yearly without BYMONTH to the anchor month and ignores
-  // `bySetPos` on daily/weekly rules).
+  // Reject positional BYDAY with BYSETPOS or outside monthly/yearly-with-BYMONTH.
   if (bySetPos || (freq !== "monthly" && !(freq === "yearly" && Boolean(byMonth?.length)))) return null;
-  // Single weekday with all items positioned (e.g. "2MO,4MO") fits directly in one RecurrenceRule.
   if (days.length === 1 && unpositioned.size === 0) {
     const wd = days[0] as Weekday;
     base.weekdays = [wd];
     base.bySetPos = [...(byDayPos.get(wd) ?? [])];
     return { rules: [base], secOffsetMs };
   }
-  // Multiple weekdays with positional items (e.g. "1MO,2TU" or "1MO,-1FR") split into one sub-rule per
-  // weekday/group.
+  // Split multi-weekday positional items (e.g. `1MO,2TU`) into one sub-rule each.
   const rules: RecurrenceRule[] = [];
   const { count: _c, ...withoutCount } = base;
   for (const wd of days) {
@@ -274,7 +254,6 @@ function parseRrule(value: string, start: Date, tz: string): ParsedRrule | null 
   return { rules, secOffsetMs, count: totalCount };
 }
 
-/** An RRULE in our engine; `null` when it doesn't fit in a single `RecurrenceRule` or uses unsupported parts. */
 export function ruleFromRrule(value: string, start: Date, tz: string): RecurrenceRule | null {
   const parsed = parseRrule(value, start, tz);
   if (parsed?.rules.length !== 1 || parsed.secOffsetMs !== 0) return null;
@@ -285,13 +264,10 @@ interface VEvent {
   uid: string;
   start: When;
   durationMs: number;
-  /** A whole-day event: how many local days it lasts, in `tz`. */
   days: number | null;
   tz: string;
   parsedRule: ParsedRrule | null;
-  /** An RRULE or RDATE the engine can't follow. */
   unsupported: string | null;
-  /** RDATE: more starts of the same event; a PERIOD one carries its own length. */
   rdates: { at: number; ms: number | null }[];
   exdates: Set<number>;
   recurrenceId: number | null;
@@ -309,7 +285,6 @@ function events(text: string, fallbackTz: string): VEvent[] {
       continue;
     }
     if (!cur) continue;
-    // VALARM and other blocks inside the event are left out.
     if (p.name === "BEGIN") depth++;
     else if (p.name === "END" && p.value.toUpperCase() !== "VEVENT") depth--;
     else if (p.name === "END") {
@@ -346,7 +321,6 @@ function toVEvent(list: Prop[], fallbackTz: string): VEvent | null {
       const w = parseWhen({ ...p, value: v }, fallbackTz);
       if (w) exdates.add(w.at.getTime());
     }
-  // RDATE: dates or date-times, or a PERIOD ("start/end" or "start/duration") that lasts its own length.
   let unsupported: string | null = null;
   const rdates: { at: number; ms: number | null }[] = [];
   for (const p of list.filter((x) => x.name === "RDATE"))
@@ -387,15 +361,9 @@ function toVEvent(list: Prop[], fallbackTz: string): VEvent | null {
   };
 }
 
-/** Expansion steps per file, adding up every series (see `ExpandOptions.budget`). */
 export const ICS_EXPAND_STEPS = 1_000_000;
 
-/**
- * Busy times of an ICS file in the range [from, to) along with any events skipped because their repeats
- * couldn't be followed. Resilient by default (`strict: false`); pass `strict: true` to throw
- * `IcsIncompleteError` on the first unsupported or truncated series. Always throws `RecurrenceBudgetError`
- * when the file's series together exceed `steps`.
- */
+/** Resilient by default; `strict: true` throws `IcsIncompleteError`. Always throws on step budget. */
 export function readBusyFromIcs(
   text: string,
   range: { from: Date; to: Date },
@@ -436,7 +404,6 @@ export function readBusyFromIcs(
       continue;
     }
     const skip = overridden.get(e.uid);
-    // A start the series reaches twice (DTSTART, RRULE and RDATE alike) is one occurrence.
     const seen = new Set<number>();
     const taken = (t: number) => seen.has(t) || e.exdates.has(t) || !!skip?.has(t);
     const once = (t: number, ms: number | null = null) => {
@@ -460,8 +427,7 @@ export function readBusyFromIcs(
     const offset = parsed.secOffsetMs;
     const baseAnchor = new Date(e.start.at.getTime() - offset);
     const to = new Date(range.to.getTime() - offset);
-    // Occurrences taken out don't use up the limit of the ones that stay, nor does the one that ends exactly at
-    // `range.from` (read from `from`, then left out by the overlap test in `push`).
+    // Excluded occurrences and boundary hits ending at `range.from` do not consume `multiCount`.
     const multiCount = parsed.rules.length > 1 && parsed.count !== undefined;
     const expandFrom = multiCount ? baseAnchor : new Date(windowFromMs - offset);
     const expandLimit = multiCount ? (parsed.count ?? 0) : limit + e.exdates.size + (skip?.size ?? 0) + 1;
@@ -496,12 +462,6 @@ export function readBusyFromIcs(
   };
 }
 
-/**
- * Busy times of an ICS file in the range [from, to). Up to `limit` intervals (the first ones in order).
- * An occurrence replaced by RECURRENCE-ID leaves the series; the new one (unless free) takes its place.
- * Throws `RecurrenceBudgetError` when the file's series, together, go over `steps` steps, and (unless
- * `strict: false`) `IcsIncompleteError` when a series can't be followed.
- */
 export function busyFromIcs(
   text: string,
   range: { from: Date; to: Date },
@@ -510,7 +470,6 @@ export function busyFromIcs(
   return readBusyFromIcs(text, range, { ...opts, strict: opts.strict ?? true }).intervals;
 }
 
-/** Merges intervals that touch or overlap. */
 export function mergeIntervals(list: readonly Interval[]): Interval[] {
   const sorted = [...list].sort((a, b) => a.start.getTime() - b.start.getTime());
   const out: Interval[] = [];
@@ -527,9 +486,7 @@ export interface IcsEvent {
   uid: string;
   start: Date;
   end: Date;
-  /** All day: `startDate` and `endDate` (inclusive) as YYYY-MM-DD. */
   allDay?: { startDate: string; endDate: string };
-  /** Optional RFC 5545 recurrence rule value (with or without leading `RRULE:`). */
   rrule?: string | null;
   title: string;
   description?: string | null;
@@ -537,7 +494,6 @@ export interface IcsEvent {
   url?: string | null;
 }
 
-/** iCalendar text: backslash, semicolon, comma and line break escaped. */
 export function icsText(s: string): string {
   return (
     s

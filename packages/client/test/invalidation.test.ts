@@ -36,7 +36,6 @@ function makeMessage(fields: Partial<Message> & Pick<Message, "id" | "body">): M
   };
 }
 
-/** A payload that answers any field with another such value, so every rule can run without real data. */
 function anyPayload(): unknown {
   const handler: ProxyHandler<object> = {
     get: (_t, key) => (key === Symbol.toPrimitive ? () => "x" : anyPayload()),
@@ -980,7 +979,7 @@ describe("incremental message cache patching", () => {
           fetches += 1;
           if (fetches === 1) {
             resolve();
-            // Intentionally ignore AbortSignal to verify stale resolution cannot clobber the restarted fetch.
+            // Ignore AbortSignal to assert stale fetch cannot clobber the restarted fetch.
             return new Promise<Message[]>((done) => {
               releaseFirst = done;
             });
@@ -1369,7 +1368,7 @@ describe("incremental message cache patching", () => {
         if (fetches === 1 || fetches === 3) {
           onNextFetchStart?.();
           onNextFetchStart = undefined;
-          // Ignore AbortSignal to prove stale resolution cannot overwrite the restarted fetch.
+          // Ignore AbortSignal to assert stale fetch cannot clobber the restarted fetch.
           return new Promise<Message[]>((resolve) => {
             releaseStale = resolve;
           });
@@ -1502,7 +1501,7 @@ describe("incremental message cache patching", () => {
           activeFetches += 1;
           if (activeFetches === 1) {
             resolve();
-            // Intentionally ignore AbortSignal so a reused pre-resync fetch would win if not cancelled.
+            // Ignore AbortSignal to assert pre-resync fetch cannot win if uncancelled.
             return new Promise<Message[]>((done) => {
               releaseFirst = done;
             });
@@ -2315,7 +2314,7 @@ describe("incremental message cache patching", () => {
           fetches += 1;
           if (fetches === 1) {
             resolve();
-            // Ignore AbortSignal to prove the stale response cannot clobber the replacement fetch.
+            // Ignore AbortSignal to assert stale response cannot clobber replacement fetch.
             return new Promise<Message[]>((done) => {
               releaseFirst = done;
             });

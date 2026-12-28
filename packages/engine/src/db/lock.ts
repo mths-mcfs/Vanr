@@ -1,5 +1,4 @@
-// One open at a time per PGlite data directory. Two PGlite instances on one directory corrupt it
-// silently, so the second open has to fail instead.
+// Two PGlite instances on one directory corrupt it silently.
 import { lstatSync, mkdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -7,11 +6,7 @@ function errorCode(e: unknown): unknown {
   return e instanceof Error && "code" in e ? e.code : undefined;
 }
 
-/**
- * The real path of `path`, following symlinks, even when the last parts do not exist yet: the
- * deepest ancestor that exists is resolved and the rest is joined to it. A symlink whose target does
- * not exist yet (the data directory before its first open) is followed too.
- */
+/** Resolves symlinks even when trailing path segments do not exist yet. */
 function realPath(path: string): string {
   const missing: string[] = [];
   let current = resolve(path);
@@ -40,12 +35,7 @@ function realPath(path: string): string {
   return resolve(path);
 }
 
-/**
- * Exclusively creates `<real dataDir>.lock`, beside the directory so PGlite can initialize it.
- * An existing file always rejects the open, including an empty file whose owner may still be
- * publishing its PID. Locks left after a crash require manual removal after checking no owner remains.
- * Only the owner releases the file; release is idempotent even after another owner acquires it.
- */
+/** Exclusive `<real>.lock`; empty files also reject, stale locks need manual removal, release is idempotent. */
 export function lockDataDir(dataDir: string): () => void {
   const dir = realPath(dataDir);
   mkdirSync(dirname(dir), { recursive: true });

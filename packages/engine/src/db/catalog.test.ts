@@ -36,12 +36,10 @@ import wikiAnnotations from "./fixtures/catalog-wiki-annotations.json";
 import wikiNotionMeta from "./fixtures/catalog-wiki-notion-meta.json";
 import { MIGRATIONS_DIR, openDb } from "./index";
 
-// Verifies initial and subsequent migrations reproduce the expected catalog fixture.
 const fixture: Catalog = expected;
 
 type Section = (typeof sections)[number];
 type Ref = string | { table: string; name: string };
-/** What one migration changes: objects it adds or redefines, and objects it drops (`removed`). */
 type MigrationDelta = Partial<Catalog> & { removed?: Partial<Record<Section, Ref[]>> };
 
 const durableHardening: MigrationDelta = {
@@ -206,7 +204,6 @@ const cloudPauseAt: MigrationDelta = {
   ],
 };
 
-/** What each migration after the initial one changes, in the order of the journal. */
 const additions: MigrationDelta[] = [
   basesRelations,
   wikiAnnotations,
@@ -219,7 +216,6 @@ const additions: MigrationDelta[] = [
   connectorsP1,
   routineVersions,
   conversation,
-  // The reply-mode backfill only rewrites rows.
   {},
   secureRunnerP1,
   calendarAgents,
@@ -259,16 +255,11 @@ const sameObject = (a: unknown, b: unknown) =>
 const sorted = <T>(xs: readonly T[]) =>
   [...xs].sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
 
-/**
- * Compares section by section, so a failure names what differs instead of dumping the whole catalog. With
- * `added`, the expected catalog is the fixture with each migration's changes applied in order.
- */
 async function expectFixture(query: CatalogQuery, added: readonly MigrationDelta[] = []) {
   const actual = await readCatalog(query);
   for (const section of sections) {
     let want: unknown[] = [...fixture[section]];
     for (const delta of added) {
-      // A dropped object leaves; one with the same table and name as an earlier entry replaces it (redefined).
       for (const gone of delta.removed?.[section] ?? [])
         want = want.filter((w) => (typeof gone === "string" ? w !== gone : !sameObject(w, gone)));
       for (const item of (delta[section] ?? []) as unknown[])
@@ -281,7 +272,6 @@ async function expectFixture(query: CatalogQuery, added: readonly MigrationDelta
   }
 }
 
-/** Applies only the initial migration's statements, as the migrator would. */
 async function initialOnly(pg: PGlite) {
   const text = await Bun.file(join(MIGRATIONS_DIR, "0000_init.sql")).text();
   for (const statement of text.split("--> statement-breakpoint"))
@@ -393,7 +383,6 @@ describe("the migrations", () => {
         { id: "n_secret", channel_id: null },
       ];
       expect(await confined()).toEqual(want);
-      // A private channel's debate keeps only its agents as readers from outside; a file's readers stay.
       const readers = async () =>
         (
           await pg.query<{ source_kind: string; principals: string[] }>(
@@ -405,7 +394,6 @@ describe("the migrations", () => {
         { source_kind: "file", principals: ["user:u1"] },
       ];
       expect(await readers()).toEqual(readersWant);
-      // Run again (the updates alone, the column being there): nothing changes.
       const text = await Bun.file(join(MIGRATIONS_DIR, `${backfill}.sql`)).text();
       for (const update of text.split("--> statement-breakpoint").filter((st) => st.includes("UPDATE")))
         await pg.exec(update);
@@ -781,9 +769,7 @@ describe("the migrations", () => {
         insert into process_run_steps (id, workspace_id, run_id, step_id, kind, status) values
           ('st_r', 'w1', 'pr_r', 's1', 'deterministic_code', 'succeeded');`);
       for (const [constraint, statement] of [
-        // One primary agent per workspace, archived or not.
         ["agents_primary_uq", "update agents set is_primary = true where id = 'ag2'"],
-        // A duplicate active path in one process, or in one sector.
         [
           "memories_process_path_uq",
           "insert into memories (id, workspace_id, scope, sector_id, process_id, path, text) values ('m1', 'w1', 'process', 'sec_a', 'proc_a1', 'precedent.md', 'dup')",
@@ -792,7 +778,6 @@ describe("the migrations", () => {
           "memories_sector_path_uq",
           "insert into memories (id, workspace_id, scope, sector_id, path, text) values ('m2', 'w1', 'sector', 'sec_a', 'rules.md', 'dup')",
         ],
-        // The owner columns must match the scope.
         [
           "memories_scope_owner_chk",
           "insert into memories (id, workspace_id, scope, sector_id, text) values ('m3', 'w1', 'process', 'sec_a', 'no process')",
@@ -809,7 +794,6 @@ describe("the migrations", () => {
           "memories_scope_owner_chk",
           "insert into memories (id, workspace_id, scope, text) values ('m6', 'w1', 'nowhere', 'unknown scope')",
         ],
-        // A process of another sector, or a sector of another workspace.
         [
           "memories_process_sector_fk",
           "insert into memories (id, workspace_id, scope, sector_id, process_id, text) values ('m7', 'w1', 'process', 'sec_b', 'proc_a1', 'wrong sector')",
@@ -818,7 +802,6 @@ describe("the migrations", () => {
           "memories_sector_tenant_fk",
           "insert into memories (id, workspace_id, scope, sector_id, text) values ('m8', 'w1', 'sector', 'sec_x', 'other workspace')",
         ],
-        // A precedent's successor in another store, sector, process or workspace.
         [
           "memories_superseded_sector_scope_fk",
           "update memories set superseded_by = 'mem_ws' where id = 'mem_p1_old'",
@@ -839,7 +822,6 @@ describe("the migrations", () => {
           "memories_superseded_process_fk",
           "update memories set superseded_by = 'mem_p2' where id = 'mem_p1_old'",
         ],
-        // An intake process of another sector of the same workspace, or of another workspace.
         [
           "external_bridges_intake_process_fk",
           "update external_bridges set intake_process_id = 'proc_b1' where id = 'eb_2'",
@@ -852,12 +834,10 @@ describe("the migrations", () => {
           "external_bridges_sector_tenant_fk",
           "update external_bridges set sector_id = 'sec_x' where id = 'eb_2'",
         ],
-        // A process run starts from a published version of its process, in the process's sector.
         [
           "process_runs_version_fk",
           "insert into process_runs (id, workspace_id, sector_id, process_id, version, trigger) values ('pr1', 'w1', 'sec_a', 'proc_a2', 1, 'manual')",
         ],
-        // A step's agent run and decision belong to the step's own process run, in its workspace.
         [
           "process_run_steps_agent_run_tenant_fk",
           "insert into process_run_steps (id, workspace_id, run_id, step_id, kind, agent_run_id) values ('st1', 'w1', 'pr_a', 's2', 'agent_task', 'run_x')",
@@ -874,12 +854,10 @@ describe("the migrations", () => {
           "process_run_steps_decision_tenant_fk",
           "insert into process_run_steps (id, workspace_id, run_id, step_id, kind, decision_item_id) values ('st4', 'w1', 'pr_a', 's5', 'wait_decision', 'di_b')",
         ],
-        // One pending item per key.
         [
           "decision_items_dedupe_uq",
           "insert into decision_items (id, workspace_id, kind, title, dedupe_key) values ('di_k2', 'w1', 'process_ask', 'K', 'k')",
         ],
-        // A run or an item linked to a process run is in that run's sector.
         [
           "runs_process_run_sector_fk",
           "insert into runs (id, workspace_id, agent_id, model, sector_id, process_run_id) values ('r1', 'w1', 'ag2', 'm', 'sec_a', 'pr_b')",
@@ -896,12 +874,10 @@ describe("the migrations", () => {
           "decision_items_process_run_sector_chk",
           "insert into decision_items (id, workspace_id, process_run_id, kind, title) values ('d2', 'w1', 'pr_b', 'process_ask', 'T')",
         ],
-        // An approval item needs its approval.
         [
           "decision_items_approval_chk",
           "insert into decision_items (id, workspace_id, kind, title) values ('d3', 'w1', 'action_approval', 'Send')",
         ],
-        // Spend and gate decisions stay in their own workspace's sectors.
         [
           "usage_lines_sector_tenant_fk",
           "insert into usage_lines (id, workspace_id, sector_id, source, model, at) values ('ul1', 'w1', 'sec_x', 'message', 'm', now())",
@@ -910,7 +886,6 @@ describe("the migrations", () => {
           "gate_decisions_sector_tenant_fk",
           "insert into gate_decisions (id, workspace_id, sector_id, agent_id, tool, effect, decision) values ('gd1', 'w1', 'sec_x', 'ag1', 't', 'K0', 'allow')",
         ],
-        // History keeps its owner: a sector or process with precedents, policies or events is archived, not deleted.
         ["memories_process_sector_fk", "delete from processes where id = 'proc_a2'"],
         ["knowledge_pages_sector_tenant_fk", "delete from sectors where id = 'sec_p'"],
         ["domain_events_sector_tenant_fk", "delete from sectors where id = 'sec_e'"],
@@ -923,7 +898,6 @@ describe("the migrations", () => {
       expect(
         (await pg.query("select count(*)::int as n from memories where sector_id = 'sec_a'")).rows,
       ).toEqual([{ n: 5 }]);
-      // Once the item is settled, the key can queue a new one.
       await pg.exec("update decision_items set status = 'resolved' where id = 'di_k1'");
       await pg.exec(
         "insert into decision_items (id, workspace_id, kind, title, dedupe_key) values ('di_k2', 'w1', 'process_ask', 'K', 'k')",
@@ -933,7 +907,6 @@ describe("the migrations", () => {
           "insert into decision_items (id, workspace_id, kind, title, dedupe_key) values ('di_k3', 'w1', 'process_ask', 'K', 'k')",
         ),
       ).rejects.toMatchObject({ constraint: "decision_items_dedupe_uq" });
-      // Deleting a step's decision or agent run clears only that link: the step keeps its run.
       await pg.exec("delete from decision_items where id = 'di_a'");
       await pg.exec("delete from runs where id = 'run_a'");
       expect(
@@ -943,14 +916,12 @@ describe("the migrations", () => {
           )
         ).rows,
       ).toEqual([{ workspace_id: "w1", run_id: "pr_a", agent_run_id: null, decision_item_id: null }]);
-      // Handing the primary role over: clear the archived one's flag first.
       await pg.exec("update agents set archived_at = now() where id = 'ag1'");
       await expect(pg.exec("update agents set is_primary = true where id = 'ag2'")).rejects.toMatchObject({
         constraint: "agents_primary_uq",
       });
       await pg.exec("update agents set is_primary = false where id = 'ag1'");
       await pg.exec("update agents set is_primary = true where id = 'ag2'");
-      // Deleting a process clears only the bridge's intake; deleting a sector clears only the bridge's sector.
       await pg.exec("delete from processes where id = 'proc_c2'");
       expect(
         (
@@ -970,10 +941,7 @@ describe("the migrations", () => {
         { id: "eb_2", workspace_id: "w1", sector_id: null, intake_process_id: null },
         { id: "eb_old", workspace_id: "w1", sector_id: null, intake_process_id: null },
       ]);
-      // Deleting the workspace still takes everything with it, whatever order its cascades fire in. Postgres fires
-      // them by trigger name, which follows the constraint's OID; recreating the history tables' links makes them
-      // fire after the sectors' and processes' (a dump and restore can do the same). The restrict checks wait for
-      // the end of the statement, when the history rows are already gone.
+      // Trigger OID order can delay cascades; restrict checks run at statement end.
       const history = [
         "decision_items",
         "domain_events",
@@ -1048,7 +1016,6 @@ describe("the migrations", () => {
       const fails = async (statement: string, message: string) =>
         expect(pg.exec(statement)).rejects.toThrow(message);
 
-      // A run, a routine and quota usage need an agent or a sector; a routine without an agent only runs a process.
       await pg.exec(`
         insert into runs (id, workspace_id, agent_id, model, sector_id) values ('run_s', 'w1', null, 'm', 'sec_a');
         insert into routines (id, workspace_id, name, prompt, agent_id, sector_id, target, trigger, created_by) values
@@ -1074,13 +1041,11 @@ describe("the migrations", () => {
         "insert into integration_usage (id, workspace_id, resource_id, kind, at) values ('iu_n', 'w1', 'mail1', 'db_query', now())",
         "integration_usage_actor_chk",
       );
-      // A sector can't point at another workspace's sector.
       await fails(
         "insert into runs (id, workspace_id, agent_id, model, sector_id) values ('run_x', 'w1', null, 'm', 'sec_x')",
         "runs_sector_tenant_fk",
       );
 
-      // The sector grants a data source with its own limits; policies and profiles stay objects.
       await pg.exec(`insert into sector_grants (id, workspace_id, sector_id, resource_kind, resource_id, policy_json)
         values ('sg_ds', 'w1', 'sec_a', 'data_source', 'db1', '{"maxQueriesPerDay":50}')`);
       await fails(
@@ -1093,7 +1058,6 @@ describe("the migrations", () => {
         "sectors_execution_profile_chk",
       );
 
-      // One secret per agent, runner, name and sector, the agent's own (null sector) included: the upsert's target.
       const upsert = (sector: string | null, by: string) =>
         pg.query(
           `insert into runner_secrets (id, agent_id, runner_id, name, workspace_id, target, sector_id, delivered_by)
@@ -1112,7 +1076,6 @@ describe("the migrations", () => {
         { sector_id: "sec_a", delivered_by: "u4" },
       ]);
 
-      // One open request per agent, sector and domain: the agent's own and a sector's are apart.
       await pg.exec(`insert into network_requests (id, workspace_id, agent_id, domain, sector_id) values
         ('nr_own', 'w1', 'ag1', 'api.example.com', null), ('nr_a', 'w1', 'ag1', 'api.example.com', 'sec_a')`);
       await fails(
@@ -1120,8 +1083,6 @@ describe("the migrations", () => {
         "network_requests_open_uq",
       );
 
-      // Deleting a sector: its runner state and its open prompts and interventions go with it (they never become the
-      // agent's own), the agent's own stay, and the append-only log (no foreign key) is never touched.
       await pg.exec(`
         insert into runner_secrets (id, agent_id, runner_id, name, workspace_id, target, sector_id) values
           ('rs_b', 'ag1', 'rn1', 'TOKEN', 'w1', 'env', 'sec_b');
@@ -1142,7 +1103,6 @@ describe("the migrations", () => {
       expect((await pg.query("select sector_id from browser_log_entries")).rows).toEqual([
         { sector_id: "sec_b" },
       ]);
-      // An agentless routine or quota line keeps its sector, as a run does: that sector can only be archived.
       await fails("delete from sectors where id = 'sec_a'", "runs_sector_tenant_fk");
       await pg.exec("delete from runs where id = 'run_s'; delete from integration_usage where id = 'iu_s'");
       await fails("delete from sectors where id = 'sec_a'", "routines_sector_tenant_fk");
@@ -1151,7 +1111,6 @@ describe("the migrations", () => {
           ('iu_s', 'w1', 'sec_a', 'mail1', 'mail_send', now())`);
       await fails("delete from sectors where id = 'sec_a'", "integration_usage_sector_tenant_fk");
 
-      // Deleting the workspace still takes everything with it, but the log stays.
       await pg.exec("delete from workspaces where id = 'w1'");
       for (const table of [
         "sectors",
@@ -1182,9 +1141,6 @@ describe("the migrations", () => {
       const target = tags.find((t) => t.startsWith("0021_")) ?? "";
       expect(target).toStartWith("0021_");
       for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
-      // w1: an archived agent with a stale flag and two active ones, none flagged. w2: no agent at all, with the @
-      // `principal` taken by a person and `principal-2` by an archived agent. w3: a Principal and another agent.
-      // w4: nobody in it.
       await pg.exec(`
         insert into users (id, name, email) values ('u1', 'Ana', 'ana@x'), ('u2', 'Bia', 'bia@x'), ('u3', 'Cai', 'cai@x');
         insert into workspaces (id, name) values ('w1', 'W1'), ('w2', 'W2'), ('w3', 'W3'), ('w4', 'W4');
@@ -1228,11 +1184,9 @@ describe("the migrations", () => {
         { workspace_id: "w2", id: made?.id ?? "", is_primary: true },
         { workspace_id: "w3", id: "ag_lead", is_primary: true },
       ]);
-      // The promoted Principal thinks on the model, not on the plan it had.
       expect(
         (await pg.query("select harness_kind, harness_model from agents where id = 'ag_first'")).rows,
       ).toEqual([{ harness_kind: "model", harness_model: null }]);
-      // The archived ones keep no flag; the second active agents were archived by the migration.
       expect(
         (await pg.query("select id, is_primary from agents where archived_at is not null order by id")).rows,
       ).toEqual([
@@ -1241,7 +1195,6 @@ describe("the migrations", () => {
         { id: "ag_old", is_primary: false },
         { id: "ag_side", is_primary: false },
       ]);
-      // What the archived agent waited on closed, as `archiveAgent` closes it; the survivor's stays open.
       expect((await pg.query("select id, status from approvals order by id")).rows).toEqual([
         { id: "ap_first", status: "pending" },
         { id: "ap_late", status: "canceled" },
@@ -1257,7 +1210,6 @@ describe("the migrations", () => {
         { id: "run_first", status: "running" },
         { id: "run_late", status: "canceled" },
       ]);
-      // The new Principal Agent of w2: its owner, a free @, every built-in area and its first instructions.
       expect(
         (
           await pg.query(
@@ -1288,10 +1240,8 @@ describe("the migrations", () => {
           )
         ).rows,
       ).toEqual([{ seq: 1, author_kind: "person", author_id: "u2", source: "create" }]);
-      // Nobody owns an agent in a workspace without people.
       expect((await pg.query("select 1 from agents where workspace_id = 'w4'")).rows).toHaveLength(0);
 
-      // What only several agents needed is gone.
       expect((await pg.query("select to_regclass('delegations') as t")).rows).toEqual([{ t: null }]);
       expect(
         (
@@ -1302,7 +1252,6 @@ describe("the migrations", () => {
       ).toEqual([]);
       expect((await pg.query("select id from sector_grants")).rows).toEqual([{ id: "sg_conn" }]);
 
-      // From now on the database refuses a second active agent, an unflagged one and a sector's agent grant.
       const fails = (statement: string, constraint: string) =>
         expect(pg.exec(statement)).rejects.toMatchObject({ constraint });
       await fails(
@@ -1322,7 +1271,6 @@ describe("the migrations", () => {
         "insert into sector_grants (id, workspace_id, sector_id, resource_kind, resource_id) values ('sg_again', 'w1', 'sec_a', 'agent', 'ag_first')",
         "sector_grants_kind_chk",
       );
-      // An archived agent is the one row without the flag: the workspace's one agent can still be replaced.
       await pg.exec(`update agents set archived_at = now(), is_primary = false where id = 'ag_lead';
         insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary) values
           ('ag_next', 'w3', 'Next', 'next', 'm', 'u1', '{}', true)`);
@@ -1380,13 +1328,11 @@ describe("the migrations", () => {
           ('upl_1', 'w1', 'u1', 'prj_1', 'spec.pdf', 'application/pdf', 10, now() + interval '1 hour');
       `);
 
-      // subtask_position is nullable on non-subtask issues.
       await pg.exec("update issues set subtask_position = null where id = 'iss_1'");
       expect((await pg.query("select subtask_position from issues where id = 'iss_1'")).rows).toEqual([
         { subtask_position: null },
       ]);
 
-      // Cross-workspace composite FKs reject mismatched tenants across every table.
       const failsFk = (statement: string, constraint: string) =>
         expect(pg.exec(statement)).rejects.toMatchObject({ code: "23503", constraint });
       await failsFk(
@@ -1435,7 +1381,6 @@ describe("the migrations", () => {
         "files_project_tenant_fk",
       );
 
-      // Partial unique indexes on work_tags isolate workspace tags from project tags.
       await fails(
         "insert into work_tags (id, workspace_id, project_id, name, name_lower) values ('wtag_w2', 'w1', null, 'URGENT', 'urgent')",
         "work_tags_workspace_name_uq",
@@ -1445,20 +1390,16 @@ describe("the migrations", () => {
         "work_tags_project_name_uq",
       );
 
-      // Deleting a sector referenced by a project or a delegated issue is blocked with RESTRICT.
       await fails("delete from sectors where id = 'sec_1'", "projects_sector_tenant_fk");
       await pg.exec("update projects set sector_id = null where id = 'prj_1'");
       await fails("delete from sectors where id = 'sec_1'", "issues_delegated_sector_tenant_fk");
       await pg.exec("update projects set sector_id = 'sec_1' where id = 'prj_1'");
 
-      // Deleting a project with linked files or issues is blocked with RESTRICT (no orphaned columns or leaked private items).
       await fails("delete from projects where id = 'prj_1'", "files_project_tenant_fk");
       await pg.exec("update files set project_id = null where id = 'fil_1'");
       await fails("delete from projects where id = 'prj_1'", "issues_project_tenant_fk");
-      // Re-attach file to prj_1 so workspace deletion tests live RESTRICT links on both files and issues.
       await pg.exec("update files set project_id = 'prj_1' where id = 'fil_1'");
 
-      // Deleting an empty project cascades project-owned members, columns, views, tags, and templates.
       await pg.exec(`
         insert into projects (id, workspace_id, name) values ('prj_del', 'w1', 'Temp');
         insert into project_members (workspace_id, project_id, user_id) values ('w1', 'prj_del', 'u1');
@@ -1476,7 +1417,6 @@ describe("the migrations", () => {
       expect((await pg.query("select 1 from work_tags where id = 'wtag_del'")).rows).toHaveLength(0);
       expect((await pg.query("select 1 from work_templates where id = 'wtpl_del'")).rows).toHaveLength(0);
 
-      // Deleting the workspace cascades every project-management row cleanly without FK errors.
       await pg.exec("delete from workspaces where id = 'w1'");
       for (const table of [
         "projects",
@@ -1558,7 +1498,6 @@ describe("the migrations", () => {
         { id: "run_legacy", ledgered: false },
         { id: "run_same", ledgered: true },
       ]);
-      // Pre-existing usage_lines are marked counted = true after backfill into budget_counters.
       expect(
         (await pg.query<{ n: number }>("select count(*)::int as n from usage_lines where not counted"))
           .rows[0]?.n,
@@ -1969,7 +1908,6 @@ describe("the migrations", () => {
     }
   }, 20_000);
 
-  // The comparison has to see these drifts; each one leaves every other part of the catalog alone.
   const drifts = [
     ["a disabled trigger", "alter table browser_log_entries disable trigger user"],
     ["a column collation", 'alter table browser_log_entries alter column url type text collate "C"'],
@@ -1980,7 +1918,6 @@ describe("the migrations", () => {
       try {
         await migrate(drizzle({ client: pg }), { migrationsFolder: MIGRATIONS_DIR });
         const query = async (text: string) => (await pg.query<Record<string, unknown>>(text)).rows;
-        // the chain's catalog is the fixture plus the additions: the drift must show against that
         const before = await readCatalog(query);
         await pg.exec(statement);
         expect(await readCatalog(query)).not.toEqual(before);
@@ -2005,8 +1942,7 @@ describe("the migrations", () => {
     }
   });
 
-  // Runs only where a disposable Postgres is available (the CI job starts one); never point it at a
-  // database you care about: it applies the migrations there.
+  // Disposable CI Postgres only: applies migrations directly.
   const url = process.env.VANR_TEST_POSTGRES_URL;
   test.skipIf(!url)("builds the expected catalog on Postgres", async () => {
     // openDb applies the migrations; its client is not exposed, so a second one reads the catalog.

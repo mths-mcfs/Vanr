@@ -1,5 +1,3 @@
-// Runner command/path approval policy (separate from sandbox): manual asks unless allowed; auto allows inside sandbox except deletes, opaque/unread commands, and ask rules.
-
 import type { CommandApprovalMode, CommandRule, CommandRuleAction, CommandRuleKind } from "@vanr/contract";
 
 export type { CommandRule };
@@ -7,45 +5,35 @@ export type { CommandRule };
 export interface ApprovalPolicy {
   mode: CommandApprovalMode;
   rules: readonly CommandRule[];
-  /** The runner's sandbox is on. Without it, `auto` asks. */
   sandboxed: boolean;
 }
 
 export interface CommandFacts {
-  /** Each simple command, without its wrappers (`sudo`, `env`, `xargs`, `sh -c`...), in order. */
   commands: string[][];
-  /** What deletes, in short text (`rm`, `find -delete`, `git clean`). */
   deletes: string[];
-  /** What can't be read without running (`$(…)`, `eval`, `python -c`). */
   opaque: string[];
-  /** What hides which program runs (also in `opaque`): asks in every mode, refused with a deny rule. */
   unread: string[];
 }
 
 export type AskWhy = "delete" | "opaque" | "rule" | "manual" | "unsandboxed";
 
 export type Verdict =
-  /** `unread`: part of the command wasn't read, so a deny rule may match a program the reader didn't see. */
   | { kind: "deny"; rule: CommandRule; unread?: string[] }
   | { kind: "ask"; why: AskWhy[]; deletes: string[]; opaque: string[] }
   | { kind: "run"; by: "auto" | "rule" };
 
-/** Reading limits: a huge or too deeply nested command turns opaque instead of blowing up. */
 const MAX_DEPTH = 6;
 const MAX_COMMANDS = 500;
 
-/** `glob`: the index of the word's first unquoted, unescaped pattern character (`*`, `?`, `[`, a `{` that expands), or -1. */
 type Token = { t: "word"; v: string; dyn: boolean; glob: number } | { t: "op"; v: string };
 
 interface Scan {
   tokens: Token[];
-  /** Texts of `$(…)`, `` `…` `` and `<(…)`: they run as commands. */
   subs: string[];
 }
 
 const OPS = ["&&", "||", ";;", "|&", ">>", "<<<", "<<", "&>", "<>", ";", "&", "|", "\n", "(", ")", "<", ">"];
 
-/** Reads up to the closing `)` (with nested quotes and parentheses). Returns the index after it. */
 function closeParen(src: string, from: number): number {
   let depth = 1;
   let i = from;
@@ -64,11 +52,7 @@ function closeParen(src: string, from: number): number {
   return src.length;
 }
 
-/**
- * A `{` expands only with an unquoted `,` or `..` at its own level before its own `}` (`HEAD@{0}` stays as it is).
- * As in bash, a `}` before the first comma is skipped (`{a},b}` expands to `a}` and `b`), an escaped or quoted `}`
- * or space doesn't end the word, and only bash's own separators end it: a no-break space stays in the word.
- */
+/** Expands only with unquoted `,` or `..` at top brace level; skips non-breaking spaces like bash. */
 function braceExpands(src: string, at: number): boolean {
   let depth = 0;
   let commas = 0;
@@ -98,7 +82,6 @@ function bracketCloses(src: string, at: number): boolean {
   return false;
 }
 
-/** The index of the quote that closes the one at `at` (the end of the text when none does). */
 function quoteEnd(src: string, at: number): number {
   let j = at + 1;
   while (j < src.length && src[j] !== src[at]) j += src[at] === '"' && src[j] === "\\" ? 2 : 1;
@@ -125,7 +108,6 @@ function scan(src: string): Scan {
   let i = 0;
   while (i < src.length) {
     const c = src[i] as string;
-    // A comment starts only at the start of a word.
     if (c === "#" && !inWord) {
       while (i < src.length && src[i] !== "\n") i++;
       continue;
@@ -208,7 +190,6 @@ function scan(src: string): Scan {
     }
     const op = OPS.find((o) => src.startsWith(o, i));
     if (op) {
-      // `2>` and `2>&1`: the attached number belongs to the redirection, not a word.
       if ((op === ">" || op === ">>" || op === "<") && inWord && /^\d+$/.test(word)) {
         word = "";
         inWord = false;
@@ -216,7 +197,6 @@ function scan(src: string): Scan {
       flush();
       tokens.push({ t: "op", v: op });
       i += op.length;
-      // `>&2`: the target is a descriptor.
       if ((op === ">" || op === "<") && src[i] === "&") i++;
       continue;
     }
@@ -251,14 +231,10 @@ const RESERVED = new Set([
   "esac",
 ]);
 const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
-/**
- * A shell: any word ending in `sh` (`sh`, `bash`, `rbash`, `dash`, `zsh`, `ksh`, `mksh`, `bash5.2`...) but `ssh`.
- * A script named `deploy.sh` is a program like any other: its interpreter comes from its first line.
- */
+/** Matches shells (`sh`, `bash`, `zsh`, etc.) except `ssh`; scripts like `deploy.sh` are regular programs. */
 const isShell = (name: string) =>
   /^(?:[A-Za-z][\w-]*)?sh[\d.]*$/.test(name) && !/ssh[\d.]*$/.test(name) && name !== "hash";
 const SHELL_LIKE = new Set(["fish", "busybox-sh"]);
-/** Builtins that run text as code or change what a later name runs: what follows them isn't read. */
 const CODE_BUILTINS = new Set([
   "eval",
   "trap",
@@ -276,7 +252,6 @@ const CODE_BUILTINS = new Set([
   "mapfile",
   "readarray",
 ]);
-/** Variables the shell runs or reads as code, and the ones that change how words split. */
 const CODE_VARIABLES = new Set([
   "PS0",
   "PS1",
@@ -288,14 +263,12 @@ const CODE_VARIABLES = new Set([
   "ENV",
   "IFS",
 ]);
-/** Builtins whose `NAME=value` operands are assignments. */
 const DECLARERS = new Set(["export", "declare", "typeset", "local", "readonly"]);
 /** An assignment the shell runs as code (`PS4='$(…)'`, `BASH_ENV=…`, an exported function), or null. */
 const codeAssignment = (word: string) => {
   const name = /^([A-Za-z_][A-Za-z0-9_]*(?:%%)?)\+?=/.exec(word)?.[1];
   return name && (CODE_VARIABLES.has(name) || name.startsWith("BASH_FUNC_")) ? `${name}=` : null;
 };
-/** Interpreters and the options that carry code on the command line. */
 const INLINE: Record<string, string[]> = {
   python: ["-c"],
   python2: ["-c"],
@@ -320,12 +293,6 @@ const INLINE: Record<string, string[]> = {
 const base = (w: string) => w.slice(w.lastIndexOf("/") + 1);
 const VERSION_FLAGS = new Set(["--version", "-V", "-v", "--help", "-h"]);
 
-/**
- * A wrapper's options. `flags`: short letters without a value; `values`: short letters whose value is the rest of
- * the word or the next word (`-u root`, `-uroot`, `-Hu root`); `attached`: letters whose value is only the rest
- * of the word (`xargs -i{}`). The long names are without `--`: `long` without a value, `longValues` with one
- * (`--user root`, `--user=root`), `longOptional` with one only after `=`.
- */
 interface Options {
   flags?: string;
   values?: string;
@@ -335,7 +302,6 @@ interface Options {
   longOptional?: string[];
 }
 
-/** The index of the wrapper's first operand, or `null` at an option the table doesn't know. */
 function readOptions(argv: string[], at: number, o: Options): number | null {
   let i = at;
   while (i < argv.length) {
@@ -365,7 +331,6 @@ function readOptions(argv: string[], at: number, o: Options): number | null {
   return i;
 }
 
-/** The wrappers that run the rest of their words as a command; `operands` words after the options aren't it. */
 const WRAPPERS: Record<string, Options & { operands?: number }> = {
   sudo: {
     flags: "AbEHiKklnPSsVve",
@@ -457,7 +422,6 @@ const WRAPPERS: Record<string, Options & { operands?: number }> = {
   chroot: { long: ["skip-chdir"], longValues: ["userspec", "groups"], operands: 1 },
 };
 
-/** Wrappers whose options this reader doesn't follow: what they run is read as best it can, and it is unread. */
 const UNFOLLOWED = new Set([
   "unshare",
   "nsenter",
@@ -480,7 +444,6 @@ const UNFOLLOWED = new Set([
   "start-stop-daemon",
 ]);
 
-/** `-c cmd`, `-qc cmd`, `--command cmd`, `--command=cmd`: the command a `script`, `su` or `runuser` runs. */
 function commandOption(argv: string[]): { text: string; dyn: number } | null {
   for (let k = 1; k < argv.length; k++) {
     const w = argv[k] as string;
@@ -490,7 +453,6 @@ function commandOption(argv: string[]): { text: string; dyn: number } | null {
   return null;
 }
 
-/** The shell's own options: letters without a value, and the ones whose value is the next word. */
 const SHELL_FLAGS = "abefhiklmnprtuvxBCDEHPT";
 const SHELL_VALUES = "oO";
 const SHELL_LONG = new Set([
@@ -517,7 +479,6 @@ function unread(ctx: Ctx, why: string) {
   ctx.facts.unread.push(why);
 }
 
-/** Without the options, best effort: the first word that isn't one (for a wrapper the reader doesn't follow). */
 const pastDashes = (argv: string[]) => {
   const k = argv.findIndex((w, i) => i > 0 && !w.startsWith("-"));
   return k < 0 ? argv.length : k;
@@ -546,15 +507,12 @@ function analyze(src: string, ctx: Ctx) {
     const tok = tokens[i] as Token;
     if (tok.t === "op") {
       if (REDIRECTS.has(tok.v)) {
-        // The redirection's target is a file; `<<` is a heredoc, whose body the reader sees as command lines
-        // (`cat <<EOF` with `rm` inside asks: errs on the safe side). A here-string's word is read the same way,
-        // so `bash <<< 'rm -rf x'` shows the delete.
+        // Read heredoc and here-string bodies as commands (err on the safe side).
         const target = tokens[i + 1];
         if (tok.v === "<<<" && target?.t === "word") analyze(target.v, { ...ctx, depth: ctx.depth + 1 });
         i += 2;
         continue;
       }
-      // `name() { …; }`: a function, which changes what that name runs from then on.
       if (tok.v === "(" && argv.length === 1 && tokens[i + 1]?.t === "op" && tokens[i + 1]?.v === ")")
         unread(ctx, "function definition");
       if (SEPARATORS.has(tok.v)) end();
@@ -565,13 +523,11 @@ function analyze(src: string, ctx: Ctx) {
       i++;
       continue;
     }
-    // `function f { …; }`: a function, which changes what that name runs from then on; the body is read too.
     if (argv.length === 0 && tok.v === "function") {
       unread(ctx, "function definition");
       i += 2;
       continue;
     }
-    // `coproc cmd` and `coproc NAME { …; }`: what follows runs.
     if (argv.length === 0 && tok.v === "coproc") {
       const after = tokens[i + 2];
       i += after?.t === "word" && (after.v === "{" || after.v === "(") ? 2 : 1;
@@ -600,7 +556,6 @@ function simple(rawArgv: string[], rawDyn: boolean[], rawGlob: number[], ctx: Ct
   let argv = rawArgv.slice(at);
   let dyn = rawDyn.slice(at);
   let glob = rawGlob.slice(at);
-  // Wrappers that run the rest as a command.
   let guard = 0;
   for (; guard < 20 && argv.length; guard++) {
     const name = base(argv[0] as string);
@@ -676,7 +631,6 @@ function simple(rawArgv: string[], rawDyn: boolean[], rawGlob: number[], ctx: Ct
       script(argv.slice(from).join(" "), dyn.slice(from).some(Boolean), ctx);
       return;
     } else if (name === "script" || name === "su" || name === "runuser") {
-      // They run their `-c` command in a shell; without one, an interactive shell nothing here reads.
       const c = commandOption(argv);
       if (c) script(c.text, dyn[c.dyn] ?? true, ctx);
       else unread(ctx, `${name} runs a shell`);
@@ -713,9 +667,7 @@ function simple(rawArgv: string[], rawDyn: boolean[], rawGlob: number[], ctx: Ct
     facts.commands.push(argv);
     return;
   }
-  // `/usr/bin/r[m]`, `r?`, `r{m,}`: the name comes from a pattern. "Deny" rules match through the pattern
-  // (`commandMatches`); the rest asks, and the pattern is checked against the commands that delete.
-  // `[` and `[[` are the test command, not a pattern.
+  // Pattern command names match deny rules via glob; `[` and `[[` are test builtins.
   if (GLOB.test(head) && head !== "[" && head !== "[[") {
     unread(ctx, "command name from a pattern");
     facts.commands.push(argv);
@@ -727,7 +679,6 @@ function simple(rawArgv: string[], rawDyn: boolean[], rawGlob: number[], ctx: Ct
   facts.commands.push(argv);
   if (CODE_BUILTINS.has(name)) {
     unread(ctx, name);
-    // What it would run is still read, so a delete in it shows on the card.
     script(argv.slice(1).join(" "), false, ctx);
     return;
   }
@@ -743,7 +694,6 @@ function simple(rawArgv: string[], rawDyn: boolean[], rawGlob: number[], ctx: Ct
   const inline = Object.hasOwn(INLINE, name) ? INLINE[name] : undefined;
   if (inline) {
     const args = argv.slice(1);
-    // `-c`, `-Bc`, `--eval=…`: the code comes on the command line.
     const code = args.some((w) =>
       inline.some(
         (f) =>
@@ -780,10 +730,6 @@ function script(text: string, dynamic: boolean, ctx: Ctx) {
   analyze(text, { ...ctx, depth: ctx.depth + 1 });
 }
 
-/**
- * A shell: its options (`-e`, `-o errexit`, `--`), then with `-c` the first word left is the script, read when it
- * is literal. Anything else (a file, `/dev/stdin`, `<(…)`, its input, an option the reader doesn't know) is unread.
- */
 function shell(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
   let c = false;
   let stdin = false;
@@ -820,7 +766,6 @@ function shell(name: string, argv: string[], dyn: boolean[], ctx: Ctx) {
 
 const GLOB = /[*?[\]{}]/;
 
-/** The name's pattern (`r[m]`, `r?`, `r{m,n}`) as a regular expression, to compare with names. */
 function globRegex(pattern: string): RegExp {
   let re = "";
   for (let i = 0; i < pattern.length; i++) {
@@ -858,15 +803,10 @@ function globRegex(pattern: string): RegExp {
   }
 }
 
-/** `git -c` keys that say which program git runs. */
 const GIT_EXEC_KEYS =
   /^(core\.(sshcommand|pager|editor|fsmonitor|hookspath|askpass|gitproxy)|sequence\.editor|diff\.external|.*\.textconv|filter\..*|credential\..*helper|gpg\..*program|.*\.cmd|.*\.command|uploadpack\.packobjectshook|include\.path|includeif\..*)$/;
 
-/**
- * Does the sed script run a command? GNU sed has the `e` command and the `e` flag of `s///`. Returns the
- * texts that become commands; `true` when the script comes from a file (`-f`) and can't be read; `null`
- * when it doesn't run anything. Errs on the side of asking.
- */
+/** Detects GNU sed `e` command/flag; `true` when `-f` script is unreadable. */
 function sedRuns(args: string[]): string[] | true | null {
   const scripts: string[] = [];
   let explicit = false;
@@ -931,7 +871,6 @@ const GIT_VALUE_OPTIONS = [
   "--shallow-file",
 ];
 
-/** The git subcommand, without the global options (`-C folder`, `-c key=value`); `at` is its index. */
 function gitSub(argv: readonly string[]): { sub: string; rest: string[]; at: number } {
   let i = 1;
   while (i < argv.length) {
@@ -943,7 +882,6 @@ function gitSub(argv: readonly string[]): { sub: string; rest: string[]; at: num
   return { sub: argv[i] ?? "", rest: argv.slice(i + 1), at: i };
 }
 
-/** `git -C . push` and `git --no-pager push` are `git push` for the rules. */
 function gitNormal(argv: readonly string[]): readonly string[] {
   if (base(argv[0] ?? "") !== "git") return argv;
   const { sub, rest } = gitSub(argv);
@@ -996,8 +934,7 @@ function deletes(name: string, argv: string[], dyn: boolean[], glob: number[], c
       else if (key === "help.autocorrect") unread(ctx, "git autocorrect");
       else if (GIT_EXEC_KEYS.test(key)) ctx.facts.opaque.push(`git -c ${key}`);
     }
-    // An option from a variable or a shell pattern (`git -[C] . clean`, `git -C $X`, `git -c k=$V`) can change
-    // which word is the subcommand; a config value's pattern can't (every match keeps the `key=`).
+    // Dynamic global option or pattern can shift which word is the subcommand.
     for (let k = 1; k < at; k++) {
       const w = argv[k] as string;
       const conf = argv[k - 1] === "-c" || argv[k - 1] === "--config-env";
@@ -1005,8 +942,7 @@ function deletes(name: string, argv: string[], dyn: boolean[], glob: number[], c
       if (dyn[k] || (g >= 0 && !(conf && w.includes("=") && g > w.indexOf("="))))
         unread(ctx, "git option from a variable or a pattern");
     }
-    // The subcommand from a variable or a pattern (`git [c]lean`), or an alias of that name set on the command
-    // line, isn't the word that runs.
+    // Dynamic/glob subcommand or CLI-defined alias hides what git actually runs.
     if (dyn[at] || /[$`]/.test(sub) || GLOB.test(sub))
       unread(ctx, "git subcommand from a variable or a pattern");
     if (aliases.includes(sub.toLowerCase())) unread(ctx, "git alias");
@@ -1064,10 +1000,6 @@ function deletes(name: string, argv: string[], dyn: boolean[], glob: number[], c
   if (name === "mkfs" || name.startsWith("mkfs.")) out.push(name);
 }
 
-/**
- * Every word of the command, inside quotes and substitutions too, with the quotes and escapes taken out
- * (`'r''m'`, `"r"m`, `\rm` are `rm`): for the backstop, which doesn't need to know what runs what.
- */
 export function wordsOf(src: string): string[] {
   return src
     .replace(/['"\\]/g, "")
@@ -1093,11 +1025,7 @@ export function analyzeCommand(src: string): CommandFacts {
 
 const words = (s: string) => s.trim().split(/\s+/).filter(Boolean);
 
-/**
- * A command rule matches the start of a simple command, word by word (`git push`). `exact`: a rule that names
- * a path (`/opt/x/tool`) matches only that path, not any program with the same name ("allow" grants nothing
- * by name alone; "deny" stays wide).
- */
+/** Allow rules with a path match only that path; deny rules also match by basename. */
 function commandMatches(argv: readonly string[], prefix: string, exact = false): boolean {
   const head = base(argv[0] ?? "");
   const starts = (got: readonly string[], want: readonly string[]) =>
@@ -1111,8 +1039,7 @@ function commandMatches(argv: readonly string[], prefix: string, exact = false):
       return head === name || (GLOB.test(head) && globRegex(head).test(name));
     });
   const want = words(prefix);
-  // As written, or without git's global options. An allow rule keeps its options (`allow git -C docs status`
-  // allows only that folder); deny and ask drop them too, and so reach every `git … push`.
+  // Allow keeps git global options; deny and ask also match after stripping them.
   return (
     starts(argv, want) ||
     starts(gitNormal(argv), want) ||
@@ -1122,11 +1049,7 @@ function commandMatches(argv: readonly string[], prefix: string, exact = false):
 
 export type PathFlavor = "posix" | "win32";
 
-/**
- * A normalized path without touching the disk: `a/./b/../c` becomes `a/c`.
- * Under `"posix"` (default), backslashes remain literal filename characters; under `"win32"`,
- * backslashes are normalized to `/` and drive roots (`C:/`) are recognized as absolute.
- */
+/** `posix` keeps backslashes literal; `win32` normalizes `\` to `/` and drive roots. */
 export function normalizePath(p: string, flavor: PathFlavor = "posix"): string {
   if (flavor === "posix") {
     const abs = p.startsWith("/");
@@ -1161,11 +1084,7 @@ export function normalizePath(p: string, flavor: PathFlavor = "posix"): string {
 const isAbsoluteNormalized = (p: string, flavor: PathFlavor) =>
   flavor === "win32" ? p.startsWith("/") || /^[a-z]:\//.test(p) : p.startsWith("/");
 
-/**
- * A path rule matches the folder or the file and everything under it. Relative is from the agent's folder;
- * absolute, from the allowed folders. Relative against absolute can't be compared without the disk: it
- * returns `unknown`, and the caller asks.
- */
+/** Comparing relative against absolute returns `unknown`, forcing ask. */
 function pathMatches(path: string, prefix: string, flavor: PathFlavor = "posix"): boolean | "unknown" {
   const p = normalizePath(path, flavor);
   const q = normalizePath(prefix, flavor);
@@ -1215,7 +1134,6 @@ export function judgeCommand(command: string, policy: ApprovalPolicy): Verdict {
   return { kind: "run", by: "auto" };
 }
 
-/** `write_file` and `import_file`: the same policy, through the path rules. */
 export function judgePath(path: string, policy: ApprovalPolicy, flavor: PathFlavor = "posix"): Verdict {
   const { rules, mode } = policy;
   const ask = (why: AskWhy[]): Verdict => ({ kind: "ask", why, deletes: [], opaque: [] });
@@ -1232,11 +1150,7 @@ export function judgePath(path: string, policy: ApprovalPolicy, flavor: PathFlav
   return { kind: "run", by: "auto" };
 }
 
-/**
- * Screen control (only on the cloud computer): there is no command to read nor a path to compare, so the
- * command and path rules don't apply; the mode decides. In `auto` the isolated machine runs without asking;
- * in `manual` (or when the workspace requires approval) every action that changes the screen asks.
- */
+/** Screen control ignores command/path rules; only approval mode decides. */
 export function judgeScreen(policy: ApprovalPolicy): Verdict {
   if (policy.mode === "manual") return { kind: "ask", why: ["manual"], deletes: [], opaque: [] };
   if (!policy.sandboxed) return { kind: "ask", why: ["unsandboxed"], deletes: [], opaque: [] };

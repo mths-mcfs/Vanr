@@ -1,5 +1,4 @@
-// Sectors: the parts of a workspace that own budgets, grants, policies and processes. A sector can be
-// paused (the kill switch): its processes, routines and desk replies stop until it resumes.
+// Paused sector halts its processes, routines, and desk replies until resumed.
 import type {
   SectorExecutionProfile,
   SectorGrantKind,
@@ -42,12 +41,9 @@ export const sectors = pgTable(
     pausedReason: text("paused_reason"),
     pausedBy: text("paused_by"),
     pausedAt: ts("paused_at"),
-    /** Monthly cap on the sector's model spend (`sector:<id>` in the ledger); null = no sector cap. */
     budgetPerMonthUsd: doublePrecision("budget_per_month_usd"),
-    /** Last budget warning sent (`75:2026-10`), so it is not repeated within the month. */
     budgetNotice: text("budget_notice"),
     policy: jsonb("policy_json").$type<SectorPolicy>().notNull().default({}),
-    /** Model, effort and token cap of the sector's own runs, and the credential and runner they use. */
     executionProfile: jsonb("execution_profile_json").$type<SectorExecutionProfile>().notNull().default({}),
     createdBy: text("created_by"),
     archivedAt: ts("archived_at"),
@@ -92,10 +88,6 @@ export const sectorMembers = pgTable(
   ],
 );
 
-/**
- * A workspace resource the sector may use: a connector, mailbox, credential, base, external data source, runner or
- * runner folder.
- */
 export const sectorGrants = pgTable(
   "sector_grants",
   {

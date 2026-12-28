@@ -23,7 +23,6 @@ export class FakeSocket implements SocketLike {
     this.readyState = 3;
   }
 
-  /** The server accepted the connection; with `ready`, it also sends the greeting. */
   open(
     ready: { userId: string; workspaceId: string } | null = { userId: "user_1", workspaceId: "ws_1" },
   ): void {
@@ -36,19 +35,16 @@ export class FakeSocket implements SocketLike {
     this.onmessage?.({ data: typeof frame === "string" ? frame : JSON.stringify(frame) });
   }
 
-  /** A binary frame, as a WebSocket with `binaryType = "arraybuffer"` hands it over. */
   pushBinary(bytes: Uint8Array): void {
     this.onmessage?.({ data: bytes.slice().buffer });
   }
 
-  /** The server (or the network) closed it. */
   drop(code = 1006, reason = ""): void {
     this.readyState = 3;
     this.onclose?.({ code, reason });
   }
 }
 
-/** A socket factory that keeps every socket it made, newest last. */
 export function fakeSockets() {
   const sockets: FakeSocket[] = [];
   return {

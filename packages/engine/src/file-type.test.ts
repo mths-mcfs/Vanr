@@ -98,7 +98,6 @@ test("a WebM is audio only when every one of its tracks is", () => {
       ...el([0x83], ...typePadding, type),
       ...el([0x63, 0xa2], ...Array(codecPrivate).fill(7)),
     );
-  /** A live recording: the segment doesn't know its size. */
   const webm = (...tracks: number[][]) =>
     b(
       ...header,

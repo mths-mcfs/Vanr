@@ -1,4 +1,3 @@
-// Safe YAML front matter parser/formatter (alias-capped, drops prototype keys, JSON values only).
 import { parseDocument, stringify } from "yaml";
 
 export type FrontmatterData = Record<string, unknown>;
@@ -28,10 +27,6 @@ function clean(value: unknown, depth: number): unknown {
   return null;
 }
 
-/**
- * Splits the front matter from the body. Without front matter: empty `data` and the whole text in the
- * body. Invalid YAML, or YAML that is not a map: empty `data`, `error` set and the body without the block.
- */
 export function splitFrontmatter(text: string): {
   data: FrontmatterData;
   body: string;
@@ -53,7 +48,6 @@ export function splitFrontmatter(text: string): {
   }
 }
 
-/** A `---` block with the YAML of the data (empty when there is no data). */
 export function formatFrontmatter(data: FrontmatterData): string {
   const keys = Object.keys(data).filter((k) => data[k] !== undefined);
   if (!keys.length) return "";
@@ -66,10 +60,6 @@ const asList = (v: unknown): string[] =>
     .map((x) => (typeof x === "string" || typeof x === "number" ? String(x).trim() : ""))
     .filter(Boolean);
 
-/**
- * Keys the wiki understands on its own: `title`, `tags`/`tag`, `aliases`/`alias` (Obsidian's other
- * titles of a page). The rest becomes properties. Keys are compared without case, as in Obsidian.
- */
 export function vaultMeta(data: FrontmatterData): {
   title: string | null;
   tags: string[];

@@ -1,4 +1,3 @@
-// Ed25519-signed runner update manifests (version, sha256, size); rejects unsigned or older versions.
 import {
   createPrivateKey,
   createPublicKey,
@@ -24,7 +23,6 @@ export const updateManifest = z.object({
     .int()
     .min(1)
     .max(50 * 1024 * 1024),
-  /** Path of the bundle on the server (the signed sha256 is what guarantees the content). */
   url: z.string().startsWith("/").max(200),
   signature: z.string().max(200).optional(),
 });
@@ -54,7 +52,6 @@ const publicKeyOf = (rawB64: string): KeyObject =>
     type: "spki",
   });
 
-/** Public key (raw base64) that matches the seed. */
 export const publicKeyFor = (seedB64: string) =>
   createPublicKey(privateKeyOf(seedB64))
     .export({ format: "der", type: "spki" })
@@ -91,7 +88,6 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-/** New key pair (for the runner signing key script): seed and public key, both in base64. */
 export function generateUpdateKeys(): { seed: string; publicKey: string } {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   return {

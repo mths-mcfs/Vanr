@@ -1,8 +1,3 @@
-// Reads the structure of the `public` schema from the system catalog: tables, columns, constraints,
-// indexes, sequences, triggers, functions and extensions. Tests compare it against a recorded
-// fixture to prove that the migrations produce exactly the expected database.
-
-/** Runs a query and returns its rows. Works over PGlite and postgres.js alike. */
 export type CatalogQuery = (text: string) => Promise<Record<string, unknown>[]>;
 
 export interface CatalogColumn {
@@ -11,7 +6,6 @@ export interface CatalogColumn {
   type: string;
   notNull: boolean;
   default: string | null;
-  /** Collation when it differs from the type's default, schema-qualified outside pg_catalog; else null. */
   collation: string | null;
 }
 
@@ -118,7 +112,6 @@ const byKey =
     return ka < kb ? -1 : ka > kb ? 1 : 0;
   };
 
-/** The catalog in a stable order, so two catalogs compare with a deep equality. */
 export async function readCatalog(query: CatalogQuery): Promise<Catalog> {
   const names = async (text: string) => (await query(text)).map((r) => str(r, "name")).sort();
   return {

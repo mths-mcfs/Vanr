@@ -1,4 +1,3 @@
-// Control over agent actions: approvals, proposals, questions, undoable actions and the decision queue.
 import type { ActorRef, DecisionKind, DecisionResolution, DecisionStatus, EffectClass } from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
@@ -29,7 +28,6 @@ const agent = () =>
     .notNull()
     .references(() => agents.id, { onDelete: "cascade" });
 
-/** An agent's request to use a tool that needs a person. */
 export const approvals = pgTable(
   "approvals",
   {
@@ -38,7 +36,6 @@ export const approvals = pgTable(
     agentId: agent(),
     channelId: text("channel_id"),
     threadId: text("thread_id"),
-    /** Message of the card in the conversation. */
     messageId: text("message_id"),
     runId: text("run_id"),
     tool: text("tool").notNull(),
@@ -55,11 +52,9 @@ export const approvals = pgTable(
       .default("pending"),
     /** Effect class of the call; null for approvals that predate the gate. */
     effect: text("effect", { enum: ["K0", "K1", "K2", "K3"] }),
-    /** Why the gate asked: irreversible, rule_of_two, destination_not_allowed, untrusted_public, policy. */
     gateReason: text("gate_reason"),
     /** Run flags with the reason for each (A read outside content, B secret, C acts outside). */
     flags: jsonb("flags").$type<{ flag: string; source: string }[]>().notNull().default([]),
-    /** The exact effect the person sees: full text, recipients, links, diff. */
     preview: jsonb("preview").$type<{
       title: string;
       body?: string;
@@ -67,23 +62,15 @@ export const approvals = pgTable(
       links?: string[];
       diff?: string;
     }>(),
-    /** Input that runs on approval (the person's edited version, after an edit). */
     input: jsonb("input").$type<unknown>(),
-    /** The agent's original input, kept when the person edited it. */
     originalInput: jsonb("original_input").$type<unknown>(),
     /** SHA-256 of tool + payload in canonical JSON: only this payload executes. */
     payloadHash: text("payload_hash"),
-    /** Input fields the person may edit on the card. */
     editable: jsonb("editable").$type<string[]>().notNull().default([]),
     edited: boolean("edited").notNull().default(false),
-    /**
-     * Predicate for "always allow" on this call (channel, account and recipients, exact command); null =
-     * the person cannot remember it (K3, risk-flagged request, run with flag A, tool without a predicate).
-     */
+    /** Null forbids standing approval rules (K3, risk-flagged, flag A, or no predicate). */
     ruleKey: text("rule_key"),
-    /** The predicate as text, for the "Approve and remember" button and the rules list. */
     ruleLabel: text("rule_label"),
-    /** Who asked the agent (author of the message that started the run). */
     requesterUserId: text("requester_user_id"),
     createdAt: createdAt(),
     expiresAt: ts("expires_at").notNull(),
@@ -96,7 +83,6 @@ export const approvals = pgTable(
       .$type<{ at: string; text: string; code?: string; params?: Record<string, string> }[]>()
       .notNull()
       .default([]),
-    /** Sector of the run that asked. */
     sectorId: text("sector_id"),
   },
   (t) => [
@@ -111,11 +97,7 @@ export const approvals = pgTable(
   ],
 );
 
-/**
- * One item of the decision queue: everything that waits for a person, whatever produced it. An
- * `action_approval` points at its approval, which keeps deciding the effect (owner authority, payload hash,
- * waking the run); the item only lists it.
- */
+/** Unified queue entry; `approvals` remains authoritative for `action_approval`. */
 export const decisionItems = pgTable(
   "decision_items",
   {
@@ -143,7 +125,6 @@ export const decisionItems = pgTable(
     title: text("title").notNull(),
     summary: text("summary").notNull().default(""),
     effect: text("effect", { enum: ["K0", "K1", "K2", "K3"] }).$type<EffectClass>(),
-    /** What the item is about: an approval, a page, a debate, a watcher, a desk conversation. */
     subjectKind: text("subject_kind"),
     subjectId: text("subject_id"),
     approvalId: text("approval_id"),
@@ -160,7 +141,6 @@ export const decisionItems = pgTable(
   },
   (t) => [
     unique("decision_items_workspace_id_id_uq").on(t.workspaceId, t.id),
-    // Target of a process step's link: the step's run must be the item's run.
     unique("decision_items_workspace_run_id_uq").on(t.workspaceId, t.processRunId, t.id),
     foreignKey({
       name: "decision_items_sector_tenant_fk",
@@ -172,7 +152,6 @@ export const decisionItems = pgTable(
       columns: [t.workspaceId, t.approvalId],
       foreignColumns: [approvals.workspaceId, approvals.id],
     }).onDelete("cascade"),
-    // An item of a process run is in that run's sector.
     foreignKey({
       name: "decision_items_process_run_sector_fk",
       columns: [t.workspaceId, t.sectorId, t.processRunId],
@@ -203,7 +182,6 @@ export const decisionItems = pgTable(
   ],
 );
 
-/** Change the agent suggests to its own instructions or to the workspace context. */
 export const proposals = pgTable(
   "proposals",
   {
@@ -213,9 +191,7 @@ export const proposals = pgTable(
     targetKind: text("target_kind", {
       enum: ["agent_prompt", "workspace_context", "workspace_memory"],
     }).notNull(),
-    /** Agent whose instructions change (`agent_prompt` only). */
     recipientAgentId: text("recipient_agent_id"),
-    /** Workspace memory file that changes (`workspace_memory` only; empty `before` = new file). */
     targetPath: text("target_path"),
     title: text("title").notNull(),
     before: text("before").notNull(),
@@ -231,7 +207,6 @@ export const proposals = pgTable(
     createdAt: createdAt(),
     decidedAt: ts("decided_at"),
     decidedBy: text("decided_by"),
-    /** Created, accepted (with or without edits), rejected, undone: each step with who and when. */
     trail: jsonb("trail")
       .$type<{ at: string; text: string; code?: string; params?: Record<string, string> }[]>()
       .notNull()
@@ -240,7 +215,6 @@ export const proposals = pgTable(
   (t) => [index("proposals_workspace_idx").on(t.workspaceId, t.createdAt)],
 );
 
-/** Question the agent asks mid-run (`ask_user`). */
 export const questions = pgTable(
   "questions",
   {
@@ -251,7 +225,6 @@ export const questions = pgTable(
     threadId: text("thread_id"),
     runId: text("run_id"),
     messageId: text("message_id"),
-    /** Who asked the agent: the person the question "needs". */
     askedUserId: text("asked_user_id"),
     /** Asked of the agent's owner (no person behind the run): whoever owns the agent when the answer comes. */
     askedOwner: boolean("asked_owner").notNull().default(false),
@@ -271,7 +244,6 @@ export const questions = pgTable(
   ],
 );
 
-/** Something the agent changed outside the conversation that can be undone for a while. */
 export const reversibleActions = pgTable(
   "reversible_actions",
   {
@@ -279,7 +251,6 @@ export const reversibleActions = pgTable(
     workspaceId: workspace(),
     agentId: agent(),
     runId: text("run_id"),
-    /** Agent message where the receipt shows; null until the run posts. */
     messageId: text("message_id"),
     requesterUserId: text("requester_user_id"),
     kind: text("kind").notNull(),
@@ -301,10 +272,7 @@ export const reversibleActions = pgTable(
   ],
 );
 
-/**
- * Narrow "always allow": the agent runs this tool with this predicate without asking, for 30 days. Only
- * applies where the request would come from a workspace rule, at K1/K2, and in a run without flag A.
- */
+/** Standing allow rule (30 days); applies only to K1/K2 workspace policy asks without flag A. */
 export const approvalRules = pgTable(
   "approval_rules",
   {
@@ -314,7 +282,6 @@ export const approvalRules = pgTable(
     tool: text("tool").notNull(),
     ruleKey: text("rule_key").notNull(),
     label: text("label").notNull(),
-    /** The approval where the person chose to remember. */
     approvalId: text("approval_id"),
     createdByUserId: text("created_by_user_id"),
     createdAt: createdAt(),
@@ -331,10 +298,7 @@ export const approvalRules = pgTable(
   ],
 );
 
-/**
- * Send with an undo window: the agent's emails and posts wait until `sendAt` before going out. Undoing
- * within the window cancels and nothing is sent.
- */
+/** Delayed send queue; undoing before `sendAt` cancels dispatch. */
 export const outbox = pgTable(
   "outbox",
   {

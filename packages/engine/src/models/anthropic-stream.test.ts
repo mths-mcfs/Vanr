@@ -1,4 +1,3 @@
-// Verifies event-by-event validation of Anthropic SSE streams (invalid sequences fail without retry).
 import { describe, expect, test } from "bun:test";
 import { costUsd, usageLines } from "../usage";
 import { anthropicProvider, usageOf } from "./anthropic";

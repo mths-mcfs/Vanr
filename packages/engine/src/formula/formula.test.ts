@@ -74,7 +74,6 @@ const BASE: Props = {
 
 const names = (a: { type: string; id: string }) => (a.id === "u1" ? "Ana" : a.id === "a1" ? "Bot" : a.id);
 
-/** Value as JSON, or `#code` for an error (from the checker or at runtime). */
 function run(src: string, props: Props = BASE): unknown {
   const r = previewFormula(src, DEFS, row(props), { now: NOW, names });
   if (r.ok) return r.value;
@@ -488,7 +487,6 @@ describe("limits of the whole row", () => {
     exprs.map((expression, i) => ({ id: `f${i}`, name: `F${i}`, type: "formula", formula: { expression } }));
 
   test("attack: big text inside map neither holds the server nor reaches the database", () => {
-    // Pathological repeated string expansion hits step/output caps.
     const defs = formulas(Array(3).fill('map(split(repeat("a", 300), ""), repeat("b", 100000))'));
     const t0 = performance.now();
     const r = evaluateRow(planFormulas(defs), defs, row(), { now: NOW });
@@ -497,7 +495,6 @@ describe("limits of the whole row", () => {
   });
 
   test("attack: huge text is rejected before it exists, and comparing big text costs steps", () => {
-    // Aliasing large repeated strings hits step/output caps instead of allocating GBs.
     const refs = 'let(x, repeat("b", 100000), map(split(repeat("a", 9999), ""), x))';
     const cases: [string, string][] = [
       ['length(replaceAll(repeat("a", 20000), "a", repeat("b", 50000)))', "text_too_long"],
@@ -506,7 +503,6 @@ describe("limits of the whole row", () => {
       [`length(unique(${refs}))`, "too_many_steps"],
       [`${refs} == ${refs}`, "too_many_steps"],
       ['length(upper(repeat("ß", 100000)))', "text_too_long"],
-      // Reading large text via length/substring/slice/split counts toward the step budget.
       [`sum(map(${refs}, length(current)))`, "too_many_steps"],
       [`length(map(${refs}, substring(current, 0, 1)))`, "too_many_steps"],
       [`length(map(${refs}, slice(current, -1)))`, "too_many_steps"],

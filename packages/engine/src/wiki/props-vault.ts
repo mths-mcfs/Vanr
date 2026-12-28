@@ -1,4 +1,3 @@
-// Bidirectional mapping between typed wiki properties and Obsidian YAML front matter.
 import { newId } from "../ids";
 import {
   applyProps,
@@ -15,10 +14,8 @@ import {
 } from "../props";
 import type { FrontmatterData } from "./frontmatter";
 
-/** The caps of the wiki's property route: definitions in the schema, options in one definition. */
 export const WIKI_PROP_LIMITS = { defs: 100, options: 200 } as const;
 
-/** Property value → YAML value. Computed types are left out. */
 export function propsToFrontmatter(defs: readonly PropDef[], props: Props): FrontmatterData {
   const out: FrontmatterData = {};
   for (const def of defs) {
@@ -63,12 +60,7 @@ function inferType(value: unknown): PropDef["type"] {
 const scalar = (v: unknown): string | null =>
   typeof v === "string" ? v.trim() : typeof v === "number" || typeof v === "boolean" ? String(v) : null;
 
-/**
- * Front matter → property write. Returns the list of definitions (with the new ones and the new options),
- * the write `{ [propId]: value }` and the names of the properties created. A value that does not fit the
- * type of a property that already exists goes to `rejected` and is not written, and so does one that would
- * need a definition or an option past WIKI_PROP_LIMITS (also listed in `overLimit`).
- */
+/** Type or limit violations go to `rejected` (and `overLimit`). */
 export function frontmatterToProps(
   defs: readonly PropDef[],
   data: FrontmatterData,

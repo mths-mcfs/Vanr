@@ -1,4 +1,3 @@
-// Deterministic offline model provider for dev and tests (supports [[tool:...]], [[slow:ms]], [[fail]], [[silent]], [[reply:...]], [[advise]]).
 import { COMPUTER_TOOL, COMPUTER_TOOLSET, isComputerAction } from "./computer";
 import { aboutToUse, afterTool, echo } from "./fake-speech";
 import { toolPromptChars, usedTools } from "./tool-tokens";
@@ -16,11 +15,9 @@ const TOOL_RE = /\[\[tool:([a-z_]+)(?:\s+(\{[\s\S]*?\}))?\]\]/g;
 const SLOW_RE = /\[\[slow:(\d{1,5})\]\]/;
 const REPLY_RE = /\[\[reply:([^\]]{1,200})\]\]/;
 const ADVISE_RE = /\[\[advise\]\]/g;
-/** Output of each advisor call in the fake provider. */
 export const FAKE_ADVICE_TOKENS = 300;
 
 export interface FakeOptions {
-  /** Pause between pieces of the text, in ms (0 in tests). */
   chunkDelayMs?: number;
 }
 
@@ -34,10 +31,7 @@ function textOf(message: ModelMessage | undefined): string {
     .join("\n");
 }
 
-/**
- * Prompt size as the API counts it: the tool definitions as they go over the wire, without the deferred
- * ones not found yet (the ones the model already called count: search loaded them).
- */
+/** Excludes unloaded deferred tools until the model calls them. */
 function promptChars(req: ModelRequest): number {
   let n = req.system.length + toolPromptChars(req.tools, usedTools(req.messages));
   for (const m of req.messages) n += JSON.stringify(m.content).length;
@@ -59,7 +53,6 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** Pieces of ~3 words, keeping the spaces, so the stream looks real. */
 export function chunksOf(text: string): string[] {
   const words = text.match(/\S+\s*/g) ?? [];
   const out: string[] = [];
@@ -68,17 +61,14 @@ export function chunksOf(text: string): string[] {
 }
 
 interface Plan {
-  /** Advisor calls in this turn. */
   advice?: number;
   text: string;
-  /** Ready text blocks (with citations), when the answer is not just `text`. */
   blocks?: Extract<ModelContent, { type: "text" }>[];
   calls: { name: string; input: unknown; toolset?: string }[];
   delayMs: number;
   fail: boolean;
 }
 
-/** The fake verifier's verdicts: one per "## Deliverable <id>:" of the request. */
 function verdictsFor(prompt: string): string {
   const verdicts = prompt
     .split(/^## Deliverable /m)
@@ -94,11 +84,6 @@ function verdictsFor(prompt: string): string {
   return JSON.stringify({ verdicts });
 }
 
-/**
- * The check of an issue's criteria: one verdict per "## Criterion <id>:", with the same rule. With a
- * screenshot attached as an image, the reason says how many it saw (that is how a test knows the image
- * arrived).
- */
 function checksFor(prompt: string, images: number): string {
   const checks = prompt
     .split(/^## Criterion /m)
@@ -115,10 +100,6 @@ function checksFor(prompt: string, images: number): string {
   return JSON.stringify({ checks });
 }
 
-/**
- * The fake spec: the title is the conversation's first line, the criteria are the "- " lines and the
- * sub-issues the "* " lines (each with the "- " lines right under it).
- */
 function specFor(prompt: string): string {
   const body = /<conversation>\n?([\s\S]*?)<\/conversation>/.exec(prompt)?.[1] ?? prompt;
   const lines = body.split("\n").map((l) => l.replace(/^[^:\n]{1,80}:\s*/, "").trim());
@@ -137,11 +118,6 @@ function specFor(prompt: string): string {
   });
 }
 
-/**
- * The fake triage: "urgent" or "down" in the text make it urgent, "bug", "error" or "broken" make it high;
- * the labels in use whose name shows in the text go in; the first agent whose role shows in the text is the
- * delegate.
- */
 function triageFor(prompt: string): string {
   const issue = (/<issue>([\s\S]*?)<\/issue>/.exec(prompt)?.[1] ?? "").toLowerCase();
   const labelsLine = /^Labels in use: (.*)$/m.exec(prompt)?.[1] ?? "";
@@ -166,7 +142,6 @@ function planFor(req: ModelRequest, defaultDelay: number): Plan {
   const results = last?.content.filter(
     (c): c is Extract<ModelContent, { type: "tool_result" }> => c.type === "tool_result",
   );
-  // The pause directive applies to the whole run: it is looked up in the person's last text message.
   const lastUserText = textOf(
     [...req.messages].reverse().find((m) => m.role === "user" && m.content.some((c) => c.type === "text")),
   );
@@ -217,8 +192,7 @@ function planFor(req: ModelRequest, defaultDelay: number): Plan {
   }
   if (req.system.includes('{"spec":')) return { text: specFor(text), calls: [], delayMs, fail: false };
   if (req.system.includes('{"triage":')) return { text: triageFor(text), calls: [], delayMs, fail: false };
-  // A debate turn with a position scripted in the instructions: `[[debate:X|Y]]` answers X in round 0
-  // and Y from round 1 on (the last item holds for the following rounds).
+  // `[[debate:X|Y]]` picks X in round 0 and Y from round 1 onward (last value sticks).
   const debate = DEBATE_RE.exec(req.system);
   const round = /^Round (\d+) of/.exec(text);
   if (debate && round) {

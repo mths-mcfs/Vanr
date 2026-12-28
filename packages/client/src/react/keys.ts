@@ -1,4 +1,3 @@
-// Client-scoped React Query cache keys; prefixes match all queries for a method and partial args.
 import type { MethodName } from "../api/index.ts";
 import type { ArgsOf, VanrClient } from "../client.ts";
 
@@ -28,7 +27,6 @@ export function queryKey<K extends MethodName>(
   return [...clientKey(client), method, args ?? {}];
 }
 
-/** A method and, optionally, the arguments every matching query must have. */
 export interface KeyPrefix {
   method: MethodName;
   args?: Record<string, unknown>;

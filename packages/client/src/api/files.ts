@@ -4,7 +4,6 @@ import { DOWNLOAD, endpoint as e, NOTHING } from "../endpoint.ts";
 import * as s from "../schema.ts";
 import { FileLink, FileText, FileVersion } from "./shapes.ts";
 
-/** Content written in the app (everything but an uploaded file). */
 export type WrittenContent = Exclude<T.FileContent, { kind: "file" }>;
 
 export interface UploadFileBody {
@@ -13,7 +12,7 @@ export interface UploadFileBody {
   channelId?: string;
   threadId?: string;
   projectId?: string;
-  /** Optional task whose current `(projectId, channelId)` scope the server verifies under lock before creating the file. */
+  /** Scope verified under lock before creating the file. */
   issueId?: string;
 }
 
@@ -25,12 +24,11 @@ export interface StartUploadBody {
   channelId?: string;
   threadId?: string;
   projectId?: string;
-  /** Optional task whose current `(projectId, channelId)` scope the server verifies under lock before creating the session. */
+  /** Scope verified under lock before creating the session. */
   issueId?: string;
   note?: string;
-  /** Uploading a new version of this file instead of a new file. */
   fileId?: string;
-  /** The version the new one replaces; another current version fails with `file.version_conflict`. */
+  /** Fails with `file.version_conflict` if current version differs. */
   parentVersion?: number;
   sha256?: string;
 }
@@ -68,7 +66,6 @@ export const files = {
   getFileText: e("GET", "/api/v1/workspaces/:workspaceId/files/:fileId/text", FileText).query<{
     version?: number;
   }>(),
-  /** A short-lived link to the file's bytes (for opening it outside the app). */
   getFileDownload: e("GET", "/api/v1/workspaces/:workspaceId/files/:fileId/download", FileLink).query<{
     version?: number;
   }>(),
@@ -85,7 +82,6 @@ export const files = {
     s.field("files", s.array(C.TrashedFile)),
   ),
 
-  /** One request with the whole file (multipart). For big files use the resumable upload. */
   uploadFile: e("POST", "/api/v1/workspaces/:workspaceId/files/files", C.FileDetail).form<UploadFileBody>(),
   uploadFileVersion: e("POST", "/api/v1/workspaces/:workspaceId/files/:fileId/files", C.FileDetail).form<{
     file: { blob: Blob; fileName: string };
@@ -98,7 +94,6 @@ export const files = {
     C.UploadSession,
   ).body<StartUploadBody>(),
   getFileUpload: e("GET", "/api/v1/workspaces/:workspaceId/files/uploads/:uploadId", C.UploadSession),
-  /** One part, starting at `offset`; 409 `upload.offset_mismatch` carries the right offset in `params`. */
   replaceFileUpload: e("PUT", "/api/v1/workspaces/:workspaceId/files/uploads/:uploadId", C.UploadSession)
     .bytes()
     .query<{ offset: number }>(),

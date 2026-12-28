@@ -1,4 +1,3 @@
-// Rollups over related rows; rollupType infers the stored schema type.
 import {
   FORMULA_LIMITS,
   type FormulaPlan,
@@ -20,7 +19,6 @@ import {
 } from "../formula/values";
 import type { PropActor, PropDef, RollupFn } from "../props";
 
-/** The rollup's result type; `null` when the function doesn't fit the target property's type. */
 export function rollupType(fn: RollupFn, target: FType): FType | null {
   const item = target.k === "list" ? target.of : target;
   const loose = item.k === "any" || item.k === "empty";
@@ -57,7 +55,6 @@ export function rollupType(fn: RollupFn, target: FType): FType | null {
 
 const isEmpty = (v: FValue) => v === null || v === "" || (Array.isArray(v) && v.length === 0);
 
-/** Equality key (unique): dates by the instant, a person by type and id. */
 function keyOf(v: FValue): string {
   if (isDate(v)) return `d:${v.start}:${v.end ?? ""}`;
   if (isPerson(v)) return `p:${v.type}:${v.id}`;
@@ -187,11 +184,6 @@ function countChecked(values: readonly FValue[]): number {
   return n;
 }
 
-/**
- * The rollup's value. `values` has one item per linked row that exists (the target property's value, `null`
- * when empty; a list for multi, person, file and a list formula). With no linked row: counts give 0, the sum
- * gives 0, the rest stays empty.
- */
 export function rollupValue(fn: RollupFn, values: readonly FValue[]): FValue {
   switch (fn) {
     case "count":
@@ -501,26 +493,15 @@ export function rollupValue(fn: RollupFn, values: readonly FValue[]): FValue {
   }
 }
 
-/** The error of a result that doesn't fit a number (a sum or a range past ±1.8e308), as a formula's. */
 export const NOT_FINITE = { err: "not_finite" } as const;
 
-/**
- * The rollup's value as it is stored and answered: its JSON, `null` when empty, and `{ err: "not_finite" }`
- * when a number doesn't fit (the footer's summary answers the same).
- */
 export function rollupJson(fn: RollupFn, values: readonly FValue[]): ComputedJson | null {
   const v = rollupValue(fn, values);
   if (typeof v === "number" && !Number.isFinite(v)) return NOT_FINITE;
   return toJson(v) ?? null;
 }
 
-/**
- * A property a rollup can read in the linked row: a value stored in it, or a formula that depends only on
- * that. A relation, a rollup and a formula that reads one of them stay out: that is what rules out a cycle
- * between sources (A sums B that sums A) and a recalculation chain without end. A formula with an error stays
- * out too, and so does one that uses now() or today(): its value moves with the clock, not with the row, and
- * two sources rolling up each other's clock would recalculate each other forever.
- */
+/** Excludes relations, rollups, error formulas, and now()/today() to prevent cycles and clock churn. */
 export function rollupReadable(defs: readonly PropDef[], targetId: string, plan?: FormulaPlan): boolean {
   let target: PropDef | undefined;
   for (let i = 0; i < defs.length; i++) {
@@ -553,13 +534,11 @@ export function rollupReadable(defs: readonly PropDef[], targetId: string, plan?
   return ok(targetId);
 }
 
-/** A row of another source, as the server loads it for the relation and the rollup. */
 export interface LinkedRow extends Omit<RowData, "extra"> {
   tableId: string;
   computed: Record<string, unknown>;
 }
 
-/** The linked source: its schema, its title and the plan of its formulas. */
 export interface LinkedTable {
   id: string;
   defs: readonly PropDef[];
@@ -567,11 +546,6 @@ export interface LinkedTable {
   plan?: FormulaPlan;
 }
 
-/**
- * What the row takes from the linked rows: the title of each one (the relation, for the formulas) and each
- * rollup. `extra` goes to `RowData.extra`; `computed` has the rollup in JSON (or `{err}`), next to the
- * formulas'. An id that finds no row (deleted, of another source) is ignored.
- */
 export function linkedValues(
   defs: readonly PropDef[],
   props: Record<string, unknown>,
@@ -581,7 +555,7 @@ export function linkedValues(
   let output = 0;
   const extra: Record<string, FValue> = {};
   const computed: Record<string, unknown> = {};
-  // Call-scoped lookup tables (never cached across calls so caller mutations to `defs` are always seen).
+  // Call-scoped only so caller mutations to `defs` are never stale.
   let relById: Map<string, PropDef> | null = null;
   let rowsByRel: Map<string, LinkedRow[]> | null = null;
   let rollups: PropDef[] | null = null;
@@ -627,7 +601,6 @@ export function linkedValues(
 
   if (!rollups) return { extra, computed, output };
 
-  // Call-scoped index per linked table: target lookup, lazy formula plan, and readability memo.
   interface TableIndex {
     table: LinkedTable;
     defById: Map<string, PropDef>;

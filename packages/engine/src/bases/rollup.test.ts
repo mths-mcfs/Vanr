@@ -194,7 +194,6 @@ describe("rollup", () => {
       { id: "f2", name: "Via", type: "formula", formula: { expression: 'prop("Double") + prop("Sum")' } },
       { id: "f3", name: "Titles", type: "formula", formula: { expression: 'length(prop("R"))' } },
       { id: "f4", name: "Broken", type: "formula", formula: { expression: "1 +" } },
-      // the clock moves the value without the row changing: two sources would recalculate each other forever
       { id: "f5", name: "Age", type: "formula", formula: { expression: "now()" } },
       { id: "f6", name: "Late", type: "formula", formula: { expression: 'prop("Age") > prop("Hours")' } },
     ];
@@ -303,8 +302,7 @@ describe("rollup", () => {
   });
 
   test("exactSum handles mid-sum safe-integer overflow, decimals, extremes, and divisors", () => {
-    // Mid-sum exceeds 2^53 while the final result returns inside safe integers:
-    // 9007 * 1e12 + 199254740993 - 1e12 = 9006199254740993 (float64 loses +1 if partial overflow isn't caught).
+    // Mid-sum exceeds 2^53 while final sum is exact: float64 drops +1 without overflow handling.
     const overflowVec = [...Array.from({ length: 9007 }, () => 1e12), 199254740993, -1e12];
     expect(exactSum(overflowVec)).toBe(9006199254740993);
     expect(rollupValue("sum", overflowVec)).toBe(9006199254740993);

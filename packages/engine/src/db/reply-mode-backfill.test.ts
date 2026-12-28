@@ -1,4 +1,3 @@
-// Verifies the reply-mode backfill migration preserves auto-answer behavior for existing memberships.
 import { expect, test } from "bun:test";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,7 +11,6 @@ import { MIGRATIONS_DIR, schema } from "./index";
 
 const BACKFILL = "0012_reply_mode_backfill";
 
-/** The migrations folder without the backfill and everything after it. */
 function before(dir: string): void {
   cpSync(MIGRATIONS_DIR, dir, { recursive: true });
   const path = join(dir, "meta", "_journal.json");

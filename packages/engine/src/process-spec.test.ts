@@ -250,7 +250,6 @@ describe("process spec validation", () => {
       });
   });
 
-  /** `input` as the payload of the discount's apply step alone: the payload a validation and a Flow edit accept. */
   const acceptedPayloads = (input: unknown) => {
     const apply = discount.steps.find((s) => s.id === "apply");
     if (apply?.kind !== "mutate_workspace") throw new Error("missing apply step");

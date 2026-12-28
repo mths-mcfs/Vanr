@@ -142,7 +142,7 @@ describe("localEmbedder and localReranker", () => {
     expect(pe).toHaveLength(EMBED_DIMS);
     expect(pe[0]).toBeCloseTo(1 / Math.sqrt(EMBED_DIMS), 10);
 
-    // Values exceeding halfvec max (65504) normalize into [-1, 1]; all-zero vectors are rejected.
+    // Values > halfvec max (65504) normalize into [-1, 1]; all-zero rejected.
     const huge = [70_000, ...new Array<number>(EMBED_DIMS - 1).fill(0)];
     const ph = projectEmbedding(huge);
     expect(ph[0]).toBeCloseTo(1, 10);

@@ -1,9 +1,6 @@
-// Screen control through the API's computer toolset, only on the cloud computer. The model calls each
-// action as a tool of its own (`left_click`, `type`, `screenshot`...) with `toolset_name: "computer"`; the
-// server folds them into one tool, `computer`, with the action in the input.
+// Model emits per-action tools with `toolset_name: "computer"`; server folds them into `computer`.
 
 export const COMPUTER_TOOLSET = "computer_toolset_20260801";
-/** The family's name in `tool_use` and `tool_result` blocks, and the tool's name on the server. */
 export const COMPUTER_TOOL = "computer";
 
 export const COMPUTER_ACTIONS = [
@@ -36,5 +33,4 @@ export const isComputerAction = (name: string): name is ComputerAction =>
 /** The machine's screen: 1280×800 fits the model's image limit whole, so clicks need no rescaling. */
 export const SCREEN = { width: 1280, height: 800 } as const;
 
-/** Actions after one that failed in the same turn don't run (the batch stops at the first failure). */
 export const COMPUTER_HALTED = "Not executed: an earlier computer action in this turn failed.";

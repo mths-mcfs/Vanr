@@ -7,7 +7,6 @@ import table from "./route-table.json";
 
 type Row = { name: string; verb: string; path: string };
 
-/** Routes whose corrected definition in route-table.json diverges from vocab.json. */
 const APPROVED_DIVERGENCES: Record<string, string> = {
   uploadFile: "was listFileFiles with GET; it uploads one file as multipart and the server route is POST",
   uploadFileVersion: "was GET; it uploads a new version as multipart and the server route is POST",

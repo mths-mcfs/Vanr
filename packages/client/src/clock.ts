@@ -1,8 +1,5 @@
-// Clock abstraction for deadlines, reconnect waits, and keep-alive (inject ManualClock in tests).
-
 export interface Clock {
   now(): number;
-  /** Runs `fn` once after `ms`; the returned function cancels it. */
   setTimer(fn: () => void, ms: number): () => void;
 }
 
@@ -14,7 +11,6 @@ export const systemClock: Clock = {
   },
 };
 
-/** A clock that only moves when told to. `advance` fires every timer that falls due, in order. */
 export class ManualClock implements Clock {
   private time = 0;
   private seq = 0;
@@ -32,7 +28,6 @@ export class ManualClock implements Clock {
     };
   }
 
-  /** Pending timers, soonest first (for assertions). */
   pending(): number[] {
     return [...this.timers.values()].map((t) => t.at - this.time).sort((a, b) => a - b);
   }

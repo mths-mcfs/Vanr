@@ -703,7 +703,6 @@ describe("review attacks", () => {
       });
       expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "deny" });
     }
-    // A config value from a variable reads as `-c k=$V` and can add a word, so it asks (same as `git -C "$DIR"`).
     expect(judgeCommand("git -c color.ui=never log", denyClean).kind).toBe("run");
     expect(judgeCommand('git -c "color.ui=$C" log', auto).kind).toBe("ask");
   });
@@ -888,7 +887,6 @@ describe("review attacks", () => {
   });
 });
 
-// Expected verdicts in sandboxed Auto and Auto with `deny rm`.
 const COMMON_ROUND_4: Record<string, string[]> = {
   "run/run": [
     "npm test",

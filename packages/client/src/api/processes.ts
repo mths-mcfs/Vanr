@@ -26,18 +26,15 @@ export interface DraftProcessBody {
 
 export interface SimulateProcessBody {
   input?: Record<string, unknown>;
-  /** A published version; the current one when absent. */
   version?: number;
-  /** The draft instead of a version (whoever may change the process). */
   draft?: boolean;
-  /** Answers for the decisions the walk meets, by step id. */
   answers?: Record<string, string>;
 }
 
 export interface StartProcessRunBody {
   input?: Record<string, unknown>;
   mode?: T.ProcessRunMode;
-  /** The same key starts one run (answered 200 with `duplicate`). */
+  /** Duplicate keys return 200 with `duplicate`. */
   dedupeKey?: string;
 }
 
@@ -47,7 +44,6 @@ export const processes = {
     archived?: "0" | "1";
   }>(),
   createProcess: e("POST", W, ProcessSaved).body<CreateProcessBody>(),
-  /** Drafts a spec from a description; nothing is written. */
   createProcessDraft: e("POST", `${W}/draft`, ProcessDraft).body<DraftProcessBody>(),
   getProcess: e("GET", P, One),
   updateProcess: e("PATCH", P, ProcessSaved).body<{
@@ -65,7 +61,6 @@ export const processes = {
   pauseProcess: e("POST", `${P}/pause`, One).body<{ reason?: string | null }>(),
   resumeProcess: e("POST", `${P}/resume`, One),
   archiveProcess: e("POST", `${P}/archive`, One),
-  /** A dry run of the draft or a version: nothing is written, called or sent. */
   simulateProcess: e(
     "POST",
     `${P}/simulate`,

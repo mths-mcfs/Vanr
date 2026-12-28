@@ -1,6 +1,3 @@
-// Recurrence rules as text: describe them ("Toda segunda às 09:00") and understand simple phrases in
-// Portuguese and English ("dias úteis às 8h", "every 2 hours", "última sexta do mês às 17h").
-// What it does not understand returns an error code; the screen shows the translated code.
 import type { RecurrenceRule, Weekday } from "@vanr/contract";
 import { localParts, nextRuns, validateRule, zonedTime } from "./recurrence";
 
@@ -69,7 +66,6 @@ const join = (items: string[], locale: TextLocale) => {
 };
 const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-/** "Toda segunda e quarta às 09:00", "Every 2 hours". */
 export function describeRule(rule: RecurrenceRule, locale: TextLocale): string {
   const pt = locale === "pt-BR";
   const n = Math.max(1, rule.interval ?? 1);
@@ -181,7 +177,6 @@ const DAY_WORDS: [RegExp, Weekday][] = [
   [/\b(domingo|domingos|dom|sunday|sundays|sun)\b/, "SU"],
 ];
 
-/** Times mentioned in the phrase: "às 9h", "at 9:30am", "17:00", "8 e 14h". */
 function timesIn(text: string): string[] | null {
   const out: string[] = [];
   const re = /(?:^|\s|,|as |at |@)(\d{1,2})(?:(?::|h)(\d{2}))?\s*(am|pm|h)?(?=\s|,|$|\.)/g;
@@ -202,7 +197,6 @@ function timesIn(text: string): string[] | null {
 
 type ParsedRule = { ok: true; rule: RecurrenceRule } | { ok: false; code: string };
 
-/** Understands repetition phrases. No AI: only the most common forms, in pt and en. */
 export function parseRulePhrase(phrase: string, timezone: string): ParsedRule {
   // "Every other week" is every 2 weeks, whatever days follow.
   const text = normalize(phrase).replace(/\bevery (?:other|second|2nd) weeks?\b/g, "every 2 weeks");
@@ -304,10 +298,6 @@ type ParsedSchedule =
   | { ok: true; kind: "once"; at: Date }
   | { ok: false; code: string };
 
-/**
- * Scheduling phrase: once ("amanhã às 9h", "em 2 horas", "tomorrow at 9am") or repeated (the rest goes to
- * parseRulePhrase).
- */
 export function parseSchedulePhrase(phrase: string, timezone: string, now: Date): ParsedSchedule {
   const text = normalize(phrase);
   const m = /^(?:em|daqui a|in) (\d+) ?(minutos?|min|minutes?|horas?|h|hours?|dias?|days?)$/.exec(text);
@@ -337,6 +327,5 @@ export function parseSchedulePhrase(phrase: string, timezone: string, now: Date)
   return parsed.ok ? { ok: true, kind: "schedule", rule: parsed.rule } : parsed;
 }
 
-/** Next runs as ISO strings, for display. */
 export const upcoming = (rule: RecurrenceRule, now: Date, n = 3) =>
   nextRuns(rule, now, n).map((d) => d.toISOString());

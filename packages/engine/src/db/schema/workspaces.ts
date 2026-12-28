@@ -5,18 +5,12 @@ import { createdAt, ts } from "./columns";
 export const workspaces = pgTable("workspaces", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
-  /** Company context that agents read. */
   context: text("context").notNull().default(""),
   logoKey: text("logo_key"),
   timezone: text("timezone").notNull().default("America/Sao_Paulo"),
   primaryCredentialId: text("primary_credential_id"),
   agentBudgetDefaultUsd: doublePrecision("agent_budget_default_usd").notNull().default(20),
-  /**
-   * Model reviewer for approvals: decides risk-flagged requests at K1/K2 reading only the people's
-   * messages. Off by default.
-   */
   approvalReviewer: boolean("approval_reviewer").notNull().default(false),
-  /** #general: whoever joins the workspace joins it. */
   defaultChannelId: text("default_channel_id"),
   createdBy: text("created_by").references(() => users.id, { onDelete: "set null" }),
   createdAt: createdAt(),

@@ -8,10 +8,6 @@ import { createVirtualFileSystem } from "typescript/unstable/fs";
 const root = resolve(import.meta.dir, "..");
 const src = join(root, "src");
 
-/**
- * Every module specifier of each source, as TypeScript's parser collects them for module resolution:
- * imports, `import type`, re-exports, side-effect imports, `import()` calls and `import("...").Type`.
- */
 async function specifiersOf(sources: readonly string[]): Promise<string[][]> {
   const config = "/p/tsconfig.json";
   const names = sources.map((_, i) => `/p/${i}.ts`);

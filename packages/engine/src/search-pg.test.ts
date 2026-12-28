@@ -14,7 +14,6 @@ import { PgSearchIndex, worldAccess } from "./search-pg";
 
 const url = process.env.VANR_TEST_POSTGRES_URL;
 
-/** PGlite returns `{ rows }`. */
 const StateRows = z.array(z.object({ source_id: z.string(), embed_state: z.string() }));
 const IdRows = z.array(z.object({ id: z.string(), embed_state: z.string() }));
 
@@ -25,11 +24,7 @@ afterAll(async () => {
 
 let shared: Promise<OpenDb> | null = null;
 
-/**
- * An empty `search_chunks` on PGlite. Opening and migrating takes ~2 s, so the tests (which run one at a
- * time) share one in-memory database and each starts from an emptied table with the ids reset, as a new
- * database would have.
- */
+/** Shares one in-memory PGlite instance across tests, truncating between runs. */
 async function pglite() {
   shared ??= openDb({ kind: "pglite", dataDir: null }).then((o) => {
     opened.push(o);
@@ -42,7 +37,6 @@ async function pglite() {
 
 let databases = 0;
 
-/** A new, empty database on the server of `VANR_TEST_POSTGRES_URL`, with the migrations applied. */
 async function realPostgres() {
   const admin = postgres(url ?? "", { max: 1, onnotice: () => {} });
   const name = `search_${process.pid}_${Date.now().toString(36)}_${databases++}`;
@@ -70,7 +64,6 @@ if (url)
       embedder: fakeEmbedder(),
     });
     expect(await index.vectorOn()).toBe(true);
-    // Every contract insert goes through the queue before searching: the vector must honor the permission too.
     const upsert = index.upsert.bind(index);
     index.upsert = async (s, c) => {
       await upsert(s, c);
@@ -152,7 +145,6 @@ describe("search in SQL: beyond the contract", () => {
         ...(real ? { embedder: fakeEmbedder() } : {}),
         access: {
           ...access,
-          // The second read is the permission check after the legs: the file is saved again right then.
           async readable(workspaceId, principal) {
             if (++reads === 2) await index.upsert(src, version("2026-10-11T12:00:00Z"));
             return access.readable(workspaceId, principal);

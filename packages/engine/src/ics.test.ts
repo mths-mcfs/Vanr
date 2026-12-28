@@ -208,8 +208,6 @@ describe("incoming ICS: busy time only", () => {
       const n = Math.floor(2_000_000 / ev.length);
       return { n, text: `BEGIN:VCALENDAR\r\n${ev.repeat(n)}END:VCALENDAR\r\n` };
     };
-    // Work is measured in budget steps (each occurrence, each skip and each zone conversion pays), not on the
-    // clock: on a loaded machine time misleads, steps don't.
     const run = (ev: string) => {
       const { n, text } = fill(ev);
       const budget = { steps: ICS_EXPAND_STEPS };
@@ -224,7 +222,6 @@ describe("incoming ICS: busy time only", () => {
       }
       return { n, threw, incomplete, spent: ICS_EXPAND_STEPS - budget.steps };
     };
-    // Long-ago series (999,999 min since 1990) exits quickly without exhausting the step budget.
     const ended = run(
       "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:19900101T000000Z\r\nRRULE:FREQ=MINUTELY;COUNT=999999\r\nEND:VEVENT\r\n",
     );

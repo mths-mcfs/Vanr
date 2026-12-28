@@ -1,4 +1,3 @@
-// Known server error codes; unknown codes fall back to http_<status>.
 export const SERVER_ERROR_CODES = [
   "access.unknown_connection",
   "access.unknown_scope",

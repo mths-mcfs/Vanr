@@ -48,7 +48,6 @@ describe("applyEdits", () => {
   });
 
   test("a snippet that overlaps itself is not unique", () => {
-    // Overlapping match ("--" in "---") is not unique and must fail.
     expect(applyEdits("| --- |", [{ oldStr: "--", newStr: "==" }])).toMatchObject({
       ok: false,
       code: "ambiguous",

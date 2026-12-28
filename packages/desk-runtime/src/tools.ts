@@ -1,4 +1,3 @@
-// Desk tool allowlist: lookups are grant-scoped reads; mutations wait for the caller's batch fence.
 import type { ToolSpec } from "@vanr/engine/models/types";
 import { z } from "zod";
 import { HANDOFF_REASONS, type HandoffReason } from "./types";
@@ -37,7 +36,6 @@ const CalendarQuery = z
   });
 export type CalendarQuery = z.output<typeof CalendarQuery>;
 
-/** Read-only lookups, already limited by the caller to what the bridge was granted. */
 export interface DeskPorts {
   catalogSearch?(query: CatalogQuery, signal: AbortSignal): Promise<readonly DeskRow[]>;
   calendarCheck?(query: CalendarQuery, signal: AbortSignal): Promise<readonly CalendarSlot[]>;
@@ -45,9 +43,7 @@ export interface DeskPorts {
 
 export interface DeskToolConfig {
   ports: DeskPorts;
-  /** Field names the business collects from leads. */
   leadFields: readonly string[];
-  /** Sector processes this channel may start, bound in the bridge's configuration. */
   processes: readonly { key: string; description: string }[];
 }
 
@@ -188,7 +184,6 @@ export class DeskToolset {
     return this.tools.get(name)?.parse(input) ?? { tool: null, error: `The tool ${name} is not available.` };
   }
 
-  /** Runs a lookup. A failing port is an error result for the model, never a failed turn. */
   async lookup(
     call: Extract<DeskCall, { tool: "catalog_search" | "calendar_check" }>,
     signal: AbortSignal,

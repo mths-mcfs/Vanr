@@ -1,6 +1,3 @@
-// Magic-byte MIME sniffing so served content types never trust client-supplied MIME headers.
-
-/** How many leading bytes are enough to decide. */
 export const SNIFF_BYTES = 4096;
 
 const OFFICE: Record<string, string> = {
@@ -42,7 +39,6 @@ function bytesAt(b: Uint8Array, at: number, sig: readonly number[]): boolean {
   return sig.every((x, i) => b[at + i] === x);
 }
 
-/** Text: no NUL byte and valid UTF-8 (the last character may have been cut at the limit). */
 function looksLikeText(b: Uint8Array): boolean {
   if (b.includes(0)) return false;
   try {
@@ -53,7 +49,6 @@ function looksLikeText(b: Uint8Array): boolean {
   }
 }
 
-/** The text from its first element or doctype on, past the declarations and comments that end inside it. */
 function fromRoot(text: string): string {
   for (;;) {
     text = text.trimStart();
@@ -64,7 +59,6 @@ function fromRoot(text: string): string {
   }
 }
 
-/** Markup the browser renders (and where script runs). */
 function markupType(b: Uint8Array, ext: string): string | null {
   const head = new TextDecoder().decode(b).trimStart().toLowerCase();
   if (
@@ -80,17 +74,13 @@ function markupType(b: Uint8Array, ext: string): string | null {
   return null;
 }
 
-/**
- * A file named as HTML that opens with a comment, an XML declaration or any element, or has a tag further on. Only the
- * name makes it HTML: a Markdown file may open with a comment too.
- */
+/** Name-only HTML check so Markdown starting with a comment stays Markdown. */
 function htmlByName(b: Uint8Array, ext: string): boolean {
   if (!/^x?html?$/.test(ext)) return false;
   const head = new TextDecoder().decode(b).trimStart();
   return /^<(?:!--|\?xml\s)/.test(head) || /<(?:!doctype|\/?[a-z][a-z0-9-]*)[\s/>]/i.test(head);
 }
 
-/** An EBML number at `pos`: its first byte says how many bytes it takes. An id keeps that mark, a size doesn't. */
 function ebmlNumber(b: Uint8Array, pos: number, kind: "id" | "size"): { value: number; next: number } | null {
   const first = b[pos] ?? 0;
   const length = Math.clz32(first) - 23;
@@ -102,7 +92,6 @@ function ebmlNumber(b: Uint8Array, pos: number, kind: "id" | "size"): { value: n
   return { value, next: pos + length };
 }
 
-/** The EBML elements from `at` to `end`, while they start inside `b` (the last one may end past it). */
 function* ebml(b: Uint8Array, at: number, end: number): Generator<{ id: number; from: number; to: number }> {
   while (at < Math.min(end, b.length)) {
     const id = ebmlNumber(b, at, "id");
@@ -113,7 +102,6 @@ function* ebml(b: Uint8Array, at: number, end: number): Generator<{ id: number; 
   }
 }
 
-/** Every track of the WebM is audio. Tracks that don't fit in the first bytes count as video. */
 function webmIsAudio(b: Uint8Array): boolean {
   const child = (id: number, from: number, to: number) => {
     for (const e of ebml(b, from, to)) if (e.id === id) return e;
@@ -133,7 +121,6 @@ function webmIsAudio(b: Uint8Array): boolean {
   return read > tracks.from && read === tracks.to;
 }
 
-/** Detected type, or null when the bytes say nothing (then the file is served as binary). */
 export function sniffType(head: Uint8Array, fileName: string): string | null {
   const b = head.subarray(0, SNIFF_BYTES);
   const e = ext(fileName);
@@ -177,19 +164,16 @@ export function sniffType(head: Uint8Array, fileName: string): string | null {
   return null;
 }
 
-/** Types the browser shows without running script: the preview opens directly (the rest goes with a CSP sandbox). */
 export function isSafeInline(type: string): boolean {
   return /^(image\/(png|jpeg|gif|webp|avif|bmp)|application\/pdf|text\/(plain|markdown|csv|tab-separated-values)|application\/(json|yaml)|video\/(mp4|webm|quicktime)|audio\/(mpeg|mp4|ogg|wav|flac|webm))$/.test(
     type,
   );
 }
 
-/** Plain text (decodes as UTF-8). */
 export function isTextual(type: string): boolean {
   return /^(text\/(plain|markdown|csv|tab-separated-values)|application\/(json|yaml|xml))$/.test(type);
 }
 
 export const isOffice = (type: string) => Object.values(OFFICE).includes(type);
 export const isLegacyOffice = (type: string) => Object.values(LEGACY_OFFICE).includes(type);
-/** A zip of text parts: Office, OpenDocument and EPUB. */
 export const isZipDocument = (type: string) => isOffice(type) || type === EPUB;

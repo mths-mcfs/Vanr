@@ -1,4 +1,3 @@
-// Resumable upload: sends parts sequentially and reconciles 409 upload.offset_mismatch with the server.
 import type * as T from "@vanr/contract";
 import type { StartUploadBody } from "./api/files.ts";
 import type { Api } from "./client.ts";
@@ -11,15 +10,11 @@ export interface UploadProgress {
 }
 
 export interface UploadOptions {
-  /** A session from before (the page reloaded): continues from the offset the server kept. */
   resume?: T.UploadSession;
-  /** Called with each new session state (store it to resume later). */
   onSession?: (session: T.UploadSession) => void;
   onProgress?: (progress: UploadProgress) => void;
   signal?: AbortSignal;
-  /** Consecutive failures of the same part before giving up. */
   retries?: number;
-  /** Wait before retry number `attempt` (1-based). */
   retryWaitMs?: (attempt: number) => number;
   clock?: Clock;
 }
@@ -45,7 +40,6 @@ function wait(clock: Clock, ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-/** Anything a part's call throws, as the client's one error (a raw error counts as the network failing). */
 const asApiError = (err: unknown): ApiError =>
   err instanceof ApiError
     ? err
@@ -53,7 +47,6 @@ const asApiError = (err: unknown): ApiError =>
 
 const retryable = (err: unknown) => asApiError(err).retryable;
 
-/** The right offset a 409 `upload.offset_mismatch` carries, when it carries one. */
 function mismatchOffset(err: unknown): number | null {
   if (!(err instanceof ApiError) || err.code !== "upload.offset_mismatch") return null;
   const v = err.params?.offset;

@@ -25,7 +25,6 @@ export const toolset = new DeskToolset({
 
 export const inbound = (id: string, text: string): DeskInbound => ({ id, text, at: new Date(0) });
 
-/** A budget that records what it reserved, settled and released; `limit` calls, then refuses. */
 export function ledger(limit = Number.POSITIVE_INFINITY) {
   const log = { requests: [] as ModelRequest[], settled: [] as Usage[], released: 0 };
   const reserve: ReserveStep = async (req) => {
@@ -43,7 +42,6 @@ export function ledger(limit = Number.POSITIVE_INFINITY) {
   return { log, reserve };
 }
 
-/** A provider that plays back the given turns (or throws the given errors), one per call. */
 export function scripted(...turns: (Extract<ModelEvent, { type: "turn" }> | Error)[]): ModelProvider {
   let i = 0;
   return {

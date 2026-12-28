@@ -346,7 +346,6 @@ describe("wiki Milkdown schema v2 (highlight, toggle, wiki_mention)", () => {
       expect(parseMd(serializeMd(doc)).eq(doc)).toBe(true);
     }
 
-    // Toggle opening inside a list item stays inside the list item on round-trip.
     const listToggle = "- <details><summary>A</summary>\n\n  B\n\n  </details>\n";
     const docList = parseMd(listToggle);
     expect(docList.childCount).toBe(1);

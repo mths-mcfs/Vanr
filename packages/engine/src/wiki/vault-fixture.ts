@@ -1,11 +1,8 @@
-// Synthetic Obsidian-format test vault fixture.
-
 export interface VaultFile {
   path: string;
   text: string;
 }
 
-// A transparent 1×1 PNG and a minimal PDF.
 const PNG_1X1 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==";
 const PDF_MIN =

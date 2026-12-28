@@ -166,7 +166,6 @@ describe("Anthropic API usage in the ledger", () => {
   });
 });
 
-/** An SSE response of the Messages API: a text block, an advisor call and the usage with iterations. */
 function sseWithAdvisor(): string {
   const events: [string, unknown][] = [
     [
@@ -307,7 +306,6 @@ describe("advisor", () => {
   });
 });
 
-/** An SSE answer with two actions of the screen toolset in the same turn (as the API sends a batch). */
 function sseWithScreen(): string {
   const use = (index: number, id: string, name: string, json: string): [string, unknown][] => [
     [

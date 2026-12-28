@@ -1,6 +1,4 @@
-// Viewer-scoped wiki link graph ranking (PageRank on graphology DirectedGraph) and exact-title /
-// Markdown heading RRF boosts. Pure (no database): the server layer pre-filters page_links for the
-// viewer (both source and target endpoints via readablePagesSql) before passing edges here.
+// Viewer-scoped wiki PageRank; callers pre-filter both endpoints via `readablePagesSql`.
 import { DirectedGraph } from "graphology";
 import { words } from "./search-query";
 
@@ -10,19 +8,12 @@ export interface GraphEdge {
 }
 
 export interface PageRankOptions {
-  /** Damping factor (default 0.85). */
   damping?: number;
-  /** Maximum power-iteration rounds (default 40). */
   maxIterations?: number;
-  /** L1 convergence threshold (default 1e-6). */
   tolerance?: number;
 }
 
-/**
- * Pure-TS damped power-iteration PageRank over a `graphology` `DirectedGraph`.
- * Self-loops and duplicate directed edges are ignored; dangling nodes redistribute mass uniformly.
- * Edges MUST already be viewer-filtered on both endpoints before calling.
- */
+/** Damped PageRank; ignores self-loops/dups. Edges must be viewer-filtered on both endpoints. */
 export function pageRank(edges: readonly GraphEdge[], opts: PageRankOptions = {}): Map<string, number> {
   const graph = new DirectedGraph();
   for (const e of edges) {
@@ -140,9 +131,6 @@ function extractHeadings(text: string): string[] {
   return headings;
 }
 
-/**
- * RRF-scaled boost for exact title or Markdown heading matches (and whole-word phrase matches in titles/headings).
- */
 export function titleHeadingBoost(query: string, title: string, text: string, rrfK = 60): number {
   const qNorm = words(query).join(" ");
   if (!qNorm) return 0;
@@ -175,9 +163,6 @@ export interface RankableHit {
   readonly tieId?: number;
 }
 
-/**
- * Combines base RRF scores with exact-title/heading RRF boosts and viewer-scoped wiki PageRank boosts.
- */
 export function boostWithGraph<T extends RankableHit>(
   hits: readonly T[],
   query: string,

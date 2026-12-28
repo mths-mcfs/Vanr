@@ -17,7 +17,6 @@ export type Db = PgDatabase<PgQueryResultHKT, Schema>;
 
 export const MIGRATIONS_DIR = fileURLToPath(new URL("../../drizzle", import.meta.url));
 
-/** Where the database lives. A PGlite `dataDir` of null keeps it in memory. */
 export type DbTarget = { kind: "postgres"; url: string } | { kind: "pglite"; dataDir: string | null };
 
 export interface OpenDb {
@@ -26,7 +25,6 @@ export interface OpenDb {
   close(): Promise<void>;
 }
 
-/** Runs `fn` once; later calls get the same promise. */
 function once(fn: () => Promise<void>): () => Promise<void> {
   let done: Promise<void> | null = null;
   return () => {
@@ -62,12 +60,7 @@ function getMemorySnapshot(): Promise<Blob | File> {
   return memorySnapshot;
 }
 
-/**
- * Opens the database and applies the migrations: a real Postgres when there is a URL, otherwise
- * PGlite (Postgres compiled to WASM) in a directory or in memory, for development and tests.
- * The initial migration creates the `pg_trgm` extension, so PGlite loads it up front. A PGlite
- * directory can only be open once at a time: a second open rejects instead of sharing it.
- */
+/** Loads `pg_trgm` upfront on PGlite; a PGlite dir allows only one open handle at a time. */
 export async function openDb(target: DbTarget): Promise<OpenDb> {
   if (target.kind === "postgres") {
     const sql = postgres(target.url, { max: 10, onnotice: () => {} });
@@ -116,7 +109,6 @@ export async function openDb(target: DbTarget): Promise<OpenDb> {
   }
 }
 
-/** `DATABASE_URL` selects Postgres; otherwise PGlite under `DATA_DIR` (`memory` keeps it in memory). */
 export function dbTargetFromEnv(env: { DATABASE_URL?: string; DATA_DIR?: string }): DbTarget {
   if (env.DATABASE_URL) return { kind: "postgres", url: env.DATABASE_URL };
   const dir = env.DATA_DIR ?? ".data";

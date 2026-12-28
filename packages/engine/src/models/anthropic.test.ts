@@ -11,7 +11,6 @@ const top = {
   cache_read_input_tokens: 0,
   cache_creation_input_tokens: 0,
 };
-/** The SDK type does not have `iterations`; the tests feed raw API JSON, as the wire does. */
 const usage = (over: Record<string, unknown>) =>
   usageOf({ ...top, ...over } as Parameters<typeof usageOf>[0]);
 const cost = (u: ReturnType<typeof usageOf>) =>
@@ -79,7 +78,6 @@ describe("Anthropic usage at the boundary", () => {
   });
 });
 
-/** An SSE stream of the Messages API with one tool block, as the SDK reads it. */
 function sseWithTool(block: Record<string, unknown>): string {
   const events = [
     {
@@ -153,7 +151,6 @@ describe("Anthropic tool blocks at the boundary", () => {
   });
 });
 
-/** Every field of the SDK's `Usage`, the nullable ones as `null`: `satisfies` breaks if the SDK adds one. */
 const nullUsage = {
   cache_creation: null,
   cache_creation_input_tokens: null,
@@ -167,7 +164,6 @@ const nullUsage = {
   speed: null,
 } satisfies Anthropic.Usage;
 
-/** Every field of the SDK's `Usage` filled in. */
 const fullUsage = {
   cache_creation: { ephemeral_1h_input_tokens: 200, ephemeral_5m_input_tokens: 100 },
   cache_creation_input_tokens: 300,
@@ -181,7 +177,6 @@ const fullUsage = {
   speed: "fast",
 } satisfies Anthropic.Usage;
 
-/** Every field of the SDK's `Message`, with a text block (and a citation) and a tool block in full. */
 const fullMessage = (usage: Anthropic.Usage, extra: Record<string, unknown> = {}) =>
   ({
     id: "msg_1",

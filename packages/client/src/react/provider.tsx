@@ -14,9 +14,7 @@ const VanrContext = createContext<VanrContextValue | null>(null);
 
 export interface VanrProviderProps {
   client: VanrClient;
-  /** Started on mount and stopped on unmount. */
   realtime?: RealtimeClient | null;
-  /** When given, the provider also provides it to React Query; otherwise an outer QueryClientProvider must. */
   queryClient?: QueryClient;
   children?: ReactNode;
 }
@@ -46,8 +44,7 @@ function RealtimeBridge({ realtime }: { realtime: RealtimeClient | null }) {
     const offReady = realtime.onStatus((status) => {
       if (status === "open") void qc.invalidateQueries({ queryKey: clientKey(client) });
     });
-    // Started a microtask later: StrictMode mounts, unmounts and mounts again in one go, and connecting
-    // right away would open a socket only to close it.
+    // Deferred one microtask so StrictMode's remount does not open and immediately close a socket.
     let live = true;
     queueMicrotask(() => {
       if (live) realtime.start();

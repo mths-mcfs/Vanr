@@ -1,17 +1,9 @@
-// Wiki links in markdown, in the Obsidian format: [[target]], [[target|text]], [[target#Heading]],
-// [[target#^block]], ![[embed]] and block ids `^id` at the end of a line. Code (fenced blocks and inline
-// code spans) and %% %% comments do not count. Pure functions: the server and the front end use the same ones.
-
 export interface WikiLinkRef {
-  /** The whole text as it is in the markdown, with `!`, brackets, heading and link text. */
   raw: string;
-  /** Target without heading or link text (`Folder/Page`), trimmed. */
   target: string;
-  /** `Heading` of [[a#Heading]] or `^block` of [[a#^block]]; null without an anchor. */
   anchor: string | null;
   linkText: string | null;
   embed: boolean;
-  /** Position in the markdown (start inclusive, end exclusive). */
   start: number;
   end: number;
 }
@@ -22,7 +14,6 @@ export interface Heading {
   line: number;
 }
 
-/** Fenced code in containers, code spans and comments, in original source offsets. */
 export function codeRanges(md: string): [number, number][] {
   const ranges: [number, number][] = [];
   let open: { char: string; len: number; start: number; quote: number; indent: number } | null = null;
@@ -148,7 +139,6 @@ export function parseLinkInner(inner: string): Pick<WikiLinkRef, "target" | "anc
   return { target, anchor, linkText };
 }
 
-/** Every link and embed outside code, in the order they appear. */
 export function parseWikiLinks(md: string): WikiLinkRef[] {
   const skip = mergedCodeRanges(md);
   const out: WikiLinkRef[] = [];
@@ -178,7 +168,6 @@ export function parseWikiLinks(md: string): WikiLinkRef[] {
   return out;
 }
 
-/** Block ids: `text ^id` at the end of a line, or `^id` alone on a line (after a table). */
 export function blockIds(md: string): string[] {
   const skip = mergedCodeRanges(md);
   const out: string[] = [];
@@ -189,7 +178,6 @@ export function blockIds(md: string): string[] {
   return [...new Set(out)];
 }
 
-/** ATX and setext headings outside code, with the (0-based) line where they start. */
 export function headings(md: string): Heading[] {
   const skip = mergedCodeRanges(md);
   const lines = md.split("\n");
@@ -1028,7 +1016,6 @@ function stripCommonMarkInline(s: string): string {
   return out + stripStrikeHighlight(pending);
 }
 
-/** Heading text as Obsidian uses it in the anchor: no emphasis or code markup, links by their text. */
 export function cleanHeading(text: string): string {
   let hasSpecial = false;
   let hasCaret = false;
@@ -1059,10 +1046,7 @@ export function cleanHeading(text: string): string {
     .trim();
 }
 
-/**
- * Tags in the body: `#tag` or `#parent/child` preceded by the start of a line or a space, with at least
- * one letter (Obsidian does not accept a tag made only of digits). Headings (`# `) are not tags.
- */
+/** Excludes headings and digit-only tags. */
 export function bodyTags(md: string): string[] {
   const skip = mergedCodeRanges(md);
   const out = new Set<string>();
@@ -1075,11 +1059,6 @@ export function bodyTags(md: string): string[] {
   return [...out];
 }
 
-/**
- * Replaces the links for which `next` returns a new target (and, optionally, new link text), keeping
- * `!` and the anchor; `null` leaves the link as it is. Returns the new markdown and how many links
- * changed. Code and comments stay as they are.
- */
 export function rewriteLinks(
   md: string,
   next: (link: WikiLinkRef) => { target: string; linkText?: string | null } | null,
@@ -1100,7 +1079,6 @@ export function rewriteLinks(
   return count ? { md: out + md.slice(last), count } : { md, count: 0 };
 }
 
-/** Slug from the title: lowercase, no accents, hyphens. The folder is not part of it. */
 export function slugify(title: string): string {
   const s = title
     .normalize("NFD")
@@ -1113,16 +1091,13 @@ export function slugify(title: string): string {
   return s || "page";
 }
 
-/** The target as it is compared: without the trailing `.md` and trimmed. */
 export const stripMd = (t: string) => t.replace(/\.md$/i, "").trim();
 
 export interface LinkPage {
   slug: string;
   title: string;
   folder: string;
-  /** Other titles of the page (Obsidian's `aliases`): they also resolve links. */
   aliases?: readonly string[] | null;
-  /** A restricted page: in a tie it loses to a page the whole workspace reads. */
   restricted?: boolean;
 }
 
@@ -1140,10 +1115,7 @@ function setBest<T extends LinkPage>(map: Map<string, T>, key: string, page: T):
   if (!prev || compareLinkPage(page, prev) < 0) map.set(key, page);
 }
 
-/**
- * Builds an index for repeated `resolveTarget` lookups over one readable candidate list.
- * Create a fresh index per viewer and per candidate snapshot; never share across users or renames.
- */
+/** Snapshot- and viewer-scoped only; never share across users or renames. */
 export function createTargetIndex<T extends LinkPage>(pages: readonly T[]): TargetIndex<T> {
   const byExactSlug = new Map<string, T>();
   const byTitle = new Map<string, T>();
@@ -1180,12 +1152,7 @@ export function createTargetIndex<T extends LinkPage>(pages: readonly T[]): Targ
   };
 }
 
-/**
- * Resolves a link target: slug, title, folder/title, other title, folder/other title and slug of the text,
- * in that order (an old title kept as an alias also answers under the page's folder).
- * With two candidates at the same step, the page the whole workspace reads wins (a restricted one only
- * when nothing else matches), then the shortest folder (as in Obsidian) and then the slug. The server (page_links table) and the screen use this same function, so both find the same page.
- */
+/** Tie-break: workspace-visible > restricted, shortest folder, then slug. */
 export function resolveTarget<T extends LinkPage>(target: string, pages: readonly T[]): T | undefined {
   const raw = stripMd(target);
   const t = raw.toLowerCase();

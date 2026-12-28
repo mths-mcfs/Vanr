@@ -239,7 +239,6 @@ describe("wiki anchor TextQuoteSelector locator", () => {
     expect(partialStats.checked).toBe(LOCATE_CANDIDATES);
     expect(partialValidCalls).toBeLessThanOrEqual(20);
 
-    // 501-candidate cap rejects under requireUnique with isValidCandidate and still resolves under locate().
     const cappedText = `section 1 done? ${"1 ".repeat(499)}section 1 done?`;
     const cappedAnchor = { quote: "1", prefix: "section ", suffix: " done!" };
     expect(

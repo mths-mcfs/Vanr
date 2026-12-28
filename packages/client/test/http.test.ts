@@ -255,15 +255,10 @@ describe("failures", () => {
   });
 });
 
-/** Lets pending promise callbacks and stream steps run (no timers, no real time). */
 async function flush(rounds = 20) {
   for (let i = 0; i < rounds; i++) await Promise.resolve();
 }
 
-/**
- * The test's own deadline on the fake clock: `p`, or a clear failure if it is still pending once the
- * test has let everything settle (so a broken cancel fails the test instead of hanging it).
- */
 async function settled<T>(clock: ManualClock, p: Promise<T>, what: string): Promise<T> {
   const deadline = new Promise<never>((_resolve, reject) =>
     clock.setTimer(() => reject(new Error(`${what}: still pending after the abort`)), 60_000),
@@ -404,7 +399,6 @@ describe("path parameters", () => {
 });
 
 describe("download failures", () => {
-  /** A download whose stream the test drives: `push` a chunk, `fail` it, or leave it hanging. */
   function streamingClient(options: { ignoresAbort?: boolean } = {}) {
     const clock = new ManualClock();
     let control: ReadableStreamDefaultController<Uint8Array> | null = null;

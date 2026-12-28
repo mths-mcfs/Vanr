@@ -691,7 +691,6 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
     expect(refBlocks).toHaveLength(8000);
     expect(refMs).toBeLessThan(50);
 
-    // Alternating images and links scale linearly.
     splitMarkdownBlocks("![i](p) [a](b) ".repeat(256));
     const linkAtomInput = "![i](p) [a](b) ".repeat(16000);
     const tLink = performance.now();

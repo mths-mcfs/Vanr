@@ -1,4 +1,3 @@
-// Canonical process DAG spec (zod-only, shared by server and web) with lossless Flow/Document/Code views.
 import { z } from "zod";
 
 export const PROCESS_SPEC_VERSION = 1;
@@ -18,7 +17,6 @@ export const STEP_KINDS = [
 ] as const;
 export type StepKind = (typeof STEP_KINDS)[number];
 
-/** Read-only sector lookup tools an ephemeral worker (`agent_task` or `fan_out`) may opt into. */
 export const SECTOR_WORKER_TOOLS = [
   "search_wiki",
   "read_wiki_page",
@@ -84,13 +82,7 @@ const matchFields = z.unknown().transform((value, ctx): Record<string, MatchFiel
   return z.NEVER;
 });
 
-/**
- * A fresh copy of plain JSON data: finite numbers, dense arrays and plain objects, no cycle, no enumerable
- * symbol keys, each object at most `MAX_JSON_DEPTH` levels below `depth`, and expanded 2-space JSON within
- * `MAX_PAYLOAD_JSON_CHARS`. Anything else gives `undefined`. An object reached twice is copied once and the
- * copy is shared, with its height and expanded JSON size checked in O(1) where each reference sits. Fields
- * are copied as own data properties, so a `"__proto__"` key stays a field.
- */
+/** Plain JSON deep-copy: rejects cycles/depth/size; shares DAG refs; keeps `__proto__` own. */
 function copyJson(
   value: unknown,
   depth: number,
@@ -163,7 +155,6 @@ function copyJson(
   done.set(value, result);
   return result;
 }
-/** A JSON object whose keys have 1 to 64 characters. The object itself sits above its fields' `MAX_JSON_DEPTH` levels. */
 const payload = z.unknown().transform((value, ctx): { [key: string]: JsonValue } => {
   if (typeof value === "object" && value !== null && !Array.isArray(value)) {
     const copy = copyJson(value, -1, new Set(), new Map())?.copy;
@@ -184,7 +175,6 @@ const caps = z.strictObject({
 });
 
 const contextSlice = z.strictObject({
-  /** Earlier steps whose output this step reads. Each one must be upstream of it. */
   steps: z.array(stepId).max(50).optional(),
   wikiPages: z.array(refId).max(50).optional(),
   bases: z.array(refId).max(20).optional(),
@@ -200,16 +190,10 @@ const modelProfile = z.strictObject({
 /** `validate.run`'s most seconds (runner-protocol's `VALIDATE_RUN_MAX_SECONDS`; this module imports only zod). */
 const CHECK_MAX_SECONDS = 600;
 export const MAX_BUSINESS_CI_CHECKS = 10;
-/** `validate.run`'s variable names (the runner's `ENV_NAME`), and how many one check sets. */
 const CHECK_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,99}$/;
 export const MAX_CHECK_ENV = 32;
 
-/**
- * A `business_ci` check: one `validate.run` on a runner folder granted to the run's sector (`runner_folder`
- * grant `<runnerId>:<folder>`), run by the sector itself with no agent. Its fields and bounds are `validate.run`'s:
- * `folder` is its `path`. A failed check blocks; one that can't run (no grant, runner offline, sandbox missing,
- * past its time) is a `gap_evidence`.
- */
+/** Runner `validate.run` check on sector-granted folder; unrunnable -> `gap_evidence`. */
 export const businessCiCheckSchema = z.strictObject({
   name: z.string().trim().min(1).max(100),
   runnerId: refId,
@@ -233,25 +217,16 @@ export const businessCiCheckSchema = z.strictObject({
 });
 export type BusinessCiCheck = z.infer<typeof businessCiCheckSchema>;
 
-/** The one action of a `runner:<runnerId>` service: a reversible write of files in one folder granted to the sector. */
 export const RUNNER_WRITE_ACTION = "write_files";
 const RUNNER_SERVICE = /^runner:([A-Za-z0-9_-]{1,57})$/;
 export const MAX_RUNNER_WRITE_FILES = 50;
 
-/** The runner a `connector_action` service names (`runner:<runnerId>`); null for any other service. */
 export function runnerOfService(service: string): string | null {
   return RUNNER_SERVICE.exec(service)?.[1] ?? null;
 }
 
-/**
- * The input of a `runner:<runnerId>` `write_files` step: the folder (a `runner_folder` grant of the sector on that
- * runner, as the person allowed it) and each file's new text, by its path inside the folder (`content: null`
- * deletes it). The motor stages it, shows a person the runner's diff, and promotes it only on their yes.
- */
-/**
- * A path inside the folder written the one way the runner keeps it (its `cleanRel` leaves it as is): relative, no
- * empty, `.` or `..` part. So two names never mean one file, and the staged manifest names each path as written.
- */
+/** Stages file edits, shows diff, and promotes only after human approval. */
+/** Canonical relative path matching runner `cleanRel` (no empty, `.`, or `..`). */
 const plainPath = z
   .string()
   .min(1)
@@ -402,7 +377,6 @@ export type ProcessStep = z.infer<typeof processStepSchema>;
 const processEdgeSchema = z.strictObject({
   from: stepId,
   to: stepId,
-  /** Branch label: the outcome of `from` that takes this edge (a verdict, `timeout`). */
   when: z.string().min(1).max(64).optional(),
 });
 export type ProcessEdge = z.infer<typeof processEdgeSchema>;
@@ -414,13 +388,11 @@ export const processTriggerSchema = z.discriminatedUnion("kind", [
 ]);
 export type ProcessTrigger = z.infer<typeof processTriggerSchema>;
 
-/** Shape only. A spec that parses may still be a draft: `validateProcessSpec` checks the graph. */
 export const processSpecSchema = z.strictObject({
   version: z.literal(PROCESS_SPEC_VERSION),
   name: z.string().trim().min(1).max(200),
   description: z.string().max(4000).optional(),
   triggers: z.array(processTriggerSchema).min(1).max(20),
-  /** First step. Absent only in a draft with no steps yet. */
   entry: stepId.optional(),
   steps: z.array(processStepSchema).max(MAX_STEPS),
   edges: z.array(processEdgeSchema).max(MAX_EDGES),
@@ -457,12 +429,7 @@ const issue = (code: ProcessSpecIssueCode, message: string, stepIds: string[] = 
   stepIds,
 });
 
-/**
- * Parses and checks a spec: unique step ids, edges between known steps with no self-loop or repeat, an entry
- * with no incoming edge, no cycle, every step reachable from the entry, context read only from upstream steps
- * and step caps within the process caps. A valid spec comes back with its edges ordered by source, then target
- * step, so every view of it rebuilds the same spec.
- */
+/** Validates DAG, reachability, upstream reads, and caps; sorts edges canonically. */
 export function validateProcessSpec(input: unknown): ProcessSpecResult {
   const parsed = processSpecSchema.safeParse(input);
   if (!parsed.success) return { ok: false, issues: schemaIssues(parsed.error) };
@@ -593,7 +560,6 @@ function findCycle(steps: readonly ProcessStep[], next: Map<string, string[]>): 
   return null;
 }
 
-/** Every step's upstream set. Requires an acyclic graph. */
 function ancestors(steps: readonly ProcessStep[], prev: Map<string, string[]>): Map<string, Set<string>> {
   const memo = new Map<string, Set<string>>();
   const of = (id: string): Set<string> => {
@@ -611,7 +577,6 @@ function ancestors(steps: readonly ProcessStep[], prev: Map<string, string[]>): 
   return memo;
 }
 
-/** Rebuilds a spec from edited steps and edges, keeping the base's name, triggers and caps. */
 function rebuild(
   base: ProcessSpec,
   steps: ProcessStep[],
@@ -630,7 +595,6 @@ function rebuild(
   return check({ ...rest, ...(entry === undefined ? {} : { entry }), steps, edges });
 }
 
-/** A draft with its graph issues: the validated spec when there are none. */
 function check(draft: ProcessSpec): { spec: ProcessSpec; issues: ProcessSpecIssue[] } {
   const result = validateProcessSpec(draft);
   return result.ok ? { spec: result.spec, issues: [] } : { spec: draft, issues: result.issues };
@@ -638,7 +602,6 @@ function check(draft: ProcessSpec): { spec: ProcessSpec; issues: ProcessSpecIssu
 
 export interface FlowNode {
   id: string;
-  /** Canvas position: the step's `ui`. Absent until the step is placed. */
   position?: { x: number; y: number };
   entry: boolean;
   step: ProcessStep;
@@ -676,12 +639,7 @@ export function specToFlowGraph(spec: ProcessSpec): FlowGraph {
   };
 }
 
-/**
- * Applies a flow edit to the spec. Node positions become the steps' `ui`; every other step field comes from
- * the node's step, so nothing the canvas does not show is lost. The entry stays the base's while that step
- * exists, else it is the only step with no incoming edge. The spec is runnable only when `issues` is empty;
- * otherwise it is the draft the editor keeps showing.
- */
+/** Preserves step fields not shown on the flow canvas. */
 export function applyFlowEditToSpec(
   base: ProcessSpec,
   graph: FlowGraph,
@@ -704,7 +662,6 @@ export function applyFlowEditToSpec(
 
 export interface DocSection {
   step: ProcessStep;
-  /** Depth from the entry along the longest path: steps on the same level can run side by side. */
   level: number;
   after: string[];
   next: { to: string; when?: string }[];
@@ -716,7 +673,6 @@ export interface DocOutline {
   sections: DocSection[];
 }
 
-/** The spec as a document: one section per step, in the spec's order. Expects a valid spec. */
 export function specToDocOutline(spec: ProcessSpec): DocOutline {
   const level = new Map<string, number>();
   const depth = (id: string, seen: Set<string>): number => {
@@ -743,7 +699,6 @@ export function specToDocOutline(spec: ProcessSpec): DocOutline {
   };
 }
 
-/** Applies a document edit: name, description, steps and their `next` links. `level` and `after` are derived. */
 export function applyDocEditToSpec(
   base: ProcessSpec,
   doc: DocOutline,
@@ -774,11 +729,7 @@ export function specToCodeStub(spec: ProcessSpec): string {
   return `${CODE_HEAD}${JSON.stringify(spec, null, 2)}${CODE_TAIL}`;
 }
 
-/**
- * Applies a code edit, like the other views: the edited draft with its graph issues. Code that is not the stub's
- * exact frame around one JSON value, or whose value does not have a spec's shape, keeps the base spec and
- * reports why. The body is parsed, never run.
- */
+/** Accepts only exact stub-framed JSON; parsed, never executed. */
 export function applyCodeEditToSpec(
   base: ProcessSpec,
   code: string,

@@ -4,7 +4,6 @@ import type { Clock } from "../src/clock.ts";
 import { ApiError } from "../src/errors.ts";
 import { uploadInParts } from "../src/upload.ts";
 
-/** Fires timers on the next microtask, so retries don't wait real time. */
 const instantClock: Clock = {
   now: () => 0,
   setTimer: (fn) => {

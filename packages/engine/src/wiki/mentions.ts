@@ -1,5 +1,4 @@
-// Opaque inline entity mentions `@(vanr:<kind>:<id>)` for wiki Markdown.
-// Entity titles are never persisted in Markdown so restricted titles cannot leak to unauthorized readers.
+// Opaque `@(vanr:<kind>:<id>)` mentions omit titles so restricted names never leak.
 import { codeRanges } from "./links";
 
 export const WIKI_MENTION_KINDS = ["person", "agent", "sector", "base", "row", "issue"] as const;
@@ -44,7 +43,6 @@ export function isValidMentionId(id: string): boolean {
   return true;
 }
 
-/** Formats a validated entity mention as `@(vanr:<kind>:<id>)`. */
 export function formatWikiMention(mention: WikiMention): string {
   if (!isWikiMentionKind(mention.kind)) {
     throw new RangeError(`Invalid wiki mention kind: ${String(mention.kind)}`);
@@ -55,7 +53,6 @@ export function formatWikiMention(mention: WikiMention): string {
   return `@(vanr:${mention.kind}:${mention.id})`;
 }
 
-/** Matches an opaque `@(vanr:<kind>:<id>)` mention starting exactly at `pos` in `text`. */
 export function matchWikiMentionAt(text: string, pos: number): WikiMentionMatch | null {
   if (!text.startsWith(MENTION_PREFIX, pos)) return null;
   const kindStart = pos + MENTION_PREFIX.length;
@@ -73,7 +70,6 @@ export function matchWikiMentionAt(text: string, pos: number): WikiMentionMatch 
   return { kind, id, raw: text.slice(pos, end), start: pos, end };
 }
 
-/** Parses an exact `@(vanr:<kind>:<id>)` mention string, returning `null` if invalid. */
 export function parseWikiMention(raw: string): WikiMention | null {
   const match = matchWikiMentionAt(raw, 0);
   if (!match || match.end !== raw.length) return null;
@@ -86,7 +82,6 @@ function isEscaped(text: string, pos: number): boolean {
   return (slashes & 1) === 1;
 }
 
-/** Extracts all opaque `@(vanr:<kind>:<id>)` mentions from Markdown, skipping code spans/fences and escapes. */
 export function extractWikiMentions(markdown: string): WikiMentionMatch[] {
   if (!markdown.includes(MENTION_PREFIX)) return [];
   const ranges = codeRanges(markdown);
@@ -112,7 +107,6 @@ export function extractWikiMentions(markdown: string): WikiMentionMatch[] {
   return out;
 }
 
-/** Replaces opaque `@(vanr:<kind>:<id>)` mentions in plain text (for safe excerpts and exports). */
 export function stripWikiMentions(text: string, replacement = " "): string {
   if (!text.includes(MENTION_PREFIX)) return text;
   let out = "";

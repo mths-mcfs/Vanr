@@ -1,5 +1,3 @@
-// Immutable history of instructions and memory, and the review queue for memory
-// written by a run that read outside content (flag A).
 import { sql } from "drizzle-orm";
 import {
   boolean,
@@ -24,14 +22,10 @@ const workspace = () =>
 
 const author = () => ({
   authorKind: text("author_kind", { enum: ["person", "agent", "system"] }).notNull(),
-  /** userId, agentId or null (system: the starting version of a text that already existed). */
   authorId: text("author_id"),
 });
 
-/**
- * One version of an agent's instructions. Append-only: going back to a version writes a new one with its
- * text (`restore`, with `restoredFromSeq`).
- */
+/** Append-only; restore appends a new row (`restoredFromSeq`). */
 export const instructionVersions = pgTable(
   "instruction_versions",
   {
@@ -54,7 +48,6 @@ export const instructionVersions = pgTable(
   (t) => [uniqueIndex("instruction_versions_uq").on(t.agentId, t.seq)],
 );
 
-/** One version of a memory item: the full state after the change, with who, when, run and reason. */
 export const memoryVersions = pgTable(
   "memory_versions",
   {
@@ -74,7 +67,6 @@ export const memoryVersions = pgTable(
     ...author(),
     runId: text("run_id"),
     reason: text("reason").notNull().default(""),
-    /** Approved in the review queue: who approved it. */
     approvedByUserId: text("approved_by_user_id"),
     restoredFromSeq: integer("restored_from_seq"),
     /** Valid-time start recorded by this version (null on pre-0016 versions or open-start memories). */
@@ -86,10 +78,7 @@ export const memoryVersions = pgTable(
   (t) => [uniqueIndex("memory_versions_uq").on(t.memoryId, t.seq)],
 );
 
-/**
- * Memory write requested by a run with flag A on: it does not apply until a person approves. Stores the
- * operation, the resulting text and the hash of the base text (approving after the base changed fails).
- */
+/** Held for approval on flag-A writes; fails if base text hash changed. */
 export const memoryReviews = pgTable(
   "memory_reviews",
   {
@@ -104,9 +93,7 @@ export const memoryReviews = pgTable(
     /** Confined channel visibility for reviews raised from channel-confined writes. */
     channelId: text("channel_id"),
     op: text("op", { enum: ["create", "update", "archive", "rename"] }).notNull(),
-    /** Item being changed; null on `create`. */
     memoryId: text("memory_id"),
-    /** Existing active memory contradicted by this candidate, when `reason = 'contradiction'`. */
     conflictingMemoryId: text("conflicting_memory_id").references(() => memories.id, {
       onDelete: "set null",
     }),
@@ -118,7 +105,7 @@ export const memoryReviews = pgTable(
       .default("fact"),
     about: text("about"),
     replaces: text("replaces"),
-    /** SHA-256 of the target item text when the run asked (or of the conflicting item on legacy create reviews). */
+    /** SHA-256 of target text (or conflicting item on legacy create reviews). */
     baseSha256: text("base_sha256"),
     /** SHA-256 of `conflicting_memory_id` text when the review was queued, verified before superseding it. */
     conflictingBaseSha256: text("conflicting_base_sha256"),
@@ -126,7 +113,6 @@ export const memoryReviews = pgTable(
     reason: text("reason", { enum: ["untrusted_source", "contradiction"] })
       .notNull()
       .default("untrusted_source"),
-    /** What turned flag A on in the run (`mail_read account/INBOX/42`) and/or `contradiction`. */
     reasons: jsonb("reasons").$type<{ flag: string; source: string }[]>().notNull().default([]),
     origin: jsonb("origin").$type<MemoryOrigin>().notNull(),
     tool: text("tool").notNull(),
@@ -135,7 +121,6 @@ export const memoryReviews = pgTable(
       .default("pending"),
     deciderUserId: text("decider_user_id"),
     decidedAt: ts("decided_at"),
-    /** Reason for the rejection, resolution mode, or error when applying (`changed_since`). */
     note: text("note"),
     resultMemoryId: text("result_memory_id"),
     createdAt: createdAt(),
@@ -146,10 +131,6 @@ export const memoryReviews = pgTable(
   ],
 );
 
-/**
- * An agent test case: a request and what the answer must contain or avoid. Runs before and after accepting
- * an instructions proposal (`agent_evals`).
- */
 export const agentTestCases = pgTable(
   "agent_test_cases",
   {
@@ -159,7 +140,6 @@ export const agentTestCases = pgTable(
       .notNull()
       .references(() => agents.id, { onDelete: "cascade" }),
     input: text("input").notNull(),
-    /** Snippets the answer must contain (case-insensitive). */
     mustInclude: jsonb("must_include").$type<string[]>().notNull().default([]),
     mustNotInclude: jsonb("must_not_include").$type<string[]>().notNull().default([]),
     createdBy: text("created_by"),
@@ -169,11 +149,9 @@ export const agentTestCases = pgTable(
   (t) => [index("agent_test_cases_agent_idx").on(t.agentId)],
 );
 
-/** Answer of one side (instructions before or after) to a case. */
 export interface EvalSide {
   text: string;
   pass: boolean;
-  /** What failed: `include:snippet`, `exclude:snippet` or `error:code`. */
   failed: string[];
 }
 
@@ -188,14 +166,10 @@ export interface EvalSummary {
   cases: number;
   beforePass: number;
   afterPass: number;
-  /** Cases that passed before and fail after. */
   regressions: number;
 }
 
-/**
- * One round of the cases with the current instructions (before) and the candidate ones (after). Advisory
- * only: accepting the proposal does not depend on it. One open round per agent.
- */
+/** Advisory only; one open round per agent. */
 export const agentEvals = pgTable(
   "agent_evals",
   {
@@ -210,7 +184,6 @@ export const agentEvals = pgTable(
     status: text("status", { enum: ["running", "done", "failed"] })
       .notNull()
       .default("running"),
-    /** Cases in the round (results arrive one by one). */
     total: integer("total").notNull().default(0),
     results: jsonb("results").$type<EvalCaseResult[]>().notNull().default([]),
     summary: jsonb("summary").$type<EvalSummary>(),
@@ -226,9 +199,7 @@ export const agentEvals = pgTable(
   ],
 );
 
-/** One item of the consolidated set, with its source items and the reason. */
 export interface ConsolidatedItem {
-  /** `keep`: unchanged; `merge`: several into one; `rewrite`: rewrites one; `drop`: archives. */
   action: "keep" | "merge" | "rewrite" | "drop";
   sources: string[];
   path: string | null;
@@ -238,7 +209,6 @@ export interface ConsolidatedItem {
   untrustedSource: boolean;
 }
 
-/** Deterministic Tier-1 pre-pass savings recorded on a consolidation. */
 export interface ConsolidationTier1Stats {
   expired: number;
   deduplicated: number;
@@ -248,10 +218,6 @@ export interface ConsolidationTier1Stats {
   skippedLlm: boolean;
 }
 
-/**
- * Consolidation of an agent's memory: a server-side job reads the store and proposes a new set. Nothing
- * changes until a person applies it; applying checks that no source item changed.
- */
 export const memoryConsolidations = pgTable(
   "memory_consolidations",
   {
@@ -268,7 +234,6 @@ export const memoryConsolidations = pgTable(
     bases: jsonb("bases").$type<Record<string, string>>().notNull().default({}),
     /** Deterministic Tier-1 pre-pass stats before Tier-2 LLM synthesis (null on pre-0016 rows). */
     tier1Stats: jsonb("tier1_stats").$type<ConsolidationTier1Stats | null>(),
-    /** Items read and items active in the store (reading is capped). */
     covered: integer("covered").notNull().default(0),
     total: integer("total").notNull().default(0),
     error: text("error"),
@@ -284,15 +249,12 @@ export const memoryConsolidations = pgTable(
   ],
 );
 
-/** Original agent & tool authorization scope carried by an archived tool call/result (revalidated on recall). */
 export interface ArchivedToolScope {
   agentId: string;
   toolName: string;
-  /** Target mailbox address or id when `toolName` is a `mail_*` tool. */
   mailAccount?: string;
 }
 
-/** One original pre-compaction message stored losslessly in `thread_compaction_archives`. */
 export interface ArchivedCompactionEntry {
   role: "user" | "assistant";
   content: unknown[];
@@ -303,22 +265,16 @@ export interface ArchivedCompactionEntry {
   sourceMessageIds?: string[];
   pruned?: boolean;
   incompleteTurn?: boolean;
-  /** Originating agent id for non-channel internal entries (tool calls/results, mid-run assistant frames). */
   agentId?: string;
   /** Tool access scopes carried by this entry (revalidated against live agent grants on recall). */
   toolScopes?: ArchivedToolScope[];
   /** True when this entry carries or followed requester-scoped output (never persisted with a shared audience). */
   requesterScoped?: boolean;
-  /** True when this entry (or the run that archived it) carried Flag A untrusted outside content. */
   untrusted?: boolean;
-  /** Flag A untrusted source labels carried by this entry/span (restored on recall). */
   untrustedSources?: string[];
 }
 
-/**
- * Lossless archive of original conversation turns and tool results dropped or pruned during context
- * compaction. Strictly scoped to tenant, channel, thread, and private draft/source-channel audience.
- */
+/** Lossless compaction archive scoped to tenant, channel, thread, and audience. */
 export const threadCompactionArchives = pgTable(
   "thread_compaction_archives",
   {
@@ -329,9 +285,7 @@ export const threadCompactionArchives = pgTable(
       .references(() => channels.id, { onDelete: "cascade" }),
     threadId: text("thread_id"),
     runId: text("run_id").notNull(),
-    /** Private draft / personal-memory audience user; null for shared channel history. */
     audienceUserId: text("audience_user_id"),
-    /** Originating channel when a run was delegated from another channel. */
     sourceChannelId: text("source_channel_id").references(() => channels.id, { onDelete: "cascade" }),
     /** SHA-256 of the archived span inside this run, keeping retries idempotent. */
     spanHash: text("span_hash").notNull(),

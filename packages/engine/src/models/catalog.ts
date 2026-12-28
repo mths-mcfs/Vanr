@@ -1,4 +1,3 @@
-// Models offered to agents and the cost of each call. The prices are in prices.ts.
 import type { CredentialProvider } from "@vanr/contract";
 import { costUsd } from "../usage";
 import { PRICES } from "./prices";
@@ -9,14 +8,11 @@ export type NativeCredentialProvider = Exclude<CredentialProvider, "custom">;
 export interface CatalogModel {
   id: string;
   label: string;
-  /** The credential that runs it. */
   provider: NativeCredentialProvider;
-  /** Maximum input + output context window in tokens. */
   contextWindow: number;
   recommended?: boolean;
 }
 
-/** Safe fallback context window when a model id is not in the static catalog. */
 export const DEFAULT_CONTEXT_WINDOW = 128_000;
 
 export const MODELS: readonly CatalogModel[] = [
@@ -80,7 +76,6 @@ export const MODELS: readonly CatalogModel[] = [
 
 export const DEFAULT_MODEL = "claude-haiku-5-5";
 
-/** Each other native provider's fast model, for the product's own calls (triage, recap, checks, drafts). */
 const UTILITY_MODELS: Readonly<Record<Exclude<NativeCredentialProvider, "anthropic">, string>> = {
   openai: "gpt-6-luna",
   google: "gemini-3.8-flash",
@@ -93,29 +88,21 @@ const UTILITY_MODELS: Readonly<Record<Exclude<NativeCredentialProvider, "anthrop
   muse: "muse-ember-1.0",
 };
 
-/** The model of a product call written for `claudeModel`, on a native provider that answers the workspace. */
 export function utilityModel(kind: Exclude<ModelProvider["kind"], "custom">, claudeModel: string): string {
   return kind === "anthropic" || kind === "fake" ? claudeModel : UTILITY_MODELS[kind];
 }
 
-/** The utility model for any resolved provider, deferring to credential-scoped resolvers (custom providers). */
 export function utilityModelFor(provider: ModelProvider, claudeModel: string): string {
   if (provider.utilityModel) return provider.utilityModel(claudeModel);
   return provider.kind === "custom" ? claudeModel : utilityModel(provider.kind, claudeModel);
 }
 
-/**
- * Advisors each executor accepts. The product picks the pair itself, so it follows the model rule:
- * Haiku executes and Opus advises. Sonnet stays in the catalog for whoever picks it for an agent, but
- * never enters a pair. Opus has no advisor: the only model more capable than it is outside the catalog.
- */
+/** Only Haiku -> Opus is paired; Sonnet stays selectable standalone. */
 export const ADVISOR_PAIRS: Readonly<Record<string, readonly string[] | undefined>> = Object.assign(
   Object.create(null),
   { "claude-haiku-5-5": ["claude-opus-5-5"] },
 );
-/** Ceiling of advisor calls in one request. */
 export const ADVISOR_MAX_USES = 5;
-/** Output of each advisor call (the advice is short: a plan, a change of course). */
 export const ADVISOR_MAX_TOKENS = 2048;
 
 export function advisorPairOk(executor: string, advisor: string): boolean {
@@ -130,7 +117,7 @@ export function contextWindowOf(id: string): number {
   return findModel(id)?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
 }
 
-/** Cost of a call. The long prompt tier applies per call, not to the run's total. Throws on a model with no price. */
+/** Long-prompt tier applies per call, not across the run total. */
 export function callCostUsd(modelId: string, usage: Usage): number {
   return costUsd(PRICES, { model: modelId, usage, at: new Date() });
 }

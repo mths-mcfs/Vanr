@@ -1,4 +1,3 @@
-// RFC 4180 CSV round trip with formula-injection neutralization (apostrophe prefix on = + - @ tab CR).
 import { isCalendarIso, isCheckboxWord, type PropDef, type PropOption } from "../props";
 
 export interface CsvLimits {
@@ -51,7 +50,6 @@ function detectDelimiterCode(text: string, start: number): number {
   return 44;
 }
 
-/** CSV text → rows of cells (the first is the header). Empty lines are dropped. */
 export function parseCsv(input: string, limits: CsvLimits = CSV_LIMITS): string[][] {
   if (input.length > limits.maxBytes) throw new CsvError("too_large", { max: limits.maxBytes });
   const len = input.length;
@@ -164,25 +162,17 @@ export function parseCsv(input: string, limits: CsvLimits = CSV_LIMITS): string[
 
 const NUMBER = /^-?\d+([.,]\d+)?([eE][+-]?\d+)?$/;
 
-/**
- * A spreadsheet would read the cell as a formula: it starts with tab or CR, or its first character that
- * is not whitespace (any JS `\s`, so also U+00A0 and U+FEFF) is = + - or @. Importers and cleanup steps
- * often trim the leading whitespace before the spreadsheet reads it. A number is not a formula.
- */
+/** Formula risk: leading tab/CR, or first non-`\s` char (incl. U+00A0/U+FEFF) is = + - @. */
 function risky(text: string): boolean {
   const lead = text.replace(/^\s+/, "");
   return (/^[\t\r]/.test(text) || /^[=+\-@]/.test(lead)) && !NUMBER.test(lead);
 }
 
-/**
- * The cell needs an added `'`: it is risky, or it is apostrophes in front of a risky text (so the `'`
- * the user typed is not taken for ours on the way back and dropped).
- */
+/** Prefix risky cells and apostrophes before risky text so round-trip never strips user quotes. */
 function needsMark(text: string): boolean {
   return risky(text.replace(/^'+/, ""));
 }
 
-/** A cell a spreadsheet would read as a formula gets a `'` in front. */
 export function protectCell(text: string): string {
   return needsMark(text) ? `'${text}` : text;
 }
@@ -192,13 +182,11 @@ function unprotectCell(cell: string): string {
   return cell.startsWith("'") && needsMark(cell.slice(1)) ? cell.slice(1) : cell;
 }
 
-// Quote on `;` and tab too: the reader picks the separator from the first line, so a header with more
-// `;` than commas outside quotes would switch the separator on the way back.
+// Quote `;` and tab so delimiter detection never switches separator on round-trip.
 function quote(cell: string): string {
   return /[",;\t\n\r]/.test(cell) ? `"${cell.replace(/"/g, '""')}"` : cell;
 }
 
-/** Rows → CSV with commas and CRLF, already protected against formulas. */
 export function toCsv(rows: readonly (readonly string[])[]): string {
   return rows.map((r) => r.map((c) => quote(protectCell(c))).join(",")).join("\r\n");
 }
@@ -211,11 +199,6 @@ export interface InferredColumn {
   options?: PropOption[];
 }
 
-/**
- * Type of each column from its values: all numbers → number; all yes/no → checkbox; all ISO dates →
- * date; all http(s) links → URL; up to 25 distinct values that repeat → select; otherwise text.
- * The first column stays text (it is the row title).
- */
 export function inferColumns(
   header: readonly string[],
   rows: readonly (readonly string[])[],
@@ -266,7 +249,6 @@ export function inferColumns(
   });
 }
 
-/** Unique names for the columns (a duplicate gets " 2", " 3"…), not clashing with the ones that exist. */
 export function uniqueNames(names: readonly string[], taken: readonly string[] = []): string[] {
   const used = new Set(taken.map((n) => n.toLowerCase()));
   return names.map((n) => {
@@ -277,7 +259,6 @@ export function uniqueNames(names: readonly string[], taken: readonly string[] =
   });
 }
 
-/** CSV header → existing property (by name, without case). */
 export function matchHeader(header: readonly string[], defs: readonly PropDef[]): (PropDef | null)[] {
   return header.map((h) => defs.find((d) => d.name.toLowerCase() === h.trim().toLowerCase()) ?? null);
 }

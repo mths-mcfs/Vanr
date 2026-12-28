@@ -40,7 +40,6 @@ test("IPv4 hidden inside IPv6 follows the IPv4 rule", () => {
   expect(addressKind("::10.0.0.1")).toBe("reserved");
   expect(addressKind("::ffff:0:10.0.0.5")).toBe("reserved");
   expect(addressKind("::ffff:0:8.8.8.8")).toBe("reserved");
-  // Local-use NAT64 maps to private space.
   expect(addressKind("64:ff9b:1::a00:5")).toBe("private");
   expect(addressAllowed("64:ff9b:1::a00:5", []).ok).toBe(false);
   expect(addressKind("2001:2::1")).toBe("reserved");

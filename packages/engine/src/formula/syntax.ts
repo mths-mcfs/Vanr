@@ -1,23 +1,12 @@
-// Recursive-descent formula parser with length, depth, and node limits (no eval).
-
 export const FORMULA_LIMITS = {
-  /** Characters of the expression. */
   maxLength: 10_000,
-  /** Nesting of the tree (parentheses, calls, operators). */
   maxDepth: 64,
-  /** Nodes of the tree. */
   maxNodes: 2_000,
-  /**
-   * Evaluation steps per row, summing all of its formulas (each evaluated node counts one; text produced
-   * counts one every `textPerStep` characters). Per formula, 200 formulas would make 20 million.
-   */
+  /** Row-wide step cap across all formulas on a row. */
   maxSteps: 100_000,
   textPerStep: 100,
-  /** Characters of the JSON stored in a row's `computed`, summing all formulas. */
   maxRowOutput: 100_000,
-  /** Items of a list produced by the formula. */
   maxList: 10_000,
-  /** Characters of a text produced by the formula. */
   maxText: 100_000,
 } as const;
 
@@ -46,7 +35,6 @@ export type FormulaErrorCode =
 export interface FormulaError {
   code: FormulaErrorCode;
   at: Span;
-  /** Message data: function name, expected and received type, arity… */
   detail?: Record<string, string | number>;
 }
 
@@ -167,7 +155,6 @@ export type Node =
   | { t: "str"; value: string; at: Span }
   | { t: "bool"; value: boolean; at: Span }
   | { t: "list"; items: Node[]; at: Span }
-  /** `prop("Name or id")`: the reference is resolved by the checker. */
   | { t: "prop"; ref: string; at: Span; refAt: Span }
   | { t: "var"; name: string; at: Span }
   | { t: "call"; name: string; args: Node[]; at: Span; nameAt: Span }
@@ -500,10 +487,7 @@ export function parseFormula(src: string): Node {
   return new Parser(tokenize(src)).parse();
 }
 
-/**
- * Replaces the `prop("…")` references with what `map` returns (id ↔ name), touching only the quoted
- * text: comments and formatting stay. A reference `map` does not know stays as it is.
- */
+/** Rewrites quoted `prop("...")` refs without altering formatting or comments. */
 export function rewritePropRefs(src: string, map: (ref: string) => string | undefined): string {
   let toks: Token[];
   try {

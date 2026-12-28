@@ -1,8 +1,6 @@
-// Line-based three-way merge; non-overlapping changes combine, crossing/same-point edits conflict unless identical.
 import { diffLines } from "diff";
 
 interface Hunk {
-  /** Base lines replaced: [start, end). A pure insertion has start === end. */
   start: number;
   end: number;
   lines: string[];
@@ -37,7 +35,6 @@ const same = (a: Hunk, b: Hunk) =>
 
 const insertion = (h: Hunk) => h.start === h.end;
 
-/** They cross: shared base ranges, an insertion inside the other's range, or insertions at the same point. */
 const clash = (a: Hunk, b: Hunk) =>
   (a.start < b.end && b.start < a.end) || (insertion(a) && insertion(b) && a.start === b.start);
 
@@ -60,7 +57,6 @@ export function merge3(rawBase: string, rawOurs: string, rawTheirs: string): Mer
   let at = 0;
   let conflicts = 0;
   for (let i = 0; i < all.length; ) {
-    // Group: changes that cross any change in the group. Changes from the same side never cross (the diff merges them).
     const first = all[i] as (typeof all)[number];
     const group = [first];
     let end = first.h.end;

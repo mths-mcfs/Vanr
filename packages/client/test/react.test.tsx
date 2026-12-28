@@ -44,7 +44,6 @@ if (process.env.VANR_CLIENT_DOM_TEST !== "1") {
     return { server, client, sockets, clock, realtime, queryClient, host, root };
   }
 
-  /** Lets fetches, React Query and React settle. */
   const settle = async () => {
     for (let i = 0; i < 5; i++) await act(() => new Promise((r) => setTimeout(r, 0)));
   };

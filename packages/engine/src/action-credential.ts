@@ -1,20 +1,14 @@
-// Action credential resolution: sector grants -> agent own -> workspace (requester acts only via runner plans).
 import type { ChannelAccessLevel, ChannelAccessRule } from "@vanr/contract";
 
-/** Whose credential the action uses. */
 type CredentialOwner = "agent" | "workspace" | "requester";
 
-/** The concrete credential of the action, as recorded in the audit trail. */
 export interface CredentialRef {
   kind: "connection" | "mailbox" | "database" | "environment_plan";
-  /** Id of the connection, mail account, database or environment. */
   id: string;
   owner: CredentialOwner;
-  /** Display name ("Acme's Linear", "Lia's Linear"). */
   label: string;
 }
 
-/** Who acts, on whose behalf and with what. Goes into `gate_decisions` and onto the approval card. */
 interface ActionCredential {
   actorAgentId: string;
   /** Person who started the run; null for a routine. Audit only: it never picks the credential. */
@@ -22,23 +16,16 @@ interface ActionCredential {
   credential: CredentialRef | null;
 }
 
-/** A channel's restriction: `off` removes, `read` leaves read only, `approval` asks a person on every write. */
 type ChannelLevel = ChannelAccessLevel;
 type WorkspaceLevel = "read" | "write";
 
-/** Channel rule: one connection, or `*` for all of the agent's. */
 export type ChannelRule = ChannelAccessRule;
 
 export const ALL_CONNECTIONS = "*";
 
 const RANK: Record<ChannelLevel, number> = { off: 0, read: 1, approval: 2 };
 
-/**
- * Effective level of a connection in a channel: the workspace's, restricted by the channel's strictest rule
- * (the `*` rule and the rule of any connection of the same service: a rule set on the workspace account
- * still applies once the agent gets its own account, and vice versa). null when the connection is out;
- * `ask` when every write needs a person.
- */
+/** Applies the strictest rule across `*` and any connection of the same service. */
 export function effectiveLevel(
   workspace: WorkspaceLevel | null,
   rules: readonly ChannelRule[],
@@ -57,19 +44,13 @@ export function effectiveLevel(
   return { level: workspace, ask: strictest === "approval" };
 }
 
-/** Candidate connection: `key` identifies the service (catalog connector or custom MCP address). */
 interface CredentialCandidate {
   id: string;
   key: string;
-  /** Owner when it is an agent's own account; null when it belongs to the workspace. */
   agentId: string | null;
 }
 
-/**
- * The connections that apply to an agent: its own and the workspace's, without other agents'. When the
- * agent has its own account on a service, the workspace's account for that service drops out for it: the
- * action goes out under the agent's identity.
- */
+/** An agent's own account hides the workspace account for that service. */
 export function credentialsFor<C extends CredentialCandidate>(
   candidates: readonly C[],
   agentId: string,
@@ -78,27 +59,17 @@ export function credentialsFor<C extends CredentialCandidate>(
   return candidates.filter((c) => (c.agentId === null ? !own.has(c.key) : c.agentId === agentId));
 }
 
-/** Whose credential a sector-aware lookup returns, most specific first. */
 export type CredentialTier = "sector" | "agent" | "workspace";
 
 const TIER_RANK: Record<CredentialTier, number> = { sector: 0, agent: 1, workspace: 2 };
 
-/** A connection as the sector-aware lookup sees it. */
 interface TieredCandidate {
   id: string;
-  /** Owner when it is an agent's own account; null when it belongs to the workspace. */
   agentId: string | null;
-  /** The acting sector holds an active grant on it. Only a workspace account can be a sector's. */
   sectorGranted: boolean;
 }
 
-/**
- * The identity one service's action goes out under. With a sector: the workspace accounts granted to the sector, else
- * the agent's own, else the workspace's. Without one the sector grants don't count: the agent's own, else the
- * workspace's, as `credentialsFor` picks. Like there, the most specific identity hides the rest even when it can't act
- * (an account needing a new sign-in): the caller checks whether what comes back can act, and never falls back to a
- * less specific identity. Other agents' accounts never come in.
- */
+/** Priority: sector grant > agent own > workspace; never falls back to a less specific identity. */
 export function rankCredentials<C extends TieredCandidate>(
   candidates: readonly C[],
   who: { agentId: string | null; sectorId: string | null },
@@ -115,10 +86,7 @@ export function rankCredentials<C extends TieredCandidate>(
   return tiered.filter((c) => TIER_RANK[c.tier] === best);
 }
 
-/**
- * Builds the action credential. Rejects the requester's credential outside the environment plan: if a new
- * tool tries to act with the requester's account, it fails here instead of slipping through.
- */
+/** Rejects requester credentials outside the environment plan. */
 export function actionCredential(input: {
   agentId: string;
   requesterId: string | null;
@@ -130,7 +98,6 @@ export function actionCredential(input: {
   return { actorAgentId: input.agentId, actingFor: input.requesterId, credential: c };
 }
 
-/** Service key of a connection: the catalog connector, or the custom MCP address without trailing slash. */
 export function serviceKey(conn: { connector: string; custom: boolean; serverUrl: string | null }): string {
   if (!conn.custom) return conn.connector;
   return `custom:${(conn.serverUrl ?? "").replace(/\/+$/, "").toLowerCase()}`;

@@ -43,7 +43,6 @@ export const integrations = {
     "/api/v1/workspaces/:workspaceId/connectors/:connectorId/oauth/start",
     Consent,
   ).body<{ nextPath: string; serverUrl?: string }>(),
-  /** Grants the extra scope a service asked for; answers with the consent page to send the person to. */
   createConnectorScope: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/connectors/:connectorId/scope",
@@ -73,7 +72,6 @@ export const integrations = {
     C.CustomServer,
   ).body<T.SaveToolsInput>(),
   deleteConnectorCustom: e("DELETE", "/api/v1/workspaces/:workspaceId/connectors/custom/:customId", NOTHING),
-  /** Answers the questions an MCP server asked during a tool call (only the run's answerer can). */
   answerConnectorTask: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/connector-tasks/:taskId/input",

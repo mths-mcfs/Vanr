@@ -25,7 +25,6 @@ beforeAll(() => {
 });
 afterAll(() => api.stop(true));
 
-/** What a server with its own OpenAI, Google and OpenRouter accounts has in its environment. */
 const SERVER_ENV = {
   OPENAI_API_KEY: "sk-server",
   OPENAI_ORG_ID: "org-server",
@@ -64,7 +63,6 @@ const openaiUsage = {
   output_tokens_details: { reasoning_tokens: 20 },
   total_tokens: 1250,
 };
-/** The same, as the runtime counts it. */
 const openaiBilled = { inputTokens: 100, cachedTokens: 1000, cacheWriteTokens: 100, outputTokens: 50 };
 const openaiText = (text: string) => {
   const item = { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text }] };
@@ -100,7 +98,6 @@ const openaiCall = (args: string, status = "completed") => {
   ];
 };
 
-/** An OpenRouter answer on a host cheaper than the list: 1000 in and 100 out, billed at 0.0013. */
 const routed = (delta: object, finish: string) => [
   { id: "g", choices: [{ index: 0, delta, finish_reason: finish }] },
   {

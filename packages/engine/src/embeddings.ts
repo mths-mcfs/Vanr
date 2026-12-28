@@ -1,4 +1,3 @@
-// Search embeddings and local reranking; localEmbedder/localReranker enforce loopback-only URLs with manual redirect checks.
 import { z } from "zod";
 import { fold } from "./text";
 
@@ -12,40 +11,25 @@ const HALFVEC_MAX = 65_504;
 
 export interface EmbedResult {
   vectors: number[][];
-  /** Billed tokens (recorded in the ledger as `embedding`). */
   tokens: number;
 }
 
 export interface Embedder {
-  /** Model name (sent over the wire and recorded in the usage ledger). */
   readonly model: string;
-  /**
-   * Optional provider-qualified provenance key stored in `search_chunks.embedding_model`.
-   * Defaults to `embedderStorageKey(embedder)` (`local:<model>` vs `voyage:<model>`).
-   */
   readonly storageKey?: string;
-  /**
-   * True only for loopback-bound local embedders: private channels, DMs and restricted wiki pages may
-   * be embedded locally. Cloud embedders leave this unset or false.
-   */
+  /** True only for loopback local embedders allowed to embed private content. */
   readonly isLocal?: boolean;
-  /** `document` when indexing, `query` when searching (Voyage uses different prompts). */
   embed(texts: readonly string[], kind: "document" | "query"): Promise<EmbedResult>;
 }
 
-/**
- * Provider-qualified storage identity for `search_chunks.embedding_model`, preventing a local model
- * named `voyage-4` (`local:voyage-4`) from colliding with cloud Voyage (`voyage:voyage-4`).
- */
+/** Distinguishes `local:<model>` from `voyage:<model>` in `search_chunks.embedding_model`. */
 export function embedderStorageKey(embedder: Pick<Embedder, "model" | "isLocal" | "storageKey">): string {
   if (embedder.storageKey) return embedder.storageKey;
   return `${embedder.isLocal ? "local" : "voyage"}:${embedder.model}`;
 }
 
 export interface RerankResult {
-  /** Candidate indices sorted by descending relevance. */
   order: number[];
-  /** Score for each index in `order` (same length). */
   scores: number[];
 }
 
@@ -59,7 +43,6 @@ export interface Reranker {
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
-/** True only for http(s) URLs targeting strict loopback (`127.0.0.1`, `::1`, `localhost`) without userinfo. */
 export function isLoopbackUrl(raw: string | URL): boolean {
   let url: URL;
   try {
@@ -72,7 +55,6 @@ export function isLoopbackUrl(raw: string | URL): boolean {
   return LOOPBACK_HOSTS.has(url.hostname.toLowerCase());
 }
 
-/** Validates that a URL is strict loopback (`127.0.0.1`, `::1`, `localhost`), throwing otherwise. */
 export function assertLoopbackUrl(raw: string | URL, label = "local endpoint"): URL {
   let url: URL;
   try {
@@ -86,7 +68,6 @@ export function assertLoopbackUrl(raw: string | URL, label = "local endpoint"): 
   return url;
 }
 
-/** Overflow-safe L2 normalization (`maxAbs` scaling). Rejects empty, non-finite, or all-zero vectors. */
 function normalizeNonZero(v: readonly number[], label: string): number[] {
   if (v.length === 0) throw new Error(`${label}: empty embedding vector`);
   let maxAbs = 0;
@@ -124,13 +105,7 @@ function normalize(v: readonly number[]): number[] {
   return v.map((x) => x / maxAbs / norm);
 }
 
-/**
- * Projects a finite nonzero vector of any positive dimension onto `EMBED_DIMS` (1024) with
- * overflow-safe L2 normalization so every component lies strictly within `[-1, 1]` (safe for pgvector `halfvec`):
- * - 1024 dims: L2-normalized.
- * - < 1024 dims: L2-normalized and zero-padded (exact cosine similarity preserved).
- * - > 1024 dims: Matryoshka prefix truncation to 1024 + L2-normalization.
- */
+/** L2-normalizes onto 1024 dims (zero-pad < 1024, Matryoshka truncate > 1024) for `halfvec`. */
 export function projectEmbedding(v: readonly number[]): number[] {
   if (v.length === 0) throw new Error("local embedder: empty embedding vector");
   if (v.length === EMBED_DIMS) return normalizeNonZero(v, "local embedder");
@@ -141,7 +116,6 @@ export function projectEmbedding(v: readonly number[]): number[] {
   return out;
 }
 
-/** 32-bit FNV-1a. */
 function hash(s: string): number {
   let h = 0x811c9dc5;
   for (let i = 0; i < s.length; i++) {
@@ -151,7 +125,6 @@ function hash(s: string): number {
   return h >>> 0;
 }
 
-/** Deterministic and offline: sum of the word trigrams (with edges) over 1024 positions. */
 export function fakeEmbedder(opts?: { model?: string; isLocal?: boolean }): Embedder & { calls: number } {
   const self = {
     model: opts?.model ?? "fake-embed",
@@ -179,16 +152,12 @@ export function fakeEmbedder(opts?: { model?: string; isLocal?: boolean }): Embe
 
 const count = z.number().int().nonnegative();
 
-/** The body of a Voyage embeddings response, as far as this module reads it. */
 const VoyageResponse = z.object({
   data: z.array(z.object({ embedding: z.array(z.number().finite()).length(EMBED_DIMS), index: count })),
   usage: z.object({ total_tokens: count.optional() }).optional(),
 });
 
-/**
- * The response as vectors in the order of the texts: exactly one per text, with unique indices covering
- * 0..n-1. Anything else is an error, so a vector never lands on the wrong text.
- */
+/** Requires exact unique index coverage 0..n-1 so vectors never misalign. */
 function parseVoyage(json: unknown, texts: number): EmbedResult {
   const body = VoyageResponse.safeParse(json);
   if (!body.success) throw new Error("voyage: unexpected response");
@@ -207,7 +176,6 @@ function parseVoyage(json: unknown, texts: number): EmbedResult {
   return { vectors, tokens: body.data.usage?.total_tokens ?? 0 };
 }
 
-/** Voyage AI (https://docs.voyageai.com/reference/embeddings-api). Without a key in the environment: unused. */
 export function voyageEmbedder(opts: { apiKey: string; model?: string; fetch?: typeof fetch }): Embedder {
   const model = opts.model ?? "voyage-4";
   const doFetch = opts.fetch ?? fetch;
@@ -225,11 +193,7 @@ export function voyageEmbedder(opts: { apiKey: string; model?: string; fetch?: t
   };
 }
 
-/**
- * Fetches a strict loopback endpoint with `redirect: "manual"` and `proxy: false` (bypassing
- * `HTTP_PROXY` / `HTTPS_PROXY` so private text never routes off loopback). Any redirect off
- * loopback is refused immediately; only 307/308 redirects that remain on loopback are followed.
- */
+/** Loopback fetch with `redirect: "manual"` and `proxy: false`; refuses redirects off loopback. */
 async function loopbackFetch(
   doFetch: typeof fetch,
   url: URL,
@@ -326,10 +290,6 @@ function parseLocalEmbed(
   };
 }
 
-/**
- * Local OpenAI-compatible `/v1/embeddings` provider (Ollama, llama.cpp, vLLM, TEI, LM Studio).
- * Strictly loopback-only (`127.0.0.1`, `::1`, `localhost`) with manual redirect validation.
- */
 export function localEmbedder(opts: {
   url: string;
   model: string;
@@ -410,12 +370,6 @@ function parseRerank(json: unknown, docCount: number): RerankResult {
   };
 }
 
-/**
- * Optional local loopback reranker supporting both Cohere/Jina/vLLM/llama.cpp (`protocol: "cohere"`,
- * `/v1/rerank`, `{ query, documents, top_n, model? }`) and HuggingFace TEI (`protocol: "tei"`,
- * `/rerank`, `{ query, texts }`). Strictly loopback-only (`127.0.0.1`, `::1`, `localhost`) with
- * manual redirect validation.
- */
 export function localReranker(opts: {
   url: string;
   model?: string;

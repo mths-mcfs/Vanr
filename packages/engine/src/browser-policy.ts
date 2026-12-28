@@ -1,4 +1,3 @@
-// Agent browser origin, sensitive-site, and consequential-action policy (private IPs enforced by runner proxy).
 import type { BlockedReason, BrowserLevel, SecretBrowserBinding, SiteAccess, SiteRule } from "@vanr/contract";
 import { z } from "zod";
 import { addressAllowed, addressKind, rangeOpenable } from "./net-address";
@@ -11,7 +10,6 @@ export const DEFAULT_BROWSER_LEVEL: BrowserLevel = "balanced";
 const BROWSER_DRIVERS = ["agent", "person"] as const;
 export type BrowserDriver = (typeof BROWSER_DRIVERS)[number];
 
-/** `example.com` matches only itself; `*.example.com` matches itself and its subdomains. */
 export const SITE_PATTERN = /^(\*\.)?([a-z0-9-]+\.)+[a-z]{2,}$|^localhost$/;
 export const SITES_MAX = 200;
 export const PRIVATE_RANGES_MAX = 50;
@@ -21,17 +19,14 @@ export const siteRule = z.object({
   access: z.enum(SITE_ACCESS),
 }) satisfies z.ZodType<SiteRule>;
 
-/** What goes to the runner with every browser action. */
 export const browserPolicy = z.object({
   driver: z.enum(BROWSER_DRIVERS),
   level: z.enum(BROWSER_LEVELS),
   sites: z.array(siteRule).max(SITES_MAX * 2),
-  /** Allowed private network ranges (CIDR), already filtered for the agent's current environment. */
   privateRanges: z.array(z.string().max(64)).max(PRIVATE_RANGES_MAX),
 });
 export type BrowserPolicy = z.infer<typeof browserPolicy>;
 
-/** Field a secret can be typed into: a password, or a one-line text field (user name, code). */
 export const SECRET_FIELDS = ["password", "text"] as const;
 
 /** Where the browser may type a secret. Sealed together with the value: the server cannot swap it. */
@@ -43,10 +38,7 @@ export const secretBrowserBinding = z.object({
 const SENSITIVE_CATEGORIES = ["bank", "email", "health", "identity"] as const;
 type SensitiveCategory = (typeof SENSITIVE_CATEGORIES)[number];
 
-/**
- * Sensitive sites: the domain matches with its subdomains. A short fixed list of the most used services in
- * Brazil and elsewhere; a site missing here falls under the agent's regular rule (list and level).
- */
+/** Fixed sensitive-domain list; unlisted sites follow the regular policy. */
 const SENSITIVE_SITES: Readonly<Record<SensitiveCategory, readonly string[]>> = {
   bank: [
     "itau.com.br",
@@ -126,7 +118,6 @@ const SENSITIVE_SITES: Readonly<Record<SensitiveCategory, readonly string[]>> = 
   ],
 };
 
-/** Host name as the browser connects to it: lowercase and without the trailing dot (`bank.com.br.`). */
 function normalHost(host: string): string {
   return host.toLowerCase().replace(/\.+$/, "");
 }
@@ -146,14 +137,13 @@ export function hostMatches(host: string, pattern: string): boolean {
   return h === pattern;
 }
 
-/** The most specific rule wins (exact name before `*.`, longer wildcard before shorter). */
 function ruleFor(host: string, sites: readonly SiteRule[]): SiteRule | null {
   let best: SiteRule | null = null;
   let bestScore = -1;
   for (const r of sites) {
     if (!hostMatches(host, r.pattern)) continue;
     const score = r.pattern.startsWith("*.") ? r.pattern.length : 10_000;
-    // Tie on the same pattern as read and write: write (the person allowed both).
+    // Tie on same pattern favors write.
     if (score > bestScore || (score === bestScore && r.access === "write")) {
       best = r;
       bestScore = score;
@@ -162,17 +152,11 @@ function ruleFor(host: string, sites: readonly SiteRule[]): SiteRule | null {
   return best;
 }
 
-/**
- * Why a page is blocked (`BlockedReason` of the contract): `scheme` only http and https (about:blank and
- * Chrome's error page count as read only); `not_allowed` outside the list with the strict level; `sensitive`
- * bank, email, health or identity with the agent driving; `private_network` a private-network IP literal
- * outside the allowed ranges (the proxy also checks names).
- */
+/** Blocked reasons; the runner proxy also checks resolved names for `private_network`. */
 export type SiteVerdict =
   | { kind: "read" | "write" }
   | { kind: "blocked"; reason: BlockedReason; category?: SensitiveCategory };
 
-/** What the agent (or the person in control) may do at this URL. */
 export function siteAccess(policy: BrowserPolicy, rawUrl: string): SiteVerdict {
   let url: URL;
   try {
@@ -197,7 +181,6 @@ export function siteAccess(policy: BrowserPolicy, rawUrl: string): SiteVerdict {
   return { kind: policy.level === "free" ? "write" : "read" };
 }
 
-/** What each browser action needs on the page it runs on. */
 export const ACTION_NEEDS = {
   back: "none",
   tabs: "none",
@@ -227,25 +210,15 @@ export function actionAllowed(site: SiteVerdict, action: BrowserAction): ActionV
   return { ok: true };
 }
 
-/** What the runner reports about the element the action will hit (`browser.inspect`). */
 export interface ElementFacts {
   tag: string;
   type: string | null;
   role: string | null;
-  /** Button or link text, `aria-label`, checkbox label; for a field, only its name or placeholder. */
   label: string;
   href: string | null;
-  /**
-   * Form the element submits (click on the submit button, Enter in a field through the default button):
-   * method and target with `formmethod` and `formaction`, and whether it is a search (`role=search`, a
-   * `type=search` field, or a single field named `q`, `busca` and the like).
-   */
   form: { method: string; action: string; search: boolean } | null;
-  /** Clicking submits the form (submit button). */
   submits: boolean;
-  /** Text field (text input, textarea, contenteditable). */
   editable: boolean;
-  /** A known control (button, link, field, button role); otherwise, something the page drew. */
   control: boolean;
 }
 
@@ -253,7 +226,6 @@ export type Consequence = "purchase" | "publish" | "delete" | "send" | "submit" 
 
 export type AimedAction = "click" | "press" | "upload" | "check" | "select";
 
-/** Button and link labels that need a person, already without accents and lowercase. Order decides the kind. */
 const CONSEQUENT_LABELS: readonly [Consequence, RegExp][] = [
   [
     "purchase",
@@ -278,20 +250,11 @@ const plain = (s: string) => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCa
 const byLabel = (label: string): Consequence | null =>
   CONSEQUENT_LABELS.find(([, re]) => re.test(plain(label)))?.[0] ?? null;
 
-/** Form submission: only a GET search passes (it is navigation, like opening the URL); `dialog` only closes the dialog. */
+/** Only GET search passes; `dialog` only closes the dialog. */
 const byForm = (f: NonNullable<ElementFacts["form"]>): Consequence | null =>
   f.method === "dialog" || (f.method === "get" && f.search) ? null : "submit";
 
-/**
- * If the action changes something outside the page in a way that does not come back (purchase, publish,
- * delete, submit a form, send a file), its kind; otherwise null. The server escalates these to K3 (a person
- * always approves). Sending a file always counts. A form that is not a GET search counts, with or without
- * `method` (the page's JavaScript sends it however it likes). Enter in a field submits the surrounding form;
- * outside a form and in a textarea the page decides (a chat sends the message), so it counts, and on a form
- * checkbox, option or range too. Enter or space on a button or link is a click on it; on something the page
- * drew (a closed component, a focused `div`), the runner cannot know what happens, so it counts. Check and
- * select count by the label and the option (`detail`); the key comes in `detail`.
- */
+/** Consequential actions escalated to K3 (uploads, non-search forms, Enter/space on non-controls). */
 export function consequenceOf(
   el: ElementFacts | null,
   action: AimedAction,
@@ -314,7 +277,6 @@ export function consequenceOf(
   return byLabel(el.label) ?? (el.submits && el.form ? byForm(el.form) : null);
 }
 
-/** Text for the model: why the page or action was blocked and what to do. */
 export function blockMessage(reason: BlockedReason | "read_only", target: string, category?: string): string {
   switch (reason) {
     case "scheme":
@@ -330,7 +292,6 @@ export function blockMessage(reason: BlockedReason | "read_only", target: string
   }
 }
 
-/** Allowed network ranges: free text from the screen becomes a valid list (or the first bad item). */
 export function checkRanges(list: readonly string[]): { ok: true } | { ok: false; bad: string } {
   for (const r of list) if (!rangeOpenable(r)) return { ok: false, bad: r };
   return { ok: true };

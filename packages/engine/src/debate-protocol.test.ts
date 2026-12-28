@@ -302,7 +302,6 @@ describe("benchmark: paired accuracy", () => {
     expect(c.accB).toBe(0.6);
     expect(c.diff).toBe(0.2);
     expect(c.discordant).toBe(2);
-    // sd of the differences = 0.4216; half width = 1.96 × 0.4216 / √10 = 0.2613
     expect(c.ci95[0]).toBeCloseTo(-0.0613, 3);
     expect(c.ci95[1]).toBeCloseTo(0.4613, 3);
   });
