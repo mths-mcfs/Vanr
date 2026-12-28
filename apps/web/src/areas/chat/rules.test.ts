@@ -1,5 +1,3 @@
-// The pure rules under the conversation: who answers a text (the server's own rule) and where the
-// "New" line goes.
 import { describe, expect, test } from "bun:test";
 import type { DirectoryMember, Message } from "@vanr/contract";
 import { parseMentions } from "@vanr/engine/text";
@@ -108,7 +106,6 @@ describe("the New line", () => {
     expect(firstUnreadId(list, "usr_ana", 2)).toBe("b");
     expect(firstUnreadId(list, "usr_ana", 1)).toBe("d");
     expect(firstUnreadId(list, "usr_ana", 0)).toBe(null);
-    // More unread than loaded: the line can't be placed.
     expect(firstUnreadId(list, "usr_ana", 9)).toBe(null);
     // A post of this tab still on its way never counts.
     expect(firstUnreadId([...list, msg("e", "usr_jonas", 4, "pending")], "usr_ana", 1)).toBe("d");

@@ -1,5 +1,3 @@
-// The work area: the issues (a board and a list) and one issue's page, the weekly calendar, the routines,
-// and the assignments with one assignment's page.
 import "../../styles/work.css";
 import "../../styles/projects.css";
 import "../../styles/projects-board.css";

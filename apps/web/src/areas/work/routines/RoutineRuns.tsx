@@ -1,6 +1,3 @@
-// A routine's last ten runs, read every 3 seconds while one is going, each a row with its result; and one run on its
-// own: when and how it started, with which version, its attempt, how late it was, what it said, what a test would
-// have done, a way into the conversation it happened in, and a replay of a real one.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Routine, RoutineRun } from "@vanr/contract";
 import { Button, Group, GroupActions, GroupLabel, Row } from "@vanr/ui";
@@ -27,7 +24,6 @@ function useRuns(workspaceId: string, routine: Routine) {
   );
 }
 
-/** The server's key read in the person's language; its own words when the key isn't one known here. */
 function useSummary(): (run: RoutineRun) => string {
   const lookup = useLookup("work");
   return (run) =>
@@ -186,7 +182,6 @@ export function RunView({
 function Replay({ workspaceId, routine, run }: { workspaceId: string; routine: Routine; run: RoutineRun }) {
   const t = useMessages("work");
   const outcome = useOutcome();
-  // One key per intent: a repeated click replays once; only a replay that started ends the intent.
   const intent = useRef<string | null>(null);
   const replay = useApiMutation("replayRoutineRun", {
     invalidates: () => [

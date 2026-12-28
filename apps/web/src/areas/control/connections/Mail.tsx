@@ -1,7 +1,3 @@
-// The workspace's mailboxes, for the agent to read and send from: connected with an app password over
-// IMAP (with a provider's preset servers, or servers typed in), or with a sign-in on a hosted provider.
-// Each mailbox says which of its actions the agent may take freely, only after a person approves, or not
-// at all. A password is never shown back: its row only says whether the mail server still takes it.
 import { isStaleVersion } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { MailAccount, MailProviders } from "@vanr/contract";
@@ -55,7 +51,6 @@ export const MAIL_ACTIONS = [
   "delete",
 ] as const;
 type MailAction = (typeof MAIL_ACTIONS)[number];
-/** What an action of a mailbox is for agents. */
 type Rule = "free" | "ask" | "off";
 const RULES = ["free", "ask", "off"] as const satisfies readonly Rule[];
 const HOSTED = { gmail: "Gmail", outlook: "Outlook" } as const;

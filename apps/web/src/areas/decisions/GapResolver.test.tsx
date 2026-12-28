@@ -40,7 +40,6 @@ describe("the gap resolver", () => {
     );
     await chooseOption(app, capture().getByRole("combobox", { name: "Kind" }), "Lesson");
     await app.user.type(capture().getByRole("textbox", { name: "Topic" }), "billing/refunds");
-    // The item belongs to a process run: the precedent can stay with that process.
     await app.user.click(capture().getByRole("radio", { name: "This process only" }));
     await app.user.click(screen.getByRole("button", { name: "Decide" }));
     await waitFor(() =>
@@ -99,7 +98,6 @@ describe("the gap resolver", () => {
     const { app, state } = await openGap();
     await app.user.click(capture().getByRole("switch", { name: /Write it in the wiki/ }));
     await app.user.click(capture().getByRole("radio", { name: "Edit a page" }));
-    // No page yet: held back.
     await app.user.click(screen.getByRole("button", { name: "Decide" }));
     expect((await screen.findByRole("alert")).textContent).toBe("Pick the page to edit.");
 
@@ -113,7 +111,6 @@ describe("the gap resolver", () => {
     expect(diff.getByText("Refund misprints at half.").closest("li")?.getAttribute("data-kind")).toBe("add");
     expect(diff.getByText("Cover the press.").closest("li")?.getAttribute("data-kind")).toBe("same");
 
-    // Both at once: one transaction writes the decision, the precedent and the page.
     await app.user.click(capture().getByRole("switch", { name: /Save a precedent/ }));
     await app.user.type(
       capture().getByRole("textbox", { name: "Precedent" }),
@@ -158,7 +155,6 @@ describe("the gap resolver", () => {
     expect((await screen.findByRole("alert")).textContent).toBe("Pick the page to edit.");
     expect(state.resolved.length).toBe(0);
     held.release();
-    // The held answer lands: the editor holds that page now.
     await waitFor(() =>
       expect((capture().getByRole("textbox", { name: "Text" }) as HTMLTextAreaElement).value).toBe(
         "Two suppliers in Porto.",
@@ -186,7 +182,6 @@ describe("the gap resolver", () => {
     const text = () => capture().getByRole("textbox", { name: "Text" }) as HTMLTextAreaElement;
     await waitFor(() => expect(text().value).toContain("Clean the rollers"));
 
-    // The page's text does not follow the person to a new page.
     await app.user.click(capture().getByRole("radio", { name: "A new page" }));
     expect((capture().getByRole("textbox", { name: "Title" }) as HTMLInputElement).value).toBe(
       "Do we refund a misprinted rush order?",
@@ -194,7 +189,6 @@ describe("the gap resolver", () => {
     expect(text().value).toBe("");
     await app.user.type(text(), "Brand new text");
 
-    // Nor does the new page's text go over the page.
     await app.user.click(capture().getByRole("radio", { name: "Edit a page" }));
     expect(text().value).toContain("Clean the rollers");
     expect(text().value).not.toContain("Brand new text");
@@ -216,7 +210,6 @@ describe("the gap resolver", () => {
     await waitFor(() => expect(text().value).toContain("Clean the rollers"));
     await app.user.type(text(), "{enter}Refund misprints at half.");
 
-    // Someone saved the page meanwhile: the decision is refused and the page moves to version 3.
     server.force("resolveDecision", { kind: "error", status: 409, code: "wiki.stale_draft" });
     await app.user.click(screen.getByRole("button", { name: "Decide" }));
     const callout = await screen.findByRole("alert");
@@ -250,7 +243,6 @@ describe("the gap resolver", () => {
     await chooseOption(app, capture().getByRole("combobox", { name: "Page to edit" }), "Press checklist");
     const text = () => capture().getByRole("textbox", { name: "Text" }) as HTMLTextAreaElement;
     await waitFor(() => expect(text().value).toContain("Clean the rollers"));
-    // Body-only edit while someone else renames the page and changes its kind from faq_external to doc.
     await app.user.type(text(), "{enter}Refund misprints at half.");
     server.force("resolveDecision", { kind: "error", status: 409, code: "wiki.stale_draft" });
     await app.user.click(screen.getByRole("button", { name: "Decide" }));

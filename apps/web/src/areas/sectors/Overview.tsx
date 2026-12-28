@@ -1,7 +1,3 @@
-// The sector itself, the first group of its page: its tile, name and what it does, with the kill switch that
-// stops everything it runs; then this month's budget and its people, each opening its detail. An archived
-// sector runs nothing for good: its switch says so and does not move. The budget's detail is a sub-view
-// of its own.
 import type { UseQueryResult } from "@tanstack/react-query";
 import type { ApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
@@ -29,7 +25,6 @@ import { isForbidden, type SectorTabProps, sectorChanged } from "./access.ts";
 import { isArchived, isPaused, REASON_MAX } from "./shared.ts";
 import { SectorLink, SectorTile, TabState } from "./TabState.tsx";
 
-/** How many faces the people row shows before it says how many more there are. */
 const FACES = 3;
 
 export function SectorIdentity(props: SectorTabProps) {
@@ -192,7 +187,6 @@ function PauseDialog({
   );
 }
 
-/** Dollars in the interface language: whole amounts without cents, as a person writes them. */
 function useDollars(): (usd: number) => string {
   const { locale } = useLocale();
   return useCallback(
@@ -209,7 +203,6 @@ function useDollars(): (usd: number) => string {
   );
 }
 
-/** The budget's month by name ("December"), from its period ("2026-12"). */
 function useMonth(): (period: string) => string | undefined {
   const { locale } = useLocale();
   return useCallback(
@@ -234,7 +227,6 @@ function useBudgetTitle(): (budget: SectorBudgetStatus | undefined) => string {
   };
 }
 
-/** The spend against the cap, with the bar when there is one. */
 function BudgetFigure({ budget, label }: { budget: SectorBudgetStatus; label: string }) {
   const t = useMessages("sectors");
   const money = useDollars();
@@ -311,7 +303,6 @@ function PeopleRow({ workspaceId, sector }: SectorTabProps) {
   );
 }
 
-/** This month's budget in full: the spend, what work in progress holds, what is left and the cap. */
 export function BudgetView({ workspaceId, sector }: SectorTabProps) {
   const t = useMessages("sectors");
   const title = useBudgetTitle();

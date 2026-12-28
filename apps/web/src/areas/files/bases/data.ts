@@ -1,7 +1,3 @@
-// The rows of a view and how a row is saved. Rows come from the server's query for the view (its saved
-// filter, order and group), page by page; a grouped query comes whole in one answer. A save shows at
-// once in every open query of the same table, the server's answer replaces it, and a conflict or a
-// failure puts the row back, reloads and says so.
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import type { BaseQueryResult, BaseRowBody } from "@vanr/client";
 import { prefixKey, queryKey, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -16,7 +12,6 @@ import { type Chart, chartReady } from "./model.ts";
 
 export const PAGE = 200;
 
-/** The rows a view keeps: its filter with its quick filters, and the search by title. */
 const narrowing = (table: BaseTable, view: BaseView, search: string) => ({
   viewId: view.id,
   filter: (effectiveFilter(view.config as ViewConfig, table.defs as PropDef[]) as BaseFilter | null) ?? null,
@@ -62,7 +57,6 @@ export function useRows(
   });
 }
 
-/** What a chart shows, added up by the server over every row the view keeps. */
 export function useTotals(
   workspaceId: string,
   base: Base,
@@ -87,7 +81,6 @@ export function useTotals(
 
 type Pages = { pages: BaseQueryResult[]; pageParams: unknown[] };
 
-/** Puts a row (or takes it out) in every open query of its table. */
 export function useReplaceRow(workspaceId: string) {
   const client = useVanrClient();
   const queries = useQueryClient();
@@ -121,10 +114,8 @@ export function useReplaceRow(workspaceId: string) {
  */
 type Saves = {
   pending: Map<string, Promise<unknown>>;
-  /** The last move in each table: a move names a neighbor, which has to be where the person saw it. */
   moves: Map<string, Promise<unknown>>;
   newest: Map<string, BaseRow>;
-  /** How many saves of each row, and of each table, have not been answered yet. */
   open: { rows: Map<string, number>; tables: Map<string, number> };
   /**
    * The row as the server has it, while saves of it are on their way: as it was before the first of
@@ -133,12 +124,7 @@ type Saves = {
    * where the server no longer has it.
    */
   confirmed: Map<string, BaseRow>;
-  /**
-   * What refused moves of a row changed (the column they were taking the card to), while later saves of
-   * it wait. A later move among the cards of that column was made on it, and takes it along.
-   */
   refused: Map<string, Record<string, unknown>>;
-  /** Confirmed local version intervals per row so pinned drafts advance across this client's own saves. */
   transitions: Map<string, VersionRange[]>;
 };
 const savesByClient = new WeakMap<object, Saves>();
@@ -160,14 +146,11 @@ function savesOf(client: object): Saves {
   return saves;
 }
 
-/** The newer of two copies of a row: optimistic copies keep the version they were made from. */
 const fresher = (known: BaseRow, other: BaseRow | undefined) =>
   other !== undefined && other.version > known.version ? other : known;
 
-/** Two values of a cell, compared as the server keeps them. */
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-/** Counts a save in or out; says how many are still open. */
 function tally(open: Map<string, number>, key: string, by: 1 | -1): number {
   const left = (open.get(key) ?? 0) + by;
   if (left === 0) open.delete(key);
@@ -218,7 +201,6 @@ export type SaveRowResult = { ok: true; row: BaseRow } | { ok: false; error: unk
 export type SaveRowOptions = {
   /** Immutable draft origin version; advances only across this client's confirmed transition chain. */
   pinOrigin?: number;
-  /** Checked in the serialized queue right before sending; returning false cancels without calling the API. */
   shouldSend?: () => boolean;
 };
 
@@ -250,7 +232,6 @@ export function useSaveRow(workspaceId: string, baseId: string) {
         method: "createBaseTableQuery",
         args: { workspaceId, tableId: row.tableId },
       });
-      /** The newest copy of the row in the open queries of its table. */
       const shown = () => {
         let found: BaseRow | undefined;
         for (const [, data] of queries.getQueriesData<Pages>({ queryKey: rowsKey }))
@@ -342,7 +323,6 @@ export function useSaveRow(workspaceId: string, baseId: string) {
   );
 }
 
-/** Saves a text as a file on the person's machine (the exported CSV). A BOM keeps accents in spreadsheets. */
 export function downloadText(fileName: string, text: string, type = "text/csv;charset=utf-8") {
   const url = URL.createObjectURL(new Blob(["\uFEFF", text], { type }));
   const anchor = document.createElement("a");
@@ -354,7 +334,6 @@ export function downloadText(fileName: string, text: string, type = "text/csv;ch
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** Saves a Blob as a file on the person's machine (downloaded binary XLSX workbooks). */
 export function downloadBlob(fileName: string, blob: Blob) {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
@@ -366,7 +345,6 @@ export function downloadBlob(fileName: string, blob: Blob) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** Saves binary bytes as a file on the person's machine (client-generated BI XLSX workbooks). */
 export function downloadBytes(fileName: string, bytes: Uint8Array, type: string) {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);

@@ -1,6 +1,3 @@
-// A chart of a view: its rows grouped by one property and counted, or added up over a number, always by
-// the server, over every row the view keeps. The values are also a list: the donut's legend, and what a
-// screen reader gets from the other kinds.
 import { filterKind } from "@vanr/engine/bases/view";
 import type { PropDef } from "@vanr/engine/props";
 import { EmptyState } from "@vanr/ui";
@@ -25,11 +22,9 @@ import type { useTotals } from "./data.ts";
 import { type Chart, chartReady, formatDay, formatNumber, optionName } from "./model.ts";
 import type { ViewProps } from "./views.tsx";
 
-/** The groups the server answers with at most. */
 const GROUPS_MAX = 100;
 const HEIGHT = 320;
 const BAR_ROW = 32;
-/** A donut's slices, in order; amber is left to what waits on a person's decision. */
 export const SLICES = [
   "var(--vr-agent-cobalt-ink)",
   "var(--vr-agent-teal-ink)",
@@ -40,15 +35,12 @@ export const SLICES = [
   "var(--vr-agent-ink-ink)",
 ] as const;
 
-/** The color of a group in a donut, by its place in the chart. */
 const sliceOf = (index: number) => SLICES[index % SLICES.length];
 
 type Point = { key: string; label: string; value: number | null; text: string };
 
-/** A slice is a share of the whole: nothing, or less than nothing, has none. */
 const hasSlice = (point: Point) => (point.value ?? 0) > 0;
 
-/** An average without its endless decimals; a percentage or a currency is rounded by its own format. */
 const AVERAGE: Intl.NumberFormatOptions = {
   maximumFractionDigits: 2,
   maximumSignificantDigits: 3,

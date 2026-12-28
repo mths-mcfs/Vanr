@@ -1,5 +1,3 @@
-// Dev server and build of the web app. In development `/api` goes to the fake server
-// (`bun run dev:api`) or to a real one named by VANR_API_URL.
 import { cpSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";

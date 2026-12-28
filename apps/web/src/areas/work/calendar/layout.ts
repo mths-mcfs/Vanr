@@ -1,7 +1,3 @@
-// What each day of the calendar holds: events, busy time from the person's other calendars, issues due, routine
-// runs and the agent's open sessions, in one list per day. Who does an entry (the Principal Agent, a sector's
-// process) is told by its marker, not by a lane of its own. The views, the month's cells, where a dragged event
-// lands and the next dates of a repeating event are worked out here, without a screen.
 import type { CalendarEvent, CalendarRange, CalendarRoutineRun, RecurrenceRule } from "@vanr/contract";
 import { occurrences } from "@vanr/engine/recurrence";
 import { addDays, dayKey, startOfDay, startOfWeek } from "../time.ts";
@@ -9,7 +5,6 @@ import { addDays, dayKey, startOfDay, startOfWeek } from "../time.ts";
 export const VIEWS = ["day", "week", "month", "agenda"] as const;
 export type View = (typeof VIEWS)[number];
 
-/** How many days the agenda lists from the day it starts. */
 export const AGENDA_DAYS = 14;
 
 type Due = CalendarRange["dueItems"][number];
@@ -24,10 +19,8 @@ export type Entry =
   | { kind: "run"; key: string; at: number; run: CalendarRoutineRun }
   | { kind: "session"; key: string; at: number; session: Session };
 
-/** What a day holds: all-day events first, then the issues due, then the rest by the hour. */
 export type Day = Entry[];
 
-/** The agent that does an entry: runs it, carries it or made it. None for people's things and sectors' runs. */
 export function agentOf(entry: Entry): string | null {
   switch (entry.kind) {
     case "run":
@@ -43,7 +36,6 @@ export function agentOf(entry: Entry): string | null {
   }
 }
 
-/** The first and the last instant (exclusive) a view shows around `anchor`. */
 export function rangeOf(view: View, anchor: Date): { from: Date; to: Date; days: Date[] } {
   if (view === "month") {
     const days = monthCells(anchor);
@@ -56,16 +48,11 @@ export function rangeOf(view: View, anchor: Date): { from: Date; to: Date; days:
   return { from, to: addDays(from, count), days };
 }
 
-/** The anchor a step back or forward lands on: a day, a week, a month or the agenda's span. */
 export function stepOf(view: View, anchor: Date, by: -1 | 1): Date {
   if (view === "month") return new Date(anchor.getFullYear(), anchor.getMonth() + by, 1);
   return addDays(anchor, by * (view === "day" ? 1 : view === "week" ? 7 : AGENDA_DAYS));
 }
 
-/**
- * A day by the hour: whole-day events and due issues apart, the rest under the local hour its part of the day
- * starts (one that began the day before sits at midnight), each hour in the day's order.
- */
 export function hoursOf(day: Day): { whole: Entry[]; hours: Map<number, Entry[]> } {
   const whole: Entry[] = [];
   const hours = new Map<number, Entry[]>();
@@ -80,24 +67,21 @@ export function hoursOf(day: Day): { whole: Entry[]; hours: Map<number, Entry[]>
   return { whole, hours };
 }
 
-/** The month's 42 cells: six weeks from the Monday of the week the first day falls in. */
 export function monthCells(anchor: Date): Date[] {
   const first = startOfWeek(new Date(anchor.getFullYear(), anchor.getMonth(), 1));
   return Array.from({ length: 42 }, (_, i) => addDays(first, i));
 }
 
-/** What each local day holds, all-day first and then by the hour. */
 export function dayParts(range: CalendarRange, days: Date[]): Map<string, Day> {
   const out = new Map(days.map((day) => [dayKey(day), [] as Entry[]]));
   const put = (day: string, entry: Entry) => out.get(day)?.push(entry);
   const keys = days.map(dayKey);
-  /** Every shown day [start, end) touches; an end on midnight doesn't reach the next day. */
   const touched = (start: number, end: number) =>
     days.filter((day) => start < addDays(day, 1).getTime() && Math.max(end, start + 1) > day.getTime());
   for (const event of range.events) {
     const key = `event:${event.id}:${event.start}`;
     if (event.allDay && event.startDate !== null) {
-      // Only the shown days are walked, however long the event: a year-long one still shows this week.
+      // Walk only visible days regardless of event span.
       const last = event.endDate ?? event.startDate;
       for (const day of keys)
         if (day >= event.startDate && day <= last)
@@ -132,7 +116,6 @@ export function dayParts(range: CalendarRange, days: Date[]): Map<string, Day> {
     const dueDay = due.date.slice(0, 10);
     const startDay = due.startDate ? due.startDate.slice(0, 10) : null;
     if (startDay !== null && startDay < dueDay) {
-      // Only the shown days are walked, however long the span: a multi-week task still shows in this window.
       for (const day of keys) {
         if (day >= startDay && day <= dueDay) {
           const span: DueSpanPosition = day === startDay ? "start" : day === dueDay ? "end" : "middle";
@@ -147,17 +130,12 @@ export function dayParts(range: CalendarRange, days: Date[]): Map<string, Day> {
   return out;
 }
 
-/** All-day events, then the issues due, then the rest by the hour. */
 function order(a: Entry, b: Entry): number {
   const rank = (entry: Entry) => (entry.kind === "event" && entry.allDay ? 0 : entry.kind === "due" ? 1 : 2);
   const at = (entry: Entry) => ("at" in entry ? entry.at : 0);
   return rank(a) - rank(b) || at(a) - at(b);
 }
 
-/**
- * The same occurrence on another day with the same length: at the same local time (a drag to a day), or on the
- * hour it was dropped on (a drag in the day's hours).
- */
 export function movedTo(
   event: Pick<CalendarEvent, "start" | "end">,
   day: Date,
@@ -175,15 +153,10 @@ export function movedTo(
   return { start: to.toISOString(), end: new Date(to.getTime() + length).toISOString() };
 }
 
-/** Whether a drag may move this occurrence: a timed one, not a whole day, and not part of a series. */
 export function draggable(event: CalendarEvent): boolean {
   return !event.allDay && event.rule === null;
 }
 
-/**
- * The first starts of a series that begins at `start`, to show before it is saved. The time of day is the
- * start's: an event's rule takes it from the event, never from the words.
- */
 export function nextStarts(rule: RecurrenceRule, start: Date, count = 3): Date[] {
   const { times: _times, ...rest } = rule;
   return occurrences({ ...rest, start: start.toISOString() }, { from: start, limit: count });

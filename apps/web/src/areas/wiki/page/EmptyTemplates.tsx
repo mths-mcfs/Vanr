@@ -1,5 +1,3 @@
-// Template strip shown on an empty page while editing: five lightweight built-in starters
-// (populated directly into the editor) plus workspace templates applied through `apply-template`.
 import type { WikiPage, WikiPageSummary } from "@vanr/contract";
 import { Button, Icon } from "@vanr/ui";
 import { CalendarDays, FileCode2, FileText, type LucideIcon, Scale, ShieldCheck, Wrench } from "lucide-react";

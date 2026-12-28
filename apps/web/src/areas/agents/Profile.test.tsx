@@ -22,7 +22,6 @@ describe("the agent's place", () => {
     expect(identity?.textContent).toContain(
       "Principal agent. Talks to you, builds the sectors and dispatches the work.",
     );
-    // Scout has a run going in the seed.
     expect(identity?.textContent).toContain("At work");
     expect(identity?.getAttribute("href")).toBe(path("agt_scout", "profile"));
     expect(screen.getByRole("link", { name: /^Model/ }).textContent).toContain("Claude Haiku 5.5");
@@ -31,7 +30,6 @@ describe("the agent's place", () => {
     );
     for (const row of ["Memory", "Activity", "Browser", "Where the work runs"])
       expect(screen.getByRole("link", { name: new RegExp(`^${row}`) })).toBeDefined();
-    // The place has no tab strip of its own: the long parts are rows.
     expect(screen.queryByRole("tab", { name: /Activity|Overview/ }) === null).toBe(true);
     expect(document.title).toBe("Scout | Birchwood Labs | Vanr");
   });
@@ -201,7 +199,6 @@ describe("the instructions and their history", () => {
     const history = app.server.hold("listAgentInstructionVersions");
     await app.user.type(screen.getByRole("textbox", { name: "Instructions" }), "Be brief.");
     await app.user.click(screen.getByRole("button", { name: "Save instructions" }));
-    // The agent comes back with the new text first: the editor starts over while the history still loads.
     await waitFor(() => expect(screen.queryByText("Unsaved changes") === null).toBe(true));
     history.release();
     expect(await screen.findByText("Instructions saved")).toBeDefined();
@@ -251,7 +248,6 @@ describe("the model", () => {
     }
     const app = await renderApp({ path: path("agt_tally", "model"), signedInAs: "usr_jonas", server });
     const model = await screen.findByRole("combobox", { name: "Model" });
-    // The runner's "Opus" is not one of the key's models: nothing shows as picked.
     expect(model.textContent).toBe("Pick a model");
     expect(screen.getByText(/It answers through Claude Code on a runner/)).toBeDefined();
     await app.user.click(model);
@@ -292,7 +288,6 @@ describe("the model", () => {
     expect(await offered()).toEqual([["GPT-6.2 Sol", false]]);
     server.agentWork.withoutKey.add("agt_scout");
     expect(await offered()).toEqual([["GPT-6.2 Sol", true]]);
-    // Out of the catalog: its id is the only name there is.
     for (const agent of server.agents) agent.harness = { ...agent.harness, modelLabel: null };
     expect(await offered("gpt-6.2-sol")).toEqual([["gpt-6.2-sol", true]]);
   });
@@ -306,7 +301,6 @@ describe("the model", () => {
     expect(app.server.calls.some((call) => call.method === "listModels")).toBe(false);
   });
 
-  // The saved columns go through the server's own serializer, so the row is checked against what it really sends.
   test.each([
     ["claude_code", null, "Claude Code"],
     ["claude_code", "opus", "Claude Code · Opus"],
@@ -486,7 +480,6 @@ describe("the agent's settings", () => {
 
   test("a new look shows in the preview and on the place once saved, and leaves nothing unsaved", async () => {
     const server = newServer();
-    // Saved before bodies existed, with its keys in the order the database gives them back.
     const tally = server.agents.find((agent) => agent.id === "agt_tally");
     if (tally !== undefined) tally.appearance = { eyes: "sleepy", adornment: "leaf", color: "moss" };
     const app = await renderApp({ path: path("agt_tally", "profile"), signedInAs: "usr_jonas", server });
@@ -499,7 +492,6 @@ describe("the agent's settings", () => {
     const face = () => look(document.querySelector(".vr-identity .vr-sigil"));
     const unsaved = () => screen.queryByText("Unsaved changes") !== null;
 
-    // Each saved value shows as the option it is drawn as, and nothing is waiting to be saved.
     expect(await pressed("Tile color", "Lime")).toBe("true");
     expect(await pressed("Eyes", "Sleepy")).toBe("true");
     expect(await pressed("Body", "Cat")).toBe("true");
@@ -507,7 +499,6 @@ describe("the agent's settings", () => {
     expect(unsaved()).toBe(false);
     expect(preview()).toEqual(["lima", "cat", "sleepy", "dark"]);
 
-    // Picking another ink and going back leaves nothing to save.
     await app.user.click((await part("Ink")).getByRole("button", { name: "Light" }));
     expect(unsaved()).toBe(true);
     await app.user.click((await part("Ink")).getByRole("button", { name: "Dark" }));
@@ -518,7 +509,6 @@ describe("the agent's settings", () => {
     expect(preview()).toEqual(["lima", "ghost", "sleepy", "light"]);
     await app.user.click(screen.getByRole("button", { name: "Save settings" }));
     expect(await screen.findByText("Settings saved")).toBeDefined();
-    // What was not picked stays as it was saved.
     expect(agentIn(app, "agt_tally").appearance).toEqual({
       color: "moss",
       eyes: "sleepy",
@@ -527,7 +517,6 @@ describe("the agent's settings", () => {
       ink: "light",
     });
     expect(unsaved()).toBe(false);
-    // The place draws the face it was saved with.
     const saved = preview();
     await app.user.click(screen.getByRole("link", { name: "Back to Tally" }));
     await screen.findByRole("heading", { level: 1, name: "Tally" });
@@ -543,7 +532,6 @@ describe("the agent's settings", () => {
     const preview = await screen.findByRole("img", { name: "How the agent looks" });
     const look = () => JSON.stringify({ ...preview.dataset });
     const before = look();
-    // One shuffle in a thousand lands on the look it had; a few more tries rule that out.
     for (let i = 0; i < 4 && look() === before; i++)
       await app.user.click(screen.getByRole("button", { name: "Shuffle" }));
     expect(look() === before).toBe(false);
@@ -585,7 +573,6 @@ describe("the Principal Agent's settings", () => {
       `${SETTINGS}?view=environment`,
     );
     expect(await screen.findByRole("list", { name: "Skills" })).toBeDefined();
-    // Its own place is where people talk to it: no button for it here.
     expect(screen.queryByRole("button", { name: /Message Scout/ }) === null).toBe(true);
   });
 
@@ -604,7 +591,6 @@ describe("the Principal Agent's settings", () => {
     await app.user.clear(within(form).getByLabelText("Name"));
     await app.user.type(within(form).getByLabelText("Name"), "Kiln Bot");
     await app.user.click(within(form).getByRole("button", { name: "Save settings" }));
-    // The agent comes back renamed first: the form starts over while the list of agents still loads.
     expect(await screen.findByRole("link", { name: "Back to Kiln Bot" })).toBeDefined();
     await waitFor(() => expect(screen.queryByText("Unsaved changes") === null).toBe(true));
     agents.release();

@@ -1,7 +1,3 @@
-// The board: one column per global stage/column, its cards in board order (including project tasks
-// whose custom status maps to a global stage). A workspace card moves by dragging it, or from the
-// keyboard with its move button: Space picks it up, the arrows carry it across columns and up or down,
-// Space drops it and Escape puts it back. Each step is announced.
 import type { Issue, IssueColumn } from "@vanr/contract";
 import { GroupLabel } from "@vanr/ui";
 import { Bot, GripVertical, Lock, PanelRight } from "lucide-react";
@@ -19,7 +15,6 @@ import {
   useColumnName,
 } from "./shared.tsx";
 
-/** Resolves which global board column shows an issue: exact columnId first, then its stage. */
 export function boardColumnForIssue(columns: readonly IssueColumn[], issue: Issue): IssueColumn | undefined {
   return (
     columns.find((column) => column.id === issue.columnId) ??
@@ -27,15 +22,12 @@ export function boardColumnForIssue(columns: readonly IssueColumn[], issue: Issu
   );
 }
 
-/** Where a card goes: its column and its position there. */
 export type Move = { columnId: string; boardPosition: number };
 
-/** A card being carried from the keyboard: the column and the slot it would drop into. */
 type Carry = { issueId: string; column: number; slot: number; from: { column: number; slot: number } };
 
 const byPosition = (a: Issue, b: Issue) => a.boardPosition - b.boardPosition || b.number - a.number;
 
-/** The cards of each column, in order, without the one being carried. */
 function lanes(columns: IssueColumn[], issues: Issue[], without?: string): Issue[][] {
   const byColumn = new Map<string, Issue[]>(columns.map((column) => [column.id, []]));
   for (const issue of issues) {
@@ -46,7 +38,6 @@ function lanes(columns: IssueColumn[], issues: Issue[], without?: string): Issue
   return columns.map((column) => (byColumn.get(column.id) ?? []).sort(byPosition));
 }
 
-/** The position that puts a card at `slot` among `cards` (which do not include it). */
 function positionAt(cards: Issue[], slot: number): number {
   return positionBetween(cards[slot - 1]?.boardPosition, cards[slot]?.boardPosition);
 }
@@ -65,7 +56,6 @@ export function Board({
   columns: IssueColumn[];
   issues: Issue[];
   actors: Actors;
-  /** The card the keyboard selected (j/k). */
   selected: string | null;
   onSelect: (issueId: string) => void;
   onPeek: (issue: Issue) => void;
@@ -81,19 +71,16 @@ export function Board({
 
   const carried = carry === null ? undefined : issues.find((issue) => issue.id === carry.issueId);
   const rest = lanes(columns, issues, carried?.id);
-  // A refresh can take a card out of the column while one is carried: the slot never passes its end, so the
-  // place drawn and the place saved stay the same.
+  // Clamp slot to column length if a refresh removes a card mid-drag.
   const slotOf = (held: Pick<Carry, "column" | "slot">) =>
     Math.min(held.slot, rest[held.column]?.length ?? 0);
-  // While carried, the card is drawn in the slot it would drop into.
   const drawn = rest.map((cards, index) =>
     carry !== null && carried !== undefined && carry.column === index
       ? [...cards.slice(0, slotOf(carry)), carried, ...cards.slice(slotOf(carry))]
       : cards,
   );
 
-  // A card that changes column is drawn anew, so its button is a new element: focus follows it after each
-  // keyboard step, whether it was carried, dropped or put back (a new object per step runs the effect again).
+  // New object per step re-runs focus effect after a card remounts in another column.
   const [focusOn, setFocusOn] = useState<{ issueId: string } | null>(null);
   useEffect(() => {
     if (focusOn === null) return;
@@ -101,7 +88,6 @@ export function Board({
     if (button !== null && button !== undefined && document.activeElement !== button) button.focus();
   }, [focusOn]);
 
-  /** What a step says: the card's column, and its place there counting itself. */
   const where = (issue: Issue, column: number, slot: number) => {
     const target = columns[column];
     const others = lanes(columns, issues, issue.id)[column] ?? [];
@@ -160,7 +146,6 @@ export function Board({
     setSaid(t("board.moving", where(issue, next.column, next.slot)));
   };
 
-  /** The slot under the pointer: before the first card whose middle is below it. */
   const slotUnder = (event: DragEvent<HTMLElement>, cards: Issue[]): number => {
     const items = [...event.currentTarget.querySelectorAll<HTMLElement>("[data-card]")].filter(
       (item) => item.dataset.card !== dragging,
@@ -258,7 +243,6 @@ export function Board({
                             onKeyDown={keyDown(issue, index, slot)}
                             onBlur={() => {
                               if (carry?.issueId !== issue.id) return;
-                              // Focus leaving the carried card (a click elsewhere) puts it back.
                               requestAnimationFrame(() => {
                                 const still = board.current?.querySelector(`[data-grab="${issue.id}"]`);
                                 if (still !== document.activeElement) setCarry(null);

@@ -65,7 +65,6 @@ describe("ProjectShell", () => {
     expect(screen.getByText("Workspace")).toBeDefined();
     expect(screen.getByText("2 open")).toBeDefined();
 
-    // Only mounted views appear in the view switcher: no dead/empty tabs.
     const tabs = within(screen.getByRole("tablist", { name: "Project views" })).getAllByRole("tab");
     expect(tabs.map((tab) => tab.textContent)).toEqual(["List", "Board", "Calendar", "Timeline"]);
 
@@ -117,7 +116,6 @@ describe("ProjectShell", () => {
     expect(document.title).toBe("Project | Birchwood Labs | Vanr");
     expect(screen.queryByRole("heading", { level: 1, name: "Q4 roadmap" }) === null).toBe(true);
 
-    // A later 500 must render the error state and never resurrect stale cached project data.
     const issueCallsBefore = server.calls.filter((call) => call.method === "listIssues").length;
     server.force("getProject", { kind: "error", status: 500, code: "internal" }, 4);
     await act(async () => {
@@ -248,11 +246,9 @@ describe("Work sidebar Spaces & Projects tree", () => {
     expect(roadmap.getAttribute("href")).toBe(`${HOME}/projects/prj_roadmap`);
     expect(within(roadmap).getByRole("img", { name: "Private project" })).toBeDefined();
 
-    // Assignments stays directly visible and clickable at the foot of the Work column.
     const assignments = within(sidebar).getByRole("link", { name: "Assignments" });
     expect(assignments.getAttribute("href")).toBe(`${HOME}/assignments`);
 
-    // Collapsing a sector space hides its projects while keeping General and Assignments intact.
     const togglePrint = within(spaces).getByRole("button", { name: "Collapse Print room" });
     expect(togglePrint.getAttribute("aria-expanded")).toBe("true");
     await app.user.click(togglePrint);
@@ -263,7 +259,6 @@ describe("Work sidebar Spaces & Projects tree", () => {
     expect(within(spaces).getByRole("link", { name: /Q4 roadmap/ })).toBeDefined();
     expect(within(sidebar).getByRole("link", { name: "Assignments" })).toBeDefined();
 
-    // Expanding brings the sector's projects back.
     await app.user.click(within(spaces).getByRole("button", { name: "Expand Print room" }));
     expect(within(spaces).getByRole("link", { name: /Spring catalogue/ })).toBeDefined();
   });
@@ -288,7 +283,6 @@ describe("shared TaskPeek", () => {
     ).toBeDefined();
     expect(app.address()).toBe(`${HOME}/projects/prj_catalogue?task=1`);
 
-    // Revoke access to the task while React Query still holds its cached data.
     await act(async () => {
       server.state.channels.push({
         id: "ch_secret",
@@ -311,7 +305,6 @@ describe("shared TaskPeek", () => {
     ).toBe(true);
     expect(within(peek).queryByText(/paper stock changed/) === null).toBe(true);
 
-    // Closing the 404 peek clears the task parameter from the URL.
     await app.user.click(within(peek).getByRole("button", { name: "Close" }));
     await waitFor(() =>
       expect(screen.queryByRole("complementary", { name: "Issue open on the side" }) === null).toBe(true),
@@ -343,7 +336,6 @@ describe("shared TaskPeek", () => {
       });
       const issue = server.work.issues.find((each) => each.number === 1);
       if (issue !== undefined) issue.channelId = "ch_secret";
-      // Refetch getIssueBySeq while the board still holds #1 open in the peek.
       await app.runtime.queryClient.invalidateQueries({
         predicate: (query) => query.queryKey.includes("getIssueBySeq"),
       });
@@ -399,7 +391,6 @@ describe("shared TaskPeek", () => {
     issue.projectId = "prj_catalogue";
     issue.columnId = catalogueTodo.id;
 
-    // Open prj_roadmap while peeking task #1 which belongs to prj_catalogue.
     const app = await renderApp({
       path: `${HOME}/projects/prj_roadmap?task=1`,
       signedInAs: "usr_ana",

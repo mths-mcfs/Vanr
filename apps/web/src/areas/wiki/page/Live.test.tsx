@@ -1,6 +1,3 @@
-// A wiki page with its live document, over a socket that speaks the server's protocol: the editor stays
-// the same through someone else's publish and through a dropped connection, and whatever the server
-// says about the right to write (a conflict, a lock, a revoked read) takes every write control away.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { HocuspocusProvider } from "@hocuspocus/provider";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
@@ -11,7 +8,6 @@ import { FakeCollabSocket, seedBlocks } from "../../../../test/live-socket.ts";
 const WIKI = "/workspace/workspace_birchwood/wiki";
 const live = FakeCollabSocket as unknown as new (url: string) => WebSocket;
 const status = () => screen.getByRole("status").textContent;
-/** The live editor, once it took over from the published text: editable for who may write. */
 const liveEditor = async (name: string) => {
   let found: HTMLElement | undefined;
   await waitFor(() => {
@@ -36,7 +32,6 @@ afterEach(() => {
   FakeCollabSocket.nextScope = "read-write";
 });
 
-/** A page of Íris's own, so a member may edit it until an admin locks it. */
 function withIrisPage() {
   const server = newServer();
   server.wiki.pages.push({
@@ -75,7 +70,6 @@ describe("a live wiki page", () => {
     await waitFor(() => expect(status()).toBe("Published (v2)"));
     const editor = await liveEditor("Text of Press checklist");
     editor.focus();
-    // Jonas publishes: the page has a new version and the server says so on the socket.
     const page = app.server.wiki.pages[0];
     page?.versions.push({
       ...(page.versions.at(-1) as NonNullable<typeof page>["versions"][number]),
@@ -100,12 +94,10 @@ describe("a live wiki page", () => {
     await waitFor(() => expect(status()).toBe("Offline: changes wait to sync"));
     expect(screen.getByRole("textbox", { name: "Text of Press checklist" }) === editor).toBe(true);
     expect(editor.getAttribute("contenteditable")).toBe("true");
-    // The retry starts: still offline to the person, never flickering back to "Connecting…".
     await waitFor(() => expect(FakeCollabSocket.instances.length).toBeGreaterThanOrEqual(2), {
       timeout: 3000,
     });
     expect(status()).toBe("Offline: changes wait to sync");
-    // The retry gets through: the same editor is live again.
     FakeCollabSocket.autoOpen = true;
     await act(async () => FakeCollabSocket.instances.at(-1)?.open());
     await waitFor(() => expect(status()).toBe("Published (v2)"));
@@ -188,7 +180,6 @@ describe("a live wiki page", () => {
       server,
     });
     await waitFor(() => expect(status()).toBe("Published (v1)"));
-    // The live editor goes away under a document that stays: nothing may throw from it afterwards.
     const thrown: unknown[] = [];
     const onError = (event: ErrorEvent) => thrown.push(event.error ?? event.message);
     const consoleError = console.error;
@@ -218,8 +209,6 @@ describe("a live wiki page", () => {
     await app.user.click(screen.getByRole("button", { name: "Page actions" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Move to trash" }));
     expect(await screen.findByRole("alertdialog")).toBeDefined();
-    // The page can't be read again from here: the refetch fails (not a "not found", which would take
-    // the page off the screen) and the cached page still says unlocked.
     server.force("getWikiPage", { kind: "error", status: 500, code: "internal" }, 50);
     await act(async () => socket().serverClose(4403, "access-revoked"));
     await waitFor(() => expect(status()).toBe("Read only"));
@@ -321,7 +310,6 @@ describe("a live wiki page", () => {
       });
       await waitFor(() => expect(scrolled).toContain("live:After"));
       expect(status()).toBe("Published (v2)");
-      // Only the address's heading changes (back, forward, a link): the open editor goes there too.
       await act(async () => {
         await app.runtime.router.navigate({
           to: `${WIKI}/press-checklist`,
@@ -353,7 +341,6 @@ describe("a live wiki page", () => {
     expect(within(alert).getByRole("button", { name: "Reload page" })).toBeDefined();
     expect(screen.queryByRole("textbox", { name: "Page title" }) === null).toBe(true);
 
-    // Must not enter a reconnect loop after 4414.
     await new Promise((resolve) => setTimeout(resolve, 1500));
     expect(FakeCollabSocket.instances).toHaveLength(1);
   });
@@ -375,7 +362,6 @@ describe("a live wiki page", () => {
       const editor = await liveEditor("Text of Press checklist");
       expect(editor.textContent).toContain("Rascunho");
 
-      // Drop connection and make an offline edit before reconnect receives 4414.
       FakeCollabSocket.autoOpen = false;
       await act(async () => socket(0).serverClose(1006));
       await waitFor(() => expect(FakeCollabSocket.instances).toHaveLength(2));
@@ -391,7 +377,6 @@ describe("a live wiki page", () => {
       await waitFor(() => expect(status()).toBe("Update required"));
       await waitFor(() => expect(editor.getAttribute("contenteditable")).toBe("false"));
 
-      // Local offline text stays visible in read-only mode instead of being overwritten by the published body.
       expect(editor.textContent).toContain("LOCAL Rascunho");
       const alert = await screen.findByRole("alert");
       expect(within(alert).getByText(/have not synced yet/i)).toBeDefined();
@@ -401,7 +386,6 @@ describe("a live wiki page", () => {
       });
       await waitFor(async () => expect(await navigator.clipboard.readText()).toBe("LOCAL Rascunho\n"));
 
-      // Socket stays stopped after 4414.
       await new Promise((resolve) => setTimeout(resolve, 1500));
       expect(FakeCollabSocket.instances).toHaveLength(2);
       app.unmount();
@@ -501,7 +485,6 @@ describe("a live wiki page", () => {
     await waitFor(() => expect(status()).toBe("Published (v2)"));
     expect(await within(panel).findByText("Created before socket synced")).toBeDefined();
 
-    // Disconnect, add another comment while offline, then reconnect.
     await act(async () => socket().serverClose(1006));
     await waitFor(() => expect(status()).toBe("Offline: changes wait to sync"));
     await waitFor(() => expect(FakeCollabSocket.instances.length).toBeGreaterThanOrEqual(2), {
@@ -583,7 +566,6 @@ describe("a live wiki page", () => {
     await waitFor(() => expect(status()).toBe("Published (v2)"));
     expect(await within(panel).findByText("Arrived while initial GET was pending")).toBeDefined();
 
-    // Releasing the stale initial GET must not overwrite the newer annotations.
     await act(async () => {
       releaseFirst();
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -604,7 +586,6 @@ describe("a live wiki page", () => {
         const path = new URL(String(url), "https://vanr.test").pathname;
         if (path.endsWith("/annotations") && (options?.method ?? "GET") === "GET") {
           annotationsCalls += 1;
-          // Hold the initial mount fetch and the sync revalidation fetch so data is still undefined when annotations_changed fires.
           if (annotationsCalls <= 2) {
             await new Promise<void>((resolve) => {
               releases.push(resolve);

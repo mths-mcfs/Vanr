@@ -1,8 +1,3 @@
-// The agent's proposal of up to three times, each with a button that books that one. In the conversation the
-// agent posted it to, it is a decision group: the agent's face, what it proposes and why, the times, the actions.
-// Above the calendar it is one row of the proposals' group (what, when, "add to calendar") that opens to the
-// reason, the other times and "dismiss". Whoever only reads it sees the times without the buttons; once someone
-// picks, everyone sees which time won.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CalendarProposal } from "@vanr/contract";
@@ -14,13 +9,11 @@ import { type Actors, useActors, useConfigures, useMyId, useOutcome } from "../i
 import { PartError, PartLoading } from "../parts.tsx";
 import { FreeRow } from "./GroupDialog.tsx";
 
-/** What a proposal offers and what this person may do with it, wherever it shows. */
 function useProposal(workspaceId: string, proposal: CalendarProposal, onStale?: () => void) {
   const t = useMessages("work");
   const { locale } = useLocale();
   const me = useMyId();
   const outcome = useOutcome();
-  // Pending is kept per card: a mutation's own state follows only its latest call.
   const [busy, setBusy] = useState(false);
   const refresh = () => [
     { method: "getCalendar" as const, args: { workspaceId } },
@@ -54,7 +47,6 @@ function useProposal(workspaceId: string, proposal: CalendarProposal, onStale?: 
   const options =
     proposal.options.length > 0 ? proposal.options : [{ start: proposal.start, end: proposal.end }];
   const invited = proposal.participants.some((each) => each.type === "person" && each.id === me);
-  // As the server decides: who it is for, or an admin who reads it (the card is only shown to its readers).
   const configures = useConfigures(workspaceId);
   const decides = invited || configures;
   // One confirmed before options existed has no `chosen`: its own time is the one booked.
@@ -80,7 +72,6 @@ export function ProposalCard({
   workspaceId: string;
   proposal: CalendarProposal;
   actors: Actors;
-  /** A proposal answered elsewhere (409): whoever shows it reads again. */
   onStale?: () => void;
 }) {
   const t = useMessages("work");
@@ -152,11 +143,6 @@ export function ProposalCard({
   );
 }
 
-/**
- * A pending proposal as one row above the calendar: the agent's face, what, when and "add to calendar" (several
- * times: "choose a time", which opens the row). Opened, it shows the reason, each time with its own button, and
- * "dismiss".
- */
 export function ProposalRow({
   workspaceId,
   proposal,
@@ -178,7 +164,6 @@ export function ProposalRow({
       <Row
         leading={<AgentSigil agentId={proposal.agentId} name={actors.name(agent)} size="sm" />}
         title={proposal.title}
-        // Who suggests it, in words: the face alone does not say it to everyone.
         detail={t("prop.card", { name: actors.name(agent) })}
         value={single === undefined ? t("prop.times", { count: options.length }) : span(single)}
         trailing={
@@ -247,7 +232,6 @@ export function ProposalRow({
   );
 }
 
-/** The card in a conversation: read by its id, so whoever reads the conversation sees its latest state. */
 export function ChatCalendarProposal({
   workspaceId,
   proposalId,

@@ -1,10 +1,3 @@
-// The Access section of the settings: what the workspace's Principal Agent may reach, then what each
-// sector was granted. The agent's group switches "everything" (all there is, present and future) and sets
-// how far it reaches into each workspace connection (nothing, reading, or reading and changing); turning
-// "everything" off spells out what it gave, so nothing changes until the person narrows a connection.
-// Its channel rules, mailboxes and databases live in its own settings section. A sector's group lists
-// each resource granted to it and the mode of the grant; the sector's own page changes them. Only someone
-// who manages agents opens this section.
 import { useApiQuery } from "@vanr/client/react";
 import type { Agent, AgentAccess, Sector, SectorGrant, SectorGrantKind } from "@vanr/contract";
 import {

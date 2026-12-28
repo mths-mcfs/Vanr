@@ -1,11 +1,3 @@
-// Real time for a workspace. The frame mounts <WorkspaceRealtime>, which owns the one connection
-// (the client's RealtimeClient) and hands it to the client's own provider: every event refetches
-// what the client's invalidation table says it made stale, and a reconnect refetches everything.
-//
-// Areas listen with `useRealtimeEvent` from `@vanr/client/react`. What this file adds is what the
-// client leaves to the app: the connection's status, a reconnect on request, counted channel
-// subscriptions, and refetching a call the invalidation table does not tie to an event.
-
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import {
   type BrowserEventName,
@@ -27,7 +19,6 @@ import type { ThreadInfo } from "@vanr/contract";
 import { type ReactNode, useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import { useRuntime } from "../app/context.tsx";
 
-/** Opens the workspace's connection while mounted and stops it on the way out. */
 export function WorkspaceRealtime({ workspaceId, children }: { workspaceId: string; children: ReactNode }) {
   const client = useVanrClient();
   const queryClient = useQueryClient();
@@ -74,7 +65,6 @@ export function WorkspaceRealtime({ workspaceId, children }: { workspaceId: stri
 
 const never = () => () => {};
 
-/** The connection's status; `stopped` outside a workspace. */
 export function useRealtimeStatus(): RealtimeStatus {
   const realtime = useRealtime();
   const subscribe = useCallback(
@@ -88,7 +78,6 @@ export function useRealtimeStatus(): RealtimeStatus {
   );
 }
 
-/** Tries to connect right away instead of waiting out the current reconnection delay. */
 export function useReconnectNow(): () => void {
   const realtime = useRealtime();
   return useCallback(() => {
@@ -104,7 +93,6 @@ const followers = new WeakMap<RealtimeClient, Map<string, number>>();
 // Who wants to hear when the server stops a channel's subscription, per connection.
 const lostListeners = new WeakMap<RealtimeClient, Set<(channelId: string) => void>>();
 
-/** The per-channel queries that hold what a channel says, dropped when the person loses it. */
 const CHANNEL_QUERIES = [
   "listChannelMessages",
   "listChannelThreads",
@@ -115,10 +103,6 @@ const CHANNEL_QUERIES = [
   "listChannelDrafts",
 ] as const;
 
-/**
- * Drops what the cache holds about a channel: the queries made for it, and any answer that says it
- * belongs to it (a thread, say). Shared by the connection and by a screen that finds the channel lost.
- */
 export function forgetChannelQueries(
   queryClient: QueryClient,
   client: VanrClient,
@@ -182,7 +166,6 @@ export function forgetChannelQueries(
   void queryClient.invalidateQueries(runs);
 }
 
-/** A page of threads, or pages of them, without the threads of one channel. */
 function withoutChannel(data: unknown, channelId: string): unknown {
   const keep = (page: unknown): unknown => {
     if (typeof page !== "object" || page === null || !("threads" in page) || !Array.isArray(page.threads))
@@ -205,7 +188,6 @@ function withoutChannel(data: unknown, channelId: string): unknown {
   return keep(data);
 }
 
-/** Calls `listener` with each channel whose subscription the server ends on this connection. */
 export function onChannelLost(realtime: RealtimeClient, listener: (channelId: string) => void): () => void {
   const set = lostListeners.get(realtime) ?? new Set();
   lostListeners.set(realtime, set);
@@ -241,7 +223,6 @@ export function followChannel(realtime: RealtimeClient, channelId: string): () =
   };
 }
 
-/** Follows a channel's events while mounted. Two components on the same channel share one subscription. */
 export function useChannelSubscription(channelId: string | undefined): void {
   const realtime = useRealtime();
   useEffect(() => {
@@ -250,11 +231,6 @@ export function useChannelSubscription(channelId: string | undefined): void {
   }, [realtime, channelId]);
 }
 
-/**
- * Refetches a call when an event arrives, for the few pairs the client's invalidation table does
- * not have. Check the table first (`INVALIDATION` in `@vanr/client/react`): most events already
- * refetch what they change.
- */
 export function useInvalidateOn(type: BrowserEventName, prefix: KeyPrefix): void {
   const queryClient = useQueryClient();
   const client = useVanrClient();

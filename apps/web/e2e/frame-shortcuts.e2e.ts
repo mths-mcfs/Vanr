@@ -1,5 +1,3 @@
-// Global shortcuts, accent-folded fuzzy CommandPalette, accessible ShortcutsDialog WCAG contrast,
-// and pre-dispatch editor protection in real Chromium against the PGlite-backed server.
 import type { APIRequestContext, Page } from "@playwright/test";
 import { expect, type SeededMember, test } from "./fixtures.ts";
 import { principalAgent } from "./helpers.ts";
@@ -34,7 +32,6 @@ async function assertShortcutsDialogContrast(page: Page) {
   const themes = ["light", "dark"] as const;
   const accents = ["mono", "violet", "amber", "sage"] as const;
 
-  // Disable color transitions while synchronously cycling themes/accents so getComputedStyle reads settled tokens.
   await page.emulateMedia({ reducedMotion: "reduce" });
   try {
     for (const theme of themes) {
@@ -174,7 +171,6 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
   await expect(page.getByRole("heading", { level: 1, name: owner.workspace.name })).toBeVisible();
   await expect(page.getByRole("navigation", { name: t("shell", "nav.label") })).toBeVisible();
 
-  // 1. Navigation chords g w / g f / g a / g c / g h land on the real routes.
   await page.keyboard.press("g");
   await page.keyboard.press("w");
   await expect(page).toHaveURL(new RegExp(`${wsHome}/wiki$`));
@@ -198,7 +194,6 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
   await page.keyboard.press("h");
   await expect(page).toHaveURL(new RegExp(`${wsHome}$`));
 
-  // 2. `?` opens the accessible ShortcutsDialog and keeps >= 4.5:1 contrast across light/dark + all 4 accents.
   await page.keyboard.press("?");
   const shortcutsDialog = page.getByRole("dialog", { name: t("shell", "shortcuts.title") });
   await expect(shortcutsDialog).toBeVisible();
@@ -214,17 +209,14 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
   await page.keyboard.press("Escape");
   await expect(shortcutsDialog).toBeHidden();
 
-  // 3. Fuzzy + accent-folded Mod+K search across channels and agents.
   await page.keyboard.press("ControlOrMeta+k");
   const combobox = page.getByRole("combobox", { name: t("shell", "palette.title") });
   await expect(combobox).toBeVisible();
   await combobox.fill("reunao");
   await expect(page.getByRole("option", { name: "Reunião" })).toBeVisible();
   await page.keyboard.press("Enter");
-  // The Principal Agent's direct message is its own place.
   await expect(page).toHaveURL(new RegExp(`${wsHome}/agent$`));
 
-  // 4. Typing g, h, ? and pressing Mod+B inside real Milkdown wiki editor must stay 100% untouched.
   const wikiEditor = page.getByRole("textbox", {
     name: t("wiki", "page.editor", { title: "Ações da semana" }),
   });
@@ -233,7 +225,6 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
     page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 1 }) }),
   ).toBeVisible();
   await expect(wikiEditor).toBeVisible();
-  // The page opens to read: its own Edit action puts the text in edit mode, as a person does.
   await page.getByRole("button", { name: t("wiki", "page.edit") }).click();
   await expect(wikiEditor).toHaveAttribute("contenteditable", "true");
   await wikiEditor.click();
@@ -244,12 +235,10 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
   await page.keyboard.type("strong");
   await expect(page).toHaveURL(new RegExp(`${wsHome}/wiki/${wikiSlug}\\?mode=edit$`));
   await expect(shortcutsDialog).toBeHidden();
-  // Mod+B in the editor made the text bold; the column beside the sheet stayed where it was.
   await expect(page.getByRole("complementary", { name: t("shell", "sidebar.label") })).toBeVisible();
   await expect(wikiEditor).toContainText("gh?");
   await expect(wikiEditor.locator("strong")).toContainText("strong");
 
-  // 5. Typing g, h, ? and pressing Mod+B inside the real chat composer must stay 100% untouched.
   await page.goto(`${wsHome}/channel/${generalId}`);
   const composer = page.getByRole("textbox", {
     name: t("chat", "composer.hintChannel", { channel: "general" }),
@@ -264,7 +253,6 @@ test("global chords, ? shortcuts dialog contrast, fuzzy accent-folded Mod+K, and
   await expect(page.getByRole("region", { name: t("shell", "channels.title") })).toBeVisible();
   await expect(composer).toHaveValue(/gh\? \*\*/);
 
-  // 6. Typing g, h, ? and pressing Mod+B inside the real Base CodeMirror formula editor stays untouched.
   await page.goto(`${wsHome}/bases/${baseId}`);
   await page.getByRole("button", { name: t("files", "property.new") }).click();
   const propertyDialog = page.getByRole("dialog", { name: t("files", "property.new") });

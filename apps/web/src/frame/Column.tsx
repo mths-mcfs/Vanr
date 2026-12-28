@@ -1,7 +1,3 @@
-// The context column: only what belongs to the open place. Its name as the head, sometimes a "+" that
-// makes the place's main thing, and the place's own list in quiet groups. Nothing here repeats the rail
-// or another place: a count lives on the rail alone, and an unread conversation is a dot, not a number.
-// The Principal Agent's conversations and the channels come from the chat area (its sidebar slots).
 import "../styles/projects.css";
 import { useApiQuery } from "@vanr/client/react";
 import type { Agent, Project, Sector, WorkingRun, WorkspaceSummary } from "@vanr/contract";
@@ -38,17 +34,14 @@ import {
 export type ColumnProps = {
   workspace: WorkspaceSummary;
   principal: Agent | undefined;
-  /** The runs going on now that the person may see. */
   runs: readonly WorkingRun[];
   openRunPanel: (runId: string) => void;
-  /** The run the floating panel shows, and the panel's id. */
   openRun: string | undefined;
   panelId: string;
 };
 
 export function Column(props: ColumnProps) {
   const routeId = useCurrentRouteId();
-  // The inbox is in no place: the column stays on the Principal Agent's.
   const place: PlaceId = placeOf(routeId)?.id ?? "scout";
   const workspaceId = props.workspace.id;
   return (
@@ -75,7 +68,6 @@ function Head({ children, action }: { children: ReactNode; action?: ReactNode })
   );
 }
 
-/** A group of the column: a quiet label over its items, read as a region of that name. */
 function Group({ label, className, children }: { label?: string; className?: string; children: ReactNode }) {
   const id = useId();
   return (
@@ -97,7 +89,6 @@ function Items({ children }: { children: ReactNode }) {
   return <ul className="col__items">{children}</ul>;
 }
 
-/** An item that leads to a route of the workspace that takes no other parameter. */
 function Item({
   route,
   workspaceId,
@@ -129,7 +120,6 @@ function Item({
 // One promise per slot for the life of the page, so `use` sees a stable value.
 const slots = new Map<SidebarSlot, Promise<ComponentType | undefined>>();
 
-/** A list an area fills in the sidebar; until it has built one, an optional quiet note. */
 function AreaSlot({ slot, reserved }: { slot: SidebarSlot; reserved?: string }) {
   let pending = slots.get(slot);
   if (pending === undefined) {
@@ -232,8 +222,6 @@ function DecisionsColumn({ workspaceId, routeId }: { workspaceId: string; routeI
 
 function SectorsColumn({ workspaceId }: { workspaceId: string }) {
   const t = useMessages("shell");
-  // The same list the processes, routines and debates ask for, so one request serves them and this.
-  // Failing, it leaves the column quiet: the screen beside it says so and offers the retry.
   const sectors = useApiQuery("listSectors", { workspaceId, query: { archived: "1" } });
   const live = (sectors.data ?? [])
     .filter((sector) => !isArchived(sector))
@@ -529,7 +517,6 @@ function SettingsColumn({
   const open = useCurrentParam("section");
   const workspaceId = workspace.id;
   const section = (name: string) => routeId === "settings" && open === name;
-  // The agent's own pages and the runners' are inside their sections.
   const inside: Partial<Record<string, readonly RouteId[]>> = {
     agent: ["agent", "agentMemory"],
     runners: ["runner"],

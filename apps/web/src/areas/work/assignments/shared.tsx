@@ -1,7 +1,3 @@
-// What the assignment screens and cards share: the server's limits, where an assignment lives (its sector or
-// channel) and the tone its tile wears, how its state reads, who acted on its trail, and the queries a change
-// on an assignment makes stale.
-
 import { useQueryClient } from "@tanstack/react-query";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Assignment, AssignmentActorRef, AssignmentPlanItem, Channel, Sector } from "@vanr/contract";
@@ -18,13 +14,6 @@ export const REVIEW_NOTE_MAX = 4_000;
 export const isClosedAssignment = (assignment: Pick<Assignment, "status">) =>
   assignment.status === "done" || assignment.status === "canceled";
 
-/**
- * How much of an assignment is open, and how much of it waits on this person, counted from its pending
- * items as the server's "waiting on you" counts them: requests to take part for who manages it (the owner or an
- * admin, who answers them, taking part or not); everything else only for who may act; never a provisional
- * decision. The server's list also counts a pause on the cost ceiling or a stuck step, which have no count here:
- * the list groups by the server's answer, the page by these counts.
- */
 export function pendingOf(assignment: Pick<Assignment, "pending" | "actionable" | "manageable">) {
   const p = assignment.pending;
   const open = Object.values(p).reduce((sum, count) => sum + count, 0);
@@ -34,20 +23,17 @@ export function pendingOf(assignment: Pick<Assignment, "pending" | "actionable" 
   return { open, waiting };
 }
 
-/** A sector always wears the same tone: picked from its id, as on every other screen. */
 export function sectorTone(sectorId: string): SectorTone {
   let hash = 0;
   for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
   return SECTOR_TONES[hash % SECTOR_TONES.length] ?? "ink";
 }
 
-/** Where an assignment lives: a sector, a channel of the whole workspace, or a channel the person can't open. */
 export type Place =
   | { kind: "sector"; name: string; tone: SectorTone }
   | { kind: "channel"; name: string }
   | { kind: "hidden" };
 
-/** The place of an assignment's channel: its sector when the channel belongs to one, else the channel. */
 export function placeOf(
   channel: Pick<Channel, "name" | "sectorId"> | undefined,
   sectors: readonly Pick<Sector, "id" | "name">[],
@@ -59,7 +45,6 @@ export function placeOf(
     : { kind: "sector", name: sector.name, tone: sectorTone(sector.id) };
 }
 
-/** Where an assignment lives, in words, and the tone of its tile (ink outside any sector). */
 export type Where = { label: string; tone: SectorTone };
 
 export function useWhere(workspaceId: string): (channelId: string) => Where {
@@ -80,7 +65,6 @@ export function useWhere(workspaceId: string): (channelId: string) => Where {
   }, [channels.data, sectors.data, t]);
 }
 
-/** An assignment's own state, in words: not started, working, paused, done... */
 export function useStatus(): (assignment: Pick<Assignment, "status">) => string {
   const t = useMessages("work");
   return (assignment) => t(`asg.status.${assignment.status}`);
@@ -88,11 +72,6 @@ export function useStatus(): (assignment: Pick<Assignment, "status">) => string 
 
 const WAIT_KINDS = ["decisions", "submissions", "reviews", "commands", "joinRequests"] as const;
 
-/**
- * What waits on this person in an assignment the server lists as waiting on them: the kind with a count first
- * ("1 decision and 2 more"), or why it stopped (a cost limit, a stuck step), which has no count. The counts follow
- * pendingOf: the joining requests for who manages it, the rest for who may act.
- */
 export function useWaitsOn(): (
   assignment: Pick<Assignment, "pending" | "actionable" | "manageable" | "waitReason">,
 ) => string {
@@ -116,7 +95,6 @@ export function useWaitsOn(): (
   };
 }
 
-/** A step's state as the value of its row: the verifier's verdict once it gave one, else its status. */
 export function useStepValue(): (item: AssignmentPlanItem) => { value: string; valueTone: RowValueTone } {
   const t = useMessages("work");
   return (item) => {
@@ -127,7 +105,6 @@ export function useStepValue(): (item: AssignmentPlanItem) => { value: string; v
   };
 }
 
-/** Everything a change on one assignment can make stale: its own reads and the lists it shows in. */
 export function assignmentKeys(workspaceId: string, assignmentId: string): KeyPrefix[] {
   const own = { workspaceId, assignmentId };
   return [
@@ -145,7 +122,6 @@ export function assignmentKeys(workspaceId: string, assignmentId: string): KeyPr
   ];
 }
 
-/** Who acted on an assignment: a person or the agent by name, the checker or the product itself. */
 export function useActorName(actors: Actors): (actor: AssignmentActorRef) => string {
   const t = useMessages("work");
   return (actor) => {
@@ -155,7 +131,6 @@ export function useActorName(actors: Actors): (actor: AssignmentActorRef) => str
   };
 }
 
-/** Loads the assignment's reads again: after a 409, someone else changed it first. */
 export function useAssignmentRefresh(workspaceId: string, assignmentId: string): () => void {
   const queries = useQueryClient();
   const client = useVanrClient();

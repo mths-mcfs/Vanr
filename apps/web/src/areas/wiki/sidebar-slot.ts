@@ -1,5 +1,4 @@
-// Lightweight sidebar entry for the Knowledge column. Kept separate from `areas/wiki/module.ts`
-// so Drive, Bases and Search never pull the wiki editor bundle (Milkdown/ProseMirror/Yjs/Hocuspocus).
+// Lightweight Knowledge column entry kept separate from module.ts to avoid bundling the editor.
 import "../../styles/wiki.css";
 
 export { WikiSidebar } from "./index/WikiSidebar.tsx";

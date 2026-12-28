@@ -1,4 +1,3 @@
-// Unit tests for the bounded pure-TypeScript client-side cross-Base BI analytics engine.
 import { describe, expect, test } from "bun:test";
 import type { BasePropDef, BaseRow } from "@vanr/contract";
 import {
@@ -100,7 +99,7 @@ describe("bi-engine", () => {
         rightKey: rightKeyOf("c_name"),
       },
     });
-    expect(inner.rows).toHaveLength(3); // Gamma dropped on inner join
+    expect(inner.rows).toHaveLength(3);
     expect(inner.rows.map((r) => r[leftKeyOf("p_id")])).toEqual(["ORD-1", "ORD-2", "ORD-3"]);
     expect(inner.rows.map((r) => r[rightKeyOf("c_region")])).toEqual(["South", "South", "North"]);
 
@@ -151,7 +150,6 @@ describe("bi-engine", () => {
       "Max",
     ]);
     expect(result.rows).toHaveLength(2);
-    // Unmatched Gamma (null region, Total 400) sorts first on desc Total, then South (Acme 100+250=350)
     expect(result.rows[0]?.[rightKeyOf("c_region")]).toBeNull();
     expect(result.rows[0]?.["agg:1:sum:left:p_amt"]).toBe(400);
     expect(result.rows[1]?.[rightKeyOf("c_region")]).toBe("South");
@@ -209,7 +207,6 @@ describe("bi-engine", () => {
     expect(csv).toContain("99.5");
 
     const xlsx = biResultToXlsx(res, "Orders BI");
-    // Valid PKZIP local header + end-of-central-directory signature
     expect(xlsx[0]).toBe(0x50);
     expect(xlsx[1]).toBe(0x4b);
     expect(xlsx[2]).toBe(0x03);
@@ -264,12 +261,9 @@ describe("bi-engine", () => {
       truncated: false,
     };
 
-    // Default join pair prefers the relation -> target table title pair.
     const defaultKeys = pickDefaultJoinKeys(tasks, projects, "", "");
     expect(defaultKeys).toEqual({ leftKey: leftKeyOf("t_proj"), rightKey: rightKeyOf("pr_name") });
 
-    // Joining Tasks.Project -> Projects.Name matches strictly by row ID (2 rows, NOT 4 cross-joined rows)
-    // while keeping "Alpha" as the displayed/exported value.
     const joined = runBiQuery({
       primary: tasks,
       join: {
@@ -306,7 +300,6 @@ describe("bi-engine", () => {
       truncated: false,
     };
 
-    // Text column uses string comparison: "00123" != "123"
     const eq123 = runBiQuery({
       primary: codesDataset,
       filters: [{ column: leftKeyOf("p_code"), op: "=", value: "123" }],
@@ -319,7 +312,6 @@ describe("bi-engine", () => {
     });
     expect(eq00123.rows.map((r) => r[leftKeyOf("p_code")])).toEqual(["00123"]);
 
-    // Numeric column stays numeric: 20 is NOT >= 100 (unlike lexicographic "20" >= "100")
     const numGte100 = runBiQuery({
       primary: codesDataset,
       filters: [{ column: leftKeyOf("p_amt"), op: ">=", value: "100" }],
@@ -344,12 +336,10 @@ describe("bi-engine", () => {
         { id: "b_sku", name: "sku", type: "text" as const },
       ],
     };
-    // Fresh pair matches SKU <-> sku together
     expect(pickDefaultJoinKeys(left, right, "", "")).toEqual({
       leftKey: leftKeyOf("a_sku"),
       rightKey: rightKeyOf("b_sku"),
     });
-    // Existing valid left key matches its counterpart on the right
     expect(pickDefaultJoinKeys(left, right, leftKeyOf("a_sku"), rightKeyOf("stale"))).toEqual({
       leftKey: leftKeyOf("a_sku"),
       rightKey: rightKeyOf("b_sku"),
@@ -369,7 +359,6 @@ describe("bi-engine", () => {
   });
 
   test("evaluates filters before BI_MAX_JOIN_OUTPUT so filtered rows beyond 20,000 unfiltered pairs are never dropped", () => {
-    // 250 primary rows × 100 secondary rows all sharing join key "shared" (25,000 unfiltered pairs > 20,000 cap).
     const primary: BiDataset = {
       baseId: "base_p",
       tableId: "tbl_p",
@@ -403,7 +392,6 @@ describe("bi-engine", () => {
       truncated: false,
     };
 
-    // Filtering for the 250th primary row returns all 100 matching joined rows (both INNER and LEFT join)
     for (const joinType of ["inner", "left"] as const) {
       const filteredLast = runBiQuery({
         primary,
@@ -421,7 +409,6 @@ describe("bi-engine", () => {
       expect(filteredLast.rows.every((r) => r[leftKeyOf("p_id")] === "ROW-250")).toBe(true);
     }
 
-    // LEFT JOIN with a right-side filter matching only the 100th secondary row returns all 250 qualifying rows
     const leftRightFiltered = runBiQuery({
       primary,
       join: {
@@ -436,7 +423,6 @@ describe("bi-engine", () => {
     expect(leftRightFiltered.joinTruncated).toBe(false);
     expect(leftRightFiltered.truncated).toBe(false);
 
-    // Unfiltered 250 × 100 = 25,000 qualifying rows still stops at BI_MAX_JOIN_OUTPUT (20,000) with truncation flagged
     const unfiltered = runBiQuery({
       primary,
       join: {

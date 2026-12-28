@@ -1,8 +1,3 @@
-// The Connectors section against the real server. A member is kept out of it. An owner adds an MCP
-// server of the workspace's own (a double on a local port with one tool that only reads and one that
-// moves money), reviews the access the server suggests for each tool, changes one, and saves. After a
-// reload the server still lists the decisions. And an outside agent with a member's token reads through the
-// product's own MCP server only what that member reads.
 import { expect, test } from "./fixtures.ts";
 import { type McpDouble, startMcpDouble } from "./mcp-double.ts";
 

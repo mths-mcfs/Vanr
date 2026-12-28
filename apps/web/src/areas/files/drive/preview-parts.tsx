@@ -1,6 +1,3 @@
-// The content of a file version as the preview shows it: written content drawn from its data, and an
-// uploaded file by the type its bytes have (image, PDF, audio, video), a converted preview, its plain
-// text, the text read from each page, or just its type and size.
 import { type ArgsOf, isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { FileContent, FileDetail } from "@vanr/contract";
@@ -58,7 +55,6 @@ export function useBlobUrl(
   return { url, failed, retry: () => setAttempt((n) => n + 1) };
 }
 
-/** The text read from each page; the page the search cited is marked and scrolled into view. */
 function ExtractedText({
   workspaceId,
   detail,

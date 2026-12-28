@@ -1,6 +1,3 @@
-// Who reads a page, its comments and its proposals, as a person uses them: restricting a page to some
-// people, replying to and resolving a comment, accepting an agent's proposed change, and where a
-// picked passage anchors in the published text.
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { anchorAt } from "@vanr/engine/wiki/anchor";
@@ -11,11 +8,9 @@ import { anchorFor, inPublished } from "./Annotations.tsx";
 
 const WIKI = "/workspace/workspace_birchwood/wiki";
 const PAGE = `${WIKI}/press-checklist`;
-/** The page with its drawer open on its comments and proposals. */
 const NOTES = `${PAGE}?about=notes`;
 const side = () => screen.findByRole("dialog", { name: "Comments and proposals" });
 
-/** A server whose checklist has open comment threads, by Jonas then Íris. */
 function withThreads(count: number) {
   const server = newServer();
   const checklist = server.wiki.pages[0];
@@ -118,7 +113,6 @@ describe("access, comments and proposals", () => {
     );
     await waitFor(() => expect(text?.getAttribute("contenteditable")).toBe("false"));
     expect(within(dialog).getByRole("button", { name: "Cancel" }).hasAttribute("disabled")).toBe(true);
-    // What it sends can't change under it either.
     expect(
       within(dialog).getByRole("checkbox", { name: "Jonas Lind" }).hasAttribute("disabled") &&
         within(dialog)
@@ -155,7 +149,6 @@ describe("access, comments and proposals", () => {
     await app.user.click(within(dialog).getByRole("button", { name: "Save" }));
     held.release();
     await waitFor(() => expect(calls().includes("setWikiPageAccess")).toBe(true));
-    // Both tags reached the page, before who reads it changed.
     expect(calls().lastIndexOf("updateWikiPageMeta") < calls().indexOf("setWikiPageAccess")).toBe(true);
     const ink = app.server.wiki.pages.find((each) => each.title === "Ink suppliers");
     expect(ink?.tags.includes("a") === true && ink.tags.includes("b")).toBe(true);
@@ -172,7 +165,6 @@ describe("access, comments and proposals", () => {
       wikiSocket: FakeCollabSocket as unknown as new (url: string) => WebSocket,
     });
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published (v1)"));
-    // The refetch fails without saying "not found", so the cached page stays on screen to read.
     app.server.force("getWikiPage", { kind: "error", status: 500, code: "internal" }, 50);
     await act(async () => FakeCollabSocket.instances[0]?.serverClose(4403, "access-revoked"));
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Read only"));
@@ -207,7 +199,6 @@ describe("access, comments and proposals", () => {
     const server = newServer();
     const checklist = server.wiki.pages[0];
     const last = checklist?.versions.at(-1);
-    // Someone published a new text of that sentence before the review.
     if (last !== undefined) last.body = last.body.replace("Cover the press.", "Cover the stove.");
     const app = await renderApp({ path: NOTES, signedInAs: "usr_ana", server });
     const panel = await side();
@@ -217,7 +208,6 @@ describe("access, comments and proposals", () => {
       await screen.findByText("A change no longer applies to the page, so it was not saved."),
     ).toBeDefined();
     expect(await within(panel).findByText("No longer applies")).toBeDefined();
-    // Nothing is left to review: the heading says so, not "0 proposals".
     expect(within(panel).getByRole("region", { name: "No proposals left to review" })).toBeDefined();
     expect(screen.queryByText(/^Saved as version/) === null).toBe(true);
     expect(checklist?.versions.length).toBe(2);
@@ -246,7 +236,6 @@ describe("access, comments and proposals", () => {
     const proposals = await within(panel).findByRole("region", { name: "1 proposal to review" });
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Published (v2)"));
     expect(within(proposals).getByRole("button", { name: "Accept" })).toBeDefined();
-    // The server reopens the page read only for this person, before the page itself says so.
     FakeCollabSocket.nextScope = "readonly";
     await act(async () => FakeCollabSocket.instances[0]?.serverClose(4409, "reconnect-read-only"));
     await waitFor(() =>
@@ -458,7 +447,6 @@ describe("access, comments and proposals", () => {
       "Keep this unsent reply.",
     );
 
-    // Parent thread is deleted remotely and announced over Hocuspocus.
     const checklist = server.wiki.pages[0];
     if (checklist !== undefined) checklist.comments = [];
     await act(async () =>
@@ -537,7 +525,6 @@ describe("access, comments and proposals", () => {
 
   test("a passage written since the last publish is not taken for the same words elsewhere", () => {
     const body = "The oven is hot.";
-    // "oven" picked in a new sentence of the draft: the published text has the word, not this passage.
     expect(inPublished(body, { quote: "oven", before: "The oven is hot.\n\nClean the ", after: "." })).toBe(
       false,
     );
@@ -545,10 +532,8 @@ describe("access, comments and proposals", () => {
   });
 
   test("nor for the same words at the very end or start of the published text", () => {
-    // Published "Clean the oven"; the draft adds "Clean the oven again on Friday." and "oven" is picked there.
     const end = { quote: "oven", before: "Clean the oven\n\nClean the ", after: " again on Friday." };
     expect(inPublished("Clean the oven", end)).toBe(false);
-    // Published "Oven." then "More."; the draft adds "Check Oven." and "Oven" is picked there.
     const start = { quote: "Oven", before: "Oven.\n\nMore.\n\nCheck ", after: "." };
     expect(inPublished("Oven.\n\nMore.", start)).toBe(false);
   });
@@ -611,12 +596,10 @@ describe("access, comments and proposals", () => {
     const editor = await screen.findByRole("textbox", { name: "Text of Press checklist" });
     await waitFor(() => expect(editor.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
 
-    // Only the 2nd occurrence ("Inspect the valve on the right.") is highlighted; ambiguous anchor has none.
     const mark = editor.querySelector<HTMLElement>('[data-annotation-id="ann_valve_2"]');
     expect(mark?.textContent).toBe("valve");
     expect(mark?.closest("p")?.textContent).toContain("Inspect the valve on the right.");
 
-    // Clicking the inline highlight opens ?about=notes and selects/focuses the matching thread.
     fireEvent.click(mark as HTMLElement);
     await waitFor(() => expect(app.address()).toBe(NOTES));
     const panel = await side();
@@ -625,13 +608,11 @@ describe("access, comments and proposals", () => {
       expect(thread?.getAttribute("data-selected")).toBe("true");
       expect(document.activeElement).toBe(thread);
     });
-    // Both threads stay listed in the panel (including the ambiguous one without an inline highlight).
     expect(within(panel).getByText("Uncertain anchor stays in panel only.")).toBeDefined();
     expect(editor.querySelector('[data-annotation-id="ann_valve_2"]')?.getAttribute("data-active")).toBe(
       "true",
     );
 
-    // Clicking the quote button in the panel scrolls the inline highlight into view.
     const scrolled: string[] = [];
     const originalScroll = HTMLElement.prototype.scrollIntoView;
     HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
@@ -642,7 +623,6 @@ describe("access, comments and proposals", () => {
       await app.user.click(within(thread).getByRole("button", { name: "valve" }));
       expect(scrolled).toContain("ann_valve_2");
 
-      // Resolving the comment removes the inline highlight while keeping the thread in the panel.
       await app.user.click(within(thread).getByRole("button", { name: "Resolve" }));
       await waitFor(() => expect(editor.querySelectorAll(".wiki-comment-mark")).toHaveLength(0));
       expect(within(panel).getByText("Double-check the right valve.")).toBeDefined();

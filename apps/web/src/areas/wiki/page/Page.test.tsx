@@ -1,7 +1,3 @@
-// A wiki page as a person uses it, without the live document (the fake server has none, so the page
-// shows its published text): reading and editing, the bar and the page's drawer, renaming in place,
-// properties, the version history and a restore, pin, lock and the trash by who may, and the missing
-// and failed states.
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import * as Y from "yjs";
@@ -10,7 +6,6 @@ import { FakeCollabSocket, seedBlocks } from "../../../../test/live-socket.ts";
 
 const WIKI = "/workspace/workspace_birchwood/wiki";
 const PAGE = `${WIKI}/press-checklist`;
-/** The page being edited, and the drawer's views by their address. */
 const EDIT = `${PAGE}?mode=edit`;
 const PROPS = `${PAGE}?about=properties`;
 const LINKS = `${PAGE}?about=links`;
@@ -82,14 +77,12 @@ describe("a wiki page", () => {
       ).toBe(true),
     );
     await waitFor(() => expect(app.server.wiki.pages[0]?.versions.at(-1)?.version).toBe(3));
-    // The editor's name follows the new title.
     expect(await screen.findByRole("textbox", { name: "Text of Morning press checklist" })).toBeDefined();
   });
 
   test("a tag added on the page is saved, once more on the fresh version when someone saved in between", async () => {
     const app = await renderApp({ path: PROPS, signedInAs: "usr_ana" });
     await tagsField();
-    // Jonas saved a tag of his own meanwhile: the retry adds "ink" to his list, never drops his tag.
     const page = app.server.wiki.pages[0];
     if (page !== undefined) {
       page.tags = [...page.tags, "safety"];
@@ -450,7 +443,6 @@ describe("a wiki page", () => {
   test("the outline's second heading of the same name scrolls to the second one", async () => {
     const server = newServer();
     const last = server.wiki.pages[0]?.versions.at(-1);
-    // "notes" in another case is the same heading to the editor: the count matches it the same way.
     if (last !== undefined) last.body = "## Notes\n\nFirst.\n\n## notes\n\nSecond.";
     const hit: number[] = [];
     const original = HTMLElement.prototype.scrollIntoView;
@@ -537,12 +529,10 @@ describe("a wiki page", () => {
     const app = await renderApp({ path: EDIT, signedInAs: "usr_ana" });
     await title();
 
-    // Add icon and verify persistence.
     await app.user.click(screen.getByRole("button", { name: "Add icon" }));
     await app.user.click(await screen.findByRole("button", { name: "📘" }));
     await waitFor(() => expect(app.server.wiki.pages[0]?.icon).toBe("📘"));
 
-    // Add preset cover, then remove it.
     await app.user.click(screen.getByRole("button", { name: "Add cover" }));
     await app.user.click(await screen.findByRole("button", { name: "Ocean gradient" }));
     await waitFor(() => expect(app.server.wiki.pages[0]?.cover).toEqual({ kind: "preset", value: "ocean" }));
@@ -550,18 +540,15 @@ describe("a wiki page", () => {
     await app.user.click(screen.getByRole("button", { name: "Remove cover" }));
     await waitFor(() => expect(app.server.wiki.pages[0]?.cover).toBeNull());
 
-    // Toggle wide width and confirm localStorage persistence.
     await app.user.click(screen.getByRole("button", { name: "Wide page" }));
     expect(window.localStorage.getItem("vanr.wiki.pageWidth")).toBe("wide");
     expect(document.querySelector(".wiki-page__column")?.classList.contains("vr-screen--wide")).toBe(true);
 
-    // Toggle favorite star.
     await app.user.click(screen.getByRole("button", { name: "Add to favorites" }));
     await waitFor(() => expect(app.server.wiki.pages[0]?.favoritedBy).toEqual(["usr_ana"]));
     await app.user.click(await screen.findByRole("button", { name: "Remove from favorites" }));
     await waitFor(() => expect(app.server.wiki.pages[0]?.favoritedBy).toEqual([]));
 
-    // Toggle "Save as template" in the actions menu.
     await app.user.click(within(await actions(app)).getByRole("menuitem", { name: "Save as template" }));
     await waitFor(() => expect(app.server.wiki.pages[0]?.isTemplate).toBe(true));
     expect(within(await actions(app)).getByRole("menuitem", { name: "Remove from templates" })).toBeDefined();
@@ -588,7 +575,6 @@ describe("a wiki page", () => {
     expect(img?.getAttribute("src")).toContain("/blob?format=inline");
     app.unmount();
 
-    // Private page: picking a file must warn first and wait for confirmation before uploading.
     const privateServer = newServer();
     const salaries = await renderApp({
       path: `${WIKI}/salaries?mode=edit`,
@@ -632,8 +618,6 @@ describe("a wiki page", () => {
     );
     await waitFor(() => expect(editor.querySelector('img[src*="/blob?format=inline"]')).not.toBeNull());
 
-    // Simulate a 4409 lock from the collab server AND immediately trigger paste/input in the SAME
-    // synchronous turn before React flushes setReadOnly(true) (A4): zero API calls.
     const callsBeforeLock = server.calls.filter((call) => call.method === "uploadFile").length;
     await act(async () => {
       FakeCollabSocket.instances.at(-1)?.serverClose(4409, "reconnect-read-only");
@@ -648,7 +632,6 @@ describe("a wiki page", () => {
     expect(server.calls.filter((call) => call.method === "uploadFile")).toHaveLength(callsBeforeLock);
     app.unmount();
 
-    // A1: cached page says channel, but server changed page access to private before upload triggers.
     FakeCollabSocket.instances = [];
     const staleServer = newServer();
     const stalePage = staleServer.wiki.pages[0];
@@ -657,7 +640,6 @@ describe("a wiki page", () => {
     await title();
     const staleEditor = await screen.findByRole("textbox", { name: "Text of Press checklist" });
     await waitFor(() => expect(staleEditor.getAttribute("contenteditable")).toBe("true"));
-    // Mutate server-side access to private without triggering client refetch yet.
     if (stalePage !== undefined) {
       stalePage.access = { kind: "private", userIds: ["usr_ana"], agentIds: [] };
     }
@@ -671,7 +653,6 @@ describe("a wiki page", () => {
     expect(staleServer.calls.some((call) => call.method === "uploadFile")).toBe(false);
     staleApp.unmount();
 
-    // Private page: upload must show ConfirmDialog before any uploadFile API call.
     FakeCollabSocket.instances = [];
     const privateServer = newServer();
     const salaries = await renderApp({
@@ -791,11 +772,9 @@ describe("a wiki page", () => {
     );
     const app = await renderApp({ path: `${WIKI}/blank-page?mode=edit`, signedInAs: "usr_ana", server });
     const strip = await screen.findByRole("region", { name: "Start with a template" });
-    // Applying a restricted template onto a workspace-wide page shows a clear audience error.
     await app.user.click(within(strip).getByRole("button", { name: "Secret template" }));
     expect(await screen.findByText("This page reaches more people than the template allows.")).toBeDefined();
 
-    // Applying a workspace-wide template fills body and icon via applyWikiTemplate.
     await app.user.click(within(strip).getByRole("button", { name: "Weekly sync" }));
     await waitFor(() =>
       expect(server.wiki.pages.find((each) => each.slug === "blank-page")?.versions.at(-1)?.body).toBe(
@@ -805,7 +784,6 @@ describe("a wiki page", () => {
     expect(server.wiki.pages.find((each) => each.slug === "blank-page")?.icon).toBe("🗓️");
     app.unmount();
 
-    // Built-in starter populates the live Milkdown editor directly.
     FakeCollabSocket.instances = [];
     FakeCollabSocket.nextScope = "read-write";
     FakeCollabSocket.failHandshake = false;
@@ -903,7 +881,6 @@ describe("a wiki page", () => {
         const origSend = sock.send.bind(sock);
         sock.send = (data: Uint8Array | ArrayBuffer) => {
           const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-          // Inspect Hocuspocus Sync (0) + Update (2) packets; none should carry starter content.
           const text = new TextDecoder().decode(bytes);
           if (text.includes("Agenda")) sentSyncUpdates.push(bytes);
           origSend(data);
@@ -996,7 +973,6 @@ describe("a wiki page", () => {
         app.unmount();
       }
 
-      // Readonly live session discards pending starter silently with no content warning.
       FakeCollabSocket.instances = [];
       FakeCollabSocket.nextScope = "readonly";
       FakeCollabSocket.failHandshake = false;
@@ -1140,7 +1116,6 @@ describe("a wiki page", () => {
     expect(within(await actions(docApp)).getByRole("menuitem", { name: "Save as template" })).toBeDefined();
     docApp.unmount();
 
-    // Header "Make official" shortcut is offered to governors when clean, and hidden from non-governors.
     const govApp = await renderApp({ path: `${WIKI}/press-checklist`, signedInAs: "usr_ana", server });
     await heading();
     expect(screen.getByRole("button", { name: "Make official" })).toBeDefined();
@@ -1166,7 +1141,6 @@ describe("a wiki page", () => {
     expect(server.calls.some((call) => call.method === "uploadFile")).toBe(false);
     expect(salaries?.cover).toEqual({ kind: "preset", value: "sage" });
 
-    // Spoofed image/jpeg that Drive detects as image/heic must be rejected before patching cover.
     const origFetch = server.fetch.bind(server);
     server.fetch = (jar) => {
       const fetch = origFetch(jar);
@@ -1256,11 +1230,9 @@ describe("a wiki page", () => {
     const heldRefetch = server.hold("getWikiPage");
     const strip = await screen.findByRole("region", { name: "Start with a template" });
     await app.user.click(within(strip).getByRole("button", { name: "Weekly race" }));
-    // Rename is in flight; applyWikiTemplate must not fire prematurely with stale parentVersion 1.
     expect(server.calls.some((call) => call.method === "renameWikiPage")).toBe(true);
     expect(server.calls.some((call) => call.method === "applyWikiTemplate")).toBe(false);
 
-    // Release rename while getWikiPage refetch stays delayed (React state still holds version 1).
     heldRename.release();
     await waitFor(() =>
       expect(
@@ -1275,7 +1247,6 @@ describe("a wiki page", () => {
   });
 
   test("agentEdits menu item is hidden when not editable and loosening to direct requires confirmation", async () => {
-    // Plain member (Íris) on Ana's page: agentEditsEditable is false, so the menu item is hidden.
     const irisApp = await renderApp({ path: PAGE, signedInAs: "usr_iris" });
     await heading();
     const irisMenu = await actions(irisApp);
@@ -1287,7 +1258,6 @@ describe("a wiki page", () => {
     );
     irisApp.unmount();
 
-    // Admin (Ana): tightening direct -> propose runs directly with no confirmation dialog.
     const app = await renderApp({ path: PAGE, signedInAs: "usr_ana" });
     await heading();
     const menu = await actions(app);
@@ -1296,7 +1266,6 @@ describe("a wiki page", () => {
     await waitFor(() => expect(app.server.wiki.pages[0]?.agentEdits).toBe("propose"));
     const metaCallsAfterTighten = app.server.calls.filter((c) => c.method === "updateWikiPageMeta").length;
 
-    // Loosening propose -> direct opens ConfirmDialog; cancelling sends no PATCH.
     const menu2 = await actions(app);
     await app.user.click(within(menu2).getByRole("menuitem", { name: "Let agents edit directly" }));
     const dialog = await screen.findByRole("alertdialog", {
@@ -1309,7 +1278,6 @@ describe("a wiki page", () => {
       metaCallsAfterTighten,
     );
 
-    // Confirming sends the PATCH and switches agentEdits back to direct.
     const menu3 = await actions(app);
     await app.user.click(within(menu3).getByRole("menuitem", { name: "Let agents edit directly" }));
     const confirmDialog = await screen.findByRole("alertdialog", {
@@ -1480,7 +1448,6 @@ describe("a wiki page", () => {
       ).toBe(true),
     );
     expect(screen.queryByRole("alertdialog") === null).toBe(true);
-    // Menu item is available again after returning to draft, without auto-reopening the old dialog.
     expect(
       within(await actions(app)).getByRole("menuitem", { name: "Let agents edit directly" }),
     ).toBeDefined();
@@ -1546,7 +1513,6 @@ describe("a wiki page", () => {
       const editorEl = screen.getByRole("textbox", { name: "Text of Secret parent" });
       await waitFor(() => expect(editorEl.textContent).toContain("[[Child Spe"));
 
-      // Focus the editor and move the caret to the end of `[[Child Spe`, then finish typing `c`.
       editorEl.focus();
       const textNode = editorEl.querySelector("p")?.firstChild;
       if (textNode) {
@@ -1634,7 +1600,6 @@ describe("a wiki page", () => {
         };
       }
 
-      // Fire 4409 and click the still-mounted option in the EXACT same synchronous tick before React re-renders.
       act(() => {
         ws?.serverClose(4409, "page_locked");
         fireEvent.mouseDown(option);
@@ -1747,25 +1712,21 @@ describe("a wiki page", () => {
         expect(buttons.map((b) => b.textContent)).toEqual(["Overview", "Notes", "Notes"]);
         expect(buttons[0]?.getAttribute("aria-current")).toBe("location");
 
-        // Clicking the 2nd "Notes" scrolls to the 2nd Notes heading (index 2) and updates aria-current.
         await app.user.click(buttons[2] as HTMLElement);
         expect(hit).toEqual([2]);
         expect(buttons[2]?.getAttribute("aria-current")).toBe("location");
         expect(buttons[0]?.hasAttribute("aria-current")).toBe(false);
 
-        // Collapse and expand the TOC discreetly.
         await app.user.click(screen.getByRole("button", { name: "Hide table of contents" }));
         expect(screen.queryByRole("navigation", { name: "Table of contents" })).toBeNull();
         await app.user.click(screen.getByRole("button", { name: "Show table of contents" }));
         expect(screen.getByRole("navigation", { name: "Table of contents" })).toBeDefined();
 
-        // Opening any About drawer automatically hides PageToc so it never overlaps text or the panel.
         await app.user.click(within(await actions(app)).getByRole("menuitem", { name: "Version history" }));
         await screen.findByRole("dialog", { name: "History of Press checklist" });
         expect(screen.queryByRole("navigation", { name: "Table of contents" })).toBeNull();
         expect(document.querySelector(".wiki-toc")).toBeNull();
 
-        // Closing the About drawer brings PageToc back.
         await app.user.click(screen.getByRole("button", { name: "Close" }));
         expect(await screen.findByRole("navigation", { name: "Table of contents" })).toBeDefined();
       } finally {
@@ -1788,7 +1749,6 @@ describe("a wiki page", () => {
         restoreWide();
       }
 
-      // With >= 2 headings on a narrow viewport (e.g. 820x900), PageToc stays hidden.
       const restoreNarrow = withViewport(true);
       try {
         const server2 = newServer();

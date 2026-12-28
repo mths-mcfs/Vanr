@@ -1,6 +1,3 @@
-// One real Vanr server for the journeys: its own process, a free port, a fresh in-memory PGlite and a
-// temporary folder (mail files, signed-in states) that goes away with it. It serves the web build too,
-// as in production, so the browser, the API and the real-time socket share one origin.
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createWriteStream } from "node:fs";
@@ -14,14 +11,11 @@ const BOOT_MS = 60_000;
 const STOP_MS = 10_000;
 
 export interface RunningServer {
-  /** Where the browser opens the app, e.g. `http://127.0.0.1:41234`. */
   readonly url: string;
-  /** The server's working folder; mail lands in `.data/mail`. Removed on stop. */
   readonly dir: string;
   stop(): Promise<void>;
 }
 
-/** A port nothing listened on a moment ago. */
 async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const probe = createServer();
@@ -36,7 +30,6 @@ async function freePort(): Promise<number> {
   });
 }
 
-/** Resolves once the server logs `server.started`; rejects if it exits or takes too long. */
 function started(child: ChildProcess, onLine: (line: string) => void): Promise<void> {
   return new Promise((resolve, reject) => {
     let rest = "";
@@ -73,16 +66,10 @@ async function stopChild(child: ChildProcess): Promise<void> {
   clearTimeout(timer);
 }
 
-/** The child could not take its port: another process bound it after `freePort` let it go. */
 class PortTaken extends Error {}
 
 const BOOT_ATTEMPTS = 3;
 
-/**
- * Boots the server and waits until it answers. Its stdout and stderr go to `logPath`, which the
- * caller keeps with the run's artifacts. The port is free when picked but not held until the child
- * binds it, so a port taken in between is retried on a new one.
- */
 export async function startServer({
   webDist,
   logPath,
@@ -120,7 +107,6 @@ async function boot({
   const port = await freePort();
   const url = `http://127.0.0.1:${port}`;
   const child = spawn("bun", [SERVER_ENTRY], {
-    // The working folder is the temporary one: what the server writes next to itself lands there.
     cwd: dir,
     stdio: ["ignore", "pipe", "pipe"],
     env: {
@@ -129,7 +115,6 @@ async function boot({
       PORT: String(port),
       PUBLIC_URL: url,
       TRUSTED_ORIGINS: url,
-      // PGlite in memory and blobs in memory: nothing survives the process, nothing is shared.
       DATA_DIR: "memory",
       WEB_DIST: webDist,
       BETTER_AUTH_SECRET: randomBytes(24).toString("base64url"),

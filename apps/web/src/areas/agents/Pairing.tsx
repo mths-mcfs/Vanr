@@ -1,9 +1,3 @@
-// Connecting a machine (`/connect`): a short flow, one step per card. Without a code, the person reads
-// the command to run on the other machine and types the code it shows. With one (`/connect?code=…`,
-// the address the runner prints), they see the code large, check the other machine shows the same,
-// pick the workspace it joins (one where they may post) and its name, then pair it or decline; the
-// runner learns the answer on its own. A runner paired before keeps its workspace. A code that expired
-// is typed again.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import { can, type Runner } from "@vanr/contract";
@@ -23,7 +17,6 @@ export const CODE_MAX = 12;
 const CodeSearch = z.object({ code: z.string().optional() });
 const NO_CODE: z.infer<typeof CodeSearch> = {};
 
-/** A code as typed: no spaces around it, uppercase, at most 12 characters. */
 export const normalizeCode = (typed: string) => typed.trim().toUpperCase().slice(0, CODE_MAX);
 
 export function PairingScreen() {

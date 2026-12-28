@@ -1,6 +1,3 @@
-// Threads end to end, against the real server and its runtime with the fake model: a person opens a
-// thread on a message beside the channel, an agent answers inside it, the thread shows in the list
-// and on its own page, and the person who started it closes it.
 import { expect, test } from "./fixtures.ts";
 import { principalAgent } from "./helpers.ts";
 
@@ -39,8 +36,6 @@ test.describe("threads", () => {
     const field = panel.getByRole("textbox", { name: t("chat", "thread.hint") });
     await field.fill(`@${handle} what do you suggest?`);
     await field.press("Enter");
-    // The agent answers inside the thread, not in the channel.
-    // The posted answer, not the live text it streams as first.
     await expect(panel.getByRole("article").filter({ hasText: /Got the request/ })).toBeVisible({
       timeout: 30_000,
     });
@@ -59,7 +54,6 @@ test.describe("threads", () => {
       timeout: 30_000,
     });
 
-    // The list shows it; its page shows it whole, and whoever started it closes it there.
     await page.goto(`/workspace/${owner.workspace.id}/threads`);
     const list = page.getByRole("region", { name: t("chat", "threads.rows") });
     await list.getByRole("link", { name: /Which thread count for the linen run/ }).click();

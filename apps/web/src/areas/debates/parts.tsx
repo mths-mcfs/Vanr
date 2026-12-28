@@ -1,6 +1,3 @@
-// The pieces a debate wears wherever it shows: its tile (the tone of the first sector at the table), the
-// state and the round in words, a seat's face, a row of text that wraps, the way back from a sub-view and
-// the "more" menu.
 import type { Debate, DebateSpeaker } from "@vanr/contract";
 import { AgentSigil, Avatar, Button, Icon, Menu, MenuContent, MenuTrigger, Tile } from "@vanr/ui";
 import { ArrowLeft, Building2, MessagesSquare, MoreHorizontal } from "lucide-react";
@@ -10,13 +7,11 @@ import { useMessages } from "../../i18n/react.tsx";
 import type { ParamsOf, RouteId } from "../../routes.ts";
 import { type DebateState, type Directory, sectorsOf, sectorTone, stateOf, waitsOnMe } from "./shared.tsx";
 
-/** The debate's tile: the tone of the first sector at its table, ink when no sector sits at it. */
 export function DebateTile({ debate, size = "md" }: { debate: Debate; size?: "md" | "sm" }) {
   const first = sectorsOf(debate)[0];
   return <Tile tone={first === undefined ? "ink" : sectorTone(first)} icon={MessagesSquare} size={size} />;
 }
 
-/** The state in words, and whether it waits on the person (amber). */
 export function useStateOf(): (
   debate: Debate,
   me: string,
@@ -28,7 +23,6 @@ export function useStateOf(): (
   };
 }
 
-/** Where the debate is, in words: the sealed opening, a vote, or round N of the limit. */
 export function useRoundLabel(): (debate: Pick<Debate, "round" | "roundLimit">) => string {
   const t = useMessages("debates");
   return ({ round, roundLimit }) => {
@@ -38,7 +32,6 @@ export function useRoundLabel(): (debate: Pick<Debate, "round" | "roundLimit">) 
   };
 }
 
-/** How a concluded debate ended, as the list's value: its verdict, or that it was canceled. */
 export function useOutcomeOf(): (debate: Debate) => string {
   const t = useMessages("debates");
   return (debate) => {
@@ -50,7 +43,6 @@ export function useOutcomeOf(): (debate: Debate) => string {
   };
 }
 
-/** A seat's face: the sector's tile, the agent's sigil or the person's initials. Decorative. */
 export function SeatFace({ seat, directory }: { seat: DebateSpeaker; directory: Directory }) {
   if (seat.type === "sector") return <Tile tone={sectorTone(seat.id)} icon={Building2} size="sm" />;
   const name = directory.name(seat);
@@ -61,7 +53,6 @@ export function SeatFace({ seat, directory }: { seat: DebateSpeaker; directory: 
   );
 }
 
-/** A line of a group whose text wraps: a goal, a summary, a list of points. `label` is quiet, above it. */
 export function TextRow({
   label,
   tone,
@@ -81,7 +72,6 @@ export function TextRow({
   );
 }
 
-/** The way back from a sub-view to the screen it opened from. */
 export function BackLink<Id extends RouteId>({
   route,
   params,
@@ -90,7 +80,6 @@ export function BackLink<Id extends RouteId>({
 }: {
   route: Id;
   params: ParamsOf<Id>;
-  /** The query string of the screen to go back to; none by default. */
   search?: Record<string, string>;
   children: ReactNode;
 }) {
@@ -102,7 +91,6 @@ export function BackLink<Id extends RouteId>({
   );
 }
 
-/** The "more" menu of a group or a screen: what is not its one primary action. */
 export function MoreMenu({ label, children }: { label: string; children: ReactNode }) {
   return (
     <Menu>

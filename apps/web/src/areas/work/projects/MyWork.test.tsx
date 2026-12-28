@@ -54,7 +54,6 @@ function seedMyWorkIssues(server: ReturnType<typeof newServer>, userId = "usr_an
   const globalTodoCol =
     server.work.columns.find((col) => col.workspaceId === "workspace_birchwood" && col.stage === "todo")
       ?.id ?? base.columnId;
-  // Reassign existing seeded issues so we control the exact 4 buckets.
   for (const issue of server.work.issues) {
     issue.assignee = null;
   }
@@ -134,7 +133,6 @@ describe("My Work (/my-work)", () => {
     await screen.findByRole("heading", { level: 1, name: "My Work" });
     expect(document.title).toBe("My Work | Birchwood Labs | Vanr");
 
-    // Passes the user's local YYYY-MM-DD today param to getMyWork.
     const myWorkCall = server.calls.find((call) => call.method === "getMyWork");
     expect(myWorkCall?.params.today).toBe(isoOffset(0));
 
@@ -164,14 +162,12 @@ describe("My Work (/my-work)", () => {
   test("completes both a project task with a custom done status and a workspace task in 1 click", async () => {
     const server = newServer();
     seedMyWorkIssues(server);
-    // Give prj_catalogue a custom done status name and verify it resolves by stage === "done".
     const customDone = server.work.projectStatuses.find((st) => st.id === "col_prj_catalogue_done");
     if (customDone !== undefined) customDone.name = "Shipped";
 
     const app = await renderApp({ path: MY_WORK, signedInAs: "usr_ana", server });
     await screen.findByRole("list", { name: /Overdue/ });
 
-    // Complete project task #41 -> moves to col_prj_catalogue_done.
     await app.user.click(screen.getByRole("button", { name: "Complete #41 Pay press invoice" }));
     await waitFor(() => {
       const updated = server.work.issues.find((each) => each.id === "iss_mw_overdue");
@@ -180,7 +176,6 @@ describe("My Work (/my-work)", () => {
     });
     await waitFor(() => expect(screen.queryByRole("list", { name: /Overdue/ }) === null).toBe(true));
 
-    // Complete workspace task #42 -> moves to global done column.
     await app.user.click(screen.getByRole("button", { name: "Complete #42 Proof cover bleed" }));
     await waitFor(() => {
       const updated = server.work.issues.find((each) => each.id === "iss_mw_today");
@@ -196,7 +191,6 @@ describe("My Work (/my-work)", () => {
     const app = await renderApp({ path: MY_WORK, signedInAs: "usr_ana", server });
     await screen.findByRole("list", { name: /No date/ });
 
-    // Inline due date edit moves #44 from No date into Today.
     const dueInput = screen.getByLabelText("Due date for #44 Organize ink samples") as HTMLInputElement;
     fireEvent.change(dueInput, { target: { value: isoOffset(0) } });
     fireEvent.blur(dueInput);
@@ -208,7 +202,6 @@ describe("My Work (/my-work)", () => {
       expect(within(todayList).getByText("Organize ink samples")).toBeDefined();
     });
 
-    // Inline priority edit changes #43 from Normal to Urgent.
     const priorityCombo = screen.getByRole("combobox", {
       name: "Priority for #43 Book paper delivery",
     });
@@ -218,7 +211,6 @@ describe("My Work (/my-work)", () => {
       expect(server.work.issues.find((each) => each.id === "iss_mw_upcoming")?.priority).toBe("urgent");
     });
 
-    // Clicking task opens shared TaskPeek.
     await app.user.click(screen.getByRole("button", { name: "Open #41 Pay press invoice" }));
     const peek = await screen.findByRole("complementary", { name: "Issue open on the side" });
     expect(await within(peek).findByRole("heading", { level: 2, name: "Pay press invoice" })).toBeDefined();
@@ -263,7 +255,6 @@ describe("My Work (/my-work)", () => {
     const overdue = await screen.findByRole("list", { name: /Overdue/ });
     expect(within(overdue).getByText("Pay press invoice")).toBeDefined();
 
-    // Viewer cannot complete, edit due date, or edit priority on the private project task.
     await waitFor(() => {
       expect(
         screen.getByRole("button", { name: "Complete #41 Pay press invoice" }).hasAttribute("disabled"),
@@ -274,13 +265,11 @@ describe("My Work (/my-work)", () => {
       ).toBe(true);
     });
 
-    // Clicking still opens shared TaskPeek in read-only mode.
     await app.user.click(screen.getByRole("button", { name: "Open #41 Pay press invoice" }));
     const peek = await screen.findByRole("complementary", { name: "Issue open on the side" });
     expect(await within(peek).findByRole("heading", { level: 2, name: "Pay press invoice" })).toBeDefined();
     await app.user.click(within(peek).getByRole("button", { name: "Close" }));
 
-    // Upgrade to editor so controls enable, then silently downgrade on server so write fails with 403.
     const membership = server.work.projectMembers.find(
       (m) => m.projectId === "prj_roadmap" && m.userId === "usr_iris",
     );
@@ -298,7 +287,6 @@ describe("My Work (/my-work)", () => {
     const memberCallsBefore = server.calls.filter((call) => call.method === "listProjectMembers").length;
     await app.user.click(screen.getByRole("button", { name: "Complete #41 Pay press invoice" }));
 
-    // After 403, MyWork invalidates permissions & rows and disables controls again.
     await waitFor(() => {
       expect(server.calls.filter((call) => call.method === "listProjectMembers").length).toBeGreaterThan(
         memberCallsBefore,
@@ -308,7 +296,6 @@ describe("My Work (/my-work)", () => {
       ).toBe(true);
     });
 
-    // A refresh error (e.g. 403/500) must take precedence over stale cached rows.
     server.force("getMyWork", { kind: "error", status: 403, code: "forbidden" }, 4);
     await act(async () => {
       await app.runtime.queryClient.invalidateQueries({
@@ -328,7 +315,6 @@ describe("My Work (/my-work)", () => {
     await renderApp({ path: MY_WORK, signedInAs: "usr_ana", server });
     await screen.findByRole("list", { name: /Today/ });
 
-    // Simulate clock advancing across local midnight to tomorrow, then resuming tab focus.
     const tomorrowNoon = new RealDate(`${tomorrow}T12:00:00`);
     class ShiftedDate extends RealDate {
       constructor(...args: unknown[]) {
@@ -349,7 +335,6 @@ describe("My Work (/my-work)", () => {
           server.calls.some((call) => call.method === "getMyWork" && call.params.today === tomorrow),
         ).toBe(true);
       });
-      // Task #42 (due yesterday relative to tomorrow) moves from Today into Overdue.
       await waitFor(() => {
         const overdue = screen.getByRole("list", { name: /Overdue/ });
         expect(within(overdue).getByText("Proof cover bleed")).toBeDefined();
@@ -385,7 +370,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     await app.user.clear(nameInput);
     await app.user.type(nameInput, "Catalogue blueprint");
 
-    // Customize the first status name before saving.
     const status1 = within(dialog).getByRole("textbox", { name: "Template status 1" });
     await app.user.clear(status1);
     await app.user.type(status1, "Intake");
@@ -435,7 +419,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     const app = await renderApp({ path: `${HOME}/issues/1`, signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
 
-    // Create a real subtask through the issue page so FakeWork tracks its parent relation.
     await app.user.type(screen.getByRole("textbox", { name: "New subtask title" }), "Verify color proof");
     await app.user.click(screen.getByRole("button", { name: "Add a sub-issue" }));
     await screen.findByRole("link", { name: /Verify color proof/ });
@@ -541,8 +524,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       updatedAt: AT,
     });
 
-    // Regular member Iris (not admin, not creator of prj_catalogue, not sector lead):
-    // sees NO edit or delete controls on global or project templates.
     const memberApp = await renderApp({
       path: `${HOME}/projects/prj_catalogue`,
       signedInAs: "usr_iris",
@@ -560,7 +541,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     expect(within(memberGallery).queryByRole("button", { name: "Edit Bug triage" }) === null).toBe(true);
     memberApp.unmount();
 
-    // Private project viewer Iris: cannot see "New task from template" or "Save project as template".
     server.work.projectMembers.push({
       workspaceId: "workspace_birchwood",
       projectId: "prj_roadmap",
@@ -579,7 +559,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     expect(screen.queryByRole("menuitem", { name: "Save project as template" }) === null).toBe(true);
     viewerApp.unmount();
 
-    // Workspace admin Ana: can rename (updateWorkTemplate) and delete (deleteWorkTemplate) templates.
     const adminApp = await renderApp({
       path: `${HOME}/projects/prj_catalogue`,
       signedInAs: "usr_ana",
@@ -589,7 +568,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     await openTemplatesMenu(adminApp, "New task from template");
     const adminGallery = await screen.findByRole("dialog", { name: "Task templates" });
 
-    // Edit project template name.
     await adminApp.user.click(
       await within(adminGallery).findByRole("button", { name: "Edit Catalogue check" }),
     );
@@ -599,7 +577,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     await adminApp.user.click(within(adminGallery).getByRole("button", { name: "Save" }));
     expect(await within(adminGallery).findByText("Catalogue QA")).toBeDefined();
 
-    // Delete global template (allowed for admin).
     await adminApp.user.click(within(adminGallery).getByRole("button", { name: "Delete Bug triage" }));
     await waitFor(() => expect(within(adminGallery).queryByText("Bug triage") === null).toBe(true));
     expect(server.work.workTemplates.some((tpl) => tpl.id === "wtpl_bug_triage")).toBe(false);
@@ -619,14 +596,12 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       createdAt: AT,
     });
 
-    // Viewer on private project issue does not see "Save as template".
     const viewerIssue = await renderApp({ path: `${HOME}/issues/1`, signedInAs: "usr_iris", server });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
     await viewerIssue.user.click(screen.getByRole("button", { name: "More" }));
     expect(screen.queryByRole("menuitem", { name: "Save as template" }) === null).toBe(true);
     viewerIssue.unmount();
 
-    // Editor opens "Save project as template" with project scope, then is downgraded to viewer mid-dialog.
     const membership = server.work.projectMembers.find(
       (m) => m.projectId === "prj_roadmap" && m.userId === "usr_iris",
     );
@@ -645,7 +620,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       "This project",
     );
 
-    // Downgrade to viewer while dialog is open -> dialog closes automatically, zero templates created.
     const countBefore = server.work.workTemplates.length;
     if (membership !== undefined) membership.role = "viewer";
     await act(async () => {
@@ -686,11 +660,9 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     await openTemplatesMenu(app, "New task from template");
     const gallery = await screen.findByRole("dialog", { name: "Task templates" });
 
-    // Open inline edit form while Iris is manager.
     await app.user.click(await within(gallery).findByRole("button", { name: "Edit Roadmap review" }));
     expect(within(gallery).getByRole("textbox", { name: "Template name" })).toBeDefined();
 
-    // Downgrade manager -> editor while dialog is open: inline edit closes and D7 buttons disappear.
     const membership = server.work.projectMembers.find(
       (m) => m.projectId === "prj_roadmap" && m.userId === "usr_iris",
     );
@@ -704,7 +676,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       expect(within(gallery).queryByRole("button", { name: "Delete Roadmap review" }) === null).toBe(true);
     });
 
-    // Downgrade editor -> viewer: apply-task dialog closes automatically.
     if (membership !== undefined) membership.role = "viewer";
     await act(async () => {
       server.emit("workspace_birchwood", { type: "project.updated", projectId: "prj_roadmap" });
@@ -741,7 +712,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       updatedAt: AT,
     });
 
-    // Part A: save project as template and apply it -> checklist survives round-trip.
     const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
     await openTemplatesMenu(app, "Save project as template");
@@ -762,7 +732,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       { title: "Launch gate", items: ["Approve final proof"] },
     ]);
 
-    // Apply the saved project template and confirm the new project's task gets the checklist!
     await openTemplatesMenu(app, "New project from template");
     const gallery = await screen.findByRole("dialog", { name: "Project templates" });
     const card = (await within(gallery).findByText("Catalogue with checklists")).closest("li");
@@ -782,7 +751,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     expect(createdChecklist?.items.map((item) => item.title)).toEqual(["Approve final proof"]);
     app.unmount();
 
-    // Part B: single-task save blocks on checklist fetch error and recovers on Retry.
     server.force("listIssueChecklists", { kind: "error", status: 500, code: "internal" }, 8);
     const issueApp = await renderApp({ path: `${HOME}/issues/1`, signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
@@ -821,7 +789,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     base.projectId = "prj_catalogue";
     base.columnId = "col_prj_catalogue_todo";
 
-    // Open ProjectShell with an unmatched ?q= filter -> Save project as template must still find task #1.
     const app = await renderApp({
       path: `${HOME}/projects/prj_catalogue?q=nomatchxyz`,
       signedInAs: "usr_ana",
@@ -832,7 +799,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     const dialog = await screen.findByRole("dialog", { name: "Save project as template" });
     expect(await within(dialog).findByText("Include current tasks (1)")).toBeDefined();
 
-    // S6: duplicate normalized status name ("  to do  " matching "To do") disables Save template.
     const doneStatusInput = within(dialog).getByRole("textbox", { name: "Template status 4" });
     await app.user.clear(doneStatusInput);
     await app.user.type(doneStatusInput, "  to do  ");
@@ -845,7 +811,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     expect(within(dialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled")).toBe(true);
     app.unmount();
 
-    // S4: > 50 root tasks blocks saving while "Include current tasks" is checked (no silent drop).
     for (let idx = 0; idx < 51; idx += 1) {
       server.work.issues.push({
         ...base,
@@ -872,7 +837,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       within(overflowDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled"),
     ).toBe(true);
 
-    // Unchecking "Include current tasks" allows saving only the project structure.
     await overflowApp.user.click(
       within(overflowDialog).getByRole("checkbox", { name: /Include current tasks/ }),
     );
@@ -890,7 +854,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     issue.projectId = "prj_catalogue";
     issue.columnId = "col_prj_catalogue_todo";
 
-    // Part A: cached admin on ProjectShell — getMe 500 closes Save project as template and hides menu entries.
     const projectApp = await renderApp({
       path: `${HOME}/projects/prj_catalogue`,
       signedInAs: "usr_ana",
@@ -913,14 +876,12 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     });
     await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
 
-    // Templates menu hides write actions while getMe is errored even though admin was previously cached.
     await projectApp.user.click(screen.getByRole("button", { name: "Templates" }));
     expect(screen.queryByRole("menuitem", { name: "Save project as template" }) === null).toBe(true);
     expect(screen.queryByRole("menuitem", { name: "New task from template" }) === null).toBe(true);
     server.unforce("getMe");
     projectApp.unmount();
 
-    // Part B: Issue.tsx — getIssueBySeq in-flight disables Save template; 403 over cached issue closes dialog and discards source.
     const issueApp = await renderApp({ path: `${HOME}/issues/1`, signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
     await issueApp.user.click(screen.getByRole("button", { name: "More" }));
@@ -951,7 +912,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       ).toBe(false),
     );
 
-    // Returning 403 on getIssueBySeq discards the cached source issue and closes the dialog.
     server.force("getIssueBySeq", { kind: "error", status: 403, code: "forbidden" }, 4);
     await act(async () => {
       await issueApp.runtime.queryClient.invalidateQueries({ queryKey: issueKey });
@@ -999,13 +959,11 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     await openTemplatesMenu(app, "New project from template");
     const gallery = await screen.findByRole("dialog", { name: "Project templates" });
 
-    // Admin sees Edit/Delete on BOTH global and project templates and opens inline editor on global template.
     await within(gallery).findByRole("button", { name: "Edit Global launch" });
     await within(gallery).findByRole("button", { name: "Edit Catalogue copy" });
     await app.user.click(within(gallery).getByRole("button", { name: "Edit Global launch" }));
     expect(within(gallery).getByRole("textbox", { name: "Template name" })).toBeDefined();
 
-    // Hold getMe in flight: inline editor closes and D7 Edit/Delete vanish for BOTH global & project templates.
     const heldMe = server.hold("getMe");
     void app.runtime.queryClient.invalidateQueries({ queryKey: app.runtime.session.options.queryKey });
     await waitFor(() => {
@@ -1021,7 +979,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     await app.user.click(within(gallery).getByRole("button", { name: "Edit Global launch" }));
     expect(within(gallery).getByRole("textbox", { name: "Template name" })).toBeDefined();
 
-    // Force getMe 500: inline editor closes and D7 controls stay hidden for both global & project templates.
     server.force("getMe", { kind: "error", status: 500, code: "internal" }, 8);
     await act(async () => {
       await app.runtime.queryClient.invalidateQueries({ queryKey: app.runtime.session.options.queryKey });
@@ -1037,7 +994,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
   });
 
   test("S4 (Round 2): blocks project template save on listIssues error and depth > 1 nested subtasks", async () => {
-    // Part A: listIssues 500 must NOT unlock Save template until the user explicitly unchecks including tasks.
     const errServer = newServer();
     errServer.force("listIssues", { kind: "error", status: 500, code: "internal" }, 12);
     const errApp = await renderApp({
@@ -1053,7 +1009,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       true,
     );
 
-    // Explicitly unchecking "Include current tasks" unlocks structure-only save.
     await errApp.user.click(within(errDialog).getByRole("checkbox", { name: "Include current tasks" }));
     await waitFor(() =>
       expect(within(errDialog).getByRole("button", { name: "Save template" }).hasAttribute("disabled")).toBe(
@@ -1063,7 +1018,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     errServer.unforce("listIssues");
     errApp.unmount();
 
-    // Part B: depth > 1 nested subtasks (A -> B -> C) block saving with clear alert until explicitly unchecked.
     const deepServer = newServer();
     const seed = deepServer.work.issues[0];
     if (seed === undefined) throw new Error("Expected seeded issue");
@@ -1182,7 +1136,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       expect(prioritySelect.hasAttribute("disabled")).toBe(false);
     });
 
-    // Hold getMe in flight: cached admin MUST lose inline write controls while session is revalidating.
     const heldMe = server.hold("getMe");
     void app.runtime.queryClient.invalidateQueries({ queryKey: app.runtime.session.options.queryKey });
     await waitFor(() => {
@@ -1193,7 +1146,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     heldMe.release();
     await waitFor(() => expect(completeBtn.hasAttribute("disabled")).toBe(false));
 
-    // getMe 500 error also keeps inline write controls disabled for cached admin.
     server.force("getMe", { kind: "error", status: 500, code: "internal" }, 8);
     await act(async () => {
       await app.runtime.queryClient.invalidateQueries({ queryKey: app.runtime.session.options.queryKey });
@@ -1210,7 +1162,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     });
     await waitFor(() => expect(completeBtn.hasAttribute("disabled")).toBe(false));
 
-    // Denied 403 write invalidates getMe (session query) alongside getMyWork and project permissions.
     const getMeCallsBefore = server.calls.filter((call) => call.method === "getMe").length;
     server.force("updateIssue", { kind: "error", status: 403, code: "forbidden" }, 1);
     await app.user.click(completeBtn);
@@ -1224,7 +1175,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       const server = newServer();
       seedMyWorkIssues(server, "usr_ana");
 
-      // Hold listProjects so project statuses are not in cache, and hold listProjectStatuses.
       const heldProjects = server.hold("listProjects");
       const heldStatuses = server.hold("listProjectStatuses");
 
@@ -1235,13 +1185,11 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       const otherBtn = await screen.findByRole("button", { name: "Complete #42 Proof cover bleed" });
       await waitFor(() => expect(completeBtn.hasAttribute("disabled")).toBe(false));
 
-      // Click Complete while session is live -> awaits listProjectStatuses.
       await app.user.click(completeBtn);
       await waitFor(() =>
         expect(server.calls.some((call) => call.method === "listProjectStatuses")).toBe(true),
       );
 
-      // Invalidate session while status fetch is in flight.
       let heldMe: ReturnType<typeof server.hold> | undefined;
       if (mode === "pending") {
         heldMe = server.hold("getMe");
@@ -1255,7 +1203,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
         });
       }
 
-      // Other row controls are disabled; now release listProjectStatuses and verify ZERO updateIssue calls.
       await waitFor(() => expect(otherBtn.hasAttribute("disabled")).toBe(true));
       heldStatuses.release();
       await waitFor(() => expect(completeBtn.getAttribute("aria-busy")).not.toBe("true"));
@@ -1269,7 +1216,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
   }, 15_000);
 
   test("S5 (Round 4): completeTask recomputes access directly from QueryClient cache on role downgrade, private detail, and viewer membership without waiting for re-render", async () => {
-    // Case 1: admin demoted to member (viewer on private project) while listProjectStatuses is held -> release immediately without waiting for UI re-render.
     {
       const server = newServer();
       seedMyWorkIssues(server, "usr_jonas");
@@ -1302,7 +1248,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
         expect(server.calls.some((call) => call.method === "listProjectStatuses")).toBe(true),
       );
 
-      // Demote usr_jonas from admin -> member and settle getMe in QueryClient cache, then immediately release statuses (no waitFor render).
       const jonasMember = server.state.members.find(
         (m) => m.workspaceId === "workspace_birchwood" && m.userId === "usr_jonas",
       );
@@ -1317,7 +1262,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       app.unmount();
     }
 
-    // Case 3: private project editor demoted to viewer in listProjectMembers while listProjectStatuses is held -> release immediately without waiting for re-render.
     {
       const server = newServer();
       seedMyWorkIssues(server, "usr_iris");
@@ -1363,7 +1307,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
         expect(server.calls.some((call) => call.method === "listProjectStatuses")).toBe(true),
       );
 
-      // Demote usr_iris to viewer in project_members and settle listProjectMembers in QueryClient, then release statuses immediately.
       const irisProjectMember = server.work.projectMembers.find(
         (m) => m.projectId === "prj_roadmap" && m.userId === "usr_iris",
       );
@@ -1379,14 +1322,12 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       app.unmount();
     }
 
-    // Case 2: member sees workspace project in listProjects (missing done status) -> getProject returns visibility: "private" -> aborts with 0 updateIssue calls.
     {
       const server = newServer();
       seedMyWorkIssues(server, "usr_iris");
       const cat = server.work.projects.find((p) => p.id === "prj_catalogue");
       if (!cat) throw new Error("Expected prj_catalogue");
       const origStatuses = server.work.projectStatuses.filter((s) => s.projectId === "prj_catalogue");
-      // Strip done status from listProjects response while getProject returns private + done status.
       const baseFetch = server.fetch.bind(server);
       server.fetch = (jar) => {
         const send = baseFetch(jar);
@@ -1449,14 +1390,12 @@ describe("TemplatesDialog flows and D7 permissions", () => {
     const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_iris", server });
     await screen.findByText("This project could not be loaded");
 
-    // Clear server error and navigate to My Work without re-visiting the project screen.
     server.unforce("getProject");
     await act(async () => {
       await app.runtime.router.navigate({ to: MY_WORK });
     });
     await screen.findByRole("heading", { level: 1, name: "My Work" });
 
-    // Due-date edit saves cleanly to the server.
     const dueInput = (await screen.findByLabelText("Due date for #41 Pay press invoice")) as HTMLInputElement;
     const nextDue = isoOffset(3);
     fireEvent.change(dueInput, { target: { value: nextDue } });
@@ -1465,7 +1404,6 @@ describe("TemplatesDialog flows and D7 permissions", () => {
       expect(server.work.issues.find((i) => i.id === "iss_mw_overdue")?.dueDate).toBe(nextDue),
     );
 
-    // 1-click completion also succeeds without leaving My Work.
     const completeBtn = await screen.findByRole("button", { name: "Complete #41 Pay press invoice" });
     await app.user.click(completeBtn);
     await waitFor(() =>

@@ -1,9 +1,3 @@
-// The workspace's skills: one group with a row per skill and a switch for whether the Principal Agent
-// has it. A skill opens as a sub-view (`?skill=`): what it is, where it came from, its instructions, and
-// for whoever manages agents the ways to edit it, import it again or delete it. Adding or editing one is
-// another sub-view (`?edit=new` or `?edit=<id>`): write it here or import it from GitHub. Everyone reads
-// the catalog and downloads a skill as its SKILL.md. The first skills show at once; the rest open with
-// "Show all", where a search filters by name and description.
 import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Skill, SkillDetail } from "@vanr/contract";
 import {
@@ -45,16 +39,13 @@ import {
   useOutcome,
 } from "./shared.tsx";
 
-/** How many skills show before "Show all". */
 export const SHORT_LIST = 6;
 const URL_MAX = 500;
-/** `?edit=new` opens the editor for a skill that does not exist yet. */
 const NEW = "new";
 
 const View = z.object({ skill: z.string().optional(), edit: z.string().optional() });
 const LIST: z.infer<typeof View> = {};
 
-/** The skills whose name or description holds the words typed, ignoring case. */
 export function filterSkills(skills: readonly Skill[], query: string): Skill[] {
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   return skills.filter((skill) => {
@@ -69,10 +60,8 @@ export function SkillsScreen() {
   return <Catalog key={workspaceId} workspaceId={workspaceId} />;
 }
 
-/** Which skills the Principal Agent has, and the switch that changes it. */
 type Principal = {
   name: string;
-  /** Whether it has the skill; undefined while that is not known yet. */
   has: (skillId: string) => boolean | undefined;
   /** Whether the signed-in person may change it now. */
   canChange: boolean;
@@ -162,13 +151,11 @@ function Catalog({ workspaceId }: { workspaceId: string }) {
   return <List skills={skills.data} workspaceId={workspaceId} manage={rights.manage} principal={principal} />;
 }
 
-/** The page's name for screen readers: the list, the editor and the missing skill have no identity row. */
 function Title() {
   const shell = useMessages("shell");
   return <h1 className="vr-visually-hidden">{shell("route.skills")}</h1>;
 }
 
-/** The way back to the list, or to the skill an editor was opened from. */
 function Back({ workspaceId, skillId }: { workspaceId: string; skillId?: string }) {
   const t = useMessages("agents");
   return (
@@ -256,7 +243,6 @@ function List({
   );
 }
 
-/** What a skill lets the agent do, or that something in it needs fixing. */
 function SkillLine({ skill }: { skill: Skill }) {
   const t = useMessages("agents");
   if (skill.problems.length === 0) return skill.description;
@@ -472,7 +458,6 @@ function SkillView({
   );
 }
 
-/** Writing a new skill or importing one, or editing one that exists. */
 function Editor({ workspaceId, skillId }: { workspaceId: string; skillId: string | null }) {
   const t = useMessages("agents");
   const detail = useApiQuery(

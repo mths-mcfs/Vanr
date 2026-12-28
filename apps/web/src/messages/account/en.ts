@@ -1,6 +1,5 @@
 import type { Catalog } from "../../i18n/format.ts";
 
-/** Sign in, sign up, the waitlist, email confirmation, password reset, invitations and the first workspace. */
 export default {
   "field.email": "Email",
   "field.password": "Password",

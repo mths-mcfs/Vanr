@@ -1,4 +1,3 @@
-// The `/` menu in tables and prose: categorization, EN/pt-BR search, Markdown output, and cursor placement.
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   defaultValueCtx,
@@ -24,7 +23,6 @@ afterEach(async () => {
   close = undefined;
 });
 
-/** Picks the item with the cursor after this cell's text: the Markdown then, and the text before the cursor. */
 async function pick(id: SlashId, cell: string, markdown = PRICES, place: SlashPlace = "tableBody") {
   const editor = await Editor.make()
     .config((ctx) => {
@@ -112,7 +110,6 @@ describe("the categorized / menu in prose", () => {
   test("groups text commands in category order and matches EN/pt-BR titles, descriptions, and aliases", () => {
     const all = filterSlash("", enLabel, "text", enDesc);
     const categories = all.map((item) => item.category);
-    // Categories appear monotonically in SLASH_CATEGORIES order.
     let prevOrder = -1;
     for (const cat of categories) {
       const order = SLASH_CATEGORIES.indexOf(cat);
@@ -121,7 +118,6 @@ describe("the categorized / menu in prose", () => {
     }
     expect(new Set(categories)).toEqual(new Set(["basic", "lists", "blocks", "media"]));
 
-    // EN and pt-BR aliases & accent-insensitive search.
     const hits = (q: string, usePt = false) =>
       filterSlash(q, usePt ? ptLabel : enLabel, "text", usePt ? ptDesc : enDesc).map((item) => item.id);
 
@@ -145,7 +141,6 @@ describe("the categorized / menu in prose", () => {
     expect(hits("base")).toEqual(["base"]);
     expect(hits("visao", true)).toEqual(["base"]);
     expect(hits("h2")).toEqual(["h2"]);
-    // Description search works too.
     expect(hits("collapsible")).toEqual(["toggle"]);
     expect(hits("recolhivel", true)).toEqual(["toggle"]);
   });

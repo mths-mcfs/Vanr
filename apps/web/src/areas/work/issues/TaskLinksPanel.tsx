@@ -1,6 +1,3 @@
-// ACL-safe task links panel: lists and manages Wiki pages, Bases, Base records and external
-// http(s) URLs linked to a task. Reads render only what the server resolves for the current
-// viewer, navigating Wiki pages by authorized slug and Base records by (databaseId, rowId).
 import { useQuery } from "@tanstack/react-query";
 import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Issue, IssueLink, IssueLinkInput, IssueLinkKind } from "@vanr/contract";
@@ -150,7 +147,6 @@ export function TaskLinksPanel({
     },
   });
 
-  // Wiki search / list for wiki_page picker
   const trimmedWiki = wikiSearch.trim();
   const wikiListQuery = useApiQuery(
     "listWikiPages",
@@ -167,7 +163,6 @@ export function TaskLinksPanel({
     (page): page is typeof page & { id: string } => typeof page.id === "string" && page.id !== "",
   );
 
-  // Bases list for base and base_row pickers
   const basesQuery = useApiQuery(
     "listBases",
     { workspaceId },
@@ -180,7 +175,6 @@ export function TaskLinksPanel({
     return list.filter((base) => base.title.toLowerCase().includes(needle));
   }, [baseSearch, basesQuery.data]);
 
-  // Selected base schema + row query for base_row picker
   const selectedBaseQuery = useApiQuery(
     "getBase",
     { workspaceId, baseId: selectedBaseId },

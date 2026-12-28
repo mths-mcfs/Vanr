@@ -1,9 +1,3 @@
-// The wiki's tree helpers:
-// 1. `treeLines`: flat folder/page rows used by the virtualized index.
-// 2. `buildPageTree`, `canMoveUnder`, `filterPageTree`, `findPageAncestorIds`, `planSiblingReorder`:
-//    Notion-style nested page hierarchy built from `parentId` (with `folder` fallback for root
-//    pages), deterministic `sortOrder` + title sorting, cycle guards, and quick filtering.
-
 export type TreeLine<P> =
   | { kind: "folder"; path: string; name: string; depth: number; open: boolean }
   | { kind: "page"; page: P; depth: number };
@@ -12,7 +6,6 @@ type Node<P> = { folders: Map<string, Node<P>>; pages: P[] };
 
 const node = <P>(): Node<P> => ({ folders: new Map(), pages: [] });
 
-/** The rows of the tree, top to bottom. The pages of a closed folder, and what it holds, are left out. */
 export function treeLines<P extends { folder: string }>(
   pages: readonly P[],
   closed: ReadonlySet<string> = new Set(),
@@ -53,7 +46,6 @@ export type PageTreeInput = {
 
 export type PageTreePageNode<P extends PageTreeInput = PageTreeInput> = {
   readonly kind: "page";
-  /** Stable identifier: `page.id ?? page.slug`. */
   readonly id: string;
   readonly page: P;
   readonly children: readonly PageTreeNode<P>[];
@@ -61,7 +53,6 @@ export type PageTreePageNode<P extends PageTreeInput = PageTreeInput> = {
 
 export type PageTreeFolderNode<P extends PageTreeInput = PageTreeInput> = {
   readonly kind: "folder";
-  /** Stable identifier: `folder:<path>`. */
   readonly id: string;
   readonly path: string;
   readonly name: string;
@@ -72,20 +63,14 @@ export type PageTreeNode<P extends PageTreeInput = PageTreeInput> =
   | PageTreePageNode<P>
   | PageTreeFolderNode<P>;
 
-/** Stable identifier for a wiki page in tree operations. */
 export function pageIdOf(page: Pick<PageTreeInput, "id" | "slug">): string {
   return page.id ?? page.slug;
 }
 
-/** Stable identifier for a virtual folder node in the sidebar tree. */
 export function folderNodeId(path: string): string {
   return `folder:${path}`;
 }
 
-/**
- * Deterministic sibling comparison: finite `sortOrder` ascending first, then title
- * (case-insensitive, then exact), then stable page id/slug fallback.
- */
 export function comparePages(a: PageTreeInput, b: PageTreeInput): number {
   const aHas = typeof a.sortOrder === "number" && Number.isFinite(a.sortOrder);
   const bHas = typeof b.sortOrder === "number" && Number.isFinite(b.sortOrder);
@@ -100,12 +85,7 @@ export function comparePages(a: PageTreeInput, b: PageTreeInput): number {
   return pageIdOf(a).localeCompare(pageIdOf(b));
 }
 
-/**
- * Resolves each visible page's effective parent id so the resulting graph is always a
- * cycle-free forest and no page is ever dropped:
- * - Missing or invisible `parentId` becomes `null`.
- * - Self-parent or back-edges that would close a cycle are deterministically broken to `null`.
- */
+/** Promotes missing, invisible, or cyclic parentIds to root so the forest stays cycle-free. */
 export function resolveEffectiveParents<P extends PageTreeInput>(
   pages: readonly P[],
 ): Map<string, string | null> {
@@ -147,13 +127,6 @@ const folderBucket = <P extends PageTreeInput>(): FolderBucket<P> => ({
   pages: [],
 });
 
-/**
- * Builds a Notion-style hierarchical tree from `WikiPageSummary[]`:
- * - Pages whose `parentId` is visible nest directly under that parent page.
- * - Root pages (no visible parent, or promoted to break a cycle) group under `folder` segments
- *   when `folder` is non-empty, or sit directly at root when `folder` is empty.
- * - Siblings are sorted deterministically by `sortOrder`, then title, then id/slug.
- */
 export function buildPageTree<P extends PageTreeInput>(pages: readonly P[]): PageTreeNode<P>[] {
   const effectiveParent = resolveEffectiveParents(pages);
   const childrenByParent = new Map<string, P[]>();
@@ -213,11 +186,6 @@ export function buildPageTree<P extends PageTreeInput>(pages: readonly P[]): Pag
   return buildBucket(rootBucket, "");
 }
 
-/**
- * Returns `false` if moving `draggedId` under `targetParentId` would move a page into itself,
- * into any of its descendants, or into an unknown/invisible page. Moving to root (`null`) is
- * always allowed for a non-empty `draggedId`.
- */
 export function canMoveUnder<P extends Pick<PageTreeInput, "id" | "slug" | "parentId">>(
   pages: readonly P[],
   draggedId: string,
@@ -244,10 +212,6 @@ export function canMoveUnder<P extends Pick<PageTreeInput, "id" | "slug" | "pare
   return true;
 }
 
-/**
- * Filters a page tree by `query`, keeping every matching node and all ancestors leading to any
- * matching descendant so nested results remain reachable in context.
- */
 export function filterPageTree<P extends PageTreeInput>(
   nodes: readonly PageTreeNode<P>[],
   query: string,
@@ -278,10 +242,6 @@ export function filterPageTree<P extends PageTreeInput>(
   return nodes.map(matchNode).filter((item): item is PageTreeNode<P> => item !== null);
 }
 
-/**
- * Finds the ancestor node ids (folders and parent pages, outermost first) of the page with
- * `targetSlug` in `nodes`, so the sidebar can auto-expand the path to the active page.
- */
 export function findPageAncestorIds<P extends PageTreeInput>(
   nodes: readonly PageTreeNode<P>[],
   targetSlug: string,
@@ -316,10 +276,6 @@ export type FlatTreeRow<P extends PageTreeInput = PageTreeInput> =
       readonly isOpen: boolean;
     };
 
-/**
- * Flattens the currently visible (expanded) page tree into a linear list of rows with depth,
- * suitable for virtualized rendering in the sidebar without mounting collapsed subtrees.
- */
 export function flattenVisibleTree<P extends PageTreeInput>(
   nodes: readonly PageTreeNode<P>[],
   expanded: ReadonlySet<string>,
@@ -349,13 +305,6 @@ const ORDER_EPSILON = 1e-6;
 
 export type SortOrderUpdate = { readonly id: string; readonly slug: string; readonly sortOrder: number };
 
-/**
- * Computes deterministic finite `sortOrder` assignments to place `dragged` at `targetIndex`
- * among `siblings` (excluding `dragged` itself if already present).
- *
- * Returns the primary `sortOrder` for `dragged` plus any sibling updates needed when
- * predecessors still have `sortOrder === null` or adjacent orders are too close to bisect.
- */
 export function planSiblingReorder<P extends PageTreeInput>(
   siblings: readonly P[],
   dragged: P,
@@ -402,8 +351,7 @@ export function planSiblingReorder<P extends PageTreeInput>(
     return { sortOrder: draggedOrder, siblingUpdates: updates };
   }
 
-  // `prev` has `sortOrder === null`: number unnumbered predecessors up to `clamped` so `dragged`
-  // sorts strictly after `prev` (finite numbers always sort before `null`).
+  // Finite sortOrders sort before null, so number unnumbered predecessors up to `clamped`.
   const updates: SortOrderUpdate[] = [];
   let lastOrder = 0;
   for (let i = 0; i < clamped; i += 1) {

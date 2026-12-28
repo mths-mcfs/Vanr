@@ -1,18 +1,3 @@
-// The child behind the desk-to-decision journey (desk-process-decision.e2e.ts): the real Vanr server on an
-// in-memory PGlite, with two test doubles at its edges and nothing else changed.
-//
-// - The model is scripted, so the journey needs no API key and every answer is known in advance:
-//   a desk turn (the `<customer_messages>` block) replies once and starts the bridge's intake process; a
-//   seat of the verification debate answers as its sector ("Finance" blocks, any other sector approves);
-//   anything else gets "OK.".
-// - Outbound requests (`fetchExternal`) never leave the machine: a WhatsApp Cloud send (`…/messages`) is
-//   recorded and answered as Graph would; anything else gets a 502.
-//
-// What the doubles saw is read from a small HTTP server on 127.0.0.1 (`GET /outbound`, `GET /model`). The
-// child prints one line, `DESK_PROCESS_BOOT {"url":…,"control":…,"reply":…}`, once both listen, and serves until it
-// gets SIGTERM or its parent goes away (stdin closes). Playwright runs under Node and the server under Bun,
-// as in bucket-main.ts: the server's modules are imported by a computed path, typed here only as far as
-// this file uses them.
 import { randomBytes } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -47,16 +32,13 @@ const { loadConfig } = (await import(configSource)) as {
   loadConfig: (env: Record<string, string | undefined>) => unknown;
 };
 
-/** The replies and debate reasons the scripted model returns; the ready line hands them to the journey. */
 const DESK_REPLY = "Thanks! Our list price is 1,200 per seat. Finance will review the 25% discount.";
 const FOLLOWUP_REPLY =
   "Updated policy confirmed: annual contracts can get up to 25% off with Finance approval.";
 const FINANCE_OBJECTION = "Discounts above 10% need Finance approval: 25% breaks the discount policy.";
 const COMMERCIAL_APPROVAL = "Commercial wants to close the deal.";
 
-/** What the scripted model was asked, by kind: the journey checks the burst and the post-FAQ follow-up. */
 const asked = { desk: [] as string[], deskSystems: [] as string[], debate: [] as string[], other: 0 };
-/** The WhatsApp Cloud sends, as the Graph API got them. */
 const outbound: { url: string; body: unknown }[] = [];
 
 const usage: Usage = {
@@ -124,7 +106,6 @@ const modelProvider: Provider = {
   },
 };
 
-/** The network the server sees: WhatsApp Cloud sends are recorded, nothing else goes out. */
 const fetchExternal = Object.assign(
   async (input: string | URL | globalThis.Request, init?: RequestInit) => {
     const url = input instanceof Request ? input.url : String(input);
@@ -141,7 +122,6 @@ const fetchExternal = Object.assign(
   { preconnect: () => {} },
 ) as typeof fetch;
 
-/** A port nothing listened on a moment ago. */
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const probe = createServer();
@@ -156,7 +136,6 @@ function freePort(): Promise<number> {
   });
 }
 
-/** The server on a free port; one taken between the probe and the bind is retried on another. */
 async function boot(): Promise<Running> {
   for (let attempt = 1; ; attempt += 1) {
     const port = await freePort();
@@ -171,7 +150,6 @@ async function boot(): Promise<Running> {
       SIGNUP_OPEN: "true",
       MODEL_PROVIDER: "fake",
       SEARCH_EMBEDDER: "off",
-      // The bridge sends to a Graph address on this machine, which only the fetch double above answers.
       ALLOW_PRIVATE_NETWORKS: "true",
       ALLOW_PLAINTEXT_INTEGRATIONS: "true",
     });

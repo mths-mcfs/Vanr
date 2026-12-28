@@ -1,4 +1,3 @@
-// Where a run stands and who may stop it, for a conversation and for the floating run panel.
 import { isApiError } from "@vanr/client";
 import { useApiMutation } from "@vanr/client/react";
 import { can, type Role } from "@vanr/contract";
@@ -18,25 +17,18 @@ const BADGES: Record<
   paused_for_input: { status: "awaiting-reply", label: "run.input" },
 };
 
-/** The badge of a live run; its label is a key of the chat messages. */
 export const runBadge = (status: string) => BADGES[status] ?? RUNNING;
 
-/** How long a run has been going, for `run.elapsed` and `run.elapsedLong`. */
 export function elapsed(ms: number) {
   const seconds = Math.max(0, Math.floor(ms / 1000));
   return { minutes: Math.floor(seconds / 60), seconds: seconds % 60 };
 }
 
-/**
- * The server's rule for who stops a run: whoever manages agents, the agent's owner, or whoever asked for
- * the run (a routine's has no one). The server decides; this only hides the button.
- */
 export const mayStopRun = (
   me: { userId: string; role: Role },
   run: { ownerUserId: string | undefined; initiatedBy: string | null },
 ) => can(me.role, "manage_agents") || run.ownerUserId === me.userId || run.initiatedBy === me.userId;
 
-/** Stops a run; `onEnded` when it turns out to have ended already. */
 export function useStopRun(workspaceId: string, onEnded: () => void) {
   const t = useMessages("chat");
   const outcome = useOutcome();
@@ -59,7 +51,6 @@ export function useStopRun(workspaceId: string, onEnded: () => void) {
   return { stop, stopping: cancel.isPending };
 }
 
-/** The stop button, which asks first. */
 export function StopRun({
   agent,
   stopping,

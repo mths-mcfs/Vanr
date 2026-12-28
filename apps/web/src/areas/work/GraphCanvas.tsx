@@ -1,7 +1,3 @@
-// Lazy-loaded interactive graph canvas built on @xyflow/react and @dagrejs/dagre, styled strictly
-// with Vanr #193 design tokens. Supports both automatic Dagre layout (Assignments, Routines, Debates)
-// and preserved coordinates (JSON Canvas 1.0 .canvas previews). With `editable` it becomes a
-// controlled step-graph editor: the parent owns the graph and gets every edit through `onGraphChange`.
 import dagre from "@dagrejs/dagre";
 import {
   Background,
@@ -60,7 +56,6 @@ export interface GraphCardNodeData extends Record<string, unknown> {
   subtitle?: string;
   body?: string;
   badge?: string;
-  /** Strictly true ONLY for nodes awaiting a human decision (renders the --vr-decision amber bar). */
   awaitingDecision?: boolean;
   agent?: { id: string; name: string };
   person?: { name: string };
@@ -77,7 +72,6 @@ export interface GraphCardNodeData extends Record<string, unknown> {
 export interface GraphNodeInput {
   id: string;
   data: GraphCardNodeData;
-  /** Fixed top-left position; used when layout is "preserved". */
   position?: { x: number; y: number };
   width?: number;
   height?: number;
@@ -92,9 +86,7 @@ export interface GraphEdgeInput {
   target: string;
   sourceSide?: GraphHandleSide;
   targetSide?: GraphHandleSide;
-  /** Optional start arrowhead ("none" by default, matching JSON Canvas 1.0). */
   fromEnd?: GraphEdgeEnd;
-  /** Optional end arrowhead ("arrow" by default, matching JSON Canvas 1.0). */
   toEnd?: GraphEdgeEnd;
   label?: string;
   tone?: GraphEdgeTone;
@@ -105,7 +97,6 @@ export type GraphLayoutMode = "dagre" | "preserved";
 export type GraphDirection = "LR" | "TB";
 
 export interface GraphPaletteItem {
-  /** Prefix of the ids given to new nodes of this kind (`<kind>-1`, `<kind>-2`, ...). */
   kind: string;
   label: string;
   data: GraphCardNodeData;
@@ -124,10 +115,6 @@ export type GraphChangeKind = "edit" | "undo" | "redo";
 export interface GraphEditConfig {
   palette: readonly GraphPaletteItem[];
   labels: GraphEditLabels;
-  /**
-   * Receives the whole next graph after every edit, undo and redo. Every node carries its position,
-   * so feeding the graph back keeps the layout the person sees.
-   */
   onGraphChange: (nodes: GraphNodeInput[], edges: GraphEdgeInput[], kind: GraphChangeKind) => void;
 }
 
@@ -154,7 +141,6 @@ const HANDLE_SIDES: readonly { side: GraphHandleSide; position: Position }[] = [
   { side: "left", position: Position.Left },
 ];
 
-/** Deterministic Dagre layout for directed graphs, returning top-left positions for XYFlow nodes. */
 export function layoutWithDagre(
   nodes: readonly GraphNodeInput[],
   edges: readonly GraphEdgeInput[],
@@ -207,7 +193,6 @@ export function layoutWithDagre(
   });
 }
 
-/** Preserves exact saved x/y/width/height coordinates and array-order zIndex (used by JSON Canvas 1.0). */
 export function layoutPreserved(nodes: readonly GraphNodeInput[]): Node<GraphCardNodeData>[] {
   return nodes.map((node, index) => {
     const isGroup = node.data.isGroup === true;
@@ -225,7 +210,6 @@ export function layoutPreserved(nodes: readonly GraphNodeInput[]): Node<GraphCar
   });
 }
 
-/** Builds XYFlow edges with semantic #193 token strokes and zero CSS animation. */
 export function buildFlowEdges(
   edges: readonly GraphEdgeInput[],
   layout: GraphLayoutMode,
@@ -283,7 +267,6 @@ export function buildFlowEdges(
   });
 }
 
-/** Whether an edge source -> target keeps the graph a DAG without self-loops or duplicate edges. */
 export function canConnect(edges: readonly GraphEdgeInput[], source: string, target: string): boolean {
   if (source === target) return false;
   const next = new Map<string, string[]>();
@@ -315,7 +298,6 @@ function handleSide(
   return HANDLE_SIDES.find(({ side }) => handle === `${type}-${side}`)?.side;
 }
 
-/** Where a new node goes: one rank past the last node in the flow direction, or the origin. */
 function nextNodePosition(nodes: readonly Node[], direction: GraphDirection): XYPosition {
   if (nodes.length === 0) return { x: 0, y: 0 };
   const extent = (node: Node) =>
@@ -328,8 +310,7 @@ function nextNodePosition(nodes: readonly Node[], direction: GraphDirection): XY
     : { x: last.position.x, y: extent(last) + 64 };
 }
 
-// The fields an echo must repeat, keyed so a new field on either input fails the typecheck until it
-// is listed here. `data` is compared by reference: the canvas only ever passes it through.
+// Exhaustive key list so new GraphNodeInput fields fail typecheck until added; data uses reference equality.
 const NODE_FIELDS: Record<Exclude<keyof GraphNodeInput, "position">, true> = {
   id: true,
   data: true,
@@ -358,7 +339,6 @@ function sameFields<T extends object>(
   return b !== undefined && (Object.keys(fields) as (keyof T)[]).every((key) => Object.is(a[key], b[key]));
 }
 
-/** Whether the graph the parent passed back is the one the canvas last emitted. */
 function isEcho(emitted: GraphSnapshot, nodes: readonly GraphNodeInput[], edges: readonly GraphEdgeInput[]) {
   return (
     emitted.nodes.length === nodes.length &&
@@ -507,14 +487,8 @@ export interface GraphCanvasProps {
   direction?: GraphDirection;
   emptyLabel?: string;
   className?: string;
-  /**
-   * Turns the canvas into a controlled editor; without it the graph is read-only. Undo and Redo
-   * survive only the parent passing back the graph the canvas emitted: same nodes and edges in the
-   * same order, same fields, and each node's `data` as the very same object (`Object.is`). Anything
-   * else, including a copied `data`, counts as an outside change and clears the history.
-   */
+  /** Controlled editing config; undo/redo survives only exact echoed snapshots (data by Object.is). */
   editable?: GraphEditConfig;
-  /** Changing it clears Undo and Redo, e.g. after the parent reloads or rewrites the graph itself. */
   revision?: string | number;
 }
 
@@ -720,8 +694,7 @@ function GraphCanvasInner({
   const selectedEdge =
     selectedEdgeId === null ? null : (edges.find((edge) => edge.id === selectedEdgeId) ?? null);
 
-  // Intercept Escape in window capture phase while the inspector is open so it closes the inspector
-  // before reaching document-level capture listeners (e.g. Radix Dialog in Drive Preview).
+  // Close inspector on window-capture Escape before document listeners (e.g. Radix Dialog).
   useEffect(() => {
     if (selectedNode === null) return;
     const container = graphRef.current;

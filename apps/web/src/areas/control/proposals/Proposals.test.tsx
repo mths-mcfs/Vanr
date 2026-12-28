@@ -1,6 +1,3 @@
-// The proposals page against the fake server. In Birchwood, Scout (Ana's) proposes to end its answers
-// with the shop's hours, and Ledger's change to the workspace's context went stale. Each proposal is a
-// group decided in place; the decided ones follow under their own label.
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
@@ -31,7 +28,6 @@ describe("the proposals page", () => {
     expect(within(stale).getByText(/can only be rejected/)).toBeDefined();
     expect(absent(within(stale).queryByRole("button", { name: "Change the context" }))).toBe(true);
     expect(within(stale).getByRole("button", { name: "Reject" })).toBeDefined();
-    // No count and no picker among agents: the groups are the page.
     expect(absent(screen.queryByText(/to decide\./))).toBe(true);
     expect(absent(screen.queryByRole("combobox"))).toBe(true);
     expect(document.title).toBe("Proposals | Birchwood Labs | Vanr");

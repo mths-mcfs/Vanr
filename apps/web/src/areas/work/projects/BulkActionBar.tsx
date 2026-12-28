@@ -1,8 +1,3 @@
-// Floating bulk action bar for ProjectListView: runs atomic POST /issues/bulk updates for
-// status, assignee, priority, start/due dates (validating startDate <= dueDate against each
-// selected task's retained dates), moving to another editable active project (resolved cleanly
-// without stale cache on error/revalidation), and archiving. On success removes only the IDs
-// processed in that batch so tasks checked while a request is in flight stay selected.
 import { useQueries } from "@tanstack/react-query";
 import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { BulkUpdateIssuesInput, Issue, Project, ProjectStatus } from "@vanr/contract";
@@ -72,7 +67,7 @@ export function BulkActionBar({
     ],
   });
 
-  // Preserve open popover drafts during transient permission revalidation (S3), while locking all writes.
+  // Keep open popover drafts during transient revalidation while locking writes.
   if (selectedIssues.length === 0) return null;
   if (!canEdit && !datesOpen && !moveOpen) return null;
 
@@ -94,7 +89,7 @@ export function BulkActionBar({
       {
         onSuccess: (result) => {
           onDone?.();
-          // S8: remove only the IDs processed in this batch so concurrent selections stay intact.
+          // Remove only processed IDs so concurrent selections stay intact.
           onRemoveFromSelection(result.updatedIds.length > 0 ? result.updatedIds : sentIds);
           outcome.done(t(`project.bulk.${kind}`, { count: result.updatedIds.length }));
         },
@@ -132,7 +127,7 @@ export function BulkActionBar({
       setDateValidationError(t("issue.dateRangeInvalid"));
       return;
     }
-    // S7: validate against each selected task's retained startDate/dueDate before sending POST.
+    // Validate against each task's retained startDate/dueDate before sending.
     for (const issue of batchIssues) {
       const effectiveStart =
         nextStart !== undefined ? nextStart : issue.startDate ? issue.startDate.slice(0, 10) : null;
@@ -360,11 +355,7 @@ export function BulkActionBar({
   );
 }
 
-/**
- * Lists active, visible projects other than the current one where the user can edit tasks (S4).
- * Requires listProjects and every private project's listProjectMembers to be resolved cleanly
- * without error or in-flight revalidation before enabling targets or showing the empty state.
- */
+/** Lists editable active projects once listProjects and private memberships resolve cleanly. */
 function BulkMoveProjectList({
   workspaceId,
   currentProjectId,

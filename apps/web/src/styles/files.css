@@ -1,10 +1,3 @@
-/*
- * The files area: the Drive, the trace of each upload, the preview of a file, the trash, the search and the bases.
- * Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this file too).
- *
- * What can be opened is a card or a row raised off the sheet, told apart by tone and never by a rule.
- * Everything around it stays quiet.
- */
 @layer vanr.app {
   .files {
     max-width: 72rem;
@@ -47,7 +40,6 @@
     min-width: 0;
   }
 
-  /* The Drive: a line of controls over one group of rows, a quiet path in the trash. */
   .drive__bar {
     display: flex;
     align-items: center;
@@ -103,7 +95,6 @@
     margin-block: var(--vr-space-4);
   }
 
-  /* An empty Drive or trash is one sentence and one action on the sheet, not an outlined box. */
   .drive .vr-empty {
     border-color: transparent;
     padding-inline: 4px;
@@ -113,23 +104,19 @@
     margin-top: var(--vr-space-6);
   }
 
-  /* A file's kind leads its row: a small well with the kind's glyph. */
   .files-kind {
     background-color: var(--vr-bg-sunken);
     color: var(--vr-fg-muted);
   }
 
-  /* The kind and version are wider than a status: the details still line up. */
   .drive-row .vr-row__detail ~ .vr-row__value {
     flex-basis: 10rem;
   }
 
-  /* A deleted file's line says who made it and when it went: it shares the row with the name. */
   .drive-row--trash .vr-row__detail {
     flex: 2 1 0;
   }
 
-  /* The thumbnail view, the one other way of looking at the same files. */
   .drive-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr));
@@ -192,7 +179,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* Uploads on their way: a small raised group that stays at the bottom of the screen. */
   .drive-tray {
     position: sticky;
     bottom: var(--vr-space-4);
@@ -238,7 +224,6 @@
     gap: var(--vr-space-1);
   }
 
-  /* The preview: a drawer that is a sheet, with the file on it and its facts and history as groups. */
   .drive-preview {
     width: min(52rem, calc(100vw - 2 * var(--vr-space-3)));
     background-color: var(--vr-bg-canvas);
@@ -288,7 +273,6 @@
     text-align: end;
   }
 
-  /* The list: one line per file, the name first. */
   .files__rows {
     display: flex;
     flex-direction: column;
@@ -405,7 +389,6 @@
     overflow: auto;
   }
 
-  /* Every table here is rows apart from one another, each in one piece from its first cell to its last. */
   .files__table table,
   .bases__grid {
     min-width: 100%;
@@ -466,7 +449,6 @@
     font-weight: var(--vr-weight-strong);
   }
 
-  /* Search. */
   .files__operator {
     padding: var(--vr-space-1) var(--vr-space-2);
     background: var(--vr-bg-sunken);
@@ -485,7 +467,6 @@
     outline: var(--vr-ring) solid var(--vr-focus);
   }
 
-  /* The field is the composer's shape: a raised fill that floats, no outline. */
   .files-search__field {
     display: flex;
     align-items: center;
@@ -530,7 +511,6 @@
     font-size: var(--vr-text-md);
   }
 
-  /* A hit: its kind as a small glyph, the title in the muted ink with the matched words in the strong one. */
   .files-search__kind {
     color: var(--vr-fg-subtle);
   }
@@ -546,7 +526,6 @@
     font-weight: var(--vr-weight-strong);
   }
 
-  /* The text that matched, when the title did not: the matched words in the strong ink. */
   .files-search__why .files-mark {
     background: none;
     color: var(--vr-fg);
@@ -578,10 +557,6 @@
     padding-inline: 4px;
   }
 
-  /* Bases. A base takes the whole sheet: its columns are what there is to see. */
-  /* The bases: a list of rows, a base as a calm grid on the sheet, a row as an identity and its fields. */
-
-  /* The line that opens each screen: what it is about on the left, its actions on the right. */
   .bases__bar {
     display: flex;
     flex-wrap: wrap;
@@ -688,7 +663,6 @@
     color: var(--vr-danger-fg);
   }
 
-  /* An empty state is one quiet sentence on the sheet, not a box. */
   .bases .vr-empty {
     align-items: flex-start;
     padding: var(--vr-space-4) 0;
@@ -708,7 +682,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* A drawer of groups and rows: a view's settings, or a row beside its base. */
   .bases__drawer {
     gap: 0;
     width: min(26rem, calc(100vw - 2 * var(--vr-space-3)));
@@ -779,7 +752,6 @@
     color: var(--vr-fg);
   }
 
-  /* A condition or a sort: a line of choices inside its group. */
   .bases__condition {
     display: flex;
     flex-wrap: wrap;
@@ -808,11 +780,6 @@
     overflow-x: auto;
   }
 
-  /*
-   * A calm grid on the sheet: the header in the subtle color, a hairline under each row, no cell boxes
-   * and no stripes. The widths are the columns' own (columnWidth), never the content's: only some rows
-   * are mounted.
-   */
   .bases__grid {
     width: 100%;
     table-layout: fixed;
@@ -847,7 +814,6 @@
     border-radius: 0;
   }
 
-  /* The room of the rows that are not mounted. */
   .bases__grid .bases__gap td {
     height: auto;
     padding: 0;
@@ -858,7 +824,6 @@
     background: var(--vr-bg-hover);
   }
 
-  /* A group's heading inside the grid. */
   .bases__grid th[scope="rowgroup"] {
     height: 2.75rem;
     padding-top: var(--vr-space-4);
@@ -870,7 +835,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* The last column: the header adds a property, the cells keep the hairline going. */
   .bases__end-col {
     width: 2.75rem;
   }
@@ -910,7 +874,6 @@
     font-weight: var(--vr-weight-medium);
   }
 
-  /* The way to a row's own panel shows where the pointer or the focus is. */
   .bases__title-cell > .vr-button {
     opacity: 0;
   }
@@ -951,7 +914,6 @@
     text-align: right;
   }
 
-  /* A choice reads as its mark also where it is edited. */
   .bases__select[data-color] {
     width: auto;
     max-width: 100%;
@@ -993,7 +955,6 @@
     accent-color: var(--vr-accent);
   }
 
-  /* Who a cell names: an agent by its face, a person by their photo or initials. */
   .bases__actors {
     display: inline-flex;
     flex-wrap: wrap;
@@ -1008,7 +969,6 @@
     min-width: 0;
   }
 
-  /* In the grid a name keeps to one line, so a long one doesn't make its row tall. */
   .bases__grid .bases__actor-name {
     max-width: 14rem;
     overflow: hidden;
@@ -1154,7 +1114,6 @@
     padding-top: var(--vr-space-2);
   }
 
-  /* Board, list and gallery: cards on the raised surface, one column per group on a board. */
   .bases__board {
     display: flex;
     gap: var(--vr-space-4);
@@ -1162,7 +1121,6 @@
     padding-bottom: var(--vr-space-2);
   }
 
-  /* A column is its heading and its cards on the sheet, with no well around them. */
   .bases__column {
     display: flex;
     flex: 0 0 17rem;
@@ -1171,7 +1129,6 @@
     color: var(--vr-fg);
   }
 
-  /* Chart: one ink for every mark; only a donut's slices tell groups apart by color, and its legend names each. */
   .bases__chart,
   .bases__month,
   .bases__form {
@@ -1221,7 +1178,6 @@
     border-radius: var(--vr-radius-1);
   }
 
-  /* Form: one column of fields, each a raised fill. */
   .bases__form {
     max-width: 42.5rem;
     gap: var(--vr-space-4);
@@ -1255,11 +1211,7 @@
     font-weight: var(--vr-weight-strong);
   }
 
-  /*
-   * FullCalendar writes its own sheet into the page, with a palette on :root. Every variable of it is set
-   * again here, nearer to the calendar (styles.test.ts reads the library's list). The popover of a busy
-   * day has a layer of its own, kept under the row's panel.
-   */
+  /* Overrides FullCalendar root variables; keeps day popover below the row panel. */
   .bases__calendar {
     isolation: isolate;
     min-width: 0;
@@ -1308,7 +1260,6 @@
     align-items: center;
   }
 
-  /* A group made by a choice carries the choice's color as a dot before its name. */
   [data-color] > .bases__column-title::before {
     content: "";
     flex: none;
@@ -1363,7 +1314,6 @@
     box-shadow: var(--vr-shadow-card);
   }
 
-  /* A list is one group: its rows split by the inset hairline. */
   .bases__items {
     gap: 0;
     border-radius: 14px;
@@ -1396,7 +1346,6 @@
     background: var(--vr-bg-hover);
   }
 
-  /* On a board a card keeps its corner for the grip, and lifts off the column while it moves. */
   .bases__card[data-card] {
     position: relative;
     padding-right: var(--vr-space-8);
@@ -1460,7 +1409,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* Where a card goes, for the keyboard and the screen reader: a quiet fill, no edge. */
   .bases__card-move {
     background: var(--vr-bg-hover);
     font-size: var(--vr-text-md);
@@ -1480,7 +1428,6 @@
     list-style: none;
   }
 
-  /* A row: beside the base or on its own page. */
   .bases__row {
     display: flex;
     flex-direction: column;
@@ -1517,7 +1464,6 @@
     text-decoration: underline;
   }
 
-  /* A field: its name on the left, its value on the right, edited in place. */
   .bases__field .vr-row__value {
     flex: 0 1 62%;
     min-width: 0;
@@ -1561,7 +1507,6 @@
     width: auto;
   }
 
-  /* A choice in a drawer row sits on the right, as wide as its words. */
   .bases__drawer .vr-row__value .bases__select {
     width: auto;
     max-width: 12rem;
@@ -1613,7 +1558,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* Local cross-Base BI analytics drawer/panel. */
   .bases-bi__dialog {
     width: min(68rem, calc(100vw - var(--vr-space-6)));
     max-width: none;
@@ -1740,7 +1684,6 @@
       grid-template-columns: minmax(0, 1fr) auto;
     }
 
-    /* On a phone a file's line keeps its name and what it is; a deleted one its days left and who restores it. */
     .files__row > .files__meta:not(.files__ear):not(.files__days):not(.files__who) {
       display: none;
     }
@@ -1766,7 +1709,7 @@
   }
 }
 
-/* Outside the layer: what FullCalendar's own sheet, which has none, sets on the element itself. */
+/* Outside @layer to override FullCalendar's unlayered scrollgrid rules. */
 .bases__calendar .fc .fc-scrollgrid {
   background: var(--vr-bg-raised);
 }

@@ -1,5 +1,3 @@
-// The wiki's pure pieces: how a batch of notes is cut for the import, a link path split into folder
-// and title, a backlink snippet without its syntax, the server's version notes, and the `/` search.
 import { describe, expect, test } from "bun:test";
 import { formatMessage } from "../../i18n/format.ts";
 import en from "../../messages/wiki/en.ts";
@@ -29,7 +27,6 @@ describe("the wiki's pieces", () => {
     expect(importBatches(Array.from({ length: 49 }, (_, n) => big(n))).batches.map((b) => b.length)).toEqual([
       47, 2,
     ]);
-    // Two bytes a letter: half as many notes fit.
     const accented = (n: number) => ({ path: `acc-${n}.md`, text: "é".repeat(500_000) });
     expect(
       importBatches(Array.from({ length: 30 }, (_, n) => accented(n))).batches.map((b) => b.length),

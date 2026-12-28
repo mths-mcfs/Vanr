@@ -1,9 +1,3 @@
-// A thread: the message that opened it, its replies, the agents at work in it, the person's private
-// drafts for it, and a composer that answers inside it. It opens beside the channel or as a page of its
-// own. Following it is anyone's choice, and so is muting an agent in it (it then speaks there only when
-// mentioned); closing, reopening and taking it out of the archive belong to whoever may manage it. A
-// thread nobody answered or followed yet has no record on the server: the panel still opens.
-
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Message, ThreadInfo, ThreadState } from "@vanr/contract";
@@ -66,14 +60,8 @@ const ACTION_TEXT = {
 } as const;
 
 const EXCERPT = 80;
-/** Two replies of one author closer than this read as one, as in the channel. */
 const RUN_OF_MESSAGES_MS = 5 * 60_000;
 
-/**
- * What else can be done with the thread, in one menu: muting an agent in it (it then carries on only
- * when mentioned) and, for whoever may manage it, closing, reopening or bringing it back from the
- * archive. Nothing to offer, no menu.
- */
 function ThreadMenu({
   rootId,
   info,
@@ -192,7 +180,6 @@ function Controls({
   );
 }
 
-/** Subscribes to thread-scoped streaming run updates and elapsed ticks in isolation from ThreadPanel/Composer. */
 function ThreadLiveRuns({
   workspaceId,
   channelId,
@@ -235,11 +222,8 @@ export function ThreadPanel({
 }: {
   rootId: string;
   member: boolean;
-  /** At the start of the head: on the thread's own page, the way back and into the channel. */
   lead?: ReactNode;
-  /** Beside the channel: closes the panel. Left out on the thread's own page. */
   onClose?: () => void;
-  /** The person can no longer read the thread's channel. */
   onLost?: () => void;
 }) {
   const t = useMessages("chat");
@@ -425,7 +409,6 @@ export function ThreadPanel({
   );
 }
 
-/** A thread on a page of its own, with the way back to the list and into its channel. */
 export function ThreadScreen() {
   const { workspaceId, threadId } = useRouteParams("thread");
   // Each thread is its own page: what one learned (it is gone) never carries to the next.
@@ -565,7 +548,6 @@ function ThreadPage({ workspaceId, threadId }: { workspaceId: string; threadId: 
   );
 }
 
-/** Drops the thread, and its channel when known, from the cache: the person can't read them now. */
 function ForgetThread({
   workspaceId,
   threadId,

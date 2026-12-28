@@ -13,7 +13,6 @@ const open = async (setup?: (fake: ReturnType<typeof decisionsServer>) => void, 
   return { app, ...fake };
 };
 
-/** The queue's own reads: pages of 50. The rail's badge reads the queue too, in its own way. */
 const listCalls = (server: ReturnType<typeof decisionsServer>["server"]) =>
   server.calls
     .filter((call) => call.method === "listDecisions" && call.params.limit === "50")
@@ -41,21 +40,17 @@ describe("what waits for the person", () => {
     expect(
       gap.getByRole("link", { name: "Do we refund a misprinted rush order?" }).getAttribute("href"),
     ).toBe(`/workspace/${WORKSPACE}/decisions/dec_gap`);
-    // The reason it stopped opens the page with the full evidence.
     expect(gap.getByRole("link", { name: /^Why it stopped/ }).getAttribute("href")).toBe(
       `/workspace/${WORKSPACE}/decisions/dec_gap`,
     );
     expect(gap.getByText("No rule covers this case")).toBeDefined();
-    // Where it came from is on the item's page: in the queue the identity row already says it.
     expect(gap.queryByRole("link", { name: "Conversation" }) === null).toBe(true);
 
-    // Due today: said in the decision tone. No count and no statistics anywhere.
     const ask = await group("Which paper for the Hartley job?");
     expect(ask.getByText("due today")).toBeDefined();
     const main = within(screen.getByRole("main"));
     expect(main.queryByRole("figure") === null).toBe(true);
     expect(main.queryByRole("tab") === null).toBe(true);
-    // No page title on screen: the one h1 names the screen for assistive tech and is hidden.
     const titles = main.getAllByRole("heading", { level: 1 });
     expect(titles.map((title) => [title.textContent, title.className])).toEqual([
       ["Decisions", "vr-visually-hidden"],
@@ -179,7 +174,6 @@ describe("paging", () => {
     await screen.findByRole("article", { name: "Question 49" });
     await app.user.click(screen.getByRole("button", { name: "Load more" }));
     await screen.findByRole("article", { name: "Question 59" });
-    // Someone resolves an item of the first page: the queue refetches.
     state.items = state.items.filter((each) => each.id !== "dec_10");
     await act(async () => {
       app.server.emit(WORKSPACE, { type: "approval.resolved", approvalId: "apr_x", agentId: "agt_scout" });

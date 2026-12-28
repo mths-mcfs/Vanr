@@ -1,5 +1,3 @@
-// The Drive as a person uses it: the list and its filters, the thumbnails, uploads in parts, the preview
-// with its history and versions, the trash, and changes made elsewhere showing up without a reload.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
@@ -7,12 +5,10 @@ import { newServer, renderApp } from "../../../../test/app.tsx";
 
 const PATH = "/workspace/workspace_birchwood/files";
 const list = () => screen.findByRole("list", { name: "Files" });
-/** The name of each file, in the list's order: the first words of each row. */
 const names = async () =>
   within(await list())
     .getAllByRole("listitem")
     .map((item) => within(item).getAllByText(/./)[0]?.textContent);
-/** A row opens with the file's name; its date and kind follow in the same button. */
 const opener = (name: string) => new RegExp(`^${name.replaceAll(".", "\\.")}`);
 const card = async (name: string) => {
   const items = within(await list()).getAllByRole("listitem");
@@ -201,7 +197,6 @@ describe("the Drive's uploads, past the happy path", () => {
     const held = server.hold("completeFileUpload");
     const file = picked("again.txt", 8);
     await first.user.upload(screen.getByTestId("files-upload"), file);
-    // The completion reaches the server, but the page goes away before its answer.
     await waitFor(() => expect(server.calls.some((call) => call.method === "completeFileUpload")).toBe(true));
     first.unmount();
     held.release();
@@ -239,7 +234,6 @@ describe("the Drive's uploads when the network or the session fails", () => {
     const held = server.hold("completeFileUpload");
     const file = picked("twice.txt", 8);
     await first.user.upload(screen.getByTestId("files-upload"), file);
-    // The completion reaches the server before the page goes away.
     await waitFor(() => expect(server.calls.some((call) => call.method === "completeFileUpload")).toBe(true));
     first.unmount();
     held.release();
@@ -311,7 +305,6 @@ describe("the Drive's uploads when the network or the session fails", () => {
 
   test("a failed search inside files says so, with a retry", async () => {
     const server = newServer();
-    // Typing asks for "in" and then "ink", each with its retries.
     server.force("getSearch", { kind: "error", status: 500, code: "internal" }, 2 * (1 + QUERY_RETRIES));
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
     await list();

@@ -1,6 +1,3 @@
-// What the debates of the last 90 days came to, over the debates the person sees: how many concluded,
-// how many verdicts stood, whether anyone changed their mind after a challenge, the blind reads and,
-// for who may see spend, the average cost. A sub-view of the list (`?view=metrics`), one row per figure.
 import { useApiQuery } from "@vanr/client/react";
 import { Button, Group, Row, Screen } from "@vanr/ui";
 import { useErrorMessage } from "../../app/screens.tsx";

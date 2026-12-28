@@ -1,8 +1,3 @@
-// The sector's people, a sub-view of its page: each with their role, a lead runs the sector and a member
-// works in it. Its lead or an admin adds people from the workspace, changes a role or takes someone out,
-// after a confirmation. Each row keeps its own change and its own error. An archived sector takes no new
-// person and no role change; taking someone out still works there, as on the server. Only the sector's
-// members and the workspace's admins see who is in it: anyone else is told so.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { SectorMember, SectorMemberRole } from "@vanr/contract";
 import {

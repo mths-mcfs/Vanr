@@ -1,10 +1,3 @@
-// One debate's page. It opens with the debate itself (its tile, the question, where it stands and its
-// state, then its goal, where it came from, its deadline, its style, what it spent and, for who steers it,
-// conclude, try again or cancel), then the outcome when there is one, the positions round by round, the
-// person's turn, the people's vote, what was said and who sits at the table with their roles. Two
-// sub-views have their own address: `?view=graph` draws the debate as a flow and `?view=blind` is the
-// blind read; the page stays mounted behind them. A debate the person can't see (a channel they don't read) is one that isn't here, and its
-// cached read goes with the page.
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -223,7 +216,6 @@ function DebatePage({
   );
 }
 
-/** The first group: the debate itself, what it is about, and what who steers it can do to it. */
 function Identity({
   workspaceId,
   debate,
@@ -267,7 +259,6 @@ function Identity({
   );
 }
 
-/** One sentence on where the debate stands. */
 function Standing({ debate, directory, talk }: { debate: DebateDetail; directory: Directory; talk: number }) {
   const t = useMessages("debates");
   const roundLabel = useRoundLabel();
@@ -283,7 +274,6 @@ function Standing({ debate, directory, talk }: { debate: DebateDetail; directory
   return roundLabel(debate);
 }
 
-/** What the reader should know while it runs: agents behind letters, answers sealed. */
 function Notes({ debate }: { debate: DebateDetail }) {
   const t = useMessages("debates");
   if (isFinished(debate)) return null;
@@ -299,7 +289,6 @@ function Notes({ debate }: { debate: DebateDetail }) {
   );
 }
 
-/** Where the debate came from and the channel it lives in, when the person reads that channel. */
 function Origin({
   workspaceId,
   debate,

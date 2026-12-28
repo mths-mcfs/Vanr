@@ -1,7 +1,3 @@
-// The workspace's bases: one row each, with where it lives as the detail and how many rows it has. A new
-// base starts from a name (the screen's one primary action), or from the "more" menu: a CSV or XLSX
-// file, a table in Files, or a linked view of another base, whose rows it shares: an edit on either
-// side shows on both.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Base } from "@vanr/contract";
 import {
@@ -236,7 +232,6 @@ function NewBase({ workspaceId, onClose, onDone }: Making2) {
   );
 }
 
-/** A base made from a table in Files (only the tables written in the app, not any uploaded CSV). */
 function FromFile({ workspaceId, onClose, onDone }: Making2) {
   const t = useMessages("files");
   const common = useMessages("common");
@@ -286,7 +281,6 @@ function FromFile({ workspaceId, onClose, onDone }: Making2) {
   );
 }
 
-/** A linked view: a new base that shows the rows of another base's source. */
 function LinkedView({ workspaceId, onClose, onDone }: Making2) {
   const t = useMessages("files");
   const common = useMessages("common");

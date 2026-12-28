@@ -1,8 +1,3 @@
-// The dry run, a sub-view of the process: the server walks the saved draft or a published version with an input
-// and, for each decision it meets, the answer the person picks. The decisions offered are the walked spec's own,
-// the saved draft's and not the working copy's, so an answer always reaches the step it was typed for. Nothing is
-// written, called or sent; the result shows each step as it would go, the gates' decisions and every write the
-// run would make.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Process, ProcessVersion } from "@vanr/contract";
 import { Button, Callout, Field, Group, GroupActions, GroupLabel, Input, Row, Textarea } from "@vanr/ui";
@@ -17,7 +12,6 @@ type WouldDo = { tool: string; title: string; effect: string; decision: string }
 
 const text = (value: unknown) => (typeof value === "string" ? value : value == null ? null : String(value));
 
-/** The server's walk, read field by field: it sends plain records. */
 export function readSimulation(simulation: {
   status: string;
   steps: Record<string, unknown>[];
@@ -50,7 +44,6 @@ export function readSimulation(simulation: {
 /** The answers typed so far, by step id; a step id is never read off the object's prototype. */
 export type Answers = ReadonlyMap<string, string>;
 
-/** The answers to send: the ones typed for the spec's decisions, trimmed, none left empty. */
 export function givenAnswers(spec: ProcessSpec | null, answers: Answers): Record<string, string> {
   const given: Record<string, string> = Object.create(null);
   for (const step of spec === null ? [] : decisionSteps(spec)) {
@@ -236,7 +229,6 @@ function SimulationResult({ result }: { result: ReturnType<typeof readSimulation
   );
 }
 
-/** The writes a dry run would make, with the effect gate's decision on each. */
 export function WouldDoTable({ writes }: { writes: readonly WouldDo[] }) {
   const t = useMessages("processes");
   return (

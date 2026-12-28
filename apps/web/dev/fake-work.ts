@@ -1,10 +1,3 @@
-// Issues, the calendar and routines for the fake server: the board's columns, the issues with their
-// criteria and timeline, handing one to an agent; events (daily and weekly series), agents' proposals;
-// routines with their drafts, versions, test runs and replays, their runs, their webhook secret and a
-// schedule read from plain words. The answers follow the server's rules: an issue of a private channel
-// the caller isn't in is a missing one, only an agent the caller may talk to is handed work, and only an
-// event's creator, its participants or an admin delete it, as only a routine's creator or an admin changes
-// it. Never part of the production build.
 import type * as T from "@vanr/contract";
 import { nextRuns, occurrences } from "@vanr/engine/recurrence";
 import { describeRule as describeRulePhrase, parseRulePhrase } from "@vanr/engine/recurrence-text";
@@ -14,45 +7,32 @@ import { FakeIssueExtras, type IssueKit, isClosed } from "./fake-issues.ts";
 
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
 type Host = FilesHost & {
-  /** The workspace's agents, as the caller sees them (with `reachable`). */
   agents: (workspaceId: string, userId: string) => T.Agent[];
-  /** The workspace's members, for validating project members and showing name/handle. */
   people: (workspaceId: string) => (T.Person & { workspaceId: string })[];
-  /** Sends an audience-scoped realtime event to one user's sockets in the workspace. */
   emitToUser: (
     workspaceId: string,
     userId: string,
     event: { type: string } & Record<string, unknown>,
   ) => void;
-  /** Whether the person reads the channel: one of the workspace, public or one they are in. */
   readsChannel: (userId: string, channelId: string, workspaceId: string) => boolean;
-  /** Whether the agent is a member of `channelId` in `workspaceId`. */
   agentInChannel?: (agentId: string, channelId: string, workspaceId: string) => boolean;
-  /** Whether the person can open a non-deleted Drive file in the workspace. */
   canSeeFile?: (userId: string, fileId: string, workspaceId: string) => boolean;
-  /** Returns `{ projectId, channelId }` for a visible, non-deleted Drive file (null when invisible/missing). */
   getVisibleFile?: (
     userId: string,
     fileId: string,
     workspaceId: string,
   ) => { projectId: string | null; channelId: string | null } | null;
-  /** Resolves an active, readable Wiki page for `scope` (null when deleted or inaccessible). */
   resolveWikiPage?: (scope: Scope, pageId: string) => T.IssuePageRef | null;
-  /** Resolves an active, readable Base for `scope` (null when missing or inaccessible). */
   resolveBase?: (scope: Scope, baseId: string) => { id: string; title: string } | null;
-  /** Resolves an active, readable Base row for `scope` (null when missing or inaccessible). */
   resolveBaseRow?: (
     scope: Scope,
     databaseId: string,
     rowId: string,
     tableId?: string,
   ) => { id: string; databaseId: string; tableId: string; title: string } | null;
-  /** Whether a link target still exists in storage (regardless of trash/ACL) for orphan pruning. */
   linkTargetExists?: (link: T.IssueLink & { workspaceId: string }) => boolean;
-  /** Every message, for a spec drafted from a conversation. */
   messages: () => T.Message[];
 };
-/** The calendar date of an instant in a zone, as YYYY-MM-DD. */
 const localDate = (at: Date, zone: string) =>
   new Intl.DateTimeFormat("en-CA", {
     timeZone: zone,
@@ -73,7 +53,6 @@ export type FakeWorkSector = {
   memberIds: string[];
   leadIds: string[];
 };
-/** An event as saved: a single one, or the first occurrence of a series with the ones it skips. */
 export type FakeEvent = Omit<T.CalendarEvent, "instanceStart" | "seriesId"> & {
   workspaceId: string;
   exdates: string[];
@@ -82,7 +61,6 @@ export type FakeEvent = Omit<T.CalendarEvent, "instanceStart" | "seriesId"> & {
 export type FakeProposal = T.CalendarProposal & {
   workspaceId: string;
   status: "pending" | "confirmed" | "dismissed";
-  /** The conversation its card was posted to: whoever reads it reads the proposal. */
   channelId?: string;
 };
 export type FakeRoutine = T.Routine & { workspaceId: string };
@@ -304,10 +282,6 @@ function parseTemplateTaskDef(raw: unknown, label: string): ParseResult<T.WorkTe
   return { ok: true, value: out };
 }
 
-/**
- * Validates and normalizes every internal field and limit of a template payload, mirroring
- * `apps/server/src/routes/work-productivity.ts` and `apps/server/src/work-templates.ts` (S9).
- */
 function parseWorkTemplatePayload(
   kind: T.WorkTemplateKind,
   raw: unknown,
@@ -478,17 +452,12 @@ export class FakeWork {
   activity: FakeActivity[] = [];
   events: FakeEvent[] = [];
   proposals: FakeProposal[] = [];
-  /** Busy time from people's other calendars, by person. */
   busy: { userId: string; start: string; end: string }[] = [];
-  /** Each event's history, newest first. */
   changes: (T.CalendarEventChange & { workspaceId: string })[] = [];
-  /** Skipped routine runs, as `routineId|at`. */
   skips = new Set<string>();
   feeds = new Map<string, string>();
   outside: (T.OutsideCalendar & { workspaceId: string; userId: string })[] = [];
-  /** Whether the server has Google set up: the one setting every person shares. */
   googleConfigured = true;
-  /** Each person's connection, by `workspaceId|userId`. */
   googleBy = new Map<string, T.GoogleCalendarStatus>();
   googleOf(scope: { workspaceId: string; user: { id: string } }): T.GoogleCalendarStatus {
     const key = `${scope.workspaceId}|${scope.user.id}`;
@@ -508,9 +477,7 @@ export class FakeWork {
   routines: FakeRoutine[] = [];
   runs: FakeRoutineRun[] = [];
   versions: FakeRoutineVersion[] = [];
-  /** The run-now keys already used. */
   runKeys = new Set<string>();
-  /** Sessions, sub-issues, blocking, typed fields, saved views and the AI's answers. */
   readonly extras = new FakeIssueExtras();
 
   constructor(private readonly host: Host) {}
@@ -542,7 +509,6 @@ export class FakeWork {
     this.extras.clear();
   }
 
-  /** The board every workspace starts with: one column per stage, named after it. */
   private board(workspaceId: string): FakeColumn[] {
     let own = this.columns.filter((column) => column.workspaceId === workspaceId);
     if (own.length === 0) {
@@ -895,7 +861,6 @@ export class FakeWork {
     };
   }
 
-  /** The occurrences of an event that touch [from, to): a single one, or a daily or weekly series by day. */
   private occurrences(event: FakeEvent, from: Date, to: Date): T.CalendarEvent[] {
     const length = Date.parse(event.end) - Date.parse(event.start);
     const one = (start: Date): T.CalendarEvent => {
@@ -942,10 +907,6 @@ export class FakeWork {
       .map(one);
   }
 
-  /**
-   * What a saved event answers: a series its first occurrence, which may come days or weeks after its start (a
-   * weekday series from a Saturday, a monthly one); one with none left, the event as saved.
-   */
   private firstOf(event: FakeEvent): T.CalendarEvent {
     const start = new Date(event.start);
     const [first] = this.occurrences(event, start, new Date(start.getTime() + 2 * 366 * 86_400_000));
@@ -964,7 +925,6 @@ export class FakeWork {
     );
   }
 
-  /** A new published version with this content, as the server's `saveRoutine`. */
   private publish(routine: FakeRoutine, content: T.RoutineContent, by: string, restoredFrom: number | null) {
     const n = this.versions.some((each) => each.routineId === routine.id) ? routine.version + 1 : 1;
     const [trigger = routine.trigger] = content.triggers;
@@ -979,7 +939,6 @@ export class FakeWork {
     });
   }
 
-  /** A run that already ended well: the fake has no agent working. */
   private addRun(
     routine: FakeRoutine,
     fields: Pick<T.RoutineRun, "trigger" | "summary"> & Partial<T.RoutineRun>,
@@ -1271,19 +1230,16 @@ export class FakeWork {
     );
   }
 
-  /** Whether `scope` can view a project (for project-scoped Drive files). */
   canSeeProject(scope: Scope, projectId: string): boolean {
     const project = this.projects.find((p) => p.workspaceId === scope.workspaceId && p.id === projectId);
     return project !== undefined && this.projectRole(scope, project) !== "none";
   }
 
-  /** Whether a project is restricted (`private` or `sector`) for search visibility parity. */
   isProjectRestricted(workspaceId: string, projectId: string): boolean {
     const project = this.projects.find((p) => p.workspaceId === workspaceId && p.id === projectId);
     return project === undefined || project.visibility !== "workspace";
   }
 
-  /** Validates project upload/comment access (404 invisible, 403 viewer, null allowed). */
   checkProjectUpload(scope: Scope, projectId: string): FilesReply | null {
     const project = this.projects.find((p) => p.workspaceId === scope.workspaceId && p.id === projectId);
     if (!project) return fail(404, "not_found", "Project not found");
@@ -1293,7 +1249,6 @@ export class FakeWork {
     return null;
   }
 
-  /** Validates that an issue exists, is writable by `scope`, and currently matches `(projectId, channelId)`. */
   checkIssueUploadScope(
     scope: Scope,
     issueId: string,
@@ -1413,12 +1368,10 @@ export class FakeWork {
     return { ...rest, targetId: null, targetMeta: null, url: safeUrl };
   }
 
-  /** Whether an issue with `issueId` exists in `workspaceId` regardless of reader visibility (S21). */
   issueExists(workspaceId: string, issueId: string): boolean {
     return this.issues.some((each) => each.workspaceId === workspaceId && each.id === issueId);
   }
 
-  /** Looks up an issue visible to `scope` with its project restriction and audience, for `FakeDebates`. */
   issueForDebate(
     scope: Scope,
     issueId: string,
@@ -1602,7 +1555,6 @@ export class FakeWork {
       },
     };
     const extras = this.extras;
-    /** An agent in the assignee's place still works, as the server reads it: it becomes the delegate. */
     const people = (params: Record<string, unknown>, issue?: FakeIssue) => {
       const assignee = params.assignee as T.ActorRef | null | undefined;
       const delegate = params.delegate as T.ActorRef | null | undefined;
@@ -1617,22 +1569,16 @@ export class FakeWork {
       };
     };
     const limitOf = (value: unknown) => (value as T.DelegationLimit | null | undefined) ?? null;
-    /** The server's `canSeeRoutine`: its creator, an admin, whoever reads its channel; Drive and debates for all. */
     const seesRoutine = (scope: Scope, routine: FakeRoutine) =>
       routine.createdBy === scope.user.id ||
       configures(scope) ||
       (routine.target.kind === "channel"
         ? this.host.readsChannel(scope.user.id, routine.target.channelId, scope.workspaceId)
         : routine.target.kind === "file" || routine.target.kind === "debate");
-    /** Who may change an event: whoever added it, takes part in it, or sets the workspace up. */
     const editsEvent = (scope: Scope, event: { createdBy: T.ActorRef; participants: T.ActorRef[] }) =>
       (event.createdBy.type === "person" && event.createdBy.id === scope.user.id) ||
       event.participants.some((each) => each.type === "person" && each.id === scope.user.id) ||
       configures(scope);
-    /**
-     * As the server: who a proposal is for, or whoever reads the conversation its card is in (an admin, for one
-     * without a card) reads it; anyone else gets a missing one. Who it is for, or such an admin, decides.
-     */
     const readsProposal = (scope: Scope, proposal: FakeProposal) =>
       proposal.participants.some((each) => each.type === "person" && each.id === scope.user.id) ||
       (proposal.channelId !== undefined
@@ -4063,7 +4009,7 @@ export class FakeWork {
         } else if (!configures(scope)) {
           return fail(403, "forbidden", "Only an admin can edit a workspace template");
         }
-        // Validate the entire patch before mutating the stored template or emitting events (S9).
+        // Validate the entire patch before mutating the stored template or emitting events.
         let nextName: string | undefined;
         if ("name" in body && body.name !== undefined) {
           const parsedName = parseTrimmedTemplateText(body.name, 1, 120, "name");
@@ -4325,7 +4271,6 @@ function contentOf(routine: T.Routine): T.RoutineContent {
   return { agentId, name, policy, prompt, target, triggers };
 }
 
-/** The content fields a request sent, as the server reads an edit. */
 function editOf(params: Record<string, unknown>): Partial<T.RoutineContent> {
   const triggers =
     (params.triggers as T.RoutineTrigger[] | undefined) ??

@@ -1,5 +1,3 @@
-// The workspace settings, end to end: invite someone, change a member's role, set where the files
-// go, and what a member who may not change anything sees.
 import { expect, test } from "./fixtures.ts";
 
 test("an owner invites several people at once; a repeated address counts once", async ({
@@ -32,7 +30,6 @@ test("an owner invites several people at once; a repeated address counts once", 
     t("settings", "role.admin"),
   );
 
-  // Still open after a reload: the server has them.
   await page.reload();
   await expect(pending.getByRole("listitem").filter({ hasText: rui })).toBeVisible();
 });
@@ -121,7 +118,6 @@ test("a member reads the settings but changes nothing, and Storage is closed to 
   await expect(page.getByRole("button", { name: t("settings", "members.inviteOpen") })).toHaveCount(0);
   await expect(people.getByRole("button")).toHaveCount(0);
 
-  // The server refuses what the screen does not offer.
   const refused = await page.request.patch(`/api/v1/workspaces/${owner.workspace.id}/settings`, {
     data: { name: "Taken over" },
   });

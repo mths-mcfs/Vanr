@@ -48,14 +48,12 @@ describe("shared Shiki helper", () => {
 
     expect(cachedTokensFor(code, "typescript", SHIKI_THEME_WIKI)).toBe(wikiTokens);
 
-    // Chat theme stays isolated under `--chat-shiki-`.
     const chatTokens = await highlightCode(code, "typescript", SHIKI_THEME_CHAT);
     expect(chatTokens).not.toBeNull();
     for (const token of chatTokens?.flat() ?? []) {
       if (token.color) expect(token.color.startsWith("var(--chat-shiki-")).toBe(true);
     }
 
-    // Once the typescript grammar is loaded, new snippets tokenize synchronously.
     const nextTokens = tokenizeIfLoaded("export const n = 123;", "typescript", SHIKI_THEME_WIKI);
     expect(nextTokens).not.toBeNull();
     expect(nextTokens?.flat().some((t) => t.content === "export")).toBe(true);

@@ -1,4 +1,3 @@
-// A new written document: a title and its text, created in the Drive and opened at once.
 import { useApiMutation } from "@vanr/client/react";
 import type { FileDetail } from "@vanr/contract";
 import { Button, Callout, Dialog, DialogContent, Field, Input, Textarea } from "@vanr/ui";

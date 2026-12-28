@@ -1,6 +1,3 @@
-// Verifies Finding 10: Excalidraw's built-in `https://esm.sh/...` font fallback is stripped cleanly
-// from the real installed Excalidraw 0.18.1 bundles, and even when a local `/assets/excalidraw/fonts/`
-// request returns 404, ZERO third-party requests are passed to `FontFace` or `fetch`.
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -66,7 +63,6 @@ describe("First-party-only Excalidraw font assets (Finding 10)", () => {
 
     const fakeFetch = async (url: URL | string) => {
       requestedUrls.push(String(url));
-      // Simulate missing local font (404) to verify NO fallback to esm.sh is attempted!
       return new Response("Not Found", { status: 404, statusText: "Not Found" });
     };
 
@@ -129,7 +125,6 @@ describe("First-party-only Excalidraw font assets (Finding 10)", () => {
     expect(filtered).not.toContain("esm.sh");
     expect(filtered).not.toContain("evil.test");
 
-    // Opaque / empty origin still permits relative and data: URLs while blocking protocol-relative and third-party URLs.
     const opaqueFiltered = filterFirstPartyFontSource(
       "url(/assets/excalidraw/fonts/rel.woff2), url(//esm.sh/a.woff2), url(https://esm.sh/a.woff2), url(data:font/woff2;base64,BBBB)",
       "null",

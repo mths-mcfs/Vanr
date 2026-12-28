@@ -1,11 +1,3 @@
-// Making a page official goes through the wiki's CI: the check reads the page's version against the official
-// pages near it (by a model when the workspace has one), its links, and what reads it (processes, Bases).
-// Nothing found, the governor promotes it. Something found blocks it until the governor picks a way out:
-// cancel (nothing is written), promote anyway with an exception and its reason, or propose changes to the
-// pages in conflict (each a proposal their editors review). A newer version saved meanwhile, or official pages
-// that changed, ask for the check again on what the page is now: nothing is promoted until a fresh check passes.
-// The drawer shows what the governor approves (the kind, the scope and a policy's limits Business CI enforces),
-// and promotes only the published version: with unpublished changes in the shared draft, it waits.
 import type { WikiPromotionOutcome, WikiPromotionReport } from "@vanr/client";
 import { isApiError } from "@vanr/client";
 import { useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -28,18 +20,14 @@ import { AppLink } from "../../../app/navigation.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 
-/** What a page in conflict gets proposed: changes to its text, each a passage and what replaces it. */
 type Edit = { id: number; oldStr: string; newStr: string };
 type Fix = { note: string; edits: Edit[] };
 type Resolution = "cancel" | "override" | "propose";
-/** The server's limits on a proposal. */
 const EDITS_MAX = 20;
 const REASON_MAX = 1000;
 const NOTE_MAX = 2000;
-/** Raised by the preflight check when the page's published version advanced since the check ran. */
 export class PageVersionChangedError extends Error {}
 
-/** Errors after which the check is run again on what the page and the official pages are now. */
 const STALE = new Set([
   "wiki.stale_draft",
   "wiki.official.changed",
@@ -49,10 +37,8 @@ const STALE = new Set([
 
 let nextEdit = 0;
 const blankEdit = (): Edit => ({ id: nextEdit++, oldStr: "", newStr: "" });
-/** A page in conflict nothing was written for yet: one empty change, the same one on every render. */
 const NO_FIX: Fix = { note: "", edits: [{ id: -1, oldStr: "", newStr: "" }] };
 
-/** Whether the report keeps the page from being promoted as it is (the server's rule). */
 export const blocks = (report: WikiPromotionReport) =>
   report.brokenLinks.length > 0 || report.contradictions.length > 0 || report.uncheckedNeighbors > 0;
 
@@ -66,12 +52,9 @@ export function PromotionView({
 }: {
   workspaceId: string;
   page: WikiPage;
-  /** The shared draft has changes not published yet: nothing is promoted until they are published or discarded. */
   unpublished: boolean;
-  /** Reads the page again right before the promotion: refuses when its draft has changes or it moved past `version`. */
   confirmPublished: (version: number) => Promise<void>;
   onClose: () => void;
-  /** The promotion wrote something (the page, proposals): the page is read again. */
   onDone: () => void;
 }) {
   const t = useMessages("wiki");
@@ -83,9 +66,7 @@ export function PromotionView({
   const [checking, setChecking] = useState(true);
   const [sending, setSending] = useState(false);
   const [failure, setFailure] = useState<unknown>(null);
-  /** The check is out of date: a newer version or new official pages. */
   const [stale, setStale] = useState(false);
-  // Picked by the governor: nothing is chosen for them.
   const [resolution, setResolution] = useState<Resolution | null>(null);
   const [reason, setReason] = useState("");
   const [fixes, setFixes] = useState<Record<string, Fix>>({});
@@ -95,14 +76,12 @@ export function PromotionView({
     const ask = ++asked.current;
     setChecking(true);
     setFailure(null);
-    // A way out chosen for the findings before is no choice for the new ones.
     setResolution(null);
     setReason("");
     try {
       const fresh = await api.checkWikiPagePromotion({ workspaceId, pageId: page.slug });
       if (ask !== asked.current) return;
       setReport(fresh);
-      // Out of date until a check on what the page is now succeeds.
       setStale(false);
     } catch (error) {
       if (ask === asked.current) setFailure(error);
@@ -141,7 +120,6 @@ export function PromotionView({
     setSending(true);
     setFailure(null);
     try {
-      // Cancelling writes nothing; anything else makes the checked version official over the shared draft.
       if (how !== "cancel") await confirmPublished(report.version);
       const expect = how === "cancel" ? undefined : { reportHash: report.reportHash };
       const outcome: WikiPromotionOutcome = await api.promoteWikiPage({
@@ -179,8 +157,6 @@ export function PromotionView({
           onClose();
           return;
         default:
-          // Something new blocks it since the check on screen: the new findings take its place, and the way
-          // out chosen for the old ones is chosen again.
           setReport(outcome.report);
           setResolution(null);
           setReason("");
@@ -191,7 +167,6 @@ export function PromotionView({
         setStale(true);
         onDone();
       } else if (how === "cancel") {
-        // Cancelling writes nothing either way: the drawer closes all the same.
         onClose();
       } else setFailure(error);
     } finally {
@@ -449,7 +424,6 @@ export function PromotionView({
   );
 }
 
-/** What becomes official: the kind, whose it is and, for a policy, the limits Business CI enforces with it. */
 function Approved({
   workspaceId,
   document,
@@ -496,7 +470,6 @@ function Approved({
   );
 }
 
-/** What the check found: contradictions, broken links, pages it couldn't read, and what reads this page. */
 function Findings({ workspaceId, report }: { workspaceId: string; report: WikiPromotionReport }) {
   const t = useMessages("wiki");
   return (

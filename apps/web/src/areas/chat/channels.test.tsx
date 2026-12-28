@@ -1,5 +1,3 @@
-// Channels against the fake server: making one, finding and joining one, starting a direct message,
-// the people of a channel, its settings and its pins. Each control shows only to who the server lets.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { Message } from "@vanr/contract";
@@ -32,7 +30,6 @@ function message(id: string, body: string): Message {
   };
 }
 
-/** Opens one of the channel's panels from its "more" menu: they open in a drawer. */
 async function panel(app: Awaited<ReturnType<typeof open>>, item: "People" | "Pinned" | "Settings") {
   await app.user.click(await screen.findByRole("button", { name: "More for this channel" }));
   await app.user.click(await screen.findByRole("menuitem", { name: item }));
@@ -137,7 +134,6 @@ describe("a channel's people", () => {
     const dialog = await screen.findByRole("dialog", { name: "People in #general" });
     await within(dialog).findByRole("list", { name: "In this channel" });
     expect(within(dialog).queryByRole("button", { name: "Leave channel" }) === null).toBe(true);
-    // Nobody, other than an agent, is removed from #general.
     const list = within(dialog).getByRole("list", { name: "In this channel" });
     for (const person of ["Jonas Lind", "Íris Valença", "Tomás Eriksen"])
       expect(within(list).queryByRole("button", { name: `Remove ${person} from the channel` }) === null).toBe(
@@ -195,7 +191,6 @@ describe("a channel's budget in English", () => {
     await app.user.type(budget, "10,000");
     expect(within(dialog).getByText(/^Use an amount from 0 to 100,000/)).toBeDefined();
     expect(within(dialog).getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(true);
-    // Nor is the comma a decimal mark in English.
     await app.user.clear(budget);
     await app.user.type(budget, "1,5");
     expect(within(dialog).getByText(/^Use an amount from 0 to 100,000/)).toBeDefined();
@@ -252,7 +247,6 @@ describe("leaving a private channel", () => {
     expect(await screen.findByText("Raise it 4%")).toBeDefined();
     await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #board-room" });
-    // The channel list can't be read again: only the leave itself can clear what was cached.
     expect(listed(app)).toContain("ch_board");
     server.force("listChannels", { kind: "offline" }, 20);
     await app.user.click(await within(dialog).findByRole("button", { name: "Leave channel" }));
@@ -279,7 +273,6 @@ describe("what CodeRabbit found on the channels round", () => {
     const app = await open("/channel/ch_print", "usr_iris", server);
     await panel(app, "Settings");
     const dialog = await screen.findByRole("dialog", { name: "Settings for #print-queue" });
-    // Someone else changes the topic while the dialog is open, and the list comes in again.
     const print = server.state.channels.find((channel) => channel.id === "ch_print");
     if (print !== undefined) print.topic = "Plates only";
     await act(async () => {
@@ -348,7 +341,6 @@ describe("what CodeRabbit found on the channels round", () => {
 
   test("an agent taken out of a channel no longer answers there", async () => {
     const server = newServer();
-    // The channel's agents were changed: only Ledger is in #general now.
     server.chat.agentMembers.set("ch_general", new Set(["agt_ledger"]));
     const app = await open("/channel/ch_general", "usr_ana", server);
     const field = await screen.findByRole("textbox", { name: "Write in #general" });
@@ -397,15 +389,12 @@ describe("the dev fake answers members as the server does", () => {
     };
     const add = (channelId: string, body: { agentId: string } | { userId: string }) =>
       status(() => client.call("createChannelMember", { workspaceId: WS, channelId, body }));
-    // Another workspace's agent, one that doesn't exist, a person who isn't in the workspace.
     expect(await add("ch_general", { agentId: "agt_fjell" })).toBe(404);
     expect(await add("ch_general", { agentId: "agt_nope" })).toBe(404);
     expect(await add("ch_general", { userId: "usr_nobody" })).toBe(404);
-    // An archived agent.
     const tally = server.agents.find((agent) => agent.id === "agt_tally");
     if (tally !== undefined) tally.archivedAt = new Date(TEST_NOW.getTime() - 60_000).toISOString();
     expect(await add("ch_general", { agentId: "agt_tally" })).toBe(404);
-    // Someone not in the channel can't be removed.
     const remove = (kind: "Person" | "Agent", channelId: string, id: string) =>
       status(() =>
         kind === "Person"
@@ -414,7 +403,6 @@ describe("the dev fake answers members as the server does", () => {
       );
     expect(await remove("Person", "ch_print", "usr_nobody")).toBe(404);
     expect(await remove("Agent", "ch_print", "agt_nope")).toBe(404);
-    // A direct message keeps its two.
     const { channelId: dm } = await client.call("createDm", {
       workspaceId: WS,
       body: { userId: "usr_iris" },
@@ -422,7 +410,6 @@ describe("the dev fake answers members as the server does", () => {
     expect(await add(dm, { userId: "usr_tomas" })).toBe(403);
     expect(await remove("Person", dm, "usr_iris")).toBe(403);
     expect(await remove("Agent", dm, "agt_scout")).toBe(403);
-    // What the server takes, the fake still takes.
     expect(await add("ch_print", { agentId: "agt_ledger" })).toBe(204);
     expect(await remove("Agent", "ch_print", "agt_ledger")).toBe(204);
   });
@@ -466,7 +453,6 @@ describe("a channel's people, round one of the access check", () => {
     const app = await open("/channel/ch_print", "usr_ana", server);
     await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #print-queue" });
-    // Everyone else is in #print-queue already, and no other agent is offered.
     expect(
       await within(dialog).findByText("Everyone who could join is in the channel already."),
     ).toBeDefined();
@@ -488,7 +474,6 @@ describe("a channel's people, round one of the access check", () => {
       expect(screen.queryByRole("dialog", { name: "People in #board-room" }) === null).toBe(true),
     );
     await act(async () => held.release());
-    // The dialog is gone, so nothing leads away; what the channel held is forgotten all the same.
     await waitFor(() => expect(screen.queryByText("Raise it 4%") === null).toBe(true));
     const left = app.runtime.queryClient
       .getQueryCache()
@@ -512,8 +497,6 @@ describe("a channel's people, round one of the access check", () => {
     expect(await screen.findByText("Raise it 4%")).toBeDefined();
     await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #board-room" });
-    // The leave is done at once but answered late; the server stops sending the channel in between,
-    // so the page finds it lost and the dialog goes with it.
     const held = server.delay("deleteChannelMemberPerson");
     await app.user.click(await within(dialog).findByRole("button", { name: "Leave channel" }));
     await waitFor(() =>
@@ -549,7 +532,6 @@ describe("a channel's people, round one of the access check", () => {
         .map((mutation) => mutation.state.status);
     expect(leaves()).toContain("pending");
     await act(async () => held.release());
-    // The leave has finished, and whatever it decided is done.
     await waitFor(() => expect(leaves()).toEqual(["success"]));
     await waitFor(() => expect(screen.queryByText("Raise it 4%") === null).toBe(true));
     expect(app.address()).toBe(`/workspace/${WS}/channel/ch_general`);
@@ -624,7 +606,6 @@ describe("pins where they apply", () => {
     const toggle = within(item).getByRole("button", { name: "Pin to the channel" });
     await app.user.click(toggle);
     await waitFor(() => expect(toggle.getAttribute("aria-pressed")).toBe("true"));
-    // Someone else unpins it; this page still shows it pinned.
     server.chat.pins = [];
     await app.user.click(toggle);
     await waitFor(() => expect(toggle.getAttribute("aria-pressed")).toBe("false"));
@@ -668,7 +649,6 @@ describe("what CodeRabbit found on round two", () => {
     expect(await screen.findByText("Raise it 4%")).toBeDefined();
     await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #board-room" });
-    // Every read of the channel list hangs from now on.
     const hung = server.hold("listChannels");
     await app.user.click(await within(dialog).findByRole("button", { name: "Leave channel" }));
     await waitFor(() => expect(app.address()).toBe(`/workspace/${WS}`));
@@ -691,7 +671,6 @@ describe("what CodeRabbit found on round two", () => {
     await panel(app, "People");
     const dialog = await screen.findByRole("dialog", { name: "People in #board-room" });
     const leave = await within(dialog).findByRole("button", { name: "Leave channel" });
-    // Answered by the server while the person is still in the channel, and late to arrive.
     const late = server.delay("listActiveRuns");
     const asked = () => server.calls.filter((call) => call.method === "listActiveRuns").length;
     const before = asked();
@@ -707,7 +686,6 @@ describe("what CodeRabbit found on round two", () => {
 
   test("without the channel's own list, nobody is offered to add", async () => {
     const server = newServer();
-    // Others could be added, so the search is there; without the channel's list, none is offered.
     const print = server.state.channels.find((channel) => channel.id === "ch_print");
     if (print !== undefined) print.memberIds = ["usr_ana"];
     const app = await open("/channel/ch_print", "usr_ana", server);
@@ -760,7 +738,6 @@ describe("what CodeRabbit found on round two", () => {
     await app.user.click(scout);
     await app.user.click(jonas);
     await act(async () => held.release());
-    // Jonas's add went through; Scout's failure is still said.
     await waitFor(() => expect(print?.memberIds.includes("usr_jonas")).toBe(true));
     expect(server.chat.agentMembers.get("ch_print")?.has("agt_scout")).toBe(false);
     expect((await within(dialog).findByRole("alert")).textContent).toBe("That no longer exists.");

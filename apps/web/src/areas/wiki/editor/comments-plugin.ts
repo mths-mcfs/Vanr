@@ -1,6 +1,3 @@
-// Inline highlights for open, unambiguously anchored comments.
-// Uses pure ProseMirror inline decorations so the Y.Doc never receives a transaction and
-// never conflicts with proposal decorations or concurrent typing.
 import { parserCtx, remarkCtx } from "@milkdown/kit/core";
 import type { Mark, Node as ProseNode } from "@milkdown/kit/prose/model";
 import { Plugin, PluginKey, type Transaction } from "@milkdown/kit/prose/state";
@@ -11,11 +8,8 @@ import { CONTEXT, locateAnchor, locateTextQuote } from "@vanr/engine/wiki/anchor
 import { blockBefore, type Markdown, mapPublishedMarkdown, startOf } from "./proposals.ts";
 
 export type CommentHighlights = {
-  /** Published Markdown body the anchors were saved against. */
   body: string;
-  /** Page comments; only root, open, unambiguously anchored comments are highlighted. */
   comments: readonly WikiComment[];
-  /** Currently selected/focused comment thread id, if any. */
   activeId: string | null;
 };
 
@@ -26,11 +20,8 @@ type AnchoredComment = {
 
 type PlacedComment = {
   id: string;
-  /** Canonical index anchor preserving inline mark boundaries and inline atom identities. */
   canonicalAnchor: WikiAnchor;
-  /** Active inline mark signature across the anchored range (blocks cross-format steals). */
   quoteMarks: string;
-  /** Number of top-level blocks spanned by the quote (for local window expansion on restore). */
   blockSpan: number;
   from: number;
   to: number;
@@ -85,9 +76,7 @@ function sameAnchoredList(a: readonly AnchoredComment[], b: readonly AnchoredCom
   return true;
 }
 
-// Single-character Private Use Area sentinels for inline mark open/close boundaries so formatting
-// differences (e.g. `**valve**` vs `valve`) prevent false cross-section matches without consuming
-// significant context budget or inflating tail/head match lengths.
+// PUA sentinels encode inline mark boundaries so **word** never matches plain word.
 const MARK_OPEN: Readonly<Record<string, string>> = {
   strong: "\uE001",
   emphasis: "\uE002",
@@ -120,7 +109,6 @@ function markCloseToken(sig: string): string {
   return MARK_CLOSE[name] ?? "\uE017";
 }
 
-/** Explicit, non-empty identity token for inline leaf/atom nodes so anchors never cross altered atoms. */
 function inlineAtomToken(node: ProseNode): string {
   switch (node.type.name) {
     case "hard_break":
@@ -142,9 +130,7 @@ type AtomSpan = { start: number; end: number };
 
 type CanonicalIndex = {
   text: string;
-  /** ProseMirror position for each UTF-16 unit in `text`, or -1 for synthetic separators/sentinels. */
   posAt: number[];
-  /** Sorted disjoint `[start, end)` character spans of inline atom tokens in `text`. */
   atomSpans: AtomSpan[];
 };
 
@@ -322,10 +308,7 @@ function blockKeyOf(block: ProseNode): string {
   return key;
 }
 
-/**
- * Linear O(blocks) exact unique-block matcher for initial live-doc alignment. Avoids the expensive
- * approximate candidate scoring in `proposals.ts` because comments only accept exact block shifts.
- */
+/** O(blocks) exact unique-block matcher for initial live-doc alignment. */
 function exactBlockFinder(published: ProseNode, live: ProseNode) {
   const pubCounts = new Map<string, number>();
   const pubKeys: string[] = new Array(published.childCount);
@@ -432,10 +415,6 @@ function resolveAllComments(live: ProseNode, placed: PlacedComments): Map<string
   return resolved;
 }
 
-/**
- * Maps an existing live range through a ProseMirror transaction in O(steps) and reports whether any
- * step touched the interior or marks of the range.
- */
 function mapRangeThroughTransaction(
   tr: Transaction,
   from: number,
@@ -477,10 +456,6 @@ function mapRangeThroughTransaction(
   return { from: curFrom, to: curTo, touched };
 }
 
-/**
- * Collects top-level block indices touched by any step in `tr`, including mark steps (`AddMarkStep` /
- * `RemoveMarkStep`) whose `StepMap` is empty.
- */
 function collectTouchedBlocks(tr: Transaction): number[] {
   const doc = tr.doc;
   const size = doc.content.size;
@@ -528,10 +503,6 @@ function hasTextblock(node: ProseNode): boolean {
   return found;
 }
 
-/**
- * Builds canonical text for a padded local window around `touchedBlocks` so multiline quotes and
- * mark-restored passages are detected without scanning untouched blocks in large documents.
- */
 function touchedWindowText(doc: ProseNode, touchedBlocks: readonly number[], padBlocks: number): string {
   if (touchedBlocks.length === 0 || doc.childCount === 0) return "";
   const expanded = new Set<number>();
@@ -574,7 +545,6 @@ function updateResolvedOnDocChange(
     }
     return { resolved: next, rebuildMarks: true };
   }
-  // Initial Yjs sync populating a previously empty editor: align with the O(blocks) exact matcher.
   if (tr.before.content.size <= 2 && size > 2) {
     return { resolved: resolveAllComments(tr.doc, placed), rebuildMarks: true };
   }
@@ -597,7 +567,6 @@ function updateResolvedOnDocChange(
   for (const place of placed.places) {
     const prior = prevResolved.get(place.id) ?? null;
     if (prior === null) {
-      // Previously unmatched comment: only scan the full doc if its quote appears in the touched window.
       if (windowForSpan(place.blockSpan).includes(place.canonicalAnchor.quote)) {
         liveIndex ??= buildCanonicalIndex(tr.doc);
         const found = locateInCanonicalIndex(tr.doc, liveIndex, place);
@@ -632,11 +601,7 @@ type OrderedSpan = {
   order: number;
 };
 
-/**
- * Segments overlapping comment spans into disjoint inline decorations using an O(n log n) sweep line.
- * Each segment lists every covering comment ID in `data-annotation-ids` ordered from most specific
- * (shortest span) to broadest, with `data-annotation-id` set to the most specific ID.
- */
+/** Sweep-line disjoint segments ordered shortest (most specific) first in data-annotation-ids. */
 function buildDisjointDecorations(
   doc: ProseNode,
   places: readonly PlacedComment[],
@@ -703,10 +668,6 @@ function buildDisjointDecorations(
   return DecorationSet.create(doc, decorations);
 }
 
-/**
- * Renders subtle inline decorations for open anchored comments and notifies `onSelect` when a user
- * clicks a highlight without dragging a text selection or clicking a link.
- */
 export const commentHighlightsPlugin = (onSelect: () => ((annotationId: string) => void) | undefined) =>
   $prose(
     (ctx) =>

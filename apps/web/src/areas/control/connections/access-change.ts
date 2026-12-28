@@ -1,11 +1,3 @@
-// One agent's access, changed from the matrix or from the agent's own tab. Every change reads the
-// agent's access fresh and writes from what is saved now rather than from what the screen showed. One
-// change at a time per agent: the controls stay disabled from the fresh read until the write is done,
-// then the control the person used gets the focus back (a browser drops it on a control it disables).
-// A 404 or 403 drops what the screen kept of this agent's access; a connection that is no longer active
-// or an archived agent loads the reads again, so the screen stops offering them. Each write carries the
-// version of the read it came from: when someone else saved in between, the server answers 409, nothing
-// is written, and the screen loads the access again and says so, for the person to make their change again.
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { prefixKey, useApiMutation, useVanrClient } from "@vanr/client/react";
@@ -18,7 +10,6 @@ const READS = ["getAgentAccess", "listAgentScopes"] as const;
 /** What a stale column or agent shows in: the matrix, the agent's page and its access. */
 const STALE = ["listAgents", "getAgent", ...READS] as const;
 
-/** The answer says the screen offered something that is gone: a connection, or the agent itself. */
 const isStale = (error: unknown) =>
   isApiError(error) &&
   ((error.status === 400 && error.code === "access.unknown_connection") ||
@@ -50,7 +41,6 @@ export function useAccessChange(workspaceId: string, agentId: string, onDone?: (
         });
     outcome.failed(error);
   };
-  /** Runs one change: the fresh read, then the write it decides on, or nothing when nothing is left to do. */
   const run = (work: () => Promise<"written" | "unchanged">) =>
     change.run(() => work().then((done) => (done === "written" ? onDone?.() : reload()), failed));
   const rewrite = (next: (current: ScopeGrant[]) => ScopeGrant[]) =>
@@ -64,7 +54,6 @@ export function useAccessChange(workspaceId: string, agentId: string, onDone?: (
     );
   return {
     pending: change.busy,
-    /** For the element that holds this agent's controls: notes which one the person is using. */
     onFocusCapture: change.onFocusCapture,
     setLevel: (connection: AgentAccess["connectors"][number], level: ConnLevel) =>
       rewrite((current) => withLevel(current, connection, level)),

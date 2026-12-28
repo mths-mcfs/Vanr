@@ -1,6 +1,3 @@
-// Pairing a runner end to end, against the real server: a stand-in for the runner asks for a code the way
-// `vanr-runner pair` does, the owner confirms it on /connect, and the runner's next poll gets its
-// credential. The runner then shows in the workspace's runners and has a page of its own.
 import { request } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
 
@@ -43,7 +40,6 @@ test("an owner pairs a runner by code, and the runner receives its credential", 
     const facts = page.getByLabel(t("agents", "pair.computer"));
     await expect(facts).toContainText("garage.local");
     await expect(facts).toContainText(start.userCode);
-    // One workspace where the owner may post: it is already picked.
     const name = page.getByLabel(t("agents", "runner.name"));
     await expect(name).toHaveValue("Garage laptop");
     await name.fill("Garage");
@@ -52,7 +48,6 @@ test("an owner pairs a runner by code, and the runner receives its credential", 
       page.getByRole("heading", { name: t("agents", "pair.accepted", { name: "Garage" }) }),
     ).toBeVisible();
 
-    // The runner's next poll carries its credential and the workspace.
     const paired = await poll();
     expect(paired.token).toBeTruthy();
     expect(paired.name).toBe("Garage");

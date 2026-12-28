@@ -1,6 +1,3 @@
-// Making a channel, finding one to join, and starting a direct message with a person, each a dialog of
-// groups and rows. Each opens the conversation once it exists; a failure stays in the dialog so nothing
-// typed is lost.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { ChannelVisibility } from "@vanr/contract";
 import { channelName } from "@vanr/engine/text";

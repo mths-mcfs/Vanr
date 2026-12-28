@@ -1,7 +1,4 @@
-// How the interface looks, as each person wants it: the theme, the accent, depth, grain and glass of
-// the surfaces, how agents are drawn and whether things move. Each choice is an attribute on <html>,
-// which the design tokens read; the default of each one is no attribute. index.html sets the ones that
-// would flash before React runs.
+// Appearance choices stored as <html> attributes; index.html pre-sets flash-prone ones.
 import {
   createContext,
   type ReactNode,
@@ -14,16 +11,13 @@ import {
 import { z } from "zod";
 import { type KeyValueStore, readStored, STORAGE_KEYS, writeStored } from "../platform/storage.ts";
 
-/** The values of each choice; the first is the default. */
 export const APPEARANCE = {
   theme: ["system", "light", "dark"],
   accent: ["mono", "violet", "amber", "sage"],
   depth: ["subtle", "flat", "rich"],
   grain: ["on", "off"],
   faces: ["bot", "initials"],
-  /** Squares for agents and circles for people, or one shape for both. */
   shape: ["mixed", "round", "square"],
-  /** The agents' eyes turn to the pointer. */
   followCursor: ["on", "off"],
   motion: ["on", "off"],
   glass: ["on", "off"],
@@ -32,7 +26,6 @@ export const APPEARANCE = {
 export type AppearanceName = keyof typeof APPEARANCE;
 export type Appearance = { [Name in AppearanceName]: (typeof APPEARANCE)[Name][number] };
 
-/** Choices the design tokens read from <html>; the others go to the components as props. */
 const ATTRIBUTES = ["theme", "accent", "depth", "grain", "shape", "motion", "glass"] as const;
 
 const ThemeSchema = z.enum(APPEARANCE.theme);
@@ -87,7 +80,6 @@ export function useAppearance() {
   return value;
 }
 
-/** The value as a choice of `name`, or undefined: what a control of text values hands back. */
 export function choiceOf<Name extends AppearanceName>(
   name: Name,
   value: string,

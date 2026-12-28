@@ -1,9 +1,3 @@
-// The inbox: what reached the person, newest first, one group per day. Each row says what happened,
-// where, and when; opening it marks it read and goes to the thing itself. Its menu holds "done" (out of
-// the inbox), "keep" (past the retention), "snooze" (hidden until a time) and "remind me" (kept, and
-// back on top then). Open requests that wait for an answer are not listed: they have their own place.
-// Real time: the notification events refetch the first page and the counts through the client's
-// invalidation table; the older pages loaded here are patched from the same events.
 import { useApiMutation, useApiQuery, useRealtimeEvent, useVanrClient } from "@vanr/client/react";
 import type { AppNotification, NotificationFilter, NotificationKind } from "@vanr/contract";
 import {
@@ -46,7 +40,6 @@ import { byDay, destinationOf, joinPages, laterOptions, type NoticeDay } from ".
 
 const PAGE = 50;
 
-/** `filter` is "unread" or nothing; an older address (`?filter=fyi`) reads as the whole list. */
 const Search = z.object({
   filter: z.string().max(40).optional(),
   open: z.string().min(1).max(200).optional(),
@@ -77,7 +70,6 @@ export function InboxScreen() {
   );
 }
 
-/** A link from a push or an email (`?open=<id>`) marks the notice read and goes to its source. */
 function useOpenFromLink(workspaceId: string, open: string | undefined, filter: NotificationFilter) {
   const client = useVanrClient();
   const go = useGo();
@@ -131,11 +123,6 @@ function NoticeList({
   const [loadingMore, setLoadingMore] = useState(false);
   const wanted = useRef(0);
   const ticket = useRef(0);
-  /**
-   * Loads `count` notices from `from`, after `base`, for the first page `version`: the next page on a
-   * click, or the whole older range again (`rebuild`) from that first page's cursor. A later load
-   * started meanwhile wins.
-   */
   const loadExtra = async (
     version: number,
     from: string | null,
@@ -312,7 +299,6 @@ function NoticeList({
   );
 }
 
-/** "Today", "Yesterday", then the date: "Monday, December 7", with the year when it is not this one. */
 function useDayLabel() {
   const t = useMessages("inbox");
   const { locale } = useLocale();
@@ -339,7 +325,6 @@ function DayGroup({
   day: NoticeDay;
   notices: readonly AppNotification[];
   workspaceId: string;
-  /** The list's own controls, on the first label's line. */
   tools?: ReactNode;
 }) {
   const labelId = useId();
@@ -365,7 +350,6 @@ function DayGroup({
   );
 }
 
-/** Names of who did it: people from the workspace, the agent from the team. */
 function useActorNames(workspaceId: string) {
   const people = useApiQuery("getPeople", { workspaceId });
   const agents = useApiQuery("listAgents", { workspaceId });
@@ -375,7 +359,6 @@ function useActorNames(workspaceId: string) {
       : people.data?.find((person) => person.userId === actor.id)?.name;
 }
 
-/** The glyph of a notice no one in particular sent: a routine, a runner, an event. */
 const KIND_ICON: Partial<Record<NotificationKind, LucideIcon>> = {
   routine_alert: Repeat,
   routine_report: Repeat,
@@ -391,7 +374,6 @@ const KIND_ICON: Partial<Record<NotificationKind, LucideIcon>> = {
   assignment_stopped: ListChecks,
 };
 
-/** Kinds whose sentence already names the place (`{label}`), so the detail says something else. */
 const LABEL_IN_SENTENCE: ReadonlySet<NotificationKind> = new Set(["calendar_change", "calendar_proposal"]);
 
 function NoticeRow({ notice, workspaceId }: { notice: AppNotification; workspaceId: string }) {

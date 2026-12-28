@@ -1,8 +1,3 @@
-// The agent's question in the middle of a run, as the conversation shows it: a compact group with the
-// question, who asks, and its choices. Only the person who was asked answers (anyone, for a question no person asked),
-// by a choice here or by replying in the conversation. While a choice is on its way the others wait
-// and the chosen one shows its progress. `question.closed` refetches the conversation, which closes
-// the card.
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { prefixKey, useApiMutation, useVanrClient } from "@vanr/client/react";

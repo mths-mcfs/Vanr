@@ -1,5 +1,3 @@
-// The control center's pure text: the line diff of a proposal, the server's codes in the interface
-// language with the server's own text when a code is unknown, and the time left to decide.
 import { describe, expect, test } from "bun:test";
 import type { Approval } from "@vanr/contract";
 import { formatMessage } from "../../i18n/format.ts";
@@ -40,7 +38,6 @@ describe("the line diff", () => {
   });
 
   test("a text too long to compare line by line is all out, then all in", () => {
-    // A line both sides share: compared line by line it would stay "same".
     const before = ["shared", ...Array.from({ length: 600 }, (_, i) => `old ${i}`)].join("\n");
     const after = ["shared", ...Array.from({ length: 600 }, (_, i) => `new ${i}`)].join("\n");
     const diff = lineDiff(before, after);

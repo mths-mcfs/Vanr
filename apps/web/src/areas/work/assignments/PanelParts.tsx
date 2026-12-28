@@ -1,8 +1,3 @@
-// The parts of an assignment's page. Each loads its own data, with its own loading and failed states, so one
-// that fails leaves the rest usable: what waits on people (as cards), the steps with a retry for one that
-// stalled or didn't pass the check, and the sub-views: the trail (read up to its end once seen, older events on
-// request), the people on it and their requests, the files the agent wrote, and how it runs (what it used, its
-// limits, command approval, resuming jobs and the commands always allowed).
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Assignment, AssignmentEventKind, CommandPolicy, ParticipantRole } from "@vanr/contract";
 import { Button, Field, Group, GroupActions, Input, Row, Select, SelectItem, SwitchRow } from "@vanr/ui";
@@ -26,7 +21,6 @@ import { askOlder, EMPTY_TRAIL, type TrailState, withLatest, withOlder } from ".
 type Part = { workspaceId: string; assignment: Assignment };
 const TRAIL_PAGE = 50;
 
-/** The steps of the plan as rows: what each is, what it came to, where it stands. */
 export function Steps({ workspaceId, assignment }: Part) {
   const t = useMessages("work");
   const outcome = useOutcome();
@@ -100,7 +94,6 @@ const KNOWN_EVENTS = [
   "proof_added",
 ] as const satisfies readonly AssignmentEventKind[];
 
-/** The trail, newest first: who did what and when; the events the person hadn't seen stand out. */
 export function Trail({ workspaceId, assignment, actors }: Part & { actors: Actors }) {
   const t = useMessages("work");
   const ago = useRelativeTime();
@@ -127,7 +120,6 @@ export function Trail({ workspaceId, assignment, actors }: Part & { actors: Acto
   const lastSeq = latest.data?.lastSeq;
   const seenSeq = latest.data?.seenSeq;
   const markSeen = seen.mutate;
-  // Opening the trail reads it up to its end.
   useEffect(() => {
     if (lastSeq === undefined || seenSeq === undefined || lastSeq <= seenSeq) return;
     markSeen({ workspaceId, assignmentId: assignment.id, body: { seq: lastSeq } });
@@ -149,7 +141,6 @@ export function Trail({ workspaceId, assignment, actors }: Part & { actors: Acto
       <PartError title={t("asg.trail.failed")} error={latest.error} onRetry={() => void latest.refetch()} />
     );
   }
-  // Before the first page is taken in, it shows as it came.
   const taken = trail.events.length > 0;
   const events = taken ? trail.events : latest.data.events;
   if (events.length === 0) return <p className="work-asg__aside">{t("asg.trail.empty")}</p>;
@@ -190,10 +181,6 @@ export function Trail({ workspaceId, assignment, actors }: Part & { actors: Acto
   );
 }
 
-/**
- * What the assignment asked of people: its decisions, results, reviews and commands, each a card (a group
- * while it waits, one quiet line once answered). Nothing at all, and the section isn't there.
- */
 export function Waiting({ workspaceId, assignment, rights }: Part & { rights: CardRights }) {
   const t = useMessages("work");
   const outcome = useOutcome();
@@ -246,20 +233,17 @@ export function Waiting({ workspaceId, assignment, rights }: Part & { rights: Ca
 
 const ROLES = ["decide", "comment"] as const satisfies readonly ParticipantRole[];
 
-/** Who owns it, who takes part and how, the requests to take part, and asking to take part. */
 export function People({ workspaceId, assignment }: Part) {
   const t = useMessages("work");
   const outcome = useOutcome();
   const me = useMyId();
   const args = { workspaceId, assignmentId: assignment.id };
-  // Requests are listed to who manages (the owner or an admin), as the server lists and answers them.
   const answers = assignment.manageable;
   const people = useApiQuery("listAssignmentParticipants", args, { refetchOnWindowFocus: true });
   const requests = useApiQuery("listAssignmentJoinRequests", args, {
     enabled: answers,
     refetchOnWindowFocus: true,
   });
-  // A change on the assignment (someone joined, left or asked) reaches this view as it happens.
   useInvalidateOn("assignment.updated", { method: "listAssignmentParticipants", args });
   useInvalidateOn("assignment.updated", { method: "listAssignmentJoinRequests", args });
   const refresh = {
@@ -394,7 +378,6 @@ export function People({ workspaceId, assignment }: Part) {
   );
 }
 
-/** The files the agent wrote, each opened in place. */
 export function Files({ workspaceId, assignment }: Part) {
   const t = useMessages("work");
   const files = useApiQuery("listAssignmentFiles", { workspaceId, assignmentId: assignment.id });
@@ -421,15 +404,13 @@ export function Files({ workspaceId, assignment }: Part) {
   );
 }
 
-/** What the assignment used so far, against its limits; money only for who may view usage. */
 export function Summary({ workspaceId, assignment }: Part) {
   const t = useMessages("work");
   const { locale } = useLocale();
   const seesUsage = useSeesUsage(workspaceId);
   const usd = new Intl.NumberFormat(locale, { style: "currency", currency: "USD" });
   const { usage, limits } = assignment;
-  // The server may send no amount (null) to whoever may not view usage, so the amount is read as one that
-  // can be missing, whichever the contract says today.
+  // Read dollars as nullable in case the server omits it for users without usage access.
   const amount: number | null = usage.dollars;
   const spent = seesUsage ? amount : null;
   const meter = (used: string, limit: string | null) =>
@@ -468,7 +449,6 @@ export function Summary({ workspaceId, assignment }: Part) {
 
 const POLICIES = ["when_safe", "always", "never"] as const satisfies readonly CommandPolicy[];
 const LIMITS = ["dollars", "steps", "minutes"] as const;
-// The server takes 0 to a million of each; dollars with cents, the others whole.
 const BOUNDS: Record<(typeof LIMITS)[number], Limit> = {
   dollars: { min: 0, max: 1_000_000, step: "any" },
   steps: { min: 0, max: 1_000_000, step: 1 },
@@ -477,19 +457,13 @@ const BOUNDS: Record<(typeof LIMITS)[number], Limit> = {
 
 type LimitValues = Record<(typeof LIMITS)[number], string>;
 
-/**
- * What the person typed in the limit fields and not saved yet, with the language they typed it in. The panel
- * keeps it, so it survives going to another sub-view (the map) and back.
- */
 export type LimitsDraft = { locale: string; values: LimitValues };
 
-/** How the assignment runs: what it used, command approval on the runner, its limits, and resuming jobs. */
 export function Settings({
   draft,
   onDraft,
   ...part
 }: Part & { draft: LimitsDraft | null; onDraft: (draft: LimitsDraft) => void }) {
-  // A change of language starts the fields again, so an amount is written with that language's mark.
   const { locale } = useLocale();
   return (
     <SettingsForm
@@ -523,7 +497,6 @@ function SettingsForm({
   const policy = useApiMutation("setAssignmentCommandApproval", refresh);
   const update = useApiMutation("updateAssignment", refresh);
   const dropRule = useApiMutation("deleteAssignmentCommandRule", refresh);
-  // Until the person types, the fields show the limits as saved.
   const limits = typed ?? {
     dollars: assignment.limits.dollars === null ? "" : formatLimit(assignment.limits.dollars, mark),
     steps: assignment.limits.steps === null ? "" : String(assignment.limits.steps),
@@ -538,7 +511,6 @@ function SettingsForm({
         <p className="work-asg__aside">{t("asg.settings.owner")}</p>
       </>
     );
-  // Empty is no limit; anything else has to read as the limit it is.
   const parsed = (key: (typeof LIMITS)[number]) =>
     limits[key].trim() === "" ? null : readLimit(limits[key], BOUNDS[key], mark);
   const valid = LIMITS.every((key) => parsed(key) !== undefined);

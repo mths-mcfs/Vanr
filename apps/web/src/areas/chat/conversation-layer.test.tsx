@@ -1,6 +1,3 @@
-// The conversation layer against the fake server: editing and deleting a message, a queued message sent
-// into the run, the composer's attachments and its choice of when a busy agent reads, the "New" line, the
-// agent's private draft, the recap's sources, and muting an agent in a thread.
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { Message } from "@vanr/contract";
@@ -60,7 +57,6 @@ describe("editing and deleting", () => {
     await app.user.click(await screen.findByRole("button", { name: "Delete" }));
     expect(await within(mine).findByText("This message was deleted.")).toBeDefined();
     expect(within(mine).queryByText("The price is 12") === null).toBe(true);
-    // A deleted message offers nothing more to do.
     expect(within(mine).queryByRole("toolbar", { name: "Message actions" }) === null).toBe(true);
   });
 
@@ -91,7 +87,6 @@ describe("editing and deleting", () => {
     );
     expect(within(gone).getByText("This message was deleted.")).toBeDefined();
     expect(screen.queryByText("secret-word") === null).toBe(true);
-    // Its post, still going out when the delete came, arrives after it: the mark stays.
     await act(async () =>
       server.emit(WS, {
         type: "message.posted",
@@ -117,7 +112,6 @@ describe("the queue", () => {
     await open("/channel/ch_general", "usr_ana", server);
     const held = await post(/Ana Beatriz Souza/);
     expect(within(held).getByText("Scout picked this up")).toBeDefined();
-    // The server's receipts now: no longer working, ended unfinished, and no run named.
     const stored = server.state.messages.find((m) => m.id === "msg_held");
     if (stored)
       stored.receipts = { claimedBy: [], handled: [], viewedBy: ["agt_scout"], interruptedBy: ["agt_scout"] };
@@ -202,7 +196,6 @@ describe("the queue", () => {
     await screen.findByRole("region", { name: "Scout at work" });
     const field = screen.getByRole("textbox", { name: "Write in #general" });
     await app.user.type(field, "hello");
-    // Nobody is called: nothing to choose.
     expect(screen.queryByRole("radio") === null).toBe(true);
     await app.user.clear(field);
     await app.user.type(field, "@scout and the tyres? ");
@@ -241,7 +234,6 @@ describe("attachments", () => {
     );
     const sent = server.calls.find((call) => call.method === "createChannelMessage");
     expect(Array.isArray(sent?.params.attachments) && sent.params.attachments.length === 1).toBe(true);
-    // The strip empties once the message went out.
     await waitFor(() => expect(screen.queryByRole("list", { name: "Attachments" }) === null).toBe(true));
   });
 
@@ -261,7 +253,6 @@ describe("the New line", () => {
   test("marks the first message the person hadn't read", async () => {
     const server = newServer();
     server.state.messages.push(
-      // After every message the fake starts with, so they are the newest.
       message({ id: "msg_old", body: "Yesterday's batch is out", createdAt: at(1) }),
       message({ id: "msg_new1", body: "Kiln B runs hot", createdAt: at(2) }),
       message({ id: "msg_new2", body: "Lowering it 20 degrees", createdAt: at(3) }),
@@ -365,7 +356,6 @@ describe("muting an agent in a thread", () => {
     await app.user.click(within(thread).getByRole("button", { name: "More about this thread" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Mute Scout in this thread" }));
     expect(await screen.findByText("Scout answers here only when mentioned.")).toBeDefined();
-    // Muted: a message without a mention reaches nobody here.
     const field = within(thread).getByRole("textbox");
     await app.user.type(field, "and with glaze?");
     expect(within(thread).queryByText("Scout will answer") === null).toBe(true);

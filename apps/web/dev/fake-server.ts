@@ -1,12 +1,3 @@
-// A stand-in for the Vanr server, for developing and testing the web without one. It is a layer
-// over the client's own fake (`@vanr/client/testing`), which already answers the account,
-// workspace and channel routes with the server's error envelope. This file adds only what that
-// fake lacks and the web needs: the sign-in service, the waitlist, invitations, the overview, the
-// settings, members' roles and storage, the inbox and its preferences, agents and their runs,
-// sessions by cookie, the server's side of the real-time
-// socket, and a way to force any state (an error, a held answer, a busy server, an ended session,
-// a dropped connection). The Drive and the search live in `fake-files.ts`, bases in `fake-bases.ts`, the wiki in `fake-wiki.ts`, the agents' team, profile, lab and skills in `fake-agents.ts`, their memory and identity in `fake-agent-access.ts`, runners and pairing in `fake-runners.ts`, issues, the calendar and routines in `fake-work.ts`, assignments in `fake-assignments.ts`, debates in `fake-debates.ts`. It is never part of the
-// production build.
 import { endpoints, type FetchLike, type MethodName, type SocketLike } from "@vanr/client";
 import { type FakeServer as ClientFake, createFakeServer, FakeSocket } from "@vanr/client/testing";
 import type * as T from "@vanr/contract";
@@ -27,14 +18,8 @@ import { FakeRunners } from "./fake-runners.ts";
 import { FakeWiki } from "./fake-wiki.ts";
 import { FakeWork } from "./fake-work.ts";
 
-/** Any operation the web calls: one of the client's, or one of the sign-in service's. */
 export type FakeMethod = MethodName | AuthMethod;
 
-/**
- * What the frame and the home read on every screen and this fake keeps none of: a workspace with no
- * sectors and nothing open in its decision queue. An area's tests put their own answers in front (see
- * `areas/decisions/testing.test.ts` and `areas/sectors/fake-sectors.test.ts`).
- */
 const NONE_YET: Partial<Record<FakeMethod, unknown>> = {
   listSectors: { sectors: [] },
   listSectorMembers: { members: [] },
@@ -58,21 +43,17 @@ type FakeNotification = T.AppNotification & { workspaceId: string; userId: strin
 type FakeStorage = { config: T.StorageConfig; keys: { accessKeyId: string; secretAccessKey: string } | null };
 type FakeMail = { to: string; kind: "reset" | "verify" | "waitlist"; token: string };
 
-/** How a forced answer looks. `envelope` picks the server's error body; the default follows the path. */
 export type Forced =
   | {
       kind: "error";
       status: number;
       code: string;
       message?: string;
-      /** The Retry-After header, as seconds or as the text to send. */
       retryAfter?: number | string;
       envelope?: boolean;
     }
-  /** No answer at all, as when the network is down. */
   | { kind: "offline" };
 
-/** The session cookie of one browser. Two tabs of a browser share one jar. */
 export type CookieJar = { session: string | undefined };
 export const newJar = (): CookieJar => ({ session: undefined });
 
@@ -81,7 +62,6 @@ type Reply = {
   body: unknown;
   retryAfter?: number | string;
   setSession?: string | null;
-  /** Raw bytes instead of JSON: a file's content. */
   bytes?: { data: Uint8Array; type: string };
 };
 
@@ -94,7 +74,6 @@ const NOTICE_PAGE = 50;
 const ROLES = ["member", "admin", "owner"] as const;
 const FILTERS = ["action_needed", "all", "fyi", "mentions", "reactions", "unread", "waiting"] as const;
 
-/** What a person who never changed their preferences gets (the server's defaults, in English). */
 export const DEFAULT_NOTIFICATION_SETTINGS: T.NotificationSettings = {
   push: true,
   email: true,
@@ -107,10 +86,8 @@ export const DEFAULT_NOTIFICATION_SETTINGS: T.NotificationSettings = {
   locale: "en",
 };
 
-/** A bucket the fake "reaches": the S3 endpoints whose host is this one pass the connection test. */
 export const FAKE_BUCKET_HOST = "bucket.vanr.test";
 
-/** The seeds. `team`: a running installation. `closed`: the same with sign-up by invitation. `empty`: no account yet. */
 export type SeedName = "team" | "closed" | "empty";
 
 const reply = (status: number, body: unknown, extra: Partial<Reply> = {}): Reply => ({
@@ -121,7 +98,6 @@ const reply = (status: number, body: unknown, extra: Partial<Reply> = {}): Reply
 // The envelope of the routes this file adds; the routes the client's fake has answer with its own.
 const envelope = (status: number, code: string, message: string, params?: Record<string, unknown>) =>
   reply(status, { error: params ? { code, message, params } : { code, message } });
-/** The sign-in service's error body. */
 const authError = (status: number, code: string, message: string) => reply(status, { code, message });
 const unauthorized = () => envelope(401, "unauthorized", "Sign in to continue");
 const notFound = (what = "Not found") => envelope(404, "not_found", what);
@@ -208,7 +184,6 @@ const ROUTES: Route[] = [
   ),
 ];
 
-/** Every operation the fake server knows by name. */
 export const FAKE_METHODS: readonly FakeMethod[] = ROUTES.map((route) => route.name);
 
 const agent = (id: string, workspaceId: string, name: string, ownerUserId: string): FakeAgent => ({
@@ -247,7 +222,6 @@ const run = (agentId: string, workspaceId: string, what: string): FakeRun => ({
   what,
 });
 
-/** The socket the server hands a browser: the client's test socket, answered by this server. */
 class ServedSocket extends FakeSocket {
   readonly channels = new Set<string>();
   constructor(
@@ -272,20 +246,17 @@ class ServedSocket extends FakeSocket {
       this.push({ type: "unsubscribed", channelId });
     }
   }
-  /** The browser closed it. */
   override close(code?: number, reason?: string): void {
     super.close(code, reason);
     this.gone(this);
   }
 }
 
-/** Synthetic uncompressed P-256 point (65 bytes, 0x04 prefix) in base64url for the dev fake server. */
 export const FAKE_PUSH_PUBLIC_KEY = btoa(String.fromCharCode(4, ...new Uint8Array(64).fill(1)))
   .replace(/\+/g, "-")
   .replace(/\//g, "_")
   .replace(/=+$/, "");
 
-/** Push service hosts accepted by the server (mirrors apps/server/src/push.ts). */
 const PUSH_HOSTS: readonly RegExp[] = [
   /^fcm\.googleapis\.com$/,
   /^android\.googleapis\.com$/,
@@ -333,42 +304,29 @@ function pushKeysProblem(keys: { p256dh: string; auth: string }): string | null 
 export type FakeServerOptions = {
   seed?: SeedName;
   now?: () => Date;
-  /** Waits before answering an operation made slow with `slow()`. Tests leave it out and use `hold()`. */
   sleep?: (ms: number) => Promise<void>;
 };
 
 export class FakeServer {
-  /** The client's fake: users, workspaces, members, channels and messages live in its state. */
   inner: ClientFake;
   signupOpen = true;
-  /** Each workspace's direct messages, by workspace id; their channels may be in its channel list too. */
   dms = new Map<string, T.DirectMessage[]>();
   agents: FakeAgent[] = [];
   runs: FakeRun[] = [];
   invitations: FakeInvitation[] = [];
   waitlist: { email: string; token: string; confirmed: boolean }[] = [];
-  /** Each workspace's settings, by workspace id. */
   settings = new Map<string, T.WorkspaceSettings>();
-  /** Where each workspace keeps its files, by workspace id. */
   storage = new Map<string, FakeStorage>();
-  /** Everyone's notices, newest first. */
   notifications: FakeNotification[] = [];
-  /** Notification preferences, by `${workspaceId}/${userId}`. */
   notificationSettings = new Map<string, T.NotificationSettings>();
-  /** Web Push subscriptions, by `${userId}\0${endpoint}`. */
   pushSubscriptions = new Map<
     string,
     { id: string; userId: string; endpoint: string; p256dh: string; auth: string }
   >();
-  /** Approvals waiting, as the ids of the people they wait for, by workspace. */
   approvals = new Map<string, string[]>();
-  /** Every email the server "sent", newest last. */
   readonly mail: FakeMail[] = [];
-  /** Every call that reached an operation, in order, with its path, query and body fields together. */
   readonly calls: { method: FakeMethod; params: Record<string, unknown> }[] = [];
-  /** Every socket the browser itself closed, in order, with the code it closed it with. */
   readonly closed: { workspaceId: string; code: number | undefined }[] = [];
-  /** How many sockets browsers asked for, accepted or not. */
   socketsAsked = 0;
   readonly files: FakeFiles;
   readonly bases: FakeBases;
@@ -378,22 +336,15 @@ export class FakeServer {
   readonly chat: FakeChat;
   readonly agentAccess: FakeAgentAccess;
   readonly connections: FakeConnections;
-  /**
-   * The month's model spend the usage report sums: an agent's runs (`agentId`), or a call made for no
-   * agent (`agentId: null`) of a kind such as "search", "wiki" or "embedding".
-   */
   usage: {
     workspaceId: string;
     agentId: string | null;
     kind: string;
     calls: number;
     costUsd: number;
-    /** A turn of a debate still anonymous: the cap counts it, the report's rows leave it out. */
     anonymous?: boolean;
-    /** Paid by the server (an embedding, or an old one written as search): out of the cap. */
     platform?: boolean;
   }[] = [];
-  /** An agent's own monthly budget; one left out takes the workspace's default. */
   agentBudgets = new Map<string, number>();
   readonly runnerWork: FakeRunners;
   readonly work: FakeWork;
@@ -813,12 +764,9 @@ export class FakeServer {
     this.seed(options.seed ?? "team");
   }
 
-  /** People, workspaces and memberships, as the client's fake keeps them. */
   get state() {
     return this.inner.state;
   }
-
-  /* ---------- data ---------- */
 
   private seed(name: SeedName): void {
     this.signupOpen = name === "team";
@@ -958,7 +906,6 @@ export class FakeServer {
     ];
   }
 
-  /** Ana's inbox in Birchwood: two open requests, a mention and a DM, then what is only worth knowing. */
   private seedNotifications(): FakeNotification[] {
     const ago = (hours: number) => new Date(this.now().getTime() - hours * HOUR_MS).toISOString();
     const notice = (
@@ -1104,7 +1051,6 @@ export class FakeServer {
     return user;
   }
 
-  /** Makes a person a member of a workspace. */
   enroll(workspaceId: string, userId: string, role: T.Role): void {
     const user = this.state.users.find((candidate) => candidate.id === userId);
     if (user === undefined) throw new Error(`fake server: no user ${userId}`);
@@ -1124,15 +1070,11 @@ export class FakeServer {
     });
   }
 
-  /** Whether the account with this email has confirmed it. */
   emailVerified(address: string): boolean {
     const user = this.state.users.find((candidate) => candidate.email === address);
     return (user && this.accounts.get(user.id)?.emailVerified) === true;
   }
 
-  /* ---------- forcing states ---------- */
-
-  /** Starts over from a seed: data, sessions, forced answers and sockets. */
   reset(seed: SeedName): void {
     this.dropConnections();
     this.inner = createFakeServer({ empty: true, actingUser: null, now: this.now });
@@ -1167,23 +1109,19 @@ export class FakeServer {
     this.seed(seed);
   }
 
-  /** The next `times` calls of an operation get this answer instead of the real one. */
   force(
     method: FakeMethod,
     forced: Forced,
     times = 1,
-    /** Only the calls whose path, query and body fields match get the answer. */
     when?: (params: Record<string, unknown>) => boolean,
   ): void {
     this.forced.set(method, { answer: forced, times, when });
   }
 
-  /** Lifts a forced answer that has calls left. */
   unforce(method: FakeMethod): void {
     this.forced.delete(method);
   }
 
-  /** Calls of an operation wait until `release()`: the "sending" state, without a clock. */
   hold(method: FakeMethod): { release: () => void } {
     let release = () => {};
     this.held.set(
@@ -1200,10 +1138,6 @@ export class FakeServer {
     };
   }
 
-  /**
-   * Calls of an operation are answered at once, but the answer only arrives on `release()`: an
-   * answer that was right when the server gave it and reaches the browser late.
-   */
   delay(method: FakeMethod): { release: () => void } {
     let release = () => {};
     this.delayed.set(
@@ -1220,19 +1154,16 @@ export class FakeServer {
     };
   }
 
-  /** Calls of an operation take `ms` to answer (with the `sleep` given to the constructor). */
   slow(method: FakeMethod, ms: number): void {
     if (ms <= 0) this.slowed.delete(method);
     else this.slowed.set(method, ms);
   }
 
-  /** Every session ends: the next call answers 401 and open sockets close with 4401. */
   expireSessions(): void {
     this.sessions.clear();
     for (const socket of [...this.sockets]) this.dropSocket(socket, 4401);
   }
 
-  /** Signs a seeded person in and returns the session cookie value. */
   sessionFor(userId: string): string {
     const token = this.id("session");
     this.sessions.set(token, userId);
@@ -1244,9 +1175,6 @@ export class FakeServer {
     return this.state.users.find((user) => user.id === userId);
   }
 
-  /* ---------- real time ---------- */
-
-  /** The socket factory of a browser: what the client's real-time connection opens its socket with. */
   socketFactory(jar: CookieJar): (url: string) => SocketLike {
     return (url) => {
       this.socketsAsked += 1;
@@ -1272,7 +1200,6 @@ export class FakeServer {
     if (this.sockets.delete(socket)) socket.drop(code);
   }
 
-  /** The server stops a person's subscription to a channel, as when they are taken out of it. */
   dropFromChannel(userId: string, channelId: string): void {
     for (const socket of this.sockets) {
       if (socket.userId !== userId || !socket.channels.delete(channelId)) continue;
@@ -1280,7 +1207,6 @@ export class FakeServer {
     }
   }
 
-  /** Sends an event to everyone in a workspace, or to the followers of one channel. */
   emit(workspaceId: string, event: { type: string } & Record<string, unknown>, channelId?: string): void {
     for (const socket of this.sockets) {
       if (socket.workspaceId !== workspaceId) continue;
@@ -1289,7 +1215,6 @@ export class FakeServer {
     }
   }
 
-  /** Sends an audience-scoped event only to one user's open sockets in the workspace. */
   emitToUser(workspaceId: string, userId: string, event: { type: string } & Record<string, unknown>): void {
     for (const socket of this.sockets) {
       if (socket.workspaceId === workspaceId && socket.userId === userId) {
@@ -1298,17 +1223,14 @@ export class FakeServer {
     }
   }
 
-  /** Closes every socket the way a lost network does. */
   dropConnections(): void {
     for (const socket of [...this.sockets]) this.dropSocket(socket, 1006);
   }
 
-  /** While true, every new socket fails to open: the connection stays lost. */
   blockConnections(block: boolean): void {
     this.blocking = block;
   }
 
-  /** The sockets that are open: the channels each follows and every frame its browser sent. */
   openSockets(): {
     workspaceId: string;
     userId: string;
@@ -1323,7 +1245,6 @@ export class FakeServer {
     }));
   }
 
-  /** An agent starts or stops a run. With `announce`, the workspace hears about it, as it would. */
   setAgentBusy(agentId: string, busy: boolean, announce = true): void {
     const found = this.agents.find((candidate) => candidate.id === agentId);
     if (found === undefined) throw new Error(`fake server: no agent ${agentId}`);
@@ -1338,9 +1259,6 @@ export class FakeServer {
     }
   }
 
-  /* ---------- requests ---------- */
-
-  /** The fetch of a browser: every call the web makes goes through it, with the browser's cookie. */
   fetch(jar: CookieJar): FetchLike {
     return (url, init) => {
       const signal = init.signal ?? undefined;
@@ -1479,7 +1397,6 @@ export class FakeServer {
     );
   }
 
-  /** A member-only operation that also needs a permission: the caller's role joins the scope. */
   private allowed(
     params: Record<string, unknown>,
     session: string | undefined,
@@ -1492,7 +1409,6 @@ export class FakeServer {
     return { ...scope, role };
   }
 
-  /** The notices a person sees now: not done, not snoozed, newest first. */
   private inbox(workspaceId: string, userId: string): FakeNotification[] {
     const now = this.now().getTime();
     return this.notifications
@@ -1525,7 +1441,6 @@ export class FakeServer {
     }
   }
 
-  /** The counts the server sends with every page (see NotificationCounts in the contract). */
   noticeCounts(workspaceId: string, userId: string): T.NotificationCounts {
     const seen = this.inbox(workspaceId, userId);
     const count = (keep: (notice: FakeNotification) => boolean) => seen.filter(keep).length;
@@ -1544,7 +1459,6 @@ export class FakeServer {
     };
   }
 
-  /** One of the caller's own notices, changed by `apply`; `apply` may answer with an error instead. */
   private changeNotice(
     params: Record<string, unknown>,
     session: string | undefined,
@@ -1568,7 +1482,6 @@ export class FakeServer {
     return reply(200, rest);
   }
 
-  /** A workspace's settings; one created after the seed starts from its name, context and time zone. */
   private settingsOf(workspaceId: string): T.WorkspaceSettings | undefined {
     const saved = this.settings.get(workspaceId);
     if (saved !== undefined) return saved;
@@ -1608,7 +1521,6 @@ export class FakeServer {
     return stored;
   }
 
-  /** The keys a bucket form gives: both new ones, or the saved pair when both are left out. */
   private storageKeys(
     workspaceId: string,
     input: { accessKeyId?: string | undefined; secretAccessKey?: string | undefined },
@@ -1619,7 +1531,6 @@ export class FakeServer {
     return this.storageOf(workspaceId).keys ?? undefined;
   }
 
-  /** The connection test: every step passes on FAKE_BUCKET_HOST; elsewhere the first write is refused. */
   private probeBucket(endpoint: string): T.StorageTestResult {
     let host = "";
     try {
@@ -1635,7 +1546,6 @@ export class FakeServer {
     };
   }
 
-  /** A member-only operation: the workspace id and the caller, or the error answer. */
   private scope(
     params: Record<string, unknown>,
     session: string | undefined,
@@ -1650,7 +1560,6 @@ export class FakeServer {
     return { workspaceId: parsed.data.workspaceId, user };
   }
 
-  /** The operations the client's fake does not have. */
   private readonly operations: Partial<
     Record<FakeMethod, (params: Record<string, unknown>, session: string | undefined) => Reply>
   > = {

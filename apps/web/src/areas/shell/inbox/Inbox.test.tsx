@@ -1,5 +1,3 @@
-// The inbox against the fake server. Ana's Birchwood inbox holds two open requests (an approval and a
-// question), a mention and a DM, then reactions, a finished assignment and a routine report.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
@@ -14,16 +12,13 @@ const rowOf = (sentence: RegExp) => {
 };
 const notice = (server: ReturnType<typeof newServer>, id: string) =>
   server.notifications.find((candidate) => candidate.id === id);
-/** Opens a notice's own menu, by a sentence of its row. */
 const menuOf = async (
   app: Awaited<ReturnType<typeof renderApp>>,
   sentence: RegExp,
   name = "More for this notice",
 ) => app.user.click(within(rowOf(sentence)).getByRole("button", { name }));
-/** The list's own menu: mark all as read, the preferences. */
 const openMore = async (app: Awaited<ReturnType<typeof renderApp>>) =>
   app.user.click(screen.getByRole("button", { name: "More" }));
-/** A server whose inbox is only reports: 60 by default, read unless `unread` says otherwise. */
 const reports = (count = 60, unread: (n: number) => boolean = () => false) => {
   const server = newServer();
   const sample = server.notifications.find((candidate) => candidate.id === "ntf_routine");
@@ -57,7 +52,6 @@ describe("the inbox", () => {
     expect(day("Wednesday, November 11")).toBeDefined();
     expect(day("Tuesday, November 10")).toBeDefined();
     expect(day("Wednesday, November 4")).toBeDefined();
-    // Where it happened, and when.
     expect(rowOf(/Jonas Lind mentioned you/).textContent).toContain("#print-queue");
     expect(rowOf(/wrote to you/).textContent).toContain("Lunch on Friday?");
     expect(
@@ -67,7 +61,6 @@ describe("the inbox", () => {
     ).toBe(notice(newServer(), "ntf_dm")?.updatedAt);
     expect(screen.queryByText(/asked for your approval/) === null).toBe(true);
     expect(screen.queryByText(/has a question for you/) === null).toBe(true);
-    // The tabs by kind are gone (the shell's own tab bar is outside the sheet).
     expect(main.queryByRole("tab") === null).toBe(true);
     expect(document.title).toBe("Inbox | Birchwood Labs | Vanr");
   });
@@ -166,7 +159,6 @@ describe("the inbox", () => {
 
   test("failed: what could not be loaded and a retry that works", async () => {
     const server = newServer();
-    // The inbox's own reads, not the sidebar's of what waits.
     server.force(
       "listNotifications",
       { kind: "error", status: 500, code: "internal" },
@@ -250,7 +242,6 @@ describe("the inbox", () => {
 
   test("a notice hidden while the first answer is on its way stays hidden", async () => {
     const server = newServer();
-    // The answer is computed now and reaches the browser only on release: it still has the DM.
     const late = server.delay("listNotifications");
     await renderApp({ path: PATH, signedInAs: "usr_ana", server });
     server.notifications = server.notifications.filter((candidate) => candidate.id !== "ntf_dm");
@@ -282,7 +273,6 @@ describe("the inbox", () => {
     };
     const count = (pattern: RegExp) => screen.queryAllByText(pattern).length;
     const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 100)));
-    /** More reports after the first 60, from `from` to `to` (excluded). */
     const more = (
       server: ReturnType<typeof newServer>,
       sample: { updatedAt: string },
@@ -454,8 +444,6 @@ describe("the inbox", () => {
       await screen.findByText("Report 99");
       await app.user.click(screen.getByRole("button", { name: "Show older notices" }));
       await screen.findByText("Report 149");
-      // A new notice on top: the first page is asked again, then the older range is loaded again.
-      // The waits are real ones, so each answer lands in the order a slow network would give.
       const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
       const firstPage = server.delay("listNotifications");
       const fresh = {
@@ -474,12 +462,10 @@ describe("the inbox", () => {
       const rebuild = server.delay("listNotifications");
       await screen.findByText("Brand new");
       await pause(20);
-      // The older range is on its way again when the person asks for one more page.
       await app.user.click(screen.getByRole("button", { name: "Show older notices" }));
       await pause(20);
       rebuild.release();
       await pause(400);
-      // Four pages now: the new notice and Reports 0 to 198. Report 199 is the next page's.
       await waitFor(() => expect(count(/^Report 198$/)).toBe(1));
       await settle();
       expect(count(/^Report 199$/)).toBe(0);
@@ -488,7 +474,6 @@ describe("the inbox", () => {
         (n) => count(new RegExp(`^Report ${n}$`)) !== 1,
       );
       expect(missing).toEqual([]);
-      // 200 rows on the page, and every step waits for the answers to land.
     }, 20_000);
 
     test("hidden then shown again while the first page is on its way ends shown, once", async () => {

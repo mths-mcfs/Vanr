@@ -9,7 +9,6 @@ import {
 
 type Persona = DeskRuntimeForm["persona"];
 
-/** How the channel signs and sounds to customers, whoever writes the reply: one group of fields. */
 export function PersonaEditor({
   persona,
   onChange,

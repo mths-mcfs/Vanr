@@ -1,5 +1,3 @@
-// The files journeys: a person uploads a file and then a new version of it, and finds a document by a
-// word inside it through the search. Each one checks what the person sees, in the project's language.
 import { expect, test } from "./fixtures.ts";
 
 const text = (name: string, body: string) => ({ name, mimeType: "text/plain", buffer: Buffer.from(body) });

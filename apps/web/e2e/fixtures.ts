@@ -1,25 +1,3 @@
-// What every journey builds on. Import `test` and `expect` from here, not from @playwright/test:
-//
-//   test("…", async ({ page, t, seedUser, signIn }) => {
-//     const user = await seedUser({ workspace: "Birchwood" });
-//     await signIn(user);
-//     await page.goto("/");
-//     await expect(page.getByRole("button", { name: t("shell", "workspace.menu", { workspace: user.workspace.name }) })).toBeVisible();
-//   });
-//
-// - `server` (one per worker): the real server on a fresh in-memory PGlite. `baseURL` points at it.
-// - `seedUser()`: a new account made through the API, optionally with a workspace. Each call is a
-//   new person, so a journey that signs out or changes the account never touches another one.
-//   With `joins`, the new person is invited into an existing workspace and accepts, with the role given.
-// - `signIn(user)`: puts the person's session in the page's browser context. The session is made once
-//   per person and worker, kept as a storage state file, and reused by every later `signIn`.
-// - `invite(by, { email, role })`: an invitation to `by`'s workspace, made through the API.
-// - `apiAs(user)`: an API client signed in as that person, for what a journey needs to happen
-//   elsewhere (someone else posting a message). Disposed when the test ends.
-// - `bucket`: an S3-compatible bucket on a local port (the server's own test double), for storage.
-// - `t(namespace, key, params)`: the interface text in the project's language, from the web's own
-//   catalogs. Find elements by role and accessible name built with it; add a `data-testid` only where
-//   no role fits.
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { type APIRequestContext, test as base, expect, request } from "@playwright/test";
@@ -107,7 +85,6 @@ const CATALOGS = {
 type Catalogs = (typeof CATALOGS)["en"];
 export type Namespace = keyof Catalogs;
 
-/** The interface text of a key in the project's language, with its parameters filled in. */
 export type Text = <N extends Namespace, K extends keyof Catalogs[N] & string>(
   namespace: N,
   key: K,
@@ -116,7 +93,6 @@ export type Text = <N extends Namespace, K extends keyof Catalogs[N] & string>(
     : [params: Record<ParamNames<Catalogs[N][K]>, string | number>]
 ) => string;
 
-/** The web's language for a browser locale such as `pt-BR` or `en-US` (as `matchLocale` picks it). */
 function webLocale(browserLocale: string | undefined): Locale {
   return browserLocale?.toLowerCase().startsWith("pt") ? "pt-BR" : "en";
 }
@@ -133,9 +109,7 @@ export type SeededMember = SeededUser & {
 export type Role = "member" | "admin" | "owner";
 
 export interface SeedOptions {
-  /** Also creates a workspace with this name, owned by the new person. */
   workspace?: string;
-  /** Invites the new person into `by`'s workspace with this role (member by default), and accepts. */
   joins?: { by: SeededMember; role?: Role };
 }
 
@@ -168,7 +142,6 @@ interface WorkerFixtures {
 }
 
 let sequence = 0;
-/** Unique within the run: the worker, the moment and a counter. */
 function uniqueId(workerIndex: number): string {
   sequence += 1;
   return `${workerIndex}${Date.now().toString(36)}${sequence}`;

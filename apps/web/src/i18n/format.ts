@@ -1,12 +1,9 @@
-// Message values and how they become text. A message is a string with {name} placeholders, or a
-// pair of forms picked by the `count` parameter with the language's plural rule.
 import type { Locale } from "./locales.ts";
 
 export type PluralMessage = { readonly one: string; readonly other: string };
 export type Message = string | PluralMessage;
 export type Catalog = Readonly<Record<string, Message>>;
 
-/** A translation of `Source`: the same keys, each with the same kind of message. */
 export type TranslationOf<Source extends Catalog> = {
   readonly [Key in keyof Source]: Source[Key] extends string ? string : PluralMessage;
 };
@@ -15,7 +12,6 @@ type Placeholders<Text extends string> = Text extends `${string}{${infer Name}}$
   ? Name | Placeholders<Rest>
   : never;
 
-/** The parameter names a message takes. A plural message always takes `count`. */
 export type ParamNames<M> = M extends string
   ? Placeholders<M>
   : M extends { one: infer One extends string; other: infer Other extends string }
@@ -24,7 +20,6 @@ export type ParamNames<M> = M extends string
 
 export type MessageParams = Readonly<Record<string, string | number>>;
 
-/** `t(key)` for a message without placeholders, `t(key, { name })` for one with them. */
 export type Translate<C extends Catalog> = <Key extends keyof C & string>(
   key: Key,
   ...params: [ParamNames<C[Key]>] extends [never] ? [] : [params: Record<ParamNames<C[Key]>, string | number>]
@@ -32,7 +27,6 @@ export type Translate<C extends Catalog> = <Key extends keyof C & string>(
 
 const PLACEHOLDER = /\{([A-Za-z][A-Za-z0-9]*)\}/g;
 
-/** Maximum cached Intl instances per formatter type; keeps memory bounded across dynamic option sets. */
 export const INTL_CACHE_LIMIT = 64;
 
 const numberFormats = new Map<string, Intl.NumberFormat>();
@@ -85,19 +79,16 @@ function bounded<T>(cache: Map<string, T>, key: string, create: () => T): T {
   return value;
 }
 
-/** Shared bounded cache for `Intl.NumberFormat`, keyed by locale and exact options. */
 export function numberFormat(locale: string, options?: Intl.NumberFormatOptions): Intl.NumberFormat {
   const key = cacheKey(locale, options as Record<string, unknown> | undefined);
   return bounded(numberFormats, key, () => new Intl.NumberFormat(locale, options));
 }
 
-/** Shared bounded cache for `Intl.DateTimeFormat`, keyed by locale and exact options. */
 export function dateTimeFormat(locale: string, options?: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
   const key = cacheKey(locale, options as Record<string, unknown> | undefined);
   return bounded(dateTimeFormats, key, () => new Intl.DateTimeFormat(locale, options));
 }
 
-/** Shared bounded cache for `Intl.RelativeTimeFormat`, keyed by locale and exact options. */
 export function relativeTimeFormat(
   locale: string,
   options?: Intl.RelativeTimeFormatOptions,
@@ -106,19 +97,16 @@ export function relativeTimeFormat(
   return bounded(relativeTimeFormats, key, () => new Intl.RelativeTimeFormat(locale, options));
 }
 
-/** Shared bounded cache for `Intl.Collator`, keyed by locale and exact options. */
 export function collator(locale?: string, options?: Intl.CollatorOptions): Intl.Collator {
   const key = cacheKey(locale, options as Record<string, unknown> | undefined);
   return bounded(collators, key, () => new Intl.Collator(locale, options));
 }
 
-/** Shared bounded cache for `Intl.PluralRules`, keyed by locale and exact options. */
 export function pluralRules(locale: string, options?: Intl.PluralRulesOptions): Intl.PluralRules {
   const key = cacheKey(locale, options as Record<string, unknown> | undefined);
   return bounded(pluralRulesCache, key, () => new Intl.PluralRules(locale, options));
 }
 
-/** The placeholder names in a message, sorted, for comparing translations. */
 export function placeholdersOf(message: Message): string[] {
   const texts = typeof message === "string" ? [message] : [message.one, message.other];
   const names = new Set<string>();

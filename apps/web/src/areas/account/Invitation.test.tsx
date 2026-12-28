@@ -3,7 +3,6 @@ import { screen } from "@testing-library/react";
 import { EXAMPLE_PASSWORD } from "../../../dev/fake-server.ts";
 import { newServer, renderApp } from "../../../test/app.tsx";
 
-/** Each fact of the invitation as the person reads its row: the label, then the value. */
 const facts = (labels: string[]) =>
   labels.map((label) => {
     const row = screen.getByText(label).parentElement;

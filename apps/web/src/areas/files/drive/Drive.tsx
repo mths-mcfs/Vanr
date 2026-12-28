@@ -1,7 +1,3 @@
-// The Drive: every file of the workspace, uploaded or written in the app, as one group of rows (or as
-// thumbnails), with a search by name, filters by kind and by who made it, the files whose text matches,
-// the upload queue and the trash. Files of a channel only announce themselves to the channel's
-// subscribers, so the list is also asked again on open and once a minute.
 import { useApiQuery } from "@vanr/client/react";
 import type { File as DriveFile, FileKind } from "@vanr/contract";
 import {
@@ -55,7 +51,6 @@ import { Trash } from "./Trash.tsx";
 import { UploadTray } from "./UploadTray.tsx";
 import { useUploadQueue } from "./upload-queue.ts";
 
-/** The list is asked again this often, for files of channels whose events don't reach this person. */
 const REFRESH_MS = 60_000;
 const CONTENT_HITS = 10;
 
@@ -63,7 +58,6 @@ const positive = z.coerce.number().int().positive();
 export const DriveAddress = z.object({
   file: z.string().min(1).optional(),
   v: positive.optional(),
-  /** The page the search cited. */
   p: positive.optional(),
   trash: z.literal("1").optional(),
 });
@@ -390,7 +384,6 @@ function FileList({
   );
 }
 
-/** Who made a file and what kind it is, both in one menu: the button says what is on. */
 function Filters({
   who,
   kind,
@@ -450,7 +443,6 @@ function Filters({
   );
 }
 
-/** One file as a row: its kind, its name, who changed it last and when, and its kind and version. */
 function FileRow({
   workspaceId,
   file,
@@ -475,7 +467,6 @@ function FileRow({
   );
 }
 
-/** One file in the thumbnail view: its picture (or its kind's glyph) and its name. */
 function ThumbItem({
   workspaceId,
   file,
@@ -521,7 +512,6 @@ function Thumb({ workspaceId, file }: { workspaceId: string; file: DriveFile }) 
   return <img className="drive-grid__glyph" src={url} alt="" />;
 }
 
-/** Files whose text (a PDF, a document, slides) has the words: the snippet marked, and the page. */
 function ContentHits({
   workspaceId,
   q,

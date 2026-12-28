@@ -11,7 +11,6 @@ describe("workspace AI providers settings", () => {
     const app = await renderApp({ path: PROVIDERS, signedInAs: "usr_jonas" });
     expect(await screen.findByText("No providers configured")).toBeDefined();
 
-    // Register a native provider (DeepSeek).
     await app.user.click(screen.getByRole("button", { name: "Add provider" }));
     let dialog = await screen.findByRole("dialog", { name: "Add provider" });
     await chooseOption(app, within(dialog).getByRole("combobox", { name: /Provider/ }), "DeepSeek");
@@ -108,7 +107,6 @@ describe("workspace AI providers settings", () => {
     const app = await renderApp({ path: PROVIDERS, signedInAs: "usr_jonas", server });
     const active = await screen.findByRole("list", { name: "Active credentials" });
 
-    // Rotate key.
     await app.user.click(within(active).getByRole("button", { name: "Rotate key" }));
     const rotateDialog = await screen.findByRole("dialog", { name: "Rotate key for DeepSeek Key" });
     await app.user.type(within(rotateDialog).getByLabelText(/API key/), "sk-newkey-9876543210");
@@ -125,7 +123,6 @@ describe("workspace AI providers settings", () => {
     expect(revokedList.textContent).toContain("Revoked");
     expect(server.agentWork.credentials[0]?.revokedAt).not.toBeNull();
 
-    // Permanently remove (purge: true).
     await app.user.click(within(revokedList).getByRole("button", { name: "Remove" }));
     const purgeConfirm = await screen.findByRole("alertdialog", {
       name: "Remove DeepSeek Key permanently?",
@@ -275,7 +272,6 @@ describe("agent credential and model switching in Model.tsx", () => {
     const credSelect = await screen.findByRole("combobox", { name: "Credential" });
     expect(credSelect.textContent).toBe("Workspace default");
 
-    // Switch to custom Ollama credential: fetches models for cred_ollama and saves credentialId + model together.
     await chooseOption(app, credSelect, "Local Ollama (Custom OpenAI-compatible)");
     expect(await screen.findByText("Model saved")).toBeDefined();
 
@@ -290,7 +286,6 @@ describe("agent credential and model switching in Model.tsx", () => {
       expect(screen.getByRole("combobox", { name: "Model" }).textContent).toBe("Llama 3.2"),
     );
 
-    // Switch to Anthropic credential: picks an Anthropic model in the same updateAgent call.
     await chooseOption(
       app,
       screen.getByRole("combobox", { name: "Credential" }),

@@ -1,5 +1,3 @@
-// What the decision screens share: the workspace's sectors and processes by id, the signed-in person and
-// what they may resolve, and what every item wears at its head (its tile, where it came from, when it is due).
 import { useApiQuery } from "@vanr/client/react";
 import { can, type DecisionItem, type DecisionKind, type Role, type Sector } from "@vanr/contract";
 import { SECTOR_TONES, type SectorTone, Tile, type TileSize } from "@vanr/ui";
@@ -19,10 +17,8 @@ import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useClock } from "../../platform/clock.tsx";
 import { useSession } from "../../session/react.tsx";
 
-/** How far ahead a due date is still named by its weekday ("until Friday"). */
 const WEEK_MS = 6 * 86_400_000;
 
-/** A sector always wears the same tone: picked from its id, so every screen agrees. */
 export function sectorTone(sectorId: string): SectorTone {
   let hash = 0;
   for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
@@ -34,7 +30,6 @@ export type Sectors = {
   byId: (sectorId: string | null) => Sector | undefined;
 };
 
-/** The workspace's live sectors. Until they load (or when they can't), an item names no sector. */
 export function useSectors(workspaceId: string): Sectors {
   const query = useApiQuery("listSectors", { workspaceId });
   return useMemo(() => {
@@ -44,7 +39,6 @@ export function useSectors(workspaceId: string): Sectors {
   }, [query.data]);
 }
 
-/** The process an item came from, by the id its payload names; null when it names none or it can't be read. */
 export type Processes = { nameOf: (item: Pick<DecisionItem, "payload">) => string | null };
 
 export function useProcesses(workspaceId: string): Processes {
@@ -71,11 +65,6 @@ export function useMe(workspaceId: string): Me {
 /** Whether the person may resolve an item: yes, no, not known yet, or the check failed (with a retry). */
 export type MayResolve = { state: "yes" | "no" | "loading" } | { state: "failed"; retry: () => void };
 
-/**
- * Whether the person may resolve an item that is not an approval: a workspace admin, or a lead of the
- * item's sector unless it is a debate naming another sector. The server decides; this only keeps the answer
- * away from who would be refused. An approval's item asks the approval itself (`decidable`).
- */
 export function useMayResolve(
   workspaceId: string,
   item: Pick<DecisionItem, "kind" | "payload" | "sectorId">,
@@ -96,7 +85,6 @@ export function useMayResolve(
   return { state: lead ? "yes" : "no" };
 }
 
-/** The glyph of each kind, on the tone of the sector the item comes from. */
 const KIND_ICONS: Record<DecisionKind, LucideIcon> = {
   action_approval: ShieldCheck,
   knowledge_gap: CircleHelp,
@@ -117,7 +105,6 @@ export function ItemTile({ item, size }: { item: Pick<DecisionItem, "kind" | "se
   );
 }
 
-/** Under the item's name: its sector and the process it came from, or its kind when no process is known. */
 export function useOrigin(
   sectors: Sectors,
   processes: Processes,
@@ -134,10 +121,6 @@ export function useOrigin(
 
 export type Due = { text: string; pressing: boolean };
 
-/**
- * When an open item is due, in words: late or due today press (the decision tone); a later day is only said.
- * A closed item, or one with no due time, says nothing.
- */
 export function useDue(): (item: Pick<DecisionItem, "dueAt" | "status">) => Due | null {
   const t = useMessages("decisions");
   const { locale } = useLocale();

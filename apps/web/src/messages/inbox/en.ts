@@ -1,6 +1,5 @@
 import type { Catalog } from "../../i18n/format.ts";
 
-/** The inbox and the notification preferences. */
 export default {
   preferences: "Notification preferences",
   onlyUnread: "Only unread",

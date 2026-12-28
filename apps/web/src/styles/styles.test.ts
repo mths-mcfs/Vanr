@@ -1,5 +1,3 @@
-// The web draws only with the design tokens, and the text pairs it uses keep their contrast in
-// both themes.
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -50,7 +48,6 @@ describe("the web's own styles", () => {
     expect(declarations.filter(({ property }) => /^(animation|transition)/.test(property))).toEqual([]);
   });
 
-  // Text color on the surface it sits on, as written in app.css and files.css.
   const PAIRS: [text: string, surface: string, where: string][] = [
     ["fg", "bg-canvas", "page text"],
     ["fg-muted", "bg-canvas", "the reason under a title, muted page text"],
@@ -103,7 +100,6 @@ describe("the web's own styles", () => {
         for (const dot of ["fg-muted", "decision"])
           for (const surface of ["bg-desk", "bg-sunken", "bg-raised"])
             expect(ratio(dot, surface)).toBeGreaterThanOrEqual(3);
-        // The line under a formula's error, and the outline of a card that is picked up.
         expect(ratio("danger-fg", "danger-wash")).toBeGreaterThanOrEqual(3);
         expect(ratio("focus", "bg-sunken")).toBeGreaterThanOrEqual(3);
       });
@@ -112,7 +108,6 @@ describe("the web's own styles", () => {
 });
 
 describe("states the default accent can't tell apart by color", () => {
-  // The default accent is ink, next to the color of plain text.
   test.each([
     [".work-cal-cell[data-today] > .work-cal-date", ["font-weight", "background-color"]],
     [".work-cal-agenda > section[data-today] > .vr-group-label", ["font-weight", "text-decoration"]],
@@ -123,7 +118,6 @@ describe("states the default accent can't tell apart by color", () => {
 });
 
 describe("the calendar of a base", () => {
-  // FullCalendar writes its sheets into the page from JavaScript, so the tests above never see them.
   const sheets = ["@fullcalendar/core/internal.js", "@fullcalendar/daygrid/internal.js"].map((entry) => {
     const folder = dirname(Bun.resolveSync(entry, import.meta.dir));
     return readdirSync(folder)
@@ -180,7 +174,6 @@ describe("the calendar of a base", () => {
             surface,
             true,
           ]);
-        // The day's number, also of the months around.
         for (const text of ["fg", "fg-subtle"])
           for (const surface of ["--fc-page-bg-color", "--fc-today-bg-color"])
             expect(contrast(color(text), color(surface))).toBeGreaterThanOrEqual(4.5);
@@ -198,7 +191,6 @@ describe("the calendar of a base", () => {
 });
 
 describe("chat's own styles", () => {
-  // A message's actions are revealed on hover or focus, never taken out of the tab order.
   test("message actions are never hidden with display: none", () => {
     const chat = readFileSync(join(import.meta.dir, "chat.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
     const rules = [...chat.matchAll(/([^{}]*\.chat-message__actions[^{}]*)\{([^}]*)\}/g)];
@@ -232,7 +224,6 @@ describe("responsive promotion and bases drawer styles", () => {
     const promoBtn = ruleBody(wiki, '.wiki-about[data-view="promotion"] .wiki-about__foot .vr-button');
     expect(promoBtn).toContain("white-space: normal");
     expect(promoBtn).toContain("max-width: 100%");
-    // History and Access continue using the unscoped .wiki-about scrolling layout.
     expect(ruleBody(wiki, ".wiki-about")).toContain("overflow-y: auto");
   });
 

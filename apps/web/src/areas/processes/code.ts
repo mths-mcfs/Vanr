@@ -1,6 +1,3 @@
-// What the code view reads from its text. The text is the spec as JSON: a parse that fails says where and why,
-// a value without a spec's shape says which field, and a spec that breaks a graph rule says which step. Only a
-// text that has the spec's shape replaces the working copy, so a typo never wipes the spec.
 import { type ProcessSpec, processSpecSchema } from "@vanr/engine/process-spec";
 import { issuesOf, type ProcessSpecIssue } from "./spec.ts";
 
@@ -8,10 +5,6 @@ export type JsonSyntaxError = { kind: "end" | "unexpected" | "trailing"; at: num
 type Span = { from: number; to: number };
 type Path = readonly (string | number)[];
 
-/**
- * Checks JSON syntax and records where every value sits, by its path. Values themselves come from
- * `JSON.parse`; this walk only finds positions.
- */
 export function locateJson(
   text: string,
 ): { ok: true; spans: Map<string, Span> } | { ok: false; error: JsonSyntaxError } {
@@ -119,7 +112,6 @@ export function locateJson(
   }
 }
 
-/** Where a path sits in the text: the deepest part of it that is there, else the whole text. */
 export function spanOf(spans: ReadonlyMap<string, Span>, path: Path, length: number): Span {
   for (let end = path.length; end >= 0; end--) {
     const span = spans.get(JSON.stringify(path.slice(0, end)));
@@ -133,15 +125,11 @@ export type CodeProblem =
   | { kind: "issue"; issue: ProcessSpecIssue; from: number; to: number };
 
 export type CodeReading =
-  /** The text is a spec: it replaces the working copy; `problems` are its graph issues, if any. */
   | { ok: true; spec: ProcessSpec; problems: CodeProblem[] }
-  /** The text is not a spec: the working copy stays as it was. */
   | { ok: false; problems: CodeProblem[] };
 
-/** The spec as the code view shows it. */
 export const specToCode = (spec: ProcessSpec) => `${JSON.stringify(spec, null, 2)}\n`;
 
-/** Reads the code view's text, with each problem placed where it is. */
 export function readCode(text: string): CodeReading {
   const located = locateJson(text);
   if (!located.ok) {
@@ -167,7 +155,6 @@ export function readCode(text: string): CodeReading {
   return { ok: true, spec: parsed.data, problems: issuesOf(parsed.data).map(place) };
 }
 
-/** The path of a step by its id, for an issue that names the step. */
 function stepPath(value: unknown, id: string | undefined): Path {
   if (id === undefined || typeof value !== "object" || value === null) return [];
   const steps = (value as { steps?: unknown }).steps;
@@ -178,5 +165,4 @@ function stepPath(value: unknown, id: string | undefined): Path {
   return index < 0 ? [] : ["steps", index];
 }
 
-/** 1-based line of an offset, for listing problems under the editor. */
 export const lineOf = (text: string, offset: number) => text.slice(0, offset).split("\n").length;

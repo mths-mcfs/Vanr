@@ -1,9 +1,3 @@
-// A page's comments and proposals. A comment holds the passage it was made on (shown as a quote, or as
-// gone when the passage left the published text) and its replies; who started a thread or may edit
-// the page resolves it, who wrote a comment or an admin deletes it. A proposal is a set of changes an
-// agent suggested: each one is accepted or rejected on its own by whoever may edit the page, and an
-// accepted change lands on the published text as a new version. The same decision is offered beside the
-// page and by the passage itself (`ProposedChangeCard`): `useReview` holds the one way to make it.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { WikiAnchor, WikiComment, WikiHunk, WikiPage, WikiProposal } from "@vanr/contract";
 import { can } from "@vanr/contract";
@@ -21,15 +15,11 @@ const COMMENT_MAX = 10_000;
 type Props = {
   workspaceId: string;
   page: WikiPage;
-  /** A passage picked in the editor, waiting for its comment. */
   draft: WikiAnchor | null;
   onDraftDone: () => void;
   review: Review;
-  /** Thread currently highlighted/selected alongside its inline passage. */
   activeCommentId?: string | null;
-  /** Increments on inline highlight click so the matching thread scrolls into view and takes focus. */
   focusSeq?: number;
-  /** Called when a person clicks an anchored comment quote to scroll to its passage in the document. */
   onSelectComment?: (commentId: string) => void;
 };
 
@@ -47,10 +37,6 @@ function Composer({
   busy: boolean;
   value?: string;
   onChange?: (next: string) => void;
-  /**
-   * Sends the text; `sent` empties the field, so a failed send keeps what was written. The field can't
-   * be changed while its text is on the way, so nothing typed then is lost when the form closes.
-   */
   onSubmit: (body: string, sent: () => void) => void;
   onCancel?: () => void;
 }) {
@@ -58,7 +44,6 @@ function Composer({
   const [localBody, setLocalBody] = useState("");
   const body = value ?? localBody;
   const setBody = onChange ?? setLocalBody;
-  // This form's text is the one on its way (`busy` is the page's, shared by every form).
   const [sending, setSending] = useState(false);
   useEffect(() => {
     if (!busy) setSending(false);
@@ -98,11 +83,7 @@ function Composer({
 
 export type Decided = { page: WikiPage; applied: number; rejected: number; stale: number };
 
-/**
- * A page's comments and proposals, and the decision on a proposal. `enabled`: the person still reads the
- * page. `onDecided` tells how a decision ended: the changes saved into the page, the ones rejected, and
- * the stale ones.
- */
+/** Page comments and proposal decisions; `onDecided` reports saved, rejected, and stale hunks. */
 export function useReview(
   { workspaceId, pageId, enabled }: { workspaceId: string; pageId: string; enabled: boolean },
   onDecided: (decided: Decided) => void,
@@ -110,10 +91,8 @@ export function useReview(
   const args = { workspaceId, pageId };
   const notes = useApiQuery("getWikiPageAnnotations", args, { enabled });
   const refetch = [{ method: "getWikiPageAnnotations" as const, args }];
-  // The last write's failure: a later one that succeeds clears it.
   const [failure, setFailure] = useState<unknown>(null);
-  // A proposal whose accepted change no longer applied stays in view with that said, so the person sees
-  // why nothing was saved; it goes with the page.
+  // Keep stale accepted proposals visible until page change so users see why nothing saved.
   const [stale, setStale] = useState<ReadonlySet<string>>(new Set());
   const decision = useApiMutation("decideWikiAnnotation", {
     invalidates: () => refetch,
@@ -138,7 +117,6 @@ export function useReview(
       annotationId: proposal.id,
       body: { decisions: hunks.map((hunk) => ({ hunkId: hunk.id, accept })) },
     });
-  /** Why the last decision failed, for the change it was on. */
   const failed = (proposal: WikiProposal, hunk: WikiHunk): unknown =>
     decision.variables?.annotationId === proposal.id &&
     decision.variables.body.decisions.some((each) => each.hunkId === hunk.id)
@@ -151,7 +129,6 @@ export type Review = ReturnType<typeof useReview>;
 
 const keyOf = (proposal: WikiProposal, hunk: WikiHunk) => `${proposal.id}/${hunk.id}`;
 
-/** The changes still waiting, for the editor to show by their passages in the published text. */
 export function useProposed(review: Review, body: string): Proposed {
   const proposals = review.notes.data?.proposals;
   return useMemo(
@@ -182,7 +159,6 @@ function HunkActions({ review, proposal, hunk }: { review: Review; proposal: Wik
       </Button>
       <Button
         size="sm"
-        // One change is the whole proposal: accepting it is what the card is for.
         variant={proposal.hunks.length === 1 ? "primary" : "quiet"}
         icon={<Icon icon={Check} />}
         loading={review.deciding}
@@ -194,11 +170,7 @@ function HunkActions({ review, proposal, hunk }: { review: Review; proposal: Wik
   );
 }
 
-/**
- * A change by its passage, in the page's text: who proposes it and what the passage would become. The new
- * text is shown as it is written, so nothing it names (an image, a diagram) loads before someone accepts it.
- * The text by it says what it replaces, unless the draft has changed there: then the card does.
- */
+/** Shows proposed text raw so external images/diagrams never load before acceptance. */
 export function ProposedChangeCard({
   workspaceId,
   review,
@@ -208,9 +180,7 @@ export function ProposedChangeCard({
 }: {
   workspaceId: string;
   review: Review;
-  /** The change's key in `useProposed`. */
   change: string;
-  /** The draft no longer has the published passage here. */
   edited: boolean;
   editable: boolean;
 }) {
@@ -243,7 +213,6 @@ export function ProposedChangeCard({
             {hunk.newStr}
           </ins>
         )}
-        {/* Announced beside the page, where every failed write is said; here it is read by its change. */}
         {failure !== null && <Callout tone="danger">{describe(failure)}</Callout>}
         {editable && <HunkActions review={review} proposal={proposal} hunk={hunk} />}
       </section>
@@ -587,17 +556,7 @@ export function Annotations({
   );
 }
 
-/**
- * The anchor of a passage picked in the editor, on the published Markdown: the occurrence of the quote
- * whose surroundings match the editor's best, with up to 32 characters before and after it.
- */
-/**
- * Whether a picked passage stands in the published text as it does in the editor: some occurrence of
- * it has all of the editor's text on both sides. `text` is the published page as the editor's text
- * (`EditorHandle.textOf`), not its Markdown, so formatting nearby is no difference. Where the published
- * text has less on a side than the editor gave, that occurrence is another passage: text not published
- * yet never matches the same words elsewhere.
- */
+/** True when an occurrence in published editor text matches all surrounding context on both sides. */
 export function inPublished(text: string, picked: { quote: string; before: string; after: string }): boolean {
   const { quote, before, after } = picked;
   for (let at = text.indexOf(quote); at !== -1; at = text.indexOf(quote, at + 1)) {

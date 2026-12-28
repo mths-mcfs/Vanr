@@ -1,7 +1,3 @@
-// One routine: who it is (its sector's tile, its name, when it runs and where it answers, the switch), what it
-// costs, its draft and its versions, then its schedule and triggers (with a webhook's address and secret), its
-// steps (the instruction, or the process it starts with the run's input), and its last runs. Its editor, its
-// test, its graph, its versions and each run open as sub-views of the same address.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Channel, Routine, RoutineTrigger } from "@vanr/contract";
 import {
@@ -37,7 +33,6 @@ import { useTargetText, useTriggersText, useTriggerText } from "./words.ts";
 
 const RoutineGraph = lazy(() => import("./RoutineGraph.tsx"));
 
-/** A routine at one of its views: its details, or the editor, test, graph, versions or run the address names. */
 export function RoutinePage({
   workspaceId,
   routine,
@@ -52,7 +47,6 @@ export function RoutinePage({
   address: RoutineAddress;
   actors: Actors;
   channels: Channel[];
-  /** The webhook's secret is made and held by the screen, above its views (see `Routines.tsx`). */
   webhook: WebhookSecret;
   removal: Removal;
 }) {
@@ -62,7 +56,6 @@ export function RoutinePage({
   const go = useRoutineGo(workspaceId);
   const mayEdit = routine.createdBy === me || configures;
   const home = { routine: routine.id };
-  // A sub-view keeps the screen's level-1 heading, heard and not shown; the routine's own view names it in its identity.
   const back = (
     <>
       <h1 className="vr-visually-hidden">{shell("route.routines")}</h1>
@@ -86,9 +79,7 @@ export function RoutinePage({
   );
 }
 
-/** Making a webhook's secret: whether it is on its way, and how to ask for one. */
 export type WebhookSecret = { making: boolean; make: () => void };
-/** Deleting is the screen's too: this page is gone as soon as the list forgets the routine. */
 export type Removal = { removing: boolean; remove: () => void };
 
 function RoutineView({
@@ -176,7 +167,6 @@ function RoutineView({
   );
 }
 
-/** The routine's first group: who it is, its switch, its draft, cost and versions, and what can be done with it. */
 function Identity({
   workspaceId,
   routine,
@@ -205,10 +195,8 @@ function Identity({
     (id) => channels.find((channel) => channel.id === id)?.name,
     (id) => processes.process(id)?.name,
   );
-  // What a routine costs is usage: shown only to whoever may see the workspace's usage.
   const seesUsage = useSeesUsage(workspaceId);
   const [deleting, setDeleting] = useState(false);
-  // A copy runs as the person who makes it: with an agent they may set to work, answering where they can write.
   const writable = (id: string) => {
     const channel = channels.find((each) => each.id === id);
     return channel !== undefined && (channel.visibility === "public" || channel.isMember);
@@ -306,8 +294,7 @@ function Identity({
                 variant="primary"
                 loading={run.isPending}
                 onClick={() => {
-                  // One key per intent: a second click, or a retry after a failure whose answer may have
-                  // been lost, sends the same key, which runs once. Only a run that started ends the intent.
+                  // Idempotency key per intent; cleared only after a run starts.
                   intent.current ??= crypto.randomUUID();
                   run.mutate(
                     { workspaceId, routineId: routine.id, body: { key: intent.current } },
@@ -387,7 +374,6 @@ function Cost({ workspaceId, routineId }: { workspaceId: string; routineId: stri
   );
 }
 
-/** What an event trigger is filtered on, in words (its raw type for a workspace event), or undefined. */
 function useFilterText(actors: Actors): (trigger: RoutineTrigger) => string | undefined {
   return (trigger) => {
     if (trigger.kind !== "event") return undefined;
@@ -404,24 +390,15 @@ function useFilterText(actors: Actors): (trigger: RoutineTrigger) => string | un
   };
 }
 
-/**
- * Whether the identity's sentence says when it runs: one trigger with nothing more to say about it. Otherwise the
- * sentence only says where it answers, and the triggers are rows of their own. Never both.
- */
 const whenInLine = (routine: Routine, filterOf: (trigger: RoutineTrigger) => string | undefined) =>
   routine.triggers.length === 1 && routine.triggers.every((trigger) => filterOf(trigger) === undefined);
 
-/** A trigger's kind, as its row is titled. */
 function kindKey(trigger: RoutineTrigger) {
   if (trigger.kind === "once") return "recur.kind.schedule" as const;
   if (onDomainEvent(trigger)) return "recur.kind.domain" as const;
   return `recur.kind.${trigger.kind}` as const;
 }
 
-/**
- * When it runs: the triggers the identity's sentence couldn't hold (an event's filter beside it), the next run, and
- * a webhook's address and secret.
- */
 function Schedule({
   routine,
   mayEdit,
@@ -444,7 +421,6 @@ function Schedule({
     hour: "2-digit",
     minute: "2-digit",
   });
-  // The next run reads in the viewer's zone; when a rule names another zone, this one names the viewer's.
   const zone = browserTimezone();
   const otherZone = routine.triggers.some((each) => each.kind === "schedule" && each.rule.timezone !== zone);
   const nextText = (at: Date) =>
@@ -476,10 +452,6 @@ function Schedule({
   );
 }
 
-/**
- * What it does: the instruction, or the process it starts with its sector, its state and the run's input. Where it
- * answers, and the process's name, are already in the identity's sentence.
- */
 function Steps({ workspaceId, routine }: { workspaceId: string; routine: Routine }) {
   const t = useMessages("work");
   const target = routine.target;
@@ -540,7 +512,6 @@ function Steps({ workspaceId, routine }: { workspaceId: string; routine: Routine
   );
 }
 
-/** A webhook's address, and its secret: made or replaced here, held by the screen (see `Routines.tsx`). */
 function Webhook({
   routine,
   mayEdit,
@@ -577,7 +548,6 @@ function Webhook({
   );
 }
 
-/** The webhook's new secret, shown this once, with a way to copy it. */
 export function SecretDialog({ secret, onClose }: { secret: string; onClose: () => void }) {
   const t = useMessages("work");
   const common = useMessages("common");

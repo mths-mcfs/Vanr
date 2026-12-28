@@ -1,5 +1,3 @@
-// The web's part of real time: one connection per open workspace, channel subscriptions counted,
-// and the refetch of the few calls the client's own table does not tie to an event.
 import { describe, expect, test } from "bun:test";
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
@@ -63,7 +61,6 @@ describe("the connection of a workspace", () => {
 
 describe("following a channel", () => {
   test("is counted: two followers share one subscription, and the last one out releases it", async () => {
-    // A list, so that taking one follower out leaves the other one mounted.
     const followers = (keys: string[]) => keys.map((key) => <Follower key={key} channelId="ch_general" />);
     const app = await mount(followers(["a", "b"]));
     const socket = () => app.server.openSockets()[0];

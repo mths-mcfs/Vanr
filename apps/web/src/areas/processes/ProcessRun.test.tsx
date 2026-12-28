@@ -30,7 +30,6 @@ const question = (extra: Partial<DecisionItem> = {}): DecisionItem => ({
   ...extra,
 });
 
-/** The decision a waiting step asks, answered in front of the process fake. */
 function withDecision(server: FakeServer, item: DecisionItem) {
   const state = { item, resolved: [] as Record<string, unknown>[] };
   const fetchOf = server.fetch.bind(server);
@@ -97,7 +96,6 @@ describe("a process run", () => {
     expect(within(identity).getByText("Waits for you")).toBeDefined();
     expect(screen.getByText("US$ 0.0123")).toBeDefined();
 
-    // The steps before the question and the steps after it: two lists around the question's group.
     const [before, after] = await screen.findAllByRole("list", { name: "Steps" });
     if (before === undefined || after === undefined)
       throw new Error("the steps are not split around the question");
@@ -166,7 +164,6 @@ describe("a process run", () => {
       input: { invoice: "INV-9" },
       mode: "live",
     });
-    // The new run's page opens.
     expect(await screen.findByText("Queued")).toBeDefined();
   });
 
@@ -191,7 +188,6 @@ describe("a process run", () => {
     expect(screen.getByText("Failed")).toBeDefined();
     const row = await screen.findByRole("button", { name: /Mark it paid/ });
     expect(within(row).getByText("The column Paid is read-only")).toBeDefined();
-    // The step carries the run's error: it is not said twice.
     expect(screen.queryByText("Why it failed") === null).toBe(true);
     await app.user.click(row);
     const drawer = within(await screen.findByRole("dialog", { name: "What Mark it paid did" }));

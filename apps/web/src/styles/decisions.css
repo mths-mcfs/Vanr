@@ -1,15 +1,4 @@
-/*
- * The decisions area. Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this
- * file too).
- *
- * Built from the shared blocks (Screen, Group, IdentityRow, Row, GroupActions): this file only adds what a
- * decision needs inside a group. A fact's value is cut to one line in the queue and wraps on the item's
- * page; a sentence, a form or a preview sits in a group with the rows' inset; the wiki diff is a quiet code
- * block, added lines on the success wash and removed ones on the danger wash, each also marked + or − for
- * who can't tell the colors.
- */
 @layer vanr.app {
-  /* The queue: one group per waiting item, 18px apart, as the blocks space groups. */
   .decisions-list {
     display: flex;
     flex-direction: column;
@@ -47,7 +36,6 @@
     font-weight: var(--vr-weight-medium);
   }
 
-  /* A fact: the key keeps its words, the value takes the rest of the line and is cut there. */
   .decision-fact .vr-row__title {
     flex: none;
   }
@@ -57,7 +45,6 @@
     min-width: 0;
   }
 
-  /* A row that only leads somewhere keeps its chevron at the end. */
   .decision-fact .vr-row__chevron {
     margin-inline-start: auto;
   }
@@ -68,7 +55,6 @@
     text-overflow: ellipsis;
   }
 
-  /* On the item's page the value is read whole. */
   .decision-page .decision-fact .vr-row__value {
     white-space: normal;
     text-align: end;
@@ -83,7 +69,6 @@
     padding-block: var(--vr-space-3);
   }
 
-  /* A sentence in a group, at the rows' inset: a reason, a note, why the person can't decide. */
   .decision-note {
     margin: 0;
     padding: var(--vr-space-4) 1.125rem;
@@ -104,7 +89,6 @@
     font-weight: var(--vr-weight-medium);
   }
 
-  /* A sentence with its one button on the right. */
   .decision-note--action {
     display: flex;
     align-items: center;
@@ -112,7 +96,6 @@
     gap: var(--vr-space-3);
   }
 
-  /* A short answer given in the queue: the raised field and Decide, on the group's last line. */
   .decision-inline {
     display: flex;
     align-items: center;
@@ -125,12 +108,10 @@
     min-width: 0;
   }
 
-  /* Dismiss stands apart from the answers, at the start of the actions. */
   .decision-dismiss {
     margin-inline-end: auto;
   }
 
-  /* Fields in a group: the raised inputs at the rows' inset. */
   .decision-form {
     display: flex;
     flex-direction: column;
@@ -159,7 +140,6 @@
     color: var(--vr-danger-fg);
   }
 
-  /* What an approval would send: a link, and the warning when its text shows another address. */
   .decision-link {
     display: flex;
     flex-direction: column;
@@ -192,7 +172,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* The wiki diff. */
   .decision-diff {
     margin: 0;
     border-radius: var(--vr-radius-2);
@@ -257,8 +236,6 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
-
-  /* ---------- narrow screens ---------- */
 
   @media (max-width: 40rem) {
     .decision-page .decision-fact .vr-row__value {

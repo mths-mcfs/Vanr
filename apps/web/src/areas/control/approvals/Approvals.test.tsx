@@ -1,7 +1,3 @@
-// The approvals page against the fake server. In Birchwood, Scout (Ana's) asks to post in #print-queue,
-// Tally (Jonas's) asks to email the October invoices, and Ledger's post in #design was approved earlier,
-// with Ledger allowed to post there for 30 days. Each request is a group: what it asks, where from and
-// how long is left, the facts to decide on, and the decision.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
@@ -10,7 +6,6 @@ import { newServer, renderApp } from "../../../../test/app.tsx";
 const PATH = "/workspace/workspace_birchwood/approvals";
 const card = (name: string) => screen.findByRole("article", { name });
 const absent = (element: HTMLElement | null) => element === null;
-/** A key-value row of a request's group: the key and its value on one line. */
 const fact = (scope: HTMLElement, key: string) =>
   within(scope)
     .getAllByText(key)
@@ -32,10 +27,8 @@ describe("the approvals page", () => {
     expect(within(post).getByRole("button", { name: "Let it send" })).toBeDefined();
     expect(within(post).getByRole("button", { name: "Reject" })).toBeDefined();
     expect(within(post).getByRole("switch", { name: "Always allow for 30 days" })).toBeDefined();
-    // The rule covers exactly the channel the title names, so it does not say it again.
     expect(absent(within(post).queryByText("Posts in #print-queue"))).toBe(true);
 
-    // Tally is Jonas's: Ana sees it, the misleading link and that Jonas decides.
     const mail = await card("Email the October invoices");
     expect(fact(mail, "Reach")).toBe("Cannot be undone");
     expect(fact(mail, "To")).toBe("billing@hartley.example");
@@ -44,13 +37,10 @@ describe("the approvals page", () => {
     expect(within(mail).getByText("Waiting for Jonas Lind to decide.")).toBeDefined();
     expect(absent(within(mail).queryByRole("button", { name: /Let it|Allow it/ }))).toBe(true);
 
-    // No count, no title and no numbers: the groups are the page.
     expect(absent(screen.queryByText(/waits for a decision\./))).toBe(true);
     expect(absent(screen.queryByText(/The gate/))).toBe(true);
     expect(document.title).toBe("Approvals | Birchwood Labs | Vanr");
-    // The page keeps its name as the one level-1 heading, for screen readers, without showing it.
     expect(screen.getByRole("heading", { level: 1, name: "Approvals" })).toBeDefined();
-    // The rules Ana answers for close the page, each one a switch that is on.
     const rule = await screen.findByRole("switch", { name: "Posts in #design" });
     expect(rule.getAttribute("aria-checked")).toBe("true");
     expect(screen.getByRole("link", { name: "Decided" })).toBeDefined();
@@ -67,7 +57,6 @@ describe("the approvals page", () => {
     expect(await screen.findByRole("switch", { name: "Posts in #print-queue" })).toBeDefined();
     expect(app.server.control.approvals[0]?.approval.status).toBe("approved");
 
-    // The approved post waits in the send queue: the receipt counts down and undoing cancels it.
     const receipt = await within(post).findByRole("region", { name: "What the agent changed" });
     expect(within(receipt).getByText("Will post in #print-queue")).toBeDefined();
     expect(within(receipt).getByRole("timer").textContent).toBe("Leaves in 30 seconds");
@@ -233,7 +222,6 @@ describe("the approvals page", () => {
     expect(absent(within(post).queryByRole("switch"))).toBe(true);
     expect(await screen.findByText(/^Nothing yet/)).toBeDefined();
 
-    // The decided ones open as their own view, with an address.
     await app.user.click(screen.getByRole("link", { name: "Decided" }));
     expect(app.address()).toContain("show=decided");
     const done = await card("Post in #design");
@@ -312,7 +300,6 @@ describe("the approvals page", () => {
     expect(await screen.findByText("Nothing waits for a decision")).toBeDefined();
     await app.user.click(screen.getByRole("link", { name: "Decided" }));
     expect(await screen.findByText("No decisions yet")).toBeDefined();
-    // From the decided ones, a row leads back to what waits.
     await app.user.click(screen.getByRole("link", { name: "Waiting for a decision" }));
     expect(await screen.findByText("Nothing waits for a decision")).toBeDefined();
   });
@@ -320,7 +307,6 @@ describe("the approvals page", () => {
   test("the search, over the decided ones: by the agent's name, and a search with no match", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await card("Post in #print-queue");
-    // A short waiting list has no search field.
     expect(absent(screen.queryByRole("searchbox"))).toBe(true);
     await app.user.click(screen.getByRole("link", { name: "Decided" }));
     await card("Post in #design");
@@ -349,7 +335,6 @@ describe("the approvals page", () => {
     const server = newServer();
     const held = server.hold("listApprovals");
     await renderApp({ path: PATH, server, signedInAs: "usr_ana" });
-    // The rules below it are not held: once they are in, the loading left is the list's.
     await screen.findByRole("switch", { name: "Posts in #design" });
     expect(screen.getByText("Loading")).toBeDefined();
     expect(screen.queryByRole("list", { name: "Waiting for a decision" }) === null).toBe(true);

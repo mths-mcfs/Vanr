@@ -1,7 +1,3 @@
-// Runners for the fake server: the paired computers, pairing by code, and what an agent has on its
-// runner (where it works, its secrets, the domains its commands asked for, its browser's policy and a
-// person taking the browser over). The answers follow the server's rules on who may do what. Never
-// part of the production build.
 import type * as T from "@vanr/contract";
 import { COMMAND_APPROVAL_MODES, can } from "@vanr/contract";
 import type { FakeAgentRow } from "./fake-agents.ts";
@@ -10,9 +6,7 @@ import type { FilesHost, FilesReply } from "./fake-files.ts";
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
 type Host = FilesHost & {
   agents: () => FakeAgentRow[];
-  /** The signed-in person of a session, for the pairing routes outside a workspace. */
   user: (session: string | undefined) => T.User | undefined;
-  /** The person's role in each workspace they are in. */
   roles: (userId: string) => T.Role[];
 };
 export type FakeRunner = T.Runner & { workspaceId: string };
@@ -40,21 +34,15 @@ const RUNNER_TOOLS = new Set<keyof T.RunnerAccess["tools"]>([
 export class FakeRunners {
   runners: FakeRunner[] = [];
   pairings: FakePairing[] = [];
-  /** Where each agent works, by agent id: a runner id, or null for none. */
   targets = new Map<string, string | null>();
   secrets: (T.AgentSecret & { agentId: string })[] = [];
   domains: T.NetworkRequest[] = [];
   browser = new Map<string, T.AgentBrowserSettings>();
-  /** Each agent's command approval, by agent id: Auto with no rules when absent. */
   commandPolicies = new Map<string, T.AgentCommandPolicy>();
   interventions: T.BrowserIntervention[] = [];
-  /** The agents' browser steps, newest first. */
   browserLog: T.BrowserLogEntry[] = [];
-  /** Agents whose browser was closed, in order. */
   readonly stopped: string[] = [];
-  /** Agents on the workspace's cloud computer instead of a runner. */
   cloud = new Set<string>();
-  /** The workspace's sandbox settings; null answers as an installation without them. */
   sandboxSettings: T.SandboxSettings | null = null;
 
   constructor(private readonly host: Host) {}
@@ -161,7 +149,6 @@ export class FakeRunners {
     };
   }
 
-  /** Who may manage a runner: whoever paired it, or whoever configures the workspace. */
   private manages(scope: Scope, runner: FakeRunner): boolean {
     return runner.pairedByUserId === scope.user.id || can(scope.role, "configure");
   }
@@ -495,7 +482,6 @@ export class FakeRunners {
     };
   }
 
-  /** Handing the browser back: only whoever drives it, and only while they do. */
   private finish(scope: Scope, params: Record<string, unknown>, status: "done" | "failed"): FilesReply {
     const found = this.interventions.find((each) => each.id === text(params.interventionId));
     if (found === undefined) return fail(404, "not_found", "Not found");

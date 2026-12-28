@@ -1,7 +1,3 @@
-// Human-first Kanban card for ProjectBoardView: #number + title opening TaskPeek, priority mark/label
-// (omitting none; medium = Normal), due date with overdue highlight when open, human assignee avatar
-// and name, structured colored work tags, subtask/checklist counters, and subtle blocked badge.
-// Zero technical AI/USD/tool-log controls.
 import { useDraggable } from "@dnd-kit/react";
 import type { Issue, ProjectStatus, ProjectTone, WorkTag } from "@vanr/contract";
 import { Avatar, Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from "@vanr/ui";

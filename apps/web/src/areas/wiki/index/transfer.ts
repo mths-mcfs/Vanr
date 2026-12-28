@@ -1,8 +1,3 @@
-// Bringing notes into the wiki and taking it out. A zip is a vault: notes, folders, attachments, other
-// titles, tags and properties in one call. Without a zip, the Markdown notes go in batches the server
-// accepts, each with the path it had in the folder that was picked. A batch that fails stops the rest,
-// but what the earlier ones made stays, and the tree is asked again either way. The export downloads
-// the whole wiki as a zip.
 import { useVanrClient } from "@vanr/client/react";
 import type { Tone } from "@vanr/ui";
 import { useState } from "react";
@@ -10,12 +5,11 @@ import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { importBatches, useWikiRefresh } from "../shared.tsx";
 
-/** The server takes an uploaded file of up to 50 MB; a larger vault is refused before it is sent. */
+/** Matches the server's 50 MB upload cap. */
 const VAULT_MAX_BYTES = 50 * 1024 * 1024;
 
 export type TransferNotice = { tone: Tone; title: string; detail?: string };
 
-/** Saves a blob as a file, through a link the browser follows once. */
 function save(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
@@ -85,7 +79,6 @@ export function useWikiTransfer(workspaceId: string) {
     setNotice(null);
     try {
       const zips = files.filter((file) => file.name.toLowerCase().endsWith(".zip"));
-      // A vault comes alone: one zip, with nothing else picked beside it.
       if (zips.length > 0 && files.length > 1) setNotice({ tone: "danger", title: t("import.vaultAlone") });
       else await (zips[0] === undefined ? importNotes(files) : importVault(zips[0]));
     } catch (error) {

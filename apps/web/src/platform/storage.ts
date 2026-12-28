@@ -1,24 +1,19 @@
-// The browser's storage, read through a schema and never trusted. Storage can be blocked (private
-// mode, a policy): then nothing is remembered and nothing breaks.
+// Browser storage is read through a schema and never trusted; blocked storage remembers nothing and breaks nothing.
 import { PRODUCT } from "@vanr/product";
 import type { z } from "zod";
 
 export type KeyValueStore = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
-/** Every key the web writes, in one place. */
 export const STORAGE_KEYS = {
   locale: `${PRODUCT.storagePrefix}locale`,
   theme: `${PRODUCT.storagePrefix}theme`,
-  /** How the interface looks beyond the theme: accent, depth, grain, faces, shape, motion, glass. */
   appearance: `${PRODUCT.storagePrefix}appearance`,
   sidebar: `${PRODUCT.storagePrefix}sidebar`,
   lastWorkspace: `${PRODUCT.storagePrefix}lastWorkspace`,
   drafts: `${PRODUCT.storagePrefix}drafts`,
-  /** Files: grid or list. */
   filesView: `${PRODUCT.storagePrefix}files.view`,
   /** Files: the upload session of each file being sent, so a reload can go on from where it stopped. */
   uploads: `${PRODUCT.storagePrefix}files.uploads`,
-  /** Wiki sidebar: expanded node ids per workspace (`<storagePrefix>wiki.tree.expanded.<workspaceId>`). */
   wikiTreeExpanded: `${PRODUCT.storagePrefix}wiki.tree.expanded`,
 } as const;
 
@@ -32,7 +27,6 @@ export function memoryStore(): KeyValueStore {
   };
 }
 
-/** The browser store, or a memory one when it is missing or blocked. */
 export function browserStore(kind: "localStorage" | "sessionStorage"): KeyValueStore {
   try {
     const store = globalThis[kind];
@@ -45,7 +39,6 @@ export function browserStore(kind: "localStorage" | "sessionStorage"): KeyValueS
   }
 }
 
-/** The stored value when it parses as JSON and matches the schema; undefined otherwise. */
 export function readStored<T>(store: KeyValueStore, key: string, schema: z.ZodType<T>): T | undefined {
   let text: string | null;
   try {

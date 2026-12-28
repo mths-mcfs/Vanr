@@ -1,6 +1,4 @@
-// Visual graph view of one assignment: models ONLY real contract relationships — the assignment &
-// assignee, milestones, plan items, `fixes` edges, and pending human decisions/commands (with the
-// #193 --vr-decision amber rail strictly on human-waiting items).
+// Graphs real assignment relations; awaitingDecision marks only human-waiting items.
 import { useApiQuery } from "@vanr/client/react";
 import type {
   Assignment,
@@ -52,7 +50,6 @@ const ITEM_TONE: Record<AssignmentPlanItem["status"], GraphNodeTone> = {
   dropped: "neutral",
 };
 
-/** Pure derivation of assignment graph nodes and edges from real contract records only. */
 export function buildAssignmentGraph(input: {
   assignment: Assignment;
   planItems: readonly AssignmentPlanItem[];
@@ -84,7 +81,6 @@ export function buildAssignmentGraph(input: {
     },
   });
 
-  // Collect real milestones in declaration order.
   const milestoneIds = new Map<string, string>();
   for (const item of planItems) {
     const raw = item.milestone?.trim() ?? "";

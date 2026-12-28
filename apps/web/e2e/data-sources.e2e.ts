@@ -1,7 +1,3 @@
-// The Data sources section against the real server: an owner connects a customer database (a Postgres
-// double on a local port) by its fields, unencrypted because the double speaks plain text. The server
-// opens a read-only session to check it, and the section then shows its group with the column it
-// suggests hiding. After a reload the connection is still there, and its password is in no answer.
 import { expect, test } from "./fixtures.ts";
 import { type PostgresDouble, startPostgresDouble } from "./postgres-double.ts";
 

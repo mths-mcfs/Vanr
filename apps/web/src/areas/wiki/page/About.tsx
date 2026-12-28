@@ -1,8 +1,3 @@
-// Everything about a page that is not its text, in one drawer beside it: the facts first (who changed it last,
-// its versions, who reads it, how often agents read it), where it stands as the workspace's knowledge, then a
-// row for each longer tool. A tool opens in the same drawer as a sub-view; the drawer and the view it shows
-// are the page's address (`?about=`), so the browser's back goes from a tool to the drawer and then out.
-// The drawer is not modal: the text stays in reach, to select a passage or follow a proposal beside it.
 import { useApiQuery } from "@vanr/client/react";
 import type { WikiPage } from "@vanr/contract";
 import { Button, Group, Icon, Row, SwitchRow } from "@vanr/ui";
@@ -26,7 +21,6 @@ export const ABOUT_VIEWS = [
 ] as const;
 export type AboutView = (typeof ABOUT_VIEWS)[number];
 
-/** Where Escape belongs to what is being typed. */
 const FIELD = "input, textarea, [contenteditable='true']";
 const OPEN_POPUP = [
   '[role="listbox"]:not([hidden]):not([data-state="closed"])',
@@ -49,13 +43,9 @@ export function AboutDrawer({
   children,
 }: {
   view: AboutView;
-  /** The view's name: the drawer's accessible name and its heading. */
   title: string;
-  /** A save under way that must finish here (who reads the page): the drawer does not close meanwhile. */
   holdOpen: boolean;
-  /** Incremented by external openers so focus moves into the panel even when `view` does not change. */
   focusRequest?: number;
-  /** Latest external opener to restore focus to on close when focus remained inside the panel. */
   returnFocusTo?: RefObject<HTMLElement | null>;
   onBack: () => void;
   onClose: () => void;
@@ -186,7 +176,6 @@ export function AboutDrawer({
   );
 }
 
-/** The drawer's first view: the page's facts, where it stands and a row for each tool. */
 export function AboutMain({
   workspaceId,
   page,
@@ -202,9 +191,7 @@ export function AboutMain({
   page: WikiPage;
   review: Review;
   agentName: (id: string) => string | undefined;
-  /** This person may change who reads the page now. */
   mayShare: boolean;
-  /** Where the page stands: its status, scope and kind. */
   governance: ReactNode;
   provenance: boolean;
   onProvenance: (on: boolean) => void;

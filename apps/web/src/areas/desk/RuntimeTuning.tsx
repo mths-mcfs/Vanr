@@ -7,22 +7,16 @@ import { ChoiceList } from "./ChoiceList.tsx";
 import { DEBOUNCE_PRESETS, DEFAULT_DEBOUNCE_MS, MAX_DEBOUNCE_MS } from "./deskRuntime.ts";
 
 const DEFAULT = "default";
-/** The model choice that leaves replies to the sector's profile. */
 const SECTOR_MODEL = "__sector__";
 
 const isPreset = (ms: number) => (DEBOUNCE_PRESETS as readonly number[]).includes(ms);
 
-/**
- * The bridge's limits as key-value rows: which model writes the replies and how long it waits for a customer to
- * finish typing. The exact wait in milliseconds, a number nobody should need, sits behind "Advanced".
- */
 export function RuntimeTuning({
   model,
   debounceMs,
   onModelChange,
   onDebounceChange,
 }: {
-  /** The bridge's own reply model; null: the sector's. */
   model: string | null;
   debounceMs: number | null;
   onModelChange: (model: string | null) => void;

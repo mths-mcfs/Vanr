@@ -1,10 +1,4 @@
-/*
- * Project calendar view and global calendar due-item span styles.
- * Tokens only: no literal colors, font faces/sizes, or animations/transitions (styles.test.ts checks this).
- */
 @layer vanr.app {
-  /* ---------- Global calendar multi-day due-item span cues ---------- */
-
   .work-cal-entry[data-kind="due"][data-span] {
     border-inline-start: 3px solid var(--vr-accent);
   }
@@ -23,8 +17,6 @@
     border-start-start-radius: var(--vr-radius-1);
     border-end-start-radius: var(--vr-radius-1);
   }
-
-  /* ---------- Project calendar bar ---------- */
 
   .project-cal {
     display: flex;
@@ -78,8 +70,6 @@
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
   }
-
-  /* ---------- Monthly & weekly grids ---------- */
 
   .project-cal__month,
   .project-cal__week {
@@ -216,8 +206,6 @@
       opacity: 1;
     }
   }
-
-  /* ---------- Task chips & span markers ---------- */
 
   .project-cal__entries {
     display: flex;
@@ -376,8 +364,6 @@
     outline-offset: 1px;
   }
 
-  /* ---------- Inline quick-create ---------- */
-
   .project-cal__quick-create {
     display: flex;
     flex-direction: column;
@@ -394,8 +380,6 @@
     align-items: center;
     gap: var(--vr-space-1);
   }
-
-  /* ---------- Reschedule popover ---------- */
 
   .project-cal__popover {
     width: 17.5rem;
@@ -456,8 +440,6 @@
     justify-content: flex-end;
     gap: var(--vr-space-1);
   }
-
-  /* ---------- Undated tasks tray ---------- */
 
   .project-cal__undated {
     display: flex;

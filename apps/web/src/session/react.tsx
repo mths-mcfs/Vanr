@@ -1,5 +1,3 @@
-// The session for components: who is signed in, signing out, and drafts.
-
 import { useQuery } from "@tanstack/react-query";
 import { useVanrClient } from "@vanr/client/react";
 import type { Me } from "@vanr/contract";

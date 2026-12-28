@@ -1,7 +1,3 @@
-// What the sector may use, a sub-view of its page: connectors, credentials, external data sources, bases,
-// mailboxes, runners and their folders, each to read, use or write. Only an admin grants or revokes, a revoke
-// after a confirmation; members see the list, and anyone else is told who may. An archived sector takes no new
-// grant, but its grants can still be revoked.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { SectorGrant, SectorGrantKind, SectorGrantMode } from "@vanr/contract";
 import {

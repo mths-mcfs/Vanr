@@ -1,13 +1,3 @@
-/*
- * The processes area. Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this file
- * too).
- *
- * The list is one group of rows per sector, under one compact control; making a process is its sub-view, the
- * drafter's composer first and a group of fields after it.
- * The page of one process is groups of rows: who it is, its definition
- * in the view picked (a document of rows, the flow canvas or the code), and its history; each step, the versions,
- * the dry run and the runs open as sub-views. The run waiting on a person carries the amber rail of every decision.
- */
 @layer vanr.app {
   .processes__head {
     display: flex;
@@ -34,7 +24,6 @@
     font-size: var(--vr-text-sm);
   }
 
-  /* The list: the shelf, the search once the list is long and the screen's one action, above the groups. */
   .processes-list__bar {
     display: flex;
     flex-wrap: wrap;
@@ -63,7 +52,6 @@
     margin: var(--vr-space-6) 4px 0;
   }
 
-  /* Making a process blank: the name, the note beside the buttons, and what failed. */
   .processes-new__field {
     padding: var(--vr-space-4) 1.125rem;
   }
@@ -169,8 +157,6 @@
     gap: var(--vr-space-3);
   }
 
-  /* The drafter: a composer in the raised look (the words, then its controls and the send button), and the draft
-     it brings back as a group: the name and summary, a row per step, what it lacks, and keeping it. */
   .processes__composer {
     display: grid;
     gap: var(--vr-space-2);
@@ -311,7 +297,6 @@
     color: var(--vr-danger-fg);
   }
 
-  /* The view switch: one compact control, the view shown raised on a sunken track. */
   .processes__mode-switch {
     display: inline-flex;
     gap: 2px;
@@ -369,7 +354,6 @@
     min-height: 30rem;
   }
 
-  /* The canvas fills its group: no frame of its own, its toolbar raised without an edge. */
   .processes__flow .work-graph__frame {
     border: 0;
     border-radius: 0;
@@ -384,7 +368,6 @@
     font-weight: var(--vr-weight-medium);
   }
 
-  /* The editor runs edge to edge in its group, on a sunken band: no box around it. */
   .processes__code-editor {
     padding: var(--vr-space-3) 1.125rem;
     background-color: var(--vr-bg-sunken);
@@ -400,7 +383,6 @@
     color: var(--vr-fg);
   }
 
-  /* The page of one process: the screen's actions, notes on the sheet, the head of the definition. */
   .processes__bar {
     display: flex;
     align-items: center;
@@ -465,7 +447,6 @@
     color: var(--vr-fg);
   }
 
-  /* Fields as rows of a group: each field, or a line of controls, one row. */
   .processes__fields > .vr-field,
   .processes__field-row {
     margin: 0;
@@ -514,7 +495,6 @@
     font-size: var(--vr-text-md);
   }
 
-  /* Lists of rows inside a group keep the group's hairline between their rows. */
   .processes__step-rows,
   .processes__edge-rows {
     margin: 0;
@@ -544,7 +524,6 @@
     background-color: var(--vr-bg-active);
   }
 
-  /* Selects on the page of one process: a raised fill, like every text field. */
   .processes--editor .processes__select,
   .processes--sub .processes__select {
     border-color: transparent;
@@ -652,7 +631,6 @@
     border-block-end: 0;
   }
 
-  /* A run's page: groups of rows. Its one action and the "more" menu sit above the first group. */
   .process-run__bar {
     display: flex;
     align-items: center;
@@ -666,7 +644,6 @@
     color: var(--vr-danger-fg);
   }
 
-  /* Steps and what they made: the sentence column starts at the same place on every row, value or not. */
   .process-run__line .vr-row__title {
     flex: 0 0 13.5rem;
   }
@@ -675,7 +652,6 @@
     flex: 1 1 0;
   }
 
-  /* A failed step's error is a sentence to read, not a label to scan: it wraps instead of being cut. */
   .process-run__line--failed .vr-row__detail {
     padding-block: var(--vr-space-1);
     white-space: normal;
@@ -691,7 +667,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* The raw input, output, log and a step's record, in the code look, wide enough to read. */
   .process-run__drawer.vr-drawer--floating {
     gap: var(--vr-space-4);
     width: min(40rem, calc(100vw - 2 * var(--_gap)));
@@ -724,8 +699,6 @@
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
   }
-
-  /* ---------- narrow screens ---------- */
 
   @media (max-width: 720px) {
     .processes-list__shelf {

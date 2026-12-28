@@ -1,5 +1,3 @@
-// The workspace's skills this agent may use, each one turned on or off. Whoever edits the agent changes
-// them; everyone else sees which are on. The catalog itself is the skills page.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentDetail } from "@vanr/contract";
 import { Group, Row, SwitchRow } from "@vanr/ui";

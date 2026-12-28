@@ -1,10 +1,3 @@
-// End-to-end journeys for ClickUp-style human project management in both en and pt-BR:
-// 1. Sector/Space -> Project -> custom statuses -> CommandPalette (Mod+K) -> List inline edits &
-//    atomic bulk action -> Kanban pointer drag & drop + reload -> Calendar & Timeline sync.
-// 2. Human task detail: inline subtask, named checklist, uploaded attachment, Wiki & Base row links,
-//    and @person + typed @page comment without triggering an agent session.
-// 3. My Work 4 buckets + 1-click completion/edit, and Project + Task template save & apply.
-// 4. 2-user ACL isolation for a private project and its private attachment.
 import type { APIRequestContext, Locator, Page } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
 import { browserOf, principalAgent } from "./helpers.ts";
@@ -35,7 +28,6 @@ async function okJson<T>(response: Awaited<ReturnType<APIRequestContext["get"]>>
   return (await response.json()) as T;
 }
 
-/** Chooses an option from a Radix Select combobox inside `scope`. */
 async function chooseSelect(page: Page, trigger: Locator, optionName: string): Promise<void> {
   await trigger.click();
   await page.getByRole("option", { name: optionName, exact: true }).click();
@@ -62,7 +54,6 @@ test.describe("human project management", () => {
     await page.goto(`/workspace/${ws}/sectors/${sector.id}`);
     await expect(page.getByRole("heading", { level: 1, name: "Editorial" })).toBeVisible();
 
-    // Create a project linked to the Sector directly from the Sector's Projects group.
     const projectsGroup = page.getByRole("group", { name: t("sectors", "projects.title") });
     await projectsGroup.getByRole("button", { name: t("sectors", "projects.new") }).click();
     const newDialog = page.getByRole("dialog", { name: t("work", "project.new.title") });
@@ -93,7 +84,6 @@ test.describe("human project management", () => {
     };
     await addStatus("Triagem", "stage.todo");
     await addStatus("QA Check", "stage.in_progress");
-    // Place QA Check immediately beside Triagem so both custom columns sit side-by-side on the board.
     const moveQaUp = statusDialog.getByRole("button", {
       name: t("work", "project.statuses.moveUp", { name: "QA Check" }),
     });
@@ -109,7 +99,6 @@ test.describe("human project management", () => {
     await expect(statusBar.getByText("Triagem")).toBeVisible();
     await expect(statusBar.getByText("QA Check")).toBeVisible();
 
-    // Leave the project, then jump right back via CommandPalette (Mod+K) with accent-folded search.
     await page.goto(`/workspace/${ws}`);
     await expect(page.getByRole("heading", { level: 1, name: owner.workspace.name })).toBeVisible();
     await page.keyboard.press("Control+k");
@@ -122,7 +111,6 @@ test.describe("human project management", () => {
     await expect(page).toHaveURL(new RegExp(`/workspace/${ws}/projects/${projectId}$`));
     await expect(page.getByRole("heading", { level: 1, name: "Lançamento Outono" })).toBeVisible();
 
-    // Quick-add task #1 on the empty project, then quick-add task #2 directly inside custom status "Triagem".
     await page
       .getByRole("button", { name: t("work", "project.list.quickAddIn", { name: "Lançamento Outono" }) })
       .click();
@@ -144,7 +132,6 @@ test.describe("human project management", () => {
     await triagemInput.press("Enter");
     await expect(triagemGroup.getByRole("button", { name: /#2\s+Approve print proof/ })).toBeVisible();
 
-    // Inline edits on #1: priority, assignee, and due date.
     const tomorrow = isoOffset(1);
     await chooseSelect(
       page,
@@ -164,7 +151,6 @@ test.describe("human project management", () => {
     await page.getByLabel(t("work", "project.list.dueDateOf", { number: 1 })).fill(tomorrow);
     await duePatch;
 
-    // Multi-select #1 and #2 and apply an atomic bulk priority update.
     await page
       .getByRole("checkbox", {
         name: t("work", "project.list.selectTask", { number: 1, title: "Draft press kit" }),
@@ -193,7 +179,6 @@ test.describe("human project management", () => {
       page.getByRole("combobox", { name: t("work", "project.list.priorityOf", { number: 2 }) }),
     ).toContainText(t("work", "priority.urgent"));
 
-    // Switch to Kanban Board and drag card #2 from custom status "Triagem" into custom status "QA Check".
     await page.getByRole("tab", { name: t("work", "project.view.board") }).click();
     await expect(page.getByRole("region", { name: t("work", "project.board.label") })).toBeVisible();
     const columnOf = (name: string) =>
@@ -218,13 +203,11 @@ test.describe("human project management", () => {
     await page.reload();
     await expect(columnOf("QA Check").getByTestId("board-card-2")).toBeVisible();
 
-    // Switch to Calendar and confirm dated task #1 appears.
     await page.getByRole("tab", { name: t("work", "project.view.calendar") }).click();
     const calendar = page.getByRole("region", { name: t("work", "project.calendar.label") });
     await expect(calendar).toBeVisible();
     await expect(calendar.getByText("Draft press kit")).toBeVisible();
 
-    // Switch to Timeline, schedule undated task #2 from the unscheduled tray, and confirm dates persist in List.
     await page.getByRole("tab", { name: t("work", "project.view.timeline") }).click();
     await expect(page.getByRole("region", { name: t("work", "project.timeline.label") })).toBeVisible();
     const unscheduled = page.getByRole("region", { name: t("work", "project.timeline.unscheduled") });
@@ -263,7 +246,6 @@ test.describe("human project management", () => {
     // Ensure the workspace Principal Agent exists so we prove @page / @person never spawns an agent session.
     await principalAgent(api, owner, { name: "Quill" });
 
-    // Seed a Wiki page, a Base with a row, a Project, and a Task inside the project.
     await okJson<{ slug: string }>(
       await api.post(`/api/v1/workspaces/${ws}/wiki/pages`, {
         data: { title: "Press guidelines", body: "Use 300dpi CMYK on coated stock." },
@@ -293,11 +275,9 @@ test.describe("human project management", () => {
     await page.goto(`/workspace/${ws}/issues/${issue.number}`);
     await expect(page.getByRole("heading", { level: 1, name: "Prepare cover art" })).toBeVisible();
 
-    // Human-first defaults: no USD cap or acceptance criteria controls shown outside the Delegation & AI drawer.
     await expect(page.getByText(t("work", "issue.sessionCap"))).toHaveCount(0);
     await expect(page.getByRole("region", { name: t("work", "issue.criteria") })).toHaveCount(0);
 
-    // 1. Inline subtask creation & completion.
     const relations = page.getByRole("region", { name: t("work", "relations.title") });
     const subInput = relations.getByRole("textbox", { name: t("work", "relations.newSubTitle") });
     await subInput.fill("Check CMYK bleed");
@@ -305,7 +285,6 @@ test.describe("human project management", () => {
     await expect(relations.getByRole("link", { name: /Check CMYK bleed/ })).toBeVisible();
     await relations.getByRole("checkbox", { name: /Check CMYK bleed/ }).click();
 
-    // 2. Named checklist + check an item.
     const checklists = page.getByRole("region", { name: t("work", "checklists.title") });
     await checklists.getByRole("button", { name: t("work", "checklists.add") }).click();
     await checklists.getByRole("textbox", { name: t("work", "checklists.newTitle") }).fill("Pre-flight");
@@ -318,7 +297,6 @@ test.describe("human project management", () => {
     await checklists.getByRole("checkbox", { name: "Embed fonts" }).click();
     await expect(checklists.getByText("1/1")).toBeVisible();
 
-    // 3. Upload an attachment directly on the task.
     const attachments = page.getByRole("region", { name: t("work", "attachments.title") });
     await attachments
       .getByTestId("task-attachments-upload")
@@ -329,7 +307,6 @@ test.describe("human project management", () => {
       }),
     ).toBeVisible();
 
-    // 4. Link both the Wiki page and the Base row in TaskLinksPanel.
     const links = page.getByRole("region", { name: t("work", "links.title") });
     await links.getByRole("button", { name: t("work", "links.add") }).click();
     await links.getByRole("button", { name: /Press guidelines/ }).click();
@@ -341,7 +318,6 @@ test.describe("human project management", () => {
     await links.getByRole("button", { name: "Northpaper" }).click();
     await expect(links.getByRole("link", { name: "Northpaper" })).toBeVisible();
 
-    // 5. Post a comment mentioning @person and referencing @page without triggering an agent.
     const composer = page.getByRole("textbox", { name: t("work", "issue.comment") });
     await composer.click();
     await composer.pressSequentially("Please review @");
@@ -426,7 +402,6 @@ test.describe("human project management", () => {
     const upcoming = await createTask("Order kraft boxes", isoOffset(5));
     await createTask("Sort ink swatches", null);
 
-    // Seed a checklist on `today` so template cloning preserves checklist structure.
     const { checklist } = await okJson<{ checklist: { id: string } }>(
       await api.post(`/api/v1/workspaces/${ws}/issues/${today.id}/checklists`, {
         data: { title: "Proof sign-off" },
@@ -452,7 +427,6 @@ test.describe("human project management", () => {
     await expect(bucket("upcoming").getByText("Order kraft boxes")).toBeVisible();
     await expect(bucket("noDate").getByText("Sort ink swatches")).toBeVisible();
 
-    // Inline priority edit + 1-click completion on My Work.
     const priorityPatch = page.waitForResponse(
       (res) => res.request().method() === "PATCH" && res.url().includes("/issues/") && res.ok(),
     );
@@ -484,7 +458,6 @@ test.describe("human project management", () => {
       }),
     ).toContainText(t("work", "priority.high"));
 
-    // Save project as a reusable template and instantiate a new project from it.
     await page.goto(`/workspace/${ws}/projects/${project.id}`);
     await expect(page.getByRole("heading", { level: 1, name: "Launch Kit" })).toBeVisible();
     await page.getByRole("button", { name: t("work", "templates.action") }).click();
@@ -500,7 +473,6 @@ test.describe("human project management", () => {
     await saveProjectBtn.click();
     await expect(saveProjectDialog).toBeHidden();
 
-    // Save task as a reusable template from the task detail page.
     await page.goto(`/workspace/${ws}/issues/${today.number}`);
     await expect(page.getByRole("heading", { level: 1, name: "Send client proofs" })).toBeVisible();
     await page.getByRole("button", { name: t("work", "issue.more") }).click();
@@ -519,7 +491,6 @@ test.describe("human project management", () => {
     await saveTaskBtn.click();
     await expect(saveTaskDialog).toBeHidden();
 
-    // Apply the project template to create a new project "Q2 Launch".
     await page.goto(`/workspace/${ws}/projects/${project.id}`);
     await page.getByRole("button", { name: t("work", "templates.action") }).click();
     await page.getByRole("menuitem", { name: t("work", "templates.newProjectFromTemplate") }).click();
@@ -539,7 +510,6 @@ test.describe("human project management", () => {
     await expect(page.getByRole("heading", { level: 1, name: "Q2 Launch" })).toBeVisible();
     await expect(page.getByRole("button", { name: /Send client proofs/ })).toBeVisible();
 
-    // Apply the task template inside "Q2 Launch" and verify persistence after reload.
     await page.getByRole("button", { name: t("work", "templates.action") }).click();
     await page.getByRole("menuitem", { name: t("work", "templates.newTaskFromTemplate") }).click();
     const taskGallery = page.getByRole("dialog", { name: t("work", "templates.gallery.taskTitle") });
@@ -622,7 +592,6 @@ test.describe("human project management", () => {
       "create private task",
     );
 
-    // Owner uploads a private attachment scoped to the private project via the task detail screen.
     await signIn(owner);
     await page.goto(`/workspace/${ws}/issues/${secretTask.number}`);
     await expect(page.getByRole("heading", { level: 1, name: "Siriema" })).toBeVisible();
@@ -643,7 +612,6 @@ test.describe("human project management", () => {
     const privateFileId = refreshed.files[0];
     expect(privateFileId).toBeDefined();
 
-    // Positive controls for the owner: owner can read the private task/attachment via API, and global search is live (indexes public tasks, while private-project tasks/files stay out of search_chunks by design).
     expect((await ownerApi.get(`/api/v1/workspaces/${ws}/files/${privateFileId}`)).status()).toBe(200);
     const ownerDrive = await okJson<{ files: { id: string }[] }>(
       await ownerApi.get(`/api/v1/workspaces/${ws}/files`),
@@ -664,12 +632,10 @@ test.describe("human project management", () => {
       })
       .toBe(true);
 
-    // Second user opens the workspace in an isolated browser context.
     const outsiderContext = await browserOf(browser, server, outsiderApi, locale);
     try {
       const other = await outsiderContext.newPage();
 
-      // Positive control before revocation: assigned task "Siriema" appears in My Work while member.
       await other.goto(`/workspace/${ws}/my-work`);
       await expect(
         other.getByRole("button", {
@@ -683,7 +649,6 @@ test.describe("human project management", () => {
       );
       expect(revokeRes.ok(), `revoke member: ${revokeRes.status()}`).toBe(true);
 
-      // 1. Sidebar and CommandPalette show the public project (loaded) and hide the revoked private project completely.
       await other.goto(`/workspace/${ws}/issues`);
       await expect(other.getByRole("heading", { level: 1, name: t("shell", "route.issues") })).toBeVisible();
       const sidebar = other.getByRole("complementary", { name: t("shell", "sidebar.label") });
@@ -703,12 +668,10 @@ test.describe("human project management", () => {
       await expect(other.getByRole("option", { name: "Secret Vault", exact: true })).toHaveCount(0);
       await other.keyboard.press("Escape");
 
-      // 2. Direct project URL shows the clean 404 screen with zero leak of the project name.
       await other.goto(`/workspace/${ws}/projects/${secretProject.id}`);
       await expect(other.getByText(t("work", "project.missing.title"))).toBeVisible();
       await expect(other.getByText("Secret Vault")).toHaveCount(0);
 
-      // 3. My Work no longer reveals assigned task "Siriema" after revocation, and global search hides it.
       await other.goto(`/workspace/${ws}/my-work`);
       await expect(other.getByText(t("work", "myWork.empty.title"))).toBeVisible();
       await expect(other.getByText("Siriema")).toHaveCount(0);
@@ -726,7 +689,6 @@ test.describe("human project management", () => {
       );
       expect(outsiderIssues.issues.some((issue) => issue.id === secretTask.id)).toBe(false);
 
-      // 4. Direct API and Drive access to the private project, task, and private attachment return 404/empty.
       expect((await outsiderApi.get(`/api/v1/workspaces/${ws}/projects/${secretProject.id}`)).status()).toBe(
         404,
       );

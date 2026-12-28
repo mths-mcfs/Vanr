@@ -1,6 +1,3 @@
-// The session contract of the shell: a protected address sends a visitor to sign in and brings
-// them back; a session that ends in the middle does the same without losing what was typed; and
-// what one person typed is never handed to another.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor } from "@testing-library/react";
 import { EXAMPLE_PASSWORD } from "../../dev/fake-server.ts";
@@ -28,7 +25,6 @@ describe("a protected address without a session", () => {
   test.each([
     ["/onboarding", "/login?redirect=%2Fonboarding"],
     ["/workspace/workspace_birchwood/agent", "/login?redirect=%2Fworkspace%2Fworkspace_birchwood%2Fagent"],
-    // An old address is kept as it was: it leads on to its new place once the person is in.
     ["/workspace/workspace_birchwood/agents", "/login?redirect=%2Fworkspace%2Fworkspace_birchwood%2Fagents"],
     [
       "/workspace/workspace_birchwood/settings/members?tab=pending",
@@ -97,7 +93,6 @@ describe("a session that ends in the middle", () => {
     await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
     app.server.blockConnections(true);
     app.server.expireSessions();
-    // Three calls fail at once: the frame's own and the screen's.
     await app.user.click(screen.getByRole("link", { name: "Knowledge" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
     expect((await screen.findByRole("status")).textContent).toBe(

@@ -1,8 +1,3 @@
-/*
- * The web's own layout: the account column, the frame (rail, card, column, top bar, sheet), and a
- * page. Everything is drawn with the @vanr/ui tokens; a color, a size or a face that is not a token
- * does not belong here (src/styles/styles.test.ts checks it). Components live in @vanr/ui, not in this file.
- */
 @import "@vanr/ui/styles.css";
 
 @layer vanr.app {
@@ -35,7 +30,6 @@
     text-underline-offset: 0.2em;
   }
 
-  /* A button that reads as a link, for an action in the middle of a sentence. */
   .app-link-button {
     padding: 0;
     border: 0;
@@ -46,8 +40,6 @@
     cursor: pointer;
   }
 
-  /* ---------- Account: one card on the desk ---------- */
-
   .acct {
     position: relative;
     min-height: 100%;
@@ -55,7 +47,6 @@
     background-image: var(--vr-grain-desk);
   }
 
-  /* Each control is as wide as its own text, so a choice is never cut. */
   .acct__controls {
     position: absolute;
     top: var(--vr-space-3);
@@ -131,7 +122,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* The facts of an invitation: label on the left, value on the right. */
   .acct__facts {
     display: grid;
     grid-template-columns: max-content minmax(0, 1fr);
@@ -185,10 +175,6 @@
     }
   }
 
-  /* ---------- Frame: the rail on the desk, and one card beside it ---------- */
-
-  /* The page and the rail are one darker plane with grain. Everything else is the card: the context
-     column, the top bar and the sheet, all smooth. The frame is always darker than the sheet. */
   .frame {
     --_gap: var(--vr-space-2);
     display: grid;
@@ -225,7 +211,6 @@
     scrollbar-width: thin;
   }
 
-  /* The sheet: where a screen renders. Smooth, no line around it, rounded where it meets the column. */
   .frame__sheet {
     position: relative;
     display: flex;
@@ -249,7 +234,6 @@
     outline: none;
   }
 
-  /* On a narrow window the card is all there is: the rail and the column are in the drawer. */
   .frame[data-column="drawer"] {
     --_gap: 0px;
     grid-template-columns: minmax(0, 1fr);
@@ -270,14 +254,11 @@
     min-height: 0;
   }
 
-  /* Inside the native desktop window, the OS frame owns the outer chrome. */
   .frame[data-desktop="true"] .frame__card {
     margin: 0;
     border-radius: 0;
     box-shadow: none;
   }
-
-  /* ---------- Rail: on the frame, apart from the card ---------- */
 
   .rail {
     display: flex;
@@ -342,14 +323,12 @@
     color: var(--vr-fg);
   }
 
-  /* The open place takes the sheet's color. */
   .rail__place[aria-current] {
     background-color: var(--vr-bg-canvas);
     box-shadow: var(--vr-shadow-control);
     color: var(--vr-fg);
   }
 
-  /* What waits for the person's decision: the only count in the shell. */
   .rail__badge {
     position: absolute;
     top: 3px;
@@ -367,7 +346,6 @@
     text-align: center;
   }
 
-  /* Something unread: a dot, never a number. */
   .rail__dot {
     position: absolute;
     top: var(--vr-space-2);
@@ -396,8 +374,6 @@
     background: none;
     cursor: pointer;
   }
-
-  /* ---------- The context column: only what belongs to the open place ---------- */
 
   .col {
     display: flex;
@@ -470,7 +446,6 @@
     list-style: none;
   }
 
-  /* An item of the column, and the chat area's links in it. */
   .col__item,
   .side__link {
     display: flex;
@@ -545,7 +520,6 @@
     color: var(--vr-fg-subtle);
   }
 
-  /* The agent's run is going. */
   .col__live {
     flex-shrink: 0;
     width: 7px;
@@ -556,7 +530,6 @@
     box-shadow: 0 0 0 3px var(--vr-success-wash);
   }
 
-  /* A sector's tone: on its small marker only. */
   .col__tone {
     flex-shrink: 0;
     width: 9px;
@@ -605,7 +578,6 @@
     color: var(--vr-fg-subtle);
   }
 
-  /* An unread conversation in the column: a dot, the number left to assistive tech. */
   .side__count {
     flex-shrink: 0;
     width: var(--vr-space-2);
@@ -617,7 +589,6 @@
     color: transparent;
   }
 
-  /* The rail and the column in the drawer of a narrow window, and the rail under macOS's buttons. */
   .frame__drawer > .col {
     flex: 1;
     min-width: 0;
@@ -632,8 +603,6 @@
   .frame[data-desktop="true"][data-desktop-platform="macos"] .rail {
     padding-top: var(--vr-space-10);
   }
-
-  /* ---------- Top bar: on the card, above the sheet ---------- */
 
   .bar {
     display: flex;
@@ -650,7 +619,6 @@
     margin-right: 26px;
   }
 
-  /* The way home: a quiet link. On Home it reads as where you are by its ink and weight alone. */
   .bar__home {
     display: flex;
     flex-shrink: 0;
@@ -684,7 +652,6 @@
     margin-left: auto;
   }
 
-  /* Where a screen's action and its "more" menu land (TopBarAction, TopBarMore). */
   .bar__slot {
     display: contents;
   }
@@ -717,7 +684,6 @@
     box-shadow: 0 0 0 2px var(--vr-bg-sunken);
   }
 
-  /* The way to anything: a sunken well, not an outlined box. It opens the palette. */
   .bar__ask {
     display: flex;
     flex-shrink: 1;
@@ -775,8 +741,6 @@
       display: none;
     }
   }
-
-  /* ---------- Personalize ---------- */
 
   .look {
     display: flex;
@@ -878,8 +842,6 @@
     justify-content: space-between;
   }
 
-  /* ---------- Command palette ---------- */
-
   .palette {
     padding: 0;
     overflow: hidden;
@@ -966,8 +928,6 @@
     padding-top: var(--vr-space-2);
     border-top: var(--vr-border) solid var(--vr-line);
   }
-
-  /* ---------- Shortcuts dialog & keycap badges ---------- */
 
   .shortcut {
     display: inline-flex;
@@ -1058,8 +1018,6 @@
     gap: var(--vr-space-2);
     margin: 0;
   }
-
-  /* ---------- The run panel ---------- */
 
   .run-panel {
     gap: var(--vr-space-4);
@@ -1191,8 +1149,6 @@
     gap: var(--vr-space-3);
   }
 
-  /* ---------- A page inside the frame ---------- */
-
   .page {
     display: flex;
     flex-direction: column;
@@ -1221,7 +1177,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* A block that should not stretch across a wide page: an empty state, a short form. */
   .page__narrow {
     max-width: 36rem;
   }
@@ -1245,7 +1200,6 @@
     max-width: 30rem;
   }
 
-  /* Rows of people or agents: shape, name, then what is known about them. */
   .listing {
     display: flex;
     flex-direction: column;
@@ -1285,7 +1239,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* A group label sharing its line with the screen's one primary action, on the right. */
   .settings-head {
     display: flex;
     align-items: center;
@@ -1299,18 +1252,15 @@
     margin: 0 4px;
   }
 
-  /* The section's own titles are for assistive tech: a first group label sits at the top. */
   .settings__screen > .vr-visually-hidden + .vr-group-label {
     margin-top: 0;
   }
 
-  /* The frame already gives the section its column: a Screen a section draws adds no second one. */
   .settings__screen .vr-screen {
     max-width: none;
     padding: 0;
   }
 
-  /* A sentence that explains the group above it, under the box. */
   .settings-note {
     margin: var(--vr-space-2) 4px 0;
     font-size: var(--vr-text-md);
@@ -1318,7 +1268,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* The workspace's mark in an identity row: its logo, or its initial on the inverse fill. */
   .settings-mark {
     background-color: var(--vr-bg-inverse);
     box-shadow: var(--vr-shadow-control);
@@ -1336,13 +1285,11 @@
     font-weight: var(--vr-weight-strong);
   }
 
-  /* A person's face in an identity row, the size of a tile. */
   .settings-face {
     --_size: 2.75rem;
     flex: none;
   }
 
-  /* People: short roles, so the name gets the room the value column would hold. */
   .settings-people .vr-row__detail {
     flex-basis: 13rem;
   }
@@ -1351,7 +1298,6 @@
     flex-basis: 4.5rem;
   }
 
-  /* A person nobody may change has no chevron: the row keeps its room, so the columns line up. */
   .settings-people .vr-row:not([data-trailing]) {
     padding-inline-end: calc(0.875rem + 15px + var(--vr-space-4));
   }
@@ -1361,19 +1307,15 @@
     color: var(--vr-fg-muted);
   }
 
-  /* The fields of an editor a settings row opens. */
   .settings-editor {
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-4);
   }
 
-  /* A page that holds a form or a list beside its own navigation. */
   .page--wide {
     max-width: 72rem;
   }
-
-  /* ---------- Settings sections ---------- */
 
   .section-card {
     display: flex;
@@ -1383,7 +1325,6 @@
     padding: var(--vr-space-5);
   }
 
-  /* A list inside a card has the card's own edge around it. */
   .section-card > .listing {
     max-width: none;
     border-top: 0;
@@ -1465,9 +1406,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* ---------- The inbox ---------- */
-
-  /* The first day's label shares its line with the list's own controls. */
   .inbox__head {
     display: flex;
     align-items: center;
@@ -1490,7 +1428,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* One notice: the row opens it, its menu sits at the end of the same line. */
   .inbox__item {
     display: flex;
     align-items: center;
@@ -1516,7 +1453,6 @@
     color: var(--vr-fg-subtle);
   }
 
-  /* The unread mark keeps its place on read rows too, so the times line up. */
   .inbox__mark {
     display: inline-flex;
     justify-content: center;
@@ -1540,8 +1476,6 @@
     justify-content: center;
     margin-top: 1.125rem;
   }
-
-  /* ---------- Notification preferences ---------- */
 
   .prefs__note {
     margin: 0.625rem 4px 0;
@@ -1579,7 +1513,6 @@
     margin-top: 0.625rem;
   }
 
-  /* A rule's selects wrap inside the row instead of being cut like a title. */
   .vr-row.prefs__rule-row .vr-row__title {
     overflow: visible;
     white-space: normal;

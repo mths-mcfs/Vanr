@@ -1,8 +1,3 @@
-// Inline-editable cells for ProjectListView: status (scoped strictly to the current project's
-// statuses), human assignee (workspace people or private project members, displaying historical
-// former-member assignments separately without reinserting them as selectable options), priority
-// (including Normal for medium and preserving none), shared/serialized start & due dates validating
-// startDate <= dueDate, and lightweight work tags popover. Locks cleanly to read-only when !canEdit or archived.
 import type {
   Issue,
   IssuePatch,
@@ -55,7 +50,6 @@ function formatShortDate(value: string | null | undefined, locale: string): stri
   return new Intl.DateTimeFormat(locale, { day: "numeric", month: "short" }).format(parsed);
 }
 
-/** Inline status selector scoped strictly to the current project's custom statuses. */
 export function TaskStatusCell({
   issue,
   statuses,
@@ -125,11 +119,7 @@ export function TaskStatusCell({
   );
 }
 
-/**
- * Inline human assignee selector: workspace people for workspace/sector projects, or private project
- * members for private projects. Historical former-member assignees are displayed separately and never
- * reinserted as selectable options for new assignments (S5).
- */
+/** Former private-project members render read-only and are never offered for new assignments. */
 export function TaskAssigneeCell({
   issue,
   actors,
@@ -217,7 +207,6 @@ export function TaskAssigneeCell({
   );
 }
 
-/** Inline priority selector: Urgent, High, Normal (medium), Low, and No priority (none). */
 export function TaskPriorityCell({
   issue,
   canEdit,
@@ -288,10 +277,7 @@ export type SharedRowDates = {
   readonly updateDate: (kind: "startDate" | "dueDate", rawValue: string) => void;
 };
 
-/**
- * Shared state for a row's startDate and dueDate (S7): both cells share one pending lock and
- * optimistic dates so concurrent edits on the same row can never send an invalid startDate > dueDate pair.
- */
+/** Shares pending lock and optimistic dates so both cells validate startDate <= dueDate together. */
 export function useTaskRowDates(issue: Issue, onPatch: PatchIssueFn): SharedRowDates {
   const t = useMessages("work");
   const outcome = useOutcome();
@@ -352,7 +338,6 @@ export function useTaskRowDates(issue: Issue, onPatch: PatchIssueFn): SharedRowD
   };
 }
 
-/** Inline start or due date input wired to a row's shared date controller. */
 export function TaskDateCell({
   issue,
   kind,
@@ -405,7 +390,6 @@ export function TaskDateCell({
   );
 }
 
-/** Inline tag chips with a lightweight popover to add/remove workspace or project work tags. */
 export function TaskInlineTagsCell({
   issue,
   workTags,

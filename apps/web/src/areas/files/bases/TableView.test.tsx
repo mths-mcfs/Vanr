@@ -1,5 +1,3 @@
-// The grid of a long base: only the rows near the screen are mounted, whatever is being typed stays, and
-// the table still says how long it is. The test gives the page a height, as a browser would.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { BaseViewConfig } from "@vanr/contract";
@@ -20,7 +18,6 @@ beforeAll(() => {
         return this.id === "content" ? SCREEN : this.tagName === "TR" ? ROW : 0;
       },
     });
-  // The table starts at the top of the page, and goes up as the page scrolls.
   HTMLElement.prototype.getBoundingClientRect = function () {
     if (this.tagName !== "THEAD") return rect.call(this);
     return new DOMRect(0, -(document.getElementById("content")?.scrollTop ?? 0), 0, 0);
@@ -35,7 +32,6 @@ afterAll(() => {
   }
 });
 
-/** Tasks with `count` rows ("Row 0"…), opened on its grid. */
 async function openGrid(
   count: number,
   config: BaseViewConfig = {},
@@ -66,7 +62,6 @@ async function openGrid(
   const mounted = () => grid.querySelectorAll("tr").length;
   const title = (n: number) =>
     within(grid).queryByRole("textbox", { name: `Name of Row ${n}` }) as HTMLInputElement | null;
-  /** The row in the middle of what is mounted near the screen. */
   const middle = () => {
     const near = [...grid.querySelectorAll("tr[data-index]")].map((row) =>
       Number(row.getAttribute("data-index")),
@@ -79,9 +74,7 @@ async function openGrid(
 describe("a long grid", () => {
   test("500 rows mount fewer than 80 lines, at the top, in the middle and at the end", async () => {
     const { app, grid, scroll, mounted, title, middle } = await openGrid(500);
-    // The view's whole length, from the first page on.
     expect(grid.getAttribute("aria-rowcount")).toBe("501");
-    // Each page makes the room below longer.
     const below = () =>
       Number.parseInt(
         [...grid.querySelectorAll<HTMLElement>(".bases__gap td")].at(-1)?.style.height ?? "",
@@ -106,7 +99,6 @@ describe("a long grid", () => {
     await scroll(500 * (ROW + 2));
     await waitFor(() => expect(title(499)).not.toBeNull());
     expect(mounted()).toBeLessThan(80);
-    // The rows that are not mounted keep their room: 2 px between them, and around the empty row.
     const [gap] = grid.querySelectorAll<HTMLElement>(".bases__gap td");
     const first = Number(grid.querySelector("tr[data-index]")?.getAttribute("data-index"));
     expect(gap?.style.height).toMatch(/^\d+px$/);
@@ -123,7 +115,6 @@ describe("a long grid", () => {
     expect(typing.isConnected).toBe(true);
     expect(document.activeElement === typing).toBe(true);
     expect(typing.value).toBe("Row 3 draft");
-    // Its neighbors stay too, so Tab goes on from it.
     expect(title(4)).not.toBeNull();
     expect(title(8)).toBeNull();
     expect(mounted()).toBeLessThan(80);
@@ -156,7 +147,6 @@ describe("a long grid", () => {
     expect(grid.getAttribute("aria-rowcount")).toBe("205");
     await scroll(100 * (ROW + 2));
     await waitFor(() => expect(head("Done 40")).not.toBeNull());
-    // After the header, To do with its 160 rows (100 came) and Doing, which is empty.
     expect(title(99)?.closest("tr")?.getAttribute("aria-rowindex")).toBe("102");
     expect(head("Done 40")?.closest("tr")?.getAttribute("aria-rowindex")).toBe("164");
   });
@@ -164,7 +154,6 @@ describe("a long grid", () => {
   test("with empty groups hidden, one that has rows stays, also when none of them came", async () => {
     const stages = Array.from({ length: 22 }, (_, n) => `Stage ${n}`);
     const config = { groupBy: { prop: "status", hideEmpty: true } };
-    // 100 rows in each of the first 21: the server sends 2,000, none of them of the 21st.
     const { grid, scroll } = await openGrid(2100, config, (n) => `Stage ${Math.floor(n / 100)}`, stages);
     expect(grid.getAttribute("aria-rowcount")).toBe("2122");
     await scroll(2100 * (ROW + 2));
@@ -174,12 +163,10 @@ describe("a long grid", () => {
   });
 
   test("a free value with none of its rows among the first 2,000 still heads its group, with its count", async () => {
-    // Each row has its own number of hours: the server sends the first 2,000 groups' rows and counts all.
     const { grid, scroll } = await openGrid(2005, { groupBy: { prop: "hours" } });
     expect(grid.getAttribute("aria-rowcount")).toBe(String(1 + 2005 * 2));
     await scroll(4010 * (ROW + 2));
     const last = await within(grid).findByRole("heading", { name: "2004 1" });
-    // The header, then a heading and a line for each group: the last heading is the line before the end.
     expect(last.closest("tr")?.getAttribute("aria-rowindex")).toBe(String(2005 * 2));
   });
 
@@ -187,7 +174,6 @@ describe("a long grid", () => {
     const { grid } = await openGrid(120, { groupBy: { prop: "status" } }, (n) =>
       n < 110 ? "gone" : `gone${n}`,
     );
-    // The header, To do, Doing, Done, none, and the rows.
     expect(grid.getAttribute("aria-rowcount")).toBe("125");
   });
 });

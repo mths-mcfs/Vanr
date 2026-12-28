@@ -1,6 +1,3 @@
-// The bases journey: a person makes a Tasks base with hours, then a Projects base whose rows link to
-// tasks through a relation and add up their hours with a rollup. It checks what the person sees, in the
-// project's language.
 import type { Page } from "@playwright/test";
 import { expect, type Text, test } from "./fixtures.ts";
 
@@ -34,19 +31,16 @@ async function newProperty(
 
 const cell = (t: Text, prop: string, row: string) => t("files", "cell.label", { prop, row });
 
-/** The base's view switch, whatever view is open. */
 const viewSwitch = (page: Page, t: Text) => {
   const [prefix = ""] = t("files", "view.switch", { name: "\u0000" }).split("\u0000");
   return page.getByRole("button", { name: new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`) });
 };
 
-/** Makes a new view of a type from the view switch. */
 async function newView(page: Page, t: Text, type: "board" | "chart" | "form" | "calendar") {
   await viewSwitch(page, t).click();
   await page.getByRole("menuitem", { name: t("files", `view.type.${type}`), exact: true }).click();
 }
 
-/** Chooses an item of the base's "more" menu. */
 async function fromMore(page: Page, t: Text, item: string) {
   await page.getByRole("button", { name: t("files", "bar.more") }).click();
   await page.getByRole("menuitem", { name: item, exact: true }).click();
@@ -78,7 +72,6 @@ test("bases: a relation links projects to tasks and a rollup adds up their hours
     const time = grid.getByRole("textbox", { name: cell(t, "Hours", name) });
     await time.fill(hours);
     await time.press("Enter");
-    // The field writes the number the way the interface language does.
     await expect(time).toHaveValue(new RegExp(`^${hours.replace(",", "[.,]")}$`));
   }
 
@@ -115,10 +108,8 @@ test("bases: a relation links projects to tasks and a rollup adds up their hours
   await expect(grid.getByRole("button", { name: cell(t, "Tasks", "Home") })).toHaveText(
     /Wash, Dry|Dry, Wash/,
   );
-  // 2 + 3.5 hours, written the way the interface language writes numbers.
   await expect(grid.getByRole("cell").filter({ hasText: /^5[.,]5$/ })).toBeVisible();
 
-  // The rollup follows the tasks: a change to one of them shows on the project.
   await page.goto(`/workspace/${user.workspace.id}/bases`);
   await page.getByRole("link", { name: "Tasks" }).click();
   const wash = page.getByRole("table").getByRole("textbox", { name: cell(t, "Hours", "Wash") });
@@ -176,7 +167,6 @@ test("bases: a chart adds up every row, a form adds one, and a calendar shows a 
   const user = await seedUser({ workspace: "Harvest" });
   const now = new Date();
   const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
-  // 230 rows: more than one answer of the server holds. The last is a range of its own.
   const rows = Array.from(
     { length: 229 },
     (_, n) => `Crate ${n},${n % 2 === 0 ? "Pears" : "Figs"},2,${month}-20,`,
@@ -194,7 +184,6 @@ test("bases: a chart adds up every row, a form adds one, and a calendar shows a 
   await expect(
     page.getByRole("button", { name: t("files", "base.rename", { title: "Crates" }) }),
   ).toBeVisible();
-  // 115 crates of pears weigh 230; 114 of figs and the last one, 232.
   await newView(page, t, "chart");
   const values = page.getByRole("list", { name: t("files", "chart.values") }).getByRole("listitem");
   await expect(values).toHaveText(["Pears: 115", "Figs: 115"]);
@@ -224,7 +213,6 @@ test("bases: a chart adds up every row, a form adds one, and a calendar shows a 
   await page.getByRole("combobox", { name: t("files", "calendar.end") }).selectOption({ label: "Sold" });
   await page.keyboard.press("Escape");
   const bar = page.getByRole("button", { name: "Last crate" });
-  // The range covers its last day: its last bar ends where the 9th does.
   const ninth = page.locator(`td[data-date="${month}-09"]`);
   await expect
     .poll(async () => {
@@ -273,7 +261,6 @@ test("bases: 200 rows mount only the ones near the screen, and a draft stays whi
   const content = page.locator("#content");
   const widths = () => grid.locator("th").evaluateAll((heads) => heads.map((head) => head.clientWidth));
   const before = await widths();
-  // A quick scroll to the end and back, a wheel's turn at a time.
   await content.hover();
   for (let turn = 0; turn < 12; turn++) {
     await page.mouse.wheel(0, 800);
@@ -292,7 +279,6 @@ test("bases: 200 rows mount only the ones near the screen, and a draft stays whi
     grid.getByRole("textbox", { name: cell(t, "Name", "Tree 2 (old)"), exact: true }),
   ).toBeVisible();
 
-  // The keyboard goes past what is mounted: the focus always lands on a row that is on the screen.
   await title(5).focus();
   for (let presses = 0; presses < 120; presses++) await page.keyboard.press("Tab");
   const focused = page.locator(":focus");
@@ -324,7 +310,6 @@ test("bases: a card changes column and place, by the pointer and by the keyboard
   await expect(cards("Waiting")).toHaveText(["Mix", "Knead", "Proof"]);
   await expect(cards("Ready")).toHaveText(["Bake", "Cool", "Order"]);
 
-  /** Drags a card by its title and leaves it just under the middle of another. */
   const drag = async (card: string, onto: string) => {
     const at = async (name: string) => {
       const box = await page.getByRole("listitem").filter({ hasText: name }).first().boundingBox();
@@ -336,7 +321,6 @@ test("bases: a card changes column and place, by the pointer and by the keyboard
     await page.mouse.down();
     const to = await at(onto);
     await page.mouse.move(to.x, to.y, { steps: 12 });
-    // The cards there made room for it: the other one's middle is where it is now.
     const made = await at(onto);
     await page.mouse.move(made.x, made.y + 10, { steps: 6 });
     const saved = page.waitForResponse((answer) => answer.request().method() === "PATCH" && answer.ok());
@@ -346,7 +330,6 @@ test("bases: a card changes column and place, by the pointer and by the keyboard
   await drag("Mix", "Bake");
   await expect(cards("Waiting")).toHaveText(["Knead", "Proof"]);
   await expect(cards("Ready")).toHaveText(["Bake", "Mix", "Cool", "Order"]);
-  // The drag didn't count as a click on the title.
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await drag("Bake", "Cool");
   await expect(cards("Ready")).toHaveText(["Mix", "Cool", "Bake", "Order"]);
@@ -360,7 +343,6 @@ test("bases: a card changes column and place, by the pointer and by the keyboard
     await page.mouse.move(card.x + 5, card.y + 5);
     await page.mouse.down();
     await page.mouse.move(over.x + over.width / 2, over.y + 60, { steps: 12 });
-    // While it moves, the card is there twice: under the pointer, and as the room kept for it.
     await expect(cards(none).first()).toHaveText("Knead");
     if (end === "Escape") await page.keyboard.press("Escape");
     await page.mouse.up();
@@ -369,7 +351,6 @@ test("bases: a card changes column and place, by the pointer and by the keyboard
   }
   await expect(cards("Waiting")).toHaveText(["Proof"]);
 
-  // Let go on the page's title, away from every column, a card is back too, and nothing is sent.
   const writes: string[] = [];
   page.on("request", (request) => request.method() === "PATCH" && writes.push(request.url()));
   await page.getByRole("button", { name: "Order", exact: true }).hover();
@@ -434,7 +415,6 @@ test("bases: a formula's error is underlined where it is, and a completion fixes
     ]);
     await page.keyboard.press("Enter");
     await page.keyboard.type('prop("Wei');
-    // By the pointer this time: the keyboard took the other one.
     await dialog.getByRole("option", { name: /^Weight/ }).click();
     await page.keyboard.type(")");
     await expect(formula).toHaveText('round(prop("Weight"))');

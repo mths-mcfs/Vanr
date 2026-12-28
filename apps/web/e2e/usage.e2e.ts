@@ -1,7 +1,3 @@
-// The Usage section against the real server. A member is kept out and refused by the server. An owner
-// with the workspace's own Principal Agent reads the month: nothing spent yet (the journeys' model costs nothing),
-// the workspace's budget as the agent's default budget, and the agent on the default. Lowering the default lowers
-// the workspace's budget, and it holds after a reload.
 import { expect, test } from "./fixtures.ts";
 import { principalAgent } from "./helpers.ts";
 

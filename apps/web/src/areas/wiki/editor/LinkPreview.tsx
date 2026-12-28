@@ -1,6 +1,3 @@
-// Hover and keyboard-focus preview card for resolved `wiki_link` page links.
-// Uses the already-loaded page summary cache (zero extra fetches), clamps inside the viewport,
-// closes on Escape/blur/mouseleave, and never mutates Yjs.
 import { Icon } from "@vanr/ui";
 import { FileText } from "lucide-react";
 import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";

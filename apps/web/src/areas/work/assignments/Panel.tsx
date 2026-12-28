@@ -1,9 +1,3 @@
-// One assignment, as the assignment page shows it (and as the chat can mount it beside a conversation). It
-// opens with its identity: a tile in the tone of where it lives, what was asked, who asked and when, and its
-// state, with start, pause, resume, stop and close for whoever may act. Below: what was asked in full, what
-// waits on people, what it produced, and its steps. The trail, the people, the files, how it runs and the map
-// of its steps are sub-views, opened from rows. The assignment's channel is followed, so its events refetch
-// what they change.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Assignment } from "@vanr/contract";
 import {
@@ -42,12 +36,10 @@ import {
 
 const AssignmentGraph = lazy(() => import("./AssignmentGraph.tsx"));
 
-/** The sub-views of an assignment, each opened from a row of its page. */
 export const PANEL_VIEWS = ["trail", "people", "files", "settings", "map"] as const;
 export type PanelView = (typeof PANEL_VIEWS)[number];
 
 type ViewControl = {
-  /** The open sub-view; none is the assignment itself. Left out, the panel keeps it itself. */
   view?: PanelView | undefined;
   onView?: (view: PanelView | undefined) => void;
 };
@@ -60,7 +52,6 @@ export function AssignmentPanel({
 }: ViewControl & {
   workspaceId: string;
   assignmentId: string;
-  /** The heading level of the assignment's name: h1 when the panel is the page. */
   nameAs?: "h1" | "h2";
 }) {
   const t = useMessages("work");
@@ -77,7 +68,6 @@ export function AssignmentPanel({
       />
     );
   }
-  // A body per assignment: what was typed, the trail read so far, the open sub-view and dialog stay with theirs.
   return (
     <PanelBody
       key={`${workspaceId}/${assignmentId}`}
@@ -152,7 +142,6 @@ function PanelBody({
         </>
       ) : (
         <>
-          {/* A sub-view still names the assignment as the page's heading, out of sight: its way back shows it. */}
           {nameAs === "h1" && <h1 className="vr-visually-hidden">{assignment.title}</h1>}
           {back}
           {view === "trail" && <Trail {...part} actors={actors} />}
@@ -173,7 +162,6 @@ function PanelBody({
   );
 }
 
-/** A labelled piece of text at reading width: what was asked, what it produced. */
 function Text({ label, paragraphs }: { label: string; paragraphs: readonly string[] }) {
   return (
     <section className="work-asg__text" aria-label={label}>
@@ -187,10 +175,6 @@ function Text({ label, paragraphs }: { label: string; paragraphs: readonly strin
   );
 }
 
-/**
- * The first group: the tile, what was asked, who asked and when (and where it lives), its state; then the
- * facts that matter right now, and the actions of whoever may act.
- */
 function Identity({
   workspaceId,
   assignment,
@@ -243,13 +227,11 @@ function Identity({
             when: ago(assignment.createdAt),
             where: where.label,
           })}
-          // What waits on the person says so on its own group below: here, the assignment's own state.
           value={status(assignment)}
         />
         {assignment.role !== null && (
           <Row kind="property" title={t("asg.role")} value={t(`asg.role.${assignment.role}`)} />
         )}
-        {/* Who may answer sees "waits for you" above; anyone else sees how much is open. */}
         {waiting === 0 && open > 0 && <Row kind="property" title={t("asg.openItems")} value={open} />}
         {assignment.runningJobs > 0 && (
           <Row

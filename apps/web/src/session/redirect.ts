@@ -1,10 +1,6 @@
-// Values read from the address: where to send someone after signing in, and the tokens of the links
-// the server emails. All of it is typed by whoever wrote the link, so it is checked here, in one
-// place, and nothing here throws: an address that will not do counts as absent, and a token that
-// will not do as an invalid link, which the screens already know how to show.
+// Values read from the address are attacker-controlled: validate here and treat bad addresses/tokens as absent or invalid.
 import { ROUTES } from "../routes.ts";
 
-/** Screens nobody should be sent back to after signing in. */
 const NEVER_RETURN_TO: readonly string[] = [
   ROUTES.login.path,
   ROUTES.signup.path,
@@ -14,7 +10,6 @@ const NEVER_RETURN_TO: readonly string[] = [
 
 const BASE = "https://vanr.invalid";
 
-/** The path, query and hash of `value` when it is an address inside the web; undefined otherwise. */
 export function safeRedirect(value: unknown): string | undefined {
   if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//")) return undefined;
   // Browsers treat a backslash like a slash, and drop tabs and line breaks from an address.
@@ -32,7 +27,6 @@ export function safeRedirect(value: unknown): string | undefined {
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
-/** `text` with its percent-escapes resolved, or undefined when one of them is broken. */
 function decoded(text: string): string | undefined {
   try {
     return decodeURIComponent(text);
@@ -63,7 +57,6 @@ export function invitationTokenIn(address: unknown): string | undefined {
   return match?.[1] === undefined ? undefined : linkToken(decoded(match[1]));
 }
 
-/** The parts of an address inside the web, for the router; undefined when it is not one. */
 export function addressParts(
   address: string,
 ): { path: string; search: Record<string, string>; hash: string } | undefined {

@@ -1,7 +1,5 @@
-// The one place that decides a session is over. The API layer reports a 401 here, real time
-// reports its 4401 close here, and nothing else in the web handles either.
+// The one place that decides a session is over: API 401 and real-time 4401 both report here.
 
-/** What the page keeps for one person: kept when the session ends, dropped for anyone else. */
 export type Belongings = {
   /** Drops everything and forgets the owner: an explicit sign-out. */
   clear: () => void;
@@ -21,7 +19,6 @@ export type SessionGate = {
 };
 
 export function createSessionGate(deps: {
-  /** Drafts. */
   belongings: readonly Belongings[];
   /** Sends the person to sign in, keeping where they were. */
   onEnded: () => void;

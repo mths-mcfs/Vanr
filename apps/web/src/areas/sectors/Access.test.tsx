@@ -13,7 +13,6 @@ function setup() {
   return { server, sectors };
 }
 
-/** Opens one of the sector's sub-views: its people, or what it may use. */
 async function open(
   view: "people" | "access",
   signedInAs: string,
@@ -156,7 +155,6 @@ describe("what a sector may use", () => {
       });
     });
     const grants = await list("What it may use");
-    // A grant whose resource isn't listed shows by its id.
     expect(await grants.findByText("dbc_ledger")).toBeDefined();
     expect(grants.getByText("Data source, Use")).toBeDefined();
 
@@ -196,7 +194,6 @@ describe("what a sector may use", () => {
     await chooseOption(app, add.getByRole("combobox", { name: "Kind" }), "Runner folder");
     expect(add.getByText("A folder a runner shares, as <runnerId>:<path>.")).toBeDefined();
     await app.user.click(add.getByRole("combobox", { name: "Resource" }));
-    // A revoked runner's folders are not offered: the server would not find them.
     expect(screen.queryByRole("option", { name: "Shed box: ~/old" }) === null).toBe(true);
     await app.user.click(await screen.findByRole("option", { name: "Studio Mac: ~/invoices" }));
     await app.user.click(add.getByRole("button", { name: "Grant" }));
@@ -317,7 +314,6 @@ describe("an archived sector's access", () => {
     await app.user.click(grants.getByRole("button", { name: "Revoke dbc_ledger" }));
     const revoke = within(await screen.findByRole("alertdialog", { name: "Revoke dbc_ledger?" }));
     await app.user.click(revoke.getByRole("button", { name: "Revoke" }));
-    // The list goes with its last row.
     await waitFor(() => expect(screen.queryByText("dbc_ledger") === null).toBe(true));
     expect(await screen.findByText(/Nothing granted yet\./)).toBeDefined();
   });
@@ -356,7 +352,6 @@ describe("in-flight changes and focus", () => {
     await app.user.keyboard("{Escape}");
     await waitFor(() => expect(document.activeElement).toBe(revokeBtn));
 
-    // A failed custom connector fetch keeps the loaded catalog connectors selectable.
     server.force("getConnectorCustom", { kind: "error", status: 500, code: "internal" }, 4);
     const add = await form("Grant");
     await chooseOption(app, add.getByRole("combobox", { name: "Kind" }), "Connector");
@@ -365,7 +360,6 @@ describe("in-flight changes and focus", () => {
   });
 
   test("when catalog connectors fail and custom connectors are empty, Resource stays a manual ID input", async () => {
-    // Connector is the kind the form starts on: the catalog fails from the first ask.
     const { app, server } = await open("access", "usr_ana", (_sectors, server) =>
       server.force("listConnectors", { kind: "error", status: 500, code: "internal" }, 4),
     );

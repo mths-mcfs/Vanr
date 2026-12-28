@@ -31,17 +31,12 @@ import { StreamPane } from "./StreamPane.tsx";
 
 const ALL = "all";
 
-/** `?view=resolved` opens the resolved conversations; without it the Desk lists what is still open. */
 const ViewSearch = z.object({ view: z.enum(["resolved"]).optional() });
 type View = z.infer<typeof ViewSearch>;
 const OPEN_VIEW: View = {};
 
 type Filters = { platform: typeof ALL | DeskPlatform; bridgeId: string; search: string };
 
-/**
- * The conversations of the open view: waiting for a person (handed off, `pending`) first, then the rest that is open;
- * or the resolved ones.
- */
 function useQueue(workspaceId: string, resolved: boolean, canConfigure: boolean, f: Filters) {
   const query = {
     ...(f.platform !== ALL && { platform: f.platform }),
@@ -212,14 +207,12 @@ export function DeskScreen() {
   );
 }
 
-/** The page's one level-1 heading: the Desk's name, for assistive tech; the screen shows no title. */
 function QueueTitle() {
   const t = useMessages("desk");
   useDocumentTitle(t("title"));
   return <h1 className="vr-visually-hidden">{t("title")}</h1>;
 }
 
-/** The channel a conversation came through: a small quiet icon, named for assistive tech. */
 function Channel({ platform }: { platform: DeskPlatform }) {
   const t = useMessages("desk");
   return (
@@ -240,7 +233,6 @@ function Unread({ count }: { count: number }) {
   );
 }
 
-/** One conversation of the queue: who it is with, the last line, when, and the channel it came through. */
 function ConversationRow({
   c,
   waiting = false,
@@ -283,7 +275,6 @@ function ConversationRow({
   );
 }
 
-/** The queue beside an open conversation: a quiet column of names, as the place's own list. */
 function SideList({
   label,
   rows,
@@ -332,7 +323,6 @@ function SideList({
   );
 }
 
-/** Which channel and bridge the queue shows: one quiet menu instead of filter strips. */
 function FilterMenu({
   filters,
   setFilters,

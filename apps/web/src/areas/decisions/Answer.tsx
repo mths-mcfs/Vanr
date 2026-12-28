@@ -1,7 +1,3 @@
-// Answering an item that is not an approval. In the queue it is decided in place: one button per answer
-// the item offers (its presets, or the process's options), or a short answer and Decide when it takes free
-// text. On its page the same answers take a note and what to write down with them (GapResolver), and the
-// item can be dismissed: closed without an answer.
 import type { DecisionItem } from "@vanr/contract";
 import {
   Button,
@@ -22,7 +18,6 @@ import { capturesKnowledge, type Preset, presetAction, presetsOf } from "./kinds
 import { answerFits, CHOICE_MAX, captureProblem, type KindView, NOTE_MAX, resolveBody } from "./payload.ts";
 import { type MayResolve, useMayResolve } from "./shared.tsx";
 
-/** What an item can be answered with: its fixed answers, and whether it also takes the person's words. */
 type Answers = { presets: readonly Preset[]; options: readonly string[]; takesFree: boolean };
 
 function answersOf(item: DecisionItem, view: KindView): Answers {
@@ -33,10 +28,6 @@ function answersOf(item: DecisionItem, view: KindView): Answers {
   return { presets, options, takesFree };
 }
 
-/**
- * The fixed answers as buttons, primary on the right: a preset pair reads refuse then accept, a process's
- * options stay in its order, all quiet, since none of them is the expected one.
- */
 function ChoiceButtons({
   answers,
   pending,
@@ -45,7 +36,6 @@ function ChoiceButtons({
 }: {
   answers: Answers;
   pending: boolean;
-  /** Whether the first preset is the group's primary action: not when a free answer's Decide is. */
   primary: boolean;
   onChoose: (choice: string) => void;
 }) {
@@ -98,7 +88,6 @@ function NotAnswerable({ may }: { may: Exclude<MayResolve, { state: "yes" }> }) 
   return <p className="decision-note">{t("answer.notYours")}</p>;
 }
 
-/** In the queue: decided in place, with no note and nothing written down. */
 export function QuickAnswer({
   workspaceId,
   item,
@@ -148,7 +137,6 @@ export function QuickAnswer({
   );
 }
 
-/** On the item's page: what to write down, then the answer with its note. */
 export function AnswerGroups({
   workspaceId,
   item,
@@ -248,7 +236,6 @@ function AnswerForm({
   );
 }
 
-/** Closes the item without an answer: it no longer applies. Nothing else is written. */
 export function DismissButton({ decide }: { decide: Decide }) {
   const t = useMessages("decisions");
   const common = useMessages("common");

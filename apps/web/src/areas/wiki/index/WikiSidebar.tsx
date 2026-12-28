@@ -1,11 +1,4 @@
-// Notion-style wiki sidebar tree rendered inside the Knowledge column:
-// inline quick filter, deduplicated favorites & pinned section, virtualized nested page hierarchy
-// with workspace-scoped localStorage expansion persistence, active-page ancestor auto-expansion,
-// instant `+` creation (root, folder, and subpage with transactional parent access inheritance),
-// and `@dnd-kit/react` drag-and-drop nesting, unnesting, and sibling reordering with optimistic
-// updates and atomic rollback on failure.
-//
-// Invariant (#386): must NOT import Milkdown, ProseMirror, Yjs, Hocuspocus, Page.tsx, or Editor.tsx.
+// Invariant: must not import Milkdown, ProseMirror, Yjs, Hocuspocus, Page.tsx, or Editor.tsx.
 import { Accessibility, Feedback, PointerActivationConstraints, PointerSensor } from "@dnd-kit/dom";
 import { DragDropProvider, useDraggable, useDroppable } from "@dnd-kit/react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -218,8 +211,7 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
     [visibleTree, expanded, filtering],
   );
 
-  // Auto-expand ancestors of the active page whenever the active page or its path changes,
-  // without fighting manual collapse afterwards.
+  // Auto-expand active page ancestors on navigation without fighting manual collapse.
   const autoExpandedKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (activeSlug === undefined || fullTree.length === 0) return;
@@ -230,7 +222,6 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
     if (ancestors.length > 0) ensureExpanded(ancestors);
   }, [activeSlug, ensureExpanded, fullTree]);
 
-  // Favorites and pinned pages: deduplicated within the top section (favorites first, then pinned).
   const { quickAccess, quickAccessLabel } = useMemo(() => {
     const favorites: WikiPageSummary[] = [];
     const pinnedOnly: WikiPageSummary[] = [];
@@ -293,7 +284,6 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
         });
         if (target?.parent !== undefined) ensureExpanded([pageIdOf(target.parent)]);
         else if (folder !== undefined && folder !== "") ensureExpanded([folderNodeId(folder)]);
-        // Refresh the sidebar list in the background without delaying or hijacking navigation.
         void queries.invalidateQueries({ queryKey: pagesKey });
         if (currentAddress() === startAddress) {
           markNewlyCreated(workspaceId, created.slug);
@@ -312,7 +302,6 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
     [canWrite, client.api, currentAddress, ensureExpanded, go, isAdmin, pagesKey, queries, workspaceId],
   );
 
-  // ---------- Drag and drop ----------
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
   const dropTargetRef = useRef<DropTarget | null>(null);
@@ -473,8 +462,7 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
         }
       }
 
-      // Pre-flight permission check: if any sibling whose sortOrder must be written is locked for
-      // a non-admin, abort before firing any write so no partial reorder is persisted.
+      // Abort upfront if any sibling needing sortOrder is locked for non-admins.
       const siblingPages: { page: WikiPageSummary; sortOrder: number }[] = [];
       for (const update of siblingUpdates) {
         const sibling = pagesById.get(update.id);
@@ -531,9 +519,7 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
         );
       };
 
-      // Write sibling sortOrders first (touching only `sortOrder`, never `parentId`). Only send the
-      // primary page's move if every sibling write succeeds so a partial failure never mutates or
-      // detaches the dragged page's hidden parent.
+      // Write sibling sortOrders first so a partial failure never detaches a hidden parent.
       if (siblingPages.length > 0) {
         const siblingResults = await Promise.allSettled(
           siblingPages.map(({ page, sortOrder }) =>
@@ -586,7 +572,6 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
     [client, effectiveParentById, ensureExpanded, isAdmin, pages, pagesById, pagesKey, queries, workspaceId],
   );
 
-  // ---------- Virtualized tree rows ----------
   const listRef = useRef<HTMLUListElement>(null);
   const [scrollMargin, setScrollMargin] = useState(0);
 
@@ -643,9 +628,7 @@ function WorkspaceWikiSidebar({ workspaceId }: { workspaceId: string }) {
   const topPad = firstItem !== undefined ? Math.max(0, firstItem.start - appliedMargin) : totalSize;
   const bottomPad = lastItem !== undefined ? Math.max(0, totalSize - (lastItem.end - appliedMargin)) : 0;
 
-  // Keep the actively dragged row in the exact same keyed array of rendered entries (never moving
-  // it to a sibling React slot or `vr-visually-hidden`) so scrolling outside the virtual window
-  // preserves DOM node identity, full row width, and drag preview dimensions.
+  // Keep dragged row in the same keyed list to preserve DOM identity and preview size.
   const renderedEntries = useMemo(() => {
     const entries: { readonly row: FlatTreeRow<WikiPageSummary>; readonly offWindowTop?: number }[] = [];
     let draggedMounted = draggingId === null;

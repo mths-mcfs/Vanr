@@ -1,6 +1,3 @@
-// What a task is tied to: inline subtasks (ordered by subtaskPosition, quick-created inheriting the
-// parent's project and channel, toggleable done/undone or opened), bidirectional dependencies
-// (`Blocked by` with add/remove and `Blocks` with navigable links), plus parent, pull requests and debates.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueColumn, IssueRef } from "@vanr/contract";
 import { Button, Checkbox, Group, GroupActions, Input, Row, Select, SelectItem } from "@vanr/ui";
@@ -11,14 +8,12 @@ import { useMessages } from "../../../i18n/react.tsx";
 import { safeHref } from "../RichText.tsx";
 import { isClosed, Part, TITLE_MAX, useOutcome } from "./shared.tsx";
 
-/** An address outside Vanr, opened in a new tab. The row it is given to fills it with its content. */
 function OutLink(props: ComponentPropsWithoutRef<"a">) {
   return <a {...props} target="_blank" rel="noopener noreferrer" />;
 }
 
 type Related = Pick<IssueRef, "id" | "number" | "title"> & { status?: IssueRef["status"] };
 
-/** "#12 Title": the number quiet, the title as it was written. */
 function Name({ issue }: { issue: Related }) {
   return (
     <>
@@ -131,7 +126,7 @@ export function Relations({
         {empty && <Row kind="property" className="work-issue__quiet" title={t("relations.none")} />}
         {issue.parent !== null && linked(issue.parent, t("relations.parent"))}
 
-        {/* S5: trust server-guaranteed subIssues ordering (subtaskPosition ASC NULLS LAST, number ASC). */}
+        {/* Trust server subIssues ordering (subtaskPosition ASC NULLS LAST, number ASC). */}
         {issue.subIssues.map((sub) => {
           const isDone = sub.status === "done";
           const target = isDone ? todoColumn : doneColumn;
@@ -171,7 +166,6 @@ export function Relations({
           );
         })}
 
-        {/* A blocker can be taken off, so its row holds a button and its title is the link. */}
         {issue.blockedBy.map((each) => (
           <Row
             key={`blocker:${each.id}`}
@@ -257,7 +251,6 @@ export function Relations({
             </form>
             {!isClosed(issue.status) && candidates.length > 0 && (
               <span className="work-relations__add">
-                {/* Picking an issue adds it: the picker empties again for the next one. */}
                 <Select
                   size="sm"
                   value=""

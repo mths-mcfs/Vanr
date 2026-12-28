@@ -1,6 +1,3 @@
-// A form over the base's table: the properties the view asks for, filled and sent as one new row. Every
-// choice uses the grid's own control. What is typed is a draft until the row is confirmed: it outlives a
-// refusal, a reload and the end of the session.
 import { useForm, useStore } from "@tanstack/react-form";
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
@@ -21,7 +18,6 @@ import type { ViewProps } from "./views.tsx";
 type Draft = Record<string, unknown>;
 const EMPTY: Draft = {};
 
-/** A form as it is kept. `unsure`: sent, with no answer yet. `linked`: the rows it picked, by name. */
 const Kept = z.object({
   values: z.record(z.string(), z.unknown()),
   unsure: z.boolean(),
@@ -35,12 +31,10 @@ function readKept(text: string): z.infer<typeof Kept> {
   }
 }
 
-/** The server said no, also to a call canceled after its answer. Any other failure may hide a saved row. */
 const refused = (error: unknown) =>
   isApiError(error) && /^4/.test(`${error.cause instanceof Response ? error.cause.status : error.status}`);
 const isTyped = (def: BasePropDef) => def.type === "text" || def.type === "url" || def.type === "number";
 
-/** A field as the row stores it; null when it was left empty, undefined when it doesn't fit the property. */
 function toValue(def: BasePropDef, value: unknown): unknown {
   if (value === undefined || value === null || value === "") return null;
   if (Array.isArray(value) && value.length === 0) return null;
@@ -49,7 +43,6 @@ function toValue(def: BasePropDef, value: unknown): unknown {
   return applyProps([def as PropDef], {}, { [def.id]: parsed }).ok ? parsed : undefined;
 }
 
-/** What a cell control reads from a row that doesn't exist yet: its values. */
 const draftRow = (tableId: string, props: Draft): BaseRow => {
   const nobody = { type: "person", id: "" } as const;
   return {
@@ -77,7 +70,6 @@ export function FormView({
   base: Base;
   /** What a new row makes stale. */
   stale: KeyPrefix[];
-  /** Shows every row, to look for one that may be saved. */
   onCheck: () => void;
 }) {
   const t = useMessages("files");

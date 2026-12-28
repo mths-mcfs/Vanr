@@ -1,7 +1,3 @@
-// One run of a process, as groups of rows: who or what started it and where it stands, each step in order with
-// what it did and how long it took, the question a waiting step asks (answered here), and what the run produced.
-// The raw input, output and log open in a drawer from the "more" menu. A lead of the run's sector or a workspace
-// admin may cancel a run that has not ended, ask a paused one to go on, and run an ended one again.
 import { type KeyPrefix, useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { DecisionItem, ProcessRun, ProcessRunStep } from "@vanr/contract";
 import {
@@ -42,7 +38,6 @@ export function ProcessRunScreen() {
   );
 }
 
-/** What the drawer shows: the run's raw input, output or log, or one step's full record. */
 type Opened = { kind: "input" } | { kind: "output" } | { kind: "log" } | { kind: "step"; id: string };
 
 type Ids = { workspaceId: string; processId: string; runId: string };
@@ -272,7 +267,6 @@ function RunView({ workspaceId, processId, runId }: Ids) {
   );
 }
 
-/** A sector always wears the same tone, picked from its id: the rule every screen follows. */
 function sectorTone(sectorId: string): SectorTone {
   let hash = 0;
   for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
@@ -284,7 +278,6 @@ const waitsForPerson = (run: ProcessRun) => run.status === "waiting" && run.wait
 const stepName = (step: ProcessRunStep | undefined, stepOf: (id: string) => ProcessStep | undefined) =>
   step === undefined ? "" : (stepOf(step.stepId)?.title ?? step.stepId);
 
-/** "today at 9:12", "yesterday at 9:12", "on Dec 2, 2026 at 9:12", from the app's clock. */
 function useWhen() {
   const t = useMessages("processes");
   const { locale } = useLocale();
@@ -303,7 +296,6 @@ function useWhen() {
   }, [locale, clock, t]);
 }
 
-/** One sentence: what started the run and when. A dry run says so first. */
 function StartedSentence({ workspaceId, run }: { workspaceId: string; run: ProcessRun }) {
   const t = useMessages("processes");
   const when = useWhen();
@@ -325,7 +317,6 @@ function StartedSentence({ workspaceId, run }: { workspaceId: string; run: Proce
   return <>{run.mode === "dry_run" ? t("run.dry", { sentence }) : sentence}</>;
 }
 
-/** Where the run stands, in quiet words: amber when it waits for a person, red when it failed. */
 function RunState({ run }: { run: ProcessRun }) {
   const t = useMessages("processes");
   const duration = useDuration();
@@ -343,10 +334,6 @@ function RunState({ run }: { run: ProcessRun }) {
   }
 }
 
-/**
- * The steps in order, one row each. A step stopped on a person's answer becomes a group of its own where it
- * stands, answered here; the steps after it follow in another group.
- */
 function Steps({
   workspaceId,
   run,
@@ -529,7 +516,6 @@ type ParsedFanOut = {
   summary?: string;
 };
 
-/** Reads the public fields of a `fan_out` step output (`worker-loop.ts`), ignoring `_risk` and `_progress`. */
 function parseFanOutOutput(output: Record<string, unknown> | null): ParsedFanOut | null {
   if (output === null || !Array.isArray(output.items)) return null;
   if (
@@ -564,7 +550,6 @@ function parseFanOutOutput(output: Record<string, unknown> | null): ParsedFanOut
   };
 }
 
-/** Parallel subagent counts, optional summary, and per-item results for a `fan_out` step. */
 function FanOutDetails({ fanOut }: { fanOut: ParsedFanOut }) {
   const t = useMessages("processes");
   return (
@@ -608,7 +593,6 @@ function FanOutDetails({ fanOut }: { fanOut: ParsedFanOut }) {
   );
 }
 
-/** One breakdown group per completed `fan_out` step on the run page. */
 function FanOutBreakdowns({
   steps,
   stepOf,
@@ -634,7 +618,6 @@ function FanOutBreakdowns({
   );
 }
 
-/** A step's full record in the drawer: its error, its decision and everything it gave back. */
 function StepRecord({
   workspaceId,
   step,
@@ -666,7 +649,6 @@ function StepRecord({
   );
 }
 
-/** The question a waiting step asks, like any decision: why it stopped and the two answers, decided here. */
 function AskGroup({
   workspaceId,
   run,
@@ -712,7 +694,6 @@ function AskGroup({
   );
 }
 
-/** The two answers a question takes, or nothing when it takes another kind of answer (the row links to it). */
 function Answers({
   workspaceId,
   run,
@@ -790,7 +771,6 @@ function Answers({
   );
 }
 
-/** An answer as the person reads it: the server's own approve and reject in their language, others as written. */
 function useAnswerLabel() {
   const t = useMessages("processes");
   return (choice: string): string =>
@@ -805,7 +785,6 @@ type Made = { key: string; title: string; detail: string; value: string; link?: 
 
 const text = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
 
-/** What the run's finished writes created or changed in the workspace, each linked to where it lives. */
 function Produced({
   workspaceId,
   steps,
@@ -902,7 +881,6 @@ function Produced({
   );
 }
 
-/** A dry run's writes, each with what the gate would have said. */
 function WouldWrite({ writes }: { writes: NonNullable<ProcessRun["wouldDo"]> }) {
   const t = useMessages("processes");
   const said = (decision: string) =>

@@ -1,5 +1,3 @@
-// Relative dates in the interface language ("3 hours ago", "in 2 days"), kept current with the app's
-// clock. Every area that shows when something happened uses these.
 import { useSyncExternalStore } from "react";
 import { type Clock, useClock } from "../platform/clock.tsx";
 import { relativeTimeFormat } from "./format.ts";
@@ -16,7 +14,6 @@ const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
 
 const RELATIVE_OPTIONS: Intl.RelativeTimeFormatOptions = { numeric: "auto" };
 
-/** "3 hours ago", "in 2 days": the distance from now in the largest unit that fits. */
 export function relativeTime(iso: string, now: number, locale: string): string {
   const delta = Date.parse(iso) - now;
   const format = relativeTimeFormat(locale, RELATIVE_OPTIONS);
@@ -26,7 +23,6 @@ export function relativeTime(iso: string, now: number, locale: string): string {
   return format.format(0, "minute");
 }
 
-/** How often relative times are worked out again: their smallest unit is the minute. */
 const RELATIVE_TICK_MS = 60_000;
 
 type Ticker = {
@@ -39,7 +35,6 @@ type Ticker = {
 
 const tickers = new WeakMap<Clock, Ticker>();
 
-/** One shared 60s ticker per Clock: starts on first subscriber, stops when the last unmounts. */
 function tickerFor(clock: Clock): Ticker {
   const existing = tickers.get(clock);
   if (existing !== undefined) return existing;
@@ -76,7 +71,6 @@ function tickerFor(clock: Clock): Ticker {
   return ticker;
 }
 
-/** The relative time of a date, kept current with the app's clock. */
 export function useRelativeTime(): (iso: string) => string {
   const { locale } = useLocale();
   const clock = useClock();

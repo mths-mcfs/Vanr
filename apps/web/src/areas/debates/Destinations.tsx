@@ -1,5 +1,3 @@
-// The veto of a verdict, and where a verdict goes: proposals of a wiki page or an issue, each created only
-// when whoever runs the debate approves it, as a group of the debate's page.
 import { useApiQuery } from "@vanr/client/react";
 import type { DebateDestination, DebateDetail } from "@vanr/contract";
 import {

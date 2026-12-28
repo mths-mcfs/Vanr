@@ -14,7 +14,6 @@ const SECTIONS = Object.keys(SETTINGS_SECTIONS).filter(
 
 const loaded = new Map<SettingsSection, Promise<ComponentType | undefined>>();
 
-/** The content the owning area built for a section, or the plain "not in this build" line. */
 function SectionBody({ section }: { section: SettingsSection }) {
   const common = useMessages("common");
   let pending = loaded.get(section);
@@ -26,14 +25,6 @@ function SectionBody({ section }: { section: SettingsSection }) {
   return Body === undefined ? <p className="page__muted">{common("screen.reserved")}</p> : <Body />;
 }
 
-/**
- * The open settings section. Each section's content comes from the area that owns it
- * (SETTINGS_SECTIONS); an address with an unknown section opens General, and one the role may not
- * open says why instead. The sections are listed in the shell's context column, so this gives the
- * section only its content column (a narrow Screen), and a section renders its groups directly. The
- * titles are for assistive tech only: the column already says which section is open, and each
- * section opens with its identity row.
- */
 export function SettingsScreen() {
   const t = useMessages("shell");
   const go = useGo();

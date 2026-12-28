@@ -1,7 +1,3 @@
-// An agent's memory and its own identity for the fake server: memory notes and files with their
-// versions, the agent's accounts on services and its per-channel rules. Like the server, the rules a
-// person sees are only those on channels they may read, and a save replaces only those. Never part of
-// the production build.
 import type * as T from "@vanr/contract";
 import { can, DEFAULT_MCP_SCOPES, MCP_SCOPES } from "@vanr/contract";
 import type { FakeAgentRow } from "./fake-agents.ts";
@@ -10,9 +6,7 @@ import type { FilesHost, FilesReply } from "./fake-files.ts";
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
 type Host = FilesHost & {
   agents: () => FakeAgentRow[];
-  /** Whether a person may read a channel (a member of a private one, anyone for a public one). */
   readsChannel: (userId: string, channelId: string) => boolean;
-  /** Whether the channel exists (any visibility). */
   channelExists: (channelId: string) => boolean;
 };
 type Rule = T.ChannelAccessRule & { agentId: string };
@@ -65,20 +59,14 @@ export const FAKE_CATALOG: T.ConnectorCatalog = {
 export class FakeAgentAccess {
   memories: T.Memory[] = [];
   versions: T.MemoryVersion[] = [];
-  /** The agents' own accounts, by agent id. */
   accounts = new Map<string, T.Connection[]>();
-  /** The own accounts connected with a key (no sign-in to widen). */
   keyed = new Set<string>();
-  /** The workspace's shared connections; `pending`: an OAuth that hasn't come back, which access doesn't count. */
   shared: (T.Connection & { workspaceId: string; pending?: boolean })[] = [];
   rules: Rule[] = [];
-  /** Each agent's own mailbox, by agent id, and whether this server has a mailbox provider. */
   inboxes = new Map<string, T.AgentMailInboxView>();
   inboxAvailable = true;
-  /** The tokens for the product's MCP server, each of one person in one workspace. */
   mcpTokens: (T.McpToken & { workspaceId: string; userId: string })[] = [];
   private mcpTokenSeq = 0;
-  /** Simulates an older server that ignores `scopes` and omits `scopes` from MCP token responses. */
   legacyMcpTokens = false;
 
   constructor(private readonly host: Host) {}
@@ -176,7 +164,6 @@ export class FakeAgentAccess {
     ];
   }
 
-  /** As the server: whoever manages agents sees every rule; anyone else, the rules on channels they read. */
   private sees(scope: Scope, channelId: string): boolean {
     return (
       (can(scope.role, "manage_agents") && this.host.channelExists(channelId)) ||

@@ -1,7 +1,3 @@
-// One line of a day, a small raised row: an event (opens it, and moves by dragging when the person may), busy
-// time from another calendar (no title, and flat: nothing to open), an issue due, a routine run (opens its cost
-// and "skip this run"; a skipped one is struck through) or the agent's open session. A marker at its start says
-// who does it: a sector's process runs in the sector's tone, and what the Principal Agent does carries its face.
 import { useApiQuery } from "@vanr/client/react";
 import type { CalendarEvent, CalendarRoutineRun } from "@vanr/contract";
 import { AgentSigil, type SectorTone } from "@vanr/ui";
@@ -17,10 +13,8 @@ const OPEN_STATES = ["active", "pending", "awaiting_input"] as const;
 type Open = (typeof OPEN_STATES)[number];
 const OPEN: ReadonlySet<string> = new Set(OPEN_STATES);
 
-/** The sector a routine run works for: the sector of the process it starts, or the first seated at its debate. */
 export type SectorOf = (run: CalendarRoutineRun) => SectorTone | undefined;
 
-/** Which sector each run belongs to, from the processes this person reads (read once a process run shows). */
 export function useSectorOf(workspaceId: string, runs: readonly CalendarRoutineRun[]): SectorOf {
   const enabled = runs.some((run) => run.target.kind === "process");
   const processes = useApiQuery("listProcesses", { workspaceId }, { enabled, retry: false });
@@ -39,7 +33,6 @@ export function useSectorOf(workspaceId: string, runs: readonly CalendarRoutineR
   }, [processes.data]);
 }
 
-/** Who does an entry: a sector (its tone), the agent, or no one but people. */
 export function markOf(entry: Entry, sectorOf: SectorOf): { tone: SectorTone } | { agent: string } | null {
   const tone = entry.kind === "run" ? sectorOf(entry.run) : undefined;
   if (tone !== undefined) return { tone };
@@ -47,7 +40,6 @@ export function markOf(entry: Entry, sectorOf: SectorOf): { tone: SectorTone } |
   return agent === null ? null : { agent };
 }
 
-/** Who does an entry, at its start: a sector's tone, the agent's face, or nothing for people's own things. */
 export function EntryMark({
   workspaceId,
   entry,
@@ -68,7 +60,6 @@ export function EntryMark({
   );
 }
 
-/** Accessible and visible label for a due item, reflecting start/middle/end on multi-day spans. */
 export function dueEntryLabel(
   t: ReturnType<typeof useMessages<"work">>,
   due: Extract<Entry, { kind: "due" }>["due"],
@@ -105,7 +96,6 @@ export function DayEntry({
   onOpen: (event: CalendarEvent) => void;
   onRun: (run: CalendarRoutineRun) => void;
   drag?: { can: (event: CalendarEvent) => boolean; start: (event: CalendarEvent) => void; end: () => void };
-  /** In a month's cell: the time and the title only. */
   compact?: boolean;
 }) {
   const t = useMessages("work");

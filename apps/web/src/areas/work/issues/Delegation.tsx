@@ -1,7 +1,3 @@
-// The issue's agent: handing the issue to the workspace's Principal Agent (one action, no picker), taking it
-// back, the delegation limit it works inside, the cap per session, and the sessions tied to the issue as a
-// quiet log. An issue an older client handed to another agent still names that agent. What a session spent
-// shows only to whoever sees the workspace's spend.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { DelegationLimit, Issue, IssuePatch, IssueSession, IssueSessionState } from "@vanr/contract";
 import { Button, Dialog, DialogContent, Field, Group, Input, Row, Textarea } from "@vanr/ui";
@@ -12,7 +8,6 @@ import { PartError, PartLoading } from "../parts.tsx";
 import { cleanDelegation, DELEGATION_FIELD_MAX, DELEGATION_KEYS } from "./rules.ts";
 import { type Actors, isClosed, Part, useOutcome, usePrincipal, useSeesUsage } from "./shared.tsx";
 
-/** The highest session cap the server takes, in dollars. */
 export const SESSION_CAP_MAX = 1000;
 
 const REASONS = [
@@ -24,7 +19,6 @@ const REASONS = [
   "personal_plan",
 ] as const;
 
-/** A stop reason in words; an unknown one is a code for the server's logs and never shows as it came. */
 export function useReason() {
   const t = useMessages("work");
   return (reason: string | null) => {
@@ -33,7 +27,6 @@ export function useReason() {
   };
 }
 
-/** The five fields of a delegation limit: what the agent aims at, where it may act and when it calls someone. */
 export function DelegationFields({
   value,
   disabled = false,
@@ -74,7 +67,6 @@ function LimitFields({
   ));
 }
 
-/** The delegation limit, edited in a dialog over the page. */
 function LimitDialog({
   issue,
   busy,
@@ -119,7 +111,6 @@ function LimitDialog({
   );
 }
 
-/** The agent's part of the issue: who works on it, its limit and cap, and its sessions. */
 export function AgentPart({
   workspaceId,
   issue,
@@ -209,7 +200,6 @@ export function parseSessionCap(text: string): { value: number | null; valid: bo
   return { value: valid ? parsed : null, valid };
 }
 
-/** The cap per session as a row: empty takes it away; saves on blur/Enter or binds to controlled form text. */
 export function SessionCap({
   value,
   text: controlledText,
@@ -266,12 +256,10 @@ export function SessionCap({
   );
 }
 
-/** A session's state in words; one that waits for the person is the only amber. */
 function stateTone(state: IssueSessionState) {
   return state === "awaiting_input" ? "decision" : "muted";
 }
 
-/** One session as rows: its agent and state, what started it and what it spent, then what it did. */
 function SessionRows({ issue, session, actors }: { issue: Issue; session: IssueSession; actors: Actors }) {
   const t = useMessages("work");
   const { locale } = useLocale();
@@ -288,7 +276,6 @@ function SessionRows({ issue, session, actors }: { issue: Issue; session: IssueS
   return (
     <>
       <Row
-        // The agent part names the agent working now; an older session of another one says whose it was.
         title={
           session.agentId === issue.delegate?.id
             ? t(`session.trigger.${session.trigger}`)
@@ -337,13 +324,11 @@ function SessionRows({ issue, session, actors }: { issue: Issue; session: IssueS
   );
 }
 
-/** The sessions tied to the issue: the newest one open, the earlier ones behind a row. */
 function Sessions({ workspaceId, issue, actors }: { workspaceId: string; issue: Issue; actors: Actors }) {
   const t = useMessages("work");
   const [older, setOlder] = useState(false);
   const sessions = useApiQuery("listIssueSessions", { workspaceId, issueId: issue.id });
   const failed = sessions.isError && sessions.data === undefined;
-  // Without a delegate only past sessions show, but a read that failed still says so.
   if (issue.delegate === null && !failed && (sessions.data?.length ?? 0) === 0) return null;
   const [latest, ...earlier] = sessions.data ?? [];
   return (

@@ -1,7 +1,3 @@
-// The composer's attachments: picked with the button, dropped on the composer, or pasted (a screenshot).
-// Each file goes up at once to this conversation's files through the Drive's resumable queue, with its
-// progress and a retry; the message carries the ones that finished. An image gets a local preview that
-// is let go when it leaves the strip or the composer.
 import type { FileRef } from "@vanr/contract";
 import { Icon } from "@vanr/ui";
 import { FileText, RotateCw, X } from "lucide-react";
@@ -17,7 +13,6 @@ import {
 import { useMessages } from "../../i18n/react.tsx";
 import { type UploadItem, useUploadQueue } from "../files/drive/upload-queue.ts";
 
-/** The server takes at most this many attachments on a message. */
 export const MAX_ATTACHMENTS = 10;
 
 export type AttachTarget = { workspaceId: string; channelId: string; threadId?: string };
@@ -124,7 +119,6 @@ export function useAttachments(target: AttachTarget | undefined) {
     },
     retry: (id: string) => queue.resume(id),
     pick: () => input.current?.click(),
-    /** After the message went out: the strip empties (the files stay in the conversation). */
     clear() {
       for (const url of previews.values()) URL.revokeObjectURL(url);
       setPreviews(new Map());

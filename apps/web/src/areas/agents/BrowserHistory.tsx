@@ -1,6 +1,3 @@
-// A run's browser history: each step of the append-only browser log with its time, tool, site, outcome and
-// a thumbnail of the screen. The list scrolls inside its box and asks for older steps when its end comes
-// into view; each thumbnail downloads only once it is on screen.
 import { useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { BrowserLogEntry } from "@vanr/contract";
 import { Icon, Spinner } from "@vanr/ui";
@@ -10,14 +7,12 @@ import { useLocale, useMessages } from "../../i18n/react.tsx";
 
 export const HISTORY_PAGE = 20;
 
-/** The cursor of the next page (older steps), or none when the last page came short. */
 export function nextBefore(page: readonly BrowserLogEntry[]): string | undefined {
   return page.length === HISTORY_PAGE ? page.at(-1)?.id : undefined;
 }
 
 type StepKey = "blocked" | "error" | "injection" | "blockedBefore";
 
-/** How a step shows: blocked and failed as danger, a page giving orders to the AI as a warning. */
 export function stepMark(step: BrowserLogEntry): { tone: "danger" | "warning"; key: StepKey } | null {
   if (step.outcome === "blocked") return { tone: "danger", key: "blocked" };
   if (step.outcome === "error") return { tone: "danger", key: "error" };
@@ -26,7 +21,6 @@ export function stepMark(step: BrowserLogEntry): { tone: "danger" | "warning"; k
   return null;
 }
 
-/** Calls `onSeen` once the element first shows on screen. */
 function useSeen<E extends Element>(onSeen: () => void, enabled = true) {
   const ref = useRef<E>(null);
   const latest = useRef(onSeen);
@@ -160,10 +154,6 @@ function Page({
   });
 }
 
-/**
- * The agent's browser steps, of one run or of all of them, newest first, in a box that scrolls. Nothing
- * when there are none.
- */
 export function BrowserHistory({
   workspaceId,
   agentId,

@@ -1,8 +1,3 @@
-// The wiki for the fake server: pages with versions, the tree and a search by title, body and tag,
-// renames, moves, pins and locks, the trash, properties, the panel of links, a line diff between two
-// versions, and the import of loose Markdown notes. The live draft is the real server's alone: here a
-// page has no draft, and publishing one answers with the page as it is. Never part of the production
-// build.
 import type * as T from "@vanr/contract";
 import { deriveWikiProvenance } from "@vanr/engine/wiki/provenance";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
@@ -33,7 +28,6 @@ export type FakePage = {
   versions: Version[];
   deletedAt: string | null;
   deletedBy: T.ActorRef | null;
-  /** Who reads it: null is the whole workspace. A channel's readers are everyone here. */
   access?:
     | { kind: "private"; userIds: string[]; agentIds: string[] }
     | { kind: "channel"; channelId: string }
@@ -82,7 +76,6 @@ export function slugify(title: string): string {
 
 export class FakeWiki {
   pages: FakePage[] = [];
-  /** Each workspace's property definitions, with the version a write must name. */
   defs = new Map<string, { defs: T.WikiPropDef[]; version: number }>();
   reads: T.WikiTopRead[] = [];
   gitConfigs = new Map<string, T.WikiGitConfig>();
@@ -238,7 +231,6 @@ export class FakeWiki {
     this.reads = [{ slug: "press-checklist", title: "Press checklist", total: 12, agents: ["agt_scout"] }];
   }
 
-  /** Who asks, during one call: what they may not read is never there for them. */
   private viewer: string | null = null;
 
   private readable(page: FakePage): boolean {
@@ -261,7 +253,6 @@ export class FakeWiki {
     return this.defs.get(workspaceId) ?? { defs: [], version: 0 };
   }
 
-  /** The title's slug, or the first free `-2`, `-3`… in the workspace (the trash counts). */
   private freeSlug(workspaceId: string, title: string): string {
     const base = slugify(title);
     let slug = base;
@@ -1137,10 +1128,6 @@ export class FakeWiki {
   }
 }
 
-/**
- * The live page's socket in tests and the fake server: it never opens, as a server without the live
- * document would. A page then shows its published text, read only, with "connecting" as its state.
- */
 export class IdleWikiSocket {
   readonly url: string;
   readyState = 0;

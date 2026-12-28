@@ -1,4 +1,3 @@
-// The notices an agent leaves for the author alone: called, but unable to take the message.
 import { useLookup, useMessages } from "../../i18n/react.tsx";
 import { useConversation } from "./context.tsx";
 import { useAgentNotices } from "./hooks.ts";

@@ -1,5 +1,3 @@
-// The work area's pure rules: a description's list lines as criteria, a card's place between two others,
-// and the formatted text people write.
 import { describe, expect, test } from "bun:test";
 import { createClient } from "@vanr/client";
 import { FakeServer, newJar } from "../../../dev/fake-server.ts";
@@ -71,7 +69,6 @@ describe("a repeating rule in words", () => {
     expect(
       say({ freq: "daily", weekdays: ["SU", "MO", "TU", "WE", "TH", "FR", "SA"], timezone: "UTC" }),
     ).toBe("every 1 day");
-    // Every other day, kept only on Monday or Wednesday: the two-day step comes before the days.
     expect(say({ freq: "daily", interval: 2, weekdays: ["MO", "WE"], timezone: "UTC" })).toBe(
       "every 2 day when on Monday and Wednesday",
     );
@@ -84,7 +81,6 @@ describe("a repeating rule in words", () => {
 describe("days across a change of clocks", () => {
   test("the day after one whose midnight is skipped starts at midnight again", () => {
     const zone = process.env.TZ;
-    // Santiago skips from 00:00 to 01:00 on 6 September 2026.
     process.env.TZ = "America/Santiago";
     try {
       const skipped = startOfDay(new Date(2026, 8, 6, 12));
@@ -121,7 +117,6 @@ describe("web fake-work template payload validation (S9)", () => {
     const originalSnapshot = structuredClone(taskTpl);
     nowMs += 60_000;
 
-    // 1. Raw malformed PATCH with empty `task: {}` returns 400, emits nothing, and keeps original name.
     const rawRes = await fetchFn(`/api/v1/workspaces/${workspaceId}/work-templates/${taskTpl.id}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
@@ -129,7 +124,6 @@ describe("web fake-work template payload validation (S9)", () => {
     });
     expect(rawRes.status).toBe(400);
 
-    // 2. Typed PATCH with whitespace-only `task.title` returns 400 invalid_request and emits nothing.
     const blankPatch = await api
       .updateWorkTemplate({
         workspaceId,
@@ -139,7 +133,6 @@ describe("web fake-work template payload validation (S9)", () => {
       .catch((e) => e);
     expect(blankPatch).toMatchObject({ status: 400, code: "invalid_request" });
 
-    // 2b. PATCH with forbidden `kind` key rejects with 400 invalid_request, emits nothing, and preserves original.
     const kindPatch = await api
       .updateWorkTemplate({
         workspaceId,
@@ -153,7 +146,6 @@ describe("web fake-work template payload validation (S9)", () => {
       .catch((e) => e);
     expect(kindPatch).toMatchObject({ status: 400, code: "invalid_request" });
 
-    // 3. Invalid POST with whitespace-only `task.title`, extra key, or 65-char projectId returns 400 invalid_request.
     const blankCreate = await api
       .createWorkTemplate({
         workspaceId,
@@ -188,7 +180,6 @@ describe("web fake-work template payload validation (S9)", () => {
       .catch((e) => e);
     expect(longProjectCreate).toMatchObject({ status: 400, code: "invalid_request" });
 
-    // 4. Direct HTTP edge cases: literal `body.*` keys, query-param injection, and non-object JSON bodies.
     const literalPatchRes = await fetchFn(`/api/v1/workspaces/${workspaceId}/work-templates/${taskTpl.id}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
@@ -230,7 +221,6 @@ describe("web fake-work template payload validation (S9)", () => {
 
     expect(emitted).toEqual([]);
 
-    // Subsequent listWorkTemplates decodes cleanly through @vanr/client schemas with the full template intact.
     const after = await api.listWorkTemplates({ workspaceId });
     expect(after.find((t) => t.id === taskTpl.id)).toEqual(originalSnapshot);
     expect(after).toHaveLength(before.length);

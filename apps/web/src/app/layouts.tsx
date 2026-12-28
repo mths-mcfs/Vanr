@@ -1,5 +1,3 @@
-// What the router wraps screens in. Loaded on demand by router.tsx.
-
 import { Outlet, useRouter } from "@tanstack/react-router";
 import { Button, ErrorState, Spinner } from "@vanr/ui";
 import { Suspense } from "react";
@@ -28,7 +26,6 @@ export function Root() {
   );
 }
 
-/** A route that threw while loading or rendering. */
 export function RouteFailed({ error, reset }: { error: unknown; reset: () => void }) {
   const t = useMessages("common");
   const describe = useErrorMessage();

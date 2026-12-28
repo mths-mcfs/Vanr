@@ -1,7 +1,3 @@
-// The debates the person sees, in two groups: running (what waits on them first) and concluded. A row is
-// the question, the sectors at its table and its state or how it ended; it opens the debate. A search
-// narrows both groups, and the "more" menu keeps only the debates the person takes part in. Two sub-views
-// have their own address: `?view=new` starts a debate and `?view=metrics` says how the last 90 days went.
 import { useApiQuery } from "@vanr/client/react";
 import type { Debate } from "@vanr/contract";
 import { Button, EmptyState, Group, Icon, Input, MenuRadioGroup, MenuRadioItem, Row, Screen } from "@vanr/ui";
@@ -29,7 +25,6 @@ import {
 const ListSearch = z.object({
   view: z.enum(["new", "metrics"]).optional(),
   mine: z.literal("1").optional(),
-  /** On the new debate: its settings of how it runs, open as a sub-view of the form. */
   runs: z.literal("1").optional(),
 });
 const NO_SEARCH: z.infer<typeof ListSearch> = {};
@@ -170,7 +165,6 @@ function DebateList({
   );
 }
 
-/** One debate: its question, the sectors at its table, and its state or how it ended. */
 function DebateRow({
   workspaceId,
   debate,

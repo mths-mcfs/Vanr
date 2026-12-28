@@ -6,10 +6,8 @@ import { placeOf, sectorTone } from "./shared.tsx";
 const LIST = "/workspace/workspace_birchwood/assignments";
 const PAGE = (id: string) => `/workspace/workspace_birchwood/assignments/${id}`;
 
-/** The rows of a group of the list, by its label. */
 const group = async (name: string) => within(await screen.findByRole("list", { name }));
 const panelOf = async () => within(await screen.findByRole("region", { name: "Assignment" }));
-/** The identity row the page opens with: the assignment's name, who asked, its state. */
 const identityOf = async () =>
   within((await screen.findByRole("heading", { level: 1 })).closest(".vr-identity") as HTMLElement);
 
@@ -20,9 +18,7 @@ describe("the assignments", () => {
     const waiting = await group("Waiting for you");
     const paper = waiting.getByRole("link", { name: /Restock the paper room/ });
     expect(within(paper).getByText("#general")).toBeDefined();
-    // The group says it waits; the row says what waits.
     expect(within(paper).getByText("1 decision and 2 more")).toBeDefined();
-    // Nothing is running apart from it, and no agent is named on the row: the workspace has one.
     expect(screen.queryByRole("list", { name: "Running" }) === null).toBe(true);
     expect(within(paper).queryByText("Scout") === null).toBe(true);
     expect(screen.queryByRole("link", { name: /Archive last year's jobs/ }) === null).toBe(true);
@@ -46,7 +42,6 @@ describe("the assignments", () => {
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana" });
     await app.user.click(await screen.findByRole("button", { name: "New assignment" }));
     const dialog = within(await screen.findByRole("dialog", { name: "New assignment" }));
-    // The workspace has one agent: nobody picks one.
     expect(dialog.queryByRole("combobox", { name: "Agent" }) === null).toBe(true);
     await app.user.type(await dialog.findByRole("textbox", { name: "Goal" }), "Label every shelf");
     await app.user.click(dialog.getByRole("button", { name: "Create assignment" }));
@@ -128,7 +123,6 @@ describe("an assignment's page", () => {
     await renderApp({ path: PAGE("asg_paper"), signedInAs: "usr_ana", server });
     const panel = await panelOf();
     expect(panel.getByRole("heading", { level: 1, name: "Restock the paper room" })).toBeDefined();
-    // The identity says the assignment's own state; what waits says so on its own groups below.
     expect((await identityOf()).getByText("working")).toBeDefined();
     expect(
       within(await panel.findByRole("article", { name: "Decision" })).getByText("waits for you"),
@@ -171,7 +165,6 @@ describe("an assignment's page", () => {
     expect(decision.getByText("Which supplier?")).toBeDefined();
     expect(decision.getByText("recommended")).toBeDefined();
     await app.user.click(decision.getByRole("button", { name: "Choose Northpaper" }));
-    // Answered, it is one quiet line.
     await waitFor(() => expect(decision.getByText("Chose Northpaper")).toBeDefined());
     expect(decision.queryByRole("button") === null).toBe(true);
     const command = within(panel.getByRole("article", { name: "Command waiting" }));
@@ -297,7 +290,6 @@ describe("an assignment's page", () => {
     await app.user.click(panel.getByRole("button", { name: "How it runs" }));
     expect(await panel.findByText("lpstat *")).toBeDefined();
     await app.user.type(panel.getByRole("textbox", { name: "Step limit" }), "40");
-    // A thousands separator is no amount: the field says so and nothing is saved.
     const dollars = panel.getByRole("textbox", { name: "Spending limit (USD)" });
     await app.user.type(dollars, "10,000");
     expect(
@@ -361,7 +353,6 @@ describe("an assignment's states, as each person sees them", () => {
       paper.pending = { ...paper.pending, decisions: 0, submissions: 0, commands: 0, joinRequests: 2 };
     }
     await renderApp({ path: LIST, signedInAs: "usr_iris", server });
-    // She decides but doesn't manage it: the server doesn't even count the requests for her.
     const running = await group("Running");
     expect(running.getByRole("link", { name: /Restock the paper room/ })).toBeDefined();
     expect(screen.queryByRole("list", { name: "Waiting for you" }) === null).toBe(true);
@@ -412,7 +403,6 @@ describe("an assignment's states, as each person sees them", () => {
       createdAt: "2026-11-02T09:00:00.000Z",
       memberIds: [],
     });
-    // The agent is in #press: the server takes an assignment only where its agent is.
     for (const agent of server.agents)
       server.agentWork
         .extra(agent)
@@ -429,7 +419,6 @@ describe("an assignment's states, as each person sees them", () => {
     await waitFor(() =>
       expect(app.server.assignments.assignments.some((row) => row.channelId === "ch_press")).toBe(true),
     );
-    // Creating there joined the person, as on the server.
     expect(server.state.channels.find((channel) => channel.id === "ch_press")?.memberIds).toContain(
       "usr_ana",
     );
@@ -449,7 +438,6 @@ describe("an assignment's states, as each person sees them", () => {
 
   test("channels that couldn't be loaded say so in the form, with a retry, and the form starts in #general", async () => {
     const server = newServer();
-    // The page asks for the channels too: they stay down until the retry.
     server.force("listChannels", { kind: "error", status: 503, code: "unavailable" }, 100);
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "New assignment" }));

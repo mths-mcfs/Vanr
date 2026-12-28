@@ -1,12 +1,3 @@
-// Where a message is written: text with light formatting (its buttons show on demand), a quoted message,
-// emoji, attachments, structured context chips (#channel, [[wiki page]]), messages to begin with, and
-// @mentions picked from the people and agents of the conversation. Enter sends and Shift+Enter breaks
-// the line, except while a picker option is active or a character is being composed. The text and chips
-// are kept as a draft per conversation. The field sits on top of a raised box, its tools under it, the send button
-// at the end, and the messages to begin with under the box. Before it is sent, the agents that will answer are named above
-// the field, by the server's own rule (each agent's mode in the channel, the thread, the mute); when one
-// of them is already at work here, the person picks whether the message joins its run now or waits for
-// its end.
 import { useApiQuery } from "@vanr/client/react";
 import type { Channel, DirectoryMember, Message, WikiPageSummary } from "@vanr/contract";
 import { type AnswerPick, whoAnswers } from "@vanr/engine/reply-rule";
@@ -70,21 +61,17 @@ const EMOJI = [
   "🎯",
 ];
 
-/** How many people and agents the mention list offers at once. */
 const MENTIONS = 6;
-/** A quote keeps this much of the message it quotes. */
 export const QUOTE_LENGTH = 140;
 
 type Edit = { text: string; start: number; end: number };
 
-/** Wraps the selection in a marker (or puts the empty pair at the caret). */
 export function wrap(edit: Edit, before: string, after = before): Edit {
   const picked = edit.text.slice(edit.start, edit.end);
   const text = edit.text.slice(0, edit.start) + before + picked + after + edit.text.slice(edit.end);
   return { text, start: edit.start + before.length, end: edit.start + before.length + picked.length };
 }
 
-/** Starts every selected line (or the caret's line) with a prefix; numbered lists count up. */
 export function prefixLines(edit: Edit, prefix: (index: number) => string): Edit {
   const from = edit.text.lastIndexOf("\n", edit.start - 1) + 1;
   const toBreak = edit.text.indexOf("\n", edit.end);
@@ -95,7 +82,6 @@ export function prefixLines(edit: Edit, prefix: (index: number) => string): Edit
   return { text, start: from, end: from + changed.length };
 }
 
-/** The mention being typed just before the caret: `@` at a word's start and what follows it. */
 export function mentionAt(text: string, caret: number): { from: number; query: string } | null {
   const match = /(^|\s)@([\p{L}\p{N}_.-]*)$/u.exec(text.slice(0, caret));
   if (match === null) return null;
@@ -108,7 +94,6 @@ export type PickerTrigger = {
   query: string;
 };
 
-/** The active autocomplete trigger just before the caret: `[[` wiki page, `#` channel, or `@` mention. */
 export function pickerTriggerAt(text: string, caret: number): PickerTrigger | null {
   const before = text.slice(0, caret);
   const wiki = /\[\[([^[\]\n]*)$/.exec(before);
@@ -125,7 +110,6 @@ export function pickerTriggerAt(text: string, caret: number): PickerTrigger | nu
   return mention === null ? null : { kind: "mention", ...mention };
 }
 
-/** Who matches a query by name or handle: agents first, then people, at most MENTIONS. */
 export function mentionChoices(
   people: readonly DirectoryMember[],
   query: string,
@@ -141,7 +125,6 @@ export function mentionChoices(
   ].slice(0, MENTIONS);
 }
 
-/** Channels matching a `#` query: prefix name matches first, then substring/topic matches. */
 export function channelChoices(channels: readonly Channel[], query: string): Channel[] {
   const q = query.trim().toLowerCase();
   if (q === "") return channels.slice(0, MENTIONS);
@@ -155,7 +138,6 @@ export function channelChoices(channels: readonly Channel[], query: string): Cha
   return [...prefix, ...rest].slice(0, MENTIONS);
 }
 
-/** Wiki pages matching a `[[` query: prefix title matches first, then title/slug/folder/altTitle matches. */
 export function wikiChoices(pages: readonly WikiPageSummary[], query: string): WikiPageSummary[] {
   const q = query.trim().toLowerCase();
   if (q === "") return pages.slice(0, MENTIONS);
@@ -175,7 +157,6 @@ export function wikiChoices(pages: readonly WikiPageSummary[], query: string): W
   return [...prefix, ...rest].slice(0, MENTIONS);
 }
 
-/** A structured context reference attached as a removable pill chip inside the Composer. */
 export type ContextChip =
   | { kind: "channel"; id: string; name: string }
   | { kind: "wiki"; slug: string; title: string; folder?: string; disambiguate?: boolean };
@@ -253,7 +234,6 @@ function bodyContainsChip(body: string, chip: ContextChip, disambiguate = false)
   return pattern.test(body);
 }
 
-/** Serializes the composer text and selected context chips into a clean body-only message string. */
 export function serializeBodyWithChips(text: string, chips: readonly ContextChip[]): string {
   const trimmed = text.trim();
   const seen = new Set<string>();
@@ -315,14 +295,12 @@ type PickerOption =
 
 const handleOf = (entry: DirectoryMember) => entry.handle ?? entry.name.replace(/\s+/g, "");
 
-/** Where the message goes, for who answers it: a DM, a thread with the agents that spoke in it. */
 export type Audience = {
   isDm: boolean;
   threadAgentIds?: readonly string[];
   mutedAgentIds?: readonly string[];
 };
 
-/** The agents mentioned in a text, in the order they appear. */
 export function mentionedAgents(text: string, people: readonly DirectoryMember[]): string[] {
   const byHandle = new Map(
     people.flatMap((entry) =>
@@ -334,7 +312,6 @@ export function mentionedAgents(text: string, people: readonly DirectoryMember[]
   return parseMentions(text).flatMap((handle) => byHandle.get(handle) ?? []);
 }
 
-/** Who answers a text here, by the rule the server routes with. */
 export function answering(text: string, people: readonly DirectoryMember[], audience: Audience): AnswerPick {
   return whoAnswers({
     agentMentionIds: mentionedAgents(text, people),
@@ -389,16 +366,11 @@ export function Composer({
   onSend: (outgoing: Outgoing) => void;
   onTyping: () => void;
   audience: Audience;
-  /** The agents with a run at work in this conversation now. */
   liveAgents?: ReadonlySet<string>;
-  /** Where attachments go; without it the composer doesn't attach. */
   attach?: AttachTarget;
-  /** Where the unsent text is kept; one per conversation or thread. */
   draftId: string;
   placeholder: string;
-  /** The field's name for assistive tech, when the placeholder says more than what the field is. */
   label?: string;
-  /** Messages offered to begin with: one press writes it, and the person sends it or changes it. */
   starters?: readonly string[];
 }) {
   const t = useMessages("chat");
@@ -526,7 +498,6 @@ export function Composer({
     });
   };
 
-  /** Opens the list of who to mention, as typing @ does. */
   const callSomeone = () => {
     const { text: written, start } = current();
     setDismissed(null);

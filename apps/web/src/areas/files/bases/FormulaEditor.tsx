@@ -1,6 +1,3 @@
-// The editor of a formula: what the person types is checked as they type by the same engine the server
-// runs, the part that is wrong is underlined in place, and properties and functions complete by name. The
-// result on the first row shows below. CodeMirror comes with it, so it loads with the first formula opened.
 import {
   autocompletion,
   type Completion,
@@ -83,10 +80,6 @@ export const FORMULA_THEME = {
   },
 };
 
-/**
- * The marks of a formula's errors. An error at the very end has no text of its own, so it takes the last
- * character; an empty formula has nothing to mark.
- */
 export function diagnosticsOf(
   length: number,
   problems: readonly { at: Span; message: string }[],
@@ -98,10 +91,8 @@ export function diagnosticsOf(
   });
 }
 
-/** A property as a formula names it. */
 const propRef = (name: string) => `prop("${name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}")`;
 
-/** Where the text ends: in a text (and where it starts), in a comment, or in the formula itself. */
 function placeAt(before: string): { in: "text"; from: number } | { in: "comment" | "formula" } {
   // A character no formula takes: the engine stops at it, unless a text or a comment swallowed it.
   try {
@@ -115,10 +106,6 @@ function placeAt(before: string): { in: "text"; from: number } | { in: "comment"
   }
 }
 
-/**
- * How much of `prop("…")` is written after the cursor, inside its text: the rest of the name up to its `")`.
- * A reference that isn't closed ends at the cursor, or at what is there of its end.
- */
 function restOfRef(after: string, quote: string): number {
   for (let i = 0; i < after.length; i++) {
     if (after[i] === "\\") i++;
@@ -132,7 +119,6 @@ function restOfRef(after: string, quote: string): number {
   return /^\s*\)/.exec(after)?.[0].length ?? 0;
 }
 
-/** Writes a completion over what was there, and leaves the cursor `past` characters after it. */
 const write = (view: EditorView, from: number, to: number, insert: string, past = 0) =>
   view.dispatch({
     changes: { from, to, insert },
@@ -140,10 +126,8 @@ const write = (view: EditorView, from: number, to: number, insert: string, past 
     userEvent: "input.complete",
   });
 
-/** How much of a name is written after a cursor in the middle of it. */
 const restOfWord = (after: string) => /^[\p{L}\p{N}_]*/u.exec(after)?.[0].length ?? 0;
 
-/** What completes at the cursor: the properties inside `prop("…")`, and them and the functions elsewhere. */
 export function completeFormula(
   context: CompletionContext,
   defs: readonly BasePropDef[],
@@ -195,7 +179,6 @@ export function completeFormula(
   return { from, options: dotted ? functions : [...properties, ...functions], validFor: /^[\p{L}\p{N}_]*$/u };
 }
 
-/** The text itself: a CodeMirror that keeps what is typed, and says it on each change. */
 function FormulaText({
   initial,
   view,
@@ -268,7 +251,6 @@ export default function FormulaEditor({
   sample,
   names,
 }: {
-  /** The text it starts with; from there on the editor holds it, and says each change. */
   value: string;
   onChange: (value: string) => void;
   table: BaseTable;

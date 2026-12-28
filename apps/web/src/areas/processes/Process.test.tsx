@@ -24,7 +24,6 @@ async function openEditor(
 
 type App = Awaited<ReturnType<typeof openEditor>>["app"];
 
-/** Holds every save of a process (its PATCH) until the returned function is called. */
 function holdSaves(server: FakeServer): () => void {
   let release = () => {};
   const held = new Promise<void>((resolve) => {
@@ -61,11 +60,9 @@ const KINDS = [
 ].join("|");
 const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** The row of a step in the document: its place, its title, then its kind. */
 const stepRow = (name: string) =>
   screen.queryByRole("link", { name: new RegExp(`^\\d+\\s?${escaped(name)}\\s?(${KINDS})`) });
 
-/** Opens a step of the document on its own. */
 async function openStep(app: App, name: string) {
   const row = stepRow(name);
   if (row === null) throw new Error(`no step ${name} in the document`);
@@ -73,29 +70,24 @@ async function openStep(app: App, name: string) {
   return within(await screen.findByRole("region", { name }));
 }
 
-/** Back from a sub-view to the process. */
 async function back(app: App, name = "Pay supplier invoices") {
   await app.user.click(screen.getByRole("link", { name: `Back to ${name}` }));
   await screen.findByRole("group", { name: "View" });
 }
 
-/** Opens one of the process's sub-views from its row. */
 async function openPanel(app: App, name: "Versions" | "Dry run" | "Runs") {
   await app.user.click(screen.getByRole("link", { name: new RegExp(`^${name}`) }));
 }
 
-/** The screen's "more" menu, open. */
 async function more(app: App) {
   await app.user.click(await screen.findByRole("button", { name: "More actions" }));
   return within(await screen.findByRole("menu"));
 }
 
-/** Picks an action of the "more" menu. */
 async function choose(app: App, name: string) {
   await app.user.click((await more(app)).getByRole("menuitem", { name }));
 }
 
-/** Whether an action of the "more" menu is offered but cannot be taken now; the menu closes again. */
 async function unavailable(app: App, name: string) {
   const item = (await more(app)).getByRole("menuitem", { name });
   const off = item.getAttribute("aria-disabled") === "true";
@@ -109,7 +101,6 @@ function codeView(): EditorView {
   if (view === null) throw new Error("the code view is not open");
   return view;
 }
-/** Switches to the code view and waits for the lazy CodeMirror editor to mount. */
 async function openCode(app: App) {
   await app.user.click(mode("Code"));
   await waitFor(() => {
@@ -126,7 +117,6 @@ const setCode = (text: string) =>
 describe("the process editor's three views", () => {
   test("an edit in any view shows in the other two, over one spec", async () => {
     const { app } = await openEditor();
-    // With no draft, the editor starts from the version runs use.
     const check = await openStep(app, "Check the invoice");
     expect(check.getByRole("textbox", { name: "Instructions" })).toHaveProperty(
       "value",
@@ -196,7 +186,6 @@ describe("the process editor's three views", () => {
     expect(await unavailable(app, "Save draft")).toBe(true);
     expect(screen.getByRole("button", { name: "Publish" })).toHaveProperty("disabled", true);
 
-    // A value of the wrong shape is refused the same way, placed on its field.
     await setCode(good.replace('"kind": "agent_task"', '"kind": "teleport"'));
     expect((await screen.findByRole("list", { name: "Problems in the code" })).textContent).toContain(
       "steps › 0",
@@ -207,7 +196,6 @@ describe("the process editor's three views", () => {
     expect(code()).toBe(good);
     await app.user.click(mode("Document"));
     expect(stepRow("Check the invoice") !== null).toBe(true);
-    // Nothing is left to publish: the published version is what the editor holds again.
     expect(screen.queryByRole("button", { name: "Publish" }) === null).toBe(true);
   });
 
@@ -244,7 +232,6 @@ describe("a step's model", () => {
   test("a task names its own model or leaves it to the sector, keeping the rest of its profile", async () => {
     const { app } = await openEditor();
     const check = await openStep(app, "Check the invoice");
-    // A step runs on its sector: there is no agent to pick.
     expect(check.queryByRole("textbox", { name: /Agent/ }) === null).toBe(true);
     const model = check.getByRole("combobox", { name: /^Model/ });
     expect(model).toHaveProperty("value", "");
@@ -419,7 +406,6 @@ describe("the canvas's Undo", () => {
       return found;
     };
 
-    // Delete A (agent_task-1), connect B -> C, then delete the edge B -> C.
     card("agent_task-1").focus();
     await app.user.keyboard("{Enter}");
     await app.user.click(toolbar.getByRole("button", { name: "Remove" }));
@@ -441,7 +427,6 @@ describe("the canvas's Undo", () => {
     await app.user.click(toolbar.getByRole("button", { name: "Remove" }));
     svg.remove();
 
-    // Delete B (agent_task-2) so C becomes entry, then Undo to restore B and its entry.
     card("agent_task-2").focus();
     await app.user.keyboard("{Enter}");
     await app.user.click(toolbar.getByRole("button", { name: "Remove" }));
@@ -485,7 +470,6 @@ describe("the canvas's Undo", () => {
       return found;
     };
 
-    // Delete A (agent_task-1) -> B and C have no entry; connect C -> B (entry = C).
     card("agent_task-1").focus();
     await app.user.keyboard("{Enter}");
     await app.user.click(toolbar.getByRole("button", { name: "Remove" }));
@@ -496,7 +480,6 @@ describe("the canvas's Undo", () => {
     await app.user.click(handle("agent_task-2", "target-left"));
     expect(await screen.findByText("Ready to publish")).toBeDefined();
 
-    // Undo twice (removes C -> B, then restores A), then Redo once (returns to B and C with NO entry).
     await app.user.click(toolbar.getByRole("button", { name: "Undo" }));
     await app.user.click(toolbar.getByRole("button", { name: "Undo" }));
     await waitFor(() => expect(card("agent_task-1")).toBeDefined());
@@ -520,7 +503,6 @@ describe("the canvas's Undo", () => {
 describe("saving, publishing and the versions", () => {
   test("save sends the working copy; publish asks for a note and makes the next version", async () => {
     const { app, fake } = await openEditor();
-    // A published process with nothing new in it has nothing to publish.
     expect(screen.queryByRole("button", { name: "Publish" }) === null).toBe(true);
     const check = await openStep(app, "Check the invoice");
     await app.user.clear(check.getByRole("textbox", { name: "Title" }));
@@ -588,7 +570,6 @@ describe("saving, publishing and the versions", () => {
         name: "Restore",
       }),
     );
-    // The opened version is a working copy not saved, so restoring asks first.
     const ask = within(await screen.findByRole("alertdialog", { name: "Replace your unsaved changes?" }));
     await app.user.click(ask.getByRole("button", { name: "Restore version 1" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Restore version 1" }));
@@ -600,7 +581,6 @@ describe("saving, publishing and the versions", () => {
   });
 });
 
-/** Opens the dry run and returns it. */
 async function openDryRun(app: App) {
   await openPanel(app, "Dry run");
   return within(await screen.findByRole("region", { name: "Dry run" }));
@@ -785,7 +765,6 @@ describe("what the editor never loses or overwrites", () => {
     const broken = code().replace('"Check the invoice",', '"Check the invoice"');
     await setCode(broken);
     await screen.findByText(/This is not a process yet/);
-    // The spec under the code is still the clean one: only the code is not saved.
     expect(await unavailable(app, "Save draft")).toBe(true);
 
     await openPanel(app, "Versions");
@@ -859,7 +838,6 @@ describe("what the editor never loses or overwrites", () => {
     expect(stepRow("Finance signs off") === null).toBe(true);
   });
 
-  /** Leaves for another process and changes the invoices' draft on the server meanwhile. */
   async function leaveAndChange(app: App, fake: ReturnType<typeof withProcesses>) {
     await act(() => app.runtime.router.history.push(ONBOARD));
     await screen.findByRole("heading", { level: 1, name: "Onboard a client" });
@@ -1013,7 +991,6 @@ describe("who may change a process", () => {
   });
 });
 
-/** Every view of the invoice spec is shown but takes no change, and nothing is left unsaved. */
 async function expectLocked(app: App, name = "Pay supplier invoices") {
   const check = await openStep(app, "Check the invoice");
   const title = check.getByRole("textbox", { name: "Title" });
@@ -1185,7 +1162,6 @@ describe("worker tools and parallel fan-out configuration", () => {
       },
     });
 
-    // Flow canvas styles fan_out distinctly with violet tone and concurrency subtitle.
     await app.user.click(mode("Flow"));
     const canvas = await screen.findByRole("region", { name: "Process flow" });
     const node = canvas.querySelector<HTMLElement>(
@@ -1194,7 +1170,6 @@ describe("worker tools and parallel fan-out configuration", () => {
     expect(node?.getAttribute("data-tone")).toBe("violet");
     expect(node?.textContent).toContain("Map over items · up to 6 parallel");
 
-    // Switching to orchestrate drops itemsPath; switching back to map restores a valid default.
     await app.user.click(mode("Document"));
     const editing = await openStep(app, "Parallel fan-out");
     await app.user.selectOptions(editing.getByRole("combobox", { name: "Mode" }), "orchestrate");

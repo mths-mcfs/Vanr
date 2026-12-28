@@ -1,10 +1,6 @@
-// What an item's payload says for its kind, read defensively (the payload is free JSON), and the body a
-// resolution sends: the answer, a note, the hash of the effect the person saw, and what is written with
-// it in the same transaction (a precedent, a wiki page).
 import type { ArgsOf } from "@vanr/client";
 import type { DecisionItem, DecisionKind, WikiDocKind } from "@vanr/contract";
 
-/** Every kind the queue holds, in the order the filter shows them. */
 export const DECISION_KINDS = [
   "action_approval",
   "knowledge_gap",
@@ -23,7 +19,6 @@ void _everyKind;
 export const isDecisionKind = (value: unknown): value is DecisionKind =>
   DECISION_KINDS.some((kind) => kind === value);
 
-/** The server's limits on a resolution: the form stops at them instead of being refused. */
 export const CHOICE_MAX = 200;
 export const NOTE_MAX = 2_000;
 export const PRECEDENT_MAX = 4_000;
@@ -98,10 +93,8 @@ export function readPayload(item: Pick<DecisionItem, "kind" | "payload">): KindV
   }
 }
 
-/** Still waiting on a person. */
 export const isOpen = (item: Pick<DecisionItem, "status">) => item.status === "pending";
 
-/** A process question with options and no free answer takes one of them; anything else takes text. */
 export function answerFits(view: KindView, choice: string): boolean {
   const answer = choice.trim();
   if (answer === "" || [...answer].length > CHOICE_MAX) return false;
@@ -120,7 +113,6 @@ export type PrecedentDraft = {
   scope: "sector" | "process";
 };
 
-/** `pageId: null` writes a new page; otherwise the page and the version the edit was made over. */
 export type WikiDraft = {
   pageId: string | null;
   title: string;
@@ -131,10 +123,6 @@ export type WikiDraft = {
 
 export type ResolveBody = ArgsOf<"resolveDecision">["body"];
 
-/**
- * The body of a resolution. With neither a precedent nor a page it decides once and writes nothing else.
- * Whatever is written goes in the same transaction as the decision: all of it or none.
- */
 export function resolveBody(input: {
   choice: string;
   note: string;
@@ -167,7 +155,6 @@ export function resolveBody(input: {
   return body;
 }
 
-/** What is missing before a precedent or a page can go out with the decision; null when nothing is. */
 export function captureProblem(
   precedent: PrecedentDraft | null,
   wiki: WikiDraft | null,

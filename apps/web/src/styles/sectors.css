@@ -1,14 +1,4 @@
-/*
- * The sectors area. Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this
- * file too).
- *
- * The list is one group with a row per sector: its tile, its name over what it does, and "paused" while
- * held; creating one is a group of fields at `?new=1`. A sector's page is
- * built from the shared blocks (groups of rows); the rules here only fill the gaps: a sentence in place
- * of a group, fields inside a group, and the tools at the end of a row.
- */
 @layer vanr.app {
-  /* The screen's one action, and the search once the list is long, above the first group. */
   .sectors__bar {
     display: flex;
     flex-wrap: wrap;
@@ -29,7 +19,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* A sector's row: its name over the one sentence of what it does, each on one line. */
   .sectors__row .vr-row__title {
     display: grid;
     gap: 1px;
@@ -53,12 +42,10 @@
     min-height: 4rem;
   }
 
-  /* The new sector's form: each field is a row of its group, and the other way in sits under it. */
   .sector-new__field {
     padding: var(--vr-space-4) 1.125rem;
   }
 
-  /* Inside the raised group a raised field would vanish: it takes the sheet's fill instead, still no line. */
   .sector-new__field .vr-control:not(:disabled) {
     background-color: var(--vr-bg-canvas);
     box-shadow: none;
@@ -71,7 +58,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* One sentence on the sheet in place of a group: an empty list, or one the person may not see. */
   .sector-note {
     margin: 0 4px;
     color: var(--vr-fg-muted);
@@ -92,7 +78,6 @@
     gap: var(--vr-space-4);
   }
 
-  /* Fields inside a group, lined up with its rows' text. */
   .sector-fields {
     display: flex;
     flex-direction: column;
@@ -130,7 +115,6 @@
     margin: 0;
   }
 
-  /* What a row's trailing slot holds when the person may change it: a role, a remove or revoke button. */
   .sector-row-tools {
     display: inline-flex;
     align-items: center;
@@ -160,8 +144,6 @@
   .sector-projects__empty .vr-row__title {
     color: var(--vr-fg-muted);
   }
-
-  /* ---------- narrow screens ---------- */
 
   @media (max-width: 40rem) {
     .sectors__bar {

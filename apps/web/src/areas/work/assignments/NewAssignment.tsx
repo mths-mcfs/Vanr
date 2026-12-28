@@ -1,6 +1,3 @@
-// A new assignment: its goal, an optional title, the channel it lives in, who does the work and how commands
-// on the runner are approved. The workspace's one agent takes it, so nobody picks one. It opens on its own
-// page, not started: the agent drafts a plan and the owner starts it.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AssignmentExecutor, CommandPolicy } from "@vanr/contract";
 import { Button, Callout, Dialog, DialogContent, Field, Input, Select, SelectItem, Textarea } from "@vanr/ui";
@@ -12,7 +9,6 @@ import { useOutcome } from "../issues/shared.tsx";
 import { PartError, PartLoading } from "../parts.tsx";
 import { ASSIGNMENT_TITLE_MAX, GOAL_MAX } from "./shared.tsx";
 
-// "agent" sends none, so the agent's own setting holds; the others set this assignment's.
 const POLICIES = ["agent", "when_safe", "always", "never"] as const satisfies readonly (
   | CommandPolicy
   | "agent"
@@ -24,16 +20,11 @@ export function NewAssignmentDialog({ workspaceId, onClose }: { workspaceId: str
   const describe = useErrorMessage("work");
   const outcome = useOutcome();
   const go = useGo();
-  // The server lists the agents the person may hand work to: the workspace's one agent, or none.
   const eligible = useApiQuery("listAssignmentEligibleAgents", { workspaceId });
   const agent = (eligible.data ?? []).find((each) => each.qualifies);
-  // The channels come with the agents: the form waits for both, and a failed load is retried here.
   const channels = useApiQuery("listChannels", { workspaceId });
-  // The channels list has the person's direct messages too, and an assignment never lives in one.
   const dms = useApiQuery("getDms", { workspaceId });
   const direct = new Set((dms.data ?? []).map((dm) => dm.channelId));
-  // Where the person may write, as the server takes it: any public channel (creating there joins
-  // it, and the form says so), a private one only as a member.
   const writable = (channels.data ?? []).filter(
     (channel) => !direct.has(channel.id) && (channel.visibility === "public" || channel.isMember),
   );

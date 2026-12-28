@@ -1,7 +1,3 @@
-// A base: its title, a switch between its views, what the open view shows (filter, sort, group, visible
-// properties, in drawers opened from the "more" menu), its rows in the view's shape and the row open
-// beside it (`?row=`). A change to a view shows at once and is then saved for everyone; a change to the
-// properties saves the table's schema.
 import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "@tanstack/react-router";
 import { isApiError } from "@vanr/client";
@@ -94,7 +90,6 @@ const VIEW_TYPES: readonly BaseViewType[] = [
   "chart",
   "form",
 ];
-/** A timeline has no screen yet, and shows as the grid. */
 const VIEW_ICON: Partial<Record<BaseViewType, LucideIcon>> = {
   board: SquareKanban,
   list: List,
@@ -103,7 +98,6 @@ const VIEW_ICON: Partial<Record<BaseViewType, LucideIcon>> = {
   chart: ChartColumn,
   form: ClipboardList,
 };
-/** The views that don't show the rows page by page: they ask for what they show, or for nothing. */
 const OWN_DATA: ReadonlySet<BaseViewType> = new Set(["calendar", "chart", "form"]);
 const BaseAddress = z.object({ view: z.string().min(1).optional(), row: z.string().min(1).optional() });
 type BaseAddress = z.infer<typeof BaseAddress>;
@@ -329,7 +323,6 @@ function Loaded({
     opening.current += 1;
     setEditing(next);
   }, []);
-  /** The property as it is now, when someone changed or deleted it since the dialog opened; else null. */
   const changedSince = (snapshot: BasePropDef) => {
     const current = table.defs.find((each) => each.id === snapshot.id);
     if (JSON.stringify(current) === JSON.stringify(snapshot)) return null;
@@ -728,9 +721,7 @@ function Loaded({
                       body: { csv },
                     });
                     applyImportResult(seq, targetBaseId, targetTableId, result);
-                  } catch {
-                    // Mutation error state is rendered via `failure`.
-                  }
+                  } catch {}
                 }
               }}
             />
@@ -755,9 +746,7 @@ function Loaded({
                       body: file,
                     });
                     applyImportResult(seq, targetBaseId, targetTableId, result);
-                  } catch {
-                    // Mutation error state is rendered via `failure`.
-                  }
+                  } catch {}
                 }
               }}
             />

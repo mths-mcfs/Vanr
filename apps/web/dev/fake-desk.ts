@@ -1,4 +1,3 @@
-// Desk bridges, conversations and messages for the fake server.
 import type * as T from "@vanr/contract";
 import {
   can,
@@ -41,10 +40,6 @@ export class FakeDesk {
   messages: StoredMessage[] = [];
   pageLimit = 50;
   secretsByBridge = new Map<string, StoredSecrets>();
-  /**
-   * Who is in which sector, for the drafts a bridge's sector writes: only its members and admins ask for one. The
-   * sector's members list itself stays with the tests that need it, so this never answers it for every test.
-   */
   sectorMembers: T.SectorMember[] = [];
 
   constructor(private readonly host: Host) {}

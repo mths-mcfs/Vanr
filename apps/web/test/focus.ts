@@ -1,9 +1,3 @@
-// Focus as a browser moves it, where the test DOM does not.
-
-/**
- * As a browser does and the test DOM doesn't: a control that becomes disabled while it has the focus
- * loses it to the page. Returns the function that stops it.
- */
 export function blurOnDisable(): () => void {
   const watch = new MutationObserver((changes) => {
     for (const { target } of changes) {

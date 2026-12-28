@@ -1,6 +1,3 @@
-// The decision queue, its coverage and the workspace's sectors for the area's tests, served under the web's
-// fake server. The fake server routes an operation it has no handler for to its client fake (`inner`): this
-// wraps that fetch, so `force`, `hold` and `calls` keep working for these operations too.
 import type { KnowledgeCoverage, SectorMember } from "@vanr/contract";
 import { newServer } from "../../../test/app.tsx";
 import { sector, seedItems } from "./fixtures.ts";
@@ -33,7 +30,6 @@ export function decisionsServer() {
         total: 20,
         window: query.get("window") === "30d" ? "30d" : "7d",
       } satisfies KnowledgeCoverage),
-    /** The bodies the resolve route received, in order. */
     resolved: [] as { decisionId: string; body: Record<string, unknown> }[],
     dismissed: [] as { decisionId: string; body: Record<string, unknown> }[],
   };
@@ -52,8 +48,6 @@ export function decisionsServer() {
           (query.get("kind") === null || row.kind === query.get("kind")) &&
           (query.get("sectorId") === null || row.sectorId === query.get("sectorId")),
       );
-      // A keyset cursor, as the server's: the rows after the last one a page held (in id order, as the
-      // tests that page lay their items out), so a row that leaves an earlier page moves the next one.
       const after = query.get("cursor");
       const rest = after === null ? rows : rows.filter((row) => row.id > after);
       const limit = Number(query.get("limit") ?? "50");

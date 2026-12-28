@@ -1,6 +1,3 @@
-// Making a process, at `?new=1` of the list: in a sector the person manages, either drafted by the Principal
-// Agent from plain words, the way offered first, or blank with a name. A draft is created in the sector it was
-// drafted for. Saving opens the process in the editor.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import {
   Button,
@@ -24,7 +21,6 @@ import { blankSpec } from "./spec.ts";
 
 export const NAME_MAX = 200;
 
-/** The page's one level-1 heading, for screen readers and the shell: no screen shows a title. */
 export function PageTitle({ children }: { children: string }) {
   return <h1 className="vr-visually-hidden">{children}</h1>;
 }
@@ -35,7 +31,6 @@ export function NewProcess({
   onCancel,
 }: {
   workspaceId: string;
-  /** The sector picked first, when the person may make processes in it. */
   preset: string | undefined;
   onCancel: () => void;
 }) {

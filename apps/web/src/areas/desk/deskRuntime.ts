@@ -1,9 +1,5 @@
-// The desk-runtime settings of a bridge as the dialog edits them, and the patch they save. The limits mirror the
-// server's `deskConfigBody` and `deskPersonaBody` (apps/server/src/integrations/desk-compiler.ts): the server
-// still checks every one of them.
 import type * as T from "@vanr/contract";
 
-/** The tools a desk model may reach (`DESK_TOOL_NAMES` of @vanr/desk-runtime): customer service only. */
 export const DESK_TOOLS = [
   "catalog_search",
   "calendar_check",
@@ -12,7 +8,6 @@ export const DESK_TOOLS = [
   "trigger_sector_process",
 ] as const;
 export type DeskTool = (typeof DESK_TOOLS)[number];
-/** The runtime always offers a handoff to a person, whatever the list says. */
 export const ALWAYS_ON_TOOL: DeskTool = "handoff_human";
 
 export const DEFAULT_DEBOUNCE_MS = 1_500;
@@ -30,7 +25,6 @@ export const PERSONA_TONE_MAX = 200;
 /** A column the runtime may never be granted: it reads other Bases. */
 export const isDerivedColumn = (d: Pick<T.BasePropDef, "type">) =>
   d.type === "relation" || d.type === "formula" || d.type === "rollup";
-/** A column `catalog_search` can match a query against. */
 export const isSearchableColumn = (d: Pick<T.BasePropDef, "type">) => d.type === "text" || d.type === "url";
 
 export interface DeskRuntimeForm {
@@ -39,10 +33,8 @@ export interface DeskRuntimeForm {
   persona: { name: string; signature: string; tone: string };
   bases: T.DeskBaseGrant[];
   calendarIds: string[];
-  /** null: the server's default. */
   debounceMs: number | null;
   tools: DeskTool[];
-  /** The bridge's own reply model; null: the sector's fast model, then its model. */
   model: string | null;
 }
 
@@ -117,7 +109,6 @@ export function problemsOf(f: DeskRuntimeForm): FormProblem[] {
 
 export const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-/** Only the binding fields that changed: the server re-checks every grant of a `deskConfig` it receives. */
 export function patchOf(b: T.DeskBridge, f: DeskRuntimeForm): T.UpdateDeskBridgeInput {
   const before = formOf(b);
   const body: T.UpdateDeskBridgeInput = {};
@@ -129,10 +120,6 @@ export function patchOf(b: T.DeskBridge, f: DeskRuntimeForm): T.UpdateDeskBridge
   return body;
 }
 
-/**
- * A list as this admin changed it, moved onto a newer one: what they added since `base` is added to `live`, and
- * what they removed is removed from it. Everything else is `live`'s, so an item someone else removed stays removed.
- */
 export function rebaseSet<X>(base: readonly X[], mine: readonly X[], live: readonly X[]): X[] {
   const removed = base.filter((x) => !mine.includes(x));
   const added = mine.filter((x) => !base.includes(x) && !live.includes(x));
@@ -217,22 +204,12 @@ export function rebaseFormWithConflicts(
   };
 }
 
-/**
- * The form moved onto a newer read of the bridge (another admin saved meanwhile): what this admin changed since
- * `opened` stays, everything else takes the newer value. Grants and tools merge item by item, so a grant or tool
- * someone else removed stays removed even when this admin added another one beside it.
- */
 export function rebaseForm(opened: T.DeskBridge, live: T.DeskBridge, f: DeskRuntimeForm): DeskRuntimeForm {
   return rebaseFormWithConflicts(opened, live, f).form;
 }
 
-/**
- * Where a Base grant stands against the Base as it is now. The server refuses a `deskConfig` whose grant names a
- * view or column the Base no longer has (or one now derived), or has no searchable column.
- */
 export type BaseGrantStatus = "loading" | "failed" | "incomplete" | "stale" | "needs_text" | "ok";
 
-/** The granted ids the Base no longer offers: views gone, and columns gone or now derived. */
 export function staleOf(grant: T.DeskBaseGrant, base: T.Base | undefined) {
   if (!base) return { viewIds: [], columns: [] };
   const table = base.tables.find((tb) => tb.id === base.tableId);
@@ -271,6 +248,5 @@ const snippet = (body: string) => {
   return flat.length > SNIPPET_LEN ? `${flat.slice(0, SNIPPET_LEN).trimEnd()}…` : flat;
 };
 
-/** The compiled FAQ's pages as the preview lists them: each page's title and the start of its own body. */
 export const faqEntries = (pages: readonly T.DeskFaqPage[]): FaqEntry[] =>
   pages.map((p) => ({ id: p.id, title: p.title, snippet: snippet(p.body) }));

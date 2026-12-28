@@ -1,6 +1,3 @@
-// The agent's browser, live. Whoever may use the runner watches it at one frame a second; whoever took
-// control drives it at fifteen: mouse, touch, keys with Ctrl or Cmd, drag and paste go to the agent's
-// browser, and a native dialog the page opens (alert, confirm, prompt, leave warning) is theirs to answer.
 import type { AnyRealtimeEvent, BrowserEventName } from "@vanr/client";
 import { useRealtime } from "@vanr/client/react";
 import { Button, Input } from "@vanr/ui";
@@ -35,9 +32,7 @@ const LIVE_EVENTS: BrowserEventName[] = [
   "live_view.ended",
   "live_view.unavailable",
 ];
-/** Mouse and touch moving: at most one event this often, so the queue doesn't fill. */
 const MOVE_MS = 50;
-/** After a touch, the watcher's browser makes up mouse events: those don't go. */
 const TOUCH_MOUSE_MS = 800;
 
 export function LiveBrowser({
@@ -57,7 +52,6 @@ export function LiveBrowser({
   const [address, setAddress] = useState<string | null>(null);
   const img = useRef<HTMLImageElement>(null);
   const screenRef = useRef<HTMLDivElement>(null);
-  /** The mouse buttons pressed on the screen and not yet let go. */
   const held = useRef(new Set<number>());
   const lastMove = useRef(0);
   const lastTouch = useRef(0);
@@ -315,10 +309,6 @@ export function LiveBrowser({
   );
 }
 
-/**
- * The page's native dialog over the screen. Whoever drives answers it (the runner passes it to Chrome);
- * whoever only watches sees what the page asked and that the answer is the driver's.
- */
 function DialogPanel({
   dialog,
   inControl,

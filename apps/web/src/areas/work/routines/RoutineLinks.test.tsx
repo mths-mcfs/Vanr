@@ -1,6 +1,3 @@
-// A routine linked to the rest of the workspace: one that starts a sector's process with an input mapped from
-// what fired it, and one that waits for a domain event (a Base's row, a process run). The fake server doesn't
-// know processes or sectors, so those reads are answered here.
 import { describe, expect, test } from "bun:test";
 
 process.env.TZ = "UTC";
@@ -15,7 +12,6 @@ const ROUTINES = "/workspace/workspace_birchwood/routines";
 type App = Awaited<ReturnType<typeof renderApp>>;
 const routine = (name: string) => within(screen.getByRole("region", { name }));
 
-/** Opens a routine's own view: from the list, or back from one of its sub-views (the link back bears its name). */
 async function openRoutine(app: App, name: string) {
   if (screen.queryByRole("region", { name }) === null)
     await app.user.click(await screen.findByRole("link", { name }));
@@ -57,7 +53,6 @@ const PROCESSES = [
   process_("prc_old", "Old intake", "sec_ops", "archived"),
 ];
 
-/** Answers the processes, sectors and sectors' members reads the fake server doesn't know. */
 function withProcesses(server: FakeServer, members: SectorMember[] = []) {
   const original = server.fetch.bind(server);
   server.fetch = (jar) => {
@@ -102,7 +97,6 @@ describe("a routine that starts a process", () => {
     const form = await openEditor(app, "Morning digest");
     await app.user.click(form.getByRole("combobox", { name: "Where it answers" }));
     await app.user.click(await screen.findByRole("option", { name: "Process" }));
-    // An archived process isn't offered; the others say whose they are and whether they run.
     await chooseOption(
       app,
       await form.findByRole("combobox", { name: "Process" }),
@@ -110,7 +104,6 @@ describe("a routine that starts a process", () => {
     );
     expect(screen.queryByRole("option", { name: /Old intake/ }) === null).toBe(true);
     expect(form.getByText(/publishing moves the routine to it/)).toBeDefined();
-    // Asking first has nothing to hold in a process: it is off.
     await app.user.click(form.getByText("Limits"));
     expect(
       form.getByRole("checkbox", { name: "Ask me before it writes anything" }).hasAttribute("disabled"),
@@ -124,7 +117,6 @@ describe("a routine that starts a process", () => {
     await app.user.clear(field);
     await app.user.type(field, "rowId");
     const path = form.getByRole("textbox", { name: "Read from" });
-    // The example is the path a Base's row event really carries its row in.
     expect(path.getAttribute("placeholder")).toBe("event.subjectId");
     expect(form.getByText(/like event\.subjectId/)).toBeDefined();
     await app.user.type(path, "event.subjectId");
@@ -150,13 +142,10 @@ describe("a routine that starts a process", () => {
     await app.user.click(form.getByRole("combobox", { name: "Where it answers" }));
     await app.user.click(await screen.findByRole("option", { name: "Process" }));
     const process = await form.findByRole("combobox", { name: "Process" });
-    // Another sector's process: the server checks a draft against the routine's sector, so only publishing can.
     await chooseOption(app, process, "Onboarding · Operations · Running");
     expect(form.getByText(/a draft can't/)).toBeDefined();
     expect(form.getByRole("button", { name: "Save draft" }).hasAttribute("disabled")).toBe(true);
-    // The routine's own sector's process saves as a draft, with no sector in it.
     await chooseOption(app, process, "Refunds · Sales · Paused");
-    // A paused process skips the routine's fires: they aren't kept for later.
     expect(
       form.getByText(/each fire of the routine is skipped while it is, not kept for later/),
     ).toBeDefined();
@@ -180,7 +169,6 @@ describe("a routine that starts a process", () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
     const opened = await openRoutine(app, "Morning digest");
     expect(await opened.findByText(/Starts the process Onboarding\.$/)).toBeDefined();
-    // The process's name is in the sentence under the routine's name; its steps say the rest.
     const linked = within(opened.getByRole("group", { name: "Steps" }));
     expect(await linked.findByText("Operations")).toBeDefined();
     expect(linked.queryByText("Onboarding") === null).toBe(true);
@@ -189,7 +177,6 @@ describe("a routine that starts a process", () => {
 
     const form = await openEditor(app, "Morning digest");
     expect((form.getByRole("textbox", { name: "Input field" }) as HTMLInputElement).value).toBe("rowId");
-    // Same sector as the routine: nothing says it moves, and publishing doesn't send one.
     expect(form.queryByText(/publishing moves the routine to it/) === null).toBe(true);
     await app.user.type(form.getByRole("textbox", { name: "Name" }), "!");
     await app.user.click(form.getByRole("button", { name: "Publish" }));
@@ -239,8 +226,6 @@ describe("a kept draft and the routine's sector", () => {
     const first = server.work.versions.find((each) => each.routineId === "rtn_digest");
     const content = first?.content;
     if (first === undefined || content == null) throw new Error("no first version in the seed");
-    // Version 1 started Onboarding (Operations); a draft over it only renamed the routine. Someone then
-    // published version 2, which starts Refunds and moved the routine to Sales.
     first.content = { ...content, target: processTarget("prc_onboard") };
     digest.draft = {
       ...digest,
@@ -265,7 +250,6 @@ describe("a kept draft and the routine's sector", () => {
       expect((form.getByRole("button", { name: "Keep my draft" }) as HTMLButtonElement).disabled).toBe(false),
     );
     await app.user.click(form.getByRole("button", { name: "Keep my draft" }));
-    // The target the draft didn't change becomes Refunds again: nothing moves, and a draft may be saved.
     await waitFor(() =>
       expect((form.getByRole("button", { name: "Save draft" }) as HTMLButtonElement).disabled).toBe(false),
     );
@@ -288,13 +272,11 @@ describe("a routine that waits for a domain event", () => {
       await screen.findByRole("option", { name: "When something changes in the workspace" }),
     );
     await chooseOption(app, second.getByRole("combobox", { name: "What changes" }), "a process run fails");
-    // A run's event carries no labels or text: only who did it can filter it.
     expect(second.getByRole("combobox", { name: "Only when done by" })).toBeDefined();
     expect(second.queryByRole("textbox", { name: "Only when the title or text matches" }) === null).toBe(
       true,
     );
     expect(second.queryByRole("textbox", { name: "Only with one of the labels" }) === null).toBe(true);
-    // Nor does a challenged premise have anyone behind it.
     await chooseOption(
       app,
       second.getByRole("combobox", { name: "What changes" }),
@@ -320,7 +302,6 @@ describe("a routine that waits for a domain event", () => {
     expect(form.getByRole("button", { name: "Publish" }).hasAttribute("disabled")).toBe(true);
     await app.user.clear(type);
     await app.user.type(type, "invoice.paid");
-    // An event typed in may carry any of them.
     await app.user.type(
       third.getByRole("textbox", { name: "Only when the title or text matches" }),
       "refund",
@@ -355,13 +336,11 @@ describe("a routine that waits for a domain event", () => {
       second.getByRole("combobox", { name: "What changes" }),
       "Another event, by its name",
     );
-    // A text filter written while the name is still unknown…
     await app.user.type(
       second.getByRole("textbox", { name: "Only when the title or text matches" }),
       "refund",
     );
     await app.user.type(second.getByRole("textbox", { name: "Event name" }), " process.run_failed ");
-    // …goes once the name is a run's event, whose payload carries no text: it would never let the routine run.
     expect(second.queryByRole("textbox", { name: "Only when the title or text matches" }) === null).toBe(
       true,
     );
@@ -419,7 +398,6 @@ describe("a routine that waits for a domain event", () => {
     digest.trigger = trigger;
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
     const opened = await openRoutine(app, "Morning digest");
-    // A filtered trigger doesn't fit the sentence under the name: it says where it answers, the trigger is a row.
     expect(opened.getByText("In a direct conversation with the agent.")).toBeDefined();
     const linked = within(opened.getByRole("group", { name: "Schedule and trigger" }));
     expect(linked.getByText("Workspace event")).toBeDefined();
@@ -482,7 +460,6 @@ describe("the routine's graph", () => {
     const target = nodes.find((node) => node.id.startsWith("target:"));
     expect(target?.data.title).toBe("Starts the process Onboarding");
     expect(target?.data.details).toEqual(labels.processDetails);
-    // The server launches the process from the fire: no agent or instruction between them.
     expect(nodes.some((node) => node.id.startsWith("agent:"))).toBe(false);
     expect(edges.map((edge) => edge.id)).toEqual([`edge:trigger:0->target:${routine.id}`]);
   });

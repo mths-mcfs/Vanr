@@ -1,11 +1,3 @@
-// How the page stands as the workspace's knowledge: whose it is (the whole workspace or one sector), what kind
-// of page it is (a document, a policy Business CI checks actions against, an FAQ for customer channels) and its
-// status. A draft or an archived page becomes official only through the promotion's check (Promotion.tsx),
-// which only who governs the page's official pages runs: an admin, or the lead of the page's sector. Scope,
-// kind, archiving and going back to draft are fields of the page, written like its other properties, by the
-// server's rules: a draft's fields are its writers', anything else (archiving, an official or archived page) the
-// governor's, and a page goes into or out of a sector only by someone in it. Archiving, and any change to an
-// official page, is confirmed first: Business CI and the customer FAQ read official pages.
 import { useQueries } from "@tanstack/react-query";
 import { queryKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import {
@@ -23,7 +15,6 @@ import { useMessages } from "../../../i18n/react.tsx";
 import type { MetaWrite } from "./Props.tsx";
 
 export const DOC_KINDS = ["doc", "policy", "faq_external"] as const satisfies readonly WikiDocKind[];
-/** The scope select's "whole workspace" value: never a sector id. */
 const GLOBAL = "global";
 
 export const docKindOf = (page: Pick<WikiPage, "docKind">): WikiDocKind => page.docKind ?? "doc";
@@ -35,17 +26,12 @@ export const hasActiveOfficial = (page: Pick<WikiPage, "docStatus" | "officialVe
 export const isInReview = (page: Pick<WikiPage, "docStatus" | "officialVersion">): boolean =>
   docStatusOf(page) === "draft" && officialVersionOf(page) !== null;
 
-/**
- * Whether a write leaves the server keeping only the page's published text: archiving it, or changing the kind or
- * scope of a governed page (official, in review over official, or archived). Such a write waits until the shared
- * draft is published or discarded.
- */
+/** True for writes where the server keeps only published text, requiring draft publish/discard first. */
 export const waitsForDraft = (page: Pick<WikiPage, "docStatus" | "officialVersion">, write: MetaWrite) =>
   write.docStatus === "archived" ||
   ((hasActiveOfficial(page) || docStatusOf(page) === "archived") &&
     (write.docKind !== undefined || write.sectorId !== undefined));
 
-/** A change waiting for its confirmation, and where the page stood when it was asked. */
 type Confirming = {
   write: MetaWrite;
   version: number;
@@ -55,10 +41,7 @@ type Confirming = {
   sectorId: string | null;
 };
 
-/**
- * Whether this person governs the page's official status, as the server decides it: an admin always; for a
- * sector's page, its lead too. Read from the sector's members only when that can change the answer.
- */
+/** Admins always govern; sector leads govern pages in their sector. */
 export function useGoverns(
   workspaceId: string,
   sectorId: string | null,
@@ -75,10 +58,7 @@ export function useGoverns(
   return members.data?.some((member) => member.userId === userId && member.role === "lead") === true;
 }
 
-/**
- * This person's role in each of the sectors, read from each sector's members (the server lists them only to
- * who is in it): a sector missing from the map is one they aren't in. Undefined until every read is done.
- */
+/** Current user's sector roles; undefined until all sector queries settle. */
 export function useSectorRoles(
   workspaceId: string,
   sectorIds: readonly string[],
@@ -124,20 +104,13 @@ export function GovernanceBar({
   page: WikiPage;
   role: Role;
   userId: string | undefined;
-  /** The page's fields may be changed by this person now. */
   editable: boolean;
-  /** This person may make the page official (and change an official or archived page). */
   governs: boolean;
-  /**
-   * The shared draft has changes not published yet. A status change writes a version over it, and once a policy
-   * isn't a draft the server keeps only the published text: so it waits until the draft is published or discarded.
-   */
+  /** Status changes wait until the shared draft is published or discarded. */
   unpublished: boolean;
   busy: boolean;
-  /** Writes the change over `parentVersion`, the version this person decided on. */
   onMeta: (write: MetaWrite, parentVersion: number) => Promise<unknown>;
   onPromote: () => void;
-  /** Opens the page's history directly on the pinned official version `vM`. */
   onOpenOfficialVersion?: (version: number) => void;
 }) {
   const t = useMessages("wiki");
@@ -163,8 +136,7 @@ export function GovernanceBar({
     userId,
     fieldsEditable && !admin,
   );
-  // Where this person may put the page: a sector they are in (leaving the current one takes being in it too),
-  // and for a governed page, one they govern as well.
+  // Target sector must be one the user belongs to (and governs, for governed pages).
   const mayPut = (id: string | null) =>
     admin || (id === null ? !governed : !governed ? roles?.has(id) === true : roles?.get(id) === "lead");
   const scopeEditable = fieldsEditable && (sectorId === null || mayPut(sectorId));
@@ -176,8 +148,7 @@ export function GovernanceBar({
   ];
   const sectorName = (id: string) => listed.find((sector) => sector.id === id)?.name;
   const official = status === "official";
-  // The page changed while its confirmation was open (someone else's write): what was asked is no longer what
-  // the page is, so it is never sent, and the person looks at the page again.
+  // Block submission if the page changed while the confirmation dialog was open.
   const outdated =
     confirming !== null &&
     (confirming.version !== page.version ||
@@ -187,10 +158,6 @@ export function GovernanceBar({
       confirming.sectorId !== sectorId);
   // Kind and scope of a governed page wait for the shared draft, as archiving and promoting do.
   const held = unpublished && governed;
-  /**
-   * Archiving, and any change to a page with an active official version or to an archived page's fields, is
-   * confirmed first; the rest is written at once. Either way over the version on screen when it was decided.
-   */
   const write = (change: MetaWrite) => {
     const asked =
       activeOfficial || change.docStatus === "archived" || (status === "archived" && !change.docStatus);

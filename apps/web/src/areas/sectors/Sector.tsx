@@ -1,8 +1,3 @@
-// One sector's page. The main view is a column of groups: the sector itself (its kill switch, this month's
-// budget, its people), its processes, its knowledge, then the rows that open what it may use and its
-// settings. Budget, people, access and settings open as sub-views, each at its own address (`?view=`), so
-// the browser's back returns to the sector. Decisions live in the Decisions place: a process that waits on
-// a person links there.
 import { useApiQuery } from "@vanr/client/react";
 import type { Sector } from "@vanr/contract";
 import { Group, IdentityRow, Screen } from "@vanr/ui";
@@ -80,7 +75,6 @@ function SectorView({ workspaceId, sectorId }: { workspaceId: string; sectorId: 
   );
 }
 
-/** Whether the person may open a sub-view; an address they may not open shows the sector instead. */
 function opens(view: SectorSubView, sector: Sector, access: SectorAccess): boolean {
   switch (view) {
     case "budget":
@@ -92,7 +86,6 @@ function opens(view: SectorSubView, sector: Sector, access: SectorAccess): boole
   }
 }
 
-/** A sub-view's first row: the sector, a link back to its page. */
 function SectorHeader({ workspaceId, sector }: SectorTabProps) {
   return (
     <IdentityRow

@@ -9,13 +9,11 @@ import { chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
 const CALENDAR = "/workspace/workspace_birchwood/calendar";
 const day = (name: RegExp) => screen.getByRole("region", { name });
 
-/** The views are one menu button that names the open one. */
 async function chooseView(app: Awaited<ReturnType<typeof renderApp>>, view: string) {
   await app.user.click(screen.getByRole("button", { name: /^View: / }));
   await app.user.click(await screen.findByRole("menuitemradio", { name: view }));
 }
 
-/** Connecting calendars is a sub-view, opened from the screen's "more" menu. */
 async function openConnect(app: Awaited<ReturnType<typeof renderApp>>) {
   await screen.findByRole("region", { name: /^Thursday/ });
   await app.user.click(screen.getByRole("button", { name: "More" }));
@@ -26,7 +24,6 @@ async function openConnect(app: Awaited<ReturnType<typeof renderApp>>) {
 describe("the week", () => {
   test("each day holds its events, due issues and routine runs; proposals wait above", async () => {
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana" });
-    // The page's name is for assistive tech only; the range shows beside previous, today and next.
     await screen.findByRole("heading", { level: 1, name: "Calendar" });
     expect(screen.getByText("Nov 9 – Nov 15, 2026")).toBeDefined();
     expect(within(day(/^Thursday/)).getByRole("button", { name: /Print run review/ })).toBeDefined();
@@ -35,7 +32,6 @@ describe("the week", () => {
     ).toBeDefined();
     expect(within(day(/^Sunday/)).getByRole("button", { name: /Routine: Morning digest/ })).toBeDefined();
     expect(day(/^Saturday/).getAttribute("aria-current")).toBe("date");
-    // Each proposal is one row: what and when, with its action; opened, it gives the reason and a dismiss.
     const proposal = within(
       within(screen.getByRole("group", { name: "Proposed times" })).getByRole("article", {
         name: "Paper supplier call",
@@ -206,7 +202,6 @@ describe("the week", () => {
   });
   test("a weekly series reads its weekday where the rule lives, not in UTC", async () => {
     const server = newServer();
-    // Monday 23:30 in São Paulo is Tuesday 02:30 in UTC, where the page reads it.
     server.work.events.push(
       server.work.event("workspace_birchwood", {
         id: "evt_late",
@@ -245,8 +240,6 @@ describe("views and moving things", () => {
     expect(sunday.queryByRole("heading", { name: "Agents" }) === null).toBe(true);
     expect(within(day(/^Thursday/)).getByRole("button", { name: /Print run review/ })).toBeDefined();
     expect(screen.queryByRole("group", { name: "Show" }) === null).toBe(true);
-    // The views are one switch.
-    // The views are one menu that shows the open one.
     await app.user.click(screen.getByRole("button", { name: "View: Week" }));
     const views = within(await screen.findByRole("menu"));
     expect(views.getAllByRole("menuitemradio").map((item) => item.textContent)).toEqual([
@@ -590,8 +583,6 @@ describe("connecting calendars", () => {
     const address = (await dialog.findByRole("textbox", { name: "Calendar address" })) as HTMLInputElement;
     expect(address.value.startsWith("https://vanr.test/api/v1/calendar-feeds/")).toBe(true);
     expect(dialog.getByRole("button", { name: "Replace address" })).toBeDefined();
-    // One address per person: the screen says a new one turns the old one off. Outside calendars say teammates'
-    // scheduling avoids their busy times.
     expect(dialog.getByText(/making a new one turns off the old one\./)).toBeDefined();
     expect(
       dialog.getByText(/find a time with you, it avoids these times without showing them\./),
@@ -686,8 +677,6 @@ describe("connecting calendars", () => {
     await app.user.type(passField, secret);
 
     await app.user.click(dialog.getByRole("button", { name: "Add calendar" }));
-    // Password input is cleared immediately before the delayed network request settles,
-    // and the mutation cache does not retain the plaintext password even while pending.
     expect(passField.value).toBe("");
     expect(JSON.stringify(app.runtime.queryClient.getMutationCache().getAll())).not.toContain(secret);
 
@@ -735,7 +724,6 @@ describe("connecting calendars", () => {
     expect(caldavRadio.disabled).toBe(true);
     expect(addButton.getAttribute("aria-busy")).toBe("true");
 
-    // Clicking the iCal radio and trying to re-submit while held must neither switch kind nor fire a second call.
     await app.user.click(icsRadio);
     expect(caldavRadio.getAttribute("aria-checked")).toBe("true");
     expect(dialog.getByRole("textbox", { name: "Username" })).toBeDefined();
@@ -749,7 +737,6 @@ describe("connecting calendars", () => {
     expect(server.calls.filter((each) => each.method === "addOutsideCalendar").length).toBe(1);
     expect(icsRadio.disabled).toBe(false);
 
-    // Once settled, switching to iCal and submitting a new calendar works cleanly without leaking the prior secret.
     await app.user.click(icsRadio);
     expect(dialog.getByRole("textbox", { name: "iCal address" })).toBeDefined();
     await app.user.type(dialog.getByRole("textbox", { name: "Name" }), "Holidays");
@@ -782,7 +769,6 @@ describe("connecting calendars", () => {
     await screen.findByRole("region", { name: /^Thursday/ });
     const dialog = await openConnect(app);
     expect(await dialog.findByText("Connected as ana@birchwood.example")).toBeDefined();
-    // What goes to Google, and that disconnecting takes it off.
     expect(dialog.getByText(/including workspace events other people made/)).toBeDefined();
     expect(dialog.getByText(/Disconnecting asks Google to remove those copies/)).toBeDefined();
     expect(dialog.getByText(/Checks for changes every 15 minutes\./)).toBeDefined();
@@ -866,7 +852,6 @@ describe("connecting calendars", () => {
     const saved = app.server.work.events.find((event) => event.title === "Stand-up");
     expect(saved?.rule?.interval).toBe(2);
     expect(saved?.rule?.weekdays).toEqual(["MO"]);
-    // On the calendar too: this Monday, not the next, then the one after.
     expect(await within(day(/^Monday/)).findByRole("button", { name: /Stand-up/ })).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Next week" }));
     await screen.findByRole("region", { name: "Monday, November 16" });
@@ -924,7 +909,6 @@ describe("connecting calendars", () => {
       await app.user.click(await screen.findByRole("button", { name: /^Add an event on Monday/ }));
       const dialog = within(await screen.findByRole("dialog", { name: "New event" }));
       await app.user.type(dialog.getByRole("textbox", { name: "Title" }), "Night shift");
-      // Sunday 2027-03-14 jumps from 02:00 to 03:00 in New York.
       fireEvent.change(dialog.getByLabelText("Starts"), { target: { value: "2027-03-14T10:00" } });
       fireEvent.change(dialog.getByLabelText("Ends"), { target: { value: "2027-03-14T11:00" } });
       await chooseOption(app, dialog.getByRole("combobox", { name: "Repeats" }), "In my own words");
@@ -969,7 +953,6 @@ describe("connecting calendars", () => {
       }),
     );
     const form = within(await screen.findByRole("dialog", { name: "Edit event" }));
-    // Meanwhile someone makes it repeat every day.
     const seen = app.server.work.events.find((event) => event.id === "evt_review");
     if (seen !== undefined) seen.rule = { freq: "daily", timezone: "UTC" };
     await app.user.type(form.getByRole("textbox", { name: "Title" }), " (final)");
@@ -1020,7 +1003,6 @@ describe("connecting calendars", () => {
     await app.user.click(open.getByRole("button", { name: "Edit event" }));
     const form = within(await screen.findByRole("dialog", { name: "Edit event" }));
     expect(form.queryByRole("combobox", { name: "Repeats" }) === null).toBe(true);
-    // Only this one: Tuesday's takes the new title, Monday's keeps its own.
     const title = form.getByRole("textbox", { name: "Title" });
     await app.user.clear(title);
     await app.user.type(title, "Desk check (moved)");
@@ -1032,7 +1014,6 @@ describe("connecting calendars", () => {
     expect(within(day(/^Monday/)).getByRole("button", { name: /Desk check/ }).textContent).not.toContain(
       "moved",
     );
-    // And Tuesday holds only the one that left the series.
     expect(within(day(/^Tuesday/)).getAllByRole("button", { name: /Desk check/ })).toHaveLength(1);
 
     await app.user.click(await within(day(/^Wednesday/)).findByRole("button", { name: /Desk check/ }));
@@ -1048,7 +1029,6 @@ describe("connecting calendars", () => {
     expect(await screen.findByText("“Desk check” saved")).toBeDefined();
     const saved = app.server.work.events.find((event) => event.title === "Desk check");
     expect(saved?.rule?.weekdays).toEqual(["MO", "TU", "WE", "TH", "FR"]);
-    // The time wasn't touched: the series stays where it started.
     expect(saved?.start).toBe("2026-11-09T10:00:00.000Z");
   });
 });
@@ -1166,17 +1146,14 @@ describe("multi-day due item spans", () => {
     const first = server.work.issues.find((issue) => issue.number === 1);
     const second = server.work.issues.find((issue) => issue.number === 2);
     if (first === undefined || second === undefined) throw new Error("Expected seeded issues");
-    // Inside the week Nov 9..Nov 15: Tue Nov 10 -> Thu Nov 12.
     first.startDate = "2026-11-10";
     first.dueDate = "2026-11-12";
-    // Clipped on the left edge: Fri Nov 6 -> Tue Nov 10.
     second.startDate = "2026-11-06";
     second.dueDate = "2026-11-10";
 
     const app = await renderApp({ path: CALENDAR, signedInAs: "usr_ana", server });
     await screen.findByRole("region", { name: /^Thursday/ });
 
-    // Clipped left span shows Ongoing on Monday and Due on Tuesday (keeping its agent attribution).
     expect(
       within(day(/^Monday/)).getByRole("link", {
         name: "Ongoing: #2 Draft the release notes, with Scout",
@@ -1189,7 +1166,6 @@ describe("multi-day due item spans", () => {
     ).toBeDefined();
     expect(within(day(/^Wednesday/)).queryByRole("link", { name: /#2 Draft the release notes/ })).toBeNull();
 
-    // Multi-day span shows Starts on Tuesday, Ongoing on Wednesday, Due on Thursday.
     expect(
       within(day(/^Tuesday/)).getByRole("link", { name: "Starts: #1 Reprint the spring catalogue" }),
     ).toBeDefined();
@@ -1203,7 +1179,6 @@ describe("multi-day due item spans", () => {
       within(day(/^Friday/)).queryByRole("link", { name: /#1 Reprint the spring catalogue/ }),
     ).toBeNull();
 
-    // Switching to Month view keeps the span distributed across the visible month cells.
     await chooseView(app, "Month");
     expect(
       await within(screen.getByRole("region", { name: "Tuesday, November 10" })).findByRole("link", {

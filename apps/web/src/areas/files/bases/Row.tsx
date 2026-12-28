@@ -1,8 +1,3 @@
-// One row: an identity (its title, which edits in place, and the base it belongs to), its properties as
-// key-value rows that edit in place, its page of text, and who made and changed it. The side panel over
-// the base and the full page share this editor; on the full page the base's name leads back to it.
-// The title saves on leaving it or on Enter; the text saves when asked, and only once it changed.
-// Unsaved title or text is flushed before opening as a page, and guarded on every other exit.
 import { useQueryClient } from "@tanstack/react-query";
 import { type ShouldBlockFn, useBlocker } from "@tanstack/react-router";
 import { isApiError } from "@vanr/client";
@@ -113,16 +108,11 @@ function RowEditor({
   rowId: string;
   onDeleted: () => void;
   full: boolean;
-  /** The identity's sentence: the base the row belongs to. */
   lead: ReactNode;
-  /** The identity's trailing: the way to the full page, in the panel. */
   aside?: ReactNode;
-  /** Whether the person is confirming the row's deletion, asked from outside on the full page. */
   confirming: boolean;
   setConfirming: (confirming: boolean) => void;
-  /** Tells RowPanel when a nested confirmation or flush is active so the Drawer stays open underneath. */
   onGuardChange?: (active: boolean) => void;
-  /** Renders the drawer header with flush-before-navigation wired to the editor's draft state. */
   renderHeader?: (controls: { openingFullPage: boolean; onOpenFullPage: () => void }) => ReactNode;
 }) {
   const t = useMessages("files");
@@ -635,7 +625,6 @@ function RowEditor({
   );
 }
 
-/** The row in a side panel over the base. */
 export function RowPanel({
   workspaceId,
   base,
@@ -724,7 +713,6 @@ export function RowPanel({
   );
 }
 
-/** The row on a page of its own; the base's name leads back to it. */
 export function RowScreen() {
   const t = useMessages("files");
   const { workspaceId, baseId, rowId } = useRouteParams("baseRow");

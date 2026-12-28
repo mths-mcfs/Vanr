@@ -1,4 +1,3 @@
-// The chat area in Portuguese: the sidebar's groups and counts, the composer, and an agent at work.
 import { describe, expect, test } from "bun:test";
 import { act, screen, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../test/app.tsx";
@@ -26,7 +25,6 @@ describe("conversa em português", () => {
     });
     const sidebar = await screen.findByRole("complementary");
     expect(await within(sidebar).findByRole("button", { name: /em canais/ })).toBeDefined();
-    // Os agentes não têm grupo aqui: o Agente Principal tem um lugar próprio.
     expect(within(sidebar).queryByRole("button", { name: /com agentes/ }) === null).toBe(true);
     expect(within(sidebar).getByText("3 mensagens não lidas")).toBeDefined();
 

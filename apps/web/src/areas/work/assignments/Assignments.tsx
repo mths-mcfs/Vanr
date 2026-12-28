@@ -1,7 +1,3 @@
-// The assignments the person can see, as groups of rows by state: the running ones, the ones waiting on the
-// person, and the closed ones folded away until asked for. A row says what was asked, where it lives (its
-// sector, or its channel) and its state. The search waits for the typing to pause and runs on the server.
-// A new assignment opens on its page.
 import { useApiQuery } from "@vanr/client/react";
 import type { Assignment } from "@vanr/contract";
 import { Button, Group, Input, Row, Screen } from "@vanr/ui";
@@ -39,7 +35,6 @@ function AssignmentsView({ workspaceId }: { workspaceId: string }) {
   const [creating, setCreating] = useState(false);
   const [showClosed, setShowClosed] = useState(false);
   useDocumentTitle(shell("route.assignments"));
-  // Each group is the server's own answer for its state; a new search keeps the rows shown until it answers.
   const open = useApiQuery(
     "listAssignments",
     { workspaceId, query: { status: "open", ...(q !== "" && { q }) } },
@@ -53,11 +48,9 @@ function AssignmentsView({ workspaceId }: { workspaceId: string }) {
   const closed = useApiQuery(
     "listAssignments",
     { workspaceId, query: { status: "closed", ...(q !== "" && { q }) } },
-    // A search looks in the closed ones too, folded or not.
     { placeholderData: (previous) => previous, enabled: showClosed || q !== "" },
   );
 
-  // The page keeps its one level-1 heading in every state, out of sight: the rows say the rest.
   const heading = <h1 className="vr-visually-hidden">{shell("route.assignments")}</h1>;
   const failed = [open, waiting].find((list) => list.isError && list.data === undefined);
   if (failed !== undefined) {
@@ -89,7 +82,6 @@ function AssignmentsView({ workspaceId }: { workspaceId: string }) {
   const running = open.data.assignments.filter((assignment) => !waitingIds.has(assignment.id));
   const closedOpen = showClosed || q !== "";
   const closedMatches = closed.data?.assignments ?? [];
-  // The count of closed ones is of all of them, whatever the search: it says whether there is any to wait for.
   const closedSearched = closed.data !== undefined || counts.closed === 0;
   const nothingMatches =
     q !== "" && running.length === 0 && waitingIds.size === 0 && closedSearched && closedMatches.length === 0;
@@ -173,7 +165,6 @@ function AssignmentsView({ workspaceId }: { workspaceId: string }) {
   );
 }
 
-/** One assignment: what was asked, where it lives, and its state ("waits for you" in the decision tone). */
 function AssignmentRow({
   workspaceId,
   assignment,
@@ -191,7 +182,6 @@ function AssignmentRow({
     <Row
       title={assignment.title}
       detail={where.label}
-      // Under "Waiting for you" the value says what waits, not again that something does.
       {...(waits
         ? { value: waitsOn(assignment), valueTone: "decision" as const }
         : { value: status(assignment) })}

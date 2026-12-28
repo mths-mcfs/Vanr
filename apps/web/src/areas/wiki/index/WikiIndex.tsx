@@ -1,11 +1,3 @@
-// The wiki's index: the pages changed lately, then every page in one tree, a row per page with who
-// owns it and when it changed, folders by indentation. Above them the search on the server (title,
-// body and tags), a filter by tag, the "more" menu and the one primary action, a new page
-// (clicking creates a blank page immediately and opens it full-screen in edit mode; `?new=Path`
-// does the same with the link's folder and title). The menu
-// imports notes or a vault, exports the wiki, opens the whiteboards, opens the trash as a sub-view of
-// this screen (`?view=trash`) and the Git sync as a dialog over it (`?view=git`). There is no wiki event: the tree is
-// asked again on open and about once a minute.
 import { useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type KeyPrefix, prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -90,19 +82,15 @@ const FOLDER_ROW_HEIGHT = 50;
 const OVERSCAN = 8;
 const EMPTY_PAGES: readonly WikiPageSummary[] = [];
 
-/** In-flight `?new=` page creations keyed by workspace + normalized target, deduplicated across unmounts. */
 const pendingNewTargets = new Map<string, Promise<{ slug: string }>>();
 
-/** What scrolls the wiki index: the workspace content pane. */
 const scroller = () => document.getElementById("content");
 
 const IndexAddress = z.object({
-  /** A [[link]] path: a folder, a slash and a title, each as long as the server takes. */
   new: z
     .string()
     .max(FOLDER_MAX + 1 + TITLE_MAX)
     .optional(),
-  /** A sub-view of the index, opened from the "more" menu. */
   view: z.enum(["trash", "git"]).optional(),
 });
 type IndexAddress = z.infer<typeof IndexAddress>;
@@ -113,7 +101,6 @@ export function WikiIndexScreen() {
   return <WikiIndex key={workspaceId} workspaceId={workspaceId} />;
 }
 
-/** Who a page belongs to: its sector, or, for a page of the whole workspace, who last wrote it. */
 function useOwner(workspaceId: string): (page: WikiPageSummary) => string {
   const name = useActorName(workspaceId);
   const sectors = useApiQuery("listSectors", { workspaceId, query: {} });
@@ -129,7 +116,6 @@ function useOwner(workspaceId: string): (page: WikiPageSummary) => string {
   );
 }
 
-/** What sets a page apart, as small quiet marks after its title. */
 function Marks({ page }: { page: WikiPageSummary }) {
   const t = useMessages("wiki");
   const marks = [
@@ -182,10 +168,7 @@ const PageRow = memo(function PageRow({
   );
 });
 
-/**
- * The flattened folder/page tree, virtualized over the workspace scroller. When the scroller has no
- * measurable height (e.g. Happy DOM tests), every visible folder and page row mounts unchanged.
- */
+/** Virtualizes rows when the scroller has measurable height; renders all rows otherwise. */
 function WikiTree({
   workspaceId,
   lines,
@@ -500,7 +483,6 @@ function PageList({
     }
     return [...set].sort(collator(locale).compare);
   }, [pages, locale]);
-  // The recent pages are worth a group only when the full list below does not already show them all.
   const recent = useMemo(() => {
     if (pages.length <= RECENT) return EMPTY_PAGES;
     const cmp = collator(locale);

@@ -1,6 +1,3 @@
-// AI on issues, done by the workspace's agent: the triage (a suggestion and its reason, applied piece by
-// piece, asked for from the page's "more" menu) and an issue drafted from a conversation, which opens
-// "New issue" filled in for the person to review. The agent does the work and pays for it.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueColumn, IssuePatch, IssueSpec } from "@vanr/contract";
 import { Button, Checkbox, Dialog, DialogContent, Group, GroupActions, Row } from "@vanr/ui";
@@ -13,7 +10,6 @@ import { NewIssueDialog } from "./NewIssue.tsx";
 import { type SuggestionKey, suggestionKeys, triagePatch } from "./rules.ts";
 import { type Actors, Part, useActors, useColumnName, useOutcome, usePrincipal } from "./shared.tsx";
 
-/** Asking the workspace's agent for a triage; `null` when there is no agent to ask or one already waits. */
 export function useSuggestTriage(workspaceId: string, issue: Issue) {
   const outcome = useOutcome();
   const principal = usePrincipal(workspaceId);
@@ -31,7 +27,6 @@ export function useSuggestTriage(workspaceId: string, issue: Issue) {
   };
 }
 
-/** A triage that waits: its reason, each change to keep or leave, and the two answers. */
 export function Triage({
   issue,
   actors,
@@ -121,7 +116,6 @@ export function Triage({
   );
 }
 
-/** An issue from a conversation: the workspace's agent writes a draft, and "New issue" opens filled in. */
 export function SpecFromConversation({
   workspaceId,
   channelId,
@@ -131,7 +125,6 @@ export function SpecFromConversation({
 }: {
   workspaceId: string;
   channelId: string;
-  /** The thread the issue comes from; without one, the channel's last messages up to `messageId`. */
   threadId: string | null;
   messageId: string;
   onClose: () => void;

@@ -1,11 +1,3 @@
-// The wiki's CI and its watchers, in the project's language. A draft is written as freely as any page; making
-// it official runs the promotion check, which names the official page it contradicts, and the owner promotes it
-// with an exception. A premise of an official page, watched against a Base, is challenged when a row of that
-// Base breaks it, queuing a `premise_challenged` item in Decisions that the owner resolves in the browser.
-//
-// These journeys run on a server of their own (wiki-ci-boot.ts): the same server as the other journeys, with
-// a deterministic embedder and a scripted model that judges the two pages of each check, so the contradiction
-// is found the same way on every run and without a key.
 import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -19,11 +11,9 @@ const BOOT = join(import.meta.dirname, "wiki-ci-boot.ts");
 const BOOT_MS = 60_000;
 const STOP_MS = 10_000;
 
-/** Boots wiki-ci-boot.ts in a temporary folder; its log goes to `logPath`. */
 async function startWikiCiServer(webDist: string, logPath: string): Promise<RunningServer> {
   const dir = await mkdtemp(join(tmpdir(), "vanr-e2e-wiki-ci-"));
   const log = createWriteStream(logPath);
-  // stdin stays open while this worker lives: the child stops its server when it closes.
   const child = spawn("bun", [BOOT], {
     cwd: dir,
     stdio: ["pipe", "pipe", "pipe"],
@@ -90,7 +80,6 @@ async function ok<T>(answer: Awaited<ReturnType<APIRequestContext["post"]>>, wha
   return (await answer.json()) as T;
 }
 
-/** A policy page made through the API, as a draft. */
 async function createPolicy(api: APIRequestContext, owner: SeededMember, title: string, body: string) {
   const created = await api.post(`/api/v1/workspaces/${owner.workspace.id}/wiki/pages`, {
     data: { title, body, docKind: "policy" },
@@ -122,8 +111,6 @@ test("promote a policy that contradicts an official one: the draft saves freely,
   const drawerOf = (title: string) =>
     page.getByRole("dialog", { name: t("wiki", "promotion.title", { title }) });
 
-  // The first policy has nothing official to meet: the check clears it and it becomes official.
-  // Where a page stands is in its drawer.
   await page.goto(`/workspace/${owner.workspace.id}/wiki/${official.slug}?about=page`);
   await expect(status("draft")).toBeVisible();
   await governance.getByRole("button", { name: t("wiki", "governance.promote") }).click();
@@ -133,7 +120,6 @@ test("promote a policy that contradicts an official one: the draft saves freely,
   await expect(first).toBeHidden();
   await expect(status("official")).toBeVisible();
 
-  // The draft takes a change that contradicts the official page and publishes it with the panel open.
   await page.goto(`/workspace/${owner.workspace.id}/wiki/${draft.slug}?mode=edit&about=page`);
   await expect(status("draft")).toBeVisible();
   const aboutPanel = page.getByRole("dialog", { name: t("wiki", "side.label") });
@@ -154,7 +140,6 @@ test("promote a policy that contradicts an official one: the draft saves freely,
   ).toBeVisible();
   await expect(status("draft")).toBeVisible();
 
-  // Making it official runs the check, which names the official page it contradicts and blocks the promotion.
   await governance.getByRole("button", { name: t("wiki", "governance.promote") }).click();
   const drawer = drawerOf(DRAFT_TITLE);
   const conflicts = drawer.getByRole("region", { name: t("wiki", "promotion.contradictions") });
@@ -163,7 +148,6 @@ test("promote a policy that contradicts an official one: the draft saves freely,
   await expect(conflicts.getByText(`${DRAFT_TITLE} allows a discount of up to 25%`)).toBeVisible();
   await expect(drawer.getByRole("button", { name: t("wiki", "promotion.confirm") })).toHaveCount(0);
 
-  // The owner makes it official anyway, with the reason the page's history keeps.
   await drawer.getByRole("radio", { name: t("wiki", "promotion.override") }).click();
   const promote = drawer.getByRole("button", { name: t("wiki", "promotion.confirmOverride") });
   await expect(promote).toBeDisabled();
@@ -204,7 +188,6 @@ test("a Base row that breaks a watched premise challenges the official page and 
     "import base",
   );
 
-  // The owner watches the policy's premise on the page: the largest discount in Promotions stays at 10 or under.
   await signIn(owner);
   await page.goto(`/workspace/${owner.workspace.id}/wiki/${policy.slug}?about=watchers`);
   const watched = page.getByRole("region", { name: t("wiki", "watchers.title") });
@@ -229,7 +212,6 @@ test("a Base row that breaks a watched premise challenges the official page and 
   await watcher.getByRole("button", { name: t("wiki", "watchers.checkOne", { name }) }).click();
   await expect(watcher.getByRole("status")).toHaveText(t("wiki", "watchers.holding", { value: "8" }));
 
-  // Someone raises the promotion's discount in the Base: the watcher sees the premise break.
   const base = await ok<{ tables: { id: string; defs: { id: string; name: string }[] }[] }>(
     await api.get(`${ws}/bases/${promotions.id}`),
     "read base",
@@ -254,7 +236,6 @@ test("a Base row that breaks a watched premise challenges the official page and 
   await watcher.getByRole("button", { name: t("wiki", "watchers.checkOne", { name }) }).click();
   await expect(watcher.getByRole("status")).toHaveText(t("wiki", "watchers.challenged", { value: "30" }));
 
-  // The broken premise queued a `premise_challenged` item in Decisions: the owner opens and resolves it.
   await page.goto(`/workspace/${owner.workspace.id}/decisions`);
   await expect(page.getByRole("link", { name })).toBeVisible();
   await page.getByRole("link", { name }).click();
@@ -274,7 +255,6 @@ test("a Base row that breaks a watched premise challenges the official page and 
     page.getByRole("main").getByText(t("decisions", "status.resolved"), { exact: true }),
   ).toBeVisible();
 
-  // After a reload the resolved decision stays closed on the server with the chosen preset.
   await page.reload();
   await expect(
     page.getByRole("main").getByText(t("decisions", "status.resolved"), { exact: true }),

@@ -1,8 +1,3 @@
-// The routines the person can see, one group per sector: each one's name, when it runs in plain words, how its
-// last run went, and a switch for whoever created it or sets the workspace up. A routine opens on the same screen,
-// addressed in the query string (see `shared.tsx`), as do its editor, its test, its graph, its versions and its
-// runs; creating one is the screen's one primary action. No event tells this screen about a run, so it reads the
-// list every 3 seconds while one is running and every minute otherwise.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Routine } from "@vanr/contract";
 import { Button, EmptyState, Group, Row, Screen } from "@vanr/ui";
@@ -25,10 +20,7 @@ export function RoutinesScreen() {
   return <RoutinesView key={workspaceId} workspaceId={workspaceId} />;
 }
 
-/**
- * The screen at whichever view its address names. A webhook's secret is shown only once, so it is made and held here,
- * above every view: going to the graph, a run or the list while it is being made doesn't lose it.
- */
+/** Holds one-time webhook secret state above all sub-views so navigation never drops it. */
 function RoutinesView({ workspaceId }: { workspaceId: string }) {
   const outcome = useOutcome();
   const [secret, setSecret] = useState<string | null>(null);
@@ -62,8 +54,7 @@ function RoutinesBody({
   const address = useSearch(RoutineAddress, LIST);
   const go = useRoutineGo(workspaceId);
   const outcome = useOutcome();
-  // Deleting is done from here, like the webhook's secret: the routine's own page leaves the screen as
-  // soon as the list forgets the routine, before it could say so and go back to the list.
+  // Deleted here because the routine view unmounts as soon as the list forgets it.
   const remove = useApiMutation("deleteRoutine", {
     invalidates: () => [{ method: "listRoutines", args: { workspaceId } }],
     onError: (error) => outcome.failed(error),
@@ -92,7 +83,6 @@ function RoutinesBody({
   }
   const noAgent = actors.reachable.length === 0;
   const channelList = channels.data ?? [];
-  // The screen's title is heard, not shown: every view keeps one level-1 heading.
   const title = <h1 className="vr-visually-hidden">{shell("route.routines")}</h1>;
   const back = <BackLink workspaceId={workspaceId} to={LIST} label={shell("route.routines")} />;
 
@@ -175,7 +165,6 @@ function RoutinesBody({
   );
 }
 
-/** The routines in one group per sector, in the sectors' name order; those of no sector last. */
 function RoutineGroups({ workspaceId, routines }: { workspaceId: string; routines: Routine[] }) {
   const t = useMessages("work");
   // Archived sectors too: a routine may still belong to one.

@@ -7,7 +7,6 @@ import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { faqEntries } from "./deskRuntime.ts";
 
-/** The official external FAQ the bound sector's channel answers from, page by page as the compiler joins them. */
 export function FaqPreview({ workspaceId, sectorId }: { workspaceId: string; sectorId: string | null }) {
   const t = useMessages("desk");
   const common = useMessages("common");

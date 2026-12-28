@@ -1,5 +1,3 @@
-// A command's terminal: the PTY's raw output in xterm.js, read-only by default, with opt-in interactive
-// keyboard takeover and ResizeObserver-driven PTY sizing. Loaded on demand (`lazy` in RunStepsView).
 import "@xterm/xterm/css/xterm.css";
 import "../../styles/terminal.css";
 import {
@@ -14,7 +12,6 @@ import { Terminal } from "@xterm/xterm";
 import { type KeyboardEvent, useEffect, useRef } from "react";
 import type { StepTerminal } from "./live.ts";
 
-/** OSC 8 (a link in the terminal): the command's output comes from outside, so nothing becomes a link. */
 const OSC_LINK = 8;
 /** Fallback monospace cell metrics when xterm's measured cell size is unavailable (e.g. headless tests). */
 const FALLBACK_CELL_WIDTH = 7.4;
@@ -25,7 +22,6 @@ const token = (box: HTMLElement, name: string, fallback: string) =>
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, Math.floor(value)));
 
-/** Splits a string into UTF-8 chunks that each fit within `maxBytes` without breaking surrogate pairs. */
 export function chunkUtf8(input: string, maxBytes = TERMINAL_INPUT_MAX_BYTES): string[] {
   if (!input) return [];
   const encoder = new TextEncoder();
@@ -48,7 +44,6 @@ export function chunkUtf8(input: string, maxBytes = TERMINAL_INPUT_MAX_BYTES): s
   return chunks;
 }
 
-/** Measures fitted terminal dimensions from the container box, clamped to protocol-safe bounds. */
 export function measureTerminalSize(el: HTMLElement): { cols: number; rows: number } | null {
   const style = getComputedStyle(el);
   const padX = (Number.parseFloat(style.paddingLeft) || 0) + (Number.parseFloat(style.paddingRight) || 0);
@@ -91,9 +86,7 @@ export default function TerminalView({
 }: TerminalViewProps) {
   const box = useRef<HTMLElement>(null);
   const term = useRef<Terminal | null>(null);
-  /** How far into the base output the xterm has been written. */
   const written = useRef(0);
-  /** How far into the ephemeral live-only output the xterm has been written. */
   const liveWritten = useRef(0);
   const interactiveRef = useRef(interactive);
   const onInputRef = useRef(onInput);

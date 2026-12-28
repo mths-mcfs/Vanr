@@ -4,7 +4,6 @@ import { type App, renderApp } from "../../../test/app.tsx";
 
 const create = (app: App) => app.user.click(screen.getByRole("button", { name: "Create workspace" }));
 
-/** The first step: the name, then on to the second question. */
 async function name(app: App, text: string) {
   await app.user.type(await screen.findByLabelText("Workspace name"), text);
   await app.user.click(screen.getByRole("button", { name: "Continue" }));
@@ -37,7 +36,6 @@ describe("first workspace", () => {
       jar: app.jar,
       tabStore: app.tabStore,
     });
-    // Both answers are gone, so the second step sends the person back to the first.
     expect((await screen.findByLabelText<HTMLInputElement>("Workspace name")).value).toBe("");
     await reloaded.user.click(screen.getByRole("button", { name: "Continue" }));
     expect(screen.getByText("Give the workspace a name.")).toBeDefined();
@@ -81,9 +79,7 @@ describe("first workspace", () => {
       name: "Elsewhere Press",
       context: "We print zines.",
     });
-    // The home is the Principal Agent's composer; this fake workspace has none yet, and says so.
     expect(await screen.findByText("This workspace has no Principal Agent yet")).toBeDefined();
-    // Nobody is there to ask for anything yet, and nothing asks the creator to add an agent.
     expect(screen.queryByRole("region", { name: "Pending approvals" }) === null).toBe(true);
     expect(screen.queryByRole("link", { name: "Add an agent" }) === null).toBe(true);
   });

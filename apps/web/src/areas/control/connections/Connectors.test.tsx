@@ -1,7 +1,3 @@
-// The Connectors section of the settings, against the fake server. Ana owns Birchwood, Jonas is an admin
-// there, Íris is a member. The catalog offers Linear (sign-in or key) and Stripe (key only); Birchwood
-// has Linear connected. Each connected thing is a group named after it; what can be connected is one
-// list of rows, each with its own Connect button.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { act, fireEvent, screen, within } from "@testing-library/react";
 import type { Connection } from "@vanr/contract";
@@ -64,7 +60,6 @@ describe("services", () => {
     expect(within(await group("Stripe")).getByText("Connected")).toBeDefined();
     const sent = app.server.calls.filter((call) => call.method === "createConnector");
     expect(sent.map((call) => call.params.apiKey)).toEqual(["sk_123456789"]);
-    // Nothing the app keeps holds the key: not the address, the cache of calls or the browser's storage.
     expect(app.address().includes("sk_")).toBe(false);
     const cached = JSON.stringify([
       app.runtime.queryClient
@@ -165,7 +160,6 @@ describe("services", () => {
     expect(within(old).getByText("Sign-in refused")).toBeDefined();
     expect(within(old).getByText("old@birch")).toBeDefined();
     expect(within(await group("Linear (ops@birch, 2)")).getByText("Connected")).toBeDefined();
-    // With a working connection beside it, the refused one only offers to be disconnected.
     expect(screen.queryByRole("button", { name: "Connect again" }) === null).toBe(true);
     await app.user.click(within(old).getByRole("button", { name: "Disconnect Linear (old@birch, 1)" }));
     const confirm = await screen.findByRole("alertdialog", { name: "Disconnect Linear?" });
@@ -523,7 +517,6 @@ describe("own MCP servers", () => {
     const review = await screen.findByRole("dialog", { name: "Tools of Helpdesk" });
     expect(within(review).getByText("The server lists no tools. Refresh it once it has some.")).toBeDefined();
     expect(app.address()).toBe(BACK);
-    // Nothing on the page opened it: closing it leaves the focus on what can be connected.
     await app.user.keyboard("{Escape}");
     await act(async () => {});
     expect(document.activeElement?.textContent).toBe("Can be connected");

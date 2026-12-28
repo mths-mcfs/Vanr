@@ -1,6 +1,3 @@
-// The line that opens each bases screen until the shell's top bar takes a screen's actions: what the
-// screen is about on the left, its one primary action and the "more" menu with everything else on the
-// right.
 import { Button, Icon, Menu, MenuContent, MenuTrigger } from "@vanr/ui";
 import { MoreHorizontal } from "lucide-react";
 import type { ReactNode } from "react";
@@ -15,7 +12,6 @@ export function ScreenBar({ start, children }: { start?: ReactNode; children: Re
   );
 }
 
-/** The screen's other actions, as menu items. A destructive one goes last. */
 export function MoreMenu({ children }: { children: ReactNode }) {
   const t = useMessages("files");
   return (

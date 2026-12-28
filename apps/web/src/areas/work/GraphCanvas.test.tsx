@@ -1,5 +1,3 @@
-// Unit tests for GraphCanvas layout/edge helpers, pure graph derivations (Assignments, Routines,
-// Debates), live List <-> Graph toggles in the rendered screens, and the controlled editable mode.
 import { describe, expect, test } from "bun:test";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -306,7 +304,6 @@ describe("buildAssignmentGraph", () => {
       },
     });
 
-    // Root + 1 milestone ("Beta") + 3 plan items + 1 pending decision + 1 pending command = 7 nodes
     expect(graph.nodes.map((n) => n.id)).toEqual([
       "assignment:asg_1",
       "milestone:0",
@@ -317,19 +314,15 @@ describe("buildAssignmentGraph", () => {
       "command:cmd_pending",
     ]);
 
-    // Real fixes edge: item_2 fixes item_1 AND retains its milestone edge independently.
     const fixEdge = graph.edges.find((e) => e.source === "item:item_2" && e.target === "item:item_1");
     expect(fixEdge?.label).toBe("fixes");
     expect(fixEdge?.dashed).toBe(true);
     expect(graph.edges.some((e) => e.source === "milestone:0" && e.target === "item:item_2")).toBe(true);
 
-    // Real milestone grouping: assignment -> milestone:0 -> item_1 (not invented item_1 -> item_3!),
-    // and item_3 (neither milestone nor fix) connects from assignment root.
     expect(graph.edges.some((e) => e.source === "milestone:0" && e.target === "item:item_1")).toBe(true);
     expect(graph.edges.some((e) => e.source === "assignment:asg_1" && e.target === "item:item_3")).toBe(true);
     expect(graph.edges.some((e) => e.source === "item:item_1" && e.target === "item:item_3")).toBe(false);
 
-    // Strict #193 amber rail: ONLY blocked_on_you item, pending decision, and pending command
     const awaitingIds = graph.nodes.filter((n) => n.data.awaitingDecision).map((n) => n.id);
     expect(awaitingIds).toEqual(["item:item_2", "decision:dec_pending", "command:cmd_pending"]);
   });
@@ -401,7 +394,6 @@ describe("buildRoutineGraph", () => {
       "trigger:1->agent:agt_scout",
       "agent:agt_scout->target:rtn_1",
     ]);
-    // Routine configuration itself never carries the human-waiting amber bar.
     expect(graph.nodes.some((n) => n.data.awaitingDecision)).toBe(false);
   });
 });
@@ -533,18 +525,15 @@ describe("buildDebateGraph", () => {
     };
     const graph = buildDebateGraph(debate, labels);
 
-    // Blind agent participant MUST NOT leak agentId ("agt_scout") or real name ("Scout")!
     const blindParticipant = graph.nodes.find((n) => n.id === "participant:letter:A");
     expect(blindParticipant?.data.title).toBe("Participant A");
     expect(blindParticipant?.data.agent).toBeUndefined();
     expect(blindParticipant?.data.letter).toBe("A");
 
-    // Person in waitingUserIds has awaitingDecision: true; nothing else does while open.
     expect(graph.nodes.filter((n) => n.data.awaitingDecision).map((n) => n.id)).toEqual([
       "participant:person:usr_ana",
     ]);
 
-    // Position progression & reply edges exist.
     expect(
       graph.edges.some(
         (e) => e.source === "post:post_a0" && e.target === "post:post_a1" && e.label === "changed",
@@ -556,7 +545,6 @@ describe("buildDebateGraph", () => {
       ),
     ).toBe(true);
 
-    // S6: visible comment replies & chains targeting plotted posts preserve blind anonymity.
     const base = debate.posts[0];
     if (base === undefined) throw new Error("expected first post");
     const c1 = {
@@ -588,7 +576,6 @@ describe("buildDebateGraph", () => {
     expect(replyPairs).toContain("post:post_c1->post:post_a0");
     expect(replyPairs).toContain("post:post_c2->post:post_c1");
 
-    // S5: early-concluded debate with zero recorded rounds renders synthesis/outcome and pending verdict.
     const earlyGraph = buildDebateGraph(
       {
         ...debate,
@@ -674,7 +661,6 @@ describe("List/Graph screen toggles", () => {
     await app.user.click(screen.getByRole("button", { name: "See it as a map" }));
     await screen.findByRole("region", { name: "Assignment graph" });
 
-    // Opening the map must NOT unsubscribe from the assignment's channel.
     const paper = server.assignments.assignments.find((each) => each.id === "asg_paper");
     expect(paper).toBeDefined();
     const unsubs = (socket?.sent ?? []).filter((entry) => {
@@ -702,7 +688,6 @@ describe("List/Graph screen toggles", () => {
         beforeCalls,
       ),
     );
-    // The map's way back carries the assignment's name, read again.
     expect(await screen.findByRole("button", { name: "Restock the paper room (live)" })).toBeDefined();
   });
 
@@ -713,7 +698,6 @@ describe("List/Graph screen toggles", () => {
       { kind: "error", status: 500, code: "internal" },
       1 + QUERY_RETRIES,
     );
-    // Straight to the map, as from its address: the page's own cards would read the decisions first.
     const app = await renderApp({
       path: "/workspace/workspace_birchwood/assignments/asg_paper?view=map",
       signedInAs: "usr_ana",
@@ -758,14 +742,11 @@ describe("List/Graph screen toggles", () => {
 
     const held = server.hold("createRoutineWebhookSecret");
     await app.user.click(routine.getByRole("button", { name: "Make a secret" }));
-    // To the graph while the secret is still being made: the view that asked for it is gone.
     await app.user.click(routine.getByRole("link", { name: "See it as a graph" }));
     await screen.findByRole("region", { name: "Routine flow graph" });
     held.release();
-    // The screen holds the secret above its views: it is shown once, on the graph.
     const shown = within(await screen.findByRole("dialog", { name: "The webhook's secret" }));
     expect(shown.getByText(/^whsec_/)).toBeDefined();
-    // And back on the routine, the secret it made is there.
     await app.user.click(shown.getByRole("button", { name: "Close" }));
     await app.user.click(screen.getByRole("link", { name: "Invoice watcher" }));
     const back = within(await screen.findByRole("region", { name: "Invoice watcher" }));
@@ -784,14 +765,11 @@ describe("List/Graph screen toggles", () => {
     await app.user.clear(minutes);
     await app.user.type(minutes, "45");
 
-    // Back to the assignment, then to its map: the settings view is gone from the page meanwhile.
     await app.user.click(screen.getByRole("button", { name: "Restock the paper room" }));
     await app.user.click(await screen.findByRole("button", { name: "See it as a map" }));
     const graphRegion = await screen.findByRole("region", { name: "Assignment graph" });
     expect(screen.queryByRole("textbox", { name: /Minutes/i }) === null).toBe(true);
 
-    // S3: Enter/Space opens inspector; Escape from inside inspector or node closes it without
-    // reaching document-level Escape listeners (e.g. Radix Dialog) and restores node focus.
     const node = graphRegion.querySelector<HTMLElement>(".react-flow__node[data-id]");
     expect(node === null).toBe(false);
     let docEscapes = 0;
@@ -812,11 +790,9 @@ describe("List/Graph screen toggles", () => {
       expect(document.activeElement).toBe(node);
       expect(docEscapes).toBe(0);
 
-      // Once closed, a subsequent Escape propagates normally to document listeners.
       await app.user.keyboard("{Escape}");
       expect(docEscapes).toBe(2);
 
-      // Space re-opens inspector and Escape from the node closes it while stopping propagation.
       node?.focus();
       await app.user.keyboard(" ");
       expect(await screen.findByRole("complementary", { name: "Selected node" })).toBeDefined();
@@ -830,7 +806,6 @@ describe("List/Graph screen toggles", () => {
       document.removeEventListener("keydown", onDocEscape);
     }
 
-    // S2: back from the map to how it runs, the unsaved minutes are still there.
     await app.user.click(screen.getByRole("button", { name: "Restock the paper room" }));
     await app.user.click(await screen.findByRole("button", { name: "How it runs" }));
     const after = await screen.findByRole("textbox", { name: /Minutes/i });
@@ -853,7 +828,6 @@ const LABELS: GraphEditConfig["labels"] = {
 
 type Graph = { nodes: GraphNodeInput[]; edges: GraphEdgeInput[]; revision?: number };
 
-/** An editable GraphCanvas owned by a parent that applies every change, recording each one. */
 async function openEditor(initial: Graph) {
   const changes: Graph[] = [];
   let setOutside: (graph: Graph) => void = () => {};
@@ -1184,7 +1158,6 @@ describe("GraphCanvas editable mode", () => {
     const host = document.createElement("div");
     editor.region.querySelector(".react-flow")?.append(host);
     const field = host.attachShadow({ mode: "open" }).appendChild(document.createElement("input"));
-    // A browser retargets a shadow event to its host; only the composed path still names the input.
     host.addEventListener("keydown", (event) => {
       const path = [field, field.parentNode, ...event.composedPath()];
       Object.defineProperty(event, "composedPath", { value: () => path });
@@ -1365,7 +1338,6 @@ describe("GraphCanvas editable mode", () => {
     expect(screen.getByRole("button", { name: "Undo" }).hasAttribute("disabled")).toBe(true);
     expect(editor.node("b").style.transform).toBe("translate(510px,260px)");
 
-    // Pointer pressed before reload whose first movement crosses drag threshold AFTER reload.
     mouse(editor.node("b"), "mousedown", 10, 10);
     await editor.replace({
       nodes: [
@@ -1394,7 +1366,6 @@ describe("GraphCanvas editable mode", () => {
     await editor.user.click(editor.handle("b", "target-left"));
     expect(editor.changes).toEqual([]);
 
-    // Fresh gesture on the replacement graph still works cleanly.
     await editor.user.click(editor.handle("a", "source-right"));
     await editor.user.click(editor.handle("b", "target-left"));
     expect(editor.changes.length).toBe(1);

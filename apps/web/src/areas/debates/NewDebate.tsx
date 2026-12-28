@@ -1,8 +1,3 @@
-// Starting a debate, a sub-view of the list (`?view=new`): the question and its goal, the table (sectors
-// first, in the order picked, each from its own official policies, then the people; the Principal Agent
-// sums it up), each seat's role, and how it runs: what comes out of it, the rounds of challenge, the style,
-// a deadline, the possible answers and a spending cap. Before starting, the most it can cost. It opens on
-// the debate's own page.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CreateDebateBody, DebateFormat, DebateRole, DebateStyle } from "@vanr/contract";
 import {
@@ -46,13 +41,10 @@ import {
 
 const FORMATS = ["decision", "plan"] as const satisfies readonly DebateFormat[];
 const STYLES = ["standard", "calibrated"] as const satisfies readonly DebateStyle[];
-/** A sector or a person debates or plays devil's advocate; the checker is an agent's role only. */
 const SEAT_ROLES = ["debater", "devil"] as const satisfies readonly DebateRole[];
-/** The workspace's own number of rounds: one round of challenge at most, so the estimate takes one. */
 const DEFAULT_ROUNDS = "default";
 const DEFAULT_ESTIMATE_ROUNDS = 1;
 
-/** The answers as typed, one per line: trimmed, blank lines dropped, repeats dropped. */
 export function optionsOf(text: string): string[] {
   return [...new Set(text.split("\n").map((line) => line.trim()))].filter((line) => line !== "");
 }
@@ -64,7 +56,6 @@ export const optionsFit = (options: readonly string[]) =>
     options.length <= OPTIONS_MAX &&
     options.every((option) => charCount(option) <= OPTION_MAX));
 
-/** Toggles an id in a picking order: added at the end, or taken out. */
 const toggle = (list: readonly string[], id: string, on: boolean) =>
   on ? (list.includes(id) ? [...list] : [...list, id]) : list.filter((each) => each !== id);
 
@@ -75,7 +66,6 @@ export function NewDebate({
 }: {
   workspaceId: string;
   directory: Directory;
-  /** Shows the settings of how it runs (`&runs=1`) instead of the question and the table. */
   runs: boolean;
 }) {
   const t = useMessages("debates");
@@ -494,7 +484,6 @@ export function NewDebate({
   );
 }
 
-/** The sectors or the people to seat, one switch each, once their list is there. */
 function SeatPicker({
   legend,
   hint,

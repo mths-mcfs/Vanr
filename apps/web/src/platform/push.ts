@@ -1,4 +1,3 @@
-// Browser Web Push registration and subscription helpers for the web app.
 import { getPushKey, subscribePush, unsubscribePush, type VanrClient } from "@vanr/client";
 
 export const PUSH_SW_URL = "/sw.js";

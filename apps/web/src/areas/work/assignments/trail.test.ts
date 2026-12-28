@@ -13,7 +13,6 @@ const event = (seq: number): AssignmentEvent => ({
 });
 const range = (from: number, count: number) => Array.from({ length: count }, (_, at) => from + at);
 
-/** One assignment's events as the server pages them: newest first, `before` a seq, up to SIZE. */
 function source(seqs: number[]) {
   const all = [...seqs];
   const page = (before?: number) =>
@@ -25,7 +24,6 @@ function source(seqs: number[]) {
   return { all, page, add: (more: number[]) => all.push(...more) };
 }
 
-/** The panel over a source: it reads the latest page, and the older one while one is asked. */
 function panel(server: ReturnType<typeof source>) {
   let state: TrailState = EMPTY_TRAIL;
   const refetch = () => {
@@ -51,7 +49,6 @@ function panel(server: ReturnType<typeof source>) {
   return { refetch, older, drain, shown, state: () => state };
 }
 
-/** Every event, once, newest first, and nothing left to ask for. */
 const whole = (view: ReturnType<typeof panel>, server: ReturnType<typeof source>) => {
   expect(view.shown()).toEqual([...server.all].sort((a, b) => b - a));
   expect(view.state().complete).toBe(true);

@@ -51,11 +51,9 @@ describe("the processes", () => {
     const onboard = within(screen.getByRole("list", { name: "Operations" })).getByRole("link", {
       name: "Onboard a client",
     });
-    // A draft says so once, on the right; the middle says when its draft would run.
     expect(within(onboard).getByText("draft")).toBeDefined();
     expect(within(onboard).getByText("Started by hand")).toBeDefined();
     expect(within(onboard).queryByText("Not published yet") === null).toBe(true);
-    // No search while the whole list fits at a glance.
     expect(screen.queryByRole("searchbox", { name: "Find a process" }) === null).toBe(true);
   });
 

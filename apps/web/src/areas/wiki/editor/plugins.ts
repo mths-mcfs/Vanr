@@ -1,8 +1,3 @@
-// The wiki editor's own ProseMirror plugins, besides Milkdown's: the trigger of the menus (`/` and
-// `[[`), the rule that turns a typed [[target]] into a link, and the view of a link (a click opens
-// the page, an attachment shows as an image or a file). What the screen knows (how a link resolves,
-// where to go, how to open a menu) comes in through `hooks`.
-
 import { InputRule } from "@milkdown/kit/prose/inputrules";
 import type { Node as ProseMirrorNode, ResolvedPos } from "@milkdown/kit/prose/model";
 import { Plugin, PluginKey } from "@milkdown/kit/prose/state";
@@ -17,7 +12,6 @@ import type { SlashPlace } from "./slash.ts";
 
 export type Trigger = {
   kind: "slash" | "link" | "mention";
-  /** Where the trigger starts (the `/`, the first `[`, or the `@`) and the cursor. */
   from: number;
   to: number;
   query: string;
@@ -35,11 +29,8 @@ export type ResolvedMentionState =
   | { status: "restricted" };
 
 export type ResolvedLink =
-  /** A page: its slug. */
   | { kind: "page"; slug: string }
-  /** No page by that name: a click creates it. */
   | { kind: "missing" }
-  /** An attachment the import brought: an image shows inline, another file opens. */
   | { kind: "file"; fileId: string; name: string; image: boolean };
 
 export type EditorHooks = {
@@ -47,30 +38,18 @@ export type EditorHooks = {
   open: (slug: string, anchor: string | null) => void;
   create: (title: string) => void;
   openFile: (fileId: string) => void;
-  /** The address of a page, or of creating it, for the link's href (a modified click opens it in the browser). */
   href: (resolved: ResolvedLink, target: string, anchor: string | null) => string;
-  /** An object URL with an attachment's bytes, for an embedded image. */
   imageUrl: (fileId: string) => Promise<string>;
   trigger: (trigger: Trigger | null) => void;
-  /** A key while a menu is open: true when the menu took it. */
   menuKey: (key: string) => boolean;
-  /** The links on screen: each resolves again when the list of pages changes. */
   links: Set<() => void>;
-  /** Hover/focus preview notification for resolved `wiki_link` page links. */
   onLinkHover: (preview: LinkHoverPayload | null) => void;
-  /** Resolves one opaque `wiki_mention` chip against the current client-side batch cache. */
   resolveMention: (kind: WikiMentionKind, id: string) => ResolvedMentionState;
-  /** Localized fallback label for redacted or revoked mentions. */
   mentionRestrictedLabel: () => string;
-  /** Localized neutral placeholder while a batch mention resolve is in flight. */
   mentionLoadingLabel: () => string;
-  /** Navigates to an internal workspace address returned by mention resolution. */
   openAddress: (href: string) => void;
-  /** Mention chips currently mounted in the editor: refreshed when batch resolution settles. */
   mentions: Set<() => void>;
-  /** Notified whenever the deduplicated set of `wiki_mention` refs in the document changes. */
   onMentionsChange: (refs: readonly WikiMentionRef[]) => void;
-  /** Whether a forced slash query still matches at least one slash command. */
   hasSlashMatch: (query: string, place: SlashPlace) => boolean;
 };
 
@@ -99,11 +78,7 @@ export type TrackedBlockTarget = {
 
 export const blockTargetKey = new PluginKey<TrackedBlockTarget | null>("wiki-block-target");
 
-/**
- * Tracks the block targeted by an open `BlockMenu`. Any document change without an explicit
- * `blockTargetKey` meta update (including every remote `y-prosemirror` sync edit) clears the
- * target so the menu closes instead of acting on a shifted or replaced block.
- */
+/** Clears the open BlockMenu target on any doc edit lacking blockTargetKey (including remote Yjs sync). */
 export const blockTargetPlugin = (onChange: (tracked: TrackedBlockTarget | null, view: EditorView) => void) =>
   $prose(
     () =>
@@ -156,12 +131,7 @@ export type PendingSubpageRange = {
 
 export const pendingSubpageKey = new PluginKey<PendingSubpageRange | null>("wiki-pending-subpage");
 
-/**
- * Tracks the trigger `[from, to]` span of an in-flight subpage creation across local and remote
- * Yjs transactions. Pure metadata state (never emits Yjs updates). If any step overlaps the
- * interior of the span or the mapped text no longer matches `expectedText`, marks `valid: false`
- * so the late response cancels insertion instead of replacing shifted or unrelated text (S2).
- */
+/** Tracks an in-flight subpage trigger span; invalidates it if edits alter or overlap the span. */
 export const pendingSubpagePlugin = () =>
   $prose(
     () =>
@@ -291,7 +261,6 @@ function currentTrigger(view: EditorView): Trigger | null {
   return null;
 }
 
-/** Opens and closes the `/` and `[[` menus from the text before the cursor; Escape closes one until the text changes. */
 export const triggerPlugin = (hooks: Hooks) =>
   $prose(
     () =>
@@ -315,8 +284,7 @@ export const triggerPlugin = (hooks: Hooks) =>
                   !FORCED_QUERY.test(query) ||
                   (query !== "" && !hooks.current.hasSlashMatch(query, placeOf(selection.$from)))
                 ) {
-                  // Once typed text stops matching commands (or leaves the token with a space), drop
-                  // the forced trigger permanently so moving the cursor back never reopens `/`.
+                  // Drop forced trigger once text stops matching commands so moving back never reopens `/`.
                   forced = null;
                 }
               }
@@ -325,8 +293,7 @@ export const triggerPlugin = (hooks: Hooks) =>
           },
         },
         props: {
-          // A blur is no transaction, so `update` would leave the menu open: it closes here, and comes
-          // back on the next change once the editor has the focus again.
+          // Blur produces no transaction, so close the menu here instead of in `update`.
           handleDOMEvents: {
             blur: (view) => {
               if (triggerKey.getState(view.state)?.forced !== null) {
@@ -369,7 +336,6 @@ export const triggerPlugin = (hooks: Hooks) =>
       }),
   );
 
-/** A typed [[target]] becomes a link. */
 export const wikiLinkInputRule = $inputRule(
   (ctx) =>
     new InputRule(/(!?)\[\[([^[\]\n]+)\]\]$/, (state, match, start, end) =>
@@ -377,12 +343,6 @@ export const wikiLinkInputRule = $inputRule(
     ),
 );
 
-/**
- * A link as an `<a>`: its label, marked when nothing answers it, and a click that opens the page or
- * creates it. It resolves again when the screen says so (a page created, renamed or deleted, or the
- * attachments loaded while the editor is open). An embedded image attachment shows as the image, also
- * when it only resolves to one after the editor opened.
- */
 export const wikiLinkView = (hooks: Hooks) =>
   $view(wikiLinkNode.node, () => (node) => {
     const raw = String(node.attrs.raw);
@@ -506,7 +466,6 @@ function mentionChipText(mention: WikiResolvedMention): string {
   return label;
 }
 
-/** Collects deduplicated valid `wiki_mention` references from a ProseMirror document. */
 export function collectMentionRefs(doc: ProseMirrorNode): WikiMentionRef[] {
   const seen = new Set<string>();
   const refs: WikiMentionRef[] = [];
@@ -526,10 +485,6 @@ export function collectMentionRefs(doc: ProseMirrorNode): WikiMentionRef[] {
 
 const mentionCollectorKey = new PluginKey("wiki-mention-collector");
 
-/**
- * Observes `wiki_mention` nodes in the document (including remote Yjs updates) and notifies
- * the screen so it can resolve them in batches without ever emitting a Yjs update.
- */
 export const mentionCollectorPlugin = (hooks: Hooks) =>
   $prose(
     () =>
@@ -557,10 +512,6 @@ export const mentionCollectorPlugin = (hooks: Hooks) =>
       }),
   );
 
-/**
- * Renders opaque `@(vanr:<kind>:<id>)` mentions as clickable chips when resolved for the active
- * reader, or as neutral redacted chips when omitted/revoked, emitting zero Yjs updates.
- */
 export const wikiMentionView = (hooks: Hooks) =>
   $view(wikiMentionNode.node, () => (node) => {
     const kind = String(node.attrs.kind ?? "");
@@ -695,10 +646,6 @@ function buildTaskDecorations(doc: ProseMirrorNode): DecorationSet {
   return DecorationSet.create(doc, decorations);
 }
 
-/**
- * Interactive GFM task-list checkboxes as pure decorations (zero Yjs updates on open).
- * Disabled and strictly non-mutating in read-only mode.
- */
 export const taskCheckboxes = $prose(
   () =>
     new Plugin<DecorationSet>({

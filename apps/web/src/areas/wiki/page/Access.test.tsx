@@ -1,5 +1,3 @@
-// Losing a page: a reader whose read is taken away (a restriction, a lock) keeps nothing of it on screen,
-// and who reads a page speaks the reader's language when the server refuses the change.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
@@ -51,7 +49,6 @@ describe("losing a page", () => {
     const notesRead = () => server.calls.filter((call) => call.method === "getWikiPageAnnotations").length;
     const before = notesRead();
 
-    // Ana restricts the checklist to herself: it moves to a new address Íris can't read.
     checklist.access = { kind: "private", userIds: ["usr_ana"], agentIds: [] };
     checklist.slug = "press-checklist-restricted";
     await act(async () => FakeCollabSocket.instances[0]?.serverClose(4403, "access-revoked"));
@@ -159,14 +156,12 @@ describe("losing a page", () => {
     await waitFor(() =>
       expect(server.calls.filter((call) => call.method === "setWikiPageAccess")).toHaveLength(1),
     );
-    // The server moved the page before answering: the old address closes and is not found any more.
     server.force(
       "getWikiPage",
       { kind: "error", status: 404, code: "not_found" },
       50,
       (params) => params.pageId === "ink-suppliers",
     );
-    // Not even for a moment, until the new address shows the page.
     let toldGone = false;
     const watch = new MutationObserver(() => {
       if (document.body.textContent?.includes("No page here") === true) toldGone = true;
@@ -297,7 +292,6 @@ describe("losing a page", () => {
     expect(await screen.findByText("No page here")).toBeDefined();
     const sockets = FakeCollabSocket.instances.length;
 
-    // A reconnect reads everything again, and the server fails this time.
     server.force("getWikiPage", { kind: "error", status: 500, code: "internal" }, 50);
     await act(async () => {
       await app.runtime.queryClient.invalidateQueries();
@@ -310,7 +304,6 @@ describe("losing a page", () => {
       sockets: FakeCollabSocket.instances.length,
     }).toEqual({ missing: true, title: false, text: false, sockets });
 
-    // Given back (the restriction lifted at the same address), it shows again.
     server.unforce("getWikiPage");
     checklist.access = null;
     checklist.slug = "press-checklist";
@@ -330,7 +323,6 @@ describe("losing a page", () => {
     await app.user.click(within(dialog).getByRole("radio", { name: "Whoever reads a channel" }));
     const picker = within(dialog).getByRole("combobox", { name: "Pick a channel" });
     await waitFor(() => expect(picker.hasAttribute("disabled")).toBe(false));
-    // A read of them again fails: the list kept from before may miss a new one.
     server.force("getDms", { kind: "error", status: 500, code: "internal" }, 50);
     await act(async () => {
       await app.runtime.queryClient.invalidateQueries();

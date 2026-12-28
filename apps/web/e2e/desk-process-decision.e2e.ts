@@ -1,12 +1,3 @@
-// The desk-to-decision loop end to end, in the browser against the real server with a scripted model
-// (desk-process-boot.ts). A Commercial sector answers WhatsApp through a bound bridge and its official FAQ.
-// A customer's two quick messages coalesce into one desk turn: one reply goes out, and the turn starts the
-// bridge's intake process. Its first step is a verification debate between Commercial and Finance; Finance
-// blocks the 25% discount, so the process asks a person. The owner answers on the Decisions page and, in
-// the same transaction, writes the new discount rule into the FAQ page, which the desk's FAQ preview shows.
-//
-// This journey boots its own server (the shared one runs the fake model, which can't play the desk or the
-// debate), so it opens its own browser context on it and stops both in `finally`.
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { createWriteStream } from "node:fs";
@@ -24,9 +15,7 @@ const READY = "DESK_PROCESS_BOOT ";
 
 interface DeskServer {
   readonly url: string;
-  /** The doubles' inspection server: `/outbound` (WhatsApp sends) and `/model` (what the model was asked). */
   readonly control: string;
-  /** The scripted desk replies and debate reasons. */
   readonly reply: string;
   readonly followupReply: string;
   readonly financeObjection: string;
@@ -43,7 +32,6 @@ async function stopChild(child: ChildProcess): Promise<void> {
   clearTimeout(timer);
 }
 
-/** Boots desk-process-boot.ts in Bun; its log goes to `logPath`, kept with the run's artifacts. */
 async function startDeskServer(webDist: string, logPath: string): Promise<DeskServer> {
   const dir = await mkdtemp(join(tmpdir(), "vanr-e2e-desk-"));
   const log = createWriteStream(logPath);
@@ -141,7 +129,6 @@ function inbound(id: string, body: string) {
 const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 test.describe("the desk hands a discount to Finance and a decision rewrites its FAQ", () => {
-  // Its own server boots, the debounce waits and the process runs: well past the usual 30 s.
   test.setTimeout(180_000);
 
   test("a WhatsApp burst gets one reply, Finance blocks the discount, and the answer updates the FAQ", async ({
@@ -162,7 +149,6 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       cleanups.push(() => api.dispose());
       const outside = await request.newContext();
       cleanups.push(() => outside.dispose());
-      // The owner, a workspace and its Principal Agent, who speaks for each sector it is granted to.
       const id = `${testInfo.workerIndex}${Date.now().toString(36)}`;
       await json(
         await api.post("/api/auth/sign-up/email", {
@@ -179,7 +165,6 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
         await api.get(`${W}/channels`),
         "channels",
       );
-      // The sectors run on their own grants, with no agent granted to them (0021); the Principal sits in general.
       await principalAgent(
         api,
         { workspace },
@@ -195,7 +180,6 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       const commercial = await sector("Commercial");
       const finance = await sector("Finance");
 
-      // Commercial's official customer FAQ: created as a draft, then promoted.
       const draft = await json<{ slug: string; version: number }>(
         await api.post(`${W}/wiki/pages`, {
           data: { title: FAQ_TITLE, body: FAQ_BODY, docKind: "faq_external", sectorId: commercial },
@@ -208,7 +192,6 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       );
       expect(promoted.outcome).toBe("promoted");
 
-      // Commercial's process: Finance verifies the discount, and a block asks a person.
       const created = await json<{ process: { id: string } }>(
         await api.post(`${W}/processes`, {
           data: {
@@ -246,8 +229,6 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       const processId = created.process.id;
       await json(await api.post(`${W}/processes/${processId}/publish`, { data: {} }), "publish");
 
-      // The WhatsApp Cloud bridge, bound to Commercial with the process as its intake and a short debounce.
-      // Its Graph address is on this machine: the server's fetch double records what it sends there.
       const { bridge } = await json<{ bridge: { webhookUrl: string } }>(
         await api.post(`${W}/desk/bridges`, {
           data: {
@@ -296,12 +277,10 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
           .filter({ hasText: FAQ_TITLE });
       };
 
-      // The Desk settings show the bridge bound to Commercial, answering from its one FAQ page.
       const before = await runtimeDialog();
       await expect(before.getByText(FAQ_BODY, { exact: true })).toBeVisible();
       await page.keyboard.press("Escape");
 
-      // Two messages within the debounce window: one desk turn reads both, and one reply goes out.
       const first = await outside.post(bridge.webhookUrl, inbound(`wamid.in.${id}.1`, ASK_PRICE));
       const second = await outside.post(bridge.webhookUrl, inbound(`wamid.in.${id}.2`, ASK_DISCOUNT));
       expect([first.status(), second.status()]).toEqual([202, 202]);
@@ -320,7 +299,6 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       expect(reply?.body.to).toBe(PHONE);
       expect(reply?.body.text.body).toBe(server.reply);
 
-      // The turn started the process: Finance blocked the discount, and the run waits on a person.
       const runs = async () =>
         (
           await json<{ runs: { id: string; status: string; trigger: string }[] }>(
@@ -350,10 +328,8 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       expect(asked.deskSystems[0]).toContain(FAQ_BODY);
       expect(asked.deskSystems[0]).not.toContain(RULE);
       expect([...asked.debate].sort()).toEqual(["Commercial", "Finance"]);
-      // Still one send after the whole burst settled.
       expect(await sent()).toHaveLength(1);
 
-      // The Desk shows the reply and the run it started, and its details name the sector it belongs to.
       await page.goto(`/workspace/${workspace.id}/desk/${conversationId}`);
       const chips = page.getByRole("list", { name: t("desk", "state.label") });
       await expect(
@@ -367,7 +343,6 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       await expect(details.getByRole("heading", { name: "Commercial" })).toBeVisible();
       await page.keyboard.press("Escape");
 
-      // Decisions: the process's question waits for the owner, who approves it and writes the rule into the FAQ.
       await page.goto(`/workspace/${workspace.id}/decisions`);
       await page.getByRole("link", { name: QUESTION }).click();
       await expect(page.getByRole("heading", { level: 1, name: QUESTION })).toBeVisible();
@@ -384,18 +359,15 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       const text = capture.getByRole("textbox", { name: t("decisions", "wiki.body") });
       await expect(text).toHaveValue(FAQ_BODY);
       await text.fill(`${RULE}\n\n${FAQ_BODY}`);
-      // The process's options are the answers: pressing one decides, with the note and the page.
       await answer.getByRole("button", { name: "approve", exact: true }).click();
       const outcome = page.getByRole("group", { name: t("decisions", "outcome.title") });
       await expect(outcome.getByText(t("decisions", "outcome.wiki"))).toBeVisible();
 
-      // After a reload the decision is still closed, with the page it wrote: it came from the server.
       await page.reload();
       await expect(page.getByText(t("decisions", "status.resolved"), { exact: true })).toBeVisible();
       await expect(outcome.getByText(t("decisions", "outcome.wiki"))).toBeVisible();
       await expect(answer).toHaveCount(0);
 
-      // The answer woke the run, which ends; the page is still official, now with the rule.
       await expect
         .poll(async () => (await runs()).find((each) => each.id === run.id)?.status, { timeout: 30_000 })
         .toBe("succeeded");
@@ -406,8 +378,6 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       expect(faqPage.docStatus).toBe("official");
       expect(faqPage.body.startsWith(RULE)).toBe(true);
 
-      // The desk answers from the recompiled FAQ: its preview leads with the new rule, and a follow-up
-      // customer turn receives the updated rule in its compiled system prompt (proving prefix cache refresh).
       const after = await runtimeDialog();
       await expect(after.getByText(new RegExp(`^${literal(RULE)}`))).toBeVisible();
       await page.keyboard.press("Escape");
@@ -438,9 +408,7 @@ test.describe("the desk hands a discount to Finance and a decision rewrites its 
       for (const cleanup of cleanups.reverse()) {
         try {
           await cleanup();
-        } catch {
-          // Continue tearing down the remaining resources so the child server always stops.
-        }
+        } catch {}
       }
     }
   });

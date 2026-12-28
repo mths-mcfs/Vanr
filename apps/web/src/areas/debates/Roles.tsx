@@ -1,5 +1,3 @@
-// Who sits at the table and what each one does there (debater, devil's advocate, checker), whoever the
-// round still waits on, and the person's own place; then the people's vote, counted apart from the table.
 import { isApiError } from "@vanr/client";
 import type { DebateDetail, DebateRole } from "@vanr/contract";
 import { Button, Field, Group, GroupActions, Input, Row, Select, SelectItem } from "@vanr/ui";
@@ -19,10 +17,6 @@ import { ANSWER_MAX } from "./Talk.tsx";
 
 type Props = { workspaceId: string; debate: DebateDetail; directory: Directory; steers: boolean };
 
-/**
- * The table, one row per seat in speaking order: the role when it isn't plain debating, and whether the round
- * waits on that seat. While blind an agent's role is known only by its letter, so it gets a row of its own.
- */
 export function TableGroup({ workspaceId, debate, directory, steers }: Props) {
   const t = useMessages("debates");
   const me = useMe(workspaceId).id;
@@ -71,7 +65,7 @@ export function TableGroup({ workspaceId, debate, directory, steers }: Props) {
 
 type Seat = "none" | Extract<DebateRole, "debater" | "devil">;
 
-// Only who runs the debate seats a person; a seated person can change their role or stand up (#173, card A4).
+// Only who runs the debate seats a person; a seated person can change their role or stand up.
 function SeatChoice({ workspaceId, debate, steers }: Omit<Props, "directory">) {
   const t = useMessages("debates");
   const me = useMe(workspaceId);
@@ -118,7 +112,7 @@ export function PeopleVote({ workspaceId, debate }: { workspaceId: string; debat
   const mine = debate.peopleVotes.find((v) => v.userId === me.id) ?? null;
   const seated = debate.speakers.some((s) => s.type === "person" && s.id === me.id);
   const [answer, setAnswer] = useState("");
-  // Who isn't seated only reads the tally (#173, card A4).
+  // Who isn't seated only reads the tally.
   if (debate.status === "canceled" || (!seated && debate.peopleMajority === null)) return null;
   const clearIfUnchanged = (sent: string | null) =>
     setAnswer((now) => (now.trim() === (sent ?? "") ? "" : now));

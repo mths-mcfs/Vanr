@@ -1,8 +1,3 @@
-// Project timeline view: horizontal date axis with Week/Month zoom, Previous/Today/Next
-// navigation, vertical Today marker, startDate..dueDate bars clipped safely to the visible window
-// and colored by custom status tone, accessible reschedule popover (shift -1/+1 day + start/due
-// inputs validating startDate <= dueDate), unscheduled tray with 1-click scheduling, and
-// fail-closed write guards with 403/404 cache invalidation.
 import { hashKey, type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { prefixKey, queryKey, useApiMutation, useVanrClient } from "@vanr/client/react";
@@ -37,11 +32,6 @@ type TimelineWriteState = {
   readonly variantSeqs: ReadonlyMap<string, number>;
 };
 
-/**
- * QueryClient-scoped write lock store so per-issue in-flight PATCH locks, 403/404/503 failure
- * locks, and per-variant listIssues sync sequences share the same lifetime across tab switches,
- * route navigation, and search hide/show cycles.
- */
 class TimelineWriteStore {
   private readonly pending = new Set<string>();
   private readonly authLocked = new Map<string, number>();
@@ -413,8 +403,7 @@ export function ProjectTimelineView({
   );
   const storeVariantSeq = writeState.variantSeqs.get(currentVariantHash) ?? 0;
 
-  // Local confirmed overlay (same S2 contract as ProjectListView): never calls setQueriesData
-  // on listIssues, preserving listIssues error states while keeping mutations responsive.
+  // Local confirmed overlay avoids setQueriesData wiping listIssues error state.
   const [confirmedIssues, setConfirmedIssues] = useState<
     ReadonlyMap<string, { issue: Issue; confirmedAfterSeq: number }>
   >(() => new Map());
@@ -437,9 +426,7 @@ export function ProjectTimelineView({
     }
   }, [project.id]);
 
-  // Persist listIssues sync failure lock in the QueryClient store using the store's own
-  // QueryClient-scoped per-variant sync sequence so leaving and returning to the route unlocks
-  // on the very first valid sync after the failure.
+  // Store failure lock on QueryClient so leaving and returning unlocks on the first valid sync.
   useEffect(() => {
     if (issuesError !== null) {
       writeStore.lockSync(currentVariantHash, writeStore.variantSeq(currentVariantHash));
@@ -493,8 +480,7 @@ export function ProjectTimelineView({
     currentVariantHash,
   };
 
-  // Strict per-issue lock scoped to QueryClient + synchronous live permission/sync checks.
-  // Never queues a second write behind an in-flight PATCH or after a 403/404/503 failure.
+  // Per-issue lock on QueryClient; never queues writes behind in-flight PATCHes or failures.
   const patchIssue: PatchIssueFn = useCallback(
     async (issueId: string, body: IssuePatch) => {
       const live = liveGuardRef.current;
@@ -1065,8 +1051,7 @@ function TaskReschedulePopover({
   const startInputId = useId();
   const dueInputId = useId();
   const [open, setOpen] = useState(false);
-  // undefined = untouched (stays live-synced with remote issue updates); string = explicitly edited
-  // (including "" for explicit clearing).
+  // undefined = untouched (live-synced); string (including "") = explicitly edited.
   const [editedStart, setEditedStart] = useState<string | undefined>(undefined);
   const [editedDue, setEditedDue] = useState<string | undefined>(undefined);
   const [rangeError, setRangeError] = useState<string | null>(null);
@@ -1154,8 +1139,7 @@ function TaskReschedulePopover({
       return;
     }
 
-    // Send only fields explicitly edited by the user so concurrent remote edits on the untouched
-    // field are never overwritten.
+    // Send only edited fields so concurrent edits to the untouched field are preserved.
     const body: IssuePatch = {};
     if (editedStart !== undefined) {
       const nextStart = editedStart.trim() === "" ? null : editedStart.trim();

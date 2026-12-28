@@ -1,8 +1,3 @@
-// The conversation's history as a virtual list: only the messages near the screen are mounted. It stays
-// at the end while the person is there, keeps the reading place when older messages load (they enter at
-// the start), and opens at a "New" line above the first message the person hadn't read. New messages that
-// arrive while the person reads further up are counted in a shortcut back to the end. Virtualizing needs
-// a laid-out scroller: where nothing has a size (a DOM without layout), every row is simply mounted.
 import type { Message } from "@vanr/contract";
 import { Icon } from "@vanr/ui";
 import { ArrowDown } from "lucide-react";
@@ -22,13 +17,9 @@ import { useMessages } from "../../i18n/react.tsx";
 import { useConversation } from "./context.tsx";
 import { scrollToEnd, setScrollPrepending, syncScrollOwner } from "./hooks.ts";
 
-/** Two messages of one author closer than this read as one. */
 const RUN_OF_MESSAGES_MS = 5 * 60_000;
-/** How far from the end still counts as being at the end. */
 export const NEAR_END_PX = 48;
-/** Height mounted above and below the screen, so fast scrolling shows no gap. */
 const BUFFER_PX = 1200;
-/** How long a message the person was taken to stays marked. */
 const FLASH_MS = 2000;
 
 export const dayKey = (iso: string) => {
@@ -36,10 +27,6 @@ export const dayKey = (iso: string) => {
   return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
 };
 
-/**
- * The first unread message: walking back from the end, the `unread`-th message someone else wrote (the
- * server's count leaves out the person's own). null without unread messages, or when they aren't loaded.
- */
 export function firstUnreadId(messages: readonly Message[], me: string, unread: number): string | null {
   if (unread <= 0) return null;
   let seen = 0;
@@ -58,7 +45,6 @@ export type Row =
   | { kind: "new"; key: string }
   | { kind: "message"; key: string; message: Message; continued: boolean };
 
-/** The rows drawn: a day label where the day changes, the "New" line, and each message. */
 export function rowsOf(messages: readonly Message[], newFrom: string | null): Row[] {
   const rows: Row[] = [];
   messages.forEach((message, index) => {
@@ -101,20 +87,13 @@ export const MessageLog = memo(function MessageLog({
   renderMessage,
 }: {
   messages: readonly Message[];
-  /** The conversation's unread count when it opened. */
   unreadAtOpen: number;
-  /** The scrolling element the list lives in, with what comes before and after it. */
   scroller: RefObject<HTMLDivElement | null>;
-  /** Whether the person is at the end; the scroller's owner keeps it current. */
   atEnd: RefObject<boolean>;
-  /** Set while older messages are being added at the start. */
   prepending: RefObject<boolean>;
-  /** Live scroll geometry captured at the exact moment an older-page load started. */
   prependSnapshot?: RefObject<PrependAnchor | null>;
-  /** A message to bring on screen (a recap's source); `at` changes on every request. */
   focus: { id: string; at: number } | null;
   label: string;
-  /** Whether a leading element (such as the older-messages button) sits before the log in `scroller`. */
   hasHeader?: boolean;
   renderDay: (iso: string) => ReactNode;
   renderMessage: (message: Message, continued: boolean) => ReactNode;
@@ -161,7 +140,6 @@ export const MessageLog = memo(function MessageLog({
   }, [scroller, virtual, hasHeader]);
 
   const toEnd = useCallback(() => scrollToEnd(scroller.current), [scroller]);
-  /** Brings a row on screen: by index in the virtual list, by its element otherwise. */
   const bring = useCallback(
     (index: number, align: "start" | "center") => {
       if (virtual) list.current?.scrollToIndex(index, { align });

@@ -1,5 +1,3 @@
-// Navigation by route id. Areas link and navigate with these, never with a path string, so an
-// address only ever comes from the route table.
 import { Link, useLocation, useParams, useRouter } from "@tanstack/react-router";
 import { type ComponentPropsWithRef, useCallback, useEffect, useMemo, useRef } from "react";
 import type { z } from "zod";
@@ -12,18 +10,11 @@ export type AppLinkProps<Id extends RouteId> = Omit<ComponentPropsWithRef<"a">, 
   route: Id;
   params: ParamsOf<Id>;
   search?: Search;
-  /** Marks the link as current only on this exact address, not on the addresses under it. */
   exact?: boolean;
-  /**
-   * Whether the link is the open one, when its address alone cannot tell: two links to one address
-   * with different queries, or one that stands for several routes. Given, only an exact match of the
-   * address and its query also marks it, so it must be true on that address too. Left out, the
-   * address decides, as `exact` says.
-   */
+  /** Explicit active state; when set, requires an exact address and query match. */
   current?: boolean;
 };
 
-/** A link to a route. It carries `aria-current="page"` while its address is open. */
 export function AppLink<Id extends RouteId>({
   route,
   params,
@@ -48,7 +39,6 @@ export function AppLink<Id extends RouteId>({
   );
 }
 
-/** Whether the component calling it is still on screen. */
 function useOnScreen(): { readonly current: boolean } {
   const onScreen = useRef(true);
   useEffect(() => {
@@ -60,10 +50,7 @@ function useOnScreen(): { readonly current: boolean } {
   return onScreen;
 }
 
-/**
- * Navigates to a route: `go("wikiPage", { workspaceId, pageId })`. Only while the component that
- * asked is on screen: an answer that arrives after the person moved on does not move them again.
- */
+/** Navigates to a route only while the calling component is still mounted. */
 export function useGo() {
   const router = useRouter();
   const onScreen = useOnScreen();
@@ -85,10 +72,6 @@ export function useGo() {
   );
 }
 
-/**
- * Navigates to an address inside the web (see `safeRedirect`), under the same rule as `useGo`. An
- * address that is not one is ignored.
- */
 export function useGoToAddress() {
   const router = useRouter();
   const onScreen = useOnScreen();
@@ -107,7 +90,6 @@ export function useGoToAddress() {
   );
 }
 
-/** The path parameters of the open route. Throws when the screen is rendered under another route. */
 export function useRouteParams<Id extends RouteId>(route: Id): ParamsOf<Id> {
   const raw: Record<string, unknown> = useParams({ strict: false });
   return useMemo(() => {
@@ -122,10 +104,6 @@ export function useRouteParams<Id extends RouteId>(route: Id): ParamsOf<Id> {
   }, [raw, route]);
 }
 
-/**
- * The query string, validated. The schema should accept an empty object; when the address carries
- * something it rejects, `fallback` is returned.
- */
 export function useSearch<T>(schema: z.ZodType<T>, fallback: T): T {
   const text = useLocation({ select: (location) => location.searchStr });
   return useMemo(() => {

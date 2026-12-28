@@ -9,7 +9,6 @@ import { TopBarAction, TopBarMore, TopBarSlotsContext } from "./TopBar.tsx";
 
 const HOME = "/workspace/workspace_birchwood";
 
-/** The two slots of the bar, as the frame lays them out, with a screen beside them. */
 function Bar({ children }: { children: ReactNode }) {
   const [action, setAction] = useState<HTMLElement | null>(null);
   const [more, setMore] = useState<HTMLElement | null>(null);

@@ -1,6 +1,3 @@
-// A process draft the Principal Agent posted, in place in its thread: one group with the process's identity
-// (name, sector, state, steps) leading into the process editor, then its first steps and the dry run as
-// rows, in English and in Portuguese.
 import { describe, expect, test } from "bun:test";
 import { screen, within } from "@testing-library/react";
 import type { Message, Sector } from "@vanr/contract";
@@ -66,7 +63,6 @@ function post(id: string, fields: Partial<Message>): Message {
   };
 }
 
-/** Ana's thread with Scout, the Principal Agent, where Scout answered with a draft. */
 function serverWithDraft(draft: ProcessDraft): FakeServer {
   const server = newServer();
   server.state.channels.push({
@@ -94,7 +90,6 @@ function serverWithDraft(draft: ProcessDraft): FakeServer {
     }),
   );
   server.chat.thread("msg_ask", "usr_ana", { venue: "dm" });
-  // The fake server has no sectors yet: this one answers their list.
   const fetch = server.fetch.bind(server);
   server.fetch = (jar) => {
     const inner = fetch(jar);
@@ -117,7 +112,6 @@ describe("a process draft in a thread with the Principal Agent", () => {
     expect(await within(card).findByText("Support · New process, never published")).toBeDefined();
     expect(within(card).getByText("7 steps")).toBeDefined();
     for (const step of DRAFT.steps.slice(0, 5)) expect(within(card).getByText(step.title)).toBeDefined();
-    // The sixth is counted, not named.
     expect(within(card).queryByText("Tell the customer") === null).toBe(true);
     expect(within(card).getByText("and 2 more steps")).toBeDefined();
     expect(within(card).getByText("Dry run: would refund 1 order and send 1 email")).toBeDefined();

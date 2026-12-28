@@ -1,4 +1,3 @@
-// The settings and the inbox in Portuguese: the same screens, read in the other language.
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { chooseOption, renderApp } from "../../../test/app.tsx";

@@ -1,6 +1,3 @@
-// The commands of the issue selected on the board or the list (the `.` shortcut): move it to a column,
-// set its priority or its assignee, hand it to the Principal Agent or take it back, open it, peek at it or
-// copy its link. Typing narrows the list, the arrows walk it and Enter runs the one lit.
 import type { Issue, IssueColumn, IssuePatch } from "@vanr/contract";
 import { Dialog, DialogContent, Input } from "@vanr/ui";
 import { type KeyboardEvent, useId, useState } from "react";
@@ -22,11 +19,9 @@ export function IssueCommands({
   onClose,
 }: {
   issue: Issue;
-  /** The issue's full address, for "Copy link". */
   link: string;
   columns: readonly IssueColumn[];
   actors: Actors;
-  /** The one agent an issue is handed to, when the person may set it to work. */
   principal: Principal | null;
   onPatch: (body: IssuePatch) => void;
   onOpen: () => void;

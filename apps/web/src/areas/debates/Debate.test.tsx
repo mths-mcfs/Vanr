@@ -16,13 +16,11 @@ describe("an open debate", () => {
     expect(grid().getByRole("rowheader", { name: "Participant A" })).toBeDefined();
     expect(grid().getByRole("rowheader", { name: "Participant B" })).toBeDefined();
     expect(grid().getByRole("rowheader", { name: "Ana Beatriz Souza" })).toBeDefined();
-    // The agents come first, in letter order, then the people.
     expect(
       grid()
         .getAllByRole("rowheader")
         .map((cell) => cell.textContent),
     ).toEqual(["Participant A", "Participant B", "Ana Beatriz Souza", "Majority"]);
-    // No agent's name is put on a position while the debate runs.
     expect(grid().queryByText("Scout") === null).toBe(true);
     expect(grid().queryByText("Ledger") === null).toBe(true);
     expect(grid().getByText("Northpaper: 2 of 3")).toBeDefined();
@@ -57,7 +55,6 @@ describe("an open debate", () => {
     await asAna.user.type(turn.getByRole("textbox", { name: "Your argument" }), "Speed beats price.");
     await asAna.user.click(turn.getByRole("button", { name: "Give my position" }));
     expect(await screen.findByText("Your position is in")).toBeDefined();
-    // Sealed: counted, not shown.
     expect(screen.queryByText("Speed beats price.") === null).toBe(true);
     asAna.unmount();
 
@@ -80,7 +77,6 @@ describe("an open debate", () => {
     const asJonas = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_jonas", server });
     await asJonas.user.click(await screen.findByRole("button", { name: "Conclude now" }));
     const synthesis = within(await screen.findByRole("group", { name: "Synthesis" }));
-    // Scout's sealed Northpaper and Ana's Mill & Co both count: round 1 is split, not Scout's alone.
     expect(synthesis.getByText("The table did not settle.")).toBeDefined();
     expect(grid().getByText("Split, Northpaper 1, Mill & Co 1")).toBeDefined();
     const paper = server.debates.debates.find((row) => row.id === "deb_paper");
@@ -118,7 +114,6 @@ describe("an open debate", () => {
     await app.user.click(box.getByRole("button", { name: "Comment" }));
     expect(await screen.findByText("Comment posted")).toBeDefined();
     expect(await screen.findByText("Ask the print room too.")).toBeDefined();
-    // Commenting makes her take part, so she keeps reading it wherever it lives.
     expect(app.server.debates.debates.find((row) => row.id === "deb_paper")?.userIds).toContain("usr_iris");
   });
 
@@ -128,7 +123,6 @@ describe("an open debate", () => {
     const synthesis = within(await screen.findByRole("group", { name: "Synthesis" }));
     expect(synthesis.getByText("The table settled on Northpaper.")).toBeDefined();
     expect(screen.getByText("It was concluded by hand.")).toBeDefined();
-    // Closed, so revealed: the letters give way to names.
     expect(await screen.findByRole("rowheader", { name: /^Scout/ })).toBeDefined();
     expect(screen.queryByRole("button", { name: "Conclude now" }) === null).toBe(true);
     expect(app.server.debates.debates.find((row) => row.id === "deb_paper")?.status).toBe("done");
@@ -148,7 +142,6 @@ describe("an open debate", () => {
     expect(await screen.findByText("The debate was canceled")).toBeDefined();
     expect(await screen.findByText("It was canceled.")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Conclude now" }) === null).toBe(true);
-    // A canceled debate is no longer blind: who said what shows.
     expect(await screen.findByRole("rowheader", { name: /^Scout/ })).toBeDefined();
     expect(screen.queryByRole("rowheader", { name: "Participant A" }) === null).toBe(true);
   });
@@ -215,7 +208,6 @@ describe("an action starts once, however fast the clicks", () => {
     const app = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana" });
     const steps = within(await screen.findByRole("group", { name: "Next steps" }));
     const button = steps.getByRole("button", { name: "Turn 2 steps into issues" });
-    // The reload after the issues are made answers late, as on a slow network.
     const late = app.server.delay("getDebate");
     await app.user.click(button);
     expect(await screen.findByText("2 issues created")).toBeDefined();
@@ -223,7 +215,6 @@ describe("an action starts once, however fast the clicks", () => {
       fireEvent.click(button);
     });
     late.release();
-    // Every step is made: the steps' group, and its button, leave the page.
     await waitFor(() => expect(button.isConnected).toBe(false));
     expect(callsOf(app, "createDebateIssue")).toBe(1);
     expect(app.server.debates.debates.find((row) => row.id === "deb_logo")?.issues.length).toBe(2);
@@ -243,7 +234,6 @@ describe("an action starts once, however fast the clicks", () => {
     const app = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana", server });
     const steps = within(await screen.findByRole("group", { name: "Next steps" }));
     const button = steps.getByRole("button", { name: "Turn 2 steps into issues" });
-    // The reload that would show them as made is slow.
     const late = server.delay("getDebate");
     await app.user.click(button);
     expect(await screen.findByText("The server took too long to answer. Try again.")).toBeDefined();
@@ -261,7 +251,6 @@ describe("an action starts once, however fast the clicks", () => {
     const logo = server.debates.debates.find((row) => row.id === "deb_logo");
     if (logo?.synthesis == null) throw new Error("the seed has no logo synthesis");
     logo.synthesis.structured.items = Array.from({ length: 31 }, (_, n) => ({ title: `Step ${n + 1}` }));
-    // The second batch (the 31st step alone) fails once.
     server.force(
       "createDebateIssue",
       { kind: "error", status: 503, code: "unavailable" },
@@ -270,7 +259,6 @@ describe("an action starts once, however fast the clicks", () => {
     );
     const app = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana", server });
     const steps = within(await screen.findByRole("group", { name: "Next steps" }));
-    // The reload after the batches fails too, so the page can't learn from the server what was made.
     server.force("getDebate", { kind: "error", status: 503, code: "unavailable" }, 50);
     await app.user.click(steps.getByRole("button", { name: "Turn 31 steps into issues" }));
     const retry = await screen.findByRole("button", { name: "Turn 1 step into an issue" });
@@ -323,7 +311,6 @@ describe("a stuck debate", () => {
     expect(screen.queryByText(/Stuck on/) === null).toBe(true);
     await asOpener.user.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("The debate picked up again")).toBeDefined();
-    // Nobody was left to answer in the round: it goes on to the synthesis.
     expect(await screen.findByRole("group", { name: "Synthesis" })).toBeDefined();
     asOpener.unmount();
 
@@ -352,7 +339,6 @@ describe("a concluded debate", () => {
     expect(synthesis.getByText("It reads at any size")).toBeDefined();
     expect(synthesis.getByText("would have to show: that it shows at night")).toBeDefined();
     expect(synthesis.getByText("Split, Round mark 1, Wordmark 1")).toBeDefined();
-    // Iris didn't open it: no steps to turn into issues, no verdict buttons.
     expect(screen.queryByRole("button", { name: /into issues?/ }) === null).toBe(true);
     expect(screen.queryByRole("button", { name: "Revert the verdict" }) === null).toBe(true);
     expect(screen.getByText(/^Accepted by Ana Beatriz Souza/)).toBeDefined();
@@ -368,7 +354,6 @@ describe("a concluded debate", () => {
     expect(await screen.findByText("1 issue created")).toBeDefined();
     const issues = within(await screen.findByRole("list", { name: "Issues from this debate" }));
     expect(issues.getByRole("link", { name: /^#\d+ Order the sign$/ })).toBeDefined();
-    // The issue was really made, where the debate lives.
     const made = app.server.work.issues.find((issue) => issue.title === "Order the sign");
     expect(made?.channelId ?? null).toBe(null);
     const left = within(screen.getByRole("group", { name: "Next steps" }));
@@ -380,7 +365,6 @@ describe("a concluded debate", () => {
     const app = await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana" });
     await app.user.click(await screen.findByRole("button", { name: "Revert the verdict" }));
     expect(await screen.findByText(/^Reverted by Ana Beatriz Souza/)).toBeDefined();
-    // A reverted verdict can be accepted again, as the server allows.
     await app.user.click(await screen.findByRole("button", { name: "Accept the verdict" }));
     expect(await screen.findByText(/^Accepted by Ana Beatriz Souza/)).toBeDefined();
   });
@@ -498,7 +482,6 @@ describe("a debate that can't be read", () => {
     paper.channelId = "ch_board";
     await act(async () => app.server.emit(WORKSPACE, { type: "debate.updated", debateId: "deb_paper" }));
     expect(await screen.findByText("This debate isn't here")).toBeDefined();
-    // The next read fails for another reason: the page still shows nothing of the debate.
     app.server.force("getDebate", { kind: "error", status: 503, code: "unavailable" }, 50);
     const before = app.server.calls.filter((call) => call.method === "getDebate").length;
     await act(async () => app.server.emit(WORKSPACE, { type: "debate.updated", debateId: "deb_paper" }));

@@ -1,7 +1,3 @@
-// The proposals page: changes the agent suggests to its instructions and to what the workspace
-// remembers, each one a group decided in place. The waiting ones come first, then the decided ones
-// under a quiet label, the newest first in each. Creating one sends an event, deciding one does not,
-// so the list is also read again every minute.
 import { useApiQuery } from "@vanr/client/react";
 import { EmptyState, GroupLabel, Screen } from "@vanr/ui";
 import { useMemo } from "react";

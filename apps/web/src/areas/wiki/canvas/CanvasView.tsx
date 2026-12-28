@@ -1,7 +1,3 @@
-// Read-only Obsidian JSON Canvas 1.0 (.canvas) viewer rendered inside Drive attachment previews.
-// Preserves exact saved x/y/width/height coordinates, sanitizes links to http(s): only, resolves
-// file nodes strictly under viewer-accessible workspace resources, and renders missing/inaccessible
-// files with a neutral placeholder that never leaks restricted titles.
 import { useQueries } from "@tanstack/react-query";
 import { queryKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { File as DriveFile, WikiAttachment, WikiPageSummary } from "@vanr/contract";
@@ -33,7 +29,6 @@ export interface CanvasGraphLabels {
   linkBlocked: string;
 }
 
-/** Pure builder from validated JSON Canvas 1.0 to preserved-coordinate GraphCanvas inputs. */
 export function buildCanvasGraph(input: {
   canvas: CanvasDocument;
   resources: CanvasWorkspaceResources;
@@ -209,15 +204,12 @@ export default function CanvasView({
   const attachments = useApiQuery("listWikiAttachments", { workspaceId }, { enabled: parsed.ok });
   const files = useApiQuery("listFiles", { workspaceId }, { enabled: parsed.ok });
 
-  // Ignore cached data whenever a query errors so a viewer who lost access never sees stale titles.
-  // Also gate Drive title fallback when `listWikiAttachments` errors so an inaccessible exact
-  // attachment cannot fall back to an unrelated Drive file sharing the same title.
+  // Ignore stale cached data on error and gate Drive title fallback on listWikiAttachments.
   const accessiblePages = pages.isError ? EMPTY_PAGES : (pages.data ?? EMPTY_PAGES);
   const liveAttachments = attachments.isError ? EMPTY_ATTACHMENTS : (attachments.data ?? EMPTY_ATTACHMENTS);
   const listedFiles = files.isError || attachments.isError ? EMPTY_FILES : (files.data ?? EMPTY_FILES);
 
-  // When listFiles (capped at 500 items) omits an attachment referenced by this canvas, verify
-  // viewer access per referenced fileId via authorized getFile (403/404 stays unavailable).
+  // Verify canvas-referenced fileIds omitted by the 500-item listFiles cap via getFile.
   const missingIds = useMemo(() => {
     if (
       !parsed.ok ||

@@ -1,9 +1,3 @@
-// The integrated journey: one run across the areas, with two people in their own browsers and an agent
-// on the fake model. The owner signs up, names a workspace, makes an agent and invites a member, who
-// accepts on a tablet. They talk in #general, the owner approves the agent's post to #announce, closes an
-// assignment, runs a routine, and puts a file, a wiki page, a debate, an issue and an event where the
-// member finds them through the tablet's navigation drawer. Last, the real runner CLI pairs with the
-// workspace and comes online for both of them.
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,12 +6,10 @@ import { expect, type Text, test } from "./fixtures.ts";
 import { browserOf, card, dayRegion, lane, principalAgent, signUpThroughForm } from "./helpers.ts";
 import { runnerCli } from "./runner-cli.ts";
 
-/** Narrower than the docked sidebar's 900 px: the navigation is a drawer, as on a tablet. */
 const TABLET = { width: 820, height: 1180 };
 
 type Area = "assignments" | "calendar" | "debates" | "files" | "issues" | "wiki";
 
-/** The rail's place each area sits in. */
 const PLACE: Record<Area, "knowledge" | "sectors" | "work"> = {
   assignments: "work",
   calendar: "work",
@@ -27,10 +19,6 @@ const PLACE: Record<Area, "knowledge" | "sectors" | "work"> = {
   wiki: "knowledge",
 };
 
-/**
- * Opens an area through the navigation drawer, the way a person on a tablet gets there: the place on
- * the drawer's rail (the drawer stays open on its column), then the area in that column.
- */
 async function openArea(tab: Page, t: Text, area: Area) {
   await tab.getByRole("button", { name: t("shell", "sidebar.open") }).click();
   const drawer = tab.getByRole("dialog", { name: t("shell", "sidebar.label") });
@@ -39,7 +27,6 @@ async function openArea(tab: Page, t: Text, area: Area) {
     .getByRole("link", { name: t("shell", `rail.${PLACE[area]}`), exact: true });
   if ((await place.getAttribute("aria-current")) !== "page") await place.click();
   await expect(
-    // Exact: "Work" is also part of the drawer's own title, "Workspace sidebar".
     drawer.getByRole("heading", { level: 2, name: t("shell", `rail.${PLACE[area]}`), exact: true }),
   ).toBeVisible();
   await drawer.getByRole("link", { name: t("shell", `route.${area}`), exact: true }).click();
@@ -55,7 +42,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
   seedUser,
   apiAs,
 }) => {
-  // Every area in one run, with the agent's runs, a 30 s send window and a runner pairing in it.
   test.setTimeout(300_000);
   const owner = {
     name: "Rosa Kiln",
@@ -65,7 +51,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
   const member = await seedUser();
   const workspace = "Kiln Works";
 
-  // The owner signs up through the form and names the workspace.
   await signUpThroughForm(page, t, owner);
   await page.getByLabel(t("account", "workspace.name")).fill(workspace);
   await page.getByRole("button", { name: t("account", "workspace.next") }).click();
@@ -84,8 +69,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
   expect(made.ok()).toBe(true);
   const announce = ((await made.json()) as { id: string }).id;
 
-  // The workspace's Principal Agent, set up in its settings. It becomes Kiln Bot, and the fake model reads its
-  // debate position in its instructions.
   await page.goto(`${home}/settings/agent?view=profile`);
   await page.getByLabel(t("agents", "field.name"), { exact: true }).fill("Kiln Bot");
   await page.getByRole("button", { name: t("agents", "settings.save") }).click();
@@ -96,7 +79,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     .fill("Keep the studio's notes. [[debate:Yes|Yes]]");
   await page.getByRole("button", { name: t("agents", "instructions.save") }).click();
   await expect(page.getByText(t("agents", "instructions.saved"), { exact: true })).toBeVisible();
-  // It answers when mentioned in #general and #announce.
   const bot = await principalAgent(
     ownerApi,
     { workspace: { id: workspaceId } },
@@ -104,7 +86,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
   );
   expect(bot.name).toBe("Kiln Bot");
 
-  // The owner invites the member by email; the member opens the link on a tablet and accepts.
   await page.goto(`${home}/settings/members`);
   await page.getByRole("button", { name: t("settings", "members.inviteOpen") }).click();
   const form = page.getByRole("form", { name: t("settings", "members.inviteHeading") });
@@ -124,13 +105,10 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await theirs.getByRole("button", { name: t("account", "invite.accept.submit") }).click();
     await expect(theirs.getByRole("heading", { level: 1, name: workspace })).toBeVisible();
     await expect(theirs).toHaveURL(new RegExp(`${home}$`));
-    // From the drawer's Conversations place, the member joins #announce, where the agent's post lands
-    // further down.
     await theirs.getByRole("button", { name: t("shell", "sidebar.open") }).click();
     const drawer = theirs.getByRole("dialog", { name: t("shell", "sidebar.label") });
     await drawer
       .getByRole("navigation", { name: t("shell", "nav.label") })
-      // Something unread adds ", something unread" to its name.
       .getByRole("link", { name: new RegExp(`^${t("shell", "rail.conversations")}(,|$)`) })
       .click();
     await drawer.getByRole("button", { name: t("chat", "find.openList") }).click();
@@ -139,14 +117,12 @@ test("from sign-up to a paired runner: an owner and a member work across the are
       .getByRole("button", { name: t("chat", "find.joinNamed", { channel: "announce" }) })
       .click();
     await expect(theirs.getByRole("heading", { name: /announce/ })).toBeVisible();
-    // Held by the server: after a reload the member still writes here, which only members can.
     await theirs.reload();
     await expect(
       theirs.getByRole("textbox", { name: t("chat", "composer.hintChannel", { channel: "announce" }) }),
     ).toBeVisible();
     await expect(theirs.getByText(t("chat", "join.text", { channel: "announce" }))).toHaveCount(0);
 
-    // They talk in #general, each seeing the other's message without a reload.
     const post = "The kiln is fired on Friday.";
     await page.goto(`${home}/channel/${general}`);
     await theirs.goto(`${home}/channel/${general}`);
@@ -162,8 +138,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     const ownLog = page.getByRole("log", { name: t("chat", "history.label") });
     await expect(ownLog.getByText("I will load it on Thursday.")).toBeVisible();
 
-    // The agent asks to post in #announce; the owner approves it from the card in the conversation.
-    // The post waits out its send window while the rest goes on, and is read in #announce further down.
     const approval = page.getByRole("article", {
       name: t("control", "title.post_message", { channel: "#announce" }),
     });
@@ -175,7 +149,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
       ),
     ).toBeVisible();
 
-    // An assignment from goal to done.
     await page.goto(`${home}/assignments`);
     await page
       .getByRole("button", { name: t("work", "asg.new") })
@@ -195,7 +168,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await close.getByRole("button", { name: t("work", "asg.close.submit") }).click();
     await expect(panel.getByText(t("work", "asg.status.done"), { exact: true })).toBeVisible();
 
-    // A routine runs by hand and finishes.
     await page.goto(`${home}/routines`);
     await page
       .getByRole("button", { name: t("work", "recur.new") })
@@ -209,7 +181,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await recipe.getByRole("combobox", { name: t("work", "recur.form.trigger") }).click();
     await page.getByRole("option", { name: t("work", "recur.form.trigger.webhook") }).click();
     await recipe.getByRole("button", { name: t("work", "recur.form.create") }).click();
-    // The new routine opens on its own view.
     const routine = page.getByRole("region", { name: "Clay count" });
     await routine.getByRole("button", { name: t("work", "recur.runNow") }).click();
     await expect(
@@ -218,7 +189,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
         .getByText(t("work", "recur.status.ok"), { exact: true }),
     ).toBeVisible({ timeout: 60_000 });
 
-    // A file the owner uploads, found by the member.
     await page.goto(`${home}/files`);
     await page.getByTestId("files-upload").setInputFiles({
       name: "glaze-recipes.txt",
@@ -235,7 +205,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
         .getByRole("button", { name: "glaze-recipes.txt" }),
     ).toBeVisible();
 
-    // A wiki page the owner writes, read by the member.
     const title = "Firing schedule";
     await page.goto(`${home}/wiki`);
     await page.getByRole("button", { name: t("wiki", "create.action") }).click();
@@ -258,9 +227,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
       "Bisque on Monday.",
     );
 
-    // A debate between the Kilns sector and the member: the member answers on their turn, the Principal Agent
-    // writes the synthesis, and the owner accepts the verdict. The fake model reads the sector's position from its
-    // description.
     const kilns = await ownerApi.post(`${base}/sectors`, {
       data: { name: "Kilns", description: "Firing schedule. [[debate:Yes|Yes]]" },
     });
@@ -275,7 +241,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await table.getByRole("textbox", { name: t("debates", "start.question") }).fill(question);
     await table.getByRole("switch", { name: "Kilns" }).click();
     await table.getByRole("switch", { name: member.name }).click();
-    // How it runs is one row of the form: its settings open as a sub-view, and the picks stay.
     await table.getByRole("link", { name: new RegExp(`^${t("debates", "start.runs")}`) }).click();
     await table.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
     await table.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
@@ -313,7 +278,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
       ),
     ).toBeVisible();
 
-    // An issue on the board, and an event on the calendar, both where the member looks for them.
     const issue = "Replace the kiln shelf";
     await page.goto(`${home}/issues?view=board`);
     await page
@@ -325,14 +289,12 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     await write.getByRole("textbox", { name: t("work", "new.description") }).fill("The shelf cracked.");
     await write.getByRole("button", { name: t("work", "new.submit") }).click();
     await expect(card(lane(page, t, "todo"), issue)).toBeVisible();
-    // The member arrives on the list, where the issue is a row of the "To do" group.
     await openArea(theirs, t, "issues");
     await expect(
       theirs.getByRole("list", { name: t("work", "stage.todo") }).getByRole("link", { name: issue }),
     ).toBeVisible();
 
     const event = "Clay delivery";
-    // The form dates the event from the moment it opens, so the day is read then.
     const eventDay = new Date();
     await page.goto(`${home}/calendar`);
     await page.getByRole("button", { name: t("work", "week.new") }).click();
@@ -345,7 +307,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
       dayRegion(theirs, locale, eventDay).getByRole("button", { name: new RegExp(event) }),
     ).toBeVisible();
 
-    // The member finds the closed assignment, and the agent's approved post has gone out in #announce.
     await openArea(theirs, t, "assignments");
     await theirs.getByRole("button", { name: t("work", "asg.closed.show", { count: 1 }) }).click();
     await expect(
@@ -358,7 +319,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
       theirs.getByRole("log", { name: t("chat", "history.label") }).getByText(post, { exact: true }),
     ).toBeVisible({ timeout: 60_000 });
 
-    // The real runner CLI asks for a code; the owner confirms it, and the runner keeps its credential.
     const pairing = runnerCli(runnerHome, [
       "pair",
       "--server",
@@ -380,7 +340,6 @@ test("from sign-up to a paired runner: an owner and a member work across the are
     expect(await pairing.exited).toBe(0);
     expect(pairing.output()).toContain(`Connected to ${workspace} as Studio laptop.`);
 
-    // Started, it connects, and both people see it online.
     const running = runnerCli(runnerHome, ["start"]);
     started.push(running);
     await running.printed(/connected as Studio laptop/);

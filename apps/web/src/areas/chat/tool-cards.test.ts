@@ -1,5 +1,3 @@
-// Resilient parsers for `query_base`, `code_run`, and `search` tool results: valid outputs,
-// truncated payloads (`[…cut]`), malformed JSON, XSS URL filtering, and raw-output fallbacks.
 import { describe, expect, test } from "bun:test";
 import type { LiveStep } from "./live.ts";
 import { parseCodeRunOutput, parseQueryBaseOutput, parseSearchOutput, parseToolCards } from "./tool-cards.ts";

@@ -1,6 +1,3 @@
-// What was said, a group per round, and the person's part in it. On their turn they give an answer, how
-// sure they are and their argument, or skip the round; otherwise they may comment, which never counts as
-// a position. The page offers neither once the debate has closed or while its synthesis is being written.
 import { isApiError } from "@vanr/client";
 import type { DebateDetail, DebateEvidenceCheck, DebatePost } from "@vanr/contract";
 import { Button, Field, Group, GroupActions, Input, Row, Select, SelectItem, Textarea } from "@vanr/ui";
@@ -11,7 +8,6 @@ import { useSpeaker } from "./Positions.tsx";
 import { SeatFace, TextRow } from "./parts.tsx";
 import { type Directory, debateKeys, useDebateOutcome, useLatchedMutation, useMe } from "./shared.tsx";
 
-/** The server's limits on a post. */
 export const POST_MAX = 20_000;
 export const ANSWER_MAX = 200;
 const CONFIDENCES = [20, 40, 60, 80, 100] as const;
@@ -40,7 +36,6 @@ export function Talk({ directory, posts }: { directory: Directory; posts: Debate
   );
 }
 
-/** Who spoke: their face, or the letter an agent or a sector speaks under while the debate is blind. */
 function Face({ post, directory }: { post: DebatePost; directory: Directory }) {
   if (post.author === null)
     return (

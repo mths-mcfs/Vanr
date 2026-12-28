@@ -1,19 +1,3 @@
-// The child behind the wiki CI journey (wiki-ci-watchers.e2e.ts): a real Vanr server, as e2e/server.ts boots
-// it (in-memory PGlite, the web build, open sign-up, mail to files), with two stand-ins so the promotion check
-// runs the same way on every machine and without a key:
-//
-// - The search embeds with the deterministic offline embedder (`SEARCH_EMBEDDER=fake`, word trigrams), so the
-//   check's search finds the official pages near the draft by its words and, where the database has pgvector,
-//   by its vector. The vector-only proof on a real Postgres is apps/server/test/wiki-pgvector.test.ts.
-// - Every model call goes to a scripted provider. The wiki check's question (two pages, `CHECK_SYSTEM`) gets a
-//   contradiction when both pages speak of a discount and their highest percentages differ, and NONE
-//   otherwise; anything else is answered by the fake provider the other journeys use. The platform key is
-//   set (and never sent) so the check asks a model about every pair: with the test model it only asks the
-//   pairs whose text carries [[reply:...]].
-//
-// It runs under Bun with the server's code, imported by a computed path (typed with the server's settings,
-// not the web's), in the working folder the parent made for it. It prints `{"url": ...}` as one line once the
-// server answers, logs to stderr, and stops the server on SIGTERM or when its parent goes away (stdin closes).
 import { randomBytes } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -42,7 +26,6 @@ const PAGE = /<page title="([^"]*)">\n([\s\S]*?)\n<\/page>/g;
 const PERCENT = /(\d+(?:[.,]\d+)?)\s*%/g;
 const DISCOUNT = /discount|desconto/i;
 
-/** The wiki check's answer for the two pages of its question. */
 function judge(question: string): string {
   const pages = [...question.matchAll(PAGE)].map(([, title = "", body = ""]) => ({
     title,
@@ -80,7 +63,6 @@ const scripted: ModelProvider = {
   },
 };
 
-/** A port nothing listened on a moment ago. */
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const probe = createServer();
@@ -97,7 +79,6 @@ function freePort(): Promise<number> {
 async function boot(): Promise<Running> {
   const webDist = process.env.WEB_DIST;
   if (!webDist) throw new Error("WEB_DIST is not set: the parent passes the web build");
-  // The port is free when picked but not held until the server binds it: one taken in between is tried again.
   for (let attempt = 1; ; attempt += 1) {
     const port = await freePort();
     const url = `http://127.0.0.1:${port}`;

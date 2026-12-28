@@ -1,9 +1,6 @@
-// The inbox end to end: a real mention reaches the person, who reads it and snoozes (mutes) it, and
-// a channel muted in the preferences stays muted.
 import type { APIRequestContext } from "@playwright/test";
 import { expect, type SeededMember, test } from "./fixtures.ts";
 
-/** The workspace's #general channel, as the person sees it. */
 async function generalOf(api: APIRequestContext, workspaceId: string): Promise<string> {
   const answer = await api.get(`/api/v1/workspaces/${workspaceId}/channels`);
   expect(answer.ok()).toBe(true);
@@ -13,7 +10,6 @@ async function generalOf(api: APIRequestContext, workspaceId: string): Promise<s
   return general.id;
 }
 
-/** The handle others type to mention this person here. */
 async function handleOf(api: APIRequestContext, person: SeededMember): Promise<string> {
   const answer = await api.get(`/api/v1/workspaces/${person.workspace.id}/members`);
   expect(answer.ok()).toBe(true);
@@ -45,10 +41,8 @@ test("a mention arrives in the inbox; opening it reads it and snoozing it mutes 
   const headline = t("inbox", "kind.mention", { who: colleague.name });
   const unread = page.getByRole("link", { name: `${t("inbox", "unreadMark")} ${headline}` });
   await expect(unread).toBeVisible();
-  // Where it happened sits beside what happened.
   await expect(page.getByRole("listitem").filter({ has: unread })).toContainText("#general");
 
-  // Opening it goes to the channel and marks it read.
   await unread.click();
   await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/channel/${general}$`));
   await page.goto(inbox);
@@ -56,7 +50,6 @@ test("a mention arrives in the inbox; opening it reads it and snoozing it mutes 
   await expect(read).toBeVisible();
   await expect(page.getByRole("link", { name: `${t("inbox", "unreadMark")} ${headline}` })).toHaveCount(0);
 
-  // Snoozing, from the notice's own menu, hides it until then.
   const row = page.getByRole("listitem").filter({ has: read });
   await row.getByRole("button", { name: t("inbox", "noticeMenu") }).click();
   await page.getByRole("menuitem", { name: t("inbox", "snoozeFor.hour") }).click();
@@ -129,7 +122,6 @@ test("manifest, service worker, and push notification preferences are served and
   const pushSwitch = page.getByRole("switch", { name: t("inbox", "prefs.push") });
   await expect(pushSwitch).toBeChecked();
 
-  // Turn off a per-kind push toggle, save, and verify it persists after reload.
   await page.getByRole("link", { name: new RegExp(t("inbox", "prefs.kinds")) }).click();
   const firstKindPush = page.getByRole("switch", { name: t("inbox", "prefs.byPush") }).first();
   await expect(firstKindPush).toBeChecked();
@@ -140,7 +132,6 @@ test("manifest, service worker, and push notification preferences are served and
   await page.reload();
   await expect(page.getByRole("switch", { name: t("inbox", "prefs.byPush") }).first()).not.toBeChecked();
 
-  // Return to the main settings view, turn off global push, save, and confirm UI + API persistence.
   await page.getByRole("link", { name: t("inbox", "prefs.back") }).click();
   await expect(pushSwitch).toBeChecked();
   await pushSwitch.click();

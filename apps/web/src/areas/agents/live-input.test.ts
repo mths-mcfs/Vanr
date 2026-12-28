@@ -29,9 +29,7 @@ test("a letter is text; Ctrl or Cmd with a letter is a shortcut with its modifie
   expect(press("z", { metaKey: true, shiftKey: true })?.[0]).toMatchObject({ key: "z", modifiers: 4 | 8 });
   expect(press("v", { ctrlKey: true }) === null).toBe(true);
   expect(press("v", { metaKey: true }) === null).toBe(true);
-  // AltGr on Windows arrives as Ctrl+Alt: it writes the character.
   expect(press("@", { ctrlKey: true, altKey: true })).toEqual([{ type: "text", text: "@" }]);
-  // Special keys carry the modifier (Shift+Tab goes back, Shift+arrow selects); the others stay.
   const special = (key: string, shiftKey = false) =>
     keyEvents({ key, code: key, altKey: false, ctrlKey: false, metaKey: false, shiftKey });
   expect(special("Tab", true)?.[0]).toMatchObject({ key: "Tab", modifiers: 8 });
@@ -44,7 +42,6 @@ test("pasted text goes in pieces of 2000", () => {
   expect(pasteEvents("x".repeat(4500)).map((e) => String(e.text).length)).toEqual([2000, 2000, 500]);
   expect(pasteEvents("")).toEqual([]);
   expect(pasteEvents("x".repeat(200_000))).toHaveLength(50);
-  // An emoji across the cut goes whole into the next piece.
   const pieces = pasteEvents(`${"x".repeat(1999)}😀y`).map((e) => String(e.text));
   expect(pieces).toEqual(["x".repeat(1999), "😀y"]);
 });
@@ -59,7 +56,6 @@ test("a pointer on the shown frame lands on the same spot of the agent's page", 
     x: 0,
     y: 0,
   });
-  // A box wider than the frame: the frame sits in the middle, between empty bands that map to its edges.
   const wide = { left: 0, top: 0, width: 1000, height: 400 };
   const frame = { width: 800, height: 400 };
   expect(pagePoint({ clientX: 100, clientY: 200 }, wide, frame)).toEqual({ x: 0, y: 200 });
@@ -84,7 +80,6 @@ test("a frame, a dialog that comes and goes, and a closed browser takes the dial
   v = applyLive(v, ev("live_view.dialog", { agentId: "a", dialog }), "a");
   expect(v.dialog).toEqual(dialog);
   expect(applyLive(v, ev("live_view.dialog", { agentId: "b", dialog: null }), "a").dialog).toEqual(dialog);
-  // A stopped stream (nobody watching) doesn't close the dialog; a closed browser does.
   expect(applyLive(v, ev("live_view.ended", { agentId: "a", reason: "stopped" }), "a").dialog).toEqual(
     dialog,
   );

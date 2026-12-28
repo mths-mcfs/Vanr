@@ -1,12 +1,6 @@
-// What a sector can be granted, by kind, with the names the person knows them by. Each kind's list is
-// asked only while it is needed: for a grant on screen or the kind picked in the form. Only what the
-// server would grant is offered: no revoked credential or runner, the workspace's own connectors next to
-// the catalog's, external SQL data sources, and each folder a runner shares as `<runnerId>:<path>`, the id the server
-// checks. A sector runs on itself, not on an agent.
 import { useApiQuery } from "@vanr/client/react";
 import type { SectorGrantKind, SectorGrantMode } from "@vanr/contract";
 
-/** The kinds the grant form offers. */
 export const GRANT_KINDS: readonly SectorGrantKind[] = [
   "connection",
   "credential",
@@ -19,21 +13,16 @@ export const GRANT_KINDS: readonly SectorGrantKind[] = [
 
 export const GRANT_MODES: readonly SectorGrantMode[] = ["read", "use", "write"];
 
-/** A runner folder's id as the server takes it: the runner's id, a colon, the folder's path. */
 export const folderId = (runnerId: string, path: string) => `${runnerId}:${path}`;
 
-/** Whether a typed runner folder id has the `<runnerId>:<path>` shape. */
 export const isFolderId = (id: string) => /^[^:\s]+:.+$/.test(id.trim());
 
 export type Resource = { id: string; name: string };
 
-/** A resource, and whether it can still be granted (a revoked one only names an old grant). */
 type Known = Resource & { live: boolean };
 
 export type Resources = {
-  /** The resources of a kind to pick from; null when its list did not load, so it is typed by id. */
   options: (kind: SectorGrantKind) => Resource[] | null;
-  /** A resource's name, or its id when it is not known. */
   name: (kind: SectorGrantKind, id: string) => string;
 };
 

@@ -1,4 +1,3 @@
-// The top of a direct message with an agent, opened by its channel's address.
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import type { FakeServer } from "../../../dev/fake-server.ts";
@@ -7,7 +6,6 @@ import { firstSentence } from "./AgentDmHeader.tsx";
 
 const WS = "workspace_birchwood";
 
-/** A direct message with Scout, here not the Principal Agent. */
 function serverWithDm(): FakeServer {
   const server = newServer();
   for (const agent of server.agents) agent.isPrimary = false;
@@ -47,12 +45,10 @@ describe("a direct message with an agent", () => {
     const starters = within(main).getByRole("list", { name: "Messages to begin with" });
     const field = within(main).getByRole("textbox", { name: "Write a message" }) as HTMLTextAreaElement;
     await app.user.click(within(starters).getByRole("button", { name: "What can you help me with?" }));
-    // Written, not sent: the person may change it first.
     expect(field.value).toBe("What can you help me with?");
     expect(document.activeElement === field).toBe(true);
     expect(server.calls.some((call) => call.method === "createChannelMessage")).toBe(false);
 
-    // With something written there is nothing to press that would land in it, or over it.
     const offered = () => within(main).queryByRole("list", { name: "Messages to begin with" }) !== null;
     expect(offered()).toBe(false);
     await app.user.clear(field);
@@ -64,7 +60,6 @@ describe("a direct message with an agent", () => {
     const [run] = server.agentWork.runs;
     const [sample] = server.state.messages;
     if (run === undefined || sample === undefined) throw new Error("nothing seeded");
-    // The server lists the 50 newest: the run of this conversation is not among them.
     server.agentWork.runs = Array.from({ length: 50 }, (_, i) => ({ ...run, id: `run_elsewhere_${i}` }));
     const author = { type: "agent" as const, id: "agt_scout" };
     for (const runId of ["run_dm_first", "run_dm_last"])
@@ -109,7 +104,6 @@ describe("a direct message with an agent", () => {
     expect(server.calls.find((call) => call.method === "getRun")?.params.runId).toBe("run_elsewhere_0");
     app.unmount();
 
-    // The agent answered in a thread: that run is older than the 50 listed, and the page has no replies.
     root.replyCount = 1;
     server.state.messages.push({
       ...sample,

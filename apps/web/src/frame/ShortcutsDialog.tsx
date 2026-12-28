@@ -1,4 +1,3 @@
-// `?`: accessible modal listing the workspace's keyboard shortcuts and navigation chords.
 import { Dialog, DialogContent } from "@vanr/ui";
 import { Fragment } from "react";
 import { useMessages } from "../i18n/react.tsx";
