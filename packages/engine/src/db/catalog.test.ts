@@ -204,6 +204,816 @@ const cloudPauseAt: MigrationDelta = {
   ],
 };
 
+const pluginsSystem: MigrationDelta = {
+  tables: ["plugin_installations", "plugin_kv", "plugin_tokens", "plugin_webhook_deliveries"],
+  columns: [
+    {
+      table: "external_bridges",
+      name: "plugin_installation_id",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "created_at",
+      type: "timestamp with time zone",
+      notNull: true,
+      default: "now()",
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "granted_scopes",
+      type: "text[]",
+      notNull: true,
+      default: "'{}'::text[]",
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "installed_by",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "manifest_hash",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "manifest_json",
+      type: "jsonb",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "name",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "provisioned_json",
+      type: "jsonb",
+      notNull: true,
+      default: "'{}'::jsonb",
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "sealed_secrets",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "slug",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "status",
+      type: "text",
+      notNull: true,
+      default: "'active'::text",
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "uninstalled_at",
+      type: "timestamp with time zone",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "updated_at",
+      type: "timestamp with time zone",
+      notNull: true,
+      default: "now()",
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "version",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_installations",
+      name: "workspace_id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_kv",
+      name: "installation_id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_kv",
+      name: "key",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_kv",
+      name: "updated_at",
+      type: "timestamp with time zone",
+      notNull: true,
+      default: "now()",
+      collation: null,
+    },
+    {
+      table: "plugin_kv",
+      name: "value_json",
+      type: "jsonb",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_kv",
+      name: "workspace_id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_tokens",
+      name: "created_at",
+      type: "timestamp with time zone",
+      notNull: true,
+      default: "now()",
+      collation: null,
+    },
+    {
+      table: "plugin_tokens",
+      name: "created_by",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_tokens",
+      name: "expires_at",
+      type: "timestamp with time zone",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_tokens",
+      name: "hint",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_tokens",
+      name: "id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_tokens",
+      name: "installation_id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_tokens",
+      name: "last_used_at",
+      type: "timestamp with time zone",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_tokens",
+      name: "name",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_tokens",
+      name: "revoked_at",
+      type: "timestamp with time zone",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_tokens",
+      name: "scopes",
+      type: "text[]",
+      notNull: true,
+      default: "'{}'::text[]",
+      collation: null,
+    },
+    {
+      table: "plugin_tokens",
+      name: "token_hash",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_tokens",
+      name: "workspace_id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "attempts",
+      type: "integer",
+      notNull: true,
+      default: "1",
+      collation: null,
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "delivered_at",
+      type: "timestamp with time zone",
+      notNull: true,
+      default: "now()",
+      collation: null,
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "error",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "event_id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "event_type",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "http_status",
+      type: "integer",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "installation_id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "kind",
+      type: "text",
+      notNull: true,
+      default: "'webhook'::text",
+      collation: null,
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "status",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "webhook_name",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "workspace_id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+  ],
+  constraints: [
+    {
+      table: "external_bridges",
+      name: "external_bridges_platform_chk",
+      type: "c",
+      definition:
+        "CHECK ((platform = ANY (ARRAY['whatsapp'::text, 'instagram'::text, 'facebook'::text, 'email'::text, 'plugin'::text])))",
+    },
+    {
+      table: "external_bridges",
+      name: "external_bridges_platform_provider_chk",
+      type: "c",
+      definition:
+        "CHECK ((((platform = 'whatsapp'::text) AND (provider = ANY (ARRAY['uazapi'::text, 'zapi'::text, 'whatsapp_cloud'::text]))) OR ((platform = 'instagram'::text) AND (provider = 'instagram_meta'::text)) OR ((platform = 'facebook'::text) AND (provider = 'messenger_meta'::text)) OR ((platform = 'email'::text) AND (provider = 'email_imap'::text)) OR ((platform = 'plugin'::text) AND (provider = 'plugin_adapter'::text))))",
+    },
+    {
+      table: "external_bridges",
+      name: "external_bridges_plugin_tenant_fk",
+      type: "f",
+      definition:
+        "FOREIGN KEY (workspace_id, plugin_installation_id) REFERENCES plugin_installations(workspace_id, id) ON DELETE SET NULL (plugin_installation_id)",
+    },
+    {
+      table: "external_bridges",
+      name: "external_bridges_provider_chk",
+      type: "c",
+      definition:
+        "CHECK ((provider = ANY (ARRAY['uazapi'::text, 'zapi'::text, 'whatsapp_cloud'::text, 'instagram_meta'::text, 'messenger_meta'::text, 'email_imap'::text, 'plugin_adapter'::text])))",
+    },
+    {
+      table: "external_conversations",
+      name: "external_conversations_platform_chk",
+      type: "c",
+      definition:
+        "CHECK ((platform = ANY (ARRAY['whatsapp'::text, 'instagram'::text, 'facebook'::text, 'email'::text, 'plugin'::text])))",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_created_at_not_null",
+      type: "n",
+      definition: "NOT NULL created_at",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_granted_scopes_not_null",
+      type: "n",
+      definition: "NOT NULL granted_scopes",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_id_not_null",
+      type: "n",
+      definition: "NOT NULL id",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_manifest_chk",
+      type: "c",
+      definition: "CHECK ((jsonb_typeof(manifest_json) = 'object'::text))",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_manifest_hash_not_null",
+      type: "n",
+      definition: "NOT NULL manifest_hash",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_manifest_json_not_null",
+      type: "n",
+      definition: "NOT NULL manifest_json",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_name_not_null",
+      type: "n",
+      definition: "NOT NULL name",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_pkey",
+      type: "p",
+      definition: "PRIMARY KEY (id)",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_provisioned_chk",
+      type: "c",
+      definition: "CHECK ((jsonb_typeof(provisioned_json) = 'object'::text))",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_provisioned_json_not_null",
+      type: "n",
+      definition: "NOT NULL provisioned_json",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_slug_not_null",
+      type: "n",
+      definition: "NOT NULL slug",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_status_chk",
+      type: "c",
+      definition: "CHECK ((status = ANY (ARRAY['active'::text, 'paused'::text, 'error'::text])))",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_status_not_null",
+      type: "n",
+      definition: "NOT NULL status",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_updated_at_not_null",
+      type: "n",
+      definition: "NOT NULL updated_at",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_version_not_null",
+      type: "n",
+      definition: "NOT NULL version",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_workspace_id_id_uq",
+      type: "u",
+      definition: "UNIQUE (workspace_id, id)",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_workspace_id_not_null",
+      type: "n",
+      definition: "NOT NULL workspace_id",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_workspace_id_workspaces_id_fk",
+      type: "f",
+      definition: "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE",
+    },
+    {
+      table: "plugin_kv",
+      name: "plugin_kv_installation_id_key_pk",
+      type: "p",
+      definition: "PRIMARY KEY (installation_id, key)",
+    },
+    {
+      table: "plugin_kv",
+      name: "plugin_kv_installation_id_not_null",
+      type: "n",
+      definition: "NOT NULL installation_id",
+    },
+    {
+      table: "plugin_kv",
+      name: "plugin_kv_installation_tenant_fk",
+      type: "f",
+      definition:
+        "FOREIGN KEY (workspace_id, installation_id) REFERENCES plugin_installations(workspace_id, id) ON DELETE CASCADE",
+    },
+    {
+      table: "plugin_kv",
+      name: "plugin_kv_key_not_null",
+      type: "n",
+      definition: "NOT NULL key",
+    },
+    {
+      table: "plugin_kv",
+      name: "plugin_kv_updated_at_not_null",
+      type: "n",
+      definition: "NOT NULL updated_at",
+    },
+    {
+      table: "plugin_kv",
+      name: "plugin_kv_value_json_not_null",
+      type: "n",
+      definition: "NOT NULL value_json",
+    },
+    {
+      table: "plugin_kv",
+      name: "plugin_kv_workspace_id_not_null",
+      type: "n",
+      definition: "NOT NULL workspace_id",
+    },
+    {
+      table: "plugin_kv",
+      name: "plugin_kv_workspace_id_workspaces_id_fk",
+      type: "f",
+      definition: "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_created_at_not_null",
+      type: "n",
+      definition: "NOT NULL created_at",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_expires_at_not_null",
+      type: "n",
+      definition: "NOT NULL expires_at",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_hint_not_null",
+      type: "n",
+      definition: "NOT NULL hint",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_id_not_null",
+      type: "n",
+      definition: "NOT NULL id",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_installation_id_not_null",
+      type: "n",
+      definition: "NOT NULL installation_id",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_installation_tenant_fk",
+      type: "f",
+      definition:
+        "FOREIGN KEY (workspace_id, installation_id) REFERENCES plugin_installations(workspace_id, id) ON DELETE CASCADE",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_name_not_null",
+      type: "n",
+      definition: "NOT NULL name",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_pkey",
+      type: "p",
+      definition: "PRIMARY KEY (id)",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_scopes_not_null",
+      type: "n",
+      definition: "NOT NULL scopes",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_token_hash_not_null",
+      type: "n",
+      definition: "NOT NULL token_hash",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_token_hash_uq",
+      type: "u",
+      definition: "UNIQUE (token_hash)",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_workspace_id_not_null",
+      type: "n",
+      definition: "NOT NULL workspace_id",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_workspace_id_workspaces_id_fk",
+      type: "f",
+      definition: "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_attempts_not_null",
+      type: "n",
+      definition: "NOT NULL attempts",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_delivered_at_not_null",
+      type: "n",
+      definition: "NOT NULL delivered_at",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_event_id_not_null",
+      type: "n",
+      definition: "NOT NULL event_id",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_event_type_not_null",
+      type: "n",
+      definition: "NOT NULL event_type",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_id_not_null",
+      type: "n",
+      definition: "NOT NULL id",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_installation_id_not_null",
+      type: "n",
+      definition: "NOT NULL installation_id",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_installation_tenant_fk",
+      type: "f",
+      definition:
+        "FOREIGN KEY (workspace_id, installation_id) REFERENCES plugin_installations(workspace_id, id) ON DELETE CASCADE",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_kind_chk",
+      type: "c",
+      definition: "CHECK ((kind = ANY (ARRAY['webhook'::text, 'hook'::text])))",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_kind_not_null",
+      type: "n",
+      definition: "NOT NULL kind",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_pkey",
+      type: "p",
+      definition: "PRIMARY KEY (id)",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_status_chk",
+      type: "c",
+      definition: "CHECK ((status = ANY (ARRAY['pending'::text, 'delivered'::text, 'failed'::text])))",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_status_not_null",
+      type: "n",
+      definition: "NOT NULL status",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_webhook_name_not_null",
+      type: "n",
+      definition: "NOT NULL webhook_name",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_workspace_id_not_null",
+      type: "n",
+      definition: "NOT NULL workspace_id",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_workspace_id_workspaces_id_fk",
+      type: "f",
+      definition: "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE",
+    },
+    {
+      table: "sector_grants",
+      name: "sector_grants_kind_chk",
+      type: "c",
+      definition:
+        "CHECK ((resource_kind = ANY (ARRAY['connection'::text, 'credential'::text, 'data_source'::text, 'database'::text, 'mail_connection'::text, 'plugin'::text, 'runner'::text, 'runner_folder'::text])))",
+    },
+  ],
+  indexes: [
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_active_slug_uq",
+      definition:
+        "CREATE UNIQUE INDEX plugin_installations_active_slug_uq ON public.plugin_installations USING btree (workspace_id, slug) WHERE (uninstalled_at IS NULL)",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_pkey",
+      definition:
+        "CREATE UNIQUE INDEX plugin_installations_pkey ON public.plugin_installations USING btree (id)",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_workspace_id_id_uq",
+      definition:
+        "CREATE UNIQUE INDEX plugin_installations_workspace_id_id_uq ON public.plugin_installations USING btree (workspace_id, id)",
+    },
+    {
+      table: "plugin_installations",
+      name: "plugin_installations_workspace_idx",
+      definition:
+        "CREATE INDEX plugin_installations_workspace_idx ON public.plugin_installations USING btree (workspace_id)",
+    },
+    {
+      table: "plugin_kv",
+      name: "plugin_kv_installation_id_key_pk",
+      definition:
+        "CREATE UNIQUE INDEX plugin_kv_installation_id_key_pk ON public.plugin_kv USING btree (installation_id, key)",
+    },
+    {
+      table: "plugin_kv",
+      name: "plugin_kv_workspace_installation_idx",
+      definition:
+        "CREATE INDEX plugin_kv_workspace_installation_idx ON public.plugin_kv USING btree (workspace_id, installation_id)",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_pkey",
+      definition: "CREATE UNIQUE INDEX plugin_tokens_pkey ON public.plugin_tokens USING btree (id)",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_token_hash_uq",
+      definition:
+        "CREATE UNIQUE INDEX plugin_tokens_token_hash_uq ON public.plugin_tokens USING btree (token_hash)",
+    },
+    {
+      table: "plugin_tokens",
+      name: "plugin_tokens_workspace_installation_idx",
+      definition:
+        "CREATE INDEX plugin_tokens_workspace_installation_idx ON public.plugin_tokens USING btree (workspace_id, installation_id)",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_event_uq",
+      definition:
+        "CREATE UNIQUE INDEX plugin_webhook_deliveries_event_uq ON public.plugin_webhook_deliveries USING btree (installation_id, kind, webhook_name, event_id)",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_inst_time_idx",
+      definition:
+        "CREATE INDEX plugin_webhook_deliveries_inst_time_idx ON public.plugin_webhook_deliveries USING btree (workspace_id, installation_id, delivered_at)",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_pkey",
+      definition:
+        "CREATE UNIQUE INDEX plugin_webhook_deliveries_pkey ON public.plugin_webhook_deliveries USING btree (id)",
+    },
+  ],
+};
+
 const additions: MigrationDelta[] = [
   basesRelations,
   wikiAnnotations,
@@ -235,6 +1045,7 @@ const additions: MigrationDelta[] = [
   uploadSessionsIssueId,
   cloudPauseAt,
   agentRepositoriesNullable,
+  pluginsSystem,
 ];
 
 const sections = [
@@ -1903,6 +2714,103 @@ describe("the migrations", () => {
         { id: "agt_list", repositories: ["org/a"] },
         { id: "agt_none", repositories: [] },
       ]);
+    } finally {
+      await pg.close();
+    }
+  }, 20_000);
+
+  test("0031 upgrades 0030 cleanly, enforces plugin tenant FKs, partial slug uniqueness, and plugin desk/grant checks", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        await pg.exec("begin");
+        try {
+          for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+            "--> statement-breakpoint",
+          ))
+            if (st.trim()) await pg.exec(st);
+          await pg.exec("commit");
+        } catch (err) {
+          await pg.exec("rollback");
+          throw err;
+        }
+      };
+      const target = tags.find((t) => t.startsWith("0031_")) ?? "";
+      expect(target).toStartWith("0031_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W1'), ('w2', 'W2');
+        insert into sectors (id, workspace_id, name, slug) values ('sec_1', 'w1', 'Desk', 'desk');
+        insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash)
+          values ('eb_legacy', 'w1', 'whatsapp', 'uazapi', 'Legacy', 's', 'h1');
+        insert into external_conversations (id, workspace_id, bridge_id, platform, destination_epoch, external_key, contact_handle)
+          values ('ec_legacy', 'w1', 'eb_legacy', 'whatsapp', 1, 'k1', 'h1');
+        insert into sector_grants (id, workspace_id, sector_id, resource_kind, resource_id)
+          values ('sg_legacy', 'w1', 'sec_1', 'runner', 'run_1');
+      `);
+      await run(target);
+      expect(
+        (await pg.query("select id, plugin_installation_id from external_bridges where id = 'eb_legacy'"))
+          .rows,
+      ).toEqual([{ id: "eb_legacy", plugin_installation_id: null }]);
+      await pg.exec(`
+        insert into plugin_installations (id, workspace_id, slug, name, version, manifest_json, manifest_hash)
+          values
+            ('plg_1', 'w1', 'pulse', 'Pulse', '1.0.0', '{}'::jsonb, 'hash1'),
+            ('plg_2', 'w2', 'pulse', 'Pulse W2', '1.0.0', '{}'::jsonb, 'hash2'),
+            ('plg_old', 'w1', 'archived', 'Archived', '1.0.0', '{}'::jsonb, 'hash3');
+        update plugin_installations set uninstalled_at = now() where id = 'plg_old';
+        insert into plugin_installations (id, workspace_id, slug, name, version, manifest_json, manifest_hash)
+          values ('plg_reinstalled', 'w1', 'archived', 'Archived v2', '2.0.0', '{}'::jsonb, 'hash4');
+        insert into plugin_kv (workspace_id, installation_id, key, value_json)
+          values ('w1', 'plg_1', 'counters', '{"total":1}'::jsonb);
+        insert into plugin_tokens (id, workspace_id, installation_id, name, token_hash, hint, expires_at)
+          values ('ptok_1', 'w1', 'plg_1', 'Main', 'thash_1', '1234', now() + interval '30 days');
+        insert into plugin_webhook_deliveries (id, workspace_id, installation_id, webhook_name, event_id, event_type, status, http_status)
+          values ('pwd_1', 'w1', 'plg_1', 'crm', 'evt_1', 'issue.created', 'delivered', 200);
+        insert into sector_grants (id, workspace_id, sector_id, resource_kind, resource_id)
+          values ('sg_plugin', 'w1', 'sec_1', 'plugin', 'plg_1');
+        insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash, plugin_installation_id)
+          values ('eb_plugin', 'w1', 'plugin', 'plugin_adapter', 'Telegram', 's', 'h2', 'plg_1');
+        insert into external_conversations (id, workspace_id, bridge_id, platform, destination_epoch, external_key, contact_handle)
+          values ('ec_plugin', 'w1', 'eb_plugin', 'plugin', 1, 'tg:1', '@alice');
+      `);
+      for (const bad of [
+        "insert into plugin_installations (id, workspace_id, slug, name, version, manifest_json, manifest_hash) values ('plg_dup', 'w1', 'pulse', 'Dup', '1.0.0', '{}'::jsonb, 'h')",
+        "insert into plugin_installations (id, workspace_id, slug, name, version, status, manifest_json, manifest_hash) values ('plg_bad_st', 'w1', 'bad-st', 'Bad', '1.0.0', 'broken', '{}'::jsonb, 'h')",
+        "insert into plugin_installations (id, workspace_id, slug, name, version, manifest_json, manifest_hash) values ('plg_bad_mf', 'w1', 'bad-mf', 'Bad', '1.0.0', '[]'::jsonb, 'h')",
+        "insert into plugin_installations (id, workspace_id, slug, name, version, manifest_json, manifest_hash, provisioned_json) values ('plg_bad_pr', 'w1', 'bad-pr', 'Bad', '1.0.0', '{}'::jsonb, 'h', '[]'::jsonb)",
+        "insert into plugin_kv (workspace_id, installation_id, key, value_json) values ('w2', 'plg_1', 'x', '1'::jsonb)",
+        "insert into plugin_tokens (id, workspace_id, installation_id, name, token_hash, hint, expires_at) values ('ptok_x', 'w2', 'plg_1', 'Cross', 'thash_x', '5678', now() + interval '1 day')",
+        "insert into plugin_tokens (id, workspace_id, installation_id, name, token_hash, hint, expires_at) values ('ptok_dup', 'w1', 'plg_1', 'Dup', 'thash_1', '9999', now() + interval '1 day')",
+        "insert into plugin_webhook_deliveries (id, workspace_id, installation_id, webhook_name, event_id, event_type, status) values ('pwd_x', 'w2', 'plg_1', 'crm', 'evt_2', 'issue.created', 'failed')",
+        "insert into plugin_webhook_deliveries (id, workspace_id, installation_id, webhook_name, event_id, event_type, status) values ('pwd_bad', 'w1', 'plg_1', 'crm', 'evt_3', 'issue.created', 'queued')",
+        "insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash, plugin_installation_id) values ('eb_cross', 'w1', 'plugin', 'plugin_adapter', 'Cross', 's', 'h3', 'plg_2')",
+        "insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash) values ('eb_bad_pair1', 'w1', 'plugin', 'uazapi', 'Bad', 's', 'h4')",
+        "insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash) values ('eb_bad_pair2', 'w1', 'whatsapp', 'plugin_adapter', 'Bad', 's', 'h5')",
+        "insert into sector_grants (id, workspace_id, sector_id, resource_kind, resource_id) values ('sg_bad', 'w1', 'sec_1', 'unknown', 'x')",
+      ]) {
+        await expect(pg.exec(bad)).rejects.toThrow();
+      }
+      await pg.exec("delete from plugin_installations where id = 'plg_1'");
+      expect(
+        (
+          await pg.query(
+            "select workspace_id, plugin_installation_id from external_bridges where id = 'eb_plugin'",
+          )
+        ).rows,
+      ).toEqual([{ workspace_id: "w1", plugin_installation_id: null }]);
+      expect((await pg.query("select key from plugin_kv where installation_id = 'plg_1'")).rows).toHaveLength(
+        0,
+      );
+      expect(
+        (await pg.query("select id from plugin_tokens where installation_id = 'plg_1'")).rows,
+      ).toHaveLength(0);
+      expect(
+        (await pg.query("select id from plugin_webhook_deliveries where installation_id = 'plg_1'")).rows,
+      ).toHaveLength(0);
     } finally {
       await pg.close();
     }

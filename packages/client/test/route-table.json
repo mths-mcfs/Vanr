@@ -57,6 +57,11 @@
       "path": "/api/v1/workspaces/:workspaceId/agents/:agentId/memory-consolidations/:memoryConsolidationId/apply"
     },
     {
+      "name": "applyPluginProcessTemplate",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId/templates/:templateIndex/apply"
+    },
+    {
       "name": "applyWikiTemplate",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/apply-template"
@@ -389,6 +394,16 @@
       "path": "/api/v1/workspaces/:workspaceId/messages/:messageId/reactions"
     },
     {
+      "name": "createPluginToken",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId/tokens"
+    },
+    {
+      "name": "createPluginUiSession",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId/ui-session"
+    },
+    {
       "name": "createPrincipalThread",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/agents/principal/threads"
@@ -616,6 +631,11 @@
       "name": "deleteOutsideCalendar",
       "verb": "DELETE",
       "path": "/api/v1/workspaces/:workspaceId/calendar/outside-calendars/:calendarId"
+    },
+    {
+      "name": "deletePluginKv",
+      "verb": "DELETE",
+      "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId/kv/:kvKey"
     },
     {
       "name": "deleteProcess",
@@ -959,6 +979,8 @@
     },
     { "name": "getOverview", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/overview" },
     { "name": "getPeople", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/people" },
+    { "name": "getPlugin", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId" },
+    { "name": "getPluginCatalog", "verb": "GET", "path": "/api/v1/plugins/catalog" },
     {
       "name": "getPrincipalAgent",
       "verb": "GET",
@@ -1080,6 +1102,12 @@
       "name": "installGithubApp",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/github-app/install"
+    },
+    { "name": "installPlugin", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/plugins" },
+    {
+      "name": "invokePluginTool",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId/invoke"
     },
     {
       "name": "joinChannel",
@@ -1354,6 +1382,18 @@
       "verb": "GET",
       "path": "/api/v1/workspaces/:workspaceId/calendar/outside-calendars"
     },
+    { "name": "listPluginKv", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId/kv" },
+    {
+      "name": "listPluginTokens",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId/tokens"
+    },
+    {
+      "name": "listPluginWebhookDeliveries",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId/deliveries"
+    },
+    { "name": "listPlugins", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/plugins" },
     {
       "name": "listPrincipalThreads",
       "verb": "GET",
@@ -1541,6 +1581,11 @@
       "name": "publishWikiPageDraft",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/draft/publish"
+    },
+    {
+      "name": "putPluginKv",
+      "verb": "PUT",
+      "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId/kv/:kvKey"
     },
     {
       "name": "recapChannel",
@@ -1803,6 +1848,11 @@
       "path": "/api/v1/workspaces/:workspaceId/mcp-tokens/:tokenId"
     },
     {
+      "name": "revokePluginToken",
+      "verb": "DELETE",
+      "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId/tokens/:tokenId"
+    },
+    {
       "name": "revokeRunner",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/runners/:runnerId/revoke"
@@ -2011,6 +2061,11 @@
       "path": "/api/v1/workspaces/:workspaceId/notifications/settings"
     },
     {
+      "name": "setPluginSecrets",
+      "verb": "PUT",
+      "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId/secrets"
+    },
+    {
       "name": "setRoutineEnabled",
       "verb": "PATCH",
       "path": "/api/v1/workspaces/:workspaceId/routines/:routineId"
@@ -2156,6 +2211,11 @@
       "path": "/api/v1/workspaces/:workspaceId/threads/:threadId/follow"
     },
     {
+      "name": "uninstallPlugin",
+      "verb": "DELETE",
+      "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId"
+    },
+    {
       "name": "unmuteThreadAgent",
       "verb": "DELETE",
       "path": "/api/v1/workspaces/:workspaceId/threads/:threadId/muted-agents/:agentId"
@@ -2256,6 +2316,7 @@
       "verb": "PATCH",
       "path": "/api/v1/workspaces/:workspaceId/memories/:memoryId"
     },
+    { "name": "updatePlugin", "verb": "PATCH", "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId" },
     {
       "name": "updateProcess",
       "verb": "PATCH",

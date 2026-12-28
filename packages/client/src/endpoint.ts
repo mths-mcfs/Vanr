@@ -139,6 +139,7 @@ export type CallArgs<E> =
 export type CallResult<E> = E extends Endpoint<string, infer _B, infer _Q, infer R> ? R : never;
 
 export interface CallOptions {
+  headers?: Record<string, string>;
   signal?: AbortSignal;
   timeoutMs?: number;
 }

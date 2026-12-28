@@ -282,7 +282,7 @@ export interface Issue {
   session: IssueSession | null;
   /** Spending cap of each agent session on this issue (US$); `null` = only the agent's monthly budget. */
   sessionCapUsd: number | null;
-  source: { id?: string; kind: "agent" | "debate" | "manual" | "message" } | null;
+  source: { id?: string; kind: "agent" | "debate" | "manual" | "message" | "plugin" } | null;
   startDate?: string | null;
   status: IssueStage;
   subIssues: IssueRef[];
