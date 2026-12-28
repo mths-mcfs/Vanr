@@ -1,15 +1,16 @@
 import type { InjectionSignal } from "./browser.ts";
 import type { ProcessRunStatus } from "./processes.ts";
 
-export type DeskPlatform = "whatsapp" | "instagram" | "facebook" | "email";
-export const DESK_PLATFORMS = ["whatsapp", "instagram", "facebook", "email"] as const;
+export type DeskPlatform = "whatsapp" | "instagram" | "facebook" | "email" | "plugin";
+export const DESK_PLATFORMS = ["whatsapp", "instagram", "facebook", "email", "plugin"] as const;
 export type DeskProvider =
   | "uazapi"
   | "zapi"
   | "whatsapp_cloud"
   | "instagram_meta"
   | "messenger_meta"
-  | "email_imap";
+  | "email_imap"
+  | "plugin_adapter";
 export const DESK_PROVIDERS = [
   "uazapi",
   "zapi",
@@ -17,6 +18,7 @@ export const DESK_PROVIDERS = [
   "instagram_meta",
   "messenger_meta",
   "email_imap",
+  "plugin_adapter",
 ] as const;
 export type DeskConversationStatus = "open" | "pending" | "resolved";
 export const DESK_CONVERSATION_STATUSES = ["open", "pending", "resolved"] as const;
@@ -86,6 +88,7 @@ export interface DeskBridge {
   provider: DeskProvider;
   label: string;
   mailConnectionId: string | null;
+  pluginInstallationId?: string | null;
   baseUrl: string | null;
   accountRef: string | null;
   allowlist: string[];
@@ -125,6 +128,7 @@ export interface DeskBridgeSecretRotated extends DeskBridgeCreated {}
 
 export interface DeskBridgeInputFields {
   mailConnectionId?: string | null;
+  pluginInstallationId?: string | null;
   baseUrl?: string | null;
   accountRef?: string | null;
   apiToken?: string;
