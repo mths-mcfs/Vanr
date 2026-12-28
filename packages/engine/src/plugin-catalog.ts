@@ -310,26 +310,21 @@ const text = typeof args.text === "string" ? args.text.trim() : "";
 if (!text) {
   return { ok: false, error: "text is required" };
 }
-const existing = (await kv.get("notes")) || [];
 const note = { text: text.slice(0, 280), at: new Date().toISOString() };
-const next = [note, ...existing].slice(0, 20);
-await kv.set("notes", next);
-return { ok: true, count: next.length, note };
+const next = await kv.append("notes", note, 20);
+return { ok: true, count: Array.isArray(next) ? next.length : 1, note };
 `.trim();
 
 const PULSE_HOOK_CODE = `
 const eventType = String(event && event.type ? event.type : "unknown");
 const family = eventType.split(".")[0] || "other";
-const counters = (await kv.get("counters")) || { total: 0, issue: 0, base: 0, process: 0 };
-counters.total = (counters.total || 0) + 1;
+const deltas = { total: 1 };
 if (family === "issue" || family === "base" || family === "process") {
-  counters[family] = (counters[family] || 0) + 1;
+  deltas[family] = 1;
 }
-const recent = (await kv.get("recent_events")) || [];
-const next = [{ type: eventType, at: new Date().toISOString() }, ...recent].slice(0, 10);
-await kv.set("counters", counters);
-await kv.set("recent_events", next);
-return { ok: true, total: counters.total };
+const counters = await kv.increment("counters", deltas);
+await kv.append("recent_events", { type: eventType, at: new Date().toISOString() }, 10);
+return { ok: true, total: counters && typeof counters.total === "number" ? counters.total : 1 };
 `.trim();
 
 const TELEGRAM_INBOUND_CODE = `
@@ -342,7 +337,7 @@ const from = msg.from || {};
 const contactName = [from.first_name, from.last_name].filter(Boolean).join(" ").trim() || from.username || null;
 return {
   externalKey: "tg:" + chatId,
-  externalMessageId: msg.message_id !== undefined ? String(msg.message_id) : null,
+  externalMessageId: msg.message_id !== undefined ? chatId + ":" + String(msg.message_id) : null,
   contactHandle: from.username ? "@" + String(from.username) : chatId,
   contactName,
   text: msg.text,
@@ -383,7 +378,7 @@ export const PLUGIN_CATALOG: readonly PluginCatalogEntry[] = [
       author: "Vanr",
       icon: "activity",
       accentColor: "#2563eb",
-      permissions: ["kv:read", "kv:write", "events:subscribe"],
+      permissions: ["kv:read", "kv:write", "events:subscribe", "issues:read", "bases:read"],
       skills: [
         {
           name: "workspace-pulse-guide",

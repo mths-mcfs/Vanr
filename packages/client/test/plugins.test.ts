@@ -80,10 +80,12 @@ const kvEntry: T.PluginKvEntry = {
 const delivery: T.PluginWebhookDelivery = {
   id: "pwd_1",
   installationId: "plg_1",
+  kind: "webhook",
   webhookName: "incoming",
   eventId: "evt_1",
   eventType: "issue.created",
   status: "delivered",
+  attempts: 1,
   httpStatus: 200,
   error: null,
   deliveredAt: "2026-12-01T00:00:00.000Z",
@@ -111,6 +113,7 @@ const uiSession: T.PluginUiSession = {
   url: null,
   allowTools: ["forecast"],
   allowKv: true,
+  allowKvWrite: true,
   sessionToken: "vpt_ui",
   expiresAt: "2026-12-01T01:00:00.000Z",
 };
@@ -288,6 +291,20 @@ const cases: EndpointCase[] = [
     reply: invokeResult,
     expected: invokeResult,
   },
+  {
+    name: "applyPluginProcessTemplate",
+    verb: "POST",
+    path: "/api/v1/workspaces/ws_1/plugins/plg_1/templates/0/apply",
+    args: {
+      workspaceId: "ws_1",
+      pluginId: "plg_1",
+      templateIndex: "0",
+      body: { sectorId: "sec_1", name: "Lead Flow" },
+    },
+    body: { sectorId: "sec_1", name: "Lead Flow" },
+    reply: { processId: "prc_1", sectorId: "sec_1", name: "Lead Flow", version: 1 },
+    expected: { processId: "prc_1", sectorId: "sec_1", name: "Lead Flow", version: 1 },
+  },
 ];
 
 describe("plugin endpoints", () => {
@@ -312,8 +329,8 @@ describe("plugin endpoints", () => {
     });
   }
 
-  test("all 16 plugin endpoints are registered", () => {
-    expect(cases).toHaveLength(16);
+  test("all 17 plugin endpoints are registered", () => {
+    expect(cases).toHaveLength(17);
     for (const c of cases) expect(endpoints[c.name]).toBeDefined();
   });
 });
@@ -412,9 +429,9 @@ describe("plugin schemas", () => {
           '"issues:read" | "issues:write" | "bases:read" | "bases:write" | "wiki:read" | "chat:post" | "kv:read" | "kv:write" | "events:subscribe" | "desk:bridge"',
       },
     });
-    expect(C.PluginWebhookDelivery.check({ ...delivery, status: "pending" }, "$")).toEqual({
+    expect(C.PluginWebhookDelivery.check({ ...delivery, status: "queued" }, "$")).toEqual({
       ok: false,
-      issue: { path: "$.status", expected: '"delivered" | "failed"' },
+      issue: { path: "$.status", expected: '"pending" | "delivered" | "failed"' },
     });
     expect(C.PluginInstallInput.check({ catalogSlug: 42 }, "$")).toEqual({
       ok: false,
@@ -451,6 +468,15 @@ describe("plugin client response validation", () => {
       code: "invalid_response",
       params: { path: "$.manifestHash", expected: "string" },
     });
+  });
+
+  test("callOptions.headers forwards per-call headers such as plugin UI session tokens", async () => {
+    const { client, calls } = clientAnswering(() => Response.json({ entries: [kvEntry] }));
+    await client.api.listPluginKv(
+      { workspaceId: "ws_1", pluginId: "plg_1" },
+      { headers: { "x-vanr-plugin-session": "uisess_test_token" } },
+    );
+    expect(calls[0]?.init.headers).toMatchObject({ "x-vanr-plugin-session": "uisess_test_token" });
   });
 
   test("an invalid tool card response fails at the nested card field", async () => {

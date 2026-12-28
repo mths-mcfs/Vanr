@@ -1,22 +1,18 @@
-import { PLUGIN_MANIFEST_VERSION, PLUGIN_SCOPES, type PluginCard, type PluginManifest } from "@vanr/contract";
+import { PLUGIN_MANIFEST_VERSION, PLUGIN_SCOPES, type PluginManifest } from "@vanr/contract";
 import { z } from "zod";
 import { canonicalJson } from "./effects.ts";
 import { sha256Hex } from "./ids.ts";
+import { parsePluginCard } from "./plugin-card.ts";
 import { validateProcessSpec } from "./process-spec.ts";
 import { skillProblems } from "./skill-md.ts";
+
+export { parsePluginCard };
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
 const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const IDENTIFIER_RE = /^[a-z][a-z0-9_-]{0,47}$/;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const EVENT_PATTERN_RE = /^(\*|[a-z][a-z0-9_]*(\.(\*|[a-z][a-z0-9_]*))*)$/;
-function hasControlChar(raw: string): boolean {
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
 
 const MAX_CODE_CHARS = 32_000;
 const MAX_HTML_CHARS = 128_000;
@@ -29,13 +25,6 @@ function isHttpUrl(raw: string): boolean {
   } catch {
     return false;
   }
-}
-
-function isSafeCardHref(raw: string): boolean {
-  if (raw.startsWith("/")) {
-    return !raw.startsWith("//") && !raw.startsWith("/\\") && !hasControlChar(raw);
-  }
-  return isHttpUrl(raw);
 }
 
 const identifierSchema = z.string().regex(IDENTIFIER_RE, "must match ^[a-z][a-z0-9_-]{0,47}$");
@@ -135,52 +124,6 @@ const manifestSchema = z.strictObject({
   ui: uiSchema.optional(),
 });
 
-const cardSchema = z.strictObject({
-  $schema: z.literal("vanr.card.v1"),
-  title: z.string().trim().min(1).max(160),
-  subtitle: z.string().max(320).optional(),
-  tone: cardToneSchema.optional(),
-  metrics: z
-    .array(
-      z.strictObject({
-        label: z.string().min(1).max(60),
-        value: z.string().min(1).max(60),
-        delta: z.string().max(40).optional(),
-        tone: cardToneSchema.optional(),
-      }),
-    )
-    .max(8)
-    .optional(),
-  fields: z
-    .array(
-      z.strictObject({
-        label: z.string().min(1).max(80),
-        value: z.string().max(500),
-      }),
-    )
-    .max(16)
-    .optional(),
-  table: z
-    .strictObject({
-      columns: z.array(z.string().min(1).max(80)).min(1).max(12),
-      rows: z.array(z.array(z.string().max(500)).max(12)).max(50),
-    })
-    .refine((table) => table.rows.every((row) => row.length === table.columns.length), {
-      message: "each table row must match column count",
-    })
-    .optional(),
-  links: z
-    .array(
-      z.strictObject({
-        label: z.string().min(1).max(80),
-        href: z.string().min(1).max(MAX_URL_CHARS).refine(isSafeCardHref, "unsafe link URL"),
-      }),
-    )
-    .max(8)
-    .optional(),
-  callout: z.string().max(1_000).optional(),
-});
-
 function formatZodIssues(error: z.ZodError): string[] {
   return error.issues.map((issue) => {
     const path = issue.path.map((segment) => String(segment)).join(".");
@@ -249,8 +192,11 @@ export function validatePluginManifest(
   if (data.ui) {
     const hasHtml = data.ui.html !== undefined;
     const hasUrl = data.ui.url !== undefined;
-    if (hasHtml === hasUrl) {
-      problems.push("ui: must specify exactly one of 'html' or 'url'");
+    if (hasUrl) {
+      problems.push("ui.url: remote UI frames are not supported; provide inline ui.html");
+    }
+    if (!hasHtml) {
+      problems.push("ui: must specify inline 'html'");
     }
     if (data.ui.allowKv && !permissions.has("kv:read")) {
       problems.push("permissions: 'kv:read' is required when ui.allowKv is true");
@@ -280,9 +226,4 @@ export function validatePluginManifest(
   }
 
   return { ok: true, manifest, hash };
-}
-
-export function parsePluginCard(raw: unknown): PluginCard | null {
-  const parsed = cardSchema.safeParse(raw);
-  return parsed.success ? parsed.data : null;
 }

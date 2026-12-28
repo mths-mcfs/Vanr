@@ -109,12 +109,17 @@ export const pluginWebhookDeliveries = pgTable(
     id: text("id").primaryKey(),
     workspaceId: workspace(),
     installationId: text("installation_id").notNull(),
+    kind: text("kind", { enum: ["webhook", "hook"] })
+      .$type<"webhook" | "hook">()
+      .notNull()
+      .default("webhook"),
     webhookName: text("webhook_name").notNull(),
     eventId: text("event_id").notNull(),
     eventType: text("event_type").notNull(),
-    status: text("status", { enum: ["delivered", "failed"] })
-      .$type<"delivered" | "failed">()
+    status: text("status", { enum: ["pending", "delivered", "failed"] })
+      .$type<"pending" | "delivered" | "failed">()
       .notNull(),
+    attempts: integer("attempts").notNull().default(1),
     httpStatus: integer("http_status"),
     error: text("error"),
     deliveredAt: ts("delivered_at").notNull().defaultNow(),
@@ -125,7 +130,9 @@ export const pluginWebhookDeliveries = pgTable(
       columns: [t.workspaceId, t.installationId],
       foreignColumns: [pluginInstallations.workspaceId, pluginInstallations.id],
     }).onDelete("cascade"),
+    uniqueIndex("plugin_webhook_deliveries_event_uq").on(t.installationId, t.kind, t.webhookName, t.eventId),
     index("plugin_webhook_deliveries_inst_time_idx").on(t.workspaceId, t.installationId, t.deliveredAt),
-    check("plugin_webhook_deliveries_status_chk", sql`${t.status} in ('delivered', 'failed')`),
+    check("plugin_webhook_deliveries_kind_chk", sql`${t.kind} in ('webhook', 'hook')`),
+    check("plugin_webhook_deliveries_status_chk", sql`${t.status} in ('pending', 'delivered', 'failed')`),
   ],
 );

@@ -468,6 +468,8 @@ export type {
   PluginManifestUi,
   PluginManifestWebhook,
   PluginPatchInput,
+  PluginProcessTemplateApplyInput,
+  PluginProcessTemplateApplyResult,
   PluginProvisionedRefs,
   PluginScope,
   PluginSecretsInput,

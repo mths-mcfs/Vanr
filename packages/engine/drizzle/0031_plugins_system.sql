@@ -49,14 +49,17 @@ CREATE TABLE "plugin_webhook_deliveries" (
 	"id" text PRIMARY KEY NOT NULL,
 	"workspace_id" text NOT NULL,
 	"installation_id" text NOT NULL,
+	"kind" text DEFAULT 'webhook' NOT NULL,
 	"webhook_name" text NOT NULL,
 	"event_id" text NOT NULL,
 	"event_type" text NOT NULL,
 	"status" text NOT NULL,
+	"attempts" integer DEFAULT 1 NOT NULL,
 	"http_status" integer,
 	"error" text,
 	"delivered_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "plugin_webhook_deliveries_status_chk" CHECK ("plugin_webhook_deliveries"."status" in ('delivered', 'failed'))
+	CONSTRAINT "plugin_webhook_deliveries_kind_chk" CHECK ("plugin_webhook_deliveries"."kind" in ('webhook', 'hook')),
+	CONSTRAINT "plugin_webhook_deliveries_status_chk" CHECK ("plugin_webhook_deliveries"."status" in ('pending', 'delivered', 'failed'))
 );
 --> statement-breakpoint
 ALTER TABLE "external_bridges" DROP CONSTRAINT "external_bridges_platform_chk";--> statement-breakpoint
@@ -76,6 +79,7 @@ CREATE UNIQUE INDEX "plugin_installations_active_slug_uq" ON "plugin_installatio
 CREATE INDEX "plugin_installations_workspace_idx" ON "plugin_installations" USING btree ("workspace_id");--> statement-breakpoint
 CREATE INDEX "plugin_kv_workspace_installation_idx" ON "plugin_kv" USING btree ("workspace_id","installation_id");--> statement-breakpoint
 CREATE INDEX "plugin_tokens_workspace_installation_idx" ON "plugin_tokens" USING btree ("workspace_id","installation_id");--> statement-breakpoint
+CREATE UNIQUE INDEX "plugin_webhook_deliveries_event_uq" ON "plugin_webhook_deliveries" USING btree ("installation_id","kind","webhook_name","event_id");--> statement-breakpoint
 CREATE INDEX "plugin_webhook_deliveries_inst_time_idx" ON "plugin_webhook_deliveries" USING btree ("workspace_id","installation_id","delivered_at");--> statement-breakpoint
 ALTER TABLE "external_bridges" ADD CONSTRAINT "external_bridges_plugin_tenant_fk" FOREIGN KEY ("workspace_id","plugin_installation_id") REFERENCES "public"."plugin_installations"("workspace_id","id") ON DELETE set null ("plugin_installation_id") ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "external_bridges" ADD CONSTRAINT "external_bridges_platform_chk" CHECK ("external_bridges"."platform" in ('whatsapp', 'instagram', 'facebook', 'email', 'plugin'));--> statement-breakpoint

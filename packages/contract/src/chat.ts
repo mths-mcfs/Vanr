@@ -228,6 +228,12 @@ export interface MessageMeta {
   assignmentReport?: { assignmentId: string; text: string };
   assignmentSuggestion?: { assignmentId: string; status?: "accepted" | "declined" | "pending"; text: string };
   assignmentLink?: { assignmentId: string };
+  plugin?: {
+    installationId: string;
+    name: string;
+    slug: string;
+    untrusted?: boolean;
+  };
   assignmentStart?: { assignmentId: string };
   /** Turn sent by the assignment engine (the agent works on an item; "" is the planning turn). */
   assignmentTurn?: { assignmentId: string; itemId: string; n: number };

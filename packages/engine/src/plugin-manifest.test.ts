@@ -272,13 +272,13 @@ describe("validatePluginManifest", () => {
         "missing_tool",
       ],
       [
-        "ui with both html and url",
+        "ui with remote url rejected",
         baseManifest({
           ui: { title: "Panel", slot: "app", html: "<p>ok</p>", url: "https://example.com/app" },
         }),
-        "exactly one",
+        "remote UI frames are not supported",
       ],
-      ["ui without html or url", baseManifest({ ui: { title: "Panel", slot: "app" } }), "exactly one"],
+      ["ui without html", baseManifest({ ui: { title: "Panel", slot: "app" } }), "inline 'html'"],
       [
         "invalid process template spec",
         baseManifest({

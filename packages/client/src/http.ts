@@ -225,7 +225,11 @@ export function createTransport(options: TransportOptions = {}): Transport {
     const query = isQuery(args.query) ? args.query : undefined;
     const target = url(filled.fixed ? `${filled.path}?${filled.fixed}` : filled.path, query);
 
-    const headers: Record<string, string> = { accept: "application/json", ...options.headers?.() };
+    const headers: Record<string, string> = {
+      accept: "application/json",
+      ...options.headers?.(),
+      ...callOptions.headers,
+    };
     let body: RequestInit["body"];
     if (endpoint.send === "json") {
       endpoint.validateBody?.(args.body);

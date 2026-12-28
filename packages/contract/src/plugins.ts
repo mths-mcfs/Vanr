@@ -214,10 +214,12 @@ export interface PluginKvEntry {
 export interface PluginWebhookDelivery {
   id: string;
   installationId: string;
+  kind: "webhook" | "hook";
   webhookName: string;
   eventId: string;
   eventType: string;
-  status: "delivered" | "failed";
+  status: "pending" | "delivered" | "failed";
+  attempts: number;
   httpStatus: number | null;
   error: string | null;
   deliveredAt: string;
@@ -234,6 +236,7 @@ export interface PluginUiSession {
   url: string | null;
   allowTools: string[];
   allowKv: boolean;
+  allowKvWrite: boolean;
   sessionToken: string;
   expiresAt: string;
 }
@@ -284,4 +287,17 @@ export interface PluginBridgeVerifyResult {
   userId: string;
   allowTools: string[];
   allowKv: boolean;
+  allowKvWrite: boolean;
+}
+
+export interface PluginProcessTemplateApplyInput {
+  sectorId: string;
+  name?: string;
+}
+
+export interface PluginProcessTemplateApplyResult {
+  processId: string;
+  sectorId: string;
+  name: string;
+  version: number;
 }

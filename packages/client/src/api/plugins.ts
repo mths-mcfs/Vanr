@@ -27,4 +27,9 @@ export const plugins = {
   ),
   createPluginUiSession: e("POST", `${P}/ui-session`, C.PluginUiSession),
   invokePluginTool: e("POST", `${P}/invoke`, C.PluginToolInvokeResult).body<T.PluginToolInvokeInput>(),
+  applyPluginProcessTemplate: e(
+    "POST",
+    `${P}/templates/:templateIndex/apply`,
+    C.PluginProcessTemplateApplyResult,
+  ).body<T.PluginProcessTemplateApplyInput>(),
 };

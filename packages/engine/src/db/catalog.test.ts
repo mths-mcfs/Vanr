@@ -473,6 +473,14 @@ const pluginsSystem: MigrationDelta = {
     },
     {
       table: "plugin_webhook_deliveries",
+      name: "attempts",
+      type: "integer",
+      notNull: true,
+      default: "1",
+      collation: null,
+    },
+    {
+      table: "plugin_webhook_deliveries",
       name: "delivered_at",
       type: "timestamp with time zone",
       notNull: true,
@@ -525,6 +533,14 @@ const pluginsSystem: MigrationDelta = {
       type: "text",
       notNull: true,
       default: null,
+      collation: null,
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "kind",
+      type: "text",
+      notNull: true,
+      default: "'webhook'::text",
       collation: null,
     },
     {
@@ -826,6 +842,12 @@ const pluginsSystem: MigrationDelta = {
     },
     {
       table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_attempts_not_null",
+      type: "n",
+      definition: "NOT NULL attempts",
+    },
+    {
+      table: "plugin_webhook_deliveries",
       name: "plugin_webhook_deliveries_delivered_at_not_null",
       type: "n",
       definition: "NOT NULL delivered_at",
@@ -863,6 +885,18 @@ const pluginsSystem: MigrationDelta = {
     },
     {
       table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_kind_chk",
+      type: "c",
+      definition: "CHECK ((kind = ANY (ARRAY['webhook'::text, 'hook'::text])))",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_kind_not_null",
+      type: "n",
+      definition: "NOT NULL kind",
+    },
+    {
+      table: "plugin_webhook_deliveries",
       name: "plugin_webhook_deliveries_pkey",
       type: "p",
       definition: "PRIMARY KEY (id)",
@@ -871,7 +905,7 @@ const pluginsSystem: MigrationDelta = {
       table: "plugin_webhook_deliveries",
       name: "plugin_webhook_deliveries_status_chk",
       type: "c",
-      definition: "CHECK ((status = ANY (ARRAY['delivered'::text, 'failed'::text])))",
+      definition: "CHECK ((status = ANY (ARRAY['pending'::text, 'delivered'::text, 'failed'::text])))",
     },
     {
       table: "plugin_webhook_deliveries",
@@ -958,6 +992,12 @@ const pluginsSystem: MigrationDelta = {
       name: "plugin_tokens_workspace_installation_idx",
       definition:
         "CREATE INDEX plugin_tokens_workspace_installation_idx ON public.plugin_tokens USING btree (workspace_id, installation_id)",
+    },
+    {
+      table: "plugin_webhook_deliveries",
+      name: "plugin_webhook_deliveries_event_uq",
+      definition:
+        "CREATE UNIQUE INDEX plugin_webhook_deliveries_event_uq ON public.plugin_webhook_deliveries USING btree (installation_id, kind, webhook_name, event_id)",
     },
     {
       table: "plugin_webhook_deliveries",

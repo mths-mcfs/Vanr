@@ -57,6 +57,11 @@
       "path": "/api/v1/workspaces/:workspaceId/agents/:agentId/memory-consolidations/:memoryConsolidationId/apply"
     },
     {
+      "name": "applyPluginProcessTemplate",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/plugins/:pluginId/templates/:templateIndex/apply"
+    },
+    {
       "name": "applyWikiTemplate",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/apply-template"
