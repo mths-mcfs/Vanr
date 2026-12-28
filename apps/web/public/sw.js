@@ -1,6 +1,3 @@
-// Service worker for PWA installability and Web Push notifications.
-// Intentionally avoids fetch caching so SPA deployments always serve fresh assets.
-
 function safeUrl(raw, origin) {
   if (typeof raw !== "string" || raw.length === 0) return "/";
   if (raw.startsWith("//") || raw.includes("\\")) return "/";

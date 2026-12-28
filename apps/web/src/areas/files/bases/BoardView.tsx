@@ -1,7 +1,3 @@
-// A board: one column per group, and cards that change column and place. A card is dragged with the
-// pointer, or picked up from its grip with the keyboard and moved with the arrows; its own list also
-// sends it to a column. A view without a sort keeps the order the cards are left in; with one, the sort
-// says where a card goes in its column, and only the column changes.
 import { Accessibility, Feedback, PointerActivationConstraints, PointerSensor } from "@dnd-kit/dom";
 import { DragDropProvider, type DragMoveEvent, useDraggable, useDroppable } from "@dnd-kit/react";
 import type { BasePropDef, BaseRow } from "@vanr/contract";
@@ -67,7 +63,6 @@ const PLUGINS: Plugins = (defaults) =>
   );
 
 const columnId = (group: Group) => `column:${groupId(group)}`;
-/** Cards of a group that can't be set by moving stay in their column. */
 const ANY_COLUMN = "card";
 
 type ColumnMidpoints = { mids: number[]; monotonic: boolean };
@@ -293,8 +288,6 @@ function Board({
     setTimeout(() => setMoving(null));
   };
 
-  // ---------- Keyboard ----------
-
   // A card that changes column is a new element, so the focus goes after it.
   const grip = useRef<string | null>(null);
   const gripOf = (id: string) =>
@@ -349,8 +342,6 @@ function Board({
     [],
   );
   const onLeave = useCallback((id: string) => keyboardActions.current.leave(id), []);
-
-  // ---------- Pointer ----------
 
   const midpointCache = useRef<MidpointCache | null>(null);
   useLayoutEffect(() => {

@@ -1,4 +1,3 @@
-// Threads in Portuguese: the panel beside the channel, the list, and the Principal Agent's place.
 import { describe, expect, test } from "bun:test";
 import { screen, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../test/app.tsx";

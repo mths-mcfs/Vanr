@@ -1,9 +1,3 @@
-// The workspace's search: what the person can read, in groups by kind, the most useful kind first.
-// The server reads the operators (`from:`, `in:`, `has:`, `is:`, `before:`, `after:`, quotes and
-// `-`). A question goes to the Principal Agent: Enter in the field, or the one action of an empty
-// page, opens its conversation with the text already written. The query lives in the address, and so
-// does the kind whose every result is open, so a search can be shared and the back button works.
-
 import { type QueryClient, useQueries, useQueryClient } from "@tanstack/react-query";
 import type { VanrClient } from "@vanr/client";
 import { queryKey, shouldRetry, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -28,13 +22,10 @@ import { ScreenError, ScreenLoading, useDocumentTitle } from "../../../app/scree
 import { useMessages } from "../../../i18n/react.tsx";
 import { highlightParts, Marked, TITLE_MAX, useRelativeTime } from "../shared.tsx";
 
-/** The server returns at most this many hits of each kind. */
 export const PER_KIND = 30;
-/** A group shows this many before its "Show all". */
 export const FIRST = 5;
 const MIN_QUERY = 2;
 
-/** The kinds the page asks for, in the order of how useful they are. */
 export const SEARCH_KINDS = [
   "wiki",
   "message",
@@ -54,7 +45,6 @@ const KIND_ICON: Record<Kind, LucideIcon> = {
   debate: MessagesSquare,
 };
 
-/** Examples of each operator, put into the query by the help; a phrase and an excluded word come from the catalog. */
 const OPERATORS = [
   { key: "from", text: "from:@ana" },
   { key: "in", text: "in:#general" },
@@ -156,11 +146,6 @@ export function SearchScreen() {
 
 type AskAgent = ReturnType<typeof useAskAgent>;
 
-/**
- * Opens the Principal Agent's conversation with the question already in its composer. The composer
- * keeps its text in the draft `principal:<channel>`, the person's direct message with the agent, so
- * the draft is written before the conversation opens; if that fails, it opens empty.
- */
 function useAskAgent(workspaceId: string) {
   const client = useVanrClient();
   const queries = useQueryClient();
@@ -187,7 +172,6 @@ function useAskAgent(workspaceId: string) {
   return { name: agent.data?.name, ask, opening };
 }
 
-/** The person's direct message with the agent, through the same cache entry the conversation reads. */
 async function openDm(client: VanrClient, queries: QueryClient, workspaceId: string, agentId: string) {
   const args = { workspaceId, body: { agentId } };
   const dm = await queries.fetchQuery({
@@ -198,7 +182,6 @@ async function openDm(client: VanrClient, queries: QueryClient, workspaceId: str
   return dm.channelId;
 }
 
-/** One sentence and, once something is typed, the page's one action: ask the agent the same thing. */
 function Prompt({ sentence, q, agent }: { sentence: string; q: string; agent: AskAgent }) {
   const t = useMessages("files");
   return (
@@ -295,16 +278,10 @@ function Results({
   );
 }
 
-/** Words of the query this text holds, as the marks find them. */
 const holds = (text: string, q: string) => highlightParts(text, q).some((part) => part.hit);
 
-/** Characters of context kept before the first match of an excerpt. */
 const LEAD = 16;
 
-/**
- * One line of the matching text, starting a word or so before the first match, so the match shows
- * in a narrow column; undefined when the text holds none of the query's words.
- */
 export function excerpt(text: string, q: string): string | undefined {
   const line = text.replace(/\s+/g, " ").trim();
   let at = 0;
@@ -408,12 +385,10 @@ function useWhere(workspaceId: string, hits: readonly SearchHit[]): (hit: Search
   };
 }
 
-/** The base a row hit belongs to, read from the address the index wrote (`/bases/<id>?row=<row>`). */
 function baseOf(hit: SearchHit): string | undefined {
   return hit.url === undefined ? undefined : /\/bases\/([^/?#]+)/.exec(hit.url)?.[1];
 }
 
-/** The link to where a hit lives; a hit with nowhere to open is a plain row. */
 function hitLink(workspaceId: string, hit: SearchHit): ReactElement | undefined {
   switch (hit.kind) {
     case "message":

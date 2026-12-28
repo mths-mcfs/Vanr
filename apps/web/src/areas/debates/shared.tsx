@@ -1,6 +1,3 @@
-// What the debate screens share: the server's limits, the names of who sits at a table, who the
-// signed-in person is in a debate (waited on, steering it, part of it), the state a debate is in, and
-// what the person's role lets them see.
 import { type MutateOptions, useQueryClient } from "@tanstack/react-query";
 import type { ApiError, ArgsOf, MethodName, ResultOf } from "@vanr/client";
 import {
@@ -19,30 +16,25 @@ import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useSession } from "../../session/react.tsx";
 import { useSectorRoles } from "../wiki/page/Governance.tsx";
 
-/** The server's own limits on opening a debate: the form stops at them instead of being refused. */
 export const QUESTION_MAX = 200;
 export const GOAL_MAX = 4_000;
 export const SECTORS_MAX = 8;
-/** Seats at the table, sectors and people together. */
 export const SEATS_MAX = 20;
 export const OPTION_MAX = 200;
 export const OPTIONS_MIN = 2;
 export const OPTIONS_MAX = 8;
 export const CAP_MIN = 0.1;
 export const CAP_MAX = 100;
-/** The choices of challenge rounds the form offers, besides the workspace's default. */
 export const ROUND_CHOICES = [1, 2, 3, 5, 10] as const;
 
 export const isFinished = (debate: Pick<Debate, "status">) =>
   debate.status === "done" || debate.status === "canceled";
 
 export type Directory = {
-  /** A person's, an agent's or a sector's name; "Someone" while unknown. */
   name: (actor: ActorRef | DebateSpeaker) => string;
   people: readonly { id: string; name: string }[];
   /** The sectors the signed-in person can seat: live, and theirs (an admin, any). */
   sectors: readonly { id: string; name: string }[];
-  /** Each list's state: loading, failed (with its error) or there. */
   peopleState: ListState;
   sectorsState: ListState;
   retry: () => void;
@@ -55,10 +47,6 @@ function listState(query: { data: unknown; isError: boolean; error: unknown }): 
   return query.isError ? { status: "failed", error: query.error } : { status: "loading" };
 }
 
-/**
- * The workspace's people, agents and sectors by name, and the sectors a person can bring to a table: the server
- * seats only a sector the person reads (an admin, or one of its members), so only those are offered.
- */
 export function useDirectory(workspaceId: string): Directory {
   const t = useMessages("debates");
   const me = useMe(workspaceId);
@@ -110,12 +98,10 @@ export function useMe(workspaceId: string): { id: string; role: Parameters<typeo
   return { id: me?.user.id ?? "", role };
 }
 
-/** Whether the person may see what things cost. The server decides; this only hides. */
 export function useSeesSpend(workspaceId: string): boolean {
   return can(useMe(workspaceId).role, "view_usage");
 }
 
-/** What the server says of the turn a stuck debate waits on. `pseudonym` is newer and may be absent. */
 type StallInfo = { agentId: string | null; reason: string; round: number; pseudonym?: string | null };
 
 /**
@@ -132,7 +118,6 @@ export function stalledBy(
   return letter !== null ? { kind: "letter", letter } : { kind: "someone" };
 }
 
-/** Characters as the server counts them: code points, so an emoji is one. */
 export const charCount = (text: string) => [...text].length;
 
 /**
@@ -150,7 +135,6 @@ export function useOnce(): (start: (done: () => void) => void) => void {
   }, []);
 }
 
-/** A sum of money in dollars, or null when the server sent none (the person may not see it). */
 export function usdText(usd: number | null | undefined, locale: string): string | null {
   if (typeof usd !== "number" || !Number.isFinite(usd)) return null;
   return new Intl.NumberFormat(locale, {
@@ -167,17 +151,14 @@ export function useMoney(): (usd: number | null | undefined) => string | null {
 
 type Hosted = Pick<Debate, "createdBy" | "requesterUserId" | "leadUserId">;
 
-/** Opened, asked for or leads the debate: who it waits on when it gets stuck. */
 export const startedBy = (debate: Hosted, userId: string) =>
   (debate.createdBy.type === "person" && debate.createdBy.id === userId) ||
   debate.requesterUserId === userId ||
   debate.leadUserId === userId;
 
-/** Takes part in the debate in some way: what "Yours" lists. */
 export const takesPart = (debate: Hosted & Pick<Debate, "userIds">, userId: string) =>
   startedBy(debate, userId) || debate.userIds.includes(userId);
 
-/** The debate waits on this person: their turn, or it is stuck and they started it. */
 export const needsMe = (debate: Debate, userId: string) =>
   (debate.status === "open" && debate.waitingUserIds.includes(userId)) ||
   (debate.status === "stalled" && startedBy(debate, userId));
@@ -201,18 +182,15 @@ export function stateOf(debate: Debate, userId: string): DebateState {
   return "arguing";
 }
 
-/** The states a person acts on, written in amber wherever the debate shows. */
 export const waitsOnMe = (state: DebateState, debate: Debate, userId: string) =>
   state === "yourTurn" || (state === "stuck" && startedBy(debate, userId));
 
-/** A sector always wears the same tone: picked from its id, so every screen agrees. */
 export function sectorTone(sectorId: string): SectorTone {
   let hash = 0;
   for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
   return SECTOR_TONES[hash % SECTOR_TONES.length] ?? "ink";
 }
 
-/** The sectors seated at a debate, in speaking order. */
 export function sectorsOf(debate: Pick<Debate, "speakers" | "sectorIds">): string[] {
   return [
     ...new Set([
@@ -222,7 +200,6 @@ export function sectorsOf(debate: Pick<Debate, "speakers" | "sectorIds">): strin
   ];
 }
 
-/** Who sits at the table, in speaking order; an agent that only reads the debate comes after. */
 export function seatsOf(debate: Pick<Debate, "speakers" | "agentIds" | "userIds">): DebateSpeaker[] {
   const seen = new Set(debate.speakers.map((s) => `${s.type}:${s.id}`));
   return [
@@ -242,13 +219,11 @@ export function debateKeys(workspaceId: string, debateId: string): KeyPrefix[] {
   ];
 }
 
-/** Says a change went through, or why it didn't, and loads the debate again after a refusal. */
 export function useDebateOutcome(workspaceId: string, debateId: string) {
   const toast = useToast();
   const describe = useErrorMessage("debates");
   const queries = useQueryClient();
   const client = useVanrClient();
-  /** Reloads the debate's reads; settles once they are back, so a latch can wait for the fresh state. */
   const refresh = () =>
     Promise.all(
       debateKeys(workspaceId, debateId).map((prefix) =>
@@ -266,10 +241,6 @@ export function useDebateOutcome(workspaceId: string, debateId: string) {
   };
 }
 
-/**
- * A mutation that starts once per click: `fire` drops a second call made before the first settles,
- * even within the same tick, when the pending flag has not reached the screen yet.
- */
 export function useLatchedMutation<K extends MethodName>(method: K, options?: ApiMutationOptions<K>) {
   const mutation = useApiMutation(method, options);
   const once = useOnce();

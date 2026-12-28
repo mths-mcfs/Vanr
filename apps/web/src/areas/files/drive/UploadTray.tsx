@@ -1,5 +1,3 @@
-// The files on their way up, in a small raised group at the bottom of the screen: each one's name,
-// state, bytes sent and the controls that fit its state.
 import { Button, Group, GroupActions, Icon, Row } from "@vanr/ui";
 import { Pause, Play, RotateCw, X } from "lucide-react";
 import { useErrorMessage } from "../../../app/screens.tsx";

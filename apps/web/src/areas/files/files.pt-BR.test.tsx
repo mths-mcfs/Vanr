@@ -1,5 +1,3 @@
-// The files area in Portuguese: the Drive, a file's preview, the trash and the search, by what a person
-// reads on screen.
 import { describe, expect, test } from "bun:test";
 import { screen, within } from "@testing-library/react";
 import { renderApp } from "../../../test/app.tsx";

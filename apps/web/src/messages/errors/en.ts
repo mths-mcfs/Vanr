@@ -1,9 +1,5 @@
 import type { Catalog } from "../../i18n/format.ts";
 
-/**
- * The text of each error, by the `code` the server sends. A code without an entry shows the
- * server's own message; `fallback` covers an error without one.
- */
 export default {
   fallback: "That did not work. Try again.",
   network: "Vanr could not be reached. Check your connection and try again.",

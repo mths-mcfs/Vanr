@@ -1,6 +1,3 @@
-// The test cases in the group of a pending change to Scout's instructions, against the fake server: nothing to
-// no section without cases, a run read again every 1.5 s until it ends, a run that can't start, and the cases that
-// got worse listed first.
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { isApiError } from "@vanr/client";
@@ -55,7 +52,6 @@ describe("the test cases of an instructions proposal", () => {
     expect(await within(tone).findByText("Nothing got worse", undefined, { timeout: 4000 })).toBeDefined();
     const reads = server.calls.filter((call) => call.method === "listAgentEvals").length;
     await new Promise((resolve) => setTimeout(resolve, 1800));
-    // Finished: no more reads.
     expect(server.calls.filter((call) => call.method === "listAgentEvals").length).toBe(reads);
     expect(within(tone).getByRole("button", { name: "Run again" })).toBeDefined();
   });
@@ -123,7 +119,6 @@ describe("the test cases of an instructions proposal", () => {
 test("an agent of another workspace answers 404 on the test-case routes", async () => {
   const server = newServer();
   server.control.testCases.set("agt_scout", [testCase("tc_1", "When do you open?")]);
-  // Ana belongs to Night Shift too, but Scout is Birchwood's.
   const { runtime } = newTestRuntime({ path: "/", server, signedInAs: "usr_ana" });
   const asked = await runtime.api.client
     .call("listAgentTestCases", { workspaceId: "workspace_nightshift", agentId: "agt_scout" })

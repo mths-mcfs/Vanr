@@ -1,7 +1,3 @@
-// The Data sources section of the settings: the mailboxes and the customer databases the agent may
-// reach, each a group of its own, then what can be connected as one group of rows. A hosted mail sign-in
-// comes back with its outcome in the address (through the Connectors section, where the server sends
-// it), which is said once and cleared. Only someone who may configure the workspace opens this section.
 import { useToast } from "@vanr/ui";
 import { useEffect, useId, useRef } from "react";
 import { z } from "zod";

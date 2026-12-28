@@ -1,7 +1,3 @@
-// The lab: test prompts with what each answer must and must not say, run against the agent's current
-// instructions and a candidate text side by side. The result is advice: nothing changes until the
-// instructions are saved. Whoever edits the agent keeps the cases; only whoever manages agents runs a
-// candidate text (the server's rule). A run in progress is followed until it ends.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentDetail, AgentEval, AgentEvalSide } from "@vanr/contract";
 import { Button, Callout, EmptyState, Field, Textarea } from "@vanr/ui";
@@ -18,12 +14,10 @@ import {
   useOutcome,
 } from "./shared.tsx";
 
-/** The server's limits on cases. */
 export const CASES_MAX = 50;
 export const CASE_INPUT_MAX = 4000;
 export const SNIPPETS_MAX = 10;
 export const SNIPPET_MAX = 200;
-/** How often a running evaluation is asked again. */
 export const EVAL_POLL_MS = 1500;
 
 type Props = { agent: AgentDetail; workspaceId: string; rights: AgentRights };
@@ -321,7 +315,6 @@ function Side({
 }: {
   label: string;
   side: AgentEvalSide;
-  /** The new text turned a failing case into a passing one, or the other way round. */
   change?: "better" | "worse" | undefined;
 }) {
   const t = useMessages("agents");
@@ -345,7 +338,6 @@ function Side({
   );
 }
 
-/** `include:snippet`, `exclude:snippet` or `error:code`, said for a person. */
 function failure(reason: string, t: ReturnType<typeof useMessages<"agents">>): string {
   const at = reason.indexOf(":");
   const kind = reason.slice(0, at);

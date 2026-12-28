@@ -1,8 +1,3 @@
-// One message of the conversation: who wrote it and when, what it quotes, its text and files, the
-// notes the server adds (stopped, withdrawn, edited, deleted), what each agent did with a person's
-// message, its reactions, and the cards it carries. A post still on its way says so; a failed one offers
-// a retry. The author edits their message in place (the agent doesn't run again) and deletes it, as an
-// admin may; a message waiting for an agent's run to end can be sent into the run now.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import { can, type HandledStatus, type Message, type ReactionCount } from "@vanr/contract";
 import {
@@ -55,14 +50,12 @@ import { useConversation } from "./context.tsx";
 import { ProcessDraftCard } from "./ProcessDraftCard.tsx";
 import { SavedSteps } from "./Steps.tsx";
 
-/** The reason codes the server holds an agent back with, each worded in the catalog. */
 export const HELD_REASONS = ["not_in_channel", "audience", "personal_plan", "budget"] as const;
 
 /** A known reason code; any other is worded only as "held back", never looked up. */
 export const isHeldReason = (reason: string): reason is (typeof HELD_REASONS)[number] =>
   (HELD_REASONS as readonly string[]).includes(reason);
 
-/** The quick reactions, in the order they are offered. */
 export const QUICK_REACTIONS = ["👍", "❤️", "😄", "🎉", "👀", "✅"] as const;
 
 export function useAuthorName() {
@@ -162,7 +155,6 @@ const HANDLED: Record<HandledStatus, string> = {
   blocked: "receipt.blocked",
 };
 
-/** What each agent did with a person's message. */
 function Receipts({ message }: { message: Message }) {
   const lookup = useLookup("chat");
   const t = useMessages("chat");
@@ -219,7 +211,6 @@ function Receipts({ message }: { message: Message }) {
   );
 }
 
-/** A message waiting for an agent's run to end; its author may send it into the run now. */
 function Queued({ message }: { message: Message }) {
   const t = useMessages("chat");
   const describe = useErrorMessage("chat");
@@ -355,7 +346,6 @@ export function ChatApproval({ approvalId }: { approvalId: string }) {
   );
 }
 
-/** The cards a message carries, each from the area that owns it. */
 function Cards({ message }: { message: Message }) {
   const t = useMessages("chat");
   const { workspaceId, me, directory } = useConversation();
@@ -582,10 +572,8 @@ function Actions({
   );
 }
 
-/** The most a correction may say: the agent keeps it as a lesson. */
 export const CORRECTION_MAX = 4000;
 
-/** Tells the agent what was wrong with an answer; it keeps the correction as a lesson. */
 function Correction({ message, onClose }: { message: Message; onClose: () => void }) {
   const t = useMessages("chat");
   const common = useMessages("common");
@@ -655,13 +643,10 @@ function Correction({ message, onClose }: { message: Message; onClose: () => voi
 
 export type MessageItemProps = {
   message: Message;
-  /** The author wrote the message just before too: the name and the mark are left out. */
   continued: boolean;
   onQuote: (message: Message) => void;
   onRetry: (message: Message) => void;
-  /** Opens the thread of a message; left out inside a thread. */
   onOpenThread?: (rootId: string) => void;
-  /** Pins and unpins, for a member of a channel. */
   pin?: { ready: boolean; isPinned: (messageId: string) => boolean; toggle: (messageId: string) => void };
 };
 

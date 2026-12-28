@@ -1,8 +1,3 @@
-// Where the agent runs its tools: the runner it works on, the secrets it holds there (names only, never
-// values) and the domains its commands asked to reach; and, a view of its own, the policy of its browser. Whoever edits the agent
-// changes the runner, decides the domains and edits the policy; the private network ranges also need the
-// person who paired that runner or someone who configures the workspace. Secrets and the browser's
-// takeover are asked again every minute. The browser is watched live and handed back with a result.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type {
   AgentBrowserSettings,
@@ -47,14 +42,11 @@ import { LiveBrowser } from "./LiveBrowser.tsx";
 import { type AgentRights, PartError, PartLoading, Section, useOutcome } from "./shared.tsx";
 
 export const ENVIRONMENT_REFRESH_MS = 60_000;
-/** The choice that takes the agent off any runner. */
 const NO_RUNNER = "none";
-/** The choice that puts the agent on its cloud environment. */
 const CLOUD = "cloud";
 
 type Props = { agent: AgentDetail; workspaceId: string; rights: AgentRights };
 
-/** The runners a person may point the agent at: the ones they paired, the current one, every one for an admin. */
 export function targetsFor(
   runners: readonly Runner[],
   userId: string | undefined,
@@ -67,13 +59,11 @@ export function targetsFor(
   );
 }
 
-/** A site as typed: trimmed and lowercase; undefined when it is not a site the policy takes. */
 export function normalizeSite(typed: string): string | undefined {
   const site = typed.trim().toLowerCase();
   return SITE_PATTERN.test(site) ? site : undefined;
 }
 
-/** Where the agent works: the machine, what its commands may do there, its secrets and the sites it asked for. */
 export function Environment(props: Props) {
   const runners = useApiQuery("listRunners", { workspaceId: props.workspaceId });
   const environment = useApiQuery("getAgentEnvironment", {
@@ -94,7 +84,6 @@ export function Environment(props: Props) {
   );
 }
 
-/** The agent's browser: its policy, the live screen to take over, and the steps it took. */
 export function BrowserView(props: Props) {
   const runners = useApiQuery("listRunners", { workspaceId: props.workspaceId });
   const environment = useApiQuery("getAgentEnvironment", {
@@ -375,7 +364,7 @@ function Network({ agent, workspaceId, rights }: Props) {
   );
 }
 
-type OnRunner = { runners: Runner[] /** The runner the agent works on now. */; runnerId: string | null };
+type OnRunner = { runners: Runner[]; runnerId: string | null };
 
 function Browser({ agent, workspaceId, rights, runners, runnerId }: Props & OnRunner) {
   const t = useMessages("agents");
@@ -584,7 +573,6 @@ function PolicyForm({
 const FAIL_REASONS: readonly InterventionFailReason[] = ["needs_info", "site_blocked", "no_access", "other"];
 const NOTE_MAX = 500;
 
-/** Minutes left until `iso`, rounded up; zero once it passed. */
 export const minutesLeft = (iso: string, now: number) =>
   Math.max(0, Math.ceil((Date.parse(iso) - now) / 60_000));
 
@@ -685,7 +673,6 @@ function Takeover({ agent, workspaceId, rights, runners, runnerId }: Props & OnR
   );
 }
 
-/** Handing the browser back: Done, or I couldn't with why, and a note for the agent either way. */
 function HandBack({
   workspaceId,
   agentName,

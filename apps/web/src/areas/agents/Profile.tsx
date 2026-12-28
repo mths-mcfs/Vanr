@@ -1,9 +1,3 @@
-// The workspace's Principal Agent. Its settings section (`/settings/agent`), its page (`/agents/$agentId`)
-// and its memory page (`/agents/$agentId/memory`) are one place: who it is, its model and instructions, what
-// it may do without asking, its limits, its skills, and rows into what is too long for the page (memory,
-// activity, where it works, its browser, the lab). Such a row opens a sub-view of the same address
-// (`?view=`), so it has an address of its own and the browser's back closes it. Everyone in the workspace
-// reads the place; the controls follow what the server lets the person change (see useAgentRights).
 import { ApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentCommandPolicy, AgentDetail } from "@vanr/contract";
@@ -37,7 +31,6 @@ import { Model } from "./Model.tsx";
 import { Settings } from "./Settings.tsx";
 import { type AgentRights, PartError, PartLoading, useAgentRights, useOutcome } from "./shared.tsx";
 
-/** What opens over the place, each from a row of it. */
 const VIEWS = [
   "profile",
   "model",
@@ -49,7 +42,6 @@ const VIEWS = [
   "lab",
 ] as const;
 type View = (typeof VIEWS)[number];
-/** The tabs of the place before it had sub-views: an old address opens what took the tab's place. */
 const FROM_TAB: Record<string, View | undefined> = {
   settings: "profile",
   model: "model",
@@ -61,15 +53,12 @@ const FROM_TAB: Record<string, View | undefined> = {
 };
 const PlaceSearch = z.object({ view: z.enum(VIEWS).optional(), tab: z.string().optional() });
 const NO_VIEW: z.infer<typeof PlaceSearch> = {};
-/** The views that hold something wider than a form: the live browser. */
 const WIDE: ReadonlySet<View> = new Set(["browser"]);
 
-/** A link to the place, on a view of it or on the place itself. Each address has its own. */
 type LinkTo = (view?: View) => ReactElement;
 
 type Props = { agent: AgentDetail; workspaceId: string; rights: AgentRights };
 
-/** `/settings/agent`: the workspace's Principal Agent. */
 export function PrincipalSection() {
   const t = useMessages("agents");
   const { workspaceId } = useRouteParams("settings");
@@ -104,13 +93,11 @@ export function PrincipalSection() {
   );
 }
 
-/** `/agents/$agentId`: the same place at the agent's own address. */
 export function ProfileScreen() {
   const { workspaceId, agentId } = useRouteParams("agent");
   return <AgentScreen key={`${workspaceId}/${agentId}`} workspaceId={workspaceId} agentId={agentId} />;
 }
 
-/** `/agents/$agentId/memory`: the place with its memory open. */
 export function MemoryScreen() {
   const { workspaceId, agentId } = useRouteParams("agentMemory");
   return (
@@ -147,7 +134,6 @@ function isNotFound(error: unknown): boolean {
   return error instanceof ApiError && error.status === 404;
 }
 
-/** Names the browser tab after the agent, on its own address; the settings name their own. */
 function AgentTitle({ name }: { name: string }) {
   useDocumentTitle(name);
   return null;
@@ -165,7 +151,6 @@ function AgentPlace({
   agentId: string;
   linkTo: LinkTo;
   nameAs: "h1" | "h3";
-  /** A screen of its own, not a section of the settings: it names the tab and loads like a screen. */
   fullScreen?: boolean;
   view?: View;
 }) {
@@ -212,7 +197,6 @@ function AgentPlace({
   );
 }
 
-/** The column the place sits in: a screen of its own, or the body of a settings section. */
 function Column({
   fullScreen,
   wide = false,
@@ -256,7 +240,6 @@ function ViewBody({ view, ...props }: Props & { view: View }) {
   }
 }
 
-/** The place itself: one column of groups. */
 function Overview({
   agent,
   workspaceId,
@@ -322,7 +305,6 @@ function Overview({
   );
 }
 
-/** "Claude Haiku 5.5", "Claude Code · Opus": what answers for the agent. */
 function ModelLabel({ agent }: { agent: AgentDetail }) {
   const t = useMessages("agents");
   const { kind, modelLabel } = agent.harness;
@@ -330,7 +312,6 @@ function ModelLabel({ agent }: { agent: AgentDetail }) {
   return modelLabel === null ? t(`harness.kind.${kind}`) : `${t(`harness.kind.${kind}`)} · ${modelLabel}`;
 }
 
-/** "Edited 3 days ago": when the current instructions were written. */
 function InstructionsEdited({ agent, workspaceId }: Props) {
   const t = useMessages("agents");
   const ago = useRelativeTime();
@@ -345,7 +326,6 @@ function InstructionsEdited({ agent, workspaceId }: Props) {
     : t("instructions.edited", { when: ago(latest.createdAt) });
 }
 
-/** What the agent does without waiting for a person: its commands and file writes, where it works on a machine. */
 function WithoutAsking({ agent, workspaceId, rights }: Props) {
   const t = useMessages("agents");
   const common = useMessages("common");
@@ -414,7 +394,6 @@ function CommandsSwitch({
   );
 }
 
-/** The month's budget and where the work runs. The spend comes only to whoever may view usage. */
 function Limits({ agent, workspaceId, linkTo }: Props & { linkTo: LinkTo }) {
   const t = useMessages("agents");
   const { locale } = useLocale();
@@ -465,10 +444,6 @@ function Limits({ agent, workspaceId, linkTo }: Props & { linkTo: LinkTo }) {
 
 const PRIVATE_DRAFTS_REFRESH_MS = 30_000;
 
-/**
- * Someone else's private drafts the agent is writing, for its owner and whoever manages agents: only how many, and a
- * stop. Whose they are and what they hold stay with the person who asked.
- */
 function PrivateDrafts({ workspaceId, agentId }: { workspaceId: string; agentId: string }) {
   const t = useMessages("agents");
   const outcome = useOutcome();

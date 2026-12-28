@@ -1,6 +1,3 @@
-// Puts the client within reach of `@vanr/client/react` and the sign-in calls within reach of the
-// account screens. The client is the one of the open session generation: when it changes, every
-// screen is handed the new one and reads from the new one's part of the cache.
 import { VanrProvider } from "@vanr/client/react";
 import { createContext, type ReactNode, useContext, useSyncExternalStore } from "react";
 import type { AuthApi } from "./auth.ts";

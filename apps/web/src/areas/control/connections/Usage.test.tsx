@@ -1,6 +1,3 @@
-// The Usage section of the settings, against the fake server. Birchwood's Principal Agent is Scout; Ledger
-// and Tally are left from before, so the workspace's budget is still the sum of three $20 defaults. The
-// sectors come from the sectors area's fake. Jonas is an admin there, Íris a member.
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
@@ -18,7 +15,6 @@ const spending = () => {
   );
   return server;
 };
-/** The workspace's budget this month. */
 const month = () => screen.findByRole("list", { name: "This month" });
 const budgetMeter = async () => within(await month()).getByRole("meter", { name: /budget$/ });
 const spent = () => screen.findByRole("list", { name: "Spent this month" });
@@ -54,7 +50,6 @@ describe("usage", () => {
         .getByRole("meter", { name: "Share of Scout's budget spent" })
         .getAttribute("aria-valuetext"),
     ).toBe("$12.50 of $20.00, 63%");
-    // The Principal Agent's row leads to its settings section; the agents left from before don't show.
     expect(within(scout).getByRole("link").getAttribute("href")).toBe(`/workspace/${WS}/settings/agent`);
     expect(within(await spent()).queryByText("Ledger") === null).toBe(true);
   });

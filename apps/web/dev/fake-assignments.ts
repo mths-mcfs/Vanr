@@ -1,21 +1,12 @@
-// Assignments for the fake server: the list with its counts, creating one, starting, pausing, resuming,
-// stopping and closing it, its plan, trail, decisions, results, reviews, commands, people and files. The
-// answers follow the server's rules: an assignment of a channel the caller doesn't read is a missing one,
-// only its owner and the people who decide act on it, and only its owner (or an admin) manages its people.
-// Never part of the production build.
 import type * as T from "@vanr/contract";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
 type Host = FilesHost & {
   agents: (workspaceId: string) => T.Agent[];
-  /** Whether the person reads the channel, which must be one of this workspace. */
   readsChannel: (userId: string, channelId: string, workspaceId: string) => boolean;
-  /** Whether the channel is someone's direct messages. */
   isDm: (channelId: string, workspaceId: string) => boolean;
-  /** Whether the agent is a member of the channel. */
   agentIn: (agentId: string, channelId: string) => boolean;
-  /** Makes the person a member of the channel (writing in a public one joins it). */
   join: (userId: string, channelId: string) => void;
   nameOf: (userId: string) => string;
 };
@@ -222,7 +213,6 @@ export class FakeAssignments {
     return row.people.find((person) => person.userId === scope.user.id)?.role ?? "view";
   }
 
-  /** As the server: the owner always sees their assignment; anyone else when they read its channel. */
   private sees(scope: Scope, row: Stored): boolean {
     return (
       row.workspaceId === scope.workspaceId &&
@@ -231,11 +221,6 @@ export class FakeAssignments {
     );
   }
 
-  /**
-   * Whether something waits on the person, as the server's waitingFor: requests to take part on who manages it,
-   * taking part or not; the rest only on who may act: a pause on the cost ceiling only on the owner, never a
-   * provisional decision, and a step that is blocked on someone or stuck.
-   */
   private waitsOn(scope: Scope, row: Stored): boolean {
     if (row.status === "done" || row.status === "canceled") return false;
     const p = this.pendingFor(scope, row);
@@ -247,12 +232,10 @@ export class FakeAssignments {
     return row.plan.items.some((item) => item.status === "blocked_on_you" || item.stallReason !== null);
   }
 
-  /** Who lets people in, as the server's managesAssignment: the owner, or an admin (`configure`). */
   private manages(scope: Scope, row: Stored): boolean {
     return this.roleOf(scope, row) === "owner" || scope.role !== "member";
   }
 
-  /** The counts as the server sends them to this person: join requests only to who lets people in. */
   private pendingFor(scope: Scope, row: Stored): T.Assignment["pending"] {
     return this.manages(scope, row) ? row.pending : { ...row.pending, joinRequests: 0 };
   }

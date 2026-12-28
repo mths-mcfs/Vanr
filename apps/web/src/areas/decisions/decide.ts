@@ -1,6 +1,3 @@
-// Resolving and dismissing an item. A 409 means the item moved since the person opened it (someone else
-// decided, the effect behind an approval changed, the run that asked ended): nothing was written, and the
-// screen says so with a way to reload, instead of a toast that goes away. Any other refusal is a toast.
 import { isApiError } from "@vanr/client";
 import { type KeyPrefix, useApiMutation } from "@vanr/client/react";
 import type { DecisionItem } from "@vanr/contract";
@@ -65,7 +62,6 @@ export function useDecide(workspaceId: string, item: Pick<DecisionItem, "id" | "
       busy.current = false;
     },
   });
-  /** Starts once: a second click before the pending flag reaches the screen is dropped. */
   const once = (start: () => void) => {
     if (busy.current) return;
     busy.current = true;

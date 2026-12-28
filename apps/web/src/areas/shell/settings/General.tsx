@@ -1,6 +1,3 @@
-// The workspace's name, the context its agents read and its time zone, and the approval reviewer.
-// Every member can read them; only someone who may configure the workspace can change them. Each
-// value is a row that opens its own small editor.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { WorkspaceSettings } from "@vanr/contract";
 import { Field, Group, IdentityRow, Input, Row, SwitchRow, Textarea } from "@vanr/ui";
@@ -24,7 +21,6 @@ import {
 const NAME_MAX = 80;
 const CONTEXT_MAX = 20_000;
 const TIMEZONE_MAX = 64;
-/** The context shows how much is left once it is this close to the limit. */
 const CONTEXT_WARN = Math.floor(CONTEXT_MAX * 0.8);
 
 type Key = "name" | "context" | "timezone";
@@ -53,7 +49,6 @@ export function GeneralSection() {
   );
 }
 
-/** The first line of the context, for its row. */
 function firstLine(text: string): string {
   return text.trim().split("\n")[0] ?? "";
 }
@@ -112,7 +107,6 @@ function Workspace({
   );
 }
 
-/** One value's editor. A change typed while the save is on its way keeps the dialog open with it. */
 function Editor({
   field,
   workspaceId,
@@ -223,7 +217,6 @@ function Editor({
   );
 }
 
-/** A small model decides the risk-flagged approval requests for the person. Off by default. */
 function Reviewer({ workspaceId, on }: { workspaceId: string; on: boolean }) {
   const t = useMessages("settings");
   const outcome = useOutcome();

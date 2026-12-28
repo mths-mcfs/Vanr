@@ -1,20 +1,7 @@
-// Debates end to end, against the real server and its runtime with the fake model. Sectors sit at the table
-// (no agent is made for it): each speaks through its own model call, with no agent, and the workspace's
-// Principal Agent writes the synthesis. In one, the owner puts a question to the Sales and Finance sectors
-// and a member from the debates page, in that speaking order, and finds it among the running debates, with
-// the member waited on at its table; the member's own list shows it as their turn. In the other, the sectors answer as
-// their descriptions script them, the member gives a position on their turn, the Principal Agent writes the
-// synthesis, and the owner reads the verdict, now with the sectors' names, and accepts it. In the third, a
-// member at the table votes and vetoes a verdict that then creates nothing, and the owner turns another
-// verdict into a wiki page, which exists only once they approve it.
 import type { APIRequestContext } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
 import { principalAgent } from "./helpers.ts";
 
-/**
- * The Sales and Finance sectors of the workspace, made by its owner. The fake model gives each sector the
- * position its description scripts (`[[debate:...]]`, read from the sector's turn prompt).
- */
 async function seatSectors(api: APIRequestContext, base: string, script = "") {
   const ids: string[] = [];
   for (const name of ["Sales", "Finance"]) {
@@ -26,7 +13,6 @@ async function seatSectors(api: APIRequestContext, base: string, script = "") {
 }
 
 test.describe("the debates", () => {
-  // Opening hands round 0 to the runtime: more than the usual 30 s on a busy machine.
   test.setTimeout(90_000);
 
   test("a debate between two sectors and a person starts and waits on the person", async ({
@@ -53,7 +39,6 @@ test.describe("the debates", () => {
     await form
       .getByRole("textbox", { name: t("debates", "start.question") })
       .fill("Do we rent a second press?");
-    // No agent is offered: the table is the sectors and the people.
     await expect(form.getByRole("switch", { name: /Principal/ })).toHaveCount(0);
     await form.getByRole("switch", { name: "Sales" }).click();
     await form.getByRole("switch", { name: "Finance" }).click();
@@ -104,7 +89,6 @@ test.describe("the debates", () => {
     await expect(mine.getByText(t("debates", "state.yourTurn"))).toBeVisible();
   });
 
-  // The title stays as `coverage.ts` names it (journey 22), though the table is now two sectors.
   test("two agents and a person argue a vote and the owner reads and accepts the verdict", async ({
     page,
     t,
@@ -116,7 +100,6 @@ test.describe("the debates", () => {
     const member = await seedUser({ joins: { by: owner } });
     const api = await apiAs(owner);
     const base = `/api/v1/workspaces/${owner.workspace.id}`;
-    // The fake model gives each sector the position its description scripts.
     const [sales, finance] = await seatSectors(api, base, "[[debate:Yes|Yes]]");
 
     await signIn(owner);
@@ -132,7 +115,6 @@ test.describe("the debates", () => {
     await form.getByRole("switch", { name: "Sales" }).click();
     await form.getByRole("switch", { name: "Finance" }).click();
     await form.getByRole("switch", { name: member.name }).click();
-    // How it runs is one row of the form: its settings open as a sub-view, and the picks stay.
     await form.getByRole("link", { name: new RegExp(`^${t("debates", "start.runs")}`) }).click();
     await form.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
     await form.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
@@ -140,7 +122,6 @@ test.describe("the debates", () => {
     await form.getByRole("button", { name: t("debates", "start.submit") }).click();
     await expect(page.getByRole("heading", { level: 1, name: "Do we open a second shop?" })).toBeVisible();
     const address = page.url();
-    // Nobody steers but who opened it: the owner can conclude, and it waits on the member.
     await expect(page.getByRole("button", { name: t("debates", "steer.conclude") })).toBeVisible();
     await expect(page.getByText(t("debates", "page.blind"))).toBeVisible();
 
@@ -159,23 +140,19 @@ test.describe("the debates", () => {
     await turn.getByRole("button", { name: t("debates", "turn.send") }).click();
     await expect(page.getByText(t("debates", "turn.sent"), { exact: true })).toBeVisible();
 
-    // The round closes, the Principal Agent writes the synthesis, and the page follows without a reload.
     const synthesis = page.getByRole("group", { name: t("debates", "out.title") });
     await expect(synthesis).toBeVisible({ timeout: 45_000 });
     await signIn(owner);
     await page.goto(address);
     await expect(synthesis).toBeVisible();
     const grid = page.getByRole("table");
-    // Closed: the sectors' names are revealed beside their letters, and the majority is theirs.
     await expect(grid.getByRole("rowheader", { name: /Sales/ })).toBeVisible();
     await expect(grid.getByRole("rowheader", { name: /Finance/ })).toBeVisible();
-    // The member's own position, as they gave it: the answer and how sure they were.
     const memberRow = grid
       .getByRole("row")
       .filter({ has: page.getByRole("rowheader", { name: member.name }) });
     await expect(memberRow.getByRole("link", { name: "Yes", exact: true })).toBeVisible();
     await expect(memberRow.getByText(t("debates", "pos.confidence", { value: 80 }))).toBeVisible();
-    // The server's majority of the round: every answer was Yes.
     const lead = t("debates", "pos.lead", { answer: "Yes", count: 7, total: 8 })
       .replace("7", "COUNT")
       .replace("8", "TOTAL");
@@ -226,7 +203,6 @@ test.describe("the debates", () => {
       type: "agent",
       id: principal.id,
     });
-    // The member's own post, found by who they are.
     const memberApi = await apiAs(member);
     const session = (await (await memberApi.get("/api/auth/get-session")).json()) as { user: { id: string } };
     const position = detail.posts.find(
@@ -267,7 +243,6 @@ test.describe("the debates", () => {
     await form.getByRole("switch", { name: member.name }).click();
     await form.getByRole("combobox", { name: t("debates", "start.roleOf", { name: "Finance" }) }).click();
     await page.getByRole("option", { name: t("debates", "role.devil") }).click();
-    // How it runs is one row of the form: its settings open as a sub-view, and the picks stay.
     await form.getByRole("link", { name: new RegExp(`^${t("debates", "start.runs")}`) }).click();
     await form.getByRole("textbox", { name: t("debates", "start.options") }).fill("Yes\nNo");
     await form.getByRole("combobox", { name: t("debates", "start.rounds") }).click();
@@ -404,7 +379,6 @@ test.describe("the debates", () => {
     const dismissedMsgId = await suggest("Paint the lobby", "Should we paint it sage?");
     const acceptedMsgId = await suggest("Buy a cutter", "Should we buy a new paper cutter?");
 
-    // The web chat UI does not render a suggestion card yet; exercise the suggestion endpoints directly.
     const dismissed = await api.post(`${base}/debate-suggestions/${dismissedMsgId}/dismiss`, { data: {} });
     expect(dismissed.ok()).toBe(true);
     expect(((await dismissed.json()) as { suggestion: { state: string } }).suggestion.state).toBe(

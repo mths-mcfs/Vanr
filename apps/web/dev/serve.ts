@@ -1,11 +1,3 @@
-// Runs the fake server over HTTP and WebSocket, for developing the web in a browser:
-//
-//   bun dev/serve.ts                  the API on 127.0.0.1:4319; `bun run dev` proxies /api to it
-//   bun dev/serve.ts --static dist    also serves a build of the web, as one origin
-//
-// Sign in as ana@birchwood.example with the password in EXAMPLE_PASSWORD. Any state can be forced
-// with a POST to /__fake (see Control below), e.g.
-//   curl -X POST localhost:4319/__fake -d '{"action":"force","method":"signUp","status":503,"code":"signup_busy","retryAfter":5}'
 import { join, normalize, resolve } from "node:path";
 import type { SocketLike } from "@vanr/client";
 import { z } from "zod";
@@ -31,7 +23,6 @@ const Method = z.string().transform((name, context) => {
   return z.NEVER;
 });
 
-/** What a POST to /__fake may ask for. */
 const Control = z.discriminatedUnion("action", [
   z.object({ action: z.literal("reset"), seed: z.enum(["team", "closed", "empty"]) }),
   z.object({

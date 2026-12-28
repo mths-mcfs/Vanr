@@ -1,8 +1,3 @@
-// Where the workspace keeps its files: on this server, or in an S3-compatible bucket of its own.
-// The rows show where they go; the editor they open chooses, and tests a bucket before it is saved
-// (the server tests it again on save). The files already on the server can be copied to the bucket.
-// Only someone who may configure the workspace opens this section; the settings frame shows the
-// others why they can't.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { S3Input, StorageConfig, StorageTestResult } from "@vanr/contract";
@@ -28,7 +23,6 @@ import { EditDialog, SectionError, SectionLoading, useOutcome, useWorkspaceAcces
 
 // The server's limits (routes/integrations.ts, s3Input).
 const LIMIT = { endpoint: 500, region: 64, bucketMin: 3, bucketMax: 63, prefix: 200, key: 200 } as const;
-/** How often the copy to the bucket is checked while it runs. */
 const MIGRATION_POLL_MS = 1500;
 
 type Kind = StorageConfig["kind"];
@@ -38,11 +32,6 @@ type Form = Required<Pick<S3Input, "endpoint" | "region" | "bucket" | "pathAddre
   secretAccessKey: string;
 };
 
-/**
- * Whether the keys the form holds are enough. Without saved keys both are needed; with saved keys
- * both may stay empty (the saved pair is kept), but one alone is refused, since the server would
- * silently keep the old pair.
- */
 function keysState(saved: boolean, form: Pick<Form, "accessKeyId" | "secretAccessKey">) {
   const key = form.accessKeyId.trim() !== "";
   const secret = form.secretAccessKey.trim() !== "";
@@ -123,7 +112,6 @@ function Overview({ workspaceId, current }: { workspaceId: string; current: Stor
   );
 }
 
-/** Chooses where new files go, and tests and saves a bucket. Saving closes it. */
 function Editor({
   workspaceId,
   current,
@@ -335,7 +323,6 @@ function Editor({
   );
 }
 
-/** The files already on this server, copied to the bucket: how far the copy got, and a start. */
 function Copy({ workspaceId, transfer }: { workspaceId: string; transfer: StorageConfig["transfer"] }) {
   const t = useMessages("settings");
   const outcome = useOutcome();

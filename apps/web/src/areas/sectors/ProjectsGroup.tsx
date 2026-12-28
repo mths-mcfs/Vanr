@@ -1,7 +1,3 @@
-// The sector's projects, mounted as a Group beside ProcessesGroup (no tablist/tab inside <main>).
-// Lists visible projects linked to this sector with color dot, name, visibility badge, and open task
-// count; offers a New project action pre-bound to this sector (inheriting D1 sector visibility) and
-// closes/resets the dialog if the sector is archived or creation access is lost (S8).
 import { useApiQuery } from "@vanr/client/react";
 import { Button, Group, GroupActions, Row } from "@vanr/ui";
 import { Lock, Plus } from "lucide-react";
@@ -26,7 +22,7 @@ export function ProjectsGroup({ workspaceId, sector, access }: SectorTabProps) {
   const label = t("projects.title");
   const canCreate = !isArchived(sector) && access.known && access.member && access.error === null;
 
-  // S8: close/reset the New project dialog immediately if the sector is archived or creation access drops.
+  // Close or reset the New project dialog when the sector is archived or creation access drops.
   useEffect(() => {
     if (creating && !canCreate) setCreating(false);
   }, [canCreate, creating]);

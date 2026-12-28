@@ -1,12 +1,9 @@
-// How the web's calls leave the browser: which fetch, which server and what goes with every call.
-// main.tsx picks it once; the client and the sign-in calls are both built over it.
 import type { FetchLike } from "@vanr/client";
 
 export type WebTransport = {
   /** Origin of the server; empty for the page's own. */
   baseUrl: string;
   fetch: FetchLike;
-  /** Sent with every call: the interface language, so the server writes emails in it. */
   headers: () => Record<string, string>;
 };
 

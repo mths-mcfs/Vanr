@@ -38,7 +38,6 @@ describe("the agent's environment", () => {
   test("command approval: a rule waits until saved, and a recognized delete always asks", async () => {
     const app = await renderApp({ path: view("agt_scout"), signedInAs: "usr_ana" });
     expect(await screen.findByText(DELETE_ALWAYS)).toBeDefined();
-    // Whether commands wait at all is the switch on the agent's place, not a choice here.
     expect(screen.queryByRole("radio") === null).toBe(true);
     await app.user.type(screen.getByRole("textbox", { name: "Starts with" }), "  npm test ");
     await chooseOption(app, screen.getByRole("combobox", { name: "Then" }), "Allow");
@@ -72,7 +71,6 @@ describe("the agent's environment", () => {
     await renderApp({ path: view("agt_scout"), signedInAs: "usr_ana", server });
     expect(await screen.findByText(/Screen control is on: clicks and typing/)).toBeDefined();
     expect(screen.queryAllByText(DELETE_ALWAYS)).toHaveLength(0);
-    // A folder rule says it is about the files the agent writes, not its commands.
     expect(screen.getByText(/A folder rule applies only to the files the agent writes/)).toBeDefined();
   });
 
@@ -316,7 +314,6 @@ describe("the agent's environment", () => {
   });
 
   test("the browser steps load older pages as the list's end comes into view, page after page", async () => {
-    // Every observed element is on screen at once: each page's end asks for the next.
     const real = globalThis.IntersectionObserver;
     globalThis.IntersectionObserver = class {
       constructor(private readonly seen: IntersectionObserverCallback) {}

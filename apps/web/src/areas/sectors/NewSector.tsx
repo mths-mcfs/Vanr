@@ -1,6 +1,3 @@
-// Creating a sector, at `/sectors?new=1`: one group of fields (its name, what it is for, an optional
-// monthly cap) that ends in its buttons, and under it the other way in, asking the Principal Agent to build
-// one. Only an admin gets here; the new sector opens once the server made it.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import { Button, Callout, Field, Group, GroupActions, Input, Screen, Textarea, useToast } from "@vanr/ui";
 import { type FormEvent, useState } from "react";
@@ -98,7 +95,6 @@ export function NewSector({ workspaceId }: { workspaceId: string }) {
   );
 }
 
-/** The other way to a sector: the Principal Agent builds one from a sentence. By its name once it is known. */
 function AskTheAgent({ workspaceId }: { workspaceId: string }) {
   const t = useMessages("sectors");
   const principal = useApiQuery("getPrincipalAgent", { workspaceId });

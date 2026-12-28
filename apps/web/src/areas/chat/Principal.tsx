@@ -1,8 +1,3 @@
-// The Principal Agent's place: a start that is only the composer and three things to ask (the workspace's
-// home shows the same), where the first message opens a thread of its own; the thread as a conversation
-// with no header (what the agent did is one quiet line, what it made a group that leads to it); and the
-// list of the person's threads with it in the sidebar, the ones at work marked. Every thread lives in the
-// person's direct message with the agent; a thread of anywhere else opens on the threads' own page.
 import "../../styles/chat.css";
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useRealtimeEvent, useVanrClient } from "@vanr/client/react";
@@ -17,14 +12,12 @@ import { ConversationProvider, useConversation } from "./context.tsx";
 import { newClientId, type Outgoing } from "./hooks.ts";
 import { ThreadPanel } from "./Thread.tsx";
 
-/** The sidebar's list is read again this often, besides the events that change it. */
 const REFRESH_MS = 60_000;
 
 const noop = () => {};
 
 type Start = { body: string; clientId: string; attachments?: string[] };
 
-/** The workspace's Principal Agent, and the person's direct message with it (opened on the way in). */
 function usePrincipalDm(workspaceId: string) {
   const principal = useApiQuery("getPrincipalAgent", { workspaceId });
   const agentId = principal.data?.id;
@@ -57,10 +50,6 @@ export function PrincipalScreen() {
   return <PrincipalStart key={workspaceId} workspaceId={workspaceId} />;
 }
 
-/**
- * The start of a conversation with the Principal Agent: its page, and the workspace's home. `title` names
- * the browser tab where the page is not the agent's own.
- */
 export function PrincipalStart({ workspaceId, title }: { workspaceId: string; title?: string }) {
   const t = useMessages("chat");
   const { principal, dm } = usePrincipalDm(workspaceId);
@@ -96,7 +85,6 @@ export function PrincipalStart({ workspaceId, title }: { workspaceId: string; ti
   );
 }
 
-/** The start: a composer that says what to ask, three things to ask, and nothing else. Its message opens a thread. */
 function StartThread({ name }: { name: string }) {
   const t = useMessages("chat");
   const common = useMessages("common");
@@ -229,7 +217,6 @@ function PrincipalThread({ workspaceId, threadId }: { workspaceId: string; threa
   );
 }
 
-/** The sidebar's list of the person's threads with the Principal Agent, newest activity first. */
 export function PrincipalThreadList() {
   const { workspaceId } = useRouteParams("home");
   return <PrincipalThreads key={workspaceId} workspaceId={workspaceId} />;

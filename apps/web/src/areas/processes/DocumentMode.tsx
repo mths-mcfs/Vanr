@@ -1,8 +1,3 @@
-// The document view of a spec, as groups of rows: what the process is, what starts it, and its steps in the
-// spec's order, each a row that opens the step on its own (`StepView`) with what it does, what it reads and where
-// it goes next. Every change goes straight to the working copy, and what keeps the process from being published
-// shows on the step it is about. For a person who may not change the process every control is disabled and
-// nothing offers to add.
 import type { SectorTone } from "@vanr/ui";
 import { Button, Group, GroupActions, IdentityRow, Input, Row, SwitchRow, Tile } from "@vanr/ui";
 import {
@@ -52,7 +47,6 @@ import {
   withReads,
 } from "./spec.ts";
 
-/** The glyph of each kind of step, on its tile. */
 const KIND_ICON: Record<StepKind, LucideIcon> = {
   deterministic_code: Braces,
   query_base: Table2,
@@ -67,7 +61,6 @@ const KIND_ICON: Record<StepKind, LucideIcon> = {
   mutate_workspace: PencilLine,
 };
 
-/** Makes new steps with the interface's words for their title and first text. */
 export function useStepMaker() {
   const t = useMessages("processes");
   return (kind: StepKind, id: string, keep?: Parameters<typeof newStep>[4]) =>
@@ -87,9 +80,7 @@ export function DocumentMode({
   sectorId: string;
   spec: ProcessSpec;
   issues: readonly ProcessSpecIssue[];
-  /** For a person who may not change the process: shown, not edited, and no drafter. */
   readOnly: boolean;
-  /** The link that opens a step on its own. */
   stepLink: (id: string) => ReactElement;
   onChange: (spec: ProcessSpec) => void;
 }) {
@@ -291,7 +282,6 @@ export function DocumentMode({
   );
 }
 
-/** One step on its own: what it is, how it is set up, what it reads and where the process goes after it. */
 export function StepView({
   spec,
   step,
@@ -304,11 +294,9 @@ export function StepView({
   spec: ProcessSpec;
   step: ProcessStep;
   issues: readonly ProcessSpecIssue[];
-  /** The sector's tone, on the step's tile. */
   tone: SectorTone;
   readOnly: boolean;
   onChange: (spec: ProcessSpec) => void;
-  /** The step was removed: the spec without it. */
   onRemove: (spec: ProcessSpec) => void;
 }) {
   const t = useMessages("processes");
@@ -425,7 +413,6 @@ export function StepView({
   );
 }
 
-/** Where a step goes next: its outgoing edges, each with the outcome that takes it. */
 function Transitions({
   spec,
   step,

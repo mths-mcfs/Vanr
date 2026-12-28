@@ -1,11 +1,3 @@
-// A process from words to a routine, under its sector's kill switch, end to end against the real server. The
-// owner makes a sector in the hub and sees it listed there, then drafts a process from plain words (the
-// server's deterministic reader: no model is wired to the drafter). The draft is edited in the document view,
-// seen on the flow canvas, edited again as code, and both edits come back to the document, survive a save and a
-// reload. A dry run shows the steps and the write the preview reports, without starting a process run.
-// Published as version 1 (preserving both edits), the process is bound to a new routine on a domain event.
-// Paused with a reason, the sector shows it held in its own page and the hub, and its process can't
-// start a run; resumed, it accepts runs again.
 import type { APIRequestContext, Page } from "@playwright/test";
 import { expect, type Text, test } from "./fixtures.ts";
 import { principalAgent } from "./helpers.ts";
@@ -15,12 +7,10 @@ const PROCESS = "Open orders follow-up";
 const ROUTINE = "Orders on new rows";
 const REASON = "Carrier outage";
 const DESCRIPTION = "Look up the open orders, then wait 2 hours, then create a task for the team";
-// The steps the reader drafts from DESCRIPTION, one per clause, and the titles the edits give two of them.
 const DRAFTED = ["Look up the open orders", "Wait 2 hours", "Create a task for the team"] as const;
 const RENAMED = "Review the open orders";
 const RECODED = "Hold for 2 hours";
 
-/** The id at the end of the page's address, once it is `/<segment>/<id>`. */
 async function idIn(page: Page, segment: string): Promise<string> {
   const pattern = new RegExp(`/${segment}/([^/?#]+)$`);
   await page.waitForURL(pattern);
@@ -35,7 +25,6 @@ async function draftSpecOf(api: APIRequestContext, base: string, processId: stri
   return ((await answer.json()) as { process: { draftSpec: Spec } }).process.draftSpec;
 }
 
-/** A step's row in the document's list of steps; it opens the step on its own. */
 const stepRow = (page: Page, t: Text, title: string) =>
   page
     .getByRole("list", { name: t("processes", "doc.steps.list") })
@@ -45,7 +34,6 @@ const backToProcess = (page: Page, t: Text) =>
   page.getByRole("link", { name: t("processes", "process.back", { name: PROCESS }) });
 const toolbar = (page: Page, t: Text) =>
   page.getByRole("toolbar", { name: t("processes", "process.actions") });
-/** Opens the process's "more" menu, which holds every action but publishing. */
 async function moreActions(page: Page, t: Text) {
   await toolbar(page, t)
     .getByRole("button", { name: t("processes", "process.more") })
@@ -58,7 +46,6 @@ const mode = (page: Page, t: Text, view: "document" | "flow" | "code") =>
     .getByRole("button", { name: t("processes", `mode.${view}`) });
 
 test.describe("processes, routines and the sector kill switch", () => {
-  // Three editor views, a dry run, a routine and two kill switch flips across four screens.
   test.setTimeout(120_000);
 
   test("a process drafted from words is edited in three views, dry run, published, bound to a routine, and held by its sector's kill switch", async ({
@@ -72,7 +59,6 @@ test.describe("processes, routines and the sector kill switch", () => {
     const api = await apiAs(owner);
     const base = `/api/v1/workspaces/${owner.workspace.id}`;
     const home = `/workspace/${owner.workspace.id}`;
-    // The routine's form asks for an agent; the workspace's Principal Agent will do.
     const { channels } = (await (await api.get(`${base}/channels`)).json()) as {
       channels: { id: string; isGeneral: boolean }[];
     };
@@ -80,7 +66,6 @@ test.describe("processes, routines and the sector kill switch", () => {
     await principalAgent(api, owner, { channelIds: [general] });
     await signIn(owner);
 
-    // 1. A sector made in the hub opens on its own page, and shows in the hub.
     await page.goto(`${home}/sectors`);
     await page.getByRole("button", { name: t("sectors", "list.create") }).click();
     const create = page.getByRole("group", { name: t("sectors", "create.title") });
@@ -101,13 +86,11 @@ test.describe("processes, routines and the sector kill switch", () => {
         .getByRole("link", { name: new RegExp(SECTOR) }),
     ).toBeVisible();
 
-    // 2. A process drafted from plain words in that sector: the draft's steps show before it is kept.
     await page.goto(`${home}/processes`);
     await page
       .getByRole("button", { name: t("processes", "list.new") })
       .first()
       .click();
-    // The form is the list's sub-view: the sector sits in the composer, the name in the blank group.
     await page.getByRole("combobox", { name: t("processes", "new.sector") }).click();
     await page.getByRole("option", { name: SECTOR, exact: true }).click();
     await page.getByRole("textbox", { name: t("processes", "new.name"), exact: true }).fill(PROCESS);
@@ -121,7 +104,6 @@ test.describe("processes, routines and the sector kill switch", () => {
     await draft.getByRole("button", { name: t("processes", "new.keepDraft") }).click();
     const processId = await idIn(page, "processes");
 
-    // The editor opens on the document: the trigger the words gave and one row per step.
     await expect(page.getByRole("heading", { level: 1, name: PROCESS })).toBeVisible();
     await expect(mode(page, t, "document")).toHaveAttribute("aria-pressed", "true");
     await expect(
@@ -130,8 +112,6 @@ test.describe("processes, routines and the sector kill switch", () => {
     for (const title of DRAFTED) await expect(stepRow(page, t, title)).toBeVisible();
     await expect(page.getByText(t("processes", "ready.yes"), { exact: true })).toBeVisible();
 
-    // 3. Document → Flow → Code → Document over one spec: an edit in the document shows on the canvas and in
-    // the code, and an edit in the code comes back to the document.
     await stepRow(page, t, DRAFTED[0]).click();
     await page
       .getByRole("region", { name: DRAFTED[0], exact: true })
@@ -151,8 +131,6 @@ test.describe("processes, routines and the sector kill switch", () => {
     await mode(page, t, "code").click();
     const code = page.getByRole("textbox", { name: t("processes", "code.label") });
     await expect(code).toContainText(`"title": "${RENAMED}"`);
-    // The working copy is the saved draft with the document's edit: the code says so, with the second step
-    // renamed too, on one line so the editor takes it as typed.
     const saved = await draftSpecOf(api, base, processId);
     const recoded: Spec = {
       ...saved,
@@ -170,7 +148,6 @@ test.describe("processes, routines and the sector kill switch", () => {
     for (const title of [RENAMED, RECODED, DRAFTED[2]]) await expect(stepRow(page, t, title)).toBeVisible();
     await expect(stepRow(page, t, DRAFTED[1])).toHaveCount(0);
 
-    // Saved, both edits are the server's draft and survive a reload.
     await (await moreActions(page, t))
       .getByRole("menuitem", { name: t("processes", "process.save") })
       .click();
@@ -181,8 +158,6 @@ test.describe("processes, routines and the sector kill switch", () => {
     await page.reload();
     for (const title of [RENAMED, RECODED, DRAFTED[2]]) await expect(stepRow(page, t, title)).toBeVisible();
 
-    // 4. The dry run walks the draft: every step would finish, the preview lists the write, and no run starts.
-    // It is a sub-view of the process, opened from its row and left by the link back.
     await page.getByRole("link", { name: new RegExp(`^${t("processes", "sim.title")}`) }).click();
     const dryRun = page.getByRole("region", { name: t("processes", "sim.title"), exact: true });
     await dryRun.getByRole("button", { name: t("processes", "sim.run") }).click();
@@ -205,8 +180,6 @@ test.describe("processes, routines and the sector kill switch", () => {
     };
     expect(runs).toEqual([]);
 
-    // 5. Published as version 1 (with both edits persisted in the published snapshot), the process is bound to a
-    // new routine triggered by a Base row event.
     await toolbar(page, t)
       .getByRole("button", { name: t("processes", "process.publish") })
       .click();
@@ -258,10 +231,8 @@ test.describe("processes, routines and the sector kill switch", () => {
       page.getByText(t("work", "recur.form.created", { name: ROUTINE }), { exact: true }),
     ).toBeVisible();
 
-    // The new routine opens, and stays bound to the process after a reload, on the server as on the page.
     await page.reload();
     const routine = page.getByRole("region", { name: ROUTINE });
-    // A workspace event doesn't fit the sentence under the name: it says what the routine starts.
     await expect(
       routine.getByText(
         t("work", "recur.sentenceWhere", {
@@ -291,10 +262,7 @@ test.describe("processes, routines and the sector kill switch", () => {
       triggers: [{ kind: "event", event: "base.row_created" }],
     });
 
-    // 6. The kill switch pauses the sector with a reason: its page and the hub say it is held, and
-    // its process can't start a run.
     const sectorPage = `${home}/sectors/${sectorId}`;
-    // The sector's switch is captioned with its state: that caption is its name.
     const running = t("sectors", "switch.running");
     const held = t("sectors", "switch.paused");
     const toggle = page.getByRole("switch", { name: new RegExp(`^(${running}|${held})$`) });
@@ -310,7 +278,6 @@ test.describe("processes, routines and the sector kill switch", () => {
     await expect(page.getByRole("switch", { name: held, exact: true })).toBeVisible();
     await expect(page.getByRole("switch", { name: running, exact: true })).toHaveCount(0);
 
-    // The hub says it is held in a word on its row; the reason stays on the sector's own page, seen above.
     await page.goto(`${home}/sectors`);
     await expect(
       page
@@ -331,7 +298,6 @@ test.describe("processes, routines and the sector kill switch", () => {
     expect(refused.status()).toBe(409);
     expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("process.sector_paused");
 
-    // Resumed, the sector runs again everywhere, and the server accepts a live run again.
     await page.goto(sectorPage);
     await toggle.click();
     const resuming = page.getByRole("alertdialog", { name: t("sectors", "resume.title", { name: SECTOR }) });
@@ -341,7 +307,6 @@ test.describe("processes, routines and the sector kill switch", () => {
     await expect(page.getByRole("switch", { name: running, exact: true })).toBeVisible();
 
     await page.goto(`${home}/processes/${processId}`);
-    // Wait until the sector query settles (the sector row shows the sector name instead of its id).
     await expect(
       page
         .getByRole("link")
@@ -381,7 +346,6 @@ test.describe("processes, routines and the sector kill switch", () => {
     const { sector } = (await createdSector.json()) as { sector: { id: string } };
     await signIn(owner);
 
-    // 1. Configure maxConcurrency in the sector's Settings screen and confirm it persists.
     await page.goto(`${home}/sectors/${sector.id}`);
     await page
       .getByRole("main")
@@ -407,7 +371,6 @@ test.describe("processes, routines and the sector kill switch", () => {
         .executionProfile.maxConcurrency,
     ).toBe(4);
 
-    // 2. Create and publish a process with a map fan_out step (fake provider cannot emit orchestrate JSON arrays).
     await page.goto(`${home}/processes`);
     await page
       .getByRole("button", { name: t("processes", "list.new") })
@@ -458,7 +421,6 @@ test.describe("processes, routines and the sector kill switch", () => {
       toolbar(page, t).getByRole("button", { name: t("processes", "process.publish") }),
     ).toHaveCount(0);
 
-    // 3. Start the process via the Start dialog passing items in JSON input.
     await (await moreActions(page, t))
       .getByRole("menuitem", { name: t("processes", "process.start") })
       .click();
@@ -469,7 +431,6 @@ test.describe("processes, routines and the sector kill switch", () => {
     await startDialog.getByRole("button", { name: t("processes", "start.confirm") }).click();
     const runId = await idIn(page, "runs");
 
-    // 4. Wait for completion and inspect the parallel subagent breakdown on the ProcessRun screen.
     await expect
       .poll(
         async () => {

@@ -1,6 +1,3 @@
-// What the files area's screens share: names for the people and agents behind an item, dates and
-// sizes in the interface language, the query's words marked in a snippet, and the glyph of each kind.
-
 import { useQueryClient } from "@tanstack/react-query";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { ActorRef, FileKind } from "@vanr/contract";
@@ -22,17 +19,13 @@ export const KIND_ICON: Record<FileKind, LucideIcon> = {
   file: Paperclip,
 };
 
-/** The small tile that leads a file's row: the glyph of its kind. Decorative: the row says the kind. */
 export function KindTile({ kind, size = "sm" }: { kind: FileKind; size?: "sm" | "md" }) {
   return <Tile icon={KIND_ICON[kind]} size={size} className="files-kind" />;
 }
 
-/** Names and searches are cut at 200 characters, as the server does. */
 export const TITLE_MAX = 200;
-/** A written document holds up to a million characters. */
 export const DOCUMENT_MAX = 1_000_000;
 
-/** The name of whoever made or changed something: a member or an agent. */
 export function useActorName(workspaceId: string): (actor: ActorRef) => string {
   const t = useMessages("files");
   const members = useApiQuery("listMembers", { workspaceId });
@@ -45,7 +38,6 @@ export function useActorName(workspaceId: string): (actor: ActorRef) => string {
   }, [members.data, agents.data, t]);
 }
 
-/** The face of a member or an agent, for beside their name: the name is what is read. */
 export function ActorFace({ actor, name }: { actor: ActorRef; name: string }) {
   return actor.type === "agent" ? (
     <AgentSigil agentId={actor.id} name={name} size="sm" aria-hidden="true" />
@@ -54,7 +46,6 @@ export function ActorFace({ actor, name }: { actor: ActorRef; name: string }) {
   );
 }
 
-/** "1.5 MB": a size in bytes in the largest unit that keeps it above one. */
 export function formatBytes(bytes: number, locale: string): string {
   const units = ["byte", "kilobyte", "megabyte", "gigabyte"] as const;
   let value = bytes;
@@ -77,10 +68,6 @@ const fold = (text: string) =>
     .replace(/\p{Diacritic}/gu, "")
     .toLowerCase();
 
-/**
- * The text cut into the parts that match a word of the query and the parts that don't. Matching
- * ignores case and accents; operators such as `from:` and `-word` are not words to mark.
- */
 export function highlightParts(text: string, query: string): { text: string; hit: boolean }[] {
   const words = query
     .split(/\s+/)
@@ -107,7 +94,6 @@ export function highlightParts(text: string, query: string): { text: string; hit
   return parts;
 }
 
-/** A snippet with the query's words marked. */
 export function Marked({ text, query }: { text: string; query: string }) {
   return (
     <>

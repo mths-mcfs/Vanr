@@ -1,5 +1,3 @@
-// What the account screens share: the page (the frame with one group on it), the language and
-// theme controls, the form pieces and the rules of each field.
 import { isApiError } from "@vanr/client";
 import { Button, Group, Select, SelectItem, Wordmark } from "@vanr/ui";
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
@@ -15,7 +13,6 @@ export const PASSWORD_MAX = 128;
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-/** What is wrong with an email, as a message key; undefined when it will do. */
 export function emailProblem(
   value: string,
 ): "validation.emailRequired" | "validation.emailInvalid" | undefined {
@@ -33,7 +30,6 @@ export function newPasswordProblem(
   return value.length > PASSWORD_MAX ? "validation.passwordLong" : undefined;
 }
 
-/** The language and theme, which a person may want before they have an account. */
 function Controls() {
   const t = useMessages("common");
   const { locale, setLocale } = useLocale();
@@ -74,13 +70,6 @@ function Controls() {
   );
 }
 
-/**
- * The page of an account screen. These screens live outside the frame's card: the page is the
- * frame, and its one raised thing is a group under the product's mark. The group opens with one
- * sentence that says what this step is; under the group sits at most one quiet line, the way to
- * the other path. The sentence takes focus when the screen changes, so a keyboard or a screen
- * reader starts at the top of the new one.
- */
 export function AccountPage({
   title,
   step,
@@ -89,16 +78,11 @@ export function AccountPage({
   children,
   after,
 }: {
-  /** What this step is, in one short sentence. It is also the document's title. */
   title: string;
-  /** Where a screen of several steps is: "step 1 of 2". */
   step?: { current: number; total: number };
-  /** A muted line under the sentence, only when it tells the person something they need. */
   why?: ReactNode;
-  /** Rows of facts between the sentence and the rest, split by the group's hairlines. */
   rows?: ReactNode;
   children?: ReactNode;
-  /** The quiet line under the group: the way to the neighbouring screen. */
   after?: ReactNode;
 }) {
   const t = useMessages("account");
@@ -142,7 +126,6 @@ export function AccountPage({
   );
 }
 
-/** A form whose fields are validated by the screen, not by the browser's bubbles. */
 export function AccountForm({ onSubmit, children }: { onSubmit: () => void; children: ReactNode }) {
   return (
     <form
@@ -158,7 +141,6 @@ export function AccountForm({ onSubmit, children }: { onSubmit: () => void; chil
   );
 }
 
-/** The one primary action of the group, as wide as the group. */
 export function PrimaryAction(props: {
   children: ReactNode;
   type?: "submit" | "button";
@@ -176,14 +158,8 @@ export function PrimaryAction(props: {
 
 /** A busy server's wait is never shorter than this, also when it names none or names nonsense. */
 export const SERVER_WAIT_MIN_S = 2;
-/** Nor longer than this, whatever the server asks for. */
 export const SERVER_WAIT_MAX_S = 60;
 
-/**
- * The seconds to wait before sending again after `error`: only a busy server (503) asks for a
- * wait. What it asked for (see `parseRetryAfter`) is kept between the two limits above; a call
- * that carries no such header waits the shortest.
- */
 export function serverWaitSeconds(error: unknown): number | undefined {
   if (!isApiError(error) || error.status !== 503) return undefined;
   const asked = error.params?.retryAfterSeconds;
@@ -200,9 +176,7 @@ export function ServerProblem({
   waitUntil,
   onRetry,
 }: {
-  /** What the submit rejected with, or null when it did not fail. */
   error: unknown;
-  /** The clock time the server's wait ends at; undefined when it asked for none. */
   waitUntil: number | undefined;
   onRetry: () => void;
 }) {
@@ -290,11 +264,6 @@ export function LoadFailed({ error, onRetry }: { error: unknown; onRetry: () => 
   );
 }
 
-/**
- * Runs a call that confirms a link (an email, a place on the waitlist) once per `key` while
- * `enabled`, and reports how it went. Once, even when the screen mounts twice: confirming is a
- * write, and a link is spent by its first use.
- */
 export function useOnce(
   key: string,
   enabled: boolean,

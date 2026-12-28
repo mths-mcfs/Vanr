@@ -1,6 +1,3 @@
-// The positions as a table in a group: one line per participant, one column per round, and the majority of
-// each closed round at the foot; its last row opens the debate drawn as a graph. While the debate runs an agent's row carries only the letter the server sent;
-// its name shows once the server reveals who spoke. A change of position says whether it came with a reason.
 import type { DebateDetail, DebateMajority, DebatePost } from "@vanr/contract";
 import { Group, Row } from "@vanr/ui";
 import type { ReactElement } from "react";
@@ -9,7 +6,6 @@ import type { Directory } from "./shared.tsx";
 
 type Lane = { key: string; label: string; letter: string | null; cells: Map<number, DebatePost> };
 
-/** Whose row a post sits in: its author when the server names one, otherwise its letter. */
 const laneKey = (post: DebatePost) =>
   post.author !== null ? `${post.author.type}:${post.author.id}` : `letter:${post.pseudonym ?? "?"}`;
 
@@ -41,7 +37,6 @@ export function Positions({
 }: {
   debate: DebateDetail;
   directory: Directory;
-  /** The link that opens the graph, without children. */
   graph: ReactElement;
 }) {
   const t = useMessages("debates");

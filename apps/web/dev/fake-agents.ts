@@ -1,9 +1,3 @@
-// Agents for the fake server, beyond the list and the active runs it keeps itself: the team, creating
-// and changing an agent, the versions of its instructions, its harness, its skills, the lab (cases, a
-// test run that is still running the first time it is read and done the next, drafts from a
-// description) and its finished runs, which can be drafted into a skill. The answers follow the
-// server's rules on who may do what; the model's answer is the prompt repeated, as the fake model does.
-// Never part of the production build.
 import type * as T from "@vanr/contract";
 import { CREDENTIAL_PROVIDERS, can } from "@vanr/contract";
 import { findModel, MODELS, utilityModel } from "@vanr/engine/models/catalog";
@@ -13,19 +7,12 @@ export type FakeAgentRow = T.Agent & { workspaceId: string };
 export type FakeCredentialRow = T.Credential & { workspaceId: string };
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
 type Host = FilesHost & {
-  /** The server's agents, the list `listAgents` answers from. */
   agents: () => FakeAgentRow[];
-  /** The people of a workspace, for the team. */
   people: (workspaceId: string) => { userId: string; name: string; handle: string }[];
-  /** Whether the agent has a run going now (the server's active runs). */
   busy: (agentId: string) => boolean;
-  /** The workspace's primary credential id, if set. */
   primaryCredentialId: (workspaceId: string) => string | null;
-  /** Clears the workspace's primary credential id when that credential is revoked or purged. */
   clearPrimaryCredential: (workspaceId: string, credentialId: string) => void;
-  /** The agent's test cases, shared with the control center's fake (a proposal runs the same cases). */
   cases: (agentId: string) => T.AgentTestCase[];
-  /** Every test run, shared with the control center's fake, oldest first. */
   evals: () => T.AgentEval[];
 };
 type Extra = {
@@ -35,10 +22,6 @@ type Extra = {
   credentialId: string | null;
   skills: Map<string, boolean>;
 };
-/**
- * What the lab keeps about a run it started, beside the shared row: the two texts, the cases it started
- * with (one added meanwhile is not part of it) and how many times it was read.
- */
 type LabRun = { reads: number; after: string; before: string; cases: T.AgentTestCase[] };
 type FakeSkill = T.SkillDetail & { workspaceId: string };
 
@@ -195,17 +178,11 @@ export class FakeAgents {
   readonly extras = new Map<string, Extra>();
   credentials: FakeCredentialRow[] = [];
   skills: FakeSkill[] = [];
-  /** The runs the lab started, by id. A proposal evaluation has none and is never finished here. */
   readonly labRuns = new Map<string, LabRun>();
-  /** Finished runs, by agent, newest first. */
   runs: (T.Run & { workspaceId: string })[] = [];
-  /** The run the next skill draft says it came from a private channel. */
   privateRuns = new Set<string>();
-  /** Someone else's private drafts each agent is writing, by agent id: only how many. */
   readonly privateDrafts = new Map<string, number>();
-  /** The agents no key answers: their harness offers no model. */
   readonly withoutKey = new Set<string>();
-  /** Optional unavailable reason override per agent (for tests simulating e.g. `runner_old`). */
   readonly harnessReasons = new Map<string, T.HarnessUnavailableReason>();
 
   constructor(private readonly host: Host) {}
@@ -303,7 +280,6 @@ export class FakeAgents {
     };
   }
 
-  /** What the server keeps about an agent beyond its row; made on first use. */
   extra(agent: FakeAgentRow): Extra {
     let found = this.extras.get(agent.id);
     if (found === undefined) {
@@ -348,10 +324,6 @@ export class FakeAgents {
       .find((agent) => agent.workspaceId === scope.workspaceId && agent.id === text(params.agentId));
   }
 
-  /**
-   * The agent as one person sees it. Whether they may talk to it follows its audience now, for them; a
-   * test can still close an agent to everyone by setting `reachable` to false on the row.
-   */
   private plain(agent: FakeAgentRow, viewerId: string): T.Agent {
     const { workspaceId: _workspace, ...rest } = agent;
     const audience =
@@ -361,7 +333,6 @@ export class FakeAgents {
     return { ...rest, busy: this.host.busy(agent.id), reachable: agent.reachable && audience };
   }
 
-  /** As the server: spend and budget only for whoever may view usage, nulls for the others. */
   private detail(agent: FakeAgentRow, scope: Scope): T.AgentDetail {
     const sees = can(scope.role, "view_usage");
     return {
@@ -1240,7 +1211,6 @@ export class FakeAgents {
     };
   }
 
-  /** Ends a running test run now, with its results. */
   finish(row: T.AgentEval, lab: LabRun): void {
     const results = lab.cases.map((item) => ({
       caseId: item.id,

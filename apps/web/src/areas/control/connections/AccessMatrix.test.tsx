@@ -1,8 +1,3 @@
-// The Access section of the settings, against the fake server.
-// Birchwood's Principal Agent is Scout (Ledger and Tally are left from before and not shown), with one
-// workspace connection, "Team Linear". Its sectors come from the sectors area's fake: Print (granted the
-// ledger data source), Support (paused), Shipping (nothing granted) and Wholesale (archived). Jonas is an
-// admin, Íris a member.
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { chooseOption, newServer, newTestRuntime, renderApp } from "../../../../test/app.tsx";
@@ -13,7 +8,6 @@ const WS = "workspace_birchwood";
 const PATH = `/workspace/${WS}/settings/access`;
 const LINEAR = "con_github";
 
-/** The Principal Agent's group: its "everything" switch, then a level per connection. */
 const agentGroup = () => screen.findByRole("group", { name: "Scout" });
 const everything = async () => within(await agentGroup()).findByRole("switch", { name: "Everything" });
 const level = async () =>
@@ -89,7 +83,6 @@ describe("the Principal Agent's access", () => {
     server.connections.grants.set("agt_scout", [{ connectionId: "", scope: "*" }]);
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
     const all = await everything();
-    // Someone else denies a tool after this screen loaded.
     server.connections.grants.get("agt_scout")?.push({ connectionId: "", scope: "deny:delete_file" });
     await app.user.click(all);
     await act(async () => {});
@@ -104,7 +97,6 @@ describe("the Principal Agent's access", () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
     const all = await everything();
     expect(all.getAttribute("aria-checked")).toBe("true");
-    // Another admin turns it off and leaves Scout reading Team Linear only, after this screen loaded.
     server.connections.grants.set("agt_scout", [{ connectionId: LINEAR, scope: "linear:read" }]);
     await app.user.click(all);
     await act(async () => {});
@@ -112,7 +104,6 @@ describe("the Principal Agent's access", () => {
       { connectionId: LINEAR, scope: "linear:read" },
     ]);
     expect(server.calls.some((call) => call.method === "setAgentScopes")).toBe(false);
-    // The group catches up with what is saved.
     await waitFor(async () => expect((await everything()).getAttribute("aria-checked")).toBe("false"));
     expect((await level()).textContent).toBe("Read");
   });
@@ -174,7 +165,6 @@ describe("the Principal Agent's access", () => {
     const cell = await level();
     const held = server.hold("setAgentScopes");
     await chooseOption(app, cell, "Read");
-    // Between this screen's fresh read and its write, another admin saves Scout's access.
     const theirs = [
       { connectionId: LINEAR, scope: "linear:read" },
       { connectionId: LINEAR, scope: "linear:write" },

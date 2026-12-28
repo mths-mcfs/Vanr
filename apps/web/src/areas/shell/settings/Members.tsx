@@ -1,6 +1,3 @@
-// The people of the workspace and their roles. Whoever may manage members also invites by email,
-// sees the invitations still open, changes roles and removes people; nobody changes their own role
-// here, and only an owner touches another owner.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { BatchInviteResult, Member, Role } from "@vanr/contract";
 import {
@@ -50,16 +47,13 @@ export function MembersSection() {
   );
 }
 
-/** The roles the caller may give: owner only by an owner. */
 function useGivableRoles(): readonly Role[] {
   const { may } = useWorkspaceAccess();
   return may("manage_owners") ? ["member", "admin", "owner"] : ["member", "admin"];
 }
 
-/** The most addresses one invitation round takes (the server's limit). */
 export const INVITE_MAX = 100;
 
-/** The addresses typed, split on spaces, commas or semicolons, lowercased and each one once. */
 export function parseEmails(text: string): string[] {
   const seen = new Set<string>();
   for (const part of text.split(/[\s,;]+/)) {
@@ -69,7 +63,6 @@ export function parseEmails(text: string): string[] {
   return [...seen];
 }
 
-/** Invites a round of addresses; the dialog stays open on what happened to each, with its link. */
 function InviteDialog({ onClose }: { onClose: () => void }) {
   const t = useMessages("settings");
   const { workspaceId } = useWorkspaceAccess();
@@ -143,7 +136,6 @@ function InviteDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
-/** What happened to each address: the link of each invitation sent, or why none was. */
 function InviteResults({ results }: { results: readonly BatchInviteResult[] }) {
   const t = useMessages("settings");
   const outcome = useOutcome();
@@ -279,7 +271,6 @@ function MemberList({ manage, labelledBy }: { manage: boolean; labelledBy: strin
   );
 }
 
-/** One person: their role, applied as soon as it is chosen, and the way out of the workspace. */
 function MemberDialog({
   member,
   onClose,

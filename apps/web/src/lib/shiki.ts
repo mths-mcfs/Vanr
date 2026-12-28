@@ -1,7 +1,3 @@
-// Shared lazy @shikijs/core highlighter, language registry, diff classifier, and clipboard helper
-// used by both chat code blocks and the wiki editor. Every token color maps to CSS variables
-// (--chat-shiki-* or --wiki-shiki-*) backed by --vr-* design tokens, so light and dark themes
-// adapt automatically without raw colors or re-tokenization.
 import type { HighlighterCore, LanguageInput, ThemedToken } from "@shikijs/core";
 
 export type { ThemedToken } from "@shikijs/core";
@@ -45,7 +41,6 @@ export function classifyDiffLine(line: string, inHunk = false): DiffLineKind {
 
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
-/** Classifies all lines of a unified diff, tracking hunk line counts so multi-file headers stay `meta`. */
 export function classifyDiffLines(code: string): { line: string; kind: DiffLineKind }[] {
   let oldLeft = 0;
   let newLeft = 0;
@@ -201,7 +196,6 @@ export const SELECTABLE_LANGUAGES: readonly { value: string; label: string }[] =
   .map(([value, label]) => ({ value, label }))
   .sort((a, b) => a.label.localeCompare(b.label));
 
-/** Maps a raw fence language tag to a supported canonical name ("diff" or a Shiki lang), or null. */
 export function normalizeLanguage(raw: string | undefined): string | null {
   if (raw === undefined) return null;
   const cleaned = raw.trim().toLowerCase();
@@ -211,7 +205,6 @@ export function normalizeLanguage(raw: string | undefined): string | null {
   return null;
 }
 
-/** Whether `lang` is a canonical grammar supported by Shiki highlighting (excluding unified `diff`). */
 export function isHighlightableLanguage(lang: string | null): lang is string {
   return lang !== null && lang !== "diff" && Object.hasOwn(LANG_LOADERS, lang);
 }
@@ -294,7 +287,6 @@ function rememberTokens(key: string, lines: readonly (readonly ThemedToken[])[])
   tokenCache.set(key, lines);
 }
 
-/** Synchronously reads previously tokenized output so re-mounts avoid flashing plain text. */
 export function cachedTokensFor(
   code: string,
   lang: string | null,
@@ -304,10 +296,6 @@ export function cachedTokensFor(
   return tokenCache.get(cacheKey(theme, lang, code)) ?? null;
 }
 
-/**
- * Synchronously tokenizes `code` when both Shiki and the grammar for `lang` are already loaded.
- * Returns null if either is still unloaded so callers can fall back to `highlightCode`.
- */
 export function tokenizeIfLoaded(
   code: string,
   lang: string | null,
@@ -327,7 +315,6 @@ export function tokenizeIfLoaded(
   }
 }
 
-/** Lazily loads @shikijs/core and the grammar for `lang` so subsequent calls can tokenize synchronously. */
 export async function loadLanguage(lang: string): Promise<boolean> {
   if (!isHighlightableLanguage(lang)) return false;
   try {
@@ -360,15 +347,12 @@ export async function highlightCode(
   }
 }
 
-/** Copies text to the clipboard without throwing on rejected permissions or missing APIs. */
 export async function writeClipboard(text: string): Promise<boolean> {
   if (typeof navigator !== "undefined" && navigator.clipboard?.writeText !== undefined) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
-    } catch {
-      // Fall through to the selection-based fallback below.
-    }
+    } catch {}
   }
   if (typeof document === "undefined" || typeof document.execCommand !== "function") return false;
   const area = document.createElement("textarea");

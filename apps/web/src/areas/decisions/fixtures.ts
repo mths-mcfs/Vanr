@@ -1,4 +1,3 @@
-// Items of every kind and sectors, as the server would send them, for the area's tests.
 import type { DecisionItem, Sector } from "@vanr/contract";
 
 const AT = "2026-11-14T10:00:00.000Z";
@@ -51,7 +50,6 @@ export function item(
   };
 }
 
-/** One item of every kind, newest first, as the server would queue them. */
 export function seedItems(): DecisionItem[] {
   return [
     item("dec_approval", "action_approval", {

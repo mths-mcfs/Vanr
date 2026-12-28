@@ -1,5 +1,3 @@
-// What a conversation keeps while it is open: its history (every message seen, and posts on their
-// way), its live runs, who is typing, marking it read, and forgetting a channel the person lost.
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import {
@@ -18,10 +16,8 @@ import { LANDING_MS, type LiveRun } from "./live.ts";
 import { NEAR_END_PX } from "./MessageLog.tsx";
 import { type ChannelRuns, channelRuns, forgetChannelRuns } from "./runs-store.ts";
 
-/** One page of history, as the server sends it at most. */
 export const PAGE = 100;
 
-/** The current time, read again every `ms` while `on`. */
 export function useTicker(on: boolean, ms: number): number {
   const clock = useClock();
   const [now, setNow] = useState(() => clock.now());
@@ -46,7 +42,6 @@ type ScrollOwner = {
 
 const scrollOwners = new WeakMap<HTMLElement, ScrollOwner>();
 
-/** Moves a conversation scroller to its end through its single scroll owner, keeping its baseline current. */
 export function scrollToEnd(box: HTMLElement | null): void {
   if (box === null) return;
   const owner = scrollOwners.get(box);
@@ -54,7 +49,6 @@ export function scrollToEnd(box: HTMLElement | null): void {
   else box.scrollTop = box.scrollHeight;
 }
 
-/** Records the scroller's current offset after an explicit jump (New line, recap focus, or prepend). */
 export function syncScrollOwner(box: HTMLElement | null): void {
   if (box === null) return;
   scrollOwners.get(box)?.sync();
@@ -66,13 +60,6 @@ export function setScrollPrepending(box: HTMLElement | null, active: boolean): v
   scrollOwners.get(box)?.setPrepending(active);
 }
 
-/**
- * Keeps a person who is at the end of a history there: as an answer streams, as async blocks reflow,
- * and as what stands around the history takes room or gives it back. Scrolling up leaves the end, and
- * so does opening something in the history that doesn't fit: it stays where it was pressed. Scrolling
- * back down follows again. `loaded` is whether the messages are drawn now: what stands in their place
- * (loading, an error) says nothing of where the person is.
- */
 export function useFollowEnd(loaded: boolean) {
   const scroller = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -155,14 +142,12 @@ export const newClientId = () =>
     ? crypto.randomUUID()
     : `c${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
 
-/** With an agent at work here: `now` joins its run, `queue` waits for the run to end. */
 export type Delivery = "now" | "queue";
 
 export type Outgoing = {
   body: string;
   replyTo?: string;
   replyExcerpt?: Message["meta"]["replyTo"];
-  /** Files already uploaded to this conversation. */
   files?: readonly FileRef[];
   delivery?: Delivery;
 };
@@ -173,7 +158,6 @@ const without = (list: readonly string[] | undefined, id: string): string[] =>
 const byTime = (a: Message, b: Message) =>
   a.createdAt === b.createdAt ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : a.createdAt < b.createdAt ? -1 : 1;
 
-/** The answer a channel gives someone who can no longer read it: the same as one that does not exist. */
 const isLost = (error: unknown) => isApiError(error) && (error.status === 404 || error.status === 403);
 
 /**
@@ -596,10 +580,6 @@ export function useChannelRunsHydration(workspaceId: string, channelId: string) 
   return active;
 }
 
-/**
- * Subscribes to the channel's already-hydrated live-run store without mounting a duplicate
- * `listChannelActiveRuns` query observer. Returns `refetch` to force a fresh server read on demand.
- */
 export function useSubscribedRuns(workspaceId: string, channelId: string, threadId?: string) {
   const queryClient = useQueryClient();
   const client = useVanrClient();
@@ -628,10 +608,6 @@ export function useSubscribedRuns(workspaceId: string, channelId: string, thread
   return { runs, refetch };
 }
 
-/**
- * The live runs of a conversation: the server's list, kept current by the run events.
- * When `threadId` is given, only runs belonging to that thread trigger re-renders.
- */
 export function useLiveRuns(workspaceId: string, channelId: string, threadId?: string) {
   const select = useCallback(
     (runs: readonly LiveRun[]): readonly LiveRun[] => {
@@ -652,10 +628,6 @@ export function useLiveRuns(workspaceId: string, channelId: string, threadId?: s
   return { runs, active };
 }
 
-/**
- * The agents with an active run in this conversation (`threadId === null`) or thread.
- * Stable across streaming deltas; updates immediately when runs start, end, or change thread.
- */
 export function useLiveAgents(
   workspaceId: string,
   channelId: string,
@@ -677,15 +649,10 @@ export function useLiveAgents(
   return useLiveRunsSelector(workspaceId, channelId, select, sameStringSet);
 }
 
-/** Active non-thread runs in this channel, for the notice above the composer. */
 export function useWorkingRuns(workspaceId: string, channelId: string): WorkingRuns {
   return useLiveRunsSelector(workspaceId, channelId, selectWorkingRuns, sameWorkingRuns);
 }
 
-/**
- * Whether any run is active or still in its post-end landing window.
- * Used when a conversation has no messages yet, staying stable across streaming deltas.
- */
 export function useHasShowingRuns(workspaceId: string, channelId: string, enabled: boolean): boolean {
   const clock = useClock();
   const [, setTick] = useState(0);
@@ -709,10 +676,6 @@ export function useHasShowingRuns(workspaceId: string, channelId: string, enable
 const NO_RUNS: readonly LiveRun[] = [];
 const noSubscription = () => () => {};
 
-/**
- * Marks the conversation read up to its last message, while the tab is in front. A tab in the
- * background leaves it unread and marks it when it comes back.
- */
 export function useMarkRead(
   workspaceId: string,
   channelId: string,
@@ -748,7 +711,6 @@ export function useMarkRead(
   }, [markNow]);
 }
 
-/** The people typing in this channel now, other than `me`; a person leaves the list when they post. */
 export function useTypingPeople(channelId: string, me: string): string[] {
   const clock = useClock();
   const [typing, setTyping] = useState<ReadonlyMap<string, number>>(new Map());
@@ -782,7 +744,6 @@ export function useTypingPeople(channelId: string, me: string): string[] {
   return [...typing.keys()];
 }
 
-/** Tells the channel the person is typing, at most once every few seconds. */
 export function useTypingSignal(channelId: string): () => void {
   const realtime = useRealtime();
   const clock = useClock();
@@ -795,11 +756,6 @@ export function useTypingSignal(channelId: string): () => void {
   }, [realtime, clock, channelId]);
 }
 
-/**
- * Drops everything cached about a channel the person lost: its history, directory, runs, members and
- * pins, and reads the lists of conversations again. Called once nothing that reads them is on screen,
- * so nothing reads them back in.
- */
 export function useForgetChannel(workspaceId: string, channelId: string) {
   const client = useVanrClient();
   const queryClient = useQueryClient();
@@ -812,7 +768,6 @@ export function useForgetChannel(workspaceId: string, channelId: string) {
   }, [queryClient, client, workspaceId, channelId, realtime]);
 }
 
-/** An agent the person called that can't take their message, as the server told them alone. */
 export type AgentNotice = {
   key: string;
   agentId: string;
@@ -821,7 +776,6 @@ export type AgentNotice = {
   threadId: string | null;
 };
 
-/** The notices of this channel since it opened, until the person dismisses them. */
 export function useAgentNotices(channelId: string) {
   const [notices, setNotices] = useState<readonly AgentNotice[]>([]);
   useRealtimeEvent("run.agent_unavailable", (event) => {

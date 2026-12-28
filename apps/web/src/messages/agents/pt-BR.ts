@@ -589,7 +589,6 @@ export default {
   "takeover.failSubmit": "Avisar o agente que não deu certo",
   "takeover.reported": "O agente sabe que não deu certo",
 
-  // O navegador, ao vivo.
   "live.label": "O navegador de {agent}",
   "live.loading": "Conectando ao navegador…",
   "live.ended": "O navegador fechou.",
@@ -618,7 +617,6 @@ export default {
   "live.dialog.stay": "Ficar",
   "live.dialog.driverAnswers": "Quem está conduzindo responde.",
 
-  // Os passos do navegador numa execução.
   "browserLog.title": "Passos no navegador",
   "browserLog.loading": "Carregando os passos no navegador…",
   "browserLog.failed": "Não foi possível carregar os passos no navegador",
@@ -743,7 +741,6 @@ export default {
   "reach.area.debate": "Debates",
   "reach.area.bases": "Bases",
 
-  // Provedores de IA e credenciais.
   "provider.name.anthropic": "Anthropic",
   "provider.name.openai": "OpenAI",
   "provider.name.google": "Google",

@@ -1,10 +1,3 @@
-// One approval as one group: who asks and from where, the action written as what it does and how
-// long is left; then what the person needs to decide (how far it reaches, to whom, the exact text,
-// links with their real destination, the diff) and why it stopped; then the decision, made in place.
-// "Always allow for 30 days" shows only when the server says what it would remember. Approving and
-// editing send the hash of the version on screen, so a request that changed meanwhile is never
-// approved blind. Once the approved action ran, the group shows the receipt of what it changed, with
-// undo. The same group renders on the approvals page and, compact, inside a conversation.
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -30,14 +23,12 @@ import {
 import { type Directory, Line, type Me, Passage, SourceTile, Trail, useOutcome } from "../shared.tsx";
 import { EditDialog, RejectDialog } from "./Decide.tsx";
 
-/** Refusals that mean the version on screen is no longer the one to decide. */
 const STALE: ReadonlySet<string> = new Set([
   "approval.changed",
   "approval.already_resolved",
   "approval.gone",
 ]);
 
-/** The glyph on the request's tile: what it lets the agent do. */
 const GLYPH: Record<Allowance, LucideIcon> = {
   send: Send,
   ship: Rocket,
@@ -48,7 +39,6 @@ const GLYPH: Record<Allowance, LucideIcon> = {
   anything: ShieldCheck,
 };
 
-/** The exact text that runs, with its links, and the diff of what changes. */
 function EffectPassages({ approval }: { approval: Approval }) {
   const t = useMessages("control");
   const preview = approval.preview;
@@ -92,7 +82,6 @@ function EffectPassages({ approval }: { approval: Approval }) {
   );
 }
 
-/** Why the agent's command approval asked, when it did: `params.commandPolicy`. */
 type CommandPolicyAsk = { why: string[]; deletes: string[]; opaque: string[] };
 const commandPolicyOf = (params: Record<string, unknown>): CommandPolicyAsk | null => {
   const p = params.commandPolicy as Partial<CommandPolicyAsk> | undefined;
@@ -101,7 +90,6 @@ const commandPolicyOf = (params: Record<string, unknown>): CommandPolicyAsk | nu
     : null;
 };
 
-/** Why it stopped for a person: the gate's reason, or the command reader's, and the run's risk flags. */
 function WhyStopped({ approval }: { approval: Approval }) {
   const t = useMessages("control");
   const lookup = useLookup("control");
@@ -145,7 +133,6 @@ export function ApprovalCard({
   approval: Approval;
   me: Me;
   directory: Directory;
-  /** The channels the person can read: the conversation link and the receipt need one of these. */
   readableChannels: ReadonlySet<string>;
 }) {
   const t = useMessages("control");
@@ -191,7 +178,6 @@ export function ApprovalCard({
   const busy = approve.isPending || edit.isPending || reject.isPending;
   // "Remember" goes with the decision only while its switch is on screen and on for the rule it shows.
   const remembering = remember !== null && remember === approval.rememberLabel;
-  /** A refused decision shows the request as it is now, to look at again; nothing is sent again. */
   const failed = (error: unknown) => {
     outcome.failed(error);
     for (const method of ["listApprovals", "getApproval"] as const)
@@ -394,7 +380,6 @@ export function ApprovalCard({
   );
 }
 
-/** What came of an approved request, after who approved it on the same line. */
 function Result({ approval }: { approval: Approval }) {
   const t = useMessages("control");
   if (approval.result === null) return <span>{t("result.running")}</span>;
@@ -420,7 +405,6 @@ function ConversationRow({ workspaceId, approval }: { workspaceId: string; appro
   return <Row kind="property" title={t("card.conversation")} link={link} />;
 }
 
-/** What the approved run changed: its answer carries the receipt, found by the run. */
 function RunReceipt({
   workspaceId,
   channelId,

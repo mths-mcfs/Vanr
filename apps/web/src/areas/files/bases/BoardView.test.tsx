@@ -1,6 +1,3 @@
-// A board whose cards are moved from the keyboard: within a column, to the one beside it (also an empty
-// one), put back, refused by the server, two at once of which one is refused, and on boards where only
-// one of the two can change.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { BasePropDef, BaseViewConfig } from "@vanr/contract";
@@ -10,7 +7,6 @@ import { placeCard, stepCard } from "./model.ts";
 const W = "/workspace/workspace_birchwood";
 const ana = { type: "person", id: "usr_ana" } as const;
 
-/** To do: Wash, Fold, Iron. Doing: none. Done: Dry. */
 async function openBoard(
   config: BaseViewConfig = { groupBy: { prop: "status" } },
   {
@@ -38,7 +34,6 @@ async function openBoard(
       .queryAllByRole("listitem", { hidden })
       .map((item) => item.querySelector(".bases__card-title")?.textContent);
   const column = (name: string) => cards(screen.getByRole("region", { name }));
-  /** A column behind a row opened beside the board. */
   const behind = (name: string) => cards(screen.getByRole("region", { name, hidden: true }), true);
   const columns = () =>
     [...screen.getByRole("region", { name: "Mine" }).querySelectorAll<HTMLElement>(".bases__column")].map(
@@ -128,7 +123,6 @@ describe("a card moved from the keyboard", () => {
     if (status?.options === undefined) throw new Error("no status");
     await board.keys("Wash", " {ArrowRight}");
     expect(board.column("Doing")).toEqual(["Wash"]);
-    // As many columns as before, in another order.
     status.options = status.options.toReversed();
     act(() =>
       board.server.emit("workspace_birchwood", {
@@ -162,7 +156,6 @@ describe("a card moved from the keyboard", () => {
     async (_, name, pressed, shown) => {
       const board = await openBoard();
       board.server.force("updateBaseRow", { kind: "error", status: 500, code: "internal" }, 1);
-      // The rows are not asked again in time: the place comes back on its own.
       const held = board.server.hold("createBaseTableQuery");
       const sending = board.server.hold("updateBaseRow");
       await board.keys(name, pressed);
@@ -200,27 +193,22 @@ describe("a card moved from the keyboard", () => {
 
 describe("two moves on their way at once", () => {
   const failed = { kind: "error", status: 500, code: "internal" } as const;
-  /** Fold to Doing, then on to Done before the first move is answered. */
   const foldTwice: [[string, string], [string, string]] = [
     ["Fold", " {ArrowRight} "],
     ["Fold", " {ArrowRight} "],
   ];
-  /** The column the server has a card in. */
   const stored = (board: Awaited<ReturnType<typeof openBoard>>, name: string) => {
     const title = board.tasks.table.titlePropId;
     const row = board.tasks.rows.find((each) => each.props[title] === name);
     return row?.props.status;
   };
-  /** Moves of one card, or two, go out held: each answer comes when the test lets it. */
   async function twoMoves(first: [string, string], second: [string, string]) {
     const board = await openBoard();
-    // The rows are not asked again in time: what shows comes from the saves alone.
     const reads = board.server.hold("createBaseTableQuery");
     let sending = board.server.hold("updateBaseRow");
     await board.keys(...first);
     await waitFor(() => expect(board.updates()).toHaveLength(1));
     await board.keys(...second);
-    // The second waits for the first, so it finds its neighbors in place.
     expect(board.updates()).toHaveLength(1);
     const asked = () => board.server.calls.filter((call) => call.method === "createBaseTableQuery").length;
     const answer = async () => {
@@ -239,7 +227,6 @@ describe("two moves on their way at once", () => {
     expect(board.column("Done")).toContain("Fold");
     await answer();
     expect(await screen.findByText("The change was not saved")).toBeDefined();
-    // Not back in To do while the second is on its way.
     expect(board.column("Done")).toContain("Fold");
     expect(board.column("To do")).toEqual(["Wash", "Iron"]);
     answerLast();
@@ -266,7 +253,6 @@ describe("two moves on their way at once", () => {
 
   test("of one card, the first saved and the second refused: it is where the first put it", async () => {
     const { board, reads, answer, answerLast } = await twoMoves(...foldTwice);
-    // Only the second, the one to Done, is refused.
     board.server.force(
       "updateBaseRow",
       failed,
@@ -296,7 +282,6 @@ describe("two moves on their way at once", () => {
     expect(await screen.findByText("The change was not saved")).toBeDefined();
     expect(board.column("To do")).toEqual(["Wash", "Fold"]);
     expect(board.column("Done")).toEqual(["Iron", "Dry"]);
-    // The rows are not asked again while Iron's move is on its way: their answer would take it back.
     expect(asked()).toBe(before);
     answerLast();
     await waitFor(() => expect(stored(board, "Iron")).toBe("done"));
@@ -315,7 +300,6 @@ describe("two moves on their way at once", () => {
     board.server.force("updateBaseRow", failed, 1);
     await answer();
     expect(await screen.findByText("The change was not saved")).toBeDefined();
-    // Moved below Dry, it only names its neighbor: the column the first one was taking goes with it.
     expect(board.updates()[1]).toEqual({
       rowId: board.id("Fold"),
       props: { status: "done" },
@@ -334,7 +318,6 @@ describe("two moves on their way at once", () => {
     const sending = board.server.hold("updateBaseRow");
     await board.keys("Fold", " {ArrowRight} ");
     await waitFor(() => expect(board.updates()).toHaveLength(1));
-    // Someone else puts Fold in Done before the first move gets there, and the board hears of it.
     const fold = board.tasks.rows.find((row) => row.id === board.id("Fold"));
     if (fold === undefined) throw new Error("no Fold");
     fold.props.status = "done";
@@ -347,7 +330,6 @@ describe("two moves on their way at once", () => {
       }),
     );
     await waitFor(() => expect(board.column("Done")).toContain("Fold"));
-    // From there the person moves it back to Doing; then the rows are not asked again in time.
     await board.keys("Fold", " {ArrowLeft} ");
     expect(board.column("Doing")).toEqual(["Fold"]);
     const reads = board.server.hold("createBaseTableQuery");
@@ -361,7 +343,6 @@ describe("two moves on their way at once", () => {
     reads.release();
   });
 
-  /** Someone else changes cards on the server, and the board hears of it. */
   const elsewhere = (board: Awaited<ReturnType<typeof openBoard>>, changes: Record<string, string>) => {
     for (const [name, status] of Object.entries(changes)) {
       const row = board.tasks.rows.find((each) => each.id === board.id(name));
@@ -377,7 +358,6 @@ describe("two moves on their way at once", () => {
       }),
     );
   };
-  /** Opens a card's row beside the board and gives it a number of hours, held on its way. */
   async function editHours(board: Awaited<ReturnType<typeof openBoard>>, name: string, hours: string) {
     const panel = await screen.findByRole("dialog", { name: "Row" });
     const field = await within(panel).findByRole("textbox", { name: `Hours of ${name}` });
@@ -418,7 +398,6 @@ describe("two moves on their way at once", () => {
     await waitFor(() => expect(board.column("Doing")).toEqual(["Fold", "Iron"]));
     await board.keys("Fold", " {ArrowDown} ");
     expect(board.column("Doing")).toEqual(["Iron", "Fold"]);
-    // The first one finds Fold changed (version 2) and is refused; the second goes from what showed.
     sending.release();
     await waitFor(() => expect(board.updates()).toHaveLength(2));
     expect(board.updates()[1]).toEqual({
@@ -441,14 +420,12 @@ describe("two moves on their way at once", () => {
     await within(await screen.findByRole("dialog", { name: "Row" })).findByRole("textbox", {
       name: "Hours of Fold",
     });
-    // The row beside the board keeps the version it had; the board hears that Fold is in Done.
     const panelRow = board.server.hold("getBaseRow");
     elsewhere(board, { Fold: "done" });
     await waitFor(() => expect(board.behind("Done")).toContain("Fold"));
     await editHours(board, "Fold", "9");
     await waitFor(() => expect(board.behind("Done")).toContain("Fold"));
     const reads = board.server.hold("createBaseTableQuery");
-    // Both were made on version 1, which the server no longer has.
     sending.release();
     await waitFor(() => expect(board.updates()).toHaveLength(2));
     expect(await screen.findAllByText("The change was not saved")).toHaveLength(2);
@@ -469,7 +446,6 @@ describe("two moves on their way at once", () => {
     await board.keys("Fold", " {ArrowRight} ");
     await waitFor(() => expect(board.updates()).toHaveLength(2));
     await board.keys("Fold", " {ArrowDown} ");
-    // Made on the Done the board showed, not on the Doing the server last gave back.
     expect(board.column("Done")).toEqual(["Dry", "Fold"]);
     board.server.force("updateBaseRow", failed, 1);
     sending.release();
@@ -539,12 +515,10 @@ test.each(["keyboard", "list"])("moved to a person from the %s, a card keeps its
 });
 
 describe("a card dragged by the pointer", () => {
-  // What a browser's layout answers, and the test's document doesn't.
   const { elementsFromPoint, getAnimations } = document;
   beforeEach(() => void Object.assign(document, { getAnimations: () => [] }));
   afterEach(() => void Object.assign(document, { elementsFromPoint, getAnimations }));
 
-  /** Drags a card to a point over `onto`, a column's name, or over nothing of the board. */
   async function drag(board: Awaited<ReturnType<typeof openBoard>>, name: string, onto: string | null) {
     const pointer = { button: 0, buttons: 1, isPrimary: true, pointerId: 1, pointerType: "mouse" };
     const at = (x: number, y: number) => ({ ...pointer, clientX: x, clientY: y });
@@ -600,7 +574,6 @@ describe("a card dragged by the pointer", () => {
       const at = (x: number, y: number) => ({ ...pointer, clientX: x, clientY: y });
       const cardEl = (name: string) => screen.getByRole("button", { name }).closest("li") as HTMLElement;
 
-      // 1. Repeated pointermoves in the same slot reuse cached midpoints with 0 extra DOM rect reads.
       await act(async () => void fireEvent.pointerDown(cardEl("Wash"), at(50, 5)));
       await act(async () => void fireEvent.pointerMove(document, at(50, 20)));
       await act(() => Bun.sleep(20));
@@ -614,7 +587,6 @@ describe("a card dragged by the pointer", () => {
         callsAfterFirstScan,
       );
 
-      // 2. Moving past Fold's midpoint (140) changes places and invalidates the midpoint cache.
       await act(async () => void fireEvent.pointerMove(document, at(50, 160)));
       await act(() => Bun.sleep(20));
       expect(board.column("To do")).toEqual(["Fold", "Wash", "Iron"]);
@@ -625,8 +597,6 @@ describe("a card dragged by the pointer", () => {
         callsBeforeRescan,
       );
 
-      // 3. Resize shifts card midpoints before drop without an extra pointermove: drop uses fresh midpoints.
-      // With compact=true, Fold mid=60 and Iron mid=120 -> y=165 is below both -> Wash lands after Iron.
       compact = true;
       await act(async () => void window.dispatchEvent(new Event("resize")));
       await act(async () => void fireEvent.pointerUp(document, at(50, 165)));
@@ -665,13 +635,11 @@ describe("a card dragged by the pointer", () => {
       const at = (x: number, y: number) => ({ ...pointer, clientX: x, clientY: y });
       const wash = screen.getByRole("button", { name: "Wash" }).closest("li") as HTMLElement;
 
-      // Populate cache at scrollOffset=0: Fold mid=140, Iron mid=240 -> y=110 keeps Wash at index 0.
       await act(async () => void fireEvent.pointerDown(wash, at(50, 5)));
       await act(async () => void fireEvent.pointerMove(document, at(50, 110)));
       await act(() => Bun.sleep(20));
       expect(board.column("To do")).toEqual(["Wash", "Fold", "Iron"]);
 
-      // Scroll #content down by 160px with no intermediate pointermove: Fold mid=-20, Iron mid=80 -> y=110 is after Iron.
       scrollOffset = 160;
       const content = document.getElementById("content") ?? window;
       await act(async () => void content.dispatchEvent(new Event("scroll")));
@@ -702,11 +670,9 @@ describe("a card dragged by the pointer", () => {
         const cardId = this.getAttribute("data-card");
         if (cardId === washId) return new DOMRect(0, 0, 240, 80);
         if (cardId === foldId) {
-          // Before edit: mid = 40; after edit: mid = 105.
           return foldExpanded ? new DOMRect(0, 0, 240, 210) : new DOMRect(0, 0, 240, 80);
         }
         if (cardId === ironId) {
-          // Before edit: mid = 140; after edit: mid = 270.
           return foldExpanded ? new DOMRect(0, 230, 240, 80) : new DOMRect(0, 100, 240, 80);
         }
         return origRect.call(this);
@@ -717,7 +683,6 @@ describe("a card dragged by the pointer", () => {
       const at = (x: number, y: number) => ({ ...pointer, clientX: x, clientY: y });
       const wash = screen.getByRole("button", { name: "Wash" }).closest("li") as HTMLElement;
 
-      // Start dragging Wash to y=246 and populate cache with pre-edit midpoints (Fold=40, Iron=140 -> index 2).
       await act(async () => void fireEvent.pointerDown(wash, at(50, 5)));
       await act(async () => void fireEvent.pointerMove(document, at(50, 246)));
       await act(() => Bun.sleep(20));
@@ -738,7 +703,6 @@ describe("a card dragged by the pointer", () => {
       );
       await waitFor(() => expect(within(todo).getByText("99")).toBeDefined());
 
-      // Drop directly at y=246 with no further pointermove: fresh midpoints (105, 270) place Wash after Fold, not Iron.
       await act(async () => void fireEvent.pointerUp(document, at(50, 246)));
       await act(() => Bun.sleep(50));
       await waitFor(() =>

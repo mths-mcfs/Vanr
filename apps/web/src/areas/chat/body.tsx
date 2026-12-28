@@ -1,7 +1,3 @@
-// A message's text as people write it: paragraphs, quotes, lists, task lists, GFM pipe tables and
-// fenced code (with language tags, lazy syntax highlighting and unified diffs), plus bold, italic,
-// strikethrough, inline code, links and @mentions inside. Everything becomes React elements; no text is
-// ever read as HTML, and a link opens only when it is a web or mail address.
 import { Fragment, type ReactNode } from "react";
 import { CodeBlock, type CodeBlockLabels } from "./CodeBlock.tsx";
 
@@ -27,7 +23,6 @@ const THEMATIC_BREAK = /^\s{0,3}(\*|-|_)(?:[ \t]*\1){2,}[ \t]*$/;
 const INDENTED_QUOTE = /^\s{0,3}>/;
 const TABLE_DELIM_CELL = /^:?-{1,}:?$/;
 const SINGLE_DELIM_CELL = /^(:?-{1,}:|:-{1,}:?)$/;
-/** Caps expanded GFM table cells (cols * rows) across a message before padding sparse rows. */
 export const MAX_TABLE_CELLS = 4000;
 
 function hasControlChar(text: string): boolean {
@@ -38,7 +33,6 @@ function hasControlChar(text: string): boolean {
   return false;
 }
 
-/** Index of an exact run of `tickLen` backticks starting at or after `from`, or -1 if none exists. */
 function findClosingBackticks(text: string, from: number, tickLen: number): number {
   let i = from;
   while (i < text.length) {
@@ -52,7 +46,6 @@ function findClosingBackticks(text: string, from: number, tickLen: number): numb
   return -1;
 }
 
-/** Splits a single GFM pipe-table row into trimmed cells, respecting `\|` escapes and closed inline code spans. */
 function splitTableRow(line: string, requirePipe = true): string[] | null {
   if (requirePipe && !line.includes("|")) return null;
   const trimmed = line.trim();
@@ -151,7 +144,6 @@ function isClosingFence(line: string, marker: string): boolean {
   return true;
 }
 
-/** The text split into its blocks. An unclosed fence runs to the end. */
 export function blocksOf(text: string): Block[] {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const blocks: Block[] = [];
@@ -286,7 +278,6 @@ const MENTION_PATTERN = /@([A-Za-z0-9][A-Za-z0-9_.-]*[A-Za-z0-9_]|[A-Za-z0-9])/y
 const INLINE_TRIGGER = /[`[*_~@]|https?:\/\//g;
 const STARTS_WORD_BEFORE = /[\s([{>"'*_~]/;
 
-/** Whether the character before `at` lets an emphasis or a mention start there. */
 const startsWord = (text: string, at: number) => {
   if (at === 0) return true;
   const prev = text.charCodeAt(at - 1);
@@ -294,7 +285,6 @@ const startsWord = (text: string, at: number) => {
   return STARTS_WORD_BEFORE.test(text[at - 1] ?? "");
 };
 
-/** The inline pieces of one line. */
 export function inlineOf(text: string): Inline[] {
   const len = text.length;
   if (len === 0) return [];
@@ -446,7 +436,6 @@ export function inlineOf(text: string): Inline[] {
   return out;
 }
 
-/** Whether a URL may become an anchor: strictly http:, https:, or mailto: with no control chars. */
 export function isSafeHref(raw: string): boolean {
   const trimmed = raw.trim();
   if (trimmed === "" || hasControlChar(trimmed)) return false;

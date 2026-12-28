@@ -1,13 +1,8 @@
-// The control center's text that the server sends as a code plus an English fallback: titles of
-// known tools, the "always allow" rule, the steps of a trail and the line diff of a proposal. Each
-// function takes the area's lookup, so a code the catalog does not know falls back to the server's
-// own text.
 import type { Approval, ApprovalTrailEntry, ProposalTrailEntry } from "@vanr/contract";
 import type { MessageParams } from "../../i18n/format.ts";
 
 export type Lookup = (key: string, params?: MessageParams) => string | undefined;
 
-/** The approval's parameters that can fill a message: strings, numbers and lists of strings. */
 function textParams(params: Record<string, unknown>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(params)) {
@@ -18,17 +13,14 @@ function textParams(params: Record<string, unknown>): Record<string, string> {
   return out;
 }
 
-/** "Post in #sales": the request in the interface language when the tool is known. */
 export function approvalTitle(approval: Approval, lookup: Lookup): string {
   return lookup(`title.${approval.tool}`, textParams(approval.params)) ?? approval.title;
 }
 
-/** What "always allow" stops asking about: "Posts in #sales", or the tool and its label. */
 export function ruleText(tool: string, label: string, lookup: Lookup): string {
   return lookup(`rule.${tool}`, { label }) ?? lookup("rule.other", { tool, label }) ?? label;
 }
 
-/** One step of an approval's or a proposal's trail. */
 export function trailText(
   entry: ApprovalTrailEntry | ProposalTrailEntry,
   kind: "approval" | "proposal",
@@ -38,7 +30,6 @@ export function trailText(
   return lookup(`${kind}.trail.${entry.code}`, entry.params) ?? entry.text;
 }
 
-/** What the person lets happen, by the words in the tool's name; the first match wins. */
 const ALLOWANCES = [
   ["send", ["post", "send", "mail"]],
   ["ship", ["deploy"]],
@@ -49,16 +40,13 @@ const ALLOWANCES = [
 ] as const;
 export type Allowance = (typeof ALLOWANCES)[number][0] | "anything";
 
-/** The approve button names what it lets the agent do: "Let it send", "Let it deploy". */
 export function allowanceFor(tool: string): Allowance {
   const name = tool.toLowerCase();
   return ALLOWANCES.find(([, words]) => words.some((word) => name.includes(word)))?.[0] ?? "anything";
 }
 
-/** A link written as "label → destination" points somewhere its text does not say. */
 export const isMisleading = (link: string) => link.includes(" → ");
 
-/** "3 h", "12 min": the time left until `until`, rounded up to the minute under an hour. */
 export function timeLeft(until: string, now: number, locale: string): string {
   const ms = Math.max(0, Date.parse(until) - now);
   const hours = Math.floor(ms / 3_600_000);
@@ -71,10 +59,8 @@ export const shortDateTime = (iso: string, locale: string) =>
 
 export type DiffLine = { kind: "same" | "add" | "del"; text: string };
 
-/** Above this many cells the diff says "all of it went out, all of it came in". */
 const MAX_CELLS = 250_000;
 
-/** Line diff between today's text and the proposed one (longest common subsequence). */
 export function lineDiff(before: string, after: string): DiffLine[] {
   const a = before === "" ? [] : before.split("\n");
   const b = after === "" ? [] : after.split("\n");

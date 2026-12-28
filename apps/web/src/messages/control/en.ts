@@ -1,6 +1,5 @@
 import type { Catalog } from "../../i18n/format.ts";
 
-/** Control: approvals, the receipt of what an agent changed, proposals, and the cards chat shows. */
 export default {
   "area.purpose": "Approvals, proposals and what each agent is allowed to reach.",
   someone: "Someone",

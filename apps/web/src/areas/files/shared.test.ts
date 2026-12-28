@@ -1,4 +1,3 @@
-// The files area's helpers: the query's words marked in a snippet, sizes and relative times.
 import { describe, expect, test } from "bun:test";
 import { formatBytes, highlightParts, relativeTime } from "./shared.tsx";
 

@@ -1,9 +1,3 @@
-// What the agent remembers. The short notes sit in three groups (facts and decisions, lessons and
-// preferences, and the archived ones, folded until asked for), pinned first and then the most recently
-// changed; the search matches the subject or the text, ignoring case. Whoever edits the agent rewrites a note, pins it, archives or restores it, and
-// takes back a person's edit. Notes come back when the agent records one and again every minute, since
-// memories written in channels the person does not follow send them no event. The agent's memory files
-// follow the notes.
 import { ApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentDetail, Memory, MemoryReview } from "@vanr/contract";
@@ -42,7 +36,6 @@ const groupOf = (memory: Memory): Group =>
       ? "known"
       : "learned";
 
-/** The notes of one tab that match the search: pinned first, then the most recently changed. */
 export function notesIn(memories: readonly Memory[], group: Group, query: string): Memory[] {
   const q = query.trim().toLowerCase();
   return memories
@@ -184,7 +177,6 @@ function MemoryReviewQueue({
   );
   if (reviews.isPending) return null;
   if (reviews.isError) {
-    // Legacy servers or test stubs without the review queue return 404/501; keep the memory panel usable.
     if (reviews.error instanceof ApiError && (reviews.error.status === 404 || reviews.error.status === 501)) {
       return null;
     }

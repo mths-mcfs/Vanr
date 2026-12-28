@@ -1,6 +1,3 @@
-// The "always allow" rules the person answers for, closing the approvals page: a group of switches,
-// one per rule, each on while it lasts. The server lists only those rules, the same ones it lets them
-// revoke; switching one off asks to confirm and revokes it, and the agent asks a person again.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { ApprovalRule } from "@vanr/contract";
 import { Button, ConfirmDialog, ErrorState, Group, GroupLabel, Skeleton, SwitchRow } from "@vanr/ui";

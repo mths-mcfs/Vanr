@@ -1,9 +1,6 @@
-// The live view's pure parts: what a watcher sees (`applyLive` folds the server's live view events into
-// it) and what the person in control sends (mouse, touch, keys and paste become the runner's input events).
 import type { AnyRealtimeEvent } from "@vanr/client";
 
 export interface LiveDialog {
-  /** The answer goes with the id: the runner answers only the dialog the person saw. */
   id: string;
   type: "alert" | "confirm" | "prompt" | "beforeunload";
   message: string;
@@ -13,7 +10,6 @@ export interface LiveDialog {
 export type Unavailable = "forbidden" | "no_environment" | "offline" | "unavailable";
 
 export interface LiveView {
-  /** The frame on screen, as an object URL the component owns. */
   src: string | null;
   width: number;
   height: number;
@@ -39,11 +35,6 @@ export const EMPTY_VIEW: LiveView = {
 
 const UNAVAILABLE = new Set<string>(["forbidden", "no_environment", "offline", "unavailable"]);
 
-/**
- * The view after one of the server's live view events. Another agent's event changes nothing; a frame
- * arrives with `src` already made from its bytes. A stopped stream (nobody watched) keeps the dialog; a
- * closed browser takes it along.
- */
 export function applyLive(view: LiveView, event: AnyRealtimeEvent, agentId: string, src?: string): LiveView {
   switch (event.type) {
     case "live_view.frame": {
@@ -110,17 +101,10 @@ const SPECIAL_KEYS = new Set([
 
 type Mods = { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean };
 
-/** Alt=1, Ctrl=2, Meta/Cmd=4, Shift=8, as in CDP. The runner turns Cmd into Ctrl off a Mac. */
 export function modifiersOf(e: Mods): number {
   return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
 }
 
-/**
- * What a key becomes in the agent's browser, or `null` when it stays with the watcher's screen. A letter
- * without Ctrl/Cmd is text; with Ctrl/Cmd it is a shortcut (Ctrl+A, Cmd+Z), except paste, which goes
- * through the `paste` event with the watcher's clipboard text. AltGr on Windows arrives as Ctrl+Alt and
- * writes its character.
- */
 export function keyEvents(e: Mods & { key: string; code: string }): Record<string, unknown>[] | null {
   const shortcut = (e.ctrlKey || e.metaKey) && !(e.ctrlKey && e.altKey);
   if (e.key.length === 1 && !shortcut) return [{ type: "text", text: e.key }];
@@ -134,7 +118,6 @@ export function keyEvents(e: Mods & { key: string; code: string }): Record<strin
   ];
 }
 
-/** Pasted text in pieces that fit the input (2000 per event, at most 50 pieces). */
 export function pasteEvents(text: string): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [];
   for (let i = 0; i < text.length && out.length < 50; ) {
@@ -147,10 +130,6 @@ export function pasteEvents(text: string): Record<string, unknown>[] {
   return out;
 }
 
-/**
- * The point on the agent's page under a pointer on the shown frame. The frame is drawn whole and centered in
- * its box (`object-fit: contain`), so a box of another shape has empty bands that are not the page.
- */
 export function pagePoint(
   e: { clientX: number; clientY: number },
   rect: { left: number; top: number; width: number; height: number } | undefined,

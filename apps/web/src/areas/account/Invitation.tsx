@@ -10,7 +10,6 @@ import { useCompleteSignIn, useSession, useSignOut } from "../../session/react.t
 import { linkToken } from "../../session/redirect.ts";
 import { AccountPage, LoadFailed, PrimaryAction, ServerProblem, useSubmit } from "./shared.tsx";
 
-/** A date for a person; the raw text when it is not a date. */
 function useDay() {
   const { locale } = useLocale();
   return (iso: string) => {
@@ -64,7 +63,6 @@ export function InvitationScreen() {
   return <Open token={token} invitation={invitation.data} me={me} />;
 }
 
-/** What the invitation is, as rows of the group: the role, who sent it, for whom, until when. */
 function Facts({ invitation }: { invitation: InvitationPreview }) {
   const t = useMessages("account");
   const day = useDay();
@@ -221,7 +219,6 @@ function Gone({ token }: { token: string | undefined }) {
   );
 }
 
-/** Already used: asking for another does not apply to it. */
 function Used({ hasSession }: { hasSession: boolean }) {
   const t = useMessages("account");
   return (

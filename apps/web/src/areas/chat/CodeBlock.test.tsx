@@ -1,5 +1,3 @@
-// Code blocks (lazy @shikijs/core CSS-var highlighting, unified diff rendering, copy button,
-// token contrast across themes & accents) and hardened single-owner scroll behavior.
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -35,7 +33,6 @@ describe("CodeBlock", () => {
     const { container } = render(<CodeBlock code={code} lang="ts" />);
     const root = container.querySelector(".chat-code");
     expect(root).not.toBeNull();
-    // Plain text is readable immediately before Shiki resolves.
     expect(container.textContent).toContain("const count: number = 42;");
 
     await waitFor(() => {
@@ -44,7 +41,6 @@ describe("CodeBlock", () => {
 
     const tokens = [...container.querySelectorAll<HTMLElement>(".chat-code__token")];
     expect(tokens.length).toBeGreaterThan(3);
-    // Zero literal hex/rgb/hsl colors in inline styles; strictly CSS variables.
     const literal = /#[0-9a-f]{3,8}\b|\b(rgb|rgba|hsl|hsla|oklch)\(/i;
     for (const token of tokens) {
       const color = token.style.color;
@@ -173,7 +169,6 @@ describe("CodeBlock", () => {
       expect(button.getAttribute("aria-label")).toBe("Código copiado");
       expect(status.textContent).toBe("Código copiado");
 
-      // Clipboard rejection updates the live region with the failure message.
       Object.defineProperty(navigator, "clipboard", {
         configurable: true,
         value: {
@@ -245,7 +240,7 @@ describe("CodeBlock", () => {
           if (fg === undefined || bg === undefined) throw new Error(`missing ${fgName}/${bgName}`);
           expect(contrast(fg, bg)).toBeGreaterThanOrEqual(4.5);
         }
-        // S6: task checkbox UI contrast >= 3:1 across both canvas and data-mine hover surfaces.
+        // Task checkbox UI contrast >= 3:1 across both canvas and data-mine hover surfaces.
         for (const [a, b] of [
           ["line-control", "bg-canvas"],
           ["line-control", "bg-hover"],
@@ -324,12 +319,10 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
   test("follows streaming and lazy code-block reflow when at end, then detaches on first upward scroll", () => {
     const s = setupScroller();
     try {
-      // Initial jump through single scroll owner syncs lastTop to 800 (1000 - 200).
       scrollToEnd(s.box);
       expect(s.getScrollTop()).toBe(800);
       expect(s.hook.result.current.atEnd.current).toBe(true);
 
-      // Streaming text + lazy CodeBlock grows height to 1400: stays pinned to end (1200).
       s.setScrollHeight(1400);
       s.fireResize();
       expect(s.getScrollTop()).toBe(1200);
@@ -345,7 +338,6 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
       expect(s.getScrollTop()).toBe(900);
       expect(s.hook.result.current.atEnd.current).toBe(false);
 
-      // Scrolling back down within NEAR_END_PX re-attaches following.
       s.scrollTo(1580);
       expect(s.hook.result.current.atEnd.current).toBe(true);
       s.setScrollHeight(2000);
@@ -361,11 +353,9 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
     try {
       scrollToEnd(s.box);
       expect(s.getScrollTop()).toBe(800);
-      // Something under the last message goes away: the browser clamps the top from 800 to 700.
       s.setScrollHeight(900);
       s.scrollTo(700);
       expect(s.hook.result.current.atEnd.current).toBe(true);
-      // The rows measured taller next are followed to the very end.
       s.setScrollHeight(1400);
       s.fireResize();
       expect(s.getScrollTop()).toBe(1200);
@@ -398,7 +388,6 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
       });
       expect(s.hook.result.current.atEnd.current).toBe(true);
 
-      // Genuine 20px upward wheel within NEAR_END_PX detaches immediately.
       s.box.dispatchEvent(new WheelEvent("wheel", { deltaY: -20 }));
       bounceTop = 780;
       act(() => {
@@ -420,16 +409,13 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
       scrollToEnd(s.box);
       expect(s.hook.result.current.atEnd.current).toBe(true);
 
-      // Older page begins loading; user was at top/near end on a short channel.
       setScrollPrepending(s.box, true);
       expect(s.hook.result.current.atEnd.current).toBe(false);
 
-      // Older messages prepend and grow scrollHeight from 1000 to 2500.
       s.setScrollHeight(2500);
       s.fireResize();
       expect(s.getScrollTop()).toBe(800);
 
-      // Even after prepending finishes, atEnd remains false until the user scrolls down.
       setScrollPrepending(s.box, false);
       s.setScrollHeight(2600);
       s.fireResize();
@@ -473,7 +459,6 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
     });
     const log = await screen.findByRole("log", { name: "Messages" });
     expect(await within(log).findByText("New messages from here")).toBeDefined();
-    // Because unreadAtOpen placed the viewport at the New line, a new message from someone else shows the unseen pill.
     await act(async () => {
       server.emit("workspace_birchwood", {
         type: "message.posted",
@@ -481,7 +466,6 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
       });
     });
     expect(await within(log).findByRole("button", { name: "1 new message" })).toBeDefined();
-    // The code block inside the unread message also renders with its copy button.
     expect(within(log).getByRole("button", { name: "Copy code" })).toBeDefined();
   });
 
@@ -518,7 +502,6 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
     const box = document.querySelector<HTMLDivElement>(".chat__scroll");
     if (box === null) throw new Error("missing .chat__scroll");
 
-    // In happy-dom clientHeight is 0, so MessageLog uses the non-virtualized prepend compensation path.
     let boxHeight = 1000;
     let boxTop = 100;
     Object.defineProperty(box, "scrollHeight", { get: () => boxHeight, configurable: true });
@@ -530,7 +513,6 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
       configurable: true,
     });
 
-    // Trigger one render so lastMetrics records scrollHeight=1000 and scrollTop=100.
     await act(async () => {
       server.emit("workspace_birchwood", {
         type: "message.updated",
@@ -539,11 +521,9 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
     });
     expect(within(log).getByText("Second (synced)")).toBeDefined();
 
-    // User scrolls from 100 to 400 between renders (no React render occurs).
     boxTop = 400;
     fireEvent.scroll(box);
 
-    // An older message prepends at the head and grows scrollHeight by +300.
     boxHeight = 1300;
     await act(async () => {
       server.emit("workspace_birchwood", {
@@ -555,7 +535,6 @@ describe("hardened single scroll owner (useFollowEnd)", () => {
     // Preserves live reading position: 400 + 300 = 700 (not stale 100 + 300 = 400).
     expect(boxTop).toBe(700);
 
-    // Without an intermediate scroll, another prepend (+200) shifts from 700 to 900.
     boxHeight = 1500;
     await act(async () => {
       server.emit("workspace_birchwood", {

@@ -15,7 +15,6 @@ import {
   useSubmit,
 } from "./shared.tsx";
 
-/** Sign-up is closed and the person has no invitation: they can leave an email. */
 export function WaitlistForm({
   email: startEmail,
   redirect,

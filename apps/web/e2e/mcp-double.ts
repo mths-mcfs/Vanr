@@ -1,17 +1,10 @@
-// An MCP server on a local port for the journeys: it answers `initialize`, `tools/list` and `tools/call`
-// over the streamable HTTP transport with plain JSON, lists the tools it was started with and notes each
-// call. Nothing leaves the
-// machine. The real Vanr server reaches it because a self-hosted server allows the local network.
 import { createServer, type IncomingMessage } from "node:http";
 
 export type McpDoubleTool = { name: string; description: string; readOnly?: boolean };
 
 export interface McpDouble {
-  /** The MCP endpoint, e.g. `http://127.0.0.1:41234/mcp`. */
   readonly url: string;
-  /** The `Authorization` header of every request it got. */
   readonly authorizations: (string | undefined)[];
-  /** The name of every tool an agent called, in order. */
   readonly calls: string[];
   stop(): Promise<void>;
 }

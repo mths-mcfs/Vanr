@@ -1,4 +1,3 @@
-// The language of the interface, for components.
 import {
   createContext,
   type ReactNode,
@@ -31,9 +30,7 @@ export function LocaleProvider({
   children,
 }: {
   initial: Locale;
-  /** Where the choice is remembered. */
   store: KeyValueStore;
-  /** Told about every change, so calls to the server carry the new language. */
   onChange?: (locale: Locale) => void;
   children: ReactNode;
 }) {
@@ -70,20 +67,12 @@ function translator(catalog: Catalog, locale: Locale) {
   };
 }
 
-/**
- * The messages of a namespace in the current language. Suspends while the file loads; the keys and
- * the parameters of each message are checked against the English catalog.
- */
 export function useMessages<N extends Namespace>(namespace: N): Translate<Catalogs[N]> {
   const { locale } = useLocale();
   const catalog = use(loadCatalog(namespace, locale));
   return useMemo(() => translator(catalog, locale), [catalog, locale]);
 }
 
-/**
- * A message looked up by a key that is only known at run time (a server error code, a route id):
- * returns undefined when the namespace has no such key.
- */
 export function useLookup(namespace: Namespace): (key: string, params?: MessageParams) => string | undefined {
   const { locale } = useLocale();
   const catalog = use(loadCatalog(namespace, locale));

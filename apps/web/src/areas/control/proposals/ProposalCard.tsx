@@ -1,9 +1,3 @@
-// A change the agent proposes to its instructions or to what the workspace remembers, as one group:
-// what it changes and where, why, what it saw, the line diff from today's text, and for whoever the
-// server lets decide, the decision in place: apply it (after editing the final text, if they want)
-// or refuse it, which becomes a lesson. A proposal whose text changed since can only be refused. Once
-// applied, whoever applied it, the agent's lead or an admin can undo it while the window is open (the
-// server says so in `canUndo`), and redo it after.
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useVanrClient } from "@vanr/client/react";
 import type { Proposal } from "@vanr/contract";
@@ -16,7 +10,6 @@ import { lineDiff, trailText } from "../format.ts";
 import { type Directory, Line, Passage, SourceTile, Trail, useOutcome } from "../shared.tsx";
 import { ProposalEval } from "./ProposalEval.tsx";
 
-/** The server's limit for the final text. */
 const TEXT_MAX = 20_000;
 
 function useTarget(proposal: Proposal, directory: Directory): string {

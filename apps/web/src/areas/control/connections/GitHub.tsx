@@ -1,6 +1,3 @@
-// The GitHub App: the GitHub accounts and organizations that installed it for this workspace, which
-// repositories each one shares, and whether GitHub suspended it. Installing happens on GitHub, which
-// sends the person back here; removing an installation stops the workspace's agent from reaching it.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { GitHubAppInstallation } from "@vanr/contract";
 import { Button, ConfirmDialog, Group, GroupActions, IdentityRow, Row } from "@vanr/ui";

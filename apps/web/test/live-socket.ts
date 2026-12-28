@@ -1,6 +1,3 @@
-// The live wiki page's socket for tests: a WebSocket that speaks enough of the Hocuspocus wire protocol
-// (auth, sync, stateless notices, close codes) for a page to go live, lose its rights and reconnect,
-// without a server. Pass it to `renderApp({ wikiSocket: FakeCollabSocket })`.
 import * as Y from "yjs";
 
 const utf8Enc = new TextEncoder();
@@ -53,14 +50,13 @@ export class FakeCollabSocket {
   static holdAcks = false;
 
   readonly url: string;
-  readyState = 0; // CONNECTING
+  readyState = 0;
   binaryType = "arraybuffer";
   closed = false;
   closeCalls: { code?: number; reason?: string }[] = [];
   authTokens: string[] = [];
   docNames: string[] = [];
   private listeners = new Map<string, Set<(ev: unknown) => void>>();
-  /** Fills the server's document of each new socket, as a page with text would be. */
   static seed: ((doc: Y.Doc) => void) | null = null;
   private serverDoc = new Y.Doc();
 
@@ -78,7 +74,7 @@ export class FakeCollabSocket {
         return;
       }
       if (!FakeCollabSocket.autoOpen) return;
-      this.readyState = 1; // OPEN
+      this.readyState = 1;
       this.emit("open", {});
     });
   }
@@ -109,41 +105,37 @@ export class FakeCollabSocket {
     if (!this.docNames.includes(docName)) this.docNames.push(docName);
 
     if (msgType === 2) {
-      // MessageType.Auth
       const authType = readVarUint(bytes, pos);
       if (authType === 0) {
         const token = readVarString(bytes, pos);
         this.authTokens.push(token);
-        // Reply AuthMessageType.Authenticated (2) with scope
         const out: number[] = [];
         writeVarString(out, docName);
-        writeVarUint(out, 2); // Auth
-        writeVarUint(out, 2); // Authenticated
+        writeVarUint(out, 2);
+        writeVarUint(out, 2);
         writeVarString(out, FakeCollabSocket.nextScope);
         this.emit("message", { data: new Uint8Array(out) });
       }
     } else if (msgType === 0) {
-      // MessageType.Sync -> reply with SyncStep2 (current server doc) so provider marks synced
       const syncType = readVarUint(bytes, pos);
       if (syncType === 0) {
         const out: number[] = [];
         writeVarString(out, docName);
-        writeVarUint(out, 0); // Sync
-        writeVarUint(out, 1); // messageYjsSyncStep2
+        writeVarUint(out, 0);
+        writeVarUint(out, 1);
         writeVarBytes(out, Y.encodeStateAsUpdate(this.serverDoc));
         this.emit("message", { data: new Uint8Array(out) });
         if (FakeCollabSocket.holdAcks) return;
         const ack: number[] = [];
         writeVarString(ack, docName);
-        writeVarUint(ack, 8); // SyncStatus
+        writeVarUint(ack, 8);
         writeVarUint(ack, 1); // applied = true (clears initial resetUnsyncedChanges)
         this.emit("message", { data: new Uint8Array(ack) });
       } else if (syncType === 2) {
         if (FakeCollabSocket.holdAcks) return;
-        // Update: reply SyncStatus applied = 1
         const out: number[] = [];
         writeVarString(out, docName);
-        writeVarUint(out, 8); // SyncStatus
+        writeVarUint(out, 8);
         writeVarUint(out, 1);
         this.emit("message", { data: new Uint8Array(out) });
       }
@@ -153,7 +145,7 @@ export class FakeCollabSocket {
   pushStateless(docName: string, payload: Record<string, unknown>) {
     const out: number[] = [];
     writeVarString(out, docName);
-    writeVarUint(out, 5); // MessageType.Stateless
+    writeVarUint(out, 5);
     writeVarString(out, JSON.stringify(payload));
     this.emit("message", { data: new Uint8Array(out) });
   }
@@ -179,7 +171,6 @@ export class FakeCollabSocket {
   }
 }
 
-/** A live document with these top-level blocks, in the editor's own node names (as the server writes them). */
 export function seedBlocks(
   blocks: readonly { type: "heading" | "paragraph"; text: string; level?: number }[],
 ) {

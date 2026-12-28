@@ -1,7 +1,3 @@
-// Resilient parsers turning text tool results from `query_base`, `code_run`, and `search` into
-// structured Generative UI cards with a clean raw-output fallback. Because `runtime.ts` and AG-UI
-// deliver tool results as plain text (and may truncate them with `\n[…cut]`), every parser tolerates
-// truncated JSON, partial lines, and plain-text errors without throwing or returning empty UI.
 import { blocksOf, isSafeHref } from "./body.tsx";
 import type { LiveStep } from "./live.ts";
 
@@ -607,7 +603,6 @@ export function parseSearchOutput(
   };
 }
 
-/** Extracts structured Generative UI cards for completed `query_base`, `code_run`, and `search` steps. */
 export function parseToolCards(steps: readonly LiveStep[]): ParsedToolCard[] {
   const out: ParsedToolCard[] = [];
   for (const step of steps) {

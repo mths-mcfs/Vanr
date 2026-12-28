@@ -1,11 +1,9 @@
-// Following the end of a history, whose messages can stop being drawn between a click and its frame.
 import { expect, test } from "bun:test";
 import { renderHook } from "@testing-library/react";
 import { useFollowEnd } from "./hooks.ts";
 
 const nextFrame = () => new Promise((done) => requestAnimationFrame(done));
 
-/** A conversation 100px tall, following the end of 1000px of messages, with a row in it that opens. */
 function history() {
   const box = document.createElement("div");
   const row = document.createElement("button");
@@ -41,7 +39,6 @@ test("opening what doesn't fit leaves the end, and what leaves the end in sight 
 
 test("a short error that takes the messages' place is not taken for their end", async () => {
   const { row, show, atEnd } = history();
-  // Twice before the frame: neither look may outlive the messages.
   row.click();
   row.click();
   show(false, 100);

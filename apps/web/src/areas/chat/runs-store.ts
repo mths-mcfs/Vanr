@@ -1,7 +1,3 @@
-// The live runs of every conversation of the open workspace, kept outside the screens. Leaving a
-// conversation in the middle of a run and coming back shows the run where it is, text and steps
-// included: while a channel has a live run, its events are still followed, and once its runs end the
-// channel is let go. A reload starts over from the server's list.
 import { isApiError, type RealtimeClient } from "@vanr/client";
 import type { ActiveRun } from "@vanr/contract";
 import type { Clock } from "../../platform/clock.tsx";
@@ -37,7 +33,6 @@ const isLost = (error: unknown) => isApiError(error) && (error.status === 404 ||
 /** Bounded exponential retry delays for transient reconnect/resync read errors. */
 export const RESYNC_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000] as const;
 
-/** The runs of one channel. */
 export class ChannelRuns {
   runs: readonly LiveRun[] = [];
   /** Runs known to have ended: a list read before the end never brings one back. */
@@ -61,7 +56,6 @@ export class ChannelRuns {
 
   snapshot = () => this.runs;
 
-  /** The channel is followed only for a live run of it. */
   get held(): boolean {
     return this.release !== null;
   }
@@ -82,7 +76,6 @@ export class ChannelRuns {
     this.set(resetStreamForResync(this.runs));
   }
 
-  /** Drops everything of the channel: the person can no longer read it. */
   forget(): void {
     this.onForget?.();
     this.ended.clear();
@@ -104,7 +97,6 @@ export class ChannelRuns {
   }
 }
 
-/** Reads a channel's active runs from the server. */
 export type ReadRuns = (channelId: string) => Promise<readonly ActiveRun[]>;
 
 type Workspace = {
@@ -117,7 +109,6 @@ type Workspace = {
 };
 const workspaces = new WeakMap<RealtimeClient, Workspace>();
 
-/** The runs of a channel on this connection; the first call starts listening to the run events. */
 export function channelRuns(
   realtime: RealtimeClient,
   channelId: string,
@@ -245,7 +236,6 @@ export function channelRuns(
   return runs;
 }
 
-/** Drops a channel's live runs, when the person lost the channel. */
 export function forgetChannelRuns(realtime: RealtimeClient, channelId: string): void {
   const workspace = workspaces.get(realtime);
   if (!workspace) return;

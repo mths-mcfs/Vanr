@@ -56,7 +56,6 @@ describe("bounded Intl caches", () => {
 
   test("evicts oldest entries when cache exceeds INTL_CACHE_LIMIT", () => {
     const first = numberFormat("en", { minimumIntegerDigits: 1, maximumFractionDigits: 1 });
-    // Fill past INTL_CACHE_LIMIT with distinct option combinations so the earliest entry is evicted.
     for (let i = 0; i <= INTL_CACHE_LIMIT + 5; i += 1) {
       const minInt = (i % 15) + 1;
       const maxFrac = Math.floor(i / 15) + 2;
@@ -164,7 +163,6 @@ describe("useRelativeTime shared clock ticker", () => {
     expect(screen.getByTestId("rel-0").textContent).toBe("2 minutes ago");
     expect(screen.getByTestId("rel-49").textContent).toBe("2 minutes ago");
 
-    // Reducing to 1 subscriber keeps the single timer active.
     rerender(tree(1));
     expect(clock.pending()).toEqual([60_000]);
 
@@ -173,11 +171,9 @@ describe("useRelativeTime shared clock ticker", () => {
     });
     expect(screen.getByTestId("rel-0").textContent).toBe("3 minutes ago");
 
-    // Unmounting the final subscriber cancels the timer cleanly.
     unmount();
     expect(clock.pending()).toEqual([]);
 
-    // Re-mounting on the same clock restarts cleanly.
     const remount = render(tree(1, "pt-BR"));
     expect(clock.pending()).toEqual([60_000]);
     expect(screen.getByTestId("rel-0").textContent).toBe("há 3 minutos");

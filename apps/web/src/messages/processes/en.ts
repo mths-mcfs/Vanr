@@ -1,6 +1,5 @@
 import type { Catalog } from "../../i18n/format.ts";
 
-/** Processes: the list, the editor with its three views, versions, dry runs and runs. */
 export default {
   "area.purpose":
     "A sector's work as steps that run on their own, ask a person when they must, and keep a record of every run.",

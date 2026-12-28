@@ -1,4 +1,3 @@
-// The real runner CLI in its own process, for the journeys that pair one, and the Chrome its browser runs.
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -41,7 +40,6 @@ export function runnerCli(home: string, args: string[], env: Record<string, stri
   const child: ChildProcess = spawn("bun", [RUNNER_ENTRY, ...args], {
     cwd: home,
     stdio: ["ignore", "pipe", "pipe"],
-    // VANR_RUNNER_HOME is where the CLI keeps its config (see apps/runner/src/config.ts).
     env: { PATH: process.env.PATH, HOME: home, VANR_RUNNER_HOME: join(home, "config"), ...env },
   });
   let output = "";
@@ -56,7 +54,6 @@ export function runnerCli(home: string, args: string[], env: Record<string, stri
   return {
     exited,
     output: () => output,
-    /** The first match of `pattern` in what the runner printed; fails if it exits or stays quiet. */
     printed(pattern: RegExp): Promise<RegExpMatchArray> {
       return new Promise((resolve, reject) => {
         const done = () => {

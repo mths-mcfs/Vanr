@@ -1,7 +1,3 @@
-// The person's notification preferences in this workspace: push and the "waiting on you" email,
-// quiet (do not disturb and daily quiet hours), muted channels and the rules that sort notices. Push
-// and email by kind live in a sub-view (`?view=kinds`), one group per kind. "Do not disturb" saves at
-// once; the rest is a draft until Save, kept across both views.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
@@ -46,7 +42,6 @@ import {
 import { useSession } from "../../../session/react.tsx";
 import { useOutcome } from "../settings/shared.tsx";
 
-/** Every kind of notice, in the order the preferences list them. */
 const KIND_ORDER = {
   approval: 1,
   question_for_you: 2,
@@ -70,7 +65,6 @@ const KIND_ORDER = {
 } as const satisfies Record<NotificationKind, number>;
 const KINDS = (Object.keys(KIND_ORDER) as NotificationKind[]).sort((a, b) => KIND_ORDER[a] - KIND_ORDER[b]);
 
-/** The kinds that usually wait for an answer: by default they are the only ones that send email. */
 const WAITING_KINDS: ReadonlySet<NotificationKind> = new Set([
   "approval",
   "question_for_you",
@@ -411,7 +405,6 @@ function PreferencesForm({
     set({ rules: s.rules.map((rule, at) => (at === index ? withRule(rule, patch) : rule)) });
   const dndOn = s.dndUntil !== null && Date.parse(s.dndUntil) > clock.now();
 
-  /** Do not disturb saves at once, alone: the rest of the draft stays a draft. */
   const setDnd = (until: Date | null) => {
     const dndUntil = until === null ? null : until.toISOString();
     quiet.mutate(
@@ -815,7 +808,6 @@ function PreferencesForm({
   );
 }
 
-/** A rule with the patch applied; a field set back to "any" is dropped rather than kept undefined. */
 function withRule(rule: NotificationRule, patch: Partial<NotificationRule>): NotificationRule {
   const next: NotificationRule = { ...rule, ...patch };
   for (const key of ["kind", "channelId", "agentId"] as const) if (next[key] === undefined) delete next[key];

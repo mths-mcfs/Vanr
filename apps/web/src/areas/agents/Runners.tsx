@@ -1,9 +1,3 @@
-// Runners: the machines paired with the workspace, where the agent's work runs (commands, Claude Code,
-// Codex and a browser). The settings section lists them, one row each with its state in plain words,
-// and connecting another machine is its one action. A runner's page says what the machine is and
-// whether it is in use, what it may run and who works on it; whoever may manage it renames it, turns a
-// tool off, moves the work elsewhere, takes it out of use (revokes it) or removes it. Presence and
-// changes arrive as runner events.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { HarnessExecutor, Runner, RunnerCli } from "@vanr/contract";
 import {
@@ -49,10 +43,6 @@ const TOOL_EXECUTOR: Partial<Record<RunnerTool, HarnessExecutor>> = {
   hermes: "hermes",
 };
 
-/**
- * The tools shown on a runner's page: the four base tools always, plus any ACP/CLI harness that is
- * reported in `runner.cli`, explicitly enabled in `runner.access.tools`, or present in `runner.executors`.
- */
 function visibleToolsOf(runner: Runner): RunnerTool[] {
   const acp = ACP_TOOLS.filter(
     (tool) =>
@@ -63,7 +53,6 @@ function visibleToolsOf(runner: Runner): RunnerTool[] {
   return [...BASE_TOOLS, ...acp];
 }
 
-/** Localized version and login status for a reported CLI harness, or undefined when unreported. */
 function useCliDetail(): (cli: RunnerCli | undefined) => string | undefined {
   const t = useMessages("agents");
   return (cli) => {
@@ -78,7 +67,6 @@ function useCliDetail(): (cli: RunnerCli | undefined) => string | undefined {
   };
 }
 
-/** A runner's state in plain words: "Online", "Last seen 2 days ago". */
 function useRunnerState(): (runner: Runner) => string {
   const t = useMessages("agents");
   const ago = useRelativeTime();
@@ -94,7 +82,6 @@ function useRunnerState(): (runner: Runner) => string {
 
 const machine = (size?: "sm") => <Tile tone="ink" icon={Monitor} {...(size !== undefined && { size })} />;
 
-/** The settings section: every runner of the workspace, and connecting another machine. */
 export function RunnersSection() {
   const t = useMessages("agents");
   const go = useGo();
@@ -131,7 +118,6 @@ export function RunnersSection() {
   );
 }
 
-/** One runner's page. */
 export function RunnerScreen() {
   const t = useMessages("agents");
   const { workspaceId, runnerId } = useRouteParams("runner");

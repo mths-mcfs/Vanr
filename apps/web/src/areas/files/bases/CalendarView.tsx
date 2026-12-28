@@ -1,6 +1,3 @@
-// A month of the view's rows, placed by a date property. The server is asked for the rows that touch the
-// days shown, page after page until the last one, so a busy month is never cut short. A row opens beside
-// the calendar.
 import type { EventInput } from "@fullcalendar/core";
 import ptBr from "@fullcalendar/core/locales/pt-br";
 import dayGrid from "@fullcalendar/daygrid";
@@ -15,7 +12,6 @@ import { useRows } from "./data.ts";
 import { calendarDates, calendarSpan, calendarWindow, titleOf } from "./model.ts";
 import type { ViewProps } from "./views.tsx";
 
-/** Rows a day shows before the rest goes behind "more". */
 const PER_DAY = 4;
 const PLUGINS = [dayGrid];
 const LOCALES = [ptBr];

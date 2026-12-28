@@ -1,8 +1,3 @@
-// The workspace's own MCP servers: added by address, with a key or a sign-in on the server when it asks
-// for one. A new server's tools stay off for the agent until someone reviews them and saves what each
-// one may do; the server's own hint is shown as the suggestion. Refresh asks the server for its tools
-// again. The server never sends back an address's query string or sign-in part, which can hold a key;
-// the group only says there is one.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CustomServer, CustomServerTool, ToolAccess } from "@vanr/contract";
 import {
@@ -43,7 +38,6 @@ import {
 
 // The server's limits (routes/connectors.ts, customInput and toolsInput).
 const NAME_MAX = 120;
-/** From the least the agent may do with a tool to the most. */
 export const TOOL_ACCESS = ["off", "read", "approval", "write"] as const satisfies readonly ToolAccess[];
 const READS = ["getConnectorCustom"] as const;
 
@@ -54,10 +48,8 @@ export function useOwnServers({
   offersId,
 }: {
   workspaceId: string;
-  /** The server whose tools are open for review, if any. */
   reviewing: string | null;
   onReview: (serverId: string | null) => void;
-  /** The label of what can be connected, which takes the focus when a removed server's group is gone. */
   offersId: string;
 }): Part {
   const t = useMessages("control");
@@ -239,7 +231,6 @@ export function useOwnServers({
   return { kind: "servers", pending: false, groups, offers, overlays };
 }
 
-/** Adds a server by its address. The key, when one is typed, lives only in this dialog. */
 function AddServer({
   workspaceId,
   onClose,
@@ -383,7 +374,6 @@ function AddServer({
 
 type Draft = Pick<CustomServerTool, "name" | "access" | "label">;
 
-/** What each of a server's tools may do, and the server's name. Saving confirms every tool shown. */
 function ReviewTools({
   workspaceId,
   server,

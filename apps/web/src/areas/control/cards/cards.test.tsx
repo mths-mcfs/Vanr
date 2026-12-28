@@ -1,5 +1,3 @@
-// The cards a conversation shows, rendered on their own against the fake server: the agent's question
-// and the missing connector permission. Who may answer or grant follows the server.
 import { describe, expect, spyOn, test } from "bun:test";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -30,7 +28,6 @@ const question = (fields: Partial<AgentQuestion> = {}): AgentQuestion => ({
 
 type Props = { me: { userId: string; role: Role }; directory: ReturnType<typeof useDirectory> };
 
-/** Renders the card for one seeded person, with their role in Birchwood. */
 async function show(
   who: { userId: string; role: Role },
   server: ReturnType<typeof newServer>,
@@ -144,7 +141,6 @@ describe("the missing connector permission", () => {
     const scout = server.agents.find((each) => each.id === "agt_scout");
     const own = server.agentAccess.accounts.get("agt_scout")?.[0];
     if (scout === undefined || own === undefined) throw new Error("the seed has Scout's own Linear account");
-    // Tomás is a member: he may not configure connectors, but he edits the agent he owns.
     scout.ownerUserId = TOMAS.userId;
     own.scopeRequest = { scope: "issues:write", tool: "Create an issue" };
     const left: string[] = [];
@@ -260,7 +256,6 @@ describe("a long task of an MCP connector", () => {
     isError: false,
     ...fields,
   });
-  /** The card's message, where the fake server keeps the task as the real one does. */
   function withTask(server: ReturnType<typeof newServer>, task: ConnectorTaskCard) {
     const [first] = server.state.messages;
     if (first === undefined) throw new Error("the seed has no message");
@@ -314,7 +309,6 @@ describe("a long task of an MCP connector", () => {
       <ConnectorTaskCardView workspaceId={WORKSPACE} card={task} agentId="agt_scout" {...props} />
     ));
     const region = await screen.findByRole("region", { name: "Scout is working with Stockroom" });
-    // control.css draws the amber bar of a decision on this attribute.
     expect(region.hasAttribute("data-open")).toBe(waits);
   });
 

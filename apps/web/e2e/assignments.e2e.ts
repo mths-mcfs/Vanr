@@ -1,12 +1,7 @@
-// An assignment end to end, against the real server and its runtime with the fake model: the owner gives an
-// agent a goal from the assignments page, starts it, pauses and resumes it, and closes it as done; the list
-// then shows it among the closed ones, and the server holds the outcome. In another, the agent asks a
-// decision and a review (the fake model calls the tools its goal names) and the owner answers both.
 import { expect, test } from "./fixtures.ts";
 import { principalAgent } from "./helpers.ts";
 
 test.describe("the assignments", () => {
-  // Starting hands the goal to the runtime: more than the usual 30 s on a busy machine.
   test.setTimeout(90_000);
 
   test("an assignment goes from a goal to done", async ({ page, t, seedUser, signIn, apiAs }) => {
@@ -43,7 +38,6 @@ test.describe("the assignments", () => {
     await panel.getByRole("button", { name: t("work", "asg.resume") }).click();
     await expect(panel.getByText(t("work", "asg.status.active"), { exact: true })).toBeVisible();
 
-    // The trail is a sub-view of the assignment, with its own address; its back button returns.
     await panel.getByRole("button", { name: new RegExp(`^${t("work", "asg.view.trail")}`) }).click();
     await expect(page).toHaveURL(/\?view=trail$/);
     await expect(panel.getByText(new RegExp(t("work", "asg.ev.started")))).toBeVisible();
@@ -86,7 +80,6 @@ test.describe("the assignments", () => {
     };
     const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
     const { id: agentId } = await principalAgent(api, owner, { channelIds: [general] });
-    // The fake model calls the tools named in what it reads: the goal is in the planning turn.
     const goal = [
       "Restock the paper room.",
       '[[tool:ask_decision {"question":"Which supplier?","options":["Northpaper","Mill & Co"]}]]',

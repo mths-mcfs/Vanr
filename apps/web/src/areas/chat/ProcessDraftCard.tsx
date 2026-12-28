@@ -1,7 +1,3 @@
-// A process draft the Principal Agent wrote or changed, in place in the conversation: one group about the
-// process, its identity first (name, sector, whether it is new or drafted over a published version, how many
-// steps) leading into the process editor, where it is changed and published; then its first steps as rows
-// and what the dry run found.
 import { useApiQuery } from "@vanr/client/react";
 import type { MessageMeta } from "@vanr/contract";
 import { Group, IdentityRow, Row, Tile } from "@vanr/ui";
@@ -12,10 +8,8 @@ import { sectorTone } from "./sector.tsx";
 
 export type ProcessDraft = NonNullable<MessageMeta["processDraft"]>;
 
-/** Steps named in the group; the rest are counted. */
 const STEPS_SHOWN = 5;
 
-/** An id that makes an address of its own: not blank, and not a dot segment the browser would resolve away. */
 const addressable = (id: string) => id.trim() !== "" && id !== "." && id !== "..";
 
 export function ProcessDraftCard({ workspaceId, draft }: { workspaceId: string; draft: ProcessDraft }) {

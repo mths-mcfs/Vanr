@@ -8,7 +8,6 @@ import { ChoiceList } from "./ChoiceList.tsx";
 
 const NONE = "__none__";
 
-/** A sector's tone, the same on every screen: picked from its id. */
 export function sectorTone(sectorId: string): UI.SectorTone {
   let hash = 0;
   for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
@@ -27,7 +26,6 @@ export type IntakeState =
   | { kind: "none" | "loading" | "failed" | "active" | "missing" }
   | { kind: "inactive"; process: T.Process };
 
-/** The sector's processes a bridge may start (the active ones), and where the bound one stands. */
 export function useIntake(workspaceId: string, sectorId: string | null, intakeProcessId: string | null) {
   const q = useApiQuery(
     "listProcesses",
@@ -51,10 +49,6 @@ export function useIntake(workspaceId: string, sectorId: string | null, intakePr
   return { active: all.filter((p) => p.status === "active"), state, bound };
 }
 
-/**
- * The sector the bridge answers for, through the Principal Agent, and the one process a new conversation may start.
- * Each is a row; its chevron opens the choices in place.
- */
 export function SectorBinding({
   workspaceId,
   sectorId,

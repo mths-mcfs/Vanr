@@ -1,6 +1,3 @@
-// What the base screens work out without the server: the text of each cell, the columns of a view in
-// their saved order, the filter operators of each type, the group a row falls in on a board, and the
-// formula preview, from the same engine the server runs.
 import type {
   ActorRef,
   BaseFilter,
@@ -22,7 +19,6 @@ import { dateTimeFormat, numberFormat } from "../../../i18n/format.ts";
 
 export type Names = (actor: ActorRef) => string;
 
-/** What a cell's text needs besides the row: names of people and agents, file titles, linked rows. */
 export type CellContext = {
   names: Names;
   locale: string;
@@ -30,11 +26,9 @@ export type CellContext = {
   linked?: Readonly<Record<string, BaseLinkedRow>>;
 };
 
-/** The colors an option may take, as stored; each one is drawn with one of the interface's tones. */
 export const OPTION_COLORS = ["neutral", "agent", "waiting", "done", "danger"] as const;
 export type OptionColor = (typeof OPTION_COLORS)[number];
 
-/** The color of an option: the stored one, or by its status group (done green, in progress amber). */
 export function optionColor(def: BasePropDef, optionId: string): OptionColor {
   const color = def.options?.find((option) => option.id === optionId)?.color;
   if ((OPTION_COLORS as readonly string[]).includes(color ?? "")) return color as OptionColor;
@@ -59,7 +53,6 @@ const COMPUTED = new Set<BasePropDef["type"]>([
 /** A value the server works out: shown, never edited. */
 export const isComputed = (def: BasePropDef) => COMPUTED.has(def.type);
 
-/** Numbers, dates and numeric results line up on the right. */
 export const isTabular = (def: BasePropDef) => {
   const result = def.formula?.resultType ?? def.rollup?.resultType;
   return (
@@ -70,10 +63,6 @@ export const isTabular = (def: BasePropDef) => {
   );
 };
 
-/**
- * The width of a grid column, in rem, by its type and its name. The grid mounts only some of its rows, so
- * a width that followed their content would change as the person scrolls.
- */
 export function columnWidth(def: BasePropDef, isTitle: boolean): number {
   const byType: Partial<Record<BasePropDef["type"], number>> = {
     checkbox: 7,
@@ -89,7 +78,6 @@ export function columnWidth(def: BasePropDef, isTitle: boolean): number {
   return Math.max(byType[def.type] ?? 11, Math.min(def.name.length * 0.55 + 2, 20));
 }
 
-/** The cell's raw value: its prop, the computed value of a formula or rollup, or a system column. */
 export function rawCell(def: BasePropDef, row: BaseRow): unknown {
   switch (def.type) {
     case "created_time":
@@ -108,7 +96,6 @@ export function rawCell(def: BasePropDef, row: BaseRow): unknown {
   }
 }
 
-/** The error code of a formula or rollup that failed on this row, or null. */
 export function computedError(value: unknown): string | null {
   return typeof value === "object" && value !== null && !Array.isArray(value) && "err" in value
     ? String((value as { err: unknown }).err)
@@ -123,7 +110,6 @@ const isActor = (value: unknown): value is ActorRef =>
   (value.type === "person" || value.type === "agent") &&
   typeof value.id === "string";
 
-/** The people and agents a cell names, or none when it holds something else. */
 export function actorsOf(def: BasePropDef, row: BaseRow): ActorRef[] {
   const value = rawCell(def, row);
   const each: unknown[] = Array.isArray(value) ? value : [value];
@@ -176,7 +162,6 @@ export function formatDay(iso: string, locale: string, withTime = false): string
   return dateTimeFormat(locale, options).format(date);
 }
 
-/** The text of a computed value: a number, a date, a person, or a list of them. */
 function computedText(value: unknown, context: CellContext): string {
   if (value === null || value === undefined) return "";
   if (typeof value === "number") return formatNumber(value, "plain", context.locale);
@@ -197,11 +182,9 @@ function computedText(value: unknown, context: CellContext): string {
   return String(value);
 }
 
-/** The ids a relation cell holds. */
 export const relationIds = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : [];
 
-/** A cell's text for reading (grid, card, board). Empty is "". */
 export function cellText(def: BasePropDef, row: BaseRow, context: CellContext): string {
   const value = rawCell(def, row);
   if (value === undefined || value === null || value === "") return "";
@@ -255,7 +238,6 @@ export const titleOf = (table: BaseTable, row: BaseRow) => {
   return typeof value === "string" ? value : "";
 };
 
-/** The view's columns: the title first, then the saved order, then the ones added since. Hidden ones out. */
 export function viewColumns(table: BaseTable, config: BaseViewConfig): BasePropDef[] {
   const saved = config.columns ?? [];
   const byId = new Map(table.defs.map((def) => [def.id, def]));
@@ -287,15 +269,12 @@ export function toggleColumn(table: BaseTable, config: BaseViewConfig, propId: s
 export const isHidden = (config: BaseViewConfig, propId: string) =>
   config.columns?.find((column) => column.prop === propId)?.hidden === true;
 
-/** The operators that fit the property (the server's own list). */
 export function operatorsFor(def: BasePropDef): readonly string[] {
   return OPS_BY_KIND[filterKind(def as PropDef)];
 }
 
-/** An operator that takes no value. */
 export const takesNoValue = (op: string) => op === "empty" || op === "not_empty";
 
-/** A new condition with the type's first operator and a value that already fits it. */
 export function newCondition(def: BasePropDef): BaseFilterCondition {
   switch (filterKind(def as PropDef)) {
     case "checkbox":
@@ -347,7 +326,6 @@ export function toFilter(mode: "and" | "or", conditions: BaseFilterCondition[]):
   return mode === "and" ? { and: conditions } : { or: conditions };
 }
 
-/** A formula as stored (references by id) written with the properties' names, as the editor shows it. */
 export function formulaByName(expression: string, defs: readonly BasePropDef[]): string {
   return rewritePropRefs(expression, (ref) => defs.find((def) => def.id === ref)?.name);
 }
@@ -360,7 +338,6 @@ export type Preview =
     }
   | { kind: "runtime"; code: string; type: string };
 
-/** The formula on the first row (or on an empty one), with the server's own engine. */
 export function previewOf(
   expression: string,
   defs: readonly BasePropDef[],
@@ -387,14 +364,8 @@ export function previewOf(
   return { kind: "value", text: computedText(result.value, context), type: typeName(result.type) };
 }
 
-/** The type's key for "Result: …" (list<number> is a list). */
 export const typeKey = (type: string) => (type.startsWith("list") ? "list" : type);
 
-/**
- * The day the database puts a date's text on: a day as written, or the UTC day of a time's instant. It reads
- * a second's fraction as a double and rounds it to microseconds (half to even), so .9999995 is the next
- * second, which can be the next day. Its year has no zero: 1 BC is 0001, and past 9999 it takes more digits.
- */
 function serverDay(text: string): string | null {
   if (!text.includes("T")) return text.slice(0, 10);
   const fraction = /:\d{2}\.(\d+)/.exec(text)?.[1];
@@ -407,7 +378,6 @@ function serverDay(text: string): string | null {
   return `${String(year <= 0 ? 1 - year : year).padStart(4, "0")}-${month}-${day}`;
 }
 
-/** The group a row falls in, as the server keys it. No value is null. */
 export function groupKeyOf(def: BasePropDef, row: BaseRow): string | null {
   const raw = rawCell(def, row);
   if (def.type === "creator" || def.type === "editor") return isActor(raw) ? `${raw.type}:${raw.id}` : null;
@@ -435,10 +405,6 @@ export function groupKeyOf(def: BasePropDef, row: BaseRow): string | null {
   }
 }
 
-/**
- * The value that puts a row in a group (dragging on a board); undefined when the row can't move there. Only
- * the first person decides the group, so moving to a person trades that one and keeps the others.
- */
 export function valueForGroup(def: BasePropDef, key: string | null, current?: unknown): unknown {
   switch (def.type) {
     case "select":
@@ -459,11 +425,9 @@ export function valueForGroup(def: BasePropDef, key: string | null, current?: un
   }
 }
 
-/** The order rows are left in, as the server keeps it (by bytes, not by language). */
 export const byPosition = (a: BaseRow, b: BaseRow) =>
   a.position === b.position ? (a.id < b.id ? -1 : 1) : a.position < b.position ? -1 : 1;
 
-/** A card that moved: the cell it changed, and the card it goes after (or before), with its new place. */
 export type Move = {
   props?: Record<string, unknown>;
   afterId?: string;
@@ -471,7 +435,6 @@ export type Move = {
   position?: string;
 };
 
-/** The place between two cards; `position` is a guess to show until the server's own answer. */
 export function moveBetween(previous: BaseRow | undefined, next: BaseRow | undefined): Move {
   if (previous === undefined) {
     return next === undefined ? {} : { beforeId: next.id, position: keyBetween(null, next.position) };
@@ -483,11 +446,9 @@ export function moveBetween(previous: BaseRow | undefined, next: BaseRow | undef
   };
 }
 
-/** The cards of each column of a board, in order, by the row's id. */
 export type Places = readonly (readonly string[])[];
 export type Arrow = "up" | "down" | "left" | "right";
 
-/** The places with one card put at an index of a column; the same ones when it is there already. */
 export function placeCard(places: Places, id: string, column: number, index: number): Places {
   const at = Math.min(Math.max(index, 0), (places[column] ?? []).filter((each) => each !== id).length);
   if (places[column]?.[at] === id) return places;
@@ -497,7 +458,6 @@ export function placeCard(places: Places, id: string, column: number, index: num
   });
 }
 
-/** The places after one arrow: up and down within the column, left and right to the one beside it. */
 export function stepCard(
   places: Places,
   id: string,
@@ -513,19 +473,12 @@ export function stepCard(
   return can.across && places[beside] !== undefined ? placeCard(places, id, beside, index) : places;
 }
 
-/** A view's name; one saved without a name (a base's first view) goes by its type. */
 export const viewName = (view: BaseView, typeName: (type: BaseView["type"]) => string) =>
   view.name.trim() === "" ? typeName(view.type) : view.name;
 
 export type GroupCount = { key: string | null; count: number };
-/** The rows that came of a group, and how many it has. */
 export type RowGroup = { key: string | null; rows: BaseRow[]; total: number };
 
-/**
- * The groups of a view: each key in order (a choice's options first, then "none"), with its rows. `counts` is
- * what the server counted in each, when it sent only the first rows of some; a free value counted there but
- * with no row among those comes after the others, empty of rows.
- */
 export function groupRows(
   def: BasePropDef,
   rows: readonly BaseRow[],
@@ -558,7 +511,6 @@ export function groupRows(
   return [...groups.values()];
 }
 
-/** The properties a board can group by: the ones a card can be dragged across. */
 export const groupable = (def: BasePropDef) =>
   def.type === "select" || def.type === "status" || def.type === "checkbox" || def.type === "person";
 
@@ -578,7 +530,6 @@ export type Chart = {
   y: BasePropDef | undefined;
 };
 
-/** A view's chart, without the properties that no longer fit it. A single number has no groups. */
 export function chartOf(table: BaseTable, config: BaseViewConfig): Chart {
   const { kind = "column", agg = "count", x, y } = config.chart ?? {};
   return {
@@ -599,7 +550,6 @@ export function formDefs(table: BaseTable, config: BaseViewConfig): BasePropDef[
 
 export type CalendarDates = { start: BasePropDef; end: BasePropDef | undefined };
 
-/** The dates a calendar places rows by, or null when it has no date property. */
 export function calendarDates(table: BaseTable, config: BaseViewConfig): CalendarDates | null {
   const dated = (id: string | null | undefined) => table.defs.find((def) => def.id === id && isDated(def));
   const start = dated(config.dateProp);
@@ -608,7 +558,6 @@ export function calendarDates(table: BaseTable, config: BaseViewConfig): Calenda
 
 const DAY_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
-/** The day so many days after a day. */
 export function shiftDay(day: string, days: number): string {
   const at = new Date(`${day}T00:00:00Z`);
   at.setUTCDate(at.getUTCDate() + days);
@@ -618,10 +567,6 @@ export function shiftDay(day: string, days: number): string {
 const localDay = (at: Date) =>
   `${String(at.getFullYear()).padStart(4, "0")}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`;
 
-/**
- * The rows that touch the days from `from` up to (not including) `to`. The server reads an instant by its
- * UTC day, up to a day away from the person's, so the window is a day wider on each side.
- */
 export function calendarWindow({ start, end }: CalendarDates, from: Date, to: Date): BaseFilter {
   const first = shiftDay(localDay(from), -1);
   const last = localDay(to);
@@ -642,10 +587,6 @@ export function calendarWindow({ start, end }: CalendarDates, from: Date, to: Da
 
 export type CalendarSpan = { start: string; end: string | undefined; allDay: boolean };
 
-/**
- * When a row happens, as a calendar takes it: `end` is the first moment after it, so the last day of a
- * range (which the row includes) ends at the start of the next one. Null when the row has no date.
- */
 export function calendarSpan({ start, end }: CalendarDates, row: BaseRow): CalendarSpan | null {
   const own = rangeOf(rawCell(start, row));
   if (own === null) return null;
@@ -668,7 +609,6 @@ export function calendarSpan({ start, end }: CalendarDates, row: BaseRow): Calen
   };
 }
 
-/** A date cell's own start and end: a range, or the instant a row was made or changed. */
 function rangeOf(value: unknown): { start: string; end: string | undefined } | null {
   if (typeof value === "string" && value !== "") return { start: value, end: undefined };
   if (typeof value !== "object" || value === null) return null;

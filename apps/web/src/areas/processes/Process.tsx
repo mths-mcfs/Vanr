@@ -1,13 +1,3 @@
-// One process: who it is (its sector, what starts it, whether it is published), its working copy shown three ways
-// (document, flow, code) over the same spec, what still keeps it from being published, and its life: save,
-// publish, start a run, pause, archive, delete, its versions, dry runs and runs. The versions, the dry run, the
-// runs and each step of the document are sub-views with their own address (`?panel=…`, `?step=…`), so the
-// browser's back works and the working copy stays in memory while the person looks at them. Switching views never
-// loses an edit: the code view keeps the person until its text is a spec, and keeps that text while they look at
-// another sub-view. The editor starts from what the server holds when the screen opens and follows it while there
-// is nothing unsaved. What would replace or leave unsaved changes (code that is not a spec yet included) asks
-// first: opening or restoring a version, starting a run. Only a sector lead or a workspace admin is offered the
-// changes, while the process is not archived; anyone else reads, with every view locked.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Process } from "@vanr/contract";
 import {
@@ -64,7 +54,6 @@ export const MODES = ["document", "flow", "code"] as const;
 export type Mode = (typeof MODES)[number];
 const PANELS = ["versions", "simulate", "runs"] as const;
 
-/** Where the screen is: the view of the definition, and the sub-view open over it, if any. */
 const Address = z.object({
   view: z.enum(MODES).optional(),
   panel: z.enum(PANELS).optional(),
@@ -74,10 +63,8 @@ const Address = z.object({
 type Address = z.infer<typeof Address>;
 const HOME: Address = {};
 
-/** What the server holds for the editor: the draft, else the version runs use; `at` is the process's update. */
 type Source = { spec: unknown; at: string };
 
-/** Something that replaces or leaves the working copy, held until the person says to go on. */
 type Leaving = { proceed: () => void } & ({ action: "start" } | { action: "open" | "restore"; n: number });
 
 export function ProcessScreen() {
@@ -215,7 +202,6 @@ function ProcessEditor({
   const mode: Mode = broken !== null ? "code" : (address.view ?? (readable === null ? "code" : "document"));
   const params = { workspaceId, processId: process.id };
   const visit = (search: Address, replace = false) => void go("process", params, { search, replace });
-  /** The address of a sub-view, keeping the view of the definition to come back to. */
   const at = (search: Address): Address => ({
     ...(address.view === undefined ? {} : { view: address.view }),
     ...search,
@@ -227,7 +213,6 @@ function ProcessEditor({
 
   // Changes not saved: edits, or code that is not a spec yet. Only a person who may change the process has any.
   const unsaved = changeable && (dirty || broken !== null);
-  /** Goes on at once with nothing unsaved; else asks first. */
   const guard = (next: Leaving) => (unsaved ? setLeaving(next) : next.proceed());
 
   const edit = (next: ProcessSpec) => {
@@ -260,7 +245,6 @@ function ProcessEditor({
     }
   };
 
-  /** Makes a spec the working copy, the code view's text included. */
   const take = (next: ProcessSpec) => {
     setSpec(next);
     setBroken(null);
@@ -669,7 +653,6 @@ function MenuItemOf({
   );
 }
 
-/** What starts the process, in a few words: the first way, and how many more there are. */
 function useTriggerText() {
   const t = useMessages("processes");
   const one = (trigger: ProcessTrigger) =>
@@ -678,7 +661,6 @@ function useTriggerText() {
       : t(`trigger.${trigger.kind}`);
   return {
     one,
-    /** "When it runs", for the identity's sentence. */
     when: (triggers: readonly ProcessTrigger[]) => {
       const [first] = triggers;
       if (first === undefined) return t("when.none");
@@ -691,7 +673,6 @@ function useTriggerText() {
   };
 }
 
-/** The first group: the process itself, what starts it, the sector it belongs to and what keeps it unpublished. */
 function Identity({
   workspaceId,
   process,
@@ -705,7 +686,6 @@ function Identity({
   spec: ProcessSpec;
   name: string;
   sectorName: string;
-  /** What keeps it from being published, while there is something to publish; null otherwise. */
   issues: ReturnType<typeof issuesOf> | null;
 }) {
   const t = useMessages("processes");
@@ -758,7 +738,6 @@ function Identity({
   );
 }
 
-/** The process's life, each a sub-view: its versions, a dry run, and its runs with how the last one went. */
 function Life({
   workspaceId,
   process,

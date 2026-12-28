@@ -187,7 +187,6 @@ describe("sign in", () => {
     expect(serverWaitSeconds(busy(61))).toBe(60);
     expect(serverWaitSeconds(busy(-5))).toBe(2);
     expect(serverWaitSeconds(busy(Number.POSITIVE_INFINITY))).toBe(2);
-    // Only a busy server asks for a wait.
     expect(serverWaitSeconds(new ApiError({ status: 500, code: "internal", message: "x" }))).toBeUndefined();
     expect(serverWaitSeconds(new Error("x"))).toBeUndefined();
   });

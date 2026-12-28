@@ -93,7 +93,6 @@ describe("formatMessage", () => {
     const message = { one: "{count} agent", other: "{count} agents" };
     expect(formatMessage(message, { count: 1 }, "en")).toBe("1 agent");
     expect(formatMessage(message, { count: 0 }, "en")).toBe("0 agents");
-    // Portuguese counts zero as singular.
     expect(formatMessage({ one: "{count} pessoa", other: "{count} pessoas" }, { count: 0 }, "pt-BR")).toBe(
       "0 pessoa",
     );

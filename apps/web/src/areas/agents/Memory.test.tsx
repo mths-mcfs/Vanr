@@ -38,7 +38,6 @@ describe("the agent's memory", () => {
     const paper = rows.find((row) => row.textContent?.includes("paper on Mondays"));
     const other = rows.find((row) => row.textContent?.includes("Late orders go to Jonas."));
     expect(paper?.querySelector(".memory-note__meta")?.textContent).toContain("#general");
-    // No channel at all: the server names one with its #, and withheld means none shows.
     expect(other?.querySelector(".memory-note__meta")?.textContent?.includes("#")).toBe(false);
   });
 
@@ -98,7 +97,6 @@ describe("the agent's memory", () => {
     const list = await screen.findByRole("list", { name: /^On record/ });
     const paper = within(list).getAllByRole("listitem")[0] as HTMLElement;
     await app.user.click(within(paper).getByRole("button", { name: "Edit" }));
-    // The agent rewrites the note while the person is editing it.
     const note = app.server.agentAccess.memories.find((memory) => memory.id === "mem_paper");
     if (note !== undefined)
       Object.assign(note, { text: "Paper now comes on Fridays.", sha256: "mem_paper-agent" });
@@ -117,7 +115,6 @@ describe("the agent's memory", () => {
   });
 
   test("another agent's memory page starts with an empty search", async () => {
-    // Tally's page is already in the cache, so the switch shows no loading screen in between.
     const tally = "/workspace/workspace_birchwood/agents/agt_tally/memory";
     const app = await renderApp({ path: tally, signedInAs: "usr_iris" });
     await screen.findByRole("link", { name: "Back to Tally" });
@@ -286,19 +283,16 @@ describe("the agent's memory", () => {
     const queue = await screen.findByRole("list", { name: "Pending reviews (3)" });
     const cards = within(queue).getAllByRole("listitem");
     expect(cards).toHaveLength(3);
-    // Uses #193 decision Callout with Existing vs Proposed comparison.
     expect(cards[0]?.querySelector('[data-tone="decision"]') != null).toBe(true);
     expect(cards[0]?.textContent).toContain("Existing");
     expect(cards[0]?.textContent).toContain("The shop orders paper on Mondays.");
     expect(cards[0]?.textContent).toContain("Proposed");
     expect(cards[0]?.textContent).toContain("The shop orders paper on Fridays.");
 
-    // 1. Supersede old on mrv_1
     await app.user.click(within(cards[0] as HTMLElement).getByRole("button", { name: "Supersede old" }));
     expect(await screen.findByText("Superseded the old memory")).toBeDefined();
     await waitFor(() => expect(screen.getByRole("list", { name: "Pending reviews (2)" })).toBeDefined());
 
-    // 2. Keep existing on mrv_2
     const afterOne = within(screen.getByRole("list", { name: "Pending reviews (2)" })).getAllByRole(
       "listitem",
     );
@@ -306,7 +300,6 @@ describe("the agent's memory", () => {
     expect(await screen.findByText("Kept the existing memory")).toBeDefined();
     await waitFor(() => expect(screen.getByRole("list", { name: "Pending reviews (1)" })).toBeDefined());
 
-    // 3. Keep both on mrv_3
     const afterTwo = within(screen.getByRole("list", { name: "Pending reviews (1)" })).getAllByRole(
       "listitem",
     );
@@ -587,7 +580,6 @@ describe("the agent's memory", () => {
     };
 
     await renderApp({ path: `${BASE}?view=memory`, signedInAs: "usr_ana", server });
-    // Future-scheduled note is NOT counted in On record (still 2), Picked up (1), or Set aside (1).
     expect(await screen.findByRole("list", { name: "On record (2)" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Show 1 note set aside" })).toBeDefined();
     const scheduledList = screen.getByRole("list", { name: "Scheduled (1)" });
@@ -596,7 +588,6 @@ describe("the agent's memory", () => {
     expect(within(scheduledList).queryByRole("button", { name: "Restore" }) === null).toBe(true);
     expect(within(scheduledList).getByRole("button", { name: "Archive" })).toBeDefined();
 
-    // Same-path contradiction disables Keep both while leaving Supersede old and Keep existing enabled.
     const queue = screen.getByRole("list", { name: "Pending reviews (1)" });
     const keepBothBtn = within(queue).getByRole("button", { name: "Keep both" }) as HTMLButtonElement;
     const supersedeBtn = within(queue).getByRole("button", { name: "Supersede old" }) as HTMLButtonElement;

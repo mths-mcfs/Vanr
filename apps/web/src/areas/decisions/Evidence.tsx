@@ -1,8 +1,3 @@
-// What the decision is about, as the work left it: the tool results of the run that asked (base rows,
-// code output, search hits), the receipt of what an approved action changed, and, when the item names a
-// pending change to an agent's instructions, its test run. Each block, with its quiet label, stays out of
-// the way while it has nothing to show. The tool cards are the chat's: their styles come along, for a
-// decision opened before any conversation.
 import "../../styles/chat.css";
 import { useApiQuery, useRealtime } from "@vanr/client/react";
 import { GroupLabel } from "@vanr/ui";
@@ -14,7 +9,6 @@ import { ToolOutputCards } from "../chat/ToolCards.tsx";
 import { ActionReceipt, useDirectory, useMe } from "../control/cards.ts";
 import { ProposalEval } from "../control/proposals/ProposalEval.tsx";
 
-/** The run's saved tool steps, drawn as the conversation draws them. */
 export function RunEvidence({ workspaceId, runId }: { workspaceId: string; runId: string }) {
   const t = useMessages("decisions");
   const run = useApiQuery("getRun", { workspaceId, runId }, { retry: false });
@@ -28,11 +22,6 @@ export function RunEvidence({ workspaceId, runId }: { workspaceId: string; runId
   );
 }
 
-/**
- * What the approved run changed: its answer in the conversation carries the receipt. The answer is posted
- * after the approval settles, so the page follows the conversation, as the chat does, and the receipt (with
- * its undo) appears when the answer lands.
- */
 export function RunReceipt({
   workspaceId,
   channelId,
@@ -44,7 +33,6 @@ export function RunReceipt({
   channelId: string;
   threadId: string | null;
   runId: string;
-  /** Called once the channel subscription is active, so related approval state catches up too. */
   onSubscribed?: () => void;
 }) {
   const t = useMessages("decisions");
@@ -88,7 +76,6 @@ export function RunReceipt({
   );
 }
 
-/** The pending change to an agent's instructions the item names, with its before-and-after test run. */
 export function LinkedProposal({ workspaceId, proposalId }: { workspaceId: string; proposalId: string }) {
   const t = useMessages("decisions");
   const proposals = useApiQuery("listProposals", { workspaceId }, { retry: false });

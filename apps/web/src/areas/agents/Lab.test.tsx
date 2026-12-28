@@ -27,7 +27,6 @@ describe("the lab", () => {
     await app.user.type(screen.getByLabelText("Instructions to try"), "Greet warmly.");
     await app.user.click(screen.getByRole("button", { name: "Run the cases" }));
     expect(await screen.findByText("Running: 0 of 1 cases done")).toBeDefined();
-    // Followed until it ends, without a reload.
     const summary = await screen.findByText(
       "Current instructions pass 1 of 1; the new text passes 1 of 1.",
       {},
@@ -48,7 +47,6 @@ describe("the lab", () => {
     await addCase(app, "Say hello", "hello");
     await screen.findByText("1 of 50 cases");
     await app.user.clear(screen.getByLabelText("Instructions to try"));
-    // The fake model fails on [[fail]], as the real one; pasted, since typing reads brackets as keys.
     await app.user.click(screen.getByLabelText("Instructions to try"));
     await app.user.paste("[[fail]]");
     await app.user.click(screen.getByRole("button", { name: "Run the cases" }));

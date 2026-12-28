@@ -1,7 +1,3 @@
-// What a tool returned, for `query_base`, `code_run` and `search`, shown only once someone opens what the
-// agent did (a live run's line, an answer's steps, a decision's evidence). Each one is a quiet block: a line
-// that names the tool and what it found, then the table, the log or the hits, with an explicit raw-output
-// toggle so truncated or plain-text results never hide underlying data or break the UI.
 import { Button, Icon } from "@vanr/ui";
 import { ChevronRight, Code2, Database, Search, Terminal, TriangleAlert } from "lucide-react";
 import { useId, useMemo, useState } from "react";
@@ -54,7 +50,6 @@ function RawToggle({ raw }: { raw: string }) {
   );
 }
 
-/** What a tool found, as quiet text after its name: "12 rows · cut short". */
 function Facts({ facts }: { facts: readonly (string | false)[] }) {
   const shown = facts.filter((fact): fact is string => fact !== false);
   return <span className="chat-tool-card__facts">{shown.join(" · ")}</span>;
@@ -309,7 +304,6 @@ function ToolCard({ card }: { card: ParsedToolCard }) {
   }
 }
 
-/** Renders structured Generative UI cards for any completed `query_base`, `code_run`, or `search` steps. */
 export function ToolOutputCards({ steps }: { steps: readonly LiveStep[] }) {
   const t = useMessages("chat");
   const cards = useMemo(() => parseToolCards(steps), [steps]);

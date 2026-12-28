@@ -1,6 +1,3 @@
-// What waits for a person from the agent, and what it did lately, newest first. A finished run can become a workspace skill: the server drafts
-// the skill from the run, the person reviews it and saves it, and can then turn it on for this agent.
-// A run from a private channel or a DM asks first, because the skill becomes readable by everyone.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentDetail, Run, SkillDraft } from "@vanr/contract";
 import {
@@ -35,7 +32,6 @@ export const RUNS_SHOWN = 20;
 
 type Props = { agent: AgentDetail; workspaceId: string; rights: AgentRights };
 
-/** A run that stopped for a person reads in the color of what waits for them. */
 const WAITS: ReadonlySet<Run["status"]> = new Set(["paused_for_approval", "paused_for_input"]);
 
 export function Activity({ agent, workspaceId, rights }: Props) {
@@ -113,7 +109,6 @@ function SaveAsSkill({
   run: Run;
   agent: AgentDetail;
   workspaceId: string;
-  /** Turning the skill on is a change to the agent: not for an archived one. */
   canEnable: boolean;
 }) {
   const t = useMessages("agents");

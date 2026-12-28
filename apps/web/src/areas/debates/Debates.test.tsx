@@ -11,7 +11,6 @@ const LIST = `/workspace/${WORKSPACE}/debates`;
 
 const METRICS = `${LIST}?view=metrics`;
 
-/** A debate's row: a link named by its question, its sectors and its state. */
 const link = (question: string) =>
   screen.queryAllByRole("link").find((each) => each.textContent?.startsWith(question)) ?? null;
 const row = (list: ReturnType<typeof within>, question: string) => {
@@ -20,17 +19,12 @@ const row = (list: ReturnType<typeof within>, question: string) => {
   return found;
 };
 
-/** A figure of the numbers: the value its row shows beside the label. */
 async function figure(label: string): Promise<string | undefined> {
   const numbers = within(await screen.findByRole("list", { name: "How debates went in the last 90 days" }));
   const item = numbers.getAllByRole("listitem").find((each) => each.textContent?.startsWith(label));
   return item?.textContent?.slice(label.length);
 }
 
-/**
- * A fake server with the workspace's sectors (Print, which Íris leads and Jonas is in; Support, paused; Shipping;
- * Wholesale, archived) and the server's rule on who seats one: an admin any, anyone else only their own.
- */
 function withSectors(server = newServer()) {
   const sectors = new FakeSectors(server);
   server.debates.sectorReader = (userId, role, sectorId) =>
@@ -38,7 +32,6 @@ function withSectors(server = newServer()) {
   return { server, sectors };
 }
 
-/** Reads everything again, as a socket event would. */
 const refresh = (app: Awaited<ReturnType<typeof renderApp>>) =>
   act(async () => {
     await app.runtime.queryClient.invalidateQueries();
@@ -49,11 +42,9 @@ describe("the debates", () => {
     await renderApp({ path: LIST, signedInAs: "usr_ana" });
     const running = within(await screen.findByRole("list", { name: "Running" }));
     const rows = running.getAllByRole("link");
-    // Ana's turn comes first, in amber words: "Your turn".
     expect(rows[0]?.textContent).toContain("Which paper supplier do we keep?");
     expect(within(rows[0] as HTMLElement).getByText("Your turn")).toBeDefined();
     expect(within(row(running, "Should we switch to refillable ink?")).getByText("Arguing")).toBeDefined();
-    // Íris opened the stuck one: it says stuck, and the reason waits on its page.
     expect(within(row(running, "Do we open on Saturdays?")).getByText("Stuck")).toBeDefined();
     expect(running.queryByText(/Which logo/) === null).toBe(true);
     const concluded = within(screen.getByRole("list", { name: "Concluded" }));
@@ -65,7 +56,6 @@ describe("the debates", () => {
   test("the search narrows both groups, and the more menu keeps only the debates the person takes part in", async () => {
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana" });
     await screen.findByRole("list", { name: "Running" });
-    // A participant's name finds the debates they sit at.
     await app.user.type(screen.getByRole("searchbox", { name: "Find a debate" }), "tally");
     await waitFor(() => expect(link("Which paper supplier do we keep?") === null).toBe(true));
     expect(link("Should we switch to refillable ink?") !== null).toBe(true);
@@ -185,7 +175,6 @@ describe("the debates", () => {
       stallInfo: { agentId: "agt_tally", pseudonym: null, reason: "Out of time", round: 0 },
     });
     await act(async () => app.server.emit(WORKSPACE, { type: "debate.updated", debateId: "deb_ink" }));
-    // Ana opened the ink debate: now it is stuck and waits on her.
     await waitFor(() =>
       expect(within(row(running, "Should we switch to refillable ink?")).getByText("Stuck")).toBeDefined(),
     );
@@ -199,7 +188,6 @@ describe("starting a debate", () => {
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const form = within(await screen.findByRole("form", { name: "Start a debate" }));
     expect(form.getByText("Pick a sector to see what this can cost.")).toBeDefined();
-    // No agent is offered: sectors sit at the table, and the Principal Agent sums it up.
     expect(form.queryByRole("switch", { name: "Scout" }) === null).toBe(true);
     await app.user.type(form.getByRole("textbox", { name: /^Question/ }), "Do we print on recycled paper?");
     await app.user.click(await form.findByRole("switch", { name: "Shipping" }));
@@ -208,7 +196,6 @@ describe("starting a debate", () => {
     expect(form.getByRole("switch", { name: "2. Print" })).toBeDefined();
     await app.user.click(form.getByRole("switch", { name: "Íris Valença" }));
     expect(form.getByRole("switch", { name: "3. Íris Valença" })).toBeDefined();
-    // How it runs is one row: its settings open as a sub-view of the form, and what was typed stays.
     const runs = form.getByRole("link", { name: /^How it runs/ });
     expect(runs.textContent).toContain("A decision, default rounds");
     await app.user.click(runs);
@@ -219,13 +206,11 @@ describe("starting a debate", () => {
     );
     expect(form.getByRole("switch", { name: "1. Shipping" }).getAttribute("aria-checked")).toBe("true");
     expect(form.getByRole("link", { name: /^How it runs/ }).textContent).toContain("A decision, 2 rounds");
-    // The owner sees the ceiling in dollars: 2 sectors × 3 rounds + the synthesis.
     expect(await form.findByText("At most 7 model calls, up to $0.2975")).toBeDefined();
     await app.user.click(form.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(app.address().startsWith(`/workspace/${WORKSPACE}/debates/deb`)).toBe(true));
     const made = app.server.debates.debates.at(-1);
     expect(made?.title).toBe("Do we print on recycled paper?");
-    // A blank goal is the question.
     expect(made?.goal).toBe("Do we print on recycled paper?");
     expect(made?.roundLimit).toBe(2);
     expect(made?.agentIds).toEqual([]);
@@ -236,7 +221,6 @@ describe("starting a debate", () => {
       { type: "person", id: "usr_iris" },
     ]);
     expect(made?.userIds).toEqual(["usr_iris"]);
-    // The page shows each sector at the table by name.
     const table = within(await screen.findByRole("list", { name: "At the table" }));
     expect(table.getByText(/Shipping/)).toBeDefined();
     expect(table.getByText(/Print/)).toBeDefined();
@@ -257,9 +241,7 @@ describe("starting a debate", () => {
     await refresh(app);
     await waitFor(() => expect(form.queryByRole("switch", { name: /Shipping/ }) === null).toBe(true));
     expect(form.getByText("Shipping is no longer available and was taken off the table.")).toBeDefined();
-    // Only Print is left at the table: the ceiling and what is sent drop Shipping.
     expect(await form.findByText("At most 3 model calls, up to $0.1275")).toBeDefined();
-    // Shipping coming back doesn't bring the pick back: it stays off the table until picked again.
     shipping.archivedAt = null;
     await refresh(app);
     const back = await form.findByRole("switch", { name: "Shipping" });
@@ -283,13 +265,11 @@ describe("starting a debate", () => {
     await app.user.type(form.getByRole("textbox", { name: /^Question/ }), "Which tree?");
     for (const name of ["Shipping", "Print", ...names])
       await app.user.click(await form.findByRole("switch", { name }));
-    // Shipping leaves while the form is open, and a ninth sector takes its place.
     base.archivedAt = "2026-11-14T12:00:00.000Z";
     await refresh(app);
     await waitFor(() => expect(form.queryByRole("switch", { name: /Shipping/ }) === null).toBe(true));
     await app.user.click(form.getByRole("switch", { name: "Support" }));
     expect(form.getByRole("button", { name: "Start" }).hasAttribute("disabled")).toBe(false);
-    // Shipping comes back, but not picked: it left the table and stays off it, so the table stays at eight.
     base.archivedAt = null;
     await refresh(app);
     const back = await form.findByRole("switch", { name: "Shipping" });
@@ -331,7 +311,6 @@ describe("starting a debate", () => {
     const app = await renderApp({ path: LIST, signedInAs: "usr_iris", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const form = within(await screen.findByRole("form", { name: "Start a debate" }));
-    // Íris leads Print: Shipping and Support aren't hers to seat.
     await app.user.click(await form.findByRole("switch", { name: "Print" }));
     expect(form.queryByRole("switch", { name: "Shipping" }) === null).toBe(true);
     expect(form.queryByRole("switch", { name: "Support" }) === null).toBe(true);
@@ -367,7 +346,6 @@ describe("starting a debate", () => {
     await app.user.type(deadline, "2020-01-01T10:00");
     expect(form.getByText("Pick a moment in the future.")).toBeDefined();
     expect(start.hasAttribute("disabled")).toBe(true);
-    // Back on the form, the row says something in it holds the start.
     await app.user.click(screen.getByRole("link", { name: "Start a debate" }));
     expect((await form.findByRole("link", { name: /^How it runs/ })).textContent).toContain(
       "Something here needs fixing",
@@ -396,7 +374,6 @@ describe("starting a debate", () => {
     await app.user.type(form.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
     await app.user.click(await form.findByRole("switch", { name: "Print" }));
     const start = form.getByRole("button", { name: "Start" });
-    // Both in the same tick: the button's pending state has not reached the screen yet.
     await act(async () => {
       fireEvent.click(start);
       fireEvent.click(start);
@@ -469,7 +446,6 @@ describe("starting a debate", () => {
     const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
     await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
     const form = within(await screen.findByRole("form", { name: "Start a debate" }));
-    // Nobody sits yet: there is no one to give a role to, so no roles group.
     expect(form.queryAllByRole("heading", { name: "Roles" }).length).toBe(0);
     await app.user.type(form.getByRole("textbox", { name: /^Question/ }), "Which printer first?");
     await app.user.click(await form.findByRole("switch", { name: "Print" }));
@@ -499,7 +475,6 @@ describe("the fake follows the server", () => {
   const server = newServer();
   const ops = server.debates.operations();
   const as = (userId: string) => server.sessionFor(userId);
-  /** Calls one of the fake's operations directly, as the person. */
   const call = (name: string, params: Record<string, unknown>, userId = "usr_ana") => {
     const operation = ops[name];
     if (operation === undefined) throw new Error(`the fake has no ${name}`);
@@ -556,7 +531,6 @@ describe("the fake follows the server", () => {
     expect(made.status).toBe(201);
     expect((made.body as { channelId: string }).channelId).toBe("ch_back");
     expect(open({ sourceIssueId: issue.id, channelId: "ch_general" }).status).toBe(400);
-    // Someone who doesn't read the channel can't open a debate from its issue.
     expect(open({ sourceIssueId: issue.id }, "usr_iris").status).toBe(404);
   });
 
@@ -597,7 +571,6 @@ describe("the fake follows the server", () => {
     if (logo === undefined) throw new Error("the seed has no logo debate");
     expect(logo.format).toBe("plan");
     const before = logo.issues.length;
-    // The second title passes the debate's count (code points) but not the issue store's (UTF-16 units).
     const answer = call("createDebateIssue", {
       debateId: "deb_logo",
       items: [{ title: "Book the sign maker" }, { title: "😀".repeat(151) }],

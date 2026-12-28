@@ -1,4 +1,3 @@
-// Channels in Portuguese: making one and its people.
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../test/app.tsx";
@@ -33,10 +32,8 @@ describe("canais em português", () => {
     await app.user.click(await screen.findByRole("menuitem", { name: "Ajustes" }));
     const dialog = await screen.findByRole("dialog", { name: "Configurações de #print-queue" });
     const budget = within(dialog).getByRole("textbox", { name: /Orçamento mensal/ });
-    // O ponto é separador de milhar: "1.000" não é um dólar.
     await app.user.type(budget, "1.000");
     expect(within(dialog).getByText(/^Use um valor de 0 a 100\.000/)).toBeDefined();
-    // Nem o ponto é decimal em português.
     await app.user.clear(budget);
     await app.user.type(budget, "1.5");
     expect(within(dialog).getByText(/^Use um valor de 0 a 100\.000/)).toBeDefined();

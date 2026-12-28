@@ -1,7 +1,3 @@
-// The agent's name, role and face, then its owner and who may talk to it. Whoever manages agents changes all of it; the owner
-// changes only the appearance and the audience (the server's rule, so the save sends nothing else for them).
-// The workspace has one Principal Agent for good: no one names another or archives it here. Its budget and
-// operational connectors are not here either: the sectors own them. An archived agent is read-only.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentAppearance, AgentAudience, AgentDetail, AgentRole } from "@vanr/contract";
 import { Button, Field, Input, Select, SelectItem, sameLook } from "@vanr/ui";

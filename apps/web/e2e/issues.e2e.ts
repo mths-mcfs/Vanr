@@ -1,10 +1,3 @@
-// The issues end to end, against the real server: the owner writes an issue whose list lines become its
-// criteria, drags its card from "To do" to "In progress" with the mouse, carries it on to "In review"
-// from the keyboard, and opens it to meet a criterion and comment. Each move is still there after a
-// reload, and a second member opening the board sees the card where the owner left it. Then the agent's
-// side: the owner peeks at a card from the keyboard, saves a view whose filter is an OR from the one menu
-// that narrows the issues, and delegates an issue to an agent, whose session moves from working to done on
-// the issue's page. The board is the list's other view, opened by its address.
 import { expect, test } from "./fixtures.ts";
 import { card, lane, principalAgent } from "./helpers.ts";
 
@@ -25,7 +18,6 @@ test.describe("the issues board", () => {
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/issues?view=board`);
 
-    // An empty board says what belongs there; human creation keeps Markdown lists in the description.
     await expect(page.getByText(t("work", "tracker.empty.title"))).toBeVisible();
     await page
       .getByRole("button", { name: t("work", "tracker.new") })
@@ -41,7 +33,6 @@ test.describe("the issues board", () => {
     const todo = lane(page, t, "todo");
     await expect(card(todo, title)).toBeVisible();
 
-    // The mouse: drag the card into "In progress"; the server keeps it there.
     const working = lane(page, t, "in_progress");
     await card(todo, title).dragTo(working);
     await expect(card(working, title)).toBeVisible();
@@ -49,7 +40,6 @@ test.describe("the issues board", () => {
     await page.reload();
     await expect(card(lane(page, t, "in_progress"), title)).toBeVisible();
 
-    // The keyboard: pick it up, carry it right, drop it in "In review".
     const grab = page.getByRole("button", { name: t("work", "board.grab", { number: 1 }) });
     await grab.focus();
     await page.keyboard.press("Space");
@@ -85,7 +75,6 @@ test.describe("the issues board", () => {
       })
       .toBe("reviewing");
 
-    // The issue: Markdown list stays in description, checklists work inline, and commenting logs activity.
     await card(reviewing, title).getByRole("link", { name: title }).click();
     await expect(page.getByRole("heading", { level: 1, name: title })).toBeVisible();
     await expect(page.getByText("Fold within 0.5 mm")).toBeVisible();
@@ -119,7 +108,6 @@ test.describe("the issues board", () => {
       ),
     ).toBeVisible();
 
-    // Someone else opening the board finds the card where the owner left it.
     const memberApi = await apiAs(member);
     const other = await browser.newContext({
       baseURL,
@@ -175,7 +163,6 @@ test.describe("the issues board", () => {
     await expect(page.getByRole("dialog", { name: t("work", "shortcuts.title") })).toBeVisible();
     await page.keyboard.press("Escape");
 
-    // A view whose filter is an OR: high priority, or a title with "toner".
     await page.getByRole("button", { name: t("work", "views.all"), exact: true }).click();
     await page.getByRole("menuitem", { name: t("work", "filter.edit") }).click();
     const builder = page.getByRole("dialog", { name: t("work", "filter.title") });

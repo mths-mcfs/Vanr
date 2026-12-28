@@ -1,6 +1,3 @@
-// The MCP access section of the settings: a person makes a personal token for an outside agent (a coding
-// assistant) to search and read the areas they grant, nothing more. The token shows once, inside the command
-// to paste; after that only its last four characters. Each token is the person's own: nobody else lists or revokes it.
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import {
@@ -19,7 +16,6 @@ import { useOutcome } from "../shared.tsx";
 import { MarkTile, PartError, PartLoading, SECRET, useLatch } from "./shared.tsx";
 
 const NAME_MAX = 80;
-/** The name the server gives itself in `serverInfo`. */
 const SERVER_NAME = "vanr";
 
 const SCOPE_KEY: Record<McpScope, `mcpToken.scope.${McpScope}`> = {

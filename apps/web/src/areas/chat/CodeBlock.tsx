@@ -1,6 +1,3 @@
-// Fenced code blocks for chat messages: crisp plain-text fallback immediately, lazy per-language
-// highlighting with @shikijs/core mapped strictly to #193 CSS tokens, semantic unified diff rendering,
-// and an accessible copy button. Everything becomes React elements; no HTML string is ever injected.
 import { Icon } from "@vanr/ui";
 import { Check, Copy } from "lucide-react";
 import { useEffect, useRef, useState } from "react";

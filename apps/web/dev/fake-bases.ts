@@ -1,6 +1,3 @@
-// Bases for the fake server: tables with their schema, views and rows, relations and two rollups (count
-// and sum, worked out when a row is read), searches by title, and the version checks that give a
-// conflict. Changes announce themselves on the workspace's socket. Never part of the production build.
 import type * as T from "@vanr/contract";
 import { keyBetween } from "@vanr/engine/bases/position";
 import { biResultToXlsx } from "../src/areas/files/bases/bi-engine.ts";
@@ -9,12 +6,10 @@ import type { FilesHost, FilesReply } from "./fake-files.ts";
 type BaseScope = { workspaceId: string; user: T.User; role: T.Role };
 
 export type BasesHost = FilesHost & {
-  /** Resolves an active, readable Wiki page by id or slug for `pageSlug` binding. */
   resolveWikiPage?: (
     scope: BaseScope,
     pageIdOrSlug: string,
   ) => { pageId: string; slug: string; title: string } | null;
-  /** Whether `scope` may read `base` (defaults to allowed when omitted). */
   canReadBase?: (scope: BaseScope, base: FakeBase) => boolean;
 };
 
@@ -42,14 +37,12 @@ const record = (value: unknown) =>
     ? (value as Record<string, unknown>)
     : undefined;
 
-/** The days a date cell covers, or none. */
 function daysOf(value: unknown): [from: string, to: string] | undefined {
   const { start, end } = record(value) ?? {};
   if (typeof start !== "string") return undefined;
   return [start.slice(0, 10), typeof end === "string" ? end.slice(0, 10) : start.slice(0, 10)];
 }
 
-/** One condition on a row, for the few operators the tests use. */
 function matches(condition: { prop: string; op?: string; value?: unknown }, row: FakeRow): boolean {
   const value = row.props[condition.prop];
   const days = daysOf(value);
@@ -87,7 +80,6 @@ function matches(condition: { prop: string; op?: string; value?: unknown }, row:
   }
 }
 
-/** A filter on a row: a condition, or groups of them joined by "and" or "or", nested as deep as given. */
 function matchesFilter(filter: T.BaseFilter | null | undefined, row: FakeRow): boolean {
   if (filter === null || filter === undefined) return true;
   if ("and" in filter) return filter.and.every((each) => matchesFilter(each, row));
@@ -95,7 +87,6 @@ function matchesFilter(filter: T.BaseFilter | null | undefined, row: FakeRow): b
   return matches(filter, row);
 }
 
-/** A view's saved filter and its quick filters, joined with "and", as the server reads a view. */
 function matchesView(config: T.BaseViewConfig, row: FakeRow): boolean {
   return (config.quickFilters ?? []).every((each) => matches(each, row)) && matchesFilter(config.filter, row);
 }
@@ -111,7 +102,6 @@ export class FakeBases {
     return `${prefix}_${this.counter.toString(36).padStart(4, "0")}`;
   }
 
-  /** A base with a title property and one grid view. */
   make(workspaceId: string, title: string, createdBy: T.ActorRef, extra: T.BasePropDef[] = []): FakeBase {
     const id = this.nextId("db");
     const tableId = `${id}_t`;
@@ -141,7 +131,6 @@ export class FakeBases {
     return base;
   }
 
-  /** The key after a row, before one, or at the end, as the server works it out over the whole table. */
   private place(base: FakeBase, at: { id?: string; afterId?: unknown; beforeId?: unknown }): string {
     const keys = base.rows
       .filter((each) => each.id !== at.id)
@@ -174,7 +163,6 @@ export class FakeBases {
     return row;
   }
 
-  /** Tasks (a status and hours) and Projects, whose Tasks relation sums their hours. */
   seed(): void {
     this.bases = [];
     const ana: T.ActorRef = { type: "person", id: "usr_ana" };
@@ -268,12 +256,10 @@ export class FakeBases {
     return out;
   }
 
-  /** Whether `base` owns its own table (false for linked views created over another base's table). */
   ownsTable(base: FakeBase): boolean {
     return base.table.databaseId === base.id;
   }
 
-  /** Table ids currently exposed by `base`: its own table (if owned) plus every table referenced by its views. */
   exposedTableIds(base: FakeBase): string[] {
     const ids = new Set<string>();
     for (const view of base.views) ids.add(view.tableId);
@@ -368,7 +354,6 @@ export class FakeBases {
     };
   }
 
-  /** A row's cells as the server reads them: its props, what is worked out, and when and by whom it was made. */
   private cells(base: FakeBase, row: FakeRow): Record<string, unknown> {
     const system: Partial<Record<T.BasePropType, unknown>> = {
       created_time: { start: row.createdAt },
@@ -393,7 +378,6 @@ export class FakeBases {
     return groups;
   }
 
-  /** The rows a query or a chart keeps. */
   private kept(base: FakeBase, params: Record<string, unknown>, views: T.BaseView[] = base.views): FakeRow[] {
     const search = text(params.search)?.toLowerCase();
     const view = views.find((each) => each.id === params.viewId);

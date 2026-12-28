@@ -1,5 +1,3 @@
-// Writing a formula in a test: the editor is a CodeMirror, whose typing needs a browser's selection and
-// layout, so the text goes in as the change its own typing makes.
 import { EditorView } from "@codemirror/view";
 import { act } from "@testing-library/react";
 
@@ -9,7 +7,6 @@ export function formulaView(textbox: HTMLElement): EditorView {
   return view;
 }
 
-/** Replaces the whole formula, with the cursor at its end. */
 export async function writeFormula(textbox: HTMLElement, text: string) {
   const view = formulaView(textbox);
   await act(async () =>

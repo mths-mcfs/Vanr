@@ -1,8 +1,3 @@
-// The end-to-end journeys: the web build in Chromium against the real server, one server with its own
-// in-memory PGlite per Playwright worker (see e2e/server.ts). Run with `bun run e2e` from apps/web.
-//
-// Every journey runs once per interface language, so the text it reads comes from that language's
-// catalog (e2e/fixtures.ts) and a key missing in one language fails here as well as in the parity test.
 import { defineConfig, devices } from "@playwright/test";
 
 const ci = process.env.CI !== undefined;

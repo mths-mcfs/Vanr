@@ -1,9 +1,3 @@
-// Chat end to end, against the real server and its runtime with the fake model: a person starts a thread
-// with the Principal Agent and watches the reply stream in with the tool it used, opens what that tool
-// returned, approves an agent's post from the card in the conversation and withdraws the post from its
-// receipt once it went out, a private channel stays out of sight for someone who is not in it, and an
-// agent's private draft stays the asker's (its run too) until it is posted, while an edit doesn't run the
-// agent again and a deleted message leaves search.
 import type { APIRequestContext } from "@playwright/test";
 import { expect, type SeededMember, test } from "./fixtures.ts";
 import { principalAgent } from "./helpers.ts";
@@ -23,7 +17,6 @@ async function channelsOf(api: APIRequestContext, owner: SeededMember): Promise<
 }
 
 test.describe("chat", () => {
-  // A run that streams slowly, and a post that waits out the send queue: more than the usual 30 s.
   test.setTimeout(120_000);
 
   test("message an agent, watch the reply stream in, and open the result of the tool it used", async ({
@@ -39,54 +32,44 @@ test.describe("chat", () => {
     const agent = await principalAgent(api, owner, { name: "Kiln", channelIds: [general] });
 
     await signIn(owner);
-    // Its old direct-message address leads to its own place: a start page whose first message opens a thread.
     await page.goto(`/workspace/${owner.workspace.id}/dm/agent/${agent.id}`);
     await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/agent$`));
-    // No header above it: the field itself says whom to ask, and what.
     const field = page.getByRole("textbox", { name: t("chat", "principal.hint") });
     await expect(field).toHaveAttribute("placeholder", t("chat", "principal.ask", { name: "Kiln" }));
-    // Each piece stays longer than the second between two looks of an assertion, or the words below are missed.
     await field.fill('[[slow:1500]] note this [[tool:remember {"text":"Kiln B runs hot"}]]');
     await field.press("Enter");
     await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}/agent/[^/]+$`));
     const thread = page.getByRole("region", { name: t("chat", "thread.label") });
     await expect(thread.getByRole("textbox", { name: t("chat", "thread.hint") })).toHaveValue("");
-    // The thread lists in the Principal Agent's column from its first message on.
     await expect(
       page
         .getByRole("region", { name: t("shell", "scout.conversations") })
         .getByRole("link", { name: /note this/ }),
     ).toBeVisible();
 
-    // While it works: its row, its first words streaming, then (the row opened) the tool it called.
     const run = thread.getByRole("region", { name: t("chat", "run.label", { agent: "Kiln" }) });
     await expect(run).toBeVisible({ timeout: 30_000 });
-    // The words themselves, as they stream: not the note they turn into once the tool is called.
     await expect(run.getByTestId("run-text")).toContainText(/save to memory/i);
     await run.getByRole("button", { name: /Kiln/, expanded: false }).click();
     const steps = run.getByRole("list", { name: t("chat", "run.steps", { agent: "Kiln" }) });
     await expect(steps.getByRole("button", { name: /remember/ })).toBeVisible({ timeout: 30_000 });
 
-    // The answer takes the run's place and says what the tool did.
     const log = thread.getByRole("log", { name: t("chat", "thread.log") });
     const answer = log.getByRole("article").filter({ hasText: "Saved to memory: Kiln B runs hot" });
     await expect(answer).toBeVisible({ timeout: 30_000 });
     await expect(run).toHaveCount(0);
 
-    // The steps behind it open on demand, with what the tool returned.
     await answer.getByRole("button", { name: t("chat", "steps.show", { count: 1 }) }).click();
     const saved = answer.getByRole("list", { name: t("chat", "steps.label") });
     await saved.getByRole("button", { name: /remember/ }).click();
     await expect(saved.getByRole("region", { name: t("chat", "step.output") })).not.toBeEmpty();
 
-    // From there the panel has the whole run.
     const panel = page.getByRole("dialog", { name: t("shell", "run.panel"), exact: true });
     await answer.getByRole("button", { name: t("chat", "run.details") }).click();
     await expect(panel.getByRole("button", { name: /remember/ })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(panel).toHaveCount(0);
 
-    // After a reload it is all still there: it came from the server.
     await page.reload();
     await expect(log.getByText("Saved to memory: Kiln B runs hot")).toBeVisible();
     await expect(log.getByText(/note this/)).toBeVisible();
@@ -104,7 +87,6 @@ test.describe("chat", () => {
     const { general } = await channelsOf(api, owner);
     const agent = await principalAgent(api, owner, { name: "Kiln", channelIds: [general] });
     await signIn(owner);
-    // In a channel, where the conversation's own column is measured.
     await page.goto(`/workspace/${owner.workspace.id}/channel/${general}`);
     const field = page.getByRole("textbox", {
       name: t("chat", "composer.hintChannel", { channel: "general" }),
@@ -144,7 +126,6 @@ test.describe("chat", () => {
     const api = await apiAs(owner);
     const { general, announce } = await channelsOf(api, owner);
     const agent = await principalAgent(api, owner, { name: "Herald", channelIds: [general, announce] });
-    // The member reads #announce too, to see the post go and then go away.
     await (await apiAs(member)).post(`/api/v1/workspaces/${owner.workspace.id}/channels/${announce}/join`);
 
     await signIn(owner);
@@ -156,7 +137,6 @@ test.describe("chat", () => {
     await field.fill(`@${agent.handle} tell them [[tool:post_message ${directive}]]`);
     await field.press("Enter");
 
-    // The request lands in the conversation as the control center's card, and is approved there.
     const card = page.getByRole("article", {
       name: t("control", "title.post_message", { channel: "#announce" }),
     });
@@ -168,7 +148,6 @@ test.describe("chat", () => {
       ),
     ).toBeVisible();
 
-    // The answer carries the receipt; once the post went out, undo withdraws it.
     const log = page.getByRole("log", { name: t("chat", "history.label") });
     const answer = log.getByRole("article").filter({ hasText: "Posted in the channel" }).last();
     const receipt = answer.getByRole("region", { name: t("control", "receipt.label") });
@@ -178,7 +157,6 @@ test.describe("chat", () => {
     await receipt.getByRole("button", { name: t("control", "receipt.undo") }).click();
     await expect(receipt.getByText(t("control", "receipt.undone", { name: owner.name }))).toBeVisible();
 
-    // In #announce the post is withdrawn, for the owner and for the member alike.
     const withdrawn = t("chat", "post.withdrawn", { name: owner.name });
     await page.goto(`/workspace/${owner.workspace.id}/channel/${announce}`);
     await expect(page.getByText(withdrawn)).toBeVisible();
@@ -218,7 +196,6 @@ test.describe("chat", () => {
       ).ok(),
     ).toBe(true);
 
-    // Someone in it sees it among the channels, marked private and unread, and reads it.
     await signIn(insider);
     await page.goto(`/workspace/${owner.workspace.id}/threads`);
     const sidebar = page.getByRole("complementary", { name: t("shell", "sidebar.label") });
@@ -230,7 +207,6 @@ test.describe("chat", () => {
     await expect(page.getByText("Bonuses go out on the 30th.")).toBeVisible();
     await expect(link).not.toContainText(t("chat", "side.unread", { count: 1 }));
 
-    // Someone outside it sees no name, no count, and its address answers like no channel at all.
     await signIn(outsider);
     await page.goto(`/workspace/${owner.workspace.id}/threads`);
     await expect(sidebar.getByRole("link", { name: /general/ })).toBeVisible();
@@ -251,7 +227,6 @@ test.describe("chat", () => {
     const owner = await seedUser({ workspace: "Chat Absent Journey" });
     const api = await apiAs(owner);
     const { general, announce } = await channelsOf(api, owner);
-    // The agent lives in #general only; the author calls it from #announce.
     const agent = await principalAgent(api, owner, { name: "Quill", channelIds: [general] });
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/channel/${announce}`);
@@ -260,7 +235,6 @@ test.describe("chat", () => {
     });
     await field.fill(`@${agent.handle} can you check this?`);
     await field.press("Enter");
-    // Told twice, both in words: in the notice above the composer, and on the message itself.
     const absent = t("chat", "blocked.not_in_channel", { agent: "Quill" });
     await expect(page.getByRole("status").filter({ hasText: absent })).toBeVisible({ timeout: 30_000 });
     await expect(
@@ -286,7 +260,6 @@ test.describe("chat", () => {
       data: { channels: [{ channelId: general, replyMode: "mention", draftFirst: true }] },
     });
     expect(drafting.ok()).toBe(true);
-    // What the member can see of the agent's runs, and of the agent's messages in #general.
     const runsSeen = async (by = other) => {
       const listed = await by.get(`${base}/runs?agentId=${agent.id}`);
       expect(listed.ok()).toBe(true);
@@ -307,7 +280,6 @@ test.describe("chat", () => {
     await field.fill(`@${agent.handle} what time do we open on Saturday?`);
     await field.press("Enter");
 
-    // The answer waits as the owner's draft; the member sees neither it nor the run behind it.
     const card = page.getByRole("region", { name: t("chat", "draft.label", { agent: "Kiln" }) });
     await expect(card).toBeVisible({ timeout: 30_000 });
     await expect(card.getByText(t("chat", "draft.private"))).toBeVisible();
@@ -323,28 +295,23 @@ test.describe("chat", () => {
     await expect(answer).toBeVisible();
     await expect(answer.getByText(t("chat", "post.draftEdited", { name: owner.name }))).toBeVisible();
     await expect(card).toHaveCount(0);
-    // Posted after an edit: the member reads the answer, and the run (with what the agent first wrote) stays private.
     await expect.poll(agentPostsSeen).toBe(1);
     expect(await runsSeen()).toBe(0);
 
-    // The owner fixes their question in place: no new run, no second answer.
     const question = log.getByRole("article").filter({ hasText: "what time do we open on Saturday?" });
     await question.hover();
     await question.getByRole("button", { name: t("chat", "tools.edit") }).click();
-    // While it is edited the article's text is the field's: the field is found on its own.
     const editing = log.getByRole("textbox", { name: t("chat", "edit.label") });
     await editing.fill(`@${agent.handle} what time do we open on Sunday?`);
     await editing.press("Enter");
     const fixed = log.getByRole("article").filter({ hasText: "what time do we open on Sunday?" });
     await expect(fixed.getByText(t("chat", "post.edited"))).toBeVisible();
     await page.waitForTimeout(1500);
-    // Counted as the owner: the edited draft's run is theirs alone.
     expect(await runsSeen(api)).toBe(1);
     await expect(page.getByRole("region", { name: t("chat", "draft.label", { agent: "Kiln" }) })).toHaveCount(
       0,
     );
 
-    // A deleted message leaves a mark for everyone, and nobody finds it in search any more.
     const word = `kilnword${Date.now().toString(36)}`;
     await field.fill(`the code is ${word}`);
     await field.press("Enter");
@@ -366,15 +333,12 @@ test.describe("chat", () => {
     await expect(log.getByText(word)).toHaveCount(0);
     expect(await found()).toBe(0);
 
-    // The owner lets Kiln answer every message in #general, directly.
     const direct = await api.put(`${base}/agents/${agent.id}/channels`, {
       data: { channels: [{ channelId: general, replyMode: "auto", draftFirst: false }] },
     });
     expect(direct.ok()).toBe(true);
 
-    // Back in #general a message without @ reaches it.
     await page.goto(`/workspace/${owner.workspace.id}/channel/${general}`);
-    // A wide window (the fake model has no hold here): each piece of the answer waits 3 s.
     await field.fill("[[slow:3000]] tell a long story about kiln shelves, cones and the firing schedule");
     await expect(page.getByText(t("chat", "composer.why.auto"), { exact: false })).toBeVisible();
     await field.press("Enter");
@@ -382,7 +346,6 @@ test.describe("chat", () => {
       timeout: 30_000,
     });
 
-    // It is at work: the next message waits for its end, then goes in now with "Send now".
     await field.fill("and the glaze recipe?");
     const when = page.getByRole("group", { name: t("chat", "delivery.label", { agent: "Kiln" }) });
     await when.getByText(t("chat", "delivery.queue")).click();
@@ -392,7 +355,6 @@ test.describe("chat", () => {
     await expect(sendNow).toBeVisible();
     await sendNow.click();
     await expect(sendNow).toHaveCount(0);
-    // One run took both: Kiln answers, and the member reads it.
     await expect.poll(agentPostsSeen, { timeout: 30_000 }).toBeGreaterThan(1);
   });
 
@@ -413,7 +375,6 @@ test.describe("chat", () => {
     const { general } = await channelsOf(api, owner);
     const agent = await principalAgent(api, owner, { name: "Kiln", channelIds: [general] });
 
-    // Seed 105 messages so the channel has an older page (> PAGE = 100) to prepend.
     const batch = async (from: number, to: number) => {
       for (let i = from; i <= to; i++) {
         const res = await api.post(`${base}/channels/${general}/messages`, {
@@ -465,7 +426,6 @@ test.describe("chat", () => {
     await expect(tsBlock).toHaveAttribute("data-highlighted", "true", { timeout: 15_000 });
     expect(await tsBlock.locator(".chat-code__token").count()).toBeGreaterThan(4);
 
-    // Copy button copies the raw TypeScript snippet and shows localized copied feedback.
     const copyBtn = tsBlock.getByRole("button", { name: t("chat", "code.copyLabel") });
     await copyBtn.click();
     await expect(tsBlock.getByRole("button", { name: t("chat", "code.copiedLabel") })).toHaveAttribute(
@@ -534,7 +494,7 @@ test.describe("chat", () => {
           const ratio = await log.locator(selector).evaluateAll(lowestContrast);
           expect(ratio, `${theme}/${accent || "default"} ${selector}`).toBeGreaterThanOrEqual(4.5);
         }
-        // S6: unchecked border + checked fill/checkmark UI contrast >= 3:1 across all themes and accents.
+        // Unchecked border and checked fill/checkmark UI contrast >= 3:1 across all themes and accents.
         const boxUiContrast = await log.locator(".chat-task__box").evaluateAll((elements) => {
           const channels = (color: string) => (color.match(/[\d.]+/g) ?? []).map(Number);
           const lum = (color: string) => {
@@ -567,7 +527,6 @@ test.describe("chat", () => {
       }
     }
 
-    // Scroll preservation on older-page prepend: scroll to top, record anchor row, click "Show earlier messages".
     const scroller = page.locator(".chat__scroll");
     await scroller.evaluate((el) => {
       el.scrollTop = 0;
@@ -579,7 +538,6 @@ test.describe("chat", () => {
     const anchorBeforeY = (await anchor.boundingBox())?.y ?? 0;
 
     await olderButton.click();
-    // Wait until older messages load (the button disappears once all 105 are loaded) and scrollTop shifts down.
     await expect(olderButton).toHaveCount(0, { timeout: 15_000 });
     const afterPrepend = await scroller.evaluate((el) => ({
       top: el.scrollTop,
@@ -591,7 +549,6 @@ test.describe("chat", () => {
     const anchorAfterY = (await anchor.boundingBox())?.y ?? 0;
     expect(Math.abs(anchorAfterY - anchorBeforeY)).toBeLessThan(80);
 
-    // Scroll preservation while another person triggers a streaming agent run: stay scrolled up.
     const readingTop = await scroller.evaluate((el) => {
       el.scrollTop = 180;
       return el.scrollTop;
@@ -603,7 +560,6 @@ test.describe("chat", () => {
       },
     });
     expect(triggered.ok()).toBe(true);
-    // Unseen pill shows up because the person is scrolled up; scrollTop stays preserved through streaming!
     const unseen = log.locator(".chat-unseen");
     await expect(unseen).toBeVisible({ timeout: 20_000 });
     await expect(page.getByRole("region", { name: t("chat", "run.label", { agent: "Kiln" }) })).toBeAttached({
@@ -612,13 +568,12 @@ test.describe("chat", () => {
     const topDuringStream = await scroller.evaluate((el) => el.scrollTop);
     expect(Math.abs(topDuringStream - readingTop)).toBeLessThan(40);
 
-    // Clicking the unseen pill returns to the bottom and stays anchored at the end.
     await unseen.click();
     await expect(unseen).toHaveCount(0);
     const atBottom = await scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
     expect(atBottom).toBeLessThan(48);
 
-    // S1: a 20px upward wheel within NEAR_END_PX (48px) stays detached when a new message arrives.
+    // A 20px upward wheel within NEAR_END_PX (48px) stays detached when a new message arrives.
     const boxRect = await scroller.boundingBox();
     if (boxRect === null) throw new Error("missing scroller box");
     await page.mouse.move(boxRect.x + boxRect.width / 2, boxRect.y + boxRect.height / 2);
@@ -676,10 +631,8 @@ test.describe("chat", () => {
 
     await signIn(owner);
     await page.goto(`/workspace/${owner.workspace.id}/channel/${general}`);
-    // An empty channel renders the empty placeholder until the first message mounts the log.
     await expect(page.getByText(t("chat", "history.emptyChannel"))).toBeVisible();
 
-    // Hide the tab once the channel is mounted and ready, before the new message arrives.
     readPosts = 0;
     await page.evaluate(() =>
       (window as unknown as { __setVisibility: (next: DocumentVisibilityState) => void }).__setVisibility(
@@ -694,7 +647,6 @@ test.describe("chat", () => {
     const log = page.getByRole("log", { name: t("chat", "history.label") });
     await expect(log.getByText("Press check ready")).toBeVisible();
 
-    // Let React effects flush while the tab remains hidden.
     await page.evaluate(
       () =>
         new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),

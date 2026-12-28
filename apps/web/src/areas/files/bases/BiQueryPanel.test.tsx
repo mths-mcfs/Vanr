@@ -1,4 +1,3 @@
-// UI tests for Bases XLSX toolbar actions and lazy-loaded Cross-Base BI analytics panel.
 import { describe, expect, test } from "bun:test";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -11,7 +10,6 @@ import { fromMore } from "./testing.ts";
 
 const W = "/workspace/workspace_birchwood";
 
-/** The menu item of an import is ready again once its file went through. */
 async function expectIdle(app: Awaited<ReturnType<typeof renderApp>>, item: string) {
   await app.user.click(screen.getByRole("button", { name: "More actions" }));
   expect((await screen.findByRole("menuitem", { name: item })).hasAttribute("data-disabled")).toBe(false);
@@ -56,7 +54,6 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
       URL.createObjectURL = origCreateObjectUrl;
     }
 
-    // FakeServer exportBaseTableXlsx produces a valid OOXML workbook ZIP
     const zipBytes = new Uint8Array(await (downloadedBlobs[0] as Blob).arrayBuffer());
     const zipText = new TextDecoder().decode(zipBytes);
     expect(zipBytes[0]).toBe(0x50);
@@ -75,11 +72,9 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
       expect(importCall).toBeDefined();
     });
     expect(server.calls.some((c) => c.method === "importBaseTable")).toBe(false);
-    // FakeServer inserts a real fixture row so created: 1 matches base.rows
     expect(tasks.rows.length).toBe(rowsBefore + 1);
     await screen.findByText("1 rows added, 0 skipped.");
 
-    // Importing CSV right after XLSX updates the shared status banner to the latest CSV result
     const csvInput = screen.getByLabelText("Import CSV") as HTMLInputElement;
     const csvFile = new File(["Name\nRow A\nRow B"], "tasks.csv", { type: "text/csv" });
     await app.user.upload(csvInput, csvFile);
@@ -98,7 +93,6 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     const rowsBefore = tasks.rows.length;
     const xlsxHold = server.hold("importBaseTableXlsx");
 
-    // 1. Start XLSX import (seq #1) — held in flight
     const xlsxInput = screen.getByLabelText("Import XLSX") as HTMLInputElement;
     const xlsxFile = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], "slow.xlsx", {
       type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -106,13 +100,11 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     await app.user.upload(xlsxInput, xlsxFile);
     await waitFor(() => expect(server.calls.some((c) => c.method === "importBaseTableXlsx")).toBe(true));
 
-    // 2. Start CSV import (seq #2) — completes first with 2 rows added
     const csvInput = screen.getByLabelText("Import CSV") as HTMLInputElement;
     const csvFile = new File(["Name\nFast A\nFast B"], "fast.csv", { type: "text/csv" });
     await app.user.upload(csvInput, csvFile);
     await screen.findByText("2 rows added, 0 skipped.");
 
-    // 3. Release delayed XLSX response (seq #1) and wait until its invalidation + onSuccess settle
     const getBaseBeforeRelease = server.calls.filter((c) => c.method === "getBase").length;
     xlsxHold.release();
     await waitFor(() => {
@@ -144,18 +136,13 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     const csvHold = server.hold("importBaseTable");
     const csvInput = screen.getByLabelText("Import CSV") as HTMLInputElement;
 
-    // 1. Select slowCsv first (seq #1) — suspended inside await file.text()
     await app.user.upload(csvInput, slowCsv);
-    // 2. Select fastCsv second (seq #2) — file.text() finishes immediately and enters held importBaseTable
     await app.user.upload(csvInput, fastCsv);
     await waitFor(() => expect(server.calls.filter((c) => c.method === "importBaseTable")).toHaveLength(1));
 
-    // 3. Now resolve slowCsv's file.text() while fastCsv is still in flight so slowCsv calls
-    // importCsv.mutateAsync AFTER fastCsv already called it (which previously dropped fastCsv's callback).
     resolveSlowText?.("Name\nOld 1");
     await waitFor(() => expect(server.calls.filter((c) => c.method === "importBaseTable")).toHaveLength(2));
 
-    // 4. Release the server hold so both mutations finish — banner MUST reflect fastCsv (3 rows, seq #2)
     csvHold.release();
     await waitFor(() => {
       expect(tasks.rows.length).toBe(rowsBefore + 4);
@@ -188,7 +175,6 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     const tasks = server.bases.bases[0];
     if (!tasks) throw new Error("no seeded tasks base");
 
-    // Seed 2,005 total rows so cursor pagination reaches BI_ROW_CAP (2,000) and triggers explicit partial labeling.
     const ana = { type: "person" as const, id: "usr_ana" };
     const extraCount = BI_ROW_CAP + 5 - tasks.rows.length;
     for (let i = 0; i < extraCount; i++) {
@@ -209,12 +195,10 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     await fromMore(app, "Analytics (BI)");
     const dialog = await screen.findByRole("dialog", { name: "Cross-base analytics (BI)" });
 
-    // Explicit partial-result banner and badge appear when server total exceeds BI_ROW_CAP
     await within(dialog).findByText("Showing partial results");
     expect(within(dialog).getByText("Partial result")).toBeDefined();
     expect(within(dialog).getByText(/Tasks: loaded 2,000 of 2,005 rows/)).toBeDefined();
 
-    // Group by Status and sum Hours
     const groupSelect = within(dialog).getByLabelText("Group by");
     await app.user.selectOptions(groupSelect, "left:status");
     const aggSelect = within(dialog).getByLabelText("Aggregation");
@@ -226,11 +210,9 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     expect(within(dialog).getByRole("button", { name: "Export XLSX" })).toBeDefined();
     expect(within(dialog).getByRole("button", { name: "Bar chart" })).toBeDefined();
 
-    // Switch to Bar chart mode and verify Recharts renders cleanly
     await app.user.click(within(dialog).getByRole("button", { name: "Bar chart" }));
     await within(dialog).findByText(/SUM\(Hours\) by Status/);
 
-    // Exporting a partial result marks the downloaded filename with -partial-2000-of-2005
     const downloadedNames: string[] = [];
     const origClick = HTMLAnchorElement.prototype.click;
     HTMLAnchorElement.prototype.click = function () {
@@ -261,11 +243,9 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     const dialog = await screen.findByRole("dialog", { name: "Cross-base analytics (BI)" });
     await within(dialog).findByRole("table");
 
-    // Join Tasks with Projects
     await app.user.selectOptions(within(dialog).getByLabelText("Join with base"), projects.id);
     await within(dialog).findByLabelText("Join type");
 
-    // Add 2 filters: one on primary (left:status) and one on secondary (right:<titlePropId>)
     const addFilter = within(dialog).getByRole("button", { name: "Add filter" });
     await app.user.click(addFilter);
     await app.user.click(addFilter);
@@ -277,7 +257,6 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     await app.user.selectOptions(col2, `right:${projects.table.titlePropId}`);
     await app.user.type(within(dialog).getByLabelText("Value of filter 2"), "Home");
 
-    // Group by secondary column
     const groupSelect = within(dialog).getByLabelText("Group by") as HTMLSelectElement;
     await app.user.selectOptions(groupSelect, `right:${projects.table.titlePropId}`);
     expect(groupSelect.value).toBe(`right:${projects.table.titlePropId}`);
@@ -336,7 +315,6 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
       expect(queriedTables).toContain(projects.table.id);
     });
 
-    // Switching to Tasks' own table loads Tasks' tableId
     await user.selectOptions(tableSelect, tasks.table.id);
     await waitFor(() => expect(tableSelect.value).toBe(tasks.table.id));
     await waitFor(() => {
@@ -354,7 +332,6 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     const projects = server.bases.bases[1];
     if (!tasks || !projects) throw new Error("missing seeded bases");
 
-    // Third base matches Tasks only by column name ("Hours"), whereas Projects links via a relation to Tasks.
     const notes = server.bases.make("workspace_birchwood", "Notes", ana, [
       { id: "hours", name: "Hours", type: "number" },
     ]);
@@ -369,7 +346,6 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
     const dialog = await screen.findByRole("dialog", { name: "Cross-base analytics (BI)" });
     await within(dialog).findByRole("table");
 
-    // 1. Join with Notes -> picks name-matched Hours pair (left:hours / right:hours).
     const secondarySelect = within(dialog).getByLabelText("Join with base");
     await app.user.selectOptions(secondarySelect, notes.id);
     await waitFor(() => {
@@ -377,15 +353,12 @@ describe("Bases XLSX toolbar and lazy-loaded BI analytics panel", () => {
       expect((within(dialog).getByLabelText("Right key") as HTMLSelectElement).value).toBe("right:hours");
     });
 
-    // 2. Hold Projects load and switch secondary Base from Notes to Projects.
-    //    Stale Notes dataset must immediately clear so join keys are NOT re-populated from Notes.
     const pendingProjects = server.hold("getBase");
     await app.user.selectOptions(secondarySelect, projects.id);
     await waitFor(() => {
       expect(within(dialog).queryByLabelText("Left key") === null).toBe(true);
     });
 
-    // 3. Release Projects load -> coordinated join keys pick the Tasks<->Projects relation pair.
     pendingProjects.release();
     await waitFor(() => {
       expect((within(dialog).getByLabelText("Left key") as HTMLSelectElement).value).toBe(

@@ -1,6 +1,4 @@
-// Text someone was typing, kept across the end of a session. A form that should survive being
-// sent to sign in keeps its text here; the drafts belong to one person and are dropped as soon as
-// someone else signs in. Never put a password or a secret in a draft.
+// Text drafts belong to one person and are dropped on any sign-in change; never store passwords or secrets.
 import { z } from "zod";
 import { type KeyValueStore, readStored, STORAGE_KEYS, writeStored } from "../platform/storage.ts";
 
@@ -12,7 +10,6 @@ type StoredDrafts = z.infer<typeof StoredDrafts>;
 
 export type DraftStore = {
   read: (id: string) => string | undefined;
-  /** An empty text removes the draft. */
   write: (id: string, text: string) => void;
   remove: (id: string) => void;
   /** Drops every draft and forgets the owner: an explicit sign-out. */

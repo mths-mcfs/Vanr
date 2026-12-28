@@ -1,9 +1,3 @@
-// The Connectors section of the settings: each service, own MCP server and GitHub account connected to
-// the workspace is a group of its own (what it is, what it gives, its state, then its facts and what can
-// be done with it), and everything that can be connected but is not yet is one group of rows ending in
-// Connect. A sign-in on the service may need a key, or both. A sign-in or an install on another site
-// comes back to this section with its outcome in the address, which is read once, said in a toast and
-// cleared. Only someone who may configure the workspace opens this section.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Connection, ConnectorDef } from "@vanr/contract";
 import {
@@ -75,8 +69,6 @@ export function ConnectorsSection() {
     />
   );
 }
-
-/* ---------- the way back from a sign-in or an install ---------- */
 
 const Back = z.object({
   connected: z.string().optional(),
@@ -171,9 +163,6 @@ function ComeBack({
   return null;
 }
 
-/* ---------- the services ---------- */
-
-/** A service's mark: GitHub's branch, or what its kind of work looks like. */
 function markOf(def: ConnectorDef): LucideIcon {
   if (def.id === "github") return GitBranch;
   if (def.id === "sentry") return Bug;

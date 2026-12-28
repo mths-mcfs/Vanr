@@ -1,7 +1,3 @@
-// Publishing a draft as the next version, with an optional note, and starting a run of the published version
-// with an input, live or as a dry run, optionally with a key that keeps a repeat from starting a second run.
-// A publish that saves first goes on only while its dialog is still open: closing it while the save is under
-// way leaves the draft saved and unpublished.
 import { useApiMutation } from "@vanr/client/react";
 import type { Process, ProcessRunMode } from "@vanr/contract";
 import { Button, Callout, Dialog, DialogContent, Field, Input, Radio, RadioGroup, Textarea } from "@vanr/ui";
@@ -21,7 +17,6 @@ export function PublishDialog({
 }: {
   workspaceId: string;
   process: Process;
-  /** Saves unsaved edits; the publish goes on only if it resolves true. */
   saveFirst: (() => Promise<boolean>) | null;
   onClose: (published: boolean) => void;
 }) {

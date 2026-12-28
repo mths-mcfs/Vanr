@@ -1,8 +1,3 @@
-// The Drive's upload queue: one file at a time, each in parts over a resumable session. Pausing cuts
-// the connection and keeps the session; going on starts from the offset the server holds. The session
-// is remembered in the browser by workspace, name, size and modification date, so after a reload the
-// same file picked again goes on from where it stopped. Leaving the screen cuts the connections and
-// keeps the sessions.
 import { type ApiError, isApiError, uploadInParts } from "@vanr/client";
 import { useVanrClient } from "@vanr/client/react";
 import type { FileDetail, UploadSession } from "@vanr/contract";
@@ -11,7 +6,6 @@ import { z } from "zod";
 import { useRuntime } from "../../../app/context.tsx";
 import { readStored, STORAGE_KEYS, writeStored } from "../../../platform/storage.ts";
 
-/** The largest file the resumable upload takes. */
 export const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
 
 export type UploadState = "queued" | "sending" | "paused" | "done" | "failed" | "tooBig";
@@ -25,14 +19,9 @@ export type UploadItem = {
   readonly error?: ApiError | undefined;
 };
 
-/** Whether the item still has work to do (and so can be paused or canceled). */
 export const isLive = (item: UploadItem) =>
   item.state === "queued" || item.state === "sending" || item.state === "paused";
 
-/**
- * The browser's key for a file and where it goes: the same file picked again after a reload for the
- * same place (and over the same version) has the same key; anything else is another upload.
- */
 export const fileKey = (workspaceId: string, file: File, target: UploadTarget = {}) => {
   const project = target.projectId ? `:project=${target.projectId}` : "";
   const issue = target.issueId ? `:issue=${target.issueId}` : "";
@@ -60,14 +49,12 @@ export function queueReducer(items: readonly UploadItem[], event: QueueEvent): U
   }
 }
 
-/** The next item to send: none while one is sending, otherwise the first one waiting. */
 export function nextToSend(items: readonly UploadItem[]): UploadItem | undefined {
   if (items.some((item) => item.state === "sending")) return undefined;
   return items.find((item) => item.state === "queued");
 }
 
 let sequence = 0;
-/** New queue items for picked files; a file over the limit is refused here, before any call. */
 export function newItems(files: readonly File[], target?: UploadTarget): UploadItem[] {
   return files.map((file) => {
     sequence += 1;
@@ -82,14 +69,10 @@ export function newItems(files: readonly File[], target?: UploadTarget): UploadI
 }
 
 export type UploadTarget = {
-  /** A new version of this file instead of a new file. */
   fileId?: string;
-  /** The version the new one replaces. */
   parentVersion?: number;
-  /** A new file of this conversation (a message's attachment) instead of the workspace's. */
   channelId?: string;
   threadId?: string;
-  /** A new file scoped to this project so it inherits project ACL in Drive. */
   projectId?: string | null;
   /** A new file bound to this task so the server verifies its `(projectId, channelId)` scope under lock. */
   issueId?: string;

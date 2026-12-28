@@ -1,7 +1,3 @@
-// A long task of an MCP connector, as the conversation shows it: open while the service works, asking when the
-// service has a question (only the run's answerer fills it in, here), and closed with the result or the failure.
-// The server rewrites the message's card and announces it with `connector.task`, which refetches the conversation.
-// The result is the service's text: it shows as text, never as markup.
 import { useApiMutation } from "@vanr/client/react";
 import {
   type ConnectorFormField,
@@ -25,7 +21,6 @@ import {
 
 type Values = Record<string, Record<string, string>>;
 
-/** The value as the server takes it: a number in a numeric field, true or false in a yes/no one. */
 function typed(field: ConnectorFormField, raw: string): string | number | boolean {
   if (field.kind === "boolean") return raw === "yes";
   if ((field.kind === "number" || field.kind === "integer") && raw.trim() !== "") return Number(raw);

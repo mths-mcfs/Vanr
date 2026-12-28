@@ -1,5 +1,3 @@
-// The chart, the form and the calendar of a base, as a person uses them: the server's totals, a row sent
-// from a form, and a month with more rows than one answer holds.
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
@@ -14,7 +12,6 @@ import { fromMore, newView, openDrawer, switchView } from "./testing.ts";
 const W = "/workspace/workspace_birchwood";
 const ana = { type: "person", id: "usr_ana" } as const;
 
-/** The seeded Tasks base opened on a view of its own. */
 async function openView(
   type: BaseViewType,
   config: BaseViewConfig,
@@ -101,7 +98,6 @@ describe("a chart", () => {
     ["line", ".recharts-line-curve", 1],
     ["donut", ".recharts-pie-sector", 2],
   ] as const)("%s draws its marks", async (kind, mark, count) => {
-    // Nothing has a size without a browser, and a chart draws only inside one.
     const size = { clientWidth: 640, clientHeight: 320 };
     for (const [side, value] of Object.entries(size))
       Object.defineProperty(HTMLElement.prototype, side, { configurable: true, value });
@@ -330,7 +326,6 @@ describe("a form", () => {
     await app.user.click(within(form).getByRole("button", { name: "Add row" }));
     expect((await within(form).findByRole("status")).textContent).toBe("Row added.");
     expect(tasks.rows[2]?.props).toEqual({ hours: 1.5, [tasks.table.titlePropId]: "Fold", status: "doing" });
-    // Ready for the next one.
     expect((within(form).getByRole("textbox", { name: "Name" }) as HTMLInputElement).value).toBe("");
     await app.user.click(within(form).getByRole("button", { name: "Open the row" }));
     await screen.findByRole("dialog", { name: "Row" });
@@ -401,7 +396,6 @@ describe("a form", () => {
 
   test("with no answer from the server, it asks to look for the row before it sends another", async () => {
     const server = newServer();
-    // The only list hides the row, and the form's own filter would too.
     const [grid] = server.bases.bases[0]?.views ?? [];
     const config: BaseViewConfig = {
       filter: { and: [{ prop: "status", op: "eq", value: "done" }] },
@@ -421,7 +415,6 @@ describe("a form", () => {
     await app.user.click(screen.getByRole("button", { name: "See the rows" }));
     const every = within(await screen.findByRole("table", { name: "Mine" }));
     expect(await every.findByDisplayValue("Fold")).toBeDefined();
-    // Nothing here can change what the views keep.
     await app.user.click(screen.getByRole("button", { name: "More actions" }));
     await screen.findByRole("menuitem", { name: "Export CSV" });
     for (const name of [/^Filter/, "Sort", "Group"])
@@ -433,12 +426,10 @@ describe("a form", () => {
     expect(await screen.findByDisplayValue("Fold")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Back to the form" }));
     expect((await box("Name")).value).toBe("Fold");
-    // The form's own tab ends it too, and so does any other way to another view.
     await app.user.click(screen.getByRole("button", { name: "See the rows" }));
     await switchView(app, view.name);
     expect((await box("Name")).value).toBe("Fold");
     await app.user.click(screen.getByRole("button", { name: "See the rows" }));
-    // The file has the rows on screen, not the ones the form's filter keeps.
     await fromMore(app, "Export CSV");
     await waitFor(() => expect(bodies("exportBaseTable").map((each) => each.viewId)).toEqual([undefined]));
     const to = `${W}/bases/${tasks.id}`;
@@ -500,7 +491,6 @@ describe("a form", () => {
       if (forced !== undefined) server.force("createBaseTableRow", forced);
       await send(app);
       await leave();
-      // The row is still on its way: nothing is sent twice, and nothing is called lost.
       await app.user.clear(await box("Name"));
       await app.user.type(await box("Name"), "Second unsent{Enter}");
       expect(screen.queryAllByText("This row may already be saved").length).toBe(0);
@@ -544,7 +534,6 @@ describe("a form", () => {
       await waitFor(() => expect(tasks.rows).toHaveLength(3));
       await waitFor(() => expect(screen.getByRole("button", { name: "Add row" }).ariaBusy).not.toBe("true"));
       expect((await box("Name")).value).toBe("Second unsent");
-      // Nothing of it is left for the next person.
       act(() => app.runtime.drafts.claim("usr_jonas"));
       expect(
         app.runtime.drafts.read(`bases.form.workspace_birchwood.${tasks.id}.${view.id}`),
@@ -643,11 +632,9 @@ describe("a form", () => {
 describe("a calendar", () => {
   const due: BasePropDef = { id: "due", name: "Due", type: "date" };
   const until: BasePropDef = { id: "until", name: "Until", type: "date" };
-  /** A day of the month the calendar opens on. */
   const now = new Date();
   const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
   const event = (name: string | RegExp) => screen.findByRole("button", { name });
-  /** The days a row's bar covers on screen. */
   const daysOf = (name: string) =>
     [...document.querySelectorAll<HTMLElement>("td[data-date]")]
       .filter((day) => [...day.querySelectorAll(".fc-event-title")].some((each) => each.textContent === name))
@@ -679,7 +666,6 @@ describe("a calendar", () => {
   });
 
   test("a range covers its last day, whether it ends in its own date or in another property", async () => {
-    // From a Sunday to the Monday that starts the next week: the last day is a bar of its own.
     const monday = new Date(now.getFullYear(), now.getMonth(), 8);
     monday.setDate(monday.getDate() + ((8 - monday.getDay()) % 7));
     const last = `${month}-${String(monday.getDate()).padStart(2, "0")}`;
@@ -915,12 +901,10 @@ describe("virtualized list and gallery", () => {
       await openView("gallery", { groupBy: { prop: "status" } }, { rows });
       await screen.findByRole("heading", { name: "To do 90" });
       const gallery = () => document.querySelector<HTMLElement>(".bases__gallery");
-      // 1000px width with 14rem (224px) cards and 0.75rem (12px) gap fits 4 columns.
       expect(gallery()?.style.gridTemplateColumns).toBe("repeat(4, minmax(0, 1fr))");
       expect(document.querySelectorAll("li.bases__card").length).toBeLessThan(80);
       expect(screen.queryByRole("heading", { name: "Done 90" }) === null).toBe(true);
 
-      // Narrowing to 500px changes grid to 2 columns and shifts rows further down.
       layout.setWidth(500);
       await act(async () => {
         window.dispatchEvent(new Event("resize"));

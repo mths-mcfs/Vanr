@@ -1,6 +1,3 @@
-// "What did I miss": a short recap of the channel's main conversation or of one thread, made on request.
-// Each point cites the messages it comes from by number; a number opens that message in the conversation.
-// The text is plain (no markdown), and a recap made without a model key is marked as a sample.
 import { useApiMutation } from "@vanr/client/react";
 import type { Recap, RecapSource } from "@vanr/contract";
 import { Button, Dialog, DialogContent, Icon, Spinner } from "@vanr/ui";
@@ -82,13 +79,11 @@ function RecapBody({ recap, onOpen }: { recap: Recap; onOpen: ((messageId: strin
   );
 }
 
-/** The button and the dialog with the recap; `threadId` recaps one thread instead of the channel. */
 export function RecapButton({
   threadId,
   onOpenMessage,
 }: {
   threadId?: string;
-  /** Takes the person to a cited message; left out where the messages can't be scrolled to. */
   onOpenMessage?: (messageId: string) => void;
 }) {
   const t = useMessages("chat");

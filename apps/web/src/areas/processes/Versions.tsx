@@ -1,8 +1,3 @@
-// The versions of a process, newest first, as rows; the one picked (`?panel=versions&version=n`, the newest by
-// default) shows who published it, why and what it holds. It can be opened into the editor as the working copy,
-// or restored, which publishes it again as the next version, puts the saved draft away and makes the restored
-// spec the editor's. Only a person who may change the process opens or restores one, and the screen asks first
-// when either would replace changes not saved.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Process, ProcessVersion } from "@vanr/contract";
 import {
@@ -36,17 +31,11 @@ export function VersionsPanel({
   workspaceId: string;
   process: Process;
   versions: readonly ProcessVersion[];
-  /** The version the address picks; the newest when null or not there. */
   picked: number | null;
-  /** The link that picks a version. */
   link: (n: number) => ReactElement;
-  /** Whether the person may change the process: a lead or an admin, while it is not archived. */
   changeable: boolean;
-  /** Makes a version's spec the working copy. */
   onOpen: (spec: ProcessSpec, n: number) => void;
-  /** Goes on to restore version `n` once the screen has asked about changes not saved, if there are any. */
   beforeRestore: (n: number, proceed: () => void) => void;
-  /** A version was restored: its spec is now what runs use, with no draft over it. */
   onRestored: (spec: ProcessSpec) => void;
 }) {
   const t = useMessages("processes");

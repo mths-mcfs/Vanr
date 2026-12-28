@@ -1,6 +1,3 @@
-// One decision as a group: an identity row (the sector's tile, what is asked, where it came from, when it is
-// due), the evidence and the reason it stopped as key-value rows, then the answer. The queue shows one per
-// waiting item and the person decides in it; the item's page opens with the same head.
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useVanrClient } from "@vanr/client/react";
 import type { Approval, DecisionItem } from "@vanr/contract";
@@ -15,7 +12,6 @@ import { KindFacts } from "./kinds.tsx";
 import { isOpen, readPayload } from "./payload.ts";
 import { ItemTile, type Processes, type Sectors, useDue, useOrigin } from "./shared.tsx";
 
-/** The identity row and the facts: the queue's group and the page's first group both open with it. */
 export function DecisionHead({
   workspaceId,
   item,
@@ -63,7 +59,6 @@ export function DecisionHead({
   );
 }
 
-/** A waiting item in the queue, decided where it stands. */
 export function QueueItem({
   workspaceId,
   item,
@@ -99,10 +94,6 @@ export function QueueItem({
   );
 }
 
-/**
- * The item moved since it was shown: nothing was written. Reloading reads again the item, the approval behind
- * it and the wiki pages an edit was drafted over, so the next attempt is made on what is there now.
- */
 export function StaleNote({
   workspaceId,
   item,

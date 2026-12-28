@@ -1,6 +1,3 @@
-// Lazy-loaded local cross-Base BI analytics drawer/panel.
-// Loads 1 or 2 workspace Bases strictly via authorized row cursors up to BI_ROW_CAP, runs bounded pure-TS
-// joins/filters/aggregations in-browser, explicitly flags partial results, and exports CSV/XLSX.
 import { useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Base, BaseLinkedRow, BaseRow } from "@vanr/contract";
 import { Button, Callout, Dialog, DialogContent, EmptyState, Icon } from "@vanr/ui";

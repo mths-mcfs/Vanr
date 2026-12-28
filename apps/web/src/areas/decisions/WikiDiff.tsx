@@ -1,5 +1,3 @@
-// The page as it is against the page as the decision would write it, line by line, before anything is
-// sent. A new page reads as all added.
 import { useMemo } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { diffLines, diffStats } from "./diff.ts";

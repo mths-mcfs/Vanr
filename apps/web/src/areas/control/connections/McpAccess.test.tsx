@@ -1,13 +1,9 @@
-// The MCP access section of the settings, against the fake server: a person makes a token for an outside agent,
-// picks read-only scopes (chat, wiki and issues by default; bases, drive, memories and calendar opt-in), sees
-// the token once inside the command to paste, and revokes it. Each token is the person's own.
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { type App, newServer, renderApp } from "../../../../test/app.tsx";
 
 const WS = "workspace_birchwood";
 const PATH = `/workspace/${WS}/settings/mcp`;
-/** The section: its form names it, and the copy-once group and the tokens follow it. */
 const section = async () => {
   await screen.findByRole("form", { name: "Tokens for outside agents" });
   return document.body;
@@ -31,7 +27,6 @@ describe("tokens for outside agents", () => {
     expect(within(part).queryByRole("list", { name: "Your tokens" }) === null).toBe(true);
     expect(within(part).getByRole("button", { name: "Create token" }).hasAttribute("disabled")).toBe(true);
 
-    // Default triad checked; opt-in domains unchecked.
     for (const label of ["Chat", "Wiki", "Issues"]) {
       expect(within(part).getByRole("switch", { name: label }).getAttribute("aria-checked")).toBe("true");
     }
@@ -87,7 +82,6 @@ describe("tokens for outside agents", () => {
     const token = server.agentAccess.mcpTokens[0];
     expect(token?.scopes).toEqual(["chat", "issues", "bases", "calendar"]);
 
-    // Selection resets to defaults after creation.
     expect(within(part).getByRole("switch", { name: "Wiki" }).getAttribute("aria-checked")).toBe("true");
     expect(within(part).getByRole("switch", { name: "Bases" }).getAttribute("aria-checked")).toBe("false");
     expect(within(part).getByRole("switch", { name: "Calendar" }).getAttribute("aria-checked")).toBe("false");

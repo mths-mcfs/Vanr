@@ -1,9 +1,3 @@
-// A channel or a direct message, in one column for reading: what stands above it (a channel's topic and
-// its "more" menu, or who the agent is), its history with the agents at work below it, the person's
-// private drafts, who is typing, and the composer (or, for someone reading a public channel they have not
-// joined, a way to join). The column beside it shows the name, so the heading is there for who can't see
-// it. A channel's people, pins and settings open in a drawer from the "more" menu. A channel this person
-// cannot read looks exactly like one that does not exist.
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Channel, Message } from "@vanr/contract";
@@ -59,7 +53,6 @@ const NO_THREAD: z.infer<typeof ThreadAddress> = {};
 const EMPTY_APPROVAL_IDS: ReadonlySet<string> = new Set();
 const EMPTY_ANSWERS: ReadonlySet<string> = new Set();
 
-/** A message to bring on screen; `at` changes on every request, even for the same message. */
 type Focus = { id: string; at: number };
 
 type Kind =
@@ -86,7 +79,6 @@ function DayLabel({ iso, now }: { iso: string; now: number }) {
   );
 }
 
-/** Draws again at the next local midnight, so "today" and "yesterday" stay true in an idle conversation. */
 function useMidnight(): number {
   const clock = useClock();
   const [, setDay] = useState(0);
@@ -102,13 +94,11 @@ function useMidnight(): number {
   return noon.getTime();
 }
 
-/** Hydrates the channel's active-run store immediately on open, in parallel with history, without re-rendering siblings. */
 function ChannelRunsHydrator({ workspaceId, channelId }: { workspaceId: string; channelId: string }) {
   useChannelRunsHydration(workspaceId, channelId);
   return null;
 }
 
-/** Subscribes to streaming run updates and the 1s elapsed ticker in isolation from History/MessageLog/Composer. */
 function ChannelLiveRuns({
   workspaceId,
   channelId,
@@ -215,7 +205,6 @@ function History({
   unreadAtOpen: number;
   focus: Focus | null;
   onOpenThread: (rootId: string) => void;
-  /** The person can no longer read the channel. */
   onLost: () => void;
 }) {
   const t = useMessages("chat");
@@ -425,7 +414,6 @@ function ConversationView({
   channelId: string;
   target: Kind;
   member: boolean;
-  /** Unread messages when the conversation opened: the "New" line goes above them. */
   unread: number;
 }) {
   const { workspaceId } = useRouteParams("home");
@@ -471,7 +459,6 @@ function ConversationView({
   );
 }
 
-/** The recap, and the "more" menu that opens the channel's people, pins or settings in a drawer. */
 function ChannelTools({ channel, onFocus }: { channel: Channel; onFocus: (messageId: string) => void }) {
   const t = useMessages("chat");
   const { member } = useConversation();
@@ -504,13 +491,11 @@ function ChannelTools({ channel, onFocus }: { channel: Channel; onFocus: (messag
   );
 }
 
-/** A channel the person lost: the not-found screen, with everything of the channel cleared. */
 function Forgotten({ workspaceId, channelId }: { workspaceId: string; channelId: string }) {
   useForgetChannel(workspaceId, channelId);
   return <NotFound />;
 }
 
-/** Above the composer: which agents are at work here, with a way to the run. */
 function WorkingNotice({
   workspaceId,
   channelId,
@@ -535,7 +520,6 @@ function WorkingNotice({
   );
 }
 
-/** No conversation here: one sentence on the sheet, and what to do about it. */
 function NotFound() {
   const t = useMessages("chat");
   return (
@@ -603,7 +587,6 @@ export function ChannelScreen() {
   );
 }
 
-/** A direct message with a person, opened (or found) on the way in. */
 function DirectScreen({ target }: { target: Extract<Kind, { kind: "person" }> }) {
   const t = useMessages("chat");
   const { workspaceId } = useRouteParams("home");

@@ -1,5 +1,3 @@
-// A file open over the Drive: its content and history, older versions, a new version uploaded in parts,
-// a document edited while someone else saved, the trash and the restore.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
@@ -67,7 +65,6 @@ describe("a file's preview", () => {
     const field = within(open).getByRole("textbox", { name: "Document text" });
     await app.user.clear(field);
     await app.user.type(field, "Mine");
-    // Jonas saves version 3 while Ana edits.
     const plan = server.files.files.find((file) => file.id === "fil_plan");
     plan?.versions.push({
       version: 3,
@@ -407,7 +404,6 @@ describe("a file's preview when things go wrong meanwhile", () => {
     expect(field.value).toBe("Initial draft - unsaved");
     expect(field.readOnly).toBe(false);
 
-    // Demote Iris editor -> viewer while edit mode is open and emit project.updated.
     await act(async () => {
       irisMembership.role = "viewer";
       server.emit("workspace_birchwood", { type: "project.updated", projectId: "prj_priv_live" });
@@ -422,7 +418,6 @@ describe("a file's preview when things go wrong meanwhile", () => {
     await app.user.click(saveBtn);
     expect(server.calls.filter((c) => c.method === "createFileVersion")).toHaveLength(0);
 
-    // Re-promote to trigger a version conflict, then demote again while "Save over" is visible.
     await act(async () => {
       irisMembership.role = "editor";
       server.emit("workspace_birchwood", { type: "project.updated", projectId: "prj_priv_live" });

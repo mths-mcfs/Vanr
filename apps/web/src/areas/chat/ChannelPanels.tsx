@@ -1,7 +1,3 @@
-// What a channel's "more" menu opens, in one drawer at the side of the conversation: its people (add,
-// remove, leave), its pinned messages, or its settings (name, topic, the monthly budget), each as groups
-// of rows. The server decides each action; a control is offered only to who it allows. Members and pins
-// send no event, so both are read again each minute while shown.
 import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { prefixKey, queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -34,7 +30,6 @@ import { NAME_MAX, TOPIC_MAX } from "./Channels.tsx";
 import { useConversation } from "./context.tsx";
 import { useAuthorName } from "./Message.tsx";
 
-/** Members and pins change without an event: they are read again this often while shown. */
 export const PANEL_REFRESH_MS = 60_000;
 
 function Failed({ error, onRetry }: { error: unknown; onRetry: () => void }) {
@@ -62,10 +57,8 @@ function Waiting() {
   );
 }
 
-/** What the drawer shows: the channel's people, its pinned messages, or its settings. */
 export type ChannelPanel = "members" | "pins" | "settings";
 
-/** The drawer at the side of the conversation, holding one of the channel's panels. */
 export function ChannelDrawer({
   channel,
   panel,
@@ -107,7 +100,6 @@ export function ChannelDrawer({
   );
 }
 
-/** The drawer's body: a way to close it for who points, then the panel's groups. */
 function PanelBody({ children }: { children: ReactNode }) {
   const common = useMessages("common");
   return (
@@ -352,7 +344,6 @@ function MembersPanel({ channel, onClose }: { channel: Channel; onClose: () => v
   );
 }
 
-/** A channel's monthly budget for its agent, in USD. */
 const BUDGET = { min: 0, max: 100_000, step: "any" } as const;
 
 function SettingsPanel({ channel, onClose }: { channel: Channel; onClose: () => void }) {
@@ -512,8 +503,6 @@ function PinsPanel() {
   );
 }
 
-/** Pins a message to its channel, or takes the pin off. */
-/** Pins of the open channel, where they apply: not in a direct message, nor for someone not in it. */
 export function usePinToggle(applies: boolean) {
   const { workspaceId, channelId } = useConversation();
   const outcome = useOutcome();

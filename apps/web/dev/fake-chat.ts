@@ -1,11 +1,3 @@
-// The conversation's routes the client's fake lacks: a channel's directory (who can be mentioned),
-// opening a direct message, the live runs of a channel, a run with its saved steps, and stopping a
-// run; editing and deleting a message, sending a queued one into the run, the agents' private drafts
-// (`addDraft`), the recap (the server's sample without a model), muting an agent in a thread, and the
-// person's threads with the Principal Agent (listed from their own DM with it, started from a first
-// message). Who may stop a run follows the real server: whoever manages agents, the agent's owner, or
-// the person who asked for the run. A run that already ended answers 409 `run.already_ended`. Tests start
-// a run with `startRun` and drive it with the fake server's `emit`. Never part of the production build.
 import type * as T from "@vanr/contract";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
@@ -18,7 +10,6 @@ export type ChatHost = FilesHost & {
   agents: (workspaceId: string) => T.Agent[];
   dms: (workspaceId: string) => T.DirectMessage[];
   messages: () => T.Message[];
-  /** The mode saved for the agent in that channel (its profile's channel list), if any. */
   replyMode: (agentId: string, channelId: string) => T.ReplyMode | undefined;
 };
 
@@ -30,25 +21,17 @@ const manages = (role: T.Role) => role === "owner" || role === "admin";
 
 export class FakeChat {
   runs: StoredRun[] = [];
-  /** Threads with a record: one was answered or followed. Ids are their first message's. */
   threads: T.ThreadInfo[] = [];
-  /** Who follows each thread, by thread id: following is each person's own. */
   followers = new Map<string, Set<string>>();
-  /** The agents' answers waiting as one person's private draft. */
   drafts: (T.ReplyDraft & {
     workspaceId: string;
     forUserId: string;
     status: "pending" | "posted" | "discarded";
   })[] = [];
-  /** Corrections sent to agents' answers, newest last. */
   feedback: { messageId: string; body: string }[] = [];
-  /** The agents of each channel, by channel id. */
   agentMembers = new Map<string, Set<string>>();
-  /** Each channel's pins, newest first. */
   pins: T.MessagePin[] = [];
 
-  /** A thread's record, made from its first message as the server makes it. */
-  /** A channel's agents, kept from its first change on; until then every active agent, as seeded. */
   private agentsIn(workspaceId: string, channelId: string): ReadonlySet<string> {
     return (
       this.agentMembers.get(channelId) ??
@@ -61,7 +44,6 @@ export class FakeChat {
     );
   }
 
-  /** The same agents, kept from now on so a change can be made to them. */
   private roster(workspaceId: string, channelId: string): Set<string> {
     const kept = new Set(this.agentsIn(workspaceId, channelId));
     this.agentMembers.set(channelId, kept);
@@ -112,7 +94,6 @@ export class FakeChat {
 
   constructor(private readonly host: ChatHost) {}
 
-  /** A run of an agent in a channel, live until `endRun`. */
   startRun(input: {
     workspaceId: string;
     runId: string;
@@ -162,7 +143,6 @@ export class FakeChat {
     return active;
   }
 
-  /** Ends a run, keeping its saved steps. */
   endRun(runId: string, steps: T.RunStep[] = []): void {
     const stored = this.runs.find((each) => each.run.id === runId);
     if (stored === undefined) return;
@@ -171,7 +151,6 @@ export class FakeChat {
     stored.run = { ...stored.run, status: "done", finishedAt: this.host.now().toISOString() };
   }
 
-  /** An agent's answer waiting as `forUserId`'s draft, as a draft-first run leaves it. */
   addDraft(
     workspaceId: string,
     draft: Omit<T.ReplyDraft, "id" | "createdAt"> & { forUserId: string },
@@ -210,12 +189,10 @@ export class FakeChat {
     return room;
   }
 
-  /** The workspace's Principal Agent: its one active agent marked primary. */
   private principal(workspaceId: string): T.Agent | undefined {
     return this.host.agents(workspaceId).find((agent) => agent.isPrimary && agent.archivedAt === null);
   }
 
-  /** The caller's direct message with an agent or a person, if it is open. */
   private dmWith(scope: Scope, otherId: string, type: "agent" | "person" = "agent"): string | undefined {
     // A direct message is the caller's with the other side: someone else's with the same person is not it.
     return this.host.dms(scope.workspaceId).find(
@@ -230,7 +207,6 @@ export class FakeChat {
     )?.channelId;
   }
 
-  /** Finds or opens the caller's direct message with an agent or a person; undefined for no such member. */
   private openDm(
     scope: Scope,
     other: { agentId: string } | { userId: string | undefined },

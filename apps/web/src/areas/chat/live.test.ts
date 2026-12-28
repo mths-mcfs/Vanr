@@ -1,4 +1,3 @@
-// The live runs of a conversation from their events, and against the server's list of active runs.
 import { describe, expect, test } from "bun:test";
 import { ApiError, RealtimeClient } from "@vanr/client";
 import { fakeSockets, ManualClock } from "@vanr/client/testing";
@@ -162,7 +161,6 @@ describe("a live run", () => {
       { type: "run.completed", messageId: "msg_9" },
     ]);
     expect(ended[0]?.answerId).toBe("msg_9");
-    // Late events of an ended run change nothing.
     expect(play([{ type: "run.text_delta", seq: 5, text: "late" }], ended)).toEqual(ended);
     expect(showing(ended, new Set(), 1000)).toHaveLength(1);
     expect(showing(ended, new Set(["msg_9"]), 1000)).toHaveLength(0);
@@ -192,7 +190,6 @@ describe("the server's list of active runs", () => {
       status: "paused_for_approval",
       initiatedBy: "usr_ana",
     });
-    // A run already streaming keeps its text when the list names it.
     expect(reconcile(heard, [row()], 6000)[0]?.text).toBe("hi");
   });
 
@@ -297,7 +294,6 @@ describe("whoever opens the conversation mid-run", () => {
     const [caught] = reconcile(heard, [row({ activities, plan })], 2000);
     expect(caught?.plan).toEqual(plan);
     expect(caught?.steps.map((step) => step.key)).toEqual(["note-1", "tu_1", "tu_2"]);
-    // Read before those events: the events are newer and stay.
     const [kept] = reconcile(heard, [row({ activities, plan })], 500);
     expect(kept?.plan).toEqual([{ text: "Read the log", status: "in_progress" }]);
     expect(kept?.steps.map((step) => step.key)).toEqual(["tu_2"]);
@@ -316,7 +312,6 @@ describe("whoever opens the conversation mid-run", () => {
       { type: "run.tool_call", toolUseId: "tu_p2", tool: "update_plan", input: { nonsense: true } },
     ]);
     expect(runs[0]?.steps).toEqual([]);
-    // An input that isn't a plan leaves the last plan as it was.
     expect(runs[0]?.plan).toEqual([{ text: "Read the log", status: "in_progress" }]);
   });
 
@@ -351,7 +346,6 @@ describe("whoever opens the conversation mid-run", () => {
       ["run_2", "B1 B2"],
     ]);
 
-    // On buffer eviction, resetStreamForResync clears partial text and reconcile(resync: true) drops runs no longer active
     const cleared = resetStreamForResync(runs);
     expect(cleared.map((r) => [r.runId, r.text, r.lastSeq])).toEqual([
       ["run_1", "", -1],
@@ -399,7 +393,6 @@ describe("whoever opens the conversation mid-run", () => {
     });
     expect(store.runs.map((r) => r.runId)).toEqual(["run_gone"]);
 
-    // Server signals eviction on reconnect
     sockets.last.push({
       type: "subscribed",
       channelId: "ch_evict",
@@ -551,7 +544,6 @@ describe("whoever opens the conversation mid-run", () => {
     sockets.last.drop();
     clock.advance(500);
     sockets.last.open();
-    // Early live seq 3 ("B", textSeq 1) arrives before subscribed ack; replayed seq 2 ("A", textSeq 0) follows
     sockets.last.push({
       type: "event",
       scope: "user",
@@ -579,7 +571,6 @@ describe("whoever opens the conversation mid-run", () => {
   });
 
   test("reconcile with resync: true preserves newer WS tool step that arrived while HTTP read was in flight", () => {
-    // Run starts before readAt=1000, gets resync reset, then receives a fresh WS tool step at t=1500
     let runs = play([{ type: "run.text_delta", seq: 0, text: "old" }], [], 900);
     runs = resetStreamForResync(runs);
     runs = applyRunEvent(
@@ -594,7 +585,6 @@ describe("whoever opens the conversation mid-run", () => {
       { type: "run.text_delta", seq: 0, text: "live-after-resync" },
       1501,
     );
-    // Older HTTP snapshot read at t=1000 arrives late (only knows about older `activities`, not `tu_live`)
     const merged = reconcile(runs, [row({ runId: "run_1", activities, plan })], 1000, new Set(), {
       resync: true,
     });

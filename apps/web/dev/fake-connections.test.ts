@@ -1,4 +1,3 @@
-// Verifies FakeConnections matches server access semantics for tools and scopes (#167).
 import { describe, expect, test } from "bun:test";
 import { ApiError } from "@vanr/client";
 import { newServer, newTestRuntime } from "../test/app.tsx";

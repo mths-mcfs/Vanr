@@ -1,6 +1,3 @@
-// What the process screens share: the reads a change makes stale, the state badges of a process and a run, a
-// sector's tone, the text of a spec issue, a JSON object typed in a box, the sectors by name and which of them
-// the person manages.
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
   type KeyPrefix,
@@ -28,7 +25,6 @@ export function processKeys(workspaceId: string, processId: string): KeyPrefix[]
   ];
 }
 
-/** Says a change went through, or why it didn't, and reloads what it touched. */
 export function useOutcome(workspaceId: string, processId: string) {
   const toast = useToast();
   const describe = useErrorMessage("processes");
@@ -51,10 +47,6 @@ export function useOutcome(workspaceId: string, processId: string) {
   };
 }
 
-/**
- * The sectors of the workspace, archived ones included so a process in one still finds its sector, a sector by
- * id and its name. `live` leaves the archived ones out, for the pickers.
- */
 export function useSectors(workspaceId: string) {
   const query = useApiQuery("listSectors", { workspaceId, query: { archived: "1" } });
   return useMemo(() => {
@@ -99,13 +91,11 @@ export function useManagedSectors(workspaceId: string, sectorIds: readonly strin
   });
   return {
     admin,
-    /** Whether every membership needed has been read. */
     settled,
     manages: (sectorId: string) => admin || led.has(sectorId),
   };
 }
 
-/** A sector always wears the same tone, picked from its id, so every screen agrees. */
 export function sectorTone(sectorId: string): SectorTone {
   let hash = 0;
   for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
@@ -145,11 +135,9 @@ export function RunState({ status }: { status: ProcessRunStatus }) {
   return <StatusBadge status={RUN_BADGE[status]} label={t(`run.status.${status}`)} />;
 }
 
-/** A run that has not ended can still be canceled. */
 export const runOpen = (status: ProcessRunStatus) =>
   status === "queued" || status === "running" || status === "waiting" || status === "paused";
 
-/** The text of a spec issue, in the interface language. */
 export function useIssueText() {
   const t = useMessages("processes");
   return (issue: ProcessSpecIssue) => {
@@ -187,7 +175,6 @@ export function useIssueText() {
   };
 }
 
-/** The issues a spec still has, as a list; nothing when there are none. */
 export function IssueList({ issues, label }: { issues: readonly ProcessSpecIssue[]; label: string }) {
   const text = useIssueText();
   if (issues.length === 0) return null;
@@ -201,7 +188,6 @@ export function IssueList({ issues, label }: { issues: readonly ProcessSpecIssue
   );
 }
 
-/** Reads a box that should hold a JSON object; empty is the empty object. */
 export function readJsonObject(text: string): { ok: true; value: Record<string, unknown> } | { ok: false } {
   if (text.trim() === "") return { ok: true, value: {} };
   try {
@@ -214,7 +200,6 @@ export function readJsonObject(text: string): { ok: true; value: Record<string, 
   }
 }
 
-/** A JSON value shown as it is. */
 export function JsonView({ value, label }: { value: unknown; label: string }) {
   return (
     <figure className="processes__figure" aria-label={label}>
@@ -223,7 +208,6 @@ export function JsonView({ value, label }: { value: unknown; label: string }) {
   );
 }
 
-/** Dates and times in the person's language. */
 export function useDateTime() {
   const { locale } = useLocale();
   return useMemo(() => {
@@ -232,7 +216,6 @@ export function useDateTime() {
   }, [locale]);
 }
 
-/** A length of time in the person's language, from milliseconds. */
 export function useDuration() {
   const t = useMessages("processes");
   return (ms: number) => {
@@ -244,7 +227,6 @@ export function useDuration() {
   };
 }
 
-/** The spec's size, for a line under a draft. */
 export function useSpecSummary() {
   const t = useMessages("processes");
   return (spec: Pick<ProcessSpec, "steps" | "edges">) =>

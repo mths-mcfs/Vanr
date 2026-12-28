@@ -1,6 +1,3 @@
-// The workspace's search: the query in the address, results in groups by kind with the words marked
-// and a link to each, "Show all" for a kind, the operators' help, and the question handed to the
-// Principal Agent when nothing is typed or nothing matches.
 import { describe, expect, test } from "bun:test";
 import { screen, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
@@ -10,7 +7,6 @@ import { excerpt, FIRST, SEARCH_KINDS } from "./Search.tsx";
 const PATH = "/workspace/workspace_birchwood/search";
 const field = () => screen.getByRole("searchbox", { name: "Search the workspace" });
 
-/** A server whose Drive holds `count` more files that mention "ink". */
 function withInkFiles(count: number) {
   const server = newServer();
   const [model] = server.files.files;
@@ -25,13 +21,10 @@ describe("the search", () => {
   test("opens with the field and one sentence, then groups what matches with the words marked", async () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana" });
     expect(await screen.findByText("Find pages, messages, files and rows you can see.")).toBeDefined();
-    // The page is named for screen readers, without a visible title.
     expect(screen.getByRole("heading", { level: 1, name: "Search" })).toBeDefined();
-    // Nothing typed, nothing to ask yet.
     expect(screen.queryByRole("button", { name: "Ask Scout" })).toBeNull();
     await app.user.type(field(), "notes");
     const files = await screen.findByRole("list", { name: "Files" });
-    // A list item per result, its link named by the title alone, whatever the marks inside it.
     const item = within(files)
       .getAllByRole("listitem")
       .find((each) => each.textContent?.includes("field-notes.txt"));
@@ -40,7 +33,6 @@ describe("the search", () => {
     expect(hit.getAttribute("href")).toBe("/workspace/workspace_birchwood/files?file=fil_notes");
     expect(hit.textContent).toContain("#design");
     expect(within(hit).getByText("notes", { selector: "mark" })).toBeDefined();
-    // A kind with nothing found is not on the page.
     expect(screen.queryByRole("list", { name: "Messages" })).toBeNull();
     expect(app.address()).toBe(`${PATH}?q=notes`);
     expect(document.title).toBe("Search | Birchwood Labs | Vanr");
@@ -100,7 +92,6 @@ describe("the search", () => {
 
   test("failed: says so, with a retry that works", async () => {
     const server = newServer();
-    // Every kind is asked on its own, each with its retries.
     server.force(
       "getSearch",
       { kind: "error", status: 500, code: "internal" },

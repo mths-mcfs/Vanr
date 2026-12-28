@@ -1,8 +1,3 @@
-// What the fake server keeps for issues beyond the board: the agent's sessions, sub-issues and blocking,
-// the typed fields and saved views, and the AI's drafts, checks and triage (answered by plain rules, never a
-// model). Each read and write follows the server's rules: an issue the caller can't see is a missing one, a
-// session starts only with an agent the caller may talk to, and a block that would close a loop is refused.
-// Never part of the production build.
 import type * as T from "@vanr/contract";
 import type { FilesReply } from "./fake-files.ts";
 
@@ -10,7 +5,6 @@ export type Scope = { workspaceId: string; user: T.User; role: T.Role };
 type Params = Record<string, unknown>;
 type Op = (params: Params, session: string | undefined) => FilesReply;
 
-/** What the extras use of the issues' fake: the issue store and its rules. */
 export type IssueKit<Issue extends T.Issue & { workspaceId: string }> = {
   now: () => string;
   id: (prefix: string) => string;
@@ -20,15 +14,11 @@ export type IssueKit<Issue extends T.Issue & { workspaceId: string }> = {
   log: (issue: Issue, author: T.ActorRef, event: string, said: string, vars?: Record<string, string>) => void;
   talks: (scope: Scope, agentId: string) => T.Agent | undefined;
   messages: () => T.Message[];
-  /** Whether the person reads the channel: one of the workspace, public or with them in it. */
   readsChannel: (userId: string, channelId: string, workspaceId: string) => boolean;
   within: (handler: (scope: Scope, params: Params) => FilesReply) => Op;
   withIssue: (handler: (scope: Scope, issue: Issue, params: Params) => FilesReply) => Op;
-  /** Checks whether the caller may mutate the issue (403 for private project viewers). */
   canEdit?: (scope: Scope, issue: Issue) => FilesReply | null;
-  /** Role of the caller on a project ("none" when missing or invisible), for project-scoped issue views. */
   projectRole?: (scope: Scope, projectId: string) => "none" | "viewer" | "editor" | "manager";
-  /** Emits an audience-scoped `project.updated` event when a shared project view changes. */
   emitProjectUpdated?: (workspaceId: string, projectId: string) => void;
 };
 
@@ -47,9 +37,7 @@ export class FakeIssueExtras {
   sessions: FakeSession[] = [];
   fields: FakeField[] = [];
   views: FakeView[] = [];
-  /** Who blocks whom, by issue id. */
   blocks: { blockerId: string; blockedId: string }[] = [];
-  /** Each issue's parent, by issue id. */
   parents = new Map<string, string>();
 
   clear(): void {
@@ -60,7 +48,6 @@ export class FakeIssueExtras {
     this.parents = new Map();
   }
 
-  /** The relations and the latest session, as the reader sees them. */
   decorate<I extends T.Issue & { workspaceId: string }>(kit: IssueKit<I>, issue: I, scope: Scope): T.Issue {
     const seen = (id: string) => kit.issues().find((each) => each.id === id && kit.sees(scope, each));
     const ref = (other: I): T.IssueRef => ({
@@ -120,8 +107,6 @@ export class FakeIssueExtras {
     };
   }
 
-  /** Ends the issue's open sessions, but the one of `keep`. */
-  /** Whether a field takes the value, by its kind (null clears it): a select only one of its options. */
   takes(field: FakeField, value: T.IssueFieldValue | null): boolean {
     if (value === null) return true;
     switch (field.kind) {
@@ -136,7 +121,6 @@ export class FakeIssueExtras {
     }
   }
 
-  /** Whether the agent has a session still open on the issue. */
   hasOpen(issueId: string, agentId: string): boolean {
     return this.sessions.some(
       (session) => session.issueId === issueId && session.agentId === agentId && OPEN.includes(session.state),
@@ -152,7 +136,6 @@ export class FakeIssueExtras {
       }
   }
 
-  /** Why the agent's session can't start on an issue at that stage, or null when it can. */
   startRefusal<I extends T.Issue & { workspaceId: string }>(
     kit: IssueKit<I>,
     scope: Scope,
@@ -165,7 +148,6 @@ export class FakeIssueExtras {
     return null;
   }
 
-  /** Starts the agent's session on the issue, as the server does when it is delegated. */
   start<I extends T.Issue & { workspaceId: string }>(
     kit: IssueKit<I>,
     scope: Scope,
@@ -216,7 +198,6 @@ export class FakeIssueExtras {
     return null;
   }
 
-  /** The parent the issue may take: one the caller sees, and never itself or one under it. */
   checkParent<I extends T.Issue & { workspaceId: string }>(
     kit: IssueKit<I>,
     scope: Scope,
@@ -246,7 +227,6 @@ export class FakeIssueExtras {
       const agent = kit.talks(scope, String(params.agentId ?? ""));
       return agent === undefined ? fail(403, "forbidden", "You can't talk to this agent") : agent;
     };
-    /** As the server does: a blocker kept to a channel or project the issue isn't in is logged without its number. */
     const logBlocker = (issue: I, blocker: I, scope: Scope, event: string, said: string) =>
       (blocker.channelId !== null && blocker.channelId !== issue.channelId) ||
       ((blocker.projectId ?? null) !== null && blocker.projectId !== (issue.projectId ?? null))
