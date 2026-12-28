@@ -7,6 +7,7 @@ import { deskOutcomes } from "../desk";
 import { HttpError } from "../http";
 import { issueRoutines } from "../issues";
 import { log } from "../logger";
+import { pluginEventSubscriber } from "../plugins/events";
 import { type ProcessMotor, processEventWaits } from "../processes/motor";
 import { decisionChanged, premiseChallenged, processRunChanged } from "../realtime/signals";
 import { handleDomainEventForRoutines } from "../routines";
@@ -262,5 +263,6 @@ export function serverSubscribers(deps: AppDeps, motor: ProcessMotor): Subscribe
     premiseChallengedDecisions(deps),
     browserSignals(deps),
     deskOutcomes(deps, motor),
+    pluginEventSubscriber(deps),
   ];
 }
