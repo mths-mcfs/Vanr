@@ -5,7 +5,6 @@
 // - Hardened `writableLength` fallback for Bun's `node:child_process` stdin pipe.
 // - Formatted to match Vanr's Biome rules.
 
-/** The part of a Node/Bun `Writable` that `BoundedWriter` uses. */
 export interface WritableLike {
   write(chunk: Buffer): boolean;
   readonly writableLength: number;
@@ -14,32 +13,15 @@ export interface WritableLike {
 }
 
 export interface BoundedWriterOptions {
-  /** Most bytes that may wait for the reader (stream buffer plus local queue). */
   readonly maxPendingBytes: number;
-  /** Most bytes written over the writer's lifetime. */
   readonly maxTotalBytes: number;
-  /** Monotonic time past which nothing is written. */
   readonly deadline: number;
-  /** Monotonic clock compared with `deadline`. Default `performance.now`. */
   readonly now?: () => number;
-  /** Called once when the deadline stops a write; nothing is written after it. */
   readonly onExpired: () => void;
-  /** Called once when a limit would be exceeded; nothing is written after it. */
   readonly onOverflow: (message: string) => void;
 }
 
-/**
- * The only writer to a stream that a possibly stalled reader consumes (the
- * sandbox child's stdin). It respects backpressure: once a write returns
- * false, lines wait in a local queue until `drain`. The bytes waiting (stream
- * buffer plus queue) and the bytes written in total are both capped, so a
- * reader that stops reading can never make the writer's process grow without
- * bound; hitting a cap calls `onOverflow` instead.
- *
- * Every byte reaches the stream through `#emit`, which reads the clock right
- * before `stream.write`, after the line is sized, encoded and taken off the
- * queue: past the deadline nothing more is written and `onExpired` is called.
- */
+/** Backpressure-bounded stdin writer; checks deadline in `#emit` right before `stream.write`. */
 export class BoundedWriter {
   readonly #stream: WritableLike;
   readonly #options: BoundedWriterOptions;
@@ -54,13 +36,11 @@ export class BoundedWriter {
     this.#options = options;
   }
 
-  /** Bytes buffered in the stream or queued here, not yet taken by the reader. */
   get pendingBytes(): number {
     const streamLen = typeof this.#stream.writableLength === "number" ? this.#stream.writableLength : 0;
     return streamLen + this.#queuedBytes;
   }
 
-  /** Writes or queues `line`, counted against both caps. Returns false when the writer is closed, a cap was hit or the deadline passed. */
   write(line: string): boolean {
     if (!this.#canWrite()) return false;
     const bytes = Buffer.byteLength(line, "utf8");
@@ -76,7 +56,6 @@ export class BoundedWriter {
     return this.#emit(chunk);
   }
 
-  /** Writes `value` as one JSON line, sized first so that a line over a cap is never built. */
   writeJson(value: unknown): boolean {
     if (!this.#canWrite()) return false;
     const room = Math.min(
@@ -87,19 +66,16 @@ export class BoundedWriter {
     return this.#canWrite() && this.#fits(bytes) && this.write(`${JSON.stringify(value)}\n`);
   }
 
-  /** Writes `chunk` outside both caps: the sandbox's `start` message, sent before any reply, whose size the caller limits. */
   writeStart(chunk: Buffer): boolean {
     return this.#emit(chunk);
   }
 
-  /** Drops queued lines; later writes are ignored. */
   close(): void {
     this.#closed = true;
     this.#queue = [];
     this.#queuedBytes = 0;
   }
 
-  /** The single call of `stream.write`. */
   #emit(chunk: Buffer): boolean {
     if (!this.#canWrite()) return false;
     if (!this.#stream.write(chunk)) this.#waitForDrain();
@@ -132,7 +108,7 @@ export class BoundedWriter {
     return true;
   }
 
-  /** Past the deadline a full buffer is a timeout, not an overflow. */
+  /** Past deadline, treat a full buffer as timeout rather than overflow. */
   #overflow(message: string): false {
     this.close();
     if (this.#expired()) this.#options.onExpired();
@@ -158,7 +134,6 @@ export class BoundedWriter {
   }
 }
 
-/** UTF-8 bytes of `JSON.stringify(value)` for plain JSON data (binding replies), without building it; stops once past `limit`. */
 export function jsonBytes(value: unknown, limit: number): number {
   let n = 0;
   const visit = (v: unknown): void => {
@@ -168,7 +143,7 @@ export function jsonBytes(value: unknown, limit: number): number {
         const c = v.charCodeAt(i);
         const pair = c >= 0xd800 && c < 0xdc00 && (v.charCodeAt(i + 1) & 0xfc00) === 0xdc00;
         if (pair) i++;
-        // 0x3700 marks \b \t \n \f \r, the control characters with a two-character escape; lone surrogates become \uXXXX.
+        // 0x3700 marks \b \t \n \f \r (2-char escapes); lone surrogates become \uXXXX.
         n += pair
           ? 4
           : c < 0x20

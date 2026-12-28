@@ -1,15 +1,4 @@
-// Outside calendars both ways, without a connector: each person's outgoing ICS feed and the incoming ICS
-// calendars, which come in as busy time only.
-//
-// Feed: one token per person and workspace, random, kept only as a SHA-256; the address leaves once, on creation.
-// Replacing it revokes the previous one; revoking turns it off. The feed shows what the person sees now (not what
-// they saw when they made it): visible events, the future runs of the routines they see and the due dates of the
-// issues they see and are the assignee or the creator of. Whoever left the workspace loses the feed.
-//
-// Incoming: the secret address (Google, Apple, Outlook) is sealed with `seal`; the screen sees only the host. The
-// request goes through `fetchExternal` (no internal network unless the installation allows it, each redirect
-// checked), with a cap on size and time. Of the ICS file only the start and end of each busy time stay, never the
-// title, place or attendees.
+// Outgoing token-hashed ICS feeds and incoming SSRF-guarded ICS/CalDAV busy-time sync.
 import { createHash, randomBytes } from "node:crypto";
 import type { CalendarFeed, OutsideCalendar, OutsideCalendarInput } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -44,10 +33,7 @@ const {
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 const DAY = 86_400_000;
 const TOKEN = /^ics_[A-Za-z0-9_-]{43}$/;
-/** The public path of a feed; the token, with `.ics` after it, follows. */
 export const FEED_PATH = "/api/v1/calendar-feeds";
-
-// ---- outgoing feed ----
 
 export async function feedOf(deps: AppDeps, me: WorkspaceMember): Promise<CalendarFeed> {
   const [row] = await deps.db
@@ -76,10 +62,7 @@ export async function revokeFeed(deps: Pick<AppDeps, "db" | "now">, me: Workspac
     );
 }
 
-/**
- * Makes the feed, revoking the previous one in the same transaction: a failed insert keeps the old address. Two
- * creations at once meet on the one-live-address index; the one that lost runs again and replaces the winner.
- */
+/** Rotates feed token in one transaction; retries once on concurrent unique-index collision. */
 export async function createFeed(deps: AppDeps, me: WorkspaceMember, retried = false): Promise<CalendarFeed> {
   const token = `ics_${randomBytes(32).toString("base64url")}`;
   const at = deps.now();
@@ -105,7 +88,6 @@ export async function createFeed(deps: AppDeps, me: WorkspaceMember, retried = f
   };
 }
 
-/** The token's ICS text, or null (an unknown or revoked token, or a person no longer in the workspace). */
 export async function feedIcs(deps: AppDeps, token: string): Promise<string | null> {
   const { db } = deps;
   if (!TOKEN.test(token)) return null;
@@ -152,7 +134,6 @@ export async function feedIcs(deps: AppDeps, token: string): Promise<string | nu
   const visible = [];
   for (const r of active) if (await canSeeRoutine(deps, me, r)) visible.push(r);
   const names = await agentNames(db, [...new Set(visible.flatMap((r) => (r.agentId ? [r.agentId] : [])))]);
-  // A run someone skipped won't happen: it leaves the feed, as it is struck through on the calendar.
   const skipped = await skippedRuns(
     deps,
     me,
@@ -163,7 +144,6 @@ export async function feedIcs(deps: AppDeps, token: string): Promise<string | nu
   for (const r of visible) {
     const anchor = anchorOf(r);
     const agent = (r.agentId && names.get(r.agentId)?.name) || "";
-    // Every timed trigger of the routine counts, wherever it sits in the list.
     const times = new Set<number>();
     for (const trigger of triggersOf(r)) {
       if (trigger.kind === "schedule")
@@ -186,7 +166,6 @@ export async function feedIcs(deps: AppDeps, token: string): Promise<string | nu
   }
 
   const person = JSON.stringify({ type: "person", id: me.userId });
-  // Only live, open issues the person still sees across both workspace and project boards.
   const due = await db
     .select()
     .from(issues)
@@ -220,16 +199,11 @@ export async function feedIcs(deps: AppDeps, token: string): Promise<string | nu
   return toIcs({ name: ws?.name ?? "Vanr", now, events: out });
 }
 
-// ---- incoming calendars (busy time only) ----
-
 const MAX_CALENDARS = 5;
 const MAX_BYTES = 2_000_000;
 const FETCH_TIMEOUT_MS = 15_000;
-/** Busy times kept per outside calendar, over its window. */
 const OUTSIDE_BUSY_MAX = 2000;
-/** Every busy time one person's outside calendars can hold: a read this long misses none of them. */
 export const OUTSIDE_BUSY_PER_PERSON = MAX_CALENDARS * OUTSIDE_BUSY_MAX;
-/** Each calendar is read again after this (the tick takes the oldest ones). */
 export const OUTSIDE_REFRESH_MS = 30 * 60_000;
 const sealers = new Map<string, Sealer>();
 function calendarSealer(deps: AppDeps): Sealer {
@@ -277,7 +251,6 @@ export async function outsideCalendarsOf(deps: AppDeps, me: WorkspaceMember): Pr
   return Promise.all(rows.map((r) => toOutside(deps, r)));
 }
 
-/** One of the person's own outside calendars; someone else's is the same 404 as a missing one. */
 export async function outsideCalendarOf(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -297,7 +270,6 @@ export async function outsideCalendarOf(
   return row;
 }
 
-/** `webcal://` is the same address over https (for ICS). Only http(s), without user and password, off the internal network. */
 async function checkUrl(deps: AppDeps, raw: string, kind: "ics" | "caldav" = "ics"): Promise<URL> {
   const allowPrivate = deps.config.integrations.allowPrivateNetworks;
   const normalized = kind === "ics" ? raw.trim().replace(/^webcals?:\/\//i, "https://") : raw.trim();
@@ -348,19 +320,12 @@ export async function addOutsideCalendar(
   return refreshOutsideCalendar(deps, row);
 }
 
-/** How far ahead a read keeps busy times. */
 const OUTSIDE_AHEAD_MS = 90 * DAY;
 
-/** A read that reached the calendar but found events it couldn't keep: the busy times kept miss them. */
 const missed = (error: string) =>
   error === "calendar.outside_incomplete" || error === "calendar.outside_too_complex";
 
-/**
- * Whose outside calendars can't vouch for their time until `to`: one with no complete read since it was added or
- * since a read found events it couldn't keep, or whose last complete read doesn't reach that far; or a Google
- * Calendar whose read stopped before its last page (a full one, the first or after a 410, or an incremental one at
- * the page cap) or whose import doesn't reach `to` yet. Their free time there isn't known.
- */
+/** Users whose outside calendars have incomplete or truncated reads covering `to`. */
 export async function unreadOutside(
   deps: AppDeps,
   workspaceId: string,
@@ -399,11 +364,9 @@ export async function unreadOutside(
   return [...new Set([...ics, ...google].map((r) => r.userId))];
 }
 
-/** Reads the calendar and replaces its busy times. A failure stays in `error` (the screen shows it), without throwing. */
 export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): Promise<OutsideCalendar> {
   const at = deps.now();
-  // Each read stamps the calendar with a later `fetchedAt` than any before it: only the latest one started publishes,
-  // so an older read that ends late doesn't bring back busy times or a completeness a newer one took back.
+  // Stamp monotonic fetchedAt before fetch so slower older reads cannot overwrite newer results.
   const [stamp] = await deps.db
     .update(outsideCalendars)
     .set({
@@ -434,11 +397,9 @@ export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): P
       if (!res.ok) throw new HttpError(502, "calendar.outside_status", `The calendar answered ${res.status}`);
       const text = await readCapped(res.body, MAX_BYTES);
       if (text === null) throw new HttpError(413, "calendar.outside_too_large", "The calendar is too large");
-      // A file cut short would read as "no busy times" and clear the ones kept: it has to end.
       if (!/BEGIN:VCALENDAR/i.test(text) || !/END:VCALENDAR\s*$/i.test(text))
         throw new HttpError(422, "calendar.outside_not_ics", "Not an iCalendar file");
       busy = busyFromIcs(text, range, { timezone: tz, limit: OUTSIDE_BUSY_MAX + 1 });
-      // More than are kept would show the rest as free: the old ones stay and the screen says why.
       if (busy.length > OUTSIDE_BUSY_MAX)
         throw new HttpError(422, "calendar.outside_too_complex", "The calendar has too many busy times");
     }
@@ -479,8 +440,7 @@ export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): P
     }
     await tx
       .update(outsideCalendars)
-      // A complete read vouches for the busy times kept; one that found events it couldn't keep takes that back
-      // until the next complete read, whatever happens in between. Another failure leaves it as it was.
+      // Incomplete reads clear readAt until the next complete sync; other errors preserve it.
       .set({ error, ...(error ? (missed(error) ? { readAt: null } : {}) : { readAt: at }) })
       .where(eq(outsideCalendars.id, row.id));
   });
@@ -488,10 +448,7 @@ export async function refreshOutsideCalendar(deps: AppDeps, row: CalendarRow): P
   return toOutside(deps, fresh ?? row);
 }
 
-/**
- * The tick: reads the oldest calendars again. Each one is taken by compare-and-swap on `fetchedAt`: two instances
- * don't read the same calendar at once.
- */
+/** Claims due calendars via compare-and-swap on `fetchedAt`. */
 export async function refreshDueOutsideCalendars(deps: AppDeps, limit = 5): Promise<number> {
   const cutoff = new Date(deps.now().getTime() - OUTSIDE_REFRESH_MS);
   const due = await deps.db

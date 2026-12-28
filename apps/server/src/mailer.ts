@@ -7,30 +7,20 @@ export interface Mail {
   to: string;
   subject: string;
   text: string;
-  /** Kind of message, so the tests find the right link (verify, reset, invite...). */
   kind: string;
   link?: string;
-  /**
-   * The same key on every attempt of the same message: the provider sends it once, even when an attempt
-   * it accepted timed out here. Never a secret nor personal data (an internal row id is the usual one).
-   */
+  /** Reuse the same key per message across retries (no secrets or PII). */
   idempotencyKey?: string;
 }
 
-/**
- * What happened to a message: accepted, or rejected. A rejection worth retrying is a 429, a 5xx, a network
- * failure, the deadline or the provider still running an attempt with the same idempotency key; any other
- * 4xx is final (the message itself is wrong for the provider).
- */
+/** Retries 429, 5xx, network/timeout, and concurrent idempotent conflicts; other 4xx are final. */
 export type SendResult = { ok: true; alreadyAccepted?: true } | { ok: false; retry: boolean; reason: string };
 
 export interface Mailer {
   send(mail: Mail): Promise<SendResult>;
-  /** Messages sent in this process (only the file adapter keeps them). */
   sent(): readonly Mail[];
 }
 
-/** Development and tests: writes each message as one JSON line in <dir>/outbox.jsonl. */
 function fileMailer(dir: string | null): Mailer {
   const box: Mail[] = [];
   return {
@@ -48,10 +38,7 @@ function fileMailer(dir: string | null): Mailer {
   };
 }
 
-/**
- * Production: Resend's HTTP API. Not verified against Resend itself: there is no Resend credential in
- * development; the tests answer with a double of its HTTP API. `fetch` defaults to the global one at send time.
- */
+/** Resend HTTP API mailer (verified against an HTTP double, not live Resend). */
 export function resendMailer(
   apiKey: string,
   from: string,
@@ -66,8 +53,7 @@ export function resendMailer(
           headers: {
             authorization: `Bearer ${apiKey}`,
             "content-type": "application/json",
-            // Resend keeps a key for 24 hours: a repeated key with the same payload answers the first
-            // response without sending again (https://resend.com/docs/dashboard/emails/idempotency-keys).
+            // Resend retains idempotency keys for 24h.
             ...(mail.idempotencyKey ? { "idempotency-key": mail.idempotencyKey } : {}),
           },
           body: JSON.stringify({ from, to: [mail.to], subject: mail.subject, text: mail.text }),
@@ -84,8 +70,7 @@ export function resendMailer(
         return { ok: true };
       }
       const name = res.status === 409 ? await errorName(res) : null;
-      // 409 `invalid_idempotent_request`: Resend already sent an email with this key, with another payload
-      // (the notification changed between attempts). The first attempt was accepted: this one is done.
+      // 409 invalid_idempotent_request: Resend already sent the first attempt under this key.
       if (name === "invalid_idempotent_request" && mail.idempotencyKey) {
         log.warn("mail.already_accepted", { kind: mail.kind });
         return { ok: true, alreadyAccepted: true };
@@ -99,7 +84,6 @@ export function resendMailer(
   };
 }
 
-/** The error body Resend answers with (`{ name, message }`); anything else has no name. */
 const ResendError = z.object({ name: z.string() });
 
 async function errorName(res: Response): Promise<string | null> {

@@ -1,8 +1,3 @@
-// Calls the workspace pays with no agent behind them: search answers, wiki checks and agent drafts. Each one
-// reserves against the workspace's month budget before it goes out (`workspaceBudgetScope`) and settles at its real
-// cost, so once the month's spend reaches the budget they stop with 402 `workspace.budget`. The test model (no key)
-// costs nothing and skips the ledger.
-
 import { PRICES } from "@vanr/engine/models/prices";
 import { billedUsage, type ModelProvider, type Usage } from "@vanr/engine/models/types";
 import { estimateUsd, type UsageSource } from "@vanr/engine/usage";
@@ -18,19 +13,12 @@ export interface WorkspaceCall {
   userId: string | null;
   source: UsageSource;
   model: string;
-  /** Who answers: its key pays. */
   provider: ModelProvider;
-  /** What the prompt weighs (system and messages), for the reservation's ceiling. */
   promptBytes: number;
   maxTokens: number;
-  /** The test model answers: nothing is reserved or recorded. */
   test: boolean;
 }
 
-/**
- * Runs one model call on the workspace's budget: reserve, call, settle at the real cost (a failed call frees its
- * reservation, unless the provider billed it). Out of budget, it never goes out and this throws `workspaceOutOfBudget`.
- */
 export async function onWorkspaceBudget<T>(
   deps: AppDeps,
   call: WorkspaceCall,

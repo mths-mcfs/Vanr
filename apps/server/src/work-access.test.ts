@@ -1,7 +1,3 @@
-// Exhaustive SQL/JS parity tests for `work-access.ts`, the full "Siriema" cross-surface isolation probe
-// (HTTP issues, calendar dueSlots/sessionSlots/ICS, Drive, search/palette/ask/cloud embeddings, realtime
-// publishIssue, routines, process wait_event, notifications + deferred delivery after revocation) and
-// legacy workspace `board_columns` isolation.
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { Issue, RoutineTarget } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -298,7 +294,6 @@ describe("work-access SQL vs JS parity and RBAC capabilities", () => {
         visibility: "private",
         members: [ana],
       });
-      // Agent is member of chPub and chPriv, NOT of the DM between Ana and Caio.
       await db.insert(channelMemberships).values([
         { channelId: chPub, memberType: "agent", memberId: botId },
         { channelId: chPriv, memberType: "agent", memberId: botId },
@@ -355,9 +350,9 @@ describe("work-access SQL vs JS parity and RBAC capabilities", () => {
 
       const viewers: WorkViewer[] = [
         { workspaceId, userId: owner.user.id, role: "owner" },
-        { workspaceId, userId: owner.user.id }, // omitted role: SQL + JS must still detect owner via DB
+        { workspaceId, userId: owner.user.id },
         { workspaceId, userId: admin.user.id, role: "admin" },
-        { workspaceId, userId: admin.user.id }, // omitted role: SQL + JS must still detect admin via DB
+        { workspaceId, userId: admin.user.id },
         { workspaceId, userId: ana.user.id },
         { workspaceId, userId: caio.user.id },
         { workspaceId, userId: duda.user.id },
@@ -397,8 +392,6 @@ describe("work-access SQL vs JS parity and RBAC capabilities", () => {
         }
       }
 
-      // Specific policy assertions:
-      // 1. Admin without `viewer.role` sees every project in ws, but NOT private channel / DM issues they're not in.
       const adminNoRole: WorkViewer = { workspaceId, userId: admin.user.id };
       expect((await projectAccess(db, adminNoRole, projPriv.project.id))?.canManageProject).toBe(true);
       expect((await projectAccess(db, adminNoRole, projSecNull.project.id))?.canManageProject).toBe(true);
@@ -412,7 +405,6 @@ describe("work-access SQL vs JS parity and RBAC capabilities", () => {
       expect(await seesIssue(db, privProjPrivChan, adminNoRole)).toBe(false);
       expect(await seesIssue(db, privProjDm, adminNoRole)).toBe(false);
 
-      // 2. Sector project respects sectorAccess().member explicitly; null sectorId fails closed to admins + creator.
       expect((await projectAccess(db, viewer(bia), projSec.project.id))?.canView).toBe(false);
       expect((await projectAccess(db, viewer(caio), projSec.project.id))?.canEditTask).toBe(true);
       expect((await projectAccess(db, viewer(caio), projSec.project.id))?.canManageProject).toBe(false);
@@ -420,7 +412,6 @@ describe("work-access SQL vs JS parity and RBAC capabilities", () => {
       expect((await projectAccess(db, viewer(caio), projSecNull.project.id))?.canView).toBe(false);
       expect((await projectAccess(db, viewer(ana), projSecNull.project.id))?.canManageProject).toBe(true);
 
-      // 3. Private project capabilities & 404 vs 403 semantics on requireProjectAccess / requireTaskAccess / HTTP.
       const privIssue = seededIssues.find((i) => i.projectId === projPriv.project.id && i.channelId === null);
       if (!privIssue) throw new Error("missing private project issue");
       const dudaAccess = await requireProjectAccess(db, viewer(duda), projPriv.project.id, "view");
@@ -434,10 +425,8 @@ describe("work-access SQL vs JS parity and RBAC capabilities", () => {
       expect(
         (await requireProjectAccess(db, viewer(ana), projPriv.project.id, "manage")).canManageMembers,
       ).toBe(true);
-      // Invisible project/task ALWAYS returns 404 (never 403), even for write actions.
       await expectHttp(requireProjectAccess(db, viewer(bia), projPriv.project.id, "manage"), 404);
       await expectHttp(requireTaskAccess(db, viewer(bia), privIssue.id, "edit"), 404);
-      // HTTP mutations enforce 403 for viewer and 404 for outsider.
       expect(
         (await call(duda, workspaceId, "PATCH", `/issues/${privIssue.id}`, { title: "Denied" })).status,
       ).toBe(403);
@@ -445,7 +434,6 @@ describe("work-access SQL vs JS parity and RBAC capabilities", () => {
         (await call(bia, workspaceId, "PATCH", `/issues/${privIssue.id}`, { title: "Hidden" })).status,
       ).toBe(404);
 
-      // 4. Audience parity with seesIssue across every workspace member.
       const wsUsers = [owner, admin, ana, caio, duda, bia];
       for (const iss of seededIssues) {
         const aud = await issueAudience(db, iss);
@@ -458,7 +446,6 @@ describe("work-access SQL vs JS parity and RBAC capabilities", () => {
       const privAud = await projectAudienceUserIds(db, workspaceId, projPriv.project);
       expect(privAud).toEqual([admin.user.id, ana.user.id, caio.user.id, duda.user.id, owner.user.id].sort());
 
-      // 5. D4: delegation eligibility, delegated-only sector visibility, and immediate revocation.
       const del = (p: typeof projWs, u: Person) =>
         canDelegateToAgent(db, { workspaceId, projectId: p.project.id, channelId: null }, botId, u.user.id);
       const see = (iss: typeof secDel, u?: Person) =>
@@ -546,11 +533,10 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
         dueDate: "2026-01-18",
       });
 
-      // 1. GET /issues and GET /issues/seq/:seq (including project-column stage resolution!)
       const anaList = await call(ana, workspaceId, "GET", "/issues?q=Siriema");
       expect(anaList.status).toBe(200);
       const foundSiriema = (anaList.body.issues as Issue[]).find((i) => i.id === siriema.id);
-      expect(foundSiriema?.status).toBe("in_progress"); // resolved from project column, not "todo"
+      expect(foundSiriema?.status).toBe("in_progress");
       const biaList = await call(bia, workspaceId, "GET", "/issues?q=Siriema");
       expect(biaList.status).toBe(200);
       expect((biaList.body.issues as Issue[]).some((i) => i.id === siriema.id)).toBe(false);
@@ -558,7 +544,6 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
       expect((await call(bia, workspaceId, "GET", `/issues/seq/${cerrado.number}`)).status).toBe(404);
       expect((await call(ana, workspaceId, "GET", `/issues/seq/${siriema.number}`)).status).toBe(200);
 
-      // 2. calendar-agenda (dueSlots + sessionSlots) and calendar-ics (feedIcs)
       const anaDue = await dueSlots(server.deps, asMember(ana, "member"), "2026-01-01", "2026-01-31");
       const anaDueIds = anaDue.map((d) => d.issueId);
       expect(anaDueIds).toContain(siriema.id);
@@ -611,7 +596,6 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
       );
       expect(biaSessions.map((s) => s.issueId)).not.toContain(siriema.id);
 
-      // Assign Bia on siriema temporarily to verify ICS still hides it once Bia is outside the project.
       await db
         .update(issues)
         .set({ assignee: person(bia) })
@@ -627,7 +611,6 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
       expect(biaIcs).not.toContain("Siriema");
       expect(biaIcs).not.toContain("Cerrado");
 
-      // 3. Drive file with project_id
       const { row: privFile } = await createFile(server.deps, {
         workspaceId,
         title: "Relatorio Siriema",
@@ -646,7 +629,6 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
       expect((await call(bia, workspaceId, "GET", `/files/${privFile.id}`)).status).toBe(404);
       expect((await call(ana, workspaceId, "GET", `/files/${privFile.id}`)).status).toBe(200);
 
-      // 4. Search, palette, /search/ask, reindex cleanup & cloud embedding guard
       await reindex(server.deps, { kind: "issue", id: siriema.id });
       const siriemaChunks = await db
         .select({ id: searchChunks.id })
@@ -654,7 +636,6 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
         .where(and(eq(searchChunks.sourceKind, "issue"), eq(searchChunks.sourceId, siriema.id)));
       expect(siriemaChunks).toEqual([]);
 
-      // Simulate a previously workspace-visible issue that becomes restricted: reindex removes stale chunks.
       const movingProj = await seedProject({
         name: "Mutavel",
         visibility: "workspace",
@@ -673,14 +654,12 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
           h.title.includes("Tucano"),
         ),
       ).toBe(true);
-      // Restrict project visibility WITHOUT reindexing yet: query-time ACL already blocks search, palette & /search/ask!
       await db.update(projects).set({ visibility: "private" }).where(eq(projects.id, movingProj.project.id));
       expect((await call(bia, workspaceId, "GET", "/search?q=tucano99")).body.hits).toEqual([]);
       expect((await call(bia, workspaceId, "GET", "/search/palette?q=tucano99")).body.hits).toEqual([]);
       const biaAsk = await call(bia, workspaceId, "POST", "/search/ask", { q: "tucano99" });
       expect(biaAsk.status).toBe(200);
       expect(biaAsk.body.sources).toEqual([]);
-      // Cloud embedder must never mark or send restricted issue chunks for external embedding.
       let cloudEmbedCalls = 0;
       const cloudEmbedder: Embedder = {
         model: "voyage-4",
@@ -708,7 +687,6 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
         .where(and(eq(searchChunks.sourceKind, "issue"), eq(searchChunks.sourceId, movingIssue.id)));
       expect(cloudRow?.embedState).toBe("none");
       expect(cloudEmbedCalls).toBe(0);
-      // Running reindex removes the stale chunk entirely.
       await reindex(server.deps, { kind: "issue", id: movingIssue.id });
       const afterReindex = await db
         .select({ id: searchChunks.id })
@@ -716,7 +694,6 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
         .where(and(eq(searchChunks.sourceKind, "issue"), eq(searchChunks.sourceId, movingIssue.id)));
       expect(afterReindex).toEqual([]);
 
-      // 5. publishIssue: ZERO toWorkspace for restricted projects; toUser only for authorized audience
       const toWorkspaceSpy = spyOn(server.deps.hub, "toWorkspace");
       const toUserSpy = spyOn(server.deps.hub, "toUser");
       try {
@@ -731,7 +708,6 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
         toUserSpy.mockRestore();
       }
 
-      // 6. Routines (issue.created / issue.updated) and Process wait_event
       const mkRoutine = async (createdBy: Person, event: string, target: RoutineTarget) => {
         const id = newId("rtn");
         await db.insert(routines).values({
@@ -789,7 +765,6 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
       expect(firedRoutines.has(anaChanUpdated)).toBe(false);
       expect(firedRoutines.has(anaDmCreated)).toBe(true);
 
-      // Revalidation on queued execution: if Ana loses access before execution starts, run fails private_context.
       const tempProj = await seedProject({
         name: "Revogavel",
         visibility: "private",
@@ -819,7 +794,6 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
         .where(eq(routineExecutions.id, queuedReg.run.id));
       expect(revalidated).toEqual({ status: "failed", reason: "private_context" });
 
-      // Process wait_event: private project wakes nobody; sector project wakes ONLY its own sector!
       const wokeIds: string[] = [];
       const fakeMotor = {
         async wake(runId: string) {
@@ -834,7 +808,6 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
       await waitSub.handle(issueUpdatedEvent(cerrado.id, { changes: ["title"] }));
       expect(wokeIds).toEqual([runA]);
 
-      // 7. Notifications and deferred delivery vanish immediately after revoking project_members!
       await db
         .insert(projectMembers)
         .values({ workspaceId, projectId: privProj.project.id, userId: bia.user.id, role: "viewer" });
@@ -860,7 +833,6 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
       const countsBefore = await countsFor(db, workspaceId, bia.user.id, now);
       expect(countsBefore.unread).toBeGreaterThanOrEqual(1);
 
-      // Schedule a deferred email delivery for Bia's notification, then revoke Bia before drainDeliveries runs.
       const [ntf] = await db
         .select({ id: notifications.id })
         .from(notifications)
@@ -915,7 +887,6 @@ describe("Siriema scenario: zero leakage across every legacy reader and emitter"
         mailSpy.mockRestore();
       }
 
-      // Clean up active routines created in this test so later tests don't see them.
       await db.update(routines).set({ active: false }).where(eq(routines.workspaceId, workspaceId));
     },
     SERVER_TEST_MS,
@@ -945,18 +916,15 @@ describe("legacy board_columns isolation", () => {
         createdBy: freshOwner,
       });
 
-      // Even with 3 project columns already present, columnsOf seeds and returns the 5 workspace defaults.
       const wsCols = await columnsOf(db, ws);
       expect(wsCols).toHaveLength(STAGES.length);
       expect(wsCols.map((c) => c.stage)).toEqual([...STAGES]);
       expect(wsCols.every((c) => c.projectId === null)).toBe(true);
 
-      // GET /issue-columns returns only workspace columns.
       const listed = await call(freshOwner, ws, "GET", "/issue-columns");
       expect(listed.status).toBe(200);
       expect((listed.body.columns as { id: string }[]).map((c) => c.id)).toEqual(wsCols.map((c) => c.id));
 
-      // PATCH /issue-columns/:projectColId returns 404 and does not rename the project column.
       const patchRes = await call(freshOwner, ws, "PATCH", `/issue-columns/${projColId}`, {
         name: "Hacked",
       });
@@ -964,7 +932,6 @@ describe("legacy board_columns isolation", () => {
       const [stillProjCol] = await db.select().from(boardColumns).where(eq(boardColumns.id, projColId));
       expect(stillProjCol?.name).toBe("Doing");
 
-      // DELETE /issue-columns/:projectColId returns 404 and keeps the column and its issue intact.
       const firstWsCol = wsCols[0];
       if (!firstWsCol) throw new Error("missing workspace column");
       const delProjRes = await call(
@@ -977,7 +944,6 @@ describe("legacy board_columns isolation", () => {
       const [stillIssue] = await db.select().from(issues).where(eq(issues.id, projIssue.id));
       expect(stillIssue?.columnId).toBe(projColId);
 
-      // DELETE a second workspace column with moveTo pointing at a project column returns 400.
       const added = await call(freshOwner, ws, "POST", "/issue-columns", { name: "Extra", stage: "todo" });
       expect(added.status).toBe(200);
       const extraCol = (added.body.columns as { id: string; name: string }[]).find((c) => c.name === "Extra");
@@ -990,7 +956,6 @@ describe("legacy board_columns isolation", () => {
       );
       expect(badMoveRes.status).toBe(400);
 
-      // publishColumns filters out any project columns defensively.
       const wsSpy = spyOn(server.deps.hub, "toWorkspace");
       try {
         publishColumns(server.deps, ws, [...wsCols, proj.inProgress]);

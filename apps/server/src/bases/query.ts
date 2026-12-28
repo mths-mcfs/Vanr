@@ -1,7 +1,4 @@
-// The rows query: filter, order and grouping become SQL over `props` and `computed`, with the same meaning
-// as the `rowMatches` oracle of packages/engine/src/bases/view.ts (the tests compare both by fuzzing).
-// Nothing from the user goes into the SQL text: a property id, a value and an option go as parameters, and
-// the id only goes in after it was checked against the schema.
+// Mirrors `rowMatches` oracle in SQL; values are parameterized and identifiers schema-validated.
 import type { ActorRef, BaseAggregateResult } from "@vanr/contract";
 import { NOT_FINITE } from "@vanr/engine/bases/rollup";
 import { type ChartAgg, type SummaryFn, summaryFns } from "@vanr/engine/bases/summary";
@@ -38,7 +35,6 @@ const MAX_GROUPED_ROWS = 2_000;
 const bad = (code: string, message: string, params?: Record<string, unknown>) =>
   new HttpError(400, code, message, params);
 
-/** The cell's JSON value. A formula with an error counts as empty (as in the oracle). */
 function jcell(def: PropDef): SQL {
   switch (def.type) {
     case "formula":
@@ -58,23 +54,18 @@ const numOf = (c: SQL) => sql`(case when jsonb_typeof(${c}) = 'number' then (${c
 const emptyOf = (c: SQL) =>
   sql`(${c} is null or ${c} = 'null'::jsonb or ${c} = '""'::jsonb or ${c} = '[]'::jsonb)`;
 
-// A date's text is a day (`2026-10-22`) or an instant with a time and maybe an offset. Days compare as calendar
-// days; times compare as instants, never as text (`2026-11-01T00:30+02:00` is before `2026-10-31T23:30Z`). A
-// day next to a time counts as the start of that day in UTC, as `parseIso` reads it in the oracle. An invalid
-// time (`T25:00`) has no instant and no day, as in the oracle; validation keeps it out of the props anyway.
+// Days compare as calendar days; times as instants (bare = UTC). Invalid times yield null.
 const DAY_RE = "^\\d{4}-\\d{2}-\\d{2}$";
 const TIME_RE =
   "^\\d{4}-\\d{2}-\\d{2}T([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d(\\.\\d+)?)?(Z|[+-]([01]\\d|2[0-3]):[0-5]\\d)?$";
 
 const ZONE_RE = "(Z|[+-]\\d{2}:\\d{2})$";
 
-/** The instant of a date's text (`timestamptz`), or null. Without an offset a time is UTC, as in `parseIso`. */
 function instantOf(text: SQL): SQL {
   return sql`(case when ${text} ~ ${DAY_RE} then (${text} || 'T00:00:00Z')::timestamptz
     when ${text} ~ ${TIME_RE} then (case when ${text} ~ ${ZONE_RE} then ${text} else ${text} || 'Z' end)::timestamptz end)`;
 }
 
-/** The calendar day of a date's text: the day as written, or the UTC day of a time's instant. */
 function dayOfText(text: SQL): SQL {
   return sql`(case when strpos(${text}, 'T') = 0 then left(${text}, 10) else to_char(${instantOf(text)} at time zone 'UTC', 'YYYY-MM-DD') end)`;
 }
@@ -85,7 +76,6 @@ function dayOf(def: PropDef): SQL {
   return dayOfText(sql`(${jcell(def)} ->> 'start')`);
 }
 
-/** End day of the span (the date's `end`); without an end, null, and the `greatest` keeps the start. */
 function endDayOf(def: PropDef): SQL {
   if (def.type === "created_time" || def.type === "edited_time") return sql`null::text`;
   return sql`nullif(${dayOfText(sql`(${jcell(def)} ->> 'end')`)}, '')`;
@@ -97,7 +87,6 @@ function isEmptySql(def: PropDef): SQL {
 }
 
 const like = (s: string) => foldCase(s).replace(/[\\%_]/g, (c) => `\\${c}`);
-/** Text folded as in the oracle (`foldCase`), for a LIKE that ignores case. */
 const folded = (t: SQL) => sql`translate(${t}, ${FOLD_UPPER}::text, ${FOLD_LOWER}::text)`;
 const list = (xs: readonly string[]) =>
   sql.join(
@@ -105,10 +94,8 @@ const list = (xs: readonly string[]) =>
     sql`, `,
   );
 
-/** Strict decimal accepted by `::numeric`, as the oracle's `listElementMatches` requires. */
 const LIST_NUMBER_RE = "^-?[0-9]+(\\.[0-9]+)?$";
 
-/** One list element against the filter's value, with the same meaning as the view oracle. */
 function listItemMatches(item: SQL, want: unknown): SQL {
   if (typeof want === "number") {
     const n = sql`${String(want)}::numeric`;
@@ -276,7 +263,6 @@ function condition(c: FilterCondition, defs: readonly PropDef[], ctx: QueryCtx):
   return sql`false`;
 }
 
-/** Filter → SQL condition (already checked against the schema). An empty group doesn't restrict. */
 function filterSql(filter: Filter, defs: readonly PropDef[], ctx: QueryCtx): SQL {
   if ("and" in filter) {
     if (!filter.and.length) return sql`true`;
@@ -302,7 +288,6 @@ export function validateFilter(filter: Filter | null | undefined, defs: readonly
   if (problems.length) throw bad("base.bad_filter", "Invalid filter", { problems });
 }
 
-/** The property's order expression (empty always last, in both directions). */
 function sortExprs(def: PropDef): SQL[] {
   const cell = jcell(def);
   switch (def.type) {
@@ -333,7 +318,6 @@ function sortExprs(def: PropDef): SQL[] {
         sql`(case when jsonb_typeof(${cell}) = 'array' then ${cell} -> 0 ->> 'id' else ${cell} ->> 'id' end)`,
       ];
     case "date":
-      // by the instant, not the text: two offsets don't sort by how they were written
       return [instantOf(sql`(${cell} ->> 'start')`), sql`${cell} ->> 'start'`];
     case "checkbox":
       return [sql`coalesce(${cell} = 'true'::jsonb, false)`];
@@ -362,7 +346,6 @@ function orderSql(sorts: readonly Sort[] | undefined, defs: readonly PropDef[]):
   return out;
 }
 
-/** Types a view can group by (multi-select, file and list are out: a row would fall into several groups). */
 export function groupable(def: PropDef): boolean {
   const kind = filterKind(def);
   return kind !== "multi" && kind !== "file" && kind !== "list";
@@ -402,11 +385,7 @@ function groupOrder(def: PropDef, key: SQL): SQL[] {
   return [sql`${key} asc nulls first`];
 }
 
-/**
- * The narrowing of the rows (the query, the summary and the chart). `within` is the calendar's and the
- * timeline's window: it is ANDed to the filter but checked on its own, so adding the window to a saved filter
- * of 3 levels doesn't pass the depth cap of either.
- */
+/** `within` window is ANDed and depth-checked separately from saved filters. */
 interface Narrowing {
   filter?: Filter | null;
   within?: Filter | null;
@@ -427,7 +406,6 @@ export interface RowPage {
   groups?: { key: string | null; count: number }[];
 }
 
-/** The table's rows that pass the filter, the window and the title search. */
 function rowsWhere(table: TableRow, q: Narrowing, ctx: QueryCtx): SQL {
   validateFilter(q.filter, table.defs);
   validateFilter(q.within, table.defs);
@@ -451,7 +429,7 @@ export async function queryRows(db: Db | Tx, table: TableRow, q: RowQuery, ctx: 
     if (!def || !groupable(def))
       throw bad("base.bad_group", "Can't group by this property", { prop: q.groupBy.prop });
     const key = groupKey(def);
-    // GROUP BY 1: the repeated expression would have parameters with other numbers and Postgres wouldn't match them
+    // GROUP BY 1 avoids mismatched parameter numbers across repeated SQL expressions.
     const grouped = db
       .select({ key: sql<string | null>`${key}`.as("k"), n: sql<number>`count(*)::int`.as("n") })
       .from(R)
@@ -527,7 +505,6 @@ function throwIfAborted(signal?: AbortSignal): void {
   throw err;
 }
 
-/** Yields to the macrotask queue so deadline/abort timers can fire between filtering/sorting batches. */
 function yieldMacrotask(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
@@ -545,7 +522,6 @@ function toRowView(row: InMemoryRow): RowView {
 
 type SortKey = string | number | boolean | null;
 
-/** In-memory equivalent of `sortExprs`, matching SQL's type handling and `nulls last` ordering. */
 function sortKeyOf(def: PropDef, row: InMemoryRow, view: RowView): SortKey[] {
   const cell = cellOf(def, view);
   switch (def.type) {
@@ -609,7 +585,7 @@ function sortKeyOf(def: PropDef, row: InMemoryRow, view: RowView): SortKey[] {
 }
 
 function compareSortKeys(a: SortKey, b: SortKey, dir: "asc" | "desc"): number {
-  // Nulls ALWAYS sort last in both asc and desc, matching SQL `NULLS LAST`.
+  // Nulls always sort last in both asc and desc, matching SQL NULLS LAST.
   if (a === null && b === null) return 0;
   if (a === null) return 1;
   if (b === null) return -1;
@@ -624,11 +600,6 @@ function compareSortKeys(a: SortKey, b: SortKey, dir: "asc" | "desc"): number {
   return dir === "desc" ? -cmp : cmp;
 }
 
-/**
- * In-memory query over already-computed rows (used by `code_run` pure reads when volatile or stale
- * formulas are recomputed in memory without mutating persisted `db_tables`/`db_rows`).
- * Applies the exact same filter oracle (`rowMatches`), sort semantics, total count, and cursor pagination.
- */
 export async function queryRowsInMemory<R extends InMemoryRow>(
   table: TableRow,
   rows: readonly R[],
@@ -711,7 +682,6 @@ export async function queryRowsInMemory<R extends InMemoryRow>(
   };
 }
 
-/** Rows in the order of the ids asked for. */
 async function rowsById(db: Db | Tx, tableId: string, ids: string[]): Promise<RowRow[]> {
   if (!ids.length) return [];
   const rows = await db
@@ -722,28 +692,19 @@ async function rowsById(db: Db | Tx, tableId: string, ids: string[]): Promise<Ro
   return ids.map((id) => byId.get(id)).filter((r): r is RowRow => Boolean(r));
 }
 
-// ---------- the footer's summary and the chart ----------
-
 const ARRAY_KINDS: ReadonlySet<string> = new Set(["multi", "person", "file", "list"]);
 const ISO_TIME = `'YYYY-MM-DD"T"HH24:MI:SS'`;
 const ISO_DAY = `'YYYY-MM-DD'`;
 const timeCol = (def: PropDef) => (def.type === "created_time" ? R.createdAt : R.editedAt);
 const isTime = (def: PropDef) => def.type === "created_time" || def.type === "edited_time";
-/** Who created and who edited: one actor object per row, not a list. */
 const isActor = (def: PropDef) => def.type === "creator" || def.type === "editor";
-/** A cell that holds a list (tags, people, files, a relation): its unique count counts the items. */
 const isList = (def: PropDef) => ARRAY_KINDS.has(filterKind(def)) && !isActor(def);
 
-/**
- * An instant back as the date text the oracle writes (`isoOf`): the day alone, or the time in UTC with the
- * milliseconds only when there are any.
- */
 const isoText = (at: SQL, time: SQL) => {
   const utc = sql`(${at} at time zone 'UTC')`;
   return sql`(case when ${time} then to_char(${utc}, ${sql.raw(ISO_TIME)}) || (case when to_char(${utc}, 'MS') = '000' then '' else '.' || to_char(${utc}, 'MS') end) || 'Z' else to_char(${utc}, ${sql.raw(ISO_DAY)}) end)`;
 };
 
-/** The start and end instants of the cell's date, and whether it has a time (the start's, as in the oracle). */
 function dateParts(def: PropDef): { start: SQL; end: SQL; time: SQL } {
   if (isTime(def)) return { start: sql`${timeCol(def)}`, end: sql`${timeCol(def)}`, time: sql`true` };
   const c = jcell(def);
@@ -756,7 +717,6 @@ const itemPresent = (c: SQL) => sql`${c} not in ('null'::jsonb, '""'::jsonb, '[]
 const dateKey = (c: SQL) =>
   sql`jsonb_build_array(extract(epoch from ${instantOf(sql`${c} ->> 'start'`)}), extract(epoch from ${instantOf(sql`${c} ->> 'end'`)}))`;
 
-/** The SQL of one summary over the rows of the `where` (a column of the select). Sums stay `numeric`. */
 function summarySql(def: PropDef, fn: SummaryFn): SQL {
   const c = jcell(def);
   const empty = isEmptySql(def);
@@ -774,10 +734,8 @@ function summarySql(def: PropDef, fn: SummaryFn): SQL {
       if (isTime(def)) return sql`count(distinct ${timeCol(def)})::float8`;
       if (filterKind(def) === "date")
         return sql`count(distinct ${dateKey(c)}) filter (where not ${empty})::float8`;
-      // a person or an agent by its identity, not by the object's text
       if (isActor(def))
         return sql`count(distinct (${c} ->> 'type') || ':' || (${c} ->> 'id')) filter (where not ${empty})::float8`;
-      // a list counts its items, in a statement of its own (uniqueItems)
       if (isList(def)) return sql`null::float8`;
       return sql`count(distinct ${c}) filter (where not ${empty})::float8`;
     case "count_empty":
@@ -788,14 +746,13 @@ function summarySql(def: PropDef, fn: SummaryFn): SQL {
       return ratio(sql`count(*) filter (where ${empty})`);
     case "percent_not_empty":
       return ratio(sql`count(*) filter (where not ${empty})`);
-    // exact in `numeric`: a float8 cast would fail on 1e308 + 1e308; the caller turns what doesn't fit a
-    // number into `not_finite`
+    // Exact `numeric` avoids float8 overflow on 1e308+1e308; caller maps overflow to `not_finite`.
     case "sum":
       return sql`coalesce(sum(${n}), 0)`;
     case "average":
       return sql`avg(${n})`;
     case "median":
-      // the two middle values, half each (percentile_cont goes through float8 and overflows)
+      // Averages asc/desc percentile_disc(0.5) to avoid percentile_cont float8 overflow.
       return sql`((percentile_disc(0.5) within group (order by ${n})) + (percentile_disc(0.5) within group (order by ${n} desc))) / 2`;
     case "min":
       return sql`min(${n})`;
@@ -827,17 +784,14 @@ function summarySql(def: PropDef, fn: SummaryFn): SQL {
   }
 }
 
-/** A number the database answered (`numeric` comes as text): one that doesn't fit is `not_finite`. */
 function numberOut(v: number | string | null | undefined): number | null | typeof NOT_FINITE {
   if (v === null || v === undefined) return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : NOT_FINITE;
 }
 
-/** Summaries per request: one per column, and a view has at most the schema's columns. */
 export const MAX_SUMMARIES = 50;
 
-/** One summary as the database answers it: a number (float8 may come as text), a date's text or a span. */
 const summaryCell = z.union([
   z.number(),
   z.string(),
@@ -845,18 +799,12 @@ const summaryCell = z.union([
   z.null(),
 ]);
 
-/** The first row of a raw statement, on PGlite and on postgres.js alike. */
 function firstRow(result: unknown): unknown {
   if (Array.isArray(result)) return result[0];
   const rows = z.object({ rows: z.array(z.unknown()) }).safeParse(result);
   return rows.success ? rows.data.rows[0] : undefined;
 }
 
-/**
- * The footer's summary: one function per column, over the rows the filter keeps (not only the page the screen
- * shows). A column or a function that doesn't fit the type is a 400. A date comes back as `{ start }` (with
- * `end`, for the span), like a formula's value.
- */
 export async function summarizeRows(
   db: Db,
   table: TableRow,
@@ -891,7 +839,6 @@ export async function summarizeRows(
   return out;
 }
 
-/** The distinct items of a list column over the rows of the `where`. */
 async function uniqueItems(db: Db, def: PropDef, where: SQL): Promise<number> {
   const c = jcell(def);
   const row = z
@@ -906,11 +853,6 @@ async function uniqueItems(db: Db, def: PropDef, where: SQL): Promise<number> {
   return Number(row.n);
 }
 
-/**
- * The chart: the filter's rows grouped by the column `x` (the same key as the grid's grouping), with the
- * count or the sum, average, minimum or maximum of the number column `y`. Without `x`, one value. Up to 100
- * groups, in the grouping's order.
- */
 export async function aggregateRows(
   db: Db,
   table: TableRow,
@@ -925,7 +867,7 @@ export async function aggregateRows(
     if (!y || filterKind(y) !== "number")
       throw bad("base.bad_chart", "Pick a number property to add up", { prop: q.y ?? null });
     const n = numOf(jcell(y));
-    // `numeric`, as in the summary: what doesn't fit a number comes back as `not_finite`, never a 500
+    // Exact `numeric` maps overflow to `not_finite` instead of 500.
     value = {
       sum: sql`coalesce(sum(${n}), 0)`,
       avg: sql`avg(${n})`,
@@ -959,5 +901,4 @@ export async function aggregateRows(
   return { groups: rows.map((r) => ({ key: r.key, value: numberOut(r.v) })), total };
 }
 
-/** Groups a chart returns. */
 export const MAX_CHART_GROUPS = 100;

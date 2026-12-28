@@ -1,7 +1,3 @@
-// Processes over HTTP: CRUD, versions, the kill switch, archive and delete, runs (launch, list, read, cancel,
-// resume), the dry-run simulator and the natural-language drafter. Who may do what lives in processes/service.ts:
-// readers are the sector's members and workspace admins, the sector's leads and admins change and launch. A process
-// the caller may not see answers 404, like one that doesn't exist.
 import type { ProcessLaunchResult } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
@@ -51,9 +47,7 @@ const PROCESS = `${WORKSPACE}/processes/:processId`;
 const RUN = `${PROCESS}/runs/:runId`;
 
 export interface ProcessRoutePorts {
-  /** The motor that launches and controls runs; null until the server binds one (launches answer 503). */
   motor: () => ProcessMotor | null;
-  /** The model behind the drafter; without one the deterministic reader drafts. */
   completer?: BuilderCompleter | null;
 }
 
@@ -70,7 +64,6 @@ const versionParam = (c: Ctx) => {
   return n;
 };
 
-/** A launch's refusal as HTTP: a missing process is 404, anything else 409 with its reason. */
 function launchError(result: Extract<ProcessLaunchResult, { ok: false }>): HttpError {
   if (result.reason === "not_found") return notFound("Process not found");
   const text: Record<typeof result.reason, string> = {
@@ -85,7 +78,6 @@ function launchError(result: Extract<ProcessLaunchResult, { ok: false }>): HttpE
 type Row = { id: string; workspaceId: string; sectorId: string };
 type RunRef = { id: string; workspaceId: string; processId: string; sectorId: string; status: string };
 
-/** Tells the sector's members and workspace admins the process changed, without failing a committed write. */
 async function changed<R extends Row>(c: Ctx, row: R): Promise<R> {
   try {
     await processChanged(c.get("deps"), row.workspaceId, { processId: row.id, sectorId: row.sectorId });
@@ -140,7 +132,6 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
     return c.json({ process: toProcess(await changed(c, row), true), issues }, 201);
   });
 
-  // The drafter writes nothing: the person reviews the spec and creates the process with it.
   app.post(`${WORKSPACE}/processes/draft`, async (c) => {
     const me = requireMember(c);
     const body = await readJson(
@@ -194,7 +185,6 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
     return c.json({ process: toProcess(await changed(c, row), true), issues });
   });
 
-  // Only a process that never ran deletes (409 `process.has_history`): archive keeps it.
   app.delete(PROCESS, async (c) => {
     const a = await access(c);
     await deleteProcess(c.get("deps").db, a);
@@ -258,8 +248,7 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
     const a = await access(c);
     const { db, now } = c.get("deps");
     const row = await resumeProcess(db, a, now());
-    // Runs the pause stopped look again now instead of at their next check; a wake that fails only logs (the
-    // resume committed), and the run looks again at its next check.
+    // Post-commit wake failures only log; the next check picks up resumed runs.
     await ports.motor()?.resumePaused(a.workspaceId, a.process.id);
     return c.json({ process: toProcess(await changed(c, row), true) });
   });
@@ -270,7 +259,6 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
     return c.json({ process: toProcess(await changed(c, await archiveProcess(db, a, now())), true) });
   });
 
-  // A dry run of the draft or of a version: nothing is written, called or sent.
   app.post(`${PROCESS}/simulate`, async (c) => {
     const a = await access(c);
     const body = await readJson(
@@ -307,8 +295,7 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
       processId: a.process.id,
       input: boundedInput(body.input),
       mode,
-      // The client's key lives in its own namespace: it can't collide with a routine's, the coordinator's or the
-      // other mode's.
+      // Namespace client dedupe keys by mode to avoid colliding with routines or coordinator runs.
       dedupeKey: body.dedupeKey ? `http:${mode}:${body.dedupeKey}` : null,
       trigger: "manual",
       startedBy: { type: "person", id: me.userId },
@@ -369,11 +356,7 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
   });
 }
 
-/**
- * What the drafter may use from the sector: its Bases, the official policy pages of the sector and of the workspace
- * the caller can read (a restricted page's title never reaches the model), and its granted connections. A sector runs
- * on itself: no agent is offered.
- */
+/** Builds drafter context from sector Bases, readable official policies, and granted connections (no agents). */
 export async function builderContext(db: Db, me: WorkspaceMember, sectorId: string): Promise<BuilderContext> {
   const { dbDatabases, knowledgePages, sectorGrants, connections } = schema;
   const [bases, pages, grants] = await Promise.all([
@@ -424,7 +407,6 @@ export async function builderContext(db: Db, me: WorkspaceMember, sectorId: stri
   };
 }
 
-/** The runners the sector holds a live `use`/`write` grant of, each with its live `runner_folder` grants there. */
 async function sectorRunners(db: Db, workspaceId: string, sectorId: string) {
   const { sectorGrants, runners } = schema;
   const grants = await db

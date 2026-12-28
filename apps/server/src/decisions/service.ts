@@ -1,16 +1,4 @@
-// The decision queue: every item that waits for a person, whatever produced it, read and resolved in one place.
-//
-// Who sees and who resolves:
-// - `action_approval`: the approval decides, as on its own card (control.ts): the agent's owner, or whoever has
-//   `manage_agents` once the owner left; for the Principal Agent, only the person who asked. Others see it only when
-//   they read its channel; one with no channel but a sector, only the sector's members and leads and admins.
-// - An item of a sector: its members see it; its leads and workspace admins (`configure`) resolve it.
-// - An item with no sector: every member sees it; workspace admins resolve it.
-//
-// Resolving is one transaction under the item's row lock: the wiki page and the precedent the person chose to
-// write, the item's new status and, for an item of a process run, the `process.decision_resolved` wake intent
-// in `domain_events`. The run is woken from that row by the event relay, so a crash after the commit loses
-// nothing. Whatever must wait for the commit (search index, live editors) runs after it.
+// Unified decision queue; resolution writes wiki, precedent, status, and wake intent in one tx under row lock.
 import {
   type ActorRef,
   can,
@@ -58,23 +46,15 @@ const {
 
 export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-/** The writers a resolution composes in its transaction; the server binds the wiki's and memory's. */
 export interface DecisionPorts {
   wiki: WikiTxWriterPort<Tx>;
   memory: MemoryTxWriterPort<Tx>;
 }
 
-/** The wake intent of a process run waiting on an item. */
 export const DECISION_RESOLVED = "process.decision_resolved";
 
 const alreadyResolved = () => conflict("decision.already_resolved", "Already decided");
 
-// ---- queueing ----
-
-/**
- * Queues an item in the caller's transaction. A producer that retries while its item is open (same
- * `dedupeKey`, or the same approval) gets the open item back with `queued: false`.
- */
 export async function enqueueDecision(
   tx: Db | Tx,
   input: DecisionInput,
@@ -113,14 +93,10 @@ export async function enqueueDecision(
       ),
     )
     .limit(1);
-  // The open item was resolved between the insert and this read: the producer retries and queues a new one.
   if (!open) throw conflict("decision.changed", "The item changed while it was queued; try again");
   return { row: open, queued: false };
 }
 
-// ---- who sees, who resolves ----
-
-/** The viewer's sector roles in the workspace. */
 async function sectorRoles(db: Db, me: WorkspaceMember): Promise<Map<string, SectorMemberRole>> {
   const rows = await db
     .select({ sectorId: sectorMembers.sectorId, role: sectorMembers.role })
@@ -129,13 +105,11 @@ async function sectorRoles(db: Db, me: WorkspaceMember): Promise<Map<string, Sec
   return new Map(rows.map((r) => [r.sectorId, r.role]));
 }
 
-/** Whether the viewer may read the sector's items and coverage. */
 export async function seesSector(db: Db, me: WorkspaceMember, sectorId: string): Promise<boolean> {
   if (can(me.role, "configure")) return true;
   return (await sectorRoles(db, me)).has(sectorId);
 }
 
-/** Another sector's objection is no lead's to overrule: only an admin settles a debate that names one. */
 const namesOtherSector = (row: DecisionRow) =>
   row.kind === "cross_sector_debate" &&
   Array.isArray(row.payload.sectors) &&
@@ -145,48 +119,35 @@ const mayResolve = (me: WorkspaceMember, roles: Map<string, SectorMemberRole>, r
   can(me.role, "configure") ||
   (row.sectorId !== null && roles.get(row.sectorId) === "lead" && !namesOtherSector(row));
 
-/** A process step's gap or objection: the step goes on only on `approve`, so a person answers that or `reject`. */
 const stepCheck = (row: DecisionRow) =>
   row.subjectKind === "process_step" && (row.kind === "knowledge_gap" || row.kind === "cross_sector_debate");
 
 type Listed = { row: DecisionRow; approval: ApprovalRow | null; seesWork: boolean };
 
-/**
- * The items the viewer sees, as one SQL condition, so a limit counts only those. An approval's item: its
- * owner, whoever decides for it, or a reader of its channel. Any other item: the sector's members (admins:
- * every sector), only readers of its wiki page (and the Base's host pages, when named) and only readers of the
- * channel it came from when it names one.
- */
+/** SQL visibility predicate applied before LIMIT; intersects page, host-page, and channel access. */
 function visibleSql(me: WorkspaceMember): SQL {
   const admin = can(me.role, "configure");
   const mySectors = sql`(select ${sectorMembers.sectorId} from ${sectorMembers} where ${sectorMembers.workspaceId} = ${me.workspaceId} and ${sectorMembers.userId} = ${me.userId})`;
   const inSector = admin
     ? sql`true`
     : sql`(${decisionItems.sectorId} is null or ${decisionItems.sectorId} in ${mySectors})`;
-  // A page in the trash has no readers: its items leave the queue with it.
   const readsPage = sql`(${decisionItems.subjectKind} is distinct from 'page' or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.subjectId} and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${knowledgePages.deletedAt} is null and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
-  // A challenged premise on a Base hosted inside another wiki page requires read access to that host page too.
   const readsHostPage = sql`(${decisionItems.payload}->>'hostPageId' is null or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.payload}->>'hostPageId' and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${knowledgePages.deletedAt} is null and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
-  // A premise read through a linked view requires read access to the source Base's host page as well.
   const readsSourceHostPage = sql`(${decisionItems.payload}->>'sourceHostPageId' is null or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.payload}->>'sourceHostPageId' and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${knowledgePages.deletedAt} is null and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
-  // canDecideFor: the Principal Agent's requester; any other agent's owner, or whoever has manage_agents once the owner
-  // left the workspace.
+  // Principal Agent uses requester; other agents use owner, or manage_agents once owner left.
   const ownerLeft = can(me.role, "manage_agents")
     ? sql`or not exists (select 1 from ${members} where ${members.workspaceId} = ${me.workspaceId} and ${members.userId} = ${agents.ownerUserId})`
     : sql``;
   const decides = sql`(case when ${agents.isPrimary} then ${approvals.requesterUserId} is not distinct from ${me.userId} else (${agents.ownerUserId} = ${me.userId} ${ownerLeft}) end)`;
-  // Asked outside any conversation: a sector's approval is its members' and leads' (and admins'), never the whole
-  // workspace's.
+  // Sector approvals with no channel stay restricted to sector members, leads, and admins.
   const noChannel = admin
     ? sql`${approvals.channelId} is null`
     : sql`(${approvals.channelId} is null and (${approvals.sectorId} is null or ${approvals.sectorId} in ${mySectors}))`;
   const readsApproval = sql`(${decides} or ${noChannel} or ${approvals.channelId} in ${readableChannelsSql(me)})`;
-  // An item raised from a channel (a Business CI gap) quotes it: only the channel's readers see it.
   const readsChannel = sql`(${decisionItems.payload}->>'channelId' is null or ${decisionItems.payload}->>'channelId' in ${readableChannelsSql(me)})`;
   return sql`(case when ${decisionItems.kind} = 'action_approval' then coalesce(${readsApproval}, false) else (${inSector} and ${readsPage} and ${readsHostPage} and ${readsSourceHostPage} and ${readsChannel}) end)`;
 }
 
-/** Whether an approval's reader also sees its sector and process run: its decider, the sector, or an admin. */
 function seesWorkSql(me: WorkspaceMember): SQL {
   if (can(me.role, "configure")) return sql<boolean>`true`;
   const decider = sql`(case when ${agents.isPrimary} then ${approvals.requesterUserId} is not distinct from ${me.userId} else ${agents.ownerUserId} = ${me.userId} end)`;
@@ -203,7 +164,6 @@ const listed = (db: Db, me: WorkspaceMember) =>
     )
     .leftJoin(agents, eq(agents.id, approvals.agentId));
 
-/** A promotion conflict's pages the viewer does not read, or that are in the trash, drop out of the item. */
 async function withoutUnreadPages(db: Db, me: WorkspaceMember, items: Listed[]): Promise<DecisionItem[]> {
   const conflictsOf = (l: Listed) =>
     l.row.kind === "wiki_promote_conflict" && Array.isArray(l.row.payload.conflicts)
@@ -235,19 +195,13 @@ async function withoutUnreadPages(db: Db, me: WorkspaceMember, items: Listed[]):
   });
 }
 
-// ---- reading ----
-
-/** An approval item's status lives on its approval: the list filters on whichever applies. */
 const effectiveStatus = sql`(case when ${decisionItems.kind} = 'action_approval' then ${approvals.status} else ${decisionItems.status} end)`;
-/** The list's order and cursor, in milliseconds: the cursor carries a JS date, the column microseconds. */
 const createdMs = sql`date_trunc('milliseconds', ${decisionItems.createdAt})`;
 
 export interface DecisionFilter {
-  /** `open`: still waiting for a person; `closed`: everything else. */
   status?: "closed" | "open";
   sectorId?: string;
   kind?: DecisionKind;
-  /** The `nextCursor` of the page before. */
   cursor?: string;
   limit?: number;
 }
@@ -274,7 +228,6 @@ export async function listDecisions(
       and(
         eq(decisionItems.workspaceId, me.workspaceId),
         visibleSql(me),
-        // An approval's sector filters only for those who see it (D3).
         filter.sectorId ? and(eq(decisionItems.sectorId, filter.sectorId), seesWorkSql(me)) : undefined,
         filter.kind ? eq(decisionItems.kind, filter.kind) : undefined,
         filter.status === "open" ? sql`${effectiveStatus} = 'pending'` : undefined,
@@ -292,11 +245,7 @@ export async function listDecisions(
   };
 }
 
-/**
- * Counts open decisions visible to `me` per sector in one grouped query, matching `listDecisions` with
- * `{ status: "open", sectorId }`: approval items follow their approval's status and visibility, and require
- * `seesWorkSql(me)` to be attributed to the sector.
- */
+/** Counts visible open decisions per sector matching `listDecisions` (`seesWorkSql` required for approvals). */
 export async function countOpenDecisionsBySector(
   db: Db,
   me: WorkspaceMember,
@@ -332,7 +281,6 @@ export async function countOpenDecisionsBySector(
   return counts;
 }
 
-/** The item as the viewer may see it; 404 for another workspace's or one they may not see. */
 async function itemFor(db: Db, me: WorkspaceMember, id: string): Promise<Listed> {
   const [found] = await listed(db, me).where(
     and(eq(decisionItems.id, id), eq(decisionItems.workspaceId, me.workspaceId), visibleSql(me)),
@@ -347,12 +295,6 @@ export async function getDecision(db: Db, me: WorkspaceMember, id: string): Prom
   return item;
 }
 
-// ---- the wake intent ----
-
-/**
- * Records `process.decision_resolved` for an item of a process run, in the transaction that closed it. One
- * event per item (its dedupe key), so a retried close records it once.
- */
 async function wakeIntent(tx: Tx, item: DecisionRow, actor: ActorRef | null): Promise<string | null> {
   if (!item.processRunId) return null;
   const [run] = await tx
@@ -381,7 +323,6 @@ async function wakeIntent(tx: Tx, item: DecisionRow, actor: ActorRef | null): Pr
       decisionItemId: item.id,
       kind: item.kind,
       status: item.status,
-      // A dismissal carries no answer: `outcome` says which it was, never an empty choice.
       outcome: item.status,
       choice: item.status === "resolved" ? (item.resolution?.choice ?? null) : null,
       processRunId: item.processRunId,
@@ -393,11 +334,7 @@ async function wakeIntent(tx: Tx, item: DecisionRow, actor: ActorRef | null): Pr
   });
 }
 
-/**
- * Closes an approval's item once its approval left pending, with the wake intent of its process run. The
- * approval's own routes call it in the transaction that decided the approval; the decision route calls it in
- * its own. Null when the item was already closed (or the approval has none).
- */
+/** Closes approval's decision item and records its wake intent inside the approval's transaction. */
 export async function settleApprovalItem(
   tx: Tx,
   approval: ApprovalRow,
@@ -430,19 +367,12 @@ export async function settleApprovalItem(
   return item;
 }
 
-// ---- resolving ----
-
 export interface ResolveInput {
-  /** `dismissed`: closed without an answer (the item no longer applies). */
   outcome: "dismissed" | "resolved";
-  /** The option chosen; on an approval, `approve` or `reject`. */
   choice: string;
   note: string | null;
-  /** Approving an approval: the hash of the effect the person saw. */
   payloadHash?: string;
-  /** A rule or FAQ written with the decision. */
   wiki?: { pageId: string | null; title: string; body: string; docKind?: WikiDocKind; version?: number };
-  /** A precedent kept in the sector's memory, or the process's. */
   precedent?: {
     text: string;
     kind: MemoryKind;
@@ -452,7 +382,6 @@ export interface ResolveInput {
   };
 }
 
-/** Resolves or dismisses an item. A second resolution of the same item gets 409 and writes nothing. */
 export async function resolveDecision(
   deps: AppDeps,
   ports: DecisionPorts,
@@ -471,8 +400,7 @@ export async function resolveDecision(
     throw badRequest("A precedent needs the item's sector", { field: "precedent" });
   if (input.precedent?.scope === "process" && !row.processRunId)
     throw badRequest("Only an item of a process run keeps a process precedent", { field: "precedent" });
-  // A process question with options takes one of them, unless it also allows a free answer; a step's gap or
-  // objection takes approve or reject.
+  // Free text allowed only when configured; step checks accept approve or reject.
   const options =
     row.kind === "process_ask" && Array.isArray(row.payload.options)
       ? row.payload.options
@@ -490,9 +418,7 @@ export async function resolveDecision(
   const at = deps.now();
   const actor: ActorRef = { type: "person", id: me.userId };
   const { next, after } = await db.transaction(async (tx) => {
-    // The writers lock the workspace's row on their own (the precedent's writer FOR NO KEY UPDATE, before
-    // `members`), after rows whose foreign keys already took KEY SHARE on it. Taking the stronger lock first keeps
-    // that upgrade from queueing behind a role change waiting on our KEY SHARE: the same order as members.ts.
+    // Lock workspaces FOR NO KEY UPDATE before members/writers to match members.ts lock order.
     if (input.wiki || input.precedent)
       await tx
         .select({ id: workspaces.id })
@@ -509,10 +435,7 @@ export async function resolveDecision(
     const after: (() => Promise<void>)[] = [];
     const resolution: DecisionResolution = { choice, note: input.note };
     if (input.wiki) {
-      // A new policy approved as the answer to a step's gap is the rule its Business CI was missing: official,
-      // under the wiki's own governor check, so the check that waits on it reads it. Approving a decision that
-      // edits a clean official page keeps it official only when the resolver governs that page; rejecting or
-      // editing without authority writes a draft revision while preserving the previous official version.
+      // New policies answering a step gap promote as official; non-governor edits save a draft revision.
       let keepOfficial = false;
       if (input.wiki.pageId !== null && choice === "approve") {
         const [existing] = await tx
@@ -569,7 +492,6 @@ export async function resolveDecision(
       after.push(memory.afterCommit);
       resolution.precedentId = memory.value.memoryId;
     }
-    // Under the row lock the status read above still holds: the write needs no condition of its own.
     const [next] = await tx
       .update(decisionItems)
       .set({ status: input.outcome, resolution, resolvedBy: me.userId, resolvedAt: at, updatedAt: at })
@@ -579,7 +501,6 @@ export async function resolveDecision(
     await wakeIntent(tx, next, actor);
     return { next, after };
   });
-  // Committed: the search index and the live editors catch up. A failure there leaves the decision standing.
   for (const run of after) {
     try {
       await run();
@@ -587,13 +508,11 @@ export async function resolveDecision(
       log.error("decision.after_commit_failed", { decisionId: next.id, err });
     }
   }
-  // The same projection as a read: conflicts on pages the caller does not read stay out of the answer.
   const [out] = await withoutUnreadPages(db, me, [{ row: next, approval: null, seesWork: true }]);
   if (!out) throw notFound("Decision not found");
   return out;
 }
 
-/** Who the refusal names: the requester for the Principal Agent's approvals, the owner for any other agent's. */
 const notDecider = (owner: { isPrimary: boolean } | undefined) =>
   owner?.isPrimary ? "Only the person who asked decides" : "Only the agent's owner decides";
 
@@ -606,11 +525,7 @@ async function runProcess(tx: Tx, workspaceId: string, runId: string): Promise<s
   return run.processId;
 }
 
-/**
- * An approval's item is decided by the approval's own path (control.ts): the owner's authority, the hash of the
- * effect the person saw, the agent's row lock, the conditional write that lets one of two decisions win, and
- * waking the run that waits. Either entry point wins once; the other gets 409.
- */
+/** Delegates approval items to control.ts rules and locks so either entry point wins once. */
 async function resolveApprovalItem(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -631,11 +546,9 @@ async function resolveApprovalItem(
     throw alreadyResolved();
   }
   const decision = input.choice === "approve" ? "approved" : "rejected";
-  // Rejecting runs nothing; approving only counts for the effect the person saw.
   if (decision === "approved" && approval.payloadHash && input.payloadHash !== approval.payloadHash)
     throw conflict("approval.changed", "What would run is not what you saw; reload and decide again");
   if (!runtime.awaitsApproval(approval.id)) {
-    // The run that asked already ended: the approval and its item close as canceled, as on the card.
     const entry = trailEntry(at, "canceled", "The work stopped before a decision");
     const ended = await db.transaction(async (tx) => {
       const [ended] = await tx
@@ -658,10 +571,7 @@ async function resolveApprovalItem(
     decision === "approved"
       ? [trailEntry(at, "approved", `Approved by ${name}`, { name })]
       : [trailEntry(at, "rejected", `Rejected by ${name}`, { name, reason: input.note ?? "" })];
-  // The same lock order as the approval's own routes: the agent, then the approval (whose conditional write
-  // picks the one winner), then the item. An opposite order between the two entry points could deadlock. The
-  // workspace's row comes first: role changes and removals lock it (members.ts), so the roles read below are
-  // the ones that hold when the decision commits.
+  // Lock order: workspace -> agent -> approval -> item (matches approval routes to prevent deadlocks).
   const { next, item } = await db.transaction(async (tx) => {
     await tx
       .select({ id: workspaces.id })
@@ -674,11 +584,9 @@ async function resolveApprovalItem(
       .where(and(eq(agents.id, approval.agentId), eq(agents.workspaceId, me.workspaceId)))
       .for("share");
     if (!agent) throw notFound("Agent not found");
-    // Approving runs the agent's action: an archived agent's is refused.
     if (decision === "approved" && agent.archivedAt)
       throw conflict("agent.archived", "This agent was archived");
-    // The owner and the caller's role as of these locks: a change of owner, role or membership after the
-    // checks above does not let the old authority decide.
+    // Re-read owner and caller role under locks before committing.
     const rows = await tx
       .select({ userId: members.userId, role: members.role })
       .from(members)

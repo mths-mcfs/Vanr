@@ -1,5 +1,3 @@
-// The agent lab: a test run asks the runtime for each case's reply on both sides (`complete`); the checks, the
-// summary, the system prompt, the JSON reader and the cleanup after a crash.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -50,7 +48,6 @@ afterAll(() => server.stop(), SERVER_TEST_MS);
 describe("agent lab", () => {
   test("a test run asks the runtime for both sides of each case and ends with the summary", async () => {
     const caseId = newId("tc");
-    // The test model repeats the request, so the reply carries "hello" on both sides.
     await server.deps.db.insert(schema.agentTestCases).values({
       id: caseId,
       workspaceId: agent.workspaceId,
@@ -68,7 +65,6 @@ describe("agent lab", () => {
     expect(done).toMatchObject({ status: "done", error: null });
     expect(done?.summary).toEqual({ cases: 1, beforePass: 1, afterPass: 1, regressions: 0 });
     expect(done?.results.map((r) => [r.caseId, r.before.pass, r.after.pass])).toEqual([[caseId, true, true]]);
-    // Each side was a run of the agent on the runtime.
     const agentRuns = await server.deps.db
       .select()
       .from(schema.runs)

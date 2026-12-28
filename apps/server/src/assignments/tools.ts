@@ -1,5 +1,3 @@
-// The agent's tools in an assignment's thread (plan, report, decision, review, job on the runner, submission)
-// and the one that proposes an assignment outside it.
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { eq, sql } from "drizzle-orm";
@@ -27,10 +25,8 @@ import { addProofs, proofInput } from "./proofs";
 
 const { assignments, assignmentDecisions, assignmentReviews } = schema;
 
-/** Notes kept on the assignment (the newest ones; they become notes.md). */
 const FINDINGS_MAX = 100;
 
-/** This thread's assignment, open, in this workspace and the agent's own. */
 async function current(ctx: ToolContext): Promise<AssignmentRow> {
   const row = ctx.threadId ? await assignmentOfThread(ctx.deps.db, ctx.threadId) : null;
   if (!row || row.agentId !== ctx.agent.id || row.workspaceId !== ctx.workspaceId)
@@ -42,10 +38,7 @@ async function current(ctx: ToolContext): Promise<AssignmentRow> {
   return row;
 }
 
-/**
- * Drive files attached to the assignment: the agent and whoever asked see each one, and so does whoever reads
- * the assignment (the whole workspace's, the assignment channel's or its thread's), so no other channel's file leaks.
- */
+/** Restricts attached Drive files to those visible to agent, requester, and assignment audience. */
 async function sharedFiles(ctx: ToolContext, row: AssignmentRow, ids: readonly string[]): Promise<string[]> {
   const unique = [...new Set(ids)];
   for (const id of unique) {
@@ -78,12 +71,10 @@ async function notifyPeople(ctx: ToolContext, row: AssignmentRow, text: string, 
 const planItem = z.object({
   id: z.string().trim().max(40).optional(),
   title: z.string().trim().min(1).max(300),
-  /** Done criterion: what the verifier checks. */
   criteria: z.string().trim().max(2000).optional(),
   milestone: z.string().trim().max(80).nullable().optional(),
-  // Without it, an item that exists keeps its status (and its verdict) and a new one starts as `todo`.
   status: z.enum(["todo", "doing", "blocked_on_you", "done", "dropped"]).optional(),
-  // No `passes`: only the verifier marks an item passed (zod drops the field if it comes).
+  // No `passes` field: zod strips it; only the verifier writes `passes`.
 });
 
 const updatePlan = defineStored({
@@ -128,7 +119,6 @@ const finishItem = defineStored({
     if (!item || item.status === "dropped")
       throw new ToolInputError(`There is no item ${input.itemId} in the plan.`);
     const actor = { type: "agent" as const, id: ctx.agent.id };
-    // A screenshot's file must be one the person asking sees too.
     for (const p of input.proofs ?? [])
       if (p.kind === "screenshot" && p.fileId) await visibleFile(ctx, p.fileId);
     await domain(addProofs(ctx.deps, row, { itemId: item.id, by: actor, proofs: input.proofs ?? [] }));
@@ -137,7 +127,6 @@ const finishItem = defineStored({
       summary: input.summary,
       doneAt: ctx.deps.now(),
       updatedBy: actor,
-      // An item already judged was finished again: the verdict was on the earlier work, the verifier looks again.
       ...(item.passes !== null ? { passes: null, verdict: null, verifiedAt: null } : {}),
     });
     await assignmentEvent(ctx.deps, row, {
@@ -202,7 +191,7 @@ const report = defineStored({
   effect: "K1",
   input: z.object({
     text: z.string().trim().min(1).max(4000),
-    // Only http(s): the link becomes an href in the notes, and z.url() alone accepts javascript: and data:.
+    // http(s) only: z.url() accepts javascript: and data:.
     prUrl: z
       .url({ protocol: /^https?$/ })
       .max(500)
@@ -215,7 +204,6 @@ const report = defineStored({
       at: ctx.deps.now().toISOString(),
       ...(input.prUrl ? { prUrl: input.prUrl } : {}),
     };
-    // One statement appends to the notes as they are now: two reports at once both stay.
     const [next] = await ctx.deps.db
       .update(assignments)
       .set({
@@ -244,7 +232,6 @@ const askDecision = defineStored({
     why: z.string().trim().max(1000).optional(),
     impact: z.string().trim().max(500).optional(),
     blocking: z.boolean().default(true),
-    /** Deadline of the choice: once it passes, the assignment goes on with the recommendation (without one, it warns again). */
     deadlineMinutes: z
       .number()
       .int()
@@ -290,7 +277,6 @@ const askDecision = defineStored({
       data: { decisionId: id, question: input.question, blocking: input.blocking },
     });
     if (!input.blocking) return `Going on with "${input.recommendation}" for now; the team can change it.`;
-    // It doesn't hold the run: the engine waits (it survives a crash) and the next turn brings the choice.
     return "Asked. End the turn now: the assignment continues when the team chooses.";
   },
 });
@@ -303,7 +289,7 @@ const requestReview = defineStored({
     title: z.string().trim().min(1).max(200),
     summary: z.string().trim().min(1).max(4000),
     fileIds: z.array(z.string().max(64)).max(10).optional(),
-    // Only http(s): the link becomes an href on the card, and z.url() alone accepts javascript: and data:.
+    // http(s) only: z.url() accepts javascript: and data:.
     prUrl: z
       .url({ protocol: /^https?$/ })
       .max(500)
@@ -343,7 +329,6 @@ const requestApproval = defineStored({
     title: z.string().trim().min(1).max(200),
     detail: z.string().trim().max(2000).optional(),
   }),
-  // The request is the approval itself: the gate asks a person (policy), and running only confirms it.
   async plan(ctx, input) {
     const row = await current(ctx);
     return {
@@ -420,8 +405,6 @@ const completeAssignment = defineStored({
   async run(ctx, input) {
     const row = await current(ctx);
     if (row.status !== "active") throw new ToolInputError("Only an active assignment can be submitted.");
-    // A submission only with everything the verifier passed (the engine submits on its own when it gets there),
-    // and with at least one deliverable: an empty or fully dropped plan is not a finished assignment.
     const live = (await planOf(ctx.deps, row.id)).filter((i) => i.status !== "dropped" && i.kind !== "fix");
     if (live.length === 0)
       throw new ToolInputError("The plan has no deliverable. Add the deliverables with update_plan first.");
@@ -487,8 +470,6 @@ const ASSIGNMENT_TOOLS: readonly ToolDef<unknown>[] = [
   completeAssignment,
 ];
 
-/** In one of the agent's assignment threads: its tools. Outside: only proposing one. */
-/** Every assignment tool, in its thread or not (the draft allowlist walks them). */
 export const ALL_ASSIGNMENT_TOOLS: readonly ToolDef<unknown>[] = [...ASSIGNMENT_TOOLS, proposeAssignment];
 
 export async function assignmentToolsFor(
@@ -508,7 +489,6 @@ export async function assignmentToolsFor(
   return [proposeAssignment];
 }
 
-/** The part of the agent's prompt in the assignment's thread. */
 export async function assignmentPrompt(
   deps: AppDeps,
   agentId: string,
@@ -548,7 +528,6 @@ export async function assignmentPrompt(
     .join("\n\n");
 }
 
-/** Does a person's message in the assignment's thread go to the agent? (Not a suggestion, nor while paused.) */
 export async function assignmentRouting(
   deps: AppDeps,
   row: { threadId: string | null; meta: { assignmentSuggestion?: unknown } },
@@ -559,7 +538,6 @@ export async function assignmentRouting(
   return assignment?.status !== "paused";
 }
 
-/** Meta of a new message: whoever only views or comments on an open assignment makes a suggestion to the owner. */
 export async function assignmentPostMeta(
   deps: AppDeps,
   me: { workspaceId: string; userId: string },

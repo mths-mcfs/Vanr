@@ -1,4 +1,3 @@
-// What the Resend mailer reports for each answer of the provider (a double of its HTTP API).
 import { describe, expect, test } from "bun:test";
 import { resendMailer } from "./mailer";
 
@@ -7,7 +6,6 @@ const mail = { to: "ana@example.com", subject: "Hi", text: "Hello", kind: "notif
 const answering = (status: number): typeof fetch =>
   Object.assign(async () => new Response("{}", { status }), { preconnect: () => {} });
 
-/** A provider that never answers: only the deadline ends the send. */
 const silent: typeof fetch = Object.assign(
   (_url: string | URL | Request, init?: RequestInit) =>
     new Promise<Response>((_resolve, reject) => {
@@ -97,7 +95,6 @@ describe("resend mailer", () => {
     expect(
       await resendMailer("k", "n@example.com", { fetch: conflict("invalid_idempotent_request") }).send(keyed),
     ).toEqual({ ok: true, alreadyAccepted: true });
-    // Without a key of ours, that answer can't be about an earlier attempt: it stays a final rejection.
     expect(
       await resendMailer("k", "n@example.com", { fetch: conflict("invalid_idempotent_request") }).send(mail),
     ).toEqual({ ok: false, retry: false, reason: "http_409" });

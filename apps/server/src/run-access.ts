@@ -1,4 +1,3 @@
-// Who sees a run: the rule lives in one place, for the lists (runs, inbox, live runs, the team) and the detail.
 import { can, type Role } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, inArray, isNull, notInArray, or, type SQL, sql } from "drizzle-orm";
@@ -8,12 +7,7 @@ import { notFound } from "./http";
 
 const { runs, browserLogEntries, agentDrafts, messages } = schema;
 
-/**
- * The workspace's runs the person may see: of a channel they read (or none), a delegation only to whoever reads
- * the channel it came from (the run shows the question), and a debate's turn only once the debate revealed who
- * spoke (a debate's run would say who wrote while it stays anonymous). A draft-first run is the requester's alone
- * until its drafts are posted (`publishedDraftRuns`).
- */
+/** Excludes unreadable channels, delegations from unreadable channels, anonymous debates, and closed draft runs. */
 export function readableRuns(db: Db, viewer: { workspaceId: string; userId: string }): SQL {
   const readable = readableChannelsSql(viewer);
   return sql`${and(
@@ -29,13 +23,7 @@ export function readableRuns(db: Db, viewer: { workspaceId: string; userId: stri
   )}`;
 }
 
-/**
- * The draft-first runs that are public: the run ended, and every one of its drafts was posted and its message
- * written (`messageId`). A run with another draft still pending, or one discarded, stays the requester's: its
- * steps hold that draft's text. So does a run still going: a draft posted midway would open steps the run is
- * still writing. A post that is slow or fails never shows the run early. A draft the requester changed before
- * posting keeps the run closed too: others read only what was posted, not what the agent first wrote.
- */
+/** Draft-first runs stay private until finished with every draft posted unedited. */
 export function publishedDraftRuns(db: Db) {
   return db
     .select({ id: agentDrafts.runId })
@@ -49,10 +37,7 @@ export function publishedDraftRuns(db: Db) {
     );
 }
 
-/**
- * The browser steps the person may see: a step of a run only if they see that run, and a step outside a run
- * only if they read its channel (or it has none). The steps show page addresses, page text and screenshots.
- */
+/** Step visibility follows its run (or its channel when outside a run). */
 export function readableSteps(db: Db, viewer: { workspaceId: string; userId: string }): SQL {
   return sql`${or(
     and(
@@ -66,10 +51,7 @@ export function readableSteps(db: Db, viewer: { workspaceId: string; userId: str
   )}`;
 }
 
-/**
- * Who may stop a live run: whoever manages agents, the agent's owner, or the person the run works for (its
- * initiator; a routine's run has none). The Stop button and a "stop" typed in the conversation ask this same rule.
- */
+/** Shared stop rule for Stop button and chat "stop". */
 export function mayStopRun(
   person: { userId: string; role: Role },
   run: { ownerUserId: string; initiatedBy: string | null },
@@ -81,7 +63,6 @@ export function mayStopRun(
   );
 }
 
-/** The run, if the person may see it. One they can't read answers as a missing run: the two must not tell apart. */
 export async function readableRun(workspaceId: string, userId: string, runId: string, db: Db) {
   const [row] = await db
     .select()

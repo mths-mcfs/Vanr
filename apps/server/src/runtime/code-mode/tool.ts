@@ -1,7 +1,3 @@
-// Server workspace Code Mode (`code_run`): runs an async JavaScript script in an
-// isolated QuickJS-ng WASM Bun subprocess with FIFO-serialized access to an explicit
-// allowlist of pure workspace read tools.
-
 import type { RiskReason } from "@vanr/contract";
 import type { SearchResultBlock } from "@vanr/engine/models/types";
 import { z } from "zod";
@@ -25,20 +21,13 @@ import {
 } from "./quickjs-sandbox";
 import { configSecrets, createRedactor } from "./redact";
 
-/** Tool name registered in the server runtime and pinned in `tool-loading.ts`. */
 export const CODE_RUN_TOOL = "code_run";
 
-/** Default and maximum wall-clock execution timeout for a `code_run` script. */
 export const DEFAULT_CODE_RUN_TIMEOUT_MS = 15_000;
 export const MAX_CODE_RUN_TIMEOUT_MS = 30_000;
 const MAX_CITATIONS = 50;
 
-/**
- * Explicit v1 pure workspace-read allowlist for Target A (`code_run`).
- * Covers ONLY Search, Wiki, Issues, Bases, Drive, and Calendar read/list/query tools.
- * Explicitly excludes all K1/K2/K3 writes, connectors/MCP, mail/inbox, external SQL,
- * runner/cloud, delegation, `ask_user`, `use_skill`, `plan`, `memory`, and recursive `code_run`.
- */
+/** Explicit v1 pure-read allowlist (no writes, connectors, mail, SQL, runners, or recursion). */
 export const CODE_MODE_ALLOWLIST: ReadonlySet<string> = new Set([
   "search",
   "open_wiki_page",
@@ -66,7 +55,6 @@ const codeRunInput = z.object({
   timeoutMs: z.number().int().min(100).max(MAX_CODE_RUN_TIMEOUT_MS).optional(),
 });
 
-/** Links the run's AbortSignal and the session's per-call AbortSignal into one signal. */
 function linkSignals(a: AbortSignal, b: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
   if (a.aborted) return { signal: a, cleanup: () => {} };
   if (b.aborted) return { signal: b, cleanup: () => {} };
@@ -84,10 +72,6 @@ function linkSignals(a: AbortSignal, b: AbortSignal): { signal: AbortSignal; cle
   };
 }
 
-/**
- * Creates the `code_run` runtime tool. Options are injectable for unit/integration tests
- * (custom memory limits, admission caps, or missing-WASM simulation).
- */
 export function createCodeRunTool(options: CodeRunToolOptions = {}): ToolDef<unknown> {
   const sandbox = new QuickJsSandbox({
     admission: options.admission ?? defaultCodeRunAdmission,
@@ -117,7 +101,6 @@ export function createCodeRunTool(options: CodeRunToolOptions = {}): ToolDef<unk
       }
 
       const runTools = ctx.runTools ?? [];
-      // Intersect the current run's permitted tools with the explicit pure workspace-read allowlist.
       const permitted = runTools.filter(
         (t) => CODE_MODE_ALLOWLIST.has(t.name) && t.effect === "K0" && (!ctx.draftFor || allowedInDraft(t)),
       );
@@ -236,7 +219,6 @@ export function createCodeRunTool(options: CodeRunToolOptions = {}): ToolDef<unk
             };
           }
 
-          // Collect citations and untrusted provenance strictly on the host.
           for (const block of outcome.result.searchResults ?? []) addCitation(block);
           recordUntrusted(outcome.raised);
           const callUntrusted = outcome.raised.filter((r) => r.flag === "A").map((r) => redact(r.source));
@@ -282,13 +264,13 @@ export function createCodeRunTool(options: CodeRunToolOptions = {}): ToolDef<unk
         onDescribe,
         onCall,
         onLog: (level, text) => {
-          // Redact console logs BEFORE buffering or persisting.
+          // Redact logs before buffering or persisting.
           logs.push({ level, text: redact(text) });
         },
       });
 
       const sections: string[] = [];
-      // Host-controlled untrusted provenance envelope placed OUTSIDE script-controlled return text.
+      // Host-side untrusted provenance envelope kept outside script-controlled return text.
       if (untrustedReasons.length > 0) {
         const sources = untrustedReasons.map((r) => r.source).join("; ");
         sections.push(
@@ -314,7 +296,7 @@ export function createCodeRunTool(options: CodeRunToolOptions = {}): ToolDef<unk
         sections.push(`Console:\n${renderedLogs}`);
       }
 
-      // Redact full combined output once more BEFORE final truncation (`cut`).
+      // Redact combined output once more before final truncation.
       const finalText = cut(redact(sections.join("\n\n")));
       return {
         content: finalText,

@@ -1,6 +1,3 @@
-// Text that leaves the server, in en and pt-BR: notices outside the app (push and email) and the auth emails.
-// On screen the front end builds its own text with i18n. Everything is one table per language: the reason of
-// each notice kind, the parts of the push and of the email, and the auth subjects; the functions only fill it.
 import type { AppNotification, NotificationReason } from "@vanr/contract";
 import { PRODUCT } from "@vanr/product";
 
@@ -18,13 +15,11 @@ interface EmailInput {
 
 interface Copy {
   reasons: Record<NotificationReason, string>;
-  /** "<who> is waiting for you" and the lines of the email body. */
   waiting: (who: string) => string;
   happened: (who: string, reason: string, workspace: string) => string;
   openLine: (link: string) => string;
   why: string;
   preferencesLine: (link: string) => string;
-  /** Subjects of the auth emails, after the product name. */
   auth: { reset: string; verify: string };
 }
 
@@ -99,13 +94,11 @@ const COPY: Record<Locale, Copy> = {
   },
 };
 
-/** Line limits of each part: the whole line, the push title, the email subject, the names inside them. */
 const LIMIT = { line: 180, pushTitle: 120, subject: 150, who: 60, workspace: 80 } as const;
 
-/** Control characters (C0, DEL) and the Unicode line and paragraph separators. */
 const isControl = (code: number) => code < 0x20 || code === 0x7f || code === 0x2028 || code === 0x2029;
 
-/** A single line, with no control characters (the text comes from the agent and goes into an email header). */
+/** Collapses to one line and strips control chars (safe for email headers). */
 export function oneLine(text: string, max: number = LIMIT.line): string {
   const spaced = Array.from(text, (ch) => (isControl(ch.codePointAt(0) ?? 0) ? " " : ch)).join("");
   const flat = spaced.replace(/\s+/g, " ").trim();
@@ -116,7 +109,6 @@ export function reasonText(locale: Locale, reason: NotificationReason): string {
   return COPY[locale].reasons[reason] ?? reason;
 }
 
-/** Where the excerpt of a notice comes from, in order: the first one present wins, an empty string included. */
 const EXCERPT_SOURCES: readonly ((n: Pick<AppNotification, "latest" | "source">) => string | undefined)[] = [
   (n) => n.latest.title,
   (n) => n.latest.text,
@@ -132,7 +124,6 @@ export function snippetOf(n: Pick<AppNotification, "latest" | "source">): string
   return oneLine("");
 }
 
-/** Path of the direct link: the inbox opens the notice, marks it as read and leads to the source. */
 export const notificationPath = (workspaceId: string, id: string) =>
   `/workspace/${encodeURIComponent(workspaceId)}/notifications?open=${encodeURIComponent(id)}`;
 
@@ -156,10 +147,6 @@ export function emailText(locale: Locale, input: EmailInput) {
   return { subject: oneLine(subject, LIMIT.subject), text: body.join("\n") };
 }
 
-/**
- * The language of an email sent outside a workspace (auth): the first of en or pt in the request's
- * Accept-Language, else pt-BR, the language these emails always had.
- */
 export function localeFromHeader(acceptLanguage: string | null | undefined): Locale {
   for (const part of (acceptLanguage ?? "").split(",")) {
     const tag = part.split(";")[0]?.trim().toLowerCase() ?? "";

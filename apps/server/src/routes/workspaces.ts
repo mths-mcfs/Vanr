@@ -61,7 +61,6 @@ async function loadWorkspace(c: Ctx) {
   return workspace;
 }
 
-/** An update body with no field set (`{}`, which the client allows) changes nothing. */
 const hasChanges = (input: Record<string, unknown>) => Object.values(input).some((v) => v !== undefined);
 
 const toSettings = (o: typeof workspaces.$inferSelect, showBudget: boolean): WorkspaceSettings => ({
@@ -147,14 +146,12 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
       .select()
       .from(agents)
       .where(and(eq(agents.workspaceId, workspaceId), isNull(agents.archivedAt)));
-    // The very numbers the month's cap uses (`workspaceBudgetScope`): its budget, and its spend, a total that names
-    // no agent (an anonymous debate's runs count without saying whose they are).
+    // Includes anonymous debate spend without identifying agents.
     const scope = await workspaceBudgetScope(db, workspaceId);
     const budget = scope.limitUsd;
     const spent = await ledger.spent(scope, now());
     const overview: WorkspaceOverview = {
       myApprovalQueue: (await approvalsWaitingFor(db, me)).length,
-      // Spend follows view_usage, as GET /usage: whoever doesn't have it gets null.
       budgetSpentPct: seesSpend(me) ? (budget > 0 ? Math.round((spent / budget) * 1000) / 10 : 0) : null,
       agents: active.length,
       people: people?.n ?? 0,
@@ -185,7 +182,6 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
     const { db, wikiLive } = c.get("deps");
     await changeRole(db, { workspaceId: me.workspaceId, actorId: me.userId, target, role });
     await wikiLive.recheckUser(me.workspaceId, target);
-    // A lower role may no longer use the runner: its live views end now, not at the next sweep.
     await recheckLiveViews(c.get("deps"));
     return c.body(null, 204);
   });
@@ -196,13 +192,11 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
     if (target !== me.userId && !can(me.role, "manage_members")) throw forbidden();
     const { db, now, hub, wikiLive } = c.get("deps");
     await removeMember(db, { workspaceId: me.workspaceId, actorId: me.userId, target, at: now() });
-    // Whoever left loses their open connections, live wiki pages included, before anything else is sent.
     hub.dropUser(me.workspaceId, target);
     try {
       await wikiLive.recheckUser(me.workspaceId, target);
     } finally {
-      // Their Google Calendar unlinks: what came from it leaves here, and the copies sent there leave it. First, so
-      // nothing below can skip it: a retried removal is a 404 that never gets here.
+      // Unlink Google Calendar before anything below can return 404 on retry.
       const deps = c.get("deps");
       deps.runtime.track(googleForget(deps, me.workspaceId, target), "google_calendar.member_removed");
       // The debates whose round waited on them go on without them, also when the recheck failed.
@@ -222,7 +216,6 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
       }),
     );
     const { db, now } = c.get("deps");
-    // All or nothing: a taken handle leaves the name and the time zone as they were.
     await db.transaction(async (tx) => {
       if (input.name !== undefined) {
         await tx.update(users).set({ name: input.name, updatedAt: now() }).where(eq(users.id, me.userId));
@@ -348,9 +341,7 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
       .orderBy(agents.name);
     const runsUsd = [...usage.values()].reduce((sum, u) => sum + u.costUsd, 0);
     const calls = [...usage.values()].reduce((sum, u) => sum + u.calls, 0);
-    // The agents' runs, then what the workspace paid with no agent (search, wiki checks, agent drafts) by source.
     const unowned = await workspaceCallsSince(db, workspaceId, from);
-    // The month's cap, read as `reserve` reads it: in micros, refused once the spend reaches the limit.
     const scope = await workspaceBudgetScope(db, workspaceId);
     const counted = await ledger.spent(scope, now());
     const micros = (usd: number) => Math.round(usd * 1_000_000);

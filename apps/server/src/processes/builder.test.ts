@@ -1,5 +1,3 @@
-// The drafter: the deterministic reader of Portuguese and English descriptions, the sector's context it fills in,
-// and the model's answer taken only when it is a spec.
 import { describe, expect, test } from "bun:test";
 import { validateProcessSpec } from "@vanr/engine/process-spec";
 import { clausesOf, detectLanguage, draftProcess } from "./builder";
@@ -28,7 +26,6 @@ describe("the deterministic reader", () => {
     const [ci, , wait, mail, task] = out.spec.steps;
     expect(ci?.kind === "business_ci" && ci.config.policyPageIds).toEqual(["pg_refund"]);
     expect(wait?.kind === "wait_duration" && wait.config.durationMs).toBe(2 * 86_400_000);
-    // Sending is K3 on the server, whatever the draft wrote.
     expect(mail?.kind === "connector_action" && mail.config).toMatchObject({
       service: "gmail",
       effect: "K3",

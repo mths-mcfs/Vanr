@@ -1,7 +1,3 @@
-// The decision queue on PGlite: queueing with dedupe, the 0019 invariants it leans on, resolving with the wiki
-// and memory writers in one transaction, the wake intent on both sides of the commit, who sees and who
-// resolves, an approval's item resolved through the approval's path, and coverage. The races on a real
-// Postgres are in test/decisions-lock.test.ts.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ActorRef, DecisionItem, KnowledgeCoverage, Role } from "@vanr/contract";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
@@ -89,7 +85,6 @@ afterAll(async () => {
   await server?.stop();
 });
 
-/** A process of `sector` with one run waiting on a step. */
 async function processRun(sector = sectorId) {
   const { db } = server.deps;
   const processId = newId("prc");
@@ -119,7 +114,6 @@ async function processRun(sector = sectorId) {
   return { processId, runId };
 }
 
-/** A process run with an ask step waiting on its queued item. */
 async function askItem(stepId = "approve-refund") {
   const { db } = server.deps;
   const { processId, runId } = await processRun();
@@ -146,7 +140,6 @@ async function askItem(stepId = "approve-refund") {
   return { item: row, processId, runId };
 }
 
-/** Writers that write through the transaction they get (a test event each), and count what ran after commit. */
 function recordingPorts(opts: { failMemory?: boolean; failAfterCommit?: boolean; watch?: string } = {}) {
   const afterCommits: string[] = [];
   const seenAtCommit: string[] = [];
@@ -162,7 +155,6 @@ function recordingPorts(opts: { failMemory?: boolean; failAfterCommit?: boolean;
         return {
           value: { pageId: "page_rule", version: 1 },
           afterCommit: async () => {
-            // After the commit the item reads as resolved from outside the transaction.
             if (opts.watch) seenAtCommit.push((await itemRow(opts.watch)).status);
             afterCommits.push("wiki");
             if (opts.failAfterCommit) throw new Error("search index down");
@@ -244,7 +236,6 @@ async function approvalItem(
       title: "Send the refund email",
       effect: "K3",
       payloadHash: "hash-seen",
-      // The Principal Agent's approval is decided by whoever asked: its owner here.
       requesterUserId: owner.userId,
       sectorId: more.sector ?? (withRun ? sectorId : null),
       channelId: more.channelId ?? null,
@@ -282,7 +273,6 @@ describe("queueing", () => {
     const next = await enqueueDecision(db, gap);
     expect(next.queued).toBe(true);
     expect(next.row.id).not.toBe(first.row.id);
-    // The index is partial on `pending`: a second pending row with the key is still refused.
     const dup = await db
       .insert(decisionItems)
       .values({
@@ -470,7 +460,6 @@ describe("resolving", () => {
   test("a crash after the commit, before the relay: the wake intent is durable and a retry records no second", async () => {
     const { item } = await askItem();
     const { ports, afterCommits } = recordingPorts({ failAfterCommit: true });
-    // The after-commit failure is logged; the committed decision stands.
     const out = await resolveDecision(server.deps, ports, people.bia, item.id, full());
     expect(out.status).toBe("resolved");
     expect(afterCommits).toEqual(["wiki", "memory"]);
@@ -526,7 +515,6 @@ describe("resolving", () => {
     expect(await status(answer(strict.id, "FedEx"))).toBe("400:invalid_request");
     expect(await status(answer(strict.id, "UPS"))).toBe(200);
     expect(await status(answer(free.id, "FedEx"))).toBe(200);
-    // A direct call saves and wakes with the option it matched, not the padding around it.
     expect((await answer(padded.id, " UPS ")).resolution?.choice).toBe("UPS");
     const [wake] = (await eventsOf(DECISION_RESOLVED)).filter((e) => e.subjectId === padded.id);
     expect(wake?.payload).toMatchObject({ choice: "UPS" });
@@ -758,7 +746,6 @@ describe("who sees and who resolves", () => {
         title: `gap ${from + i}`,
         createdAt: new Date(base + from + i),
       }));
-    // The oldest item Caio sees, then 120 he does not, then 180 he does.
     const mine = [...rows(1, lane, 0), ...rows(180, lane, 121)];
     const hidden = rows(120, otherSectorId, 1);
     await db.insert(decisionItems).values([...mine, ...hidden]);
@@ -820,7 +807,6 @@ describe("an approval's item", () => {
         note: null,
         ...(payloadHash ? { payloadHash } : {}),
       });
-    // A workspace admin is not the owner, who is still a member.
     expect(await status(approve(people.dani, "hash-seen"))).toBe("403:forbidden");
     expect(await status(approve(people.bia, "another"))).toBe("409:approval.changed");
     const out = await approve(people.bia, "hash-seen");
@@ -872,10 +858,8 @@ describe("an approval's item", () => {
   });
 
   test("D3: an approval's reader outside its sector does not see the sector or the run", async () => {
-    // Asked outside any conversation, a sector's approval is the sector's (G10.3): Caio doesn't see it at all.
     const hidden = await approvalItem(people.ana, true, { sector: otherSectorId });
     expect(await status(getDecision(server.deps.db, people.caio, hidden.item.id))).toBe("404:not_found");
-    // Asked in a channel he reads, he sees it, without its sector or run.
     const [workspace] = await server.deps.db
       .select({ general: schema.workspaces.defaultChannelId })
       .from(schema.workspaces)
@@ -889,7 +873,6 @@ describe("an approval's item", () => {
       processRunId: null,
     });
     expect(await getDecision(server.deps.db, people.ana, item.id)).toMatchObject({ sectorId: otherSectorId });
-    // S8: nor can the sector filter confirm it.
     const bySector = async (me: WorkspaceMember) =>
       (await listDecisions(server.deps.db, me, { sectorId: otherSectorId })).decisions.map((d) => d.id);
     expect(await bySector(people.caio)).not.toContain(item.id);
@@ -969,7 +952,6 @@ describe("coverage", () => {
       subjectId,
     });
     await db.insert(decisionItems).values([gap("g1", daysAgo(5)), gap("g2", daysAgo(20))]);
-    // A call in a private channel counts only for its readers.
     const yan = await memberOf(server, fresh, "Yan", "yan@decisions.test");
     const secret = await seedChannel(server, fresh, {
       name: "secret",
@@ -1041,7 +1023,6 @@ describe("coverage", () => {
 describe("routes", () => {
   let app: Hono<AppEnv>;
   let as: WorkspaceMember;
-  /** The routes as the server mounts them, behind a stand-in for the session and workspace middleware. */
   const mount = (ports: DecisionPorts) => {
     const mounted = new Hono<AppEnv>();
     mounted.onError((err, c) =>
@@ -1130,7 +1111,6 @@ describe("routes", () => {
       return row;
     };
 
-    // A stale version: nothing is written, the item stays open.
     const stale = await gap(newId("subj"));
     const refused = await call(
       people.bia,
@@ -1142,7 +1122,6 @@ describe("routes", () => {
     expect((await itemRow(stale)).status).toBe("pending");
     expect(await page()).toMatchObject({ body: "Old text", version: 1 });
 
-    // Resolving with the page's immutable id commits both together and keeps the page's sector.
     const open = await gap(newId("subj"));
     const resolved = await call(
       people.bia,
@@ -1154,8 +1133,6 @@ describe("routes", () => {
     expect(await body(resolved)).toMatchObject({ status: "resolved", resolution: { wikiPageId: pageId } });
     expect(await page()).toMatchObject({ body: "The lead signs it", version: 2, sectorId });
 
-    // Passing a slug instead of the immutable page id is rejected (404), and a reused slug after restricting
-    // the original page can never redirect an edit onto the new page at that slug.
     await db
       .update(schema.knowledgePages)
       .set({
@@ -1183,7 +1160,6 @@ describe("routes", () => {
     expect((await itemRow(bySlug)).status).toBe("pending");
     expect(await page(replacementId)).toMatchObject({ body: "Fresh page at reused slug", version: 2 });
 
-    // Even using the original immutable id after restriction, a non-reader gets 404 and touches neither page.
     const byRestrictedId = await gap(newId("subj"));
     expect(
       (
@@ -1377,11 +1353,9 @@ describe("a process step's gap or objection (S1, S2, G2)", () => {
     const { db } = server.deps;
     const ids = async (me: WorkspaceMember) =>
       (await listDecisions(db, me, { status: "open" })).decisions.map((d) => d.id);
-    // Raised in Sales against Finance: Finance's members don't see Sales' process data.
     const elsewhere = await stepDebate([otherSectorId, sectorId], otherSectorId);
     expect(await ids(people.caio)).not.toContain(elsewhere.id);
     expect(await status(getDecision(db, people.caio, elsewhere.id))).toBe("404:not_found");
-    // Raised in Finance against Sales: Finance's lead reads it but can't overrule Sales; an admin can.
     const item = await stepDebate([sectorId, otherSectorId]);
     expect(await ids(people.bia)).toContain(item.id);
     const { ports } = recordingPorts();

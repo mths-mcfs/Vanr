@@ -1,6 +1,3 @@
-// What each producer puts in the decision queue, and how a queue row reads in the API. Producers (the gate's
-// approvals, the wiki's promotion check and watchers, debates, process steps, desk bridges) build their item
-// here and enqueue it with `enqueueDecision` inside their own transaction.
 import type { ActorRef, DecisionItem, DecisionKind, DecisionStatus, EffectClass } from "@vanr/contract";
 import type { schema } from "@vanr/engine/db";
 import { badRequest } from "../http";
@@ -8,7 +5,6 @@ import { badRequest } from "../http";
 export type DecisionRow = typeof schema.decisionItems.$inferSelect;
 type ApprovalRow = typeof schema.approvals.$inferSelect;
 
-/** An item to queue. With a `dedupeKey`, a producer that retries while the item is open queues it once. */
 export interface DecisionInput {
   workspaceId: string;
   kind: DecisionKind;
@@ -26,7 +22,6 @@ export interface DecisionInput {
   createdBy?: ActorRef | null;
 }
 
-/** An agent's approval request: the item only lists it; the approval keeps deciding the effect. */
 export const fromApproval = (a: ApprovalRow, processRunId: string | null = null): DecisionInput => ({
   workspaceId: a.workspaceId,
   kind: "action_approval",
@@ -44,7 +39,6 @@ export const fromApproval = (a: ApprovalRow, processRunId: string | null = null)
   createdBy: { type: "agent", id: a.agentId },
 });
 
-/** Business CI could not decide: the evidence or the criterion is missing from the official knowledge. */
 export const fromKnowledgeGap = (g: {
   workspaceId: string;
   sectorId: string | null;
@@ -52,14 +46,10 @@ export const fromKnowledgeGap = (g: {
   gap: "gap_criterion" | "gap_evidence";
   question: string;
   detail?: string;
-  /** The channel the action came from: only its readers see the item. */
   channelId?: string | null;
-  /** What the evaluator was deciding (a step, an action), for the dedupe key. */
   subjectKind: string;
   subjectId: string;
-  /** A process step's attempt: each attempt asks once, and a later one gets its own item. */
   attempt?: number | null;
-  /** The process of `processRunId`, so the queue links to the run. */
   processId?: string | null;
   createdBy?: ActorRef | null;
 }): DecisionInput => ({
@@ -84,13 +74,11 @@ export const fromKnowledgeGap = (g: {
   createdBy: g.createdBy ?? null,
 });
 
-/** Promoting a page to official found broken links or a contradicting official page. */
 export const fromWikiPromoteConflict = (w: {
   workspaceId: string;
   sectorId: string | null;
   pageId: string;
   pageTitle: string;
-  /** The page version the check ran on: a new version is a new check. */
   version: number;
   conflicts: { pageId: string; title: string; reason: string }[];
   createdBy?: ActorRef | null;
@@ -98,8 +86,7 @@ export const fromWikiPromoteConflict = (w: {
   workspaceId: w.workspaceId,
   kind: "wiki_promote_conflict",
   title: w.pageTitle,
-  // The conflicting pages may be ones a reader of this page does not read: their details stay in the
-  // payload, which the queue filters per reader.
+  // Keep conflicting page details in payload so the queue filters them per reader.
   summary: "",
   sectorId: w.sectorId,
   subjectKind: "page",
@@ -109,15 +96,10 @@ export const fromWikiPromoteConflict = (w: {
   createdBy: w.createdBy ?? null,
 });
 
-/** What a cross-sector objection is about: a debate of its own, or a process step's `debate_check`. */
 type DebateSubject =
   | { subjectKind?: "debate"; debateId: string; processRunId?: string | null }
   | { subjectKind: "process_step"; processRunId: string; processId: string; stepId: string; attempt: number };
 
-/**
- * A headless debate between sectors concluded with an objection a person settles. A process step's objection
- * is an item of the step (`process_step`), one per attempt, that links to the run: there is no debate page.
- */
 export const fromCrossSectorDebate = (
   d: DebateSubject & {
     workspaceId: string;
@@ -158,19 +140,15 @@ export const fromCrossSectorDebate = (
   createdBy: null,
 });
 
-/** A knowledge watcher saw a base fact contradict an official page. */
 export const fromPremiseChallenged = (p: {
   workspaceId: string;
   sectorId: string | null;
   watcherId: string;
   pageId: string;
-  /** The Base's host page when distinct from `pageId`: readers must also read it. */
   hostPageId?: string | null;
-  /** On a linked view, the source Base's host page when distinct from both: readers must also read it. */
   sourceHostPageId?: string | null;
   title: string;
   observed: string;
-  /** The domain event that carried it: one item per event. */
   eventId: string;
 }): DecisionInput => ({
   workspaceId: p.workspaceId,
@@ -190,7 +168,6 @@ export const fromPremiseChallenged = (p: {
   createdBy: null,
 });
 
-/** An answer as the resolve route takes it: trimmed, 1 to 200 characters. */
 function answerOption(option: string): string {
   const out = option.trim();
   if (out.length === 0 || out.length > 200)
@@ -198,7 +175,6 @@ function answerOption(option: string): string {
   return out;
 }
 
-/** A process step waits for a person's answer. */
 export const fromProcessAsk = (s: {
   workspaceId: string;
   sectorId: string;
@@ -207,7 +183,6 @@ export const fromProcessAsk = (s: {
   attempt: number;
   question: string;
   options?: string[];
-  /** With options, whether an answer outside them is also taken. */
   allowFreeText?: boolean;
   dueAt?: Date | null;
 }): DecisionInput => ({
@@ -229,7 +204,6 @@ export const fromProcessAsk = (s: {
   createdBy: null,
 });
 
-/** A desk conversation the runtime handed to a person. */
 export const fromDeskHandoff = (h: {
   workspaceId: string;
   sectorId: string | null;
@@ -251,21 +225,13 @@ export const fromDeskHandoff = (h: {
   createdBy: null,
 });
 
-/**
- * Where an approval's item stands. The approval is the source of truth (it may be decided from its own card),
- * so the item reads its status from there.
- */
 export function approvalStatus(status: ApprovalRow["status"]): DecisionStatus {
   if (status === "pending") return "pending";
   if (status === "approved" || status === "rejected") return "resolved";
   return status;
 }
 
-/**
- * The row as the API shows it. An approval's item reads its status, effect and text from the approval as it
- * is now (an edit before approving changes them); `seesWork` false hides the sector and run of an approval
- * from a reader outside that work.
- */
+/** Reads approval status/effect live; `seesWork` false hides sector/run from outside readers. */
 export function toDecisionItem(
   row: DecisionRow,
   approval?: Pick<ApprovalRow, "detail" | "effect" | "status" | "title"> | null,

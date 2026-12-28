@@ -23,7 +23,6 @@ import { requirePermission, WORKSPACE } from "../workspace-scope";
 const { invitations, workspaces, members, users } = schema;
 
 const INVITE_TTL_MS = 7 * 24 * 3600_000;
-/** Cookie the invitation preview leaves: with it, closed sign-up accepts whoever came through the link. */
 export const INVITE_COOKIE = `${PRODUCT.slug}.invite`;
 
 const invitationGone = () => new HttpError(404, "not_found", "Invitation not found or expired");
@@ -68,23 +67,14 @@ async function sendInviteMail(
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-/**
- * Who an invitation is for: the normalized email, or the link itself (a link invitation has no email). Every
- * write that decides on the invitations of one invitee (create, bulk, resend, revoke, accept) runs in a
- * transaction holding this lock, so "revoke the pending one, then create the new one" and "check, then claim"
- * never interleave: on Postgres with several connections and on PGlite alike.
- */
+/** Lock key per invitee (email or link id) so revoke/create/claim never interleave. */
 const inviteeOf = (r: { email: string | null; id: string }) => r.email ?? `link:${r.id}`;
 
 async function lockInvitee(tx: Tx, workspaceId: string, invitee: string) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`invitation:${workspaceId}:${invitee}`}))`);
 }
 
-/**
- * Creates (or renews) the invitation of an email. An email has at most one pending invitation per workspace:
- * inviting again changes the token and the deadline, and the old link stops working. The caller holds the
- * invitee's lock (`lockInvitee`) in the transaction `tx`.
- */
+/** Replaces any pending invite for the same email/workspace; caller holds `lockInvitee`. */
 async function issueInvite(
   tx: Tx,
   c: Ctx,
@@ -155,7 +145,6 @@ async function isMemberByEmail(tx: Tx, workspaceId: string, email: string): Prom
   return Boolean(row);
 }
 
-/** A valid invitation by its token (pending and within its deadline). */
 async function findValid(deps: AppDeps, token: string): Promise<Row | null> {
   const [row] = await deps.db
     .select()
@@ -165,7 +154,6 @@ async function findValid(deps: AppDeps, token: string): Promise<Row | null> {
   return row;
 }
 
-/** An invitation already used or expired, but whoever opens the link is a member: accepting only leads to the workspace. */
 async function findForMember(deps: AppDeps, token: string, userId: string | undefined): Promise<Row | null> {
   if (!userId) return null;
   const [row] = await deps.db
@@ -180,7 +168,6 @@ async function findForMember(deps: AppDeps, token: string, userId: string | unde
   return member ? row : null;
 }
 
-/** Used by the sign-up hook: is there a pending invitation for this email, or does the cookie carry a valid one? */
 export async function hasPendingInvite(
   deps: AppDeps,
   email: string,
@@ -205,7 +192,6 @@ export async function hasPendingInvite(
 }
 
 export function registerInvitations(app: Hono<AppEnv>) {
-  // Pending invitations; `?scope=all` lists every invitation of the workspace with its status.
   app.get(`${WORKSPACE}/invitations`, async (c) => {
     const { workspaceId } = requirePermission(c, "manage_members");
     const { scope } = readQuery(c, z.object({ scope: z.literal("all").optional() }));
@@ -390,11 +376,9 @@ export function registerInvitations(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // Invite link: without an email, joins as a member, valid for 7 days and accepts several people.
   app.post(`${WORKSPACE}/invite-links`, async (c) => {
     const me = requirePermission(c, "manage_members");
     const deps = c.get("deps");
-    // A new link has no invitee to share a lock with: nothing else writes it before it exists.
     const { row, url } = await deps.db.transaction((tx) =>
       issueInvite(tx, c, {
         workspaceId: me.workspaceId,
@@ -406,8 +390,6 @@ export function registerInvitations(app: Hono<AppEnv>) {
     return c.json({ url, expiresAt: row.expiresAt.toISOString() }, 201);
   });
 
-  // Global routes of the invitation (by its token, the `:invitationId` of the path). The preview needs no
-  // session: the page shows it before the login.
   app.get("/api/v1/invitations/:invitationId", async (c) => {
     c.header("cache-control", "no-store");
     c.header("vary", "Cookie");
@@ -416,8 +398,7 @@ export function registerInvitations(app: Hono<AppEnv>) {
     const valid = await findValid(deps, token);
     const row = valid ?? (await findForMember(deps, token, c.get("user")?.id));
     if (!row) {
-      // Already used by someone else: "ask for a new invitation" doesn't apply to it (request-new rejects it),
-      // so the page needs to know it is this case, and not an expired invitation.
+      // Distinguish used vs expired invites because request-new rejects already-used links.
       const [used] = await deps.db
         .select({ status: invitations.status })
         .from(invitations)
@@ -464,7 +445,6 @@ export function registerInvitations(app: Hono<AppEnv>) {
       .select({ id: members.userId })
       .from(members)
       .where(and(eq(members.workspaceId, row.workspaceId), eq(members.userId, user.id)));
-    // Whoever is already a member is only led to the workspace; the invitation stays as it is.
     if (already) return c.json({ workspaceId: row.workspaceId });
     if (statusOf(row, deps.now()) !== "pending") throw invitationGone();
     if (row.email && row.email !== user.email.toLowerCase()) {
@@ -474,8 +454,7 @@ export function registerInvitations(app: Hono<AppEnv>) {
     }
     const join = { workspaceId: row.workspaceId, userId: user.id, name: user.name, role: row.role };
     if (row.email) {
-      // An email invitation works once: it is claimed (still pending, under the invitee's lock, so a renewal
-      // of the same email waits) and the person joins in the same transaction.
+      // Claim email invite under the invitee lock and join atomically.
       const email = row.email;
       for (let attempt = 0; ; attempt++) {
         try {
@@ -497,19 +476,16 @@ export function registerInvitations(app: Hono<AppEnv>) {
           });
           break;
         } catch (err) {
-          // joinWorkspace catches 23505, then its next query sees the aborted transaction (25P02).
-          // Retry the whole claim and join after rollback, so the new handle is visible.
+          // joinWorkspace catches 23505, aborting the transaction (25P02); retry after rollback.
           if (pgCode(err) !== "25P02" || attempt === 7) throw err;
         }
       }
     } else {
-      // A link accepts several people; joining is idempotent per person.
       await joinWorkspace(deps.db, join);
     }
     return c.json({ workspaceId: row.workspaceId });
   });
 
-  // Ask for a new invitation: tells whoever invited. Once an hour per invitation.
   app.post("/api/v1/invitations/:invitationId/request-new", async (c) => {
     const deps = c.get("deps");
     const [row] = await deps.db

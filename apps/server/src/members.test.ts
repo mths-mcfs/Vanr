@@ -1,5 +1,3 @@
-// Workspace membership on a PGlite database: creating a workspace, joining it with a free handle, and the
-// member and person views.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";

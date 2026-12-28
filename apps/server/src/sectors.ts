@@ -1,17 +1,4 @@
-// Sectors: the parts of a workspace that own a monthly budget, grants on workspace resources, local policies and
-// a kill switch. This module holds the service (CRUD, members, grants, pause and resume) and the two ports the
-// rest of the server binds: the sector's budget (`SectorBudgetPort`) and its credentials (`SectorCredentialPort`).
-//
-// Who may do what: any workspace member reads; an admin creates, archives, deletes, sets the budget and the
-// policy, and grants resources; a sector lead (or an admin) renames it, pauses and resumes it and manages its
-// members. Money (the cap, the spend, the holds) is only for whoever has `view_usage`, as for agents.
-//
-// Deleting: the ledger, the wiki, memories, runs, routines, integration usage, gate decisions, domain events,
-// decisions and process runs keep their sector (`ON DELETE RESTRICT`), and so do its processes and a model call in
-// flight, so a sector with any of that is archived, never deleted. One without deletes cleanly: its members, grants,
-// runner secrets, network requests, secret prompts and browser interventions go with it, and the channels, bases,
-// approvals and desk bridges that pointed at it keep their workspace and lose only the sector. An archived
-// sector takes no more edits, members or grants; removing a member or revoking a grant still works.
+// Sectors: budgets, resource grants, policies, and kill switch. History tables use ON DELETE RESTRICT; sectors with history archive instead.
 import type {
   CredentialCandidate,
   Sector,
@@ -59,7 +46,6 @@ export const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
 
-/** `money`: whoever may `view_usage`; for anyone else the cap reads as null, like an agent's budget. */
 export function toSector(row: SectorRow, money: boolean): Sector {
   return {
     id: row.id,
@@ -101,17 +87,13 @@ export function toSectorGrant(row: GrantRow): SectorGrant {
   };
 }
 
-/** The sector's ledger scope, or null when it has no monthly cap. */
 export function sectorScope(row: Pick<SectorRow, "id" | "budgetPerMonthUsd">): BudgetScope | null {
   if (row.budgetPerMonthUsd === null) return null;
   return { kind: "sector", id: row.id, limitUsd: row.budgetPerMonthUsd, period: "month" };
 }
 
-/** A paused or archived sector runs nothing: the kill switch. */
 export const sectorStopped = (row: Pick<SectorRow, "status" | "archivedAt">) =>
   row.status === "paused" || row.archivedAt !== null;
-
-// ---- Reading ----
 
 export async function sectorsOf(
   db: Db,
@@ -125,7 +107,6 @@ export async function sectorsOf(
     .orderBy(asc(sectors.name), asc(sectors.id));
 }
 
-/** The sector, only inside its workspace: another workspace's sector does not exist for the caller. */
 export async function sectorIn(
   db: Db | Tx,
   workspaceId: string,
@@ -147,12 +128,7 @@ const hasHistory = () =>
     "This sector has history (spend, runs, routines, processes, pages, memories or decisions): archive it instead",
   );
 
-/**
- * Updates the sector only while it is live: the archive check is part of the write, so an archive that committed
- * after the caller read the sector wins (409). When `set` is a function, it runs inside a transaction with the
- * sector row locked (`FOR NO KEY UPDATE`) so partial JSON writes merge against the committed row atomically.
- * When nothing changed for another reason (`extra`), the row as saved.
- */
+/** Updates only while live; function `set` locks row `FOR NO KEY UPDATE` for atomic JSON merges. */
 async function updateLive(
   db: Db,
   sector: SectorRow,
@@ -192,7 +168,7 @@ async function updateLive(
   return now;
 }
 
-/** Runs `write` with the sector's row share-locked and live: an archive waits for it, or it sees the archive. */
+/** Runs under `FOR SHARE` on the live sector row so archives serialize with writes. */
 async function inLiveSector<T>(db: Db, sector: SectorRow, write: (tx: Tx) => Promise<T>): Promise<T> {
   return db.transaction(async (tx) => {
     const [row] = await tx
@@ -206,14 +182,10 @@ async function inLiveSector<T>(db: Db, sector: SectorRow, write: (tx: Tx) => Pro
   });
 }
 
-/** What the member may do on the sector. */
 export interface SectorAccess {
   sector: SectorRow;
-  /** Workspace admin or owner. */
   admin: boolean;
-  /** A member or lead of the sector, or an admin. */
   member: boolean;
-  /** The sector's lead, or an admin. */
   manage: boolean;
 }
 
@@ -228,8 +200,6 @@ export async function sectorAccess(db: Db, me: WorkspaceMember, sectorId: string
     .where(and(eq(sectorMembers.sectorId, sector.id), eq(sectorMembers.userId, me.userId)));
   return { sector, admin, member: m !== undefined, manage: m?.role === "lead" };
 }
-
-// ---- Writing ----
 
 function slugFor(input: { name: string; slug?: string }): string {
   if (input.slug !== undefined) {
@@ -273,13 +243,7 @@ export async function createSector(
   }
 }
 
-/**
- * The execution profile a write leaves. Model, fast model, effort and token cap are replaced as sent. The credential,
- * runner and concurrency limit are an admin's: one left out keeps the current one, null clears it, and a credential or
- * runner set must be live and granted to the sector for use (`sectorUses`), or the write is refused (fail closed). A
- * new sector holds no grants yet, so it starts with no credential or runner. The run checks the credential's grant
- * again, so a later revoke still stops it.
- */
+/** Credentials/runners require admin role and an active `use`/`write` grant (re-checked at runtime). */
 async function nextProfile(
   db: Db | Tx,
   access: Pick<SectorAccess, "sector" | "admin"> | null,
@@ -311,10 +275,6 @@ async function nextProfile(
   return next;
 }
 
-/**
- * Name, description and the profile's model, effort and tokens: the lead's. Budget, policy and the profile's
- * credential, runner and concurrency limit: an admin's.
- */
 export async function updateSector(db: Db, access: SectorAccess, patch: SectorPatch, at: Date) {
   const { sector } = access;
   if (!access.manage) throw forbidden();
@@ -340,7 +300,6 @@ export async function updateSector(db: Db, access: SectorAccess, patch: SectorPa
   }));
 }
 
-/** The kill switch. Pausing a paused sector keeps the first pause (its time, author and reason). */
 export async function pauseSector(
   db: Db,
   access: SectorAccess,
@@ -369,7 +328,6 @@ export async function resumeSector(db: Db, access: SectorAccess, at: Date): Prom
   return updateLive(db, access.sector, set);
 }
 
-/** Archiving always works and keeps the history. Archiving again keeps the first time. */
 export async function archiveSector(db: Db, access: SectorAccess, at: Date): Promise<SectorRow> {
   if (!access.admin) throw forbidden();
   const { sector } = access;
@@ -388,10 +346,9 @@ export async function archiveSector(db: Db, access: SectorAccess, at: Date): Pro
 }
 
 /**
- * Deletes a sector with no history. With the row locked first (the order `reserve` takes it in, `FOR SHARE`), a
- * reservation either committed and shows here as open, or waits and then finds no sector. An open reservation, even
- * an expired one (a late settle still writes its lines), answers 409 `sector.in_use`; processes, drafts included,
- * and any RESTRICT history answer 409 `sector.has_history`.
+ * Locks the sector row `FOR UPDATE` first (matching `reserve`'s `FOR NO KEY UPDATE` lock order).
+ * Rejects any open reservation — even expired, since a late settle still writes its lines — with 409 `sector.in_use`,
+ * and processes/RESTRICT history with 409 `sector.has_history`.
  */
 export async function deleteSector(db: Db, access: SectorAccess): Promise<void> {
   if (!access.admin) throw forbidden();
@@ -429,8 +386,6 @@ export async function deleteSector(db: Db, access: SectorAccess): Promise<void> 
   }
 }
 
-// ---- Members ----
-
 export async function membersOf(db: Db, sector: SectorRow) {
   return db
     .select()
@@ -439,7 +394,6 @@ export async function membersOf(db: Db, sector: SectorRow) {
     .orderBy(asc(sectorMembers.createdAt), asc(sectorMembers.userId));
 }
 
-/** Adds the person or changes their role. Only a member of the sector's workspace can join it. */
 export async function setSectorMember(
   db: Db,
   access: SectorAccess,
@@ -490,8 +444,6 @@ export async function removeSectorMember(db: Db, access: SectorAccess, userId: s
   if (gone.length === 0) throw notFound("Member not found");
 }
 
-// ---- Grants ----
-
 export async function grantsOf(db: Db, sector: SectorRow, opts: { revoked?: boolean } = {}) {
   return db
     .select()
@@ -506,11 +458,6 @@ export async function grantsOf(db: Db, sector: SectorRow, opts: { revoked?: bool
     .orderBy(asc(sectorGrants.createdAt), asc(sectorGrants.id));
 }
 
-/**
- * Whether the resource exists in the workspace and can be granted. A connection must be a workspace account (an
- * agent's own account stays the agent's); a data source is an external SQL database; a runner folder is
- * `<runnerId>:<path>`, one of the runner's folders.
- */
 async function grantable(
   db: Db | Tx,
   workspaceId: string,
@@ -531,7 +478,6 @@ async function grantable(
               eq(t.id, id),
               isNull(t.agentId),
               isNull(t.revokedAt),
-              // The wiki's own sync account is internal, as on the connectors page.
               ne(t.connector, "wiki_git"),
             ),
           ),
@@ -632,7 +578,6 @@ export async function grantToSector(
   }
 }
 
-/** A live grant's limits, replaced as sent: an admin's, like the grant itself. */
 export async function setSectorGrantPolicy(
   db: Db,
   access: SectorAccess,
@@ -681,11 +626,7 @@ export async function revokeSectorGrant(
   return already;
 }
 
-/**
- * Whether the sector holds a live grant on the resource that lets it use it (`use` or `write`; `read` doesn't run a
- * key or a runner). The execution profile's credential and runner are checked with this on every write of the profile
- * and on every use, so a revoked grant stops the sector at once.
- */
+/** Checks active `use`/`write` grant (`read` cannot execute keys or runners). */
 export async function sectorUses(
   db: Db | Tx,
   sector: Pick<SectorRow, "id" | "workspaceId">,
@@ -709,8 +650,6 @@ export async function sectorUses(
   // The grant outlives a purged key or a removed runner: the resource must still be live.
   return row !== undefined && (await grantable(db, sector.workspaceId, kind, resourceId));
 }
-
-// ---- Budget port ----
 
 export interface BatchSectorBudgetPort extends SectorBudgetPort {
   statuses?(input: {
@@ -742,10 +681,7 @@ const toBudgetStatus = (
   };
 };
 
-/**
- * The sector's month: spend and holds read in one statement (one snapshot, so a settle in between never shows the
- * same money as neither), compared in whole micros the way `reserve` compares them.
- */
+/** Reads month spend and holds in one snapshot, comparing in micros like `reserve`. */
 export function sectorBudget(db: Db): BatchSectorBudgetPort {
   const month = async (workspaceId: string, sectorId: string, at: Date) => {
     const sector = await sectorIn(db, workspaceId, sectorId);
@@ -821,21 +757,10 @@ export function sectorBudget(db: Db): BatchSectorBudgetPort {
   };
 }
 
-// ---- Credential port ----
-
 /**
- * Connector credentials by precedence (P10), on the connector boundary's own sets (`integrations/access.ts`): the
- * workspace's accounts without the wiki's internal one, and the agent's own. The identity comes first and hides the
- * others for the service, as `credentialsFor` does: with a sector, its granted accounts (`read`, `use` or `write`;
- * `use`/`write` rank ahead of `read` inside the sector tier, and a sector `read` grant still hides an agent's own
- * write account under the most-specific-identity rule), else the agent's own, else the workspace's; without one,
- * the agent's own, else the workspace's. Then whether it can act: the account active (one needing a new sign-in
- * hides the others and yields nothing), and a workspace account granted to the agent (`agent_grants`); without an
- * agent, only a sector's account can act.
- *
- * Strict: a sector of another workspace, a paused or archived one, an agent of another workspace or archived, and an
- * agent asking with a sector all get none, so a continuation queued before any of those changes fails its
- * revalidation, which runs the same lookup.
+ * Connector credentials by identity: sector grants (`use`/`write` before `read`) when `sectorId` is set,
+ * or agent own -> workspace (`agent_grants`) when `agentId` is set.
+ * Fails closed (returns `[]`) on simultaneous `sectorId` and `agentId`, cross-workspace/paused/archived sector, or cross-workspace/archived agent.
  */
 export function sectorCredentials(db: Db): SectorCredentialPort {
   const candidates = async (input: {
@@ -847,7 +772,6 @@ export function sectorCredentials(db: Db): SectorCredentialPort {
     const { workspaceId, sectorId, agentId } = input;
     let granted = new Map<string, SectorGrantMode>();
     if (sectorId !== null) {
-      // A sector runs on itself: no agent works with its accounts.
       if (agentId !== null) return [];
       const sector = await sectorIn(db, workspaceId, sectorId);
       if (!sector || sectorStopped(sector)) return [];

@@ -1,5 +1,3 @@
-// HTTP + DB integration tests for Projects, Project Members, Custom Statuses, audience-filtered realtime,
-// and search-index cleanup on visibility restriction.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Project, ProjectMember, ProjectStatus } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -117,7 +115,6 @@ afterAll(async () => {
 
 describe("Projects CRUD, D1 defaults, visibility and counts", () => {
   test("D1 defaults: sectorId -> sector, no sector -> workspace, 5 seeded statuses, sector validation", async () => {
-    // sector visibility without sectorId -> 400
     const badSector = await api(
       ana,
       "/projects",
@@ -125,7 +122,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
     );
     expect(badSector.status).toBe(400);
 
-    // Non-member of sector cannot attach project to it -> 404
     const nonMemberSector = await api(
       bia,
       "/projects",
@@ -133,7 +129,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
     );
     expect(nonMemberSector.status).toBe(404);
 
-    // Archived sector -> 409 sector.archived
     const archRes = await api(
       ana,
       "/projects",
@@ -141,7 +136,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
     );
     expect(archRes.status).toBe(409);
 
-    // D1 with sectorId -> defaults to `sector`
     const secCreate = await api(
       ana,
       "/projects",
@@ -161,7 +155,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
     ]);
     expect(secBody.statuses.every((s) => s.projectId === secBody.project.id && s.color !== null)).toBe(true);
 
-    // D1 without sectorId -> defaults to `workspace`
     const wsCreate = await api(ana, "/projects", jsonInit("POST", { name: "Public Launch", color: "teal" }));
     expect(wsCreate.status).toBe(201);
     const wsBody = await readJson<{ project: Project; statuses: ProjectStatus[] }>(wsCreate);
@@ -170,13 +163,11 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
     expect(wsBody.project.color).toBe("teal");
     expect(wsBody.statuses).toHaveLength(5);
 
-    // Bia (not in activeSector) sees Public Launch, NOT Ops Alpha (404 on direct GET)
     const biaList = await readJson<{ projects: Project[] }>(await api(bia, "/projects"));
     expect(biaList.projects.map((p) => p.id)).toContain(wsBody.project.id);
     expect(biaList.projects.map((p) => p.id)).not.toContain(secBody.project.id);
     expect((await api(bia, `/projects/${secBody.project.id}`)).status).toBe(404);
 
-    // Caio (member of activeSector) sees both; filtering by sectorId narrows to Ops Alpha
     const caioSectorList = await readJson<{ projects: Project[] }>(
       await api(caio, `/projects?sectorId=${activeSectorId}`),
     );
@@ -200,7 +191,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
       "canceled status",
     ).id;
 
-    // Private channel that Ana sees, Bia does NOT
     const privChId = await seedChannel(server, workspaceId, {
       name: "secret-proj-ch",
       visibility: "private",
@@ -223,11 +213,9 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
     await seedIssueInProject({ projectId: project.id, columnId: doneId, title: "Done task" });
     await seedIssueInProject({ projectId: project.id, columnId: canceledId, title: "Canceled task" });
 
-    // Ana sees 2 open issues (Open visible + Open in private channel)
     const anaDetail = await readJson<{ project: Project }>(await api(ana, `/projects/${project.id}`));
     expect(anaDetail.project.openIssueCount).toBe(2);
 
-    // Bia sees only 1 open issue (Open visible)
     const biaList = await readJson<{ projects: Project[] }>(await api(bia, "/projects"));
     expect(biaList.projects.find((p) => p.id === project.id)?.openIssueCount).toBe(1);
   });
@@ -236,7 +224,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
     const createRes = await api(ana, "/projects", jsonInit("POST", { name: "Disposable Project" }));
     const { project, statuses } = await readJson<{ project: Project; statuses: ProjectStatus[] }>(createRes);
 
-    // Archive via PATCH
     const archRes = await api(ana, `/projects/${project.id}`, jsonInit("PATCH", { archived: true }));
     expect(archRes.status).toBe(200);
     expect((await readJson<{ project: Project }>(archRes)).project.archivedAt).not.toBeNull();
@@ -249,12 +236,10 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
     );
     expect(withArch.projects.some((p) => p.id === project.id)).toBe(true);
 
-    // Unarchive
     const unarch = await api(ana, `/projects/${project.id}`, jsonInit("PATCH", { archived: false }));
     expect(unarch.status).toBe(200);
     expect((await readJson<{ project: Project }>(unarch)).project.archivedAt).toBeNull();
 
-    // Link an issue -> DELETE returns 409 project.has_items
     const issId = await seedIssueInProject({
       projectId: project.id,
       columnId: must(statuses[0], "first status").id,
@@ -264,7 +249,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
     expect(delWithIssue.status).toBe(409);
     expect((await readJson<{ error: { code: string } }>(delWithIssue)).error.code).toBe("project.has_items");
 
-    // Remove issue, link a file -> DELETE still returns 409 project.has_items
     await server.deps.db.delete(issues).where(eq(issues.id, issId));
     const { row: file } = await createFile(server.deps, {
       workspaceId,
@@ -277,7 +261,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
     expect(delWithFile.status).toBe(409);
     expect((await readJson<{ error: { code: string } }>(delWithFile)).error.code).toBe("project.has_items");
 
-    // Remove file -> DELETE succeeds 204
     await server.deps.db.delete(schema.files).where(eq(schema.files.id, file.id));
     const delOk = await api(ana, `/projects/${project.id}`, { method: "DELETE" });
     expect(delOk.status).toBe(204);
@@ -314,7 +297,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
     expect(beforeIssueChunks.length).toBeGreaterThan(0);
     expect(beforeFileChunks.length).toBeGreaterThan(0);
 
-    // Record realtime publications during restriction
     const published: { target: string; type: string; projectId?: string }[] = [];
     const off = server.deps.hub.onPublish((target, event) => {
       if (event.type === "project.updated" || event.type === "project.deleted") {
@@ -330,7 +312,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
     off();
     expect(restrictRes.status).toBe(200);
 
-    // Search index must be empty immediately after commit
     const afterIssueChunks = await server.deps.db
       .select({ id: searchChunks.id })
       .from(searchChunks)
@@ -342,7 +323,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
     expect(afterIssueChunks).toHaveLength(0);
     expect(afterFileChunks).toHaveLength(0);
 
-    // Never broadcast toWorkspace when restricting to private; Bia/Caio get project.deleted, Ana/Owner get project.updated
     expect(published.some((e) => e.target.startsWith("workspace:"))).toBe(false);
     expect(published).toContainEqual({
       target: `user:${workspaceId}:${bia.user.id}`,
@@ -360,11 +340,9 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
       projectId: project.id,
     });
 
-    // Ana kept manager membership and still accesses the project; Bia gets 404
     expect((await api(ana, `/projects/${project.id}`)).status).toBe(200);
     expect((await api(bia, `/projects/${project.id}`)).status).toBe(404);
 
-    // Reopening to workspace reindexes tasks and files
     const reopenRes = await api(
       ana,
       `/projects/${project.id}`,
@@ -406,7 +384,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
           .where(and(eq(searchChunks.sourceKind, kind), eq(searchChunks.sourceId, id)))
       ).length;
 
-    // S1: pause reindex for both issue and file while PATCH visibility -> private runs concurrently.
     for (const [kind, id] of [
       ["issue", issueId],
       ["file", file.id],
@@ -431,7 +408,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
       });
     }
 
-    // S2: reopen publishes workspace event immediately after commit, BEFORE awaiting reindexMany.
     const order: string[] = [];
     const off = server.deps.hub.onPublish((target, event) => {
       if (event.projectId !== project.id) return;
@@ -464,7 +440,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
   });
 
   test("S4 + D5 + D6: editing private project keeps members intact, non-private rejects member writes (409), transition enrolls only actor", async () => {
-    // S4: owner renaming a private project created by Ana must not enroll owner as manager
     const privRes = await api(
       ana,
       "/projects",
@@ -486,7 +461,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
         .status,
     ).toBe(409);
 
-    // D6: member mutations on workspace or sector projects return 409 project.not_private
     const secRes = await api(
       caio,
       "/projects",
@@ -501,7 +475,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
     expect(addOnSector.status).toBe(409);
     expect((await readJson<{ error: { code: string } }>(addOnSector)).error.code).toBe("project.not_private");
 
-    // Seed a stale legacy row directly in DB to verify D6 wipe on transition
     await server.deps.db.insert(schema.projectMembers).values({
       workspaceId,
       projectId: secProj.id,
@@ -509,7 +482,6 @@ describe("Projects CRUD, D1 defaults, visibility and counts", () => {
       role: "manager",
     });
 
-    // D5 + D6: Ana (sector lead) converts Caio's sector project to private -> wipes stale Bia, enrolls ONLY Ana
     const toPrivate = await api(ana, `/projects/${secProj.id}`, jsonInit("PATCH", { visibility: "private" }));
     expect(toPrivate.status).toBe(200);
     const privMembers = await readJson<{ members: ProjectMember[] }>(
@@ -531,7 +503,6 @@ describe("Project members: D2 default role, last-manager guard, 403 viewer, audi
     expect(createRes.status).toBe(201);
     const { project } = await readJson<{ project: Project }>(createRes);
 
-    // Creator auto-enrolled as manager
     const initialMembers = await readJson<{ members: ProjectMember[] }>(
       await api(ana, `/projects/${project.id}/members`),
     );
@@ -543,13 +514,11 @@ describe("Project members: D2 default role, last-manager guard, 403 viewer, audi
     });
     expect(initialMembers.members[0]?.handle).toBeTruthy();
 
-    // Outsider from another workspace -> 404
     expect(
       (await api(ana, `/projects/${project.id}/members`, jsonInit("POST", { userId: outsider.user.id })))
         .status,
     ).toBe(404);
 
-    // D2: adding Caio without role defaults to `editor`
     const addCaio = await api(
       ana,
       `/projects/${project.id}/members`,
@@ -558,7 +527,6 @@ describe("Project members: D2 default role, last-manager guard, 403 viewer, audi
     expect(addCaio.status).toBe(201);
     expect((await readJson<{ member: ProjectMember }>(addCaio)).member.role).toBe("editor");
 
-    // Add Bia as `viewer`; viewer can view (200) but cannot mutate project/members/statuses (403)
     const addBia = await api(
       ana,
       `/projects/${project.id}/members`,
@@ -588,7 +556,6 @@ describe("Project members: D2 default role, last-manager guard, 403 viewer, audi
       ).status,
     ).toBe(403);
 
-    // Last-manager guard: cannot demote or remove Ana while she is the only manager
     const demoteLast = await api(
       ana,
       `/projects/${project.id}/members/${ana.user.id}`,
@@ -600,7 +567,6 @@ describe("Project members: D2 default role, last-manager guard, 403 viewer, audi
     const removeLast = await api(ana, `/projects/${project.id}/members/${ana.user.id}`, { method: "DELETE" });
     expect(removeLast.status).toBe(409);
 
-    // Promote Caio to manager -> now Ana can be demoted to editor
     const promoteCaio = await api(
       ana,
       `/projects/${project.id}/members/${caio.user.id}`,
@@ -614,7 +580,6 @@ describe("Project members: D2 default role, last-manager guard, 403 viewer, audi
     );
     expect(demoteAna.status).toBe(200);
 
-    // Remove Bia: emits project.deleted to Bia and project.updated to remaining audience, never toWorkspace
     const events: { target: string; type: string }[] = [];
     const off = server.deps.hub.onPublish((target, event) => {
       if (event.type === "project.updated" || event.type === "project.deleted") {
@@ -633,7 +598,6 @@ describe("Project members: D2 default role, last-manager guard, 403 viewer, audi
       type: "project.updated",
     });
 
-    // Bia immediately gets 404 after removal
     expect((await api(bia, `/projects/${project.id}`)).status).toBe(404);
   });
 });
@@ -659,7 +623,6 @@ describe("Project custom statuses: CRUD, stage transitions, completedAt sync and
       "done status",
     );
 
-    // Create a second `todo` status ("Backlog") and a second `done` status ("Shipped")
     const createBacklog = await api(
       ana,
       `/projects/${p1.project.id}/statuses`,
@@ -679,7 +642,6 @@ describe("Project custom statuses: CRUD, stage transitions, completedAt sync and
     expect(createShipped.status).toBe(201);
     const shippedBody = await readJson<{ status: ProjectStatus; statuses: ProjectStatus[] }>(createShipped);
 
-    // Rename & recolor Backlog
     const renameRes = await api(
       ana,
       `/projects/${p1.project.id}/statuses/${backlogBody.status.id}`,
@@ -689,7 +651,6 @@ describe("Project custom statuses: CRUD, stage transitions, completedAt sync and
     const renamed = await readJson<{ status: ProjectStatus }>(renameRes);
     expect(renamed.status).toMatchObject({ name: "Ready", color: "rose" });
 
-    // Cross-project or workspace status ID -> 404
     expect(
       (await api(ana, `/projects/${p1.project.id}/statuses/${p2ColId}`, jsonInit("PATCH", { name: "X" })))
         .status,
@@ -698,7 +659,6 @@ describe("Project custom statuses: CRUD, stage transitions, completedAt sync and
       (await api(ana, `/projects/${p1.project.id}/statuses/${wsColId}`, { method: "DELETE" })).status,
     ).toBe(404);
 
-    // Cannot change stage of the only `reviewing` column -> 409
     const onlyReview = must(
       p1.statuses.find((s) => s.stage === "reviewing"),
       "reviewing status",
@@ -713,7 +673,6 @@ describe("Project custom statuses: CRUD, stage transitions, completedAt sync and
       ).status,
     ).toBe(409);
 
-    // Seed an issue in "Ready" (`todo`) and move its status's stage to `done` -> sets completedAt
     const stageIssueId = await seedIssueInProject({
       projectId: p1.project.id,
       columnId: backlogBody.status.id,
@@ -728,7 +687,6 @@ describe("Project custom statuses: CRUD, stage transitions, completedAt sync and
     const [afterToDone] = await server.deps.db.select().from(issues).where(eq(issues.id, stageIssueId));
     expect(afterToDone?.completedAt).not.toBeNull();
 
-    // Flip it back to `in_progress` -> clears completedAt
     const backToWork = await api(
       ana,
       `/projects/${p1.project.id}/statuses/${backlogBody.status.id}`,
@@ -738,18 +696,15 @@ describe("Project custom statuses: CRUD, stage transitions, completedAt sync and
     const [afterBack] = await server.deps.db.select().from(issues).where(eq(issues.id, stageIssueId));
     expect(afterBack?.completedAt).toBeNull();
 
-    // Cannot delete last column of a stage -> 409
     expect(
       (await api(ana, `/projects/${p1.project.id}/statuses/${onlyReview.id}`, { method: "DELETE" })).status,
     ).toBe(409);
 
-    // Deleting column with issues without moveTo -> 400
     expect(
       (await api(ana, `/projects/${p1.project.id}/statuses/${backlogBody.status.id}`, { method: "DELETE" }))
         .status,
     ).toBe(400);
 
-    // moveTo pointing to another project's status or workspace column -> 400
     expect(
       (
         await api(ana, `/projects/${p1.project.id}/statuses/${backlogBody.status.id}?moveTo=${p2ColId}`, {
@@ -765,7 +720,6 @@ describe("Project custom statuses: CRUD, stage transitions, completedAt sync and
       ).status,
     ).toBe(400);
 
-    // Delete `backlogBody.status` (`in_progress`) moving its task into `doneStatus` (`done`) -> sets completedAt!
     const existingDoneIssueId = await seedIssueInProject({
       projectId: p1.project.id,
       columnId: doneStatus.id,
@@ -784,13 +738,11 @@ describe("Project custom statuses: CRUD, stage transitions, completedAt sync and
     expect(movedIntoDone?.boardPosition).toBeGreaterThan(5);
     expect(movedIntoDone?.completedAt).not.toBeNull();
 
-    // Delete `shippedBody.status` (empty `done` column) with no moveTo -> succeeds 200
     const delEmpty = await api(ana, `/projects/${p1.project.id}/statuses/${shippedBody.status.id}`, {
       method: "DELETE",
     });
     expect(delEmpty.status).toBe(200);
 
-    // Add another `done` status and delete `doneStatus` moving tasks back to `todoStatus` -> clears completedAt!
     const createDone2 = await api(
       ana,
       `/projects/${p1.project.id}/statuses`,

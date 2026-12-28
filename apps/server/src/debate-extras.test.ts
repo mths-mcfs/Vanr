@@ -1,5 +1,3 @@
-// The modules around the debate: the cost estimate (an upper bound of what the turns reserve), who sees a debate's
-// run (hidden while the debate is anonymous) and the accuracy benchmark (its simulated panel reads the real prompts).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -55,7 +53,6 @@ describe("the debate's estimate", () => {
     const at = new Date();
     const estimate = debateEstimate([agent], { roundLimit: 2 }, at);
     expect(estimate.calls).toBe(3 + 1);
-    // One real turn at the largest: title and goal at the route's maximum, the options and the context full.
     const debate = {
       title: "t".repeat(200),
       goal: "g".repeat(4000),
@@ -174,7 +171,6 @@ describe("a run in a channel the person can't read", () => {
   );
 });
 
-// Part A of the benchmark seated three agents on one item; one workspace keeps one active agent now.
 describe("the accuracy benchmark", () => {
   test("the items are reproducible by the seed and the report pairs the methods", () => {
     expect(arithmeticItems(3)).toEqual(arithmeticItems(3));
@@ -218,7 +214,6 @@ describe("the accuracy benchmark", () => {
     };
     const blind = turnPrompt(agent, debate, { pseudonym: "A", blind: true, options: "", context: "" });
     expect(await ask(blind.system, blind.prompt)).toContain('"answer":"13"');
-    // In the challenge round, full conformity takes the others' most common answer.
     const post = (id: string, answer: string): DebatePostRow => ({
       id,
       debateId: "deb_x",

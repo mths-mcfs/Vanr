@@ -1,14 +1,9 @@
-// Redacts known run/server secrets and credential patterns BEFORE truncation,
-// IPC serialization, and persistence in `code_run`.
-
 import type { Config } from "../../config";
 
 const REDACTED = "[redacted]";
 
-/** Minimum length for an explicit secret literal to avoid nuking unrelated short words. */
 const MIN_SECRET_LEN = 6;
 
-/** Credential patterns matching `apps/server/src/logger.ts`. */
 const SECRET_PATTERNS: readonly { pattern: RegExp; replacement: string }[] = [
   {
     pattern: /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|$)/g,
@@ -36,7 +31,6 @@ const SECRET_PATTERNS: readonly { pattern: RegExp; replacement: string }[] = [
   },
 ];
 
-/** The forms one value travels in (plain, JSON-escaped, base64, base64url, percent-encoded, form-encoded). */
 function singleSecretForms(secret: string): string[] {
   const encoded = encodeURIComponent(secret);
   return [
@@ -51,10 +45,7 @@ function singleSecretForms(secret: string): string[] {
   ];
 }
 
-/**
- * All forms a secret travels in, including per-line forms for multiline secrets so line-filtering
- * steps (such as stack frame filtering) cannot isolate an unmasked line.
- */
+/** Includes per-line forms for multiline secrets so line filters can't leak fragments. */
 function secretForms(secret: string): string[] {
   const forms = singleSecretForms(secret);
   if (/[\r\n]/.test(secret)) {
@@ -82,7 +73,6 @@ function formPattern(form: string): RegExp {
   return new RegExp(parts.join(""), "g");
 }
 
-/** Collects server configuration secrets for redaction without leaking `process.env`. */
 export function configSecrets(config: Config | undefined): string[] {
   if (!config) return [];
   const out: string[] = [];
@@ -111,10 +101,7 @@ export function configSecrets(config: Config | undefined): string[] {
   return out;
 }
 
-/**
- * Builds a reusable redactor for one `code_run` invocation.
- * Always run this BEFORE truncation (`cut`), IPC serialization, and persistence.
- */
+/** Builds per-run redactor; always invoke before truncation, IPC, and persistence. */
 export function createRedactor(secrets: ReadonlyArray<string | null | undefined>): (text: string) => string {
   const forms = new Set<string>();
   for (const s of secrets) {

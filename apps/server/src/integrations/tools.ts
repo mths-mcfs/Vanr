@@ -1,9 +1,4 @@
-// What an agent may call in this run: the built-in tools its scopes allow, the tools of each MCP connection it
-// was given (with the workspace's level and decision per tool), mail, the runner, the assignment and databases.
-//
-// Default class of a connector tool (seam 1): a read is K0 and raises A (what comes back from an outside service
-// isn't trusted); a write is K2 for the service the workspace connected; a name that sounds irreversible (delete,
-// publish, pay...) is K3; "ask for approval" in the workspace becomes the `ask` rule.
+// Builds an agent's allowed toolset: built-in scopes, MCP connections (K0 read / K2 write / K3 sensitive), mail, runner, assignment, and databases.
 
 import type { EffectClass } from "@vanr/contract";
 import {
@@ -56,7 +51,6 @@ const slug = (s: string) =>
     .replace(/^_+|_+$/g, "")
     .slice(0, 24) || "mcp";
 
-/** The name the model sees: `<connector>__<tool>`, only [a-zA-Z0-9_-], up to 64. */
 export function exposedName(
   conn: Pick<ConnectionRow, "connector" | "custom" | "label">,
   tool: string,
@@ -67,7 +61,6 @@ export function exposedName(
 
 const anyArgs = z.record(z.string(), z.unknown());
 
-/** The fallback when the server's schema doesn't convert: an object, the required keys present, extras only if it allows them. */
 function shallowArgs(schema: Record<string, unknown>) {
   const required = Array.isArray(schema.required)
     ? schema.required.filter((k): k is string => typeof k === "string")
@@ -98,11 +91,7 @@ function shallowArgs(schema: Record<string, unknown>) {
   });
 }
 
-/**
- * The call's arguments are checked against the `inputSchema` the MCP server published, before asking for an
- * approval or calling the server: the model makes mistakes (or is led into them) and the server on the other side
- * has no duty to reject. The schema becomes zod (`z.fromJSONSchema`), as an object, which is what the model sees.
- */
+/** Validates untrusted arguments against the MCP server's published JSON Schema before approval or dispatch. */
 export function argsValidator(inputSchema: unknown): z.ZodType<Record<string, unknown>> {
   if (!inputSchema || typeof inputSchema !== "object" || Array.isArray(inputSchema)) return anyArgs;
   const schema = { type: "object", ...(normalizeSchema(inputSchema) as Record<string, unknown>) };
@@ -116,11 +105,9 @@ export function argsValidator(inputSchema: unknown): z.ZodType<Record<string, un
   }
 }
 
-// Keys whose value maps a name to a schema (the name isn't a keyword), and the ones that hold data.
 const SCHEMA_MAPS = new Set(["properties", "patternProperties", "$defs", "dependentSchemas"]);
 const DATA_KEYS = new Set(["enum", "const", "default", "examples"]);
 
-/** A pattern that a JS regex without the `u` flag reads the same as JSON Schema does (which is Unicode). */
 function plainPattern(p: string): boolean {
   if (/\\[pPu]\{/.test(p)) return false;
   try {
@@ -155,20 +142,16 @@ export function normalizeSchema(node: unknown, map = false): unknown {
   return out;
 }
 
-/** How deep the check walks into a published schema, and how many of its values it reads: past either, the rest
- * goes unchecked and the tool says so. A chain of 50,000 nested lists is still read whole. */
+/** Caps schema traversal depth and node count to guard against pathological published schemas. */
 export const SCHEMA_MAX_DEPTH = 100_000;
 export const SCHEMA_MAX_NODES = 250_000;
 
-/** Whether a list or an object has anything in it: an object stops at its first own key. */
 function hasEntries(node: object): boolean {
   if (Array.isArray(node)) return node.length > 0;
   for (const name in node) if (Object.hasOwn(node, name)) return true;
   return false;
 }
 
-/** Every text of a published schema (names, descriptions, defaults, enum values): the model reads them with the tool.
- * `partial` when a cap left something with content unread. */
 export function schemaTexts(schema: unknown): { texts: string[]; partial: boolean } {
   const texts: string[] = [];
   // A list instead of recursion: the server decides how deep its schema goes.
@@ -190,12 +173,10 @@ export function schemaTexts(schema: unknown): { texts: string[]; partial: boolea
     if (!node || typeof node !== "object" || seen.has(node)) continue;
     seen.add(node);
     if (nodes.length >= SCHEMA_MAX_NODES) {
-      // The list is full: nothing more can be read, so an object isn't even enumerated (the engine lists all of an
-      // object's keys before the first one comes out). Only an empty list is known to lose nothing.
+      // Skip enumerating keys once the node cap is hit; only empty arrays lose nothing.
       partial ||= !Array.isArray(node) || node.length > 0;
       continue;
     }
-    // At the depth cap, only a value with something in it is cut short.
     if (depth >= SCHEMA_MAX_DEPTH) partial ||= hasEntries(node);
     else if (Array.isArray(node)) {
       for (const child of node) if (!add(child, depth + 1)) break;
@@ -215,7 +196,6 @@ const PARTLY_CHECKED =
 
 const REDACTED = "[redacted]";
 
-/** Regex matching a secret form with case-insensitive hex digits in percent-escapes (`%2f` / `%2F`). */
 function secretFormPattern(form: string): RegExp {
   const parts = form
     .split(/(%[0-9A-Fa-f]{2})/)
@@ -262,12 +242,7 @@ function advanceCursor(m: FormCursor, raw: string, from: number): void {
   }
 }
 
-/**
- * Removes echoed connection credentials from an outbound tool result without truncating or stripping lines.
- * Uses a single-pass streaming interval merge with O(K) auxiliary memory (one cursor per distinct form) so
- * overlapping/adjacent literal and percent-encoded forms collapse cleanly into `[redacted]` without
- * materializing or sorting a per-match tuple array on large match-dense responses.
- */
+/** Redacts echoed credentials in O(K) auxiliary memory via single-pass interval merge. */
 export function redactToolOutput(
   raw: string,
   secrets: readonly string[],
@@ -343,12 +318,9 @@ export function redactToolOutput(
   return redact ? redact(out) : out;
 }
 
-/** The description the model gets for a connector's tool. Who runs the MCP server writes it, and its schema: when
- * they give orders to an AI, or are too long to be checked whole, the notice comes first, so the cut never takes it.
- */
+/** Prepends injection warnings before tool descriptions so truncation never removes them. */
 function toolDescription(conn: Pick<ConnectionRow, "label">, tool: ConnectionRow["tools"][number]) {
   const text = `[${conn.label}] ${tool.description || tool.label || tool.name}`;
-  // A stop between them: two names in a row aren't a sentence.
   const { texts, partial } = schemaTexts(tool.inputSchema);
   const read = [text, ...texts].join(" .\n");
   const notices = [
@@ -358,7 +330,6 @@ function toolDescription(conn: Pick<ConnectionRow, "label">, tool: ConnectionRow
   return [...notices, text].filter(Boolean).join(" ").slice(0, 1024);
 }
 
-/** The connection's credential as the audit and the card show it (seam 7). */
 export function connectionCredential(conn: ConnectionRow, agent: Pick<AgentRow, "name">): CredentialRef {
   const own = conn.agentId !== null;
   return {
@@ -390,11 +361,9 @@ export function connectionTools(
     taken.add(name);
     const label = tool.label || tool.name;
     const asks = tool.access === "approval" || channelAsk;
-    // The class comes from our rule, not from the MCP server's annotation: in the catalog `readOnlyHint` becomes
-    // read access by itself, and a `delete_page` marked read-only must not run without a person.
+    // Ignore MCP `readOnlyHint` for effect class so destructive names always hit K3.
     const effect: EffectClass = SENSITIVE_TOOL.test(tool.name) ? "K3" : tool.access === "read" ? "K0" : "K2";
-    // The catalog's GitHub connector: only the repositories allowed for the agent (Access › Repositories).
-    // `agents.repositories`: null = unrestricted, [] = no repositories allowed, non-empty = allowlist.
+    // `agents.repositories`: null = unrestricted, [] = none allowed, non-empty = allowlist.
     const repoCheck = (input: Record<string, unknown>) => {
       if (conn.custom || conn.connector !== "github") return;
       const refusal = repoRefusal(agent.repositories, tool.name, input);
@@ -405,7 +374,6 @@ export function connectionTools(
         name,
         description: toolDescription(conn, tool),
         effect,
-        // A read its owner allowed without asking reaches no one: it may run in a private draft.
         draftSafe: effect === "K0" && !asks,
         input: argsValidator(tool.inputSchema),
         jsonSchema: tool.inputSchema,
@@ -422,7 +390,6 @@ export function connectionTools(
             return { raises: [{ flag: "A" as const, source: `${conn.label}: ${label}` }], card, credential };
           return {
             destination: { kind: "external" as const, allowed: true, target: conn.label },
-            // Asking for approval comes from the workspace (the tool's access) or from the channel (an `approval` rule).
             ...(asks ? { policy: "ask" as const } : {}),
             preview: { title: `${conn.label}: ${label}`, body: JSON.stringify(input, null, 2) },
             card,
@@ -431,8 +398,7 @@ export function connectionTools(
         },
         async run(ctx, input) {
           repoCheck(input);
-          // Stricter than the source: an approval can come long after the plan, so the call runs only under the
-          // access it was planned with (`toolAccess`); a changed one goes back to the model to be planned again.
+          // Recheck `toolAccess` at execution time so post-approval policy changes abort the call.
           const use: ToolUse = {
             agentId: agent.id,
             channelId: ctx.channel.id,
@@ -452,14 +418,11 @@ export function connectionTools(
           const rejected = async (err: unknown) => {
             clients.delete(conn.id);
             if (err instanceof McpInsufficientScope) return askScope(ctx, conn, label, err.scope);
-            // The service's own words, without the credential it was sent (it may echo it back).
-            // Without the kept credential the text can't be redacted, so it isn't shown; the failure stays the
-            // service's, so a call that never left still releases its effect key.
+            // Omit raw service error if stored secrets cannot be loaded for redaction.
             const secrets = await connectionSecrets(deps, now.row).catch(() => null);
             const said =
               err instanceof Error && secrets ? outsideText(err, [...secrets, ...secretsSentBy(client)]) : "";
             const why = `${conn.label} failed: ${said || "the server did not answer"}`;
-            // A credential rejected in use: the connectors screen must say "Reconnect".
             if (err instanceof McpAuthRequired) {
               await markNeedsReconnect(deps, conn.id);
               return why;
@@ -479,8 +442,7 @@ export function connectionTools(
           }
           try {
             let res = await client.callTool(tool.name, input, { inputSchema: tool.inputSchema });
-            // MRTR (2026-07-28): the server asks the person for data; the answer goes back with the `requestState`.
-            // The person who asked, or (rule A3) whoever owns the agent when each question is asked.
+            // MRTR: forward server prompts to the requester, or the agent's owner when no person started the run.
             const asked = ctx.personId ?? ctx.testerId;
             const to = asked ? { to: asked } : { toOwner: true as const };
             for (let round = 1; res.kind === "input_required"; round++) {
@@ -534,8 +496,7 @@ export function connectionTools(
             const out = await rejected(err);
             if (typeof out !== "string") return out;
             if (err instanceof McpAuthRequired) throw new ToolInputError(out);
-            // Anything else may have reached the service: not an input error, so runTool keeps the effect key and a
-            // retry doesn't repeat a write blindly.
+            // Keep the effect key on ambiguous failures so retries do not blindly repeat writes.
             throw new Error(out);
           }
         },
@@ -545,10 +506,6 @@ export function connectionTools(
   return out;
 }
 
-/**
- * The service asked for more scope: records the request (with a cap on attempts) and posts the amber card for
- * whoever can authorize it. The model is told what happened, so it doesn't insist or make things up.
- */
 async function askScope(
   ctx: ToolContext,
   conn: ConnectionRow,
@@ -595,13 +552,11 @@ async function askScope(
   };
 }
 
-/** A connection's MCP client in the run, with the stored credential it was made with. */
 interface McpSession {
   secret: string | null;
   client: Promise<McpClient>;
 }
 
-/** The run's client for the connection, made again when its stored credential changed (a refreshed token). */
 async function sessionFor(deps: AppDeps, clients: Map<string, McpSession>, row: ConnectionRow) {
   const kept = clients.get(row.id);
   if (kept && kept.secret === row.secret) return kept.client;
@@ -611,7 +566,6 @@ async function sessionFor(deps: AppDeps, clients: Map<string, McpSession>, row: 
   return client;
 }
 
-/** The connections that apply to the agent (OAuth that hasn't come back isn't an account yet), with their service. */
 async function candidatesOf(deps: AppDeps, agent: AgentRow) {
   return [
     ...(await activeConnections(deps.db, agent.workspaceId)),
@@ -623,14 +577,9 @@ async function candidatesOf(deps: AppDeps, agent: AgentRow) {
 
 type Candidate = Awaited<ReturnType<typeof candidatesOf>>[number];
 
-/** A connection the run may use, and its sector grant's mode when the sector's grant is what lends it. */
 type CredentialPick = Candidate & { sectorGrantMode: "read" | "use" | "write" | null };
 
-/**
- * The connection each service's calls go out under (P10). In a sector's channel the sector's credential port picks
- * it: the sector's granted account, else the agent's own, else the workspace's, and nothing at all when the agent
- * isn't granted to the sector or the sector is paused. Outside a sector, the agent's own replaces the workspace's.
- */
+/** Picks each service's credential: outside a sector, agent's own -> workspace's; inside a sector, delegates to `sectorCredentials` (which fails closed with none when both `sectorId` and `agentId` are set, or when the sector is paused/ungranted). */
 async function picksOf(
   deps: AppDeps,
   agent: AgentRow,
@@ -654,10 +603,6 @@ async function picksOf(
   return out;
 }
 
-/**
- * The agent's level on a connection in a channel: the workspace's grant (an own account writes), lowered by the
- * channel's rules on that service. null when the connection is out, or replaced by the agent's own account.
- */
 function levelIn(
   agent: AgentRow,
   conn: CredentialPick,
@@ -667,7 +612,6 @@ function levelIn(
   channelId: string,
 ) {
   if (conn.status !== "active") return null;
-  // A sector grant maps its own mode (`read` -> read-only, `use`/`write` -> write); the tool's access still applies.
   const granted =
     conn.sectorGrantMode !== null
       ? conn.sectorGrantMode === "read"
@@ -680,7 +624,6 @@ function levelIn(
   return effectiveLevel(granted, rules, channelId, sameService);
 }
 
-/** A connector tool's call as it was planned: the class it had and whether a person approves it. */
 export interface ToolUse {
   agentId: string;
   channelId: string;
@@ -694,14 +637,7 @@ export type ToolAccess =
   | { ok: true; row: ConnectionRow }
   | { ok: false; why: "archived" | "off" | "changed" };
 
-/**
- * The one check of a connector tool's access, for the call and for all that goes out after it (an answer to the
- * server's question, in the conversation or on the task's card, and the tick's polls), which may come long after
- * the plan: the agent not archived; the connection active and still the agent's account for the service; the tool
- * on and not denied; the agent's current level in the channel enough for it (`off`); and the same access and
- * approval the call was planned under (`changed`): a tool moved to "ask for approval" since then would send without
- * the approval.
- */
+/** Shared access check for calls, prompt replies, and task polls; returns `changed` if approval rules tightened since planning. */
 export async function toolAccess(deps: AppDeps, use: ToolUse): Promise<ToolAccess> {
   const [agent] = await deps.db.select().from(schema.agents).where(eq(schema.agents.id, use.agentId));
   if (!agent || agent.archivedAt) return { ok: false, why: "archived" };
@@ -720,7 +656,6 @@ export async function toolAccess(deps: AppDeps, use: ToolUse): Promise<ToolAcces
   const now = conn?.tools.find((t) => t.name === use.tool);
   const eff = conn ? levelIn(agent, conn, candidates, allow, rules, use.channelId) : null;
   if (!conn || !now?.confirmed || now.access === "off" || !eff) return { ok: false, why: "off" };
-  // The names the model may know it by (`connectionTools` suffixes one that collides).
   const exposed = exposedName(conn, use.tool);
   const names = [use.tool, exposed, `${exposed.slice(0, NAME_MAX - 7)}_${conn.id.slice(-6)}`];
   if (names.some((n) => allow.denied(n))) return { ok: false, why: "off" };
@@ -731,15 +666,9 @@ export async function toolAccess(deps: AppDeps, use: ToolUse): Promise<ToolAcces
   return { ok: true, row };
 }
 
-/**
- * The run's tools, already filtered by the agent's access. Connections: the workspace's and the agent's own
- * accounts (its own replaces the workspace's for the same service); the level comes from the workspace (an own
- * account writes) and the run's channel only lowers it.
- */
 export async function toolsFor(
   deps: AppDeps,
   agent: AgentRow,
-  /** `cloud`: the run chose the cloud when it started; without it, the cloud tools aren't offered. */
   where: { channel: ChannelRow; threadId: string | null; cloud?: boolean },
 ): Promise<ToolDef<unknown>[]> {
   const { workspaceId } = agent;
@@ -749,8 +678,7 @@ export async function toolsFor(
   const taken = new Set(tools.map((t) => t.name));
   const clients = new Map<string, McpSession>();
   const run = { deps, agent, workspaceId, channel: where.channel };
-  // The Principal Agent is the workspace's control plane: it never gets a connector, a mailbox or an inbox, a runner or
-  // the cloud, nor an external database. That work runs in the sectors, under their grants.
+  // Principal Agent receives no external tools (connectors, mail, inbox, runner, cloud, databases).
   const external = !agent.isPrimary;
   if (external) {
     const rules = await channelRulesOf(deps.db, workspaceId, agent.id);
@@ -763,26 +691,22 @@ export async function toolsFor(
     }
     for (const t of await mailToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
     for (const t of await inboxToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
-    // The runner lent to the agent is its own permission; `deny:<tool>` still takes one away.
     for (const t of [...(await environmentToolsFor(run)), ...(where.cloud ? await cloudToolsFor(run) : [])])
       if (!allow.denied(t.name)) tools.push(t);
   }
-  // In an assignment's conversation, the plan is the assignment's (`update_plan` with deliverables): it takes the
-  // place of the run's short plan, which has the same name.
+  // Assignment `update_plan` replaces the run's short plan of the same name.
   const assignment = (await assignmentToolsFor(deps, agent, where.threadId)).filter(
     (t) => !allow.denied(t.name),
   );
   const assignmentNames = new Set(assignment.map((t) => t.name));
   const out = [...tools.filter((t) => !assignmentNames.has(t.name)), ...assignment];
   if (external && (await hasDatabases(run))) out.push(...DATABASE_TOOLS.filter((t) => !allow.denied(t.name)));
-  // The Principal Agent coordinates the sectors over the server's motor (runtime/coordinator/).
   const motor = deps.processes;
   if (agent.isPrimary && motor) {
     const ports: CoordinatorPorts = {
       budget: sectorBudget(deps.db),
       coverage: (viewer) => coverageFor(deps.db, viewer),
       launch: motor,
-      // `create_process_draft` drafts with the sector's own model, as the processes route does.
       completer: builderCompleter(() => deps),
     };
     out.push(...coordinatorTools(ports).filter((t) => !allow.denied(t.name)));

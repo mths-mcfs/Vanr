@@ -1,9 +1,3 @@
-// Drafts a process spec from a description in Portuguese or English. With a model (`BuilderCompleter`) the model
-// writes the spec; without one, or when its answer doesn't parse, a deterministic reader splits the description into
-// clauses and maps each to a step kind by its words. Either way the draft goes through `validateProcessSpec` and
-// comes back with its issues: the builder only drafts, a person reviews and publishes. A model's draft is held to the
-// sector's context too: a Base, an agent or a policy page it doesn't offer is an issue, and every connector action
-// gets the server's effect class when it is stricter than the one written.
 import type { ActorRef } from "@vanr/contract";
 import {
   PROCESS_SPEC_VERSION,
@@ -18,18 +12,14 @@ import {
 } from "@vanr/engine/process-spec";
 import { classifyConnectorAction, stricter } from "./simulate";
 
-/** What the sector offers a draft: its Bases, its policy pages, its agents and its connected services. */
 export interface BuilderContext {
   bases?: { id: string; name: string }[];
   policies?: { id: string; title: string }[];
   agents?: { id: string; name: string }[];
-  /** Service keys (`gmail`, `slack`, `github`). */
   connectors?: string[];
-  /** The runners the sector holds a live grant of, with the folders it holds on each (`runner_folder`). */
   runners?: { id: string; name: string; folders: string[] }[];
 }
 
-/** Who asks for the draft: a completer bills and limits per workspace and sector with it. */
 export interface BuilderCaller {
   workspaceId: string;
   sectorId: string;
@@ -38,7 +28,6 @@ export interface BuilderCaller {
 
 export type BuilderLanguage = "en" | "pt";
 
-/** Answers with a spec as JSON (alone or in one ```json fence). */
 export type BuilderCompleter = (input: {
   description: string;
   language: BuilderLanguage;
@@ -51,7 +40,6 @@ export interface BuilderResult {
   spec: ProcessSpec;
   issues: ProcessSpecIssue[];
   summary: string;
-  /** `model` when the completer's spec was used, `rules` for the deterministic reader. */
   source: "model" | "rules";
 }
 
@@ -64,7 +52,6 @@ export function detectLanguage(text: string): BuilderLanguage {
 
 const INSTRUCTIONS = `Write a Vanr process spec as one JSON object: {"version":1,"name","description","triggers":[{"kind":"manual"}],"entry","steps":[...],"edges":[{"from","to","when"?}]}. Step kinds: deterministic_code {source}, query_base {baseId}, agent_task {instructions, tools?: ["search_wiki"|"read_wiki_page"|"query_base"|"search_precedents"|"use_skill"|"connector_read"], skills?, maxTurns?: 1..8}, fan_out {mode: "map"|"orchestrate", itemsPath? (required for "map"), instructions, tools?, skills?, maxTurns?: 1..8, maxConcurrency?: 1..50, maxItems?: 1..100, onItemError?: "fail_fast"|"continue", reduceInstructions?}, business_ci {action, policyPageIds}, debate_check {question}, wait_duration {durationMs}, wait_event {event, timeoutMs}, wait_decision {question, timeoutMs}, connector_action {service, action, effect: K0|K1|K2|K3}, mutate_workspace {target, operation}. When a fan_out step in "map" mode reads an upstream step's array via itemsPath (e.g. "$.steps.<stepId>.rows"), you MUST include that upstream <stepId> in the step's context.steps array. A business_ci step may add checks: [{name, runnerId, folder, argv: ["cmd", "arg"], timeoutSeconds?}], each a command run read-only on a runner folder (a failure blocks). To edit files on a runner folder, use connector_action {service: "runner:<runnerId>", action: "write_files", effect: "K2", input: {folder, files: [{path, content}]}}: a person approves the exact diff first. Step ids are lowercase. Only use the Bases, policies, connectors, runners and runner folders listed in the context. Answer with the JSON only.`;
 
-/** Drafts a spec. A completer that fails or answers off format falls back to the deterministic reader. */
 export async function draftProcess(input: {
   description: string;
   name?: string;
@@ -97,9 +84,7 @@ export async function draftProcess(input: {
           source: "model",
         };
       }
-    } catch {
-      // The rules below still draft something reviewable.
-    }
+    } catch {}
   }
   const spec = reclassified(ruleDraft(description, language, context, input.name));
   const result = validateProcessSpec(spec);
@@ -114,7 +99,6 @@ export async function draftProcess(input: {
 
 const FENCE = /^```(?:json)?\n([\s\S]*)\n```$/;
 
-/** Every connector action with the server's class when it is stricter than the draft's (simulate.ts). */
 function reclassified(spec: ProcessSpec): ProcessSpec {
   return {
     ...spec,
@@ -132,7 +116,6 @@ function reclassified(spec: ProcessSpec): ProcessSpec {
   };
 }
 
-/** The references a model's draft makes that the sector's context doesn't offer. */
 function referenceIssues(spec: ProcessSpec, context: BuilderContext, language: BuilderLanguage) {
   const issues: ProcessSpecIssue[] = [];
   const offered = (list: { id: string }[] | undefined, id: string) => !!list?.some((x) => x.id === id);
@@ -187,7 +170,6 @@ function referenceIssues(spec: ProcessSpec, context: BuilderContext, language: B
   return issues;
 }
 
-/** The sector holds `folder` on the runner, as the context lists its grants. */
 const grantedFolder = (context: BuilderContext, runnerId: string, folder: unknown) =>
   typeof folder === "string" &&
   !!context.runners?.some((r) => r.id === runnerId && r.folders.includes(folder));
@@ -202,11 +184,8 @@ function readModelSpec(text: string): ProcessSpec | null {
   }
 }
 
-// ---- The deterministic reader ----
-
 const strip = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
 
-/** Splits the description into clauses at sentence ends, semicolons and sequence words. */
 export function clausesOf(description: string): string[] {
   return description
     .split(
@@ -255,7 +234,7 @@ function durationMs(text: string): number | null {
   const m = DURATION.exec(strip(text));
   if (!m) return null;
   const n = /^\d+$/.test(m[1] as string) ? Number(m[1]) : (NUMBER_WORDS[m[1] as string] ?? 1);
-  // "0 minutos" is no wait at all: the clause isn't a `wait_duration` (its `durationMs` must be positive).
+  // 0 duration is rejected because `wait_duration.durationMs` must be positive.
   if (!(n > 0)) return null;
   const unit = (m[2] as string).replace(/s$/, "");
   const ms = UNIT_MS[unit] ?? UNIT_MS[unit.replace(/s$/, "")];
@@ -354,10 +333,8 @@ function stepFor(clause: string, id: string, context: BuilderContext): ProcessSt
   return { id, title, kind: "agent_task", config: { instructions: clause } };
 }
 
-/** The trigger the first clause names, and what is left of that clause as a step (null: it was only the trigger). */
 function triggerFor(first: string): { trigger: ProcessTrigger; rest: string | null } {
   if (has(first, DAILY)) {
-    // "Todo dia, consultar a Base": the schedule goes to the trigger, the action stays a step.
     const rest = first
       .replace(
         /\b(todo dia|todos os dias|diariamente|toda semana|semanalmente|semanal|mensalmente|mensal|todo m[eê]s|every day|daily|weekly|monthly|every week|every month)\b[,:]?\s*/i,
@@ -385,7 +362,6 @@ const slug = (s: string, used: Set<string>) => {
   return id;
 };
 
-/** The deterministic draft: one step per clause, in order, joined into a line. */
 export function ruleDraft(
   description: string,
   language: BuilderLanguage,
@@ -395,7 +371,6 @@ export function ruleDraft(
   const clauses = clausesOf(description).slice(0, 50);
   const first = clauses[0] ?? "";
   const { trigger, rest } = triggerFor(first);
-  // "Quando um pedido chegar, …": the first clause is the trigger, not a step.
   const body =
     rest === null ? (clauses.length > 1 ? clauses.slice(1) : clauses) : [rest, ...clauses.slice(1)];
   const used = new Set<string>();
@@ -415,7 +390,6 @@ export function ruleDraft(
   };
 }
 
-/** What the draft needs from the sector before it can run: a policy page or a Base it doesn't have yet. */
 function contextIssues(spec: ProcessSpec, language: BuilderLanguage): ProcessSpecIssue[] {
   const issues: ProcessSpecIssue[] = [];
   for (const s of spec.steps)

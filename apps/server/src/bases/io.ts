@@ -1,4 +1,3 @@
-// Bases: CSV and XLSX in and out, and turning a Drive table into a database.
 import type { ActorRef } from "@vanr/contract";
 import {
   CSV_LIMITS,
@@ -51,7 +50,6 @@ const { dbDatabases, dbTables, dbViews, files } = schema;
 export const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
 export const XLSX_LIMITS = {
-  /** Compressed .xlsx upload byte limit. */
   maxBytes: 10 * 1024 * 1024,
   maxZipEntries: 200,
   maxUncompressedBytes: 40 * 1024 * 1024,
@@ -83,7 +81,6 @@ function csvError(err: unknown): never {
 
 const OPTION_TYPES = new Set(["select", "multi_select", "status"]);
 
-/** Options missing from the selects (a new name in the import becomes an option). */
 function addMissingOptions(defs: PropDef[], cols: (PropDef | null)[], rows: string[][]): PropDef[] {
   const extra = new Map<string, Set<string>>();
   cols.forEach((def, i) => {
@@ -131,11 +128,7 @@ function skippedReason(value: unknown, ok: ReturnType<typeof applyProps> | null)
   return value !== undefined && ok && !ok.ok ? (ok.errors[0]?.code ?? "invalid") : "invalid";
 }
 
-/**
- * Cells → values by the schema; a cell that doesn't convert is skipped (counted in `skipped`).
- * `SkippedCell.row` is the 1-based row of the parsed grid (header is row 1, first data row is 2); CSV's
- * `parseCsv` drops empty lines, so a blank physical CSV line is not counted in that row number.
- */
+/** `SkippedCell.row` is 1-based over parsed grid rows (header=1; blank CSV lines dropped). */
 function rowsToProps(defs: readonly PropDef[], cols: (PropDef | null)[], rows: string[][]) {
   let skipped = 0;
   const skippedCells: SkippedCell[] = [];
@@ -167,7 +160,6 @@ export type ImportGridResult = {
   table: TableRow;
 };
 
-/** Shared tabular import pipeline for CSV and XLSX rows. */
 async function importGrid(
   deps: AppDeps,
   table: TableRow,
@@ -214,7 +206,6 @@ async function importGrid(
   };
 }
 
-/** Imports a CSV into a source: matches the header by name, creates the missing columns and appends the rows. */
 export async function importCsv(deps: AppDeps, table: TableRow, csv: string, actor: ActorRef) {
   let parsed: string[][];
   try {
@@ -225,7 +216,6 @@ export async function importCsv(deps: AppDeps, table: TableRow, csv: string, act
   return importGrid(deps, table, parsed, actor);
 }
 
-/** A new database from a CSV: inferred types, the first column is the title. */
 export async function createFromCsv(
   deps: AppDeps,
   workspaceId: string,
@@ -263,7 +253,6 @@ async function createWithRows(
     ...(c.options ? { options: c.options } : {}),
   }));
   if (!defs.length) defs.push({ id: newPropId(), name: "Name", type: "text" });
-  // the database, its rows and its source in a single transaction: a failure halfway leaves no half database
   return createDatabase(deps, {
     workspaceId: input.workspaceId,
     title: input.title,
@@ -275,15 +264,11 @@ async function createWithRows(
   });
 }
 
-// ---------- Shared export preparation ----------
-
-/** Builds a safe export filename stem, truncating by Unicode code points so UTF-16 surrogate pairs are never split. */
 export function exportBaseName(title: string | null | undefined): string {
   const cleaned = (title ?? "database").replace(/[^\p{L}\p{N} _-]+/gu, "").trim();
   return Array.from(cleaned).slice(0, 80).join("").trim() || "database";
 }
 
-/** Truncates `value` to at most `maxCodeUnits` UTF-16 code units without splitting surrogate pairs. */
 function truncateUtf16Safe(value: string, maxCodeUnits: number): string {
   if (value.length <= maxCodeUnits) return value;
   let out = "";
@@ -294,17 +279,12 @@ function truncateUtf16Safe(value: string, maxCodeUnits: number): string {
   return out;
 }
 
-/** Refreshes volatile formulas before opening the read-only export snapshot transaction. */
 async function primeExport(deps: AppDeps, table: TableRow) {
   const fresh = await refreshVolatile(deps, table);
   if (fresh.calcDoneVersion < fresh.calcVersion) await scheduleRecalc(deps, fresh.id);
 }
 
-/**
- * Loads the table schema, view config, effective filter/columns, actor names, and database title
- * INSIDE the same `REPEATABLE READ READ ONLY` transaction snapshot as the row pages so concurrent
- * schema or view mutations can never emit headers/filters mismatched to the exported rows.
- */
+/** Loads schema, view, names, and title inside the same REPEATABLE READ READ ONLY snapshot as rows. */
 async function readExportSnapshot(tx: Tx, table: TableRow, view: ViewRow | null) {
   const [fresh] = await tx
     .select()
@@ -352,12 +332,10 @@ async function readExportSnapshot(tx: Tx, table: TableRow, view: ViewRow | null)
   return { table: fresh, cfg, cols, filter, names, baseName };
 }
 
-/** The source's CSV: in the order, the filter and the columns of the view, if there is one. */
 export async function exportCsv(deps: AppDeps, table: TableRow, view: ViewRow | null, me: ActorRef) {
   await primeExport(deps, table);
   const now = deps.now().getTime();
-  // Read schema, view config, actor names, all row pages, and linked titles under a single
-  // REPEATABLE READ READ ONLY snapshot so concurrent edits can never skew headers or rows.
+  // Single REPEATABLE READ READ ONLY snapshot keeps headers, filters, and rows consistent.
   const { baseName, lines } = await deps.db.transaction(
     async (tx) => {
       const {
@@ -377,7 +355,6 @@ export async function exportCsv(deps: AppDeps, table: TableRow, view: ViewRow | 
           { filter, sorts: cfg.sorts, limit: 500, cursor },
           { now, me },
         );
-        // a relation goes out as the titles of the linked rows (an id says nothing in a spreadsheet)
         const linked = await linkedTitles(tx, fresh, page.rows);
         for (const r of page.rows) out.push(cols.map((d) => cellText(d, r, names, linked)));
         cursor = page.nextCursor;
@@ -389,9 +366,6 @@ export async function exportCsv(deps: AppDeps, table: TableRow, view: ViewRow | 
   return { fileName: `${baseName}.csv`, csv: toCsv(lines) };
 }
 
-// ---------- XLSX export & guarded import ----------
-
-/** Exact inverse of `protectCell`: strips only the apostrophe added to neutralize formula prefixes. */
 function unprotectExcelText(text: string): string {
   return text.startsWith("'") && protectCell(text.slice(1)) === text ? text.slice(1) : text;
 }
@@ -442,7 +416,6 @@ function xlsxCellValue(
   }
 }
 
-/** Sanitizes a worksheet name for Excel / ExcelJS (<= 31 UTF-16 code units, no surrogate split, no []:*?/\, no edge apostrophes, not reserved "History"). */
 export function safeExcelSheetName(raw: string, fallback = "Data"): string {
   const trimmed = raw.replace(/[[\]:*?/\\]/g, " ").replace(/^[\s']+|[\s']+$/g, "");
   const cleaned = truncateUtf16Safe(trimmed, 31).replace(/^[\s']+|[\s']+$/g, "");
@@ -451,15 +424,13 @@ export function safeExcelSheetName(raw: string, fallback = "Data"): string {
   return cleaned;
 }
 
-/** The source's XLSX workbook: typed numbers/booleans/dates/text with formula-injection protection. */
 export async function exportXlsx(deps: AppDeps, table: TableRow, view: ViewRow | null, me: ActorRef) {
   await primeExport(deps, table);
   const wb = new ExcelJS.Workbook();
   wb.creator = "Vanr";
   const now = deps.now().getTime();
 
-  // Read schema, view config, actor names, all row pages, and linked titles under a single
-  // REPEATABLE READ READ ONLY snapshot so concurrent edits can never skew headers or rows.
+  // Single REPEATABLE READ READ ONLY snapshot keeps headers, filters, and rows consistent.
   const baseName = await deps.db.transaction(
     async (tx) => {
       const {
@@ -509,7 +480,7 @@ export async function exportXlsx(deps: AppDeps, table: TableRow, view: ViewRow |
   return { fileName: `${baseName}.xlsx`, mimeType: XLSX_MIME, bytes };
 }
 
-/** Compressed chunk size fed to streaming Unzip so a forged originalSize bomb aborts within a few MB. */
+/** Small push chunk aborts forged originalSize ZIP bombs within a few MB. */
 const ZIP_PUSH_CHUNK_BYTES = 4096;
 
 function colLettersToNumber(letters: string): number {
@@ -522,7 +493,6 @@ function colLettersToNumber(letters: string): number {
   return num;
 }
 
-/** Validates an OOXML `<mergeCell ref="A1:C5"/>` span before ExcelJS materializes cells. */
 function mergeRangeCellCount(ref: string, limits: XlsxLimits): number | null {
   const m = /^([A-Z]{1,3})(\d+)(?::([A-Z]{1,3})(\d+))?$/i.exec(ref.trim());
   if (!m) return null;
@@ -555,11 +525,7 @@ export type MergeScanState = {
 
 type WorksheetTokenKind = "mergeCell" | "row" | "col" | "c";
 
-/**
- * Streaming, comment/CDATA-skipping, quote-aware tokenizer for worksheet structural elements
- * (`<mergeCell>`, `<row>`, `<col>`, `<c>`) across streaming XML chunks. Invokes `onToken` in
- * document order so structural budgets can abort mid-chunk before ExcelJS materializes anything.
- */
+/** Streaming XML tokenizer (skips comments/CDATA) enforcing budgets before ExcelJS loads. */
 function scanWorksheetXml(
   text: string,
   prevState: MergeScanState,
@@ -762,10 +728,6 @@ function scanWorksheetXml(
   return { state: { tail: "", mode: "normal" }, invalid: false, aborted: false };
 }
 
-/**
- * Tokenizes `<mergeCell ...>` start/empty-element tags across streaming XML chunks while skipping
- * XML comments (`<!-- ... -->`) and CDATA (`<![CDATA[ ... ]]>`).
- */
 export function scanMergeCellRefs(
   text: string,
   prevState: MergeScanState,
@@ -782,7 +744,6 @@ export function scanMergeCellRefs(
 const MAX_ZIP_PATH_BYTES = 512;
 const MAX_ZIP_PATH_DEPTH = 32;
 
-/** Validates a canonical POSIX ZIP entry path (<= 512 bytes, <= 32 segments, no leading `/`, `./`, `//`, `..`, `\`, or ASCII control chars). */
 function validateCanonicalZipEntryName(
   raw: string,
   rawByteLen?: number,
@@ -828,14 +789,7 @@ interface ZipCdEntry {
   dataStart: number;
 }
 
-/**
- * Validates the ZIP End of Central Directory, Central Directory headers, and 1:1 contiguity with
- * Local File Headers from offset 0 through the start of the Central Directory. Rejects non-canonical
- * entry names, duplicate canonical names, file-vs-implicit/explicit-directory collisions, concatenated
- * polyglots, Central-Directory offset smuggling, hidden/phantom entries, and local-vs-CD mismatches
- * BEFORE inflation or STORE ZIP rebuilding. Returns the validated entries in offset order with exact
- * `[dataStart, dataStart + csize)` payload bounds.
- */
+/** Validates EOCD, CD, and 1:1 LFH contiguity to reject polyglots, collisions, and smuggling. */
 function validateZipCentralDirectory(bytes: Uint8Array, limits: XlsxLimits): ZipCdEntry[] {
   const len = bytes.byteLength;
   if (len < 22) {
@@ -931,8 +885,7 @@ function validateZipCentralDirectory(bytes: Uint8Array, limits: XlsxLimits): Zip
       throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive contains an invalid path");
     }
 
-    // Walk segments through an O(N) case-insensitive trie to reject exact duplicates, explicit
-    // dir-vs-file collisions, and implicit parent-dir-vs-file collisions in either entry order.
+    // Case-insensitive trie catches duplicates and file-vs-dir collisions in either order.
     let trieNode = pathTrieRoot;
     const lastSegIdx = canonical.lowerSegments.length - 1;
     for (let s = 0; s < lastSegIdx; s++) {
@@ -1002,7 +955,6 @@ function validateZipCentralDirectory(bytes: Uint8Array, limits: XlsxLimits): Zip
     throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
   }
 
-  // Verify 1:1 contiguity between Central Directory entries and Local File Headers from offset 0 to cdOffset.
   const sorted = [...cdEntries].sort((a, b) => a.lhOffset - b.lhOffset);
   if ((sorted[0]?.lhOffset ?? -1) !== 0) {
     throw new HttpError(400, "base.xlsx_unsafe", "Spreadsheet archive has an inconsistent ZIP directory");
@@ -1080,12 +1032,10 @@ function validateZipCentralDirectory(bytes: Uint8Array, limits: XlsxLimits): Zip
   return sorted;
 }
 
-/** Matches ExcelJS's worksheet entry pattern (`xl/worksheets/sheetN.xml`, even unanchored) and `xl/worksheets/*.xml`. */
 function isWorksheetXmlPath(name: string): boolean {
   return /xl\/worksheets\/[^/]+\.xml/i.test(name);
 }
 
-/** Resolves an OOXML relationship Target relative to `xl/` without allowing traversal above archive root. */
 function resolveWorkbookRelTarget(target: string): string | null {
   const trimmed = target.trim();
   if (!trimmed || trimmed.includes("\0") || trimmed.includes("\\")) return null;
@@ -1103,7 +1053,6 @@ function resolveWorkbookRelTarget(target: string): string | null {
   return parts.length > 0 ? parts.join("/") : null;
 }
 
-/** Extracts normalized archive paths for worksheet relationships declared in `xl/_rels/workbook.xml.rels`. */
 function extractWorksheetRelTargets(relsXml: string): string[] {
   const targets: string[] = [];
   const cleaned = relsXml.replace(/<!--[\s\S]*?-->/g, "").replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, "");
@@ -1143,13 +1092,7 @@ function concatUint8Arrays(chunks: readonly Uint8Array[], totalLength: number): 
   return out;
 }
 
-/**
- * Streaming pre-flight check on an uploaded `.xlsx` archive before handing it to ExcelJS.
- * Enforces canonical ZIP paths, 1:1 Central-Directory vs Local-File-Header consistency, decompression
- * limits, XML DOCTYPE/ENTITY bans, and workbook-wide worksheet structural limits (`<row>`, `<c>`,
- * `<col>`, `<mergeCell>`) across ALL worksheets BEFORE `wb.xlsx.load` materializes any cells.
- * Returns a canonical STORE ZIP rebuilt strictly from the validated inflated entries.
- */
+/** Pre-flights .xlsx (paths, CD/LFH, zip/XML caps, DTD ban) and rebuilds a canonical STORE ZIP. */
 function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8Array {
   if (bytes.byteLength === 0) {
     throw new HttpError(400, "base.xlsx_empty", "This spreadsheet is empty");
@@ -1243,8 +1186,7 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
           fail(new HttpError(400, "base.xlsx_unsafe", "Spreadsheet column definition exceeds safe bounds"));
           return false;
         }
-        // ExcelJS gap-fills `1..sheetMaxCol` with default column objects whenever a sheet declares
-        // a high `<col max>`, so charge the delta above this sheet's previous highest `max` immediately.
+        // ExcelJS gap-fills 1..maxCol; charge delta above previous maxColDef immediately.
         if (maxCol > sheet.maxColDef) {
           totalAllocatedCols += maxCol - sheet.maxColDef;
           sheet.maxColDef = maxCol;
@@ -1302,7 +1244,6 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
         return true;
       }
 
-      // kind === "c"
       sheet.cellsInRow += 1;
       totalWorkbookCells += 1;
       if (totalWorkbookCells > limits.maxTotalCells) {
@@ -1364,9 +1305,7 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
       return true;
     };
 
-  // Inflate every validated CD/LFH entry directly from its verified [dataStart, dataStart + csize) slice
-  // (supporting both 12-byte unsigned and 16-byte signed data descriptors cleanly), enforcing per-entry
-  // usize, CRC32, decompression caps, XML DOCTYPE/ENTITY bans, and worksheet structural budgets.
+  // Inflate from verified [dataStart, dataStart+csize) slices (12/16-byte descriptors) under caps.
   for (const cdEntry of cdEntries) {
     if (failure) break;
     const { name, isDir } = cdEntry;
@@ -1477,8 +1416,7 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
 
   if (failure) throw failure;
 
-  // Also enforce structural + <mergeCell> bounds on any worksheet target declared in workbook.xml.rels
-  // that uses a non-standard path outside xl/worksheets/*.xml, without flagging unrelated customXml parts.
+  // Check non-standard worksheet rels outside xl/worksheets/*.xml; ignore unrelated customXml.
   const entryByLower = new Map<string, string>(
     Object.keys(validatedEntries).map((k) => [k.toLowerCase(), k]),
   );
@@ -1535,17 +1473,14 @@ export interface XlsxCell {
 export interface ParsedXlsxGrid {
   header: string[];
   rows: XlsxCell[][];
-  /** The real 1-based Excel row number of each data row (blank rows keep the gap). */
   rowNumbers: number[];
 }
 
 const EMPTY_XLSX_CELL: XlsxCell = { kind: "empty", text: "" };
 
-/** True when an Excel number format string includes time components (h, s, AM/PM, or elapsed [m]). */
 export function numFmtHasTime(numFmt: string | undefined): boolean {
   if (!numFmt) return false;
-  // Strip quoted literals and backslash/underscore escapes before splitting on `;` so semicolons
-  // inside literals or escapes (e.g. `"Dia; "yyyy-mm-dd hh:mm:ss`) don't truncate the primary section.
+  // Strip quoted literals and escapes before splitting `;` so literal semicolons stay in section 1.
   const primary = numFmt.replace(/"[^"]*"|\\.|_./gu, "").split(";")[0] ?? "";
   const stripped = primary.replace(/\[(?!(?:h+|m+|s+)\])[^\]]*\]/gi, "");
   return /(?:[hs]|am\/pm|a\/p|\[m+\])/i.test(stripped);
@@ -1612,8 +1547,7 @@ function excelCellToTyped(cell: ExcelJS.Cell, depth = 0): XlsxCell {
       }
       return EMPTY_XLSX_CELL;
     case ExcelJS.ValueType.Formula: {
-      // ExcelJS 4.4.0 omits falsy cached results (`0`, `false`) from `cell.value`,
-      // whereas `cell.result` preserves them.
+      // ExcelJS 4.4.0 omits falsy cached results (0, false) on `cell.value`; `cell.result` keeps them.
       const res: unknown =
         cell.result !== undefined
           ? cell.result
@@ -1635,7 +1569,6 @@ function excelCellToTyped(cell: ExcelJS.Cell, depth = 0): XlsxCell {
     }
   }
 
-  // Fallback for any synthetic cell value whose runtime JS type is known.
   if (typeof value === "string") return stringToXlsxCell(value);
   if (typeof value === "number" && Number.isFinite(value)) {
     return { kind: "number", text: String(value), numberValue: value };
@@ -1661,10 +1594,6 @@ interface InferredXlsxColumn {
   withTime?: boolean;
 }
 
-/**
- * Infers Base property types from native ExcelJS cell kinds (preserving string cells like `"00123"`
- * as text instead of coercing them to numbers, and preserving time-formatted Date cells with `withTime`).
- */
 function inferXlsxColumns(
   header: readonly string[],
   rows: readonly (readonly XlsxCell[])[],
@@ -1689,8 +1618,7 @@ function inferXlsxColumns(
     if (cells.every((c) => c.kind === "string")) {
       const values = cells.map((c) => c.text.trim()).filter(Boolean);
       const distinct = [...new Set(values)];
-      // Stay "text" if distinct values collide case-insensitively (e.g. "SKU-A" vs "sku-a")
-      // because `parsePropText` matches select options case-insensitively and would collapse casing.
+      // Keep "text" if values collide case-insensitively (`parsePropText` folds select options).
       const normalizedCount = new Set(distinct.map((v) => v.toLowerCase())).size;
       if (
         distinct.length > 0 &&
@@ -1706,7 +1634,6 @@ function inferXlsxColumns(
   });
 }
 
-/** Converts typed XLSX cells into validated Base `Props` using native cell kinds before text fallbacks. */
 function xlsxRowsToProps(
   defs: readonly PropDef[],
   cols: readonly (PropDef | null)[],
@@ -1770,7 +1697,6 @@ function xlsxRowsToProps(
   return { props: out, skipped, skippedCells };
 }
 
-/** Parses a validated `.xlsx` buffer into a header + typed cell grid with strict row/col/cell caps. */
 export async function parseXlsxGrid(
   bytes: Uint8Array,
   limits: XlsxLimits = XLSX_LIMITS,
@@ -1842,8 +1768,7 @@ export async function parseXlsxGrid(
   const dataRows = dataEntries.map((entry) => entry.cells);
   const rowNumbers = dataEntries.map((entry) => entry.rowNumber);
   const header = headerRow.map((cell) => cell.text);
-  // If data rows extend past row 1's headers, pad the header row with deterministic unique column names
-  // normalized the same way `matchHeader` compares them so trailing columns never collide or get dropped.
+  // Pad missing row-1 headers with unique names matching `matchHeader` normalization.
   if (header.length < maxCol) {
     const missingPlaceholders: string[] = [];
     for (let i = header.length; i < maxCol; i++) missingPlaceholders.push(`Column ${i + 1}`);
@@ -1856,7 +1781,6 @@ export async function parseXlsxGrid(
   return { header, rows: dataRows, rowNumbers };
 }
 
-/** Parses a validated `.xlsx` buffer into a string matrix `[header, ...rows]` with strict row/col/cell caps. */
 export async function parseXlsxBuffer(
   bytes: Uint8Array,
   limits: XlsxLimits = XLSX_LIMITS,
@@ -1865,7 +1789,6 @@ export async function parseXlsxBuffer(
   return [grid.header, ...grid.rows.map((r) => r.map((c) => c.text))];
 }
 
-/** Imports an `.xlsx` workbook into an existing source: creates missing columns and select options, appends rows. */
 export async function importXlsx(
   deps: AppDeps,
   table: TableRow,
@@ -1924,7 +1847,6 @@ export async function importXlsx(
   };
 }
 
-/** Creates a new database from an `.xlsx` workbook: inferred column types, first column is the row title. */
 export async function createFromXlsx(
   deps: AppDeps,
   workspaceId: string,
@@ -1953,11 +1875,7 @@ export async function createFromXlsx(
   });
 }
 
-/**
- * A Drive table → a database. Only from a table the whole workspace reads (no channel, or a public channel):
- * the database belongs to the whole workspace, so bringing a table from a private channel or a DM would leak
- * its content. Running it again returns the same database.
- */
+/** Only workspace-readable Drive tables (no channel or public) become workspace-wide databases. */
 export async function databaseFromFile(deps: AppDeps, workspaceId: string, fileId: string, actor: ActorRef) {
   const { db } = deps;
   const [file] = await db
@@ -1981,8 +1899,7 @@ export async function databaseFromFile(deps: AppDeps, workspaceId: string, fileI
   const content = contentOf(await versionOf(db, file));
   if (content.kind !== "table")
     throw new HttpError(400, "base.not_a_table", "Only Drive tables become databases");
-  // The database, its rows and its source go in together. Two conversions at the same time: the unique index
-  // on the source brings the second transaction down whole, and it returns the first one.
+  // Unique index aborts concurrent duplicate conversions; retry returns the winning database.
   try {
     const created = await createWithRows(deps, {
       workspaceId,

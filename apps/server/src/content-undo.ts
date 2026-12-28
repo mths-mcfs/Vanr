@@ -1,10 +1,4 @@
-// Undo and redo of what the agent did in the content (Drive, wiki, issues, routines, the calendar).
-// Each side checks that nothing changed since the action; if something did, it answers `action.changed_since`.
-// File and wiki versions don't go back in time: undoing writes a new version with the old content.
-//
-// Every undoer runs inside the undo's transaction (`deps.db` is that transaction, see `applyUndo` in control.ts)
-// and locks the content's row before it compares: a person's edit that lands meanwhile waits for the undo to
-// commit (and then wins), or committed first and the undo sees it and declines. Nothing a person wrote is lost.
+// Undo/redo runs inside `applyUndo`'s tx and locks target rows before comparing so concurrent edits cannot be overwritten.
 import { type ActorRef, can } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { and, eq, sql } from "drizzle-orm";
@@ -47,10 +41,6 @@ const {
 
 const changed = (message: string) => new HttpError(409, "action.changed_since", message);
 
-/**
- * A sector's routine scheduled by an agent: pausing it (the undo) takes whoever may stop it, turning it back on
- * (the redo) whoever may change it, as on the routine's own routes (`stopsRoutine`, `editsRoutine`).
- */
 async function routineAuthority(deps: AppDeps, row: ActionRow, actorUserId: string, what: "edit" | "stop") {
   const [r] = await deps.db
     .select({ createdBy: routines.createdBy, sectorId: routines.sectorId })
@@ -76,7 +66,6 @@ async function setParams(deps: AppDeps, row: ActionRow, params: Record<string, u
     .where(eq(reversibleActions.id, row.id));
 }
 
-/** Versions involved: the one before, the one the agent saved and the ones undo/redo saved. */
 const versionParams = z.object({
   fromVersion: z.number().int(),
   toVersion: z.number().int(),
@@ -84,9 +73,6 @@ const versionParams = z.object({
   redoVersion: z.number().int().optional(),
 });
 
-// ---- Drive ----
-
-/** The file's row, locked until the undo commits (a person's save meanwhile waits for it). */
 async function lockedFile(deps: AppDeps, id: string, workspaceId: string) {
   const [file] = await deps.db
     .select()
@@ -97,11 +83,7 @@ async function lockedFile(deps: AppDeps, id: string, workspaceId: string) {
   return file;
 }
 
-/**
- * Whoever undoes must see the file (a file of a channel they don't read is not theirs to change).
- * Paths that later take the workspace Drive quota lock (`restoreFile`, `addVersion`) acquire it here
- * BEFORE locking the `files` row so lock ordering matches HTTP uploads/restores (`drive-quota` -> `files`).
- */
+/** Lock order: `drive-quota` before `files` when `locksQuota` is true (matches HTTP uploads/restores). */
 async function seenFile(deps: AppDeps, row: ActionRow, actorUserId: string, locksQuota = false) {
   if (locksQuota) await lockDriveQuota(deps.db, row.workspaceId);
   const file = await lockedFile(deps, row.target.id, row.workspaceId);
@@ -109,7 +91,6 @@ async function seenFile(deps: AppDeps, row: ActionRow, actorUserId: string, lock
   return file;
 }
 
-/** A version's content in the shape addVersion takes. */
 async function payloadOf(deps: AppDeps, v: FileVersionRow) {
   const content = contentOf(v);
   if (content.kind !== "file") return { content: content satisfies StructuredContent };
@@ -139,8 +120,6 @@ async function copyVersion(deps: AppDeps, row: ActionRow, actorUserId: string, e
   return saved.row.version;
 }
 
-// ---- Wiki ----
-
 const propActor = z.object({ type: z.enum(["person", "agent"]), id: z.string() });
 const propValue = z.union([
   z.string(),
@@ -153,7 +132,6 @@ const propValue = z.union([
   z.null(),
 ]);
 
-/** What the page had when the undo deleted it (to redo with the same id and slug). */
 const deletedPage = z.object({
   slug: z.string(),
   title: z.string(),
@@ -162,7 +140,7 @@ const deletedPage = z.object({
   body: z.string(),
   aliases: z.array(z.string()).default([]),
   props: z.record(z.string(), propValue).default({}),
-  // Who reads it and how agents change it: a restricted page comes back restricted, never public.
+  // Preserve restricted access on redo.
   access: z
     .union([
       z.object({ kind: z.literal("private"), principals: z.array(z.string()) }),
@@ -171,18 +149,13 @@ const deletedPage = z.object({
     .nullable()
     .default(null),
   agentEdits: z.enum(["direct", "propose"]).default("direct"),
-  // Who created it (the first version's author, with the person an agent acted for): who may change who
-  // reads it is the same before the undo and after the redo.
   author: z
     .object({ type: z.enum(["person", "agent"]), id: z.string(), actingFor: z.string().optional() })
     .optional(),
   createdAt: z.string(),
 });
 
-/**
- * The page's row, locked until the undo commits. FOR NO KEY UPDATE like the wiki's own writes (wiki.ts
- * `pageLock`); the undo of a creation takes FOR UPDATE, the delete's lock.
- */
+/** Locks page FOR NO KEY UPDATE (matches wiki writes); creation undo uses FOR UPDATE. */
 async function lockedPage(
   deps: AppDeps,
   row: ActionRow,
@@ -194,7 +167,6 @@ async function lockedPage(
     .from(knowledgePages)
     .where(and(eq(knowledgePages.id, row.target.id), eq(knowledgePages.workspaceId, row.workspaceId)))
     .for(strength);
-  // Read on the locked row: a page restricted away from the person answers like one that doesn't exist.
   if (page && !(await canReadPage(deps.db, { workspaceId: row.workspaceId, userId: actorUserId }, page)))
     throw notFound("Page not found");
   if (!page || page.deletedAt) throw gone("The page no longer exists");
@@ -215,7 +187,6 @@ async function copyPageVersion(
     .from(pageRevisions)
     .where(and(eq(pageRevisions.pageId, page.id), eq(pageRevisions.version, from)));
   if (!old) throw gone("That version no longer exists");
-  // savePage checks again, in this transaction, that the person still writes here and that the page isn't locked.
   const saved = await savePage(deps, {
     row: page,
     author: person(actorUserId),
@@ -223,20 +194,13 @@ async function copyPageVersion(
     parentVersion: expect,
     body: old.body,
     title: old.title,
-    // A revision from before properties were kept has none: the page keeps the ones it has.
     props: old.props ?? undefined,
     note: `restored version ${from}`,
   });
   return saved.version;
 }
 
-// ---- Issues ----
-
-/**
- * The issue's row, locked until the undo commits, if the person still sees it (an issue of a channel they no
- * longer read answers as a missing one). A change that moves the issue takes the board's lock first, the same
- * advisory lock and the same order as `updateIssue` (issues.ts): the board, then the issue.
- */
+/** Lock order: board advisory lock before issue row when moving columns (matches `updateIssue`). */
 async function lockedIssue(deps: AppDeps, row: ActionRow, actorUserId: string, movesColumn: boolean) {
   if (movesColumn)
     await deps.db.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-board:${row.workspaceId}`}))`);
@@ -261,10 +225,8 @@ type IssueFields = z.infer<typeof issueChange>;
 const issueParams = z.object({ previous: issueChange, change: issueChange });
 const ISSUE_KEYS = ["columnId", "priority", "title", "pullRequests"] as const;
 
-/** The keys the agent's change set. */
 const keysOf = (change: IssueFields) => ISSUE_KEYS.filter((k) => change[k] !== undefined);
 
-/** Whether the issue still has each field of `keys` as `want` says. */
 function matches(issue: typeof issues.$inferSelect, want: IssueFields, keys: readonly (keyof IssueFields)[]) {
   return keys.every((k) => JSON.stringify(issue[k]) === JSON.stringify(want[k]));
 }
@@ -297,7 +259,6 @@ const eventSide = z.object({
   rule: z.unknown().optional(),
 });
 
-/** Same JSON whatever the key order (a rule read back from jsonb). */
 const canonical = (v: unknown): string =>
   JSON.stringify(v ?? null, (_k, x) =>
     x && typeof x === "object" && !Array.isArray(x)
@@ -305,10 +266,6 @@ const canonical = (v: unknown): string =>
       : x,
   );
 
-/**
- * Swaps the event between the before and the after of the agent's change, if nobody changed it since, and records
- * who undid it. The event is locked and must still be one the person sees.
- */
 async function swapEvent(deps: AppDeps, row: ActionRow, actorUserId: string, direction: "undo" | "redo") {
   const [change] = await deps.db
     .select()
@@ -322,8 +279,6 @@ async function swapEvent(deps: AppDeps, row: ActionRow, actorUserId: string, dir
     .for("no key update");
   if (!event) throw gone("The event no longer exists");
   if (!canSeeEvent(event, { userId: actorUserId })) throw notFound("Event not found");
-  // Putting the event back is a change to it: only who may change it now (it created it, takes part, or sets the
-  // workspace up) does it.
   const [member] = await deps.db
     .select({ role: members.role })
     .from(members)
@@ -339,7 +294,6 @@ async function swapEvent(deps: AppDeps, row: ActionRow, actorUserId: string, dir
   const now = eventSnapshot(event);
   for (const k of EVENT_FIELDS)
     if ((now[k] ?? null) !== (from[k] ?? null)) throw changed("Someone changed the event after the agent");
-  // Made a series or moved to another zone since: putting the old times back would move the whole series.
   if (
     (from.timezone !== undefined && now.timezone !== from.timezone) ||
     ("rule" in from && canonical(now.rule) !== canonical(from.rule))
@@ -384,7 +338,6 @@ export const CONTENT_UNDOERS: Record<
   | "calendar_event_updated",
   Undoer
 > = {
-  // An agent's reschedule: the time and title before it come back, if nobody changed the event since.
   calendar_event_updated: {
     undo: (deps, row, actorUserId) => swapEvent(deps, row, actorUserId, "undo"),
     redo: (deps, row, actorUserId) => swapEvent(deps, row, actorUserId, "redo"),
@@ -426,8 +379,6 @@ export const CONTENT_UNDOERS: Record<
       const page = await lockedPage(deps, row, actorUserId, "update");
       if (page.version !== 1) throw changed("Someone edited the page");
       if (page.locked) throw new HttpError(403, "wiki.page_locked", "This page is locked");
-      // Comments and proposals don't change the version, and the delete would take them along (the
-      // cascade) with no way back through redo: a page someone annotated stays.
       const [annotated] = await deps.db
         .select({ id: pageAnnotations.id })
         .from(pageAnnotations)
@@ -451,18 +402,15 @@ export const CONTENT_UNDOERS: Record<
         author: first?.author,
         createdAt: page.createdAt.toISOString(),
       };
-      // Deleted for good (versions, links and draft go by the cascade) and out of the search in the same commit.
       await deps.db.delete(knowledgePages).where(eq(knowledgePages.id, page.id));
       await unindex(deps.db, deps, { kind: "wiki", id: page.id });
       await setParams(deps, row, { deleted });
-      // The open editors close once the delete is committed.
       return (after) => after.wikiLive.pageClosed(page);
     },
     async redo(deps, row, actorUserId) {
       const saved = deletedPage.safeParse(row.params.deleted);
       if (!saved.success) throw changed("Nothing to redo");
       const p = saved.data;
-      // The page comes back with the audience it had: whoever no longer reads it can't bring it back.
       const viewer = { workspaceId: row.workspaceId, userId: actorUserId };
       if (!(await canReadPage(deps.db, viewer, { workspaceId: row.workspaceId, access: p.access })))
         throw notFound("Page not found");
@@ -528,7 +476,6 @@ export const CONTENT_UNDOERS: Record<
     },
   },
   issue_opened: {
-    // An issue doesn't vanish (its number stays): undo cancels it, redo puts it back in its first column.
     async undo(deps, row, actorUserId) {
       const issue = await lockedIssue(deps, row, actorUserId, true);
       const { columnId } = z.object({ columnId: z.string() }).parse(row.params);
@@ -593,7 +540,6 @@ export const CONTENT_UNDOERS: Record<
     },
   },
   routine_scheduled: {
-    // Undo pauses the routine (its run history stays).
     async undo(deps, row, actorUserId) {
       await routineAuthority(deps, row, actorUserId, "stop");
       const done = await deps.db

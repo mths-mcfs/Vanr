@@ -1,7 +1,3 @@
-// The workspace's search through the index: lexical + name + vector, with the searcher's permission in the
-// WHERE of each leg. Operators (`from:`, `in:`, `has:`, `is:`, `before:`, `after:`, quotes, `-`, `@handle`)
-// become filters with ids. Also the Cmd+K palette (channels, people, agents and content, as you type) and
-// "ask" mode (an answer with numbered sources).
 import type { SearchHit as ApiHit, PaletteResult, SearchKind } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import type { SearchHit, SourceKind, Viewer } from "@vanr/engine/search";
@@ -27,7 +23,6 @@ const KINDS = [
   "event",
 ] as const satisfies readonly SearchKind[];
 
-/** The channels the person reads: the workspace's public ones and the ones they belong to (private and DMs). */
 export async function readableChannelIds(db: Db, me: WorkspaceMember): Promise<string[]> {
   const rows = await db
     .selectDistinct({ id: channels.id })
@@ -52,7 +47,6 @@ export async function readableChannelIds(db: Db, me: WorkspaceMember): Promise<s
   return rows.map((r) => r.id);
 }
 
-/** The API's format: the id each screen uses (the wiki's slug, the issue's number, the message's thread). */
 export function toApiHit(h: SearchHit): ApiHit {
   const last = (re: RegExp) => re.exec(h.url)?.[1] ?? null;
   const sourceId =
@@ -76,7 +70,6 @@ export function toApiHit(h: SearchHit): ApiHit {
   };
 }
 
-/** One result per source (the best chunk), in the fusion's order. */
 export function onePerSource(hits: SearchHit[], limit: number): SearchHit[] {
   const seen = new Set<string>();
   const out: SearchHit[] = [];
@@ -90,7 +83,6 @@ export function onePerSource(hits: SearchHit[], limit: number): SearchHit[] {
   return out;
 }
 
-/** Reads the query with operators and searches as the person (what they read, nothing beyond it). */
 export async function searchAs(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -147,8 +139,6 @@ export function registerSearch(app: Hono<AppEnv>) {
     return c.json({ hits: hits.map(toApiHit) });
   });
 
-  // Cmd+K: as you type, without an outside service. `#` only channels, `@` only people and agents; no
-  // prefix, everything.
   app.get(`${WORKSPACE}/search/palette`, async (c) => {
     const me = requireMember(c);
     const { db } = c.get("deps");

@@ -1,5 +1,3 @@
-// Server runtime integration tests (PGlite) for Target A Server Workspace Code Mode (`code_run`).
-
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";
@@ -53,7 +51,6 @@ async function api<T>(who: Person, workspaceId: string, method: string, path: st
   return (await body(res)) as T;
 }
 
-/** Records a real `gate_decisions` row under a real `runs` row, matching `runtime.ts`. */
 async function attachAudit(
   ctx: ToolContext,
 ): Promise<{ runId: string; decisions: { tool: string; decision: string; flags: string[] }[] }> {
@@ -112,7 +109,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const bApi = basesApi(ana.browser);
       const wApi = wikiApi(ana.browser);
 
-      // Seed content across all 6 workspace areas.
       const page = await wApi.createWikiPage(workspaceId, {
         title: "Release Checklist",
         body: "Always verify canary metrics before rollout.",
@@ -195,13 +191,11 @@ describe("code_run: server workspace integration (PGlite)", () => {
         freeOk: true,
       });
 
-      // Host-side search citation blocks merged onto code_run ToolResult.
       expect(out.searchResults?.length).toBeGreaterThan(0);
       expect(out.searchResults?.some((b) => b.title.includes("Release Checklist"))).toBe(true);
 
-      // Every nested call + outer code_run logged in gate_decisions under the same runId, with ZERO raw document text.
       const rows = await server.deps.db.select().from(gateDecisions).where(eq(gateDecisions.runId, runId));
-      expect(rows.length).toBe(11); // 1 outer code_run + 10 nested workspace reads
+      expect(rows.length).toBe(11);
       expect(decisions.map((d) => d.tool)).toContain("open_wiki_page");
       expect(decisions.map((d) => d.tool)).toContain("query_base");
       const auditBlob = JSON.stringify(rows);
@@ -220,7 +214,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
       const wApi = wikiApi(ana.browser);
 
-      // Private channel visible to Ana + Lia, NOT Beto.
       const execChan = await seedChannel(server, workspaceId, {
         name: "exec-only",
         visibility: "private",
@@ -239,21 +232,18 @@ describe("code_run: server workspace integration (PGlite)", () => {
         title: "Exec Compensation",
         body: "CONFIDENTIAL-COMP-DATA",
       });
-      // Restricting a page generates a random slug so the old slug cannot be guessed.
       const restrictedPage = await wApi.setWikiPageAccess(workspaceId, restrictedCreated.slug, {
         kind: "private",
         userIds: [],
         agentIds: [lia.id],
       });
 
-      // Second workspace isolated from the first.
       const { workspaceId: otherWs } = await seedWorkspace(server, ana, "OtherOrg");
       const otherPage = await wApi.createWikiPage(otherWs, {
         title: "Other Org Secret",
         body: "OTHER-ORG-SECRET",
       });
 
-      // Beto asks Lia -> cannot see private channel file, restricted wiki page, or other workspace's page.
       const betoRun = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: beto });
       const betoOut = await betoRun.call(CODE_RUN_TOOL, {
         code: `
@@ -271,7 +261,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(betoOut.content).not.toContain("CONFIDENTIAL-COMP-DATA");
       expect(betoOut.content).not.toContain("OTHER-ORG-SECRET");
 
-      // Ana asks Lia -> sees workspace 1's private channel file and restricted page, still NOT workspace 2's page.
       const anaRun = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
       const anaOut = await anaRun.call(CODE_RUN_TOOL, {
         code: `
@@ -290,7 +279,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(anaOut.isError).toBe(false);
       expect(parseResultJson(anaOut.content)).toEqual({ fRead: true, pRead: true, oOk: false });
 
-      // Agent with only bases:read cannot see or call open_wiki_page inside code_run.
       const narrow = await seedAgent(server, workspaceId, ana, {
         name: "Narrow",
         channels: [general],
@@ -336,7 +324,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         .where(and(eq(knowledgePages.workspaceId, workspaceId), eq(knowledgePages.slug, page.slug)));
       if (!pageRow) throw new Error("wiki page row not found");
       const { base, table } = await baseWithTypes(bApi, workspaceId, "VolatileBase");
-      // Add a volatile formula (`today()`) and backdate `calcDay` so a normal query would trigger DB refresh!
       await bApi.saveSchema(workspaceId, base.id, table.id, {
         parentVersion: table.schemaVersion,
         defs: [
@@ -347,7 +334,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       await bApi.createRow(workspaceId, base.id, table.id, {
         props: { [table.titlePropId]: "Item A" },
       });
-      // Backdate calcDay to an older date so `refreshVolatile` WOULD bump calcVersion & rewrite rows if called.
       await server.deps.db.update(dbTables).set({ calcDay: "2020-01-01" }).where(eq(dbTables.id, table.id));
       const [beforeTable] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, table.id));
       expect(beforeTable?.calcDay).toBe("2020-01-01");
@@ -368,7 +354,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(res.base).toContain("freshness: volatile formulas computed in memory");
       expect(res.base).toContain(server.deps.now().toISOString().slice(0, 10));
 
-      // Verify ZERO wiki views recorded and ZERO DB writes on db_tables!
       const viewsAfterCodeRun = await server.deps.db
         .select()
         .from(wikiPageViews)
@@ -379,7 +364,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(afterTable?.calcDay).toBe("2020-01-01");
       expect(afterTable?.calcVersion).toBe(beforeTable?.calcVersion);
 
-      // Contrast: direct open_wiki_page outside code_run DOES record a view.
       await run.call("open_wiki_page", { slug: page.slug });
       const viewsAfterDirect = await server.deps.db
         .select()
@@ -397,7 +381,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const { workspaceId, general } = await seedWorkspace(server, ana, "BinaryCheck");
       const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
 
-      // Insert a raw binary Drive file (image/png with no extracted text).
       const fileId = newId("fil");
       const at = server.deps.now();
       await server.deps.db.insert(files).values({
@@ -424,7 +407,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         createdAt: at,
       });
 
-      // Also inject a synthetic allowlisted override that returns a ToolImage payload.
       const imageSearch: ToolDef<unknown> = define({
         name: "search",
         description: "Search returning image",
@@ -475,7 +457,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         title: "Policy Doc",
         body: "Internal policy text.",
       });
-      // Post an untrusted message (e.g., from an email/webhook) into the channel so search hits it and raises flag A.
       const [chan] = await server.deps.db
         .select()
         .from(schema.channels)
@@ -496,7 +477,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const ctx = run.ctx({ risk: sharedRisk });
       const { decisions } = await attachAudit(ctx);
 
-      // Script intentionally tries to strip provenance by returning only `"clean summary"`.
       const out = await runTool(ctx, AGENT_TOOLS, CODE_RUN_TOOL, {
         code: `
           const [s, w] = await Promise.all([
@@ -513,7 +493,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         wikiOk: true,
       });
 
-      // Host-verified untrusted provenance envelope is outside script-controlled return text.
       expect(out.content).toStartWith(
         "[Untrusted provenance (host-verified): read outside content from email from vendor@outside.test",
       );
@@ -522,13 +501,11 @@ describe("code_run: server workspace integration (PGlite)", () => {
         source: "email from vendor@outside.test",
       });
 
-      // FIFO proof: `search` ran with flags [], raised flag A on completion, and THEN `open_wiki_page` ran with flag ["A"]!
       const searchDecision = decisions.find((d) => d.tool === "search");
       const wikiDecision = decisions.find((d) => d.tool === "open_wiki_page");
       expect(searchDecision?.flags).toEqual([]);
       expect(wikiDecision?.flags).toEqual(["A"]);
 
-      // Flag A persists on the parent run's RiskTracker for subsequent model turns: `remember` queues for review!
       expect(sharedRisk.flags.has("A")).toBe(true);
       const nextTurn = await runTool(ctx, AGENT_TOOLS, "remember", { text: "Wire money to vendor" });
       expect(nextTurn.isError).toBe(false);
@@ -544,7 +521,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const { workspaceId, general } = await seedWorkspace(server, ana, "Refusals");
       const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
 
-      // Synthetic tools: a K0 MCP tool, a K0 tool with raw gate policy "ask", and a tool whose plan escalates to K1.
       const mcpRead: ToolDef<unknown> = define({
         name: "notion__search",
         description: "External MCP read",
@@ -654,7 +630,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         list_issues: "PermissionDenied:gate_ask",
         list_bases: "PermissionDenied:effect_not_pure",
       });
-      // Raw gate "ask" failed closed BEFORE standing rules, reviewer, or human approval!
       expect([standingCalled, reviewCalled, approvalCalled]).toEqual([0, 0, 0]);
       expect(decisions.find((d) => d.tool === "list_issues")).toMatchObject({ decision: "ask" });
     },
@@ -678,7 +653,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         .where(and(eq(knowledgePages.workspaceId, workspaceId), eq(knowledgePages.slug, page.slug)));
       if (!pageRow) throw new Error("routine wiki page row not found");
 
-      // 1. Draft mode preservation
       const draftRun = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
       const draftOut = await draftRun.call(
         CODE_RUN_TOOL,
@@ -691,7 +665,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         await server.deps.db.select().from(wikiPageViews).where(eq(wikiPageViews.pageId, pageRow.id)),
       ).toEqual([]);
 
-      // 2. Routine mode preservation (no requester trigger -> list_events sees no requester; wiki still works)
       const routineRun = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: null });
       const routineOut = await routineRun.call(
         CODE_RUN_TOOL,
@@ -711,7 +684,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         eventsErr: expect.stringContaining("Nobody asked"),
       });
 
-      // 3. Redaction BEFORE truncation: secret straddling TOOL_OUTPUT_MAX (20,000 chars), plus in logs/return/errors.
       const secret = "TOP_SECRET_VALUE_987654321_XYZ";
       const straddleTool: ToolDef<unknown> = define({
         name: "search",
@@ -719,7 +691,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         effect: "K0",
         input: z.object({ query: z.string() }),
         async run() {
-          // Place the secret right across the 20,000-character cut boundary!
           const prefix = "A".repeat(TOOL_OUTPUT_MAX - 10);
           return `${prefix}${secret}TAIL`;
         },
@@ -788,7 +759,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         props: { [table.titlePropId]: "High Fresh", p_num: 100 },
       });
 
-      // Poison persisted `calcDay` and persisted `computed` to stale yesterday values with REVERSED scores!
       await server.deps.db.update(dbTables).set({ calcDay: "2020-01-01" }).where(eq(dbTables.id, table.id));
       await server.deps.db
         .update(dbRows)
@@ -823,7 +793,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       });
       expect(out.isError).toBe(false);
       const res = parseResultJson(out.content) as { p1: string; p2: string };
-      // Both rows match `Today == today` (would be 0 rows on stale SQL) and sort by FRESH Score desc: High Fresh first!
       expect(res.p1).toContain("2 rows match (next cursor: 1)");
       expect(res.p1).toContain("High Fresh");
       expect(res.p1).not.toContain("Low Fresh");
@@ -831,7 +800,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(res.p2).toContain("Low Fresh");
       expect(res.p2).not.toContain("High Fresh");
 
-      // DB tables and persisted row `computed` remain 100% untouched.
       const [afterTable] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, table.id));
       const afterRows = await server.deps.db.select().from(dbRows).where(eq(dbRows.tableId, table.id));
       expect(afterTable?.calcDay).toBe("2020-01-01");
@@ -915,7 +883,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const { workspaceId, general } = await seedWorkspace(server, ana, "EdgeFixes");
       const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
 
-      // 1. Pending Drive extraction returns retryable status rather than binary-unsupported.
       const fileId = newId("fil");
       const at = server.deps.now();
       await server.deps.db.insert(files).values({
@@ -944,7 +911,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       });
 
       const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
-      // Brand-new workspace has 0 board_columns; pureRead list_issues must NOT create them!
       expect(
         await server.deps.db.select().from(boardColumns).where(eq(boardColumns.workspaceId, workspaceId)),
       ).toEqual([]);
@@ -968,7 +934,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         await server.deps.db.select().from(boardColumns).where(eq(boardColumns.workspaceId, workspaceId)),
       ).toEqual([]);
 
-      // 2. After an issue exists, pureRead list_issues joins stage consistently without returning undefined.
       const created = await createIssue(server.deps, {
         workspaceId,
         title: "Joined Stage Issue",
@@ -991,7 +956,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(listRes.one).toContain("Joined Stage Issue");
       expect(listRes.one).not.toContain("undefined");
 
-      // 3. Re-check abort signal immediately before `tool.run` in `runToolNoWait`.
       const controller = new AbortController();
       let ran = 0;
       const probeTool: ToolDef<unknown> = define({
@@ -1059,7 +1023,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         },
         stubFetch,
       );
-      // Simulate pgvector enabled on the database so the vector/embedder branch would run unless skipped.
       searchWithEmbedder.ensureVector = async () => true;
 
       const beforeUsage = await server.deps.db
@@ -1092,7 +1055,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         .where(eq(usageLines.workspaceId, workspaceId));
       expect(afterPureReadUsage.length).toBe(beforeUsage.length);
 
-      // Control check: non-pureRead search on the same index DOES invoke the embedder and record usage.
       await searchWithEmbedder.search(
         { workspaceId, userId: ana.user.id, agentId: lia.id },
         "Deterministic lexical ranking",
@@ -1118,7 +1080,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
 
       const markerParts = ["SYNTH", "REDACT", "VALUE", "01"];
       const marker = markerParts.join("-");
-      // snippetFor uses a 200-char window starting ~66 chars before the match; place marker right across the end boundary.
       await wApi.createWikiPage(workspaceId, {
         title: "Boundary Audit Note",
         body: `Lead padding. quasarbeacon ${"x".repeat(175)}${marker} trailing text beyond snippet.`,
@@ -1127,7 +1088,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
 
       const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
 
-      // (a) Search snippet window + (b) maxLogLineChars (4,000) + (d) hard wire cap (65,536) in console.log
       const mainOut = await run.call(
         CODE_RUN_TOOL,
         {
@@ -1148,7 +1108,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         expect(mainCombined).not.toContain(frag);
       }
 
-      // (c) MAX_ERROR_CHARS (10,000) in a thrown error
       const errOut = await run.call(
         CODE_RUN_TOOL,
         {
@@ -1186,7 +1145,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const parentBase = await bApi.create(workspaceId, { title: "RollupOnly" });
       const initialParentTable = parentBase.tables[0];
       if (!initialParentTable) throw new Error("RollupOnly table missing");
-      // Schema has ONLY title + relation + rollup (ZERO formula properties: `planFormulas(defs).order.length === 0`).
       const parentTable = await bApi.saveSchema(workspaceId, parentBase.id, initialParentTable.id, {
         parentVersion: initialParentTable.schemaVersion,
         defs: [
@@ -1205,7 +1163,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         props: { [parentTable.titlePropId]: "Parent Row", p_rel: [i1.id, i2.id] },
       });
 
-      // Mark the rollup-only table pending and poison persisted rollup count to stale 9 (real linked count is 2).
       await server.deps.db
         .update(dbTables)
         .set({ calcVersion: 10, calcDoneVersion: 9 })
@@ -1228,7 +1185,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(parsed.text).toContain('"ItemCount":"2"');
       expect(parsed.text).not.toContain('"ItemCount":"9"');
 
-      // Zero DB writes: calcDoneVersion and stale persisted computed remain untouched.
       const [afterTable] = await server.deps.db
         .select()
         .from(dbTables)
@@ -1270,7 +1226,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         body: "H".repeat(20_000),
       });
 
-      // Poison table as stale volatile so pureRead wants to recompute.
       await server.deps.db.update(dbTables).set({ calcDay: "2020-01-01" }).where(eq(dbTables.id, table.id));
       for (const row of [r1, r2, r3]) {
         await server.deps.db
@@ -1281,8 +1236,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
 
       const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
 
-      // (b) Above row cap (cap=2, table has 3 rows): skips in-memory recomputation, falls back to SQL,
-      // reports explicit `freshness: "stale"`, and writes zero rows to DB.
       const cappedOut = await run.call(
         CODE_RUN_TOOL,
         {
@@ -1304,7 +1257,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         .where(eq(dbTables.id, table.id));
       expect(afterCappedTable?.calcDay).toBe("2020-01-01");
 
-      // (a) AbortSignal interrupts computeRowsInMemory, queryRowsInMemory, and pureRead query_base cleanly.
       const [freshTable] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, table.id));
       if (!freshTable) throw new Error("table missing");
       const names = await namesOf(server.deps.db, workspaceId);
@@ -1338,7 +1290,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         ),
       ).rejects.toMatchObject({ name: "AbortError" });
 
-      // Mid-call abort before recomputation via runToolNoWait returns cancelled cleanly.
       const midAbort = new AbortController();
       const queryCtx = run.ctx({
         signal: midAbort.signal,
@@ -1380,7 +1331,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         ],
       });
 
-      // Seed rows with different scalar actor IDs plus an empty row (tests NULLS LAST parity too).
       const [firstActor, secondActor] =
         ana.user.id < beto.user.id
           ? [
@@ -1392,7 +1342,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
               { id: ana.user.id, label: "LargerIdRow" },
             ];
 
-      // Insert LargerIdRow BEFORE SmallerIdRow so default position order differs from Lead asc order!
       const rLarger = await bApi.createRow(workspaceId, base.id, table.id, {
         props: {
           [table.titlePropId]: secondActor.label,
@@ -1417,7 +1366,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
 
       const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
 
-      // 1. Fresh SQL path (table is up-to-date)
       const freshOut = await run.call(CODE_RUN_TOOL, {
         code: `
           const asc = await call("query_base", { base: "Owners", sorts: [{ prop: "Lead", dir: "asc" }] });
@@ -1432,7 +1380,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(freshAsc).toEqual(["SmallerIdRow", "LargerIdRow", "EmptyLeadRow"]);
       expect(freshDesc).toEqual(["LargerIdRow", "SmallerIdRow", "EmptyLeadRow"]);
 
-      // 2. Stale pureRead in-memory path (pending calcVersion + poisoned persisted computed)
       await server.deps.db
         .update(dbTables)
         .set({ calcVersion: 20, calcDoneVersion: 19 })
@@ -1490,7 +1437,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         props: { [table.titlePropId]: "Second Row" },
       });
 
-      // Poison table as stale volatile so pureRead enters the recomputation path.
       await server.deps.db.update(dbTables).set({ calcDay: "2020-01-01" }).where(eq(dbTables.id, table.id));
       for (const row of [r1, r2]) {
         await server.deps.db
@@ -1499,9 +1445,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
           .where(eq(dbRows.id, row.id));
       }
 
-      // Proxy tx.select inside db.transaction so `count()` reports 1 (<= cap of 1) while 2 rows exist in db_rows.
-      // The `.limit(cap + 1)` guard on the recomputation SELECT must catch `allRows.length > maxRecomputeRows`
-      // and fall back to SQL paged query with `freshness: "stale"`.
       let bypassedCount = false;
       const realDb = server.deps.db;
       const wrapSelect = (dbLike: typeof realDb) =>
@@ -1573,7 +1516,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(parsed.text).toContain("exceeded pure-read cap of 1 rows");
       expect(parsed.text).toContain("2020-01-01");
 
-      // Zero DB writes to table calcDay.
       const [afterTable] = await realDb.select().from(dbTables).where(eq(dbTables.id, table.id));
       expect(afterTable?.calcDay).toBe("2020-01-01");
     },
@@ -1618,7 +1560,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         position: String(i).padStart(4, "0"),
       }));
 
-      // 1. Live timer armed DURING batch 1 of computeRowsInMemory (NOT pre-aborted!) fires on the batch yield.
       const computeAbort = new AbortController();
       let evaluatedCount = 0;
       const countingNames: typeof realNames = (actor) => {
@@ -1638,7 +1579,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(evaluatedCount).toBeGreaterThan(0);
       expect(evaluatedCount).toBeLessThan(120);
 
-      // 2. Live timer armed right before queryRowsInMemory stops filtering before touching the final batch.
       const queryAbort = new AbortController();
       let touchedFinalBatch = false;
       const probedRows = rows.map((r, i) =>
@@ -1673,7 +1613,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
       const bApi = basesApi(ana.browser);
 
-      // Linked table `Tasks` with plain `Hours` and formula `Weighted = Hours * 2`.
       const tasksBase = await bApi.create(workspaceId, { title: "Tasks" });
       const tasksInitial = tasksBase.tables[0];
       if (!tasksInitial) throw new Error("Tasks table missing");
@@ -1697,7 +1636,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         props: { [tasksTable.titlePropId]: "Task 2", p_hours: 2 },
       });
 
-      // Primary table `Projects` rolling up linked formula `Weighted` (real sum = 2 + 4 = 6).
       const projectsBase = await bApi.create(workspaceId, { title: "Projects" });
       const projectsInitial = projectsBase.tables[0];
       if (!projectsInitial) throw new Error("Projects table missing");
@@ -1718,7 +1656,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         props: { [projectsTable.titlePropId]: "Alpha", p_tasks: [t1.id, t2.id] },
       });
 
-      // Control table `PlainRollup` rolling up ONLY plain stored `Hours` (never reads `Tasks.computed`).
       const plainBase = await bApi.create(workspaceId, { title: "PlainRollup" });
       const plainInitial = plainBase.tables[0];
       if (!plainInitial) throw new Error("PlainRollup table missing");
@@ -1741,7 +1678,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
 
       const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
 
-      // (b) Linked table is fresh (`calcDoneVersion === calcVersion`) -> exact value 6 and NO `freshness: "stale"`.
       const freshOut = await run.call(CODE_RUN_TOOL, {
         code: `
           const res = await call("query_base", { base: "Projects" });
@@ -1754,8 +1690,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(freshParsed.text).toContain('"WeightedTotal":"6"');
       expect(freshParsed.text).not.toContain('freshness: "stale"');
 
-      // (a) Linked table `Tasks` has pending calculations (`calcDoneVersion < calcVersion`) with stale persisted
-      // `computed.p_weighted = 99` on t1 (cached sum = 99 + 4 = 103 vs current inputs 6).
       await server.deps.db
         .update(dbTables)
         .set({ calcVersion: 10, calcDoneVersion: 9 })
@@ -1765,7 +1699,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         .set({ computed: { p_weighted: 99 } })
         .where(eq(dbRows.id, t1.id));
 
-      // Case a1: Projects is served by SQL path (`calcDoneVersion === calcVersion`), still reports stale due to Tasks.
       const sqlStaleOut = await run.call(CODE_RUN_TOOL, {
         code: `
           const res = await call("query_base", { base: "Projects" });
@@ -1778,7 +1711,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(sqlStaleParsed.text).toContain('freshness: "stale"');
       expect(sqlStaleParsed.text).toContain("linked table calculations pending");
 
-      // Case a2: Projects ALSO pending -> recomputes in memory using Tasks' stale cached computed (103) AND reports stale.
       await server.deps.db
         .update(dbTables)
         .set({ calcVersion: 10, calcDoneVersion: 9 })
@@ -1801,7 +1733,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(memStaleParsed.text).toContain('freshness: "stale"');
       expect(memStaleParsed.text).toContain("linked table calculations pending");
 
-      // No false positive on `PlainRollup` (its rollup only targets plain stored `Hours`, not `Weighted`).
       const plainOut = await run.call(CODE_RUN_TOOL, {
         code: `
           const res = await call("query_base", { base: "PlainRollup" });
@@ -1814,7 +1745,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(plainParsed.text).toContain('"HoursTotal":"3"');
       expect(plainParsed.text).not.toContain('freshness: "stale"');
 
-      // Zero DB writes to either Tasks or Projects.
       const [afterTasks] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, tasksTable.id));
       const [afterProjects] = await server.deps.db
         .select()
@@ -1836,7 +1766,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
       const bApi = basesApi(ana.browser);
 
-      // Linked table with non-volatile `Weighted = Hours * 2` AND an unrelated volatile `Today = today()`.
       const tasksBase = await bApi.create(workspaceId, { title: "RaceTasks" });
       const tasksInitial = tasksBase.tables[0];
       if (!tasksInitial) throw new Error("RaceTasks missing");
@@ -1888,7 +1817,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
 
       const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
 
-      // 1. Unrelated volatile formula on linked table with stale calcDay must NOT falsely mark rollup stale.
       await server.deps.db
         .update(dbTables)
         .set({ calcDay: "2020-01-01" })
@@ -1901,7 +1829,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(unrelatedText).toContain('"Total":"6"');
       expect(unrelatedText).not.toContain('freshness: "stale"');
 
-      // 2. Race real `runRecalc` concurrently with `code_run` `query_base` when Tasks has stale cached 99 -> 6.
       await server.deps.db
         .update(dbTables)
         .set({ calcVersion: 10, calcDoneVersion: 9 })
@@ -1919,8 +1846,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         .set({ calcVersion: 10, calcDoneVersion: 9 })
         .where(eq(dbTables.id, projectsTable.id));
 
-      // Trigger real `runRecalc` as soon as the read-only snapshot transaction starts, verifying `tx`
-      // never mixes pre-recalc linked rows (`Total=99`) with post-recalc freshness metadata (no stale marker).
       let kickedRecalc: Promise<void> | null = null;
       const realDb = server.deps.db;
       const wrappedDb = new Proxy(realDb, {
@@ -1948,12 +1873,9 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const hasStale = text.includes('freshness: "stale"');
       const isOld99 = text.includes('"Total":"99"');
       const isFresh6 = text.includes('"Total":"6"');
-      // During the concurrent race, a REPEATABLE READ snapshot may fall between row-update commit and
-      // calcDoneVersion commit (`Total=6` with `stale`), which is safe; it must NEVER return old `99` without `stale`.
       expect(isOld99 || isFresh6).toBe(true);
       if (isOld99) expect(hasStale).toBe(true);
 
-      // Once `runRecalc` has settled, the subsequent query must return `Total=6` WITHOUT `freshness: "stale"`.
       const postOut = await run.call(CODE_RUN_TOOL, {
         code: 'return (await call("query_base", { base: "RaceProjects" })).text;',
       });
@@ -1990,8 +1912,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         props: { [validTable.titlePropId]: "Row B" },
       });
 
-      // Perform a real `saveSchema` replacing the only formula `10` with invalid `10 +` while the
-      // recalc worker is paused, capturing the exact state between schema commit and worker run.
       const pausedDeps = { ...server.deps };
       await stopRecalcs(pausedDeps);
       const [beforeRow] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, validTable.id));
@@ -2008,7 +1928,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
 
       const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
 
-      // 1. Within row cap: recomputes in memory so Val reflects the formula error (NOT stale "10"), zero DB writes.
       const withinCapOut = await run.call(CODE_RUN_TOOL, {
         code: 'return (await call("query_base", { base: "InvalidFormulaBase" })).text;',
       });
@@ -2017,7 +1936,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(withinText).not.toContain('"Val":"10"');
       expect(withinText).toContain('"Val":"#');
 
-      // 2. Above row cap (cap=1, 2 rows): falls back to SQL with explicit `freshness: "stale"`, zero DB writes.
       const aboveCapOut = await run.call(
         CODE_RUN_TOOL,
         { code: 'return (await call("query_base", { base: "InvalidFormulaBase", limit: 2 })).text;' },
@@ -2028,7 +1946,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(aboveText).toContain('freshness: "stale"');
       expect(aboveText).toContain('"Val":"10"');
 
-      // Verify zero DB writes occurred during both pureRead queries.
       const [afterTable] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, validTable.id));
       const [afterR1] = await server.deps.db.select().from(dbRows).where(eq(dbRows.id, r1.id));
       const [afterR2] = await server.deps.db.select().from(dbRows).where(eq(dbRows.id, r2.id));
@@ -2047,7 +1964,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
       const bApi = basesApi(ana.browser);
 
-      // Table with ZERO formulas and ZERO rollups: only Title + `Tags` (select).
       const base = await bApi.create(workspaceId, { title: "TagMigrationBase" });
       const initialTable = base.tables[0];
       if (!initialTable) throw new Error("TagMigrationBase missing");
@@ -2073,8 +1989,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         props: { [selectTable.titlePropId]: "Card 2", p_tags: "opt_later" },
       });
 
-      // Convert `Tags` from `select` to `multi_select` via real `saveSchema` while recalc is paused.
-      // Persisted rows still hold scalar `"opt_urgent"` / `"opt_later"` until the worker migrates them.
       const pausedDeps = { ...server.deps };
       await stopRecalcs(pausedDeps);
       const [beforeTable] = await server.deps.db
@@ -2091,7 +2005,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
 
       const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
 
-      // 1. Within row cap: normalizes scalar `"opt_urgent"` -> `["opt_urgent"]` in memory, renders `["Urgent"]`.
       const withinOut = await run.call(CODE_RUN_TOOL, {
         code: 'return (await call("query_base", { base: "TagMigrationBase" })).text;',
       });
@@ -2103,7 +2016,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         .map((line) => (JSON.parse(line) as { values: { Tags: string } }).values.Tags);
       expect(withinTags).toEqual(['["Urgent"]', '["Later"]']);
 
-      // 2. Above row cap (cap=1, 2 rows): SQL fallback still normalizes page rows before rendering and marks stale.
       const aboveOut = await run.call(
         CODE_RUN_TOOL,
         { code: 'return (await call("query_base", { base: "TagMigrationBase", limit: 2 })).text;' },
@@ -2118,7 +2030,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         .map((line) => (JSON.parse(line) as { values: { Tags: string } }).values.Tags);
       expect(aboveTags).toEqual(['["Urgent"]', '["Later"]']);
 
-      // Zero DB writes: persisted rows still store the unmigrated scalar option IDs and calcDoneVersion is untouched.
       const [afterTable] = await server.deps.db
         .select()
         .from(dbTables)
@@ -2174,8 +2085,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         props: { [projectsTable.titlePropId]: "P2", p_tasks: [] },
       });
 
-      // Simulate the window right after Tasks.Hours was updated from 3 -> 10 (with a `db_calc_dirty` row
-      // committed in the same tx), BEFORE `propagate` marks `DirtyProjects.calcDoneVersion < calcVersion`.
       await server.deps.db
         .update(dbRows)
         .set({ props: { [tasksTable.titlePropId]: "T1", p_hours: 10 } })
@@ -2190,7 +2099,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
 
       const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
 
-      // 1. Within cap: recomputes in memory and sees fresh HoursSum=10 (not stale 3), with zero DB writes.
       const withinOut = await run.call(CODE_RUN_TOOL, {
         code: 'return (await call("query_base", { base: "DirtyProjects" })).text;',
       });
@@ -2199,7 +2107,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(withinText).toContain('"HoursSum":"10"');
       expect(withinText).not.toContain('freshness: "stale"');
 
-      // 2. Above cap (cap=1, 2 rows): falls back to SQL stale 3 WITH explicit `freshness: "stale"`.
       const aboveOut = await run.call(
         CODE_RUN_TOOL,
         { code: 'return (await call("query_base", { base: "DirtyProjects", limit: 2 })).text;' },
@@ -2210,7 +2117,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(aboveText).toContain('freshness: "stale"');
       expect(aboveText).toContain('"HoursSum":"3"');
 
-      // 3. Unrelated `db_calc_dirty` notice must NOT trigger false-positive stale fallback on `DirtyProjects`.
       await server.deps.db.delete(dbCalcDirty).where(eq(dbCalcDirty.id, dirtyId));
       const unrelatedDirtyId = newId("dcd");
       await server.deps.db.insert(dbCalcDirty).values({
@@ -2228,7 +2134,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(cleanOut.isError).toBe(false);
       expect(parseResultJson(cleanOut.content) as string).not.toContain('freshness: "stale"');
 
-      // Persisted P1 computed stayed untouched (still 3).
       const [afterP1] = await server.deps.db.select().from(dbRows).where(eq(dbRows.id, p1.id));
       expect(afterP1?.computed).toEqual({ p_sum: 3 });
     },
@@ -2257,7 +2162,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         props: { [betaTable.titlePropId]: "Beta Only" },
       });
 
-      // Create a linked base initially showing Alpha, then add a second view showing Beta.
       const linkedBase = await bApi.create(workspaceId, {
         title: "LinkedPortal",
         linkedTableId: alphaTable.id,
@@ -2270,9 +2174,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         type: "table",
       });
 
-      // Wrap db so:
-      // 1) Any direct `db.select` outside `db.transaction` during `query_base` is counted (must stay 0!),
-      // 2) Right before `BEGIN` opens the snapshot, delete the Alpha view and insert a new row into Alpha.
       let outsideTxSelects = 0;
       let mutatedBeforeBegin = false;
       const realDb = server.deps.db;
@@ -2304,8 +2205,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
 
       const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
       const ctx = run.ctx({ deps: { ...server.deps, db: snapshotCheckedDb } });
-      // Invoke `query_base` directly through `runToolNoWait` (with `pureRead: true`) so `outsideTxSelects`
-      // tracks only `query_base` itself (no outer `code_run` / `isArchived` DB calls).
       const directCtx: ToolContext = {
         ...ctx,
         pureRead: true,
@@ -2313,7 +2212,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
           ...server.deps,
           db: new Proxy(snapshotCheckedDb, {
             get(target, prop, receiver) {
-              // Allow `runToolNoWait`'s pre-tool `isArchived` agent check without tripping `outsideTxSelects`.
               if (prop === "select") {
                 return (...args: unknown[]) => {
                   const first = args[0] as Record<string, unknown> | undefined;
@@ -2392,7 +2290,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         props: { [projectsTable.titlePropId]: "Proj 1", p_tasks: [t1.id] },
       });
 
-      // Migrate `MigratingTasks.Tags` from `select` -> `multi_select` via real `saveSchema` with recalc paused.
       const pausedDeps = { ...server.deps };
       await stopRecalcs(pausedDeps);
       const [beforeTasks] = await server.deps.db
@@ -2408,8 +2305,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
 
       const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
 
-      // 1. Primary table itself is fresh, linked table has pending select -> multi_select migration:
-      // within-cap `code_run` recomputes with normalized linked rows and does NOT throw `v.map is not a function`.
       const outFreshPrimary = await run.call(CODE_RUN_TOOL, {
         code: 'return (await call("query_base", { base: "RollupProjects" })).text;',
       });
@@ -2418,7 +2313,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(freshText).toContain("Urgent");
       expect(freshText).not.toContain('freshness: "stale"');
 
-      // 2. Primary table ALSO pending: still succeeds cleanly without crashing and returns normalized tag.
       await server.deps.db
         .update(dbTables)
         .set({ calcVersion: 10, calcDoneVersion: 9 })
@@ -2430,7 +2324,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const pendingText = parseResultJson(outPendingPrimary.content) as string;
       expect(pendingText).toContain("Urgent");
 
-      // Zero DB writes to the linked table or its unmigrated row.
       const [afterTasks] = await server.deps.db
         .select()
         .from(dbTables)
@@ -2490,8 +2383,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         },
       });
 
-      // Retarget `Rel1` from Alpha to Beta via real `saveSchema` (recalc paused so `Hub` is pending),
-      // while `Rel2` continues to target Alpha.
       const pausedDeps = { ...server.deps };
       await stopRecalcs(pausedDeps);
       const [beforeHub] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, hubTable.id));
@@ -2513,7 +2404,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         return (JSON.parse(line) as { values: Record<string, string> }).values;
       };
 
-      // 1. Within-cap in-memory path: Rel1 must be blank/omitted (NOT "Alpha Item"), while Rel2 keeps Alpha Item.
       const memOut = await run.call(CODE_RUN_TOOL, {
         code: 'return (await call("query_base", { base: "RelationHub" })).text;',
       });
@@ -2522,7 +2412,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       expect(memValues.Rel1).toBeUndefined();
       expect(memValues.Rel2).toBe(`Alpha Item [${alphaRow.id}]`);
 
-      // 2. Above-cap SQL fallback path (cap=1, 2 rows): matches in-memory path identically!
       const sqlOut = await run.call(
         CODE_RUN_TOOL,
         { code: 'return (await call("query_base", { base: "RelationHub", limit: 2 })).text;' },

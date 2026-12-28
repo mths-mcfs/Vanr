@@ -1,9 +1,4 @@
-// The live view of the agent's browser. Who watches gets 1 frame per second; who took the control through an
-// active intervention gets 15 and sends mouse and keyboard. The runner only streams while someone watches; the
-// last one to leave ends the stream a moment later. Both directions are rate limited here: frames past the
-// stream's rate are dropped before they fan out to the watchers, and so is input past `INPUT_RATE`. A frame
-// goes binary (`@vanr/contract`'s live frame), one buffer for every watcher; a watcher on a slow network
-// skips frames instead of piling up a queue, and gets the latest once its socket drains.
+// Live browser view relay: 1 fps viewers, 15 fps active controller, with rate limiting and slow-watcher frame skipping.
 
 import { encodeLiveFrame, type Role, type RunnerAccess } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -23,18 +18,13 @@ const { agents, browserInterventions, runners } = schema;
 const WATCH_FPS = 1;
 const CONTROL_FPS = 15;
 const UNWATCH_GRACE_MS = 1500;
-/** Input messages a socket may send per second to the stream it controls (each one up to 100 events). */
 const INPUT_RATE = 30;
-/** Bytes queued for a watcher from which a new frame is skipped for them. */
 const WATCHER_BACKLOG = 1024 * 1024;
-/** How often a watcher who fell behind is checked, to get the latest frame. */
 const CATCH_UP_MS = 250;
-/** Each stream's generation, named by every start and stop: the runner drops a stop for an older one. */
 let lastView = Date.now();
 
 type LiveDialog = NonNullable<Extract<RunnerFrame, { type: "live_view.dialog" }>["dialog"]>;
 
-/** A token bucket: `rate` tokens a second, at most `burst` kept. */
 interface Bucket {
   tokens: number;
   at: number;
@@ -50,7 +40,6 @@ function take(b: Bucket, now: number, rate: number, burst: number): boolean {
   return true;
 }
 
-/** Frames a stream forwards per second: its rate, with one frame of slack for the network's jitter. */
 const frameBurst = (fps: number) => fps + 1;
 
 interface Stream {
@@ -58,7 +47,6 @@ interface Stream {
   runnerId: string;
   workspaceId: string;
   watchers: Set<BrowserSocket>;
-  /** null: an active stream lost its runner connection; zero: not streaming. */
   fps: number | null;
   seq: number;
   stopTimer: ReturnType<typeof setTimeout> | null;
@@ -67,12 +55,9 @@ interface Stream {
    * that stands still gets this one, or they would have no image.
    */
   lastFrame: Uint8Array | null;
-  /** Who skipped the last frame because their queue was full. */
   behind: Set<BrowserSocket>;
   catchUp: ReturnType<typeof setTimeout> | null;
-  /** A native dialog waiting for the driver: the watchers hear it waits, its text goes to who fetches it. */
   dialog: LiveDialog | null;
-  /** The runner's frames: a runner sending faster than the stream's rate doesn't flood the watchers. */
   frames: Bucket;
   /**
    * The newest frame dropped by the rate, sent once the rate allows: the page may stand still after it, and the
@@ -80,7 +65,6 @@ interface Stream {
    */
   held: LiveFrame | null;
   heldTimer: ReturnType<typeof setTimeout> | null;
-  /** Each controlling socket's input. */
   inputs: WeakMap<BrowserSocket, Bucket>;
 }
 
@@ -91,12 +75,9 @@ const send = (ws: BrowserSocket, frame: Record<string, unknown>) => {
     ws.send(
       JSON.stringify(String(frame.type).startsWith("live_view.") ? { type: "event", event: frame } : frame),
     );
-  } catch {
-    // the socket is closing
-  }
+  } catch {}
 };
 
-/** A frame for one watcher: with their queue full, it is skipped and they are marked to get the latest. */
 function sendFrame(s: Stream, ws: BrowserSocket, frame: Uint8Array) {
   if (ws.getBufferedAmount() > WATCHER_BACKLOG) {
     s.behind.add(ws);
@@ -106,9 +87,7 @@ function sendFrame(s: Stream, ws: BrowserSocket, frame: Uint8Array) {
   s.behind.delete(ws);
   try {
     ws.sendBinary(frame);
-  } catch {
-    // the socket is closing
-  }
+  } catch {}
 }
 
 function catchUp(s: Stream) {
@@ -126,7 +105,6 @@ function clearCatchUp(s: Stream) {
   s.behind.clear();
 }
 
-/** Who has the control now: the person of the active intervention. */
 async function controllerOf(db: Db, agentId: string, now: Date): Promise<string | null> {
   const h = await openIntervention(db, agentId, null, now);
   return h?.status === "active" ? h.controllingUserId : null;
@@ -155,7 +133,6 @@ export async function liveViewSubscribe(deps: AppDeps, ws: BrowserSocket, agentI
   const [runner] = await deps.db.select().from(runners).where(eq(runners.id, agent.environmentId));
   if (!runner || runner.removedAt)
     return send(ws, { type: "live_view.unavailable", agentId, reason: "no_environment" });
-  // Watching the browser is using the runner: its screen is the paired person's.
   if (!(await personMayUseRunner(deps.db, ws.data, runner)))
     return send(ws, { type: "live_view.unavailable", agentId, reason: "forbidden" });
   if (!deps.runners.isOnline(runner.id))
@@ -217,12 +194,10 @@ function stop(deps: AppDeps, agentId: string, s: Stream) {
   void deps.runners.call(s.runnerId, "live_view.stop", { view: s.view }, opts).catch(() => {});
 }
 
-/** Takes the socket out of every stream (the tab closed). */
 export function liveViewDetach(deps: AppDeps, ws: BrowserSocket) {
   for (const [agentId, s] of streams) if (s.watchers.has(ws)) liveViewUnsubscribe(deps, ws, agentId);
 }
 
-/** Fits the frame rate to the intervention's state (control = 15 fps) and tells who watches. */
 export async function refreshStream(deps: AppDeps, agentId: string) {
   const s = streams.get(agentId);
   if (!s || s.watchers.size === 0) return;
@@ -231,7 +206,6 @@ export async function refreshStream(deps: AppDeps, agentId: string) {
   for (const w of s.watchers) send(w, st);
   if (fps === s.fps) return;
   s.fps = fps;
-  // A new stream (or a new rate) starts with a full budget.
   s.frames = bucket(frameBurst(fps), deps.now().getTime());
   const [agent] = await deps.db.select({ handle: agents.handle }).from(agents).where(eq(agents.id, agentId));
   try {
@@ -323,8 +297,7 @@ export async function liveViewInput(
   if (!take(b, nowMs, INPUT_RATE, INPUT_RATE)) {
     return send(ws, { type: "error", code: "rate_limit", agentId });
   }
-  // Only who has the control gets here. The runner already has the rule with the person driving, from the
-  // driver notice (`pushPolicy`); input that reaches it after they hand back doesn't count.
+  // Runner enforces the driver role; input arriving after hand-back is ignored.
   void deps.runners
     .call(
       verifiedStream.runnerId,
@@ -377,14 +350,12 @@ export function onLiveViewFrame(deps: AppDeps, runnerId: string, frame: LiveFram
   }, wait);
 }
 
-/** That a dialog waits on the view (`null`: none), without its text. */
 const waiting = (agentId: string, dialog: LiveDialog | null) => ({
   type: "live_view.dialog_waiting",
   agentId,
   dialogId: dialog?.id ?? null,
 });
 
-/** The runner opened or closed a native dialog with a person driving (`null`: it closed). */
 export function onLiveViewDialog(
   _deps: AppDeps,
   runnerId: string,
@@ -431,10 +402,6 @@ export function onLiveViewStreamEnded(
     send(w, { type: "live_view.ended", agentId: frame.agentId, reason: frame.reason });
 }
 
-/**
- * The server is stopping: every stream is dropped and every pending stop is canceled, so no timer outlives it.
- * The runners' connections close right after (RunnerHub.closeAll), which ends their streams.
- */
 export function dropAllLiveViews() {
   for (const s of streams.values()) {
     if (s.stopTimer) clearTimeout(s.stopTimer);
@@ -444,7 +411,6 @@ export function dropAllLiveViews() {
   streams.clear();
 }
 
-/** Tells the watchers the agent's live view ended and drops the stream (the runner is told to stop when online). */
 export function endLiveView(deps: AppDeps, agentId: string) {
   const s = streams.get(agentId);
   if (!s) return;
@@ -456,12 +422,10 @@ export function endLiveView(deps: AppDeps, agentId: string) {
   if (deps.runners.isOnline(s.runnerId)) stop(deps, agentId, s);
 }
 
-/** Every live view streamed by this runner ends (it was revoked, removed or lost its browser). */
 export function endLiveViewsOf(deps: AppDeps, runnerId: string) {
   for (const [agentId, s] of [...streams]) if (s.runnerId === runnerId) endLiveView(deps, agentId);
 }
 
-/** Only an active screencast needs resuming when its connection ends or is replaced. */
 export function resetLiveViewsOf(runnerId: string) {
   for (const [agentId, s] of streams)
     if (s.runnerId === runnerId) {
@@ -469,7 +433,6 @@ export function resetLiveViewsOf(runnerId: string) {
       s.lastFrame = null;
       dropHeld(s);
       clearCatchUp(s);
-      // The runner sends the dialog again when the stream starts again, if it is still open.
       if (s.dialog !== null) {
         s.dialog = null;
         for (const w of s.watchers) send(w, waiting(agentId, null));
@@ -477,7 +440,6 @@ export function resetLiveViewsOf(runnerId: string) {
     }
 }
 
-/** Both the notification and the management result report the same change; apply each reduction once. */
 export async function updateRunnerAccess(deps: AppDeps, runnerId: string, access: RunnerAccess) {
   const workspaceId = await deps.db.transaction(async (tx) => {
     const [runner] = await tx.select().from(runners).where(eq(runners.id, runnerId)).for("update");
@@ -503,17 +465,11 @@ export async function updateRunnerAccess(deps: AppDeps, runnerId: string, access
   if (workspaceId) deps.hub.toWorkspace(workspaceId, { type: "runner.access", runnerId, access });
 }
 
-/**
- * Checks each stream against the database now: a stream whose agent is gone or moved to another runner ends, and
- * a watcher who may no longer see the agent (left its audience, another workspace) stops watching. `only`
- * limits the watchers checked to one socket (before it sends a frame).
- */
 export async function recheckLiveViews(deps: AppDeps, only?: BrowserSocket) {
   for (const [agentId, s] of [...streams])
     if (!only || s.watchers.has(only)) await recheckStream(deps, agentId, s, only);
 }
 
-/** What the check finds acts only on the stream it checked: one that replaced it meanwhile has its own checks. */
 async function recheckStream(
   deps: AppDeps,
   agentId: string,

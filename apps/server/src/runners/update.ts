@@ -1,6 +1,4 @@
-// Runner update: the server signs the manifest of the bundle it serves itself
-// with the RUNNER_SIGNING_KEY seed. Without the key, there is no manifest (404) nor a hint in `welcome`: the
-// runner stays on its version and install.sh keeps working with the sha256.
+// Signed runner update manifests; without RUNNER_SIGNING_KEY, no manifest or welcome hint is served.
 import { compareVersions, signManifest, type UpdateManifest } from "@vanr/engine/runner-update";
 import { PRODUCT } from "@vanr/product";
 import { RUNNER_VERSION } from "@vanr/runner/config";
@@ -19,7 +17,6 @@ export async function latestManifest(deps: AppDeps): Promise<UpdateManifest | nu
   };
 }
 
-/** Update hint for `welcome` when the connected runner is older than the one served. */
 export async function offeredUpdate(
   deps: AppDeps,
   version: string,

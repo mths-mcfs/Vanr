@@ -1,5 +1,3 @@
-// The browser's WebSocket: /api/v1/realtime?workspaceId=. It authenticates by the session cookie, checks that
-// the person is a member of the workspace and only lets them subscribe to a channel they can read.
 import type { Role } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { and, eq, gt } from "drizzle-orm";
@@ -19,10 +17,8 @@ import {
 import { expireRunnerRequests, revalidateInterventions } from "../runners/requests";
 import type { BrowserSocket, BrowserSocketData } from "./hub";
 
-/** A typing notice goes away on its own after this; the client sends one at most every 3 s. */
 const TYPING_TTL_MS = 6000;
 const TYPING_MIN_GAP_MS = 2000;
-/** The biggest frame a browser may send, in bytes as it came on the wire (UTF-8). */
 const MAX_FRAME = 64 * 1024;
 
 const ClientFrame = z.discriminatedUnion("type", [
@@ -46,7 +42,6 @@ const ClientFrame = z.discriminatedUnion("type", [
 ]);
 type ClientFrame = z.infer<typeof ClientFrame>;
 
-/** The upgrade's outcome: the socket's data or the error response. */
 type UpgradeCheck = { ok: true; data: BrowserSocketData } | { ok: false; response: Response };
 
 export async function checkBrowserUpgrade(
@@ -58,8 +53,7 @@ export async function checkBrowserUpgrade(
     ok: false as const,
     response: Response.json(errorBody(code, message), { status }),
   });
-  // The session cookie goes with any WebSocket: without checking the origin, another site would open the
-  // connection on the person's behalf.
+  // Verify Origin because cookies are sent on cross-site WebSocket upgrades.
   const origin = req.headers.get("origin");
   if (origin && !trustedOrigins.includes(origin)) return fail(403, "forbidden", "Origin not allowed");
   const workspaceId = new URL(req.url).searchParams.get("workspaceId");
@@ -85,17 +79,9 @@ export async function checkBrowserUpgrade(
   };
 }
 
-/**
- * How often every open socket is checked again: its session (expired or ended where no hook told us), its
- * membership, the private channels it follows and the agents it watches. A frame that has an effect is checked
- * before it is taken, so this bounds only what the socket still receives.
- */
+/** Bounds how long revoked sessions/memberships/channels keep receiving frames. */
 export const REVALIDATE_MS = 15_000;
 
-/**
- * The right that opened the socket still holds: its session exists and hasn't expired (by the server's clock)
- * and the person is still a member of the workspace. Otherwise the socket is cut at once.
- */
 async function stillAllowed(deps: AppDeps, ws: BrowserSocket): Promise<Role | null> {
   const { sessions, members } = schema;
   const [row] = await deps.db
@@ -118,7 +104,6 @@ async function stillAllowed(deps: AppDeps, ws: BrowserSocket): Promise<Role | nu
   return null;
 }
 
-/** The sweep (every REVALIDATE_MS): every socket's right, the private channels it follows, the agents it watches. */
 export async function revalidateBrowsers(deps: AppDeps): Promise<void> {
   await expireRunnerRequests(deps);
   await revalidateInterventions(deps);
@@ -159,7 +144,6 @@ export function browserClose(deps: AppDeps, ws: BrowserSocket) {
 }
 
 export async function browserMessage(deps: AppDeps, ws: BrowserSocket, raw: string | Buffer) {
-  // The size on the wire, before decoding: a text frame arrives as a string, its UTF-8 length is the bytes sent.
   const bytes = typeof raw === "string" ? Buffer.byteLength(raw, "utf8") : raw.byteLength;
   if (bytes > MAX_FRAME) return reply(ws, { type: "error", code: "frame_too_large" });
   const text = typeof raw === "string" ? raw : raw.toString("utf8");
@@ -176,7 +160,6 @@ export async function browserMessage(deps: AppDeps, ws: BrowserSocket, raw: stri
 
 async function handle(deps: AppDeps, ws: BrowserSocket, frame: ClientFrame) {
   const { workspaceId, userId } = ws.data;
-  // A frame with an effect is taken only while the right that opened the socket still holds.
   const effect =
     frame.type !== "ping" && frame.type !== "unsubscribe" && frame.type !== "live_view.unsubscribe";
   const role = effect ? await stillAllowed(deps, ws) : null;
@@ -198,7 +181,6 @@ async function handle(deps: AppDeps, ws: BrowserSocket, frame: ClientFrame) {
       if (!ws.data.channels.has(frame.channelId)) {
         return reply(ws, { type: "error", code: "not_subscribed", channelId: frame.channelId });
       }
-      // Still able to read it now (a person who left a private channel doesn't type in it until the sweep).
       if (!(await canReadChannel(deps.db, { workspaceId, userId, channelId: frame.channelId }))) {
         deps.hub.unsubscribe(ws, frame.channelId);
         return reply(ws, { type: "error", code: "forbidden", channelId: frame.channelId });

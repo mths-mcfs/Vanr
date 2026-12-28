@@ -1,15 +1,4 @@
-// My Work personal task overview and atomic bulk issue updates.
-//
-// `getMyWork` returns open, non-archived tasks in non-archived visible projects assigned to the signed-in
-// person, bucketed into overdue / today / upcoming / noDate against either an explicit YYYY-MM-DD `today`
-// parameter or the viewer's local date (`timezoneOf`).
-//
-// `bulkUpdateIssues` applies one patch to up to 100 distinct issues in a single atomic transaction via
-// `updateIssueTx`, preserving the canonical lock order:
-//   `projects (asc id FOR SHARE)` -> `issue-board` -> `board-columns` -> `issue-parents`
-//   -> `issues (asc id FOR NO KEY UPDATE)` -> `issue_sessions`.
-// Any failure (invisible ID -> 404, forbidden -> 403, validation/conflict -> 400/409) rolls back the entire
-// batch with zero writes, zero realtime events, zero opened sessions, and zero search reindexing.
+// My Work overview and atomic bulk updates. Lock order: projects (asc id FOR SHARE) -> issue-board -> board-columns -> issue-parents -> issues (asc id FOR NO KEY UPDATE) -> issue_sessions.
 import type {
   ActorRef,
   BulkUpdateIssuesInput,
@@ -180,8 +169,7 @@ export async function bulkUpdateIssues(
       .orderBy(asc(issues.id));
     if (probed.length !== sortedIds.length) throw notFound("Issue not found");
 
-    // Pre-validate access and cheap constraints before planning any column-triggered DM session so a bad
-    // batch never opens an unused DM channel as a side effect.
+    // Validate access and constraints before creating any DM session so rejected batches leave no orphan channels.
     const projectAccessByIssue = new Map<string, ProjectAccess | null>();
     for (const row of probed) {
       const access = await assertTaskAccess(deps.db, me, row, "edit");
@@ -211,7 +199,6 @@ export async function bulkUpdateIssues(
         const key = projectId ?? "__workspace__";
         const cached = colsCache.get(key);
         if (cached) return cached;
-        // Strictly read-only: never lazily seed workspace default columns during pre-tx probing (S2).
         const loaded = await readColumnsForBoard(deps.db, me.workspaceId, projectId);
         colsCache.set(key, loaded);
         return loaded;
@@ -253,8 +240,7 @@ export async function bulkUpdateIssues(
           throw new HttpError(400, "issue.date_range", "Start date must be on or before due date");
         }
         const targetCols = await getCols(targetProjectId);
-        // Moving to an uninitialized workspace board without an explicit columnId will seed the 5 default
-        // columns (all with agentId: null) inside the transaction under `lockColumns` (S2).
+        // Default workspace columns seed inside the transaction under `lockColumns`.
         if (
           input.columnId === undefined &&
           projectChanged &&
@@ -322,7 +308,6 @@ export async function bulkUpdateIssues(
             me.userId,
             agent.id,
           );
-          // Pre-tx planning stays strictly read-only: DM creation happens inside the batch transaction (S1).
           plannedByIssue.set(item.row.id, {
             agent,
             keepOpen: item.keepOpen,
@@ -343,7 +328,6 @@ export async function bulkUpdateIssues(
     try {
       const committed = await deps.db.transaction(async (tx) => {
         // Canonical lock order: projects (asc id FOR SHARE) -> issue-board -> board-columns -> issue-parents
-        // -> issues (asc id FOR NO KEY UPDATE) -> issue_sessions.
         const lockedProjects = await lockProjectsShare(tx, me.workspaceId, lockProjectIds);
         if (touchesColumns) {
           await lockBoard(tx, me.workspaceId);
@@ -411,8 +395,7 @@ export async function bulkUpdateIssues(
             ...(planned
               ? {
                   within: async (innerTx, saved, before) => {
-                    // Create or look up the DM inside the batch transaction so any rollback leaves zero
-                    // orphaned channels or memberships behind (S1).
+                    // Open DM inside the batch tx so rollback leaves no channel or membership.
                     let channel = dmChannels.get(planned.agent.id);
                     if (!channel) {
                       const dmId = await openDmTx(innerTx, {
@@ -448,8 +431,7 @@ export async function bulkUpdateIssues(
         return { afterCommits, openedSessions };
       });
 
-      // The batch transaction already committed: isolate each post-commit effect and session delivery so
-      // a transient failure on one item cannot abort sibling deliveries or turn a committed batch into 500 (S4).
+      // Isolate post-commit effects so one failure never aborts siblings or fails the committed batch.
       for (const fn of committed.afterCommits) {
         try {
           await fn();

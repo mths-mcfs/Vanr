@@ -1,4 +1,3 @@
-// Bounded incremental folder polling state machine for Composio Gmail and Microsoft Graph mailboxes.
 import type { AppDeps } from "../context";
 import { HttpError } from "../http";
 import type { MailAccountRow } from "./mail";

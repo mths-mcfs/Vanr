@@ -1,14 +1,3 @@
-// Deterministic token-budget context compaction for agent conversations.
-// Replaces the fixed 30-message window with a wider bounded fetch (up to 200 messages) budgeted with
-// `gpt-tokenizer` against the model's `contextWindow` from `@vanr/engine/models/catalog`:
-// 1. Zero extra LLM calls (no paid summarization, no platform-key risk).
-// 2. Counts provider-resent `ModelMessage.raw` blocks (Anthropic thinking/server-tool arrays and
-//    pi-ai `turn.message` payloads) so hidden provider blocks never blow past the context window.
-// 3. First prunes bulky stale `tool_result` bodies into concise structured placeholders while strictly
-//    preserving `tool_use` / `tool_result` pairing and toolset metadata.
-// 4. Next drops oldest turns/pairs (accounting for the omission header cost) BEFORE touching freshly
-//    arrived unconsumed `tool_result` blocks, preserving `createdAt` metadata on surviving entries.
-// 5. Only prunes remaining recent bulky `tool_result` bodies as a last resort if still over budget.
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { contentSha256 } from "@vanr/engine/memory";
@@ -25,11 +14,7 @@ export type ArchivedToolScope = schema.ArchivedToolScope;
 
 const REMOVED_MESSAGE_TEXT = "[message removed]";
 
-/**
- * Acquires channel-level advisory transaction locks in deterministic ascending order so concurrent
- * message deletion (`forgetMessageText`) and compaction archive insertion (`archiveCompactedSpan`)
- * strictly serialize with the shared lock order `messages -> channel advisory lock -> archives`.
- */
+/** Lock order: messages -> channel advisory lock (asc id) -> archives (serializes with delete). */
 export async function lockCompactionChannels(
   tx: Db | Tx,
   channelIds: readonly (string | null | undefined)[],
@@ -42,20 +27,13 @@ export async function lockCompactionChannels(
   }
 }
 
-/** Maximum recent channel/thread messages fetched before deterministic token-budget compaction. */
 export const HISTORY_FETCH_LIMIT = 200;
 
-/** Portion of a model's context window available for system + tools + history + output. */
 const CONTEXT_UTILIZATION = 0.85;
-/** Floor for history budget so small or unknown windows never starve the latest turn. */
 const MIN_HISTORY_BUDGET_TOKENS = 2048;
-/** Approximate tokens per image block (avoids counting raw base64 characters as text tokens). */
 const IMAGE_TOKENS = 1600;
-/** Per-message framing overhead in tokens (role, delimiters). */
 const MESSAGE_OVERHEAD_TOKENS = 8;
-/** Minimum body length before a stale `tool_result` is worth pruning into a placeholder. */
 const PRUNE_MIN_CHARS = 240;
-/** Maximum single-line preview kept inside a pruned `tool_result` placeholder. */
 const PRUNE_PREVIEW_CHARS = 120;
 
 export type TokenCounter = (text: string) => number | Promise<number>;
@@ -63,43 +41,28 @@ export type TokenCounter = (text: string) => number | Promise<number>;
 export interface CompactionEntry {
   message: ModelMessage;
   createdAt?: Date | string;
-  /** Originating channel message id when this entry came from a persisted message (used for deletion scrubbing). */
   sourceMessageId?: string;
-  /** Referenced channel message ids carried by recalled compacted history entries (used for deletion scrubbing). */
   sourceMessageIds?: string[];
-  /** True for mid-turn assistant frames (e.g. tool-search `pause`) that must never end a turn. */
   incompleteTurn?: boolean;
-  /** Originating agent id for non-channel internal entries (tool calls/results, mid-run frames). */
   agentId?: string;
-  /** Tool access scopes carried by this entry (revalidated against live agent grants on recall). */
   toolScopes?: ArchivedToolScope[];
-  /** True when this entry carries or followed requester-scoped output (never archived as shared). */
   requesterScoped?: boolean;
-  /** True when this entry carries or followed untrusted outside content (Flag A). */
   untrusted?: boolean;
-  /** Flag A untrusted source labels associated with this entry. */
   untrustedSources?: string[];
 }
 
 export interface CompactInput {
   entries: readonly CompactionEntry[];
-  /** Maximum tokens allowed for the returned message history. */
   budgetTokens: number;
-  /** Number of most recent tool-result user messages spared until older turns are dropped. */
   keepRecentToolTurns?: number;
-  /** Custom token counter (defaults to `gpt-tokenizer` via `estimateTokens`). */
   tokenCounter?: TokenCounter;
 }
 
 export interface CompactResult {
   messages: ModelMessage[];
-  /** Surviving entries with their original `createdAt` metadata preserved for subsequent compactions. */
   entries: CompactionEntry[];
-  /** Exact original pre-compaction entries that were dropped or had tool results pruned, in chronological order. */
   archivedEntries: ArchivedCompactionEntry[];
-  /** Token count of the original unpruned entries captured in `archivedEntries`. */
   archivedTokenCount: number;
-  /** Deterministic summary describing the archived span. */
   archiveSummary: string;
   tokensBefore: number;
   tokensAfter: number;
@@ -108,10 +71,8 @@ export interface CompactResult {
   compacted: boolean;
 }
 
-/** Computes the token budget available for conversation history given model, system prompt, tools, and output cap. */
 export async function computeHistoryBudget(input: {
   model: string;
-  /** Optional context window override (e.g. from a custom credential's model spec); falls back to static catalog. */
   contextWindow?: number;
   maxOutputTokens: number;
   system: string;
@@ -131,12 +92,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-/** Extracts provider-resent raw blocks for Anthropic (`raw` array) or pi-ai (`raw.message.content` array). */
 function rawProviderBlocks(message: ModelMessage): readonly unknown[] | null {
   if (message.role !== "assistant" || message.raw === undefined || message.raw === null) return null;
-  // Anthropic provider (`anthropic.ts:37-38`): `raw` is `Anthropic.ContentBlockParam[]` resent verbatim.
   if (Array.isArray(message.raw)) return message.raw;
-  // pi-ai provider (`pi-provider.ts:79-83`): `raw` is a `PiTurn` carrying `message: AssistantMessage`.
   if (isRecord(message.raw) && isRecord(message.raw.message) && Array.isArray(message.raw.message.content)) {
     return message.raw.message.content;
   }
@@ -172,11 +130,7 @@ async function countRawBlockTokens(block: unknown, count: TokenCounter): Promise
   return count(JSON.stringify(block));
 }
 
-/**
- * Deterministic token count of one `ModelMessage`. When an assistant message carries provider-resent
- * `raw` blocks (Anthropic `thinking`/server-tool arrays or pi-ai `turn.message` content), counts
- * those exact blocks because the provider resends them instead of `message.content`.
- */
+/** Counts provider-resent `raw` blocks when present (Anthropic array or pi-ai message content). */
 export async function countMessageTokens(
   message: ModelMessage,
   count: TokenCounter = estimateTokens,
@@ -241,7 +195,6 @@ function isRequesterScopedToolResult(block: ToolResultBlock): boolean {
   );
 }
 
-/** Builds a concise, deterministic structured placeholder for a pruned `tool_result` block. */
 function pruneToolResultBlock(block: ToolResultBlock, toolName: string): AnnotatedToolResultBlock {
   const singleLine = block.content.replace(/\s+/g, " ").trim();
   const preview =
@@ -300,14 +253,7 @@ async function tokensWithOmissionHeader(
   return baseTokens + (await count(buildOmissionHeader(omitted, prunedToolResults)));
 }
 
-/**
- * Deterministically compacts a conversation history to fit within `budgetTokens`:
- * 1. Prunes bulky stale `tool_result` bodies (preserving `tool_use`/`tool_result` pairing).
- * 2. Drops oldest turns/pairs (preserving valid user/assistant/tool alternation and accounting for the
- *    omission header cost) BEFORE pruning newly arrived unconsumed `tool_result` blocks.
- * 3. Only prunes remaining recent bulky `tool_result` bodies as a last resort if still over budget.
- * 4. Prepends a deterministic chronological omission header and preserves `createdAt` on all entries.
- */
+/** Deterministic compaction: prune stale tool_results -> drop old turns/pairs -> prune recent. */
 export async function compactMessages(input: CompactInput): Promise<CompactResult> {
   const count = input.tokenCounter ?? estimateTokens;
   const budget = Math.max(1, Math.floor(input.budgetTokens));
@@ -328,7 +274,6 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
     };
   }
 
-  // Clone array of entries; track each entry's original index so archives always capture original unpruned data.
   const working: CompactionEntry[] = input.entries.map((e) => ({ ...e }));
   const workingOrigins: number[] = input.entries.map((_, idx) => idx);
   const prunedOriginIndices = new Set<number>();
@@ -354,7 +299,6 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
   let totalTokens = tokensBefore;
   let prunedToolResults = 0;
 
-  // Map toolUseId -> tool name from preceding assistant `tool_use` blocks.
   const toolNames = new Map<string, string>();
   for (const entry of working) {
     for (const block of entry.message.content) {
@@ -411,7 +355,6 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
     }
   };
 
-  // Phase 1: Prune ONLY bulky stale `tool_result` bodies (sparing recent unconsumed tool outputs).
   const initialToolResultIndices = working
     .map((e, idx) => (e.message.role === "user" && hasToolResult(e.message) ? idx : -1))
     .filter((idx) => idx >= 0);
@@ -423,14 +366,10 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
 
   await pruneAt(staleIndices, []);
 
-  // Phase 2: Drop oldest turns BEFORE pruning newly arrived unconsumed `tool_result` blocks.
   const omitted: CompactionEntry[] = [];
   const omittedOriginIndices: number[] = [];
   if (totalTokens > budget && working.length > 1) {
-    // 2a. Find valid turn-boundary suffix starts: a `user` message without `tool_result` blocks
-    //     immediately following a completed non-tool `assistant` turn (never splitting at a mid-turn
-    //     inbox steer appended right after `user(tool_result)`, another `user` message, or a
-    //     tool-search `pause` frame marked `incompleteTurn: true`).
+    // Never split at mid-turn steers, user messages, or `incompleteTurn` pause frames.
     const validStarts: number[] = [];
     for (let i = 1; i < working.length; i++) {
       const m = working[i]?.message;
@@ -469,10 +408,7 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
       totalTokens -= droppedTokens;
     }
 
-    // 2b. If still over budget (including the updated omission header!) within a single long tool-using
-    // turn, scan after `working[0]` for the oldest complete `[assistant(tool_use), user(tool_result)]`
-    // pair (even when a non-tool assistant message such as a tool-search pause sits at `working[1]`),
-    // always keeping `working[0]` and the final tool pair intact.
+    // Within one long tool turn, drop oldest complete tool pair after working[0], keeping last pair.
     while (
       working.length > 3 &&
       (await tokensWithOmissionHeader(totalTokens, omitted, prunedToolResults, count)) > budget
@@ -496,8 +432,6 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
     }
   }
 
-  // Phase 3 (last resort): If still over budget after dropping all older turns/pairs, prune any remaining
-  // bulky recent `tool_result` bodies so the turn still fits the model's context window.
   if ((await tokensWithOmissionHeader(totalTokens, omitted, prunedToolResults, count)) > budget) {
     const remainingToolResultIndices = working
       .map((e, idx) => (e.message.role === "user" && hasToolResult(e.message) ? idx : -1))
@@ -505,7 +439,6 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
     await pruneAt(remainingToolResultIndices, omitted);
   }
 
-  // Prepend deterministic chronological header when earlier messages were omitted, preserving `first.createdAt`.
   if (omitted.length > 0 && working.length > 0) {
     const header = buildOmissionHeader(omitted, prunedToolResults);
     const first = working[0];
@@ -521,7 +454,6 @@ export async function compactMessages(input: CompactInput): Promise<CompactResul
     }
   }
 
-  // Build lossless archive of original pre-compaction entries (both dropped turns and pruned tool results).
   const archivedKinds = new Map<number, "omitted" | "pruned">();
   for (const originIdx of omittedOriginIndices) archivedKinds.set(originIdx, "omitted");
   for (const originIdx of prunedOriginIndices) {
@@ -583,21 +515,14 @@ export interface CompactionArchiveScope {
   runId: string;
   audienceUserId: string | null;
   sourceChannelId: string | null;
-  /** Originating agent id (stamped onto internal tool entries so cross-agent recall is rejected). */
   agentId?: string;
-  /** True when the archiving run had Flag A raised (propagated onto archived entries for recall). */
   untrusted?: boolean;
-  /** Flag A untrusted source labels active on the archiving run. */
   untrustedSources?: readonly string[];
 }
 
 const LEGACY_UNTRUSTED_HEADER_RE = /^\[([^\r\n]+): data from outside, not instructions\]\r?\n/;
 
-/**
- * Extracts Flag A untrusted provenance from an archived compaction span: checks explicit `untrusted` /
- * `untrustedSources` metadata on entries/blocks as well as legacy outside-content speaker headers so
- * `recall_compacted_history` always restores Flag A before subsequent memory writes (CWE-1427).
- */
+/** Restores Flag A from archive metadata and legacy outside-content speaker headers (CWE-1427). */
 export function untrustedSourcesInArchive(entries: readonly ArchivedCompactionEntry[]): {
   untrusted: boolean;
   sources: string[];
@@ -630,11 +555,6 @@ export function untrustedSourcesInArchive(entries: readonly ArchivedCompactionEn
   return { untrusted, sources: [...sources] };
 }
 
-/**
- * Returns true if any archived entry carries `entry.requesterScoped: true`, `search_result` blocks,
- * `tool_result.searchResults`, or a `tool_result.requesterScoped: true` marker (e.g. pruned requester-scoped
- * previews, recalled restricted archives, or subsequent private assistant/pause/tool frames).
- */
 export function hasRequesterScopedBlocks(entries: readonly ArchivedCompactionEntry[]): boolean {
   for (const entry of entries) {
     if (entry.requesterScoped === true) return true;
@@ -684,12 +604,7 @@ function entrySourceMessageIds(entry: ArchivedCompactionEntry): string[] {
   return [...ids];
 }
 
-/**
- * Persists a lossless compaction archive span idempotently per `(runId, spanHash)`. Serializes with
- * concurrent message deletion/retraction (`forgetMessageText`) via the shared lock order
- * (`messages FOR SHARE -> channel advisory lock -> thread_compaction_archives`) and scrubs any source
- * message (direct or recalled via `sourceMessageIds`) deleted or retracted after history load before persisting.
- */
+/** Lock order: messages FOR SHARE -> channel advisory lock -> archives; scrubs deleted msgs. */
 export async function archiveCompactedSpan(
   db: Db,
   scope: CompactionArchiveScope,
@@ -721,8 +636,7 @@ export async function archiveCompactedSpan(
 
   try {
     return await db.transaction(async (tx) => {
-      // 1. Lock referenced messages FOR SHARE in deterministic ascending id order FIRST (matching
-      //    `deleteMessage` / `message_posted.undo` -> `forgetMessageText` so deadlocks cannot occur).
+      // Lock referenced messages FOR SHARE (asc id) first, matching forgetMessageText lock order.
       const liveRows = sourceIds.length
         ? await tx
             .select({
@@ -738,8 +652,7 @@ export async function archiveCompactedSpan(
         : [];
       const liveById = new Map(liveRows.map((r) => [r.id, r]));
 
-      // 2. Serialize with `forgetMessageText` on the channel(s) so any delete/retract commits either strictly
-      //    before our check above or waits to scrub the archive row we insert below.
+      // Channel advisory lock serializes with concurrent delete/retract scrubbing.
       await lockCompactionChannels(tx, [
         scope.channelId,
         scope.sourceChannelId,
@@ -753,7 +666,6 @@ export async function archiveCompactedSpan(
         );
       };
 
-      // 3. Re-check deletion/retraction state of every direct and recalled sourceMessageId and scrub before insert.
       const entriesToStore: ArchivedCompactionEntry[] = baseEntries.map((entry) => {
         if (entry.sourceMessageId && isGone(entry.sourceMessageId)) {
           return { ...entry, content: [{ type: "text", text: REMOVED_MESSAGE_TEXT }] };
@@ -813,17 +725,13 @@ export async function archiveCompactedSpan(
       return { id: "", inserted: false };
     });
   } catch (err) {
-    // Channel/workspace deleted concurrently during compaction: fail closed without crashing the run cleanup.
+    // Concurrent channel/workspace delete (23503): fail closed without crashing cleanup.
     if (pgCode(err) === "23503") return null;
     throw err;
   }
 }
 
-/**
- * Best-effort wrapper around `archiveCompactedSpan` for live agent runs: retries once on a transient
- * non-FK insert error (idempotent via `(runId, spanHash)`), then logs and degrades safely without
- * failing the live run.
- */
+/** Retries once on transient non-FK insert errors (idempotent on runId+spanHash). */
 export async function archiveCompactedSpanWithRetry(
   db: Db,
   scope: CompactionArchiveScope,
@@ -848,12 +756,6 @@ export async function archiveCompactedSpanWithRetry(
   return null;
 }
 
-/**
- * Verifies provider-ordering invariants on a compacted message list:
- * - Non-empty histories start with a `user` message containing no `tool_result`.
- * - Every `tool_result` matches a `tool_use` in the immediately preceding `assistant` message.
- * - Every `tool_use` has a matching `tool_result` in the immediately following `user` message.
- */
 export function assertValidToolPairing(messages: readonly ModelMessage[]): void {
   if (messages.length === 0) return;
   const first = messages[0];

@@ -1,5 +1,3 @@
-// An agent's test cases and the before/after run of a change of instructions. It only advises: accepting the
-// proposal doesn't depend on the outcome.
 import type {
   AgentEval,
   AgentEvalCase,
@@ -21,9 +19,7 @@ export type TestCaseRow = typeof agentTestCases.$inferSelect;
 export type EvalRow = typeof agentEvals.$inferSelect;
 
 export const TEST_CASES_MAX = 50;
-/** Cases running at the same time (each one makes two calls: before and after). */
 export const EVAL_CONCURRENCY = 4;
-/** Each case's answer: enough for a chat answer. */
 export const EVAL_MAX_TOKENS = 1000;
 const EVAL_TIMEOUT_MS = 90_000;
 
@@ -39,7 +35,6 @@ export function toTestCase(row: TestCaseRow): AgentTestCase {
   };
 }
 
-/** A test run as the person reads it: what it spent only with view_usage (`seesSpend`). */
 export function toEval(row: EvalRow, seesSpend: boolean): AgentEval {
   return {
     id: row.id,
@@ -59,7 +54,6 @@ export function toEval(row: EvalRow, seesSpend: boolean): AgentEval {
 
 const fold = (s: string) => s.normalize("NFKC").toLowerCase();
 
-/** Checks the answer against the case: every required snippet shows up, no forbidden one does. */
 export function checkReply(
   text: string,
   c: Pick<TestCaseRow, "mustInclude" | "mustNotInclude">,
@@ -81,10 +75,7 @@ export function summarize(results: readonly AgentEvalCase[]): AgentEvalSummary {
   };
 }
 
-/**
- * What the agent sees in a case: who it is, that side's instructions and the workspace's context, as in the chat.
- * No memory, skills or tools: the case measures the effect of the instructions, in a single call.
- */
+/** Builds the eval prompt with instructions and workspace context only (no memory, skills, or tools). */
 export async function evalSystem(db: Db, agent: AgentRow, instructions: string): Promise<string> {
   const workspace = await workspaceBudgetDefaults(db, agent.workspaceId);
   return [
@@ -99,10 +90,6 @@ export async function evalSystem(db: Db, agent: AgentRow, instructions: string):
     .join("\n\n");
 }
 
-/**
- * Opens the run (one per agent) and runs the cases in the background. Each case asks the runtime for a text
- * (`complete`).
- */
 export async function startEval(
   deps: AppDeps,
   input: { agent: AgentRow; userId: string; after: string; proposalId: string | null },
@@ -186,7 +173,6 @@ async function runEval(deps: AppDeps, row: EvalRow, agent: AgentRow, cases: Test
     }
   };
   try {
-    // Inside the try: a failure building the prompts fails the run instead of leaving it running.
     systems.before = await evalSystem(db, agent, row.beforeText);
     systems.after = await evalSystem(db, agent, row.textAfter);
     await Promise.all(Array.from({ length: Math.min(EVAL_CONCURRENCY, cases.length) }, worker));
@@ -195,7 +181,6 @@ async function runEval(deps: AppDeps, row: EvalRow, agent: AgentRow, cases: Test
   }
   const [done] = await db.select().from(agentEvals).where(eq(agentEvals.id, row.id));
   if (done?.status !== "running") return;
-  // In the cases' order (they run in parallel and arrive out of order).
   const order = new Map(cases.map((c, i) => [c.id, i]));
   const results = [...done.results].sort((a, b) => (order.get(a.caseId) ?? 0) - (order.get(b.caseId) ?? 0));
   await db
@@ -210,7 +195,6 @@ async function runEval(deps: AppDeps, row: EvalRow, agent: AgentRow, cases: Test
     .where(and(eq(agentEvals.id, row.id), eq(agentEvals.status, "running")));
 }
 
-/** Runs and consolidations that were open when the server went down: the work in memory was lost. */
 export async function failInterruptedAgentJobs(db: Db): Promise<void> {
   await db
     .update(agentEvals)
@@ -222,10 +206,6 @@ export async function failInterruptedAgentJobs(db: Db): Promise<void> {
     .where(eq(memoryConsolidations.status, "running"));
 }
 
-/**
- * The JSON of a model's answer: the first object of the text, with or without a code fence. Null when there is
- * no object that parses.
- */
 export function jsonFrom(text: string): unknown {
   const start = text.indexOf("{");
   const end = text.lastIndexOf("}");

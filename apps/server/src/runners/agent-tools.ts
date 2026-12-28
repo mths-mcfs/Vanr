@@ -1,8 +1,3 @@
-// The agent's tools that run on the runner lent to it: commands, files, secrets and the browser. Each call
-// becomes a request on the runner's WebSocket (RPC); the runner applies the agent's folder, the allowed
-// folders and the tools turned on for that runner. A call only reaches the runner lent to this agent, paired to
-// this workspace and not removed or revoked.
-
 import type {
   EffectClass,
   EffectPreview,
@@ -97,7 +92,6 @@ const {
 
 const ref = (agent: Pick<AgentRow, "id" | "handle">): AgentRef => ({ id: agent.id, handle: agent.handle });
 
-/** Bytes a file may have to go to or come from the runner through the Drive. */
 export const FILE_MAX = 5_000_000;
 /**
  * Stdout and stderr the model gets from a command. Together they stay under TOOL_OUTPUT_MAX, so a long stdout
@@ -106,11 +100,7 @@ export const FILE_MAX = 5_000_000;
 const STDOUT_MAX = 12_000;
 const STDERR_MAX = 6000;
 
-/**
- * The agent's runner now (read again: a person may have swapped it in the middle of the run). Only the runner
- * lent to this agent, paired to the run's workspace and neither removed nor revoked, and, when a person asked,
- * one that person may use: lending the runner to the agent doesn't lend it to everyone who talks to the agent.
- */
+/** Re-reads the agent's bound runner, checking workspace, revocation, and requester permission. */
 async function runnerOf(
   ctx: ToolContext,
   opts: { allowStopped?: boolean; allowOffline?: boolean } = {},
@@ -144,7 +134,6 @@ async function runnerOf(
   return ready(ctx, m, opts);
 }
 
-/** The checked runner can take a call now: the agent didn't stop it and it is connected. */
 async function ready(
   ctx: ToolContext,
   m: RunnerRow,
@@ -165,28 +154,19 @@ async function ready(
 
 type Readiness = { allowStopped?: boolean; allowOffline?: boolean };
 
-/** What a runner tool's plan puts in the payload the approval's hash pins: the runner it checked, and its effect. */
 const plannedOn = z.object({ runnerId: z.string().min(1), effect: z.unknown() });
 
-/** A tool that runs on the agent's runner: its steps get the runner checked in their own phase. */
 interface LentTool<I> {
   name: string;
   description: string;
   input: z.ZodType<I>;
   effect: EffectClass;
-  /** How ready the runner must be for the run; by default not stopped and online. */
   readiness?: Readiness;
   plan?(ctx: ToolContext, input: I, runner: RunnerRow): Promise<ToolPlan>;
-  /** `effect` is the plan's own payload (the element's fingerprint, for an aimed browser action). */
   run(ctx: ToolContext, input: I, runner: RunnerRow, effect: unknown): Promise<ToolResult | string>;
 }
 
-/**
- * The plan checks the agent's runner (see `runnerOf`), hands it to the tool's plan steps and puts its id in the
- * payload, so the approval's hash covers which runner the call is for. The run checks the runner again and stops
- * unless it is the one the payload names: a call planned (or approved) for one runner never reaches another, and
- * a run without that payload does nothing.
- */
+/** Pins `runnerId` in the approval payload hash so calls approved for one runner never execute on another. */
 function lent<I>(def: LentTool<I>): ToolDef<I> {
   const { readiness, plan, run, ...rest } = def;
   return {
@@ -213,7 +193,6 @@ const BROWSER_UNAVAILABLE = "There is no browser on this runner.";
 const CODE_MODE_UNAVAILABLE =
   "Your runner does not advertise local Code Mode (codeMode: true). Update the runner to 0.3.0+ or use code_eval and individual runner tools.";
 
-/** Tool name registered when the agent's bound runner advertises `codeMode: true`. */
 export const RUNNER_CODE_MODE_TOOL = "runner_code_mode";
 
 const EXPLAIN: Partial<Record<string, string>> = {
@@ -230,7 +209,6 @@ const EXPLAIN: Partial<Record<string, string>> = {
   page_changed: "The page changed before the action; nothing was done.",
 };
 
-/** A runner error for the model, with the runner's code (the browser log tells a refusal from a failure). */
 class RunnerToolError extends ToolInputError {
   constructor(
     message: string,
@@ -250,10 +228,6 @@ const SECTOR_REFUSED: Record<SectorScopeRefusal, string> = {
   too_many_grants: "This sector has more runner grants than a request can carry; nothing was done.",
 };
 
-/**
- * In a sector's channel, every runner request runs for that sector: its folders, browser, CLI state and the secrets
- * its allowlist names, as `authorizeSectorScope` checks them now (never a sector id from the model).
- */
 /**
  * The scope the runner's tables are read and written in for this conversation: its sector's (requests, steps,
  * domains, secrets and rules of that sector only), or the agent's own outside a sector.
@@ -303,7 +277,6 @@ async function onRunner<O extends RunnerOp, T>(
       timeoutMs: opts.timeoutMs,
       authorized: opts.authorized,
       terminal: opts.terminal,
-      // Live terminal: each piece goes raw to the screen (the runner already batches every 100 ms).
       ...(opts.stream
         ? {
             onOutput: (_s, chunk) => {
@@ -318,7 +291,6 @@ async function onRunner<O extends RunnerOp, T>(
   } catch (err) {
     if (err instanceof RunnerCallError) {
       const known = EXPLAIN[err.code];
-      // A refusal by the browser rule: the runner's message already says what to do.
       const text =
         err.code === "not_allowed"
           ? err.message
@@ -333,7 +305,6 @@ async function onRunner<O extends RunnerOp, T>(
   }
 }
 
-/** What the runner answers to a `write`. */
 interface WriteResult {
   path: string;
   bytes: number;
@@ -361,7 +332,6 @@ export function execText(r: ExecResult): string {
   return parts.join("\n");
 }
 
-/** The agent has a secret delivered on the runner (a variable or a file the commands read). */
 async function hasSecrets(ctx: ToolContext): Promise<boolean> {
   const [row] = await ctx.deps.db
     .select({ id: secretPrompts.id })
@@ -385,7 +355,6 @@ export async function sandboxOf(ctx: ToolContext) {
   return s;
 }
 
-/** An assignment's gate said no or failed: an error for the model, never an unhandled throw. */
 export async function gated(ctx: ToolContext, tool: string, command: string) {
   try {
     await assignmentGate(ctx, tool, command);
@@ -395,14 +364,9 @@ export async function gated(ctx: ToolContext, tool: string, command: string) {
   }
 }
 
-/** An "always allow" given in a sector holds in that sector only; the agent's own keeps its old key. */
 const ruleKey = (sectorId: string | null, key: string) =>
   sectorId === null ? key : `sector:${sectorId}:${key}`;
 
-/**
- * The agent's policy decides whether a person looks before the command runs: a delete the reader recognizes goes
- * up to K3 (a person decides), a "deny" rule refuses without running. The workspace that requires approval puts the agent in manual.
- */
 export async function commandPlan(
   ctx: ToolContext,
   input: { command: string; cwd?: string | undefined },
@@ -434,7 +398,6 @@ export async function commandPlan(
   };
 }
 
-/** `write_file` and `import_file` under the same policy as the commands, through the path rules. */
 export async function pathPlan(
   ctx: ToolContext,
   tool: string,
@@ -445,8 +408,7 @@ export async function pathPlan(
   sectorId = scopeOf(ctx).sectorId,
 ): Promise<ToolPlan> {
   const policy = await approvalPolicyFor(ctx.deps, { ...scopeOf(ctx), sectorId }, sandboxed);
-  // Where relative paths start is known (the cloud machine's folder): the path and the rules are compared from
-  // there, so a "deny" on /home/user/private also refuses private/notes.txt.
+  // Resolve relative paths against home before deny checks.
   const abs = (p: string) => (home === undefined || p.startsWith("/") ? p : `${home}/${p}`);
   const verdict = judgePath(abs(path), {
     ...policy,
@@ -484,16 +446,12 @@ const executeCode = defineStored(
       if (!runner.access.tools.commands) throw new ToolInputError(EXPLAIN.exec_disabled as string);
       return commandPlan(ctx, input, runner.sandbox?.state === "on");
     },
-    // The runner is checked before the assignment asks anyone: a command for a runner it can't reach never waits.
     async run(ctx, input, runner) {
       // The owner turned commands off on this runner: stopped here too, so nothing waits on a person for it.
       if (!runner.access.tools.commands) throw new ToolInputError(EXPLAIN.exec_disabled as string);
-      // In an assignment, its autonomy decides whether the command goes on its own or waits for a person.
       await gated(ctx, "execute_code", input.command);
-      // Read again after the gate: the person may have taken the runner away, or turned commands off, meanwhile.
       const current = await sameRunner(ctx, runner);
       if (!current.access.tools.commands) throw new ToolInputError(EXPLAIN.exec_disabled as string);
-      // The workspace's maximum time (Settings › Runners) is the command's default and its ceiling.
       const limit = (await sandboxOf(ctx))?.commandTimeoutSec ?? 120;
       const timeoutSeconds = Math.min(input.timeoutSeconds ?? limit, limit);
       const network = await networkPolicyFor(ctx.deps, scopeOf(ctx));
@@ -526,9 +484,7 @@ const executeCode = defineStored(
           timeoutMs: (timeoutSeconds + 15) * 1000,
           stream: true,
           onStreamChunk: (chunk) => {
-            // Once human keyboard input was delivered, stop forwarding post-input chunks into
-            // `toolTerminal` (so typed input is never persisted in `run_events.data.terminal`),
-            // and route them strictly to the ephemeral live-only stream for the active controller.
+            // Stop persisting post-human-input chunks into `run_events`; route them only to the live ephemeral stream.
             if (hadHumanInput) {
               if (attemptId) {
                 ctx.deps.runners.pushTerminalLiveOutput(ctx.workspaceId, ctx.runId, attemptId, chunk);
@@ -589,7 +545,6 @@ const codeEval = define(
     name: "code_eval",
     description:
       "Evaluate JavaScript in an isolated interpreter on your runner: exact math, dates, parsing, transforming data you put in the code. It has no files, network, packages or secrets. Returns the value of the last expression and what console.log printed.",
-    // It reaches nothing outside the interpreter: a computation, not a command.
     effect: "K0",
     input: z.object({
       code: z.string().min(1).max(100_000),
@@ -753,7 +708,6 @@ const runnerCodeMode = defineStored(
   }),
 );
 
-/** The agent's runner is still the one checked before a wait. */
 async function sameRunner(ctx: ToolContext, before: RunnerRow): Promise<RunnerRow> {
   const now = await runnerOf(ctx);
   if (now.id !== before.id)
@@ -761,7 +715,6 @@ async function sameRunner(ctx: ToolContext, before: RunnerRow): Promise<RunnerRo
   return now;
 }
 
-/** Hosts the proxy blocked become domain requests, each with a card in the conversation. */
 async function askForDomains(ctx: ToolContext, hosts: string[], command: string): Promise<string> {
   const outcome = await recordBlocked(ctx.deps, {
     ...scopeOf(ctx),
@@ -874,17 +827,14 @@ const exportFile = defineStored(
   }),
 );
 
-/** What the approval card shows of a file write. */
 const WRITE_PREVIEW = 4000;
 export const writeBody = (input: { path: string; content: string; append?: boolean | undefined }) =>
   `${input.append ? "append to" : "write"} ${input.path}\n\n${input.content.slice(0, WRITE_PREVIEW)}${
-    // The person approves the whole file: a preview that shows only its start says so.
     input.content.length > WRITE_PREVIEW
       ? `\n\n[… ${input.content.length - WRITE_PREVIEW} more characters, ${input.content.length} in all]`
       : ""
   }`;
 
-/** A file read from the environment becomes a Drive file attached to this conversation. */
 export async function saveToDrive(
   ctx: ToolContext,
   data: ReadResult,
@@ -915,7 +865,6 @@ export async function saveToDrive(
   return `Saved ${data.path} to the Drive as "${row.title}" (${row.id}).`;
 }
 
-/** A Drive file's bytes, for copying to the environment: the agent and whoever asked both see the file. */
 export async function driveFileBytes(ctx: ToolContext, fileId: string) {
   const row = await visibleFile(ctx, fileId);
   const v = await domain(versionOf(ctx.deps.db, row));
@@ -970,7 +919,6 @@ const environmentStatus = define(
     effect: "K0",
     input: z.object({}),
     readiness: { allowStopped: true, allowOffline: true },
-    // Everything below reads the runner the run checked.
     async run(ctx, _input, m) {
       const [state] = await ctx.deps.db
         .select({ status: agentEnvironments.status })
@@ -1136,14 +1084,6 @@ const ENVIRONMENT_TOOLS: readonly ToolDef<unknown>[] = [
   requestSecret,
 ];
 
-// ---- browser ----
-//
-// The origin rule (list, level, sensitive sites, private network) holds on the runner before every load and
-// every action; here it is built (browser-guard.ts) and goes with each operation, always with the agent
-// driving. With a person in control, the tool waits for them to hand back and doesn't do the action asked
-// before: the page may have changed. Each step goes to the log, with the page's thumbnail.
-
-/** A browser result with what the prompt-injection detector found in it. */
 type PageResult = BrowserActResult & { signals: InjectionSignal[] };
 
 function pageText(r: PageResult): string {
@@ -1179,7 +1119,6 @@ const hostOf = (url: string) => {
   }
 };
 
-/** With a person driving, waits for them to hand back; the action asked before does not happen. */
 async function waitForPerson(ctx: ToolContext): Promise<void> {
   const open = await openIntervention(ctx.deps.db, ctx.agent.id, scopeOf(ctx).sectorId, ctx.deps.now());
   if (open?.status !== "active") return;
@@ -1210,10 +1149,6 @@ const END_HINT: Partial<Record<InterventionRow["status"], string>> = {
   canceled: "The request was canceled.",
 };
 
-/**
- * The end of a request to a person in a shape the model reads without guessing: one JSON line with the result,
- * the reason and the person's note, and what to do with it.
- */
 export function interventionResult(row: InterventionRow): string {
   const outcome =
     row.status === "done"
@@ -1239,7 +1174,6 @@ function browserOf(runner: RunnerRow): RunnerRow {
   return runner;
 }
 
-/** Tells the checked runner the policy again (who drives now), so a hand-back that didn't reach it does. */
 async function repush(ctx: ToolContext, runner: RunnerRow) {
   const policy = await policyFor(
     ctx.deps,
@@ -1254,12 +1188,7 @@ type BrowserOp = "browser.open" | "browser.act" | "browser.close";
 
 const personDriving = (err: unknown) => err instanceof RunnerToolError && err.code === "person_driving";
 
-/**
- * A browser operation with the agent's policy, recorded in the log (it worked, failed or was blocked). The
- * runner turns it down if, for it, a person drives: either they took over between the check here and the operation
- * (then it waits for them to hand back), or the notice that they handed back didn't reach it (then, with
- * nobody in control, it tells it again and tries once more).
- */
+/** Executes a browser op; retries once after repushing policy if rejected due to stale driver state. */
 async function browserCall<O extends BrowserOp>(
   ctx: ToolContext,
   checked: RunnerRow,
@@ -1289,10 +1218,8 @@ async function browserCall<O extends BrowserOp>(
     }
   }
   const blocked = r?.blocked ?? [];
-  // What the page tried before the action stays in the log, but doesn't make this action a blocked step.
   const own = blocked.filter((b) => !b.before);
-  // The prompt-injection detector (a second layer): on what goes to the model, title and dialogs included.
-  // The address too (a page rewrites it with `history.replaceState`), and every tab's title and address.
+  // Scan URLs and all tab titles/addresses for prompt injection as well.
   const signals = r
     ? pageSignals(
         readableUrl(r.url),
@@ -1359,7 +1286,6 @@ function markUnstored(runId: string, signals: readonly InjectionSignal[]) {
   if (unstoredKinds.size > UNSTORED_MAX && oldest !== undefined) unstoredKinds.delete(oldest);
 }
 
-/** The address as the model reads it, with its escapes decoded (a malformed one stays as it is). */
 const readableUrl = (url: string | undefined) => {
   if (!url) return null;
   try {
@@ -1369,7 +1295,6 @@ const readableUrl = (url: string | undefined) => {
   }
 };
 
-/** The critic's verdict per call: the plan runs again (approval, edit) without asking again. */
 const aligned = new WeakMap<object, "allow" | "ask" | null>();
 
 /**
@@ -1378,17 +1303,10 @@ const aligned = new WeakMap<object, "allow" | "ask" | null>();
  */
 interface AlignmentView {
   person: EffectPreview;
-  /** null: the action doesn't fit what the reviewer reads, so a person confirms it. */
   critic: EffectPreview | null;
 }
 
-/**
- * The alignment critic. In a run that read a page with text giving orders to an AI, the next browser action
- * goes to the model reviewer, blind to what the agent read: it sees what the people wrote and the action's
- * metadata, never the page's text, which could give it orders too. "allow" goes on as planned; "ask", a
- * reviewer that is off, or no word from a person becomes a request to a person, with the reason on the card. K3
- * already asks a person: it only gets the reason. A run without a signal pays only for the log query.
- */
+/** Blind alignment critic for post-injection actions: sees user text and sanitized metadata only, never page text. */
 async function alignmentCheck(
   ctx: ToolContext,
   tool: string,
@@ -1445,13 +1363,7 @@ const target = z
   .max(2000)
   .describe("Element number from browser_read (like 12) or a CSS selector");
 
-/**
- * The class of the browser actions: reading the page is K0 and raises A; clicking, pressing a key and uploading
- * act on the site (K2, C); filling stays on the page until a click (K1). Every action returns the page's text,
- * so the result raises A for the next calls (`reads`): the browser may have stayed open on an outside site since
- * another run. Whoever acts outside also raises B if the browser already had a session (`sessionRisk`), and a
- * click, Enter and upload go through the element check (`aimedPlan`).
- */
+/** Browser classes: read (K0, A), act (K2, C, A), fill (K1, A); existing session raises B. */
 type BrowserKind = "read" | "act" | "fill";
 const BROWSER_EFFECT = { read: "K0", act: "K2", fill: "K1" } as const;
 
@@ -1506,7 +1418,6 @@ async function sessionRisk(ctx: ToolContext, runnerId: string): Promise<RiskReas
   return typed ? [{ flag: "B", source: "browser session (a secret was typed)" }] : [];
 }
 
-/** What a click, a key, an upload, a check or a choice will hit. */
 interface Aim {
   action: AimedAction;
   selector?: string;
@@ -1516,7 +1427,6 @@ interface Aim {
   checked?: boolean;
 }
 
-/** A key that can act as a click or a submit; the others (Tab, arrows) skip the check. */
 const aimed = (a: Aim) => {
   if (a.action !== "press") return true;
   // A combination ends in the key that acts (Control+Enter submits like Enter), as consequenceOf reads it.
@@ -1524,7 +1434,6 @@ const aimed = (a: Aim) => {
   return key === "Enter" || key === " " || key === "Space";
 };
 
-/** Asks the runner, without acting, what the action will hit. It stays out of the log: nothing happened. */
 async function inspect(
   ctx: ToolContext,
   runner: RunnerRow,
@@ -1549,7 +1458,6 @@ async function inspect(
   }
 }
 
-/** The card's title in English (the screen translates it by `approvals.titles.<tool>`). */
 function aimTitle(a: Aim, what: string, site: string): string {
   const w = `"${clipLine(what)}"`;
   switch (a.action) {
@@ -1566,15 +1474,7 @@ function aimTitle(a: Aim, what: string, site: string): string {
   }
 }
 
-/**
- * The plan of a click, a key and an upload: the runner says what the action will hit, and the element's fingerprint
- * goes in the payload, which the run sends as `expect`: the runner doesn't act if the page changed since; what can't be taken back
- * (buying, publishing, deleting, sending a form, sending a file) goes up to K3 and always asks a person. The
- * destination is the page's origin. The payload (page, element and fingerprint) is what the approval's hash
- * pins: if the page changes before the person approves, the plan made again doesn't match and nothing runs. An
- * action the origin rule doesn't allow (read only, sensitive) goes on without going up: the runner turns it down and
- * the log keeps it.
- */
+/** Pins element fingerprint as `expect` in the approval payload; irreversible actions escalate to K3. */
 async function aimedPlan(
   ctx: ToolContext,
   name: string,
@@ -1582,7 +1482,6 @@ async function aimedPlan(
   checked: RunnerRow,
   a: Aim,
 ): Promise<ToolPlan> {
-  // The element check talks to the runner: only one that can take a call now (not stopped, online).
   const runner = browserOf(await ready(ctx, checked));
   const plan: ToolPlan = {
     destination: { kind: "external", allowed: true, target: "browser" },
@@ -1652,7 +1551,6 @@ function criticAim(url: string, el: ElementFacts | null, a: Aim): EffectPreview 
   return { title: `${AIM_VERB[a.action]} on ${site}`, body: lines.join("\n") };
 }
 
-/** The site of the last page the agent's browser showed (the log keeps each step's URL). */
 export async function lastSite(ctx: ToolContext): Promise<string> {
   const [row] = await ctx.deps.db
     .select({ url: browserLogEntries.url })
@@ -1703,7 +1601,6 @@ async function fillPlan(
       },
     },
     {
-      // The person sees every character that will be typed.
       person: { title: `Type into "${clipLine(input.target)}" on ${site}`, body: `Text: ${input.text}` },
       // The text may come from the page, so the reviewer can't judge it blind: a person confirms the fill.
       critic: null,
@@ -1722,7 +1619,6 @@ const WHY: Record<Consequence, string> = {
   upload: "it sends a file from the runner to the site",
 };
 
-/** What the person sees on the card: the page, the element and what it does. */
 function aimBody(url: string, el: ElementFacts | null, a: Aim, consequence: Consequence | null): string {
   const lines = [`Page: ${url}`];
   if (el) lines.push(`Element: ${el.tag}${el.type ? ` (${el.type})` : ""} "${el.label}"`);
@@ -1780,11 +1676,9 @@ const browserNavigate = define(
     description:
       "Open a web page in your browser (on your runner). Then use browser_read to see it. Some sites are read-only for you, and banks, e-mail, health and government login sites only open with a person driving: use browser_ask_person for those.",
     effect: "K0",
-    // Opening a URL is a request outside: the address can carry data (C). The site list holds at run time.
     async plan(ctx, input, runner) {
       const url = normalizeUrl(input.url);
-      // The preview shows only if the critic asks: a run that read an injection, opening an address (which can
-      // carry data out). The critic sees the site and whether the address carries data, not the whole address.
+      // Critic sees only the site and whether the URL carries data, not the full URL.
       let carries = false;
       try {
         const u = new URL(url);
@@ -1865,7 +1759,6 @@ const browserAskPerson = defineStored(
       instructions: z.string().trim().min(1).max(1000),
     }),
     async plan(_ctx, input) {
-      // After the person's login, the agent's browser has a session: B.
       return input.kind === "login" ? { raises: [{ flag: "B", source: "browser_ask_person login" }] } : {};
     },
     async run(ctx, input, checked) {
@@ -1875,8 +1768,7 @@ const browserAskPerson = defineStored(
       }).catch(() => null);
       const now = ctx.deps.now();
       const id = newId("bi");
-      // At most one open request per agent and scope (its own browser, or one sector's): the check and the insert
-      // run under the agent's row lock, so two calls at once make one card.
+      // Agent lock enforces at most one open request per scope.
       const row = await ctx.deps.db.transaction(async (tx) => {
         await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, ctx.agent.id)).for("update");
         const [open] = await tx
@@ -1913,8 +1805,7 @@ const browserAskPerson = defineStored(
         return inserted ?? null;
       });
       if (!row) throw new ToolInputError("You already asked a person; wait for that request first.");
-      // Without its card nobody can take the request, and it would block the agent's next ones until it expires. Only
-      // a request nobody answered yet is canceled: a person who already took or finished it keeps what they did.
+      // Cancel unanswered request if its card fails to post so it does not block subsequent calls.
       const card = await ctx
         .postCard(input.instructions, { browserIntervention: { id } })
         .catch(async (err: unknown) => {
@@ -1934,8 +1825,7 @@ const browserAskPerson = defineStored(
       const done = await waiting;
       if (!done) return { content: "The run stopped before the person finished.", isError: true };
       if (done.status === "done") {
-        // A sensitive page: the runner returns only the notice, without the text (the agent reads no bank nor e-mail).
-        // After the wait the runner is checked again, and the page is read only from the runner the call was for.
+        // Recheck runner after waiting before reading the page.
         const now = await runnerOf(ctx).catch(() => null);
         const after =
           now?.id === runner.id
@@ -1944,7 +1834,6 @@ const browserAskPerson = defineStored(
               )
             : null;
         const finished = interventionResult(done);
-        // The page's text comes from outside, like browser_read's: it raises A for the next calls.
         return after
           ? { content: `${finished}\n\n${pageText(after)}`, reads: pageRead("browser_ask_person") }
           : finished;
@@ -1961,7 +1850,6 @@ const browserClose = define(
     effect: "K0",
     input: z.object({}),
     async run(ctx, input, runner) {
-      // Goes through the person in control and into the log like the other browser tools.
       await browserCall(ctx, runner, "browser_close", input, "browser.close", {});
       return "Browser closed.";
     },
@@ -1993,7 +1881,6 @@ export const BROWSER_TOOLS: readonly ToolDef<unknown>[] = [
           (r.tabs ?? [])
             .map((t, i) => `${t.active ? "*" : " "} [${i}] ${t.title || "(no title)"} — ${t.url}`)
             .join("\n") || "No tabs.";
-        // A tab's title or address can talk to an AI too: the warning comes before the list, as for a page.
         return r.signals.length > 0 ? `${injectionWarning(r.signals)}\n\n${tabs}` : tabs;
       },
     }),
@@ -2020,8 +1907,7 @@ export const BROWSER_TOOLS: readonly ToolDef<unknown>[] = [
     (i) => ({ action: "fill", selector: i.target, text: i.text }),
     "fill",
   ),
-  // Choosing and checking count as acting on the site: the page often saves at once (a settings switch, an
-  // `onchange` that submits the form).
+  // Treat select/check as acting because `onchange` handlers may submit or save immediately.
   browserTool(
     "browser_select",
     "Pick an option in a dropdown, by its visible text or value.",
@@ -2095,10 +1981,6 @@ export const BROWSER_TOOLS: readonly ToolDef<unknown>[] = [
   browserClose,
 ];
 
-/**
- * The runner tools for this agent: only with a runner lent to it, paired to its workspace and neither removed
- * nor revoked. The browser ones only when that runner has a browser the owner turned on.
- */
 export async function environmentToolsFor(ctx: {
   deps: ToolContext["deps"];
   agent: AgentRow;

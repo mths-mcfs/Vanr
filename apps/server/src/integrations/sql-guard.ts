@@ -1,5 +1,3 @@
-// Guard of the queries an agent runs on a connected database. It does not interpret SQL: it asks Postgres
-// itself for the plan (EXPLAIN VERBOSE, FORMAT JSON) and checks what it will read. Pure functions.
 import { z } from "zod";
 
 export type GuardFailure =
@@ -12,12 +10,7 @@ export type GuardFailure =
   | { reason: "column"; column: string }
   | { reason: "function"; name: string };
 
-// The lexer below follows the lexical structure of Postgres (src/backend/parser/scan.l) for everything that
-// decides where a command ends: whitespace and `--` comments end at `\n` or `\r`, block comments nest, string
-// constants ('…', E'…', U&'…', B'…', X'…', N'…') with their escapes and their continuation across a newline,
-// dollar quotes, quoted identifiers, identifiers (where `$` is a name character) and numbers (after which `$` opens
-// a dollar quote). Reading any of these differently lets a second command hide in what the guard took for a
-// comment or a string.
+// Matches Postgres scan.l token/command boundaries so a second command cannot hide in strings, dollar quotes, or nested comments.
 
 type TokenKind = "word" | "quoted" | "literal" | "number" | "semicolon" | "punct";
 interface Token {
@@ -29,9 +22,7 @@ interface Token {
 const SPACE = /[ \t\n\r\f\v]/;
 const IDENT_START = /[A-Za-z_\u0080-￿]/;
 const IDENT_CHAR = /[A-Za-z0-9_$\u0080-￿]/;
-/** `$tag$`, at the current position. */
 const DOLLAR_TAG = /\$(?:[A-Za-z_\u0080-￿][A-Za-z0-9_\u0080-￿]*)?\$/y;
-/** A number, with what Postgres takes into the same token. */
 const NUMBER =
   /(?:0[xXoObB][0-9A-Fa-f_]+|[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][+-]?[0-9]+)?|\.[0-9][0-9_]*(?:[eE][+-]?[0-9]+)?)/y;
 /**
@@ -56,7 +47,6 @@ function lex(sql: string, standardStrings: boolean): Token[] | null {
     re.lastIndex = pos;
     return re.exec(sql);
   };
-  /** Index just past the string constant whose opening quote is at `q`, continuations included; -1 if open. */
   const stringEnd = (q: number, kind: StringKind): number => {
     const backslash = kind === "escape" || (kind === "plain" && !standardStrings);
     let j = q + 1;
@@ -175,7 +165,6 @@ function lex(sql: string, standardStrings: boolean): Token[] | null {
  */
 export const foldName = (name: string) => name.replace(/[A-Z]+/g, (m) => m.toLowerCase());
 
-/** Postgres keywords that are not unreserved (reserved, type or function names, column names): bare, they don't read as a name. */
 const KEYWORDS = new Set([
   ...["all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "both", "case", "cast"],
   ...[
@@ -230,7 +219,6 @@ const KEYWORDS = new Set([
   ...["xmlserialize", "xmltable"],
 ]);
 
-/** A name as SQL reads it back: bare when Postgres would print it bare (`quote_ident`), quoted otherwise. */
 export const quoteName = (name: string) =>
   /^[a-z_][a-z0-9_]*$/.test(name) && !KEYWORDS.has(name) ? name : `"${name.replace(/"/g, '""')}"`;
 
@@ -239,11 +227,7 @@ const encoder = new TextEncoder();
 
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
-/**
- * The parts of a dotted name as SQL resolves it: an unquoted part folds (`foldName`), a quoted one keeps its case,
- * spaces and dots. Null when malformed, when a part is longer than Postgres keeps a name (63 bytes), or when the
- * text holds what no Postgres name can: a NUL, or a lone surrogate that has no UTF-8 form.
- */
+/** Resolves dotted SQL names with ASCII folding; null if malformed, >63 bytes, NUL, or lone surrogate. */
 function nameParts(text: string): string[] | null {
   if (text.includes("\0") || LONE_SURROGATE.test(text)) return null;
   const parts: string[] = [];
@@ -278,16 +262,13 @@ function nameParts(text: string): string[] | null {
   }
 }
 
-/** A relation by its exact catalog identity. */
 export interface Relation {
   schema: string;
   name: string;
 }
 
-/** `schema.name`, each part quoted as SQL needs: one text per relation, and the text an agent can query. */
 export const relationText = (r: Relation) => `${quoteName(r.schema)}.${quoteName(r.name)}`;
 
-/** `table` or `schema.table` as SQL resolves it (public when the schema is missing), or null. */
 export function parseRelation(text: string): Relation | null {
   const parts = nameParts(text.trim());
   if (!parts || parts.length > 2) return null;
@@ -295,7 +276,6 @@ export function parseRelation(text: string): Relation | null {
   return schema && name ? { schema, name } : null;
 }
 
-/** `table.column` or `schema.table.column` as SQL resolves it, or null. */
 export function parseColumn(text: string): (Relation & { column: string }) | null {
   const parts = nameParts(text.trim());
   if (!parts || parts.length < 2 || parts.length > 3) return null;
@@ -304,22 +284,18 @@ export function parseColumn(text: string): (Relation & { column: string }) | nul
   return schema && name && column ? { schema, name, column } : null;
 }
 
-/** The policy's text for a relation typed in the form: `public."Customers"`, `public.customers`; null if malformed. */
 export function relationKey(text: string): string | null {
   const r = parseRelation(text);
   return r && relationText(r);
 }
 
-/** The policy's text for a masked column: always `schema.table.column`; null if malformed. */
 export function columnKey(text: string): string | null {
   const c = parseColumn(text);
   return c && `${relationText(c)}.${quoteName(c.column)}`;
 }
 
-/** Characters an operator name is made of (Postgres' `Op` in scan.l). */
 const OPERATOR_CHAR = /[+\-*/<>=~!@#%^&|`?]/;
 
-/** The value of UESCAPE's single-character string, including E escapes, dollar quotes and continuation. */
 function unicodeEscape(text: string): string {
   if (text.startsWith("$")) {
     const tagLength = text.indexOf("$", 1) + 1;
@@ -344,12 +320,7 @@ function unicodeEscape(text: string): string {
   );
 }
 
-/**
- * The names a statement could call and the operators it writes: unquoted identifiers folded as Postgres does,
- * quoted identifiers decoded and operators split as in Postgres. Literals and comments don't count. For the
- * catalog lookup of the customer's code (`sql-identity.ts`), done before the statement is planned. Longer names
- * are kept whole: the lookup passes them as `name[]`, which the server truncates in its own encoding.
- */
+/** Extracts candidate identifiers and split operators for pre-plan catalog checks (preserves long names for server-side truncation). */
 export function lexWords(sql: string): { words: string[]; operators: string[] } {
   const tokens = lex(sql, true) ?? [];
   const words: string[] = [];
@@ -410,21 +381,11 @@ const sameTokens = (a: readonly Token[], b: readonly Token[]) =>
   a.length === b.length &&
   a.every((t, k) => t.kind === b[k]?.kind && t.start === b[k]?.start && t.end === b[k]?.end);
 
-/** What a statement may start with: a query that only reads. */
 const READ_KEYWORDS = new Set(["select", "with", "values", "table"]);
-/** Data-modifying commands, which can sit inside a WITH or after it. */
 const WRITE_KEYWORDS = new Set(["insert", "update", "delete", "merge"]);
-/** `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`: row locks are writes. */
 const LOCK_KEYWORDS = new Set(["update", "share", "no", "key"]);
 
-/**
- * The statement an agent may send, decided before anything reaches the database: the text is ONE command that
- * only reads. Rejected: more than one command; a text Postgres would not even parse; a text whose command
- * boundary depends on `standard_conforming_strings` (the customer's server may have it off, and then a backslash
- * escapes a quote in a plain string); a command that is not a query (`SET`, `BEGIN`, `COMMIT`, `COPY`, `EXPLAIN`...,
- * which could undo the read-only transaction or its timeout); and a write inside a query (a data-modifying
- * WITH, `SELECT … INTO`, `FOR UPDATE`/`FOR SHARE`). The plan check still runs after this, as the second layer.
- */
+/** Rejects multi-statement, non-read, write-in-WITH/locking, or `standard_conforming_strings`-ambiguous SQL before touching the DB. */
 export function guardStatement(sql: string): { statement: string } | { failure: GuardFailure } {
   const tokens = lex(sql, true);
   const loose = lex(sql, false);
@@ -442,8 +403,7 @@ export function guardStatement(sql: string): { statement: string } | { failure: 
   if (!lastCode || !READ_KEYWORDS.has(keyword)) return { failure: { reason: "statement", keyword } };
   for (let k = 0; k < code.length; k++) {
     const t = code[k];
-    // A schema-qualified call (`pg_catalog.lower(…)`, `extra.fn(…)`): rejected as written, even when the plan
-    // would print it without the schema.
+    // Reject schema-qualified calls as written, even if the plan omits the schema.
     if (t?.kind === "punct" && text(t) === "(" && text(code[k - 2]) === ".") {
       const fn = code[k - 1];
       if (fn?.kind === "word" || fn?.kind === "quoted")
@@ -492,34 +452,18 @@ const planNode: z.ZodType<PlanNode> = z.lazy(() =>
 const explainRoot = z.object({ Plan: planNode }).catchall(z.unknown());
 const explainOutput = z.union([z.array(explainRoot).min(1), explainRoot]);
 
-/**
- * Functions that read outside the allowed tables, by family: the system ones (`pg_*`: files, other
- * sessions, configuration), the ones that run SQL passed as text (`ts_stat`, `ts_rewrite`,
- * `*_to_xml`), large objects, other databases and the session configuration. The text passed to them
- * becomes a literal and drops out of the column check, so they cannot run. `nextval` and `setval` change a
- * sequence: the read-only transaction already rejects them, and this keeps a second layer.
- */
+/** Blocked system, dynamic-SQL, large-object, config, and sequence function families. */
 const BLOCKED_FUNCTION =
   /\b(pg_\w+|lo_\w+|dblink\w*|nextval|setval|set_config|current_setting|ts_stat|ts_rewrite|inet_(?:server|client)_\w+|(?:query|cursor|table|schema|database)_to_xml\w*)\s*\(/i;
 
-/**
- * The functions a query may call: built-ins that only compute on what they receive, by family. A name outside
- * this list (a function of the customer's own, which can read any table; `xpath`; `xmltable`) is rejected: a
- * function the guard doesn't know reads what the plan doesn't show. The names come from what the tests and the
- * data sources of the origin use, plus the rest of each family.
- * The plan prints a function by name only: that the name is pg_catalog's own function is proven before planning,
- * by `guardedQuery` (sql-identity.ts), the only way a caller may run an agent's query.
- */
+/** Allowlisted built-in functions; pg_catalog identity is verified before planning in `sql-identity.ts`. */
 const ALLOWED_FUNCTIONS = new Set([
-  // aggregates
   ...["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg", "array_agg"],
   ...["json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg", "stddev", "stddev_pop"],
   ...["stddev_samp", "variance", "var_pop", "var_samp", "percentile_cont", "percentile_disc", "mode"],
   ...["corr", "covar_pop", "covar_samp", "regr_slope", "regr_intercept", "regr_count", "grouping"],
-  // window
   ...["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead"],
   ...["first_value", "last_value", "nth_value"],
-  // text
   ...["lower", "upper", "initcap", "length", "char_length", "character_length", "octet_length"],
   ...["bit_length", "substring", "substr", "position", "strpos", "trim", "btrim", "ltrim", "rtrim"],
   ...["lpad", "rpad", "replace", "translate", "concat", "concat_ws", "left", "right", "repeat"],
@@ -529,23 +473,18 @@ const ALLOWED_FUNCTIONS = new Set([
   ...["to_timestamp", "ascii", "chr", "encode", "decode", "overlay", "string_to_array"],
   ...["string_to_table", "array_to_string", "md5", "quote_literal", "quote_ident", "quote_nullable"],
   ...["normalize", "unistr", "like_escape", "textlen"],
-  // full-text search on what the query passes
   ...["to_tsvector", "to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery"],
   ...["ts_rank", "ts_rank_cd", "ts_headline", "setweight", "strip", "numnode", "querytree"],
-  // date and time
   ...["now", "date_trunc", "date_part", "extract", "age", "make_date", "make_time", "make_timestamp"],
   ...["make_timestamptz", "make_interval", "justify_days", "justify_hours", "justify_interval"],
   ...["isfinite", "timezone", "date_bin", "date_add", "date_subtract", "current_date"],
   ...["current_time", "current_timestamp", "localtime", "localtimestamp", "statement_timestamp"],
   ...["transaction_timestamp", "clock_timestamp", "timeofday"],
-  // math
   ...["abs", "ceil", "ceiling", "floor", "round", "trunc", "sign", "sqrt", "cbrt", "power", "pow"],
   ...["exp", "ln", "log", "log10", "mod", "div", "pi", "degrees", "radians", "sin", "cos", "tan"],
   ...["asin", "acos", "atan", "atan2", "cot", "sinh", "cosh", "tanh", "width_bucket", "random"],
   ...["gcd", "lcm", "factorial", "scale", "min_scale", "trim_scale", "numeric"],
-  // conditionals
   ...["coalesce", "nullif", "greatest", "least"],
-  // json
   ...["json_build_object", "jsonb_build_object", "json_build_array", "jsonb_build_array", "to_json"],
   ...["to_jsonb", "json_array_length", "jsonb_array_length", "json_extract_path", "jsonb_extract_path"],
   ...["json_extract_path_text", "jsonb_extract_path_text", "jsonb_set", "jsonb_set_lax", "jsonb_insert"],
@@ -557,14 +496,12 @@ const ALLOWED_FUNCTIONS = new Set([
   ...["jsonb_to_record", "json_to_recordset", "jsonb_to_recordset", "json_populate_record"],
   ...["jsonb_populate_record", "json_populate_recordset", "jsonb_populate_recordset", "row_to_json"],
   ...["array_to_json", "jsonb_object", "json_scalar", "json_serialize"],
-  // arrays and sets
   ...["array_length", "array_upper", "array_lower", "array_ndims", "array_dims", "cardinality"],
   ...["array_position", "array_positions", "array_append", "array_prepend", "array_cat"],
   ...["array_remove", "array_replace", "array_fill", "trim_array", "unnest", "generate_series"],
   ...["generate_subscripts", "num_nulls", "num_nonnulls"],
 ]);
 
-/** SQL keywords that come before a parenthesis without being a call (`IN (…)`, `OVER (…)`, `ROW(…)`). */
 const NOT_A_CALL = new Set([
   ...["and", "or", "not", "any", "all", "some", "in", "exists", "array", "row", "filter", "over"],
   ...["group", "within", "distinct", "from", "where", "when", "then", "else", "case", "end", "is"],
@@ -573,13 +510,7 @@ const NOT_A_CALL = new Set([
   ...["lateral", "select", "sets", "rollup", "cube", "nulls", "asc", "desc", "collate", "for"],
 ]);
 
-/**
- * The first function call of a plan expression (its literals already blanked) that the list doesn't allow,
- * or null. Rejected as they stand: a schema-qualified name (`pg_catalog.lower(…)`) and a quoted one, except the
- * quoted form of an allowed name, which is how Postgres itself prints a function named like a keyword
- * (`"left"(…)`). A type with a modifier after `::` or `AS` (`::numeric(10,2)`) is not a call. An expression
- * that doesn't lex counts as rejected.
- */
+/** Returns the first disallowed call; allows quoted forms only for allowlisted keyword names (e.g. `"left"`). */
 function disallowedCall(text: string): string | null {
   const tokens = lex(text, true);
   if (!tokens) return "unreadable expression";
@@ -604,7 +535,6 @@ function disallowedCall(text: string): string | null {
       return `${owner ? text.slice(owner.start, owner.end) : ""}.${raw}`.toLowerCase();
     }
     if (NOT_A_CALL.has(name)) continue;
-    // `::numeric(10,2)`, `AS varchar(20)`, `::character varying(20)`, `::bit varying(8)`.
     if (
       castAt(k) ||
       (name === "varying" && /^(character|bit)$/.test(word(tokens[k - 1]) ?? "") && castAt(k - 1))
@@ -615,11 +545,9 @@ function disallowedCall(text: string): string | null {
   return null;
 }
 
-/** In FROM (Function Scan), only set-returning functions that work on what they receive. */
 const SAFE_SET_FUNCTION =
   /^(generate_series|generate_subscripts|unnest|string_to_table|regexp_matches|regexp_split_to_table|jsonb_path_query|jsonb?_(?:array_elements(?:_text)?|each(?:_text)?|object_keys|to_record(?:set)?|populate_record(?:set)?))$/;
 
-/** Node fields that are metadata, not expressions: index names and aliases do not count as reads. */
 const META_KEYS = new Set([
   "Node Type",
   "Relation Name",
@@ -643,7 +571,6 @@ function expressions(node: PlanNode): string[] {
     if (typeof value === "string") out.push(value);
     else if (Array.isArray(value)) for (const v of value) if (typeof v === "string") out.push(v);
   }
-  // Literals read nothing: 'ssn' inside a string is not the ssn column.
   return out.map((t) =>
     (lex(t, true) ?? [])
       .filter((token) => token.kind === "literal")
@@ -654,19 +581,9 @@ function expressions(node: PlanNode): string[] {
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** A name as the plan prints it, bare or quoted (with its quotes doubled), in its exact case. */
 const nameRe = (name: string) => `(?:${escapeRe(name)}|"${escapeRe(name.replace(/"/g, '""'))}")`;
 
-/**
- * Checks the plan against the policy: no writes, only allowed tables, no hidden column
- * read (not even the whole row of a table that has a hidden column) and no function
- * that reads outside the database. `maskedColumns` comes as `table.column` or `schema.table.column`.
- *
- * How the plan shows the columns: with a single table, EXPLAIN does not qualify them (`ssn`); with more
- * than one, it qualifies by alias (`c.ssn`). Under a join, the scan may return every column of
- * the table even when unused ("physical tlist"); that is why the `Output` of an Outer/Inner child
- * does not count as a read: what the node above uses shows in its own expressions.
- */
+/** Checks EXPLAIN plan against allowed tables, masked columns, and allowlisted functions; ignores join-child `Output` (physical tlist). */
 export function checkPlan(
   explain: unknown,
   policy: { tables: readonly string[]; maskedColumns: readonly string[] },
@@ -692,9 +609,8 @@ export function checkPlan(
   };
   collect(root.Plan);
 
-  // 1st pass: writes, functions and tables; builds alias → hidden columns.
   const byAlias = new Map<string, { table: string; column: string }[]>();
-  const bare = new Map<string, string>(); // hidden column → table, for the case without an alias
+  const bare = new Map<string, string>();
   for (const node of nodes) {
     const type = node["Node Type"] ?? "";
     if (type === "ModifyTable" || type === "LockRows") return { reason: "write" };
@@ -723,7 +639,6 @@ export function checkPlan(
   }
   if (bare.size === 0) return null;
 
-  // 2nd pass: does any expression read a hidden column?
   const checks: { re: RegExp; column: string }[] = [];
   for (const [alias, cols] of byAlias) {
     const a = nameRe(alias);

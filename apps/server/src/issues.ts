@@ -1,5 +1,3 @@
-// The workspace's issues: a short number per workspace, a board with columns by stage, acceptance criteria,
-// a timeline (comments and events) and notices for whoever is assigned or opened the issue.
 import type {
   ActorRef,
   Issue,
@@ -70,7 +68,6 @@ export const STAGES = [
   "canceled",
 ] as const satisfies readonly IssueStage[];
 
-/** Shared `completed_at` transition when moving an issue across stages (`done` sets, leaving `done` clears). */
 export function nextCompletedAt(
   current: Date | null,
   fromStage: IssueStage | undefined,
@@ -82,7 +79,6 @@ export function nextCompletedAt(
   return current;
 }
 
-/** Shared SQL expression for bulk column/status remapping (`deleteColumn`, `deleteProjectStatus`). */
 export function completedAtRemapSql(fromStage: IssueStage, toStage: IssueStage, atIso: string): SQL {
   if (fromStage !== "done" && toStage === "done") return sql`coalesce("completed_at", ${atIso}::timestamptz)`;
   if (fromStage === "done" && toStage !== "done") return sql`null`;
@@ -97,7 +93,6 @@ export const toColumn = (r: ColumnRow): IssueColumn => ({
   agentId: r.agentId,
 });
 
-/** The workspace's legacy columns (`project_id IS NULL`) in board order. A new workspace gets one per stage. */
 export async function columnsOf(db: Db | Tx, workspaceId: string): Promise<ColumnRow[]> {
   const list = () =>
     db
@@ -129,7 +124,6 @@ export async function columnsOf(db: Db | Tx, workspaceId: string): Promise<Colum
   return list();
 }
 
-/** Strictly read-only lookup of a board's columns (never lazily seeds workspace default columns). */
 export async function readColumnsForBoard(
   db: Db | Tx,
   workspaceId: string,
@@ -147,10 +141,7 @@ export async function readColumnsForBoard(
     .orderBy(asc(boardColumns.position));
 }
 
-/**
- * Columns for one board inside an active transaction that already holds `lockColumns(tx, workspaceId)`:
- * seeds workspace default columns inside `tx` itself so any rollback leaves zero columns behind (S2).
- */
+/** Reads/seeds columns inside an active tx holding `lockColumns` so rollbacks leave no columns. */
 export async function columnsForBoardTx(
   tx: Tx,
   workspaceId: string,
@@ -174,7 +165,6 @@ export async function columnsForBoardTx(
   return seeded.sort((a, b) => a.position - b.position);
 }
 
-/** Columns belonging to one board: workspace default columns when `projectId` is null, else that project's. */
 export async function columnsForBoard(
   db: Db | Tx,
   workspaceId: string,
@@ -184,7 +174,6 @@ export async function columnsForBoard(
   return readColumnsForBoard(db, workspaceId, projectId);
 }
 
-/** Renumbers the positions and keeps the columns grouped in the order of the stages. */
 export async function saveColumnOrder(db: Db | Tx, ordered: ColumnRow[]): Promise<void> {
   const sorted = [...ordered].sort((a, b) => STAGES.indexOf(a.stage) - STAGES.indexOf(b.stage));
   for (const [i, col] of sorted.entries()) {
@@ -201,11 +190,7 @@ export function publishColumns(deps: AppDeps, workspaceId: string, rows: ColumnR
   });
 }
 
-/**
- * The lock of a workspace's column list: every change of the columns (add, rename, move, delete) reads the list,
- * decides and writes under it, so two changes at once never lay out positions from a stale list. The seeding in
- * `columnsOf` takes the same lock. A change that also moves issues takes the board's lock first.
- */
+/** Serializes column mutations; callers that also move issues must take `lockBoard` first. */
 export const lockColumns = (tx: Tx, workspaceId: string) =>
   tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`board-columns:${workspaceId}`}))`);
 
@@ -216,7 +201,6 @@ const columnsIn = (tx: Tx, workspaceId: string) =>
     .where(and(eq(boardColumns.workspaceId, workspaceId), isNull(boardColumns.projectId)))
     .orderBy(asc(boardColumns.position));
 
-/** Runs a change of the columns under their lock and answers the list as it ended. */
 async function changeColumns(
   db: Db,
   workspaceId: string,
@@ -232,7 +216,6 @@ async function changeColumns(
   });
 }
 
-/** A new column right after `afterId` (of the same stage), or at the end of its stage's columns. */
 export function addColumn(
   db: Db,
   workspaceId: string,
@@ -262,10 +245,6 @@ export function addColumn(
   });
 }
 
-/**
- * Renames a column, sets its agent (checked by the caller) and/or moves it to `index`; it only moves inside its
- * own stage (the board stays grouped).
- */
 export function changeColumn(
   db: Db,
   workspaceId: string,
@@ -307,10 +286,6 @@ export function changeColumn(
   });
 }
 
-/**
- * Deletes a column and moves its issues to `moveTo`, below the cards already there and in their order, under the
- * board's lock (positions in a column stay unique). Each stage keeps at least one column.
- */
 export function deleteColumn(
   db: Db,
   workspaceId: string,
@@ -328,8 +303,7 @@ export function deleteColumn(
         throw new HttpError(400, "issue.column_move_to", "Pick another column");
       if (cols.filter((x) => x.stage === col.stage).length === 1)
         throw new HttpError(409, "issue.column_last_of_stage", "Each stage keeps at least one column");
-      // Pre-lock every remapped issue in ascending `id` order (`FOR NO KEY UPDATE`) before running the
-      // board-position-ordered remap UPDATE so concurrent non-column bulk edits cannot deadlock (S11).
+      // Pre-lock remapped issues in ascending `id` order (`FOR NO KEY UPDATE`) before ordered remap UPDATE to prevent deadlocks.
       await tx
         .select({ id: issues.id })
         .from(issues)
@@ -368,13 +342,8 @@ export function deleteColumn(
   );
 }
 
-/** A person reading issues; with the role, whether they see what the agents' sessions spent. */
 export type IssueViewer = { workspaceId: string; userId: string; role?: Role };
 
-/**
- * Who reads issues: a person, an agent, or an agent for a person (a run), who then sees only what both see, as
- * for the wiki (`wikiViewer`). Delegated to `work-access.ts`.
- */
 export type IssueReader = WorkViewer;
 
 export { seesIssue, visibleIssuesSql };
@@ -385,7 +354,6 @@ async function oneIssue(db: Db, where: SQL | undefined): Promise<IssueRow> {
   return row;
 }
 
-/** The issue, whoever may see it: for the server's own work (runs, settling), never for an answer to a person. */
 export function issueById(db: Db, workspaceId: string, id: string): Promise<IssueRow> {
   return oneIssue(db, and(eq(issues.id, id), eq(issues.workspaceId, workspaceId)));
 }
@@ -394,7 +362,6 @@ export function issueByNumber(db: Db, workspaceId: string, number: number): Prom
   return oneIssue(db, and(eq(issues.number, number), eq(issues.workspaceId, workspaceId)));
 }
 
-/** The issue if the reader sees it: one of a channel they don't read is the same 404 as a missing one. */
 export function issueSeenBy(db: Db, viewer: IssueReader, id: string): Promise<IssueRow> {
   return oneIssue(
     db,
@@ -409,18 +376,12 @@ export function issueNumberSeenBy(db: Db, viewer: IssueReader, number: number): 
   );
 }
 
-/** What the issue says it came from, as saved (`source`): only the kinds the contract knows reach the API. */
 const issueSource = z.object({
   kind: z.enum(["agent", "debate", "manual", "message"]),
   id: z.string().optional(),
 });
-/** The debate's origin, as saved: only the issue it was opened from matters here. */
 const debateOrigin = z.object({ issueId: z.string() });
 
-/**
- * The assignee and the delegate: the assignee is always a person. An issue from before the delegate existed,
- * with an agent as its assignee, reads that agent as the delegate.
- */
 export function peopleOf(r: Pick<IssueRow, "assignee" | "delegate">): {
   assignee: ActorRef | null;
   delegate: ActorRef | null;
@@ -432,11 +393,6 @@ export function peopleOf(r: Pick<IssueRow, "assignee" | "delegate">): {
   };
 }
 
-/**
- * The issues in the API's shape for the person, with the stage, the parent, the sub-issues and blockers they
- * see, the latest session and the linked debates. An issue of a channel the person doesn't read never shows,
- * not even its title, as a parent, a sub-issue or a blocker.
- */
 export async function toIssues(deps: AppDeps, viewer: IssueViewer, rows: IssueRow[]): Promise<Issue[]> {
   if (rows.length === 0) return [];
   const { db } = deps;
@@ -471,8 +427,7 @@ export async function toIssues(deps: AppDeps, viewer: IssueViewer, rows: IssueRo
       : []
     ).map((x) => [x.id, x]),
   );
-  // Also resolve project-scoped columns referenced by returned issues, sub-issues and blockers so their stage
-  // never falls back silently to `"todo"`.
+  // Resolve referenced project columns so stage never falls back to "todo".
   const missingColIds = [
     ...new Set(
       [...rows, ...children, ...linked.values()].map((x) => x.columnId).filter((id) => !cols.has(id)),
@@ -497,7 +452,6 @@ export async function toIssues(deps: AppDeps, viewer: IssueViewer, rows: IssueRo
       and(
         eq(debates.workspaceId, workspaceId),
         sql`(jsonb_array_length(${debates.issueIds}) > 0 or ${debates.origin}->>'issueId' is not null)`,
-        // A debate of a private channel doesn't show on the issue, not even its title.
         sql`(${debates.channelId} is null or ${debates.channelId} in (
           select ${channels.id} from ${channels}
           where ${channels.kind} = 'channel' and ${channels.visibility} = 'public'))`,
@@ -627,7 +581,6 @@ export async function toIssues(deps: AppDeps, viewer: IssueViewer, rows: IssueRo
   });
 }
 
-/** The older summary of the agent's work (the `work` field), from the latest session. */
 function workOf(session: Issue["session"]): Issue["work"] {
   if (!session) return null;
   const s = session.state;
@@ -672,11 +625,7 @@ function emitIssueTransition(
   for (const userId of union) deps.hub.toUser(workspaceId, userId, { type: "issue.updated", issueId });
 }
 
-/**
- * Tells whoever sees the issue that it changed (`issue.updated`, the id only: each one reads it again through
- * their own scoped read). Only workspace-wide issues (no restricted project and no private channel/DM) go to
- * `toWorkspace`; restricted project or channel issues go exclusively via `toUser` to their exact audience.
- */
+/** Broadcasts `issue.updated` to workspace only for workspace-wide issues; restricted items use `toUser`. */
 export async function publishIssue(deps: AppDeps, issueId: string): Promise<void> {
   const [row] = await deps.db
     .select({ workspaceId: issues.workspaceId, projectId: issues.projectId, channelId: issues.channelId })
@@ -687,10 +636,6 @@ export async function publishIssue(deps: AppDeps, issueId: string): Promise<void
   emitIssueAudience(deps, row.workspaceId, issueId, audience);
 }
 
-/**
- * The issue's parent: of the same workspace, seen by the person, not the issue itself and with no cycle (the
- * parent can't descend from it).
- */
 export async function checkParent(db: Db, viewer: IssueReader, parentId: string): Promise<IssueRow> {
   return issueSeenBy(db, viewer, parentId).catch((err: unknown) => {
     throw err instanceof HttpError && err.status === 404 ? notFound("Parent issue not found") : err;
@@ -700,10 +645,7 @@ export async function checkParent(db: Db, viewer: IssueReader, parentId: string)
 export const lockParents = (tx: Tx, workspaceId: string) =>
   tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-parents:${workspaceId}`}))`);
 
-/**
- * Putting `issueId` under `parentId` mustn't close a loop. Under the workspace's lock on parents, two moves at the
- * same time (A under B, B under A) run one after the other, and the second one sees the first.
- */
+/** Serializes parent moves under the workspace parent lock so concurrent moves cannot form cycles. */
 async function refuseParentCycle(
   tx: Tx,
   workspaceId: string,
@@ -729,7 +671,6 @@ function assertDateRange(startDate: string | null, dueDate: string | null): void
   }
 }
 
-/** Enforces that a sub-issue matches its parent's project and channel scope (including null). */
 export function assertParentScope(
   parent: Pick<IssueRow, "projectId" | "channelId">,
   child: { projectId: string | null; channelId: string | null },
@@ -777,10 +718,6 @@ async function checkDelegatedSector(
 const viewerFromActor = (workspaceId: string, actor: ActorRef): WorkViewer =>
   actor.type === "person" ? { workspaceId, userId: actor.id } : { workspaceId, agentId: actor.id };
 
-/**
- * `blockerId` blocks `blockedId`. A cycle (A blocks B that blocks A, directly or through others) is refused:
- * under the workspace's lock, two writes at the same time don't close the cycle together.
- */
 export async function addBlock(
   db: Db,
   workspaceId: string,
@@ -837,11 +774,7 @@ export function toActivity(
   };
 }
 
-/**
- * Hydrates timeline rows in batch for `viewer`, filtering `attachments` against live file visibility
- * (`visibleFilesSql` + not trashed) and resolving `pageRefs` against `readablePagesSql` + not trashed
- * with live `{ pageId, slug, title }` — omitting deleted or inaccessible targets completely (zero N+1).
- */
+/** Batch-hydrates timeline rows, omitting deleted or unreadable attachments and `pageRefs`. */
 export async function toActivities(
   db: Db,
   viewer: IssueViewer,
@@ -925,10 +858,6 @@ const eventValues = (at: Date, input: TimelineEvent): TimelineValues => ({
   createdAt: at,
 });
 
-/**
- * Records a domain event of the issue in the transaction that changes it (`issue.created`, `issue.updated`,
- * `issue.commented`): it exists exactly when the change committed. Issues belong to no sector.
- */
 function issueEvent(
   tx: Tx,
   row: IssueRow,
@@ -948,14 +877,12 @@ function issueEvent(
   });
 }
 
-/** The columns an edit changed, by name (`boardPosition`, `pullRequests`), without the edit's own timestamp. */
 function changedFields(before: IssueRow, after: IssueRow): string[] {
   return (Object.keys(after) as (keyof IssueRow)[])
     .filter((k) => k !== "updatedAt" && JSON.stringify(after[k]) !== JSON.stringify(before[k]))
     .sort();
 }
 
-/** An event on the timeline: a translatable key and its variables, with the English text as the fallback. */
 export async function logEvent(deps: AppDeps, input: TimelineEvent, db: Db = deps.db) {
   await db.insert(issueTimeline).values(eventValues(deps.now(), input));
 }
@@ -972,10 +899,7 @@ export class ColumnAgentChangedError extends Error {
   }
 }
 
-/**
- * Locks referenced project rows in ascending `id` order (`FOR SHARE`) before acquiring board, column, parent, or
- * issue locks so all writes obey the canonical `projects -> issue-board -> board-columns -> issues` lock order (S18).
- */
+/** Locks projects in ascending `id` order (`FOR SHARE`). Lock order: `projects -> issue-board -> board-columns -> issues`. */
 export async function lockProjectsShare(
   tx: Tx,
   workspaceId: string,
@@ -1019,22 +943,13 @@ interface NewIssue {
   viewer?: WorkViewer;
 }
 
-/**
- * The board's lock of a workspace: every creation (the number and the position) and every change of where an issue
- * sits (its column or its position) takes it first, before any row lock, so they happen one after another and the
- * lock order is always the same.
- */
+/** Workspace board advisory lock; take before row locks for issue creation and column/position changes. */
 export const lockBoard = (tx: Tx, workspaceId: string) =>
   tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`issue-board:${workspaceId}`}))`);
 
-/** Maximum number of files attached directly to one issue. */
 export const ISSUE_FILES_MAX = 50;
 
-/**
- * Ensures a newly linked file's project/channel scope does not conflict with the target task's scope:
- * global files (`projectId == null && channelId == null`) and files matching the task's own project/channel
- * are allowed; files from another project or channel are rejected so cross-scope files are never linked.
- */
+/** Allows only global files or files matching the issue's project/channel scope. */
 export function assertFileScopeCompatible(
   file: { projectId: string | null; channelId: string | null },
   scope: { projectId: string | null; channelId: string | null },
@@ -1050,7 +965,6 @@ export function assertFileScopeCompatible(
   }
 }
 
-/** What an issue points to by id: each one has to be of the issue's workspace. */
 interface Links {
   columnId?: string;
   columnProjectId?: string | null;
@@ -1064,12 +978,6 @@ interface Links {
   existingFileIds?: ReadonlySet<string>;
 }
 
-/**
- * Checks, in the transaction that writes, that every id the issue points to is of its workspace: the column, the
- * channel, the parent issue, the assignee (a member, or an agent that isn't archived), what it came from and its
- * files (validated for visibility via `fileFor`). One that isn't answers "not found" for its kind, the same as an
- * id that doesn't exist anywhere.
- */
 async function checkLinks(tx: Tx, workspaceId: string, links: Links, actor: ActorRef): Promise<void> {
   const one = async (found: Promise<unknown[]>, what: string) => {
     if ((await found).length === 0) throw notFound(`${what} not found`);
@@ -1160,17 +1068,9 @@ async function checkLinks(tx: Tx, workspaceId: string, links: Links, actor: Acto
   }
 }
 
-/** Where in a column: right under another issue of it (`after`, null = on top) or at a position asked for. */
 type Spot = { after: string | null } | { position: number };
 
-/**
- * Where an issue lands in a column, under the board's lock. Without a spot it goes on top. With `after` it goes
- * right under that issue (validated for visibility to `viewer`); with a position, right before the first other card
- * at or past it. Only the two cards around the spot are read. When the gap between them is used up (the position
- * would equal a neighbor's: the halves ran out of precision), the column is renumbered 0, 1, 2... in its order with
- * the issue in its slot, in one statement. Every creation and move goes through here under the same lock, so
- * positions in a column stay unique.
- */
+/** Places under `lockBoard`, renumbering the column when float midpoint precision runs out. */
 async function placeIn(
   tx: Tx,
   workspaceId: string,
@@ -1243,11 +1143,6 @@ async function placeIn(
   return at;
 }
 
-/**
- * Creates the issue with the workspace's next number, on top of its column. The number and the position are read
- * and written under the board's lock (one transaction), so issues created at the same time get numbers one after
- * another, without a repeat or a hole, and positions that don't repeat; a creation that fails takes no number.
- */
 export async function createIssue(deps: AppDeps, input: NewIssue): Promise<IssueRow> {
   let hintProjectIds: string[] = [];
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -1282,12 +1177,7 @@ export async function createIssue(deps: AppDeps, input: NewIssue): Promise<Issue
   throw conflict("version.stale", "This issue's project changed concurrently; try again");
 }
 
-/**
- * `createIssue` inside the caller's transaction (a process step's or template's). `afterCommit` notifies,
- * publishes, indexes and tells the routines: run it once the transaction committed, never after a rollback.
- * `processRunId` marks an issue a process wrote: when a routine started that run, its `issue.created` fires no
- * routine, so a routine that starts the process again can't feed itself.
- */
+/** Creates inside caller's tx; run `afterCommit` only after commit. `processRunId` prevents routine loops. */
 export async function createIssueTx(
   deps: AppDeps,
   tx: Tx,
@@ -1454,8 +1344,6 @@ export async function createIssueTx(
     if (row.assignee) await notifyAssigned(deps, row, input.author);
     await publishIssue(deps, row.id);
     await reindex(deps, { kind: "issue", id: row.id });
-    // The routines hear of it now; the event bus delivers it to everyone else, and retries this if it fails.
-    // The issue already exists, so a failure here is logged and doesn't fail its creation.
     if (eventId)
       await deliverNow(deps.db, eventId, [issueRoutines(deps)]).catch((err) =>
         log.error("routine.issue_event_failed", { issueId: row.id, err }),
@@ -1473,15 +1361,7 @@ const createdPayload = z.object({
   processRunId: z.string().optional(),
 });
 
-/**
- * Tells the routines subscribed to `issue.created`, from the event the creation committed. Only an issue a
- * person opened fires: one an agent opened doesn't, nor one a process run a routine started (an agent or a process
- * that opens issues from a routine would feed itself forever), as `routineMade` rules for every other event. A
- * process run a person started fires like the person. The issue's id is the routine event's id, so a routine runs once per issue however many times the
- * event is delivered. The issue's channel keeps a private one's text among the people who read it
- * (`fireRoutineEvent`). The facts are what a trigger's filter looks at: who opened it, its labels and its text.
- */
-/** Whether a routine started the process run (its issues fire no routine). */
+/** Fires `issue.created` routines only for human-opened issues (not agents or routine-started processes). */
 async function routineStarted(db: Db, workspaceId: string, processRunId: string): Promise<boolean> {
   const [run] = await db
     .select({ routineId: processRuns.routineId })
@@ -1513,11 +1393,6 @@ export function issueRoutines(deps: AppDeps): Subscriber {
   };
 }
 
-/**
- * Checks or unchecks one acceptance criterion. The issue is read again under its row lock in the transaction that
- * writes the list and the event, so two criteria changed at once both stay (neither writes the list it read
- * before the other one's change).
- */
 export async function setCriterion(
   deps: AppDeps,
   row: IssueRow,
@@ -1560,11 +1435,6 @@ export async function setCriterion(
   return result;
 }
 
-/**
- * Replaces the whole list of criteria: one with an `id` keeps its check mark (and its evidence, unless its text
- * changed: the check was of the old text); one without is born unchecked. Read again under the row lock, as
- * `setCriterion`, so a check made meanwhile isn't lost.
- */
 export async function setCriteria(
   deps: AppDeps,
   row: IssueRow,
@@ -1615,10 +1485,7 @@ export async function setCriteria(
   return result;
 }
 
-/**
- * A comment on the timeline (validating attachments and typed `pageRefs` under the canonical lock order
- * `projects FOR SHARE -> issues FOR NO KEY UPDATE`) and notices to mentioned people and followers.
- */
+/** Lock order: `projects FOR SHARE -> issues FOR NO KEY UPDATE`. */
 export async function addComment(
   deps: AppDeps,
   row: IssueRow,
@@ -1715,22 +1582,16 @@ export async function addComment(
   }
   if (!committed) throw conflict("version.stale", "This issue changed concurrently; try again");
 
-  // The comment is saved: a failed notice is logged, not answered as a failure the client would retry (and
-  // post the comment twice).
+  // Post-commit side effects log errors instead of failing the saved comment.
   await notifyComment(deps, committed.issue, by, input.text).catch((err) =>
     log.error("issue.comment_notify_failed", { issueId: committed.issue.id, err }),
   );
-  // The comment is saved: a failed live update doesn't turn it into an error the person would post again.
   await publishIssue(deps, committed.issue.id).catch((err) =>
     log.error("issue.publish_failed", { issueId: committed.issue.id, err }),
   );
   return toActivity(committed.act, { attachments: dedupedAttachments, pageRefs: committed.pageRefs });
 }
 
-/**
- * Unlinks one attachment from a comment without deleting the underlying Drive file.
- * Author needs `comment`; non-authors need `edit`. Rejects hidden/inaccessible files with 404 to prevent probing.
- */
 export async function removeCommentAttachment(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -1778,7 +1639,6 @@ export async function removeCommentAttachment(
           await assertTaskAccess(txDb, me, current, "edit");
         }
         if (!act.attachments.includes(fileId)) throw notFound("Attachment not found");
-        // Verify the caller can see this attachment so hidden files cannot be probed or unlinked.
         await fileFor(txDb, me.workspaceId, fileId, actor);
 
         const nextAttachments = act.attachments.filter((id) => id !== fileId);
@@ -1815,7 +1675,6 @@ const noticeSource = (row: IssueRow) => ({ issueId: row.id, issueSeq: row.number
 async function notifyAssigned(deps: AppDeps, row: IssueRow, by: ActorRef) {
   const a = row.assignee;
   if (a?.type !== "person" || (by.type === "person" && by.id === a.id)) return;
-  // A notice carries the title: never to someone the issue's channel hides it from.
   if (!(await seesIssue(deps.db, row, { workspaceId: row.workspaceId, userId: a.id }))) return;
   await notify(deps, {
     workspaceId: row.workspaceId,
@@ -1828,10 +1687,6 @@ async function notifyAssigned(deps: AppDeps, row: IssueRow, by: ActorRef) {
   });
 }
 
-/**
- * Who follows the issue: the assignee and whoever opened it (people), minus whoever made the change and anyone
- * the issue's channel hides it from.
- */
 async function watchers(db: Db, row: IssueRow, by: ActorRef): Promise<string[]> {
   const out = new Set<string>();
   for (const a of [row.assignee, row.createdBy]) if (a?.type === "person") out.add(a.id);
@@ -1875,8 +1730,7 @@ export async function notifyComment(deps: AppDeps, row: IssueRow, by: ActorRef, 
           continue;
         }
         notified.add(target.userId);
-        // Neutral preview (`latest: {}`): omits confidential task title and comment text outside the app;
-        // `source.issueId` is revalidated on inbox read and push/email delivery if project access changes later.
+        // Neutral preview (`latest: {}`) prevents leaking restricted titles/comments; revalidated on read/delivery.
         await notify(deps, {
           workspaceId: row.workspaceId,
           userId: target.userId,
@@ -1922,9 +1776,7 @@ export interface IssueChange {
   title?: string;
   description?: string;
   columnId?: string;
-  /** A position asked for in the column (ties go before the card already there). */
   boardPosition?: number;
-  /** Right under this issue of the column (null: on top); the server works out the position. */
   after?: string | null;
   archived?: boolean;
   assignee?: ActorRef | null;
@@ -1932,10 +1784,6 @@ export interface IssueChange {
   delegation?: Record<string, string> | null;
   delegatedSectorId?: string | null;
   sessionCapUsd?: number | null;
-  /**
-   * Field values to set (`null` clears one), already checked (`checkFieldPatch`), with the fields' names for the
-   * timeline. They go over the values as they are under the row's lock, so two edits of different fields both stay.
-   */
   fieldPatch?: { values: Record<string, string | number | boolean | null>; names: Record<string, string> };
   parentId?: string | null;
   priority?: IssueRow["priority"];
@@ -1952,42 +1800,25 @@ export interface IssueChange {
 }
 
 export interface UpdateIssueOptions {
-  /** Revalidated against the locked row and destination project inside the transaction. */
   viewer?: WorkViewer;
-  /** Caller already holds `lockBoard(tx, workspaceId)`. */
   boardLocked?: boolean;
-  /** Caller already holds `lockColumns(tx, workspaceId)`. */
   columnsLocked?: boolean;
-  /** Caller already holds `lockParents(tx, workspaceId)`. */
   parentsLocked?: boolean;
-  /** Pre-collected project IDs to lock `FOR SHARE` first before board/column/issue locks (S18). */
+  /** Pre-collected project IDs to lock `FOR SHARE` before board/column/issue locks. */
   lockProjectIds?: readonly string[];
-  /** Caller already holds `FOR SHARE` on these project IDs in canonical order (bulk updates). */
+  /** Bypasses project lock acquisition; callers must already hold `FOR SHARE` on these project IDs in canonical ascending order. */
   lockedProjectIds?: ReadonlySet<string>;
-  /**
-   * When defined, revalidated against the resolved destination column's `agentId` under `lockColumns` before
-   * writing; throws `ColumnAgentChangedError` on mismatch so `PATCH /issues/:issueId` re-plans cleanly (S19).
-   */
+  /** Revalidated against destination column `agentId` under `lockColumns`; throws `ColumnAgentChangedError` on mismatch. */
   expectedColumnAgentId?: string | null;
-  /** Resolves `status` to a column of the destination board inside the transaction, after the task access check. */
   status?: IssueStage;
-  /** The process run that wrote: its `issue.updated` event names the run, so routines don't fire on it. */
   processRunId?: string;
-  /** Runs in the edit's transaction, on the row as written and as it was: what it throws rolls the edit back. */
   within?: (tx: Tx, next: IssueRow, current: IssueRow) => Promise<void>;
 }
 
 const sameActor = (a: ActorRef | null | undefined, b: ActorRef | null | undefined) =>
   (a ?? null) === (b ?? null) || (!!a && !!b && a.type === b.type && a.id === b.id);
 
-/**
- * Applies `change` inside the caller's transaction (`PATCH /issues/:issueId`, `POST /issues/bulk`, etc.) and
- * returns `{ row, before, afterCommit }`. Run `afterCommit` only after the transaction commits so notifications,
- * realtime events and search reindexing never leak rolled-back writes.
- *
- * Canonical lock order: `projects (asc id FOR SHARE)` -> `issue-board` -> `board-columns` -> `issue-parents`
- * -> row lock (`FOR NO KEY UPDATE` on `issues`) -> `issue_sessions`.
- */
+/** Lock order: `projects (asc id FOR SHARE) -> issue-board -> board-columns -> issue-parents -> issues (FOR NO KEY UPDATE) -> issue_sessions`. */
 export async function updateIssueTx(
   deps: AppDeps,
   tx: Tx,
@@ -2135,8 +1966,7 @@ export async function updateIssueTx(
     archived === undefined ? current.archivedAt : archived ? (current.archivedAt ?? at) : null;
   const targetProject = targetProjectAccess?.project ?? null;
   const targetForbidsAllAgents = targetProject !== null && !projectAllowsAgentDelegation(targetProject);
-  // S19: under `projects FOR SHARE -> lockColumns -> issues FOR NO KEY UPDATE`, verify the resolved column's
-  // auto-delegation agent still matches what the route planned before checking delegate or writing anything.
+  // Verify destination column auto-delegation agent still matches under lock before writing.
   if (opts.expectedColumnAgentId !== undefined) {
     const liveColumnAgentId =
       archivedAt === null &&
@@ -2166,7 +1996,6 @@ export async function updateIssueTx(
     const currentSet = new Set(current.fileIds);
     for (const fileId of toRemove) {
       if (currentSet.has(fileId)) {
-        // Verify caller can see the attachment before unlinking so invisible files cannot be probed or removed.
         await fileFor(txDb, current.workspaceId, fileId, by);
       }
     }
@@ -2219,9 +2048,7 @@ export async function updateIssueTx(
     if (!allowed) throw forbidden("The agent or you aren't in this issue's scope");
   }
 
-  // Enforce D4 on delegate & open sessions (including @mention sessions) when moving to a restricted project.
-  // S16: D4 in work-access.ts grants sector read access strictly via persisted `delegate`, never via legacy
-  // `assignee.type === "agent"`. Only preserve sessions for an authorized persisted `delegate`.
+  // Sector projects grant agent read access strictly via persisted `delegate`, never legacy `assignee.type === "agent"`.
   const targetIsSector =
     targetProject !== null && targetProject.visibility === "sector" && !targetForbidsAllAgents;
   const storedDelegate = current.delegate?.type === "agent" ? current.delegate : null;
@@ -2271,9 +2098,7 @@ export async function updateIssueTx(
       ? await placeIn(tx, current.workspaceId, columnId, current.id, spot, viewer)
       : current.boardPosition;
 
-  // An issue from before the delegate kept its agent in the assignee's place: a new assignee moves that
-  // agent to the delegate instead of dropping it, except in a restricted project where D4 forbids implicit
-  // legacy promotion regardless of whether the project changed (S16).
+  // Promote legacy agent assignee to delegate on reassign, except in restricted projects.
   const targetIsRestricted = targetProject !== null && targetProject.visibility !== "workspace";
   const keeps =
     change.assignee !== undefined &&
@@ -2309,7 +2134,6 @@ export async function updateIssueTx(
       ...(nextFileIds !== undefined ? { fileIds: nextFileIds } : {}),
       ...(values ? { fields: values } : {}),
       ...keeps,
-      // Every write of the delegate (the same agent again too) is a new delegation: the session goes with it.
       ...(change.delegate !== undefined ? { delegationRev: current.delegationRev + 1 } : {}),
       ...clearScopeDelegate,
       projectId: nextProjectId,
@@ -2336,7 +2160,7 @@ export async function updateIssueTx(
       );
   }
 
-  // Immediately purge workspace search chunks inside the transaction when moving into a restricted project.
+  // Purge workspace search chunks in-tx when moving into a restricted project.
   if (projectChanged && targetProjectAccess && targetProjectAccess.project.visibility !== "workspace") {
     await unindexMany(tx, "issue", [current.id]);
   }
@@ -2398,7 +2222,6 @@ export async function updateIssueTx(
         : `set the spending cap per session to US$ ${change.sessionCapUsd}`,
       { value: change.sessionCapUsd ?? "" },
     );
-    // The open session takes the new cap from its next model call on.
     await tx
       .update(issueSessions)
       .set({ capUsd: change.sessionCapUsd })
@@ -2433,8 +2256,6 @@ export async function updateIssueTx(
         : "dismissed the triage suggestion",
     );
   if (events.length > 0) await tx.insert(issueTimeline).values(events);
-  // What the edit changed on the saved row, whether or not it went into the timeline (a reorder in the
-  // column, a pull request linked by an agent).
   const changes = changedFields(current, next);
   if (changes.length > 0)
     await issueEvent(tx, next, by, "issue.updated", {
@@ -2459,16 +2280,11 @@ export async function updateIssueTx(
   return { row: next, before: current, afterCommit };
 }
 
-/**
- * Applies the change, records one event per field that changed and tells whoever follows the issue. Runs
- * `updateIssueTx` in a transaction and executes its post-commit effects only after the commit succeeds.
- */
 export async function updateIssue(
   deps: AppDeps,
   row: IssueRow,
   change: IssueChange,
   by: ActorRef,
-  /** Runs in the edit's transaction, on the row as written and as it was: what it throws rolls the edit back. */
   within?: (tx: Tx, next: IssueRow, current: IssueRow) => Promise<void>,
   opts?: Omit<UpdateIssueOptions, "within">,
 ): Promise<IssueRow> {

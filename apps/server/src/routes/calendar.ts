@@ -1,6 +1,3 @@
-// Calendar: a range (the series expanded, what the agents will do, due dates, outside busy time and proposals),
-// create, edit and delete with a series scope and a record of who changed what, pick or dismiss an agent's
-// proposal, the person's ICS feed, outside calendars (busy only) and Google Calendar.
 import type {
   ActorRef,
   CalendarEventChange,
@@ -85,13 +82,9 @@ const {
 } = schema;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-/** Longest range one request expands. */
 export const MAX_RANGE_DAYS = 400;
 
-/**
- * The time of day and the anchor come from the event: a rule from the client never carries `times` or `start`
- * (see `seriesRule`), so the rule an event returns is the one its occurrences follow.
- */
+/** Strips server-managed `times` and `start` from client recurrence rules. */
 const clientRule = ruleSchema.transform(({ times: _t, start: _s, ...rule }): RecurrenceRule => rule);
 const actor = z.object({ type: z.enum(["person", "agent"]), id: z.string().min(1).max(64) }).strict();
 const eventFields = {
@@ -145,7 +138,6 @@ function checkTimes(start: Date, end: Date) {
     throw new HttpError(400, "calendar.end_before_start", "The event must end after it starts");
 }
 
-/** An all-day event ends on a later local day than it starts (midnight to midnight in its time zone). */
 export function checkAllDay(allDay: boolean, start: Date, end: Date, timezone: string) {
   if (allDay && localDate(end, timezone) <= localDate(start, timezone))
     throw new HttpError(400, "calendar.all_day_span", "An all-day event ends on a later day than it starts");
@@ -155,7 +147,6 @@ function checkSeriesRule(rule: RecurrenceRule | null | undefined, timezone: stri
   if (rule) checkRule({ ...rule, timezone: rule.timezone || timezone });
 }
 
-/** The default time zone: the person's, otherwise the workspace's. */
 const defaultTimezone = (deps: AppDeps, me: WorkspaceMember) =>
   timezoneOf(deps.db, me.workspaceId, me.userId);
 
@@ -184,7 +175,6 @@ async function requireEditorOfParts(
 
 const withoutTimes = ({ times: _t, ...rule }: RecurrenceRule): RecurrenceRule => rule;
 
-/** Is the occurrence in the series (and not taken out of it)? */
 function checkOccurrence(row: EventRow, instanceStart: string | undefined): Date {
   if (!instanceStart) throw new HttpError(400, "calendar.occurrence_required", "Say which occurrence");
   const at = new Date(instanceStart);
@@ -193,12 +183,7 @@ function checkOccurrence(row: EventRow, instanceStart: string | undefined): Date
   return at;
 }
 
-/**
- * Locks every part of the event's family (the root and the rows pointing to it) in id order, before any other
- * lock of the write. Every write to a series takes it first and in that one order, so two writes from different
- * parts never hold one part each and wait for the other, and a split and an edit or delete of the whole family
- * run one after the other.
- */
+/** Locks all parts of a series family in id order before any write to prevent deadlocks. */
 async function lockFamily(tx: Tx, row: EventRow) {
   const root = row.seriesId ?? row.id;
   await tx
@@ -228,7 +213,6 @@ async function lockedEvent(tx: Tx, row: EventRow): Promise<EventRow> {
   return locked;
 }
 
-/** One row a write changed, for the event's history (recorded in the same transaction). */
 interface Change {
   kind: CalendarEventChange["kind"];
   before: EventRow | null;
@@ -256,7 +240,6 @@ async function recordChanges(deps: AppDeps, actor: ActorRef, changes: Change[]) 
   }
 }
 
-/** A write and the history of what it changed, in one transaction: a stop in between leaves neither. */
 function historied<T extends { changes: Change[]; saved?: EventRow[] }>(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -271,10 +254,6 @@ function historied<T extends { changes: Change[]; saved?: EventRow[] }>(
   });
 }
 
-/**
- * Changes an event or the part of its series `scope` names, in one transaction that takes the family's lock
- * first. `visible` is the event as the person sees it, already checked as theirs to edit.
- */
 export async function editEvent(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -297,8 +276,7 @@ export async function editEvent(
     // A screen that saw a single event doesn't move or rewrite the series it became meanwhile.
     if (ifSingle && row.rule)
       throw new HttpError(409, "calendar.became_series", "The event became a series after you opened it");
-    // The right is checked again on the locked row: a participant removed meanwhile no longer edits, and an admin
-    // doesn't reach an event made private to others meanwhile.
+    // Recheck access on the locked row in case permissions changed concurrently.
     if (!canSeeEvent(row, me)) throw notFound("Event not found");
     requireEditor(row, me);
     const timezone = patch.timezone ?? row.timezone;
@@ -326,15 +304,13 @@ export async function editEvent(
       };
     };
     const series = ruleOf(row);
-    // A new start or time zone gives the series its time of day again: a kept local time no longer applies. A new
-    // time zone is the rule's too (the occurrences follow the rule's zone).
+    // Changing start or timezone clears kept local wall times; rule follows the new zone.
     const retimed = patch.start !== undefined || patch.timezone !== undefined;
     const retime = (rule: RecurrenceRule): RecurrenceRule => ({
       ...withoutTimes(rule),
       ...(patch.timezone !== undefined ? { timezone: patch.timezone } : {}),
     });
-    // A rule from the client never carries the local time the server keeps (`clientRule` drops it). While the
-    // start and the time zone stay (the event's and the rule's), a new rule keeps that time: only the server sets it.
+    // Preserve server-kept wall times while start and timezone remain unchanged.
     const keepTimes = (rule: RecurrenceRule | null | undefined, times: string[] | undefined, start: Date) =>
       rule &&
       times?.length &&
@@ -350,8 +326,6 @@ export async function editEvent(
         : series && (patch.timezone !== undefined || (series.times && retimed))
           ? { rule: retime(series) }
           : {};
-    // What is the same across the family follows an edit of "all" or "this and the following" to the other
-    // parts it reaches; the times stay with each part.
     const shared = {
       ...(patch.title !== undefined ? { title: patch.title } : {}),
       ...(patch.participants !== undefined ? { participants: patch.participants } : {}),
@@ -383,14 +357,12 @@ export async function editEvent(
     };
     if (!series) return whole();
     if (scope === "all") {
-      // "All" moved from one occurrence: its new time is that occurrence's, so the whole series moves by the same
-      // difference (without this, the series' start jumped to the occurrence's date and the earlier ones vanished).
+      // Editing "all" from an occurrence shifts the whole series by the occurrence delta.
       if (instanceStart && patch.start) {
         const occ = checkOccurrence(row, instanceStart);
         const moved = new Date(patch.start);
         if (patch.allDay ?? row.allDay) {
-          // Whole days move by local days: a day across a daylight saving change is 23 or 25 hours. The days the
-          // series had are read in its own zone; the new ones in the zone it moves to.
+          // Shift whole-day events by local days to stay DST-safe.
           const tz = patch.timezone ?? row.timezone;
           const days =
             (Date.parse(localDate(moved, tz)) - Date.parse(localDate(occ, row.timezone))) / 86_400_000;
@@ -407,8 +379,6 @@ export async function editEvent(
           patch.end = new Date(start.getTime() + length).toISOString();
         }
       }
-      // "All" is the whole family: the parts "this and the following" made and the occurrences edited on their
-      // own point to the root.
       const others = await shareWith(
         and(
           eq(calendarEntries.workspaceId, row.workspaceId),
@@ -423,8 +393,7 @@ export async function editEvent(
     const occ = checkOccurrence(row, instanceStart);
     const base = { start: occ, end: eventEnd(row, occ) };
     if (scope === "this") {
-      // The occurrence becomes an event of its own and leaves the series. It points to the family's root (not
-      // to the part it left), like the parts: so "all" and "this and the following" reach it too.
+      // Extracted occurrence points to the family root (not the split part) so future family edits reach it.
       const [single] = await tx
         .insert(calendarEntries)
         .values({
@@ -450,8 +419,6 @@ export async function editEvent(
       return { saved: [trimmed, single], reply: single, changes };
     }
 
-    // "This and the following": the old series ends before the occurrence and another starts from it. The
-    // parts already split off after it are in the following too.
     const later = await shareWith(
       and(
         eq(calendarEntries.workspaceId, row.workspaceId),
@@ -473,13 +440,11 @@ export async function editEvent(
       })
       .where(eq(calendarEntries.id, row.id))
       .returning();
-    // A series with a count keeps its total: the continuation gets only the occurrences left after the ones
-    // before the split (the ones taken out count too, as they did in the series). A new rule is the person's.
+    // Split continuation keeps the remaining occurrence count (deleted occurrences count toward total).
     const before = series.count
       ? occurrences(eventRule(row) ?? series, { from: row.start, to: occ, limit: series.count }).length
       : 0;
-    // The continuation starts at the occurrence; when that one fell in a daylight saving gap (its clock time
-    // differs from the series'), the rule keeps the series' local time so the later ones don't move.
+    // Keep series wall time across DST gaps so later occurrences do not drift.
     const times = wallTimes(row);
     const kept = retimed
       ? retime(series)
@@ -515,7 +480,6 @@ export async function editEvent(
   });
 }
 
-/** Deletes an event or the part of its series `scope` names, under the family's lock like `editEvent`. */
 export async function deleteEvent(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -528,15 +492,11 @@ export async function deleteEvent(
   return historied(deps, me, async (tx) => {
     await lockFamily(tx, visible);
     const row = await lockedEvent(tx, visible);
-    // The right is checked again on the locked row: a participant removed meanwhile no longer edits, and an admin
-    // doesn't reach an event made private to others meanwhile.
+    // Recheck access on the locked row in case permissions changed concurrently.
     if (!canSeeEvent(row, me)) throw notFound("Event not found");
     requireEditor(row, me);
     const series = ruleOf(row);
-    // The parts "this and the following" made point to the original in seriesId: the family is the root and
-    // everything pointing to it, from whichever part is asked.
     const root = row.seriesId ?? row.id;
-    // Without a rule it is a single event or an occurrence edited on its own: only it goes.
     if (!series) {
       await tx.delete(calendarEntries).where(eq(calendarEntries.id, row.id));
       return { row, scope: "all", occurrence: null, gone: [], changes: deleted([row]) };
@@ -559,7 +519,6 @@ export async function deleteEvent(
       ne(calendarEntries.id, row.id),
     );
     if (scope === "following") await requireEditorOfParts(tx, later, me);
-    // What stays of the series is "updated" in its history; only the rows that go are "deleted".
     const kept = async (set: Partial<EventRow>): Promise<Change> => {
       const [after] = await tx
         .update(calendarEntries)
@@ -610,8 +569,7 @@ export function registerCalendar(app: Hono<AppEnv>) {
         and(
           eq(calendarProposals.workspaceId, me.workspaceId),
           eq(calendarProposals.status, "pending"),
-          // One made in a conversation shows once its card is there (an older one has neither). The card itself says
-          // so, by its client id: a link to it that failed to save doesn't hide the proposal.
+          // Hide conversation-created proposals until their card exists (matched by client id).
           or(
             isNull(calendarProposals.channelId),
             isNotNull(calendarProposals.messageId),
@@ -619,13 +577,10 @@ export function registerCalendar(app: Hono<AppEnv>) {
           ),
           gte(calendarProposals.end, from),
           lt(calendarProposals.start, to),
-          // A proposal whose times have all passed no longer counts: it doesn't show week after week.
           gte(calendarProposals.end, deps.now()),
         ),
       )
       .then((rows) => {
-        // The span covers every option; each option is read on its own: one of them in the range, and one that
-        // can still be picked (a time that already began can't).
         const now = deps.now().getTime();
         return rows.filter((row) => {
           const options = optionsOf(row);
@@ -722,15 +677,12 @@ export function registerCalendar(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // A proposal: a participant or whoever reads the card's conversation sees it; a participant (or an admin who
-  // reads it) decides.
   app.get(`${WORKSPACE}/calendar/proposals/:proposalId`, async (c) => {
     const me = requireMember(c);
     const row = await proposalFor(c.get("deps"), me, param(c, "proposalId"), "read");
     return c.json(toProposal(row));
   });
 
-  // Picking one of the times: it becomes the event. Two clicks at once, one wins.
   app.post(`${WORKSPACE}/calendar/proposals/:proposalId/confirm`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -774,7 +726,6 @@ export function registerCalendar(app: Hono<AppEnv>) {
         })
         .returning();
       if (!row) throw new Error("event insert returned nothing");
-      // Who changed it: the agent proposed, the person confirmed.
       await recordChanges({ ...deps, db: tx }, { type: "agent", id: claimed.agentId }, [
         { kind: "created", before: null, after: row },
       ]);
@@ -789,7 +740,6 @@ export function registerCalendar(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const proposal = await proposalFor(deps, me, param(c, "proposalId"), "decide");
-    // Only one that still waits: dismissing a confirmed one doesn't undo the event or change its state.
     const [dismissed] = await deps.db
       .update(calendarProposals)
       .set({ status: "dismissed", decidedBy: me.userId })
@@ -799,8 +749,6 @@ export function registerCalendar(app: Hono<AppEnv>) {
     publishProposal(deps, dismissed);
     return c.body(null, 204);
   });
-
-  // ---- the person's ICS feed ----
 
   app.get(`${WORKSPACE}/calendar/feed`, async (c) => {
     const me = requireMember(c);
@@ -819,7 +767,6 @@ export function registerCalendar(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // Public: whoever has the token reads the feed (that is how Apple, Google and Outlook subscribe).
   app.get(`${FEED_PATH}/:token`, async (c) => {
     const token = param(c, "token").replace(/\.ics$/, "");
     const ics = await feedIcs(c.get("deps"), token);
@@ -829,8 +776,6 @@ export function registerCalendar(app: Hono<AppEnv>) {
     c.header("x-robots-tag", "noindex");
     return c.body(ics);
   });
-
-  // ---- outside calendars, busy only ----
 
   app.get(`${WORKSPACE}/calendar/outside-calendars`, async (c) => {
     const me = requireMember(c);
@@ -901,8 +846,6 @@ export function registerCalendar(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // ---- Google Calendar both ways ----
-
   app.get(`${WORKSPACE}/calendar/google`, async (c) => {
     const me = requireMember(c);
     return c.json(await googleStatus(c.get("deps"), me));
@@ -937,7 +880,6 @@ export function registerCalendar(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // Back from the consent screen: a top-level navigation, with the session cookie.
   app.get(GOOGLE_CALLBACK_PATH, async (c) => {
     const deps = c.get("deps");
     const back = await googleCallback(deps, c.get("user")?.id ?? null, {
@@ -951,7 +893,6 @@ export function registerCalendar(app: Hono<AppEnv>) {
     });
   });
 
-  // Google's notice: no body; the channel and its token come in the headers.
   app.post(GOOGLE_HOOK_PATH, async (c) => {
     const ok = await googleHook(c.get("deps"), {
       channelId: c.req.header("x-goog-channel-id") ?? null,
@@ -965,26 +906,18 @@ export function registerCalendar(app: Hono<AppEnv>) {
 const proposalClosed = () =>
   new HttpError(409, "calendar.proposal_closed", "This proposal was already answered");
 
-/** The pending proposals changed: the calendar of whoever takes part asks again. */
 export function publishProposals(deps: AppDeps, workspaceId: string, participants: ActorRef[]) {
   for (const p of participants)
     if (p.type === "person") deps.hub.toUser(workspaceId, p.id, { type: "calendar_proposal.list_updated" });
 }
 
-/**
- * A proposal was decided: its participants hear it, and the card in its conversation asks again (each reader through
- * what they may see).
- */
 function publishProposal(deps: AppDeps, row: ProposalRow) {
   publishProposals(deps, row.workspaceId, row.participants);
   if (row.channelId)
     deps.hub.toChannel(row.channelId, { type: "calendar_proposal.updated", proposalId: row.id });
 }
 
-/**
- * `read`: a participant or whoever reads the card's conversation (an admin, for a proposal without one). `decide`: a
- * participant or such an admin, and only while it waits. Anyone else gets 404.
- */
+/** `read` requires participant or readable card; `decide` also requires pending status (404 otherwise). */
 async function proposalFor(deps: AppDeps, me: WorkspaceMember, id: string, mode: "read" | "decide") {
   const [row] = await deps.db
     .select()

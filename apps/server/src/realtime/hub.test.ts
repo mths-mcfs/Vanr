@@ -1,6 +1,3 @@
-// The hub on real browser sockets: a Bun server upgrades each client with its workspace and user, and the
-// tests read what each client receives.
-
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { EventType } from "@ag-ui/core";
 import { toAgUiEvents, validateAgUiEvent } from "./ag-ui";
@@ -60,7 +57,6 @@ async function connect(workspaceId: string, userId: string): Promise<Client> {
   return { frames, closed, ws, socket };
 }
 
-/** Lets the frames already sent arrive. */
 const settle = () => Bun.sleep(30);
 
 const event = (type: string): RealtimeEvent => ({ type, n: 1 });
@@ -129,7 +125,6 @@ describe("realtime hub", () => {
       { type: "unsubscribed", channelId: "c5" },
       { type: "event", channelId: "c6", seq: 1, event: event("message.posted") },
     ]);
-    // A tab that didn't follow the channel has nothing to drop.
     expect(gabiOtherTab.frames).toEqual([]);
     gabi.frames.length = 0;
     hub.dropUser("w5", "gabi");
@@ -154,7 +149,6 @@ describe("realtime hub", () => {
   });
 
   test("resumable replay preserves exact original audience: requester-only drafts NEVER leak to another member", async () => {
-    // Emit events while both Ana and Bob are disconnected (realistic reconnect window)
     hub.toChannel("c8", { type: "run.text_delta", runId: "r_pub", agentId: "a1", text: "public-1", seq: 0 });
     hub.toUser(
       "w8",
@@ -172,15 +166,11 @@ describe("realtime hub", () => {
     hub.toChannel("c8", { type: "person.typing", userId: "bob", ttlMs: 6000 }, { exceptUserId: "bob" });
     hub.toChannel("c8", { type: "run.text_delta", runId: "r_pub", agentId: "a1", text: "public-2", seq: 1 });
 
-    // Both reconnect
     const ana = await connect("w8", "ana");
     const bob = await connect("w8", "bob");
 
-    // Bob replays from seq 0: MUST see public-1 and public-2, MUST NOT see Ana's draft or his own typing!
     const bobRes = hub.subscribeWithReplay(bob.socket, "c8", 0);
-    // Ana replays from seq 0: MUST see public-1, her own secret-draft, Bob's typing, and public-2!
     const anaRes = hub.subscribeWithReplay(ana.socket, "c8", 0);
-    // Live event arrives immediately after subscribeWithReplay: MUST appear AFTER all replayed frames!
     hub.toChannel("c8", {
       type: "run.text_delta",
       runId: "r_pub",
@@ -219,7 +209,6 @@ describe("realtime hub", () => {
       [5, "channel", false, "run.text_delta"],
     ]);
 
-    // AG-UI replay also enforces strict audience isolation and schema validity
     const bobAgUi = hub.replayAgUi("c8", { workspaceId: "w8", userId: "bob" }, 0);
     const anaAgUi = hub.replayAgUi("c8", { workspaceId: "w8", userId: "ana" }, 0);
     expect(JSON.stringify(bobAgUi.events)).not.toContain("secret-draft");
@@ -235,7 +224,6 @@ describe("realtime hub", () => {
   test("buffer eviction, cursor-ahead, and epoch mismatch trigger explicit resync signals without gapped replay", async () => {
     const smallHub = new Hub({ bufferSize: 3, streamEpoch: "gen_test_1" });
     const ana = await connect("w9", "ana");
-    // Swap registration onto smallHub for this unit test
     hub.remove(ana.socket);
     smallHub.add(ana.socket);
 
@@ -248,19 +236,15 @@ describe("realtime hub", () => {
         seq: i - 1,
       });
     }
-    // Buffer holds seq 4, 5, 6. Asking afterSeq=1 is evicted!
     const evicted = smallHub.subscribeWithReplay(ana.socket, "c9", 1, "gen_test_1");
     expect(evicted).toEqual({ epoch: "gen_test_1", seq: 6, replayed: 0, resync: true, reason: "evicted" });
 
-    // Asking afterSeq=3 with matching epoch is right before oldestSeq=4 -> all missed events (4, 5, 6) replay!
     const exact = smallHub.subscribeWithReplay(ana.socket, "c9", 3, "gen_test_1");
     expect(exact).toEqual({ epoch: "gen_test_1", seq: 6, replayed: 3, resync: false });
 
-    // Asking afterSeq=99 (ahead of server) signals cursor_ahead resync
     const ahead = smallHub.subscribeWithReplay(ana.socket, "c9", 99, "gen_test_1");
     expect(ahead).toEqual({ epoch: "gen_test_1", seq: 6, replayed: 0, resync: true, reason: "cursor_ahead" });
 
-    // Asking afterSeq=4 with a STALE epoch (server restarted and emitted >= 4 events) MUST trigger epoch_mismatch!
     const staleEpoch = smallHub.subscribeWithReplay(ana.socket, "c9", 4, "gen_previous_server");
     expect(staleEpoch).toEqual({
       epoch: "gen_test_1",
@@ -270,7 +254,6 @@ describe("realtime hub", () => {
       reason: "epoch_mismatch",
     });
 
-    // replayAgUi enforces the exact same epoch check
     expect(smallHub.replayAgUi("c9", { workspaceId: "w9", userId: "ana" }, 4, "gen_previous_server")).toEqual(
       {
         epoch: "gen_test_1",
@@ -317,8 +300,6 @@ describe("realtime hub", () => {
     const adapted = events.flatMap((e, i) =>
       toAgUiEvents(e, { channelId: "c1", seq: i + 1, timestamp: 1700000000000 }),
     );
-    // Uses CUSTOM for instantaneous thinking (no unclosed STEP_STARTED) and TEXT_MESSAGE_CHUNK for deltas
-    // (valid AG-UI 1.0.5 lifecycle without requiring an open TEXT_MESSAGE_START).
     expect(adapted.map((a) => a.type)).toEqual([
       EventType.RUN_STARTED,
       EventType.CUSTOM,
@@ -341,7 +322,6 @@ describe("realtime hub", () => {
       expect(check.success).toBe(true);
     }
 
-    // Failed and expired delegations emit schema-valid SUBAGENT_ERROR (not SUBAGENT_FINISHED success)
     const failedDel = toAgUiEvents(
       {
         type: "delegation.completed",
@@ -401,8 +381,6 @@ describe("realtime hub", () => {
       return true;
     };
 
-    // 1. Injected wall clock that steps backward 100ms after disconnect (with a 25ms replay window):
-    //    without monotonic elapsed tracking, the timer fires, sees currentNow <= armedAt, and disarms forever.
     let offsetMs = 0;
     const injectedHub = new Hub({
       streamEpoch: "gen_back_injected",
@@ -425,7 +403,6 @@ describe("realtime hub", () => {
     expect(await waitUntil(() => injectedLedgers.size === 0, 350)).toBe(true);
     expect(injectedLedgers.size).toBe(0);
 
-    // 2. Production default clock (`opts.now` omitted) must stay monotonic even if Date.now() steps backward.
     const origDateNow = Date.now;
     let dateOffset = 0;
     const defaultHub = new Hub({

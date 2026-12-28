@@ -1,8 +1,4 @@
-// Wiki markdown on the server: md ↔ editor document (Milkdown, same schema as the browser) ↔
-// Yjs. Milkdown only creates the converter by mounting a view, which reads `document`: the instance is born once
-// with a happy-dom DOM put on `globalThis` only during create() and removed right after.
-// Call `wikiMarkdown()` at boot, before accepting connections, so no other code runs
-// while `window` exists.
+// Milkdown/ProseMirror/Yjs bridge; call `wikiMarkdown()` at boot so happy-dom globals stay scoped to initialization.
 
 import { Editor, parserCtx, rootCtx, schemaCtx, serializerCtx } from "@milkdown/kit/core";
 import type { Node as PMNode, Schema } from "@milkdown/kit/prose/model";
@@ -18,17 +14,13 @@ import { unified } from "unified";
 import { prosemirrorToYXmlFragment, updateYFragment, yXmlFragmentToProseMirrorRootNode } from "y-prosemirror";
 import * as Y from "yjs";
 
-/** Name of the fragment in the Y.Doc: the @milkdown/plugin-collab default. */
 export const YFRAGMENT = "prosemirror";
-/** Server-owned metadata map in the Y.Doc carrying the persisted editor schema version. */
 export const YMETA = "wiki_meta";
 
-/** Records the persisted editor schema version inside `doc` without requiring a DB migration. */
 export function stampSchemaVersion(doc: Y.Doc, version = WIKI_EDITOR_SCHEMA_VERSION): void {
   doc.getMap(YMETA).set("schemaVersion", version);
 }
 
-/** Reads `wiki_meta.schemaVersion` without creating `wiki_meta` on legacy v1 documents. */
 export function readSchemaVersion(doc: Y.Doc): number {
   const raw = doc.share.get(YMETA);
   if (!raw) return 1;
@@ -43,18 +35,9 @@ export interface WikiMarkdown {
   schema: Schema;
   parse(md: string): PMNode;
   serialize(doc: PMNode): string;
-  /**
-   * Serializes keeping the original text of the blocks that did not change relative to `base` (the body
-   * the document came from): editing one paragraph does not rewrite the whole page.
-   */
   serializePreserving(doc: PMNode, base: string): string;
-  /** Editor document → new Yjs state (to seed the live session). */
   toYDoc(md: string): Y.Doc;
   fromYDoc(doc: Y.Doc): PMNode;
-  /**
-   * Brings the fragment to the markdown's content with the smallest swap (equal prefix and suffix stay):
-   * whoever is editing another block does not lose the cursor.
-   */
   replaceYContent(doc: Y.Doc, md: string, origin?: unknown): void;
 }
 
@@ -116,7 +99,6 @@ type AstBlock = {
 };
 const blockParser = unified().use(remarkParse).use(remarkGfm);
 
-/** Top-level blocks with their position in the text. */
 function topBlocks(md: string): Block[] {
   const tree = blockParser.parse(md) as { children: AstBlock[] };
   const grouped = groupToggleItems(tree.children, {
@@ -152,7 +134,6 @@ export function wikiMarkdown(): Promise<WikiMarkdown> {
     const canon = (text: string): string => ser(toDoc(text)).trim();
 
     // Canonical forms of the blocks of each base, cached: autosave serializes the same base
-    // many times and each form costs one parse + serialize of the block.
     const baseCache = new Map<string, { origs: Block[]; keys: string[] }>();
     const baseInfo = (base: string) => {
       const hit = baseCache.get(base);
@@ -175,7 +156,6 @@ export function wikiMarkdown(): Promise<WikiMarkdown> {
       const { origs, keys } = baseInfo(base);
       if (!outs.length || !origs.length) return full;
       // Queue of original indexes per canonical form; matches in ascending order. The output block already
-      // is the serializer's form: its key is the text itself (the guard at the end covers the rest).
       const pool = new Map<string, number[]>();
       keys.forEach((key, i) => {
         const list = pool.get(key) ?? [];
@@ -230,8 +210,7 @@ export function wikiMarkdown(): Promise<WikiMarkdown> {
       replaceYContent(ydoc, md, origin) {
         const fragment = ydoc.getXmlFragment(YFRAGMENT);
         const node = toDoc(md);
-        // updateYFragment is the minimal diff that ySyncPlugin itself uses (exported, marked
-        // unstable in y-prosemirror 1.3.7).
+        // updateYFragment is unstable in y-prosemirror 1.3.7.
         ydoc.transact(() => {
           updateYFragment(ydoc, fragment, node, { mapping: new Map(), isOMark: new Map() });
         }, origin);

@@ -1,10 +1,4 @@
-// Control over the agents' actions: the API's shapes, who decides and undo.
-//
-// Approval: the agent's owner decides; if they left the workspace, whoever has `manage_agents`. The Principal Agent's
-// approvals are the requester's alone (`approvals.requester_user_id`): it acts for whoever asked it, never its owner.
-// Proposal: the agent's instructions -> the owner or `manage_agents`; workspace context -> `configure`.
-// Action: undone by whoever asked the agent, the owner or `manage_agents`, until `revertibleUntil`; an accepted
-// proposal only by who could accept it.
+// Agent action control: Principal Agent approvals belong solely to the requester; other approvals belong to owner (or manage_agents after owner leaves).
 import {
   type AgentActionKind,
   type AgentQuestion,
@@ -66,12 +60,9 @@ export type ProposalRow = typeof proposals.$inferSelect;
 export type QuestionRow = typeof questions.$inferSelect;
 export type ActionRow = typeof reversibleActions.$inferSelect;
 
-/** Deadline of an unanswered approval or question (the UI's 24 h bar). */
 export const DECISION_TTL_MS = 24 * 60 * 60_000;
-/** How long an agent's action can be undone. */
 export const UNDO_WINDOW_MS = 24 * 60 * 60_000;
 
-// The stored trail codes, gate reasons and flags are read back against the contract's closed lists.
 const APPROVAL_TRAIL_CODES: ReadonlySet<string> = new Set<NonNullable<ApprovalTrailEntry["code"]>>([
   "approved",
   "canceled",
@@ -109,8 +100,6 @@ const isFlag = (f: { flag: string; source: string }): f is RiskReason =>
 
 type StoredTrail = { at: string; text: string; code?: string; params?: Record<string, string> };
 
-// ---- approvals ----
-
 export function trailEntry(
   at: Date,
   code: NonNullable<ApprovalTrailEntry["code"]>,
@@ -120,14 +109,12 @@ export function trailEntry(
   return { at: at.toISOString(), text, code, params };
 }
 
-/** Who answers for an agent's approvals: its owner, whether they are still a member, and whether it is the Principal. */
 export interface ApprovalDecider {
   ownerUserId: string;
   ownerIsMember: boolean;
   isPrimary: boolean;
 }
 
-/** The agents' owners and whether they are still members, to compute `decidable` at once. */
 export async function ownersOf(db: Db, workspaceId: string, agentIds: string[]) {
   const out = new Map<string, ApprovalDecider>();
   if (agentIds.length === 0) return out;
@@ -146,12 +133,7 @@ export async function ownersOf(db: Db, workspaceId: string, agentIds: string[]) 
   return out;
 }
 
-/**
- * Whether `me` decides the approval. The Principal Agent acts for whoever asked it, so only that person decides its
- * approvals: never its owner, never an admin standing in (an approval nobody asked for waits for no one and expires).
- * `me` is a member as of the caller's read, so the requester's membership and role are read again at every decision.
- * Any other agent's approval: its owner, or whoever has `manage_agents` once the owner left.
- */
+/** Principal Agent approvals are decided strictly by `requesterUserId`; other agents by owner, or `manage_agents` if owner left. */
 export function canDecideFor(
   me: Pick<WorkspaceMember, "userId" | "role">,
   owner: ApprovalDecider | undefined,
@@ -163,7 +145,6 @@ export function canDecideFor(
   return !owner.ownerIsMember && can(me.role, "manage_agents");
 }
 
-/** The person the approval waits on, as the card names them: the requester for the Principal Agent, else the owner. */
 export const deciderOf = (owner: ApprovalDecider | undefined, approval: { requesterUserId: string | null }) =>
   (owner?.isPrimary ? approval.requesterUserId : owner?.ownerUserId) ?? "";
 
@@ -225,11 +206,6 @@ export async function approvalsView(db: Db, me: WorkspaceMember, rows: ApprovalR
   });
 }
 
-/**
- * approval.requested / approval.resolved: in the channel (the card in the conversation) and in the user scope of
- * whoever may decide. The channel's event goes with `decidable: false`; the decider's client gets its own version
- * through the user scope. Admins get it too when the owner left.
- */
 export async function publishApproval(
   deps: AppDeps,
   row: ApprovalRow,
@@ -241,7 +217,6 @@ export async function publishApproval(
   if (row.channelId) hub.toChannel(row.channelId, { type, approval: toApproval(row, ownerUserId, false) });
   const deciders = new Set<string>();
   if (owner?.isPrimary) {
-    // The Principal Agent's approval goes to whoever asked, while they are still a member.
     const [requester] = row.requesterUserId
       ? await db
           .select({ userId: members.userId })
@@ -260,7 +235,6 @@ export async function publishApproval(
   for (const userId of deciders) {
     hub.toUser(row.workspaceId, userId, { type, approval: toApproval(row, ownerUserId, true) });
   }
-  // A "waiting for you" notice for whoever decides; it goes away when the approval leaves pending.
   const groupKey = `approval:${row.id}`;
   if (row.status !== "pending") {
     await closeNotifications(deps, row.workspaceId, groupKey);
@@ -296,8 +270,6 @@ export async function approvalInWorkspace(db: Db, workspaceId: string, id: strin
   return row;
 }
 
-// ---- proposals ----
-
 export function proposalTrail(
   at: Date,
   code: NonNullable<ProposalTrailEntry["code"]>,
@@ -307,14 +279,9 @@ export function proposalTrail(
   return { at: at.toISOString(), text, code, params };
 }
 
-/** Inside its window (undone or not: the same window redoes it). */
 const inWindow = (action: ActionRow | undefined, at: Date): boolean =>
   !!action?.revertibleUntil && action.revertibleUntil.getTime() > at.getTime();
 
-/**
- * Who decides a proposal's target. The same right accepts it and undoes or redoes what accepting did: owning the
- * agent that proposed doesn't reach the workspace's context or memory.
- */
 function decidesTarget(
   me: Pick<WorkspaceMember, "userId" | "role">,
   kind: ProposalRow["targetKind"],
@@ -325,7 +292,6 @@ function decidesTarget(
   return can(me.role, "manage_agents") || targetOwnerUserId === me.userId;
 }
 
-/** The undo action of each accepted proposal (`proposal_applied`, target = the proposal). */
 async function proposalActions(db: Db, ids: string[]): Promise<Map<string, ActionRow>> {
   const out = new Map<string, ActionRow>();
   if (ids.length === 0) return out;
@@ -421,10 +387,6 @@ export async function proposalsView(
   });
 }
 
-/**
- * proposal.created / proposal.decided: in the proposal's channel (the card) and to whoever decides, each with
- * their own version (`decidable`). Accepting, rejecting, undoing and redoing send `proposal.decided`.
- */
 export async function publishProposal(
   deps: AppDeps,
   row: ProposalRow,
@@ -454,7 +416,6 @@ export async function publishProposal(
   }
   for (const userId of deciders) {
     const member = admins.find((m) => m.userId === userId);
-    // An owner who left the workspace gets nothing.
     if (!member) continue;
     const [view] = await proposalsView(
       db,
@@ -466,21 +427,13 @@ export async function publishProposal(
   }
 }
 
-// ---- questions ----
-
-/** Who a question or a task card waits on. `askedOwner`: no person was behind the run (rule A3). */
 export interface Asked {
   agentId: string;
   askedOwner: boolean;
   askedUserId: string | null;
 }
 
-/**
- * Rule A3 in one place, for every way an answer comes in (the card, the route, a reply in the conversation, a
- * task's card): who may answer now. A question asked of a person is theirs; one asked of the agent's owner goes to
- * whoever owns the agent at the moment of the answer. Read `FOR SHARE`: in a transaction, a change of owner waits
- * for the answer or is seen by it. null = anyone who reads the channel.
- */
+/** Resolves who may answer under `FOR SHARE` so ownership changes serialize with answers; null allows any channel reader. */
 export async function answererNow(db: Db | Tx, asked: Asked): Promise<string | null> {
   if (!asked.askedOwner) return asked.askedUserId;
   const [agent] = await db
@@ -512,13 +465,7 @@ export function toQuestion(row: QuestionRow): AgentQuestion {
   };
 }
 
-/**
- * Archives the agent, the one way to do it. One transaction, with the agent's row locked FOR UPDATE, sets
- * `archivedAt` and closes what its runs wait on: pending approvals become `canceled` and open questions `expired`.
- * A decision that locked the row first (`lockActiveAgent`) lands before the archive; one that comes after finds the
- * approval closed. Then the agent's live runs stop, and their tools refuse anyway (`runTool`). Archiving again
- * closes whatever is still open.
- */
+/** Archives under `FOR UPDATE`, canceling pending approvals and expiring open questions; serializes with `lockActiveAgent`. */
 export async function archiveAgent(deps: AppDeps, workspaceId: string, agentId: string, actorUserId: string) {
   const at = deps.now();
   const closed = await deps.db.transaction(async (tx) => {
@@ -530,8 +477,6 @@ export async function archiveAgent(deps: AppDeps, workspaceId: string, agentId: 
       .where(and(eq(agents.id, agentId), eq(agents.workspaceId, workspaceId)))
       .for("update");
     if (!row) throw notFound("Agent not found");
-    // The Principal Agent stays: every workspace has exactly one active agent and it is that one. A stale flag on an
-    // already archived agent still comes off (again on a repeated archive).
     if (!row.archivedAt && row.isPrimary)
       throw conflict("agent.principal", "The Principal Agent can't be archived");
     if (!row.archivedAt) await tx.update(agents).set({ archivedAt: at }).where(eq(agents.id, agentId));
@@ -551,7 +496,6 @@ export async function archiveAgent(deps: AppDeps, workspaceId: string, agentId: 
       .set({ status: "expired" })
       .where(and(eq(questions.agentId, agentId), eq(questions.status, "open")))
       .returning();
-    // Its reminders don't go out as it any more (the sweep skips one scheduled while this commits).
     await tx
       .update(reminders)
       .set({ status: "canceled" })
@@ -560,25 +504,21 @@ export async function archiveAgent(deps: AppDeps, workspaceId: string, agentId: 
   });
   for (const run of deps.runtime.activeRuns({ workspaceId }))
     if (run.agentId === agentId) deps.runtime.cancel(run.runId, actorUserId);
-  // Its assignments' jobs on the runner stop too. The cancel waits for a job start in progress on the same
-  // assignment (`withAssignmentJobs`), and a start after it reads the archive: no job runs past the archive.
+  // Waits on `withAssignmentJobs` so no assignment job starts after archive.
   const owned = await deps.db
     .select()
     .from(schema.assignments)
     .where(and(eq(schema.assignments.agentId, agentId), eq(schema.assignments.workspaceId, workspaceId)));
-  // One assignment's failure doesn't hold the others or the notices; archiving again retries what's left.
   for (const row of owned)
     await cancelJobs(deps, row).catch((err) =>
       log.error("agent.archive_cancel_jobs_failed", { agentId, assignmentId: row.id, err }),
     );
-  // The closures are committed: each notice goes out on its own, and one that fails doesn't hold the rest.
   const publish = (what: Promise<unknown>) =>
     what.catch((err) => log.error("agent.archive_publish_failed", { agentId, err }));
   for (const row of closed.canceled) await publish(publishApproval(deps, row, "approval.resolved"));
   for (const row of closed.expired) await publish(publishQuestion(deps, row, "question.closed"));
 }
 
-/** Rewrites the card's `meta.question` and tells the channel (the question changed state). */
 export async function publishQuestion(
   deps: AppDeps,
   row: QuestionRow,
@@ -586,7 +526,7 @@ export async function publishQuestion(
 ) {
   const question = toQuestion(row);
   if (row.messageId) {
-    // Only the `question` key: a copy of the whole meta read before an undo would drop its `retracted`.
+    // Update only `question` so a stale meta copy cannot drop `retracted`.
     await deps.db
       .update(messages)
       .set({
@@ -618,25 +558,14 @@ export async function publishQuestion(
   });
 }
 
-// ---- actions and undo ----
-
-// The send queue (outbox.ts) publishes too: the function lives in messages.ts.
 export { publishActions } from "./messages";
 
 const actionError = (status: 403 | 409, code: string, message: string) =>
   new HttpError(status, code, message);
 
-/**
- * Work that waits for the undo's commit (telling the open editors, the conversation). It gets the server's deps:
- * the transaction the undoer ran in is over by then.
- */
 export type AfterCommit = (deps: AppDeps) => void | Promise<void>;
 
-/**
- * What undoing and redoing one kind of action does. It runs inside the undo's transaction: `deps.db` is that
- * transaction, the undoer locks the content's row before it compares, and whatever must wait for the commit
- * comes back as an `AfterCommit`.
- */
+/** Runs inside `applyUndo`'s transaction; locks content row before comparing and returns post-commit work. */
 export type Undoer = {
   // biome-ignore lint/suspicious/noConfusingVoidType: an undoer with nothing to run after the commit returns nothing
   undo(deps: AppDeps, row: ActionRow, actorUserId: string): Promise<void | AfterCommit>;
@@ -644,7 +573,6 @@ export type Undoer = {
   redo(deps: AppDeps, row: ActionRow, actorUserId: string): Promise<void | AfterCommit>;
 };
 
-/** The agent's posted message, locked until the undo commits. */
 async function lockedMessage(deps: AppDeps, row: ActionRow) {
   const [msg] = await deps.db
     .select()
@@ -655,10 +583,7 @@ async function lockedMessage(deps: AppDeps, row: ActionRow) {
   return msg;
 }
 
-/**
- * Cancels a send still in its window, with the queued row locked first: an undo that got there before the deadline
- * wins, and the send's claim (a conditional update) waits for this transaction and then finds it canceled.
- */
+/** Locks the queued row first so an undo before deadline beats the conditional send claim. */
 async function cancelInWindow(deps: AppDeps, row: ActionRow, actorUserId: string) {
   await deps.db
     .select({ id: outbox.id })
@@ -668,11 +593,9 @@ async function cancelInWindow(deps: AppDeps, row: ActionRow, actorUserId: string
   await cancelQueued(deps, row.workspaceId, row.target.id, actorUserId);
 }
 
-/** What each kind of action does on undo and redo (the content ones live in content-undo.ts). */
 const UNDOERS: Partial<Record<AgentActionKind, Undoer>> = {
   ...CONTENT_UNDOERS,
   ...BASE_UNDOERS,
-  // An email can only be undone while it waits in the queue (until `sendAt`); once out there is no way back.
   mail_sent: {
     async undo(deps, row, actorUserId) {
       await cancelInWindow(deps, row, actorUserId);
@@ -720,8 +643,6 @@ const UNDOERS: Partial<Record<AgentActionKind, Undoer>> = {
       if (done.length === 0) throw actionError(409, "action.changed_since", "The reminder can't come back");
     },
   },
-  // An accepted proposal: the text from before comes back, only if nobody touched it after (the current one is
-  // still the accepted one).
   proposal_applied: {
     async undo(deps, row, actorUserId) {
       await swapProposal(deps, row, "undo", actorUserId);
@@ -730,14 +651,12 @@ const UNDOERS: Partial<Record<AgentActionKind, Undoer>> = {
       await swapProposal(deps, row, "redo", actorUserId);
     },
   },
-  // Within the undo window (outbox.ts) the post hasn't gone out yet: undo cancels and nothing shows. Once out,
-  // undo retracts the message.
   message_posted: {
     async undo(deps, row, actorUserId) {
       if (row.target.type === "outbox") return cancelInWindow(deps, row, actorUserId);
       const msg = await lockedMessage(deps, row);
       const meta = { ...msg.meta, retracted: { actorUserId: actorUserId, at: deps.now().toISOString() } };
-      // Retracting and leaving the search in the same commit: there is no moment with the retracted text findable.
+      // Unindex in the same commit as retracting so retracted text is never searchable.
       await deps.db.update(messages).set({ meta }).where(eq(messages.id, msg.id));
       await unindex(deps.db, deps, { kind: "message", id: msg.id });
       const notices = await forgetMessageText(deps.db, msg);
@@ -757,7 +676,6 @@ const UNDOERS: Partial<Record<AgentActionKind, Undoer>> = {
   },
 };
 
-/** Undo of `memory_recorded`: archives (or brings back) the item, as a new version by whoever undid it. */
 async function flipMemory(
   deps: AppDeps,
   row: ActionRow,
@@ -775,23 +693,17 @@ async function flipMemory(
         author: { type: "person", id: actorUserId },
         reason: archived ? "undo" : "redo",
         expectArchived: !archived,
-        // Whoever may undo through the receipt (admin, owner) doesn't rule over a person's store.
         store: { scope: "agent", workspaceId: row.workspaceId, agentId: row.agentId },
       },
     );
     return (after) => publishMemory(after, mem);
   } catch (err) {
-    // An archived agent's store refuses the undo as it refuses every write (`lockActiveAgent`).
     if (err instanceof HttpError && err.code !== "agent.archived")
       throw actionError(409, "action.changed_since", "The memory changed since");
     throw err;
   }
 }
 
-/**
- * Applies a proposal's accepted text, only if the current one is `from` (another person may have changed it in
- * the middle). Instructions and the workspace memory record a version. Returns false when the text changed.
- */
 export async function applyProposalText(
   deps: AppDeps,
   row: ProposalRow,
@@ -817,7 +729,6 @@ export async function applyProposalText(
     const current = await itemAtPath(db, store, path);
     try {
       if (from === "") {
-        // A new file: accepting and redoing create it (or bring the archived one back); it can't exist.
         if (current) return false;
         const old =
           source === "redo"
@@ -913,7 +824,6 @@ export async function applyProposalText(
   return done !== null;
 }
 
-/** Canceled within the window doesn't come back through the queue: the agent asks again (and passes the gate again). */
 const notSent = () => actionError(409, "action.changed_since", "It was not sent; ask the agent again");
 
 async function swapProposal(
@@ -955,7 +865,6 @@ export async function actionInWorkspace(db: Db, workspaceId: string, id: string)
   return row;
 }
 
-/** Whether the person decides the proposal's target (whatever its status). */
 export async function decidesProposal(
   db: Db,
   me: WorkspaceMember,
@@ -976,7 +885,6 @@ export async function canUndo(db: Db, me: WorkspaceMember, row: ActionRow): Prom
       .select({ targetKind: proposals.targetKind, recipientAgentId: proposals.recipientAgentId })
       .from(proposals)
       .where(and(eq(proposals.id, row.target.id), eq(proposals.workspaceId, row.workspaceId)));
-    // Gone: the undoer answers that (action.gone).
     if (!proposal) return true;
     return decidesProposal(db, me, proposal);
   }
@@ -988,14 +896,7 @@ export async function canUndo(db: Db, me: WorkspaceMember, row: ActionRow): Prom
   return agent?.ownerUserId === me.userId;
 }
 
-/**
- * The person still sees what the action touched: the conversation its receipt is in and the target itself (the
- * channel of a message, a queued post, a reminder or a file, a routine, a calendar event, an issue by its channel (`seesIssue`), and a
- * wiki page by its own access). Bases are seen by the whole workspace. Checked under the action's lock, so access lost since the
- * action counts; without it the action answers as one that doesn't exist, as "undo all" does. Write rights stay
- * with each undoer (a file someone can't see, a locked page), and the wiki undoers check the read again on
- * the page's locked row.
- */
+/** Checks live visibility under the action lock before undo/redo; invisible targets return 404. */
 async function assertSees(deps: AppDeps, me: WorkspaceMember, row: ActionRow): Promise<void> {
   const { db } = deps;
   const reads = (channelId: string) =>
@@ -1049,7 +950,6 @@ async function assertSees(deps: AppDeps, me: WorkspaceMember, row: ActionRow): P
       .where(and(eq(calendarEntries.id, id), eq(calendarEntries.workspaceId, row.workspaceId)));
     if (event && !canSeeEvent(event, me)) throw hidden();
   } else if (type === "wiki") {
-    // A page an undo deleted is gone: its redo checks the access it will come back with.
     const [page] = await db
       .select({ workspaceId: knowledgePages.workspaceId, access: knowledgePages.access })
       .from(knowledgePages)
@@ -1059,14 +959,7 @@ async function assertSees(deps: AppDeps, me: WorkspaceMember, row: ActionRow): P
   }
 }
 
-/**
- * Undoes or redoes an action. Throws an HttpError with the `action.*` code the frontend translates.
- *
- * Checking, changing the content and marking the action are one transaction with the action's row locked
- * (FOR UPDATE): two undos of the same action at once apply once (the second one waits and finds it undone).
- * The undoer locks the content's row in the same transaction before it compares, so a person's edit at the
- * same time either lands first and the undo declines, or waits for the undo and lands after it.
- */
+/** Undoes/redoes in one tx locking the action row (`FOR UPDATE`) and target content row so concurrent undos/edits serialize. */
 export async function applyUndo(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -1085,7 +978,6 @@ export async function applyUndo(
     if (!locked) throw notFound("Action not found");
     const scoped = { ...deps, db: tx };
     await assertSees(scoped, me, locked);
-    // Read once the lock is held: an undo that waited past the deadline is too late.
     const now = deps.now();
     if (!locked.revertibleUntil || locked.revertibleUntil.getTime() <= now.getTime()) {
       throw actionError(409, "action.expired", "Too late to undo");
@@ -1097,7 +989,6 @@ export async function applyUndo(
       after = await undoer.undo(scoped, locked, me.userId);
     } else {
       if (!locked.revertedAt) throw conflict("action.not_undone", "Not undone");
-      // Redoing is the agent's action again, in its name: an archived agent's is refused under its row lock.
       await lockActiveAgent(tx, locked.agentId);
       after = await undoer.redo(scoped, locked, me.userId);
     }
@@ -1113,11 +1004,9 @@ export async function applyUndo(
     if (!next) throw notFound("Action not found");
     return { next, after };
   });
-  // The undo is committed: a failed side event is logged, never answered as a failed undo (a retry would only find
-  // it already undone).
+  // Side events fail softly after commit so retries cannot see a fake failure on an already-undone action.
   try {
     if (after) await after(deps);
-    // The proposal's card shows it undone: the state comes from the action, saved only now.
     if (next.kind === "proposal_applied") {
       const [p] = await deps.db.select().from(proposals).where(eq(proposals.id, next.target.id));
       if (p) await publishProposal(deps, p, "proposal.decided");
@@ -1130,9 +1019,6 @@ export async function applyUndo(
 
 const isKind = (kind: string): kind is AgentActionKind => Object.hasOwn(UNDOERS, kind);
 
-// ---- what waits for the person ----
-
-/** Pending approvals the person decides (the sidebar badge and the overview). */
 export async function approvalsWaitingFor(
   db: Db,
   me: WorkspaceMember,
@@ -1157,7 +1043,6 @@ export async function approvalsWaitingFor(
   return rows.filter((r) => canDecideFor(me, owners.get(r.agentId), r));
 }
 
-/** What waits for this person on the agent's profile: approvals, questions and proposals waiting for this person. */
 export async function waitingForMe(db: Db, me: WorkspaceMember, agentId: string, at: Date) {
   const out: {
     kind: "approval" | "question" | "proposal" | "memory_review";
@@ -1193,19 +1078,13 @@ export async function waitingForMe(db: Db, me: WorkspaceMember, agentId: string,
   for (const p of await proposalsView(db, me, props, at)) {
     if (p.decidable) out.push({ kind: "proposal", id: p.id, title: p.title, at: p.createdAt });
   }
-  // Memory written by a run that read outside content: waits for this person to approve.
   for (const r of await reviewsFor(db, me, agentId)) {
     out.push({ kind: "memory_review", id: r.id, title: r.text.slice(0, 120), at: r.createdAt.toISOString() });
   }
   return out.sort((a, b) => a.at.localeCompare(b.at));
 }
 
-// ---- deciding an approval ----
-
-/**
- * Records a person's decision on a pending approval: one conditional statement (still pending, and still the
- * effect the person saw), so two decisions at once (two tabs, approve and reject) apply one; the other gets null.
- */
+/** Atomic conditional update requiring still-pending status and matching `payloadHash` so one decision wins. */
 export async function recordDecision(
   db: Db,
   row: ApprovalRow,
@@ -1215,7 +1094,6 @@ export async function recordDecision(
     at: Date;
     reason: string | null;
     entries: ApprovalTrailEntry[];
-    /** Edit and approve: the new effect and the hash the person approved it against. */
     edit?: {
       seenHash: string;
       set: Partial<
@@ -1251,7 +1129,6 @@ export async function recordDecision(
         eq(approvals.id, row.id),
         eq(approvals.workspaceId, row.workspaceId),
         eq(approvals.status, "pending"),
-        // Another edit in the middle changed the hash: this decision was about the earlier version.
         seen ? eq(approvals.payloadHash, seen) : undefined,
       ),
     )

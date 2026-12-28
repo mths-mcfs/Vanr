@@ -1,6 +1,3 @@
-// The memory review queue: a run's write with flag A doesn't count until a person approves it. Approving applies
-// the operation through the single writer, with the base text as a precondition (if the item changed in the
-// meantime, the review fails with `changed_since` and nothing changes). Rejecting only closes it.
 import { can, type MemoryReviewResolution } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -38,7 +35,6 @@ export async function queueMemoryReview(deps: AppDeps, values: NewMemoryReview):
   return row;
 }
 
-/** The channel of the review: explicit `channelId` first, else the channel of the run that queued it. */
 async function reviewChannel(db: Db, row: MemoryReviewRow): Promise<string | null> {
   if (row.channelId) return row.channelId;
   const runId = row.runId ?? row.origin.runId ?? null;
@@ -50,18 +46,11 @@ async function reviewChannel(db: Db, row: MemoryReviewRow): Promise<string | nul
   return run?.channelId ?? run?.sourceChannelId ?? null;
 }
 
-/** The scopes a review can hold. Precedent writes never queue one: their writer checks who writes up front. */
 const REVIEW_SCOPES = ["agent", "person", "workspace"] as const;
 const isReviewScope = (scope: string): scope is MemoryReviewRow["scope"] =>
   (REVIEW_SCOPES as readonly string[]).includes(scope);
 
-/**
- * Who decides (strict D5-2 audience scoping):
- * - `person`: ONLY `ownerUserId` (hidden with 404 from everyone else, including admins).
- * - `workspace`: ONLY workspace admins (`manage_agents`) who can read the source channel if any.
- * - `agent`: agent editors (admins or the agent's owner) who can read the channel the run wrote from.
- * - any other scope (a `sector` or `process` row the table has no owner columns for): nobody, and it stays hidden.
- */
+/** Audience: `person` = ownerUserId only; `workspace` = manage_agents + channel read; `agent` = editors + channel read; other scopes = denied. */
 export async function canDecideReview(db: Db, me: WorkspaceMember, row: MemoryReviewRow): Promise<boolean> {
   if (row.workspaceId !== me.workspaceId) return false;
   if (!isReviewScope(row.scope)) return false;
@@ -79,11 +68,7 @@ export async function canDecideReview(db: Db, me: WorkspaceMember, row: MemoryRe
   return !channelId || canReadChannel(db, { workspaceId: me.workspaceId, userId: me.userId, channelId });
 }
 
-/**
- * The pending reviews this person decides (of one agent or of all).
- * Workspace-scoped reviews are opt-in (`includeWorkspace: true`) so legacy clients decoding only
- * `"agent" | "person"` never fail during rolling upgrades.
- */
+/** Workspace-scoped reviews are opt-in (`includeWorkspace`) for rolling-upgrade compatibility. */
 export async function reviewsFor(
   db: Db,
   me: WorkspaceMember,
@@ -204,8 +189,6 @@ async function reviewFor(db: Db, me: WorkspaceMember, id: string): Promise<Memor
     .where(and(eq(memoryReviews.id, id), eq(memoryReviews.workspaceId, me.workspaceId)));
   if (!row) throw notFound("Review not found");
   if (!(await canDecideReview(db, me, row))) {
-    // A person-store review doesn't even show for anyone else, nor one from a channel the person doesn't read, nor
-    // one of a scope no review can hold.
     if (row.scope === "person" || !isReviewScope(row.scope)) throw notFound("Review not found");
     const channelId = await reviewChannel(db, row);
     if (
@@ -248,11 +231,7 @@ function isFromUntrusted(row: MemoryReviewRow): boolean {
   );
 }
 
-/**
- * Whether a memory row is still open (neither archived, superseded, already expired, nor canceled with an empty
- * window). Includes future-scheduled rows (`validFrom > at`) so contradictions detected against scheduled facts
- * can be cleanly resolved via `supersede` before they take effect.
- */
+/** Includes future-scheduled rows (`validFrom > at`) so contradictions against scheduled facts can be superseded. */
 const isLiveAt = (
   m: Pick<MemoryRow, "archived" | "supersededBy" | "validFrom" | "validUntil"> | undefined,
   at: Date,
@@ -265,7 +244,6 @@ const isLiveAt = (
       !(m.validFrom !== null && m.validUntil !== null && m.validUntil.getTime() <= m.validFrom.getTime()),
   );
 
-/** Applies the write the run asked for, as a version by the agent approved by who decided. */
 async function apply(
   deps: AppDeps,
   row: MemoryReviewRow,
@@ -282,16 +260,12 @@ async function apply(
   };
   const store = storeOfReview(row);
   const base = row.baseSha256 ?? undefined;
-  // Backward-compatible: legacy create reviews stored the conflicting item's hash in `baseSha256` when `replaces` was unset.
   const conflictBase =
     row.conflictingBaseSha256 ??
     (row.op === "create" && !row.replaces ? (row.baseSha256 ?? undefined) : undefined);
-  // The path the run read when it queued the change (null: the note had none): a move before approval, or a path
-  // given to a note that had none, makes it change another file.
   const expectedPath = { expectedPath: row.path };
 
-  // Acquire the store advisory lock BEFORE any `.for("update")` row lock so lock order is always
-  // `agent -> store lock -> memory row lock` (matching `createMemory`, `changeMemory`, and `applyConsolidation`).
+  // Lock order: agent -> store lock -> memory row lock.
   await lockStore(deps.db, store);
 
   if (resolution === "keep_both" && row.path !== null && row.conflictingMemoryId) {
@@ -422,7 +396,6 @@ async function apply(
     case "create": {
       return deps.db.transaction(async (inner) => {
         await lockStore(inner, store);
-        // What replaces a lesson confined to its channel stays confined with it.
         const [replaced] = row.replaces
           ? await inner
               .select()
@@ -523,12 +496,7 @@ async function apply(
   }
 }
 
-/**
- * Approving locks the request (`FOR UPDATE`), applies it (including atomic supersession when resolving a
- * contradiction) and closes it in the same transaction: two clicks, or approving and rejecting at the same
- * time, apply at most once, and a crash in the middle doesn't leave the memory written with the request still
- * pending.
- */
+/** Locks review `FOR UPDATE`, applies write, and closes review atomically. */
 export async function approveReview(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -543,7 +511,6 @@ export async function approveReview(
       .where(and(eq(memoryReviews.id, id), eq(memoryReviews.status, "pending")))
       .for("update");
     if (!row) throw conflict("memory_review.decided", "Already decided");
-    // Approving writes into the agent's store, which is read-only once it is archived (rejecting stays open).
     if (row.scope === "agent") {
       const [agent] = await tx
         .select({ archivedAt: schema.agents.archivedAt })
@@ -555,7 +522,6 @@ export async function approveReview(
     const effectiveResolution =
       resolution ?? (row.reason === "contradiction" && row.conflictingMemoryId ? "supersede" : undefined);
     try {
-      // Each write of the writer is a nested transaction (a savepoint): if it fails, only it rolls back.
       const mem = await apply({ ...deps, db: tx }, row, me, effectiveResolution);
       return close(tx, row.id, {
         status: "approved",
@@ -589,7 +555,6 @@ export async function rejectReview(
   note: string | null,
 ): Promise<MemoryReviewRow> {
   const row = await reviewFor(deps.db, me, id);
-  // Waits for an approval in progress (which locks the request) and only rejects what is still pending.
   return deps.db.transaction(async (tx) => {
     const [pending] = await tx
       .select({ id: memoryReviews.id })

@@ -30,19 +30,14 @@ import {
   shellQuote,
 } from "./cloud-provider";
 
-// The E2B adapter with a fake SDK in the real one's shape: without the key, the real E2B stays unverified; here we
-// prove what the adapter does with what the SDK returns.
 function fakeSdk() {
-  /** Files of a size and no bytes, read only through the stream. */
   const big = new Map<string, number>();
   const pulled = { bytes: 0 };
   const calls: { fn: string; args: unknown[] }[] = [];
   const files = new Map<string, Uint8Array>();
-  // The machine's screen: Xvfb and XFCE answer only after they start in the background.
   const up = { x: false, desk: false };
   const shell: string[] = [];
   const killed: string[] = [];
-  /** The background handles, as the SDK keeps them: with its own copy of the output. */
   const handles: { _stdout: string; _stderr: string }[] = [];
   const run = (async (
     cmd: string,
@@ -62,7 +57,6 @@ function fakeSdk() {
         if (cmd === "startxfce4") up.desk = opts.envs?.DISPLAY === ":0";
         return { ...handle, wait: async () => ({ exitCode: 0, stdout: "", stderr: "" }) };
       }
-      // `endless`: prints 1 MB every 5 ms until someone kills it (like `yes`).
       if (cmd === "endless") {
         let alive = true;
         const done = (async () => {
@@ -84,7 +78,6 @@ function fakeSdk() {
           },
         };
       }
-      // `flood`: 10 MB in 1 MB chunks; like the SDK, each chunk goes into the handle's own copy before the callback.
       if (cmd === "flood") {
         const h = {
           ...handle,
@@ -103,7 +96,6 @@ function fakeSdk() {
         handles.push(h);
         return h;
       }
-      // `dropped`: the kill fails, then the connection breaks before the command says it ended.
       if (cmd === "dropped") {
         let drop = () => {};
         const broken = new Promise<never>((_, reject) => {
@@ -118,8 +110,6 @@ function fakeSdk() {
           wait: () => broken,
         };
       }
-      // `ended-dropped`: the stop works, the handle reads the end event (137), then the stream breaks before
-      // `wait()` returns it. `ended-open`: the end event arrived, and the stream stays open.
       if (cmd === "ended-dropped" || cmd === "ended-open") {
         const h: { exitCode?: number } = {};
         let broke = () => {};
@@ -138,7 +128,6 @@ function fakeSdk() {
           wait: () => waited,
         });
       }
-      // `stuck`: the kill fails and the command never says it ended.
       if (cmd === "stuck")
         return {
           ...handle,
@@ -182,7 +171,6 @@ function fakeSdk() {
     sandboxId: "sbx_1",
     commands: { run },
     files: {
-      // Overloaded in the SDK: the cast keeps one body for both formats.
       read: (async (path: string, opts: { format: "bytes" | "stream" }) => {
         calls.push({ fn: "read", args: [path, opts] });
         const huge = big.get(path);
@@ -191,7 +179,6 @@ function fakeSdk() {
             pulled.bytes += huge;
             return new Uint8Array(huge);
           }
-          // Made as it is read: what the provider takes is what was pulled.
           let left = huge;
           return new ReadableStream<Uint8Array>({
             pull(controller) {
@@ -336,8 +323,6 @@ test("attack: stopping the run kills the command at once, and the live and the k
     { command: "endless", timeoutSeconds: 3600 },
     { signal: ac.signal, onOutput: (d) => (streamed += d.length) },
   );
-  // It ended through the cancel (130, the command killed), not the 3,600 s deadline (124): without the abort it
-  // wouldn't come back at all.
   expect(killed).toEqual(["endless"]);
   expect(r).toMatchObject({ exitCode: 130, timedOut: false, truncated: true });
   expect(streamed).toBeLessThanOrEqual(1_000_000);
@@ -391,7 +376,6 @@ test("screen: starts Xvfb and XFCE once, a PNG shot of the screen's size, action
     text: "OK",
   });
   expect(await p.screen("sbx_1", { action: "cursor_position" })).toEqual({ text: "[5, 7]" });
-  // The screen starts only once: the rest doesn't start it again.
   expect(shell.filter((c) => c.startsWith("bg "))).toEqual([
     "bg Xvfb :0 -ac -screen 0 1280x800x24 -retro -dpi 96 -nolisten tcp -nolisten unix",
     "bg startxfce4",
@@ -399,22 +383,18 @@ test("screen: starts Xvfb and XFCE once, a PNG shot of the screen's size, action
   expect(shell).toContain(
     "xdotool keydown ctrl mousemove --sync 10 20 click --repeat 1 --delay 80 1 keyup ctrl",
   );
-  // An xdotool failure becomes the action's error (the model reads it), not the server's.
   const err = await p.screen("sbx_1", { action: "key", text: "nokey" }).catch((e) => e);
   expect(err).toBeInstanceOf(ScreenActionError);
   expect(String(err.message)).toContain("No such key name");
 });
 
 test("screen: typed text never becomes a command, and a key or coordinate out of shape doesn't run", () => {
-  // Attack: text with quotes and a semicolon to break out of xdotool type.
   const evil = "x'; rm -rf ~ #";
   const cmd = screenCommand({ action: "type", text: evil });
   expect(cmd).toBe(`xdotool type --delay 12 -- ${shellQuote(evil)}`);
   expect(cmd).toBe("xdotool type --delay 12 -- 'x'\\''; rm -rf ~ #'");
-  // The shell gives the text back unchanged, running nothing.
   const echoed = Bun.spawnSync(["/bin/sh", "-c", `printf %s ${shellQuote(evil)}`]).stdout.toString();
   expect(echoed).toBe(evil);
-  // Long text goes in pieces, all quoted.
   expect(screenCommand({ action: "type", text: "a".repeat(250) }).split(" && ")).toHaveLength(3);
   expect(screenProblem({ action: "key", text: "Return; reboot" })).toContain("is not a key name");
   expect(screenProblem({ action: "key", text: "-ctrl" })).toContain("is not a key name");
@@ -464,7 +444,6 @@ test("files: two appends at once keep both; bytes that aren't UTF-8 come back as
     encoding: "base64",
     content: Buffer.from([0x63, 0x61, 0x66, 0xe9]).toString("base64"),
   });
-  // A cut in the middle of a character is still text.
   files.set("/home/user/accent.txt", new TextEncoder().encode("aé"));
   expect(await p.call("sbx_1", "read", { path: "accent.txt", maxBytes: 2 }, {})).toMatchObject({
     encoding: "utf8",
@@ -493,7 +472,6 @@ test("reading a huge file pulls only the start of its stream, and says its real 
   const r = await p.call("sbx_1", "read", { path: "big.log", maxBytes: 200_000 }, {});
   expect(r).toMatchObject({ truncated: true, size: 512 * 1024 * 1024 });
   expect(r.content.length).toBe(200_000);
-  // At most one chunk past the cap was ever pulled from the machine, never the file.
   expect(pulled.bytes).toBeLessThan(200_000 + 2 * 64 * 1024);
   expect(calls.find((c) => c.fn === "read")?.args[1]).toEqual({ format: "stream" });
 });
@@ -507,14 +485,9 @@ test("an append that would pass 5 MB is refused before the file is read back", a
   await expect(
     p.call("sbx_1", "write", { path: "huge.log", content: "x", encoding: "utf8", append: true }, {}),
   ).rejects.toThrow("larger than 5 MB");
-  // Only the room left was read, never the file.
   expect(pulled.bytes).toBeLessThan(APPEND_MAX + 2 * 64 * 1024);
 });
 
-/**
- * The machine's files on a real disk, as E2B's filesystem answers: `getInfo` is the path's own (a link's size and
- * where it points, as lstat), reading follows the link.
- */
 function diskFiles(root: string): E2BSandbox["files"] {
   const at = (path: string) => join(root, path);
   return {
@@ -565,7 +538,6 @@ test("through a link, an append and a cut read count the file it points to, not 
       });
     }
     expect((await lstat(join(home, "big.log"))).size).toBe(64 * 1024 * 1024);
-    // A small file through a link still takes the append.
     await writeFile(join(home, "small.log"), "a");
     await symlink("small.log", join(home, "s.log"));
     await p.call("sbx_1", "write", { path: "s.log", content: "b", encoding: "utf8", append: true }, {});
@@ -595,7 +567,6 @@ test("round 10: the SDK's own copy of a command's output stays one chunk long", 
 
 test("round 10: a stop the machine doesn't confirm isn't reported as cancelled", async () => {
   const { sdk } = fakeSdk();
-  // Round 11: a connection that drops after a failed stop doesn't confirm the end either.
   for (const command of ["stuck", "dropped"]) {
     const p = new E2BProvider(sdk, { apiKey: "k", template: "base", stopWaitMs: 200 });
     const ac = new AbortController();
@@ -629,7 +600,6 @@ test("round 10: two appends at once through a link and its target keep both", as
     const p = new E2BProvider(sdk, { apiKey: "k", template: "desktop" });
     await p.create({ idleMs: 60_000, network: { mode: "off", domains: [] }, metadata: {} });
     const disk = diskFiles(root);
-    // A slow read, so two appends that aren't serialized both read the old content.
     const read = disk.read;
     disk.read = (async (path: string, opts: { format: "stream" }) => {
       await Bun.sleep(20);
@@ -696,7 +666,6 @@ test("R2 BLOCKER 3: reconnect enforces an absolute deadline and rejects cached h
     },
   };
 
-  // (a) connect takes 8s of a 10s budget -> setTimeout and exec receive remaining 2s (never 10s).
   const p = new E2BProvider(sdk, { apiKey: "k", template: "base", now: () => fakeNow });
   await p.call(
     "sbx_budget",
@@ -708,7 +677,6 @@ test("R2 BLOCKER 3: reconnect enforces an absolute deadline and rejects cached h
   expect(setTimeouts).toEqual([2_000]);
   expect(runTimeouts).toEqual([2_000]);
 
-  // (b) cached handle with budget <= 0 fails immediately without executing.
   const runsBefore = runTimeouts.length;
   await expect(
     p.call("sbx_budget", "exec", { command: "echo late" }, { connectTimeoutMs: 0 }),
@@ -718,7 +686,6 @@ test("R2 BLOCKER 3: reconnect enforces an absolute deadline and rejects cached h
   ).rejects.toThrow("no time left");
   expect(runTimeouts.length).toBe(runsBefore);
 
-  // (c) connect consuming the entire budget fails before setTimeout or RPC executes.
   connectDelayMs = 10_000;
   const p2 = new E2BProvider(sdk, { apiKey: "k", template: "base", now: () => fakeNow });
   const setBefore = setTimeouts.length;
@@ -729,7 +696,6 @@ test("R2 BLOCKER 3: reconnect enforces an absolute deadline and rejects cached h
   expect(setTimeouts.length).toBe(setBefore);
   expect(runTimeouts.length).toBe(runBefore2);
 
-  // (d) resume enforces the remaining deadline after a slow connect as well.
   connectDelayMs = 8_000;
   const p3 = new E2BProvider(sdk, { apiKey: "k", template: "base", now: () => fakeNow });
   expect(await p3.resume("sbx_budget", 10_000)).toBe(true);
@@ -766,7 +732,6 @@ test("R2 SF3: ScreenActionError redacts the configured apiKey from stderr and pr
   expect(err.message).not.toContain(fixtureCred.slice(0, 8));
   expect(err.message).toContain("key failed:");
 
-  // Also verify direct short stderr includes [redacted] in place of the fixture value.
   const { sdk: sdk2, up: up2 } = fakeSdk();
   up2.x = true;
   up2.desk = true;
@@ -794,7 +759,6 @@ test("R2 SF3: ScreenActionError redacts the configured apiKey from stderr and pr
 });
 
 test("R3 SF5: display init checks deadlineAt and propagates remaining timeoutMs across probes and actions", async () => {
-  // (a) Clock advances past deadline during xdpyinfo -> pgrep and subsequent calls never execute.
   let fakeNow = 10_000;
   const ran: { cmd: string; timeoutMs: number | undefined }[] = [];
   const makeSdk = (onRun: (cmd: string) => { exitCode: number; stdout: string; stderr: string }): E2BSdk => {
@@ -857,7 +821,6 @@ test("R3 SF5: display init checks deadlineAt and propagates remaining timeoutMs 
   expect(ran[0]?.timeoutMs).toBe(1000);
   expect(ran.some((r) => r.cmd.includes("pgrep"))).toBe(false);
 
-  // (b) Remaining timeoutMs shrinks across xdpyinfo -> pgrep -> scrot, and expires before xdotool when exceeded.
   ran.length = 0;
   fakeNow = 20_000;
   const p2 = new E2BProvider(
@@ -880,7 +843,6 @@ test("R3 SF5: display init checks deadlineAt and propagates remaining timeoutMs 
   expect(ran[1]?.timeoutMs).toBe(700);
   expect(ran[2]?.timeoutMs).toBe(300);
 
-  // (c) Clock advances past deadline during xdpyinfo when Xvfb is down -> Xvfb never spawns.
   ran.length = 0;
   fakeNow = 30_000;
   const p3 = new E2BProvider(
@@ -929,13 +891,13 @@ test("R4 SF5: Xvfb and startxfce4 pass bounded requestTimeoutMs and reject befor
           }
           if (cmd.includes("xdpyinfo")) {
             if (stage === "xvfb") {
-              fakeNow += 990; // Leave 10ms remaining.
+              fakeNow += 990;
               return { exitCode: 0, stdout: "down\n", stderr: "" };
             }
             return { exitCode: 0, stdout: "up\n", stderr: "" };
           }
           if (cmd.includes("pgrep")) {
-            fakeNow += 990; // Leave 10ms remaining.
+            fakeNow += 990;
             return { exitCode: 0, stdout: "down\n", stderr: "" };
           }
           return { exitCode: 0, stdout: "", stderr: "" };

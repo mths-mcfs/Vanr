@@ -1,12 +1,4 @@
-// Business CI on an agent's call in a sector's channel (`channels.sector_id`): the sector's official policies, its
-// precedents, its budget and the Bases it reads judge a write before the effect gate does. It only makes the gate
-// stricter (P11): a blocked verdict refuses the call, a knowledge gap queues a `knowledge_gap` decision and turns
-// the call into a person's approval, and an approved verdict leaves the gate to decide as always (a K3 still asks).
-// A conversation outside any sector runs no Business CI.
-//
-// The checks read as the agent and, when it acts for a person, as that person too (`actingFor`): a restricted
-// policy shows only to whoever both may read. The model is the reviewer's, named in the cache key (`modelId`), so a
-// workspace that changes provider never reuses another model's verdicts.
+// Pre-gate sector Business CI: can only tighten gate (block/gap); non-sector channels skip it.
 import type { GateCall } from "@vanr/engine/effects";
 import { utilityModelFor } from "@vanr/engine/models/catalog";
 import { businessCIPorts, evaluateBusinessCI } from "../ci/evaluator";
@@ -16,7 +8,6 @@ import { log } from "../logger";
 import { BusinessCIReviewCache, REVIEWER_MODEL } from "./reviewer";
 import type { ToolContext } from "./tools";
 
-/** Verdicts by policy hash, shared by every run of this server: a key names the model, the policies and the action. */
 const cache = new BusinessCIReviewCache();
 
 const FACT_NAME = /^[a-z][a-z0-9_.]{0,63}$/;
@@ -25,11 +16,7 @@ const FACT_DEPTH = 4;
 const plain = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 
-/**
- * The call's own numbers, as the facts its policies' rules read: from the payload the approval's hash pins, nested
- * objects joined with `.`. Only finite numbers count; a numeric string stays a string, and its rule a gap. Keys
- * with dots are ignored so a flat key never overwrites a nested path.
- */
+/** Finite numeric facts only; ignores dotted keys so flat keys can't shadow nested ones. */
 export function factsOf(input: unknown, prefix = "", depth = 1, out: Record<string, number> = {}) {
   if (!plain(input)) return out;
   for (const [k, v] of Object.entries(input)) {
@@ -41,12 +28,10 @@ export function factsOf(input: unknown, prefix = "", depth = 1, out: Record<stri
   return out;
 }
 
-/** What the queue shows of a gap a restricted policy left: nothing from the policy or a model that read it. */
 const RESTRICTED_GAP = "A restricted official policy could not decide this action.";
 
 export type CiGate = { kind: "pass" } | { kind: "blocked"; text: string } | { kind: "ask"; text: string };
 
-/** The resolved model of the reviewer's calls, as `runtime.complete` will pick it (the workspace's provider). */
 async function reviewerModelId(ctx: ToolContext): Promise<string | null> {
   const provider = await ctx.deps.runtime.providerForWorkspace(ctx.workspaceId);
   if ("error" in provider) return null;
@@ -69,7 +54,7 @@ export async function businessCiGate(ctx: ToolContext, call: GateCall): Promise<
         source: "review",
         model: REVIEWER_MODEL,
         channelId: ctx.channel.id,
-        // The prompt quotes the action: whoever doesn't read the channel doesn't see the review run.
+        // Prompt quotes the action: keep review run scoped to this channel.
         sourceChannelId: ctx.channel.id,
         sectorId: m.sectorId,
       });
@@ -92,8 +77,6 @@ export async function businessCiGate(ctx: ToolContext, call: GateCall): Promise<
   if (verdict.outcome === "approved") return { kind: "pass" };
   if (verdict.outcome === "blocked")
     return { kind: "blocked", text: `Not done: Business CI blocked ${call.tool}. ${why}`.trim() };
-  // A gap: the official knowledge can't decide. A person decides this call, and the gap waits in the queue for
-  // whoever writes the missing rule or fact.
   try {
     await enqueueDecision(
       deps.db,

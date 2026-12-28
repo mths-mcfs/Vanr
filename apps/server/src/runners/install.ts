@@ -1,7 +1,3 @@
-// Runner distribution: the bundle (one .mjs file that runs on Node 22+ or Bun) and install.sh.
-// A plain install script downloads the bundle without checking anything; here the script carries the sha256 of the
-// bundle this same server serves and will not install when the downloaded file does not match (cache, proxy or CDN on the way).
-
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -23,7 +19,6 @@ async function build(): Promise<RunnerBundle> {
   return { bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
 }
 
-/** The bundle is built once per process (on the first request for it). */
 export function runnerBundle(): Promise<RunnerBundle> {
   cached ??= build().catch((err) => {
     cached = null;
@@ -35,10 +30,7 @@ export function runnerBundle(): Promise<RunnerBundle> {
 const shellQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const powershellQuote = (s: string) => `'${s.replace(/'/g, "''")}'`;
 
-/**
- * The server address the script pairs with: an http(s) URL, without credentials and without control
- * characters (a line break would start a new command in the script). Returned as the URL normalizes it.
- */
+/** Normalizes http(s) server URL and rejects credentials or control chars to prevent script injection. */
 export function installServerUrl(raw: string): string {
   // biome-ignore lint/suspicious/noControlCharactersInRegex: the check is for control characters
   if (/[\u0000-\u001f\u007f]/.test(raw)) throw new Error("The server URL has a control character");
@@ -55,7 +47,6 @@ export function installServerUrl(raw: string): string {
   return url.toString().replace(/\/$/, "");
 }
 
-/** Names the script uses outside quotes or inside double quotes: letters, digits, dot, dash and underscore. */
 const safeName = (name: string) => {
   if (!/^[A-Za-z0-9._-]+$/.test(name)) throw new Error(`Unsafe name in the install script: ${name}`);
   return name;
@@ -206,10 +197,6 @@ fi
 `;
 }
 
-/**
- * Windows installer (PowerShell): same URL/sha256 contract as install.sh, installs the bundle,
- * checks Node 22+/Bun, pairs the runner and registers a per-user logon scheduled task.
- */
 export function installPowerShellScript(input: { server: string; sha256: string }): string {
   const server = installServerUrl(input.server);
   if (!/^[0-9a-f]{64}$/.test(input.sha256)) throw new Error("The bundle sha256 must be 64 hex characters");

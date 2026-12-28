@@ -1,9 +1,4 @@
-// The product's own MCP server for outside agents: whoever works in a coding assistant pulls context from the
-// workspace domains granted to their personal token (chat, wiki, issues by default; bases, drive, memories and
-// calendar opt-in). The outside agent sees what the token's owner sees (the search puts the permission in the
-// WHERE, as for the person; every domain goes through the same scoped reads the screens use) and only reads:
-// no tool writes. Backed by tmcp's McpServer invoked directly via server.receive() inside POST /api/mcp so
-// each POST stays a stateless JSON-RPC message returning application/json (no SSE transport).
+// Read-only MCP server (stateless JSON-RPC via tmcp `server.receive()`); enforces token owner's live ACLs.
 
 import { createHash } from "node:crypto";
 import { ZodJsonSchemaAdapter } from "@tmcp/adapter-zod";
@@ -55,9 +50,7 @@ import { allPages, excerptOf, pageBySlug, viewerOf } from "./wiki";
 
 const { mcpTokens, members, channels, messages, workspaces, issues } = schema;
 
-/** A new token's lifetime; renewing is creating another. */
 const MCP_TOKEN_DAYS = 90;
-/** Live tokens per person and workspace. */
 export const MCP_TOKENS_MAX = 10;
 const PREFIX = `${PRODUCT.slug}mcp_`;
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
@@ -66,7 +59,6 @@ const MCP_RESOURCE_NOT_FOUND = -32002;
 
 const hashOf = (token: string) => createHash("sha256").update(token).digest("hex");
 
-/** Deduplicates and orders scopes canonically; omits defaults to the legacy read-only triad. */
 export function normalizeMcpScopes(scopes?: readonly McpScope[]): McpScope[] {
   if (scopes === undefined) return [...DEFAULT_MCP_SCOPES];
   const set = new Set<McpScope>(scopes);
@@ -111,9 +103,7 @@ export async function createMcpToken(
   if (normalized.length === 0) throw new HttpError(400, "invalid_request", "Pick at least one scope");
   const token = `${PREFIX}${randomId(32)}`;
   const now = deps.now();
-  // The person's membership row, locked: a removal waits for this token (and revokes it), or this sees the row
-  // gone; two creations at once count one after the other. The workspace's row first, as a removal or a change of
-  // role takes them (`lockedRoles`): the other order deadlocks with them.
+  // Lock order: workspaces -> members (matches `lockedRoles`) so removals wait or abort token creation.
   const row = await deps.db.transaction(async (tx) => {
     await tx
       .select({ id: workspaces.id })
@@ -180,10 +170,6 @@ export interface McpTokenSession {
   scopes: readonly McpScope[];
 }
 
-/**
- * Who the token stands for and what scopes it carries. An expired or revoked token, or one of someone who left
- * the workspace, is worth nothing. The role is today's, not the one of the day the token was made.
- */
 export async function memberForToken(
   deps: AppDeps,
   header: string | undefined,
@@ -209,7 +195,6 @@ export async function memberForToken(
       and(eq(mcpTokens.tokenHash, hashOf(token)), isNull(mcpTokens.revokedAt), gt(mcpTokens.expiresAt, now)),
     );
   if (!row) return null;
-  // The use is recorded at most once a minute.
   await deps.db
     .update(mcpTokens)
     .set({ lastUsedAt: now })
@@ -225,7 +210,6 @@ export async function memberForToken(
   };
 }
 
-/** What fetch opens: search finds only these. */
 const KINDS = ["message", "wiki", "issue"] as const satisfies readonly SourceKind[];
 type SearchableKind = (typeof KINDS)[number];
 
@@ -434,13 +418,11 @@ async function fetchItem(
   requireScope(scopes, SCOPE_FOR_KIND[kind]);
   const { db } = deps;
   if (kind === "message") {
-    // The id may be the message that opens the thread or any reply in it.
     const [m] = await db
       .select({ id: messages.id, threadId: messages.threadId, channelId: messages.channelId })
       .from(messages)
       .where(and(eq(messages.workspaceId, me.workspaceId), eq(messages.id, id)));
     if (!m) throw toolMissing();
-    // The permission is the channel's, checked on every read (whoever left the private channel stops reading).
     if (!(await readableChannelIds(db, me)).includes(m.channelId)) throw toolMissing();
     const root = m.threadId ?? m.id;
     const rows = await db
@@ -918,7 +900,6 @@ const request = z.object({
   params: z.record(z.string(), z.unknown()).optional(),
 });
 
-/** One JSON-RPC message. A notification (no `id`) has no answer: it returns `null`. */
 export async function handleMcp(
   deps: AppDeps,
   me: WorkspaceMember,

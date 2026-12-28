@@ -1,10 +1,4 @@
-// The customer-service runtime of a desk bridge (`@vanr/desk-runtime`), wired to the workspace. A bridge answers
-// for one sector: with no sector it is unbound and never replies on its own (P4), and a paused or archived sector
-// stops it (the kill switch). Inbound messages of a conversation coalesce in a debounce lane; a turn sees only the
-// bridge's trusted configuration: the sector's external FAQ, its persona, the Bases views and columns and the
-// calendars it was granted, and the intake process it was bound to, never the workspace's agent tools. Nothing a
-// turn produced is kept until it passes two fences: the lane's generation (no newer message arrived meanwhile) and,
-// in the transaction that saves it, the bridge, sector and conversation as they are now.
+// Desk runtime wired to the workspace: bridges reply for one sector behind generation and row-lock fences, using only granted read-only projections.
 import { createHash } from "node:crypto";
 import type * as T from "@vanr/contract";
 import type { ActorRef, FaqCompilerPort, SectorBudgetPort } from "@vanr/contract";
@@ -75,17 +69,13 @@ type MsgRow = typeof msgs.$inferSelect;
 type SectorRow = typeof sectors.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-// ---- Trusted configuration ----
-
 export const DEFAULT_DESK_DEBOUNCE_MS = 1_500;
 export const MAX_DESK_DEBOUNCE_MS = 60_000;
 const MAX_BASES = 10;
 const MAX_VIEWS = 10;
 const MAX_COLUMNS = 50;
 const MAX_CALENDARS = 10;
-/** What a lead may tell the desk about themselves (`save_lead_field`). */
 export const DESK_LEAD_FIELDS = ["name", "email", "phone", "company", "interest", "preferred_time"] as const;
-/** The bound intake process as the model sees it: never its id. */
 const INTAKE_KEY = "intake";
 
 const noNul = (v: string) => !v.includes("\0");
@@ -133,7 +123,6 @@ export const deskConfigBody = z
   })
   .strict();
 
-/** The binding fields of a bridge, as a create or an update sends them. */
 export interface DeskBindingInput {
   sectorId?: string | null;
   intakeProcessId?: string | null;
@@ -160,10 +149,8 @@ function normPersona(p: z.output<typeof deskPersonaBody> | null): T.DeskOutbound
 
 /** Reads other Bases, which the sector may not: never granted, never projected. */
 const derived = (d: PropDef) => d.type === "relation" || d.type === "formula" || d.type === "rollup";
-/** A column `catalog_search` matches the query against. */
 const searchable = (d: PropDef) => !derived(d) && filterKind(d) === "text";
 
-/** The grants as saved: every database, view, column and calendar must exist in the workspace. */
 async function checkDeskConfig(db: Db, workspaceId: string, raw: T.DeskConfig): Promise<T.DeskConfig> {
   const cfg = parsed(deskConfigBody, raw, "deskConfig");
   for (const grant of cfg.bases ?? []) {
@@ -213,11 +200,7 @@ async function checkDeskConfig(db: Db, workspaceId: string, raw: T.DeskConfig): 
   return cfg;
 }
 
-/**
- * Validates the binding fields a create (`current` null) or an update sends, and returns what to save. The intake
- * process must be one of the bridge's sector's (the `external_bridges_intake_process_fk` shape), so it needs a
- * sector: an unbound bridge starts nothing.
- */
+/** Validates binding fields; intake processes require a sector, matching the foreign key shape. */
 export async function resolveDeskBinding(
   db: Db,
   workspaceId: string,
@@ -246,8 +229,7 @@ export async function resolveDeskBinding(
       ? input.intakeProcessId === null
         ? null
         : parsed(text(80), input.intakeProcessId, "intakeProcessId")
-      : // Unbinding the bridge lets go of its intake process too.
-        sectorId === null
+      : sectorId === null
         ? null
         : (current?.intakeProcessId ?? null);
   if (input.sectorId !== undefined || input.intakeProcessId !== undefined) {
@@ -294,23 +276,15 @@ export const deskDebounceMs = (b: Pick<BridgeRow, "deskConfig">) =>
 export const autoReplyOn = (b: Pick<BridgeRow, "autoReplyEnabled">, c: Pick<ConvRow, "autoReplyOverride">) =>
   c.autoReplyOverride === "on" || (c.autoReplyOverride === "inherit" && b.autoReplyEnabled);
 
-/** Whether the bridge may answer on its own at all: bound to a sector (P4) and switched on. */
 export const deskAutoReplies = (b: Pick<BridgeRow, "sectorId" | "enabled">) =>
   b.enabled && b.sectorId !== null;
 
-/**
- * The model a bridge answers on when one is named: its own, then its sector's fast model, then the sector's model.
- * Null: none is, and the provider's own fast model answers.
- */
 export const deskModelOf = (
   b: Pick<BridgeRow, "deskConfig">,
   sector: Pick<SectorRow, "executionProfile">,
 ): string | null =>
   b.deskConfig.model ?? sector.executionProfile.fastModel ?? sector.executionProfile.model ?? null;
 
-// ---- Ports ----
-
-/** Who answers a desk turn and on which model. `test`: the test model, which costs nothing and skips the ledger. */
 export interface DeskModel {
   provider: ModelProvider;
   model: string;
@@ -318,7 +292,6 @@ export interface DeskModel {
 }
 
 export interface DeskModelPort {
-  /** `model`: the bridge's model (`deskModelOf`), or null when none is named. */
   resolve(input: {
     workspaceId: string;
     sectorId: string;
@@ -330,17 +303,12 @@ export interface DeskRuntimePorts {
   faq: FaqCompilerPort;
   sectorBudget: SectorBudgetPort;
   model: DeskModelPort;
-  /** The debounce lanes' clock (tests). */
   clock?: DebounceClock;
 }
 
 const bound = new WeakMap<object, Partial<DeskRuntimePorts>>();
 
-/**
- * Binds the desk runtime's ports for these deps. The binding follows `deps.config`, which every copy of the deps
- * keeps. Unbound ports use the workspace's own: the wiki's FAQ compiler, the sectors' budget and the sector's
- * provider on the bridge's model (`sectorModel`). Rebinding the clock takes effect after `resetDeskRuntimeForTest`.
- */
+/** Binds desk runtime ports for these deps; rebinding the clock takes effect after `resetDeskRuntimeForTest`. */
 export function bindDeskRuntime(
   deps: Pick<AppDeps, "config">,
   ports: Partial<DeskRuntimePorts> | null,
@@ -349,10 +317,6 @@ export function bindDeskRuntime(
   else bound.delete(deps.config);
 }
 
-/**
- * The sector's provider (its granted credential, else the workspace's; none once the grant is revoked) on the named
- * model as is, which the provider must run, or on its own fast model when none is named.
- */
 const sectorModel = (deps: AppDeps): DeskModelPort => ({
   async resolve({ workspaceId, sectorId, model }) {
     const provider = await deps.runtime.providerForSector(workspaceId, sectorId, model);
@@ -375,13 +339,10 @@ function portsOf(deps: AppDeps): DeskRuntimePorts {
   };
 }
 
-// ---- The cached prefix ----
-
 const PREFIX_CACHE_MAX = 256;
 const prefixes = new Map<string, CompiledPrefix>();
 const sha256 = (v: string) => createHash("sha256").update(v).digest("hex");
 
-/** The compiled FAQ as question/answer pairs: one per `## title` section. */
 function faqEntries(text: string): { question: string; answer: string }[] {
   const out: { question: string; answer: string }[] = [];
   for (const part of text.split(/^## /m)) {
@@ -441,8 +402,6 @@ export async function compileDeskPrefix(
   return compiled;
 }
 
-// ---- Budget ----
-
 /**
  * A desk call's worst case. `estimateUsd` prices every prompt token as a 5 min cache write, but desk-runtime asks for
  * the 1 h cache (`cacheTtl: "1h"`), whose writes cost twice that: the prompt is counted twice, so the reservation
@@ -465,10 +424,7 @@ export function deskStepEstimateUsd(
 export const requestBytes = (req: Pick<ModelRequest, "system" | "messages" | "tools">) =>
   utf8Bytes(req.system) + utf8Bytes(JSON.stringify(req.messages)) + utf8Bytes(JSON.stringify(req.tools));
 
-/**
- * Every model call checks the sector (pause and cap) and reserves on the sector's and the workspace's caps. No agent
- * answers a desk turn: the ledger line carries the sector and no agent.
- */
+/** Checks sector pause/cap and reserves desk spend against the sector and workspace (no agent actor). */
 function reserveStep(deps: AppDeps, snap: Snapshot, model: DeskModel): ReserveStep {
   const ports = portsOf(deps);
   return async (req) => {
@@ -492,7 +448,6 @@ function reserveStep(deps: AppDeps, snap: Snapshot, model: DeskModel): ReserveSt
     });
     if (!check.ok) return null;
     if (model.test) return { settle: async () => {}, release: async () => {} };
-    // The ledger swaps the sector scope's cap for the one saved now, and refuses a paused or archived sector.
     const held = await deps.ledger.reserve({
       workspaceId: snap.workspaceId,
       scopes: [
@@ -525,9 +480,6 @@ function reserveStep(deps: AppDeps, snap: Snapshot, model: DeskModel): ReserveSt
   };
 }
 
-// ---- Scoped read-only projections ----
-
-/** What a turn was started with; every lookup and the save check it against the rows as they are now. */
 export interface Snapshot {
   workspaceId: string;
   bridgeId: string;
@@ -544,7 +496,6 @@ class GrantRevoked extends Error {
   }
 }
 
-/** The bridge as saved now, only while it still is the snapshot's and its sector runs. */
 async function liveBridge(db: Db, snap: Snapshot): Promise<BridgeRow> {
   const [b] = await db
     .select()
@@ -565,7 +516,6 @@ async function liveBridge(db: Db, snap: Snapshot): Promise<BridgeRow> {
   return b;
 }
 
-/** A Base the sector owns, or one granted to it now (`sector_grants`, not revoked). */
 async function baseReachable(
   db: Db,
   workspaceId: string,
@@ -590,11 +540,7 @@ async function baseReachable(
 
 const CELL_MAX = 500;
 
-/**
- * Searches the granted Bases on their granted text columns only, each through its granted views (their filters always
- * apply) and projected onto the granted columns only, as primitives. A relation, formula or rollup column is never
- * read: it would bring values from Bases the sector can't read.
- */
+/** Searches only granted views and primitive text columns; excludes relation, formula, and rollup columns. */
 export async function deskCatalogSearch(
   deps: AppDeps,
   snap: Snapshot,
@@ -603,8 +549,7 @@ export async function deskCatalogSearch(
 ): Promise<DeskRow[]> {
   const bridge = await liveBridge(deps.db, snap);
   const now = deps.now().getTime();
-  // No one reads as themselves here: the granted views' filters and columns are the whole scope, so a "me" filter
-  // matches no row.
+  // Empty actor ensures "me" filters match no rows.
   const me: ActorRef = { type: "person", id: "" };
   const out: DeskRow[] = [];
   const seen = new Set<string>();
@@ -673,7 +618,6 @@ const DAY_MS = 86_400_000;
 const MAX_SLOTS = 50;
 const DEFAULT_SLOT_MINUTES = 30;
 
-/** Free intervals of at least `minMs` in `[from, to)` once the busy ones are taken out. */
 export function freeSlots(
   busy: readonly { start: Date; end: Date }[],
   from: Date,
@@ -699,13 +643,7 @@ export function freeSlots(
   return out;
 }
 
-/**
- * Free slots of the granted calendars: outside calendars (`outside_calendars`) whose owner is still a member of the
- * workspace and of the bridge's sector, from now on. Busy times come from the calendar's own busy list, the owner's
- * Google Calendar, the owner's events here and the workspace-wide ones; only `{ start, end }` ever leaves, never a
- * title, place, description or participant. An owner's outside calendar not read in full shows no time at all, as
- * `find_available_time` does: its busy times aren't known.
- */
+/** Returns free slots only (no event metadata); incomplete outside calendars yield no slots. */
 export async function deskCalendarCheck(
   deps: AppDeps,
   snap: Snapshot,
@@ -770,7 +708,6 @@ export async function deskCalendarCheck(
   return freeSlots(busy, from, to, (query.durationMinutes ?? DEFAULT_SLOT_MINUTES) * 60_000);
 }
 
-/** The bound intake process, while it is still active and the sector's. */
 async function intakeProcess(db: Db, snap: Snapshot, processId: string | null) {
   if (!processId) return null;
   const [p] = await db
@@ -787,11 +724,6 @@ async function intakeProcess(db: Db, snap: Snapshot, processId: string | null) {
   return p ?? null;
 }
 
-/**
- * The tools of a turn, only from the bridge's trusted configuration: a lookup needs both the tool in
- * `deskConfig.tools` and something granted to look in; a process only the bound intake process, active and the
- * sector's. `handoff_human` is always there; nothing of the workspace's agent tools ever is.
- */
 export async function deskToolsetFor(
   deps: AppDeps,
   bridge: Pick<BridgeRow, "deskConfig" | "intakeProcessId">,
@@ -816,8 +748,6 @@ export async function deskToolsetFor(
   return { toolset, processIds: new Map(process ? [[INTAKE_KEY, process.id]] : []) };
 }
 
-// ---- Saving an outcome behind the fence ----
-
 export type DeskFenceReason =
   | "bridge_deleted"
   | "bridge_paused"
@@ -839,21 +769,13 @@ function withSignature(text: string, persona: T.DeskOutboundPersona | null): str
   return sig ? `${text}\n\n${sig}` : text;
 }
 
-/** Where an admitted turn's reply goes, and the name it goes out under without a persona (the sector's). */
 export interface DeskOutboundTarget {
   sectorName: string;
   target: string;
   isGroup: boolean;
 }
 
-/**
- * Saves what a fenced turn produced in one transaction, after checking under locks that it may still be said: its
- * sector (`FOR SHARE`) running, the bridge (`FOR SHARE`) unchanged and on, the conversation (`FOR NO KEY UPDATE`, so
- * two flushes of the same batch and an inbound write take turns) still auto-replied, and no inbound message newer than
- * the batch. The locks go in the order every desk transaction takes them, the one a sector's delete takes too. The
- * batch key goes on the reply (`runId`) and, suffixed, on every event's `dedupeKey`: a retried or raced flush saves
- * nothing twice.
- */
+/** Saves a fenced outcome in canonical lock order (`sector -> bridge -> conversation`), deduped by batch key. */
 export async function saveDeskOutcome(
   deps: AppDeps,
   input: {
@@ -894,7 +816,6 @@ export async function saveDeskOutcome(
         .for("no key update");
       if (!c || c.bridgeId !== b.id || c.destinationEpoch !== snap.epoch)
         return fenced("conversation_deleted");
-      // A flush of this batch already saved its reply (the conversation lock orders the two).
       const [already] = await tx
         .select({ id: msgs.id })
         .from(msgs)
@@ -962,9 +883,7 @@ export async function saveDeskOutcome(
             .set({ lastMessageAt: now, lastMessagePreview: msg.body.slice(0, 160), updatedAt: now })
             .where(eq(convs.id, c.id));
       }
-      // A person takes over a handoff or a gap: the conversation waits for them, and the desk stays quiet in it. Its
-      // own closing reply still goes out (`closingReply` in desk-bridges). A sector out of budget only waits: the desk
-      // answers again once the budget renews.
+      // Handoffs and gaps wait for a person; budget exhaustion pauses only until renewal.
       const o = result.outcome;
       if (o.kind === "handoff" || o.kind === "gap")
         await tx
@@ -983,7 +902,6 @@ export async function saveDeskOutcome(
   }
 }
 
-/** The outcome's domain events, all untrusted (Flag A): their text came from a customer, through the model. */
 async function insertOutcomeEvents(
   tx: Tx,
   input: {
@@ -1000,7 +918,7 @@ async function insertOutcomeEvents(
     sectorId: snap.sectorId,
     subjectKind: "desk_conversation",
     subjectId: snap.conversationId,
-    // No agent actor: routines skip what an agent did, and these events are for routines to pick up (B5 D1).
+    // Null actor so routines do not skip these desk events as agent-authored.
     actor: null,
     untrusted: true,
     source: `desk:${snap.bridgeId}`,
@@ -1048,14 +966,12 @@ async function insertOutcomeEvents(
   const ids: string[] = [];
   for (const ev of events) {
     const id = await insertDomainEvent(tx, ev);
-    // The first flush of this batch already saved it: roll back what this one wrote.
     if (id === null) throw new DuplicateBatch();
     ids.push(id);
   }
   return ids;
 }
 
-/** The lead fields saved in earlier turns of the conversation (`desk.lead_captured`), newest winning. */
 async function knownLeadFields(db: Db, snap: Snapshot): Promise<Record<string, string>> {
   const rows = await db
     .select({ payload: domainEvents.payload })
@@ -1080,9 +996,6 @@ async function knownLeadFields(db: Db, snap: Snapshot): Promise<Record<string, s
   return known;
 }
 
-// ---- Debounced turns ----
-
-/** What the bridge side checks before a turn and does after it: the allowlist, the creator's authority, the send. */
 export interface DeskTurnHooks {
   admit(bridge: BridgeRow, conv: ConvRow): Promise<Omit<DeskOutboundTarget, "sectorName"> | null>;
   dispatch(messageId: string): Promise<void>;
@@ -1090,7 +1003,6 @@ export interface DeskTurnHooks {
 
 interface Item {
   id: string;
-  /** The bridge's version when the message was queued: a newer configuration cancels it. */
   version: number;
 }
 
@@ -1115,7 +1027,6 @@ const unrefClock: DebounceClock = {
   clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
 };
 
-/** The turns of one server: a debounce queue per quiet period, and a cancel switch per bridge. */
 class DeskRuntime {
   private readonly queues = new Map<number, DebounceQueue<Item>>();
   private readonly lanes = new Map<string, Lane>();
@@ -1143,7 +1054,6 @@ class DeskRuntime {
     return queued;
   }
 
-  /** Aborts the bridge's turn in flight; queued messages of the old configuration drop at their turn's start. */
   cancelBridge(bridgeId: string, reason: string): void {
     this.cancels.get(bridgeId)?.abort(reason);
     this.cancels.delete(bridgeId);
@@ -1180,7 +1090,6 @@ class DeskRuntime {
     return q;
   }
 
-  /** Resolves once the message is answered or dropped (or the turn failed), so `settle` waits for the debounce too. */
   private answered(key: string, id: string): Promise<void> {
     return new Promise((resolve) => {
       const set = this.waiters.get(key) ?? new Set();
@@ -1223,9 +1132,7 @@ class DeskRuntime {
     try {
       await runTurn(this.deps, lane, batch, signal, () => queue.fence(batch));
     } catch (err) {
-      // Superseded by a newer message: the queue keeps these messages for the next batch.
       if (batch.signal.aborted) throw err;
-      // The bridge changed under the turn: its messages belong to the old configuration and drop.
       if (cancel.aborted) return;
       throw err;
     } finally {
@@ -1245,7 +1152,6 @@ function runtimeOf(deps: AppDeps): DeskRuntime {
   return r;
 }
 
-/** Queues an inbound message for the conversation's next desk turn; false when it is already queued or stopped. */
 export function queueDeskTurn(
   deps: AppDeps,
   hooks: DeskTurnHooks,
@@ -1257,12 +1163,10 @@ export function queueDeskTurn(
   return runtimeOf(deps).push(bridge, conv, messageId, hooks);
 }
 
-/** The bridge's configuration changed or it was deleted: its turn in flight stops and its queued messages drop. */
 export function cancelDeskBridgeTurns(deps: Pick<AppDeps, "config">, bridgeId: string, reason: string): void {
   runtimes.get(deps.config)?.cancelBridge(bridgeId, reason);
 }
 
-/** Waits until no desk turn runs (tests). */
 export async function deskRuntimeIdle(deps: Pick<AppDeps, "config">): Promise<void> {
   await runtimes.get(deps.config)?.idle();
 }
@@ -1278,7 +1182,6 @@ export async function stopDeskRuntime(deps: Pick<AppDeps, "config">): Promise<vo
   if (runtimes.get(deps.config) === rt) runtimes.delete(deps.config);
 }
 
-/** Tests: stops the runtime (a new one starts on the next message) and empties the prefix cache. */
 export function resetDeskRuntimeForTest(deps: Pick<AppDeps, "config">): void {
   runtimes.get(deps.config)?.close();
   runtimes.delete(deps.config);
@@ -1287,7 +1190,6 @@ export function resetDeskRuntimeForTest(deps: Pick<AppDeps, "config">): void {
 
 const isInbound = (m: Pick<MsgRow, "direction">) => m.direction === "inbound";
 
-/** One turn: checks the bridge as it is now, runs desk-runtime, and saves only what passes both fences. */
 async function runTurn(
   deps: AppDeps,
   lane: Lane,
@@ -1414,7 +1316,6 @@ async function runTurn(
         },
         leadFields: {},
       };
-  // A newer message arrived while the model worked: none of this turn is kept, the next batch answers it all.
   if (!fence()) return;
   const saved = await saveDeskOutcome(deps, { snap, out, batch: inbound, result, processIds });
   if (saved.kind !== "saved") {

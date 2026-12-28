@@ -1,5 +1,3 @@
-// A mailbox connected through Composio (Gmail API or Microsoft Graph). Every request goes through Composio's
-// proxy with bounded reads, validated folder membership, preserved approved recipients, and safe errors.
 import { randomUUID } from "node:crypto";
 import type { AppDeps } from "../context";
 import { HttpError } from "../http";
@@ -109,8 +107,6 @@ export interface ComposioOutgoing {
   messageId?: string | null;
 }
 
-// ---- list and search ----
-
 function filterMessages<T extends ComposioSummary & { text?: string }>(
   messages: T[],
   input: ComposioSearchInput,
@@ -206,8 +202,6 @@ async function queryMessages(
     .map((m) => ("text" in m ? summaryOf(m) : m));
 }
 
-// ---- read ----
-
 async function readMessageInternal(
   deps: AppDeps,
   account: MailAccountRow,
@@ -266,8 +260,6 @@ export async function readMessage(
   const auth = composioAuth(deps, account);
   return readMessageInternal(deps, account, auth, id, opts.folder, opts.signal);
 }
-
-// ---- send ----
 
 async function postRawMail(
   deps: AppDeps,
@@ -332,7 +324,6 @@ export async function sendMessage(
   return postRawMail(deps, account, auth, raw, mail.threadId ?? null);
 }
 
-/** Sends a validated raw RFC 2822 message without altering approved recipients or dropping headers. */
 export async function transmitComposioMail(
   deps: AppDeps,
   account: MailAccountRow,
@@ -344,8 +335,6 @@ export async function transmitComposioMail(
   verifyRawMatchesEnvelope(raw, envelope);
   await postRawMail(deps, account, auth, raw, opts?.threadId ?? null);
 }
-
-// ---- drafts / organize / move ----
 
 export async function saveDraft(
   deps: AppDeps,

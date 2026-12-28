@@ -1,6 +1,4 @@
-// Catalog of connectors and scopes. Every catalog connector is a remote MCP server of the
-// vendor itself: the connection keeps the address and the credential, and the tools come from the server.
-// Built-in scopes: a read/write pair per area of the agent's own tools.
+// Catalog of vendor remote MCP servers and built-in area scope mappings.
 import type { ConnectorCatalog, ConnectorDef } from "@vanr/contract";
 
 export interface CatalogEntry {
@@ -8,15 +6,11 @@ export interface CatalogEntry {
   label: string;
   description: string;
   category: string;
-  /** Address of the vendor's remote MCP. */
   serverUrl: string;
-  /** How it authenticates: OAuth with dynamic client registration, API key or both. */
   auth: readonly ("oauth" | "api_key")[];
   accentColor: string;
 }
 
-// Public addresses of each vendor's MCP servers (Oct 2026), written down without calling them
-// (there was no network where this list was made).
 export const CATALOG: readonly CatalogEntry[] = [
   {
     id: "github",
@@ -67,7 +61,6 @@ export const CATALOG: readonly CatalogEntry[] = [
 
 export const catalogEntry = (id: string) => CATALOG.find((c) => c.id === id) ?? null;
 
-/** Built-in area → tools per level. The ones not listed here always apply (conversation). */
 export const BUILTIN_AREAS = {
   context: {
     read: ["search"],
@@ -124,7 +117,7 @@ export const BUILTIN_SCOPES: { id: string; label: string; access: "read" | "writ
     : []),
 ]);
 
-/** Built-in scope that allows the tool; null = conversation tool, always allowed. */
+/** Null means a conversation tool, which is always allowed. */
 export function builtinScopeOf(tool: string): string | null {
   for (const [area, levels] of Object.entries(BUILTIN_AREAS)) {
     if ((levels.read as readonly string[]).includes(tool)) return `${area}:read`;
@@ -133,7 +126,6 @@ export function builtinScopeOf(tool: string): string | null {
   return null;
 }
 
-/** Scopes of a connection: catalog `<id>:read|write`; own MCP `custom:<connection>:read|write`. */
 export const connectionScopes = (row: { id: string; connector: string; custom: boolean }) => {
   const base = row.custom ? `custom:${row.id}` : row.connector;
   return { read: `${base}:read`, write: `${base}:write` };

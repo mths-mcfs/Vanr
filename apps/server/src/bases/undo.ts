@@ -1,6 +1,3 @@
-// Undo and redo of what an agent wrote in a database (upsert_base_rows). Before touching anything, it checks
-// every row: if someone edited one after the agent, nothing changes (`action.changed_since`). Undo deletes the
-// rows created and gives the edited ones their values from before; redo writes again.
 import type { ActorRef } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import type { Props } from "@vanr/engine/props";
@@ -17,7 +14,6 @@ const { reversibleActions, dbTables, dbRows } = schema;
 const changed = (message: string) => new HttpError(409, "action.changed_since", message);
 const person = (userId: string): ActorRef => ({ type: "person", id: userId });
 
-// The action's params are read back from the database: each value is checked against the stored shape.
 const actorSchema = z.object({ type: z.enum(["person", "agent"]), id: z.string() });
 const propsSchema = z.record(
   z.string(),
@@ -38,7 +34,6 @@ const params = z.object({
   updated: z.array(
     z.object({ id: z.string(), before: propsSchema, after: propsSchema, version: z.number().int() }),
   ),
-  /** Rows created that the undo deleted (the redo creates them again). */
   removed: z.array(z.object({ props: propsSchema, body: z.string().nullable() })).optional(),
 });
 type Params = z.infer<typeof params>;
@@ -53,7 +48,6 @@ async function tableOf(deps: AppDeps, row: ActionRow): Promise<{ p: Params; tabl
   return { p, table };
 }
 
-/** The write that leaves the row with exactly `target` (whatever is left over becomes null). */
 function replaceWith(table: TableRow, current: Props, target: Props): Record<string, unknown> {
   const writable = new Set(table.defs.map((d) => d.id));
   const out: Record<string, unknown> = {};
@@ -67,7 +61,6 @@ function replaceWith(table: TableRow, current: Props, target: Props): Record<str
   return out;
 }
 
-/** Checks the edited rows (all at the expected version) before writing any of them. */
 async function checkUpdated(tx: Tx, table: TableRow, updated: Params["updated"]) {
   if (!updated.length) return new Map<string, Props>();
   const rows = await tx
@@ -90,7 +83,6 @@ async function checkUpdated(tx: Tx, table: TableRow, updated: Params["updated"])
   return new Map(rows.map((r) => [r.id, r.props]));
 }
 
-/** A value from before that the current schema rejects (a deleted option, a changed type) is also "changed since". */
 function asChanged(err: unknown): never {
   if (err instanceof HttpError && err.code === "base.invalid_props")
     throw changed("The database's properties changed after the agent");
@@ -99,7 +91,6 @@ function asChanged(err: unknown): never {
 
 type Ops = Parameters<Parameters<typeof rewriteRows>[3]>[0];
 
-/** Takes the edited rows back to `side`; returns the new versions (the next undo or redo checks them). */
 async function rewrite(ops: Ops, updated: Params["updated"], side: "before" | "after") {
   const current = await checkUpdated(ops.tx, ops.table, updated);
   const out: Params["updated"] = [];
@@ -118,8 +109,7 @@ async function setParams(tx: Tx, row: ActionRow, next: Partial<Params>) {
     .where(eq(reversibleActions.id, row.id));
 }
 
-// Undo and redo run in a single transaction (the rows and the action's params): either everything goes back,
-// or nothing changes. One transaction per row would leave the first row reverted for good when the second fails.
+// Single transaction for all rows and action params so partial failures revert nothing.
 export const BASE_UNDOERS: Record<"base_rows_upserted", Undoer> = {
   base_rows_upserted: {
     async undo(deps, row, actorUserId) {

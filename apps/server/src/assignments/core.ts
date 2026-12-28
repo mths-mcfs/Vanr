@@ -1,7 +1,3 @@
-// Assignments: a goal with its own thread, owner, participants, plan, decisions, reviews, commands that need
-// a person, and the submission. The executor is the agent itself (on the server, through the thread) or
-// Claude Code / Codex on the lent runner (one job at a time, resumable by its session).
-// The messages' meta keeps only pointers; the state comes from here and the `assignment.updated` event tells.
 import type {
   Assignment,
   AssignmentCommand,
@@ -76,11 +72,7 @@ export async function assignmentOfThread(db: Db, threadId: string): Promise<Assi
   return row ?? null;
 }
 
-/**
- * The viewer's role: owner, participant, or read-only (who reads the channel). null = doesn't see the assignment.
- * A participant who can't read the channel (left the private channel, or never was in it) doesn't see it either:
- * the assignment's plan and decisions stay with the channel's members.
- */
+/** Participants who lost channel access also return null (cannot see the assignment). */
 export async function roleOf(
   db: Db,
   me: { workspaceId: string; userId: string },
@@ -168,14 +160,9 @@ async function rolesOf(
 }
 
 export const canActRole = (role: AssignmentRole | null) => role === "owner" || role === "decide";
-/**
- * Who manages the assignment: its owner, or whoever has the workspace's `configure`. Only they let people in, so the
- * join requests are theirs to list, answer and count as waiting.
- */
 export const managesAssignment = (me: Pick<WorkspaceMember, "userId" | "role">, row: AssignmentRow) =>
   row.ownerId === me.userId || can(me.role, "configure");
 
-/** The assignment as the person may see it; 404 for whoever neither reads the channel nor takes part. */
 export async function viewAssignment(deps: AppDeps, me: WorkspaceMember, id: string) {
   const row = await assignmentInWorkspace(deps.db, me.workspaceId, id);
   const role = await roleOf(deps.db, me, row);
@@ -183,7 +170,6 @@ export async function viewAssignment(deps: AppDeps, me: WorkspaceMember, id: str
   return { row, role };
 }
 
-/** Who may act (the owner or who decides); everyone else gets 403. */
 export async function actOn(deps: AppDeps, me: WorkspaceMember, id: string) {
   const v = await viewAssignment(deps, me, id);
   if (!canActRole(v.role))
@@ -195,11 +181,7 @@ export function requireOpen(row: AssignmentRow) {
   if (isClosed(row)) throw new HttpError(409, "assignment.closed", "This assignment is closed");
 }
 
-/**
- * The assignment's runner: the one chosen (or lent on the handover) or, with no choice, the agent's,
- * as long as the assignment's owner may use that runner. Only a runner paired to the assignment's workspace and
- * neither removed nor revoked: an id that points at another workspace's runner finds none.
- */
+/** Only a runner paired to this workspace and neither removed nor revoked. */
 export async function runnerOfAssignment(
   db: Db,
   row: Pick<AssignmentRow, "runnerId" | "agentId" | "workspaceId" | "ownerId">,
@@ -279,7 +261,6 @@ export type AssignmentChange =
   | "job"
   | "join";
 
-/** Tells the channel the assignment changed; `extra` carries what the client applies directly (e.g. the answered suggestion). */
 export function publishAssignment(
   deps: AppDeps,
   row: AssignmentRow,
@@ -312,7 +293,6 @@ export async function updateAssignment(
   return out;
 }
 
-/** Changes the status only if it is still one of the expected ones (two people clicking at once). */
 export async function moveAssignment(
   deps: AppDeps,
   row: AssignmentRow,
@@ -328,8 +308,6 @@ export async function moveAssignment(
   if (next) publishAssignment(deps, next, change);
   return next ?? null;
 }
-
-// ---- API formats ----
 
 export function toDecision(row: DecisionRow): AssignmentDecision {
   return {
@@ -388,8 +366,6 @@ export function toSubmission(row: SubmissionRow): AssignmentSubmission {
     createdAt: row.createdAt.toISOString(),
   };
 }
-
-// ---- the assignment's files ----
 
 const STATUS_MARK: Record<string, string> = {
   todo: " ",
@@ -456,12 +432,6 @@ export async function nameMap(db: Db, ids: string[]): Promise<Map<string, string
   return new Map(rows.map((r) => [r.id, r.name]));
 }
 
-// ---- messages in the thread ----
-
-/**
- * A person's message in the assignment's thread, which the agent receives (start, resume, ask for changes).
- * The runtime hands it to the agent after it is saved.
- */
 export async function personSays(
   deps: AppDeps,
   row: AssignmentRow,
@@ -485,13 +455,12 @@ export async function personSays(
   return message;
 }
 
-/** The agent's message in the thread (decision card, report, submission). */
 export async function agentSays(
   deps: AppDeps,
   row: AssignmentRow,
   text: string,
   meta: Record<string, unknown>,
-  /** A fixed client id makes the post idempotent: posting it again returns the same message. */
+  /** Fixed clientId makes posts idempotent. */
   clientId: string = newId("am"),
 ) {
   const channel = await channelInWorkspace(deps.db, row.workspaceId, row.channelId);
@@ -534,10 +503,6 @@ function isWaitingOnViewer(
   );
 }
 
-/**
- * Whether something in the open assignment waits on the person: a request to take part, on whoever lets people in;
- * anything else, on who decides.
- */
 export async function waitingFor(
   db: Db,
   me: Pick<WorkspaceMember, "workspaceId" | "userId" | "role">,
@@ -641,7 +606,6 @@ async function fetchVisible(
   return { rows: rows.filter((r) => roles.has(r.id)).reverse(), roles };
 }
 
-/** The assignments the person sees (channels they read and the ones they take part in). */
 export async function visibleAssignments(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -970,7 +934,6 @@ async function enrichAssignments(
   });
 }
 
-/** Lists visible assignments with batched visibility, waiting counts and page enrichment. */
 export async function listAssignments(
   deps: AppDeps,
   me: WorkspaceMember,

@@ -1,7 +1,4 @@
-// Event fan-out to the connected browsers, with a bounded per-channel sequence ring buffer for
-// audience-preserving resumable streams. The database remains the source of truth: when a client's
-// cursor is evicted or ahead of the server (e.g. after a restart), the server signals `resync: true`
-// so the browser refetches over HTTP cleanly.
+// Browser event fan-out with bounded audience-filtered per-channel replay ring buffers; DB stays source of truth.
 import type { AGUIEvent } from "@ag-ui/core";
 import { newId } from "@vanr/engine/ids";
 import type { ServerWebSocket } from "bun";
@@ -18,7 +15,6 @@ export interface BrowserSocketData {
   kind: "browser";
   workspaceId: string;
   userId: string;
-  /** The Better Auth session that opened the socket: when it ends, the socket closes. */
   sessionId: string;
   channels: Set<string>;
   lastTypingAt: Map<string, number>;
@@ -26,7 +22,6 @@ export interface BrowserSocketData {
 
 export type BrowserSocket = ServerWebSocket<BrowserSocketData>;
 
-/** Exact original audience of a buffered channel event. Enforced strictly on replay. */
 export type BufferedAudience =
   | { kind: "channel"; exceptUserId?: string }
   | { kind: "user"; workspaceId: string; userId: string };
@@ -48,30 +43,19 @@ export interface SubscribeResult {
 }
 
 export interface ReplayBudgetOptions {
-  /** Sliding budget window in milliseconds (default: 10_000). */
   windowMs?: number;
-  /** Max replay-bearing `subscribe` requests per connection per window (default: 30). */
   maxRequests?: number;
-  /** Max replayed events per connection per window (default: 1_000). */
   maxEvents?: number;
-  /** Max UTF-8 bytes of replayed frames per connection per window (default: 2 MiB). */
   maxBytes?: number;
-  /** Max replay-bearing `subscribe` requests per session across reconnects per window (default: 2x maxRequests). */
   maxSessionRequests?: number;
-  /** Max replayed events per session across reconnects per window (default: 2x maxEvents). */
   maxSessionEvents?: number;
-  /** Max UTF-8 bytes of replayed frames per session across reconnects per window (default: 2x maxBytes). */
   maxSessionBytes?: number;
 }
 
 export interface HubOptions {
-  /** Maximum buffered events retained per channel for reconnect replay. */
   bufferSize?: number;
-  /** Optional explicit stream epoch/generation (defaults to a fresh random id per Hub instance). */
   streamEpoch?: string;
-  /** Clock in epoch ms for replay budget windows (defaults to `Date.now`). */
   now?: () => number;
-  /** Per-connection (and per-session reconnect) work and rate budget for `subscribe` replay. */
   replayBudget?: ReplayBudgetOptions;
 }
 
@@ -109,14 +93,12 @@ interface ChannelStream {
   buffer: BufferedChannelEvent[];
 }
 
-/** Who publishes events. Routes and services depend only on this; tests can record what went out. */
 interface Publisher {
   toChannel(channelId: string, event: RealtimeEvent, opts?: { exceptUserId?: string }): void;
   toUser(workspaceId: string, userId: string, event: RealtimeEvent, opts?: { channelId?: string }): void;
   toWorkspace(workspaceId: string, event: RealtimeEvent): void;
 }
 
-/** Strictly enforces the original event audience before replaying to a socket or viewer. */
 export function canDeliverBuffered(
   entry: Pick<BufferedChannelEvent, "audience">,
   viewer: { workspaceId: string; userId: string },
@@ -136,19 +118,14 @@ export class Hub implements Publisher {
   private readonly byWorkspace = new Map<string, Set<BrowserSocket>>();
   private readonly listeners = new Set<(target: string, event: RealtimeEvent) => void>();
   private readonly streams = new Map<string, ChannelStream>();
-  /** Exact channel seqs already sent to a socket before a replay completes (prevents duplicate delivery without skipping lower seqs). */
   private readonly sentSeqs = new WeakMap<BrowserSocket, Map<string, Set<number>>>();
-  /** Per-connection sliding-window replay work & rate ledger (GC'd automatically when socket closes). */
   private readonly connBudgets = new WeakMap<BrowserSocket, ReplayLedger>();
-  /** Per-session sliding-window replay ledger keyed by authenticated `sessionId`, ordered by `lastAt`. */
   private readonly sessionBudgets = new Map<string, ReplayLedger>();
-  /** Single unref'd timer expiring the oldest idle session ledger once its sliding window elapses. */
   private sessionSweepTimer: ReturnType<typeof setTimeout> | null = null;
   private sessionSweepAt: number | null = null;
   private readonly bufferSize: number;
   private readonly now: () => number;
   private readonly budget: ResolvedReplayBudget;
-  /** Unique generation of this Hub's in-memory sequence space: changes on every server restart. */
   readonly streamEpoch: string;
 
   constructor(opts: HubOptions = {}) {
@@ -170,7 +147,6 @@ export class Hub implements Publisher {
     };
   }
 
-  /** For tests: receives everything that was published. */
   onPublish(listener: (target: string, event: RealtimeEvent) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -203,19 +179,12 @@ export class Hub implements Publisher {
     this.sentSeqs.get(ws)?.delete(channelId);
   }
 
-  /** Current highest sequence number emitted on `channelId` (0 if none yet). */
   channelSeq(channelId: string): number {
     const stream = this.streams.get(channelId);
     return stream ? stream.nextSeq - 1 : 0;
   }
 
-  /**
-   * Subscribes `ws` to `channelId` and, when `afterSeq` is supplied, synchronously replays missed
-   * audience-authorized events BEFORE joining the live fan-out so replay-before-live ordering holds
-   * without duplicates. If `afterEpoch` differs from `this.streamEpoch` (e.g. server restarted and
-   * sequences reset), immediately signals `resync: true, reason: "epoch_mismatch"` instead of
-   * silently skipping new events `1..afterSeq`. Callers MUST verify `canReadChannel` before calling.
-   */
+  /** Replays missed authorized events before joining live fan-out; checks `afterEpoch` to detect restarts. Caller must check `canReadChannel`. */
   subscribeWithReplay(
     ws: BrowserSocket,
     channelId: string,
@@ -313,7 +282,6 @@ export class Hub implements Publisher {
               frames.push({ seq: entry.seq, serialized });
             }
             if (exceeded) {
-              // Abort with zero gapped frames and signal resync, charging the rate attempt against both ledgers.
               this.recordLedger(connLedger, now, 0, 0);
               this.recordSessionLedger(sessKey, now, 0, 0);
               resync = true;
@@ -328,8 +296,7 @@ export class Hub implements Publisher {
       }
     }
 
-    // Wire schema (`RealtimeClient`) validates `"evicted" | "cursor_ahead" | "epoch_mismatch"` or omitted `reason`
-    // (which defaults to resync refetch). Omit `"replay_budget"` on the wire while returning it in `SubscribeResult`.
+    // Wire schema omits "replay_budget" (falls back to resync); SubscribeResult still returns it.
     const wireReason = reason === "replay_budget" ? undefined : reason;
     const ack: Record<string, unknown> = {
       type: "subscribed",
@@ -357,10 +324,6 @@ export class Hub implements Publisher {
     };
   }
 
-  /**
-   * Returns audience-filtered buffered events adapted into `@ag-ui/core@1.0.5` events for a channel
-   * after `afterSeq`. If `afterEpoch` differs from `this.streamEpoch`, signals `resync: true`.
-   */
   replayAgUi(
     channelId: string,
     viewer: { workspaceId: string; userId: string },
@@ -398,19 +361,16 @@ export class Hub implements Publisher {
     return (this.byUser.get(`${workspaceId}:${userId}`)?.size ?? 0) > 0;
   }
 
-  /** Every browser socket now (the revalidation sweep walks them). */
   sockets(): BrowserSocket[] {
     return [...this.byWorkspace.values()].flatMap((set) => [...set]);
   }
 
-  /** The session ended (sign-out, revoked): its sockets close at once. */
   dropSession(sessionId: string): void {
     for (const ws of this.sockets()) if (ws.data.sessionId === sessionId) this.cut(ws, 4401, "session ended");
     this.sessionBudgets.delete(sessionId);
     this.pruneExpiredReplayBudgets();
   }
 
-  /** Evicts expired session replay ledgers whose sliding window has elapsed and updates the idle sweep timer. */
   pruneExpiredReplayBudgets(now = this.now()): number {
     const cutoff = now - this.budget.windowMs;
     let evicted = 0;
@@ -423,11 +383,6 @@ export class Hub implements Publisher {
     return evicted;
   }
 
-  /**
-   * Removes a channel from someone who lost access (left the private channel), or every socket of a person who
-   * left the workspace. Whoever removes a member or changes a role (routes/workspaces) calls it in the same path.
-   * Each socket that followed a channel it loses is told (`unsubscribed`), so the browser drops what it cached.
-   */
   dropUser(workspaceId: string, userId: string, channelId?: string): void {
     for (const ws of [...(this.byUser.get(`${workspaceId}:${userId}`) ?? [])]) {
       for (const lost of channelId ? [channelId] : [...ws.data.channels]) {
@@ -439,7 +394,6 @@ export class Hub implements Publisher {
     }
   }
 
-  /** Takes the socket out of every audience before closing it: nothing more goes to it from here. */
   cut(ws: BrowserSocket, code: number, reason: string): void {
     this.remove(ws);
     ws.close(code, reason);
@@ -498,8 +452,7 @@ export class Hub implements Publisher {
   }
 
   private noteSent(ws: BrowserSocket, channelId: string, seq: number): void {
-    // Only need to track exact live seqs delivered while the socket is NOT yet subscribed to the channel
-    // (e.g. a `toUser(..., { channelId })` firing while `canReadChannel` is awaited before replay).
+    // Track live seqs sent before subscribe finishes to deduplicate replay overlap.
     if (ws.data.channels.has(channelId)) return;
     let byChannel = this.sentSeqs.get(ws);
     if (!byChannel) {
@@ -575,7 +528,6 @@ export class Hub implements Publisher {
       this.sessionSweepTimer = null;
       this.sessionSweepAt = null;
       const currentNow = this.now();
-      // If a frozen manual test clock did not move at all, skip re-arming to avoid spinning; next hub activity prunes.
       if (currentNow === armedAt) return;
       this.pruneExpiredReplayBudgets(currentNow);
     }, delayMs);
@@ -609,11 +561,7 @@ export class Hub implements Publisher {
   }
 }
 
-/**
- * Monotonic elapsed clock for replay budget windows. Defaults to `performance.now()` so OS wall-clock
- * NTP steps never rewind or stall idle expiry. When a custom clock is injected (tests), forward jumps
- * are preserved while backward steps fall back to monotonic `performance.now()` elapsed time.
- */
+/** Uses `performance.now()` elapsed time so NTP backward steps never stall expiry. */
 function makeMonotonicClock(customNow?: () => number): () => number {
   if (!customNow) return () => performance.now();
   let lastRaw = customNow();

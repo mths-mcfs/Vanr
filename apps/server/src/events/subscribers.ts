@@ -1,15 +1,3 @@
-// The server's domain event subscribers, in one list the boot subscribes to the bus.
-//
-// - `issue.created` fires routines through `issueRoutines`, whose visibility rules know an issue's channel.
-// - `debate.concluded` fires routines through the debates' effect-key outbox (debates.ts `drainConcludedOutbox`), as
-//   before the bus: `handleDomainEventForRoutines` skips it, so a concluded debate fires each routine once.
-// - Every other type reaches the routines' event triggers, untrusted ones included: the fire keeps their provenance.
-// - A resolved decision wakes the process run waiting on it (`decisionWakeRelay` through the motor's wake target),
-//   and any event a `wait_event` step waits for reaches its run (`processEventWaits`).
-// - A Base's row writes check the knowledge watchers that read that Base.
-// - A challenged premise queues a `premise_challenged` item in Decisions once per event, and relays the signal.
-// - A process run's start and end, and a challenged premise, reach the workspace's browsers as id-only signals.
-// - The desk runtime's handoff queues a decision, and its process request starts the intake process (desk.ts).
 import { schema } from "@vanr/engine/db";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
@@ -27,7 +15,6 @@ import { decisionWakeRelay, type Subscriber } from "./bus";
 
 const { dbDatabases, dbTables, decisionItems, knowledgePages, knowledgeWatchers } = schema;
 
-/** The row writes of a Base, one event per row and one per import. */
 export const BASE_ROW_EVENTS = [
   "base.row_created",
   "base.row_updated",
@@ -56,7 +43,6 @@ export function baseWatchers(deps: AppDeps): Subscriber {
   };
 }
 
-/** The run events the motor records (`RUN_EVENT` in motor.ts). */
 export const PROCESS_RUN_EVENTS = [
   "process.run_started",
   "process.run_completed",
@@ -76,7 +62,6 @@ const ASSERTION_SYMBOL: Record<string, string> = {
   neq: "!=",
 };
 
-/** `min(Margin) = 12 (expected >= 30)`: the column by its name (`columnName`), its id only once it is gone. */
 function formatObservedPremise(payload: Record<string, unknown>, columnName: string | null): string {
   const agg = str(payload.agg);
   const value = num(payload.value);
@@ -92,7 +77,6 @@ function formatObservedPremise(payload: Record<string, unknown>, columnName: str
   return `${metric} = ${value} (expected ${ASSERTION_SYMBOL[op] ?? op} ${expected})`;
 }
 
-/** Opens one `premise_challenged` Decision item per `knowledge.premise_challenged` domain event. */
 export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
   return {
     name: "decisions.premise_challenged",
@@ -140,13 +124,11 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
       const watchedPage = watcher.pageId !== null ? await livePage(watcher.pageId) : null;
       if (watcher.pageId !== null && !watchedPage) return;
 
-      // A database hosted inside a wiki page always enforces that host page's read ACL, even when the watcher
-      // also names its own premise page.
+      // Always enforce the hosted database's wiki page read ACL in addition to any premise page.
       const hostPage = base.pageId !== null ? await livePage(base.pageId) : null;
       if (base.pageId !== null && !hostPage) return;
 
-      // The table the check read, and on a linked view the Base it belongs to: its host page is read too, so a
-      // restricted source never shows its column or its number to someone who doesn't read it.
+      // Also enforce the source Base's host page ACL on linked views.
       const tableId = str(event.payload.tableId);
       const [table] = tableId
         ? await deps.db
@@ -170,7 +152,6 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
         }
       }
 
-      // Every page a reader must read, once each: the first is the item's subject, the others its payload's.
       const pages = [watchedPage, hostPage, sourceHostPage]
         .filter((p): p is { id: string; title: string } => p !== null)
         .filter((p, i, all) => all.findIndex((q) => q.id === p.id) === i);
@@ -207,8 +188,7 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
               createdBy: null,
             };
 
-      // Serialize concurrent or redelivered handlers for the same event so an overlapping delivery after
-      // resolution or dismissal can never reopen the premise.
+      // Serialize concurrent deliveries for the same event so late redelivery cannot reopen a resolved premise.
       const queued = await deps.db.transaction(async (tx) => {
         await tx.execute(
           sql`select pg_advisory_xact_lock(hashtextextended(${`premise-decision:${event.workspaceId}:${event.id}`}, 0))`,
@@ -243,7 +223,6 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
   };
 }
 
-/** Relays what the motor and the watchers record to the browsers, after the commit that recorded it. */
 export function browserSignals(deps: AppDeps): Subscriber {
   return {
     name: "realtime.signals",

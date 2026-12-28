@@ -1,6 +1,3 @@
-// Runners: pairing (device code), the installer, the list and management of the runners, each agent's
-// environment (a paired runner or the cloud machine, when the installation has a provider), its command approval
-// and the settings of the cloud environment.
 import type {
   AgentCommandPolicy,
   EnvironmentTarget,
@@ -79,17 +76,12 @@ const {
 
 const offline = () => conflict("runner.offline", "The runner is offline");
 
-/** The change is saved, but the cloud machine didn't confirm closing: it may still be on. Repeating retries it. */
 const notClosed = (how: "paused" | "deleted") =>
   new HttpError(
     502,
     "sandbox.not_closed",
     `Saved, but the cloud machine could not be ${how}. Try again in a moment.`,
   );
-/**
- * What the member may do on a sector, or null when its runner rows aren't theirs to see: a sector of another
- * workspace, or one they are not a member of (an admin is a member of every sector).
- */
 export async function sectorOfMember(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -100,10 +92,8 @@ export async function sectorOfMember(
   return access.member ? access : null;
 }
 
-/** `?sectorId=` on a runner list: that sector's rows, or the agent's own (outside any sector) when missing. */
 export const sectorQuery = z.object({ sectorId: z.string().min(1).max(64).optional() });
 
-/** The scope a list reads: the sector the caller may see (404 otherwise), or null for the agent's own rows. */
 export async function listScope(deps: AppDeps, me: WorkspaceMember, sectorId: string | undefined) {
   if (sectorId === undefined) return null;
   if (!(await sectorOfMember(deps, me, sectorId))) throw notFound("Sector not found");
@@ -120,17 +110,11 @@ export function runnerError(err: unknown): never {
 
 const MAX_TIMEOUT_S = 3600;
 
-/**
- * Changing the binding and closing its requests commit together, before any new send can claim them. Lending a
- * runner checks the archive under the agent's lock (an archive that lands mid-request wins) and turns the agent's
- * environment on in the same step; clearing it does neither.
- */
+/** Atomically updates runner binding and cancels open requests; lending checks archival under the agent lock. */
 async function setAgentRunner(deps: AppDeps, agentId: string, runnerId: string | null, cloud = false) {
   const { previous, closed } = await deps.db.transaction(async (tx) => {
-    // "No key update": it still waits on an archive and on a start's share lock, but not on the key-share lock an
-    // agent_environments insert takes on the agent (its foreign key), so a first lend racing a stop can't deadlock.
+    // `FOR NO KEY UPDATE` avoids deadlocking with `agent_environments` FK key-share inserts.
     const [agent] = await tx.select().from(agents).where(eq(agents.id, agentId)).for("no key update");
-    // Choosing the cloud is a write an archived agent refuses, the same as lending a runner.
     if (runnerId || cloud) {
       if (!agent) throw notFound("Agent not found");
       requireActiveAgent(agent);
@@ -146,7 +130,6 @@ async function setAgentRunner(deps: AppDeps, agentId: string, runnerId: string |
       previous ?? "",
       previous && previous !== runnerId ? [agentId] : [],
     );
-    // The runner and the cloud flag change under the same lock: two target changes at once can't leave both.
     if ((runnerId || cloud) && agent) {
       // The same runner again (a retry of a swap whose cloud cleanup failed) keeps its state: a stop holds.
       if (cloud || runnerId !== previous)
@@ -161,7 +144,6 @@ async function setAgentRunner(deps: AppDeps, agentId: string, runnerId: string |
           })
           .onConflictDoUpdate({
             target: agentEnvironments.agentId,
-            // A new target starts clean: a person's stop of the old one doesn't hold it.
             set: { status: "running", cloud, stoppedBy: null, updatedAt: deps.now() },
           });
     } else
@@ -186,14 +168,12 @@ async function sandboxOf(deps: AppDeps, workspaceId: string): Promise<SandboxSet
     .where(eq(sandboxPolicies.workspaceId, workspaceId));
   return {
     enabled: row?.enabled ?? false,
-    // The cloud environment needs the installation's provider; without it, only paired runners.
     available: deps.cloud !== null,
     network: row?.network ?? "allowlist",
     permittedDomains: row?.permittedDomains ?? [],
     minutesPerDay: row?.minutesPerDay ?? 120,
     cloudIdleMinutes: row?.cloudIdleMinutes ?? 10,
     cloudMonthlyMinutes: row?.cloudMonthlyMinutes ?? 600,
-    // Screen control: the provider must have a screen, and the workspace must turn it on.
     screenAvailable: deps.cloud?.hasScreen ?? false,
     cloudScreen: row?.cloudScreen ?? false,
     commandTimeoutSec: row?.commandTimeoutSec ?? 120,
@@ -203,8 +183,6 @@ async function sandboxOf(deps: AppDeps, workspaceId: string): Promise<SandboxSet
 }
 
 const DOMAIN = /^(\*\.)?([a-z0-9-]+\.)+[a-z]{2,}$/;
-
-/** The agent leaves the cloud: its machine is deleted (charged up to now) and the choice cleared. */
 
 async function commandPolicyView(
   deps: AppDeps,
@@ -233,8 +211,6 @@ async function commandPolicyView(
 }
 
 export function registerRunners(app: Hono<AppEnv>) {
-  // ---- installer and bundle (no session) ----
-
   app.get("/api/v1/runners/install.sh", async (c) => {
     const deps = c.get("deps");
     const bundle = await runnerBundle();
@@ -269,8 +245,6 @@ export function registerRunners(app: Hono<AppEnv>) {
     return c.json(manifest, 200, { "cache-control": "no-store" });
   });
 
-  // ---- the runner's session: device credential → single-use session + new credential ----
-
   app.post("/api/v1/runners/session", async (c) => {
     const input = await readJson(
       c,
@@ -288,8 +262,6 @@ export function registerRunners(app: Hono<AppEnv>) {
     return c.json(await mintSession(c.get("deps"), credential), 200, { "cache-control": "no-store" });
   });
 
-  // ---- pairing: the runner (no session) ----
-
   app.post("/api/v1/runner-pairings", async (c) => {
     const input = await readJson(c, pairingStartInput);
     return c.json(await startPairing(c.get("deps"), input));
@@ -300,8 +272,6 @@ export function registerRunners(app: Hono<AppEnv>) {
     const res = await pollPairing(c.get("deps"), deviceCode);
     return c.json(res.body, res.status);
   });
-
-  // ---- pairing: the person on /connect ----
 
   app.get("/api/v1/runner-pairings/:pairingCode", async (c) => {
     const user = requireUser(c);
@@ -320,8 +290,6 @@ export function registerRunners(app: Hono<AppEnv>) {
     const input = await readJson(c, z.object({ name: z.string().trim().max(80).optional() }));
     return c.json(await confirmPairing(c.get("deps"), me, param(c, "pairingCode"), input));
   });
-
-  // ---- the workspace's runners ----
 
   app.get(`${WORKSPACE}/runners`, async (c) => {
     const me = requireMember(c);
@@ -424,7 +392,6 @@ export function registerRunners(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // Revoking: the credential stops working and the connection drops now; the runner comes back by pairing again.
   app.post(`${WORKSPACE}/runners/:runnerId/revoke`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -451,7 +418,6 @@ export function registerRunners(app: Hono<AppEnv>) {
         z.object({ disableTool: z.enum(RUNNER_TOOLS) }),
       ]),
     );
-    // Only the runner changes its access (its config is the source); the server keeps what it returns.
     const res = await deps.runners
       .call<"access.reduce", { access: typeof row.access }>(row.id, "access.reduce", input, {
         timeoutMs: 15_000,
@@ -521,11 +487,8 @@ export function registerRunners(app: Hono<AppEnv>) {
   });
 
   app.get("/api/v1/desktop/releases/latest", (c) =>
-    // There is no desktop app on this installation: the client takes a 404 as "no version".
     c.json({ error: { code: "not_found", message: "No desktop app for this platform" } }, 404),
   );
-
-  // ---- the agent's environment ----
 
   app.get(`${WORKSPACE}/agents/:agentId/environment`, async (c) => {
     const me = requireMember(c);
@@ -539,7 +502,6 @@ export function registerRunners(app: Hono<AppEnv>) {
     workspaceId: string,
     agentId: string,
     status: "running" | "stopped" | "none",
-    /** Who stopped it (only who edits the agent can): it waits for one of them to start it again. */
     stoppedBy: string | null = null,
   ) => {
     await deps.db.transaction(async (tx) => {
@@ -581,7 +543,6 @@ export function registerRunners(app: Hono<AppEnv>) {
         throw conflict("sandbox.not_set_up", "This installation has no cloud sandbox; pair a runner");
       return c.json(await setStatus(deps, me.workspaceId, agent.id, "running"));
     }
-    // Starting the agent's environment is using its runner.
     requireRunnerUse(me, await runnerInWorkspace(deps.db, me.workspaceId, agent.environmentId));
     if (!deps.runners.isOnline(agent.environmentId)) throw offline();
     return c.json(await setStatus(deps, me.workspaceId, agent.id, "running"));
@@ -593,10 +554,8 @@ export function registerRunners(app: Hono<AppEnv>) {
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
     requireAgentEditor(me, agent);
     if (agent.environmentId) {
-      // Stopping cancels the runner's jobs: only whoever may use it (a removed runner has nothing left to stop).
       const [runner] = await deps.db.select().from(runners).where(eq(runners.id, agent.environmentId));
       if (runner && !runner.removedAt) requireRunnerUse(me, runner);
-      // Stops what the agent had running there.
       const running = await deps.db
         .select({ id: runnerJobs.id })
         .from(runnerJobs)
@@ -611,8 +570,7 @@ export function registerRunners(app: Hono<AppEnv>) {
           )
           .catch(() => {});
     }
-    // Stopped first, so an op waiting to start refuses; then, on the cloud, the machine pauses (its files stay)
-    // and stops counting minutes.
+    // Stop first so queued ops refuse before pausing the cloud machine.
     const stopped = await setStatus(deps, me.workspaceId, agent.id, "stopped", me.userId);
     if (!(await closeCloud(deps, agent.id, "pause"))) throw notClosed("paused");
     return c.json(stopped);
@@ -624,7 +582,6 @@ export function registerRunners(app: Hono<AppEnv>) {
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
     requireAgentEditor(me, agent);
     const previous = await setAgentRunner(deps, agent.id, null);
-    // Swapping the cloud for nothing deletes the machine: nobody pays for a forgotten one.
     const closed = await closeCloud(deps, agent.id, "kill");
     await setStatus(deps, me.workspaceId, agent.id, "none");
     if (previous) {
@@ -644,7 +601,6 @@ export function registerRunners(app: Hono<AppEnv>) {
       z.object({ runnerId: z.string().max(64).nullable(), cloud: z.boolean().optional() }),
     );
     if (cloud) {
-      // The cloud machine needs the installation's provider and a workspace that turned it on.
       if (runnerId) throw new HttpError(400, "bad_request", "Choose a paired runner or the cloud, not both");
       requireActiveAgent(agent);
       if (!deps.cloud)
@@ -657,25 +613,20 @@ export function registerRunners(app: Hono<AppEnv>) {
       const target: EnvironmentTarget = { kind: "cloud", runnerId: null, name: null, online: true };
       return c.json(target);
     }
-    // Lending a runner is a write an archived agent refuses; clearing it stays open, as DELETE /environment.
     if (runnerId) requireActiveAgent(agent);
     if (runnerId) {
       const runner = await runnerInWorkspace(deps.db, me.workspaceId, runnerId);
       requireRunnerUse(me, runner);
     }
     const previous = await setAgentRunner(deps, agent.id, runnerId);
-    // Swapping the cloud for a runner (or for nothing) deletes the machine: nobody pays for a forgotten one.
     const closed = await closeCloud(deps, agent.id, "kill");
     const target = await targetOf(deps, runnerId);
-    // The same shape as every `environment.updated`: the agent's page updates the card without fetching.
     await emitEnvironment(deps, me.workspaceId, agent.id);
     for (const id of new Set([previous, runnerId])) if (id) await pushAgents(deps, id);
     if (!closed) throw notClosed("deleted");
     const out: EnvironmentTarget = target ?? { kind: "cloud", runnerId: null, name: null, online: false };
     return c.json(out);
   });
-
-  // ---- the agent's cloud machine: use against the limits, and the month's budget ----
 
   app.get(`${WORKSPACE}/agents/:agentId/environment/cloud`, async (c) => {
     const me = requireMember(c);
@@ -704,8 +655,6 @@ export function registerRunners(app: Hono<AppEnv>) {
     return c.json(await cloudUsageOf(deps, me.workspaceId, agent.id));
   });
 
-  // ---- when the agent's commands and file writes wait for a person, apart from the sandbox ----
-
   app.get(`${WORKSPACE}/agents/:agentId/environment/approval`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -713,7 +662,6 @@ export function registerRunners(app: Hono<AppEnv>) {
     return c.json(await commandPolicyView(deps, me.workspaceId, agent));
   });
 
-  // Whoever edits the agent changes the mode and the rules; the same rule twice is kept once.
   app.put(`${WORKSPACE}/agents/:agentId/environment/approval`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -723,8 +671,7 @@ export function registerRunners(app: Hono<AppEnv>) {
     const body = await readJson(c, commandPolicyInput);
     const seen = new Set<string>();
     const rules = body.rules.filter((r) => {
-      // Commands match word by word, so their spacing doesn't count; a path's spaces are part of its name. The
-      // action is part of the key: an "allow" and a "deny" for the same start both stay, and deny wins.
+      // Collapse command whitespace; action is part of the key so allow and deny coexist (deny wins).
       const prefix = r.kind === "command" ? r.prefix.replace(/\s+/g, " ") : r.prefix;
       const key = `${r.kind}\n${r.action}\n${prefix}`;
       if (seen.has(key)) return false;
@@ -738,8 +685,6 @@ export function registerRunners(app: Hono<AppEnv>) {
       .onConflictDoUpdate({ target: agentCommandPolicies.agentId, set: values });
     return c.json(await commandPolicyView(deps, me.workspaceId, agent));
   });
-
-  // ---- the agent's network domains (requests the sandbox blocked) ----
 
   app.get(`${WORKSPACE}/agents/:agentId/environment/domains`, async (c) => {
     const me = requireMember(c);
@@ -757,7 +702,6 @@ export function registerRunners(app: Hono<AppEnv>) {
         ),
       )
       .orderBy(networkRequests.domain);
-    // The command that hit the block may come from a private channel: the list shows only the domain.
     return c.json({ domains: rows.map((r) => ({ ...toNetworkRequest(r), context: "" })) });
   });
 
@@ -777,13 +721,11 @@ export function registerRunners(app: Hono<AppEnv>) {
     const agent = await agentInWorkspace(deps.db, me.workspaceId, row.agentId);
     if (row.sectorId === null) requireAgentEditor(me, agent);
     else {
-      // A sector's domain opens the network to that sector's commands only: its lead (or an admin) decides, and a
-      // member of another sector doesn't see it.
+      // Sector domains are scoped to that sector's lead or workspace admins.
       const access = await sectorOfMember(deps, me, row.sectorId);
       if (!access) throw notFound("Request not found");
       if (!access.manage) throw forbidden("Only the sector's lead or an admin decides its domains");
     }
-    // Allowing opens the network to the agent; denying and removing only take it away, as on any archived agent.
     if (decision === "allowed") requireActiveAgent(agent);
     const updated = await decideNetwork(deps, row, decision, me.userId);
     if (!updated) throw conflict("network.decided", "Someone already decided this request");
@@ -795,8 +737,6 @@ export function registerRunners(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/network-requests/:networkRequestId/allow`, decide("allowed"));
   app.post(`${WORKSPACE}/network-requests/:networkRequestId/deny`, decide("denied"));
   app.delete(`${WORKSPACE}/network-requests/:networkRequestId`, decide("removed"));
-
-  // ---- the cloud sandbox (the workspace's settings) ----
 
   app.get(`${WORKSPACE}/sandbox-settings`, async (c) => {
     const me = requireMember(c);
@@ -823,8 +763,7 @@ export function registerRunners(app: Hono<AppEnv>) {
         requireApproval: z.boolean().optional(),
       }),
     );
-    // An empty workspace list in `allowlist` mode holds: the commands reach only what was allowed per agent.
-    // A partial change merges with the row as it is now, under the workspace's lock: two changes at once keep both.
+    // Merge under workspace lock; an empty allowlist still restricts commands to per-agent grants.
     await deps.db.transaction(async (tx) => {
       await tx.execute(
         sql`select pg_advisory_xact_lock(hashtextextended(${`sandbox:${me.workspaceId}`}, 0))`,
@@ -856,13 +795,7 @@ export function registerRunners(app: Hono<AppEnv>) {
     return c.json(await sandboxOf(deps, me.workspaceId));
   });
 
-  // ---- live interactive terminal keyboard takeover (run-scoped, D5-1) ----
-
-  /**
-   * Strict operator rule (D5-1): caller must see the run (`readableRun`) AND be either the run's initiator
-   * (`initiatedBy`) or a workspace admin/owner, and must still be permitted to use the owning runner.
-   * Channel viewers and cancel-only users (such as non-admin agent owners) never get keyboard control.
-   */
+  /** Terminal operator access: readable run, initiator or workspace admin/owner, and runner-use permission. */
   const resolveTerminalAccess = async (
     deps: AppDeps,
     me: ReturnType<typeof requireMember>,
@@ -876,7 +809,6 @@ export function registerRunners(app: Hono<AppEnv>) {
     isAuthorized: boolean;
   }> => {
     const run = await readableRun(me.workspaceId, me.userId, runId, deps.db);
-    // The terminal is an agent's runner session: a sector's own run (no agent) has none.
     const agentId = run.agentId;
     if (!agentId) throw notFound("Run not found");
     const nowMs = deps.now().getTime();
@@ -1015,8 +947,7 @@ export function registerRunners(app: Hono<AppEnv>) {
     );
     const target = { attemptId: input.attemptId, runnerId: session.runnerId };
     const releaseTarget = { ...target, leaseId: input.leaseId };
-    // Acquiring control of an archived agent's terminal is refused while holding the agent row lock across
-    // the synchronous hub dispatch; releasing stays open.
+    // Hold agent row lock across acquire dispatch to block archived agents; release stays open.
     const res =
       input.action === "acquire"
         ? await withActiveTerminalAgent(deps, me.workspaceId, runId, agentId, me.userId, releaseTarget, () =>
@@ -1171,13 +1102,7 @@ export function registerRunners(app: Hono<AppEnv>) {
 
   const STREAM_HEARTBEAT_MS = 2_000;
 
-  /**
-   * Ephemeral live-only SSE stream for post-input interactive PTY output.
-   * Only the authorized active lease holder (`readableRun` + D5-1 operator + active agent + matching
-   * `(userId, attemptId, leaseId)`) can subscribe; revalidates session, membership, run readability,
-   * D5-1 access, runner permission, and agent archival on every delivered chunk and periodic heartbeat.
-   * Never persisted to DB or `run_events`.
-   */
+  /** Ephemeral live-only SSE stream for post-input PTY output; revalidates access and archival on every chunk and heartbeat (never persisted). */
   const openTerminalLiveStream = async (
     c: Context<AppEnv>,
     parseParams: () => Promise<{ attemptId: string; leaseId: string; afterOffset: number }>,
@@ -1237,15 +1162,10 @@ export function registerRunners(app: Hono<AppEnv>) {
       reqSignal.removeEventListener("abort", onRequestAbort);
       unsubscribe();
       try {
-        // Reserve controller.close() strictly for normal terminal-ended EOF; on abnormal closure
-        // (revocation, demotion, expiry, DB error, abnormal disconnect), error the stream so Bun's
-        // ReadableStream immediately discards any unread buffered chunks instead of letting a slow
-        // reader continue draining them.
+        // Close strictly on normal EOF; error on abnormal close so ReadableStream discards buffered chunks.
         if (mode === "normal") controller?.close();
         else controller?.error(new Error("terminal stream revoked"));
-      } catch {
-        // Stream may already be closed, errored, or canceled by the client.
-      }
+      } catch {}
     };
 
     const revalidateStreamAccess = async (requireActiveLease: boolean): Promise<boolean> => {
@@ -1334,9 +1254,7 @@ export function registerRunners(app: Hono<AppEnv>) {
         closeStreamNow();
         return;
       }
-      // On normal terminal exit, stop lease/heartbeat timers immediately so an in-flight or upcoming
-      // heartbeat check does not abort the drain, then flush already-queued final chunks through the
-      // access gate before EOF.
+      // Stop timers on normal exit so an in-flight heartbeat cannot abort draining final chunks.
       normalEnded = true;
       stopTimers();
       if (!started) {
@@ -1399,9 +1317,7 @@ export function registerRunners(app: Hono<AppEnv>) {
           closeStreamNow("abort");
           try {
             ctrl.error(new Error("terminal stream revoked"));
-          } catch {
-            // Stream may already be closed or errored.
-          }
+          } catch {}
           return;
         }
         reqSignal.addEventListener("abort", onRequestAbort, { once: true });
@@ -1411,8 +1327,7 @@ export function registerRunners(app: Hono<AppEnv>) {
           closeStreamNow();
           return;
         }
-        // Route both initial replay chunks and any chunks queued before start() through the serialized
-        // access-revalidation gate so a revocation between request auth and stream start emits zero bytes.
+        // Gate initial replay chunks through serialized revalidation so revocation emits zero bytes.
         for (const chunk of sub.initialChunks) {
           enqueueChunk(chunk);
         }

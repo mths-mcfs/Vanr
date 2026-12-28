@@ -1,12 +1,7 @@
-// Signed inbound webhook in the Standard Webhooks 1.0 format
-// (https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md):
-// headers `webhook-id`, `webhook-timestamp` (seconds) and `webhook-signature` (`v1,<base64>`, one or
-// more separated by spaces, to rotate the secret without stopping the sender). The signature is HMAC-SHA256
-// of `id.timestamp.body` with the secret `whsec_<base64>`. The `webhook-id` is the dedupe key.
+// Standard Webhooks 1.0 HMAC-SHA256 verification (headers: webhook-id, webhook-timestamp, webhook-signature).
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 const PREFIX = "whsec_";
-/** Maximum difference between the sender's clock and ours (the libraries use 5 min). */
 export const WEBHOOK_TOLERANCE_S = 5 * 60;
 const MAX_ID = 200;
 
@@ -18,7 +13,6 @@ function keyOf(secret: string): Buffer {
   return Buffer.from(secret.startsWith(PREFIX) ? secret.slice(PREFIX.length) : secret, "base64");
 }
 
-/** `v1,<base64>` of the HMAC-SHA256 of `id.timestamp.body`. */
 export function signWebhook(secret: string, id: string, timestamp: number, body: string): string {
   const mac = createHmac("sha256", keyOf(secret)).update(`${id}.${timestamp}.${body}`).digest("base64");
   return `v1,${mac}`;
@@ -31,7 +25,6 @@ export type WebhookCheck =
       code: "webhook.unsigned" | "webhook.bad_timestamp" | "webhook.stale" | "webhook.bad_signature";
     };
 
-/** Checks headers, time window and signature (constant-time comparison). */
 export function verifyWebhook(
   secret: string,
   headers: { id?: string | null; timestamp?: string | null; signature?: string | null },

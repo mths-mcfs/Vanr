@@ -1,9 +1,4 @@
-// Who reads a wiki page: the whole workspace, whoever reads one channel, or a list of people and agents. The
-// same rule exists in SQL (`readablePagesSql`, to filter before a `limit`) and in JS (`canReadPage`, for one
-// page already read); a fuzz test checks that both give the same answer. A page the reader doesn't read
-// answers 404, like one that doesn't exist.
-//
-// An agent reading for a person (a run, a DM): both must read it (the intersection), as in the search.
+// Wiki read ACL (`readablePagesSql` and `canReadPage` share parity; agent-for-person intersects both).
 import type { ActorRef, WikiAccessInput, WikiAccess as WikiAccessView } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import type { ChunkScope } from "@vanr/engine/search";
@@ -19,24 +14,20 @@ import { HttpError } from "./http";
 
 const { knowledgePages, members, agents, users, channels } = schema;
 
-/** A restricted page's access, as stored (`knowledge_pages.access`). */
 export type WikiAccess = NonNullable<(typeof knowledgePages.$inferSelect)["access"]>;
 
-/** Who reads: a person, an agent or an agent for a person. With neither, only the workspace's pages. */
 export interface WikiViewer {
   workspaceId: string;
   userId?: string;
   agentId?: string;
 }
 
-/** The viewer a write's actor reads as: the person, or the agent alone. */
 export const viewerOfActor = (workspaceId: string, actor: ActorRef): WikiViewer =>
   actor.type === "person" ? { workspaceId, userId: actor.id } : { workspaceId, agentId: actor.id };
 
 export const userKey = (id: string) => `user:${id}`;
 export const agentKey = (id: string) => `agent:${id}`;
 
-/** The SQL condition on `knowledge_pages`: the page is the workspace's, or the reader is in its access. */
 export function readablePagesSql(viewer: WikiViewer): SQL {
   const open = sql`${knowledgePages.access} is null`;
   const parts: SQL[] = [];
@@ -57,7 +48,6 @@ export function readablePagesSql(viewer: WikiViewer): SQL {
   return rest.reduce<SQL>((acc, p) => sql`(${acc} and ${p})`, first);
 }
 
-/** The same rule as `readablePagesSql`, for one page already read. */
 export async function canReadPage(
   db: Db,
   viewer: WikiViewer,
@@ -86,11 +76,7 @@ export async function canReadPage(
   return true;
 }
 
-/**
- * Whether everyone who reads `inner` also reads `outer`, decided on the access alone: the whole workspace
- * contains everything; the same channel contains itself; a list contains a list of some of its principals.
- * Anything else (a list against a channel) is "not contained", the safe answer.
- */
+/** Conservative containment check (list vs channel returns false). */
 export function audienceWithin(inner: WikiAccess | null, outer: WikiAccess | null): boolean {
   if (!outer) return true;
   if (!inner) return false;
@@ -98,17 +84,13 @@ export function audienceWithin(inner: WikiAccess | null, outer: WikiAccess | nul
   return inner.kind === "private" && inner.principals.every((p) => outer.principals.includes(p));
 }
 
-/** The scope of the page's chunks in the search (seam 5): the page's own audience. */
+/** Search chunk scope matching page access. */
 export function accessScope(access: WikiAccess | null): ChunkScope {
   if (!access) return { kind: "workspace" };
   if (access.kind === "channel") return { kind: "channel", channelId: access.channelId };
   return { kind: "private", principals: [...access.principals] };
 }
 
-/**
- * The new access a person asks for. Whoever restricts keeps reading: in `private` they are always in it, in
- * `channel` they must read the channel. People and agents must be the workspace's.
- */
 export async function parseAccess(
   db: Db,
   me: { workspaceId: string; userId: string },
@@ -147,7 +129,6 @@ export async function parseAccess(
   };
 }
 
-/** The access as the screen shows it: the names of the channel, the people and the agents. */
 export async function accessView(db: Db, access: WikiAccess | null): Promise<WikiAccessView | null> {
   if (!access) return null;
   if (access.kind === "channel") {

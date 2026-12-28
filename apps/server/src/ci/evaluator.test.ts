@@ -1,7 +1,3 @@
-// Business CI evaluator: the three stages over test ports (what each stage decides, what it never calls, the
-// effect gate's authorization kept), then the database ports on PGlite and, where VANR_TEST_POSTGRES_URL is set,
-// on a real Postgres: only official policies of the involved sectors, Bases the sectors may read, the review
-// cache keyed on what it read, and the headless verification between Commercial and Finance.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Precedent, SectorBudgetCheck, SectorBudgetPort } from "@vanr/contract";
 import type { BusinessCIAction } from "@vanr/engine/business-ci";
@@ -70,7 +66,6 @@ const okBudget = (sectorId: string): SectorBudgetCheck => ({
   },
 });
 
-/** Test ports: policies, precedents and figures to change between calls, a scripted model, every call counted. */
 function fakePorts(
   script: (call: BusinessCIModelCall) => string = () => answer("approved", "Within policy.", ["pol_margin"]),
 ) {
@@ -87,9 +82,7 @@ function fakePorts(
     ] as OfficialPolicy[],
     precedents: [] as Precedent[],
     baseFacts: { margin_floor_pct: 15 } as Record<string, number>,
-    /** Every sector's budget; `atCap` refuses any estimate above zero, as a sector right at its cap. */
     budget: "ok" as "ok" | "paused" | "budget" | "atCap",
-    /** One sector's budget, over `budget`. */
     budgets: {} as Record<string, "ok" | "paused" | "budget" | "atCap">,
     calls: [] as BusinessCIModelCall[],
     verifications: [] as HeadlessVerificationInput[],
@@ -478,7 +471,6 @@ describe("an approval needs a cited policy", () => {
     for (const outcome of ["gap_evidence", "gap_criterion", "blocked"] as const) {
       const { ports } = fakePorts(() => JSON.stringify({ outcome, reason: "Because." }));
       expect((await evaluateBusinessCI(ports, input())).verdict.outcome).toBe(outcome);
-      // A valid answer is cached.
       expect((await evaluateBusinessCI(ports, input())).cached).toBe(true);
     }
   });
@@ -503,7 +495,6 @@ describe("every involved sector is checked before a model call", () => {
     expect(e.verdict.outcome).toBe("blocked");
     expect(e.strongestObjection).toBe("Sector sec_finance has no budget left this month");
     expect(state.calls).toEqual([]);
-    // Warm cache, then the owning sector reaches its cap: the cached review still answers with no call.
     state.budgets = {};
     await evaluateBusinessCI(ports, input());
     state.budgets.sec_commercial = "atCap";
@@ -628,7 +619,6 @@ describe("restricted policies", () => {
       },
     ]);
     expect([leaks(e), leaks(toContractVerdict(e))]).toEqual([[], []]);
-    // Readable, the details come back.
     (state.policies[1] as OfficialPolicy).readable = true;
     const open = await evaluateBusinessCI(ports, input());
     expect(toContractVerdict(open).findings[0]).toEqual({
@@ -679,9 +669,7 @@ describe("restricted policies", () => {
       "Finance: blocked. Blocked by a restricted official policy",
     ]);
     expect([leaks(e), leaks(toContractVerdict(e))]).toEqual([[], []]);
-    // The model still read it: enforcement doesn't depend on who asks.
     expect(state.calls[0]?.prompt).toContain("CONFIDENTIAL Initech terms");
-    // A stage-2 objection is generic too.
     const blocked = fakePorts(() =>
       answer("blocked", "CONFIDENTIAL Initech terms forbid it.", ["pol_secret"]),
     );
@@ -695,8 +683,6 @@ describe("restricted policies", () => {
     expect([leaks(b), leaks(toContractVerdict(b))]).toEqual([[], []]);
   });
 });
-
-// ---- The database ports ----
 
 const targets: { name: string; open: () => Promise<OpenDb> }[] = [
   { name: "PGlite", open: () => openDb({ kind: "pglite", dataDir: null }) },
@@ -872,14 +858,12 @@ for (const target of targets) {
         expect(reviewPrompt).not.toContain(id);
       expect(await counts()).toEqual(before);
 
-      // The same check: the review comes from the cache; a draft changing doesn't matter.
       await db
         .update(schema.knowledgePages)
         .set({ body: "Draft edit" })
         .where(eq(schema.knowledgePages.id, "pol_draft"));
       const again = await check();
       expect([again.cached, again.policyHash]).toEqual([true, first.policyHash]);
-      // An official policy or a precedent changing asks again.
       await db
         .update(schema.knowledgePages)
         .set({ body: "Finance keeps the floor at 15%." })
@@ -901,8 +885,6 @@ for (const target of targets) {
     });
 
     test("Base figures only from the Base's own table and columns: no linked view, relation, formula or rollup", async () => {
-      // db_com (Commercial's) shows Finance's table through a linked view; db_pub (the workspace's) shows the
-      // table of a Base on a private wiki page.
       await page({
         id: "doc_private",
         docKind: "doc",
@@ -930,7 +912,6 @@ for (const target of targets) {
           queries: [{ ...floorQuery("db_com"), ...q } as BaseFactQuery],
         });
       expect(await read(["sec_com"], {})).toEqual({ margin_floor_pct: 50 });
-      // Finance's table through Commercial's linked view: not granted, then granted and revoked.
       expect(await read(["sec_com"], { tableId: "db_fin_t" })).toEqual({});
       await db.insert(schema.sectorGrants).values({
         id: "sgr_view",
@@ -945,13 +926,11 @@ for (const target of targets) {
         .set({ revokedAt: at })
         .where(eq(schema.sectorGrants.id, "sgr_view"));
       expect(await read(["sec_com"], { tableId: "db_fin_t" })).toEqual({});
-      // A Base on a private page: refused directly and through the workspace Base's linked view.
       expect(await read(["sec_com"], { databaseId: "db_priv", tableId: "db_priv_t" })).toEqual({});
       expect(await read(["sec_com"], { databaseId: "db_pub", tableId: "db_priv_t" })).toEqual({});
       expect(await read(["sec_com"], { databaseId: "db_pub", tableId: "db_pub_t" })).toEqual({
         margin_floor_pct: 9,
       });
-      // Derived columns in `y` or anywhere in the filter, by id or by name.
       await db
         .update(schema.dbTables)
         .set({
@@ -1072,7 +1051,6 @@ for (const target of targets) {
         expect(await verify(text)).toMatchObject({ outcome: "gap_evidence", modelCalls: 0 });
       expect(await verify("short")).toMatchObject({ outcome: "approved", modelCalls: 1 });
       expect(calls).toBe(1);
-      // A paused sector is a block whatever the material's size: the seats are checked first (S3).
       await db.update(schema.sectors).set({ status: "paused" }).where(eq(schema.sectors.id, "sec_v"));
       expect(await verify("x".repeat(12_500))).toMatchObject({ outcome: "blocked", modelCalls: 0 });
       expect(calls).toBe(1);
@@ -1128,14 +1106,12 @@ for (const target of targets) {
       const leaks = (e: unknown) =>
         ["CONFIDENTIAL", "Initech", "pol_secret", "initech-cap"].filter((x) => JSON.stringify(e).includes(x));
       for (const actor of [by, { type: "agent" as const, id: "agt_1" }]) {
-        // Stage 1: its rule still blocks.
         const rule = await check(actor, { discount_pct: 10, margin_pct: 22 });
         expect(rule.verdict.outcome).toBe("blocked");
         expect(
           rule.verdict.findings.some((f) => f.message === "Blocked by a restricted official policy"),
         ).toBe(true);
         expect([leaks(rule), leaks(toContractVerdict(rule))]).toEqual([[], []]);
-        // Stage 2: the model's objection from it is generic.
         const model = await check(actor, { discount_pct: 3, margin_pct: 22 });
         expect([model.stage, model.verdict.outcome, model.strongestObjection]).toEqual([
           "semantic",
@@ -1144,7 +1120,6 @@ for (const target of targets) {
         ]);
         expect([leaks(model), leaks(toContractVerdict(model))]).toEqual([[], []]);
       }
-      // An agent that can read the page acting for a member who cannot still gets the redacted verdict.
       const actingRule = await check(
         { type: "agent", id: "agt_boss" },
         { discount_pct: 10, margin_pct: 22 },
@@ -1224,13 +1199,11 @@ for (const target of targets) {
         "Research &amp; Development &lt;Core&gt; Operations &amp; Strategy &amp; Governance Sector A &amp; B",
       );
       expect(seenPrompts[0]).not.toContain("…");
-      // Same ports hit Stage 2 cache.
       const repeat = await evaluateBusinessCI(
         portsA,
         input({ workspaceId: "w1", sectorId: "sec_long", action: k2Action }),
       );
       expect([repeat.cached, callsA]).toEqual([true, 3]);
-      // Rebound model on the same shared cache without modelId must miss and call portsB.
       const rebound = await evaluateBusinessCI(
         portsB,
         input({ workspaceId: "w1", sectorId: "sec_long", action: k2Action }),

@@ -1,5 +1,3 @@
-// The `deterministic_code` executor on the real QuickJS sandbox: a JSON source stays a template, JavaScript reads the
-// run's data and returns the step's output, and nothing gets out of the sandbox (no tool, no host, no environment).
 import { describe, expect, test } from "bun:test";
 import { QuickJsSandbox } from "../runtime/code-mode/quickjs-sandbox";
 import { CODE_DATA_MAX_BYTES, quickJsCodeExecutor } from "./code-executor";

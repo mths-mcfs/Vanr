@@ -1,16 +1,4 @@
-// Google Calendar both ways. A person links their primary calendar through OAuth (offline access). From Google to
-// here: an incremental read with `syncToken`, as occurrences; a 410 (stale token) makes a full read and removes here
-// what didn't come. An event from there becomes an event here of that person only (they are its participant, so
-// the visibility rule doesn't open it to the workspace). From here to there: a reconciliation of what the person sees
-// on the calendar (the ICS feed's window), inserting, changing and deleting until Google matches; the copy carries
-// `origin` (a mark of the workspace and the person) and the read doesn't bring it back.
-// The copy is born with an id only this server can derive (an HMAC of the link, entry and occurrence, keyed by its
-// secret): sending it again (a repeated round, a crash between the insert and the pair) gives 409, and the event at
-// that id is taken only when it carries this link's mark for that entry and occurrence. Each side's pair lives in
-// `google_calendar_pairs`, with the hash of the content from the last time they matched. Unlinking keeps the copies
-// it has to remove in `google_calendar_cleanups` until Google confirms; a later link of the same account finishes it.
-// Google's push (the `watch` channel) only wakes the read: it expires in days and is renewed a day before; with no
-// delivery guarantee, the sweep reads again every 15 minutes.
+// Bidirectional Google Calendar sync (OAuth + syncToken pull, HMAC-derived copy IDs, watch push + 15m sweep).
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { CalendarEvent, GoogleCalendarStatus } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -67,33 +55,23 @@ const {
 } = schema;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-/** The connection's person is still in its workspace: one who left stops syncing, in or out. */
 const stillMember = sql`exists (select 1 from ${members} where ${members.workspaceId} = ${googleCalendarConnections.workspaceId} and ${members.userId} = ${googleCalendarConnections.userId})`;
 type Conn = typeof googleCalendarConnections.$inferSelect;
 type Pair = typeof googleCalendarPairs.$inferSelect;
 
 const DAY = 86_400_000;
-/** From here to there, the ICS feed's window. */
 const BACK = 30 * DAY;
 const AHEAD = 180 * DAY;
-/** From there to here, a year ahead (an endless series comes as occurrences). */
 const IMPORT_AHEAD = 365 * DAY;
-/** The sweep: Google's push isn't guaranteed. */
 export const GOOGLE_SWEEP_MS = 15 * 60_000;
 const RENEW_BEFORE_MS = DAY;
 const LEASE_MS = 2 * 60_000;
-/**
- * Writes to Google and pages read per round: the rest goes in the next one, without blowing the quota. A variable
- * so the tests reach the caps with a few events.
- */
+/** Per-round write/page caps; mutable for tests. */
 export const GOOGLE_LIMITS = { writes: 200, pages: 200 };
 const STATE_TTL_MS = 10 * 60_000;
-/** Google refused the refresh: only connecting again fixes it. */
 export const RECONNECT = "reconnect";
-/** The link is being removed: a round still running drops what it sends. */
 const UNLINKING = "unlinking";
 export const GOOGLE_HOOK_PATH = "/api/v1/hooks/google-calendar";
-/** A browser navigation: Google's return comes with the session cookie, and the session says who came back. */
 export const GOOGLE_CALLBACK_PATH = "/api/v1/calendar/google/callback";
 
 const sealers = new Map<string, Sealer>();
@@ -110,18 +88,13 @@ const tokenBox = (deps: AppDeps) => sealer(deps, "google-calendar");
 const stateBox = (deps: AppDeps) => sealer(deps, "google-calendar-state");
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
-/** Mark of the copies sent from here: of the workspace and the person. The read never brings one back here. */
 const markerOf = (conn: Conn) =>
   sha(`google-calendar-origin|${conn.workspaceId}|${conn.userId}`).slice(0, 32);
 
-/** What a copy sent from here says it is a copy of: entry, occurrence and the link that sent it. */
 const copyMark = (conn: Conn, entryId: string, occurrence: string) => `${entryId}|${occurrence}|${conn.id}`;
 
 const BASE32HEX = "0123456789abcdefghijklmnopqrstuv";
-/**
- * The copy's id on Google (base32hex, 40 characters = 200 bits): the same for the same link and occurrence, and keyed
- * by the server's secret, so nobody else can put an event at that id before the copy goes.
- */
+/** Deterministic HMAC-keyed Google event ID (40 base32hex chars) so retries collide safely on 409. */
 export function copyIdOf(secret: string, connId: string, entryId: string, occurrence: string): string {
   const bytes = createHmac("sha256", secret)
     .update(`google-calendar-copy|${connId}|${entryId}|${occurrence}`)
@@ -141,11 +114,9 @@ export function copyIdOf(secret: string, connId: string, entryId: string, occurr
   return out;
 }
 
-/** One consent, unlinking or account swap at a time per person and workspace. */
 const lockPerson = (tx: Tx, workspaceId: string, userId: string) =>
   tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`google-calendar|${workspaceId}|${userId}`}))`);
 
-/** Another round took the lease (ours ran past its time): this one stops without touching anything. */
 class LeaseLost extends Error {}
 
 function apiOf(deps: AppDeps): GoogleCalendarApi {
@@ -156,7 +127,6 @@ function apiOf(deps: AppDeps): GoogleCalendarApi {
 
 const redirectUri = (deps: AppDeps) => `${deps.config.publicUrl}${GOOGLE_CALLBACK_PATH}`;
 
-/** The push's https base; without one (a server on http), only the sweep. */
 function pushAddress(deps: AppDeps): string | null {
   const base =
     deps.config.googlePushUrl ??
@@ -197,7 +167,6 @@ export async function googleStatus(deps: AppDeps, me: WorkspaceMember): Promise<
   };
 }
 
-/** The address of Google's consent screen. The `state` goes sealed and says who asked, in which workspace and until when. */
 export function googleConnectUrl(deps: AppDeps, me: WorkspaceMember): string {
   const api = apiOf(deps);
   const state = stateBox(deps).seal(
@@ -213,11 +182,7 @@ export function googleConnectUrl(deps: AppDeps, me: WorkspaceMember): string {
 
 const stateSchema = z.object({ w: z.string(), u: z.string(), e: z.number() });
 
-/**
- * Back from Google. It only counts for whoever asked (the session is the same person as the `state`), in time and
- * still in the workspace: a consent link sent to someone else doesn't link their calendar to the sender's account.
- * Returns the screen path the person goes back to.
- */
+/** Completes OAuth only if session matches signed `state`, is unexpired, and user remains a member. */
 export async function googleCallback(
   deps: AppDeps,
   userId: string | null,
@@ -236,7 +201,6 @@ export async function googleCallback(
     .where(and(eq(members.workspaceId, st.w), eq(members.userId, st.u)));
   if (!m) throw new HttpError(400, "calendar.google_state", "This link is invalid or expired");
   const back = `/workspace/${st.w}/calendar`;
-  // Too long on the consent screen, or Google refused the code: the person comes back and tries again.
   if (st.e < deps.now().getTime()) return `${back}?google=failed`;
   if (q.error || !q.code) return `${back}?google=denied`;
   let t: Awaited<ReturnType<GoogleCalendarApi["exchange"]>>;
@@ -254,10 +218,8 @@ export async function googleCallback(
     tokenExpiresAt: t.expiresAt,
     error: null,
   };
-  // Two consents of the same person at once go one after the other: each compares the account with the link it finds.
   const done = await deps.db.transaction(async (tx) => {
     await lockPerson(tx, st.w, st.u);
-    // Still in the workspace when the link is written: a removal that came during the consent left nothing to undo.
     const [still] = await tx
       .select({ userId: members.userId })
       .from(members)
@@ -269,8 +231,6 @@ export async function googleCallback(
       .where(and(eq(googleCalendarConnections.workspaceId, st.w), eq(googleCalendarConnections.userId, st.u)))
       .for("update");
     const fresh = { id: newId("gcon"), workspaceId: st.w, userId: st.u, createdAt: deps.now(), ...values };
-    // Another Google account: what came from the old one leaves here, and the new link starts with its own pairs,
-    // cursor and channel.
     if (current && current.email !== t.email) {
       const gone = await unlinkHere({ ...deps, db: tx }, current);
       await tx.insert(googleCalendarConnections).values(fresh);
@@ -292,23 +252,17 @@ export async function googleCallback(
   return `${back}?google=connected`;
 }
 
-/**
- * Unlinking: the rounds stop, what came from Google leaves here and the copies sent from here leave the person's
- * Google Calendar (while the token still works; otherwise when the person links that account again).
- */
 export async function googleDisconnect(deps: AppDeps, me: WorkspaceMember) {
   const conn = await connOf(deps, me.workspaceId, me.userId);
   if (conn) await dropConnection(deps, conn);
 }
 
-/** The membership ended: the calendar unlinks as if the person had disconnected it. */
 export async function googleForget(deps: AppDeps, workspaceId: string, userId: string) {
   const conn = await connOf(deps, workspaceId, userId);
   if (conn) await dropConnection(deps, conn);
 }
 
 async function dropConnection(deps: AppDeps, conn: Conn) {
-  // A round under way loses its lease at its next step, and no new one starts meanwhile.
   await deps.db
     .update(googleCalendarConnections)
     .set({ syncingUntil: new Date(deps.now().getTime() + 10 * LEASE_MS), error: UNLINKING })
@@ -325,11 +279,7 @@ async function dropConnection(deps: AppDeps, conn: Conn) {
   if (gone) finishUnlink(deps, conn, gone);
 }
 
-/**
- * The link leaves here, in the caller's transaction and under the link's lock (an import or a copy's pair can't land
- * in between): its copies are kept for removal, the person's own imports leave, and the link goes with its pairs.
- * An import shared in Vanr stays, as a Vanr event.
- */
+/** Removes link and pairs under link lock, queuing copies for deletion; shared imports stay as local events. */
 async function unlinkHere(deps: AppDeps, conn: Conn): Promise<EventRow[]> {
   const { db } = deps;
   const sent = await db
@@ -376,7 +326,6 @@ async function unlinkHere(deps: AppDeps, conn: Conn): Promise<EventRow[]> {
   return own;
 }
 
-/** After the link left here: the screens drop its imports, and Google's side (channel, copies) goes in the background. */
 function finishUnlink(deps: AppDeps, conn: Conn, gone: EventRow[]) {
   for (const row of gone) publishDeleted(deps, row, "all", null);
   if (!deps.google) return;
@@ -395,7 +344,6 @@ function finishUnlink(deps: AppDeps, conn: Conn, gone: EventRow[]) {
   deps.runtime.track(there(), "google_calendar.unlink");
 }
 
-/** The copies kept for removal from this link's account; each record goes once Google confirms. */
 async function removeReserved(deps: AppDeps, conn: Conn, token: string) {
   const mine = and(
     eq(googleCalendarCleanups.workspaceId, conn.workspaceId),
@@ -420,7 +368,6 @@ async function removeReserved(deps: AppDeps, conn: Conn, token: string) {
   }
 }
 
-/** A valid access token; close to expiring, it refreshes and saves. */
 async function accessFor(deps: AppDeps, conn: Conn): Promise<string> {
   const box = tokenBox(deps);
   if (conn.tokenExpiresAt.getTime() - 60_000 > deps.now().getTime()) return box.open(conn.accessToken);
@@ -435,7 +382,6 @@ async function accessFor(deps: AppDeps, conn: Conn): Promise<string> {
   return t.accessToken;
 }
 
-/** The push channel: opens when missing and renews a day before it expires; the old one stops after the new. */
 async function ensureChannel(deps: AppDeps, conn: Conn, token: string) {
   const address = pushAddress(deps);
   if (!address) return;
@@ -447,7 +393,6 @@ async function ensureChannel(deps: AppDeps, conn: Conn, token: string) {
   try {
     watched = await apiOf(deps).watch(token, { id, token: secret, address });
   } catch (err) {
-    // Without push the sweep covers it; the next round tries again.
     log.warn("google_calendar.watch_failed", { err });
     return;
   }
@@ -469,10 +414,6 @@ async function ensureChannel(deps: AppDeps, conn: Conn, token: string) {
       .catch((err) => log.warn("google_calendar.stop_failed", { err }));
 }
 
-/**
- * A notice from Google. It counts only with the channel's id and the token only the channel's owner knows; the
- * read runs in the background. The first notice (`sync`) only confirms the new channel.
- */
 export async function googleHook(
   deps: AppDeps,
   h: { channelId: string | null; token: string | null; state: string | null },
@@ -495,33 +436,23 @@ export async function googleHook(
   return true;
 }
 
-/** Neither waiting for a new consent nor being unlinked (one stopped midway also waits for a new consent). */
 const waiting = or(
   isNull(googleCalendarConnections.error),
   notInArray(googleCalendarConnections.error, [RECONNECT, UNLINKING]),
 );
 
-/** A round's hold on the link. */
 interface Round {
   conn: Conn;
-  /** Before each page and each write: the lease is still this round's, the link and the membership still exist. */
   keep: () => Promise<void>;
-  /** The same check inside the transaction that writes, with the link locked until it ends. */
   fence: (tx: Db) => Promise<void>;
-  /** The link's row while the lease is this round's. */
   mine: () => SQL | undefined;
 }
 
-/**
- * One round: reads from there and reconciles from here. One at a time per calendar (a lease in `syncingUntil`);
- * whoever arrives midway marks `dirty` and the running round runs again at its end. An error stays in `error` (the
- * screen shows it) and the sweep tries again, except `reconnect`, which waits for the person to connect again.
- */
+/** One sync round per calendar using `syncingUntil` lease; marks `dirty` on concurrent triggers. */
 export async function syncGoogle(deps: AppDeps, id: string): Promise<void> {
   const { db } = deps;
   const now = deps.now();
-  // The stored deadline is the lease's identity: only whoever sees the previous one expired takes it, and the new
-  // deadline comes after it. Renewing and releasing only count with a deadline equal to ours.
+  // Lease identity is its stored deadline; renew/release match it strictly.
   let lease = new Date(now.getTime() + LEASE_MS);
   const [conn] = await db
     .update(googleCalendarConnections)
@@ -544,10 +475,7 @@ export async function syncGoogle(deps: AppDeps, id: string): Promise<void> {
   }
   const mine = () =>
     and(eq(googleCalendarConnections.id, id), eq(googleCalendarConnections.syncingUntil, lease));
-  /**
-   * Before each page and each write: the lease is still this round's, the link still exists and the person is still
-   * in the workspace (an unlinking or a removal takes effect at the next step), and the term starts again.
-   */
+  /** Verifies lease ownership, link existence, and workspace membership before extending the lease. */
   const keep = async () => {
     const next = new Date(deps.now().getTime() + LEASE_MS);
     const [ok] = await db
@@ -576,7 +504,6 @@ export async function syncGoogle(deps: AppDeps, id: string): Promise<void> {
     for (let round = 0; round < 3; round++) {
       const read = await pull(deps, hold, token);
       await push(deps, hold, token);
-      // Stopped at the page cap: the next round goes on from there soon, and this one isn't a complete read.
       if (!read) {
         capped = true;
         await db
@@ -585,7 +512,6 @@ export async function syncGoogle(deps: AppDeps, id: string): Promise<void> {
           .where(eq(googleCalendarConnections.id, id));
         break;
       }
-      // The last pass leaves a request that came meanwhile marked: the sweep picks it up first.
       if (round === 2) break;
       const [again] = await db
         .update(googleCalendarConnections)
@@ -594,7 +520,6 @@ export async function syncGoogle(deps: AppDeps, id: string): Promise<void> {
         .returning({ id: googleCalendarConnections.id });
       if (!again) break;
     }
-    // What this round found nothing tracks goes now.
     await removeReserved(deps, conn, token);
   } catch (err) {
     if (err instanceof LeaseLost) {
@@ -610,11 +535,7 @@ export async function syncGoogle(deps: AppDeps, id: string): Promise<void> {
     .where(mine());
 }
 
-/**
- * The tick's sweep: a calendar with a pending notice, tried over 15 minutes ago, or with a channel to renew. The
- * calendars already overdue go first, the longest waiting first, so calendars that keep failing can't hold every
- * turn; then those with a pending notice.
- */
+/** Overdue calendars run first (oldest attempt first) so failing links cannot starve the sweep. */
 export async function googleSweep(deps: AppDeps, limit = 5): Promise<number> {
   if (!deps.google) return 0;
   const now = deps.now();
@@ -639,7 +560,6 @@ export async function googleSweep(deps: AppDeps, limit = 5): Promise<number> {
     )
     .orderBy(
       sql`${overdue} desc`,
-      // Among the overdue, the longest waiting; among the rest, a pending notice first.
       sql`case when ${overdue} then coalesce(${googleCalendarConnections.attemptedAt}, 'epoch'::timestamptz) end asc nulls last`,
       desc(googleCalendarConnections.dirty),
       sql`${googleCalendarConnections.attemptedAt} asc nulls first`,
@@ -650,10 +570,6 @@ export async function googleSweep(deps: AppDeps, limit = 5): Promise<number> {
   return due.length;
 }
 
-/**
- * An event changed here: the calendars of whoever sees it now and those that already hold a copy of it sync (whoever
- * stopped seeing it loses the copy). The reconciliation finds what changed.
- */
 export function nudgeGoogle(deps: AppDeps, workspaceId: string, entryId: string, users: string[] | null) {
   if (!deps.google) return;
   deps.runtime.track(
@@ -682,9 +598,6 @@ export function nudgeGoogle(deps: AppDeps, workspaceId: string, entryId: string,
   );
 }
 
-// ---- content on both sides ----
-
-/** What is compared on both sides. All day: dates, with an exclusive end (as Google has it). */
 interface Content {
   title: string;
   allDay: boolean;
@@ -697,7 +610,6 @@ interface Content {
 const hashOf = (c: Content) =>
   sha(JSON.stringify([c.title, c.allDay, c.start, c.end, c.location, c.description]));
 
-/** The limits of the routes here: what comes from Google fits an event here. */
 const clean = (title: string, location?: string, description?: string) => ({
   title: title.trim().slice(0, 200) || "—",
   location: location?.trim().slice(0, 300) || null,
@@ -753,10 +665,6 @@ function rowFields(c: Content, timezone: string) {
   };
 }
 
-/**
- * The person's own event: theirs, single, and with them as its only participant (an invited agent shares it; one with
- * nobody is the workspace's).
- */
 const ownedBy = (row: EventRow, userId: string) =>
   row.createdBy.type === "person" &&
   row.createdBy.id === userId &&
@@ -764,19 +672,12 @@ const ownedBy = (row: EventRow, userId: string) =>
   row.participants.length > 0 &&
   row.participants.every((p) => p.type === "person" && p.id === userId);
 
-// ---- from Google to here ----
-
-/**
- * Reads from Google: incremental with the `syncToken`, full without one (the first time, or after a 410). A read
- * that reaches the page cap keeps its cursor and the next round goes on from there; only a full read that reached
- * its end removes what it didn't see. Then the days the import window gained since the last time are read too.
- * Whether the read reached its end.
- */
+/** Pulls incrementally via `syncToken` or fully after 410; only a completed full scan deletes unseen rows. */
 async function pull(deps: AppDeps, round: Round, token: string): Promise<boolean> {
   const { db } = deps;
   const { conn, keep } = round;
   const api = apiOf(deps);
-  // The cursor moves only while the lease is this round's: a round that lost it doesn't rewind the newer one's.
+  // Advance cursor only while this round still owns the lease.
   const save = async (set: Partial<Conn>) => {
     const [ok] = await db
       .update(googleCalendarConnections)
@@ -809,7 +710,6 @@ async function pull(deps: AppDeps, round: Round, token: string): Promise<boolean
           syncToken: next ?? conn.syncToken,
           pageToken: null,
           fullScanAt: null,
-          // A full read covers the whole window: a backfill under way has nothing left to add.
           ...(scan
             ? {
                 importedUntil: new Date(scan.getTime() + IMPORT_AHEAD),
@@ -822,7 +722,6 @@ async function pull(deps: AppDeps, round: Round, token: string): Promise<boolean
       }
       return false;
     } catch (err) {
-      // The token (or a resumed page) expired: one full read from the start.
       if (err instanceof GoogleGone && !restarted) {
         restarted = true;
         await save({
@@ -839,11 +738,7 @@ async function pull(deps: AppDeps, round: Round, token: string): Promise<boolean
   }
 }
 
-/**
- * The window moves a day at a time: an event already on Google that only now falls inside it never comes in an
- * incremental read (it didn't change), so the days added since the last time are read on their own. The span and the
- * page reached are saved: a read stopped at the cap goes on from there in the next round.
- */
+/** Fetches newly entered days at the edge of the moving import window. */
 async function backfill(
   deps: AppDeps,
   round: Round,
@@ -892,7 +787,6 @@ const pairWhere = (l: Pair) =>
     eq(googleCalendarPairs.occurrence, l.occurrence),
   );
 
-/** The event as it is now, locked until the transaction ends: an edit here can't land between the check and the write. */
 async function lockedRow(tx: Db, conn: Conn, id: string): Promise<EventRow | null> {
   const [row] = await tx
     .select()
@@ -902,22 +796,11 @@ async function lockedRow(tx: Db, conn: Conn, id: string): Promise<EventRow | nul
   return row ?? null;
 }
 
-/**
- * Google's edits and deletion count here only for the person's own single event (E28), whichever side it came from.
- * An import shared in Vanr (a teammate, an agent or the workspace added) is a Vanr event from then on, even unshared
- * later, and so is one made a series, even single again: the one here rules, and its Google original is left as it was
- * (A39).
- */
+/** Google updates apply only to a user's unshared single event; shared or recurring imports stay local. */
 const followsGoogle = (row: EventRow, link: Pair, userId: string) =>
   link.occurrence === "" && !row.ruledHere && ownedBy(row, userId);
 
-/**
- * In the transaction of a change here: an import shared with someone else (a teammate, an agent, the workspace) or made
- * a series stays a Vanr one. The mark goes on the series root, the import, whichever part changed: sharing only "this
- * and the following" freezes it too. It is on the event, so a replacement copy (its Google original cancelled) doesn't
- * hand it back to Google, and on its import's pair, so Vanr never writes to that Google original again, deleted here
- * included (A39).
- */
+/** Marks an import (on its series root and pair) as local once shared or made recurring so Google is never overwritten. */
 export async function ruleHereIfShared(db: Db, row: EventRow) {
   if (row.ruledHere || (row.createdBy.type === "person" && ownedBy(row, row.createdBy.id))) return;
   const root = row.seriesId ?? row.id;
@@ -930,10 +813,7 @@ export async function ruleHereIfShared(db: Db, row: EventRow) {
     await db.update(calendarEntries).set({ ruledHere: true }).where(eq(calendarEntries.id, root));
 }
 
-/**
- * The event, then its pair, both locked and read now: the order a change here takes them in (no deadlock), and the
- * pair's `ruledHere` as that change left it. The pair is null when it went meanwhile.
- */
+/** Lock order: event row, then pair row (prevents deadlocks with local edits). */
 async function lockedPairOf(
   tx: Db,
   conn: Conn,
@@ -944,13 +824,8 @@ async function lockedPairOf(
   return { row, link: link ?? null };
 }
 
-/** What a write under the lease announces once its transaction commits. */
 type Announce = ((deps: AppDeps) => void) | undefined;
 
-/**
- * Gone from Google (cancelled, or missing from a full read): the person's own event leaves here. Any other stays: only
- * its link goes, and the reconciliation sends the copy again.
- */
 async function goneThere(
   deps: AppDeps,
   tx: Db,
@@ -974,7 +849,6 @@ async function goneThere(
   return (d) => publishDeleted(d, row, "all", null);
 }
 
-/** A copy sent from here that nothing tracks: it joins the removals, which go once Google confirms. */
 const reserve = (tx: Db, deps: AppDeps, conn: Conn, googleId: string) =>
   tx
     .insert(googleCalendarCleanups)
@@ -1002,13 +876,7 @@ async function reserved(db: Db, conn: Conn, googleId: string): Promise<boolean> 
   return !!r;
 }
 
-/**
- * A copy of this link with no pair (its pair lost before it was saved): the pair comes back from the copy's mark, so
- * the reconciliation changes it instead of sending another one. Any other copy with this person's mark is one nothing
- * tracks (an earlier link's, one of an event gone from here, or a second copy of an occurrence already paired, sent
- * by a round that outlived its lease): it joins the removals, and once removed it doesn't count as the person
- * deleting the event.
- */
+/** Re-adopts orphaned copies matching this link's mark, or queues untracked copies with this user's mark for removal. */
 async function adopt(
   deps: AppDeps,
   tx: Db,
@@ -1040,22 +908,17 @@ async function adopt(
   if (!paired) await reserve(tx, deps, conn, item.id);
 }
 
-/** A Google event's own time zone, or else its person's. */
 const zoneOf = async (tx: Db, conn: Conn, item: GoogleEvent) =>
   item.start?.timeZone && isTimezone(item.start.timeZone)
     ? item.start.timeZone
     : await timezoneOf(tx, conn.workspaceId, conn.userId);
 
-/**
- * The person's busy time on Google as last read, kept apart from the events here for the time search only (E31): a
- * copy from another workspace shows no details here, and an import a teammate deleted here stays on Google.
- */
+/** Stores Google busy intervals separately for free/busy lookup without exposing cross-workspace details. */
 async function keepBusy(deps: AppDeps, tx: Db, conn: Conn, item: GoogleEvent, scan: Date | null) {
   const where = and(
     eq(googleCalendarBusyTimes.connectionId, conn.id),
     eq(googleCalendarBusyTimes.googleId, item.id),
   );
-  // An event marked Free in Google doesn't block time.
   const content =
     item.status === "cancelled" || item.transparency === "transparent" ? null : contentOfGoogle(item);
   const at = content ? rowFields(content, content.allDay ? await zoneOf(tx, conn, item) : "UTC") : null;
@@ -1081,7 +944,7 @@ async function keepBusy(deps: AppDeps, tx: Db, conn: Conn, item: GoogleEvent, sc
     });
 }
 
-/** Of these events, the single imports kept by their person that Google marks Free: not busy (E32). */
+/** Single user-only imports marked Free (transparent) in Google; excluded from busy time. */
 export async function freeImports(db: Db, rows: readonly EventRow[]): Promise<Set<string>> {
   const ids = rows.filter((r) => !r.ruledHere && !r.rule).map((r) => r.id);
   if (ids.length === 0) return new Set();
@@ -1098,7 +961,6 @@ export async function freeImports(db: Db, rows: readonly EventRow[]): Promise<Se
   return new Set(free.map((f) => f.entryId));
 }
 
-/** The busy times read from these people's Google Calendars in [from, to), up to `limit`. */
 export function googleBusyOf(
   db: Db,
   workspaceId: string,
@@ -1121,12 +983,7 @@ export function googleBusyOf(
     .limit(limit);
 }
 
-/**
- * An event read from Google, applied in one transaction under the round's lease. One that came from there enters,
- * changes or leaves here; editing or deleting an event there counts here only for an event of the person alone (see
- * `followsGoogle`); otherwise the one here rules and comes back in the reconciliation. `scan`: the full read under
- * way, which marks what it sees.
- */
+/** Applies one pulled event under the round lease; ignores foreign-workspace Vanr copies except as busy time. */
 async function applyItem(deps: AppDeps, round: Round, item: GoogleEvent, scan: Date | null) {
   const announce = await deps.db.transaction(async (tx) => {
     await round.fence(tx);
@@ -1144,8 +1001,7 @@ async function applyLocked(
 ): Promise<Announce> {
   const { origin } = vanrMark(item);
   const ours = origin === markerOf(conn);
-  // A copy Vanr placed for another workspace or person (the same Google account linked there) is never an event
-  // here: its time only counts as busy in the time search.
+  // Copies from another workspace/user are stored only as busy time.
   if (origin !== undefined && !ours) {
     await keepBusy(deps, tx, conn, item, scan);
     return;
@@ -1157,7 +1013,6 @@ async function applyLocked(
   if (ours && !link) return adopt(deps, tx, conn, item, scan);
   if (!ours) await keepBusy(deps, tx, conn, item, scan);
   if (item.status === "cancelled") return link ? goneThere(deps, tx, conn, link, row) : undefined;
-  // Marked Free in Google: it shows here, but the time search doesn't count it (E32).
   const free = link?.origin === "google" ? item.transparency === "transparent" : undefined;
   if (link && (scan || (free !== undefined && free !== link.free)))
     await tx
@@ -1170,10 +1025,8 @@ async function applyLocked(
   if (link) {
     if (link.hash === hash) return;
     const follows = !!row && followsGoogle(row, link, conn.userId);
-    // Deleted here after sharing, or shared or repeating in Vanr: the pair keeps the content from there, and the
-    // Google original is left as it is (A39).
+    // Locally-ruled import: refresh pair hash and leave the Google original untouched.
     await tx.update(googleCalendarPairs).set({ hash }).where(pairWhere(link));
-    // Its own change coming back (what went from here): nothing changes here.
     if (!row || !follows || hashOf(contentHere(toEvent(row))) === hash) return;
     const [updated] = await tx
       .update(calendarEntries)
@@ -1232,7 +1085,6 @@ async function applyLocked(
   return (d) => publishEvent(d, created);
 }
 
-/** After a full read to its end: what it didn't see is gone from Google, each under the round's lease. */
 async function dropUnseen(deps: AppDeps, round: Round, scan: Date) {
   const unseen = (connId: string) =>
     and(
@@ -1262,9 +1114,6 @@ async function dropUnseen(deps: AppDeps, round: Round, scan: Date) {
   }
 }
 
-// ---- from here to there ----
-
-/** The link still exists, isn't being removed, and its person is still in the workspace. */
 async function linkAlive(deps: AppDeps, conn: Conn): Promise<boolean> {
   const [row] = await deps.db
     .select({ error: googleCalendarConnections.error })
@@ -1283,11 +1132,7 @@ async function memberOf(deps: AppDeps, conn: Conn): Promise<WorkspaceMember | nu
 
 const notThere = (err: unknown) => err instanceof GoogleError && (err.status === 404 || err.status === 410);
 
-/**
- * Sends the copy with its id. 409: an event already has it (another round, a crash before the pair). It is taken,
- * with the content from here, only when it carries this link's mark for this occurrence and isn't on its way out;
- * otherwise, or when Google won't let it be changed (deleted for good), a new one goes with an id Google gives.
- */
+/** Inserts copy with deterministic ID; on 409 adopts only if the mark matches, else retries with a Google ID. */
 async function sendCopy(
   api: GoogleCalendarApi,
   token: string,
@@ -1305,7 +1150,6 @@ async function sendCopy(
   await keep();
   const there = await api.get(token, id);
   const mark = vanrMark(there);
-  // Checked again before each write: another round may have taken over while Google answered.
   await keep();
   if (
     there &&
@@ -1325,14 +1169,7 @@ async function sendCopy(
   return (await api.insert(token, e)).id;
 }
 
-/**
- * The reconciliation: each occurrence the person sees in the window has its copy on Google with the same content;
- * what changed here changes there; what left here (deleted, no longer seen, a shortened series) leaves there. An
- * event already linked stays in step wherever it moves, inside the window or not (one moved past it, or one from
- * Google further ahead than the window). What passed behind the window and was deleted here stays there as it was.
- * An event that came from Google and was edited or deleted here goes back without the copy mark, only while it is
- * its person's own single event: once shared in Vanr, its Google original is never written again (A39).
- */
+/** Reconciles local occurrences to Google; never writes to locally-ruled shared/recurring imports. */
 async function push(deps: AppDeps, round: Round, token: string) {
   const { db } = deps;
   const { conn, keep } = round;
@@ -1350,16 +1187,11 @@ async function push(deps: AppDeps, round: Round, token: string) {
   const byKey = new Map(links.map((l) => [keyOf(l.entryId, l.occurrence), l]));
   const wanted = new Set<string>();
   let writes = 0;
-  /**
-   * A copy changed while the link was being removed: the patch may have brought it back after the removal deleted
-   * it, so it is kept for removal again and removed now.
-   */
   const whenUnlinked = async (googleId: string) => {
     if (await linkAlive(deps, conn)) return;
     await reserve(db, deps, conn, googleId);
     await removeReserved(deps, conn, token);
   };
-  /** The import's pair as it is now: frozen, or gone meanwhile. */
   const frozenNow = async (l: Pair) => {
     const [now] = await db
       .select({ frozen: googleCalendarPairs.frozen })
@@ -1367,10 +1199,7 @@ async function push(deps: AppDeps, round: Round, token: string) {
       .where(pairWhere(l));
     return now?.frozen ?? true;
   };
-  /**
-   * After Vanr writes to the person's own Google event, its pair (Free mark included) and its busy time are the ones
-   * Google confirmed, under the round's lease: a round that lost it writes neither, a newer one may have read since.
-   */
+  /** Persists pair hash/Free mark and busy time under the round lease. */
   const savedImport = (link: Pair, set: { hash: string; start: Date; seenAt?: Date }, saved: GoogleEvent) =>
     db.transaction(async (tx) => {
       await round.fence(tx);
@@ -1380,24 +1209,21 @@ async function push(deps: AppDeps, round: Round, token: string) {
         .where(pairWhere(link));
       await keepBusy(deps, tx, conn, saved, conn.fullScanAt);
     });
-  /** One occurrence in step: false once the round's writes ran out. */
   const reconcile = async (row: EventRow, e: CalendarEvent): Promise<boolean> => {
     const occurrence = e.instanceStart ?? "";
     const link = byKey.get(keyOf(row.id, occurrence));
     const content = contentHere(e);
     const hash = hashOf(content);
     if (link?.hash === hash) return true;
-    // An import goes back whole only while it is its person's own event: once shared, never again (A39).
+    // Never write back to locally-ruled imports.
     if (link?.origin === "google" && !followsGoogle(row, link, conn.userId)) return true;
     if (writes >= GOOGLE_LIMITS.writes) return false;
     writes++;
     await keep();
-    // A copy sent while a full read is under way exists on Google: that read counts it as seen.
     const seenAt = conn.fullScanAt;
     if (link) {
       const copy = link.origin === "here";
-      // Read again right before the write, the event first: a share, a repeat or a delete may have committed while
-      // this round waited on another write (A39).
+      // Re-read event then pair right before writing in case a share, repeat, or delete committed.
       if (!copy) {
         const [now] = await db
           .select()
@@ -1415,10 +1241,8 @@ async function push(deps: AppDeps, round: Round, token: string) {
         );
         const set = { hash, start: new Date(e.start), ...(seenAt ? { seenAt } : {}) };
         if (copy) await db.update(googleCalendarPairs).set(set).where(pairWhere(link));
-        // Google may have marked it Free after the read: its Free mark and busy time follow what it saved.
         else await savedImport(link, set, saved);
       } catch (err) {
-        // Deleted there midway: the pair leaves and the next round sends it again.
         if (!notThere(err)) throw err;
         await db.delete(googleCalendarPairs).where(pairWhere(link));
       }
@@ -1453,11 +1277,9 @@ async function push(deps: AppDeps, round: Round, token: string) {
           .onConflictDoNothing();
       });
     } catch (err) {
-      // Unlinked (or the person removed) while the copy was on its way: nothing would ever remove it, so it goes now.
       if (!(await linkAlive(deps, conn)))
         await api.remove(token, id).catch((e) => log.warn("google_calendar.remove_failed", { err: e }));
-      // Lost the lease with a copy under an id Google chose: no later round finds it by its id, so unless a round
-      // already took it (under the event's lock, as `adopt` does), it joins the removals.
+      // Lost lease after inserting a Google-assigned ID: queue for removal unless already adopted.
       else if (id !== own)
         await db.transaction(async (tx) => {
           await lockedRow(tx, conn, row.id);
@@ -1478,15 +1300,12 @@ async function push(deps: AppDeps, round: Round, token: string) {
       .select()
       .from(calendarEntries)
       .where(and(eq(calendarEntries.id, l.entryId), eq(calendarEntries.workspaceId, conn.workspaceId)));
-    // A single event still linked and still seen, now outside the window: it stays in step there.
     if (row && l.occurrence === "" && !row.rule && canSeeEvent(row, me)) {
       if (!(await reconcile(row, toEvent(row)))) return;
       continue;
     }
     if (l.origin === "here" && l.start < from) continue;
-    // It came from there and still exists here: it stays. Deleted here once shared or made a series in Vanr: it stays there too, and
-    // its pair stays, so a full read doesn't bring the original back as a new event (A39). The pair is read again
-    // after the event: a share made during this round committed before the delete that followed it.
+    // Keep pair for deleted locally-ruled imports so a full scan does not re-import them. Re-read pair after event.
     if (l.origin === "google" && (row || (await frozenNow(l)))) continue;
     if (writes >= GOOGLE_LIMITS.writes) return;
     writes++;

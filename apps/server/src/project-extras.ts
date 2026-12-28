@@ -1,12 +1,4 @@
-// Named checklists (with assignee/dueDate items) and structured work tags (workspace or project scoped).
-//
-// Access rules delegate to `work-access.ts`:
-// - Checklists & items inherit their task's ACL (`view` on GET, `edit` on writes) and emit `publishIssue`.
-// - Work tags: `GET /work-tags` returns workspace tags plus either the requested project's tags (requiring
-//   project `view`) or tags of all visible projects (`visibleProjectsSql`). Creating a project tag requires
-//   `edit_task`; deleting a project tag requires `manage`. Deleting a workspace-global tag (`projectId === null`)
-//   requires `can(me.role, "configure")` (owner/admin, matching `deleteIssueField`, since `work_tags` has no
-//   `created_by` column).
+// Checklists inherit task ACLs; work tags follow project visibility (global tag deletion requires configure).
 import {
   can,
   type IssueChecklist,
@@ -101,8 +93,6 @@ async function assertWorkspaceMember(tx: Tx, workspaceId: string, userId: string
   if (!row) throw notFound("Member not found");
 }
 
-// ---- Transactional helpers (reused by templates in PR-6) ----
-
 export async function createChecklistTx(
   tx: Tx,
   workspaceId: string,
@@ -175,8 +165,6 @@ export async function createChecklistItemTx(
   if (!row) throw new Error("checklist item insert returned nothing");
   return row;
 }
-
-// ---- Checklists ----
 
 export async function listIssueChecklists(
   db: Db,
@@ -424,8 +412,6 @@ export async function deleteIssueChecklistItem(
   });
   await publishIssue(deps, issueId);
 }
-
-// ---- Work Tags ----
 
 export async function listWorkTags(
   db: Db,

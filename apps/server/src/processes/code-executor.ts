@@ -1,23 +1,14 @@
-// The `deterministic_code` executor. A source that parses as JSON is a template (simulate.ts), as before; any other
-// source is JavaScript, run in a fresh QuickJS sandbox (runtime/code-mode) with no tools: `call` fails, so the code
-// reaches nothing outside its own data. It reads `input` and `steps` (the run's input and the outputs of the steps
-// its context names) and returns the step's output, one JSON object. Time, memory and the output's size are capped.
 import { CodeRunAdmission, MAX_START_BYTES, QuickJsSandbox } from "../runtime/code-mode/quickjs-sandbox";
 import type { CodeExecutor, StepContext, StepResult } from "./motor";
 import { StepError } from "./motor";
 import { evaluateTemplate, MAX_STEP_OUTPUT_BYTES, TemplateError } from "./simulate";
 
-/** How long one step's code may run (the step's own time limit still aborts it sooner). */
 export const CODE_TIMEOUT_MS = 10_000;
-/** The sandbox's memory ceiling, the QuickJS build's own allocation included. */
 export const CODE_MEMORY_BYTES = 32 * 1024 * 1024;
-/** The most the data the code reads (`input` and `steps`) may weigh as JSON. */
 export const CODE_DATA_MAX_BYTES = 256 * 1024;
 
-/** What the sandbox's start message carries besides the script (its type, limits, time and the engine's path). */
 const START_FRAME_OVERHEAD_BYTES = 8 * 1024;
 
-/** A JSON object: the template the motor ran before this executor existed. */
 function templateOf(source: string): boolean {
   try {
     JSON.parse(source);
@@ -30,10 +21,6 @@ function templateOf(source: string): boolean {
 const isPlain = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-/**
- * The executor over `sandbox`. Each run takes a slot of `admission` (a few at once on the whole server) and gets its
- * own child process; an error, a timeout or running out of memory fails the step, and a busy server retries it.
- */
 export function quickJsCodeExecutor(
   opts: { sandbox?: QuickJsSandbox; admission?: CodeRunAdmission; timeoutMs?: number } = {},
 ): CodeExecutor {
@@ -44,7 +31,6 @@ export function quickJsCodeExecutor(
       admission,
       maxCalls: 1,
       maxDescribeCalls: 1,
-      // Characters, at most one byte each in ASCII: the exact byte cap is checked on the value below.
       maxResultChars: MAX_STEP_OUTPUT_BYTES,
     });
   const timeoutMs = opts.timeoutMs ?? CODE_TIMEOUT_MS;
@@ -64,11 +50,9 @@ export function quickJsCodeExecutor(
           "process.code_data_too_large",
           `The code's input and steps pass ${CODE_DATA_MAX_BYTES} bytes`,
         );
-      // The data is a literal of the script; the step's code runs in a block of its own, so it may name its own
-      // `input` or `steps` too.
+      // Block scope lets step code shadow `input` or `steps`.
       const script = `const { input, steps } = ${data};\n{\n${ctx.source}\n}`;
-      // The sandbox sends the script as JSON again: quotes and backslashes in the data double once more there. Past
-      // its start message's cap the child would be killed, so the step fails here, before any process starts.
+      // Pre-check JSON-escaped start frame size before spawning; child kills oversize start frames.
       if (Buffer.byteLength(JSON.stringify(script)) + START_FRAME_OVERHEAD_BYTES > MAX_START_BYTES)
         throw new StepError(
           "process.code_data_too_large",

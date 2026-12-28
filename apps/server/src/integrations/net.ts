@@ -1,30 +1,18 @@
-// Where integrations may go. In the cloud edition, no internal network (SSRF: the cloud's metadata,
-// the server's own database); in selfhost the local network is the common case and stays allowed.
-// Without the local network, the name is resolved once, checked, and the connection goes to the checked IP
-// (`Host` and SNI keep the name). Resolving again at fetch time would open DNS rebinding:
-// the name answers a public IP at the check and the internal one at the connection.
+// Outbound integration network guard: blocks internal IPs when private networks are disabled and pins DNS results to prevent rebinding.
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { addressKind } from "@vanr/engine/net-address";
 import { HttpError } from "../http";
 
-/**
- * Internal network: everything that is not a public address. The rule is the same as the agent's browser
- * (`packages/engine/src/net-address.ts`); what is not an IP also counts as internal.
- */
+/** True for non-public IPs and non-IP strings (matches browser net-address rules). */
 export function isPrivateAddress(ip: string): boolean {
   return addressKind(ip) !== "public";
 }
 
-/** Resolves a name into all its addresses (tests replace it to simulate DNS). */
 export type Resolver = (host: string) => Promise<string[]>;
 
 const systemResolver: Resolver = async (host) => (await lookup(host, { all: true })).map((a) => a.address);
 
-/**
- * The address to connect to: the host itself with the local network allowed; otherwise, the name's first
- * IP, after checking that none of its IPs is internal. 400 `blocked_host` when one is.
- */
 export async function resolveHost(
   host: string,
   allowPrivate: boolean,
@@ -48,16 +36,11 @@ export async function resolveHost(
   return first;
 }
 
-/** 400 `blocked_host` when the name resolves to the internal network and the installation doesn't allow it. */
 export async function assertReachableHost(host: string, allowPrivate: boolean, code = "blocked_host") {
   await resolveHost(host, allowPrivate, code);
 }
 
-/**
- * URL that comes from outside (from the user or from a remote server: OAuth metadata, client registration,
- * `Location`): http(s) only, https required unless plain text is allowed (by default, with the local network
- * allowed), no user and password. Doesn't resolve the name (see `checkServerUrl`).
- */
+/** Rejects non-http(s), credentials in URL, and plaintext unless allowed (does not resolve DNS). */
 export function parseServerUrl(raw: string, allowPrivate: boolean, allowPlaintext = allowPrivate): URL {
   let url: URL;
   try {
@@ -73,7 +56,6 @@ export function parseServerUrl(raw: string, allowPrivate: boolean, allowPlaintex
   return url;
 }
 
-/** `parseServerUrl` and the host outside the internal network. */
 export async function checkServerUrl(
   raw: string,
   allowPrivate: boolean,
@@ -94,7 +76,6 @@ const MAX_REDIRECTS = 5;
  */
 const CROSS_ORIGIN_HEADERS = new Set(["accept", "content-type", "user-agent", "range"]);
 
-/** The fetch a guard wraps, kept on the guard so that guarding it again replaces the guard. */
 const UNGUARDED = Symbol("unguarded");
 
 /** The request goes to the IP already checked; `Host` and the TLS SNI keep the name. */
@@ -139,17 +120,7 @@ export async function preparePinnedRequest(
   };
 }
 
-/**
- * fetch for outside servers. Every address goes through the `checkServerUrl` rule: the request and also each
- * redirect, followed here by hand. Without this, a remote server points ours at the internal network through
- * what it returns (OAuth metadata, client registration, `Location`). Only `CROSS_ORIGIN_HEADERS` follow to
- * another origin. Without the local network allowed, every hop connects to the checked IP. A caller that asks
- * for `redirect: "manual"` gets the first answer, redirect included, and nothing is followed.
- *
- * Guarding a guarded fetch wraps the fetch underneath with the new rule: two layers would pin the first hop
- * to its IP, and the inner one would then see a redirect back to the name as another origin and drop the
- * credentials.
- */
+/** Manual redirect-following fetch enforcing URL checks and IP pinning; unwraps existing guards instead of stacking layers. */
 /** Races `promise` against `signal` abort, cleaning up the listener on settlement so nothing leaks. */
 export function raceSignal<T>(promise: Promise<T>, signal: AbortSignal | null | undefined): Promise<T> {
   if (!signal) return promise;
@@ -197,7 +168,6 @@ export function guardedFetch(
       if (!location || init.redirect === "manual") return res;
       const next = new URL(location, checked);
       const method = (req.method ?? "GET").toUpperCase();
-      // As fetch does: 303, and 301/302 coming from a POST, become a GET without a body.
       if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST"))
         req = { ...req, method: "GET", body: undefined };
       if (next.origin !== checked.origin) {
@@ -213,18 +183,12 @@ export function guardedFetch(
   return Object.assign(guarded, { preconnect: () => {}, [UNGUARDED]: raw }) as typeof fetch;
 }
 
-/**
- * Where an integration may connect: the installation's two switches. `allowPrivate`: the local network
- * (`ALLOW_PRIVATE_NETWORKS`); `allowPlaintext`: a connection without TLS (`ALLOW_PLAINTEXT_INTEGRATIONS`, off
- * by default in production). `resolve` replaces DNS in the tests.
- */
 export interface NetPolicy {
   allowPrivate: boolean;
   allowPlaintext: boolean;
   resolve?: Resolver;
 }
 
-/** The installation's network rule for the integrations (config `integrations`). */
 export const netPolicy = (integrations: {
   allowPrivateNetworks: boolean;
   allowPlaintext: boolean;
@@ -233,16 +197,11 @@ export const netPolicy = (integrations: {
   allowPlaintext: integrations.allowPlaintext,
 });
 
-/** 400 `tls_required` for a connection without TLS that the installation doesn't allow. */
 export function assertTls(secure: boolean, policy: NetPolicy) {
   if (!secure && !policy.allowPlaintext)
     throw new HttpError(400, "tls_required", "This installation only connects to servers over TLS");
 }
 
-/**
- * The address a socket integration (IMAP, SMTP) connects to: the TLS rule, then `resolveHost` (the name is
- * resolved once and the socket goes to that IP; `host` stays the TLS name).
- */
 export async function socketAddress(host: string, secure: boolean, policy: NetPolicy): Promise<string> {
   assertTls(secure, policy);
   return resolveHost(host, policy.allowPrivate, "blocked_host", policy.resolve ?? systemResolver);

@@ -1,5 +1,3 @@
-// Outbound media requests fail closed on attachment URLs, and captionless WhatsApp media becomes structured
-// attachments instead of disappearing as empty_text.
 import { describe, expect, test } from "bun:test";
 import type { DeskAttachment } from "@vanr/contract";
 import { HttpError } from "../http";

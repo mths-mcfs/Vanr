@@ -1,11 +1,4 @@
-// Runner credentials. The device credential (`rrt_`, only its hash in the database) serves only to get a
-// session at `POST /api/v1/runners/session`; the session (`rst_`) lasts 2 minutes and is good once, in the
-// WebSocket's `hello`. Every session taken rotates the credential: the new one goes in the same response and
-// stays pending (a response lost on the way doesn't lock the runner out, which tries again with the current
-// one). When the session is used in the `hello`, the runner proved it got the new one: it becomes the current
-// one and the previous becomes "old". The old one showing up again means someone has a copy: the runner is revoked on the spot.
-// Revoking (by the person or for reuse) drops the WebSocket and deletes the sessions; the runner stays in the
-// list until it is paired again.
+// Runner credentials: device tokens rotate on session exchange (current/pending/old hashes); reusing an old token revokes the runner.
 import { schema } from "@vanr/engine/db";
 import { newToken, sha256Hex } from "@vanr/engine/ids";
 import { and, eq, gt, isNull, lt, or, sql } from "drizzle-orm";
@@ -19,13 +12,11 @@ import type { RunnerRow } from "./runners";
 const { runners, runnerSessions } = schema;
 
 const SESSION_TTL_S = 120;
-/** A connection past this and the server asks for another (which takes a new session and rotates the credential). */
 export const CONNECTION_MAX_MS = 24 * 3600_000;
 
 export const newCredential = () => `rrt_${newToken(32)}`;
 const newSession = () => `rst_${newToken(32)}`;
 
-/** A rejection in the format the runner understands (401: invalid credential; 403: revoked or removed). */
 const rejected = (status: 401 | 403, code: string, message: string) => new HttpError(status, code, message);
 
 export async function revokeRunner(
@@ -57,7 +48,6 @@ export async function revokeRunner(
   log.warn("runner.revoked", { runnerId: row.id, reason });
 }
 
-/** Exchanges the device credential for a session and a new credential. */
 export async function mintSession(
   deps: AppDeps,
   credential: string,
@@ -75,7 +65,6 @@ export async function mintSession(
   if (row.removedAt) throw rejected(403, "runner.revoked", "This runner was removed from the workspace");
   if (row.revokedAt) throw rejected(403, "runner.revoked", "This runner's access was revoked; pair it again");
   if (row.tokenPrevHash === hash) {
-    // The credential that was already replaced came back: there is another copy out there. Revoke everything.
     await revokeRunner(deps, row, "reuse");
     throw rejected(
       403,
@@ -85,7 +74,6 @@ export async function mintSession(
   }
   const now = deps.now();
   const next = newCredential();
-  // Used the pending one: it becomes the current one and the current becomes the old. Used the current: only the pending changes.
   const promote = row.tokenPendingHash === hash;
   return deps.db.transaction(async (tx) => {
     const updated = await tx
@@ -96,8 +84,7 @@ export async function mintSession(
         credentialRotatedAt: now,
         updatedAt: now,
       })
-      // Two sessions at once with the same credential: only one rotates (the pending one is part of the state read,
-      // or both would pass when the current one doesn't change, and the runner would keep a credential nobody holds).
+      // Compare both current and pending hashes so concurrent session exchanges rotate only once.
       .where(
         and(
           eq(runners.id, row.id),
@@ -123,7 +110,6 @@ export async function mintSession(
   });
 }
 
-/** Spends the `hello` session: good once, within the deadline, for a runner that isn't revoked. */
 export async function consumeSession(deps: AppDeps, session: string): Promise<RunnerRow | null> {
   const now = deps.now();
   return deps.db.transaction(async (tx) => {

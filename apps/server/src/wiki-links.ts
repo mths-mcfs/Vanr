@@ -1,5 +1,3 @@
-// Wiki links: page_links is filled on every saved version and answers backlinks, outgoing links,
-// unlinked mentions and renames without reading the body of every page.
 import type { WikiPanel } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import {
@@ -26,14 +24,10 @@ export type LinkTarget = Pick<WikiRow, "id" | "slug" | "title" | "folder" | "ali
   restricted: boolean;
 };
 
-/** The longest title or alternate title a link can name (the routes take 200; a vault's file names, 255). */
 const MAX_NAME = 300;
-/** The most [[links]] one page keeps: a body past it is rejected before anything is written. */
 export const MAX_LINKS = 5_000;
-/** Link rows per insert: ten parameters each, far under Postgres's 65535 per statement. */
 const LINK_BATCH = 1_000;
 
-/** Rejects a body with more [[links]] than a page keeps (400). */
 export function checkLinks(body: string): void {
   if (parseWikiLinks(body).length > MAX_LINKS)
     throw new HttpError(400, "wiki.too_many_links", `A page can have at most ${MAX_LINKS} links`, {
@@ -41,7 +35,6 @@ export function checkLinks(body: string): void {
     });
 }
 
-/** Ways of writing a page's target, in lowercase (without `.md`). */
 export function namesOf(p: Pick<WikiRow, "slug" | "title" | "folder" | "aliases">): string[] {
   const t = p.title.toLowerCase();
   const out = new Set([p.slug, t, p.folder ? `${p.folder}/${p.title}`.toLowerCase() : t]);
@@ -52,10 +45,6 @@ export function namesOf(p: Pick<WikiRow, "slug" | "title" | "folder" | "aliases"
   return [...out];
 }
 
-/**
- * Pages that can be the target of these texts (lean query, no body); with a viewer, only the ones they
- * read.
- */
 async function candidates(
   db: Conn,
   workspaceId: string,
@@ -64,9 +53,7 @@ async function candidates(
 ): Promise<LinkTarget[]> {
   if (!targets.length) return [];
   const names = [...new Set(targets.map((t) => stripMd(t).toLowerCase()))];
-  // A title or an alternate title can be the whole target or what follows any "/" of it: folder/title and
-  // folder/alternate title, with "/" allowed in the folder and in the title (as `resolveTarget` accepts).
-  // Only the ends a name can be are kept, so a target full of "/" doesn't grow the query.
+  // Match trailing folder/title segments only so targets with many slashes stay bounded.
   const ends = (n: string) => [
     n,
     ...[...n.matchAll(/\//g)].flatMap((m) =>
@@ -99,7 +86,6 @@ async function candidates(
     );
 }
 
-/** A stored link: where its text points and the page it was resolved to (`page_links`). */
 export interface StoredLink {
   sourceId: string;
   ordinal: number;
@@ -107,12 +93,7 @@ export interface StoredLink {
   targetText: string;
 }
 
-/**
- * Where each link leads for the viewer, in the order given. `page_links` resolves a link among every page of
- * the workspace; when the viewer reads that page, it is also the best among the pages they read and stays.
- * When they don't, the link is resolved again among the pages they read only, so a page they can't read
- * never changes where a link leads for them (nor shows it exists by turning a link into "missing").
- */
+/** Re-resolves links pointing to unreadable pages among readable pages only (avoids leaking existence). */
 export async function targetsFor(
   db: Conn,
   viewer: WikiViewer,
@@ -146,10 +127,6 @@ export async function targetsFor(
   });
 }
 
-/**
- * The links that lead to `row` for the viewer, from pages outside the trash they read (not the page itself):
- * the ones stored on it, and the ones stored on a page they don't read whose text leads here among theirs.
- */
 export async function inboundFor(
   db: Conn,
   row: Pick<WikiRow, "id" | "workspaceId" | "slug" | "title" | "folder" | "aliases">,
@@ -189,7 +166,6 @@ export async function inboundFor(
   return rows.filter((_, i) => targets[i] === row.id);
 }
 
-/** The graph's edges for the viewer: links between pages outside the trash they read, as slugs. */
 export async function viewerEdges(db: Conn, viewer: WikiViewer): Promise<{ from: string; to: string }[]> {
   const pages = await db
     .select({ id: knowledgePages.id, slug: knowledgePages.slug })
@@ -224,16 +200,11 @@ export async function viewerEdges(db: Conn, viewer: WikiViewer): Promise<{ from:
     seen.add(key);
     edges.push({ from, to });
   });
-  // In the pages' order, not the rows': where an updated link row lands on disk is no one's business.
   return edges.sort((a, b) =>
     a.from < b.from ? -1 : a.from > b.from ? 1 : a.to < b.to ? -1 : a.to > b.to ? 1 : 0,
   );
 }
 
-/**
- * Targets of the text's [[links]] that lead to no page outside the trash (attachment embeds are left out). With
- * `viewer`, a page they don't read counts as missing: the answer must not tell that it exists.
- */
 export async function missingTargets(
   db: Conn,
   workspaceId: string,
@@ -246,7 +217,6 @@ export async function missingTargets(
   return targets.filter((t) => !index.resolve(t));
 }
 
-/** Replaces the page's links with the ones of the current body. Runs inside the transaction that saves the version. */
 export async function syncLinks(db: Conn, page: Pick<WikiRow, "id" | "workspaceId" | "body">): Promise<void> {
   const refs = parseWikiLinks(page.body);
   checkLinks(page.body);
@@ -260,7 +230,6 @@ export async function syncLinks(db: Conn, page: Pick<WikiRow, "id" | "workspaceI
     sourceId: page.id,
     ordinal,
     workspaceId: page.workspaceId,
-    // [[#Heading]] points to the page itself.
     targetId: r.target ? (index.resolve(r.target)?.id ?? null) : page.id,
     targetText: r.target,
     targetSlug: r.target ? slugify(stripMd(r.target)) : "",
@@ -272,12 +241,6 @@ export async function syncLinks(db: Conn, page: Pick<WikiRow, "id" | "workspaceI
     await db.insert(pageLinks).values(rows.slice(i, i + LINK_BATCH));
 }
 
-/**
- * Recomputes the destination of the links written with one of these names (or whose text becomes one of these slugs):
- * page created, renamed, moved, with a new alias, in the trash or back from it. The destination is the one `resolveTarget` picks among the
- * pages outside the trash (the same one the UI shows). With none, a link that pointed to a
- * page in the trash stays on it (the panel shows "in the trash") and the rest has no destination.
- */
 export async function reresolveLinks(db: Conn, workspaceId: string, names: readonly string[]): Promise<void> {
   const keys = [...new Set(names.map((n) => n.toLowerCase()))];
   if (!keys.length) return;
@@ -319,7 +282,6 @@ export async function reresolveLinks(db: Conn, workspaceId: string, names: reado
       );
 }
 
-/** Context of an occurrence: the line it is on, trimmed around it. */
 function snippetAt(body: string, at: number, len: number): string {
   const lineStart = body.lastIndexOf("\n", at) + 1;
   const lineEnd = body.indexOf("\n", at + len);
@@ -332,13 +294,7 @@ function snippetAt(body: string, at: number, len: number): string {
 
 const escapeLike = (s: string) => s.replace(/[%_\\]/g, "\\$&");
 
-/**
- * Side panel, for the reader: who points to the page, who cites it without a link, where it points and the
- * outline. An inbound link or a mention from a page the reader doesn't read stays out, and a link to a page
- * they don't read shows as a page that doesn't exist.
- */
 export async function panelOf(db: Db, row: WikiRow, viewer: WikiViewer): Promise<WikiPanel> {
-  // Inbound links: links of pages outside the trash the reader reads that lead here for them.
   const back = await inboundFor(db, row, viewer);
   const bySource = new Map<string, WikiPanel["inboundLinks"][number]>();
   for (const b of back) {
@@ -357,7 +313,6 @@ export async function panelOf(db: Db, row: WikiRow, viewer: WikiViewer): Promise
   }
   const inboundLinks = [...bySource.values()].slice(0, 100);
 
-  // Unlinked mentions: the title (or an alias) shows in the body as a word, with no [[ ]] to here.
   const names = [row.title, ...row.aliases].filter((n) => n.trim().length >= 3);
   const mentions: WikiPanel["mentions"] = [];
   if (names.length) {
@@ -401,7 +356,6 @@ export async function panelOf(db: Db, row: WikiRow, viewer: WikiViewer): Promise
     }
   }
 
-  // Outgoing links, with the state of the destination and of the anchor, where they lead for the reader.
   const links = await db
     .select()
     .from(pageLinks)
@@ -451,13 +405,6 @@ export async function panelOf(db: Db, row: WikiRow, viewer: WikiViewer): Promise
   return { inboundLinks, mentions, outgoing, outline: headings(row.body) };
 }
 
-/**
- * On rename: in each body, rewrites the [[links]] that used the old title (or folder/title)
- * and led to this page; a link with the same text that led to another page stays. The new text is
- * the shortest one that leads to this page after the rename: the title, the folder/title or, if another
- * page takes both, the slug with the title as link text. Links by slug or by alias keep
- * working and stay as they are. Runs before the new title is saved.
- */
 export async function planRenames(
   db: Conn,
   row: Pick<WikiRow, "id" | "workspaceId" | "slug" | "title" | "folder">,
@@ -485,7 +432,6 @@ export async function planRenames(
   );
 }
 
-/** Pages (outside the trash, not counting this one) with links that point to this one. */
 export async function linkingPages(db: Db, pageId: string): Promise<WikiRow[]> {
   const ids = (
     await db.selectDistinct({ id: pageLinks.sourceId }).from(pageLinks).where(eq(pageLinks.targetId, pageId))

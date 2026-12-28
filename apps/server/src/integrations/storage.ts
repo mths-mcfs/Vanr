@@ -1,6 +1,4 @@
-// Workspace storage: Drive files live on the server's disk ("builtin") or in an S3 bucket of the
-// workspace itself. The router decides by key: `files/<workspace>/...` goes to the workspace's S3 when it
-// configured one; the rest (avatars, logo) always stays in the server's storage.
+// Workspace storage router: Drive files (`files/<workspace>/...`) use workspace S3 when configured; avatars/logos stay local.
 import type {
   S3Input,
   StorageConfig,
@@ -42,7 +40,6 @@ const storagePayload = (row: StorageRow) => ({
   updatedAt: row.updatedAt.toISOString(),
 });
 
-/** Opaque version of the saved storage row (null when never configured), exposed via ETag. */
 export const storageVersionOf = (row: StorageRow | null): string | null =>
   row ? versionOf(storagePayload(row)) : null;
 
@@ -108,7 +105,6 @@ function settingsOf(cfg: S3ConfigRow, keys: S3Keys): S3Settings {
   return { ...cfg, prefix: cleanPrefix(cfg.prefix), ...keys };
 }
 
-/** Validates the endpoint and normalizes the form's S3 configuration. */
 async function buildS3Config(deps: AppDeps, input: S3Input): Promise<S3ConfigRow> {
   const endpoint = (
     await checkServerUrl(
@@ -129,7 +125,6 @@ async function buildS3Config(deps: AppDeps, input: S3Input): Promise<S3ConfigRow
   };
 }
 
-/** Uses the keys submitted in the form, or opens the saved ones from the provided row snapshot. */
 function resolveKeys(deps: AppDeps, input: S3Input, row: StorageRow | null): S3Keys {
   if (input.accessKeyId && input.secretAccessKey) {
     return { accessKeyId: input.accessKeyId.trim(), secretAccessKey: input.secretAccessKey.trim() };
@@ -157,11 +152,9 @@ const envOf = (deps: AppDeps): BucketEnv => ({
   allowPlaintext: deps.config.integrations.allowPlaintext,
 });
 
-/** The connection test, through the same bucket wrapper as every call (the probe's write has the short deadline). */
 const probe = (deps: AppDeps, cfg: S3ConfigRow, keys: S3Keys) =>
   testS3(randomId(10), remoteStore(cfg, keys, envOf(deps), "call"));
 
-/** Saves: S3 only after it passes the test. Going back to "builtin" keeps the S3 (the files stay there). */
 export async function saveStorage(
   deps: AppDeps,
   workspaceId: string,
@@ -177,8 +170,7 @@ export async function saveStorage(
     return row;
   }
   const cfg = await buildS3Config(deps, input.s3);
-  // Resolve inherited credentials and capture seenVersion from the exact same locked row so a concurrent
-  // credential rotation cannot make this save probe or write stale credentials.
+  // Read inherited credentials and seenVersion from the same locked row so concurrent rotation cannot leak stale creds.
   const { seen, keys } = await deps.db.transaction(async (tx) => {
     const current = await assertDestinationFree(tx, deps.localBlobs, workspaceId, cfg);
     verifyExpected(input.expectedVersion, current);
@@ -191,8 +183,7 @@ export async function saveStorage(
       steps: test.steps,
     });
   const sealedSecret = storageSealer(deps.config.authSecret).seal(JSON.stringify(keys));
-  // Checking and saving are one step: the row lock waits for any Drive write that is recording a file
-  // in the saved bucket right now (it holds the same row shared), and then counts that file too.
+  // Row lock waits for in-flight Drive writes holding the row shared before checking destination usage.
   const row = await deps.db.transaction(async (tx) => {
     const current = await assertDestinationFree(tx, deps.localBlobs, workspaceId, cfg);
     verifyExpected(input.expectedVersion, current);
@@ -210,15 +201,10 @@ export async function saveStorage(
   return row;
 }
 
-/** Where the objects live: changing any of these makes the files already written there unreachable. */
 const sameDestination = (a: S3ConfigRow, b: S3ConfigRow) =>
   a.endpoint === b.endpoint && a.bucket === b.bucket && cleanPrefix(a.prefix) === cleanPrefix(b.prefix);
 
-/**
- * The storage row read inside a transaction, locked: `update` by whoever changes the destination, `share` by
- * whoever records a file it just sent to the bucket. Both locks are taken through here (a seam the
- * Postgres race test replaces, to show the test fails without them).
- */
+/** Storage row lock helper: `update` for destination changes, `share` for confirming uploaded blobs. */
 export const storageLock = {
   async row(tx: Db, workspaceId: string, mode: "update" | "share"): Promise<StorageRow | null> {
     const [row] = await tx
@@ -230,7 +216,6 @@ export const storageLock = {
   },
 };
 
-/** Locks the storage row and rejects a new destination while the saved one is the only copy of a file. */
 async function assertDestinationFree(
   tx: Db,
   local: BlobStore,
@@ -250,11 +235,7 @@ async function assertDestinationFree(
   return current;
 }
 
-/**
- * How many of the workspace's stored files (any version's blob, thumbnail or preview, in the trash too) exist
- * only in the bucket. The rows don't say where their bytes are; like the router, a key that is not on the
- * server's disk is read from the saved bucket, so that bucket is its only copy.
- */
+/** Counts files absent from local disk (assumed S3-only since rows do not record location). */
 async function filesOnlyInBucket(tx: Db, local: BlobStore, workspaceId: string): Promise<number> {
   const rows = await tx
     .select({ blob: fileVersions.blobKey, thumb: fileVersions.thumbKey, preview: fileVersions.previewKey })
@@ -267,9 +248,7 @@ async function filesOnlyInBucket(tx: Db, local: BlobStore, workspaceId: string):
   return held;
 }
 
-/** The bucket failed (down, rejected the call, timed out): not the same as a file that doesn't exist. */
 export class StorageUnavailable extends HttpError {
-  /** What the bucket answered (logged and shown by the connection test; never sent to a download). */
   readonly reason: unknown;
   constructor(
     message = "The file storage is unavailable right now; try again in a moment",
@@ -281,7 +260,6 @@ export class StorageUnavailable extends HttpError {
   }
 }
 
-/** The destination changed while a file was being saved there; the save was undone. */
 export class DestinationChanged extends HttpError {
   constructor() {
     super(
@@ -307,13 +285,7 @@ function classify(what: string, key: string, err: unknown): HttpError {
   return new StorageUnavailable(undefined, err);
 }
 
-/**
- * How long a bucket call may take before it counts as unavailable. `call` covers the short ones (HEAD, a
- * whole read of a small object, delete, list); `write` a whole upload; `piece` the wait for each next piece
- * of a streamed body. `late` is how long a write that missed its deadline is still waited for, so its
- * object can be deleted when it lands (beyond that it is logged as abandoned: the stop doesn't wait forever
- * for a bucket that never answers). Tests shorten them.
- */
+/** Bucket operation deadlines; `lateMs` bounds how long timed-out writes are awaited for cleanup before abandoning. */
 export const bucketDeadlines = { callMs: 30_000, writeMs: 15 * 60_000, pieceMs: 60_000, lateMs: 60_000 };
 
 class BucketDeadline extends Error {
@@ -322,11 +294,6 @@ class BucketDeadline extends Error {
   }
 }
 
-/**
- * Where the server's bucket calls run: `track` keeps late work as background work (the server's stop waits
- * for it, so nothing runs after the database closes) and `now` is the injected clock.
- */
-/** The network rule of the bucket calls (integrations/net.ts). */
 const policyOf = (env: BucketEnv): NetPolicy => ({
   allowPrivate: env.allowPrivateNetworks,
   allowPlaintext: env.allowPlaintext,
@@ -336,7 +303,6 @@ export interface BucketEnv {
   track: (work: Promise<unknown>, what: string) => void;
   now: () => Date;
   allowPrivateNetworks: boolean;
-  /** Connections without TLS (see `NetPolicy` in integrations/net.ts). */
   allowPlaintext: boolean;
 }
 
@@ -391,7 +357,6 @@ async function bucket<T>(
   }
 }
 
-/** The bucket's lazy body: reading it (all, a slice or a stream) goes through the same classification. */
 function guardedBody(inner: globalThis.Blob, key: string): globalThis.Blob {
   const read = <T>(call: () => Promise<T>) => bucket("read", key, call);
   return {
@@ -403,7 +368,6 @@ function guardedBody(inner: globalThis.Blob, key: string): globalThis.Blob {
     text: () => read(() => inner.text()),
     json: () => read(() => inner.json()),
     formData: () => read(() => inner.formData()),
-    // Lazy and unused by the server: its reads happen in Bun.Image, outside this classification.
     image: (options) => inner.image(options),
     stream: () => {
       const reader = inner.stream().getReader();
@@ -424,24 +388,15 @@ function guardedBody(inner: globalThis.Blob, key: string): globalThis.Blob {
   };
 }
 
-/** A saved bucket: every call and every body it hands out pass through `classify`; it knows where it points. */
 interface RemoteStore extends BlobStore {
   destination: S3ConfigRow;
 }
 
-/** How long a bucket check's answer is kept, per destination, by the injected clock. */
 export const BUCKET_CHECK_MS = 30_000;
 const bucketChecks = new Map<string, { present: boolean; at: number }>();
-/** The part of an S3 error the check reads (the client's error carries the bucket's code). */
 const s3ErrorCode = z.object({ code: z.string() });
 
-/**
- * Does the bucket exist for these keys? Asked with a listing of at most one key, the cheapest bucket-level
- * call the client has, and classified by the answer: a listing accepted, or AccessDenied (the bucket
- * answered and recognized the keys, they just can't list), is a bucket that is there; NoSuchBucket, keys it
- * doesn't recognize (InvalidAccessKeyId, SignatureDoesNotMatch...), 5xx, the network or the deadline are a
- * bucket that can't be reached.
- */
+/** Probes bucket existence via 1-key list; AccessDenied still confirms the bucket exists. */
 async function bucketIsThere(settings: S3Settings, key: string, env: BucketEnv): Promise<boolean> {
   try {
     await within(
@@ -465,17 +420,12 @@ function remoteStore(
   cfg: S3ConfigRow,
   keys: S3Keys,
   env: BucketEnv,
-  /** Which deadline a write gets, read at each call (tests change the deadlines at run time). */
   writeDeadline: "write" | "call" = "write",
 ): RemoteStore {
   const settings = settingsOf(cfg, keys);
   const inner = s3Blobs(settings, policyOf(env));
   const destination = `${cfg.endpoint}|${cfg.bucket}|${settings.prefix}`;
-  /**
-   * The object is missing (its HEAD answered 404): a 404 without a body can't tell a missing object from a
-   * missing bucket, so the bucket is checked; its answer is kept for BUCKET_CHECK_MS (a thousand missing
-   * files don't make a thousand listings, and a bucket that comes back is seen within that time).
-   */
+  /** Caches missing-bucket probe for BUCKET_CHECK_MS after a 404 HEAD. */
   const missing = async (key: string) => {
     const now = env.now().getTime();
     const kept = bucketChecks.get(destination);
@@ -485,7 +435,6 @@ function remoteStore(
     if (!present) throw new StorageUnavailable();
     return null;
   };
-  // A write that ends after its deadline was given up: its object is deleted once it lands.
   const undoWrite = (key: string) => ({
     env,
     undo: () =>
@@ -515,15 +464,9 @@ function remoteStore(
   };
 }
 
-/** Files sent to a bucket whose row isn't recorded yet: key -> the bucket they went to. */
 const unconfirmed = new Map<string, RemoteStore>();
 
-/**
- * Called in the transaction that records the rows of `keys`, before writing them: each key sent to a bucket
- * must have gone to the destination saved now. It holds the storage row shared until the commit, so a
- * destination change waits and then counts these rows; a change that came first makes this throw
- * `DestinationChanged` (the caller undoes the save with `discardBlob`).
- */
+/** Holds storage row shared until commit so destination changes wait; throws `DestinationChanged` on mismatch. */
 export async function confirmBlobs(tx: Db, keys: readonly (string | null)[]): Promise<void> {
   for (const key of keys) {
     const sent = key ? unconfirmed.get(key) : undefined;
@@ -535,7 +478,6 @@ export async function confirmBlobs(tx: Db, keys: readonly (string | null)[]): Pr
   for (const key of keys) if (key) unconfirmed.delete(key);
 }
 
-/** Undoes a file whose row was not recorded: deletes it where it was actually sent. */
 export async function discardBlob(blobs: BlobStore, key: string): Promise<void> {
   const sent = unconfirmed.get(key);
   unconfirmed.delete(key);
@@ -544,11 +486,8 @@ export async function discardBlob(blobs: BlobStore, key: string): Promise<void> 
   );
 }
 
-// ---- Router ----
-
 interface Route {
   primary: RemoteStore | null;
-  /** The saved S3, even with the workspace back on "builtin": files written there stay readable. */
   s3: RemoteStore | null;
   at: number;
 }
@@ -568,10 +507,6 @@ async function routeOf(db: Db, authSecret: string, env: BucketEnv, workspaceId: 
   return route;
 }
 
-/**
- * A BlobStore that follows each workspace's storage. A read tries the current place and then the other one
- * (a file from before the switch or from a migration in progress); a delete deletes in both.
- */
 export function routedBlobs(
   base: BlobStore,
   ctx: () => { db: Db; authSecret: string } & BucketEnv,
@@ -623,11 +558,8 @@ export function routedBlobs(
   };
 }
 
-// ---- Migration ----
-
 const running = new Map<string, Promise<void>>();
 
-/** Copies the workspace's Drive files from the server to its S3. The originals stay (nothing is lost). */
 export async function startMigration(
   deps: AppDeps,
   base: BlobStore,
@@ -654,7 +586,6 @@ export async function startMigration(
   const job = (async () => {
     try {
       for (const key of keys) {
-        // Streamed (a large Drive file doesn't go into memory whole).
         const blob = await base.open(key);
         if (blob) await target.put(key, blob.body, blob.contentType);
         state.copied++;
@@ -703,5 +634,4 @@ export async function resumeStorageMigrations(deps: AppDeps): Promise<void> {
   }
 }
 
-/** Tests wait for the copy to end. */
 export const migrationDone = (workspaceId: string) => running.get(workspaceId) ?? Promise.resolve();

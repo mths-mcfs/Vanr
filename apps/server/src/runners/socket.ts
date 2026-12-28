@@ -1,7 +1,4 @@
-// The runners' WebSocket (`/api/v1/runners/connect`). The runner has 10 s to send the `hello` with the
-// single-use session (taken with the device credential, see credentials.ts); after that the connection
-// serves RPC, job events and the runner's state, for up to 24 h. A new connection of the same runner
-// replaces the previous one (`rejected: replaced`).
+// Runner WebSocket (/api/v1/runners/connect): single-use hello session within 10s, max 24h connection, newer connection replaces older.
 import { schema } from "@vanr/engine/db";
 import {
   BROWSER_GUARD_FEATURE,
@@ -32,7 +29,6 @@ import { offeredUpdate } from "./update";
 
 const { runners } = schema;
 const HELLO_TIMEOUT_MS = 10_000;
-/** The biggest frame a runner may send, in bytes as it came on the wire (UTF-8). */
 const MAX_FRAME = 4 * 1024 * 1024;
 
 export const runnerSocketData = (): RunnerSocketData => ({
@@ -45,7 +41,6 @@ export const runnerSocketData = (): RunnerSocketData => ({
   closed: false,
 });
 
-/** Every frame the server sends a runner is built from the protocol's types. */
 function sendFrame(ws: RunnerSocket, frame: ServerFrame) {
   ws.send(JSON.stringify(frame));
 }
@@ -116,7 +111,6 @@ export async function runnerMessage(deps: AppDeps, ws: RunnerSocket, raw: string
       await applyJobEvent(deps, runnerId, frame);
       return;
     case "job.done":
-      // finishJob changes only a job of this runner; the ack goes to the sender alone (it forgets the job).
       await finishJob(deps, runnerId, frame.job);
       deps.runners.send(runnerId, { type: "job.ack", jobId: frame.job.jobId });
       return;
@@ -235,7 +229,6 @@ async function hello(deps: AppDeps, ws: RunnerSocket, frame: HelloFrame) {
         ws.close(4004, "no pong");
         return;
       }
-      // A connection that lasted too long: the runner reconnects, takes a new session and rotates the credential.
       if (Date.now() - openedAt > CONNECTION_MAX_MS) {
         ws.close(4005, "session expired");
         return;
@@ -261,7 +254,6 @@ async function hello(deps: AppDeps, ws: RunnerSocket, frame: HelloFrame) {
       });
     welcomed = true;
   });
-  // Too many transitions waiting: a runner reconnecting in a loop tries again later.
   if (!queued) return ws.close(1013, "try again later");
   if (!welcomed) return;
   for (const t of frame.jobs) {
@@ -277,7 +269,6 @@ export async function runnerClose(deps: AppDeps, ws: RunnerSocket) {
   ws.data.closed = true;
   if (ws.data.helloTimer) clearTimeout(ws.data.helloTimer);
   if (ws.data.pingTimer) clearInterval(ws.data.pingTimer);
-  // What the socket had pending fails now; whether the runner is left without a connection is decided in its turn.
   deps.runners.failSocket(ws);
   const runnerId = ws.data.runnerId;
   const workspaceId = ws.data.workspaceId;

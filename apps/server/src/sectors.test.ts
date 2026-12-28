@@ -1,6 +1,3 @@
-// Sectors on PGlite: the routes (who may do what, tenant isolation, who sees money), the kill switch, delete
-// versus archive, writes racing an archive, the credentials a sector's work acts with (its own grants) and the
-// sector's budget in the ledger.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -34,14 +31,12 @@ let opened: OpenDb;
 let app: Hono<AppEnv>;
 let ledger: ReturnType<typeof postgresLedger>;
 
-// Ana owns the workspace, Bia is a member, Caio owns another workspace.
 const ana = { id: "u_ana", name: "Ana" };
 const bia = { id: "u_bia", name: "Bia" };
 const caio = { id: "u_caio", name: "Caio" };
 let ws = "";
 let other = "";
 const recheckedUsers: { workspaceId: string; userId: string }[] = [];
-/** What the routes told the workspace's browsers. */
 const signals: { workspaceId: string; event: { type: string; [k: string]: unknown } }[] = [];
 
 beforeAll(async () => {
@@ -126,13 +121,11 @@ async function connection(
     authKind: "none",
     agentId,
     ...extra,
-    // One millisecond apart: inside a tier the oldest account comes first.
     createdAt: new Date(at.getTime() + ++connections),
   });
   return id;
 }
 
-/** The workspace grants the agent a connection (`agent_grants`), as the connectors page does. */
 async function grantAgent(agentId: string, connectionId: string) {
   await opened.db
     .insert(schema.agentGrants)
@@ -145,7 +138,6 @@ describe("sectors: routes and access", () => {
   test("an admin creates a sector; the slug comes from the name and is unique among live sectors", async () => {
     const s = await sector("Vendas Óticas", { budgetPerMonthUsd: 50 });
     expect(s.slug).toBe("vendas-oticas");
-    // The workspace's browsers hear of it by id only, and read the sector again over HTTP.
     expect(signals.at(-1)).toEqual({ workspaceId: ws, event: { type: "sector.updated", sectorId: s.id } });
     const again = await call(ana, "POST", `${ws}/sectors`, { name: "Other", slug: "vendas-oticas" });
     expect(again.status).toBe(409);
@@ -162,7 +154,6 @@ describe("sectors: routes and access", () => {
     const list = await call(bia, "GET", `${ws}/sectors`);
     expect(list.status).toBe(200);
     expect(list.json.sectors.some((x: { id: string }) => x.id === s.id)).toBe(true);
-    // Caio is not a member of Ana's workspace, and his own workspace does not hold the sector.
     expect((await call(caio, "GET", `${ws}/sectors/${s.id}`)).status).toBe(404);
     expect((await call(caio, "GET", `${other}/sectors/${s.id}`)).status).toBe(404);
     expect((await call(caio, "POST", `${other}/sectors/${s.id}/pause`, {})).status).toBe(404);
@@ -230,7 +221,6 @@ describe("sectors: routes and access", () => {
       (await call(ana, "PUT", `${ws}/sectors/${s.id}/members/${caio.id}`, { role: "member" })).status,
     ).toBe(404);
     expect(recheckedUsers).toEqual([]);
-    // Non-members of the sector cannot read its members or grants (C0-D5).
     expect((await call(bia, "GET", `${ws}/sectors/${s.id}/members`)).status).toBe(403);
     expect((await call(ana, "GET", `${ws}/sectors/${s.id}/members`)).status).toBe(200);
     await call(ana, "PUT", `${ws}/sectors/${s.id}/members/${bia.id}`, { role: "member" });
@@ -256,21 +246,18 @@ describe("sectors: routes and access", () => {
     const grant = (resourceKind: string, resourceId: string, user = ana) =>
       call(user, "POST", `${ws}/sectors/${s.id}/grants`, { resourceKind, resourceId });
     expect((await grant("connection", theirs)).status).toBe(404);
-    // An agent's own account stays the agent's.
     expect((await grant("connection", own)).status).toBe(404);
     expect((await grant("connection", shared, bia)).status).toBe(403);
     const made = await grant("connection", shared);
     expect(made.status).toBe(201);
     expect(made.json.grant).toMatchObject({ resourceKind: "connection", mode: "use", revokedAt: null });
     expect((await grant("connection", shared)).json.error.code).toBe("sector.grant_exists");
-    // An agent is no sector resource: a sector runs on itself (#287).
     expect((await grant("agent", lia)).status).toBe(400);
     const asana = await connection(ws, "Shop Asana", null, { connector: "asana" });
     expect((await grant("connection", asana)).status).toBe(201);
     expect((await grant("runner_folder", "rn_missing:/srv")).status).toBe(404);
     const revoked = await call(ana, "DELETE", `${ws}/sectors/${s.id}/grants/${made.json.grant.id}`);
     expect(revoked.json.grant.revokedAt).toBe(at.toISOString());
-    // Non-members cannot read a sector's grants; admins and sector members can (C0-D5).
     expect((await call(bia, "GET", `${ws}/sectors/${s.id}/grants`)).status).toBe(403);
     expect((await call(ana, "GET", `${ws}/sectors/${s.id}/grants`)).status).toBe(200);
     await call(ana, "PUT", `${ws}/sectors/${s.id}/members/${bia.id}`, { role: "member" });
@@ -278,7 +265,6 @@ describe("sectors: routes and access", () => {
     expect(live.status).toBe(200);
     expect(live.json.grants.map((g: { resourceId: string }) => g.resourceId)).toEqual([asana]);
     expect((await call(bia, "GET", `${ws}/sectors/${s.id}/grants?revoked=1`)).json.grants).toHaveLength(2);
-    // Granted again after the revoke.
     expect((await grant("connection", shared)).status).toBe(201);
   });
 });
@@ -324,7 +310,6 @@ describe("sectors: the execution profile and grant limits (S3)", () => {
     const patch = (user: { id: string }, executionProfile: unknown) =>
       call(user, "PATCH", path, { executionProfile });
     const other = MODELS.find((m) => m.id !== DEFAULT_MODEL)?.id ?? DEFAULT_MODEL;
-    // No harness fields, no unknown model.
     expect((await patch(ana, { harnessKind: "claude_code" })).status).toBe(400);
     expect((await patch(ana, { harnessModel: "x" })).status).toBe(400);
     expect((await patch(ana, { model: "no-such-model" })).status).toBe(400);
@@ -341,7 +326,6 @@ describe("sectors: the execution profile and grant limits (S3)", () => {
     const rn = await runner(ws);
     expect((await patch(bia, { credentialId: cred })).status).toBe(403);
     expect((await patch(bia, { runnerId: null })).status).toBe(403);
-    // Not granted, or granted only to read: refused (fail closed).
     expect((await patch(ana, { credentialId: cred })).json.error.code).toBe("sector.not_granted");
     const read = await call(ana, "POST", `${path}/grants`, {
       resourceKind: "credential",
@@ -360,11 +344,9 @@ describe("sectors: the execution profile and grant limits (S3)", () => {
       credentialId: cred,
       runnerId: rn,
     });
-    // The lead's model change keeps the admin's credential and runner.
     const kept = await patch(bia, { model: other });
     expect(kept.json.sector.executionProfile).toEqual({ model: other, credentialId: cred, runnerId: rn });
 
-    // A revoked key with a live grant is refused; a revoked grant too.
     await opened.db.update(schema.credentials).set({ revokedAt: at }).where(eq(schema.credentials.id, cred));
     expect((await patch(ana, { credentialId: cred })).json.error.code).toBe("sector.not_granted");
     const grants = (await call(ana, "GET", `${path}/grants`)).json.grants as {
@@ -374,7 +356,6 @@ describe("sectors: the execution profile and grant limits (S3)", () => {
     const runnerGrant = grants.find((g) => g.resourceId === rn);
     await call(ana, "DELETE", `${path}/grants/${runnerGrant?.id}`);
     expect((await patch(ana, { runnerId: rn })).json.error.code).toBe("sector.not_granted");
-    // A removed runner is neither granted nor set (R4).
     const gone = await runner(ws);
     await call(ana, "POST", `${path}/grants`, { resourceKind: "runner", resourceId: gone });
     await opened.db.update(schema.runners).set({ removedAt: at }).where(eq(schema.runners.id, gone));
@@ -384,11 +365,9 @@ describe("sectors: the execution profile and grant limits (S3)", () => {
     expect(
       (await call(ana, "POST", `${path}/grants`, { resourceKind: "runner", resourceId: removed })).status,
     ).toBe(404);
-    // Null clears.
     const cleared = await patch(ana, { credentialId: null, runnerId: null });
     expect(cleared.json.sector.executionProfile).toEqual({});
 
-    // A new sector holds no grants: it starts with a model but no credential.
     const fresh = await call(ana, "POST", `${ws}/sectors`, {
       name: "Fresh",
       executionProfile: { credentialId: cred },
@@ -410,7 +389,6 @@ describe("sectors: the execution profile and grant limits (S3)", () => {
     const other = MODELS.find((m) => m.id !== DEFAULT_MODEL)?.id ?? DEFAULT_MODEL;
 
     expect((await call(ana, "GET", path)).json.sector.executionProfile).toEqual({ maxConcurrency: 12 });
-    // Validation bounds: integer 1..50 or null.
     expect((await patch(ana, { maxConcurrency: 0 })).status).toBe(400);
     expect((await patch(ana, { maxConcurrency: 51 })).status).toBe(400);
     expect((await patch(ana, { maxConcurrency: 2.5 })).status).toBe(400);
@@ -418,11 +396,9 @@ describe("sectors: the execution profile and grant limits (S3)", () => {
     expect((await patch(ana, { maxConcurrency: 50 })).status).toBe(200);
 
     await call(ana, "PUT", `${path}/members/${bia.id}`, { role: "lead" });
-    // Non-admin lead cannot set or clear maxConcurrency.
     expect((await patch(bia, { maxConcurrency: 4 })).status).toBe(403);
     expect((await patch(bia, { maxConcurrency: null })).status).toBe(403);
 
-    // Admin sets maxConcurrency = 4; lead edits model -> maxConcurrency stays 4.
     const set = await patch(ana, { model: DEFAULT_MODEL, maxConcurrency: 4 });
     expect(set.status).toBe(200);
     expect(set.json.sector.executionProfile).toEqual({ model: DEFAULT_MODEL, maxConcurrency: 4 });
@@ -435,7 +411,6 @@ describe("sectors: the execution profile and grant limits (S3)", () => {
       maxConcurrency: 4,
     });
 
-    // Stale lead access (read before admin updated maxConcurrency) still preserves the committed limit atomically.
     const leadMember = { workspaceId: ws, userId: bia.id, role: "member" as const, handle: "bia" };
     const staleLead = await sectorAccess(opened.db, leadMember, s.id);
     expect((await patch(ana, { maxConcurrency: 9 })).status).toBe(200);
@@ -447,7 +422,6 @@ describe("sectors: the execution profile and grant limits (S3)", () => {
     );
     expect(updated.executionProfile).toEqual({ model: DEFAULT_MODEL, maxConcurrency: 9 });
 
-    // Admin resets maxConcurrency to default with null.
     const cleared = await patch(ana, { model: DEFAULT_MODEL, maxConcurrency: null });
     expect(cleared.status).toBe(200);
     expect(cleared.json.sector.executionProfile).toEqual({ model: DEFAULT_MODEL });
@@ -524,7 +498,6 @@ describe("sectors: delete versus archive", () => {
     expect(list.json.sectors.some((x: { id: string }) => x.id === s.id)).toBe(false);
     const all = await call(ana, "GET", `${ws}/sectors?archived=1`);
     expect(all.json.sectors.some((x: { id: string }) => x.id === s.id)).toBe(true);
-    // An archived sector takes no edit, and its slug is free again.
     expect((await call(ana, "PATCH", `${ws}/sectors/${s.id}`, { name: "Back" })).json.error.code).toBe(
       "sector.archived",
     );
@@ -550,10 +523,8 @@ describe("sectors: delete versus archive", () => {
     if (!held.ok) throw new Error("refused");
     const del = await call(ana, "DELETE", `${ws}/sectors/${s.id}`);
     expect(del.json.error.code).toBe("sector.in_use");
-    // The call still records under its sector.
     await ledger.settle(held.reservation, modelCall({ sectorId: null, usd: 1 }));
     expect((await call(ana, "DELETE", `${ws}/sectors/${s.id}`)).json.error.code).toBe("sector.has_history");
-    // A reservation for a sector that isn't there reserves nothing.
     const fresh = await sector("Gone");
     expect((await call(ana, "DELETE", `${ws}/sectors/${fresh.id}`)).status).toBe(204);
     await expect(
@@ -624,19 +595,14 @@ describe("sectors: credentials by precedence", () => {
       (await port.candidates({ workspaceId: ws, sectorId, agentId, service: "linear" })).map(
         (c) => `${c.owner}:${c.id}`,
       );
-    // A sector run with no agent acts only with the sector's account.
     expect(await tiers(s.id, null)).toEqual([`sector:${sales}`]);
-    // An agent asking with a sector gets none: no agent works with a sector's accounts.
     expect(await tiers(s.id, lia)).toEqual([]);
-    // Lia is the Principal Agent: neither the workspace's account granted to her nor an own account acts for her.
     expect(await tiers(null, lia)).toEqual([]);
     await connection(ws, "Lia's Linear", lia);
     expect(await tiers(null, lia)).toEqual([]);
-    // Strict: another workspace.
     expect(
       await port.candidates({ workspaceId: other, sectorId: s.id, agentId: null, service: "linear" }),
     ).toEqual([]);
-    // Nor can a sector be granted the wiki's sync account.
     const wiki = await connection(ws, "Wiki sync", null, { connector: "wiki_git" });
     const res = await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, {
       resourceKind: "connection",
@@ -655,11 +621,9 @@ describe("sectors: credentials by precedence", () => {
       mode: "read",
     });
     const port = sectorCredentials(opened.db);
-    // The sole sector read grant acts.
     expect(
       await port.candidates({ workspaceId: ws, sectorId: s.id, agentId: null, service: "linear" }),
     ).toEqual([expect.objectContaining({ id: olderRead, owner: "sector", mode: "read" })]);
-    // Adding a newer write grant ranks it ahead of the older read grant.
     const writeGrant = await call(ana, "POST", `${ws}/sectors/${s.id}/grants`, {
       resourceKind: "connection",
       resourceId: newerWrite,
@@ -672,7 +636,6 @@ describe("sectors: credentials by precedence", () => {
       service: "linear",
     });
     expect(procBoth.map((c) => `${c.id}:${c.mode}`)).toEqual([`${newerWrite}:write`, `${olderRead}:read`]);
-    // Revoking write falls back cleanly to the read account.
     await call(ana, "DELETE", `${ws}/sectors/${s.id}/grants/${writeGrant.json.grant.id}`);
     expect(readGrant.status).toBe(201);
     const readOnly = await port.candidates({
@@ -705,7 +668,6 @@ describe("sectors: credentials by precedence", () => {
 
     await call(ana, "DELETE", `${ws}/sectors/${s.id}/grants/${grant.json.grant.id}`);
     expect(await port.revalidate({ ...who, credential: picked })).toBe(false);
-    // The account is still the workspace's, but the sector's work no longer reaches it.
     expect(await port.candidates({ ...who, service: "asana" })).toEqual([]);
   });
 });
@@ -737,7 +699,6 @@ describe("sectors: the budget in the ledger", () => {
 
   test("the sector's month cap: reserve refuses past it, settle and the status add up", async () => {
     const s = await sector("Capped", { budgetPerMonthUsd: 10 });
-    // Spend that carried the sector counts whatever scopes it went through; last month's doesn't.
     await ledger.record(modelCall({ sectorId: s.id, usd: 3 }), []);
     await ledger.record(modelCall({ sectorId: s.id, usd: 5, when: new Date("2026-11-20T00:00:00Z") }), []);
     const scope: BudgetScope = { kind: "sector", id: s.id, limitUsd: 10, period: "month" };
@@ -811,7 +772,6 @@ describe("sectors: the budget in the ledger", () => {
     const scope: BudgetScope = { kind: "sector", id: s.id, limitUsd: 10, period: "month" };
     const held = await ledger.reserve({ workspaceId: ws, scopes: [scope], estimateUsd: 10, at });
     if (!held.ok) throw new Error("refused");
-    // The settle lands right after the check's first read of the ledger.
     let settled = false;
     const db = new Proxy(opened.db, {
       get(target, prop) {
@@ -861,7 +821,6 @@ describe("sectors: the budget in the ledger", () => {
       reservedUsd: 6,
       limitUsd: 10,
     });
-    // The line carries the reservation's sector even when the call doesn't name it.
     await ledger.settle(held.reservation, modelCall({ sectorId: null, usd: 2 }));
     expect(await sectorBudget(opened.db).status({ workspaceId: ws, sectorId: s.id, at })).toMatchObject({
       spentUsd: 2,

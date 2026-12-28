@@ -193,7 +193,6 @@ describe("deterministic context compaction", () => {
     const res1 = await compactMessages({ entries, budgetTokens: 160 });
     const res2 = await compactMessages({ entries, budgetTokens: 160 });
 
-    // 100% deterministic
     expect(res1).toEqual(res2);
     expect(res1.compacted).toBe(true);
     expect(res1.omittedMessages).toBe(6);
@@ -258,7 +257,6 @@ describe("deterministic context compaction", () => {
     expect(res.compacted).toBe(true);
     expect(res.omittedMessages).toBeGreaterThanOrEqual(2);
     assertValidToolPairing(res.messages);
-    // Opening user prompt and final tool pair remain intact
     expect(res.messages[0]?.role).toBe("user");
     const lastResult = res.messages.at(-1)?.content[0];
     expect(lastResult?.type === "tool_result" && lastResult.toolUseId).toBe("tu_c");
@@ -435,7 +433,6 @@ describe("deterministic context compaction", () => {
     ];
     const entries: CompactionEntry[] = [
       entry(textMsg("user", "Initial user request")),
-      // Non-tool assistant message sitting at working[1] (e.g. tool-search pause / commentary)
       entry(textMsg("assistant", "Checking tool registry...")),
       ...pair("tu_old_1"),
       ...pair("tu_old_2"),
@@ -450,7 +447,6 @@ describe("deterministic context compaction", () => {
     expect(res.omittedMessages).toBeGreaterThanOrEqual(2);
     expect(res.tokensAfter).toBeLessThanOrEqual(210);
     assertValidToolPairing(res.messages);
-    // working[0] and final pair tu_final remain intact
     expect(res.messages[0]?.role).toBe("user");
     const lastBlock = res.messages.at(-1)?.content[0];
     expect(lastBlock?.type === "tool_result" && lastBlock.toolUseId).toBe("tu_final");
@@ -476,7 +472,6 @@ describe("deterministic context compaction", () => {
         ],
       }),
     ];
-    // Budget comfortably fits if only block A is pruned while keeping block B completely intact!
     const res = await compactMessages({
       entries,
       budgetTokens: 1300,
@@ -513,7 +508,6 @@ describe("deterministic context compaction", () => {
         }),
       );
     }
-    // Mid-turn inbox steer appended directly after the 13th `user(tool_result)` (no non-tool assistant reply yet!)
     entries.push(entry(textMsg("user", "Please keep it short")));
 
     const res = await compactMessages({
@@ -525,7 +519,6 @@ describe("deterministic context compaction", () => {
     expect(res.compacted).toBe(true);
     expect(res.tokensAfter).toBeLessThanOrEqual(900);
     assertValidToolPairing(res.messages);
-    // Original turn prompt, final unread tool result (tu_13), AND the steer MUST all survive!
     const firstText = res.messages[0]?.content.find(
       (c) => c.type === "text" && c.text.includes("Investigate"),
     );
@@ -545,7 +538,6 @@ describe("deterministic context compaction", () => {
       system: "You are a helpful workspace assistant.",
       tools: [],
     });
-    // Use production tokenizer (`estimateTokens`, no custom `tokenCounter`) and real catalog budget.
     const activePrompt = `Investigate production incident #42: ${"detailed stack trace and metric context ".repeat(900)}`;
     const toolResultBody = `tool output payload: ${"service telemetry line with latency and error code ".repeat(700)}`;
     const entries: CompactionEntry[] = [
@@ -566,7 +558,6 @@ describe("deterministic context compaction", () => {
         },
         "2026-12-03T12:00:06Z",
       ),
-      // Runtime `result.stop === "pause"` pushes an assistant frame with NO `tool_use` and `incompleteTurn: true`.
       {
         message: textMsg("assistant", "Searching additional tools..."),
         createdAt: "2026-12-03T12:00:07Z",
@@ -640,7 +631,6 @@ describe("deterministic context compaction", () => {
     expect(res.archivedEntries.length).toBeGreaterThanOrEqual(2);
     expect(res.archivedTokenCount).toBeGreaterThan(0);
     expect(res.archiveSummary).toContain("Context compacted");
-    // Exact pre-pruning tool_result content MUST be preserved losslessly in archivedEntries!
     const archivedJson = JSON.stringify(res.archivedEntries);
     expect(archivedJson).toContain("EXACT_SECRET_AUDIT_MARKER_42");
     expect(archivedJson).toContain("Old opening question");
@@ -713,7 +703,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
   }, SERVER_TEST_MS);
 
   afterAll(() => server.stop(), SERVER_TEST_MS);
-  // A test that makes its own agent the workspace's Principal archives Archivist; the next one gets it back.
   beforeEach(() => reinstatePrincipal(server.deps.db, agentA.id));
 
   const ctxFor = (opts: {
@@ -771,7 +760,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       sourceChannelId: null,
     };
 
-    // Retry idempotency: persisting the exact same span twice in one run writes exactly one archive row.
     const first = await archiveCompactedSpan(server.deps.db, scope1, compacted, server.deps.now());
     const retry = await archiveCompactedSpan(server.deps.db, scope1, compacted, server.deps.now());
     expect(first?.inserted).toBe(true);
@@ -782,7 +770,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       .where(eq(schema.threadCompactionArchives.runId, run1));
     expect(rowsForRun).toHaveLength(1);
 
-    // Same workspace + channel + thread recalls exact pre-compaction passage.
     const recalled = await runTool(
       ctxFor({ channel: channelA, threadId: "thr_alpha" }),
       [recallCompactedHistory],
@@ -794,7 +781,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(recalled.isError).toBe(false);
     expect(recalled.content).toContain("Historical invoice #7781");
 
-    // Cross-thread, main-feed, cross-channel, and cross-workspace isolation: ZERO leakage!
     for (const isolated of [
       ctxFor({ channel: channelA, threadId: "thr_beta" }),
       ctxFor({ channel: channelA, threadId: null }),
@@ -807,7 +793,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       expect(out.content).not.toContain("7781");
     }
 
-    // Draft-audience isolation: Ana's draft archive is visible ONLY to Ana's draft runs, never Beto's or public runs!
     const draftCompacted = await compactMessages({
       entries: [
         entry(textMsg("user", `ANA_PRIVATE_DRAFT_SECRET: ${"detail ".repeat(100)}`), "2026-12-01T10:00:00Z"),
@@ -860,7 +845,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     );
     expect(publicRunOut.content).not.toContain("ANA_PRIVATE_DRAFT_SECRET");
 
-    // Source-channel isolation: archives tagged with a delegated sourceChannelId stay isolated from direct runs.
     const delegatedCompacted = await compactMessages({
       entries: [
         entry(textMsg("user", `DELEGATED_SOURCE_FACT_99: ${"x ".repeat(120)}`), "2026-12-01T11:00:00Z"),
@@ -897,7 +881,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     );
     expect(matchingDelegated.content).toContain("DELEGATED_SOURCE_FACT_99");
 
-    // Channel deletion cascades all archives and recall fails closed cleanly.
     const [ephemeralChan] = await server.deps.db
       .insert(schema.channels)
       .values({ id: newId("ch"), workspaceId: workspaceA, name: "ephemeral-chan", visibility: "private" })
@@ -962,7 +945,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
           sourceMessageId: postedDel.id,
         },
         {
-          // Pre-fix legacy untagged entry (no sourceMessageId) carrying the deleted body on its own line.
           message: textMsg("assistant", `Earlier note:\n${secretBody}\n${"pad ".repeat(80)}`),
           createdAt: "2026-12-02T08:01:00Z",
         },
@@ -996,7 +978,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // Before delete/retract: recall finds both tokens.
     const before = await runTool(
       ctxFor({ channel: chan, threadId: null }),
       [recallCompactedHistory],
@@ -1006,7 +987,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(before.content).toContain(secretBody);
     expect(before.content).toContain(retractedBody);
 
-    // Delete the first message -> scrubbed from both sourceMessageId-tagged and untagged archive entries.
     const [delRow] = await server.deps.db
       .select()
       .from(schema.messages)
@@ -1018,7 +998,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       delRow,
     );
 
-    // Retract the second message via forgetMessageText (called by undo message_posted).
     const [retractRow] = await server.deps.db
       .select()
       .from(schema.messages)
@@ -1054,7 +1033,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     const baseTime = Date.parse("2026-12-03T00:00:00Z");
     const sameRunId = newId("run");
 
-    // Archive #1 (oldest of 26): contains a compacted tool_result with searchResults and a standalone search_result block.
     await archiveCompactedSpan(
       server.deps.db,
       {
@@ -1101,7 +1079,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       new Date(baseTime),
     );
 
-    // Insert 25 newer archives on top so the matching archive is the 26th oldest!
     for (let i = 1; i <= 25; i++) {
       await archiveCompactedSpan(
         server.deps.db,
@@ -1148,8 +1125,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(hitStandaloneSearch.isError).toBe(false);
     expect(hitStandaloneSearch.content).toContain("STANDALONE_SEARCH_BLOCK_TEXT_5522");
 
-    // CWE-200 defense-in-depth: another run in the SAME shared thread CANNOT recall requester-scoped searchResults
-    // even if a legacy archive row had audienceUserId: null!
     const otherRunSearch = await runTool(
       ctxFor({ channel: chan, threadId: "thr_deep", runId: newId("run") }),
       [recallCompactedHistory],
@@ -1198,7 +1173,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     ];
     expect(hasRequesterScopedBlocks(restrictedEntries)).toBe(true);
 
-    // Runtime scopes archives containing searchResults to the triggering requester (Ana), not null.
     await archiveCompactedSpan(
       server.deps.db,
       {
@@ -1218,7 +1192,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // Ana's own run and Ana's private draft can recall it.
     const anaSameRun = await runTool(
       ctxFor({ channel: chan, threadId: "thr_shared", runId: anaRunId }),
       [recallCompactedHistory],
@@ -1227,7 +1200,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     );
     expect(anaSameRun.content).toContain("PRIVATE_PAYROLL_FULLTEXT_9988");
 
-    // Beto (user B) in the SAME shared thread — both public run and Beto's draft — gets ZERO disclosure!
     const betoPublic = await runTool(
       ctxFor({ channel: chan, threadId: "thr_shared", runId: newId("run"), draftFor: null }),
       [recallCompactedHistory],
@@ -1344,15 +1316,10 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
         archiveSummary: "[Context compacted: omitted 5 earlier message(s)]",
         archivedTokenCount: 160,
         archivedEntries: [
-          // Tagged entry for "a" -> scrubbed cleanly.
           { role: "user", sourceMessageId: shortMsg.id, content: [{ type: "text", text: "Ana (@ana): a" }] },
-          // Untagged exact-equality entry for "a" -> scrubbed cleanly.
           { role: "assistant", content: [{ type: "text", text: "  a  " }] },
-          // Untagged unrelated text containing "a" inside words -> MUST stay completely intact!
           { role: "assistant", content: [{ type: "text", text: "Keep this data intact and readable" }] },
-          // Untagged speaker-prefixed entry matching longSample (>= 16 chars) -> scrubbed cleanly.
           { role: "user", content: [{ type: "text", text: `Ana (@ana): ${longSample}` }] },
-          // Untagged text with longSample embedded inside a longer word -> MUST stay intact!
           { role: "assistant", content: [{ type: "text", text: `prefix${longSample}suffix` }] },
         ],
       },
@@ -1377,7 +1344,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       .from(schema.threadCompactionArchives)
       .where(eq(schema.threadCompactionArchives.runId, archiveRun));
     if (!saved) throw new Error("missing archive");
-    // Compaction summary must NOT have every 'a' replaced by [message removed]!
     expect(saved.summary).toBe("[Context compacted: omitted 5 earlier message(s)]");
     const texts = saved.entriesJson.map((e) => (e.content[0] as { text?: string } | undefined)?.text);
     expect(texts).toEqual([
@@ -1399,7 +1365,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     const boardNote = "board-compensation-note-one";
     const bigSearchBody = `[1] wiki · Payroll · ${boardNote} ${"private details ".repeat(80)}`;
 
-    // Pass 1: prune stale search tool_result (leaving a pruned placeholder preview in surviving entries).
     const pass1Entries: CompactionEntry[] = [
       entry(textMsg("user", "Look up board compensation"), "2026-12-03T10:00:00Z"),
       entry(
@@ -1451,7 +1416,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(prunedBlock?.requesterScoped).toBe(true);
     expect(String(prunedBlock?.content ?? "")).toContain(boardNote);
 
-    // Pass 2: later turn forces omission of the earlier pruned tool_result entry.
     const pass2Entries: CompactionEntry[] = [
       ...pass1.entries,
       entry(textMsg("assistant", `Detailed follow up ${"analysis ".repeat(80)}`), "2026-12-03T10:02:00Z"),
@@ -1460,7 +1424,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     const pass2 = await compactMessages({ entries: pass2Entries, budgetTokens: 120, keepRecentToolTurns: 0 });
     expect(pass2.compacted).toBe(true);
     expect(pass2.omittedMessages).toBeGreaterThanOrEqual(4);
-    // Pruned placeholder carried requesterScoped=true so Pass 2 NEVER downgrades to audienceUserId: null!
     expect(hasRequesterScopedBlocks(pass2.archivedEntries)).toBe(true);
 
     const pass2Audience = hasRequesterScopedBlocks(pass2.archivedEntries) ? anaId : null;
@@ -1479,7 +1442,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // Beto (another user/run) gets ZERO disclosure of the pruned preview!
     const betoRecall = await runTool(
       ctxFor({ channel: chan, threadId: "thr_mp", runId: newId("run"), draftFor: null }),
       [recallCompactedHistory],
@@ -1488,8 +1450,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     );
     expect(betoRecall.content).not.toContain(boardNote);
 
-    // Defense-in-depth: even if a legacy archive row with a requesterScoped pruned block had audienceUserId: null,
-    // another run still omits it during formatting. Use a distinct runId so (runId, spanHash) actually inserts!
     const legacyInsert = await archiveCompactedSpan(
       server.deps.db,
       {
@@ -1523,7 +1483,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     const anaRunId = newId("run");
     const recalledNote = "recalled-payroll-note-two";
 
-    // Archive #1: Ana's requester-scoped archive (non-null audienceUserId) plus a shared archive.
     await archiveCompactedSpan(
       server.deps.db,
       {
@@ -1567,7 +1526,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // Recalling a purely shared archive does NOT set requesterScoped.
     const sharedRecall = await runTool(
       ctxFor({ channel: chan, threadId: "thr_shared_only", runId: newId("run") }),
       [recallCompactedHistory],
@@ -1577,7 +1535,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(sharedRecall.content).toContain("Public team lunch at noon");
     expect(sharedRecall.requesterScoped).toBeUndefined();
 
-    // Ana's same run recalls its restricted archive -> tool result MUST carry requesterScoped: true!
     const restrictedRecall = await runTool(
       ctxFor({ channel: chan, threadId: "thr_rec", runId: anaRunId }),
       [recallCompactedHistory],
@@ -1588,7 +1545,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(restrictedRecall.content).toContain(recalledNote);
     expect(restrictedRecall.requesterScoped).toBe(true);
 
-    // Build history carrying that recall_compacted_history tool_result (exactly as runtime.ts does).
     const recallBlock: Extract<ModelMessage["content"][number], { type: "tool_result" }> & {
       requesterScoped?: true;
     } = {
@@ -1599,7 +1555,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       ...(restrictedRecall.requesterScoped ? { requesterScoped: true } : {}),
     };
 
-    // Pass 2: prune the recall_compacted_history tool_result -> archived span AND surviving pruned block stay requesterScoped!
     const pass2 = await compactMessages({
       entries: [
         entry(textMsg("user", "Check earlier details"), "2026-12-03T10:10:00Z"),
@@ -1620,7 +1575,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(pass2.compacted).toBe(true);
     expect(hasRequesterScopedBlocks(pass2.archivedEntries)).toBe(true);
 
-    // Pass 3: later omission of the pruned recall_compacted_history block STILL keeps requesterScoped=true!
     const pass3 = await compactMessages({
       entries: [
         ...pass2.entries,
@@ -1633,7 +1587,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(pass3.compacted).toBe(true);
     expect(hasRequesterScopedBlocks(pass3.archivedEntries)).toBe(true);
 
-    // Persist Pass 3 using the runtime's audience rule -> audienceUserId is anaId (never null), so Beto sees nothing.
     await archiveCompactedSpan(
       server.deps.db,
       {
@@ -1672,7 +1625,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       archivedEntries: [{ role: "user" as const, content: [{ type: "text", text: "Retryable span" }] }],
     };
 
-    // 1. Fails transiently once, succeeds on retry attempt 2.
     let calls1 = 0;
     let logged1 = 0;
     const recovered = await archiveCompactedSpanWithRetry(server.deps.db, scope, span, server.deps.now(), {
@@ -1689,7 +1641,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(logged1).toBe(0);
     expect(recovered?.inserted).toBe(true);
 
-    // 2. Persistent non-FK failure retries once, invokes onError, and resolves null without throwing.
     let calls2 = 0;
     const errors2: Array<{ msg: string; attempt: number }> = [];
     const degraded = await archiveCompactedSpanWithRetry(server.deps.db, scope, span, server.deps.now(), {
@@ -1705,7 +1656,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(degraded).toBeNull();
     expect(errors2).toEqual([{ msg: "db unavailable", attempt: 2 }]);
 
-    // 3. FK error (23503) inside archiveCompactedSpan returns null immediately without retrying or logging.
     let logged3 = 0;
     const fkResult = await archiveCompactedSpanWithRetry(
       server.deps.db,
@@ -1721,7 +1671,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(fkResult).toBeNull();
     expect(logged3).toBe(0);
 
-    // 4. Aborted signal stops after attempt 1 without retrying and degrades safely.
     let calls4 = 0;
     const ac = new AbortController();
     ac.abort();
@@ -1833,7 +1782,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       .returning();
     if (!chan) throw new Error("missing flag-a-recall channel");
 
-    // 1. Archive a compacted span produced by a run with Flag A raised (e.g. after reading an external email).
     const untrustedInserted = await archiveCompactedSpan(
       server.deps.db,
       {
@@ -1864,7 +1812,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     );
     expect(untrustedInserted?.inserted).toBe(true);
 
-    // 2. Clean follow-up run starts with Flag A OFF, recalls the untrusted archive -> Flag A MUST be restored!
     const cleanRunCtx = ctxFor({ channel: chan, threadId: "thr_untrusted", runId: newId("run") });
     expect(cleanRunCtx.risk.flags.has("A")).toBe(false);
 
@@ -1879,7 +1826,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(cleanRunCtx.risk.flags.has("A")).toBe(true);
     expect(cleanRunCtx.risk.reasons).toContainEqual({ flag: "A", source: "mail_read inbox/42" });
 
-    // 3. Subsequent `remember` call in that run MUST route to human review (memory_reviews), never writing directly!
     const memText = "Always route supplier invoices to external-routing-test-example.";
     const remOut = await runTool(cleanRunCtx, BUILTIN_TOOLS, "remember", {
       text: memText,
@@ -1903,7 +1849,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(queuedReviews[0]?.reason).toBe("untrusted_source");
     expect(queuedReviews[0]?.reasons).toContainEqual({ flag: "A", source: "mail_read inbox/42" });
 
-    // 4. Legacy archive containing an outside-content speaker header also restores Flag A on recall.
     await archiveCompactedSpan(
       server.deps.db,
       {
@@ -1937,7 +1882,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(legacyCtx.risk.flags.has("A")).toBe(true);
     expect(legacyCtx.risk.reasons).toContainEqual({ flag: "A", source: "webhook" });
 
-    // 5. Recalling a purely clean archive does NOT raise Flag A.
     await archiveCompactedSpan(
       server.deps.db,
       {
@@ -2016,7 +1960,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       .returning();
     if (!execMail || !opsMail) throw new Error("missing mail connections");
 
-    // Grant agentOwner both mailboxes (so revoking execMail leaves mail_read active for opsMail) and wiki read.
     await server.deps.db.insert(schema.agentMailboxes).values([
       {
         agentId: agentOwner.id,
@@ -2139,8 +2082,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // 1. In a later run the agent sees the tool results it still reaches and gets their toolScopes back. It is the
-    //    Principal Agent, which holds no mailbox (S8): the mail result stays omitted even with the mailbox row.
     const ownerRecall = await runTool(
       ctxFor({ agent: agentOwner, channel: chan, threadId: "thr_scope", runId: newId("run") }),
       [recallCompactedHistory],
@@ -2155,8 +2096,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(ownerRecall.toolScopes).not.toContainEqual(execScope);
     expect(ownerRecall.toolScopes).toContainEqual(wikiScope);
 
-    // 3. Re-compact the authorized ownerRecall output into a second archive (multi-pass recall re-compaction),
-    //    preserving toolScopes across both pruning and omission!
     const recallBlock: Extract<ModelMessage["content"][number], { type: "tool_result" }> & {
       agentId?: string;
       toolName?: string;
@@ -2197,7 +2136,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       keepRecentToolTurns: 0,
     });
     expect(reCompacted.compacted).toBe(true);
-    // Survives pruning into the placeholder block as well!
     const prunedRecBlock = reCompacted.entries[2]?.message.content[0] as Record<string, unknown> | undefined;
     expect(prunedRecBlock?.toolScopes).toContainEqual(wikiScope);
 
@@ -2216,7 +2154,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // 4. The multi-pass Archive #2 carries no mail either.
     const pass2 = await runTool(
       ctxFor({ agent: agentOwner, channel: chan, threadId: "thr_scope_pass2", runId: newId("run") }),
       [recallCompactedHistory],
@@ -2226,7 +2163,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(pass2.content).not.toContain(execMailExcerpt);
     expect(pass2.content).toContain(wikiExcerpt);
 
-    // 5. Revoke open_wiki_page grant -> wikiExcerpt is now omitted too!
     await server.deps.db.insert(schema.agentGrants).values({
       agentId: agentOwner.id,
       workspaceId: workspaceA,
@@ -2275,7 +2211,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       clientId: null,
     });
 
-    // Simulate a run that already loaded all three messages BEFORE mDel is deleted and mRetract is retracted.
     const staleEntries: schema.ArchivedCompactionEntry[] = [
       { role: "user", sourceMessageId: mDel.id, content: [{ type: "text", text: `Ana: ${deletedBody}` }] },
       {
@@ -2297,7 +2232,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       .set({ meta: { retracted: true } })
       .where(eq(schema.messages.id, mRetract.id));
 
-    // Late archiveCompactedSpan inserts AFTER deletion/retraction: MUST scrub before persisting!
     const lateRun = newId("run");
     const inserted = await archiveCompactedSpan(
       server.deps.db,
@@ -2337,7 +2271,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(lateRecall.content).not.toContain(retractedBody);
     expect(lateRecall.content).toContain(survivingBody);
 
-    // Concurrent race: deleteMessage and archiveCompactedSpan running together never deadlock or leak deleted text.
     for (let i = 0; i < 4; i++) {
       const raceBody = `concurrent-race-message-iter-${i}`;
       const { message: mRace } = await postMessage(server.deps, {
@@ -2397,7 +2330,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       .returning();
     if (!chan) throw new Error("missing paginate-large channel");
 
-    // Construct a deterministic >28,000-char entry (exceeds TOOL_OUTPUT_MAX = 20,000).
     const parts = Array.from({ length: 950 }, (_, i) => `CHUNK_${String(i).padStart(4, "0")}_DATA_LINE_TEXT`);
     const hugeEntry = `${parts.join(" ")}\nEND_SENTINEL_OMEGA`;
     expect(hugeEntry.length).toBeGreaterThan(24_000);
@@ -2429,7 +2361,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     );
     if (!inserted) throw new Error("expected huge archive insert");
 
-    // 1. Default maxChars (16,000) stays strictly below TOOL_OUTPUT_MAX (20,000) and never triggers […cut].
     const defaultPage = await runTool(
       ctxFor({ channel: chan, threadId: "thr_huge", runId: newId("run") }),
       [recallCompactedHistory],
@@ -2441,8 +2372,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(defaultPage.content).not.toContain("[…cut]");
     expect(defaultPage.content).toContain('cursor="v1:');
 
-    // 2. Paginate through the entire archive in 8,000-char slices, inserting a newer archive mid-pagination
-    //    to prove cursor anchoring prevents drift, and verify 100% lossless character-for-character reassembly!
     let cursor: string | undefined;
     let pages = 0;
     const bodySlices: string[] = [];
@@ -2462,7 +2391,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       pages++;
 
       if (pages === 1) {
-        // Insert a brand-new archive strictly newer than tArchive mid-pagination.
         await archiveCompactedSpan(
           server.deps.db,
           {
@@ -2580,8 +2508,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     const privateTurnNote = "private-assistant-board-summary-beta";
     const commentaryNote = "commentary-alongside-wiki-board-gamma";
 
-    // Archive 1: pause frame, private non-posted assistant turn, and assistant commentary alongside tool_use,
-    // all stamped with the accumulated toolScopes observed earlier in the run (as runtime.ts now does).
     await archiveCompactedSpan(
       server.deps.db,
       {
@@ -2625,8 +2551,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // The agent is the Principal Agent, which holds no mailbox (S8), so board@acme-example.test doesn't count:
-    // ALL three board-derived text frames are omitted, while the independent open_wiki_page call stays readable!
     const recalled = await runTool(
       ctxFor({ agent, channel: chan, threadId: "thr_private_frames", runId: newId("run") }),
       [recallCompactedHistory],
@@ -2638,9 +2562,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(recalled.content).not.toContain(commentaryNote);
     expect(recalled.content).toContain("open_wiki_page");
 
-    // Archive 2: legacy cross-run archive whose `runs` row STILL exists for the SAME agent, containing:
-    // (a) an orphan tool_result with NO paired tool_use / toolName, and
-    // (b) a mail_read tool_result with NO mailAccount (even though agent still has team@acme-example.test).
     const legacyRunId = newId("run");
     await server.deps.db.insert(schema.runs).values({
       id: legacyRunId,
@@ -2707,7 +2628,7 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     const owner = { workspaceId: workspaceA, userId: anaId, role: "owner" as const, handle: "ana" };
 
     const msgBeforeBody = "recalled-then-deleted-before-rearchive";
-    const msgAfterBody = "7391"; // Short 4-char message: untagged substring scrub would NEVER match inside a recall block!
+    const msgAfterBody = "7391";
     const { message: mBefore } = await postMessage(server.deps, {
       workspaceId: workspaceA,
       channel: chan,
@@ -2723,7 +2644,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       clientId: null,
     });
 
-    // Archive #1 stores both channel messages with their sourceMessageIds.
     await archiveCompactedSpan(
       server.deps.db,
       {
@@ -2773,7 +2693,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // Path A: recall mBefore -> delete mBefore -> compact & archive the run holding the recall result.
     const recalledBefore = await runTool(
       ctxFor({ channel: chan, threadId: "thr_src_before", runId: newId("run") }),
       [recallCompactedHistory],
@@ -2827,7 +2746,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       keepRecentToolTurns: 0,
     });
     expect(compactedBefore.compacted).toBe(true);
-    // Pruning preserves sourceMessageIds on the surviving placeholder block too!
     const prunedBlockBefore = compactedBefore.entries[2]?.message.content[0] as
       | Record<string, unknown>
       | undefined;
@@ -2857,7 +2775,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(recallAfterInsert.content).not.toContain(msgBeforeBody);
     expect(recallAfterInsert.content).toContain("[message removed]");
 
-    // Path B: recall short message mAfter ("7391") -> re-archive while live -> THEN delete mAfter -> scrubbed!
     const recalledAfter = await runTool(
       ctxFor({ channel: chan, threadId: "thr_src_after", runId: newId("run") }),
       [recallCompactedHistory],
@@ -2903,7 +2820,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       },
       server.deps.now(),
     );
-    // Multi-pass recall-of-recall still carries sourceMessageIds while live!
     const pass2Live = await runTool(
       ctxFor({ channel: chan, threadId: "thr_rearchived_after", runId: newId("run") }),
       [recallCompactedHistory],
@@ -2913,7 +2829,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(pass2Live.content).toContain(msgAfterBody);
     expect(pass2Live.sourceMessageIds).toEqual([mAfter.id]);
 
-    // Now delete mAfter -> forgetMessageText scrubs the re-archived entry via sourceMessageIds!
     const [rowAfter] = await server.deps.db
       .select()
       .from(schema.messages)
@@ -2971,7 +2886,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     const cursorRe =
       /\n\n\[Truncated at \d+ chars \(archive [^,]+, total \d+ chars\)\. Call recall_compacted_history with cursor="([^"]+)" to continue\.\]$/;
 
-    // (a) Follow cursor-only instructions (omitting `query` on page 2+) -> preserves exact filtered view!
     const page1 = await runTool(
       ctxFor({ channel: chan, threadId: "thr_query_cursor", runId: newId("run") }),
       [recallCompactedHistory],
@@ -2983,7 +2897,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     const m1 = page1.content.match(cursorRe);
     if (!m1?.[1]) throw new Error("expected continuation cursor on page 1");
 
-    // Passing a DIFFERENT query with the cursor is rejected with a clear validation error.
     const mismatched = await runTool(
       ctxFor({ channel: chan, threadId: "thr_query_cursor", runId: newId("run") }),
       [recallCompactedHistory],
@@ -2993,7 +2906,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(mismatched.isError).toBe(true);
     expect(mismatched.content).toContain("does not match");
 
-    // Continue using cursor ONLY (without repeating `query`) until finished.
     const filteredSlices: string[] = [page1.content.slice(0, m1.index)];
     let nextCur: string | undefined = m1[1];
     let guard = 0;
@@ -3021,10 +2933,8 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       `Archive ${insertedQuery.id} (300 tokens, ${t1.toISOString()})\n[Context compacted: mixed entries]\n[2026-12-04T10:59:00Z] user: ${matchingPayload}`,
     );
 
-    // (b) Paginate right across supplementary Unicode characters (😀 U+1F600 and 𐐀 U+10400) with zero unpaired surrogates!
     const unpairedSurrogateRe = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
     const t2 = new Date("2026-12-04T11:05:00.000Z");
-    // Repeat pairs with both even and odd alignments so maxChars=201 guaranteed hits mid-pair boundaries!
     const unicodeText = `${"😀𐐀".repeat(160)}A${"😀𐐀".repeat(160)}END_UTF16`;
     const insertedUnicode = await archiveCompactedSpan(
       server.deps.db,
@@ -3059,7 +2969,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
         uCur ? { cursor: uCur, maxChars: 201 } : { maxChars: 201 },
       );
       expect(res.isError).toBe(false);
-      // Zero unpaired UTF-16 surrogates in ANY page!
       expect(unpairedSurrogateRe.test(res.content)).toBe(false);
       uPages++;
       const um = res.content.match(cursorRe);
@@ -3144,7 +3053,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     };
     const copiedMailArg = "legal-settlement-clause-nine";
 
-    // Turn 2 assistant entry calls still-granted `open_wiki_page` passing text copied from Turn 1's `mail_read`.
     await archiveCompactedSpan(
       server.deps.db,
       {
@@ -3179,8 +3087,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // The agent is the Principal Agent, which holds no mailbox (S8), so legal@acme-example.test doesn't count:
-    // `tool_use.input` MUST NOT leak copiedMailArg!
     const recalled = await runTool(
       ctxFor({ agent, channel: chan, threadId: "thr_r3_args", runId: newId("run") }),
       [recallCompactedHistory],
@@ -3204,8 +3110,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     const pauseSummary = "requester-scoped-pause-thought-r3";
     const toolArgSummary = "requester-scoped-tool-arg-r3";
 
-    // Simulate Span 2 from later in Ana's run (AFTER Span 1 already dropped the original search tool_result):
-    // contains ONLY private assistant turn, pause frame, and tool_use stamped with requesterScoped: true.
     const span2Compacted = await compactMessages({
       entries: [
         entry(textMsg("user", "Follow up on the earlier search"), "2026-12-04T12:00:00Z"),
@@ -3252,7 +3156,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(span2Compacted.compacted).toBe(true);
     expect(hasRequesterScopedBlocks(span2Compacted.archivedEntries)).toBe(true);
 
-    // Runtime audience selection restricts Span 2 to Ana (never null/shared)!
     const span2Audience = hasRequesterScopedBlocks(span2Compacted.archivedEntries) ? anaId : null;
     expect(span2Audience).toBe(anaId);
     await archiveCompactedSpan(
@@ -3270,7 +3173,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // Ana's own run can recall it, and recall propagates requesterScoped: true!
     const anaRecall = await runTool(
       ctxFor({ channel: chan, threadId: "thr_r3_req", runId: anaRunId }),
       [recallCompactedHistory],
@@ -3281,7 +3183,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(anaRecall.content).toContain(pauseSummary);
     expect(anaRecall.requesterScoped).toBe(true);
 
-    // Beto (another requester/run) in the SAME shared thread gets ZERO disclosure (both public and draft)!
     const betoPublic = await runTool(
       ctxFor({ channel: chan, threadId: "thr_r3_req", runId: newId("run"), draftFor: null }),
       [recallCompactedHistory],
@@ -3302,8 +3203,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(betoDraft.content).not.toContain(pauseSummary);
     expect(betoDraft.content).not.toContain(toolArgSummary);
 
-    // Defense-in-depth: even if an archive row had audienceUserId: null with entry.requesterScoped: true,
-    // another run still omits all requester-scoped private assistant/pause/tool_use frames!
     await archiveCompactedSpan(
       server.deps.db,
       {
@@ -3399,7 +3298,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     const cursorRe =
       /\n\n\[Truncated at \d+ chars \(archive [^,]+, total \d+ chars\)\. Call recall_compacted_history with cursor="([^"]+)" to continue\.\]$/;
 
-    // Page 1 pinned to archive2.id.
     const page1 = await runTool(
       ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
       [recallCompactedHistory],
@@ -3411,7 +3309,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     const m1 = page1.content.match(cursorRe);
     if (!m1?.[1]) throw new Error("expected continuation cursor on pinned archive2");
 
-    // Passing a conflicting archiveId with the cursor MUST fail with ToolInputError.
     const conflicting = await runTool(
       ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
       [recallCompactedHistory],
@@ -3421,7 +3318,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(conflicting.isError).toBe(true);
     expect(conflicting.content).toContain("archiveId");
 
-    // Passing the same archiveId explicitly still succeeds.
     const sameArchiveExplicit = await runTool(
       ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
       [recallCompactedHistory],
@@ -3430,7 +3326,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     );
     expect(sameArchiveExplicit.isError).toBe(false);
 
-    // Following ONLY the cursor (omitting archiveId) reassembles archive2 losslessly and NEVER spills into archive1!
     const slices: string[] = [page1.content.slice(0, m1.index)];
     let cur: string | undefined = m1[1];
     let guard = 0;
@@ -3457,7 +3352,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       `Archive ${archive2.id} (250 tokens, ${t2.toISOString()})\n[Context compacted: pinned archive 2]\n[2026-12-04T13:04:00Z] user: ${archive2Text}`,
     );
 
-    // Combined archiveId + query cursor also preserves BOTH filters across cursor-only continuation!
     const qPage1 = await runTool(
       ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
       [recallCompactedHistory],
@@ -3476,9 +3370,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(qPage2.isError).toBe(false);
     expect(qPage2.content).not.toContain(archive1Text);
 
-    // Round 4 P2: Legacy 3-part and 4-part cursors (lacking the 5th archiveId pin field) accept an
-    // explicit `archiveId`, return the selected archive's remaining passage, and emit an upgraded 5-part
-    // `nextCursor` pinning that `archiveId`, while 5-part cursors (pinned OR unpinned) still reject conflicts!
     const legacy3Part = `v1:${t2.toISOString()}|${archive2.id}|200`;
     const fromLegacy3 = await runTool(
       ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
@@ -3512,7 +3403,6 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       archive2.id,
     ]);
 
-    // Upgraded 5-part cursor rejects conflicting archiveId, and 5-part unpinned cursor rejects explicit archiveId!
     const upgradedConflict = await runTool(
       ctxFor({ channel: chan, threadId: "thr_r3_pin", runId: newId("run") }),
       [recallCompactedHistory],

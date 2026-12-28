@@ -1,9 +1,4 @@
-// Allowed email destinations: workspace domains and the mailbox admin's list count as known.
-// A new address is an irreversible effect (K3) and, in a run that read outside content, it is denied.
-//
-// "Of the workspace": domain of a workspace mailbox or of a member's email (except the public
-// providers, where the domain says nothing). External thread participants make neither address nor
-// domain known. The list the admin allowed on the mailbox (`recipientAllowlist`) also counts.
+// Email destination trust: workspace domains and admin allowlists count as known; external thread participants never grant trust.
 import { type Db, schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 
@@ -51,7 +46,6 @@ export const PUBLIC_MAIL_DOMAINS = new Set([
 
 export const domainOf = (address: string) => address.slice(address.lastIndexOf("@") + 1).toLowerCase();
 
-/** Domains of the workspace: of the mailboxes and of the members' emails (no public provider). */
 export async function workspaceDomains(db: Db, workspaceId: string): Promise<Set<string>> {
   const boxes = await db
     .select({ address: mailConnections.address })
@@ -72,13 +66,11 @@ export async function workspaceDomains(db: Db, workspaceId: string): Promise<Set
 
 export interface KnownRecipients {
   workspaceDomains: ReadonlySet<string>;
-  /** The mailbox list allowed by the admin (address or `@domain`); empty allows nobody here. */
   allowList: readonly string[];
   /** Participants of the message replied to or forwarded; they do not grant recipient trust. */
   thread: readonly string[];
 }
 
-/** Splits the recipients into known (workspace domains, admin list) and new. */
 export function classifyRecipients(
   recipients: readonly string[],
   known: KnownRecipients,

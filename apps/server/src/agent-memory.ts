@@ -1,10 +1,4 @@
-// Single writer of the agents' instructions and memory. Every path that changes an instruction or a
-// memory item goes through here and records an immutable version: who, when, run and reason. Going
-// back to a version means recording another one with its text. Nothing here deletes or edits a version.
-//
-// The sector and process stores hold precedents: past decisions a sector's work reads back. Their owner (the
-// sector, and the process inside it) is locked and checked on every write, an archived owner takes no write,
-// and two processes of one sector are two stores, so each may keep its own `pricing/discount.md`.
+// Single writer of agent instructions and memory; every mutation appends an immutable version.
 import {
   type ActorRef,
   can,
@@ -66,7 +60,6 @@ export type MemoryRow = typeof memories.$inferSelect;
 export type MemoryVersionRow = typeof memoryVersions.$inferSelect;
 export type InstructionVersionRow = typeof instructionVersions.$inferSelect;
 
-/** Who made the change. An agent carries the run, which goes into the version. */
 export type Author =
   | { type: "person"; id: string }
   | { type: "agent"; id: string; runId: string | null }
@@ -77,12 +70,7 @@ const authorCols = (a: Author) => ({
   authorId: a.type === "system" ? null : a.id,
 });
 
-/**
- * Locks the agent's row against an archive until the transaction ends (FOR SHARE) and refuses an archived agent
- * with 409 agent.archived. The archive (`archiveAgent`) takes the same row FOR UPDATE, so a write that passed this
- * lands before the archive, and one that comes after it is refused. Every write to an agent's own state that the
- * HTTP guard can't see goes through here: its memory store, a decision on its approval, its environment tool.
- */
+/** Takes FOR SHARE on the agent row to serialize against archiveAgent (FOR UPDATE). */
 export async function lockActiveAgent(tx: Db | Tx, agentId: string): Promise<void> {
   const [row] = await tx
     .select({ archivedAt: agents.archivedAt })
@@ -92,8 +80,6 @@ export async function lockActiveAgent(tx: Db | Tx, agentId: string): Promise<voi
   if (!row) throw notFound("Agent not found");
   if (row.archivedAt) throw conflict("agent.archived", "This agent was archived");
 }
-
-// ---- instructions ----
 
 type InstructionSource = InstructionVersionRow["source"];
 
@@ -105,7 +91,6 @@ async function nextInstructionSeq(tx: Tx, agentId: string): Promise<number> {
   return (row?.seq ?? 0) + 1;
 }
 
-/** First version of a new agent (the text it was created with). */
 export async function initialInstructions(
   db: Db,
   at: Date,
@@ -131,17 +116,12 @@ interface InstructionWrite {
   author: Author;
   reason: string;
   source: Exclude<InstructionSource, "initial" | "create">;
-  /** Only replaces when the current text is this one (proposal, undo, redo). */
   expected?: string;
   proposalId?: string | null;
   restoredFromSeq?: number | null;
 }
 
-/**
- * Replaces the instructions and records the version, in a transaction with the agent locked (two writes
- * at once never take the same number). Returns null when `expected` doesn't match the current text. A text
- * equal to the current one records no version (`changed: false`).
- */
+/** Updates instructions under row lock; returns null on expected mismatch or unchanged text. */
 export async function writeInstructions(
   db: Db,
   at: Date,
@@ -159,12 +139,10 @@ export async function writeInstructions(
       .where(eq(agents.id, w.agentId))
       .for("update");
     if (!row) throw notFound("Agent not found");
-    // Every write of the instructions comes here (edit, restore, an accepted proposal): an archived agent's stay.
     if (row.archivedAt) throw conflict("agent.archived", "This agent was archived");
     if (w.expected !== undefined && row.instructions !== w.expected) return null;
     if (row.instructions === w.text) return { changed: false, version: null };
     let seq = await nextInstructionSeq(tx, row.id);
-    // An agent from before the history: the starting version keeps the text that was already there.
     if (seq === 1) {
       await tx.insert(instructionVersions).values({
         id: newId("ins"),
@@ -200,27 +178,17 @@ export async function writeInstructions(
   });
 }
 
-// ---- memory ----
-
-/**
- * One of the three stores the memory tool shows. An agent's store read from a run (`seenFrom`, the run's channel)
- * leaves out the lessons confined to another channel; without `seenFrom` it is the whole store (its room, its
- * history).
- */
+/** Agent store filtered by `seenFrom` channel; omitting it returns the full store. */
 export type Store =
   | { scope: "agent"; workspaceId: string; agentId: string; seenFrom?: string | null }
   | { scope: "person"; workspaceId: string; userId: string }
   | { scope: "workspace"; workspaceId: string };
 
-/**
- * A precedent store: a sector's holds its own precedents, never its processes'; a process's holds only that
- * process's.
- */
+/** Sector stores hold only their own precedents; process stores hold only that process's. */
 export type PrecedentStore =
   | { scope: "sector"; workspaceId: string; sectorId: string }
   | { scope: "process"; workspaceId: string; sectorId: string; processId: string };
 
-/** Any store: the writer's functions take every one of them. */
 export type MemoryStore = Store | PrecedentStore;
 
 export type PrecedentScope = Extract<MemoryRow["scope"], "process" | "sector">;
@@ -228,7 +196,6 @@ export type PrecedentScope = Extract<MemoryRow["scope"], "process" | "sector">;
 export const isPrecedentScope = (scope: MemoryRow["scope"]): scope is PrecedentScope =>
   scope === "sector" || scope === "process";
 
-/** The store of a sector's precedents (no process) or of one of its processes. */
 export const precedentStore = (input: {
   workspaceId: string;
   sectorId: string;
@@ -243,13 +210,11 @@ export const precedentStore = (input: {
         processId: input.processId,
       };
 
-/** The memories a run in `channelId` uses: the unconfined ones and those confined to that very channel. */
 export const usableIn = (channelId: string | null): SQL =>
   (channelId
     ? or(isNull(memories.channelId), eq(memories.channelId, channelId))
     : isNull(memories.channelId)) as SQL;
 
-/** The memories a person sees: the unconfined ones and those confined to a channel they read. */
 export const visibleTo = (viewer: { workspaceId: string; userId: string }): SQL =>
   or(isNull(memories.channelId), sql`${memories.channelId} in ${readableChannelsSql(viewer)}`) as SQL;
 
@@ -289,10 +254,6 @@ export function storeWhere(store: MemoryStore): SQL {
   }
 }
 
-/**
- * Active right now: not archived, valid-time start reached (null means valid since creation without clock-skew
- * sensitivity), and valid-time end still in the future (or open).
- */
 export const activeAtSql = (at: Date): SQL =>
   and(
     eq(memories.archived, false),
@@ -300,7 +261,6 @@ export const activeAtSql = (at: Date): SQL =>
     or(isNull(memories.validUntil), gt(memories.validUntil, at)),
   ) as SQL;
 
-/** Pure valid-time window at `asOf` without inspecting the current `archived` flag. */
 const validWindowSql = (asOf: Date): SQL =>
   and(
     or(
@@ -310,24 +270,13 @@ const validWindowSql = (asOf: Date): SQL =>
     or(isNull(memories.validUntil), gt(memories.validUntil, asOf)),
   ) as SQL;
 
-/**
- * Valid-time window at an explicit historical point `asOf`: `coalesce(valid_from, created_at) <= asOf` and
- * `valid_until is null or valid_until > asOf`. Superseded/expired rows remain queryable before their `valid_until`.
- */
 export const validAtSql = (asOf: Date): SQL =>
   and(validWindowSql(asOf), or(eq(memories.archived, false), isNotNull(memories.validUntil))) as SQL;
 
-/** Exact channel-visibility predicate for contradiction matching (never crosses private/public boundaries). */
 export const exactChannelSql = (channelId: string | null): SQL =>
   (channelId === null ? isNull(memories.channelId) : eq(memories.channelId, channelId)) as SQL;
 
-/**
- * Computes valid-time bounds when archiving or superseding a memory at `at`:
- * - Ends active items at `min(row.validUntil ?? at, at)` while preserving already-expired timestamps.
- * - When archived before or at the instant validity begins (`at <= validFrom`), cancels the window as
- *   an empty half-open interval (`validUntil = validFrom`, i.e. `[validFrom, validFrom)`) so the row
- *   is excluded at every historical `asOf` timestamp while remaining valid under `memories_valid_window_chk`.
- */
+/** Closes valid-time window at archive/supersede; uses `[validFrom, validFrom)` when `at <= validFrom` to satisfy `memories_valid_window_chk`. */
 export function archiveValidityPatch(
   row: { validFrom: Date | null; validUntil: Date | null },
   at: Date,
@@ -341,14 +290,7 @@ export function archiveValidityPatch(
   return { validUntil: at };
 }
 
-/**
- * Bitemporal query: valid-time (`asOf` over `valid_from`..`valid_until`) combined with recorded-time
- * (`recordedAt` over immutable `memory_versions.created_at`). When `recordedAt` is given, current `archived`,
- * current `validFrom`/`validUntil`, and current `updatedAt` are NOT used to pre-filter or truncate candidates:
- * historical state (including historical validity bounds) is reconstructed first from the version recorded by
- * `recordedAt`, then filtered by `asOf` (or historical `archived`), sorted by `(pinned DESC, historical updatedAt DESC)`,
- * and sliced to `limit`.
- */
+/** Bitemporal query: with `recordedAt`, reconstructs state and validity from versions before filtering by `asOf`. */
 export async function memoriesAt(
   db: Db,
   baseWhere: SQL,
@@ -365,7 +307,7 @@ export async function memoriesAt(
     return limit !== undefined ? await query.limit(limit) : await query;
   }
 
-  // Recorded-time query: never pre-filter by current `archived`, current `validFrom`/`validUntil`, or pre-limit by current `updatedAt`.
+  // Reconstruct from recorded history before applying `asOf` or current row state.
   const where = and(baseWhere, lte(memories.createdAt, recordedAt));
   const rows = await db.select().from(memories).where(where);
   if (rows.length === 0) return [];
@@ -384,10 +326,7 @@ export async function memoriesAt(
     const legacyIds: string[] = [];
     for (const v of versions) {
       latestByMemory.set(v.memoryId, v);
-      // Every bitemporal-aware writer always persists a non-null `valid_from` on `memory_versions`
-      // (`row.validFrom ?? row.createdAt`). A version with `valid_from IS NULL` came from a legacy
-      // rolling-upgrade writer that omitted validity columns, so walk back to the latest version
-      // with non-null `valid_from` instead of misreading NULL as clearing `valid_until`.
+      // Legacy rolling-upgrade versions have NULL valid_from; walk back to the latest non-null version.
       if (v.validFrom === null) legacyIds.push(v.memoryId);
     }
     if (legacyIds.length > 0) {
@@ -499,7 +438,6 @@ export interface ContradictionTarget {
   validUntil?: Date | null;
 }
 
-/** Raised inside a locked memory transaction when a concurrent conflicting active memory is found. */
 export class MemoryContradictionError extends Error {
   constructor(readonly conflict: { memory: MemoryRow; detail: string }) {
     super(`Contradicts active memory ${conflict.memory.id}: ${conflict.detail}`);
@@ -509,11 +447,7 @@ export class MemoryContradictionError extends Error {
 
 const CONTRADICTION_SCAN_BATCH = 250;
 
-/**
- * Checks ALL non-archived, non-expired memories with overlapping validity windows inside the exact same
- * store and channel visibility for a contradiction with the candidate, paginating keyset batches until
- * candidates are exhausted. Returns the newest conflicting memory, or null when none conflicts.
- */
+/** Scans all overlapping non-archived, non-expired memories in the exact same store and channel for contradictions. */
 export async function findConflictingMemory(
   db: Db | Tx,
   target: ContradictionTarget,
@@ -533,8 +467,6 @@ export async function findConflictingMemory(
     ),
   );
 
-  // Overlap with candidate's validity [at, target.validUntil): includes active rows and any newly committed
-  // or scheduled non-archived row whose validFrom starts before candidate expires.
   const overlapFilter = and(
     eq(memories.archived, false),
     or(isNull(memories.validUntil), gt(memories.validUntil, at)),
@@ -582,7 +514,6 @@ type StoreOwnerCols = Pick<
   "scope" | "workspaceId" | "agentId" | "ownerUserId" | "sectorId" | "processId"
 >;
 
-/** The store a row belongs to. A missing owner id matches no row (the schema's CHECK keeps them set). */
 export function storeOf(row: StoreOwnerCols): MemoryStore {
   switch (row.scope) {
     case "person":
@@ -613,11 +544,7 @@ const storeOfValues = (values: NewMemory): MemoryStore =>
     processId: values.processId ?? null,
   });
 
-/**
- * Locks the sector (and the process) of a precedent store against an archive until the transaction ends (FOR
- * SHARE), after checking they belong to the store's workspace and are not archived. 404 for an owner of another
- * workspace or sector, 409 for an archived one.
- */
+/** Takes FOR SHARE on precedent sector/process owners (404 cross-workspace, 409 archived). */
 async function lockActivePrecedentOwner(tx: Db | Tx, store: PrecedentStore): Promise<void> {
   const [sector] = await tx
     .select({ archivedAt: sectors.archivedAt })
@@ -642,11 +569,7 @@ async function lockActivePrecedentOwner(tx: Db | Tx, store: PrecedentStore): Pro
   if (process.status === "archived") throw conflict("process.archived", "This process was archived");
 }
 
-/**
- * Locks what owns the store before any write to it: the agent (refusing an archived one), or the sector and the
- * process of a precedent store. The person's and the workspace's stores have no owner row to lock. Always taken
- * BEFORE the store's advisory lock and any memory row lock (`owner -> store lock -> memory row`).
- */
+/** Lock order: owner -> store advisory lock -> memory row. Always call before lockStore and row locks. */
 export async function lockStoreOwner(tx: Db | Tx, store: MemoryStore): Promise<void> {
   if (store.scope === "agent") return lockActiveAgent(tx, store.agentId);
   if (store.scope === "sector" || store.scope === "process") return lockActivePrecedentOwner(tx, store);
@@ -657,16 +580,12 @@ const memoryTooBig = () =>
 const memoryExists = (path: string) => conflict("memory.exists", `The file ${path} already exists`, { path });
 const memoryChanged = () => conflict("memory.changed", "The memory changed since you opened it", {});
 
-/** A valid-time window `[start, until)`, `until` null for an open end. */
 interface ValidWindow {
   start: Date;
   until: Date | null;
 }
 
-/**
- * The time a row is in force: from `coalesce(validFrom, createdAt)` to `validUntil`, as `validAtSql` reads it. Null
- * when it is never in force: an empty window (canceled before it started) or archived with no end.
- */
+/** Effective `[start, until)` window matching `validAtSql`, or null when never in force. */
 function windowOf(row: {
   validFrom: Date | null;
   validUntil: Date | null;
@@ -679,7 +598,6 @@ function windowOf(row: {
   return { start, until: row.validUntil };
 }
 
-/** Whether `next` holds an instant `prev` doesn't (null: in force at no instant). */
 function windowGrows(prev: ValidWindow | null, next: ValidWindow | null): boolean {
   if (next === null) return false;
   if (prev === null) return true;
@@ -690,11 +608,7 @@ function windowGrows(prev: ValidWindow | null, next: ValidWindow | null): boolea
 
 const rowStart = sql`coalesce(${memories.validFrom}, ${memories.createdAt})`;
 
-/**
- * One precedent per path at any instant: refuses (409 memory.exists) when another row of the store at `path` is in
- * force at some instant of `window`. Called under the store lock. The partial unique index sees only unarchived rows,
- * and a superseded precedent whose successor starts later is archived but still in force until then.
- */
+/** Enforces one precedent per path at any instant (partial unique index ignores superseded rows still in force). */
 async function requirePathFree(
   tx: Db | Tx,
   store: PrecedentStore,
@@ -723,11 +637,7 @@ async function requirePathFree(
     });
 }
 
-/**
- * What no change to a precedent may do, checked against the row it changes: a superseded precedent keeps the text,
- * path, archive and window it was recorded with (the successor's start is its end), and an archived one takes no
- * validity edit (a window reopened on an archived row would put it back in `find`).
- */
+/** Rejects edits to superseded precedents and validity edits on archived ones. */
 export function refusePrecedentReshape(
   row: Pick<MemoryRow, "archived" | "supersededBy">,
   change: Pick<MemoryChange, "text" | "path" | "archived" | "validFrom" | "validUntil">,
@@ -746,10 +656,7 @@ interface VersionMeta {
   author: Author;
   reason?: string;
   approvedByUserId?: string | null;
-  /**
-   * The person an agent's precedent write stands on (S7): checked as the writer, never recorded as an approval.
-   * Without it, an agent's change stands on `approvedByUserId`.
-   */
+  /** Requester checked as precedent writer (not recorded as approval); falls back to `approvedByUserId`. */
   requesterUserId?: string | null;
   restoredFromSeq?: number | null;
 }
@@ -771,9 +678,7 @@ async function insertVersion(
     text: row.text,
     path: row.path,
     archived: row.archived,
-    // Always record a non-null `valid_from` on bitemporal-aware versions (`row.validFrom ?? row.createdAt`)
-    // so `memoriesAt` can unambiguously tell legacy rolling-upgrade versions (`valid_from IS NULL`) apart
-    // from intentional clears of `valid_until` to unbounded (`valid_from IS NOT NULL, valid_until IS NULL`).
+    // Always persist non-null valid_from so memoriesAt distinguishes legacy NULL rows from unbounded clears.
     validFrom: row.validFrom ?? row.createdAt,
     validUntil: row.validUntil,
     sha256: contentSha256(row.text),
@@ -810,19 +715,12 @@ function storeKey(store: MemoryStore): string {
   }
 }
 
-/**
- * Acquires the store-wide advisory transaction lock (`pg_advisory_xact_lock`).
- * Always acquire BEFORE any `memories` row `.for("update")` lock so concurrent transactions
- * maintain a single lock order (`owner -> store lock -> memory row`, see `lockStoreOwner`).
- */
+/** Takes `pg_advisory_xact_lock` for the store. Lock order: owner -> store lock -> memory row. */
 export async function lockStore(tx: Db | Tx, store: MemoryStore): Promise<void> {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${storeKey(store)}))`);
 }
 
-/**
- * Is there room for one more non-archived, non-expired item in the store? Locks the store until the end of
- * the transaction (`pg_advisory_xact_lock`); counts scheduled future items toward the quota as well.
- */
+/** Checks quota under the store advisory lock, counting future-scheduled items. */
 async function ensureRoom(tx: Tx, store: MemoryStore, at: Date) {
   await lockStore(tx, store);
   const [n] = await tx
@@ -839,7 +737,6 @@ async function ensureRoom(tx: Tx, store: MemoryStore, at: Date) {
     throw conflict("memory.store_full", `A memory store holds up to ${MEMORY_STORE_MAX_ITEMS} items`);
 }
 
-/** Creates an item (with its origin, required) and version 1. */
 export async function createMemory(
   db: Db | Tx,
   at: Date,
@@ -853,12 +750,9 @@ export async function createMemory(
   const store = storeOfValues(values);
   try {
     return await db.transaction(async (tx) => {
-      // An archived agent's (or sector's, or process's) store is read-only: a lesson, a remembered fact, a
-      // precedent or an undo don't land in it.
       await lockStoreOwner(tx, store);
       await ensureRoom(tx, store, at);
-      // Re-run contradiction detection under the store advisory lock using lock-time `now` so two concurrent
-      // conflicting creates cannot both commit as active without queuing a contradiction review.
+      // Re-check contradictions under store advisory lock to prevent concurrent conflicting inserts.
       if (meta.checkContradiction) {
         const lockAt = meta.now ? new Date(Math.max(at.getTime(), meta.now().getTime())) : at;
         const conflictFound = await findConflictingMemory(
@@ -882,8 +776,7 @@ export async function createMemory(
         );
         if (conflictFound) throw new MemoryContradictionError(conflictFound);
       }
-      // If a past-validUntil named item still has archived=false, retire it before inserting at the same path
-      // so the rolling-upgrade-safe partial unique index (`archived = false`) never collides with expired rows.
+      // Retire expired rows at this path before insert so the partial unique index (archived = false) never collides.
       if (values.path) {
         const [expired] = await tx
           .select({ id: memories.id })
@@ -948,11 +841,7 @@ interface MemoryChange {
   confidence?: number;
 }
 
-/**
- * Changes an item and records the version. `expectedSha256` is the precondition against a concurrent
- * write: the current text must have that hash (otherwise `memory.changed`). `expectArchived` checks the
- * state before (undo of `memory_recorded`). An item from before the history gets the starting version.
- */
+/** Updates a memory and appends a version; checks `expectedSha256` and `expectArchived` preconditions. */
 export async function changeMemory(
   db: Db | Tx,
   at: Date,
@@ -962,24 +851,13 @@ export async function changeMemory(
     op: MemoryVersionRow["op"];
     expectedSha256?: string;
     expectArchived?: boolean;
-    /**
-     * The path the caller saw (a move in between changes another file than the one it meant). `null`: it had no
-     * path (a remembered note) and must still have none; omitted: not checked.
-     */
+    /** Precondition on current path (`null` requires no path; omitted skips check). */
     expectedPath?: string | null;
-    /** Only the right store (the agent's tool doesn't change an item of another store). */
     store?: MemoryStore;
-    /** Re-check contradictions under the store advisory lock before committing text changes. */
     checkContradiction?: boolean;
-    /** Clock evaluated under the lock for contradiction checks when set. */
     now?: () => Date;
-    /** Where an archive ends the item's validity (default `at`): a supersession ends it at the successor's start. */
     endsAt?: Date;
-    /**
-     * Process mutations always pass `editorUserId` and `verified` alongside an explicit `text`. When `text`
-     * repeats the locked row, treat it as a no-op: drop `text`, `editorUserId` and `verified` instead of
-     * rewriting them. Other callers keep them (e.g. a review approval verifying unchanged text).
-     */
+    /** Drops no-op `text`/`editorUserId`/`verified` edits when text matches the locked row. */
     dropNoopText?: boolean;
   },
 ): Promise<MemoryRow> {
@@ -988,10 +866,7 @@ export async function changeMemory(
     Boolean(meta.checkContradiction) || change.archived === false || change.validUntil !== undefined;
   try {
     return await db.transaction(async (tx) => {
-      // Keep the same lock order as `createMemory`, `supersedeMemory`, and `applyConsolidation`
-      // (`agent -> store advisory lock -> row`) whenever a contradiction check or quota check may run.
-      // A precedent store always takes its owner and store locks first: every change to it is serialized, and an
-      // archived sector or process takes none.
+      // Lock order: owner -> store advisory lock -> memory row.
       let lockedStore: MemoryStore | null = null;
       let candidateStore = meta.store ?? null;
       if (!candidateStore) {
@@ -1010,8 +885,7 @@ export async function changeMemory(
       }
       if (candidateStore && (needsStoreLock || isPrecedentScope(candidateStore.scope))) {
         await lockStoreOwner(tx, candidateStore);
-        // Who writes a precedent is read here, with its rows locked, in the writer's order (owner, writer, store):
-        // a lead demoted or an admin removed after the route's check takes no write.
+        // Lock writer rows in writer order (owner -> writer -> store) so demotions/removals serialize with writes.
         if (
           (candidateStore.scope === "sector" || candidateStore.scope === "process") &&
           meta.author.type !== "system"
@@ -1021,7 +895,6 @@ export async function changeMemory(
             candidateStore.workspaceId,
             candidateStore.sectorId,
             { type: meta.author.type, id: meta.author.id },
-            // An agent's change stands on the person who asked for it, or else on the one who approved it.
             meta.requesterUserId ?? meta.approvedByUserId ?? null,
           );
         await lockStore(tx, candidateStore);
@@ -1051,8 +924,7 @@ export async function changeMemory(
         }
       }
       if (effectiveChange.archived === true && effectiveChange.validUntil === undefined) {
-        // Compute archive validity closure from the locked row so `asOf`/`recordedAt` queries after archiving
-        // never return the archived note and `memories_valid_window_chk` always holds.
+        // Close validity from the locked row to keep memories_valid_window_chk valid.
         const lockedValidFrom =
           effectiveChange.validFrom !== undefined ? effectiveChange.validFrom : row.validFrom;
         Object.assign(
@@ -1064,8 +936,7 @@ export async function changeMemory(
         if (row.supersededBy !== null) {
           throw conflict("memory.superseded", "This memory was superseded and cannot be restored");
         }
-        // Restoring a deleted, expired, or canceled-before-start (`validUntil === validFrom`) note clears
-        // its closed `validUntil` so it becomes active (or scheduled) again and satisfies `memories_valid_window_chk`.
+        // Clear closed validUntil when restoring deleted, expired, or canceled-before-start rows.
         const isCanceledBeforeStart =
           row.validFrom !== null &&
           row.validUntil !== null &&
@@ -1107,8 +978,7 @@ export async function changeMemory(
         if (nextWindow && (nextPath !== row.path || windowGrows(windowOf(row), nextWindow)))
           await requirePathFree(tx, storeOf(row) as PrecedentStore, nextPath, nextWindow, row.id);
       }
-      // Coming back from the archive (unarchive, restore, redo) OR reactivating an expired note
-      // (`validUntil <= at` -> null or future) takes a place in the store and must respect the quota.
+      // Unarchiving or reactivating an expired note counts against store quota.
       const wasCounted =
         !row.archived && (row.validUntil === null || row.validUntil.getTime() > at.getTime());
       const willBeCounted =
@@ -1152,8 +1022,7 @@ export async function changeMemory(
         .where(eq(memories.id, row.id))
         .returning();
       if (!next) throw notFound("Memory not found");
-      // Pinning is not a content change: it doesn't become a version. Validity edits ARE versioned so
-      // recorded-time (`recordedAt`) queries reconstruct the exact validity window known at that point.
+      // Pinning is unversioned; validity edits are versioned for recordedAt reconstruction.
       const validityChanged =
         (next.validFrom?.getTime() ?? null) !== (row.validFrom?.getTime() ?? null) ||
         (next.validUntil?.getTime() ?? null) !== (row.validUntil?.getTime() ?? null);
@@ -1180,7 +1049,6 @@ export async function memoryVersionsOf(db: Db, memoryId: string): Promise<Memory
     .orderBy(memoryVersions.seq);
 }
 
-/** Restore = write again: the chosen version comes back as a new version (text, path and archived). */
 export async function restoreMemory(
   db: Db,
   at: Date,
@@ -1203,12 +1071,7 @@ export async function restoreMemory(
   );
 }
 
-/**
- * Atomically supersedes `oldId` with a new memory in one transaction (append-only, never hard-deleting).
- * Sets `archived = true`, `validUntil = at`, and `supersededBy = created.id` on the old row so old binaries
- * and partial unique path indexes stay conflict-free during rolling upgrades, while bitemporal `asOf` reads
- * before `at` still return the superseded fact.
- */
+/** Append-only supersession: archives `oldId`, closes `validUntil`, and links `supersededBy` in one transaction. */
 export async function supersedeMemory(
   db: Db | Tx,
   at: Date,
@@ -1218,10 +1081,7 @@ export async function supersedeMemory(
     expectedSha256?: string;
     expectedPath?: string | null;
     store?: MemoryStore;
-    /**
-     * When the old item stops being valid (a precedent's successor starts at its own `validFrom`, which may be
-     * past or future). Omitted: at `at`. It must not come before the old item's start.
-     */
+    /** Optional end time for the old item (must not precede its validFrom). */
     endsAt?: Date;
   },
 ): Promise<{ created: MemoryRow; superseded: MemoryRow }> {
@@ -1261,8 +1121,6 @@ export async function supersedeMemory(
       throw badRequest("validFrom must not come before the start of the item it supersedes", {
         field: "validFrom",
       });
-    // Release any path slot first while checking preconditions and recording the archive version on the old row:
-    // `changeMemory` closes its window at `endsAt` (or `at`) with `archiveValidityPatch` from the locked row.
     await changeMemory(
       tx,
       at,
@@ -1288,7 +1146,6 @@ export async function supersedeMemory(
       },
       writeMeta,
     );
-    // Attach the foreign-key lineage link now that `created` exists (no text/path/archived change, so no extra version).
     const superseded = await changeMemory(
       tx,
       at,
@@ -1300,7 +1157,6 @@ export async function supersedeMemory(
   });
 }
 
-/** Active items of the store without the text: path (null for a short note) and size, to list folders. */
 export async function storeEntries(
   db: Db,
   store: Store,
@@ -1314,7 +1170,6 @@ export async function storeEntries(
   return rows.map((r) => ({ ...r, bytes: Number(r.bytes) }));
 }
 
-/** Active items with a path inside the folder (an empty `dir` doesn't do: deleting the whole store doesn't exist). */
 export async function itemsUnder(
   db: Db,
   store: Store,
@@ -1347,7 +1202,6 @@ export async function itemAtPath(
   return row;
 }
 
-/** Short note from `remember` by id (in the tree, `remembered/<id>.md`). */
 export async function rememberedItem(
   db: Db,
   store: Store,
@@ -1363,11 +1217,6 @@ export async function rememberedItem(
 
 const FILES_IN_PROMPT = 50;
 
-/**
- * Memory files the run sees, for the list in the prompt: the ones in the agent's store and in the
- * workspace's (up to 50 per store, with the size) and how many are in the store of the person who started
- * the run.
- */
 async function memoryFilesFor(
   db: Db,
   at: Date,
@@ -1383,8 +1232,7 @@ async function memoryFilesFor(
   const out: string[] = [];
   for (const store of stores) {
     if (store.scope === "person") {
-      // Only the count: the name of a file about the person already says something about them, and the prompt
-      // stays in the context even if someone else joins the conversation. Reading through the memory tool ties the run to them.
+      // Only emit the count: personal file names would stay in context across participants.
       const [row] = await db
         .select({ n: sql<number>`count(*)` })
         .from(memories)
@@ -1409,12 +1257,7 @@ async function memoryFilesFor(
 
 const MEMORY_LIMIT = 30;
 
-/**
- * The memory part of the prompt: the short notes in the agent's store (up to 30, pinned and most used
- * first; the ones from an untrusted source marked) and the list of files in the stores the run sees.
- * The body of the files comes on demand through the memory tool. A lesson confined to another channel than
- * the run's stays out.
- */
+/** Builds the prompt memory block (up to 30 notes plus visible file list); excludes other channels' lessons. */
 export async function memoryPrompt(
   db: Db,
   at: Date,
@@ -1464,13 +1307,7 @@ export async function memoryPrompt(
   return parts.filter(Boolean).join("\n\n");
 }
 
-// ---- precedents (sector and process stores) ----
-
-/**
- * A file path inside a store (`clients/acme.md`), relative, by the memory tool's rules: simple segments, no `..`,
- * no control bytes, no backslash or `%`, bounded depth and length. It never names `remembered/` (the tree's place
- * for short notes). Throws `MemoryPathError`.
- */
+/** Validates relative store path (rejects `..`, control bytes, `\`, `%`, and `remembered/`). */
 export function memoryFilePath(raw: string): string {
   const p = parseMemoryPath(`${MEMORY_ROOT}/workspace/${raw}`);
   if (p.kind !== "store" || p.path === "" || p.path.startsWith("remembered/"))
@@ -1478,17 +1315,13 @@ export function memoryFilePath(raw: string): string {
   return p.path;
 }
 
-/** What a member may do with a sector's precedents (and its processes'). */
 export interface PrecedentAccess {
-  /** A workspace admin or a member of the sector. */
   read: boolean;
-  /** A workspace admin or the sector's lead. */
   manage: boolean;
 }
 
 const MANAGE_PRECEDENTS = "configure";
 
-/** Null when the sector is not the workspace's. */
 export async function precedentAccess(
   db: Db | Tx,
   who: { workspaceId: string; userId: string; role: Role },
@@ -1520,12 +1353,7 @@ const precedentWriterOnly = () =>
     "Only the sector's lead or an admin, or an agent asked by one of them, can write its precedents",
   );
 
-/**
- * Whether `actor` may write the sector's precedents, read in `tx` with the rows locked (FOR SHARE) so a demotion,
- * removal or archive waits for the write: a person who is a workspace admin or the sector's lead; an active agent of
- * the workspace only for the person who asked it (`requesterUserId`), with that person's authority. An agent with
- * no requester (a routine, a run nobody asked for) writes none.
- */
+/** Verifies writer authority under FOR SHARE; agents require a `requesterUserId`. */
 async function requirePrecedentWriter(
   tx: Db | Tx,
   workspaceId: string,
@@ -1554,9 +1382,7 @@ async function requirePersonPrecedentWriter(
   sectorId: string,
   userId: string,
 ): Promise<void> {
-  // Lock the workspace row before `members` in the same order as `members.ts#lockedRoles` (`workspaces -> members`):
-  // inserting `memory_versions` takes a FK KEY SHARE on `workspaces`, so taking `members` first deadlocks with
-  // role changes and removals; `no key update` keeps a stream of writes from starving `for("update")`.
+  // Lock order: workspaces -> members (memory_versions FK takes KEY SHARE on workspaces). NO KEY UPDATE avoids starving FOR UPDATE.
   await tx
     .select({ id: workspaces.id })
     .from(workspaces)
@@ -1590,10 +1416,7 @@ export const PRECEDENT_LIMIT_MAX = 100;
 const QUERY_TOKENS_MAX = 16;
 const QUERY_TOKEN_MAX = 64;
 
-/**
- * Full Unicode NFKC case-fold used identically on query tokens and stored text/paths so search answers the same
- * across Postgres 17, Postgres 18, PGlite and `C`-locale databases while keeping Turkish dotless `ı` distinct.
- */
+/** NFKC full case-fold for locale-consistent matching across Postgres 17/18, PGlite, and C locale (preserves dotless ı). */
 export const foldPrecedentText = (text: string): string =>
   text
     .normalize("NFKC")
@@ -1603,7 +1426,6 @@ export const foldPrecedentText = (text: string): string =>
     .normalize("NFKC")
     .replaceAll("ς", "σ");
 
-/** The words a precedent search matches: NFKC full-case-folded, distinct, at least 2 characters, at most 16. */
 export function precedentQueryTokens(query: string): string[] {
   const words = foldPrecedentText(query).match(/[\p{L}\p{M}\p{N}_-]+/gu) ?? [];
   const out = new Set<string>();
@@ -1620,12 +1442,7 @@ const clampLimit = (limit: number | undefined) =>
     ? PRECEDENT_LIMIT_DEFAULT
     : Math.min(PRECEDENT_LIMIT_MAX, Math.max(1, Math.trunc(limit)));
 
-/**
- * Precedents valid at `at` (valid time: `coalesce(validFrom, createdAt) <= at < validUntil`, so a superseded
- * precedent still answers for the time it was in force), the process's first and then the sector's. Never another
- * process's, another sector's or another store's. With words in `query`, only precedents whose text or path holds
- * at least one, ranked by how many; ties go to confidence, then the newest start, then the id.
- */
+/** Returns precedents valid at `at` (process first, then sector), ranked by token overlap, confidence, start, and id. */
 export async function findPrecedents(
   db: Db | Tx,
   input: Parameters<PrecedentPort["find"]>[0],
@@ -1642,7 +1459,6 @@ export async function findPrecedents(
           eq(processes.sectorId, input.sectorId),
         ),
       );
-    // A process of another sector or workspace: nothing, not even the sector's.
     if (!process) return [];
   }
   const tokens = precedentQueryTokens(input.query);
@@ -1685,7 +1501,6 @@ export async function findPrecedents(
   if (!tokens.length) {
     return rows.map(({ scope: _scope, ...r }) => ({ ...r, sectorId: r.sectorId ?? input.sectorId }));
   }
-  // Fold stored text and path with the exact same function used on query tokens; preserve SQL tie-breaker order.
   const scored: { row: (typeof rows)[number]; tier: number; score: number }[] = [];
   for (const row of rows) {
     const haystack = foldPrecedentText(`${row.text} ${row.path ?? ""}`);
@@ -1702,7 +1517,6 @@ export async function findPrecedents(
   }));
 }
 
-/** The precedent search (`PrecedentPort`). */
 export function precedentPort(db: Db): PrecedentPort {
   return { find: (input) => findPrecedents(db, input) };
 }
@@ -1710,14 +1524,7 @@ export function precedentPort(db: Db): PrecedentPort {
 const authorOf = (actor: ActorRef): Author =>
   actor.type === "agent" ? { type: "agent", id: actor.id, runId: null } : { type: "person", id: actor.id };
 
-/**
- * Writes sector and process precedents inside the caller's transaction (`MemoryTxWriterPort`): every row (the
- * item, the superseded item, their versions) is written in `tx`, so a rollback leaves none. It checks the owner
- * (the sector of the workspace, the process of that sector, neither archived), the writer (see
- * `requirePrecedentWriter`), the path, the size and the text. `supersedes` must name a live item of the very same
- * store: it ends at the new precedent's `validFrom` (or now) and links to it. Nothing waits for the commit yet, so
- * `afterCommit` does nothing.
- */
+/** Transactional precedent writer; checks owner, writer, path, size, and `supersedes` in the caller's tx. */
 export function memoryTxWriter(deps: { now: () => Date }): MemoryTxWriterPort<Tx> {
   return {
     async writePrecedent(tx, input: PrecedentWrite) {

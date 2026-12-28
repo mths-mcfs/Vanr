@@ -1,7 +1,3 @@
-// A sector's activity as one person may see it: its runs in progress, the runs that finished in the window, the
-// decisions waiting for a person, its knowledge coverage and, only for whoever may `view_usage`, its month's spend
-// against its cap. A plain member reads only the sectors they belong to; whoever configures the workspace reads every
-// live one. A sector the person may not see answers 404, as one that doesn't exist.
 import { type CoverageWindow, can, type KnowledgeCoverage, type SectorStatus } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, count, eq, gt, inArray, isNull, lte } from "drizzle-orm";
@@ -13,15 +9,12 @@ import type { BatchSectorBudgetPort } from "./sectors";
 
 const { sectors, sectorMembers, processRuns } = schema;
 
-/** A run that hasn't finished: it may still act. */
 const UNFINISHED = ["queued", "running", "waiting", "paused"] as const;
 
-/** The decisions counted per sector: one page of the queue, so a long queue reads as "at least". */
 const DECISIONS_PAGE = 100;
 
 export interface SectorActivityPorts {
   budget: BatchSectorBudgetPort;
-  /** The coverage as the viewer sees it (only the conversations they read count). */
   coverage(viewer: { workspaceId: string; userId: string }): BatchCoveragePort;
 }
 
@@ -31,16 +24,12 @@ export interface SectorActivity {
   slug: string;
   status: SectorStatus;
   pausedReason: string | null;
-  /** Live runs not finished yet (queued, running, waiting or paused). */
   activeRuns: number;
-  /** Live runs that finished in the window. */
   succeeded: number;
   failed: number;
-  /** Open decisions the viewer sees; `pendingDecisionsMore` when there are more than this. */
   pendingDecisions: number;
   pendingDecisionsMore: boolean;
   coverage: KnowledgeCoverage;
-  /** Only for whoever may `view_usage`: the month's spend and cap (null = no cap). */
   spendUsd?: number;
   capUsd?: number | null;
 }

@@ -1,7 +1,4 @@
-// Principal Agent ad-hoc parallel subagents (`spawn_subagents`). Runs 1..12 ephemeral read-only subtasks in a
-// bounded concurrent pool strictly scoped to the requester's workspace read ACLs (Wiki, Drive, Bases, and enabled
-// skills) and budget (Principal Agent + workspace monthly cap). Never accesses operational sector connectors,
-// mailboxes, external SQL sources, or runners, and never mutates workspace state.
+// Ephemeral read-only parallel subagents (`spawn_subagents`, 1..12) under requester ACLs.
 import type { ActorRef, BaseLinkedRow } from "@vanr/contract";
 import { effectiveFilter, type Filter, type Sort } from "@vanr/engine/bases/view";
 import { schema } from "@vanr/engine/db";
@@ -33,7 +30,6 @@ import { coordinatorRequester, type Requester, scoped, short } from "./requester
 
 const { dbDatabases, dbTables, dbViews, files, knowledgePages, skillGrants, skills } = schema;
 
-/** Read-only workspace tools a Principal Agent subagent may opt into. */
 export const SUBAGENT_TOOLS = [
   "search_wiki",
   "read_wiki_page",
@@ -53,7 +49,7 @@ export const SUBAGENT_DEFAULT_TURNS = 4;
 export const SUBAGENT_MAX_TURNS = 6;
 const SUBAGENT_MAX_TOKENS = 2_000;
 const SUBAGENT_TOOL_RESULT_MAX_CHARS = 12_000;
-/** Leaves headroom below `runTool`'s `cut()` limit (`TOOL_OUTPUT_MAX = 20_000`) so output is always valid JSON. */
+/** Headroom below `TOOL_OUTPUT_MAX` (20,000) so serialized output stays valid JSON. */
 export const SUBAGENT_RESPONSE_MAX_CHARS = TOOL_OUTPUT_MAX - 500;
 
 const storable = <S extends z.ZodType>(input: S) =>
@@ -127,7 +123,7 @@ function baseRowLine(
   return JSON.stringify({ id: row.id, parentVersion: row.version, values });
 }
 
-/** Filters relation-target titles so rows from Bases the requester cannot reach are never leaked. */
+/** Drops relation-target titles from Bases the requester cannot reach. */
 async function filterReachableLinked(
   ctx: ToolContext,
   r: Requester,
@@ -380,7 +376,6 @@ const listBasesTool: SubagentTool<{ q?: string }> = {
       if (own && own.length > 0) {
         visible.push({ base, tableIds: own });
       } else {
-        // Linked Base: verify the requester also reaches the source Base behind its first view.
         const [view] = await db
           .select({ tableId: dbViews.tableId })
           .from(dbViews)
@@ -446,7 +441,6 @@ const queryBaseTool: SubagentTool<{
     const { db } = ctx.deps;
     const mask = maskOf(ctx);
     const nowDate = ctx.deps.now();
-    // Reuse coordinator requester ACLs (host page, sector membership, and linked source Base).
     const { base, table } = await findBase(ctx, r, input.base);
     let filter: Filter | null = input.filter === undefined ? null : toFilter(table, input.filter);
     let sorts: Sort[] | undefined = input.sorts?.map((s) => ({
@@ -463,7 +457,7 @@ const queryBaseTool: SubagentTool<{
       sorts ??= view.config.sorts;
     }
     const names = await namesOf(db, ctx.workspaceId);
-    // Pure read-only query path: never call `refreshVolatile`, which mutates `db_tables` and `db_rows`.
+    // Pure read-only: never call `refreshVolatile`.
     const page = await domain(
       queryRows(
         db,
@@ -544,8 +538,6 @@ function toToolSpec(tool: SubagentTool<unknown>): ToolSpec {
   return { name: tool.name, description: tool.description, inputSchema };
 }
 
-// ---- Output bounding (S3) ----
-
 export interface SubagentTaskResult {
   id: string;
   title: string;
@@ -599,10 +591,7 @@ function buildBatchPayload(items: SubagentTaskResult[]): SubagentBatchResult {
   };
 }
 
-/**
- * Serializes subtask results to guaranteed-valid JSON strictly within `maxChars` (`runTool` cuts at 20,000 chars),
- * always preserving every task's `id` and `status` and distributing available room fairly via water-filling.
- */
+/** Guarantees valid JSON <= `maxChars`, keeping every id/status via water-filling. */
 export function serializeSubagentBatch(
   rawResults: readonly SubagentTaskResult[],
   maxChars = SUBAGENT_RESPONSE_MAX_CHARS,
@@ -619,7 +608,6 @@ export function serializeSubagentBatch(
   const full = JSON.stringify(buildBatchPayload(normalized));
   if (full.length <= maxChars) return full;
 
-  // Measure the worst-case skeleton with empty output/error and `truncated: true` on every item.
   const makeSkeleton = (items: SubagentTaskResult[]) =>
     items.map((r) => ({
       id: r.id,
@@ -634,7 +622,6 @@ export function serializeSubagentBatch(
   let working = normalized;
   let skeletonLen = JSON.stringify(buildBatchPayload(makeSkeleton(working))).length;
   if (skeletonLen > maxChars) {
-    // Only possible with extreme title escaping: shorten titles while preserving every id and status.
     working = working.map((r) => ({ ...r, title: trimToJsonLen(r.title, 48) }));
     skeletonLen = JSON.stringify(buildBatchPayload(makeSkeleton(working))).length;
   }
@@ -672,8 +659,6 @@ export function serializeSubagentBatch(
 
   return JSON.stringify(buildBatchPayload(bounded));
 }
-
-// ---- Subtask runner ----
 
 const subtaskSchema = z
   .object({
@@ -846,7 +831,6 @@ async function runSubtask(
   };
 }
 
-/** Bounded parallel read-only ad-hoc subagents for the Principal Agent (DM only, requester-scoped). */
 export const spawnSubagents = () =>
   scoped<SpawnSubagentsInput>({
     name: "spawn_subagents",

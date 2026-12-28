@@ -1,7 +1,4 @@
-// Which provider runs an agent: the agent's credential, else the workspace's primary one, else the
-// platform key (ANTHROPIC_API_KEY), else the fake provider (dev and tests without a key). In production
-// there is no fake provider (`config.model` is never `fake` there): no credential and no key, `no_credential`.
-// A credential only runs its own provider's models: an agent on another one's model is `unsupported_provider`.
+// Provider resolution: agent credential -> workspace primary -> platform key -> fake (non-prod only).
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { type CredentialProvider, type CustomModelSpec, PERMISSIONS } from "@vanr/contract";
@@ -130,10 +127,7 @@ function pinUrl(url: URL, ip: string, init: RequestInit): [string, RequestInit] 
   return [target.toString(), { ...init, headers, ...tls } as RequestInit];
 }
 
-/**
- * Validates and normalizes a custom provider base URL against SSRF rules.
- * Always blocks cloud metadata / link-local endpoints even in selfhost mode.
- */
+/** Validates custom base URL against SSRF; always blocks metadata/link-local even in selfhost. */
 export async function validateCustomBaseUrl(
   raw: string,
   policy: NetRules,
@@ -164,10 +158,7 @@ export async function validateCustomBaseUrl(
   return checked.toString().replace(/\/+$/, "");
 }
 
-/**
- * Runtime HTTP guard for custom OpenAI-compatible providers: re-checks DNS, metadata/link-local,
- * private-network policy, and redirects on every request to prevent DNS rebinding and redirect SSRF.
- */
+/** Re-checks DNS, metadata/link-local, network policy, and redirects per request. */
 export function guardedCustomFetch(
   fetchFn: typeof fetch,
   getPolicy: () => NetRules,
@@ -223,7 +214,6 @@ export function guardedCustomFetch(
   return Object.assign(guarded, { preconnect: () => {} }) as typeof fetch;
 }
 
-/** The agent's credential, else the workspace's primary one; a revoked one comes back revoked. */
 export async function credentialOf(db: Db, payer: Payer) {
   let id = payer.credentialId;
   if (!id) {
@@ -241,10 +231,6 @@ export async function credentialOf(db: Db, payer: Payer) {
   return credential;
 }
 
-/**
- * Who pays for the product's own calls about an agent, without its chat model: the workspace's primary credential.
- * With no primary one, the agent's own comes before the platform key.
- */
 export async function utilityPayer(
   db: Db,
   { workspaceId, credentialId, harnessKind }: AgentRow,
@@ -256,14 +242,12 @@ export async function utilityPayer(
   return { workspaceId, credentialId: workspace?.id ?? credentialId, harnessKind };
 }
 
-/** Max credential-backed provider clients kept in memory (LRU eviction beyond this cap). */
 export const CREDENTIAL_CACHE_MAX = 256;
 
 export type CachedProviderLookup = ProviderLookup & {
   evict: (credentialId: string) => void;
 };
 
-/** `baseUrls`: tests only, a local server in place of a provider's API. */
 export function createProviderLookup(
   deps: Pick<AppDeps, "config" | "db" | "sealer"> & Partial<Pick<AppDeps, "fetchExternal">>,
   opts: {
@@ -320,13 +304,11 @@ export function createProviderLookup(
       agent.model === undefined || findModel(agent.model)?.provider === kind;
     const startGen = evictGen;
     const cred = await credentialOf(deps.db, agent);
-    // A revoked credential stops the run: falling back to the platform key would spend the installation's
-    // money on a workspace that turned its own key off.
+    // Never fall back to platform key when a workspace credential is revoked.
     if (cred?.revokedAt) {
       if (startGen === evictGen) evictEntry(cred.id);
       return { error: "no_credential" };
     }
-    // A key named but gone (purged) stops it the same way.
     if (agent.credentialId && !cred) {
       if (startGen === evictGen) evictEntry(agent.credentialId);
       return { error: "no_credential" };
@@ -385,7 +367,6 @@ export const platformKeyAvailable = (deps: AppDeps) => deps.config.model.provide
 
 export type TestModelCheck = Awaited<ReturnType<AppDeps["testModelFor"]>>;
 
-/** The test model's checks that read the keys (dev's unforced test model): a later read of the keys decides again. */
 const readsKeys = new WeakSet<TestModelCheck>();
 
 export type AnsweringTarget =
@@ -394,10 +375,6 @@ export type AnsweringTarget =
   | { kind: "native"; provider: NativeCredentialProvider }
   | { kind: "custom"; credential: typeof credentials.$inferSelect; models: CustomModelSpec[] };
 
-/**
- * Resolved provider target for an agent's model selection: native provider, custom credential with its models,
- * `any` when the test model answers, or `none` when no key answers.
- */
 export async function answeringTarget(
   deps: AppDeps,
   payer: Payer,
@@ -405,7 +382,6 @@ export async function answeringTarget(
 ): Promise<AnsweringTarget> {
   const testModel = held?.testModel ?? (await deps.testModelFor(payer.workspaceId));
   const cred = await credentialOf(held?.tx ?? deps.db, payer);
-  // The check came before the keys were held: where it read them, the key read here decides (the same rule).
   const answers = readsKeys.has(testModel)
     ? !cred || cred.revokedAt !== null
     : testModel({ credentialId: payer.credentialId, harnessKind: "model" });
@@ -420,10 +396,6 @@ export async function answeringTarget(
   return platformKeyAvailable(deps) ? { kind: "native", provider: "anthropic" } : { kind: "none" };
 }
 
-/**
- * Who answers the agent's model: a provider, `any` when the test model does (it runs any model), null when nothing
- * does. Inside a transaction, `held` gives it and the test model's check, read before it opened.
- */
 export async function answeringProvider(
   deps: AppDeps,
   payer: Payer,
@@ -435,30 +407,22 @@ export async function answeringProvider(
   return target.kind === "custom" ? "custom" : target.provider;
 }
 
-/** Whose models the agent can run on its credential. Null when none answers, or the test model does (it runs any). */
 export async function modelProviderOf(deps: AppDeps, payer: Payer): Promise<CredentialProvider | null> {
   const provider = await answeringProvider(deps, payer);
   return provider === "any" ? null : provider;
 }
 
-/**
- * Holds the workspace's keys still: the first statement of a transaction that checks an agent's key and model and
- * then writes the agent (`share`), or that revokes a key (`no key update`). The two modes conflict, so a revocation
- * lands wholly before the checks or wholly after the write: no agent is saved on a key that was just revoked, nor on
- * a model whose provider just lost its last key. Saves don't wait for one another.
- */
+/** First statement of agent-save (`share`) vs key-revoke (`no key update`) tx so they serialize. */
 export async function holdWorkspaceKeys(tx: Db, workspaceId: string, mode: "share" | "no key update") {
   await tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId)).for(mode);
 }
 
-/** The person's memberships that let them set up agents or keys: a plain member doesn't learn which keys exist. */
 const setsUpAgents = (userId: string) =>
   and(
     eq(members.userId, userId),
     inArray(members.role, [...PERMISSIONS.manage_agents, ...PERMISSIONS.manage_credentials]),
   );
 
-/** The model a new agent starts on where the person sets agents up; empty when the workspaces differ. */
 export async function defaultModelOf(db: Db, userId: string): Promise<string> {
   const rows = await db
     .select({
@@ -482,7 +446,6 @@ export async function defaultModelOf(db: Db, userId: string): Promise<string> {
   return [...defaults][0] ?? "";
 }
 
-/** Providers with a live credential in some workspace where the person sets agents up. */
 export async function credentialProvidersOf(db: Db, userId: string): Promise<Set<CredentialProvider>> {
   const rows = await db
     .selectDistinct({ provider: credentials.provider })
@@ -492,10 +455,6 @@ export async function credentialProvidersOf(db: Db, userId: string): Promise<Set
   return new Set(rows.map((r) => r.provider));
 }
 
-/**
- * For the UI: for each agent of the workspace, whether the test model would answer now. Same rule as the
- * lookup above, in two queries for the whole workspace. An agent whose harness runs on a runner does not use the lookup.
- */
 export async function testModelCheck(
   deps: AppDeps,
   workspaceId: string,
@@ -504,7 +463,6 @@ export async function testModelCheck(
   const { config, db } = deps;
   const viaApi = (agent: Pick<AgentRow, "harnessKind">) => agent.harnessKind === "model";
   if (forceFake || (config.model.provider === "fake" && config.model.forced)) return viaApi;
-  // With the platform key, or in production (no fake provider), nobody answers through the test model.
   if (config.model.provider !== "fake") return () => false;
   const [workspace] = await db
     .select({ id: workspaces.primaryCredentialId })

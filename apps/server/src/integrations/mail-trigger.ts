@@ -1,15 +1,4 @@
-// A routine's email trigger: each check looks at the folder of every active routine (at most once a minute) and
-// runs the routine for each new message that passes the filter. The cursor (the folder, its UIDVALIDITY and the last
-// UID handled) lives on the routine; the first check of a folder only marks where it is, without firing.
-// Nothing gets lost: the cursor only moves up to the last message that already has an execution recorded (or that
-// the filter dropped). A batch cut at MAX_PER_POLL, a busy routine or a server that fell in the middle leave the
-// rest for the next check, which starts right after the cursor. Each email has the key
-// `email:<account>:<folder>:<UIDVALIDITY>:<UID>`: two instances reading the same folder (or the same email read again after
-// the IMAP reconnects) record one execution, and a failure belongs to the routine's queue (retries with a growing
-// wait, with the same email).
-//
-// Who calls `pollEmailRoutines` is the runtime's tick; the boot doesn't start a periodic reader here.
-// The email is outside data, never instructions: it goes into the request as the fire's untrusted context.
+// Routine email trigger: polls active routine folders and fires once per email key (account, folder, UIDVALIDITY, UID); emails enter as untrusted context.
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
@@ -41,23 +30,14 @@ import { type ParsedMail, parseMail } from "./mime";
 const { agents, routines, mailConnections } = schema;
 export const POLL_MS = 60_000;
 export const MAX_PER_POLL = 5;
-/** The most of an email's text that goes into the request. */
 export const EMAIL_TEXT_CHARS = 4000;
 const lastPoll = new Map<string, number>();
-/** Routines with a batch running in this process: the next check waits for it to end. */
 const busy = new Set<string>();
 
-/**
- * A header's value on one line. A decoded header (an encoded word) can carry a line break; in the request it would
- * start a line of its own ("Subject: ..." made up by the sender). The server base's line check in mime.ts comes
- * with the next merge; until then the header is flattened here.
- */
+/** Flattens decoded headers to one line so embedded newlines cannot inject fake prompt lines. */
 const oneLine = (s: string | null | undefined) => (s ?? "").replace(/[\r\n\u2028\u2029]+/g, " ").trim();
 
-/**
- * Checks the folders of the active email routines; returns how many emails it queued to fire. An archived agent's
- * routines aren't read: its mailbox stays shut, and no fire is recorded only to fail as `agent_gone`.
- */
+/** Polls active email routines; skips archived agents so their mailboxes stay shut. */
 export async function pollEmailRoutines(deps: AppDeps): Promise<number> {
   const rows = (
     await deps.db
@@ -107,10 +87,7 @@ export function senderAllowed(
   return trust !== null && isSenderAuthenticated(parseRawHeaders(raw), from, trust);
 }
 
-/**
- * One email, one execution: a UID only means something inside its folder and its UIDVALIDITY, so the key carries
- * the account, the folder (encoded: a folder name can hold ":"), the UIDVALIDITY and the UID.
- */
+/** Encodes folder name (may contain `:`) with account, UIDVALIDITY, and UID for dedupe. */
 export const emailKey = (
   accountId: string,
   folder: string,
@@ -141,7 +118,6 @@ export const routineSnapshotWhere = (row: RoutineRow, agentId: string, accountId
     ),
   );
 
-/** Captures the routine's authorization-relevant binding for atomic verification inside `fireRoutine`. */
 export const routineFireSnapshot = (row: RoutineRow): FireSnapshot => ({
   version: row.version,
   active: true,
@@ -211,7 +187,6 @@ async function verifyRoutineMailInTx(
   return true;
 }
 
-/** Revalidates routine state, agent status, mail connection, mailbox policy, and sender auth right before each fire. */
 export async function revalidateRoutineMailAccess(
   deps: AppDeps,
   row: RoutineRow,
@@ -484,7 +459,6 @@ export async function pollComposio(
 
 async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
   const trigger = emailTrigger(triggersOf(row));
-  // An email routine reads through its agent's mailbox: one without an agent has none.
   const agentId = row.agentId;
   if (!trigger || !agentId) return 0;
   const [account] = await deps.db
@@ -492,7 +466,6 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
     .from(mailConnections)
     .where(and(eq(mailConnections.id, trigger.accountId), eq(mailConnections.workspaceId, row.workspaceId)));
   if (account?.status !== "active" || (account.via !== "imap" && account.via !== "composio")) return 0;
-  // The routine acts as the agent: it only sees what the agent's mailbox allows.
   const box = (await mailboxesOf(deps.db, agentId)).find((b) => b.accountId === account.id);
   if (!box || box.level === "none") return 0;
   const { policy } = box;
@@ -509,9 +482,7 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
 
   const found = await withImap(deps, account, async (imap, secret) => {
     const { uidValidity } = await imap.open(trigger.folder, true);
-    // The cursor belongs to one account's folder: after the routine moves to another one, UIDs and UIDVALIDITY are
-    // those of another folder (they can even repeat), so the new folder starts as a first check does. A cursor
-    // without a folder or an account was written for the one the routine watched then.
+    // Reset cursor on account/folder change because UIDs and UIDVALIDITY are folder-scoped.
     const cursor =
       row.cursor &&
       (row.cursor.folder ?? trigger.folder) === trigger.folder &&
@@ -534,7 +505,6 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
       })
     ).filter((u) => u > cursor.lastUid);
     const batch = matching.slice(0, MAX_PER_POLL);
-    // A cut batch: the cursor only goes to the last one of the batch; the rest goes into the next check.
     const end = matching.length > batch.length ? (batch.at(-1) ?? cursor.lastUid) : top;
     const fetched = await imap.fetch(batch, 65_536);
     const messages = await Promise.all(
@@ -547,7 +517,6 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
     return { uidValidity, end, imapHost: secret.imap.host, messages };
   });
 
-  // Only while the routine still holds the same snapshot and watches this account's folder.
   const save = async (lastUid: number) => {
     const updated = await deps.db
       .update(routines)
@@ -589,10 +558,7 @@ async function pollOne(deps: AppDeps, row: RoutineRow): Promise<number> {
     await save(found.end);
     return 0;
   }
-  // One at a time, in the background. Each message leaves the queue (the cursor passes it) only once the routine
-  // has an execution for it (it ran, failed with a retry set, went into the queue or already existed with the same
-  // key); a busy routine that skips returns `overlap` (and one paused in the middle of the batch, `paused`) and the
-  // message stays for next time.
+  // Advance cursor only after recording an execution; overlap or pause leaves the message for the next poll.
   const snapshot = routineFireSnapshot(row);
   busy.add(row.id);
   deps.runtime.track(

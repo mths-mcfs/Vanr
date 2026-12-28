@@ -1,5 +1,3 @@
-// The agent lab: test cases and the before/after evaluation, "describe it and I build it", memory consolidation
-// and the skill draft from a run.
 import { can } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -34,7 +32,6 @@ const caseInput = z
 const description = z.object({ description: z.string().trim().min(1).max(DESCRIPTION_MAX) }).strict();
 
 export function registerAgentLab(app: Hono<AppEnv>) {
-  /** The agent, if the person edits it (whoever manages agents or its owner). */
   const editable = async (c: Context<AppEnv>) => {
     const me = requireMember(c);
     const agent = await agentInWorkspace(c.get("deps").db, me.workspaceId, param(c, "agentId"));
@@ -42,8 +39,6 @@ export function registerAgentLab(app: Hono<AppEnv>) {
     requireActiveAgent(agent);
     return { me, agent };
   };
-
-  // ---- test cases ----
 
   app.get(`${WORKSPACE}/agents/:agentId/test-cases`, async (c) => {
     const { agent } = await editable(c);
@@ -120,8 +115,6 @@ export function registerAgentLab(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // ---- the before/after run ----
-
   app.post(`${WORKSPACE}/agents/:agentId/evals`, async (c) => {
     const { me, agent } = await editable(c);
     const deps = c.get("deps");
@@ -151,7 +144,6 @@ export function registerAgentLab(app: Hono<AppEnv>) {
       after = p.after;
       proposalId = p.id;
     } else {
-      // The editor's text: only whoever may change instructions (the owner without the role only sees).
       if (!can(me.role, "manage_agents")) throw forbidden();
       after = input.instructions;
     }
@@ -188,8 +180,6 @@ export function registerAgentLab(app: Hono<AppEnv>) {
     return c.json(toEval(row, seesSpend(me)));
   });
 
-  // ---- "describe it and I build it" ----
-
   app.post(`${WORKSPACE}/agent-drafts`, async (c) => {
     const me = requirePermission(c, "manage_agents");
     const input = await readJson(c, description);
@@ -197,15 +187,12 @@ export function registerAgentLab(app: Hono<AppEnv>) {
   });
 
   app.post(`${WORKSPACE}/agents/:agentId/builder`, async (c) => {
-    // Only whoever changes instructions: the owner without the role would accept their own proposal.
     const me = requirePermission(c, "manage_agents");
     const agent = await agentInWorkspace(c.get("deps").db, me.workspaceId, param(c, "agentId"));
     requireActiveAgent(agent);
     const input = await readJson(c, description);
     return c.json(await proposeFromDescription(c.get("deps"), me, agent, input.description));
   });
-
-  // ---- memory consolidation ----
 
   app.get(`${WORKSPACE}/agents/:agentId/memory-consolidations`, async (c) => {
     const { agent } = await editable(c);
@@ -234,10 +221,7 @@ export function registerAgentLab(app: Hono<AppEnv>) {
     );
   });
 
-  // ---- a skill from a run ----
-
   app.post(`${WORKSPACE}/runs/:runId/skill-draft`, async (c) => {
-    // A draft is for saving: whoever doesn't create skills doesn't ask for one.
     const me = requirePermission(c, "manage_agents");
     return c.json(await draftSkillFromRun(c.get("deps"), me, param(c, "runId")));
   });

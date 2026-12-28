@@ -1,5 +1,3 @@
-// S3 storage with signed requests over the integration network guard.
-// Works with AWS, R2, MinIO and the like (custom endpoint, optional path style).
 import { createHash, createHmac } from "node:crypto";
 import type { BlobStore } from "@vanr/engine/blobs";
 import { PRODUCT } from "@vanr/product";
@@ -10,7 +8,6 @@ export interface S3Settings {
   endpoint: string;
   region: string;
   bucket: string;
-  /** Prefix inside the bucket ("" = root). Never ends with a slash. */
   prefix: string;
   pathAddressing: boolean;
   accessKeyId: string;
@@ -254,7 +251,6 @@ export function s3Blobs(cfg: S3Settings, policy: NetPolicy, fetchFn = fetch): Bl
   };
 }
 
-/** Writes, reads, lists and deletes a probe object; stops at the first step that fails. */
 export async function testS3(
   probeId: string,
   store: BlobStore,
@@ -268,7 +264,6 @@ export async function testS3(
       steps.push({ step, ok: true });
       return true;
     } catch (err) {
-      // A wrapped error keeps what the bucket answered in `reason`: that is what the person needs to see.
       const shown =
         typeof err === "object" && err !== null && "reason" in err && err.reason instanceof Error
           ? err.reason

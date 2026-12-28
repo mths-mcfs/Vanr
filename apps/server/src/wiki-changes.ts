@@ -1,7 +1,3 @@
-// The wiki's index (index.md) and change log (log.md): an agent opens the wiki through the index (what
-// exists, by folder, with one line of each page) and through the log (what changed, in order). Both come
-// out of the database when read, for the reader: a page they don't read shows in neither. That is why they
-// aren't stored pages: an `index` page of the workspace would show everyone the restricted pages' titles.
 import type { ActorRef, WikiChange, WikiIndex } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -13,7 +9,6 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Conn = Db | Tx;
 type Action = (typeof wikiChangeLog.$inferInsert)["action"];
 
-/** One line of the log, written in the transaction of the change it records. */
 export async function logChange(
   db: Conn,
   e: {
@@ -40,10 +35,6 @@ export async function logChange(
 
 export const CHANGES_PAGE = 50;
 
-/**
- * The log lines the reader sees, newest first. A page deleted for good leaves the log (its rows lose the
- * page, and who read it can no longer be known); one in the trash shows without a link.
- */
 export async function readChanges(
   db: Db,
   viewer: WikiViewer,
@@ -76,10 +67,6 @@ export async function readChanges(
 
 const SUMMARY = 140;
 
-/**
- * A page's summary line: the first paragraph that isn't a heading, without markup, up to 140 characters
- * (with only headings, the first of them).
- */
 export function summaryLine(body: string): string {
   const paragraphs = body.replace(/^---\n[\s\S]*?\n---\n/, "").split(/\n\s*\n/);
   const prose = paragraphs.filter((p) => !/^\s*#{1,6}\s/.test(p));
@@ -100,7 +87,6 @@ export function summaryLine(body: string): string {
   return text.length > SUMMARY ? `${text.slice(0, SUMMARY - 1)}…` : text;
 }
 
-/** index.md: the pages the reader reads, by folder, each with its link and a summary line. */
 export async function readIndex(db: Db, viewer: WikiViewer): Promise<WikiIndex> {
   const pages = await db
     .select({

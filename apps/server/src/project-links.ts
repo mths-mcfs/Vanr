@@ -1,8 +1,4 @@
-// ACL-safe links on tasks: Wiki pages, Bases, Base rows and http(s) URLs.
-//
-// Reads run inside a REPEATABLE READ snapshot and resolve every target kind in batch against the active
-// reader's live ACL (zero N+1), omitting deleted or inaccessible targets completely so restricted titles,
-// slugs or existence never leak. Writes obey the canonical `projects (asc id FOR SHARE) -> issues` lock order.
+// ACL-safe task links: reads run in REPEATABLE READ and omit unreadable targets; writes lock projects (asc id FOR SHARE) -> issues.
 import type { IssueLink, IssueLinkInput, IssueLinkMeta } from "@vanr/contract";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -34,7 +30,6 @@ function cleanLabel(label: string | null | undefined): string | null {
   return trimmed ? trimmed : null;
 }
 
-/** Parses and validates an http/https URL; rejects javascript:, data:, file:, etc. */
 export function parseHttpUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > MAX_URL_LENGTH) return null;
@@ -126,7 +121,6 @@ async function resolveLinksForViewer(db: Db, me: WorkspaceMember, rows: LinkRow[
       : [],
   );
 
-  // For rows accessed through a linked view in another readable database, confirm `(databaseId, tableId)`.
   const crossDbIds: string[] = [];
   const crossTableIds: string[] = [];
   for (const link of rowLinks) {
@@ -231,7 +225,6 @@ async function resolveLinksForViewer(db: Db, me: WorkspaceMember, rows: LinkRow[
   return out;
 }
 
-/** Lists ACL-safe links on a task, omitting any deleted or inaccessible target completely. */
 export async function listIssueLinks(db: Db, me: WorkspaceMember, issueId: string): Promise<IssueLink[]> {
   return snapshot(db, async (tx) => {
     const txDb = tx as unknown as Db;
@@ -286,11 +279,7 @@ async function withLockedIssueEdit<T>(
   throw conflict("version.stale", "This issue changed concurrently; try again");
 }
 
-/**
- * Removes links on `issueId` whose targets were permanently hard-deleted from the database so dead rows
- * never exhaust `MAX_ISSUE_LINKS`. Preserves targets that are merely hidden from the caller (private ACL)
- * or recoverable in the trash (`deleted_at IS NOT NULL`).
- */
+/** Prunes links to hard-deleted targets only; preserves hidden private and trashed rows. */
 async function pruneDeadLinks(tx: Tx, ws: string, issueId: string, rows: LinkRow[]): Promise<LinkRow[]> {
   if (rows.length === 0) return rows;
 
@@ -308,7 +297,6 @@ async function pruneDeadLinks(tx: Tx, ws: string, issueId: string, rows: LinkRow
   const rowIds = [...new Set(rowLinks.map((r) => r.targetId as string))];
   const rowDbIds = [...new Set(rowLinks.map((r) => r.targetMeta?.databaseId as string))];
 
-  // No ACL or `deleted_at IS NULL` filters: preserve private and trashed (recoverable) targets.
   const livePages = new Set(
     wikiIds.length > 0
       ? (
@@ -411,7 +399,6 @@ async function pruneDeadLinks(tx: Tx, ws: string, issueId: string, rows: LinkRow
   return rows.filter((r) => !orphanSet.has(r.id));
 }
 
-/** Creates an ACL-verified link on a task (deduplicating identical targets under the issue lock). */
 export async function createIssueLink(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -608,7 +595,6 @@ export async function createIssueLink(
   return result;
 }
 
-/** Deletes a link belonging to the given task and workspace (404 otherwise). */
 export async function deleteIssueLink(
   deps: AppDeps,
   me: WorkspaceMember,

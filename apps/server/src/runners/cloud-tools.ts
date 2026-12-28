@@ -1,7 +1,3 @@
-// The agent's tools on its cloud machine: commands and files with the same names and results as on a paired
-// runner (the browser, secrets and jobs stay with paired runners), and, when the workspace turns it on, screen
-// control through the API's computer toolset. Each call is planned for the cloud and runs only if the agent is
-// still on the cloud: an approval for the cloud never reaches a runner lent in the meantime.
 import { judgeScreen } from "@vanr/engine/command-policy";
 import { schema } from "@vanr/engine/db";
 import { COMPUTER_ACTIONS, COMPUTER_TOOL, COMPUTER_TOOLSET, SCREEN } from "@vanr/engine/models/computer";
@@ -47,9 +43,6 @@ import { cloudComputer, emitEnvironment, personMayUseRunner } from "./runners";
 
 const { agents, agentEnvironments, messages, sandboxPolicies } = schema;
 
-/**
- * Whether this person may use the agent's cloud computer: `canUseRunner`, the computer being its owner's.
- */
 async function mayUseCloud(ctx: ToolContext, userId: string): Promise<boolean> {
   const [agent] = await ctx.deps.db
     .select({ ownerUserId: agents.ownerUserId })
@@ -60,16 +53,11 @@ async function mayUseCloud(ctx: ToolContext, userId: string): Promise<boolean> {
   );
 }
 
-/**
- * Whether the person the run answers may use the cloud computer; null when no person asked (an assignment). A
- * routine's run answers the person it posts as.
- */
 async function requesterMayUseCloud(ctx: ToolContext): Promise<boolean | null> {
   const personId = ctx.personId ?? ctx.trigger?.authorId ?? null;
   return personId ? mayUseCloud(ctx, personId) : null;
 }
 
-/** The run answers a person's own message: not a routine's post nor an assignment's turn, which post as one. */
 async function personAsked(ctx: ToolContext): Promise<boolean> {
   if (!ctx.personId || !ctx.trigger) return false;
   const [m] = await ctx.deps.db
@@ -88,13 +76,8 @@ async function mayLiftStop(ctx: ToolContext): Promise<boolean> {
   return (await personAsked(ctx)) && (await mayUseCloud(ctx, ctx.personId as string));
 }
 
-/** On the cloud the isolation is the machine itself: for the approval, a sandbox that is on. */
 const CLOUD_SANDBOXED = true;
 
-/**
- * The agent works on the cloud now: no runner lent, the cloud chosen for it, a provider on this installation and
- * the workspace's cloud environment on. A run that started on a runner doesn't move to the cloud mid-run.
- */
 async function onCloud(ctx: ToolContext, opts: { allowStopped?: boolean } = {}): Promise<void> {
   const { db } = ctx.deps;
   const [a] = await db
@@ -117,8 +100,7 @@ async function onCloud(ctx: ToolContext, opts: { allowStopped?: boolean } = {}):
     .where(eq(sandboxPolicies.workspaceId, ctx.workspaceId));
   if (!s?.enabled)
     throw new ToolInputError("Cloud environments are turned off in this workspace. Tell the person.");
-  // Choosing the cloud for the agent doesn't lend it to everyone who talks to the agent (card A15): the rule of
-  // a paired runner.
+  // Cloud access follows the paired-runner rule: only users permitted to use it may invoke it.
   if ((await requesterMayUseCloud(ctx)) === false)
     throw new ToolInputError(
       "The person who asked may not use your cloud computer, so you can't use it for them: answer without it. Your owner or an admin has to ask.",
@@ -140,7 +122,6 @@ interface CloudTool<I> {
   run(ctx: ToolContext, input: I): Promise<ToolResult | string>;
 }
 
-/** The plan checks the cloud and pins it in the payload; the run checks it again and refuses a call planned elsewhere. */
 function onTheCloud<I>(def: CloudTool<I>): ToolDef<I> {
   const { allowStopped, plan, run, ...rest } = def;
   return {
@@ -189,7 +170,6 @@ const executeCode = defineStored(
       cwd: z.string().max(1024).optional(),
       timeoutSeconds: z.number().int().min(1).max(3600).optional(),
     }),
-    // The cloud machine is the agent's own in any channel: its own rules, as its network and screen.
     plan: (ctx, input) => commandPlan(ctx, input, CLOUD_SANDBOXED, null),
     async run(ctx, input) {
       await gated(ctx, "execute_code", input.command);
@@ -358,8 +338,7 @@ const setEnvironment = (status: "running" | "stopped") =>
         await ctx.deps.db.transaction(async (tx) => {
           if (status === "running") {
             await lockActiveAgent(tx, ctx.agent.id);
-            // Read on the locked row, in the transaction that writes the start: a person's stop at the same moment
-            // either lands first and is seen here, or waits for this start and stops it after.
+            // Locked row orders concurrent start against a person's stop.
             const [state] = await tx
               .select({ stoppedBy: agentEnvironments.stoppedBy })
               .from(agentEnvironments)
@@ -370,7 +349,6 @@ const setEnvironment = (status: "running" | "stopped") =>
                 "A person stopped your environment: only your owner or an admin can start it again. Tell the person.",
               );
           }
-          // The agent's own stop holds nobody back; starting lifts a person's stop.
           await tx
             .insert(agentEnvironments)
             .values({
@@ -388,8 +366,7 @@ const setEnvironment = (status: "running" | "stopped") =>
               },
             });
         });
-        // Stopped first, so an op waiting to start refuses; then the machine pauses (its files stay) and stops
-        // counting minutes.
+        // Stop before pausing so queued ops refuse immediately.
         const closed = status === "running" || (await closeCloud(ctx.deps, ctx.agent.id, "pause"));
         await emitEnvironment(ctx.deps, ctx.workspaceId, ctx.agent.id);
         if (!closed)
@@ -411,13 +388,6 @@ const CLOUD_TOOLS: readonly ToolDef<unknown>[] = [
   setEnvironment("stopped"),
 ];
 
-// ---- the cloud machine's screen ----
-//
-// Screen control through the API's computer toolset, only on the cloud machine (isolated, without secrets, with
-// the workspace's network). The model calls each action by name (`left_click`, `type`...); the runtime folds them
-// into one tool, `computer`, with the action in the input. Looking (a shot, the mouse's position, waiting) asks
-// no one; changing the screen follows the agent's command approval.
-
 const point = z.tuple([z.number().int(), z.number().int()]);
 
 const screenInput = z.object({
@@ -432,7 +402,6 @@ const screenInput = z.object({
   region: z.tuple([z.number().int(), z.number().int(), z.number().int(), z.number().int()]).optional(),
 });
 
-/** The action in a few words, for the approval card and the run steps. */
 function screenSummary(a: ScreenAction): string {
   const at = a.coordinate ? ` at (${a.coordinate[0]}, ${a.coordinate[1]})` : "";
   switch (a.action) {
@@ -463,7 +432,6 @@ const screenTool = define(
       const problem = screenProblem(input);
       if (problem) throw new ToolInputError(problem);
       const preview = { title: "Use the screen of your cloud environment", body: screenSummary(input) };
-      // The shot brings what is on the screen (a web page, an open email): it raises A for the next calls.
       const reads = [{ flag: "A" as const, source: "cloud environment screen" }];
       if (LOOK_ACTIONS.includes(input.action))
         return { effect: "K0", destination: { kind: "none" }, reads, preview };
@@ -478,10 +446,8 @@ const screenTool = define(
       const { ask, ...fields } = planFields(verdict);
       return {
         ...fields,
-        // Clicking and typing reach the machine's network (a form, a send button): it acts outside.
         destination: { kind: "external", allowed: true, target: "environment" },
         reads,
-        // "Always allow" covers this agent's screen control as a whole (a click can't be pinned).
         rule: { key: "computer:screen", label: "Control the screen of the cloud environment" },
         preview,
         card: {
@@ -496,13 +462,11 @@ const screenTool = define(
       };
     },
     async run(ctx, input) {
-      // In an assignment, its autonomy decides whether changing the screen goes on its own or waits for a person.
       if (!LOOK_ACTIONS.includes(input.action)) {
         await gated(ctx, "computer", screenSummary(input));
         await onCloud(ctx);
       }
-      // Read again at the moment it runs, after any approval: an action approved after the workspace turned the
-      // screen off doesn't run.
+      // Recheck screen setting after approval before executing.
       const [policy] = await ctx.deps.db
         .select({ cloudScreen: sandboxPolicies.cloudScreen })
         .from(sandboxPolicies)
@@ -524,10 +488,6 @@ const screenTool = define(
   }),
 );
 
-/**
- * The cloud tools for this agent: only without a runner lent, with the cloud chosen for it and a provider on this
- * installation; the screen only when the provider has one and the workspace turned it on.
- */
 export async function cloudToolsFor(ctx: { deps: AppDeps; agent: AgentRow }): Promise<ToolDef<unknown>[]> {
   if (ctx.agent.environmentId || !ctx.deps.cloud) return [];
   const [state] = await ctx.deps.db

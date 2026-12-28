@@ -1,6 +1,3 @@
-// Typed fields of the issues and saved views. A field: any member creates and edits it; removing it (its
-// value leaves every issue) is for an admin. A view: its author edits and removes it; a shared one shows to the
-// workspace and an admin may also take it down.
 import type { IssueFieldInput, IssueFieldPatch, IssueViewInput, IssueViewPatch } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -46,7 +43,6 @@ const optionsSchema = z
   )
   .max(MAX_OPTIONS);
 
-/** A new option gets an id; one that came with an id keeps it (the issues' values point at it). */
 const withIds = (list: z.infer<typeof optionsSchema>) =>
   list.map((o) => ({ id: o.id ?? newId("opt"), label: o.label }));
 
@@ -89,7 +85,6 @@ export function registerIssueFields(app: Hono<AppEnv>) {
     return fieldsReply(c, me.workspaceId);
   });
 
-  // The name, the options and the order; the kind doesn't change (the stored values would be of another kind).
   app.patch(`${WORKSPACE}/issue-fields/:fieldId`, async (c) => {
     const me = requireMember(c);
     const { db } = c.get("deps");
@@ -131,8 +126,7 @@ export function registerIssueFields(app: Hono<AppEnv>) {
             return id ? { id, label: o.label } : o;
           }),
         );
-        // A removed option retires: the issues that had it keep their value, including those of channels the
-        // editor doesn't read. Sent again, it comes back.
+        // Removed options retire so existing issue values stay intact (including on unreadable channels).
         const ids = new Set(listed.map((o) => o.id));
         const retired = options
           .filter((o) => !ids.has(o.id))
@@ -183,8 +177,6 @@ export function registerIssueFields(app: Hono<AppEnv>) {
     });
     return fieldsReply(c, me.workspaceId);
   });
-
-  // ---- saved views ----
 
   app.get(`${WORKSPACE}/issue-views`, async (c) => {
     const me = requireMember(c);
@@ -295,7 +287,6 @@ export function registerIssueFields(app: Hono<AppEnv>) {
         .from(issueViews)
         .where(and(eq(issueViews.id, viewId), eq(issueViews.workspaceId, me.workspaceId)))
         .for("no key update");
-      // Someone else's personal view doesn't exist for whoever asks.
       if (!row || (!row.shared && row.createdBy !== me.userId)) throw notFound("View not found");
 
       let currentProj: ProjectAccess | null = null;

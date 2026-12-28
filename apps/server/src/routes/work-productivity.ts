@@ -1,4 +1,3 @@
-// Human productivity endpoints over HTTP: My Work, atomic bulk task actions, and project/task templates.
 import {
   type BulkUpdateIssuesInput,
   PROJECT_TONES,

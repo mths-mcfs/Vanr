@@ -1,6 +1,3 @@
-// A person's notification preferences in the workspace: push, email, per kind and channel, quiet hours and tab rules.
-// Stored as JSON and validated here, at the boundary; what comes from the database goes through the same parse (an
-// old or corrupted row falls back to the default instead of breaking notify).
 import type { NotificationKind, NotificationSettings } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { DEFAULT_SETTINGS, MAX_RULES } from "@vanr/engine/notify-rules";
@@ -119,7 +116,6 @@ export async function saveSettings(
   });
 }
 
-/** The person's timezone in the workspace (the one on the member profile) or the workspace's. */
 export async function timezoneFor(db: Db, workspaceId: string, userId: string): Promise<string> {
   const [row] = await db
     .select({ mine: members.timezone, workspace: workspaces.timezone })
