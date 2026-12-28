@@ -406,6 +406,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(
                   {
                     ...server.deps,
                     hub,
+                    // Bypass the initial search-index transaction so the barrier intercepts the later post transaction's message read.
                     db: afterFirstTransaction(server.deps.db, instrumented(server.deps.db, hooks)),
                   },
                   { ...row, effectsPending: true },

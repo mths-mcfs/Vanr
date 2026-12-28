@@ -201,6 +201,7 @@ export function outcome(label: string, got: unknown, want: unknown) {
     );
 }
 
+// Runs `after` once the run-insert transaction commits; holding inside it would block PGlite's single-transaction queue and stall the releasing request.
 export function afterRunRow(db: Db, after: () => Promise<void>): Db {
   return new Proxy(db, {
     get(target, prop) {

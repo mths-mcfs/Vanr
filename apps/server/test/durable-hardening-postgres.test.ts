@@ -1201,7 +1201,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           .where(eq(schema.channels.id, general));
         if (!chanRow) throw new Error("missing channel");
 
-        // Hold failure-notice runs lock so DELETE blocks (pg_blocking_pids) without 40P01.
         const [starter] = await s1.deps.db
           .insert(messages)
           .values({
@@ -1256,6 +1255,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
                                         (o as PromiseLike<unknown>)
                                           .then(async (rows) => {
                                             if (armedBarrier) {
+                                              // Hold the failure-notice runs lock after the runs select so DELETE blocks (pg_blocking_pids) without 40P01.
                                               armedBarrier = false;
                                               const pidRows = (await (
                                                 t.execute as (q: unknown) => Promise<{ pid: number }[]>

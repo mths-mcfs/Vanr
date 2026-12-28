@@ -1,4 +1,4 @@
-// VANR_TEST_BASES_LINKS drops each propagation lock; CI expects one failure per mode.
+// VANR_TEST_BASES_LINKS swaps propagation locks ("late" skips source lock, "wait" makes row lock block); CI expects one failure per mode.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { BasePropDef } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

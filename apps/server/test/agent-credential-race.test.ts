@@ -65,6 +65,7 @@ function savedFirst(work: () => Promise<unknown>) {
     return (await open.call(
       db,
       async (tx) => {
+        // Start without awaiting: PGlite serializes work behind this open transaction so it lands right after commit.
         landed = work();
         return body(tx);
       },

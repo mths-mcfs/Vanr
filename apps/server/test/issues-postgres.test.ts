@@ -1222,6 +1222,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
       });
       const [idLow3a, idHigh3a] = [t3a.id, t3b.id].sort();
       if (!idLow3a || !idHigh3a) throw new Error("missing issue ids");
+      // Reverse board positions relative to issue ID order so ID-ordered locking differs from board-ordered locking.
       await db.update(schema.issues).set({ boardPosition: 200 }).where(eq(schema.issues.id, idLow3a));
       await db.update(schema.issues).set({ boardPosition: 100 }).where(eq(schema.issues.id, idHigh3a));
 
@@ -1377,6 +1378,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
       const [idLow, idHigh] = [g1.id, g2.id].sort();
       if (!idLow || !idHigh) throw new Error("missing global issue ids");
 
+      // Reverse board positions relative to issue ID order so ID-ordered locking differs from board-ordered locking.
       await db.update(schema.issues).set({ boardPosition: 200 }).where(eq(schema.issues.id, idLow));
       await db.update(schema.issues).set({ boardPosition: 100 }).where(eq(schema.issues.id, idHigh));
 

@@ -1115,6 +1115,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
         await held1`commit`;
         held1.release();
         held1 = null;
+        // Row 2 holds chunk 1 open until read-all queues on the locked row in chunk 2.
         await waitBlockedBy(lMid.pid, '%update "notifications"%');
 
         const readAllPromise = ana.browser.json(
