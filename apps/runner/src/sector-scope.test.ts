@@ -45,9 +45,6 @@ import { StagingWorkspace } from "./staging";
 import { realSandbox } from "./testing/sandbox";
 import { openValidator } from "./validate-run";
 
-// A sector request (`scope` on the frame, set by the server) runs in a partition of its own: its folders, folder
-// grants, browser, CLI state, secrets, jobs and stagings are not the agent's outside the sector nor another
-// sector's; it opens only the secrets the sector allows, and every command of it runs sandboxed.
 const dir = mkdtempSync(join(tmpdir(), "i253b11-runner-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -113,13 +110,11 @@ test("work folders, CLI state and browser profiles are one per sector, apart fro
     [b, own],
   ] as const)
     expect(x.startsWith(`${y}/`) || y.startsWith(`${x}/`)).toBe(false);
-  // The agent's own folder is not one a sector request can reach, by an absolute path or by climbing out.
   writeFileSync(join(own, "notes.txt"), "outside the sector");
   writeFileSync(join(b, "notes.txt"), "sector b");
   expect(() => access.resolve(inSector("sec_a"), join(own, "notes.txt"))).toThrow(RunnerError);
   expect(() => access.resolve(inSector("sec_a"), join(b, "notes.txt"))).toThrow(RunnerError);
   expect(() => access.resolve(inSector("sec_a"), "../../../lia-12345678/notes.txt")).toThrow(RunnerError);
-  // CLI state and the browser profile (both keyed by `agentDir`) part the same way.
   const policy = defaultPolicyContext(fresh("home"));
   const cli = [agent, inSector("sec_a"), inSector("sec_b")].map((p) => agentCliStateDir(policy, p, "codex"));
   expect(new Set(cli).size).toBe(3);
@@ -134,9 +129,7 @@ test("a sector uses only the folders the server granted it among the person's gr
     { path: others as string, agents: ["agt_other0000000"] },
   ]);
   expect(access.foldersFor(agent)).toEqual([shared, mine] as string[]);
-  // The server narrows: a sector granted only `shared` does not get `mine`.
   expect(access.foldersFor(inSector("sec_a", { folders: [shared as string] }))).toEqual([shared as string]);
-  // The server never widens: a grant the person did not give the agent counts for nothing.
   expect(access.foldersFor(inSector("sec_a", { folders: [others as string] }))).toEqual([]);
   expect(access.foldersFor(inSector("sec_a"))).toEqual([]);
   writeFileSync(join(mine as string, "f.txt"), "x");
@@ -157,10 +150,8 @@ test("each sector has its own vault: an entry opens only in the vault it was sea
     ["API", "DB"],
     [],
   ]);
-  // The masks still cover every vault of the agent, whatever the request's scope.
   const masked = (await store.masks(agent)).map(([v]) => v);
   expect(masked).toEqual(expect.arrayContaining(["legacy-value", "api-value", "db-value"]));
-  // A vault copied into another sector, or the agent's own copied into a sector, does not open there.
   const vault = (p: Principal) => join(home, "secrets", agentDir(p));
   mkdirSync(vault(inSector("sec_b")), { recursive: true });
   cpSync(join(vault(inSector("sec_a")), "store.json"), join(vault(inSector("sec_b")), "store.json"));
@@ -168,7 +159,6 @@ test("each sector has its own vault: an entry opens only in the vault it was sea
   cpSync(join(vault(agent), "store.json"), join(vault(inSector("sec_c")), "store.json"));
   expect(await codeOf(store.values(inSector("sec_b", { secretAllowlist: ["API"] })))).not.toBe("went");
   expect(await codeOf(store.values(inSector("sec_c", { secretAllowlist: ["LEGACY"] })))).not.toBe("went");
-  // A secret sealed for another workspace is not stored in the sector.
   expect(await codeOf(add(inSector("sec_a"), "X", "x", "workspace_2"))).toBe("not_allowed");
 });
 
@@ -179,14 +169,12 @@ test("a sector request opens only the secrets its allowlist names: none when it 
   const opened = async (p: Principal) => (await store.values(p)).map((v) => v.name);
   expect(await opened(inSector("sec_a"))).toEqual([]);
   expect(await opened(inSector("sec_a", { secretAllowlist: ["API"] }))).toEqual(["API"]);
-  // What a command gets is the same list (exec, code.mode and job.start materialize through it).
   const root = accessWith().agentRoot(inSector("sec_a"));
   const none = await store.materialize(inSector("sec_a"), root);
   const some = await store.materialize(inSector("sec_a", { secretAllowlist: ["DB"] }), root);
   expect([Object.keys(none.env), Object.keys(some.env)]).toEqual([[], ["DB"]]);
   none.release();
   some.release();
-  // The browser types a secret through the same list: a secret outside it is not found.
   const browser = Object.create(CdpBrowser.prototype) as Record<string, unknown>;
   Object.assign(browser, { opts: { secrets: store } });
   const typeSecret = Reflect.get(browser, "typeSecret") as (...a: unknown[]) => Promise<unknown>;
@@ -194,7 +182,6 @@ test("a sector request opens only the secrets its allowlist names: none when it 
   expect(await codeOf(typeSecret.call(browser, session, "API", null, "#f"))).toBe("not_found");
 });
 
-/** Reports `on` and runs the command as given (the test only needs the secrets the command gets). */
 const fakeOn = (): CommandSandbox => ({
   status: () => ({ state: "on", engine: "bubblewrap", reason: null }),
   wrap: async (input) => ({ command: input.command, blocked: () => [], release: () => {} }),
@@ -218,10 +205,8 @@ test("every sector command runs sandboxed, even where the person turned the sand
   expect(await codeOf(execOp(opContext(inSector("sec_a"), sandboxOff()), { command: "true" }))).toBe(
     "sandbox_not_ready",
   );
-  // Outside a sector the person's choice holds: the command runs.
   const own = await execOp(opContext(agent, sandboxOff()), { command: "echo ok" });
   expect(own.stdout).toBe("ok\n");
-  // In a sector with the sandbox on, the command runs with only the allowed secrets.
   const { store, add } = await storeAt(fresh("home"));
   await add(inSector("sec_a"), "API", "api-value");
   await add(inSector("sec_a"), "DB", "db-value");
@@ -276,8 +261,6 @@ test("a sector job runs sandboxed, and a job is found only from the scope it sta
   expect(await codeOfSync(() => j.status("job_sector_a", scope("sec_b")))).toBe("not_found");
   expect(await codeOfSync(() => j.status("job_sector_a"))).toBe("not_found");
   expect(await codeOfSync(() => j.status("job_own_0001", scope("sec_a")))).toBe("not_found");
-  // Cancel: another sector's request does not reach the job; the server's own stop (no scope) does, so a paused
-  // sector's running job can still be stopped.
   const killed: string[] = [];
   Reflect.get(j, "running").set("job_sector_a", { kill: () => killed.push("job_sector_a") });
   expect(j.cancel("job_sector_a", scope("sec_b"))).toEqual({ canceled: false });
@@ -298,7 +281,6 @@ test("a sector removes only its own secret; the server's delete (no scope) remov
   expect(store.removeEverywhere(agent, "TOKEN")).toEqual({ removed: false });
 });
 
-/** A browser with one open session and the given launches in progress, without Chrome. */
 function fakeBrowser(open: Principal | null, launching: Principal | null = null) {
   const browser = Object.create(CdpBrowser.prototype) as Record<string, unknown>;
   const applied: unknown[] = [];
@@ -343,8 +325,6 @@ test("the agent's browser answers only the scope that opened it, a person's live
   expect(await handle("browser.policy", inSector("sec_b"), { policy: {} })).toBe("not_allowed");
   expect(await handle("live_view.stop", inSector("sec_b"), {})).toBe("not_allowed");
   expect(await handle("browser.close", inSector("sec_b"), { driver: "agent" })).toBe("not_allowed");
-  // Without a scope, nothing reaches the sector's browser: the agent's own site rules don't replace the sector's,
-  // a person closing the agent's own browser doesn't close it, and a live view neither watches, drives nor stops it.
   const free = { driver: "person", level: "free", privateRanges: ["10.0.0.0/8"] };
   expect(await handle("browser.policy", agent, { policy: free })).toBe("not_allowed");
   expect(await handle("browser.close", agent, {})).toBe("not_allowed");
@@ -354,10 +334,8 @@ test("the agent's browser answers only the scope that opened it, a person's live
   );
   expect(await handle("live_view.stop", agent, {})).toBe("not_allowed");
   expect(applied).toEqual([]);
-  // The sector's own rules still reach it.
   expect(await handle("browser.policy", inSector("sec_a"), { policy: { driver: "person" } })).toBe("went");
   expect(applied).toEqual([{ driver: "person" }]);
-  // A browser still launching counts with the scope that launches it.
   const launching = fakeBrowser(null, inSector("sec_a"));
   expect(await launching.handle("browser.close", inSector("sec_b"), { driver: "agent" })).toBe("not_allowed");
   expect(await launching.handle("browser.inspect", agent, { action: "click" })).toBe("not_allowed");
@@ -434,12 +412,9 @@ test("an idempotency key returns the first success, on disk, and refuses other a
   const args = { stagingId: "staging-aaaaaa" };
   expect(await ledger.once(at, args, live(), run)).toEqual({ n: 1 });
   expect(await ledger.once(at, args, live(), run)).toEqual({ n: 1 });
-  // A runner that restarted reads the answer from disk.
   expect(await new OpLedger(home).once(at, args, live(), run)).toEqual({ n: 1 });
   expect(await codeOf(ledger.once(at, { stagingId: "staging-bbbbbb" }, live(), run))).toBe("bad_request");
-  // The same key in another sector is another request.
   expect(await ledger.once({ ...at, scope: "workspace_1/sec_b" }, args, live(), run)).toEqual({ n: 2 });
-  // Two at once run once; a failure is not kept, so a retry runs again.
   const slow = { ...at, key: "step_000002" };
   const pair = await Promise.all([ledger.once(slow, {}, live(), run), ledger.once(slow, {}, live(), run)]);
   expect(pair).toEqual([{ n: 3 }, { n: 3 }]);
@@ -501,7 +476,6 @@ test("a caller that leaves a shared run does not stop it for the others; a run a
   expect(signals[0]?.aborted).toBe(false);
   release();
   expect(await two).toEqual({ outcome: "passed" });
-  // Every caller leaves: the run stops, and its `canceled` is not the key's answer, even after a restart.
   const again = { ...at, key: "step_000002" };
   const a = new AbortController();
   const b = new AbortController();
@@ -530,7 +504,6 @@ test("a promote or discard whose answer was not kept answers the same on a retry
   const { stagingId } = stagingCreateOp(a, {}, home);
   stagingWriteOp(a, { stagingId, path: "app.txt", content: "new", encoding: "utf8" }, home);
   const at = { scope: "workspace_1/sec_a", agentId: agent.id, op: "staging.promote", key: "step_000001" };
-  // The op commits, then the answer cannot be written (the ledger folder turned read-only).
   const unwritable = (run: (r: LedgerRun) => unknown) => async (r: LedgerRun) => {
     const out = await run(r);
     chmodSync(ledgerDir, 0o500);
@@ -551,7 +524,6 @@ test("a promote or discard whose answer was not kept answers the same on a retry
   expect(await codeOf(ledger.once(gone, { stagingId }, live(), unwritable(discard)))).not.toBe("went");
   chmodSync(ledgerDir, 0o700);
   expect(await ledger.once(gone, { stagingId }, live(), discard)).toEqual({ discarded: true });
-  // Without the key's record, a promote of a spent staging is not mistaken for that answer.
   expect(await codeOfSync(() => stagingDiscardOp(a, { stagingId }, home))).toBe("not_found");
 });
 
@@ -573,26 +545,21 @@ test("a keyed retry of a promote or discard that failed before changing anything
     status: "promoted",
     promoted: ["first.txt"],
   });
-  // A second promote of the same staging, under another key, refused before it changed anything.
   stagingWriteOp(a, { stagingId, path: "second.txt", content: "2", encoding: "utf8" }, home);
   paused = true;
   expect(
     await codeOf(ledger.once(at("staging.promote", "step_000002"), { stagingId }, live(), promote)),
   ).toBe("paused");
   paused = false;
-  // Its retry runs as new instead of taking the first key's promote for its own: a staging is promoted once, so
-  // the real answer is the conflict on the file the first promote already put in place.
   const retry = await ledger.once(at("staging.promote", "step_000002"), { stagingId }, live(), promote);
   expect(retry).toMatchObject({
     status: "conflicted",
     conflicts: [{ path: "first.txt", reason: "appeared" }],
   });
   expect(existsSync(join(root, "second.txt"))).toBe(false);
-  // The commit journal answers only the key that began it.
   const staging = StagingWorkspace.open(join(home, "staging", agentDir(inSector("sec_a")), stagingId));
   expect(staging.committed("step_000001")).toMatchObject({ status: "promoted", promoted: ["first.txt"] });
   expect(staging.committed("step_000002")).toBeNull();
-  // A keyed discard of a staging that never existed stays `not_found` on its retry.
   const missing = "staging-zzzzzz";
   const discard = async (r: LedgerRun) => stagingDiscardOp(a, { stagingId: missing }, home, r);
   for (let i = 0; i < 2; i++)
@@ -612,7 +579,6 @@ test("a retry that arrives while a run every caller left is still stopping waits
     await new Promise<void>((r) => {
       const timer = setTimeout(r, 50);
       signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
-      // Stopping takes a while (the sandbox's process tears down).
       signal.addEventListener("abort", () => setTimeout(r, 100), { once: true });
     });
     return { outcome: signal.aborted ? "canceled" : "passed" };
@@ -640,7 +606,6 @@ test("staging over a sector folder: stage, diff, promote and discard; protected 
     expect(
       await codeOfSync(() => stagingWriteOp(a, { stagingId, path, content: "x", encoding: "utf8" }, home)),
     ).not.toBe("went");
-  // Another sector (or the agent outside a sector) finds no such staging.
   for (const other of [ctx(inSector("sec_b")), ctx(agent)])
     expect(await codeOfSync(() => stagingPromoteOp(other, { stagingId }, home))).toBe("not_found");
   expect(stagingPromoteOp(a, { stagingId }, home).status).toBe("promoted");
@@ -685,7 +650,6 @@ test("the client runs a sector request only as the server authorized it", async 
   expect(seen.at(-1)).toEqual(inSector("sec_a", { secretAllowlist: ["API"] }));
   await request("r2", { scope: { ...scope("sec_a"), workspaceId: "workspace_2" } });
   expect(last()).toMatchObject({ ok: false, error: { code: "not_allowed" } });
-  // No agent: the sector itself, for a staging or a validation only.
   await request("r3", { scope: scope("sec_a"), agent: null });
   expect(last()).toMatchObject({ ok: true });
   expect(seen.at(-1)).toEqual(sectorPrincipal(scope("sec_a")));
@@ -699,7 +663,6 @@ test("the client runs a sector request only as the server authorized it", async 
   expect(last()).toMatchObject({ ok: false, error: { code: "not_allowed" } });
   await request("r5", { op: "exec", args: { command: "true" }, idempotencyKey: "key_00000001" });
   expect(last()).toMatchObject({ ok: false, error: { code: "bad_request" } });
-  // A repeated key gets the first answer without running again.
   const before = runs;
   await request("r6", { scope: scope("sec_a"), idempotencyKey: "key_00000002" });
   await request("r7", { scope: scope("sec_a"), idempotencyKey: "key_00000002" });
@@ -774,7 +737,6 @@ test.if(validatorOn)(
     expect(existsSync(join(folder, "x"))).toBe(false);
     const failed = await validateRunOp(ctx, { argv: ["/bin/sh", "-c", "exit 3"], path: folder }, run);
     expect([failed.outcome, failed.started, failed.exitCode]).toEqual(["failed", true, 3]);
-    // An open folder the server did not grant the sector is out of its reach.
     expect(await codeOf(validateRunOp(ctx, { argv: ["/bin/true"], path: other }, run))).toBe("not_allowed");
   },
 );
@@ -802,7 +764,6 @@ test.if(sandboxOn)(
         timeoutSeconds: 30,
       });
       expect(own.stdout).toBe("mine\n");
-      // The way to its own folder shows its own parents only: no other sector, no file of one.
       for (const [who, path, hidden] of [
         [inSector("sec_a"), join(b, "customers.txt"), "SECTOR-B-ONLY"],
         [inSector("sec_a"), join(workDir, ".sectors", "workspace_1"), "sec_b"],

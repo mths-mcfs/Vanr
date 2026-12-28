@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// Runner CLI. It becomes a single file (`bun build --target=node`) that runs on Node 22+ or on Bun.
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isMainThread } from "node:worker_threads";
@@ -18,7 +17,6 @@ import { rollbackUpdate, runningBundle, UpdateError, update } from "./update";
 
 const BIN = PRODUCT.runnerName;
 
-/** `agents.json`, written by the runner from the server's `welcome` and `agents` frames. */
 const knownAgents = z.array(z.object({ id: z.string(), handle: z.string() }));
 
 const MANAGEABLE_TOOLS: readonly RunnerTool[] = [
@@ -43,7 +41,6 @@ const HELP = `${BIN} ${RUNNER_VERSION}
   ${BIN} version
 `;
 
-/** How to start this same runner again (Claude Code and Codex start `<runner> mcp`). */
 function selfCommand(sub: string): string[] {
   const script = process.argv[1];
   return script && /\.(m?js|ts)$/.test(script)
@@ -51,13 +48,9 @@ function selfCommand(sub: string): string[] {
     : [process.execPath, sub];
 }
 
-/**
- * Exit codes: 0 ok, 1 error, 2 invalid credential or runner removed, 3 outdated runner, 75
- * updated (the service starts it again, already on the new bundle, when `execve` does not exist).
- */
+/** Exit codes: 0 ok, 1 err, 2 auth/revoked, 3 outdated, 75 updated (restart). */
 const EXIT = { invalid_token: 2, revoked: 2, outdated: 3, replaced: 0, stopped: 0, updated: 75 } as const;
 
-/** Replaces this process with the new bundle (same runtime, same arguments). */
 function restartInPlace(): number {
   const bundle = runningBundle();
   const execve = (process as { execve?: (file: string, args: string[], env: NodeJS.ProcessEnv) => never })
@@ -158,7 +151,6 @@ export async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "mcp":
-      // MCP server that Claude Code/Codex starts during a harness turn (not for manual use).
       return runMcpStdio();
     case "status": {
       const cfg = readConfig(home);
@@ -187,7 +179,6 @@ export async function main(argv: string[]): Promise<number> {
       }
       const target = resolve(need(path, "Missing path"));
       const agentHandle = flag(args, "--agent");
-      // The CLI knows the agents from the list the server sent last time (agents.json).
       const known = existsSync(join(home, "agents.json"))
         ? knownAgents.parse(JSON.parse(readFileSync(join(home, "agents.json"), "utf8")))
         : [];
@@ -340,7 +331,7 @@ export async function main(argv: string[]): Promise<number> {
   }
 }
 
-// In the bundle, the worker of `code.eval` and the child process of `code.mode` load this file too.
+// Bundle also serves as code.eval worker and code.mode child entrypoint.
 if (
   isMainThread &&
   process.argv[2] !== CODE_MODE_CHILD_FLAG &&

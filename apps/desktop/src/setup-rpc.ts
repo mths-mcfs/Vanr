@@ -1,11 +1,10 @@
-// Shared typed RPC contract between the bundled local `views://setup/index.html` setup/pairing
-// window and the desktop main process. Zero runner tokens or session cookies cross this boundary.
 import type { DesktopConfig } from "./config.ts";
 import type { WindowRpcConfig } from "./electrobun-adapter.ts";
 import type { PairPromptInfo, RunnerStatus } from "./runner-supervisor.ts";
 
 export type SetupPairingStatus = "idle" | "pairing" | "paired" | "cancelled" | "error";
 
+/** Trust boundary for the local setup/pairing view: runner tokens and session cookies must never cross this RPC interface. */
 export interface SetupViewState {
   readonly serverUrl: string | null;
   readonly workspaceId: string | null;
@@ -49,7 +48,6 @@ export interface SetupHostController {
   resumeRunner(): Promise<SetupActionResult>;
 }
 
-/** Formats non-secret desktop + runner state for the local setup/pairing view. */
 export function buildSetupViewState(input: {
   readonly config: DesktopConfig;
   readonly runner: RunnerStatus;
@@ -69,7 +67,6 @@ export function buildSetupViewState(input: {
   };
 }
 
-/** Converts a `SetupHostController` into Electrobun `WindowRpcConfig` request handlers. */
 export function createSetupRpcHandlers(controller: SetupHostController): WindowRpcConfig {
   return {
     requests: {

@@ -38,7 +38,6 @@
     }
   }
 
-  /* The eyes of a working agent read from side to side, resting on each point. */
   @keyframes vr-scan {
     0%,
     88%,
@@ -70,8 +69,6 @@
   .vr-icon {
     flex-shrink: 0;
   }
-
-  /* Spinner: a dash that travels round a square, the same square as the sigil tile. */
 
   .vr-spinner {
     display: inline-flex;
@@ -108,7 +105,7 @@
     stroke-linecap: square;
   }
 
-  /* bg-active, not bg-sunken: the placeholder has to show on the page in both themes. */
+  /* bg-active (not bg-sunken) so skeletons stay visible in both themes. */
   .vr-skeleton {
     display: block;
     border-radius: var(--vr-radius-1);
@@ -131,8 +128,6 @@
     height: 1.75rem;
     border-radius: 50%;
   }
-
-  /* Tabs */
 
   .vr-tabs__list {
     display: flex;
@@ -183,8 +178,6 @@
   .vr-tabs__content:focus-visible {
     outline-offset: 4px;
   }
-
-  /* Callout */
 
   .vr-callout {
     display: flex;
@@ -252,8 +245,6 @@
     margin-top: var(--vr-space-2);
   }
 
-  /* Avatar (people) and sigil (agents) share sizes and nothing else. */
-
   .vr-avatar,
   .vr-sigil {
     --_size: 1.75rem;
@@ -315,7 +306,6 @@
     color: var(--vr-accent-fg);
   }
 
-  /* A working agent with no face: the tile is lit. A state, not an alert, so it does not move. */
   .vr-sigil[data-working] {
     border-color: var(--vr-accent);
     background-color: var(--vr-accent);
@@ -336,7 +326,6 @@
     stroke-width: 2.75;
   }
 
-  /* A face: the drawing is the whole tile, with its own colors. */
   .vr-sigil--face,
   .vr-sigil--face[data-working] {
     border: 0;
@@ -362,13 +351,11 @@
     letter-spacing: -0.03em;
   }
 
-  /* A working agent whose eyes don't scan is ringed: initials have no eyes, and motion can be off. */
   .vr-sigil--letters[data-working],
   :root[data-motion="off"] .vr-sigil--face[data-working] {
     outline: var(--vr-ring) solid var(--vr-accent);
   }
 
-  /* <html data-shape>: agents are squares and people are round unless the person wants one shape. */
   :root[data-shape="round"] .vr-sigil--face {
     border-radius: 50%;
   }
@@ -381,7 +368,6 @@
     border-radius: 24%;
   }
 
-  /* A run in progress, as one character. */
   .vr-ticker {
     font-family: var(--vr-font-mono);
   }
@@ -389,8 +375,6 @@
   .vr-ticker::before {
     content: "⠋";
   }
-
-  /* Status badge: tone, glyph and outline together, so status never rests on color alone. */
 
   .vr-status {
     display: inline-flex;
@@ -438,8 +422,6 @@
     border-color: var(--vr-line-control);
     color: var(--vr-neutral-fg);
   }
-
-  /* Chip */
 
   .vr-chip {
     display: inline-flex;
@@ -525,8 +507,6 @@
     cursor: not-allowed;
   }
 
-  /* Surface */
-
   .vr-surface {
     min-width: 0;
     color: var(--vr-fg);
@@ -566,8 +546,6 @@
     box-shadow: inset 2px 0 0 var(--vr-accent);
   }
 
-  /* Kbd */
-
   .vr-kbd {
     display: inline-flex;
     align-items: center;
@@ -584,8 +562,6 @@
     font-size: var(--vr-text-xs);
     line-height: 1;
   }
-
-  /* Empty state: an empty slot on the bench, waiting for the first piece. */
 
   .vr-empty {
     display: flex;
@@ -629,8 +605,6 @@
     margin-top: var(--vr-space-3);
   }
 
-  /* Error state: a view that failed to load */
-
   .vr-error-state {
     display: flex;
     gap: var(--vr-space-3);
@@ -666,8 +640,6 @@
   .vr-error-state__action {
     margin-top: var(--vr-space-2);
   }
-
-  /* Banner: a strip across the top of a region */
 
   .vr-banner {
     display: flex;
@@ -719,8 +691,6 @@
     flex-shrink: 0;
   }
 
-  /* Wordmark */
-
   .vr-wordmark {
     --_size: 1.25rem;
     display: inline-flex;
@@ -763,14 +733,12 @@
     letter-spacing: -0.02em;
   }
 
-  /* With no motion to show it, a working agent's face is ringed. */
   @media (prefers-reduced-motion: reduce) {
     .vr-sigil--face[data-working] {
       outline: var(--vr-ring) solid var(--vr-accent);
     }
   }
 
-  /* Motion exists only for readers who have not asked for less of it. */
   @media (prefers-reduced-motion: no-preference) {
     .vr-sigil__eyes {
       transition: translate var(--vr-duration-fast) var(--vr-ease);

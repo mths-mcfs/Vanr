@@ -1,9 +1,3 @@
-// Claude Code and Codex on the plan of whoever paired the runner. The login stays in the CLI itself (the
-// runner and the server never see a token). The danger is the CLI swapping the plan for an API key without
-// anyone noticing: `ANTHROPIC_API_KEY` in the environment wins over the subscription in `claude -p`, and an
-// agent secret with that name would land in the process environment. So the runner starts the CLIs with a
-// clean environment, rejects secrets with those names and checks the login before each use (`claude auth
-// status`, `codex login status`). If the CLI is not on the plan, the turn does not run.
 import { spawnSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -30,17 +24,12 @@ const RUNNER_PREFIX = `${PRODUCT.slug.toUpperCase()}_`;
 
 export const blockedEnv = (name: string) => blockedEnvName(name) || ACP_BLOCKED_ENV.has(name);
 
-/** Names an agent secret may not have (plus the runner's own variables). */
 export const reservedSecretName = (name: string) =>
   reservedName(name) ||
   ACP_BLOCKED_ENV.has(name) ||
   ACP_RESERVED_ENV.has(name) ||
   name.startsWith(RUNNER_PREFIX);
 
-/**
- * Environment of a process the runner starts: the runner's own minus the blocked variables, the agent's
- * secrets (no reserved name) and the runner's own variables (`internal`, e.g. the MCP bridge).
- */
 export function cliEnv(
   add: {
     secrets?: Record<string, string>;
@@ -61,11 +50,7 @@ export function cliEnv(
   return out;
 }
 
-/**
- * An agent command (`execute_code`, a shell job): the `claude` and `codex` called from inside it find an
- * empty config folder, not the login of whoever paired. It does not stop someone who wants around it (the
- * command runs as the runner's user and can read the person's folder); it avoids using the plan by accident.
- */
+/** Points claude/codex at empty config dirs to avoid accidental plan billing. */
 export function noPlanEnv(root: string): Record<string, string> {
   const claude = join(root, ".cli", "claude");
   const codex = join(root, ".cli", "codex");
@@ -96,7 +81,7 @@ export const createCliRun =
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: opts?.timeoutMs ?? 8000,
-      // Always filter explicit opts.env through cliEnv so global and preset blocked env vars can never bypass hygiene.
+      // Always route opts.env through cliEnv so blocked vars never bypass filtering.
       env: cliEnv({ blocked: extraBlocked }, opts?.env ?? baseEnv),
     });
     return {
@@ -117,11 +102,7 @@ function versionOf(run: Run, cmd: string): string | null {
   return r.stdout.trim().split("\n")[0]?.trim().slice(0, 80) || null;
 }
 
-/**
- * `claude auth status --json`: `authMethod` `claude.ai` is the subscription login and `oauth_token` is the
- * token from `claude setup-token` (also the plan). `api_key`, `api_key_helper` and `third_party`
- * bill outside the plan.
- */
+/** claude.ai and oauth_token are subscription; others bill outside the plan. */
 function claudeState(run: Run, bin: string): RunnerCli | null {
   const version = versionOf(run, bin);
   if (!version) return null;
@@ -144,9 +125,7 @@ function claudeState(run: Run, bin: string): RunnerCli | null {
   return { version, login, plan: login === "subscription" ? word(json.subscriptionType) : null };
 }
 
-/**
- * `codex login status` writes "Logged in using ChatGPT" (subscription) or "... an API key" to stderr.
- */
+// codex login status writes to stderr.
 function codexState(run: Run, bin: string): RunnerCli | null {
   const version = versionOf(run, bin);
   if (!version) return null;
@@ -175,7 +154,6 @@ export interface CliWatchOptions {
   now?: () => number;
 }
 
-/** State of the CLIs, kept for 10 minutes (`hello` and `cli.changed` carry it to the server). */
 export class CliWatch {
   private cache: { at: number; value: CliStates } | null = null;
 
@@ -228,7 +206,6 @@ export class CliWatch {
     return this.cache.value;
   }
 
-  /** Before using any harness executor: checks subscription login or explicit local configuration. */
   requireReady(executor: HarnessExecutor): RunnerCli {
     const preset = getAcpPreset(executor);
     const authMode: AcpAuthMode = preset?.authMode ?? "subscription";
@@ -258,7 +235,6 @@ export class CliWatch {
     return state;
   }
 
-  /** Before using the CLI: it must be on the plan. Checks again if the cache says it is not. */
   requireSubscription(executor: "claude_code" | "codex"): RunnerCli {
     return this.requireReady(executor);
   }

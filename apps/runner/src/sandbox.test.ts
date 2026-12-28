@@ -32,8 +32,6 @@ import { fakeCliBin, fakeCliLog, testMcpCommand } from "./testing/fake-cli";
 import { realSandbox, signedInPolicy, testSocat } from "./testing/sandbox";
 import { openValidator } from "./validate-run";
 
-// Sandbox of the agent's processes (F5-3.3-P0-02, 03 and 04). The policy part is pure; the attack part
-// runs the real `srt` (bubblewrap + socat) when the host has it, and proves the rejection when it does not.
 const dir = mkdtempSync(join(tmpdir(), "runner-sbx-"));
 const home = join(dir, "runner-home");
 const agent = { id: "agt_0000000087654321", handle: "lia" };
@@ -174,7 +172,6 @@ describe("policy", () => {
     }
     expect(scan.paths).toContain(join(own, "sub", ".git"));
     expect(scan.paths).toContain(join(lib, ".git"));
-    // In the agent's own folder the .git is not locked whole: the agent commits to its repositories.
     expect(scan.paths).not.toContain(join(deep, ".git"));
   });
 
@@ -203,7 +200,6 @@ describe("policy", () => {
     expect(own).toBe(join(h, ".claude", "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-")));
     expect(cli.read).toContain(own);
     expect(cli.write).toContain(own);
-    // In an allowed folder the conversations folder of the same path is the person's: it does not open.
     const lib = cliPaths("claude_code", { ...policy, home: h }, null, null);
     expect(lib.write).toEqual([join(h, ".claude")]);
     expect(lib.ensure).toEqual([]);
@@ -287,7 +283,6 @@ test("one rule for .git: in an allowed folder and in the agent's, write_file rej
   };
   const ctx: OpContext = { ...ctxWith(off), access: libAccess };
   const root = libAccess.agentRoot(agent);
-  // The same files in a repository of the allowed folder, of a nested one, and of one in the agent's folder.
   const files = [
     "a.txt",
     ".git/index",
@@ -323,7 +318,6 @@ test("one rule for .git: in an allowed folder and in the agent's, write_file rej
       expect(readFileSync(path, "utf8")).toBe(byWrite ? "original" : "changed");
     }
   }
-  // In the allowed folder the whole .git is read-only for both; index and HEAD included.
   expect(protectedPath(join(lib, ".git", "index"), [lib])).toBe(".git");
   expect(protectedPath(join(lib, ".git", "HEAD"), [lib])).toBe(".git");
   expect(protectedPath(join(root, ".git", "index"), [lib])).toBeNull();
@@ -376,7 +370,7 @@ describe("real srt", async () => {
   const on = sandbox.status().state === "on";
   if (!on) console.warn(`sandbox unavailable on this host: ${sandbox.status().reason}`);
 
-  // The CI sandbox job sets VANR_SANDBOX_REQUIRED=1: there a skipped attack test is a failure, not a pass.
+  // CI sandbox job sets VANR_SANDBOX_REQUIRED=1 so skips fail.
   test("where the sandbox is required, every real srt test runs", () => {
     if (process.env.VANR_SANDBOX_REQUIRED !== "1") return;
     expect({ on, reason: sandbox.status().reason, git: !!which("git"), curl: !!which("curl") }).toEqual({
@@ -399,11 +393,9 @@ describe("real srt", async () => {
     const ctx = ctxWith(sandbox);
     const h = homedir();
     const homeFile = [".bashrc", ".profile", ".gitconfig"].map((f) => join(h, f)).find((f) => existsSync(f));
-    // Outside the sandbox the token is there (the attack would work without it).
     expect(readFileSync(join(home, "config.json"), "utf8")).toContain(TOKEN);
     const r = await execOp(ctx, {
       command: [
-        // The messages below are matched in English: the host's language does not change them.
         "export LC_ALL=C LANG=C LANGUAGE=C",
         `cat ${join(home, "config.json")}`,
         `ls -A ${h}`,
@@ -415,11 +407,8 @@ describe("real srt", async () => {
     });
     expect(r.stdout).toContain("END");
     expect(`${r.stdout}${r.stderr}`).not.toContain(TOKEN);
-    // From the home only the folders on the path of what came back for reading show up (PATH binaries), empty
-    // of the rest: no .ssh, .bashrc or any other file of the person.
     const listed = r.stdout.replace("END", "").trim().split("\n").filter(Boolean);
     const socat = testSocat();
-    // srt itself opens the proxy's Java agent for reading, which lives in its package.
     const srtPackage = Bun.resolveSync("@anthropic-ai/sandbox-runtime", import.meta.dir);
     const reopened = [...pathDirsInHome(policy), ...(socat ? [socat] : []), srtPackage];
     for (const name of listed) expect(reopened.some((d) => d.startsWith(join(h, name)))).toBe(true);
@@ -460,7 +449,6 @@ describe("real srt", async () => {
     expect(existsSync(join(root, ".bashrc"))).toBe(false);
   });
 
-  /** Runs a line in the sandbox with the given policy, outside execOp (for hand-built policies). */
   const runIn = async (fs: FsPolicy, command: string, cwd: string) => {
     const w = await sandbox.wrap({ command, fs, domains: [], mode: "off" });
     try {
@@ -511,7 +499,6 @@ describe("real srt", async () => {
       expect(existsSync(join(lib, ".git", "commondir"))).toBe(false);
       for (const d of [deep, built])
         expect(existsSync(join(d, ".git", "hooks", "post-checkout"))).toBe(false);
-      // The person's git still works after the command.
       expect(git(["status", "--short"], lib).status).toBe(0);
     },
   );
@@ -562,7 +549,6 @@ describe("real srt", async () => {
         cwd,
       );
       expect(r.stdout).toContain("END");
-      // The login stays readable (the CLI needs it); the rest of the person does not show up.
       expect(r.stdout).toContain("PLAN-LOGIN");
       expect(r.stdout).not.toContain("PERSON-MEMORY");
       expect(r.stdout).not.toContain("PERSON-HISTORY");
@@ -619,8 +605,7 @@ describe("real srt", async () => {
         fetch: () => new Response("hello-from-server"),
       });
       try {
-        // By the address the server listens on: `localhost` may resolve to ::1 first on one host and not on
-        // another, and the server listens on IPv4 only.
+        // Use 127.0.0.1 explicitly: localhost may resolve to ::1 first.
         const curl = `curl -sS -m 10 --noproxy '' -x "$HTTP_PROXY" http://127.0.0.1:${server.port}/; echo " rc=$?"`;
         const allowed = await execOp(ctx, {
           command: curl,
@@ -643,8 +628,6 @@ describe("real srt", async () => {
         });
         expect(off.stdout).not.toContain("hello-from-server");
         expect(off.blocked).toEqual([]);
-        // The workspace's open network: the proxy allows the internet, but not the network of the host itself, in
-        // any way of writing the address.
         for (const host of ["localhost", "127.0.0.1", "2130706433"]) {
           const open = await execOp(ctx, {
             command: `curl -sS -m 10 --noproxy '' -x "$HTTP_PROXY" http://${host}:${server.port}/; echo " rc=$?"`,
@@ -654,7 +637,6 @@ describe("real srt", async () => {
           expect(open.stdout).toContain("rc=");
           expect(open.stdout).not.toContain("hello-from-server");
         }
-        // Without the proxy, not even the local port: the process is on another network.
         const direct = await execOp(ctx, {
           command: `curl -sS -m 5 http://127.0.0.1:${server.port}/; echo " rc=$?"`,
           network: { mode: "open", domains: [] },
@@ -732,8 +714,6 @@ describe("real srt", async () => {
         fetch: () => new Response("cm-local-server"),
       });
       try {
-        // 1. Real bubblewrap filesystem isolation: bash inside Code Mode cannot read runner token or ~/.ssh,
-        //    cannot write outside agent folder or into .git/hooks or .bashrc, and CAN write inside agent folder & scratchDir.
         const fsRes = await codeModeOp(
           ctx,
           {
@@ -767,12 +747,10 @@ describe("real srt", async () => {
         expect(existsSync(outside)).toBe(false);
         expect(existsSync(join(root, "cm-repo", ".git", "hooks", "pre-commit"))).toBe(false);
         expect(existsSync(join(root, ".bashrc"))).toBe(false);
-        // Journaled write was reverted, while bash side effect remained and rollback boundary was reported.
         expect(existsSync(join(root, "cm-journaled.txt"))).toBe(false);
         expect(fsVal.u.bashRan).toBe(true);
         expect(fsVal.u.rollbackBoundary.bashEffectsReverted).toBe(false);
 
-        // 2. Real socat network proxy isolation inside Code Mode bash.
         const curlCmd = `curl -sS -m 10 --noproxy '' -x "$HTTP_PROXY" http://127.0.0.1:${server.port}/; echo " rc=$?"`;
         const netDenied = await codeModeOp(
           ctx,
@@ -788,7 +766,6 @@ describe("real srt", async () => {
         expect(JSON.parse(netDenied.result as string).stdout).not.toContain("cm-local-server");
         expect(netDenied.blocked).toEqual(["127.0.0.1"]);
 
-        // 3. Policy fail-closed: delete command & denied command never spawn bubblewrap.
         const policyRefused = await codeModeOp(
           ctx,
           {
@@ -814,7 +791,6 @@ describe("real srt", async () => {
         expect(policyRefused.bashRan).toBe(false);
         expect(existsSync(join(root, "cm-inside.txt"))).toBe(true);
 
-        // 4. Real bubblewrap enforces Code Mode path deny/ask rules, manual read-only mounts, and scratch quota.
         mkdirSync(join(root, "denied-zone"), { recursive: true });
         writeFileSync(join(root, "denied-zone", "private.txt"), "DENIED-HOST-DATA");
         mkdirSync(join(root, "ask-zone"), { recursive: true });
@@ -858,7 +834,6 @@ describe("real srt", async () => {
         expect(existsSync(join(root, "ask-zone", "new.txt"))).toBe(false);
         expect(existsSync(join(root, "future-ask", "app.sh"))).toBe(false);
 
-        // Manual mode with allowed command: workspace root is mounted read-only while `notes/` stays writable.
         const manualBash = await codeModeOp(
           ctx,
           {
@@ -887,7 +862,6 @@ describe("real srt", async () => {
         expect(readFileSync(join(root, "notes", "from-manual.txt"), "utf8")).toBe("ok\n");
         expect(existsSync(join(root, "manual-blocked.txt"))).toBe(false);
 
-        // Bash writing > 1 MiB into scratchDir is caught and reset by per-run scratch accounting.
         const scratchQuota = await codeModeOp(
           ctx,
           {
@@ -910,8 +884,6 @@ describe("real srt", async () => {
           after: [],
         });
 
-        // 5. Default $HOME-based workspace layout: manual mode preserves writable child mount
-        //    under read-only parent workspace inside $HOME (and keeps escalation stubs blocked).
         const homeWs = mkdtempSync(join(h, ".vanr-home-sb-test-"));
         try {
           const homeAccess = new Access(() => ({

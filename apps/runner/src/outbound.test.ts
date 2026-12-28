@@ -20,12 +20,6 @@ import {
 import { maskSecrets, secretTextForms } from "./secrets";
 import { seeded } from "./testing/random";
 
-// The judge of the mask does not use any list: a generator walks the protocol's zod schema of each frame the
-// runner sends, plants a secret in each string position (one at a time, then all of them), sends the frame by
-// the client's real `send` (the one the socket uses) and looks for the secret in the JSON that would go out.
-// Where it is left, the position must be an id the runner keeps on purpose (EXEMPT_IDS), and each of those
-// must be a plain string field of the schema.
-
 const SECRET = 'Zq9"x\\y\nTAIL-7731';
 const MASKS: [string, string][] = [[SECRET, "[secret:S]"]];
 const FORMS = secretTextForms(SECRET);
@@ -43,13 +37,11 @@ type Def = {
 const defOf = (s: z.ZodType) => (s as unknown as { _zod: { def: Def } })._zod.def;
 const WRAPPERS = new Set(["optional", "nullable", "default", "prefault", "readonly", "catch", "nonoptional"]);
 
-/** A string position of a schema: its path and whether the schema closes it to a set (literal, enum). */
 interface Position {
   path: string;
   closed: boolean;
 }
 
-/** A value of `schema`, valid where nothing is planted, with `plant(path)` in each string position it names. */
 function generate(
   schema: z.ZodType,
   path: string,
@@ -88,7 +80,6 @@ function generate(
     case "union":
       return generate((d.options ?? [])[0] as z.ZodType, path, plant, positions);
     default: {
-      // A free value: a key, a value and a nested list, each a position.
       positions.push({ path: `${path}{key}`, closed: false }, { path: `${path}{}`, closed: false });
       return {
         [plant(`${path}{key}`) ?? "k"]: plant(`${path}{}`) ?? "v",
@@ -98,7 +89,6 @@ function generate(
   }
 }
 
-/** Each frame schema the runner sends, the two `result` frames apart. */
 function frameSchemas(): z.ZodType[] {
   const out: z.ZodType[] = [];
   const add = (s: z.ZodType) => {
@@ -110,14 +100,8 @@ function frameSchemas(): z.ZodType[] {
   return out;
 }
 
-/** The client's real `send`, on a socket that keeps what it was given. */
 type Knowing = "unknown" | "empty" | "known";
 
-/**
- * The client's real `send`, on a socket that keeps what it was given, in one of the three states of what the
- * runner knows of its secrets: not yet (`unknown`), none (`empty`), the secret (`known`, as the runner learns
- * it: from the agents' stores, not from the caller).
- */
 function client(knowing: Knowing = "known") {
   const sent: string[] = [];
   const c = Object.create(RunnerClient.prototype) as Record<string, unknown>;
@@ -170,7 +154,6 @@ test("schema-driven, in the three states: what the runner does not know as safe 
         for (const p of positions)
           tries.push({
             plant: (path) => (path === p.path ? form : undefined),
-            // Text in a free position: the frame stays valid, so it must go (or be held), never dropped.
             free: !p.closed && !(`${type}:${p.path}` in EXEMPT_IDS),
           });
         tries.push({ plant: () => form, free: false });
@@ -182,13 +165,10 @@ test("schema-driven, in the three states: what the runner does not know as safe 
         frames++;
         held += holding();
         wire += sent.length;
-        // Nothing is lost: what does not go is held for the read (only when the runner does not know).
         if (free) expect([knowing, type, sent.length + holding()]).toEqual([knowing, type, 1]);
         for (const json of sent) {
-          // What is validated is what goes on the wire.
           expect(runnerFrame.safeParse(JSON.parse(json)).success).toBe(true);
           if (!leaks(json)) continue;
-          // Which position kept it: plant it alone in each and see.
           for (const p of positions) {
             const one = client(knowing);
             one.send(
@@ -205,10 +185,8 @@ test("schema-driven, in the three states: what the runner does not know as safe 
     expect(Object.keys(counts).length).toBe(15);
     const ids = [...Object.keys(EXEMPT_IDS), ...[...PROTOCOL_KEYS].map((k) => `${k}{key}`)];
     if (knowing === "known") {
-      // What kept the secret is exactly the list of ids (and the keys of an op's result), nothing else.
       expect([...leaked].sort()).toEqual(ids.sort());
     } else if (knowing === "unknown") {
-      // Not knowing: only the hello (neutral) and the pong go, and the planted text only in an id.
       for (const k of leaked) expect([k, ids.includes(k)]).toEqual([k, true]);
       expect(held).toBeGreaterThan(0);
     } else expect(held).toBe(0);
@@ -221,7 +199,6 @@ test("each id kept as it is names a plain string field of the schema; every othe
     const [type, path] = key.split(/:(.*)/s) as [string, string];
     expect([key, paths.get(type)?.get(path)]).toEqual([key, "id"]);
   }
-  // A closed-set position keeps only a value of its set: a secret equal to one goes as the protocol word.
   const { send, sent } = client();
   send({ type: "output", id: "req_1", stream: "stdout", chunk: "stdout" });
   const MASK_STDOUT: [string, string][] = [["stdout", "[secret:O]"]];
@@ -328,13 +305,11 @@ test("every frame type, invalid, becomes its minimal valid form or is dropped, a
     }
   }
   expect([...seen].sort()).toEqual(Object.keys(INVALID).sort());
-  // Only the failing part goes: the bad folder leaves the access, the tools stay what they are.
   const access = assemble(cases.find(([t]) => t === "access.changed")?.[1] as RunnerFrame, []);
   expect(access?.type === "access.changed" && access.access).toEqual({
     folders: [],
     tools: { claude: true, codex: true, commands: true, browser: true },
   });
-  // A CLI that fails leaves the cli.changed; the one that is fine still goes.
   const cli = assemble(
     {
       type: "cli.changed",
@@ -349,7 +324,6 @@ test("every frame type, invalid, becomes its minimal valid form or is dropped, a
     type: "cli.changed",
     cli: { claude_code: { version: "2", login: "subscription", plan: "max" } },
   });
-  // A job.done keeps its status: a usage that fails goes as null.
   const repaired = assemble(
     {
       type: "job.done",
@@ -379,7 +353,6 @@ test("every frame type, invalid, becomes its minimal valid form or is dropped, a
   expect(
     repaired?.type === "job.done" && [repaired.job.status, repaired.job.result, repaired.job.usage],
   ).toEqual(["done", "ok", null]);
-  // A hello keeps what is right: only the failing field is neutral, a failing job leaves it.
   const hello = assemble(cases.find(([t]) => t === "hello")?.[1] as RunnerFrame, []);
   expect(hello?.type === "hello" && [hello.protocol, hello.paused, hello.access.tools.claude]).toEqual([
     0,
@@ -407,7 +380,6 @@ test("the error text of a minimal frame is masked like any text (a secret equal 
     } as unknown as RunnerFrame,
     [["status", "[secret:S]"]],
   );
-  // `status` is not repairable: the job goes failed, and the error names the field masked.
   expect(out?.type === "job.done" && [out.job.status, out.job.result]).toEqual([
     "failed",
     "The runner could not send this job.done (job.[secret:S]: invalid_value)",
@@ -511,7 +483,6 @@ test("a value nested a hundred thousand times is masked without recursion, cut a
 
 test("property: a frame of any size goes within the socket's limit, valid, or (a browser frame, a bad id) not at all", () => {
   const r = seeded(4242);
-  // Characters that grow when escaped (a control character takes 6 bytes in JSON) and characters of 4 bytes.
   const fill = ["x", "\u0001", "😀", "é", '"'];
   const sizes = [10, 300_000, 1_200_000, 5_000_000];
   let frames = 0;
@@ -527,7 +498,6 @@ test("property: a frame of any size goes within the socket's limit, valid, or (a
       const json = serialize(frame, MASKS);
       frames++;
       if (json === null) {
-        // Only a browser frame, or a frame whose id is what failed (nothing to answer to), is dropped.
         expect([type, p.path, type === "live_view.frame" || `${type}:${p.path}` in EXEMPT_IDS]).toEqual([
           type,
           p.path,
@@ -540,7 +510,6 @@ test("property: a frame of any size goes within the socket's limit, valid, or (a
       if (json.includes("over the size limit")) cut[type] = (cut[type] ?? 0) + 1;
     }
   }
-  // The heavy cases, named: a piece of output of control characters, a tool input of 6 MB, a huge result.
   const chunk = serialize(
     { type: "output", id: "req_1", stream: "stdout", chunk: "\u0001".repeat(1_100_000) },
     [],
@@ -560,7 +529,6 @@ test("property: a frame of any size goes within the socket's limit, valid, or (a
       "null",
   );
   expect(result).toMatchObject({ type: "result", id: "req_1", ok: false, error: { code: "too_large" } });
-  // A hello with more than its share of heavy jobs leaves the last ones out, whole.
   const job = (i: number) => ({
     jobId: `job_${String(i).padStart(8, "0")}`,
     status: "done" as const,
@@ -614,7 +582,6 @@ test("property: a secret that appears at any point of a flow masks everything th
     });
     if (at >= pieces.length) list = [[secret, "[secret:S]"]];
     after += flows.end("text");
-    // What went out before the secret existed is the input as it was (the limit); all the rest is masked.
     expect(input.startsWith(before)).toBe(true);
     expect(after).toBe(maskSecrets(input.slice(before.length), list));
     cases++;
@@ -626,11 +593,9 @@ type Key = string | number;
 interface LeafAt {
   path: Key[];
   kind: string;
-  /** The smallest part the repair may take out when this leaf fails; `null`: the whole frame. */
   unit: Key[] | null;
 }
 
-/** Every leaf of a valid frame, with the smallest part its failure may cost (the rule the repair keeps). */
 function leavesOf(
   schema: z.ZodType,
   value: unknown,
@@ -650,7 +615,6 @@ function leavesOf(
     for (const [k, v] of Object.entries(value)) {
       const child = d.shape?.[k];
       if (!child) continue;
-      // A hello's job goes whole or not at all (the server finishes the task with what it gets).
       const inJob = type === "hello" && path[0] === "jobs";
       const own = inJob
         ? unit
@@ -712,7 +676,6 @@ test("property: a repair takes out only what failed; every field valid on its ow
       }
     }
   }
-  // The case of the review: a list with thousands of bad items next to valid fields.
   const job = {
     jobId: "job_00000001",
     status: "done",
@@ -774,12 +737,9 @@ test("what is validated is what goes on the wire: undefined, NaN, BigInt, Date, 
 interface NodeAt {
   path: Key[];
   kind: string;
-  /** What a failure here may cost: the smallest removable part around it, the node itself (a required field
-   * that takes its neutral value), or `null` (the whole frame: a closed value, a boolean, an id). */
   unit: Key[] | null;
 }
 
-/** A type with a neutral value: a list, a text, a number, a record, an object whose required fields have one. */
 function hasNeutral(schema: z.ZodType): boolean {
   let d = defOf(schema);
   while (WRAPPERS.has(d.type) && d.innerType) d = defOf(d.innerType);
@@ -791,7 +751,6 @@ function hasNeutral(schema: z.ZodType): boolean {
   });
 }
 
-/** Every node of a valid frame, containers too, with what its failure may cost. */
 function nodesOf(
   schema: z.ZodType,
   value: unknown,
@@ -854,12 +813,10 @@ test("property: one invalid field that is not the outcome keeps the outcome and 
         seen[shape] = (seen[shape] ?? 0) + 1;
         const out = assemble(frame as unknown as RunnerFrame, []);
         if (node.unit === null) {
-          // A closed value, a boolean or an id: the frame goes in its minimal form or not at all (the exception).
           if (out) expect(runnerFrame.safeParse(out).success).toBe(true);
           continue;
         }
         const label = [type, node.path.join("."), JSON.stringify(bad)];
-        // The one frame that does not go: a cli.changed left with no CLI would erase what the server knows.
         if (type === "cli.changed" && node.path.length === 1 && out === null) continue;
         expect([...label, out === null]).toEqual([...label, false]);
         for (const o of OUTCOME)
@@ -919,7 +876,6 @@ test("StreamMasker (Flows) followed by serialize never double-expands a self-ref
     chunk: "val=[secret TOKEN]!",
   });
 
-  // Unmasked occurrences alongside an already-masked label are still masked cleanly.
   const rawMixed = serialize(
     { type: "harness.event", id: "req_1", event: { kind: "text", text: `${chunk} TOKEN` } },
     selfMasks,
@@ -930,7 +886,6 @@ test("StreamMasker (Flows) followed by serialize never double-expands a self-ref
     event: { kind: "text", text: "val=[secret TOKEN]! [secret TOKEN]" },
   });
 
-  // Final socket serialization still redacts a configured secret overlapping past a self-referential label.
   const overlapping: [string, string][] = [
     ["TOKEN", "[secret:TOKEN]"],
     ["TOKEN]tail", "[secret:OTHER]"],
@@ -947,7 +902,6 @@ test("StreamMasker (Flows) followed by serialize never double-expands a self-ref
     chunk: "[secret:[secret:OTHER]",
   });
 
-  // Two distinct credentials sharing the same display label never exempt or leak each other on the wire.
   const sharedLabelMasks: [string, string][] = [
     ["TOKEN", "[secret:TOKEN]"],
     ["secret:TOKEN", "[secret:TOKEN]"],
@@ -967,8 +921,6 @@ test("StreamMasker (Flows) followed by serialize never double-expands a self-ref
   expect(wireShared).not.toContain("TOKEN");
   expect(wireShared).not.toContain("secret:TOKEN");
 
-  // Multi-agent / rotation case: Agent 1 emits `[secret:API_KEY]` for `old-val`, then `serialize` masks
-  // with the combined runner masks containing Agent 2's `API_KEY = "API_KEY"` under the same label.
   const agent1Flows = new Flows(() => [["old-val", "[secret:API_KEY]"]]);
   const agent1Chunk = agent1Flows.push("stdout", "val=old-val") + agent1Flows.end("stdout");
   expect(agent1Chunk).toBe("val=[secret:API_KEY]");
@@ -984,7 +936,6 @@ test("StreamMasker (Flows) followed by serialize never double-expands a self-ref
   expect(wireCombined).not.toContain("old-val");
   expect(wireCombined).not.toContain("API_KEY");
 
-  // Shared label with boundary-overlapping credential never synthesizes the overlapping credential on the wire.
   const boundaryMasks: [string, string][] = [
     ["cred1", "[secret:TOKEN]"],
     ["cred2", "[secret:TOKEN]"],
@@ -1008,7 +959,6 @@ test("StreamMasker (Flows) followed by serialize never double-expands a self-ref
 });
 
 test("toWireFast accepts shared DAG references, rejects true cycles at any depth, and handles 100k nesting", () => {
-  // Shared object and array references (DAG) are allowed and masked in every occurrence.
   const sharedObj = { label: `token=${SECRET}`, n: 10n };
   const sharedArr = [1, SECRET];
   const dagJson = serialize(
@@ -1033,7 +983,6 @@ test("toWireFast accepts shared DAG references, rejects true cycles at any depth
     },
   });
 
-  // Shared DAG reference past depth 512 succeeds in the iterative stack without false cycle detection.
   const deepLeaf = { k: "v" };
   let deepDag: unknown = [deepLeaf, deepLeaf];
   for (let i = 0; i < 600; i++) deepDag = [deepDag];
@@ -1042,7 +991,6 @@ test("toWireFast accepts shared DAG references, rejects true cycles at any depth
   for (let i = 0; i < 600; i++) cursor = (cursor as unknown[])[0];
   expect(cursor).toEqual([{ k: "v" }, { k: "v" }]);
 
-  // True cycles at shallow depth and past depth 512 (back to root or back to depth > 512) return null.
   const shallowCycle: Record<string, unknown> = { a: {} };
   (shallowCycle.a as Record<string, unknown>).back = shallowCycle;
   expect(toWireFast(shallowCycle)).toBeNull();
@@ -1078,7 +1026,6 @@ test("toWireFast accepts shared DAG references, rejects true cycles at any depth
   inner.push(midAnchor);
   expect(toWireFast(deepInnerCycle)).toBeNull();
 
-  // 100,000-deep array never overflows the call stack and is cut cleanly at DEPTH_MAX.
   let veryDeep: unknown = SECRET;
   for (let i = 0; i < 100_000; i++) veryDeep = [veryDeep];
   const deepJson = serialize({ type: "result", id: "req_100k", ok: true, data: veryDeep }, MASKS);
@@ -1090,7 +1037,6 @@ test("toWireFast accepts shared DAG references, rejects true cycles at any depth
 });
 
 test("toWireFast matches JSON wire semantics on sparse arrays, boxed primitives, Set/Map, and toJSON keys", () => {
-  // Shallow sparse array: holes become null and populated values are normalized and masked.
   const sparse: unknown[] = [];
   sparse[2] = "kept";
   sparse[4] = SECRET;
@@ -1102,7 +1048,6 @@ test("toWireFast matches JSON wire semantics on sparse arrays, boxed primitives,
   );
   expect(sparseWire.data).toEqual([null, null, "kept", null, "[secret:S]", null, null, null]);
 
-  // Sparse array nested past depth 512 converts holes to null in the iterative path.
   const deepSparseLeaf: unknown[] = [];
   deepSparseLeaf[3] = 7;
   let deepSparse: unknown = deepSparseLeaf;
@@ -1111,7 +1056,6 @@ test("toWireFast matches JSON wire semantics on sparse arrays, boxed primitives,
   for (let i = 0; i < 600; i++) cursor = (cursor as unknown[])[0];
   expect(cursor).toEqual([null, null, null, 7]);
 
-  // Boxed primitives, -0 normalization, Map/Set, toJSON(key), and unserializable boxed BigInt.
   expect(Object.is(toWireFast(-0), 0)).toBe(true);
   expect(Object.is(toWireFast(new Number(-0)), 0)).toBe(true);
   expect(toWireFast(new Number(Number.NaN))).toBeNull();
@@ -1146,7 +1090,6 @@ test("toWireFast matches JSON wire semantics on sparse arrays, boxed primitives,
     arrKeyed: ["idx=0"],
   });
 
-  // Cross-realm boxed primitives (vm.runInNewContext) unbox by internal slot so secrets never leak as indexed chars.
   const crossMasks: [string, string][] = [["ABCD-SECRET", "[secret:S]"]];
   const vmStr = vm.runInNewContext("new String('ABCD-SECRET')");
   const vmNum = vm.runInNewContext("new Number(42)");
@@ -1182,7 +1125,6 @@ test("toWireFast matches JSON wire semantics on sparse arrays, boxed primitives,
 test("post-fit too_large result suppresses onSent hook without re-parsing serialized frames", () => {
   const fired: string[] = [];
 
-  // Oversized ok:true result is replaced by too_large (ok:false) by fit(): onSent must not fire.
   const oversizedFrame: RunnerFrame = {
     type: "result",
     id: "req_big",
@@ -1208,7 +1150,6 @@ test("post-fit too_large result suppresses onSent hook without re-parsing serial
   });
   expect(fired).toEqual([]);
 
-  // Cyclic ok:true result falls back to internal error (ok:false): onSent must not fire.
   const cycle: Record<string, unknown> = {};
   cycle.self = cycle;
   const c2 = client("known");
@@ -1222,7 +1163,6 @@ test("post-fit too_large result suppresses onSent hook without re-parsing serial
   });
   expect(fired).toEqual([]);
 
-  // Normal ok:true result fits on the wire: onSent fires once, both when caller masks are empty and when allMasks is empty.
   const c3 = client("known");
   c3.send({ type: "result", id: "req_ok_known", ok: true, data: { text: SECRET } }, [], () =>
     fired.push("ok_known"),

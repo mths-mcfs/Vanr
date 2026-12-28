@@ -69,7 +69,6 @@ const agent = { id: "agt_0000000012345678", handle: "lia" };
 const GLOBAL_MASK_FIXTURE = ["glbl", "mask", "fixture", "778899"].join("-");
 const AGENT_MASK_FIXTURE = ["agt", "mask", "fixture", "554433"].join("-");
 
-/** Fake sandbox that reports `on` and runs commands directly (used for policy/bash unit tests without bwrap). */
 function passThroughSandbox(): CommandSandbox {
   return {
     status: () => ({ state: "on", engine: "bubblewrap", reason: null }),
@@ -220,7 +219,6 @@ describe("Runner Local Code Mode: workspace operations, FIFO & undo", () => {
     expect(val.badEdit).toBe("no_match");
     expect(val.ambig).toBe("ambiguous_match");
     expect(val.replacedAll.replacements).toBe(2);
-    // Reverse order rollback restored existing.txt and removed created files + empty created dirs.
     expect(val.undone.revertedCount).toBe(6);
     expect(val.undone.bashRan).toBe(false);
     expect(val.undone.rollbackBoundary.journaledFileOpsReverted).toBe(true);
@@ -268,7 +266,6 @@ describe("Runner Local Code Mode: workspace operations, FIFO & undo", () => {
 
   test("scratchDir is isolated, enforces size caps, and cleans up on normal return, error, timeout, and abort", async () => {
     const { ctx } = makeEnv();
-    // 1. Normal exit + scratchDir cap check (write multiple chunks via append to exceed SCRATCH_FILE_MAX_BYTES=1MiB)
     const ok = await runCm(
       ctx,
       `
@@ -288,7 +285,6 @@ describe("Runner Local Code Mode: workspace operations, FIFO & undo", () => {
     expect(parsed.tooBig).toBe("too_large");
     expect(existsSync(parsed.scratchDir)).toBe(false);
 
-    // 2. Error exit still cleans up scratchDir
     const errRes = await runCm(
       ctx,
       `
@@ -302,7 +298,6 @@ describe("Runner Local Code Mode: workspace operations, FIFO & undo", () => {
     expect(leakedDir).toContain("cm-");
     expect(existsSync(leakedDir)).toBe(false);
 
-    // 3. Timeout exit still cleans up scratchDir
     const timeoutRes = await runCm(
       ctx,
       `
@@ -339,7 +334,6 @@ describe("Runner Local Code Mode: workspace operations, FIFO & undo", () => {
     expect(val.u.bashCalls).toBe(1);
     expect(val.u.rollbackBoundary.bashEffectsReverted).toBe(false);
     expect(val.u.rollbackBoundary.note).toContain("NOT reverted");
-    // Journaled file was reverted; bash-made file remains (exact documented rollback boundary).
     expect(existsSync(join(root, "journaled.txt"))).toBe(false);
     expect(readFileSync(join(root, "bash-made.txt"), "utf8")).toBe("from-bash\n");
     expect(res.mutations.rollbackBoundary.bashRan).toBe(true);
@@ -414,7 +408,6 @@ describe("Runner Local Code Mode: policy, sandbox, symlink & secret invariants",
   test("manual mode fails closed on workspace write/edit/bash unless allow-ruled; unsandboxed fails closed on bash", async () => {
     const { ctx: unsandboxedCtx, root } = makeEnv({ sandbox: sandboxOff() });
     writeFileSync(join(root, "doc.txt"), "hello\n");
-    // Even if caller claims sandboxed: true, runner's real sandboxOff forces sandboxed=false -> bash fails closed!
     const unsandboxed = await runCm(
       unsandboxedCtx,
       `
@@ -426,7 +419,6 @@ describe("Runner Local Code Mode: policy, sandbox, symlink & secret invariants",
     expect(JSON.parse(unsandboxed.result as string).b).toContain("PermissionDenied:approval_required");
     expect(JSON.parse(unsandboxed.result as string).b).toContain("unsandboxed");
 
-    // Manual mode with allow rule ONLY on notes/
     const { ctx: manualCtx, root: manualRoot } = makeEnv();
     writeFileSync(join(manualRoot, "other.txt"), "original\n");
     const manual = await runCm(
@@ -572,7 +564,6 @@ describe("Runner Local Code Mode: policy, sandbox, symlink & secret invariants",
     expect(val.bashStdout).toBe("[secret:API_KEY]|[secret:GLOBAL]");
     expect(val["[secret:GLOBAL]"]).toBe("[secret:GLOBAL]");
 
-    // Secret straddling truncation boundary in logs/result must NEVER leak a partial prefix.
     const boundary = await runCm(
       ctx,
       `
@@ -587,7 +578,6 @@ describe("Runner Local Code Mode: policy, sandbox, symlink & secret invariants",
     expect(boundary.result).not.toContain("glbl-");
     expect(boundary.result).toContain("[secret:GLOBAL]");
 
-    // Serializing through runner's outbound.ts produces a valid secret-free RunnerFrame.
     const wire = serialize({ type: "result", id: "req_cm_1", ok: true, data: res }, [
       [AGENT_MASK_FIXTURE, "[secret:API_KEY]"],
       [GLOBAL_MASK_FIXTURE, "[secret:GLOBAL]"],
@@ -632,9 +622,7 @@ describe("Runner Local Code Mode: VM attack suite, resource caps & PID reaping",
                 if (process.platform === "linux") {
                   try {
                     childEnviron = readFileSync(`/proc/${pid}/environ`, "utf8");
-                  } catch {
-                    // process may already have exited if fast
-                  }
+                  } catch {}
                 }
               },
             },
@@ -703,7 +691,6 @@ describe("Runner Local Code Mode: VM attack suite, resource caps & PID reaping",
     expect(stackPid).toBeGreaterThan(0);
     expect(isPidAlive(stackPid)).toBe(false);
 
-    // Subsequent execution is completely unaffected.
     const next = await runCm(ctx, "return 40 + 2;");
     expect(next.kind).toBe("ok");
     expect(JSON.parse(next.result as string)).toBe(42);
@@ -771,7 +758,6 @@ describe("Runner Local Code Mode: VM attack suite, resource caps & PID reaping",
       if (Number.isInteger(bashPid) && bashPid > 0) expect(isPidAlive(bashPid)).toBe(false);
     }
 
-    // AbortSignal while bash is actively running -> cancels cleanly and reaps both VM and bash PIDs.
     const abort = new AbortController();
     const abortEnv = makeEnv({ signal: abort.signal });
     const abortPidFile = join(abortEnv.root, "running.pid");
@@ -849,7 +835,6 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
       });
       const sig = new AbortController().signal;
 
-      // Code Mode edits two files and creates a third.
       expect(
         (await host.dispatch("edit", { path: "doc.txt", oldText: "original", newText: "cm-edit" }, sig)).ok,
       ).toBe(true);
@@ -858,13 +843,11 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
       ).toBe(true);
       expect((await host.dispatch("write", { path: "created.txt", content: "new-file" }, sig)).ok).toBe(true);
 
-      // External writer saves a newer edit to doc.txt BEFORE undo().
       writeFileSync(join(root, "doc.txt"), "external-later-save\n");
 
       const undoReply = await host.dispatch("undo", {}, sig);
       expect(undoReply.ok).toBe(true);
       const u = (undoReply as { ok: true; value: Record<string, unknown> }).value;
-      // created.txt and untouched.txt reverted cleanly; doc.txt was skipped and retained!
       expect(u.revertedCount).toBe(2);
       expect(u.skippedCount).toBe(1);
       expect(u.remainingCount).toBe(1);
@@ -875,13 +858,11 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
       expect((u.rollbackBoundary as { journaledFileOpsReverted: boolean }).journaledFileOpsReverted).toBe(
         false,
       );
-      // External save MUST NOT be overwritten!
       expect(readFileSync(join(root, "doc.txt"), "utf8")).toBe("external-later-save\n");
       expect(readFileSync(join(root, "untouched.txt"), "utf8")).toBe("base\n");
       expect(existsSync(join(root, "created.txt"))).toBe(false);
       expect(host.mutationSummary().filesChanged).toEqual(["doc.txt"]);
 
-      // I/O error during undo retains the snapshot so a later retry still restores the file.
       const lockedDir = join(root, "locked");
       mkdirSync(lockedDir, { recursive: true });
       writeFileSync(join(lockedDir, "f.txt"), "v0\n");
@@ -908,7 +889,6 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
       } finally {
         chmodSync(lockedDir, 0o700);
       }
-      // Snapshot was NOT discarded: retrying undo() after permissions recover restores v0!
       const retryUndo = await host2.dispatch("undo", {}, sig);
       expect(retryUndo.ok).toBe(true);
       expect(
@@ -940,7 +920,6 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
     expect(JSON.parse(refused.result as string)).toBe("PermissionDenied:sandbox_not_ready");
     expect(refused.bashRan).toBe(false);
 
-    // scratchDir lives strictly outside agentRoot, and an explicit path `ask` rule blocks scratch writes too.
     const { ctx, root } = makeEnv();
     const res = await runCm(
       ctx,
@@ -1025,7 +1004,6 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
   });
 
   test("Finding 5: secret-bearing filenames cannot be probed via glob/grep, and truncated source reads never leak a secret prefix", async () => {
-    // Direct unit proof: maskBytesPrefix with sourceTruncated=true NEVER flushes a trailing partial secret prefix.
     const partialCutBuf = Buffer.from(`${"a".repeat(56)}${GLOBAL_MASK_FIXTURE.slice(0, 8)}`, "utf8");
     const nonEofMasked = maskBytesPrefix(partialCutBuf, [[GLOBAL_MASK_FIXTURE, "[secret:GLOBAL]"]], 64, true);
     expect(nonEofMasked.truncated).toBe(true);
@@ -1034,7 +1012,6 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
 
     const { ctx, root } = makeEnv({ useSecrets: true });
     writeFileSync(join(root, `dump-${GLOBAL_MASK_FIXTURE}.txt`), "needle-content\n");
-    // Secret starts at byte 56, straddling a 64-byte source read cutoff.
     writeFileSync(join(root, "straddle.txt"), `${"a".repeat(56)}${GLOBAL_MASK_FIXTURE}${"z".repeat(60)}`);
 
     const res = await runCm(
@@ -1072,7 +1049,6 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
   });
 
   test("Finding 6: linear-time regex/glob resists ReDoS, rejects non-regular features, interrupts scans at deadline, and aborts edit before commit", async () => {
-    // 1. Direct Thompson NFA + DP glob timing verification on classic catastrophic-backtracking inputs.
     const t0 = performance.now();
     const evilRe = compileSafeRegex("(a+)+$", true);
     expect(evilRe(`${"a".repeat(5_000)}!`)).toBe(false);
@@ -1085,7 +1061,6 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
     expect(() => compileSafeRegex("(?=foo)bar", true)).toThrow(/Lookahead/);
     expect(() => compileSafeRegex("a{5000}", true)).toThrow();
 
-    // 2. End-to-end grep with ReDoS pattern and unsupported backreference.
     const { ctx, root } = makeEnv();
     writeFileSync(join(root, "long.txt"), `${"a".repeat(2_000)}!\nhello-123\n`);
     let ticks = 0;
@@ -1108,7 +1083,6 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
     });
     expect(ticks).toBeGreaterThanOrEqual(1);
 
-    // 3. Cancellation arriving while `edit` awaits masks aborts BEFORE writing to disk.
     const abortCtrl = new AbortController();
     writeFileSync(join(root, "abort-edit.txt"), "before\n");
     const slowSecretCtx: OpContext = {
@@ -1139,7 +1113,6 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
       expect(reply).toMatchObject({ ok: false, error: { code: "cancelled" } });
       expect(readFileSync(join(root, "abort-edit.txt"), "utf8")).toBe("before\n");
 
-      // 4. Expired deadline interrupts a large directory walk immediately without blocking.
       for (let i = 0; i < 40; i++) {
         mkdirSync(join(root, `d-${i}`), { recursive: true });
         writeFileSync(join(root, `d-${i}`, "f.txt"), "x");
@@ -1178,7 +1151,6 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
     expect(res.logs.at(-1)?.level).toBe("warn");
     expect(res.logs.at(-1)?.text).toContain("console output truncated");
     expect(res.output).toContain("console output truncated");
-    // Must validate cleanly against the server's exact `codeModeResult` wire schema!
     expect(() => codeModeResult.parse(res)).not.toThrow();
   });
 
@@ -1225,7 +1197,6 @@ describe("Runner Local Code Mode: Round 1 hardening regressions (Findings 1-8)",
 
 describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)", () => {
   test("Round 2 #2: manual-mode mounts reject symlinked/file/protected allow targets and command-policy handles backslash paths", async () => {
-    // 1. Platform-aware path matching in command-policy.ts (explicit win32 flavor vs POSIX default).
     expect(normalizePath("C:\\Work\\Agent\\secrets\\k.txt", "win32")).toBe("c:/Work/Agent/secrets/k.txt");
     const winPolicy = {
       mode: "auto" as const,
@@ -1241,8 +1212,6 @@ describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)",
     };
     expect(judgePath("secrets/sub/a.txt", relWinPolicy, "win32").kind).toBe("deny");
 
-    // 2. Manual-mode mount selection rejects symlinks (both escaping and pointing to denied dirs),
-    //    regular files, and protected escalation directories, mounting ONLY real authorized dirs.
     let capturedFs: WrapInput["fs"] | null = null;
     const capturingSandbox: CommandSandbox = {
       status: () => ({ state: "on", engine: "bubblewrap", reason: null }),
@@ -1307,7 +1276,6 @@ describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)",
       expect(
         (await host.dispatch("edit", { path: "perm-doc.txt", oldText: "v0", newText: "v1" }, sig)).ok,
       ).toBe(true);
-      // Intervening permission change (`chmod 0o644`) with identical content and inode.
       chmodSync(docPath, 0o644);
 
       const undoReply = await host.dispatch("undo", {}, sig);
@@ -1323,11 +1291,9 @@ describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)",
       expect((u.rollbackBoundary as { journaledFileOpsReverted: boolean }).journaledFileOpsReverted).toBe(
         false,
       );
-      // Both content AND the intervening chmod MUST be preserved untouched!
       expect(readFileSync(docPath, "utf8")).toBe("v1\n");
       expect(fileModeBits(statSync(docPath).mode)).toBe(0o644);
 
-      // Direct commit guard check: same-inode, same-size, same-mode IN-PLACE content overwrite MUST fail commit!
       const inplacePath = join(root, "inplace.txt");
       writeFileSync(inplacePath, "AAAA", { mode: 0o600 });
       const stBefore = statSync(inplacePath, { bigint: true });
@@ -1338,7 +1304,6 @@ describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)",
         mode: fileModeBits(stBefore.mode),
         sha256: sha256Hex(Buffer.from("AAAA")),
       };
-      // Overwrite IN PLACE (same inode, same size 4, same mode 0o600, different bytes "BBBB").
       const fd = openSync(inplacePath, constants.O_WRONLY | constants.O_TRUNC);
       try {
         writeSync(fd, Buffer.from("BBBB"));
@@ -1371,7 +1336,6 @@ describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)",
 
   test("Round 2 #5: edit rejects oversized expansion before allocating and chunked NFA honors mid-line cancellation", async () => {
     const { ctx, root } = makeEnv();
-    // 50,000 occurrences of "a" replaced by 5,000-byte strings would allocate ~250 MB if unchecked upfront.
     writeFileSync(join(root, "expand.txt"), "a".repeat(50_000));
     const t0 = performance.now();
     const res = await runCm(
@@ -1383,7 +1347,6 @@ describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)",
     expect(performance.now() - t0).toBeLessThan(2_000);
     expect(readFileSync(join(root, "expand.txt"), "utf8").length).toBe(50_000);
 
-    // Chunked NFA checks `checkLive` mid-line on very long lines and stops immediately when cancelled.
     const matcher = compileSafeRegexMatcher("a+b+c+d+e+$", true);
     let checks = 0;
     const stopErr = new Error("stopped-mid-line");
@@ -1420,7 +1383,6 @@ describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)",
 
     const lowRes = await runOrderProbe(lowSecret);
     const highRes = await runOrderProbe(highSecret);
-    // Ordering and single-item limit cutoff MUST be identical whether raw secret starts with "aaa" or "zzz".
     expect(lowRes).toEqual({
       all: ["[secret:ORD]-note.txt", "middle.txt"],
       first: ["[secret:ORD]-note.txt"],
@@ -1433,7 +1395,6 @@ describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)",
     const { ctx, root } = makeEnv();
     const insideWorkspaceTmp = join(root, "bad-tmp");
     mkdirSync(insideWorkspaceTmp, { recursive: true });
-    // Skips candidate inside agentRoot and allocates strictly outside BOTH runnerHome and agentRoot.
     const allocated = createIsolatedScratchDir(sharedHome, root, [], [insideWorkspaceTmp, tmpdir()]);
     try {
       expect(inside(allocated, root)).toBe(false);
@@ -1441,12 +1402,10 @@ describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)",
     } finally {
       rmSync(allocated, { recursive: true, force: true });
     }
-    // Fails closed if NO isolated candidate outside runnerHome and agentRoot exists.
     expect(() =>
       createIsolatedScratchDir(sharedHome, root, [], [insideWorkspaceTmp, join(sharedHome, "sub")]),
     ).toThrow(/isolated scratchDir/);
 
-    // Bash creating > 50 subdirectories in scratchDir fails with too_large and resets scratchDir.
     const dirCap = await runCm(
       ctx,
       `
@@ -1464,7 +1423,6 @@ describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)",
       after: [],
     });
 
-    // Bash leaving an unreadable chmod 000 dir in scratchDir fails closed (not ignored!) and resets cleanly.
     const chmodFail = await runCm(
       ctx,
       `
@@ -1482,7 +1440,6 @@ describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)",
 
   test("Round 2 #8: cutting a valid multi-byte UTF-8 file at maxReadSourceBytes never emits U+FFFD", async () => {
     const { ctx, root } = makeEnv();
-    // Byte 64 lands right inside a 2-byte accented char, 3-byte CJK char, and 4-byte emoji.
     writeFileSync(join(root, "cut-accent.txt"), `a${"é".repeat(40)}`);
     writeFileSync(join(root, "cut-cjk.txt"), `a${"中".repeat(30)}`);
     writeFileSync(join(root, "cut-emoji.txt"), `a${"😀".repeat(20)}`);
@@ -1538,13 +1495,11 @@ describe("Runner Local Code Mode: Round 2 hardening regressions (Findings 1-9)",
 
 describe("Runner Local Code Mode: Round 3 hardening regressions (Findings 1-5)", () => {
   test("Round 3 #1: POSIX flavor preserves literal backslashes in filenames and exact command paths; win32 normalizes backslashes", async () => {
-    // Default (POSIX) preserves literal backslashes verbatim; win32 normalizes them.
     expect(normalizePath("safe\\..\\deny")).toBe("safe\\..\\deny");
     expect(normalizePath("safe\\..\\deny", "posix")).toBe("safe\\..\\deny");
     expect(normalizePath("safe\\..\\deny", "win32")).toBe("deny");
     expect(normalizePath("/opt/a\\b/tool", "posix")).toBe("/opt/a\\b/tool");
 
-    // Exact POSIX executable-path allow rules must NOT conflate `\` with `/`.
     const cmdPolicy = {
       mode: "manual" as const,
       sandboxed: true,
@@ -1553,7 +1508,6 @@ describe("Runner Local Code Mode: Round 3 hardening regressions (Findings 1-5)",
     expect(judgeCommand("/opt/a/tool", cmdPolicy).kind).toBe("run");
     expect(judgeCommand("/opt/a\\tool", cmdPolicy).kind).toBe("ask");
 
-    // End-to-end POSIX filesystem test with literal backslash filenames.
     if (process.platform !== "win32") {
       const { ctx, root } = makeEnv();
       writeFileSync(join(root, "safe\\..\\deny"), "LITERAL-BACKSLASH-SAFE\n");
@@ -1612,7 +1566,6 @@ describe("Runner Local Code Mode: Round 3 hardening regressions (Findings 1-5)",
     expect(v.truncated).toBe(true);
     expect(v.matches.length).toBeLessThanOrEqual(15);
 
-    // Mid-walk cancellation aborts cleanly during streaming enumeration.
     const scratch = mkdtempSync(join(tmpdir(), "cm-r3-walk-"));
     try {
       const abortCtrl = new AbortController();
@@ -1643,7 +1596,6 @@ describe("Runner Local Code Mode: Round 3 hardening regressions (Findings 1-5)",
     expect(() => createIsolatedScratchDir(regularFile, root)).toThrow(/runnerHome/);
     expect(() => createIsolatedScratchDir(sharedHome, root, [missingAgent])).toThrow(/allowed workspace/);
 
-    // Bash creating > 200 files triggers streaming short-circuit audit rejection and resets scratchDir.
     const fileCap = await runCm(
       ctx,
       `
@@ -1669,11 +1621,9 @@ describe("Runner Local Code Mode: Round 3 hardening regressions (Findings 1-5)",
     expect(() =>
       ensureParentDirsSafe(root, target, "partial-a/partial-b/partial-c/file.txt", () => {
         step++;
-        // Allow `partial-a` to be created, then cancel before creating `partial-b`.
         if (step === 2) throw new Error("canceled-mid-mkdir");
       }),
     ).toThrow("canceled-mid-mkdir");
-    // The partially created `partial-a` directory MUST be rolled back cleanly!
     expect(existsSync(join(root, "partial-a"))).toBe(false);
   });
 
@@ -1730,7 +1680,6 @@ describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)",
 
     const openFdCount = () => (process.platform === "linux" ? readdirSync("/proc/self/fd").length : -1);
 
-    // 1. Direct verification of non-ASCII, literal backslash, symlink, FIFO, and FD hygiene.
     const probeDir = mkdtempSync(join(tmpdir(), "cm-r4-probe-"));
     try {
       writeFileSync(join(probeDir, "émoji-😀.txt"), "u");
@@ -1751,7 +1700,6 @@ describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)",
         }
       } finally {
         sh.closeSync();
-        // Idempotent double-close must not throw or double-free.
         sh.closeSync();
       }
       expect(() => sh.readSync()).toThrow();
@@ -1762,7 +1710,6 @@ describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)",
       expect(syncNames.has(".")).toBe(false);
       expect(syncNames.has("..")).toBe(false);
 
-      // Early break + thrown error in async handle must release FD cleanly.
       const ah = await openBoundedDir(probeDir);
       try {
         expect(await ah.read()).not.toBeNull();
@@ -1779,7 +1726,6 @@ describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)",
       rmSync(probeDir, { recursive: true, force: true });
     }
 
-    // 2. Prove glob walk cap, mid-walk abort, and sync scratch audit NEVER call fs.readdir/readdirSync/Dir.
     const { ctx, root } = makeEnv();
     for (let i = 0; i < 2_500; i++) {
       writeFileSync(join(root, `file-${String(i).padStart(4, "0")}.txt`), "");
@@ -1818,7 +1764,6 @@ describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)",
           maxWalkEntries: 20,
         });
 
-        // Bounded walk stops immediately at 20 entries on a 2,500-file directory.
         const bounded = await host.dispatch("glob", { pattern: "*.txt" }, new AbortController().signal);
         expect(bounded.ok).toBe(true);
         if (bounded.ok) {
@@ -1827,7 +1772,6 @@ describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)",
           expect(val.matches.length).toBeLessThanOrEqual(20);
         }
 
-        // Mid-walk abort via macrotask timer cancels an unbounded walk cleanly.
         const fullHost = new RunnerCodeHost({
           ctx,
           policy: AUTO_SANDBOXED,
@@ -1840,7 +1784,6 @@ describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)",
         const aborted = await fullHost.dispatch("glob", { pattern: "*.txt" }, abortCtrl.signal);
         expect(aborted).toMatchObject({ ok: false, error: { code: "cancelled" } });
 
-        // Sync scratch audit short-circuits on the 250-file scratchDir without invoking fs.readdirSync.
         const auditReject = await host.dispatch(
           "write",
           { path: join(scratch, "extra.txt"), content: "overflow" },
@@ -1882,7 +1825,6 @@ describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)",
     writeFileSync(join(targetDir, "secret.txt"), "INSIDE-TARGET\n");
     symlinkSync("target/sub", join(root, "lnk"));
 
-    // Verify canonicalization matches portable POSIX `realpath` and the known canonical target path.
     const rp = spawnSync("realpath", [`${root}/lnk/..`], { encoding: "utf8" });
     expect(rp.status).toBe(0);
     expect(rp.stdout.trim()).toBe(targetDir);
@@ -1897,7 +1839,6 @@ describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)",
       signal: new AbortController().signal,
     };
 
-    // Code Mode rejects traversing `lnk/../secret.txt` (cannot silently collapse `lnk/..`).
     const res = await runCm(
       ctx,
       `
@@ -1912,7 +1853,6 @@ describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)",
       wsErr: "PermissionDenied:not_allowed",
     });
 
-    // Scratch paths with `symlink/..` also follow the symlink before `..` (in-root -> not_allowed; escaping -> outside_work_dir).
     const scratch = mkdtempSync(join(tmpdir(), "cm-r4-sl-"));
     try {
       mkdirSync(join(scratch, "t", "s"), { recursive: true });
@@ -1993,7 +1933,6 @@ describe("Runner Local Code Mode: Round 4 hardening regressions (Findings 1-2)",
           expect(asyncErr).toBeInstanceOf(BoundedDirUnavailableError);
           expect((asyncErr as NodeJS.ErrnoException).code).toBe("EOPNOTSUPP");
 
-          // Host glob and scratch write must both fail closed instead of silently returning empty or calling Dir.
           const host = new RunnerCodeHost({
             ctx,
             policy: AUTO_SANDBOXED,
@@ -2046,7 +1985,6 @@ describe("Runner Local Code Mode: W3A-5 performance & Phase 3 safety regressions
           secretFileCalls++;
           if (!scheduled) {
             scheduled = true;
-            // Simulates a secret file being registered while `#walkFiles` yields to the macrotask queue.
             setImmediate(() => {
               dynamicSecrets.push(firstTarget, lastTarget);
             });
@@ -2080,14 +2018,12 @@ describe("Runner Local Code Mode: W3A-5 performance & Phase 3 safety regressions
         expect(val.matches).not.toContain("entry-599.txt");
         expect(val.matches.length).toBe(598);
       }
-      // Hoisting avoids per-entry reads while still revalidating across awaits.
       expect(secretFileCalls).toBeGreaterThan(1);
       expect(secretFileCalls).toBeLessThan(50);
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
 
-    // `#grep` must revalidate every opened file path freshly even if it was not secret during `#walkFiles`.
     const { ctx: grepBaseCtx, root: grepRoot } = makeEnv();
     writeFileSync(join(grepRoot, "a.txt"), "TARGET_MATCH\n");
     writeFileSync(join(grepRoot, "b.txt"), "TARGET_MATCH\n");
@@ -2099,7 +2035,7 @@ describe("Runner Local Code Mode: W3A-5 performance & Phase 3 safety regressions
       secrets: {
         secretFiles: () => {
           grepSecretCalls++;
-          // Calls 1-3 happen on root check + `#walkFiles`; call 4 is opening `a.txt`, call 5+ is opening `b.txt`.
+          // Calls 1-3: root check + #walkFiles; call 4: a.txt; call 5+: b.txt.
           return grepSecretCalls >= 5 ? [secretB] : [];
         },
         masks: async () => [],
@@ -2166,7 +2102,6 @@ describe("Runner Local Code Mode: W3A-5 performance & Phase 3 safety regressions
         }
       }
 
-      // Masked placeholder and plain text remain searchable after `maskBytesPrefix`.
       const maskedLabel = await host.dispatch(
         "grep",
         { pattern: "\\[secret:API_KEY\\]", regex: true, caseSensitive: true },
@@ -2193,7 +2128,6 @@ describe("Runner Local Code Mode: W3A-5 performance & Phase 3 safety regressions
   });
 
   test("Greek ΟΣ/οσ and Unicode case-insensitive regex grep preserve per-character Thompson NFA parity", async () => {
-    // Direct matcher checks for context-dependent Greek sigma, Kelvin sign, and Turkish dotted I.
     expect(compileSafeRegex("οσ", false)("ΟΣ")).toBe(true);
     expect(compileSafeRegex("οσ", false)("Ος")).toBe(false);
     expect(compileSafeRegex("fooοσbar", false)("FOOΟΣBAR")).toBe(true);
@@ -2273,7 +2207,6 @@ describe("Runner Local Code Mode: W3A-5 performance & Phase 3 safety regressions
   });
 
   test("compileGlob fast paths, AST regex prefilter, long-line grep, and UTF-8 BOM decode maintain exact parity", async () => {
-    // 1. Reference DP glob matcher parity across fast paths and complex patterns.
     const refGlob = (pattern: string, str: string): boolean => {
       const normalized = pattern.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+/g, "/");
       const open = normalized.indexOf("{");
@@ -2472,7 +2405,6 @@ describe("Runner Local Code Mode: W3A-5 performance & Phase 3 safety regressions
       }
     }
 
-    // 2. AST prefilter + `test()` vs exact unprefiltered Thompson NFA (`testAsync()`) parity.
     const regexPatterns = [
       "^hello-[0-9]+$",
       "\\b(TODO|FIXME|HACK)\\b",
@@ -2527,7 +2459,6 @@ describe("Runner Local Code Mode: W3A-5 performance & Phase 3 safety regressions
       }
     }
 
-    // 3. Long-line (> 2,048 chars) grep and single-pass UTF-8 BOM + binary handling.
     const { ctx, root } = makeEnv();
     writeFileSync(join(root, "bom.txt"), Buffer.from([0xef, 0xbb, 0xbf, ...Buffer.from("hello-bom\n")]));
     writeFileSync(join(root, "bad-utf8.bin"), Buffer.from([0xff, 0xfe, 0x41]));
@@ -2576,7 +2507,6 @@ describe("Runner Local Code Mode: W3A-5 performance & Phase 3 safety regressions
   });
 
   test("R2 S1/S2: nested huge quantifiers reject before prefilter expansion and heavy short-line regex grep yields/times out on deadline", async () => {
-    // S1: 3 nested `{100}` quantifiers must hit the 1,024-state NFA cap before prefilter string expansion.
     const repeatSpy = spyOn(String.prototype, "repeat");
     try {
       const t0 = performance.now();
@@ -2587,7 +2517,6 @@ describe("Runner Local Code Mode: W3A-5 performance & Phase 3 safety regressions
       repeatSpy.mockRestore();
     }
 
-    // S2: 32 x 2,048 'a' lines with `[a-z]{64}[0-9]` must let a 5ms timer fire and time out on deadline.
     const { ctx, root } = makeEnv();
     writeFileSync(
       join(root, "heavy-short.txt"),
@@ -2622,7 +2551,6 @@ describe("Runner Local Code Mode: W3A-5 performance & Phase 3 safety regressions
         clearTimeout(timer);
       }
 
-      // Cumulative work-budget path (sync lines with `lineWork <= GREP_SYNC_NFA_WORK_LIMIT`) also yields and cancels.
       const abortCtrl = new AbortController();
       const abortTimer = setTimeout(() => abortCtrl.abort(), 5);
       try {

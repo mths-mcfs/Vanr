@@ -4,15 +4,10 @@ import { cx } from "../internal/cx.ts";
 const NAME = "Vanr";
 
 export type WordmarkProps = Omit<ComponentPropsWithRef<"span">, "children"> & {
-  /** full: mark and name. mark: the mark alone, for tight spots like a favicon or a collapsed sidebar. */
   variant?: "full" | "mark";
   size?: "sm" | "md" | "lg";
 };
 
-/**
- * The Vanr mark: a V cut through by a stave, the same stroke grammar as an agent sigil, with the
- * joint marked in the accent.
- */
 function Mark() {
   return (
     <svg className="vr-wordmark__mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false">

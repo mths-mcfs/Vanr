@@ -1,4 +1,3 @@
-// The Field case table, shared by the server-render test and the hydration test.
 import type { expect as bunExpect } from "bun:test";
 import type { ReactElement } from "react";
 import {
@@ -14,14 +13,10 @@ import {
 } from "../src/index.ts";
 
 export type Facts = {
-  /** Every id attribute, in document order. */
   ids: string[];
-  /** The Field's own label: its `for`, or null when it names a group instead. */
   fieldFor: string | null;
   fieldLabelId: string;
-  /** Ids of the form controls (input, textarea, select, role=checkbox|switch|combobox button). */
   controls: string[];
-  /** `for` of every inline choice label. */
   choiceFors: string[];
   html: string;
 };

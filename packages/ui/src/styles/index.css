@@ -1,4 +1,3 @@
-/* @vanr/ui styles. Import once at the app root: import "@vanr/ui/styles.css"; */
 @layer vanr.reset, vanr.tokens, vanr.base, vanr.components;
 
 @import "@fontsource/ibm-plex-sans/400.css";

@@ -1,8 +1,3 @@
-// Desktop app-data storage and strict non-secret configuration.
-// Enforces 0700 dirs, 0600 files, atomic temp+rename writes, ancestor-wide symlink refusal,
-// true dirfd-relative `openat`/`mkdirat`/`fchmod`/`renameat`/`unlinkat` anchored to verified
-// `O_DIRECTORY | O_NOFOLLOW` descriptors, strict server URL validation, and Zod strict schema
-// validation so runner tokens or session cookies are never written to desktop config.
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -59,11 +54,8 @@ export interface DesktopConfig {
   readonly workspaceId: string | null;
   readonly quickOpenHotkey: string;
   readonly notificationsEnabled: boolean;
-  /** Starts the embedded runner on launch ONLY when it is already explicitly paired (D5-5). */
   readonly autoStartRunner: boolean;
-  /** Runner self-update preference; defaults off with no paid desktop auto-updater backend (D5-5). */
   readonly runnerAutoUpdate: boolean;
-  /** Opt-in OS login autostart; defaults off until explicitly enabled by the user. */
   readonly launchAtLogin: boolean;
   readonly windowBounds: WindowBounds;
   readonly trayPollIntervalMs: number;
@@ -85,16 +77,10 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
-/** Exact loopback check for plain HTTP allowances (`localhost`, `127.0.0.1`, `[::1]`). */
 export function isLoopbackHost(hostname: string): boolean {
   return LOOPBACK_HOSTS.has(hostname.toLowerCase());
 }
 
-/**
- * Validates and normalizes a Vanr server base URL.
- * Requires `https:` for all non-loopback hosts, allows `http:` only for exact loopback hosts,
- * and rejects embedded credentials, non-HTTP(S) schemes, query strings, fragments, and control chars.
- */
 export function validateServerUrl(input: string): string {
   if (typeof input !== "string") {
     throw new DesktopConfigError("invalid_url", "Server URL must be a string");
@@ -113,7 +99,7 @@ export function validateServerUrl(input: string): string {
     );
   }
 
-  // Reject any raw userinfo marker (`@`) inside the authority, including empty `http://:@host`.
+  // Reject raw userinfo "@" in authority, including empty "http://:@host".
   const schemeEnd = trimmed.indexOf("://");
   if (schemeEnd > 0) {
     const afterScheme = trimmed.slice(schemeEnd + 3);
@@ -157,7 +143,6 @@ export function validateServerUrl(input: string): string {
   return `${parsed.origin}${normalizedPath}`;
 }
 
-/** Returns true only when `candidateUrl` is HTTP(S) without credentials and matches `trustedServerUrl`'s exact origin. */
 export function isSameTrustedOrigin(candidateUrl: string, trustedServerUrl: string): boolean {
   let trustedOrigin: string;
   try {
@@ -178,10 +163,6 @@ export function isSameTrustedOrigin(candidateUrl: string, trustedServerUrl: stri
   }
 }
 
-/**
- * Resolves the OS-appropriate application data directory for Vanr Desktop.
- * Supports `VANR_DESKTOP_CONFIG_DIR` override for tests and portable installations.
- */
 export function resolveDesktopConfigDir(options: ResolveConfigDirOptions = {}): string {
   const env = options.env ?? process.env;
   const override = env[DESKTOP_CONFIG_DIR_ENV]?.trim();
@@ -253,7 +234,6 @@ const windowBoundsSchema = z
   })
   .strict();
 
-/** Validates and rounds finite native window bounds against the canonical config schema. */
 export function parseWindowBounds(raw: unknown): WindowBounds | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
@@ -273,10 +253,6 @@ export function parseWindowBounds(raw: unknown): WindowBounds | null {
   return parsed.success ? parsed.data : null;
 }
 
-/**
- * Strict schema for non-secret desktop preferences.
- * Unknown properties (such as `token`, `cookie`, `apiKey`, or `password`) are rejected.
- */
 export const DesktopConfigSchema = z
   .object({
     version: z.literal(1).default(1),
@@ -340,9 +316,7 @@ function makePosixErrnoError(op: string, targetPath: string, errno: number): Nod
 function safeCloseFd(fd: number): void {
   try {
     closeSync(fd);
-  } catch {
-    // Best-effort close.
-  }
+  } catch {}
 }
 
 function readUtf8FdBounded(fd: number, maxBytes: number, displayPath: string): string {
@@ -366,10 +340,6 @@ function readUtf8FdBounded(fd: number, maxBytes: number, displayPath: string): s
   return Buffer.concat(chunks, total).toString("utf8");
 }
 
-/**
- * Walks every path component from filesystem root down to `dirPath` via `openat` + `mkdirat`
- * relative to each verified parent FD, refusing any symlinked ancestor or leaf component.
- */
 function openVerifiedDirHandlePosix(
   ops: PosixDirOps,
   dirPath: string,
@@ -483,11 +453,6 @@ function openVerifiedDirHandlePosix(
   }
 }
 
-/**
- * Fallback ancestor walk for Windows or runtimes without POSIX dirfd syscalls.
- * Walks every path component from filesystem root down to `dirPath`, refusing any symlinked
- * ancestor or leaf component.
- */
 function walkVerifiedDirectoryFallback(dirPath: string, createMissing: boolean): string | null {
   if (typeof dirPath !== "string" || dirPath.trim() === "" || dirPath.includes("\0")) {
     throw new DesktopConfigError("invalid_path", "Directory path is invalid");
@@ -594,7 +559,6 @@ function closeDirHandle(handle: VerifiedDirHandle): void {
   }
 }
 
-/** Fallback stability verification when POSIX `dirfd`-relative ops are unavailable. */
 function assertDirHandleStableFallback(handle: VerifiedDirHandle): void {
   const checked = walkVerifiedDirectoryFallback(handle.absDir, false);
   if (checked !== handle.absDir) {
@@ -624,10 +588,6 @@ function assertLeafInsideDir(absDir: string, filePath: string): { absFile: strin
   return { absFile, fileName };
 }
 
-/**
- * Checks via `dirfd`-relative `openat(..., O_NOFOLLOW | O_NONBLOCK)` that an existing leaf entry
- * (if present) is a regular file and not a symlink, directory, or special file.
- */
 function assertLeafNotSymlinkPosix(ops: PosixDirOps, dirfd: number, fileName: string, absFile: string): void {
   const probeFlags =
     fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0) | ops.cloexecFlag;
@@ -640,8 +600,7 @@ function assertLeafNotSymlinkPosix(ops: PosixDirOps, dirfd: number, fileName: st
     if (res.errno === POSIX_ERRNO.EISDIR) {
       throw new DesktopConfigError("invalid_path", `Expected regular file: ${absFile}`);
     }
-    // Note: POSIX `openat(..., O_NOFOLLOW)` checks `ELOOP` before permissions, so `EACCES` cannot
-    // mask a symlink target; allow atomic replacement of an unreadable regular file.
+    // openat(O_NOFOLLOW) returns ELOOP before EACCES; unreadable regular files still pass.
     if (res.errno === POSIX_ERRNO.EACCES) return;
     throw makePosixErrnoError("openat", absFile, res.errno);
   }
@@ -655,11 +614,6 @@ function assertLeafNotSymlinkPosix(ops: PosixDirOps, dirfd: number, fileName: st
   }
 }
 
-/**
- * Ensures a directory exists with 0700 permissions (applied via `fchmodSync` on an FD opened
- * component-by-component with `openat(..., O_DIRECTORY | O_NOFOLLOW)`) and refuses symlinks along
- * the entire ancestor path.
- */
 export function ensurePrivateDir(dirPath: string): void {
   const handle = openVerifiedDirHandle(dirPath, true);
   if (!handle) {
@@ -677,10 +631,6 @@ export function ensurePrivateDir(dirPath: string): void {
   }
 }
 
-/**
- * Reads a private UTF-8 file relative to an ancestor-verified `O_DIRECTORY | O_NOFOLLOW` dirfd
- * via `openat(dirfd, filename, O_RDONLY | O_NOFOLLOW)` with an upper byte bound.
- */
 export function readPrivateFile(
   dirPath: string,
   filePath: string,
@@ -753,11 +703,6 @@ export function readPrivateFile(
   }
 }
 
-/**
- * Atomically writes a 0600 private file anchored strictly to an ancestor-verified 0700 dirfd
- * using `openat(dirfd, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)`, `fchmod`,
- * `fsync`, and `renameat(dirfd, tmpName, dirfd, fileName)` (cleaning up via `unlinkat` on error).
- */
 export function writePrivateFileAtomic(dirPath: string, filePath: string, data: string): void {
   const handle = openVerifiedDirHandle(dirPath, true);
   if (!handle) {
@@ -840,7 +785,7 @@ export function writePrivateFileAtomic(dirPath: string, filePath: string, data: 
       try {
         fsyncSync(handle.fd);
       } catch {
-        // Some filesystems disallow fsync on directory FDs; file data was already fsynced.
+        // Some filesystems reject fsync on dir FDs; file data is already synced.
       }
     }
   } catch (err) {
@@ -860,7 +805,6 @@ export function writePrivateFileAtomic(dirPath: string, filePath: string, data: 
   }
 }
 
-/** Reads and validates `desktop.json`, returning `null` if it does not exist yet. */
 export function readDesktopConfig(configDir: string): DesktopConfig | null {
   const path = desktopConfigPath(configDir);
   const rawText = readPrivateFile(configDir, path, MAX_CONFIG_FILE_BYTES);
@@ -875,12 +819,10 @@ export function readDesktopConfig(configDir: string): DesktopConfig | null {
   return parseDesktopConfig(parsedJson);
 }
 
-/** Loads `desktop.json` or returns validated default preferences when none exists yet. */
 export function loadDesktopConfig(configDir: string): DesktopConfig {
   return readDesktopConfig(configDir) ?? createDefaultDesktopConfig();
 }
 
-/** Validates and atomically persists non-secret desktop preferences with 0700/0600 permissions. */
 export function writeDesktopConfig(configDir: string, config: DesktopConfigInput): DesktopConfig {
   const validated = parseDesktopConfig(config);
   const path = desktopConfigPath(configDir);
@@ -888,7 +830,6 @@ export function writeDesktopConfig(configDir: string, config: DesktopConfigInput
   return validated;
 }
 
-/** Applies a validated partial update to the persisted desktop configuration. */
 export function updateDesktopConfig(configDir: string, patch: Partial<DesktopConfigInput>): DesktopConfig {
   const current = loadDesktopConfig(configDir);
   return writeDesktopConfig(configDir, { ...current, ...patch });

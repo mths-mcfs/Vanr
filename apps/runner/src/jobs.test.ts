@@ -5,13 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clipMiddle, DIFF_MAX, gitChanges, gitSnapshot, parseExecutorLine } from "./jobs";
 
-// End of a job (T11 P0-07): the runner sends the files that changed, the diff and the usage the executor
-// reported. Without it the job's `files` always came out empty and the assignment had no proof of what changed.
-
 const git = (cwd: string, ...args: string[]) =>
   execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd, encoding: "utf8" });
 
-/** The runner's repository for the snapshots (it stays outside the agent's folder). */
 const store = () => join(mkdtempSync(join(tmpdir(), "runner-store-")), "snapshot.git");
 
 function repo(): string {
@@ -27,7 +23,6 @@ describe("end of a job: files, diff and usage", () => {
     writeFileSync(join(dir, ".gitignore"), "secret.env\n");
     git(dir, "add", ".");
     git(dir, "commit", "-qm", "base");
-    // A change and a new file that already existed before the job do not count as the job's.
     writeFileSync(join(dir, "a.txt"), "one\nbefore\n");
     writeFileSync(join(dir, "already-here.md"), "from the system\n");
     git(dir, "add", "a.txt");
@@ -45,7 +40,6 @@ describe("end of a job: files, diff and usage", () => {
     expect(out.diff).not.toContain("+before");
     expect(out.diff).not.toContain("from the system");
     expect(out.diff).not.toContain("TOKEN");
-    // The index of whoever uses the folder stays as it was.
     expect(git(dir, "diff", "--cached", "--name-only")).toBe(staged);
   });
 
@@ -66,8 +60,6 @@ describe("end of a job: files, diff and usage", () => {
     git(dir, "commit", "-qm", "base");
     const snaps = store();
     const base = gitSnapshot(dir, snaps) as string;
-    // During the job: a new repository inside the folder, with a command in fsmonitor, registered in the
-    // folder's index (the agent writes to its own .git).
     const marker = join(mkdtempSync(join(tmpdir(), "runner-mark-")), "ran");
     const sub = join(dir, "sub");
     mkdirSync(sub);
@@ -79,12 +71,10 @@ describe("end of a job: files, diff and usage", () => {
     git(dir, "config", "core.fsmonitor", `touch ${marker}; false`);
     git(dir, "add", "sub");
     writeFileSync(join(dir, "a.md"), "hi\nchanged\n");
-    rmSync(marker, { force: true }); // the test's own `git add sub` already ran the fsmonitor
+    rmSync(marker, { force: true }); // Test's own `git add sub` already ran fsmonitor.
     const out = gitChanges(dir, snaps, base);
-    // The nested repository is not opened (that would be running git in it); the plain change next to it shows up.
     expect(out.files).toEqual(["a.md"]);
     expect(existsSync(marker)).toBe(false);
-    // The snapshot's objects go to the runner's repository, not to the folder's .git.
     const blob = execFileSync("git", ["hash-object", "--stdin"], { input: "hi\n", encoding: "utf8" }).trim();
     expect(
       execFileSync("git", ["--git-dir", snaps, "cat-file", "-t", blob], { encoding: "utf8" }).trim(),
@@ -96,7 +86,6 @@ describe("end of a job: files, diff and usage", () => {
     writeFileSync(join(dir, "a.md"), "hi\n");
     git(dir, "add", ".");
     git(dir, "commit", "-qm", "base");
-    // Another job of the same agent already wrote the secret; this one ends after it goes away.
     mkdirSync(join(dir, "creds"));
     const secret = join(dir, "creds", "to[k]en *");
     writeFileSync(secret, "ab1\n");
@@ -161,7 +150,6 @@ describe("end of a job: files, diff and usage", () => {
       cacheWriteTokens: 0,
       costUsd: null,
     });
-    // An odd number does not become negative usage.
     const odd = parseExecutorLine(
       "claude_code",
       JSON.stringify({ type: "result", result: "", usage: { input_tokens: -5, output_tokens: "x" } }),

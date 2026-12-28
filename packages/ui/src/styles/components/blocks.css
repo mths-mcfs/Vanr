@@ -1,8 +1,4 @@
-/* Blocks: the one block language every screen is built with (components/Blocks.tsx). A screen column
-   holds groups; a group is a raised box of rows split by a faint hairline. */
 @layer vanr.components {
-  /* Screen: the content column inside the sheet. The first block starts 40px from the top. */
-
   .vr-screen {
     --_width: 47.5rem;
     box-sizing: content-box;
@@ -23,8 +19,6 @@
     --_width: none;
   }
 
-  /* Group label: quiet, 34px above its group and 10px below, 4px in from the box's edge. */
-
   .vr-group-label {
     margin: 2.125rem 4px 0.625rem;
     font-size: 0.8125rem;
@@ -36,8 +30,6 @@
   .vr-screen > .vr-group-label:first-child {
     margin-top: 0;
   }
-
-  /* Group: a raised box with a soft elevation and no border line. */
 
   .vr-group {
     margin: 0;
@@ -58,7 +50,6 @@
     position: relative;
   }
 
-  /* The hairline between rows starts where the text does, 18px in, and runs to the right edge. */
   .vr-group > * + *::before {
     content: "";
     position: absolute;
@@ -70,8 +61,6 @@
     background-color: var(--vr-line);
     pointer-events: none;
   }
-
-  /* Row: leading, title, detail, value, trailing, 16px apart. */
 
   .vr-row {
     display: flex;
@@ -146,7 +135,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* With a detail column the value takes a fixed width, so the details line up across rows. */
   .vr-row__detail ~ .vr-row__value {
     flex-basis: 8rem;
   }
@@ -167,7 +155,6 @@
     font-weight: var(--vr-weight-medium);
   }
 
-  /* A quiet note after the figure: "US$ 38 of US$ 120". */
   .vr-row__value small {
     margin-inline-start: -0.4375rem;
     font-size: inherit;
@@ -175,7 +162,6 @@
     color: var(--vr-fg-subtle);
   }
 
-  /* People in a value overlap a little, each ringed in the group's fill. */
   .vr-row__value .vr-avatar {
     outline: 2px solid var(--vr-bg-raised);
   }
@@ -200,8 +186,6 @@
     height: 15px;
     color: var(--vr-fg-subtle);
   }
-
-  /* Identity row: tile, name and one sentence. */
 
   .vr-identity {
     display: flex;
@@ -242,7 +226,7 @@
     padding-inline-start: var(--vr-space-3);
   }
 
-  /* A row that is a link or a button. The ring sits inside: the group clips what overflows it. */
+  /* Inset focus ring because .vr-group clips overflow. */
 
   .vr-row[data-interactive],
   .vr-identity[data-interactive] {
@@ -265,8 +249,6 @@
     cursor: not-allowed;
   }
 
-  /* Group actions: the buttons of a group, on the right. */
-
   .vr-group-actions {
     display: flex;
     flex-wrap: wrap;
@@ -274,8 +256,6 @@
     gap: var(--vr-space-2);
     padding: var(--vr-space-3) 0.875rem 0.875rem;
   }
-
-  /* Tile: a sector's tone under a white glyph, or a face that paints itself. */
 
   .vr-tile {
     display: inline-grid;
@@ -351,8 +331,6 @@
     --_size: 100%;
     border-radius: inherit;
   }
-
-  /* Meter: a thin bar of the foreground color on a faint track. */
 
   .vr-meter {
     display: inline-block;

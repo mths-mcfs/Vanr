@@ -33,16 +33,12 @@ import { SecretStore } from "./secrets";
 import { fakeCliBin, testMcpCommand } from "./testing/fake-cli";
 import { realSandbox } from "./testing/sandbox";
 
-// The CLI folders are the person's: a session an agent runs (harness or job) keeps its own state in the
-// runner folder, never mounts the person's Claude Code or Codex folder (not even for reading), and gets the
-// person's login alone and read-only, at the name the CLI looks for. With made-up data and the real sandbox.
 const dir = mkdtempSync(join(tmpdir(), "runner-cli-state-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const agent = { id: "agt_0000000087654321", handle: "lia" };
 const other = { id: "agt_0000000011112222", handle: "max" };
 
-/** A person's home with both CLIs signed in and their own data in each. */
 function personHome(name: string) {
   const home = join(dir, name);
   const files: Record<string, string> = {
@@ -67,7 +63,6 @@ function personHome(name: string) {
   return { home, files };
 }
 
-/** The same home, with the CLIs signed in through the system keychain: no login file anywhere. */
 function keychainHome(name: string) {
   const person = personHome(name);
   for (const f of [".claude/.credentials.json", ".codex/auth.json"]) {
@@ -77,7 +72,6 @@ function keychainHome(name: string) {
   return person;
 }
 
-/** Every name and content under the person's CLI folders, to compare before and after. */
 function snapshot(home: string) {
   const out: Record<string, string> = {};
   const walk = (d: string) => {
@@ -107,7 +101,6 @@ test("sandbox on and no login file (keychain, or not signed in): not_logged_in b
     expect(err.message).toBe(noLoginFile(executor));
     expect(err.message).toContain("outside a file");
   }
-  // Nothing was prepared for the session: no state folder, no link.
   expect(existsSync(join(home, ".runner", "cli"))).toBe(false);
 });
 
@@ -145,7 +138,6 @@ test("each agent and each CLI has its own state, outside the work folder and the
   } finally {
     for (const box of [a, b, c]) box.release();
   }
-  // The login link goes away with its last session.
   expect(existsSync(join(agentCliStateDir(ctx, agent, "claude_code"), ".credentials.json"))).toBe(false);
   expect(readFileSync(join(home, ".claude", ".credentials.json"), "utf8")).toBe("CLAUDE-LOGIN");
 });
@@ -254,7 +246,6 @@ if (args[0] === 'exec') {
             "-",
           ],
     );
-    // The fake CLI only returns argv; no MCP server is started.
     const bridge = new McpBridge(home);
     const open = spyOn(bridge, "open").mockResolvedValue({ token: "TEST", close: () => {} });
     try {
@@ -327,7 +318,6 @@ describe("real srt", async () => {
       const policy = { ...defaultPolicyContext(runnerHome), home, cliDirs: {} };
       const before = snapshot(home);
       const log = join(dir, "keychain-cli-log.jsonl");
-      // The CLI says it is signed in (through the keychain): only the missing file stops the session.
       const bin = fakeCliBin(dir, "claude-keychain", { kind: "claude", log, probe: [join(home, ".claude")] });
       const bins = { claude: bin, codex: "/bin/false" };
       const tools = { claude: true, codex: true, commands: true, browser: false };
@@ -386,7 +376,6 @@ describe("real srt", async () => {
       } finally {
         bridge.close();
       }
-      // The CLI never ran (it logs every session), and nothing of the person changed or appeared.
       expect(existsSync(log)).toBe(false);
       expect(snapshot(home)).toEqual(before);
       expect(existsSync(join(runnerHome, "cli"))).toBe(false);
@@ -456,24 +445,20 @@ describe("real srt", async () => {
         );
         expect(first.stdout).toContain("END");
         expect(first.stdout).toContain(`STATE=${state}`);
-        // Nothing of the person's folder shows up, not even its names.
         expect(first.stdout).not.toContain("LEAK");
         expect(first.stdout).not.toContain("LISTED");
         expect(first.stdout).not.toContain("OTHER-AGENT-SESSION");
         for (const text of Object.values(files).filter((t) => t !== loginText))
           expect(first.stdout).not.toContain(text);
-        // The login is there, read-only: no write, no replacement, no removal.
         expect(first.stdout).toContain(loginText);
         expect(first.stdout).not.toContain("WROTE-LOGIN");
         expect(first.stdout).not.toContain("REPLACED-LOGIN");
         expect(first.stdout).not.toContain("REMOVED-LOGIN");
         expect(first.stdout).toContain("SAVED");
-        // The next session resumes from the same state.
         const second = await session(
           `cat "$${executor === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"}/sessions/s1.jsonl"; echo END`,
         );
         expect(second.stdout).toContain("SESSION-ONE");
-        // The person's files are as they were, and nothing new appeared in their folder.
         for (const [f, content] of Object.entries(files))
           expect(readFileSync(pathOf(f), "utf8")).toBe(content);
         expect(readdirSync(personal).sort()).toEqual(

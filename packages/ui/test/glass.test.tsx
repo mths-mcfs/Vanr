@@ -172,7 +172,6 @@ describe("Liquid Glass fallback and Vanr attributes", () => {
     const root = createRoot(container);
 
     try {
-      // Mounting while data-glass="off" must never request WebGL2.
       document.documentElement.dataset.glass = "off";
       await act(async () => {
         root.render(<Probe />);
@@ -182,14 +181,12 @@ describe("Liquid Glass fallback and Vanr attributes", () => {
       expect(host?.getAttribute("data-enabled")).toBe("false");
       expect(requestedContexts).not.toContain("webgl2");
 
-      // Re-enabling glass updates the hook immediately.
       await act(async () => {
         document.documentElement.removeAttribute("data-glass");
         await Promise.resolve();
       });
       expect(host?.getAttribute("data-enabled")).toBe("true");
 
-      // Turning glass back off flips the hook back to false immediately.
       await act(async () => {
         document.documentElement.dataset.glass = "off";
         await Promise.resolve();
@@ -263,7 +260,7 @@ describe("Liquid Glass fallback and Vanr attributes", () => {
 });
 
 describe("Liquid Glass CSS layering", () => {
-  /** Extracts the body of `@layer vanr.components { ... }` blocks so Happy DOM (which skips `@layer`) can evaluate same-layer specificity. */
+  /** Unwrap @layer vanr.components for Happy DOM, which skips @layer. */
   function unwrapVanrComponentsLayer(css: string): string {
     const out: string[] = [];
     let cursor = 0;
@@ -296,7 +293,6 @@ describe("Liquid Glass CSS layering", () => {
     expect(glassCss).not.toMatch(/@layer\s+components\b/);
     expect(glassCss).not.toMatch(/@keyframes|animation:|transition:/);
 
-    // Every `position:` rule in glass.css must stay inside `@layer vanr.components` under `:where([data-glass-host])`.
     const outsideLayer = glassCss.replace(unwrapVanrComponentsLayer(glassCss), "");
     expect(outsideLayer).not.toMatch(/\bposition\s*:/);
 

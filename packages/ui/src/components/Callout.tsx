@@ -4,7 +4,6 @@ import { cx } from "../internal/cx.ts";
 import { Icon } from "./Icon.tsx";
 import { TONE_ICON, type Tone } from "./tone.ts";
 
-/** decision: something waits on the reader, such as an approval. The other tones only inform. */
 export type CalloutTone = Tone | "decision";
 
 const ICON: Record<CalloutTone, LucideIcon> = { ...TONE_ICON, decision: ShieldQuestionMark };
@@ -12,7 +11,6 @@ const ICON: Record<CalloutTone, LucideIcon> = { ...TONE_ICON, decision: ShieldQu
 export type CalloutProps = Omit<ComponentPropsWithRef<"div">, "title"> & {
   tone?: CalloutTone;
   title?: ReactNode;
-  /** Buttons or links under the text. */
   actions?: ReactNode;
 };
 

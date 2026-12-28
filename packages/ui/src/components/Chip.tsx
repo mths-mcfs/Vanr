@@ -16,7 +16,6 @@ type StaticChip = Omit<ComponentPropsWithRef<"span">, "children"> & {
 type SelectableChip = Omit<ComponentPropsWithRef<"button">, "children" | "onChange"> & {
   children: ReactNode;
   icon?: ReactNode;
-  /** A toggle filter: renders a button with aria-pressed and a check mark while selected. */
   selected: boolean;
   onSelectedChange: (selected: boolean) => void;
   onRemove?: undefined;
@@ -29,7 +28,6 @@ type RemovableChip = Omit<ComponentPropsWithRef<"span">, "children"> & {
   selected?: undefined;
   onSelectedChange?: undefined;
   onRemove: () => void;
-  /** Accessible name of the remove button, e.g. "Remove Design". */
   removeLabel: string;
   disabled?: boolean;
 };

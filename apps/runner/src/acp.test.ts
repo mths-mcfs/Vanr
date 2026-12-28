@@ -25,15 +25,10 @@ import { testMcpCommand } from "./testing/fake-cli";
 interface FakeAcpConfig {
   log: string;
   sessionId?: string;
-  /** Initial `models` object returned by `session/new`. */
   models?: { currentModelId?: string };
-  /** Initial `configOptions` returned by `session/new`. */
   configOptions?: Array<{ id: string; category?: string; currentValue?: string }>;
-  /** Behavior for `session/set_model`: "ok" | "not_found" | "invalid". */
   setModelMode?: "ok" | "not_found" | "invalid";
-  /** Behavior for `session/set_config_option`: "ok" | "not_found" | "invalid". */
   setConfigMode?: "ok" | "not_found" | "invalid";
-  /** Call this MCP tool over the runner bridge during `session/prompt`. */
   mcpToolCall?: { name: string; arguments: Record<string, unknown> };
   mcpGate?: {
     announce: Record<string, unknown>;
@@ -41,35 +36,23 @@ interface FakeAcpConfig {
     toolCall: Record<string, unknown>;
   };
   protocolVersion?: unknown;
-  /** Send these `session/request_permission` requests during `session/prompt` and record answers. */
   permissionChecks?: Array<{
     label: string;
     toolCall: Record<string, unknown>;
     options: Array<{ optionId: string; name: string; kind?: string }>;
   }>;
-  /** Send these forbidden server->client requests during `session/prompt` and record errors. */
   forbiddenRequests?: Array<{ method: string; params: Record<string, unknown> }>;
-  /** Emit malformed non-JSON lines on stdout during `session/prompt`. */
   emitMalformedNoise?: boolean;
-  /** Emit an `agent_thought_chunk` before text chunks. */
   thoughtChunk?: string;
-  /** Text chunks to stream via `agent_message_chunk` (string -> single block, string[] -> array block). */
   chunks?: Array<string | string[]>;
-  /** Usage returned in `session/prompt` result. */
   usage?: Record<string, unknown>;
-  /** Usage sent in a `session/update` (`usage_update`) notification. */
   updateUsage?: Record<string, unknown>;
-  /** Hang on `session/prompt` until canceled or killed. */
   hangOnPrompt?: boolean;
   spawnStubbornHelper?: boolean;
   rawPromptReply?: Record<string, unknown>;
-  /** When `hangOnPrompt` is true, reply `cancelled` immediately on `session/cancel` instead of waiting for SIGTERM. */
   replyOnCancel?: boolean;
-  /** Return a JSON-RPC error from `session/prompt`. */
   promptError?: { code: number; message: string; data?: unknown };
-  /** Exit abruptly mid-prompt with this exit code and stderr message. */
   crashOnPrompt?: { code: number; stderr: string };
-  /** Emit a single stdout line larger than `ACP_STDOUT_LINE_MAX` during `session/prompt`. */
   emitOversizedLine?: boolean;
 }
 
@@ -539,8 +522,6 @@ function basePolicy() {
   return defaultPolicyContext(home);
 }
 
-// ---- Prova 1: Mandatory sandbox (`requireSandbox: true`) ----
-
 test("rejects with sandbox_not_ready and never spawns ACP binary when sandbox is off", async () => {
   const fake = createFakeAcp({});
   const opened = await bridge.open([], async () => ({ content: "", isError: false }));
@@ -621,8 +602,6 @@ test("rejects with sandbox_not_ready when sandbox is unavailable or wrapSandbox 
     opened.close();
   }
 });
-
-// ---- Prova 2 & Prova 3: Handshake, env array format, real McpBridge round-trip, streaming ----
 
 test("enforces initialize capabilities, array env format, env sanitization, and real McpBridge tool round-trip", async () => {
   const _meta = { mcpServer: "agent", toolName: "remember" };
@@ -740,8 +719,6 @@ test("enforces initialize capabilities, array env format, env sanitization, and 
     opened.close();
   }
 });
-
-// ---- Prova 4: Strict `session/request_permission` + fail-closed `fs/*` and `terminal/*` ----
 
 test("approves only Vanr MCP tools, rejects host tools, and returns -32601 for fs/* and terminal/*", async () => {
   const stdOptions = [
@@ -872,7 +849,6 @@ test("approves only Vanr MCP tools, rejects host tools, and returns -32601 for f
     expect(fsReply?.error?.code).toBe(-32601);
     expect(termReply?.error?.code).toBe(-32601);
 
-    // S1 R2: cross-field _meta swaps reject even when both tools are allowed; matching update approves.
     const tc = { toolCallId: "tc-m" };
     const metaCases: Array<[Record<string, unknown>, number]> = [
       [{ toolName: "remember" }, 1],
@@ -894,8 +870,6 @@ test("approves only Vanr MCP tools, rejects host tools, and returns -32601 for f
     opened.close();
   }
 });
-
-// ---- Prova 5: AbortSignal, timeout, error classification, unexpected exit, oversized line, model ----
 
 test("AbortSignal sends session/cancel, kills child without leak, releases sandbox, and rejects with canceled", async () => {
   const fake = createFakeAcp({ hangOnPrompt: true, spawnStubbornHelper: true });
@@ -921,7 +895,6 @@ test("AbortSignal sends session/cancel, kills child without leak, releases sandb
       io: { signal: ctrl.signal, emit: () => {} },
     });
 
-    // Wait until `session/prompt` and its SIGTERM-ignoring helper are running before aborting.
     let helperPid = 0;
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
@@ -945,7 +918,6 @@ test("AbortSignal sends session/cancel, kills child without leak, releases sandb
     const started = entries.find((e) => e.event === "started");
     expect(await waitUntilDead(Number(started?.pid))).toBe(true);
 
-    // Cooperative cancel: server answers `stopReason: "cancelled"` immediately after `session/cancel`.
     const coopFake = createFakeAcp({ hangOnPrompt: true, replyOnCancel: true });
     const coopCtrl = new AbortController();
     const coopSb = stubSandbox();
@@ -1164,14 +1136,12 @@ test("handles optional model selection via session/set_model, -32601 fallback, a
   };
 
   try {
-    // 1. Supported session/set_model
     const setModelOk = await runWithModel({ setModelMode: "ok" }, "gemini-4-neon");
     expect(setModelOk.res.model).toBe("gemini-4-neon");
     expect(setModelOk.log.find((e) => e.event === "rpc" && e.method === "session/set_model")?.params).toEqual(
       { sessionId: "sess_test_1", modelId: "gemini-4-neon" },
     );
 
-    // 2. Unsupported session/set_model (-32601) does not fail the turn
     const setModelMissing = await runWithModel(
       {
         setModelMode: "not_found",
@@ -1184,12 +1154,10 @@ test("handles optional model selection via session/set_model, -32601 fallback, a
     expect(setModelMissing.res.model).toBe("default-model");
     expect(setModelMissing.res.usage).toEqual({ inputTokens: 7, outputTokens: 3, cachedTokens: 0 });
 
-    // 3. Invalid model (-32602) fails cleanly
     const errInvalid = await runWithModel({ setModelMode: "invalid" }, "bad-model").catch((e) => e);
     expect(errInvalid).toBeInstanceOf(RunnerError);
     expect((errInvalid as RunnerError).code).toBe("harness_failed");
 
-    // 4. Server advertises configOptions with category "model" -> calls session/set_config_option
     const setConfig = await runWithModel(
       { configOptions: [{ id: "model_choice", category: "model", currentValue: "old-model" }] },
       "new-model",
@@ -1203,13 +1171,10 @@ test("handles optional model selection via session/set_model, -32601 fallback, a
   }
 });
 
-// ---- Pure unit tests for permission filtering, prompt formatting, usage extraction, and error mapping ----
-
 test("isAllowedAcpToolCall and selectPermissionOutcome fail closed on every spoofing vector", () => {
   const allowed = new Set(["remember", exposedName("very_long_tool_name_".repeat(4))]);
   const longExposed = exposedName("very_long_tool_name_".repeat(4));
 
-  // Valid Vanr MCP tool identifiers
   expect(
     isAllowedAcpToolCall({ title: "mcp__agent__remember", kind: "other" }, { allowedTools: allowed }),
   ).toBe(true);
@@ -1231,7 +1196,6 @@ test("isAllowedAcpToolCall and selectPermissionOutcome fail closed on every spoo
     ),
   ).toBe(true);
 
-  // Spoofing / escape vectors MUST be rejected
   expect(
     isAllowedAcpToolCall({ title: "mcp__agent__remember", kind: "execute" }, { allowedTools: allowed }),
   ).toBe(false);
@@ -1287,7 +1251,6 @@ test("isAllowedAcpToolCall and selectPermissionOutcome fail closed on every spoo
     ),
   ).toBe(false);
 
-  // Mismatched sessionId and allow_always-only options fail closed
   expect(
     selectPermissionOutcome(
       {

@@ -1,9 +1,3 @@
-// The harness in the environment: an agent turn thought by the Claude Code or Codex installed here, on the plan
-// of whoever paired. Each turn is a new process (`claude -p` or `codex exec`), with no saved session:
-// the server sends the whole context (instructions and the conversation). The CLI does not use its own tools
-// (no shell, no file editing): the agent acts only through its own tools, which arrive over MCP and
-// run on the server with the usual permissions and approvals. Before starting the CLI, the runner checks
-// that the login is a subscription; on Claude Code it checks again at `init` (`apiKeySource`).
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -33,14 +27,10 @@ import {
 
 export type HarnessTurnArgs = z.output<(typeof opArgs)["harness.turn"]>;
 
-/** Harness processes at the same time in this environment (the original uses 3). */
 const MAX_PROCESSES = 3;
 const DEFAULT_TIMEOUT_S = 6 * 3600;
 const STDERR_KEEP = 4000;
-/**
- * Codex gets the instructions in argv (`developer_instructions`). One argument on Linux goes up to
- * 128 KiB (in bytes, JSON included); beyond that, the instructions go at the start of the prompt.
- */
+/** Linux single-argv limit is 128 KiB; oversize Codex instructions go in prompt. */
 const CODEX_SYSTEM_ARGV_BYTES = 100_000;
 const codexSystemFitsArgv = (system: string) =>
   Buffer.byteLength(`developer_instructions=${JSON.stringify(system)}`) <= CODEX_SYSTEM_ARGV_BYTES;
@@ -52,7 +42,6 @@ function claudeHarnessArgs(input: { model?: string; systemFile: string; mcpFile:
     "stream-json",
     "--verbose",
     "--include-partial-messages",
-    // Without Claude Code's own tools: the agent acts only through its own (MCP).
     "--tools",
     "",
     "--strict-mcp-config",
@@ -62,8 +51,7 @@ function claudeHarnessArgs(input: { model?: string; systemFile: string; mcpFile:
     `mcp__${MCP_SERVER_NAME}`,
     "--permission-mode",
     "dontAsk",
-    // Only `local` (the turn folder, which belongs to the runner): without the person's settings.json (it may have `env`
-    // with an API key, hooks and other servers) and without CLAUDE.md from the person or from folders above the turn.
+    // "local" only: skips user settings.json (API keys/hooks) and parent CLAUDE.md.
     "--setting-sources",
     "local",
     "--no-session-persistence",
@@ -73,10 +61,7 @@ function claudeHarnessArgs(input: { model?: string; systemFile: string; mcpFile:
   ];
 }
 
-/**
- * Codex's own tools (`codex features list`) the harness does not use. `code_mode_host` stays:
- * in Codex 0.162 the MCP tools go through it (an isolated JavaScript, with no disk or shell).
- */
+/** Keep code_mode_host: Codex 0.162 routes MCP tools through it. */
 const CODEX_FEATURES_OFF = [
   "shell_tool",
   "unified_exec",
@@ -110,10 +95,8 @@ function codexHarnessArgs(input: {
   const key = `mcp_servers.${MCP_SERVER_NAME}`;
   const toml = (v: unknown) => JSON.stringify(v);
   const overrides = [
-    // Rejects an API key: Codex only runs with the ChatGPT login.
     'forced_login_method="chatgpt"',
     'approval_policy="never"',
-    // No Codex shell, files, images, web, apps or hooks: the agent acts only through its own tools.
     ...CODEX_FEATURES_OFF.map((f) => `features.${f}=false`),
     'web_search="disabled"',
     ...(input.system ? [`developer_instructions=${toml(input.system)}`] : []),
@@ -130,7 +113,6 @@ function codexHarnessArgs(input: {
     "--json",
     "--skip-git-repo-check",
     "--ephemeral",
-    // Without the person's config.toml (their MCP servers, another model provider).
     "--ignore-user-config",
     ...(input.cliKind === "own" ? ["--ignore-rules"] : []),
     "-C",
@@ -173,7 +155,6 @@ const claudeUsage = z
   .optional()
   .catch(undefined);
 
-/** The lines of `claude -p --output-format stream-json` the harness reads. */
 const claudeEvent = z.object({
   type: maybe.string,
   subtype: z.unknown().optional(),
@@ -194,7 +175,6 @@ const claudeEvent = z.object({
   result: maybe.text,
 });
 
-/** The lines of `codex exec --json` the harness reads. */
 const codexEvent = z.object({
   type: maybe.string,
   item: z.object({ type: maybe.string, text: maybe.text }).optional().catch(undefined),
@@ -206,18 +186,16 @@ const codexEvent = z.object({
   message: maybe.text,
 });
 
-/** What the person reads when an agent session cannot use their CLI login. */
 export const SIGN_IN_AGAIN =
   "Sign in to the CLI again on this computer: agent sessions only read your login and cannot renew it.";
 
-/** A CLI error: plan limit, login, or something else. */
 export function classifyHarnessError(message: string, authFailed = false): RunnerError {
   const text = message.trim().slice(-2000) || "The CLI stopped without an answer";
   if (
     /usage limit|limit reached|rate.?limit|hit your limit|resets? (at|in)|out of (extra )?usage/i.test(text)
   )
     return new RunnerError("plan_limit", text);
-  // The session reads the person's login read-only: a CLI that tried to renew it hits a read-only file.
+  // Read-only login file fails renewal inside sandbox; ask user to re-login.
   const renewBlocked =
     /read-only file system|EROFS|EBUSY|resource busy/i.test(text) &&
     /credential|auth\.json|token|login/i.test(text);
@@ -230,12 +208,11 @@ export function classifyHarnessError(message: string, authFailed = false): Runne
   return new RunnerError("harness_failed", text);
 }
 
-/** A line of `claude -p --output-format stream-json`. Returns the new text to show. */
 function claudeLine(state: StreamState, raw: string): string | null {
   const obj = parseLine(claudeEvent, raw);
   if (!obj) return null;
   if (obj.type === "system" && obj.subtype === "init") {
-    // `none` is the subscription login; any other source is an API key and the turn stops here.
+    // Only apiKeySource "none" is subscription; anything else bills an API key.
     const source = obj.apiKeySource;
     if (source !== undefined && source !== "none")
       state.error = new RunnerError(
@@ -274,7 +251,6 @@ function claudeLine(state: StreamState, raw: string): string | null {
   return null;
 }
 
-/** A line of `codex exec --json`. Returns the new text to show. */
 function codexLine(state: StreamState, raw: string): string | null {
   const obj = parseLine(codexEvent, raw);
   if (!obj) return null;
@@ -297,12 +273,10 @@ function codexLine(state: StreamState, raw: string): string | null {
     state.error ??= classifyHarnessError(obj.error?.message || state.lastError);
     return null;
   }
-  // A loose `error` may be a reconnection notice; it only counts if the turn does not finish.
   if (obj.type === "error") state.lastError = obj.message;
   return null;
 }
 
-/** Environment of the harness CLI: no API key, no session sockets, TMPDIR in the work folder. */
 function harnessEnv(cwd: string, internal: Record<string, string>): Record<string, string> {
   const tmp = join(cwd, ".tmp");
   ensureDir(tmp);
@@ -322,7 +296,6 @@ export class Harnesses {
       bins: CliBins;
       cli: CliWatch;
       bridge: McpBridge;
-      /** How to start the runner's MCP server (`<runtime> <script> mcp`). */
       mcpCommand: string[];
       sandbox: CommandSandbox;
       policy: PolicyContext;
@@ -331,10 +304,6 @@ export class Harnesses {
     },
   ) {}
 
-  /**
-   * What the harness process reads to start the runner's MCP server: the runtime, the bundle (or, running
-   * from source, the monorepo with its node_modules) and the bridge socket.
-   */
   private mcpReadable(): { outside: string[]; inner: string[] } {
     const runner = resolve(this.opts.home);
     const paths: string[] = [];
@@ -343,7 +312,7 @@ export class Harnesses {
     if (script && existsSync(script)) {
       paths.push(script);
       if (script.endsWith(".ts")) {
-        // From source: the package imports the monorepo; walks up to the highest folder with node_modules.
+        // From source, walk up to highest node_modules for monorepo imports.
         let dir = dirname(script);
         let top: string | null = null;
         while (dirname(dir) !== dir) {
@@ -399,9 +368,7 @@ export class Harnesses {
       const cwd = this.opts.access.agentRoot(agent, join(this.opts.home, "harness", "work"));
       bridge = await this.opts.bridge.open(args.tools, io.callTool);
       const link = { [MCP_TOKEN_ENV]: bridge.token, [MCP_SOCKET_ENV]: this.opts.bridge.path };
-      // In the sandbox: the CLI login, the turn folder and the work folder, the MCP; network only the CLI's.
       const bin = executor === "codex" ? this.opts.bins.codex : this.opts.bins.claude;
-      // The agent's own CLI state (sessions, memories, configuration), with the person's login read-only.
       cli = agentCli(executor, this.opts.policy, bin, agent, cwd, isolated(this.opts.sandbox.status()));
       for (const d of cli.ensure) ensureDir(d);
       const mcp = this.mcpReadable();
@@ -576,7 +543,6 @@ export class Harnesses {
     const { io } = input;
     if (io.signal.aborted) throw new RunnerError("canceled", "Canceled");
     const wrapped = await sandboxed(this.opts, { ...input.box, command: shellLine(input.cmd, input.argv) });
-    // Aborted while the sandbox opened: the CLI does not start.
     if (io.signal.aborted) {
       wrapped?.release();
       throw new RunnerError("canceled", "Canceled");
@@ -607,7 +573,6 @@ export class Harnesses {
           }
           return result;
         } catch {
-          // already exited
           return { delivered: false, terminal: false };
         }
       };
@@ -635,7 +600,6 @@ export class Harnesses {
       const onLine = (line: string) => {
         const text = parse(state, line);
         if (text) io.emit({ kind: "text", text: text.slice(0, 100_000) });
-        // An API key in place of the plan: stops before spending.
         if (state.error && !state.done) stop();
       };
       child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {

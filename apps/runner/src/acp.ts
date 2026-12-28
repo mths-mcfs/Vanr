@@ -1,7 +1,3 @@
-// Generic Agent Client Protocol (ACP) client over line-delimited JSON-RPC 2.0 stdio.
-// Runs every ACP binary inside the live OS sandbox (`requireSandbox: true`) with a sanitized
-// environment, bridges Vanr agent tools through `McpBridge` over Unix socket, disables host
-// filesystem and terminal capabilities, and enforces fail-closed permission filtering.
 import { type ChildProcess, spawn } from "node:child_process";
 import { join } from "node:path";
 import type { HarnessEvent, HarnessTurnResult } from "@vanr/engine/runner-protocol";
@@ -24,7 +20,6 @@ import {
 
 export const ACP_PROTOCOL_VERSION = 1;
 export const ACP_CLIENT_NAME = "vanr-runner";
-/** Maximum characters buffered for a single JSON-RPC line on stdout before failing the turn. */
 export const ACP_STDOUT_LINE_MAX = 2 * 1024 * 1024;
 
 const ACP_FINAL_TEXT_MAX = 2 * 1024 * 1024;
@@ -54,18 +49,10 @@ export interface AcpMcpServerStdio {
 }
 
 export interface AcpMcpConfig {
-  /** Runner MCP stdio command (`[runtime, script, "mcp"]` or `[binary, "mcp"]`). */
   command: string[];
-  /** Per-turn bridge token passed via `MCP_TOKEN_ENV`. */
   token: string;
-  /** Runner Unix socket path passed via `MCP_SOCKET_ENV`. */
   socketPath: string;
-  /** MCP server identifier announced in `session/new` (defaults to `MCP_SERVER_NAME`). */
   serverName?: string;
-  /**
-   * Optional list of Vanr tool names exposed on the bridge for this turn.
-   * When provided, `session/request_permission` only approves tools present in this set.
-   */
   allowedTools?: readonly string[];
 }
 
@@ -81,44 +68,26 @@ export type TrackedToolCall = {
 };
 
 export interface AcpTurnInput {
-  /** ACP executable path or name. */
   cmd: string;
-  /** Arguments passed to the ACP executable (e.g. `["acp", "--stdio"]`). */
   argv: string[];
-  /** Isolated working directory for the turn and `session/new.cwd`. */
   cwd: string;
-  /** Optional system instructions prepended deterministically to the prompt. */
   system?: string;
-  /** Turn prompt sent in `session/prompt`. */
   prompt: string;
-  /** Optional model identifier applied via `session/set_config_option` or `session/set_model`. */
   model?: string;
-  /** Optional runner-controlled environment variables (e.g. isolated CLI state folder). */
   env?: Record<string, string>;
-  /** Optional preset-scoped environment variable names stripped from the ACP child process. */
   blockedEnv?: readonly string[];
-  /** MCP bridge configuration injected into `session/new.mcpServers`. */
   mcp: AcpMcpConfig;
-  /** Sandbox filesystem and network policy; always wrapped with `requireSandbox: true`. */
   box: Omit<Parameters<typeof sandboxed>[1], "command" | "requireSandbox" | "signal">;
-  /** Runner sandbox instance (`state: "off"` or `"unavailable"` fails with `sandbox_not_ready`). */
   sandbox: CommandSandbox;
-  /** Runner sandbox policy context. */
   policy: PolicyContext;
-  /** Maximum duration of the turn in milliseconds. */
   timeoutMs: number;
-  /** Streaming text sink and abort signal. */
   io: {
     signal: AbortSignal;
     emit: (event: HarnessEvent) => void;
   };
-  /** Client version reported in `initialize.clientInfo.version` (defaults to `RUNNER_VERSION`). */
   clientVersion?: string;
-  /** Grace window in milliseconds after `session/cancel` before `SIGTERM` (defaults to 200). */
   cancelGraceMs?: number;
-  /** Grace window in milliseconds between `SIGTERM` and `SIGKILL` (defaults to 5000). */
   killGraceMs?: number;
-  /** Optional override for `sandboxed` used by tests; production callers omit this. */
   wrapSandbox?: typeof sandboxed;
 }
 
@@ -210,7 +179,6 @@ function firstInt(obj: Record<string, unknown>, keys: readonly string[]): number
   return null;
 }
 
-/** Extracts normalized token usage from an ACP result or update payload, or `null` when absent. */
 export function extractAcpUsage(raw: unknown): HarnessTurnResult["usage"] | null {
   if (!isPlainObject(raw)) return null;
   const inputTokens = firstInt(raw, ["inputTokens", "input_tokens", "promptTokens", "prompt_tokens"]);
@@ -250,7 +218,6 @@ function extractTextContent(content: unknown): string {
   return parsed.success && parsed.data.type === "text" ? parsed.data.text : "";
 }
 
-/** Builds the stdio MCP server descriptor required by ACP `session/new.mcpServers`. */
 export function buildAcpMcpServerEntry(mcp: AcpMcpConfig): AcpMcpServerStdio {
   const serverName = mcp.serverName ?? MCP_SERVER_NAME;
   if (!SERVER_NAME_RE.test(serverName)) {
@@ -274,7 +241,6 @@ export function buildAcpMcpServerEntry(mcp: AcpMcpConfig): AcpMcpServerStdio {
   };
 }
 
-/** Deterministically combines optional system instructions with the user prompt. */
 export function buildAcpPromptText(system: string | undefined, prompt: string): string {
   const sys = system ?? "";
   if (!sys.trim()) return prompt;
@@ -322,11 +288,7 @@ function normalizeMetaTool(
   return trimmed;
 }
 
-/**
- * Strictly checks whether an ACP `session/request_permission` tool call belongs to Vanr's MCP server.
- * Fail-closed: rejects native tool kinds (`execute`, `edit`, `read`, etc.), unknown tools, mismatched
- * servers, and model-controlled `rawInput` values.
- */
+/** Fail-closed: only Vanr MCP tools; rejects native kinds and rawInput. */
 export function isAllowedAcpToolCall(
   toolCall: unknown,
   opts: { serverName?: string; allowedTools?: ReadonlySet<string> } = {},
@@ -467,7 +429,6 @@ function mergeTrackedToolCall(
   return { kind, name, title, _meta: meta, confirmedTool, conflict };
 }
 
-/** Chooses the fail-closed ACP `session/request_permission` response payload. */
 export function selectPermissionOutcome(
   params: unknown,
   opts: {
@@ -500,7 +461,6 @@ export function selectPermissionOutcome(
     : { outcome: { outcome: "cancelled" } };
 }
 
-/** Classifies an ACP error string into `plan_limit`, `not_logged_in`, or `harness_failed`. */
 export function classifyAcpError(message: string, authFailed = false): RunnerError {
   const text = message.trim().slice(-2000) || "The ACP harness stopped without an answer";
   if (/quota|too many requests|\b429\b/i.test(text)) {
@@ -544,10 +504,7 @@ function acpEnv(
   return env;
 }
 
-/**
- * Executes a single turn against an ACP stdio binary inside the mandatory OS sandbox.
- * Connects the agent exclusively to Vanr's `McpBridge` and rejects all non-MCP tool requests.
- */
+/** Runs ACP stdio inside mandatory OS sandbox; rejects non-MCP tool requests. */
 export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult> {
   if (input.io.signal.aborted) throw new RunnerError("canceled", "Canceled");
   if (process.platform === "win32") {
@@ -650,7 +607,6 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
         child.kill(signal);
         return { delivered: true, terminal: process.platform === "win32" || signal === "SIGKILL" };
       } catch {
-        // already exited
         return { delivered: false, terminal: false };
       }
     }
@@ -684,9 +640,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
       stopping = true;
       try {
         child.stdin?.end();
-      } catch {
-        // ignore closed stdin
-      }
+      } catch {}
       termSentAt = Date.now();
       const result = killGroup("SIGTERM");
       if (!result.terminal && process.platform !== "win32") {
@@ -936,9 +890,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
       } else {
         try {
           child.stdin?.end();
-        } catch {
-          // ignore closed stdin
-        }
+        } catch {}
         shutdownTimer = setTimeout(() => {
           shutdownTimer = null;
           forceStop();

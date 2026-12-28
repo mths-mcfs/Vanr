@@ -26,13 +26,8 @@ import type {
 import { PROTOCOL_KEYS } from "./outbound";
 import type { SecretStore } from "./secrets";
 
-// The keys of an op's result go as they are (outbound.ts, PROTOCOL_KEYS): they are the keys of the result
-// interfaces of the protocol. That holds only while no result has keys that come from data. The results are
-// TypeScript interfaces (the engine has no zod schema for them), so the check is on their types: the
-// typecheck fails here when a result gains a record of free keys (an index signature, `Record`, `any`,
-// `unknown`) and no mask rule names it.
+// Type-level guard: PROTOCOL_KEYS assumes no op result has data-derived keys.
 
-/** The result of each op, from the code that makes it (or the engine's interface, for the browser). */
 type OpResults = {
   exec: Awaited<ReturnType<typeof execOp>>;
   "code.eval": Awaited<ReturnType<typeof codeEvalOp>>;
@@ -68,11 +63,6 @@ type OpResults = {
 
 type IsAny<T> = 0 extends 1 & T ? true : false;
 type Leaf = string | number | boolean | bigint | null | undefined;
-/**
- * `true` when some key of a value of type T, at any depth (inside lists, unions and optional fields too), comes
- * from data rather than from the type. No depth limit: a type that recurses forever makes the typecheck fail,
- * which is failing closed.
- */
 type FreeKeys<T> =
   IsAny<T> extends true
     ? true
@@ -94,18 +84,14 @@ type FreeKeys<T> =
                     : false
             : false;
 
-/** Ops whose result may have free keys because a mask rule for those keys exists (none today). */
 type KeyRules = never;
 
 type Free = { [K in keyof OpResults]: FreeKeys<OpResults[K]> extends false ? never : K }[keyof OpResults];
-// Fails to typecheck, naming the op, when a result gains free keys without a rule.
 const noFreeKeys: [Exclude<Free, KeyRules>] extends [never] ? true : Exclude<Free, KeyRules> = true;
-// Every op has its result listed: a new op fails here until it is.
 const listed: { [K in RunnerOp]: K extends keyof OpResults ? true : never } = Object.fromEntries(
   Object.keys(opArgs).map((k) => [k, true]),
 ) as { [K in RunnerOp]: true };
 
-// The check itself sees free keys (so a pass above is not a check that sees nothing).
 const seesRecord: FreeKeys<{ a: { b: Record<string, string> } }> = true;
 const seesUnknown: FreeKeys<{ a: unknown[] }> = true;
 const seesIndex: FreeKeys<{ a: { [k: string]: number } }> = true;

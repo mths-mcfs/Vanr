@@ -1,4 +1,3 @@
-/* Gallery layout only. Components are styled by @vanr/ui itself. */
 @layer gallery {
   body {
     min-height: 100vh;
@@ -88,7 +87,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* A spec sheet: the name and note sit in a narrow column, the specimens in a wide one. */
   .g-section {
     display: grid;
     grid-template-columns: 15rem minmax(0, 1fr);
@@ -367,7 +365,6 @@
     z-index: 1;
   }
 
-  /* Blocks: the same screen blocks on a light and a dark sheet, whatever the page's theme. */
   .g-sheet {
     border-radius: var(--vr-radius-3);
     background-color: var(--vr-bg-canvas);
@@ -459,7 +456,6 @@
     background-color: var(--vr-bg-raised);
   }
 
-  /* Fixed columns so every state fits at desktop width; narrow screens scroll the table, not the page. */
   .g-matrix {
     border-collapse: collapse;
     table-layout: fixed;
@@ -504,7 +500,6 @@
     overflow-wrap: break-word;
   }
 
-  /* Specimens shrink to their cell; button labels truncate instead of spilling into the next state. */
   .g-matrix .vr-button,
   .g-narrow > .vr-button {
     max-width: 100%;

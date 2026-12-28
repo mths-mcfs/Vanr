@@ -440,7 +440,6 @@ test("protocol blocks Cline/Copilot keys and COPILOT_PROVIDER_* globally while k
     expect(reservedSecretName(key)).toBe(true);
   }
 
-  // Ordinary agents must still be allowed to store and use GH_TOKEN / GITHUB_TOKEN secrets.
   for (const key of ["GH_TOKEN", "GITHUB_TOKEN"]) {
     expect(protocolBlockedEnv(key)).toBe(false);
     expect(protocolReservedSecretName(key)).toBe(false);
@@ -484,7 +483,6 @@ test("protocol blocks Cline/Copilot keys and COPILOT_PROVIDER_* globally while k
     GH_TOKEN: "test-token",
   });
 
-  // Copilot preset strips GH_TOKEN, GITHUB_TOKEN, and COPILOT_PROVIDER_* from both host env and secrets.
   const copilotPreset = getAcpPreset("copilot");
   expect(copilotPreset?.blockedEnv).toEqual([
     "COPILOT_GITHUB_TOKEN",
@@ -522,7 +520,6 @@ test("protocol blocks Cline/Copilot keys and COPILOT_PROVIDER_* globally while k
   );
   expect(copilotEnv).toEqual({ PATH: "/usr/bin", SAFE_SECRET: "ok" });
 
-  // S5: explicit opts.env passed to createCliRun still passes through global + preset blockedEnv filters.
   const probeBin = createFakeBin("cline", { version: "cline 3.2.0" });
   const runner = createCliRun({ PATH: process.env.PATH }, copilotPreset?.blockedEnv);
   const res = runner(probeBin.binPath, ["--version"], {
@@ -545,7 +542,6 @@ test("protocol blocks Cline/Copilot keys and COPILOT_PROVIDER_* globally while k
 test("Cline preset: detects subscription vs none vs api_key, strips API keys on detect, and rejects invalid binary", () => {
   expect(getAcpPreset("cline")?.acpArgs({})).toEqual(["--acp"]);
 
-  // 1. Failing --version returns null.
   const broken = createFakeBin("cline", { versionExit: 1 });
   const watchBroken = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false", cline: broken.binPath },
@@ -555,7 +551,6 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
   });
   expect(watchBroken.states()).toEqual({});
 
-  // 2. Clean home with "Not logged in" status (even exit 0) -> login: "none".
   const loggedOut = createFakeBin("cline", {
     version: "cline 3.2.0",
     authStatus: { stdout: "Not logged in\n", exit: 0 },
@@ -573,7 +568,6 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
   });
   expect(() => watchNone.requireReady("cline")).toThrow(RunnerError);
 
-  // 3. CLINE_API_KEY in host env -> login: "api_key" (and stripped before executing cline).
   const watchEnvKey = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false", cline: loggedOut.binPath },
     installed: ["cline"],
@@ -592,7 +586,6 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
     expect(entry.leakedEnv).toEqual([]);
   }
 
-  // 4. API-key-only secrets.json -> login: "api_key".
   const apiHome = join(dir, "cline-api-home");
   mkdirSync(join(apiHome, ".cline", "data"), { recursive: true });
   writeFileSync(
@@ -609,7 +602,6 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
   expect(watchApiFile.states().cline?.login).toBe("api_key");
   expect(() => watchApiFile.requireReady("cline")).toThrow(/API key/);
 
-  // 5. S2: auth status reporting logged in WITHOUT a local file -> login: "none" (parity with turn).
   const loggedInStatus = createFakeBin("cline", {
     version: "cline 3.2.0",
     authStatus: { stdout: "Logged in as dev@example.com\n", exit: 0 },
@@ -625,7 +617,6 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
   });
   expect(() => watchNoFile.requireReady("cline")).toThrow(RunnerError);
 
-  // 6. Cline OAuth account in secrets.json -> login: "subscription" (and auth status "Not logged in" contradicts it).
   const subHome = join(dir, "cline-sub-home");
   mkdirSync(join(subHome, ".cline", "data"), { recursive: true });
   writeFileSync(
@@ -651,7 +642,6 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
   });
   expect(watchContradicted.states().cline?.login).toBe("none");
 
-  // 7. S4: spoofed binary ("OtherTool 1.2.3") is rejected immediately without calling auth status.
   const spoofedCline = createFakeBin("cline", {
     version: "OtherTool 1.2.3",
     authStatus: { stdout: "Logged in as dev@example.com\n", exit: 0 },
@@ -665,7 +655,6 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
   expect(watchSpoofed.states()).toEqual({});
   expect(readLog(spoofedCline.logPath).some((e) => e.event === "auth_status")).toBe(false);
 
-  // Bare semver requires --help confirmation.
   const bareGoodCline = createFakeBin("cline", {
     version: "3.2.0",
     helpText: "Usage: cline [options]",
@@ -751,7 +740,6 @@ test("S1: Cline data/settings/providers.json OAuth detection, sanitization, and 
   expect(found?.sanitizedContent).not.toContain("test-api-val");
   expect(found?.sanitizedContent).not.toContain("openrouter");
 
-  // providers.json with only an API-key provider classifies as api_key (never subscription).
   const apiProvidersHome = join(dir, "person-cline-providers-api-only");
   mkdirSync(join(apiProvidersHome, ".cline", "data", "settings"), { recursive: true });
   writeFileSync(
@@ -839,7 +827,6 @@ test("Cline Harnesses.turn end-to-end: sanitized OAuth-only secrets, concurrent 
   const personalCline = join(personHome, ".cline");
   mkdirSync(join(personalCline, "data"), { recursive: true });
   const secretsPath = join(personalCline, "data", "secrets.json");
-  // Mixed file: Cline OAuth + third-party API keys. Only Cline OAuth may enter the turn sandbox.
   writeFileSync(
     secretsPath,
     JSON.stringify({
@@ -854,7 +841,6 @@ test("Cline Harnesses.turn end-to-end: sanitized OAuth-only secrets, concurrent 
   const policy = { ...defaultPolicyContext(runnerHome), home: personHome, cliDirs: {} };
   const baseStateDir = agentCliStateDir(policy, agent, "cline");
 
-  // Concurrent turns get independent per-turn dirs and sanitized 0600 OAuth-only secrets.json.
   const first = agentAcpState("cline", policy, binPath, agent);
   const second = agentAcpState("cline", policy, binPath, agent);
   expect(first.stateDir).not.toBe(second.stateDir);
@@ -879,7 +865,6 @@ test("Cline Harnesses.turn end-to-end: sanitized OAuth-only secrets, concurrent 
   expect(existsSync(second.stateDir)).toBe(false);
   expect(readdirSync(baseStateDir)).toEqual([]);
 
-  // API-key-only file on disk fails closed without leaving any turn directory.
   const apiOnlyHome = join(dir, "person-cline-api-only");
   mkdirSync(join(apiOnlyHome, ".cline", "data"), { recursive: true });
   writeFileSync(
@@ -923,7 +908,6 @@ test("Cline Harnesses.turn end-to-end: sanitized OAuth-only secrets, concurrent 
   process.env.OPENROUTER_API_KEY = "test-key";
   process.env.ANTHROPIC_API_KEY = "test-key";
 
-  // Turn 1
   const io1 = makeIo();
   const res1 = await harnesses.turn(agent, turnArgs("cline"), io1);
   expect(io1.calls).toEqual([{ name: "remember", input: { note: "hello-cline" } }]);
@@ -944,7 +928,6 @@ test("Cline Harnesses.turn end-to-end: sanitized OAuth-only secrets, concurrent 
   expect(existsSync(turn1Dir as string)).toBe(false);
   expect(readdirSync(baseStateDir)).toEqual([]);
 
-  // Switch login before Turn 2: fresh per-turn dir picks up new OAuth account and no stale cache.
   writeFileSync(
     secretsPath,
     JSON.stringify({ clineAccountId: "test-oauth-2", openRouterApiKey: "test-val" }),
@@ -977,7 +960,6 @@ test("Cline Harnesses.turn end-to-end: sanitized OAuth-only secrets, concurrent 
 test("Copilot preset: detects subscription vs none vs api_key, strips tokens on detect, and rejects invalid binary", () => {
   expect(getAcpPreset("copilot")?.acpArgs({})).toEqual(["--acp"]);
 
-  // 1. Failing --version returns null.
   const broken = createFakeBin("copilot", { versionExit: 1 });
   const watchBroken = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false", copilot: broken.binPath },
@@ -987,7 +969,6 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
   });
   expect(watchBroken.states()).toEqual({});
 
-  // 2. Empty home + "Not logged in" (even exit 0) -> login: "none".
   const loggedOut = createFakeBin("copilot", {
     version: "copilot 1.4.0",
     authStatus: { stdout: "Not logged in to GitHub Copilot\n", exit: 0 },
@@ -1008,7 +989,6 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
     expect(entry.leakedEnv).toEqual([]);
   }
 
-  // 3. COPILOT_GITHUB_TOKEN without local login -> login: "api_key" (never accepted as subscription).
   const watchEnvToken = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false", copilot: loggedOut.binPath },
     installed: ["copilot"],
@@ -1018,7 +998,6 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
   expect(watchEnvToken.states().copilot?.login).toBe("api_key");
   expect(() => watchEnvToken.requireReady("copilot")).toThrow(/API key/);
 
-  // 4. S2: auth status / gh hosts.yml without valid ~/.copilot files -> login: "none" (parity with turn).
   const loggedInCopilot = createFakeBin("copilot", {
     version: "copilot 1.4.0",
     authStatus: { stdout: "Logged in to GitHub Copilot\n", exit: 0 },
@@ -1036,7 +1015,6 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
     copilot: { version: "copilot 1.4.0", login: "none", plan: null },
   });
 
-  // S2: config.json with last_logged_in_user and empty logged_in_users: [] -> NOT subscription ("none").
   const loggedOutConfigHome = join(dir, "copilot-last-user-only-home");
   mkdirSync(join(loggedOutConfigHome, ".copilot"), { recursive: true });
   writeFileSync(
@@ -1052,7 +1030,6 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
   });
   expect(watchLoggedOutConfig.states().copilot?.login).toBe("none");
 
-  // 5. Local ~/.copilot/hosts.json -> login: "subscription", and ~/.config/github-copilot/apps.json also works.
   const subHome = join(dir, "copilot-sub-home");
   mkdirSync(join(subHome, ".copilot"), { recursive: true });
   writeFileSync(
@@ -1076,7 +1053,6 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
   });
   expect(watchSub.requireReady("copilot").login).toBe("subscription");
 
-  // S3: COPILOT_PROVIDER_BASE_URL / COPILOT_PROVIDER_API_KEY / COPILOT_PROVIDER_BEARER_TOKEN in host env -> api_key even with hosts.json.
   for (const override of [
     { COPILOT_PROVIDER_BASE_URL: "https://byok.example" },
     { COPILOT_PROVIDER_API_KEY: "test-key" },
@@ -1092,7 +1068,6 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
     expect(() => watchByok.requireReady("copilot")).toThrow(/API key/);
   }
 
-  // S4: spoofed binary ("OtherTool 1.2.3") is rejected immediately without calling auth status.
   const spoofedCopilot = createFakeBin("copilot", {
     version: "OtherTool 1.2.3",
     authStatus: { stdout: "Logged in to GitHub Copilot\n", exit: 0 },
@@ -1145,7 +1120,6 @@ test("Copilot Harnesses.turn end-to-end: per-turn isolated ~/.copilot, token env
   const policy = { ...defaultPolicyContext(runnerHome), home: personHome, cliDirs: {} };
   const baseStateDir = agentCliStateDir(policy, agent, "copilot");
 
-  // Concurrent turns get independent per-turn dirs and 0600 auth files in COPILOT_HOME and XDG_CONFIG_HOME.
   const first = agentAcpState("copilot", policy, binPath, agent);
   const second = agentAcpState("copilot", policy, binPath, agent);
   expect(first.stateDir).not.toBe(second.stateDir);
@@ -1188,7 +1162,6 @@ test("Copilot Harnesses.turn end-to-end: per-turn isolated ~/.copilot, token env
     policy,
   });
 
-  // Inject all GitHub/Copilot token & BYOK provider vars into process.env: none may reach the copilot ACP child.
   process.env.COPILOT_GITHUB_TOKEN = "test-token";
   process.env.GITHUB_COPILOT_TOKEN = "test-token";
   process.env.COPILOT_PROVIDER_API_KEY = "test-key";
@@ -1221,7 +1194,6 @@ test("Copilot Harnesses.turn end-to-end: per-turn isolated ~/.copilot, token env
   expect(existsSync(turn1Dir as string)).toBe(false);
   expect(readdirSync(baseStateDir)).toEqual([]);
 
-  // Switch login before Turn 2.
   writeFileSync(hostsPath, JSON.stringify({ "github.com": { user: "dev2", oauth_token: "test-oauth-2" } }));
   await harnesses.turn(agent, turnArgs("copilot"), makeIo());
   expect(readdirSync(baseStateDir)).toEqual([]);
@@ -1266,7 +1238,6 @@ test("Hermes preset & Harnesses.turn end-to-end: configured vs none, read-only p
     toolCall: { name: "remember", arguments: { note: "hello-hermes" } },
   });
 
-  // 1. Failing --version or spoofed product name ("OtherTool 1.2.3") returns null.
   const broken = createFakeBin("hermes", { versionExit: 1 });
   const watchBroken = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false", hermes: broken.binPath },
@@ -1289,7 +1260,6 @@ test("Hermes preset & Harnesses.turn end-to-end: configured vs none, read-only p
     }).states(),
   ).toEqual({});
 
-  // 2. Missing or comment-only ~/.hermes/config.yaml -> login: "none".
   const emptyHome = join(dir, "hermes-empty-home");
   mkdirSync(join(emptyHome, ".hermes"), { recursive: true });
   writeFileSync(join(emptyHome, ".hermes", "config.yaml"), "# comment only\n   \n");
@@ -1305,7 +1275,6 @@ test("Hermes preset & Harnesses.turn end-to-end: configured vs none, read-only p
   });
   expect(() => watchNone.requireReady("hermes")).toThrow(/not configured/);
 
-  // 3. Valid ~/.hermes/config.yaml -> login: "configured".
   const runnerHome = join(dir, "harness-hermes-home");
   const personHome = join(dir, "person-hermes-home");
   const personalHermes = join(personHome, ".hermes");
@@ -1328,7 +1297,6 @@ test("Hermes preset & Harnesses.turn end-to-end: configured vs none, read-only p
   const policy = { ...defaultPolicyContext(runnerHome), home: personHome, cliDirs: {} };
   const baseStateDir = agentCliStateDir(policy, agent, "hermes");
 
-  // Concurrent turns get independent per-turn HERMES_HOME dirs with 0600 read-only config.yaml.
   const first = agentAcpState("hermes", policy, binPath, agent);
   const second = agentAcpState("hermes", policy, binPath, agent);
   expect(first.stateDir).not.toBe(second.stateDir);
@@ -1380,7 +1348,6 @@ test("Hermes preset & Harnesses.turn end-to-end: configured vs none, read-only p
   expect(wrap.fs.denyWrite).toContain(join(turnDir as string, "hermes", "config.yaml"));
   expect(wrap.fs.denyRead).toContain(personalHermes);
   expect(wrap.fs.denyRead).toContain(personHome);
-  // Turn directory cleaned up and host ~/.hermes was never written to.
   expect(existsSync(turnDir as string)).toBe(false);
   expect(readdirSync(baseStateDir)).toEqual([]);
   expect(existsSync(join(personalHermes, "runtime-state.txt"))).toBe(false);
@@ -1441,7 +1408,6 @@ test("CLI vanr tools enable/disable cline|copilot|hermes, sandbox off refusal, a
     logSpy.mockRestore();
   }
 
-  // Sandbox off refuses cline, copilot, and hermes with sandbox_not_ready before spawning.
   const clineBin = createFakeBin("cline", { version: "cline 3.2.0" });
   const copilotBin = createFakeBin("copilot", { version: "copilot 1.4.0" });
   const hermesBin = createFakeBin("hermes", { version: "hermes 0.8.0" });
@@ -1507,7 +1473,6 @@ test("CLI vanr tools enable/disable cline|copilot|hermes, sandbox off refusal, a
   expect(readLog(copilotBin.logPath).some((e) => e.event === "acp_started")).toBe(false);
   expect(readLog(hermesBin.logPath).some((e) => e.event === "acp_started")).toBe(false);
 
-  // RunnerClient hello.executors omits any of the 3 whose binary fails identity check ("OtherTool 1.2.3") or --version.
   const badCline = createFakeBin("cline", {
     version: "OtherTool 1.2.3",
     authStatus: { stdout: "Logged in\n", exit: 0 },
@@ -1519,7 +1484,6 @@ test("CLI vanr tools enable/disable cline|copilot|hermes, sandbox off refusal, a
   const badHermes = createFakeBin("hermes", { version: "OtherTool 1.2.3" });
   const validHermes = createFakeBin("hermes", { version: "hermes 0.8.0" });
 
-  // Verify badHermes is also omitted when passed as hermes bin (S4 across all 3).
   expect(
     new CliWatch({
       bins: { claude: "/bin/false", codex: "/bin/false", hermes: badHermes.binPath },

@@ -60,8 +60,6 @@ import {
   Wordmark,
 } from "../src/index.ts";
 
-// Every React warning (bad prop, missing key, invalid nesting) goes through console.error or
-// console.warn. A render that logs anything fails.
 let logged: string[] = [];
 const original = { error: console.error, warn: console.warn };
 

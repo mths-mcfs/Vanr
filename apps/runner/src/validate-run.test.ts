@@ -44,7 +44,6 @@ const fresh = (name: string) => {
 const SECRET = "sk_live_I253A5_DO_NOT_LEAK_0123456789";
 const masks: [string, string][] = [[SECRET, "[secret API_KEY]"]];
 
-/** A work folder after a stopped job: the secret file is still at its target, and a copy of it elsewhere. */
 function workFolder(): string {
   const root = fresh("root");
   writeFileSync(join(root, "a.txt"), "original\n");
@@ -66,7 +65,6 @@ function workFolder(): string {
 
 const snapshotOpts = { secretPaths: [".secrets/api.key"], secretMasks: masks };
 
-// The filter is checked by running it: a classic BPF interpreter over a made-up `seccomp_data`.
 function runFilter(prog: Buffer, data: { nr: number; arch: number; arg0?: number }): number {
   const mem = Buffer.alloc(64);
   mem.writeInt32LE(data.nr, 0);
@@ -322,7 +320,7 @@ describe("real bubblewrap", async () => {
       ...extra,
     });
 
-  // The CI sandbox job sets VANR_SANDBOX_REQUIRED=1: there a skipped validation test is a failure.
+  // CI sandbox job sets VANR_SANDBOX_REQUIRED=1 so skips fail.
   test("where the sandbox is required, every real validation test runs", () => {
     if (process.env.VANR_SANDBOX_REQUIRED !== "1") return;
     expect({
@@ -561,7 +559,6 @@ print(json.dumps(out, sort_keys=True))
     "LD_PRELOAD and LD_LIBRARY_PATH from the work folder reach the check, never the launcher",
     async () => {
       const root = workFolder();
-      // Wherever fd 4 is open it writes `L` and exits 0: loaded in the launcher, that forges a started, passing run.
       const src = join(fresh("cc"), "evil.c");
       writeFileSync(
         src,

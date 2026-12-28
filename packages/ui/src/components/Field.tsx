@@ -13,14 +13,8 @@ import {
 import { cx } from "../internal/cx.ts";
 import { Icon } from "./Icon.tsx";
 
-/**
- * How a package control relates to a Field label: "labelable" controls (Input, Textarea, Select,
- * Checkbox, Switch) can be the target of `<label for>`; a "group" control (RadioGroup) is named
- * by aria-labelledby.
- */
 export type FieldRole = "labelable" | "group";
 
-/** Marks a component as a package control the Field can find among its children. */
 export function markFieldControl<T extends object>(component: T, role: FieldRole): T {
   Object.defineProperty(component, FIELD_ROLE, { value: role });
   return component;
@@ -36,10 +30,6 @@ function fieldRoleOf(type: unknown): FieldRole | undefined {
 
 type FoundControl = { role: FieldRole; id: string | undefined };
 
-/**
- * The package controls among a Field's children. It looks through plain elements and fragments
- * only: a control rendered inside another component is out of sight, and gets no id from the Field.
- */
 function findControls(children: ReactNode, found: FoundControl[] = []): FoundControl[] {
   for (const child of Children.toArray(children)) {
     if (!isValidElement<{ id?: unknown; children?: ReactNode }>(child)) continue;
@@ -53,19 +43,12 @@ function findControls(children: ReactNode, found: FoundControl[] = []): FoundCon
   return found;
 }
 
-/**
- * single: one labelable control, the target of the Field's `<label for>`.
- * group: a radio group, or several controls; the Field label names the group, no control takes its id.
- * unseen: no package control in sight; `for` only comes from an explicit controlId.
- */
 type FieldMode = "single" | "group" | "unseen";
 
 type FieldContextValue = {
   mode: FieldMode;
-  /** The id the single control must use. */
   controlId: string | undefined;
   labelId: string;
-  /** Hint and error ids, for controls that carry the description themselves. */
   describedBy: string | undefined;
   invalid: boolean;
   required: boolean;
@@ -74,7 +57,6 @@ type FieldContextValue = {
 
 const FieldContext = createContext<FieldContextValue | null>(null);
 
-/** The wiring a control needs from its Field: id, description ids and validity. */
 export type FieldControlProps = {
   id?: string;
   "aria-describedby"?: string;
@@ -84,19 +66,10 @@ export type FieldControlProps = {
   disabled?: boolean;
 };
 
-/** Joins id lists, skipping empty values; undefined when nothing is left. */
 export function joinIds(...ids: Array<string | false | null | undefined>): string | undefined {
   return ids.filter(Boolean).join(" ") || undefined;
 }
 
-/**
- * Merges the Field wiring with the control's own props.
- * - id: the single control takes the Field's id; any other control keeps its own.
- * - aria-describedby: the caller's is kept and the Field's hint and error are added (in a group
- *   the group element carries them instead).
- * - aria-labelledby: the Field label names group controls, or joins the caller's when it would
- *   override the single control's `<label for>`. Individual controls in a group keep their names.
- */
 export function useFieldControl(
   own: FieldControlProps,
   options: { kind: "text" | "choice" | "group" } = { kind: "text" },
@@ -121,29 +94,14 @@ export function useFieldControl(
 export type FieldProps = Omit<ComponentPropsWithRef<"div">, "children"> & {
   label: ReactNode;
   hint?: ReactNode;
-  /** Shown under the control and announced with it. Marks the control invalid. */
   error?: ReactNode;
   required?: boolean;
   disabled?: boolean;
-  /** Text after the label for required fields, such as "required" or "obrigatório". */
   requiredLabel?: string;
-  /**
-   * Id for the control. It wins over the control's own id. Needed when the control is not one of
-   * this package's, or sits inside another component, so the label can still point at it.
-   */
   controlId?: string;
   children: ReactNode;
 };
 
-/**
- * Labels one control, or names a group of them.
- *
- * Rule: with exactly one labelable package control in sight, the Field label is its `<label for>`
- * and the control's id is the explicit controlId, else the control's own id, else a generated one;
- * with a RadioGroup or more than one control, the Field label names a fieldset (or the radio
- * group) by aria-labelledby and every control keeps its own id and label. An element that is not a
- * package control never lends its id: for anything else, pass controlId.
- */
 export function Field({
   label,
   hint,
@@ -180,8 +138,6 @@ export function Field({
       {required && requiredLabel !== undefined && <span className="vr-field__required">{requiredLabel}</span>}
     </>
   );
-  // Several controls get a fieldset (an implicit role="group") to carry the name and description;
-  // a lone RadioGroup already is a group.
   const wrapInGroup = mode === "group" && controls.length > 1;
   return (
     <div

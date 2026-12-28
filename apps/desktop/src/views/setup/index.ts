@@ -1,5 +1,3 @@
-// Browser entrypoint for the bundled local `views://setup/index.html` first-run setup and
-// explicit embedded-runner pairing UI. Communicates exclusively over Electrobun RPC.
 import { Electroview } from "electrobun/view";
 import type { SetupActionResult, SetupViewState } from "../../setup-rpc.ts";
 
@@ -46,9 +44,7 @@ function ensurePairingPoll(): void {
   pairingPollTimer = setInterval(() => {
     void callHost<SetupViewState>("getState")
       .then((state) => renderState(state))
-      .catch(() => {
-        // Ignore transient poll errors while waiting for pushed state updates.
-      });
+      .catch(() => {});
   }, 1_000);
 }
 
@@ -166,8 +162,7 @@ pairBtn.addEventListener("click", async () => {
   showMessage(runnerError, null);
   pairBtn.disabled = true;
   try {
-    // Returns immediately with `{ ok: true, started: true, state }` while pairing runs in the main
-    // process, avoiding Electrobun's 1-second default RPC deadline during the approval flow.
+    // Returns immediately while pairing runs in main, avoiding Electrobun's 1s RPC deadline.
     const res = await callHost<SetupActionResult>("startPairing", {
       serverUrl: serverUrlInput.value.trim() || undefined,
       name: runnerNameInput.value.trim() || undefined,

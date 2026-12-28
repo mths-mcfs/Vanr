@@ -22,17 +22,11 @@ import { sandboxOff } from "./sandbox";
 import type { SecretStore } from "./secrets";
 import { fakeCliBin, testMcpCommand } from "./testing/fake-cli";
 
-// Both ends speak the same protocol: a fake server drives a real RunnerClient through every op and every
-// frame type the server can send. Each frame the runner sends must pass the engine's `runnerFrame` schema
-// (the one the server validates with), and the runner must accept every `serverFrame` the server sends
-// (it logs the frames it does not understand).
 const dir = mkdtempSync(join(tmpdir(), "runner-protocol-"));
 afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-// Fake Chrome (never a real browser): answers every CDP command, attaches its tab on auto-attach and,
-// once the screencast starts, sends a frame every 100 ms.
 const fakeChrome = join(dir, "fake-chrome.ts");
 writeFileSync(
   fakeChrome,
@@ -68,15 +62,12 @@ test("every frame the runner sends passes the engine schema, and the runner acce
   const results = new Map<string, (frame: RunnerFrame) => void>();
   const waiters: { match: (f: RunnerFrame) => boolean; done: (f: RunnerFrame) => void }[] = [];
   let socket: { send: (data: string) => void } | null = null;
-  // Like the server, a welcome answers every hello. The first hello of a process is neutral (no secret is known
-  // yet); once the secrets are read the runner opens a new connection with the real one.
   const hellos: RunnerFrame[] = [];
   let realHello: () => void = () => {};
   const realHelloSeen = new Promise<void>((r) => {
     realHello = r;
   });
   const push = (frame: ServerFrame) => {
-    // The server side of the contract: what goes out is a valid `serverFrame`.
     serverFrame.parse(frame);
     socket?.send(JSON.stringify(frame));
   };
@@ -219,7 +210,6 @@ test("every frame the runner sends passes the engine schema, and the runner acce
         expect(out.stdout).toContain("35 110");
         expect(out.stdout).toContain("GOT:from-ws");
       }
-      // Stale and unknown terminal frames are ignored cleanly without errors.
       push({ type: "terminal.input", requestId: readyFrame.id, data: "stale\n" });
       push({ type: "terminal.resize", requestId: "req_unknown_stale", cols: 80, rows: 24 });
     }
@@ -247,7 +237,6 @@ test("every frame the runner sends passes the engine schema, and the runner acce
     await ok("secret.remove", { name: "NOPE" });
     await ok("access.reduce", { disableTool: "codex" });
 
-    // A harness turn: the fake CLI calls the agent tool, the server answers it.
     const tool = next((f) => f.type === "harness.tool");
     const turn = ask("harness.turn", {
       runId: "run_00000001",
@@ -262,15 +251,12 @@ test("every frame the runner sends passes the engine schema, and the runner acce
     const answered = await turn;
     expect(answered.type === "result" && answered.ok).toBe(true);
 
-    // The live view of the fake Chrome: frames, then the end of the stream.
     const frame = next((f) => f.type === "live_view.frame");
     await ok("live_view.start", { fps: 15, policy });
     await frame;
     const ended = next((f) => f.type === "live_view.stream_ended");
     await ok("browser.close", {});
     await ended;
-    // The error codes of the engine, made by the runner itself: a path out of the work folder, and the
-    // browser used after it closed.
     const outside = await ask("read", { path: "../../outside.txt" });
     expect(outside.type === "result" && !outside.ok && outside.error.code).toBe("outside_work_dir");
     const closed = await ask("live_view.input", {
@@ -278,12 +264,10 @@ test("every frame the runner sends passes the engine schema, and the runner acce
     });
     expect(closed.type === "result" && !closed.ok && closed.error.code).toBe("browser_not_running");
 
-    // The person pauses the runner from its CLI (the config on disk): `runner.state`.
     const paused = next((f) => f.type === "runner.state");
     writeConfig(home, { ...config, paused: true, token: "rrt_rotated_0001" });
     await paused;
 
-    // Errors are protocol frames too.
     const unknown = await ask("nope", {});
     expect(unknown.type === "result" && !unknown.ok && unknown.error.code).toBe("bad_request");
     push({ type: "cancel", id: "req_none" });
@@ -300,7 +284,6 @@ test("every frame the runner sends passes the engine schema, and the runner acce
   expect([...types].sort()).toEqual(
     [
       "access.changed",
-      // The first hello of a process goes before any mask is read: the CLI states follow the welcome.
       "cli.changed",
       "harness.event",
       "harness.tool",
@@ -319,8 +302,6 @@ test("every frame the runner sends passes the engine schema, and the runner acce
 }, 60_000);
 
 test("the frames built outside the request loop pass the schema too", () => {
-  // `cli.changed` goes out every 10 minutes and `sandbox.changed` when the person flips the sandbox; their
-  // payloads come from the same producers the client uses.
   const cli = new CliWatch({
     bins: { claude: "claude", codex: "codex" },
     installed: ["claude_code", "codex"],
@@ -376,7 +357,6 @@ test("a CDP command Chrome never answers leaves the pending table at its deadlin
     expect(cdp.waiting).toBe(1);
     expect(await hung).toBeInstanceOf(CdpTimeout);
     expect(cdp.waiting).toBe(0);
-    // Its answer comes after all: nobody waits for it and the next command gets its own.
     late[0]?.("late");
     expect(await cdp.send("Page.disable")).toEqual({ ok: "Page.disable" });
     expect(cdp.waiting).toBe(0);

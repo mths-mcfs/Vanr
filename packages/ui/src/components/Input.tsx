@@ -4,9 +4,7 @@ import { markFieldControl, useFieldControl } from "./Field.tsx";
 
 export type InputProps = Omit<ComponentPropsWithRef<"input">, "size"> & {
   size?: "sm" | "md" | "lg";
-  /** Renders the value in the mono face: ids, tokens, paths. */
   mono?: boolean;
-  /** Fully rounded ends, for a search or a one-line composer. */
   pill?: boolean;
 };
 

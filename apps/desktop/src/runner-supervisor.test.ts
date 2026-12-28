@@ -98,7 +98,6 @@ describe("embedded runner supervisor", () => {
     expect(started.pid).toBeNull();
     expect(Bun.file(markerFile).size).toBe(0);
 
-    // Partial config missing runnerId (which apps/runner/src/config.ts requires) is rejected.
     mkdirSync(runnerHome, { recursive: true, mode: 0o700 });
     writeFileSync(
       join(runnerHome, "config.json"),
@@ -107,7 +106,6 @@ describe("embedded runner supervisor", () => {
     expect(inspectRunnerPairing(runnerHome).paired).toBe(false);
     expect((await sup.start()).state).toBe("unpaired");
 
-    // Invalid field type matching runner CLI schema is rejected.
     writeFileSync(
       join(runnerHome, "config.json"),
       JSON.stringify({
@@ -119,7 +117,6 @@ describe("embedded runner supervisor", () => {
     );
     expect(inspectRunnerPairing(runnerHome).paired).toBe(false);
 
-    // Leaf symlinked runner config is rejected.
     const realTarget = join(root, "real-cfg.json");
     writeFileSync(
       realTarget,
@@ -134,7 +131,6 @@ describe("embedded runner supervisor", () => {
     expect(inspectRunnerPairing(runnerHome).reason).toBe("symlink_rejected");
     expect((await sup.start()).state).toBe("unpaired");
 
-    // Ancestor symlink above runnerHome is also rejected.
     const realParent = join(root, "real-parent");
     const realChildHome = join(realParent, "nested", "runner");
     writePairedRunnerConfig(realChildHome, "http://127.0.0.1:4000");
@@ -162,7 +158,6 @@ describe("embedded runner supervisor", () => {
     expect(env.HOST_SECRET_API_KEY).toBeUndefined();
     expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
 
-    // Verify with a real spawned child process AND verify config.json autoUpdate is flipped to false.
     writePairedRunnerConfig(runnerHome, "http://127.0.0.1:4000");
     const envOut = join(root, "child-env.json");
     const entry = join(root, "env-runner.ts");
@@ -207,7 +202,6 @@ setInterval(() => {}, 1000);
     expect(seen.autoUpdateInConfig).toBe(false);
     expect(seen.leaked).toBeNull();
 
-    // Pause / Resume persist directly into config.json and update status.
     const paused = await sup.pause();
     expect(paused.paused).toBe(true);
     expect(JSON.parse(readFileSync(join(runnerHome, "config.json"), "utf8")).paused).toBe(true);
@@ -348,7 +342,6 @@ setInterval(() => {}, 1000);
   test("reaps full process tree: stubborn SIGTERM child, detached job group, AND surviving descendant after parent exits 0", async () => {
     writePairedRunnerConfig(runnerHome, "http://127.0.0.1:4000");
 
-    // 1. Stubborn child ignoring SIGTERM + same-group grandchild + detached job-group descendant.
     const sameGroupFile = join(root, "same-group.pid");
     const detachedJobFile = join(root, "detached-job.pid");
     const stubbornEntry = join(root, "stubborn-tree.ts");
@@ -395,8 +388,6 @@ setInterval(() => {}, 1000);
       expect(isPidAlive(jobPid)).toBe(false);
     }
 
-    // 2. Regression: direct child forks a same-group stubborn descendant and exits 0 immediately;
-    // unexpected-exit cleanup MUST kill the survivor before transitioning to stopped.
     const orphanPidFile = join(root, "orphan-after-exit0.pid");
     const fastExitEntry = join(root, "fast-exit-with-descendant.ts");
     writeFileSync(
@@ -421,10 +412,8 @@ process.exit(0);
     await waitFor(() => supExit0.status().state === "stopped", 4_000);
     const survivorPid = Number(readFileSync(orphanPidFile, "utf8").trim());
     expect(survivorPid).toBeGreaterThan(0);
-    // Must already be dead by the time state transitioned to stopped!
     expect(isPidAlive(survivorPid)).toBe(false);
 
-    // 3. Same-group survivor also reaped when stop() is called right after direct child exits 0.
     const stopOrphanFile = join(root, "orphan-on-stop.pid");
     const exitOnTermEntry = join(root, "exit0-leave-descendant.ts");
     writeFileSync(
@@ -457,7 +446,6 @@ setInterval(() => {}, 1000);
     expect(isPidAlive(stopSurvivorPid)).toBe(true);
 
     await supStopOrphan.stop();
-    // stop() MUST NOT return until the surviving descendant is reaped (ESRCH).
     expect(isPidAlive(stopSurvivorPid)).toBe(false);
   });
 
@@ -551,13 +539,11 @@ process.exit(0);
       expect(pairRes.verificationUrl).toBe(`${serverUrl}/pair?code=${userCode}`);
       expect(prompts.length).toBeGreaterThanOrEqual(1);
 
-      // Verify D5-5: persisted runnerHome/config.json has autoUpdate: false!
       const persisted = JSON.parse(readFileSync(join(runnerHome, "config.json"), "utf8")) as {
         autoUpdate: boolean;
       };
       expect(persisted.autoUpdate).toBe(false);
 
-      // Verify pairing confirmation codes and verification URL NEVER entered LogRingBuffer!
       const allLogs = sup.logs().map((l) => l.message);
       expect(allLogs.some((m) => m.includes("Runner pairing prompt displayed"))).toBe(true);
       for (const msg of allLogs) {
@@ -568,7 +554,6 @@ process.exit(0);
         expect(msg).not.toContain(devCode);
       }
 
-      // Real runner starts, calls /api/v1/runners/session, gets 401, exits 2 -> terminal auth_required.
       await sup.start();
       await waitFor(() => sup.status().state === "auth_required", 8_000);
       expect(sessionAttempts).toBe(1);
@@ -720,7 +705,6 @@ setInterval(() => {}, 1000);
         promptSeen = true;
       },
     });
-    // Attach catch immediately so unhandled rejection never fires during shutdown race.
     const pairOutcome = pairPromise.then(
       () => ({ ok: true as const }),
       (err: unknown) => ({ ok: false as const, err }),

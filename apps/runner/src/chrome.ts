@@ -1,11 +1,10 @@
-// Where the agent's browser comes from: the system's Chrome or Edge, or a Chromium Playwright downloaded.
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, win32 } from "node:path";
 import { PRODUCT } from "@vanr/product";
 import { which } from "./jobs";
 
-/** `1` starts Chrome without its sandbox (Ubuntu 23.10+ with Playwright's Chromium, containers). */
+/** Set to 1 to disable Chrome sandbox (Ubuntu 23.10+ Playwright/containers). */
 export const BROWSER_NO_SANDBOX_ENV = `${PRODUCT.slug.toUpperCase()}_BROWSER_NO_SANDBOX`;
 
 export interface ChromeFindDeps {
@@ -71,7 +70,6 @@ function findWindowsChrome(
   return null;
 }
 
-/** The system's Chrome, or the Chromium Playwright downloaded. */
 export function findChrome(deps: ChromeFindDeps = {}): string | null {
   const env = deps.env ?? process.env;
   const platform = deps.platform ?? process.platform;

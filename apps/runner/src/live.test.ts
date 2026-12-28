@@ -1,6 +1,3 @@
-// The live view with a real Chrome: the frame's ack waits for the network to drain, a native dialog waits for
-// the person who drives, a touch becomes a click, Ctrl or Cmd with a letter is a shortcut, and moving with the
-// button held drags. The page reports what happened to a `/note` of the test site.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -54,7 +51,6 @@ const policy = (driver: "agent" | "person"): BrowserPolicy => ({
   sites: [],
   privateRanges: [SITE_RANGE],
 });
-/** A dropped connection: the socket refuses the frames. */
 let refusing = false;
 let refused = 0;
 const send = (f: RunnerFrame) => {
@@ -75,7 +71,6 @@ async function openAs(a: AgentRef, path: string, body: string) {
     send,
   )) as BrowserActResult;
   expect(r.url).toContain(path);
-  // The person takes over: from here on only their input counts.
   await browser.handle("browser.policy", a, { policy: policy("person") }, send);
 }
 const input = (a: AgentRef, events: Record<string, unknown>[]) =>
@@ -122,17 +117,13 @@ test.skipIf(!chrome)(
     try {
       await browser.handle("live_view.start", a, { fps: 15, policy: policy("person") }, send);
       await until(() => frameCount(a) >= 5);
-      // A modest backlog, as on a slow link: nothing is acked until the socket wrote it all.
       backlog = 64 * 1024;
       await Bun.sleep(300);
       const stalled = frameCount(a);
       await Bun.sleep(1000);
-      // With the ack held, at most the frame already in flight goes out.
       expect(frameCount(a) - stalled).toBeLessThanOrEqual(1);
       backlog = 0;
       await until(() => frameCount(a) >= stalled + 5);
-      // The socket refuses frames: their acks wait, so Chrome stops, until the server starts the stream again.
-      // Chrome may have a few frames in flight (full Chromium does); once they are refused, none follows.
       refusing = true;
       await until(() => refused >= 1);
       await Bun.sleep(500);
@@ -162,12 +153,10 @@ test.skipIf(!chrome)(
       `<button id="c" style="position:fixed;left:0;top:0;width:300px;height:200px" onclick="note('confirm=' + confirm('Delete the account?'))">c</button>
        <button id="p" style="position:fixed;left:400px;top:0;width:300px;height:200px" onclick="note('prompt=' + prompt('Your name?', 'Ana'))">p</button>`,
     );
-    // The click stays stuck until someone answers: the answer comes through another input.
     void click(a, 100, 100);
     const opened = await until(() => dialogs(a).find((f) => f.dialog));
     expect(opened.dialog).toMatchObject({ type: "confirm", message: "Delete the account?" });
     const id = opened.dialog?.id;
-    // A reconnect starts the stream again on the same page: the open dialog goes out again.
     await browser.handle("live_view.start", a, { fps: 15, policy: policy("person") }, send);
     const seen = dialogs(a).length;
     await browser.handle("live_view.start", a, { fps: 15, policy: policy("person") }, send);
@@ -184,7 +173,6 @@ test.skipIf(!chrome)(
     await input(a, [{ type: "dialog", id: prompt.dialog?.id, accept: true, promptText: "Beto" }]);
     await noted("prompt=Beto");
 
-    // The person hands back with the dialog open: the runner cancels the confirm and tells the agent.
     const before = dialogs(a).length;
     void click(a, 100, 100);
     await until(() => dialogs(a).length > before && dialogs(a).at(-1)?.dialog);
@@ -207,7 +195,6 @@ test.skipIf(!chrome)(
   async () => {
     const a = agent();
     sites.dns.set("other.test", [SITE_IP]);
-    // The other site's tab opens "Transfer $1000?" right after the person sees "Delete the account?".
     sites.page("other.test", "/b", () =>
       html(
         `<!doctype html><script>setTimeout(() => fetch('${sites.http("live.test", "/note")}?m=' + encodeURIComponent('B=' + confirm('Transfer $1000?'))), 800)</script>`,
@@ -219,7 +206,6 @@ test.skipIf(!chrome)(
       `<button style="position:fixed;left:0;top:0;width:300px;height:200px" onclick="window.open('${sites.http("other.test", "/b")}'); setTimeout(() => note('A=' + confirm('Delete the account?')), 200)">x</button>`,
     );
     void click(a, 100, 100);
-    // Both tabs open their dialog almost together, in any order: the person sees one, the other waits.
     const note = (m: string | undefined) => (m === "Delete the account?" ? "A=" : "B=");
     const first = await until(() => dialogs(a).find((f) => f.dialog));
     await Bun.sleep(2000);
@@ -228,11 +214,9 @@ test.skipIf(!chrome)(
     await noted(`${note(first.dialog?.message)}true`);
     const second = await until(() => dialogs(a).find((f) => f.dialog && f.dialog.id !== first.dialog?.id));
     expect(note(second.dialog?.message)).not.toBe(note(first.dialog?.message));
-    // A late answer to the first (a double click, a stale screen) doesn't land on the second.
     await input(a, [{ type: "dialog", id: first.dialog?.id, accept: true }]);
     await Bun.sleep(500);
     expect(notes.some((m) => m.startsWith(note(second.dialog?.message)))).toBe(false);
-    // The person hands back with the second open: the runner cancels the confirm and the tab isn't stuck.
     await browser.handle("browser.policy", a, { policy: policy("agent") }, send);
     await noted(`${note(second.dialog?.message)}false`);
     expect(dialogs(a).at(-1)?.dialog).toBeNull();
@@ -260,7 +244,7 @@ test.skipIf(!chrome)(
     await noted("touchstart");
     await noted("click");
 
-    // On a Mac, Ctrl+A goes to the line's start (Cmd+A selects all): the Ctrl case is for the other systems.
+    // macOS maps Ctrl+A to line start; Cmd+A selects all.
     for (const modifiers of process.platform === "darwin" ? [4] : [2, 4]) {
       await click(a, 150, 220);
       await input(a, [

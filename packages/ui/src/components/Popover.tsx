@@ -9,11 +9,9 @@ export const PopoverTrigger = PopoverPrimitive.Trigger;
 export const PopoverClose = PopoverPrimitive.Close;
 
 export type PopoverContentProps = ComponentPropsWithRef<typeof PopoverPrimitive.Content> & {
-  /** Names the panel for assistive tech. */
   "aria-label": string;
 };
 
-/** A panel of controls beside the button that opens it. A list of actions is a <Menu /> instead. */
 export function PopoverContent({
   className,
   children,

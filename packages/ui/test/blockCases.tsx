@@ -1,5 +1,3 @@
-// The blocks every screen is built with, each in the shapes it renders differently. Shared by the
-// render test and the hydration test.
 import { Wallet } from "lucide-react";
 import type { ReactElement } from "react";
 import {

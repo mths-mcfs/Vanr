@@ -11,7 +11,6 @@ import type { ComponentPropsWithRef } from "react";
 import { cx } from "../internal/cx.ts";
 import { Icon } from "./Icon.tsx";
 
-/** Where an agent's piece of work stands. */
 export type WorkStatus = "running" | "awaiting-approval" | "awaiting-reply" | "failed" | "done" | "paused";
 
 const STATUS_ICON: Record<WorkStatus, LucideIcon> = {
@@ -27,7 +26,6 @@ export const WORK_STATUSES = Object.keys(STATUS_ICON) as WorkStatus[];
 
 export type StatusBadgeProps = Omit<ComponentPropsWithRef<"span">, "children"> & {
   status: WorkStatus;
-  /** The visible status text, in the interface language. */
   label: string;
 };
 

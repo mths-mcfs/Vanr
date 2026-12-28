@@ -1,7 +1,3 @@
-// Real sandbox in the tests. `srt` on Linux needs bubblewrap and socat; socat is often not
-// installed, so it comes from the Ubuntu .deb (`apt-get download`, no install and no root) and stays in
-// ~/.cache/vanr/socat, like the pgvector of the test Postgres. Without bubblewrap or a way to find
-// socat, `realSandbox()` returns the `unavailable` state and the test checks the rejection.
 import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
@@ -19,7 +15,6 @@ import { type CommandSandbox, defaultPolicyContext, openSandbox, type PolicyCont
 
 const CACHE = join(homedir(), ".cache/vanr/socat");
 
-/** socat from PATH, from the cache, or downloaded from the .deb now; `null` if nothing works. */
 export function testSocat(): string | null {
   const inPath = which("socat");
   if (inPath) return inPath;
@@ -47,15 +42,10 @@ export function testSocat(): string | null {
   }
 }
 
-/** This process's real sandbox (on, or `unavailable` with the reason). */
 export function realSandbox(): Promise<CommandSandbox> {
   return openSandbox({ disabled: false, socatPath: testSocat() });
 }
 
-/**
- * A policy whose person is made up and signed in to both CLIs with a login file, so a test with the
- * sandbox on never depends on (nor touches) the login of whoever runs the tests.
- */
 export function signedInPolicy(runnerHome: string, personHome: string): PolicyContext {
   for (const [folder, file] of [
     [".claude", ".credentials.json"],

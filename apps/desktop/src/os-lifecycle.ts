@@ -1,6 +1,3 @@
-// OS lifecycle helpers for Vanr Desktop: single-instance PID lock anchored to a verified
-// dirfd (`posix-fs.ts`), opt-in login autostart generators/sync (Linux, macOS, Windows) with
-// injectable FS/exec, and fail-closed `vanr://` deep-link parsing.
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -29,8 +26,6 @@ const MAX_DEEP_LINK_LENGTH = 2_048;
 
 const ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const PAIR_CODE_RE = /^[A-Za-z0-9-]{4,32}$/;
-
-// ---- Single-instance lock ----
 
 export type SingleInstanceLockFailureReason =
   | "already_running"
@@ -74,7 +69,7 @@ interface LockRecord {
   readonly token?: string;
 }
 
-/** Returns true when `pid` refers to a live process (`EPERM` counts as alive: fail-closed). */
+/** EPERM counts as alive (fail-closed). */
 export function defaultIsProcessAlive(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -88,9 +83,7 @@ export function defaultIsProcessAlive(pid: number): boolean {
 function safeCloseFd(fd: number): void {
   try {
     closeSync(fd);
-  } catch {
-    // Best-effort close.
-  }
+  } catch {}
 }
 
 function readBoundedUtf8(fd: number, maxBytes: number): string | null {
@@ -219,12 +212,7 @@ function unlinkLock(lockPath: string, dirFd: number | null, ops: ReturnType<type
   }
 }
 
-/**
- * Acquires a fail-closed single-instance PID lock (`<configDir>/instance.lock`).
- * Refuses duplicate instances while the recorded PID is alive and rejects symlinked paths or
- * corrupt lock files instead of silently stealing them. Removes confirmed-orphan locks and retries
- * atomic `O_CREAT | O_EXCL | O_NOFOLLOW` creation.
- */
+/** Fail-closed PID lock: rejects symlinks/corrupt files; reclaims dead-PID orphans. */
 export function acquireSingleInstanceLock(
   configDir: string,
   options: SingleInstanceLockOptions = {},
@@ -307,7 +295,6 @@ export function acquireSingleInstanceLock(
                   unlinkLock(lockPath, relHandle.dirFd, relHandle.ops);
                 }
               } catch {
-                // Never throw during shutdown cleanup.
               } finally {
                 if (relHandle?.dirFd !== null && relHandle?.dirFd !== undefined) {
                   safeCloseFd(relHandle.dirFd);
@@ -339,7 +326,7 @@ export function acquireSingleInstanceLock(
           existing.record.pid,
         );
       }
-      // Confirmed orphan from a dead PID: remove and retry atomic creation.
+      // Dead-PID orphan: unlink and retry atomic create.
       unlinkLock(lockPath, handle.dirFd, handle.ops);
     }
 
@@ -351,8 +338,6 @@ export function acquireSingleInstanceLock(
     if (handle.dirFd !== null) safeCloseFd(handle.dirFd);
   }
 }
-
-// ---- OS Autostart (Linux, macOS, Windows) ----
 
 export interface AutostartEntryOptions {
   readonly execPath: string;
@@ -546,7 +531,6 @@ function tryLstatAutostart(fs: AutostartFs, path: string): AutostartStat | null 
   }
 }
 
-/** Enables or disables OS login autostart using injectable FS/exec adapters for deterministic tests. */
 export function syncAutostart(options: SyncAutostartOptions): AutostartSyncResult {
   const platform = options.platform ?? process.platform;
   const fs = options.fs ?? defaultAutostartFs;
@@ -624,7 +608,7 @@ export function syncAutostart(options: SyncAutostartOptions): AutostartSyncResul
           error: `Refusing to remove directory at autostart path: ${targetPath}`,
         };
       }
-      // Safe for both regular files and symlinks (including broken/dangling symlinks).
+      // Unlinks regular files and broken symlinks alike.
       fs.unlinkSync(targetPath);
       return { ok: true, platform, targetPath, method };
     }
@@ -699,8 +683,6 @@ export function syncAutostart(options: SyncAutostartOptions): AutostartSyncResul
   }
 }
 
-// ---- Deep-link `vanr://` fail-closed parser ----
-
 export type ParsedDeepLink =
   | {
       readonly kind: "open";
@@ -726,11 +708,6 @@ function hasUnsafeDeepLinkChars(raw: string): boolean {
   return /%(?:2e|2f|5c)/i.test(preQuery);
 }
 
-/**
- * Parses and validates an incoming `vanr://` deep link strictly (fail-closed).
- * Accepts only known safe routes: `vanr://open[/workspace/<id>][/decisions|/sectors[ /<sectorId>]]`
- * and `vanr://pair[?code=<CODE>&server=<HTTPS_OR_LOOPBACK_URL>]`.
- */
 export function parseDeepLinkUrl(raw: string): ParsedDeepLink | null {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_DEEP_LINK_LENGTH) return null;
   if (!/^vanr:\/\//i.test(raw)) return null;

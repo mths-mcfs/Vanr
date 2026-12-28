@@ -1,14 +1,3 @@
-// `validate.run`: runs a check against a read-only copy of a work folder, in a sandbox of its own.
-//
-// The copy (the snapshot) leaves out the runner's file secrets (by path and by content), any `.git`, links
-// that leave the folder and anything that is not a file, folder or link. It is hashed as mounted and again
-// after the run. The check sees the snapshot read-only at `/work`, writes only to its own scratch folder and a
-// private `/tmp`, starts with a clean environment, has no network and cannot open a Unix socket.
-//
-// This sandbox does not go through `srt` (sandbox.ts): `srt` is one per process, its network mode is shared
-// with the live commands and it lets every Unix socket through for the harness. Here each run is its own
-// bubblewrap invocation (`--unshare-all`, no user namespaces inside, a seccomp filter that refuses
-// `socket(AF_UNIX)` and io_uring) or its own Seatbelt profile on macOS (deny by default).
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -62,11 +51,8 @@ export type ValidateAssertion =
 export interface ValidateRunInput {
   root: string;
   argv: string[];
-  /** Where the run's snapshot and scratch live; never inside `root`. */
   workDir: string;
-  /** The file targets of the runner's secrets (absolute, or relative to `root`). */
   secretPaths?: string[];
-  /** `SecretStore.masks`: a file holding any form of a secret stays out of the snapshot. */
   secretMasks?: [string, string][];
   env?: Record<string, string>;
   assertions?: ValidateAssertion[];
@@ -92,7 +78,6 @@ export interface SnapshotInfo {
 
 export interface ValidateRunResult {
   outcome: "passed" | "failed" | "timed_out" | "canceled";
-  /** `false` when the sandbox or the check's executable never started: the exit code is not the check's. */
   started: boolean;
   exitCode: number | null;
   signal: string | null;
@@ -118,35 +103,24 @@ interface RunDirs {
 export interface Spawnable {
   file: string;
   args: string[];
-  /** Opened just before the spawn, as fd 3 of the child. */
   fd3?: string;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
 }
 
 const PERL = "/usr/bin/perl";
-/**
- * Runs inside the sandbox and starts the check. It writes `L` on fd 4, marks fd 4 close-on-exec (`F_SETFD` 2,
- * `FD_CLOEXEC` 1 on Linux and macOS, so no module loads) and execs the check: a check that started never holds
- * fd 4, so only the launcher can write there; a failed exec adds `F` and the errno. No `L` means the sandbox
- * itself never got that far. Perl starts on an empty environment (no `PERL*`, `LD_*` or `DYLD_*` reaches it):
- * the check's variables come as arguments and are set only for the exec.
- */
+/** Writes "L" on fd 4 then sets FD_CLOEXEC before exec; empty env avoids LD_* and DYLD_*. */
 const LAUNCHER =
   'open(my $s, ">&=", 4) or exit 125; syswrite($s, "L"); fcntl($s, 2, 1); my $n = shift @ARGV; ' +
   "while ($n-- > 0) { my ($k, $v) = splice(@ARGV, 0, 2); $ENV{$k} = $v; } " +
   'exec { $ARGV[0] } @ARGV; syswrite($s, "F" . ($! + 0)); exit 127;';
 
-/** The launcher's command, with every variable of the check passed as arguments. */
 const launch = (vars: Record<string, string>, argv: string[]) => {
   const pairs = Object.entries(vars).flat();
   return [PERL, "-e", LAUNCHER, "--", String(pairs.length / 2), ...pairs, ...argv];
 };
 
-/**
- * Opens the validator of this environment: `unavailable` when no sandbox can start here. `trustedToolDirs` are
- * runner-chosen toolchain folders (outside `/usr`) mounted read-only in every run; never a per-request input.
- */
+/** Runs each check in an independent bwrap/Seatbelt sandbox instead of shared `srt`, which permits MCP Unix sockets and shares network policy. */
 export async function openValidator(
   opts: { bwrapPath?: string | null; trustedToolDirs?: string[]; platform?: NodeJS.Platform } = {},
 ): Promise<Validator> {
@@ -429,7 +403,6 @@ function seatbeltCommand(
 }
 
 export interface Ran {
-  /** What the launcher wrote on fd 4. */
   launch: string;
   exitCode: number | null;
   signal: string | null;
@@ -439,11 +412,7 @@ export interface Ran {
   ended: "exit" | "timeout" | "canceled";
 }
 
-/**
- * Runs `cmd` in a process group of its own. A timeout or a cancel kills the whole group; once the direct child
- * exits, what is left of the group is killed too and the output pipes are closed after a short grace, so a
- * descendant holding them open cannot keep the run alive.
- */
+/** Own process group: kill survivors and close pipes so children cannot hang run. */
 export async function execute(
   cmd: Spawnable,
   opts: { timeoutMs: number; signal?: AbortSignal },
@@ -479,9 +448,7 @@ export async function execute(
         if (!child.pid || !killProcessTree(child.pid, "SIGKILL")) {
           try {
             child.kill("SIGKILL");
-          } catch {
-            // already exited
-          }
+          } catch {}
         }
       };
       const stop = (why: Ran["ended"]) => {
@@ -519,7 +486,7 @@ export async function execute(
   }
 }
 
-// Classic BPF over `struct seccomp_data` (nr at 0, arch at 4, args[0] low half at 16 on little endian).
+// Classic BPF over seccomp_data (nr@0, arch@4, args[0] low@16 LE).
 const AUDIT_ARCH = { x64: 0xc000003e, arm64: 0xc00000b7 } as const;
 const SECCOMP_ARCH: Record<string, { arch: number; socket: number; x32: boolean } | undefined> = {
   x64: { arch: AUDIT_ARCH.x64, socket: 41, x32: true },
@@ -535,12 +502,7 @@ const JEQ = 0x15;
 const JGE = 0x35;
 const RET = 0x06;
 
-/**
- * The filter bubblewrap installs before the check runs: another architecture's calls kill the process
- * (no i386 `socketcall` around the rule), x32 calls and io_uring fail (io_uring can open a socket without
- * `socket()`), and `socket(AF_UNIX, ...)` fails with EPERM. `socketpair` stays: its two ends reach nothing
- * outside, and the runtimes use it to start their own children.
- */
+/** Kill foreign arch (i386 socketcall); block x32, io_uring, AF_UNIX; keep socketpair. */
 export function seccompFilter(arch: string = process.arch): Buffer {
   const a = SECCOMP_ARCH[arch];
   if (!a) throw new RunnerError("sandbox_not_ready", `No Unix-socket filter for ${arch}`);
@@ -573,10 +535,8 @@ export function seccompFilter(arch: string = process.arch): Buffer {
 
 const READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0);
 
-/** Times a snapshot is retaken from a clean copy when an entry vanishes while it is taken. */
 export const SNAPSHOT_ATTEMPTS = 5;
 
-/** An entry listed and then gone before it was read: the snapshot is retaken, or fails with `error`. */
 class Vanished extends Error {
   constructor(readonly error: RunnerError) {
     super(error.message);
@@ -585,7 +545,6 @@ class Vanished extends Error {
 
 let beforeSnapshotEntryForTests: ((rel: string) => void) | null = null;
 
-/** Test-only: runs `hook` before each entry the snapshot reads, to change the tree mid-copy. */
 export function withSnapshotEntryHookForTests<T>(hook: (rel: string) => void, fn: () => T): T {
   const prev = beforeSnapshotEntryForTests;
   beforeSnapshotEntryForTests = hook;
@@ -596,13 +555,7 @@ export function withSnapshotEntryHookForTests<T>(hook: (rel: string) => void, fn
   }
 }
 
-/**
- * Copies `root` into `dest` through verified folder descriptors (a folder swapped for a link while it is read
- * fails the copy rather than leaving the root), then makes the copy read-only. An entry that vanishes while the
- * copy is taken (a staging's promote in the same folder moves its temporary files away) restarts the copy from a
- * clean `dest`, so the snapshot is one complete pass over the tree; after `SNAPSHOT_ATTEMPTS` passes the copy
- * fails with `not_allowed`.
- */
+/** Copies via verified dir FDs; restarts up to SNAPSHOT_ATTEMPTS if entries vanish. */
 export function takeSnapshot(
   source: string,
   dest: string,
@@ -616,7 +569,7 @@ export function takeSnapshot(
     try {
       secrets.add(real(raw));
     } catch {
-      // A broken link at the target: the walk sees the link itself, which never leaves the root.
+      // Broken symlink target stays as a link itself and never leaves root.
     }
   }
   for (let attempt = 1; ; attempt++) {
@@ -715,7 +668,6 @@ function copyTree(
   return { sha256: hashTree(dest), files, bytes, excluded };
 }
 
-/** The file's bytes; `null` for a special file or a link put in its place. A file gone since its listing throws `Vanished`. */
 function readFileAt(path: string, rel: string): { bytes: Buffer; executable: boolean } | null {
   let fd: number;
   try {
@@ -738,7 +690,6 @@ function readFileAt(path: string, rel: string): { bytes: Buffer; executable: boo
   }
 }
 
-/** SHA-256 over the tree as mounted: each entry's kind, path, executable bit and content or link target. */
 export function hashTree(dir: string): string {
   const h = createHash("sha256");
   const walk = (abs: string, rel: string) => {

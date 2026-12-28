@@ -21,8 +21,6 @@ import {
   update,
 } from "./update";
 
-// Signed updater (F5-3.3-P0-01). A local server serves the manifest and the bundle; each test sets up
-// what the server offers. The installed runner is a file that prints its version, like the real bundle.
 const dir = mkdtempSync(join(tmpdir(), "runner-update-"));
 let offer: { manifest: Record<string, unknown> | null; bundle: Uint8Array } = {
   manifest: null,
@@ -117,7 +115,6 @@ test("signed new version: downloads, checks, runs `version` and swaps the bundle
   expect(readFileSync(path, "utf8")).toContain('"0.3.0"');
   expect(readFileSync(`${path}.prev`, "utf8")).toContain('"0.2.0"');
   expect(existsSync(`${path}.new.mjs`)).toBe(false);
-  // Go back to the previous one.
   expect(rollbackUpdate(path)).toBe(true);
   expect(readFileSync(path, "utf8")).toContain('"0.2.0"');
 });
@@ -142,7 +139,6 @@ test("attack: an older version (downgrade), even when properly signed, is reject
   serve("0.1.9");
   expect(await refusal(update(opts(path)))).toBe("downgrade");
   expect(readFileSync(path, "utf8")).toContain('"0.2.0"');
-  // The same version does not reinstall.
   serve("0.2.0");
   expect(await checkUpdate(opts(path))).toBeNull();
 });
@@ -253,7 +249,6 @@ test("rotation: env key override verifies a rotated key, revokes the old key, an
     expect(await refusal(checkUpdate(noOptKey))).toBe("bad_signature");
     process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY = TEST_UPDATE_PUBLIC_KEY;
     expect(await checkUpdate(noOptKey)).toMatchObject({ version: "0.3.0" });
-    // The old key (TEST_UPDATE_PUBLIC_KEY) is no longer trusted once the env override is a different key.
     process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY = generateUpdateKeys().publicKey;
     expect(await refusal(checkUpdate(noOptKey))).toBe("bad_signature");
     process.env.VANR_RUNNER_UPDATE_PUBLIC_KEY = `${RUNNER_UPDATE_PUBLIC_KEY}, ${TEST_UPDATE_PUBLIC_KEY}`;

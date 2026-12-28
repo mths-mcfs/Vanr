@@ -1,14 +1,3 @@
-// Answers of the requests that carry an idempotency key (`IDEMPOTENT_OPS`), kept on disk: a retry after a dropped
-// connection, a server restart or a runner restart gets the first success instead of running the op again.
-//
-// An op that changes the disk calls `mutating()` right before it does, after its own checks: that writes the
-// request's identity (op, key, arguments). A retry that finds it without an answer (the runner stopped, or the
-// answer could not be written, after the op may have changed the disk) runs with `resumed`, and the op answers
-// from what it left on disk (a staging's commit journal begun under this key, its missing folder). A failure
-// before `mutating()` leaves nothing, so its retry runs as new. A failure, and a run every caller gave up on,
-// leave no answer. The same key arriving while the first request still runs shares it: the run stops only once
-// every caller has gone, and a retry arriving while such a run stops waits for it to end, then runs anew. A key
-// used again with other arguments is refused. Entries go away a week after they were written.
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -28,17 +17,12 @@ const record = z.object({
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
 export interface LedgerKey {
-  /** `scopeKey` of the request. */
   scope: string;
   agentId: string;
   op: string;
   key: string;
 }
 
-/**
- * What the op gets: its own signal (aborted once every caller gave up), the request's key, whether an earlier
- * run of it may have changed the disk, and `mutating()` to call right before it changes the disk itself.
- */
 export interface LedgerRun {
   signal: AbortSignal;
   key: string;
@@ -49,12 +33,10 @@ export interface LedgerRun {
 interface Shared {
   args: string;
   done: Promise<unknown>;
-  /** Every caller left: the run is stopping and takes no one new. */
   readonly stopping: boolean;
   join(signal: AbortSignal): Promise<unknown>;
 }
 
-/** Waits for a stopping run to end, or for this caller to leave. */
 function ended(run: Promise<unknown>, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     const leave = () => reject(canceled());
@@ -69,7 +51,6 @@ function ended(run: Promise<unknown>, signal: AbortSignal): Promise<void> {
 
 const canceled = () => new RunnerError("canceled", "Canceled");
 
-/** A validation every caller canceled says so in its outcome; it is not an answer to keep. */
 const isCanceled = (data: unknown) =>
   typeof data === "object" && data !== null && (data as { outcome?: unknown }).outcome === "canceled";
 
@@ -84,14 +65,11 @@ export class OpLedger {
     for (const f of readdirSync(dir)) this.expired(join(dir, f));
   }
 
-  /** Removes the entry when it is older than the retention; `true` when it was. */
   private expired(path: string): boolean {
     try {
       if (this.now() - statSync(path).mtimeMs <= LEDGER_KEEP_MS) return false;
       rmSync(path, { force: true });
-    } catch {
-      // gone meanwhile
-    }
+    } catch {}
     return true;
   }
 
@@ -142,12 +120,11 @@ export class OpLedger {
     return shared.join(signal);
   }
 
-  /** One run for every caller of a key: each caller leaves on its own signal, the run stops when none is left. */
   private share(args: string, work: (signal: AbortSignal) => Promise<unknown>): Shared {
     const lifetime = new AbortController();
     let callers = 0;
     const done = work(lifetime.signal);
-    // A caller that left does not wait for the rest, but the run's own failure is still seen by those that stay.
+    // Detached caller ignores failure; remaining callers still observe it.
     done.catch(() => {});
     return {
       args,

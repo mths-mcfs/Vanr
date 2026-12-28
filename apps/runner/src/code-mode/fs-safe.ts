@@ -1,9 +1,3 @@
-// Safe file-descriptor-bound filesystem operations for Runner Local Code Mode.
-// Binds directory traversal, file reads, staging, atomic rename, parent mkdir, and unlink/rmdir
-// directly to verified directory descriptors (`/proc/self/fd/<dirFd>` on Linux, failing closed if
-// identity verification is unavailable), rejects non-regular files and hard links (`nlink > 1`),
-// and enforces full-revision (`dev`, `ino`, `size`, `mode`, SHA-256) commit guards.
-
 import { createHash, randomBytes } from "node:crypto";
 import {
   type BigIntStats,
@@ -62,19 +56,11 @@ function errnoOf(err: unknown): string | undefined {
     : undefined;
 }
 
-/**
- * Returns a path anchored directly to the opened directory descriptor on Linux (`/proc/self/fd/<fd>`),
- * eliminating mutable ancestor pathname resolution for child opens, `mkdir`, `rename`, `unlink`, and `readdir`.
- */
+/** Linux /proc/self/fd/<fd> anchor avoiding mutable ancestor resolution. */
 export function dirAnchor(dirFd: number, verifiedDirPath: string): string {
   return process.platform === "linux" ? `/proc/self/fd/${dirFd}` : verifiedDirPath;
 }
 
-/**
- * Verifies on Linux that an opened descriptor still resolves in the kernel to `expectedPath`
- * strictly inside `canonicalRoot`. Fails closed whenever kernel identity verification is unavailable
- * or the path diverged.
- */
 export function verifyOpenedFdPath(
   fd: number,
   expectedPath: string,
@@ -104,10 +90,6 @@ export function verifyOpenedFdPath(
   return expected;
 }
 
-/**
- * Re-verifies that an already-opened directory descriptor still refers to the same inode (`dev`/`ino`)
- * and canonical location inside `canonicalRoot`.
- */
 export function verifyDirectoryFdContinuity(
   dirFd: number,
   expectedStat: Pick<BigIntStats, "dev" | "ino">,
@@ -132,10 +114,6 @@ export function verifyDirectoryFdContinuity(
   }
 }
 
-/**
- * Walks every existing ancestor component strictly below `canonicalRoot` up to `dirname(targetPath)`
- * (or `targetPath` itself when `includeLeafAsDir` is true) and rejects any symlink or non-directory ancestor.
- */
 export function verifyAncestorsNoSymlink(
   canonicalRoot: string,
   targetPath: string,
@@ -177,11 +155,6 @@ export interface OpenedDirectory {
   readonly anchor: string;
 }
 
-/**
- * Opens an existing directory strictly inside `canonicalRoot` by stepping component-by-component
- * from `canonicalRoot` using `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` anchored to each verified parent FD.
- * Caller MUST close the returned `fd` in a `finally` block.
- */
 export function openDirectorySafe(
   canonicalRoot: string,
   dirPath: string,
@@ -242,9 +215,7 @@ export function openDirectorySafe(
       } catch (err) {
         try {
           closeSync(nextFd);
-        } catch {
-          // ignore
-        }
+        } catch {}
         throw err;
       }
     }
@@ -261,14 +232,11 @@ export function openDirectorySafe(
   } catch (err) {
     try {
       closeSync(curFd);
-    } catch {
-      // ignore
-    }
+    } catch {}
     throw err;
   }
 }
 
-/** Verifies a directory exists without symlinks along its path inside `canonicalRoot`. */
 export function verifyDirectorySafe(canonicalRoot: string, dirPath: string, displayPath: string): string {
   const opened = openDirectorySafe(canonicalRoot, dirPath, displayPath);
   try {
@@ -278,11 +246,6 @@ export function verifyDirectorySafe(canonicalRoot: string, dirPath: string, disp
   }
 }
 
-/**
- * Creates missing parent directories for `targetPath` strictly inside `canonicalRoot` by stepping
- * component-by-component through verified directory FDs (never resolving mutable ancestor pathnames).
- * Returns newly created directories shallowest-first.
- */
 export function ensureParentDirsSafe(
   canonicalRoot: string,
   targetPath: string,
@@ -364,21 +327,16 @@ export function ensureParentDirsSafe(
       } catch (err) {
         try {
           closeSync(nextFd);
-        } catch {
-          // ignore
-        }
+        } catch {}
         throw err;
       }
     }
     return created;
   } catch (err) {
-    // Release the held directory FD first, then roll back every directory created by this failed call.
     if (curFd !== null) {
       try {
         closeSync(curFd);
-      } catch {
-        // ignore
-      }
+      } catch {}
       curFd = null;
     }
     for (let i = created.length - 1; i >= 0; i--) {
@@ -391,9 +349,7 @@ export function ensureParentDirsSafe(
     if (curFd !== null) {
       try {
         closeSync(curFd);
-      } catch {
-        // ignore
-      }
+      } catch {}
     }
   }
 }
@@ -404,12 +360,7 @@ export interface OpenedRegularFile {
   readonly openedPath: string;
 }
 
-/**
- * Opens an existing regular file strictly inside `canonicalRoot` through a verified parent directory FD
- * (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK` so FIFOs never block), rejects non-regular files and hard links
- * (`nlink > 1`), and binds authorization to the opened descriptor's kernel identity.
- * Caller MUST close `fd` in a `finally` block.
- */
+/** O_RDONLY | O_NOFOLLOW | O_NONBLOCK (avoids FIFO block); rejects hardlinks. */
 export function openRegularFileSafe(
   canonicalRoot: string,
   targetPath: string,
@@ -463,18 +414,12 @@ export function openRegularFileSafe(
   } catch (err) {
     try {
       closeSync(fd);
-    } catch {
-      // ignore
-    }
+    } catch {}
     throw err;
   }
 }
 
-/**
- * Reads up to `maxBytes` bytes starting at offset 0 directly from an already-opened descriptor.
- * Reads up to `maxBytes + 1` bytes so `truncated` accurately reports whether the file contains
- * additional bytes past `maxBytes` even if the file grew after `fstat`.
- */
+/** Reads maxBytes + 1 so truncated detects growth past fstat. */
 export function readBoundedFromFd(fd: number, maxBytes: number): { bytes: Buffer; truncated: boolean } {
   const limit = Math.max(0, maxBytes);
   const target = limit + 1;
@@ -496,10 +441,6 @@ export function readBoundedFromFd(fd: number, maxBytes: number): { bytes: Buffer
   return { bytes: combined, truncated: false };
 }
 
-/**
- * Verifies an existing file addressed directly through a verified `parentAnchor` matches a full
- * `FileRevision` (`dev`, `ino`, `size`, `mode`, and SHA-256 of bytes read from the opened FD).
- */
 function verifyLeafMatchesRevision(
   parentAnchor: string,
   leafName: string,
@@ -551,17 +492,12 @@ export interface AtomicWriteOptions {
   readonly displayPath: string;
   readonly bytes: Buffer;
   readonly mode?: number;
-  /** Full expected on-disk revision verified through the parent FD right before atomic rename. */
   readonly expectedRevision?: FileRevision;
   readonly expectAbsent?: boolean;
   readonly checkLive?: () => void;
 }
 
-/**
- * Atomically writes `bytes` to `targetPath` by staging a unique `O_EXCL | O_NOFOLLOW` temp file
- * directly inside the verified parent directory FD and renaming it via that same parent FD.
- * Never truncates the target file in place. Returns the exact post-mutation `FileRevision`.
- */
+/** Stages O_EXCL | O_NOFOLLOW temp file and renames via parent FD; never truncates. */
 export function atomicWriteFileSafe(opts: AtomicWriteOptions): FileRevision {
   opts.checkLive?.();
   const root = realExisting(opts.root);
@@ -592,15 +528,12 @@ export function atomicWriteFileSafe(opts: AtomicWriteOptions): FileRevision {
       }
       try {
         fchmodSync(tmpFd, fileMode);
-      } catch {
-        // Best-effort on filesystems where chmod is restricted.
-      }
+      } catch {}
       tmpStat = fstatSync(tmpFd, { bigint: true });
     } finally {
       closeSync(tmpFd);
     }
 
-    // Re-check cancellation/deadline, parent FD continuity, and full target revision right before commit.
     opts.checkLive?.();
     verifyDirectoryFdContinuity(parent.fd, parent.stat, parentDir, root, opts.displayPath);
 
@@ -627,7 +560,6 @@ export function atomicWriteFileSafe(opts: AtomicWriteOptions): FileRevision {
       }
     }
 
-    // Re-check parent FD continuity immediately before the atomic rename via the same parent FD anchor.
     verifyDirectoryFdContinuity(parent.fd, parent.stat, parentDir, root, opts.displayPath);
     renameSync(tmpAnchorPath, leafAnchorPath);
     tmpAnchorPath = null;
@@ -642,9 +574,7 @@ export function atomicWriteFileSafe(opts: AtomicWriteOptions): FileRevision {
     if (tmpAnchorPath) {
       try {
         unlinkSync(tmpAnchorPath);
-      } catch {
-        // ignore cleanup error
-      }
+      } catch {}
     }
     throw err;
   } finally {
@@ -652,10 +582,6 @@ export function atomicWriteFileSafe(opts: AtomicWriteOptions): FileRevision {
   }
 }
 
-/**
- * Unlinks a file strictly through its verified parent directory FD after verifying its full
- * `FileRevision` (`dev`, `ino`, `size`, `mode`, SHA-256) immediately before removal.
- */
 export function unlinkVerifiedFileSafe(opts: {
   readonly root: string;
   readonly targetPath: string;
@@ -683,10 +609,6 @@ export function unlinkVerifiedFileSafe(opts: {
   }
 }
 
-/**
- * Removes an empty directory strictly inside `canonicalRoot` through its verified parent directory FD,
- * refusing symlinks or directories outside `canonicalRoot`.
- */
 export function rmdirIfEmptySafe(canonicalRoot: string, dirPath: string): void {
   const root = realExisting(canonicalRoot);
   const full = resolve(dirPath);
@@ -706,31 +628,24 @@ export function rmdirIfEmptySafe(canonicalRoot: string, dirPath: string): void {
     verifyDirectoryFdContinuity(parent.fd, parent.stat, parentDir, root, dirPath);
     rmdirSync(childPath);
   } catch {
-    // Directory may still contain other files or already be gone.
   } finally {
     closeSync(parent.fd);
   }
 }
 
-/**
- * Deterministically removes a directory tree (e.g. ephemeral scratchDir), restoring owner `0o700`
- * permissions on any `chmod 000` subdirectories before unlinking so cleanup never leaves residue.
- */
 export function forceRemoveTree(dir: string): void {
   try {
     rmSync(dir, { recursive: true, force: true });
     return;
   } catch {
-    // Fall through to permission restoration pass (e.g. after `chmod 000` inside scratchDir).
+    // Restore 0o700 permissions on chmod 000 dirs and retry removal.
   }
   const queue = [dir];
   while (queue.length > 0) {
     const cur = queue.shift() as string;
     try {
       chmodSync(cur, 0o700);
-    } catch {
-      // ignore
-    }
+    } catch {}
     let entries: string[];
     try {
       entries = readdirSync(cur);
@@ -742,14 +657,10 @@ export function forceRemoveTree(dir: string): void {
       try {
         const st = lstatSync(child);
         if (st.isDirectory() && !st.isSymbolicLink()) queue.push(child);
-      } catch {
-        // ignore
-      }
+      } catch {}
     }
   }
   try {
     rmSync(dir, { recursive: true, force: true });
-  } catch {
-    // best effort final pass
-  }
+  } catch {}
 }

@@ -13,8 +13,6 @@ import {
   StreamMasker,
 } from "./secrets";
 
-// Mask of the live output: a secret cut between pieces, and a multi-line secret that comes back from a
-// terminal with `\r\n`, never show up in clear.
 const PEM = "-----BEGIN KEY-----\nAAAASECRETLINE1\nBBBBSECRETLINE2\n-----END KEY-----";
 const masks: [string, string][] = [
   [PEM, "[secret PEM]"],
@@ -52,11 +50,9 @@ test("without secrets the text goes out at once; what was held goes out at the e
 describe("edge cases", () => {
   test("the end of the stream releases what is held, masked or in clear, and nothing stays held", () => {
     const m = new StreamMasker([["abcdEFGH", "[S]"]]);
-    // It holds only where a secret could still start: "abcdEF" could still become one.
     expect(m.push("xx abcdEF")).toBe("xx ");
     expect(m.end()).toBe("abcdEF");
     expect(m.end()).toBe("");
-    // A whole secret goes out at once, masked: nothing to wait for.
     expect(m.push("abcdEFGH")).toBe("[S]");
     expect(m.end()).toBe("");
   });
@@ -99,7 +95,6 @@ test("property: for any cut of the output into pieces, the stream equals the mas
     ["ba", "[S4]"],
     ["x", "[S5]"],
   ];
-  // What the mask of the whole output is: the same masks, longest first, plus the \r\n form of the multi-line one.
   const ordered: [string, string][] = [...secrets, ["EF\r\nGH", "[S3]"] as [string, string]].sort(
     (a, b) => b[0].length - a[0].length,
   );
@@ -184,7 +179,6 @@ test("property: what is held between two pieces never passes the longest secret 
         out += masker.push(piece);
         at += len;
         cuts++;
-        // What is held is exactly what came in and did not go out yet (labels aside): bounded.
         const held = (masker as unknown as { held: string }).held;
         expect(held.length).toBeLessThanOrEqual(longest - 1);
       }
@@ -206,7 +200,6 @@ describe("self-referential and overlapping mask labels", () => {
   });
 
   test("label preservation never exempts a secret overlapping past a label or matching inside label boundaries", () => {
-    // Non-overlapping sibling credential keeps a single-credential self-referential label idempotent.
     const nonOverlapping: [string, string][] = [
       ["TOKEN", "[secret:TOKEN]"],
       ["OTHER_VAL", "[secret:OTHER]"],
@@ -220,8 +213,6 @@ describe("self-referential and overlapping mask labels", () => {
       );
     }
 
-    // Secret whose prefix overlaps `[secret:TOKEN]` boundary blocks emitting `[secret:TOKEN]` so adjacent text
-    // cannot synthesize `TOKEN]tail`, and `[secret:TOKEN]tail` is always redacted (batch and every stream cut).
     const overlapping: [string, string][] = [
       ["TOKEN", "[secret:TOKEN]"],
       ["TOKEN]tail", "[secret:OTHER]"],
@@ -234,7 +225,6 @@ describe("self-referential and overlapping mask labels", () => {
       expect(stream([leakInput.slice(0, i), leakInput.slice(i)], overlapping)).toBe("[secret:[secret:OTHER]");
     }
 
-    // Secrets strictly inside or equal to another label's text are NEVER exempted.
     expect(
       maskSecrets("[secret:TOKEN]", [
         ["TOKEN", "[secret:TOKEN]"],
@@ -256,7 +246,6 @@ describe("self-referential and overlapping mask labels", () => {
   });
 
   test("distinct credentials sharing a display label never exempt or leak each other in batch or StreamMasker", () => {
-    // Case 1: Both credentials match inside their shared display label `[secret:TOKEN]`.
     const sharedOverlap: [string, string][] = [
       ["TOKEN", "[secret:TOKEN]"],
       ["secret:TOKEN", "[secret:TOKEN]"],
@@ -265,14 +254,12 @@ describe("self-referential and overlapping mask labels", () => {
       const batch = maskSecrets(sample, sharedOverlap);
       expect(batch).not.toContain("TOKEN");
       expect(batch).not.toContain("secret:TOKEN");
-      // Double-pass is idempotent and stays leak-free.
       expect(maskSecrets(batch, sharedOverlap)).toBe(batch);
       for (let i = 0; i <= sample.length; i++) {
         expect(stream([sample.slice(0, i), sample.slice(i)], sharedOverlap)).toBe(batch);
       }
     }
 
-    // Case 2: Rotated/multi-agent shared label where credA's label contains credB's raw value.
     const rotatedShared: [string, string][] = [
       ["old-val", "[secret:API_KEY]"],
       ["API_KEY", "[secret:API_KEY]"],
@@ -292,7 +279,6 @@ describe("self-referential and overlapping mask labels", () => {
       }
     }
 
-    // Case 3: Distinct fragments sharing `[secret:TOKEN]` both match inside it.
     const fragments: [string, string][] = [
       ["TO", "[secret:TOKEN]"],
       ["KEN", "[secret:TOKEN]"],
@@ -304,7 +290,6 @@ describe("self-referential and overlapping mask labels", () => {
       expect(stream(["[secret:TOKEN]".slice(0, i), "[secret:TOKEN]".slice(i)], fragments)).toBe(fragOut);
     }
 
-    // Case 4: Fallback placeholder dynamically avoids colliding with another configured secret.
     const placeholderCollision: [string, string][] = [
       ["old-val", "[secret:API_KEY]"],
       ["API_KEY", "[secret:API_KEY]"],
@@ -316,8 +301,6 @@ describe("self-referential and overlapping mask labels", () => {
     expect(safeOut).not.toContain("redacted");
     expect(maskSecrets(safeOut, placeholderCollision)).toBe(safeOut);
 
-    // Case 5: Non-colliding rotated values sharing a label keep their normal display label, and
-    // duplicate entries for the exact same raw secret value preserve single-credential idempotency.
     const normalRotation: [string, string][] = [
       ["sk-old-111", "[secret:API_KEY]"],
       ["sk-new-222", "[secret:API_KEY]"],
@@ -333,7 +316,6 @@ describe("self-referential and overlapping mask labels", () => {
   });
 
   test("shared-label boundary overlap and byte-level placeholder collisions never synthesize or leak a secret", () => {
-    // Shared `[secret:TOKEN]` with a distinct credential overlapping the trailing `]` or leading `[` boundary.
     const boundaryMasks: [string, string][] = [
       ["cred1", "[secret:TOKEN]"],
       ["cred2", "[secret:TOKEN]"],
@@ -349,7 +331,6 @@ describe("self-referential and overlapping mask labels", () => {
       for (let i = 0; i <= sample.length; i++) {
         expect(stream([sample.slice(0, i), sample.slice(i)], boundaryMasks)).toBe(batch);
       }
-      // Verify across all four byte encodings in maskBytes.
       const encodings = [
         (s: string) => Buffer.from(s, "utf8"),
         (s: string) => Buffer.from(s, "utf16le"),
@@ -366,8 +347,6 @@ describe("self-referential and overlapping mask labels", () => {
       }
     }
 
-    // Pure byte-level collision: UTF-16LE of `\u6572` is bytes `0x72 0x65` ("re"), which appears inside
-    // UTF-8 `[redacted]`, `[secret]`, and `<redacted>` even though `\u6572` does not appear in their text.
     const byteCollisionMasks: [string, string][] = [
       ["old-val", "[secret:API_KEY]"],
       ["API_KEY", "[secret:API_KEY]"],
@@ -386,8 +365,6 @@ describe("self-referential and overlapping mask labels", () => {
       expect(masked.includes(Buffer.from("\u6572", "utf16le").swap16())).toBe(false);
     }
 
-    // Bug 1: Secret `%` (byte 0x25) blocks the U+2588..U+25FF high byte; fallback must scan diverse BMP
-    // high bytes and NEVER emit empty bytes that would glue surrounding `A` + `B` into `AB`.
     const percentMasks: [string, string][] = [
       ["XX", "[secret:X]"],
       ["AB", "[secret:AB]"],
@@ -400,8 +377,6 @@ describe("self-referential and overlapping mask labels", () => {
     expect(maskedAxxb.includes(Buffer.from("XX", "utf16le"))).toBe(false);
     expect(maskedAxxb.includes(Buffer.from("%", "utf8"))).toBe(false);
 
-    // Bug 2: UTF-8 `"AB"` and UTF-16LE `"\u4241"` produce identical bytes (0x41 0x42); byte deduplication
-    // must retain both credential IDs so `[secret:AB]` is NOT emitted unmasked.
     const sameBytesMasks: [string, string][] = [
       ["AB", "[secret:AB]"],
       ["\u4241", "[secret:CJK]"],
@@ -411,8 +386,6 @@ describe("self-referential and overlapping mask labels", () => {
     expect(maskBytes(abBytes, sameBytesMasks).includes(abBytes)).toBe(false);
     expect(maskBytes(Buffer.from("xABy", "utf8"), sameBytesMasks).includes(abBytes)).toBe(false);
 
-    // Bug 3: Single-credential UTF-16LE/BE non-0x00 boundary overlap (`\u4142\u435B` BE ends in 0x5B `[`,
-    // which matches the leading 0x5B of UTF-16LE `[secret:S]`) must not synthesize the BE secret.
     const utf16NonNulMasks: [string, string][] = [["\u4142\u435b", "[secret:S]"]];
     const beSecret = Buffer.from("\u4142\u435b", "utf16le").swap16();
     const leSecret = Buffer.from("\u4142\u435b", "utf16le");
@@ -423,8 +396,6 @@ describe("self-referential and overlapping mask labels", () => {
   });
 
   test("single-credential cross-encoding byte containment uses a safe placeholder without breaking text self-reference", () => {
-    // Zero text overlap between `\u6572` and `[secret:S]`, yet UTF-8 `[secret:S]` contains `0x72 0x65`
-    // ("re"), which is the exact UTF-16LE byte form of `\u6572`.
     const crossEncMasks: [string, string][] = [["\u6572", "[secret:S]"]];
     const utf8Form = Buffer.from("\u6572", "utf8");
     const utf16leForm = Buffer.from("\u6572", "utf16le");
@@ -438,7 +409,6 @@ describe("self-referential and overlapping mask labels", () => {
       expect(masked.byteLength).toBeGreaterThan(0);
     }
 
-    // Latin-1 single byte 0xA9 (`\u00a9`) appears inside the UTF-8 sequence `0xC3 0xA9` of `é` in `[secret:café]`.
     const latin1CrossMasks: [string, string][] = [["\u00a9", "[secret:caf\u00e9]"]];
     const latin1Byte = Buffer.from("\u00a9", "latin1");
     expect(Buffer.from("[secret:caf\u00e9]", "utf8").includes(latin1Byte)).toBe(true);
@@ -446,8 +416,6 @@ describe("self-referential and overlapping mask labels", () => {
     expect(maskedLatin1Cross.includes(latin1Byte)).toBe(false);
     expect(maskedLatin1Cross.includes(Buffer.from("\u00a9", "utf8"))).toBe(false);
 
-    // Genuine single-credential same-encoding text self-reference remains idempotent in StreamMasker,
-    // maskBytes(), and maskBytesPrefix() (including split-chunk windows) across all four encodings.
     const selfRef: [string, string][] = [["TOKEN", "[secret:TOKEN]"]];
     const once = stream(["TO", "KEN"], selfRef);
     expect(once).toBe("[secret:TOKEN]");
@@ -464,18 +432,12 @@ describe("self-referential and overlapping mask labels", () => {
       if (enc === "utf8" || enc === "latin1") {
         const expected = encFn("pre [secret:TOKEN] mid [secret:TOKEN] post");
         expect(firstPass.equals(expected)).toBe(true);
-        // Mixed already-masked label + raw secret preserves the label and masks the raw secret.
         expect(maskBytes(encFn("pre [secret:TOKEN] mid TOKEN post"), selfRef).equals(expected)).toBe(true);
       } else {
-        // UTF-16LE/BE `[secret:TOKEN]` contains the opposite-endian `TOKEN` byte sequence, so it safely
-        // uses a byte-verified placeholder that holds no `TOKEN` bytes in any encoding.
         expect(firstPass.includes(encodeBy.utf16le("TOKEN"))).toBe(false);
         expect(firstPass.includes(encodeBy.utf16be("TOKEN"))).toBe(false);
       }
-      // Second pass on already-masked bytes is strictly idempotent (never expands to `[secret:[secret:TOKEN]]`).
       expect(maskBytes(firstPass, selfRef).equals(firstPass)).toBe(true);
-      // maskBytesPrefix() on already-masked bytes (both exact and with a long trailing tail that forces
-      // non-final windowed scan chunks across `[secret:TOKEN]`) matches the prefix of `maskBytes()` at every cut.
       const padded = Buffer.concat([firstPass, encFn("x".repeat(128))]);
       const fullPadded = maskBytes(padded, selfRef);
       expect(fullPadded.equals(Buffer.concat([firstPass, encFn("x".repeat(128))]))).toBe(true);
@@ -489,7 +451,6 @@ describe("self-referential and overlapping mask labels", () => {
       expect(exactCut.truncated).toBe(false);
     }
 
-    // Colliding / shared labels are NEVER preserved by maskBytes() or maskBytesPrefix().
     const overlappingBytes: [string, string][] = [
       ["TOKEN", "[secret:TOKEN]"],
       ["TOKEN]tail", "[secret:OTHER]"],
@@ -526,14 +487,10 @@ describe("self-referential and overlapping mask labels", () => {
     }) as typeof JSON.stringify);
 
     try {
-      // First refresh fails during prepare().
       expect(() => masker.push("new-secret")).toThrow("simulated prepare failure");
-      // Retrying push() and end() with the exact same `nextMasks` reference MUST retry prepare()
-      // (and throw again) rather than reusing the stale previous masker and leaking `new-secret`.
       expect(() => masker.push("new-secret")).toThrow("simulated prepare failure");
       expect(() => masker.end()).toThrow("simulated prepare failure");
 
-      // Once prepare() can succeed, the same `nextMasks` reference prepares cleanly and masks `new-secret`.
       fail = false;
       expect(masker.push("new-secret") + masker.end()).toBe("[secret:NEW]");
     } finally {
@@ -548,7 +505,6 @@ describe("self-referential and overlapping mask labels", () => {
     ];
     const alphaLe = Buffer.from("ALPHA", "utf16le");
     const bravoBe = Buffer.from("BRAVO", "utf16le").swap16();
-    // ALPHA in UTF-16LE ends with 0x00, which is also the leading byte of BRAVO in UTF-16BE.
     const input = Buffer.concat([alphaLe, bravoBe.subarray(1)]);
     expect(input.includes(bravoBe)).toBe(true);
 
@@ -570,12 +526,10 @@ describe("self-referential and overlapping mask labels", () => {
     expect(maskSecrets("ALPHA", pair)).toBe("[secret:A]");
     expect(maskBytes(Buffer.from("ALPHA", "utf8"), pair).toString("utf8")).toBe("[secret:A]");
 
-    // In-place reverse must not hit the previous arrival-order cache entry.
     pair.reverse();
     expect(maskSecrets("ALPHA", pair)).toBe("[secret:B]");
     expect(maskBytes(Buffer.from("ALPHA", "utf8"), pair).toString("utf8")).toBe("[secret:B]");
 
-    // Identical duplicate pairs deduplicate in arrival order without changing tie-breaking.
     const withDups: [string, string][] = [
       ["ALPHA", "[secret:A]"],
       ["BRAVO", "[secret:B]"],
@@ -592,12 +546,10 @@ describe("self-referential and overlapping mask labels", () => {
     expect(heldSecret.bytes.toString("utf8")).toBe("a".repeat(256));
     expect(heldSecret.truncated).toBe(true);
 
-    // Same buffer with sourceTruncated=false treats EOF as final and releases the non-matching tail.
     const finalSecret = maskBytesPrefix(tailSecret, secretMasks, 512, false);
     expect(finalSecret.bytes.toString("utf8")).toBe(`${"a".repeat(256)}TOKEN_12`);
     expect(finalSecret.truncated).toBe(false);
 
-    // Trailing prefix of a self-referential label is held when sourceTruncated=true.
     const selfRefMasks: [string, string][] = [["TOKEN", "[secret:TOKEN]"]];
     const tailLabel = Buffer.from(`${"b".repeat(256)}[secret:TO`, "utf8");
     const heldLabel = maskBytesPrefix(tailLabel, selfRefMasks, 512, true);
@@ -612,7 +564,6 @@ describe("self-referential and overlapping mask labels", () => {
       [secretA, "[secret:A]"],
       [secretB, "[secret:B]"],
     ];
-    // JSON-escaped CRLF form in UTF-16 is the longest byte form: 200 * (64 + 4) * 2 = 27200 bytes.
     expect(maxSecretFormBytes(largeMasks)).toBe(27_200);
 
     const payload = Buffer.from(`pre ${secretA} mid ${secretB} post`, "utf8");
@@ -622,7 +573,6 @@ describe("self-referential and overlapping mask labels", () => {
     expect(prefix.bytes.toString("utf8")).toBe("pre [secret:A] mid");
     expect(prefix.truncated).toBe(true);
 
-    // Partial trailing prefix of a large secret is still held when sourceTruncated=true.
     const partial = Buffer.from(`x ${secretA.slice(0, 100)}`, "utf8");
     const held = maskBytesPrefix(partial, largeMasks, 512, true);
     expect(held.bytes.toString("utf8")).toBe("x ");
@@ -669,11 +619,9 @@ describe("SecretStore cache invalidation", () => {
       await addTo(storeA, "req_a1", "KEY_A", "val-aaaa");
       await addTo(storeB, "req_b1", "KEY_B", "val-bbbb");
 
-      // Warm cache on storeA.
       expect(storeA.list(agent).map((s) => s.name)).toEqual(["KEY_A"]);
       expect(await storeA.masks(agent)).toEqual([["val-aaaa", "[secret:KEY_A]"]]);
 
-      // Atomically replace storeA's store.json with storeB's store.json using identical byte length and mtime.
       const pathA = join(homeA, "secrets", agentDir(agent), "store.json");
       const pathB = join(homeB, "secrets", agentDir(agent), "store.json");
       const statBefore = statSync(pathA);
@@ -695,7 +643,6 @@ describe("SecretStore cache invalidation", () => {
       expect(storeA.list(agent).map((s) => s.name)).toEqual(["KEY_B"]);
       expect(await storeA.masks(agent)).toEqual([["val-bbbb", "[secret:KEY_B]"]]);
 
-      // An aborted store() mutates its local read copy before checking signal.aborted; cache must stay clean.
       const abort = new AbortController();
       const origSeal = Reflect.get(storeA, "seal").bind(storeA);
       Reflect.set(storeA, "seal", async (plain: string, aad: string) => {
@@ -709,11 +656,9 @@ describe("SecretStore cache invalidation", () => {
       Reflect.set(storeA, "seal", origSeal);
       expect(storeA.list(agent).map((s) => s.name)).toEqual(["KEY_B"]);
 
-      // remove() invalidates the cache.
       expect(storeA.remove(agent, "KEY_B")).toEqual({ removed: true });
       expect(storeA.list(agent)).toEqual([]);
 
-      // Corrupted file invalidates cache and throws on read; removing it returns empty again.
       writeFileSync(pathA, "{not-json", { mode: 0o600 });
       expect(() => storeA.list(agent)).toThrow();
       rmSync(pathA);

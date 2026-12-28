@@ -2,8 +2,8 @@
 // Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0 and NOTICE).
 //
 // MODIFIED by the Vanr authors for Vanr Runner Local Code Mode:
-// - Spawns a stripped-env isolated child running either unbundled `child.ts` (Bun) or the single-file bundle (`dist/vanr-runner.mjs` under Node 22+ or Bun), resolved strictly via `fileURLToPath`.
-// - Awaits full OS child PID reap and settlement of any in-flight host call (including `bash` child processes) on every exit.
+// - Spawns isolated child (child.ts or bundle) resolved via fileURLToPath.
+// - Awaits child PID reap and in-flight host calls (incl. bash) on every exit.
 // - Applies runner `StreamMasker` masking on logs and errors BEFORE display truncation.
 
 import { spawn } from "node:child_process";
@@ -11,7 +11,7 @@ import { existsSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MAX_CODE_MODE_LOGS } from "@vanr/engine/runner-protocol";
-// Side-effect import ensures Bun.build includes child.ts and the embedded QuickJS singlefile variant in the bundle.
+// Side-effect import forces Bun.build to bundle child.ts and QuickJS WASM.
 import "./child";
 import {
   type CallReply,
@@ -85,17 +85,15 @@ const MAX_CHILD_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_DONE_ERROR_CHARS = MAX_WIRE_ERROR_NAME_CHARS + 2 * MAX_WIRE_ERROR_CHARS;
 const MAX_START_BYTES = 6 * MAX_CODE_CHARS + 64 * 1024;
 
-// Always use `fileURLToPath(import.meta.url)` — never `URL.pathname`, which breaks on accented or `%`-encoded paths.
+// fileURLToPath handles non-ASCII and %-encoded paths (URL.pathname fails).
 const hereFile = fileURLToPath(import.meta.url);
 const hereDir = dirname(hereFile);
 
-/** Child script path: `child.ts` when running from source, or the single-file `.mjs` bundle itself. */
 export function childEntryPath(): string {
   if (hereFile.endsWith(".ts")) return join(hereDir, "child.ts");
   return hereFile;
 }
 
-/** Minimal environment for the isolated QuickJS child process: never inherits host or runner secrets. */
 export function childEnv(
   parentEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -113,7 +111,6 @@ export function childEnv(
   return env;
 }
 
-/** Runtime-appropriate argv for launching the child under either Bun (`--no-env-file`) or Node 22+. */
 export function childArgv(entry: string, isBun = typeof Bun !== "undefined"): string[] {
   return isBun ? ["--no-env-file", entry, CODE_MODE_CHILD_FLAG] : [entry, CODE_MODE_CHILD_FLAG];
 }
@@ -130,11 +127,6 @@ function positive(value: number | undefined, fallback: number): number {
   return value !== undefined && Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback;
 }
 
-/**
- * Isolated QuickJS WASM sandbox running in a fresh child process per execution (Node 22+ or Bun).
- * Enforces memory/stack/call/byte/timeout caps, FIFO host execution, secret masking before truncation,
- * and awaited OS child PID reaping on every exit path.
- */
 export class RunnerCodeSandbox {
   readonly #options: RunnerCodeSandboxOptions;
 
@@ -221,9 +213,7 @@ export class RunnerCodeSandbox {
     if (!stdin || !stdout || !stderr) {
       try {
         child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+      } catch {}
       await childReaped;
       return {
         outcome: killedOutcome("the sandbox process has no stdio pipes"),
@@ -267,7 +257,6 @@ export class RunnerCodeSandbox {
         },
         onLog: (level, rawText) => {
           if (displayLogCapped) return;
-          // Enforce wire log-entry count cap before storing so the runner never violates `codeModeResult`.
           if (displayLogEntries >= maxLogEntries) {
             displayLogCapped = true;
             truncated = true;
@@ -277,7 +266,7 @@ export class RunnerCodeSandbox {
             );
             return;
           }
-          // Mask secrets BEFORE applying display line/byte truncation so no secret fragment survives a cut.
+          // Mask before display truncation so no secret fragment survives a cut.
           const masked = opts.mask(rawText);
           let text = masked;
           if (masked === OMITTED_LOG_SENTINEL) {
@@ -307,9 +296,7 @@ export class RunnerCodeSandbox {
           if (!childClosed && child.exitCode === null && child.signalCode === null) {
             try {
               child.kill("SIGKILL");
-            } catch {
-              // Child may already be gone.
-            }
+            } catch {}
           }
         },
       },
@@ -352,9 +339,7 @@ export class RunnerCodeSandbox {
       if (!childClosed && child.exitCode === null && child.signalCode === null) {
         try {
           child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
+        } catch {}
       }
       await Promise.allSettled([childReaped, active.settleInFlight()]);
       if (outcome.ok) return { outcome, calls: active.callCount, truncated };

@@ -1,8 +1,6 @@
-// Scripts the runner runs in the page's isolated world, and the keys and selectors the actions use.
 import { createHash } from "node:crypto";
 import type { ElementFacts } from "@vanr/engine/browser-policy";
 
-/** Isolated world of the runner's scripts: the page reaches neither their variables nor swaps the prototypes. */
 export const WORLD = "vanr-agent";
 
 export const KEYS: Record<string, { code: string; vk: number; text?: string }> = {
@@ -22,14 +20,12 @@ export const KEYS: Record<string, { code: string; vk: number; text?: string }> =
   Space: { code: "Space", vk: 32, text: " " },
 };
 
-/** The page's visible text. Chrome prints what `-webkit-text-security` masks as dots, and no field's value. */
 export const READ_SCRIPT = `(() => {
   // The cut carries "…": the runner checks whether what is left before it is the start of a secret.
   const text = (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n');
   return text.length > 15000 ? text.slice(0, 15000) + '…' : text;
 })()`;
 
-/** AX roles of what one can interact with; the rest of the tree only counts when it matches `CONTROLS`. */
 export const CONTROL_ROLES: ReadonlySet<string> = new Set([
   "button",
   "link",
@@ -52,9 +48,7 @@ export const CONTROL_ROLES: ReadonlySet<string> = new Set([
 const CONTROLS =
   "a[href],button,input:not([type=hidden]),select,textarea,[role=button],[role=link],[role=checkbox],[role=tab],[role=menuitem],[contenteditable=''],[contenteditable=true],summary";
 
-// The text of an element with what its slots and open components show, which innerText leaves out, and without
-// what is typed in the fields inside it. `all` takes the hidden text too. Masked text (the slot masks it, not the
-// parent it was written in) comes out as dots, like innerText's.
+// Walks slots/open shadow DOM (innerText skips them) and masks slot text as dots.
 const SHOWN_TEXT = `const shown = (n, all) => {
     if (n.nodeType === 3) {
       const st = getComputedStyle(n.assignedSlot || n.parentElement || n.getRootNode().host);
@@ -72,13 +66,7 @@ const SHOWN_TEXT = `const shown = (n, all) => {
     return Array.from(parts || n.childNodes, (c) => shown(c, all)).join(" ");
   };`;
 
-/**
- * One line per node the agent can use, `null` for the others: hidden, or inside a closed shadow root (Chrome's own
- * controls too). `roles` has the AX role of each node, or "" when the role alone does not make it a control. The
- * AX tree's names and values stay out: both carry what is typed in a masked field (the name, through
- * `aria-labelledby`). A password, a field where the runner typed a secret (marked in the isolated world, away
- * from the page) and a field the page masks come out without the value.
- */
+/** Avoids AX names/values (aria-labelledby can leak masked input values). */
 export const LIST_FN = `function (roles, ...nodes) {
   const marked = globalThis.__vanrSecretFields;
   const cut = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s);
@@ -105,13 +93,7 @@ export const LIST_FN = `function (roles, ...nodes) {
   });
 }`;
 
-/**
- * Types a secret in the field (`this`) in the same step that checks everything: an https page, the binding's site,
- * a field of the right type in the main document. The value goes straight to the element (without
- * `Input.insertText`, which would go to wherever the focus was, even a cross-origin iframe the page put in the
- * way). The mask goes in before the value: the next frame of the stream and the screenshot already come out with
- * dots, and it comes back if the page removes it (a "show password" button, a class swap).
- */
+/** Sets value directly on element (insertText leaks to focused cross-origin iframes); mask must be applied before assigning the secret so screenshots and live frames never capture plaintext. */
 export const TYPE_SECRET_FN = `function (value, sites, field) {
   const host = location.hostname.toLowerCase().replace(/\\.+$/, "");
   if (location.protocol !== "https:") return { err: "scheme", host };
@@ -141,10 +123,7 @@ export const TYPE_SECRET_FN = `function (value, sites, field) {
 
 export const FRAME_TAGS = "/^(IFRAME|FRAME|OBJECT|EMBED)$/";
 
-/**
- * Text slotted into a component is hit as the component itself. It returns that text, whose way up goes through the
- * slot to the control around it; with the texts of two slots at the same point, the component stays.
- */
+/** Slotted text hit-tests as host component; return inner text node to walk up. */
 export const SLOTTED_FN = `function (x, y) {
   const at = Array.from(this.shadowRoot ? this.childNodes : []).filter((n) => {
     if (n.nodeType !== 3 || !n.assignedSlot) return false;
@@ -155,12 +134,10 @@ export const SLOTTED_FN = `function (x, y) {
   return new Set(at.map((n) => n.assignedSlot)).size === 1 ? at[0] : this;
 }`;
 
-// The control around a node (button, link, field), through slot and shadow root; a label stands for its field.
 const CONTROL_OF = `const up = (n) => n.assignedSlot || n.parentElement || (n.getRootNode() instanceof ShadowRoot ? n.getRootNode().host : null);
   const CONTROL = 'button, input, select, textarea, a[href], label, [role=button], [role=link], [role=menuitem], [role=tab], [role=checkbox], [role=switch], [role=option], [contenteditable=""], [contenteditable="true"]';
   const controlOf = (n) => { for (; n && n.nodeType === 1; n = up(n)) if (n.matches(CONTROL)) return (n.tagName === "LABEL" && n.control) || n; return null; };`;
 
-/** The http(s) link a node is in, through slot and shadow root. A label is in its own links only, not in its field's. */
 export const LINK_FN = `function () {
   ${CONTROL_OF}
   let a = this;
@@ -168,11 +145,6 @@ export const LINK_FN = `function () {
   return a && /^https?:/i.test(a.href) ? a.href : null;
 }`;
 
-/**
- * The control that gets the click (the node itself, without one) if the node at the click point (`this`) gives it to
- * `el`: it is inside it, through slots and components. `was` is the control that was checked there: a component may
- * have more than one, and what decorates one may change.
- */
 export const GETS_CLICK_FN = `function (el, check, was) {
   if (!el.isConnected || (check && (!(el instanceof HTMLInputElement) || !/^(checkbox|radio)$/i.test(el.type)))) return null;
   ${CONTROL_OF}
@@ -185,13 +157,6 @@ export const GETS_CLICK_FN = `function (el, check, was) {
   return node.contains(el) ? control : null;
 }`;
 
-/**
- * What the action will hit: the node the runner calls the function on (`this`: the one at the click point, or the
- * action's element) or the focus (going down through open shadow roots). It walks up to the surrounding control
- * (button, link, field), through slot and shadow root, and reports what it says and the form it submits: that of the
- * submit button, or that of the default button when it is Enter in a field, with `formmethod` and `formaction`. The
- * server classifies the action from this; from a text field only the name or the placeholder goes, never the value.
- */
 export const DESCRIBE_FN = `function (focus) {
   let raw = this instanceof Node ? this : null;
   if (!raw && focus) {
@@ -238,7 +203,6 @@ export const DESCRIBE_FN = `function (focus) {
   return { tag, type: type || null, role: el.getAttribute("role"), label, href: a && /^https?:/i.test(a.href) ? a.href : null, form, submits, editable, control };
 }`;
 
-/** Fingerprint of the element and its document's addresses: what the server checked is what the runner hits. */
 export const fingerprintOf = (route: string[], el: ElementFacts | null) =>
   createHash("sha256")
     .update(JSON.stringify([route, el]))

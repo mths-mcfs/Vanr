@@ -1,9 +1,3 @@
-// Embedded vanr-runner process supervisor.
-// Enforces explicit pairing (D5-5: never silently auto-pairs), real runner config contract
-// validation (server + runnerId + token + typed access/update fields), ancestor-verified storage
-// I/O, packaged app resource resolution, isolated allowlisted env, serialized lifecycle mutations,
-// full process-tree / descendant cleanup on stop AND unexpected exit, pairing-prompt log isolation,
-// and persisted `autoUpdate` policy enforcement directly in `runnerHome/config.json`.
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -132,7 +126,6 @@ export interface PairPromptInfo {
   readonly verificationUrl?: string;
 }
 
-/** Matches `apps/runner/src/main.ts` (`vanr-runner pair --server <url> [--name] [--dir] [--no-exec] [--new]`). */
 export interface PairRequest {
   readonly serverUrl: string;
   readonly name?: string;
@@ -169,14 +162,11 @@ export class RunnerPairError extends Error {
 export interface RunnerSupervisorOptions {
   readonly runnerHome: string;
   readonly runnerEntry?: string;
-  /** Packaged Electrobun `Resources/` directory so packaged apps locate `Resources/app/runner/vanr-runner.mjs`. */
   readonly resourcesDir?: string | null;
   readonly execPath?: string;
   readonly logBuffer?: LogRingBuffer;
-  /** Desired runner `autoUpdate` flag persisted into `runnerHome/config.json` (D5-5 default: `false`). */
   readonly autoUpdate?: boolean;
   readonly gracefulStopTimeoutMs?: number;
-  /** Dedicated bounded termination grace for cancelling/reaping pending pairing processes (default 250 ms). */
   readonly pairCancelGraceMs?: number;
   readonly backoffBaseMs?: number;
   readonly backoffMaxMs?: number;
@@ -189,7 +179,6 @@ export interface RunnerSupervisorOptions {
   readonly now?: () => number;
 }
 
-/** Mirrors `apps/runner/src/config.ts` config schema so desktop & runner CLI agree on valid configs. */
 const runnerAccessSchema = z.object({
   folders: z.array(z.object({ path: z.string(), agents: z.array(z.string()) })),
   tools: z.object({
@@ -303,10 +292,6 @@ function readParsedRunnerConfig(
   return { ok: true, data: parsed.data, serverUrl };
 }
 
-/**
- * Inspects `runnerHome/config.json` via ancestor-verified private I/O using the exact runner CLI
- * contract (`server` + `runnerId` + `token` + typed fields), never returning `token`.
- */
 export function inspectRunnerPairing(runnerHome: string): RunnerPairingInspection {
   const result = readParsedRunnerConfig(runnerHome);
   if (!result.ok) {
@@ -329,10 +314,6 @@ export function inspectRunnerPairing(runnerHome: string): RunnerPairingInspectio
   };
 }
 
-/**
- * Atomically updates non-secret runner policy fields (`autoUpdate`, `paused`) directly inside
- * `runnerHome/config.json` (which the runner CLI reads and hot-reloads) using ancestor-safe I/O.
- */
 export function updateRunnerConfigPolicy(
   runnerHome: string,
   patch: { readonly autoUpdate?: boolean; readonly paused?: boolean },
@@ -372,7 +353,6 @@ export function updateRunnerConfigPolicy(
   };
 }
 
-/** Builds a clean allowlisted environment for the embedded runner process without leaking host secrets. */
 export function buildRunnerEnv(options: {
   readonly runnerHome: string;
   readonly baseEnv?: Record<string, string | undefined>;
@@ -395,13 +375,6 @@ export function buildRunnerEnv(options: {
   return env;
 }
 
-/**
- * Resolves the embedded runner entrypoint in priority order:
- * 1. Explicit override (tests / custom path)
- * 2. Packaged Electrobun app resource (`Resources/app/runner/vanr-runner.mjs` or sibling `../runner/vanr-runner.mjs`)
- * 3. User runner home bundle (`<runnerHome>/vanr-runner.mjs`)
- * 4. Monorepo dev fallbacks (`apps/runner/dist/vanr-runner.mjs`, `apps/runner/src/main.ts`)
- */
 export function resolveRunnerEntry(
   runnerHome: string,
   options?: string | { readonly explicitEntry?: string; readonly resourcesDir?: string | null },
@@ -417,7 +390,7 @@ export function resolveRunnerEntry(
     candidates.push(join(resolve(opts.resourcesDir), "runner", bundleName));
   }
 
-  // Packaged Electrobun Bun worker lives in `Resources/app/bun/index.js` -> `../runner/vanr-runner.mjs`.
+  // Packaged Bun worker runs in Resources/app/bun/index.js.
   candidates.push(resolve(import.meta.dir, "..", "runner", bundleName));
   candidates.push(resolve(import.meta.dir, "runner", bundleName));
   candidates.push(join(resolve(runnerHome), bundleName));
@@ -430,7 +403,6 @@ export function resolveRunnerEntry(
   return resolve(import.meta.dir, "../../runner/src/main.ts");
 }
 
-/** Computes bounded exponential backoff with ±20% jitter. */
 export function computeCrashBackoffMs(
   attempt: number,
   baseMs: number,
@@ -466,10 +438,7 @@ function isPosixPidAlive(pid: number): boolean {
   }
 }
 
-/**
- * On Linux, scans `/proc/<pid>/stat` to collect live descendant PIDs and their process groups
- * (including detached job process groups spawned by `apps/runner/src/jobs.ts`).
- */
+// Linux: scan /proc/<pid>/stat so detached job process groups are reaped too.
 function snapshotLinuxTree(child: ManagedChild): void {
   if (process.platform !== "linux" || child.pid === null) return;
 
@@ -505,9 +474,7 @@ function snapshotLinuxTree(child: ManagedChild): void {
       const pgrp = Number(fields[2]);
       if (!Number.isInteger(ppid) || !Number.isInteger(pgrp)) continue;
       rows.push({ pid, ppid, pgrp, zombie: state === "Z" });
-    } catch {
-      // Process exited while scanning.
-    }
+    } catch {}
   }
 
   const childrenByParent = new Map<number, ProcRow[]>();
@@ -577,7 +544,6 @@ function signalTrackedTreePosix(child: ManagedChild, signal: NodeJS.Signals): vo
       process.kill(-pgid, signal);
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== "ESRCH") {
-        // Ignore EPERM on already-transitioning processes.
       }
     }
   }
@@ -586,17 +552,13 @@ function signalTrackedTreePosix(child: ManagedChild, signal: NodeJS.Signals): vo
     if (pid <= 1 || pid === process.pid) continue;
     try {
       process.kill(pid, signal);
-    } catch {
-      // Already dead.
-    }
+    } catch {}
   }
 
   if (!child.isExited() && child.pid && child.pid > 1) {
     try {
       child.child.kill(signal);
-    } catch {
-      // Already exited.
-    }
+    } catch {}
   }
 }
 
@@ -754,23 +716,14 @@ export class RunnerSupervisor {
     };
   }
 
-  /**
-   * Starts the embedded runner if and only if `runnerHome/config.json` already holds a valid
-   * explicit pairing matching the real runner config contract. Never silently auto-pairs (D5-5).
-   */
   start(): Promise<RunnerStatus> {
     return this.enqueue(() => this.startInternal(true));
   }
 
-  /**
-   * Cleanly terminates and reaps the embedded runner and its entire process tree (`SIGTERM` ->
-   * grace wait until every process/group returns `ESRCH` -> `SIGKILL` -> await full tree reap).
-   */
   stop(): Promise<RunnerStatus> {
     return this.enqueue(() => this.stopInternal());
   }
 
-  /** Stops any active runner process tree and starts a fresh instance, serialized cleanly. */
   restart(): Promise<RunnerStatus> {
     return this.enqueue(async () => {
       await this.stopInternal();
@@ -778,20 +731,15 @@ export class RunnerSupervisor {
     });
   }
 
-  /** Sets `paused: true` in `runnerHome/config.json` (matching `vanr-runner pause` hot-reload). */
   pause(): Promise<RunnerStatus> {
     return this.enqueue(() => this.setPausedInternal(true));
   }
 
-  /** Sets `paused: false` in `runnerHome/config.json` (matching `vanr-runner resume` hot-reload). */
   resume(): Promise<RunnerStatus> {
     return this.enqueue(() => this.setPausedInternal(false));
   }
 
-  /**
-   * Immediately cancels and reaps any in-flight pairing child process WITHOUT waiting behind
-   * `opQueue`. Safe to call multiple times or when no pairing is active.
-   */
+  /** Bypass opQueue so pairing teardown never waits behind queued start/stop. */
   async cancelPairing(): Promise<void> {
     const active = this.activePairing;
     if (!active) {
@@ -815,11 +763,6 @@ export class RunnerSupervisor {
     }
   }
 
-  /**
-   * Runs the explicit runner pairing CLI flow (`vanr-runner pair --server=... [--name] [--dir] [--no-exec] [--new]`),
-   * keeping confirmation codes and verification URLs out of `LogRingBuffer` and enforcing D5-5
-   * `autoUpdate` preference directly in `runnerHome/config.json`.
-   */
   async pair(request: PairRequest): Promise<PairResult> {
     const validated = validatePairInput(request);
     if (this.disposed) {
@@ -928,7 +871,6 @@ export class RunnerSupervisor {
                   );
                 }
                 request.onPrompt?.({ userCode, ...(verificationUrl ? { verificationUrl } : {}) });
-                // Never log confirmation codes into LogRingBuffer.
                 return false;
               }
 
@@ -941,9 +883,7 @@ export class RunnerSupervisor {
                   for (const val of parsed.searchParams.values()) {
                     recordPairingSecret(val);
                   }
-                } catch {
-                  // Ignore non-URL prompt text.
-                }
+                } catch {}
                 if (!promptLogged) {
                   promptLogged = true;
                   this.logBuffer.push(
@@ -952,7 +892,6 @@ export class RunnerSupervisor {
                   );
                 }
                 request.onPrompt?.({ ...(userCode ? { userCode } : {}), verificationUrl });
-                // Never log pairing verification URLs into LogRingBuffer.
                 return false;
               }
             }
@@ -1009,7 +948,6 @@ export class RunnerSupervisor {
           throw new RunnerPairError("timeout", `Runner pairing timed out after ${validated.timeoutMs} ms`);
         }
 
-        // Ensure no stray descendants outlived the pairing CLI before inspecting config.
         await this.terminateManagedTree(child);
         const { code, signal, spawnError } = race.result;
 
@@ -1026,7 +964,6 @@ export class RunnerSupervisor {
           throw new RunnerPairError("failed", safeErr);
         }
 
-        // Enforce desktop's D5-5 autoUpdate preference directly in runnerHome/config.json.
         const enforced = updateRunnerConfigPolicy(this.runnerHome, { autoUpdate: this.autoUpdate });
         const inspection = inspectRunnerPairing(this.runnerHome);
         if (!enforced || !inspection.paired || !inspection.summary) {
@@ -1062,10 +999,6 @@ export class RunnerSupervisor {
     });
   }
 
-  /**
-   * Immediately cancels any in-flight pairing child, stops the embedded runner (reaping all
-   * descendants), and detaches all status listeners.
-   */
   async dispose(): Promise<void> {
     this.disposed = true;
     this.clearRestartTimer();
@@ -1148,7 +1081,6 @@ export class RunnerSupervisor {
       return this.status();
     }
 
-    // Ensure `autoUpdate` preference in runnerHome/config.json matches desktop policy before spawning.
     const enforced = updateRunnerConfigPolicy(this.runnerHome, { autoUpdate: this.autoUpdate });
     const summary = enforced ?? inspection.summary;
 
@@ -1246,8 +1178,7 @@ export class RunnerSupervisor {
   ): Promise<void> {
     if (runGeneration !== this.generation) return;
 
-    // Always reap any surviving process-group or descendant processes even when the direct child
-    // exited on its own (exit 0, crash, auth_required, or updated restart).
+    // Reap surviving descendants even when the direct child exits on its own.
     await this.terminateManagedTree(child);
     if (runGeneration !== this.generation) return;
 
@@ -1395,7 +1326,6 @@ export class RunnerSupervisor {
 
   private spawnManaged(
     args: readonly string[],
-    /** Return `false` to suppress writing the line to `LogRingBuffer` (used for pairing prompts). */
     onLine?: (stream: "stdout" | "stderr", line: string) => boolean,
     options?: { readonly stopGraceMs?: number },
   ): ManagedChild {
@@ -1485,8 +1415,7 @@ export class RunnerSupervisor {
 
             const piece = normalized.slice(offset);
             if (remainder.length + piece.length > MAX_LINE_BUFFER_CHARS) {
-              // Redact and store the prefix once, then discard the rest until the next newline so
-              // an oversized secret tail is never emitted as a separate uncontexted fragment.
+              // Redact prefix once and drop oversized tail until next newline.
               const head = `${remainder}${piece}`.slice(0, MAX_LINE_BUFFER_CHARS);
               emitCompleteLine(`${head}… [truncated]`);
               remainder = "";
@@ -1538,11 +1467,6 @@ export class RunnerSupervisor {
     };
   }
 
-  /**
-   * Terminates and reaps the direct child AND every process in its process group and tracked
-   * descendant tree. Never returns early when the direct child exits if same-group or detached
-   * descendants are still alive.
-   */
   private async terminateManagedTree(child: ManagedChild, graceOverrideMs?: number): Promise<ManagedExit> {
     const graceMs = Math.max(20, graceOverrideMs ?? child.stopGraceMs);
     if (process.platform === "win32") {
@@ -1555,9 +1479,7 @@ export class RunnerSupervisor {
         } catch {
           try {
             child.child.kill("SIGKILL");
-          } catch {
-            // Best effort.
-          }
+          } catch {}
         }
       }
       const exit = await child.exited;
@@ -1567,7 +1489,7 @@ export class RunnerSupervisor {
       return exit;
     }
 
-    // POSIX: capture descendant tree BEFORE signaling so detached runner jobs are included.
+    // Capture descendants before signaling so detached jobs are included.
     if (hasLiveTreeMembersPosix(child)) {
       signalTrackedTreePosix(child, "SIGTERM");
 
@@ -1608,9 +1530,7 @@ export class RunnerSupervisor {
     for (const listener of this.listeners) {
       try {
         listener(snapshot);
-      } catch {
-        // Isolate subscriber failures from supervisor state transitions.
-      }
+      } catch {}
     }
   }
 }

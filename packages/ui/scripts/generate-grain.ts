@@ -1,8 +1,3 @@
-// Draws the surface grain: one 128x128 RGBA tile per grained plane and theme, into src/styles/grain.
-// Only the frame is grained (the desk and the chrome); the sheet and the floating planes are smooth
-// and have no tile. Each pixel either darkens or lightens the plane under it by a few percent, so the
-// color of the plane stays what tokens.css says. Run `bun run grain` after changing a tile; the output is committed and
-// test/grain.test.ts checks it against this file.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
@@ -13,7 +8,6 @@ export const GRAIN_DIR = join(import.meta.dirname, "..", "src", "styles", "grain
 type Rgba = readonly [red: number, green: number, blue: number, alpha: number];
 type Tile = { name: string; seed: number; shade: Rgba; light: Rgba };
 
-/** `shade` and `light` carry the strongest alpha a pixel can get; the desk is the roughest plane. */
 const TILES: Tile[] = [
   { name: "desk-light", seed: 31, shade: [42, 43, 33, 28], light: [255, 254, 246, 18] },
   { name: "chrome-light", seed: 37, shade: [42, 43, 33, 22], light: [255, 254, 246, 15] },
@@ -31,7 +25,6 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-/** PNG scanlines: each row is a filter byte (0, none) and its RGBA pixels. */
 function scanlines({ seed, shade, light }: Tile): Uint8Array {
   const next = mulberry32(seed);
   const stride = 1 + TILE_SIZE * 4;
@@ -59,7 +52,7 @@ function encodePng(rows: Uint8Array): Buffer {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(TILE_SIZE, 0);
   header.writeUInt32BE(TILE_SIZE, 4);
-  header.set([8, 6, 0, 0, 0], 8); // 8 bits per channel, RGBA, no interlacing
+  header.set([8, 6, 0, 0, 0], 8);
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk("IHDR", header),
@@ -68,7 +61,6 @@ function encodePng(rows: Uint8Array): Buffer {
   ]);
 }
 
-/** Every tile by file name, as the scanlines its PNG holds. */
 export function grainTiles(): Map<string, Uint8Array> {
   return new Map(TILES.map((tile) => [`${tile.name}.png`, scanlines(tile)]));
 }

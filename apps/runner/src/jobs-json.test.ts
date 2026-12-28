@@ -9,10 +9,6 @@ import { type JobEvent, Jobs } from "./jobs";
 import { defaultPolicyContext, sandboxOff } from "./sandbox";
 import type { SecretStore } from "./secrets";
 
-// Claude Code writes its output as JSON lines. A secret with a line break, quotes or a backslash shows up
-// escaped inside a JSON string (`\n`, `\"`, `\\`); what the runner sends must not hold it in any form, and
-// what the runner decides (an API key in place of the plan) must not change because a secret equals a word
-// of the protocol.
 const dir = mkdtempSync(join(tmpdir(), "runner-jobs-json-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const agent = { id: "agt_0000000012345678", handle: "lia" };
@@ -108,7 +104,6 @@ test("an event nested a hundred thousand times does not blow the stack: the job 
 
 test("any exception while handling a job's output ends the job as failed, sends job.done and frees the slot", async () => {
   let jobs: Jobs | undefined;
-  // The CLI turns the job's output log into a folder: the handler throws (EISDIR) on the first line.
   const events = await run(
     [["abcd-0001", "[secret:S]"]],
     [{ type: "assistant", message: { content: [{ type: "text", text: "hi" }] } }],
@@ -146,7 +141,6 @@ test("the lines of a job are one flow: a secret of two lines split between two e
   expect(log).toEqual(["before", "[secret:M]", "after"]);
   const sent = JSON.stringify(events);
   expect(sent.includes("first half") || sent.includes("second half")).toBe(false);
-  // The last line goes before the job.done.
   const last = events.findLastIndex((e) => e.type === "job.event");
   expect(last).toBeLessThan(events.findIndex((e) => e.type === "job.done"));
 });
@@ -155,7 +149,6 @@ test("a secret the runner learns while a job runs masks the job's lines and its 
   let known: [string, string][] = [];
   let jobs: Jobs | undefined;
   const say = (text: string) => ({ type: "assistant", message: { content: [{ type: "text", text }] } });
-  // The double of the CLI says when it started and writes its output only when the test lets it: no timer.
   const gate = join(mkdtempSync(join(dir, "gate-")), "gate");
   const pending = run(
     [],
@@ -168,7 +161,6 @@ test("a secret the runner learns while a job runs masks the job's lines and its 
     () => known,
   );
   await until(() => existsSync(`${gate}.ready`));
-  // The person gives the secret while the job runs (the welcome of a reconnection, a secret.store).
   known = [["NEW-SECRET-77", "[secret:N]"]];
   writeFileSync(`${gate}.go`, "");
   const events = await pending;
@@ -178,7 +170,6 @@ test("a secret the runner learns while a job runs masks the job's lines and its 
   expect(done?.type === "job.done" && done.job.result).toBe("done [secret:N]");
 });
 
-/** Waits for a condition the code under test makes true (a file its double writes), not for a time. */
 async function until(condition: () => boolean) {
   while (!condition()) await Bun.sleep(5);
 }

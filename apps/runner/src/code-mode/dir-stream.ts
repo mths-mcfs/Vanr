@@ -1,16 +1,3 @@
-// Truly incremental, bounded directory enumeration across both Bun and Node.js.
-// On Bun 1.4.x, `node:fs`'s `Dir.read()`/`Dir.readSync()` eagerly materialize the entire directory via
-// `fs.readdir()`/`fs.readdirSync()` on first read. On verified POSIX ABIs (Linux x64/arm64 and macOS
-// arm64/x64), when running under Bun we call libc `opendir`/`readdir`/`closedir` directly via a
-// dynamically loaded `bun:ffi` binding (invisible to `bun build --target=node` so the standalone
-// bundle remains 100% compatible with Node.js). On Node.js, we use `fs.opendir`/`fs.opendirSync`
-// with an explicit small `bufferSize` (32) so libuv reads incrementally. On Windows, Node 22+ uses
-// `fs.promises.opendir` incrementally (bounded per call with entry/name budgets that preserve symlink
-// metadata so callers can reject them). Bun on Windows has no POSIX libc FFI and its `Dir` is eager,
-// so both sync and async enumeration fail closed with `BoundedDirUnavailableError`. On POSIX Bun, if
-// the bounded libc backend is unavailable (unsupported ABI or dlopen failure), we also fail closed
-// instead of falling back to Bun's eager `Dir`.
-
 import { type Dir, type Dirent, opendirSync } from "node:fs";
 import { opendir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -42,13 +29,9 @@ export interface Win32DirDeps {
 }
 
 export interface BoundedDirOptions {
-  /** Injectable platform so the Windows path is testable on Linux. */
   platform?: NodeJS.Platform;
-  /** Injectable runtime so Node win32 can be tested under Bun and vice versa. */
   runtime?: BoundedDirRuntime;
-  /** Maximum raw entries read from the directory (defaults to WIN32_DIR_MAX_ENTRIES). */
   maxEntries?: number;
-  /** Maximum total UTF-8 bytes of returned names (defaults to WIN32_DIR_MAX_NAME_BYTES). */
   maxNameBytes?: number;
   deps?: Win32DirDeps;
 }
@@ -181,7 +164,6 @@ function isBunRuntime(): boolean {
   );
 }
 
-/** Test-only helper to simulate libc FFI unavailability on Bun and guarantee restoration. */
 export async function withBunLibcUnavailableForTests<T>(fn: () => T | Promise<T>): Promise<T> {
   const prev = forceBunLibcUnavailableForTests;
   forceBunLibcUnavailableForTests = true;
@@ -207,7 +189,7 @@ function loadBunPosixLibc(): LoadedPosixLibc | null {
   let ffi: BunFfiModule;
   try {
     const req = createRequire(import.meta.url);
-    // Avoid a static "bun:ffi" literal so `Bun.build({ target: "node" })` never emits a Node-breaking import.
+    // Avoid static "bun:ffi" literal so Node target builds do not emit it.
     const spec = ["bun", "ffi"].join(":");
     ffi = req(spec) as BunFfiModule;
   } catch {
@@ -240,9 +222,7 @@ function loadBunPosixLibc(): LoadedPosixLibc | null {
         errnoLocation: () => Number(errnoFn()),
       };
       return cachedLibc;
-    } catch {
-      // Try next libc candidate.
-    }
+    } catch {}
   }
   cachedLibc = null;
   return null;
@@ -374,7 +354,6 @@ class NodeBoundedDirHandle implements BoundedDirHandle {
   }
 }
 
-/** Budget shared by the Windows handle: bounded raw entries and returned-name bytes. */
 class Win32DirBudget {
   #seen = 0;
   #bytes = 0;
@@ -512,7 +491,6 @@ function bunOnWindowsUnavailable(): BoundedDirUnavailableError {
   );
 }
 
-/** Reports which incremental directory enumeration backend is active in the current runtime. */
 export function boundedDirBackend(
   platform: NodeJS.Platform = process.platform,
   runtime: BoundedDirRuntime = isBunRuntime() ? "bun" : "node",
@@ -522,11 +500,7 @@ export function boundedDirBackend(
   return "node-opendir";
 }
 
-/**
- * Opens a directory handle that reads entries incrementally without materializing the full directory.
- * Fails closed with `BoundedDirUnavailableError` (`EOPNOTSUPP`) when Bun's eager `Dir` or missing
- * libc FFI would be used instead of a bounded incremental backend.
- */
+/** Incremental dir reader; fails closed when Bun's eager Dir would be used. */
 export function openBoundedDirSync(path: string, opts: BoundedDirOptions = {}): BoundedDirHandle {
   const platform = opts.platform ?? process.platform;
   if (platform === "win32") {
@@ -544,11 +518,6 @@ export function openBoundedDirSync(path: string, opts: BoundedDirOptions = {}): 
   return new NodeBoundedDirHandle(opendirSync(path, { bufferSize: NODE_OPENDIR_BUFFER_SIZE }));
 }
 
-/**
- * Async counterpart of `openBoundedDirSync` using incremental libc `readdir` on Bun (failing closed
- * if unavailable), `fs.promises.opendir` on Node 22+ Windows (failing closed on Bun/win32), or libuv
- * `bufferSize: 32` on POSIX Node.
- */
 export async function openBoundedDir(path: string, opts: BoundedDirOptions = {}): Promise<BoundedDirHandle> {
   const platform = opts.platform ?? process.platform;
   if (platform === "win32") {

@@ -11,8 +11,6 @@ import { defaultPolicyContext, sandboxOff } from "./sandbox";
 import { maskBytes, type SecretStore } from "./secrets";
 import { seeded } from "./testing/random";
 
-// The mask of a command's output is the last barrier before the model: a secret cut between two pieces of
-// the stream, or by the cap of the captured output, never shows up, not even in part.
 const dir = mkdtempSync(join(tmpdir(), "runner-ops-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const SECRET = "abcdEFGH";
@@ -84,7 +82,6 @@ test("a file the agent reads, holding a secret's value, comes back masked, also 
   writeFileSync(join(root, "notes.txt"), `token=${SECRET}\n`);
   const whole = await readOp(c, { path: "notes.txt" });
   expect(whole.content).toBe("token=[secret:S]\n");
-  // The cut falls inside the secret: no part of it shows.
   const cut = await readOp(c, { path: "notes.txt", maxBytes: 9 });
   expect(cut.content).not.toContain("abc");
   expect(cut.truncated).toBe(true);
@@ -148,7 +145,6 @@ test("property: a read returns the start of the masked whole file, in UTF-8, UTF
     if (got.encoding === "base64") expect(bytes.equals(expected)).toBe(true);
     else expect(got.content).toBe(expected.toString("utf8"));
     expect(got.truncated).toBe(whole.byteLength > maxBytes);
-    // No secret, whole, in any of the four encodings.
     for (const [v] of secrets)
       for (let how = 0; how < 4; how++) {
         const form = encode(v, how);
@@ -261,7 +257,6 @@ test("interactive POSIX PTY accepts live stdin and resize, then closes cleanly o
     { state: "ready", interactive: true, reason: "pty" },
     { state: "closed", interactive: false, reason: "exited" },
   ]);
-  // Handle refuses input and resize after command exit.
   expect(activeHandle?.write("late\n")).toBe(false);
   expect(activeHandle?.resize(90, 30)).toBe(false);
 });
@@ -287,7 +282,6 @@ test("interactive POSIX PTY disables line-discipline echo before advertising rea
       ...base,
       onTerminal: (h, state) => {
         if (state.state === "ready" && h) {
-          // Write immediately upon ready to prove `stty -echo` ran before the ready barrier.
           expect(h.write(`${typedProbe}\n`)).toBe(true);
         }
       },
@@ -351,7 +345,6 @@ test("RunnerClient flushes outbound StreamMasker tail strictly before sending te
   Reflect.set(fake, "run", async (_op: string, _args: unknown, opCtx: OpContext) => {
     const handle: InteractiveTerminalHandle = { write: () => true, resize: () => true };
     opCtx.onTerminal?.(handle, { state: "ready", interactive: true, reason: "pty" });
-    // Emit a short tail (< otherSecret.length) so the cross-agent StreamMasker holds it until flush.
     opCtx.onOutput?.("stdout", "FINAL-TAIL");
     opCtx.onTerminal?.(null, { state: "closed", interactive: false, reason: "exited" });
     return {
@@ -468,9 +461,7 @@ test.skipIf(process.platform === "win32")(
       if (descendant > 0) {
         try {
           process.kill(descendant, "SIGKILL");
-        } catch {
-          // already gone
-        }
+        } catch {}
       }
     }
   },

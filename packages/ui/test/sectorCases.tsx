@@ -1,5 +1,3 @@
-// The sector and decision primitives, each in the states it renders differently. Shared by the
-// render test and the hydration test.
 import type { ReactElement } from "react";
 import {
   Button,

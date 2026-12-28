@@ -453,7 +453,6 @@ test("CliWatch + antigravity: detects OAuth subscription, refuses missing/api_ke
     expect(entry.leakedEnv).toEqual([]);
   }
 
-  // Raw antigravity-oauth-token file also counts as subscription login.
   const rawAppData = join(dir, "agy-data-raw-token");
   mkdirSync(rawAppData, { recursive: true });
   writeFileSync(join(rawAppData, "antigravity-oauth-token"), "test-token");
@@ -465,7 +464,6 @@ test("CliWatch + antigravity: detects OAuth subscription, refuses missing/api_ke
   });
   expect(watchRaw.states().antigravity?.login).toBe("subscription");
 
-  // Missing OAuth token -> login: "none" and requireReady throws not_logged_in.
   const emptyAppData = join(dir, "agy-data-empty");
   mkdirSync(emptyAppData, { recursive: true });
   const watchNone = new CliWatch({
@@ -484,7 +482,6 @@ test("CliWatch + antigravity: detects OAuth subscription, refuses missing/api_ke
     expect((err as RunnerError).code).toBe("not_logged_in");
   }
 
-  // API-key-only credential file -> login: "api_key" and requireReady rejects it.
   const apiKeyData = join(dir, "agy-data-apikey");
   mkdirSync(apiKeyData, { recursive: true });
   writeFileSync(join(apiKeyData, "acp_token.json"), JSON.stringify({ api_key: "test-key" }));
@@ -544,16 +541,13 @@ test("agentAcpState reuses active OAuth token links across concurrent turns and 
   expect(second.stateDir).toBe(first.stateDir);
   expect(readdirSync(dataDir)).toEqual(["acp_token.json"]);
 
-  // Releasing the first turn keeps the token active for the second turn.
   first.release();
   first.release();
   expect(readdirSync(dataDir)).toEqual(["acp_token.json"]);
 
-  // Releasing the final turn removes the token and leaves zero temporary files behind.
   second.release();
   expect(readdirSync(dataDir)).toEqual([]);
 
-  // Even with a pre-existing hard link (same inode) at dest, renameSync no-op temp link is cleaned up.
   linkSync(sourceToken, join(dataDir, "acp_token.json"));
   const third = agentAcpState("antigravity", policy, null, agent);
   expect(readdirSync(dataDir)).toEqual(["acp_token.json"]);
@@ -619,7 +613,6 @@ test("Harnesses.turn end-to-end with antigravity: isolated OAuth state, sandbox 
   });
   expect(io.events.map((e) => e.text).join("")).toBe(result.text);
 
-  // Sandbox received exact Antigravity domains and isolated read-only token mount under data/.
   expect(wraps).toHaveLength(1);
   const wrap = wraps[0] as WrapInput;
   expect(wrap.domains).toEqual(CLI_DOMAINS.antigravity);
@@ -630,7 +623,6 @@ test("Harnesses.turn end-to-end with antigravity: isolated OAuth state, sandbox 
   expect(wrap.fs.denyRead).toContain(personalAgy);
   expect(wrap.fs.denyRead).toContain(personHome);
   expect(wrap.fs.denyRead).toContain(runnerHome);
-  // Staged OAuth token and any temp links are cleaned up after turn completion.
   expect(readdirSync(expectedDataDir)).toEqual([]);
 
   const events = readLog(logPath);
@@ -756,7 +748,6 @@ test("Harnesses.turn enforces fail-closed refusals: tool off, not logged in, san
     });
   };
 
-  // 1. Tool disabled -> not_allowed (even when optional fields are omitted).
   const disabledTools = { claude: false, codex: false, commands: false, browser: false };
   const hDisabled = makeHarnesses({ tools: disabledTools, acp: acpCfg });
   await expect(hDisabled.turn(agent, turnArgs("antigravity"), makeIo())).rejects.toMatchObject({
@@ -766,7 +757,6 @@ test("Harnesses.turn enforces fail-closed refusals: tool off, not logged in, san
     code: "not_allowed",
   });
 
-  // 2. Not logged in / unconfigured -> not_logged_in.
   const emptyAgy = join(dir, "empty-agy-refusal");
   mkdirSync(emptyAgy, { recursive: true });
   const enabledTools = {
@@ -785,7 +775,6 @@ test("Harnesses.turn enforces fail-closed refusals: tool off, not logged in, san
     code: "not_logged_in",
   });
 
-  // 3. Sandbox off -> sandbox_not_ready (requireSandbox: true), ACP binary never starts.
   const hSandboxOff = makeHarnesses({ tools: enabledTools, acp: acpCfg, sandbox: sandboxOff() });
   await expect(hSandboxOff.turn(agent, turnArgs("antigravity"), makeIo())).rejects.toMatchObject({
     code: "sandbox_not_ready",
@@ -796,7 +785,6 @@ test("Harnesses.turn enforces fail-closed refusals: tool off, not logged in, san
   expect(readLog(agyLog).some((e) => e.event === "acp_started")).toBe(false);
   expect(readLog(acpLog)).toEqual([]);
 
-  // 4. Disabled PR-7 executors are registered and fail closed with not_allowed.
   for (const executor of ["cline", "copilot", "hermes"] as const) {
     await expect(hSandboxOff.turn(agent, turnArgs(executor), makeIo())).rejects.toMatchObject({
       code: "not_allowed",
@@ -824,7 +812,6 @@ test("CLI commands (vanr acp set/show/clear, vanr tools enable/disable) and conf
   writeConfig(cliHome, baseConfig);
   process.env.VANR_RUNNER_HOME = cliHome;
 
-  // Legacy config without optional tool fields loads cleanly and defaults fail-closed to false.
   const loaded = readConfig(cliHome);
   if (!loaded) throw new Error("expected config to load");
   expect(loaded.access.tools).toEqual({ claude: false, codex: false, commands: true, browser: false });
@@ -842,7 +829,6 @@ test("CLI commands (vanr acp set/show/clear, vanr tools enable/disable) and conf
   });
 
   try {
-    // Enable and disable antigravity and acp via CLI.
     expect(await main(["tools", "enable", "antigravity"])).toBe(0);
     expect(await main(["tools", "enable", "acp"])).toBe(0);
     expect(readConfig(cliHome)?.access.tools.antigravity).toBe(true);
@@ -857,13 +843,11 @@ test("CLI commands (vanr acp set/show/clear, vanr tools enable/disable) and conf
     expect(readConfig(cliHome)?.access.tools.antigravity).toBe(false);
     expect(readConfig(cliHome)?.access.tools.acp).toBe(true);
 
-    // reduceRunnerAccess disables optional tools cleanly.
     const afterDisable = readConfig(cliHome);
     if (!afterDisable) throw new Error("expected config after disable");
     const reduced = reduceRunnerAccess(afterDisable.access, { disableTool: "acp" });
     expect(reduced.tools.acp).toBe(false);
 
-    // Configure generic ACP via CLI.
     expect(
       await main([
         "acp",
@@ -883,14 +867,12 @@ test("CLI commands (vanr acp set/show/clear, vanr tools enable/disable) and conf
       domains: ["api.devin.ai", "*.devin.ai"],
     });
 
-    // Invalid domain fails without clobbering existing config.
     stderr.length = 0;
     expect(await main(["acp", "set", "devin", "--domain", "localhost"])).toBe(1);
     expect(await main(["acp", "set", "devin", "--domain", ""])).toBe(1);
     expect(stderr.length).toBe(2);
     expect(readConfig(cliHome)?.acp?.domains).toEqual(["api.devin.ai", "*.devin.ai"]);
 
-    // Show and clear.
     stdout.length = 0;
     expect(await main(["acp", "show"])).toBe(0);
     expect(JSON.parse(stdout.join("\n"))).toEqual({
@@ -906,7 +888,6 @@ test("CLI commands (vanr acp set/show/clear, vanr tools enable/disable) and conf
     expect(await main(["acp", "show"])).toBe(0);
     expect(stdout).toEqual(["Not configured."]);
 
-    // Unknown tool names cannot be enabled via CLI.
     expect(await main(["tools", "enable", "unknown-tool"])).toBe(1);
   } finally {
     logSpy.mockRestore();
@@ -1035,14 +1016,12 @@ test("RunnerClient hello announces ACP_HARNESS_FEATURE, detects antigravity + ac
     });
     expect(readLog(acpLog)).toEqual([]);
 
-    // Updating config.acp while tool is disabled and sandbox is off triggers reloadConfig without running reloadBin.
     const current = readConfig(runnerHome);
     if (!current) throw new Error("expected config for reload test");
     writeConfig(runnerHome, {
       ...current,
       acp: { command: reloadBin, args: ["--stdio"], domains: ["api.reload.test"] },
     });
-    // Force a distinct mtime tick and invoke reloadConfig directly.
     Reflect.set(client, "mtime", 0);
     (Reflect.get(client, "reloadConfig") as () => void).call(client);
     expect(client.cli.states(true).acp).toEqual({

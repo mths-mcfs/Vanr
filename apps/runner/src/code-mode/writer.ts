@@ -20,10 +20,6 @@ export interface BoundedWriterOptions {
   readonly onOverflow: (message: string) => void;
 }
 
-/**
- * Bounded backpressure writer for the sandbox child's stdin. Caps both bytes buffered in flight
- * and cumulative bytes written over the run so a stalled child cannot grow host memory unboundedly.
- */
 export class BoundedWriter {
   readonly #stream: WritableLike;
   readonly #options: BoundedWriterOptions;

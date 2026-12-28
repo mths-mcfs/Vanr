@@ -8,8 +8,6 @@ import { readOp } from "./ops";
 import { sandboxOff } from "./sandbox";
 import type { SecretStore } from "./secrets";
 
-// A reserved file does not leave through the browser: the upload passes the same check as read_file (the
-// agent's folders, the secret files, a symlink by its target), before any command to the browser.
 const dir = mkdtempSync(join(tmpdir(), "runner-upload-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -36,7 +34,6 @@ const secrets = {
   known: async () => [],
 } as unknown as SecretStore;
 
-/** A browser with one agent session whose CDP connection records every command it gets. */
 function browserRecording() {
   const b = Object.create(CdpBrowser.prototype) as Record<string, unknown>;
   const commands: string[] = [];
@@ -98,6 +95,5 @@ test("the upload rejects what read_file rejects, before any command reaches the 
 test("an allowed file passes the check and the upload goes on to the page", async () => {
   const { upload, commands } = browserRecording();
   await codeOf(upload("report.pdf"));
-  // Past the check, the action talks to the page (the fake page here does not answer the rest of it).
   expect(commands.length).toBeGreaterThan(0);
 });

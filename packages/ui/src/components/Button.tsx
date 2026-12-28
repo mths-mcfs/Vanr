@@ -3,11 +3,6 @@ import { cx } from "../internal/cx.ts";
 import { GlassLayer, type GlassOptics } from "../liquid-glass/index.ts";
 import { Spinner } from "./Spinner.tsx";
 
-/**
- * primary: the one dark action of a group or a screen. quiet: the other actions beside it, a soft
- * fill with no edge. secondary: an outlined action standing alone, away from a group. ghost: a
- * toolbar or icon action. danger: a destructive confirmation.
- */
 export type ButtonVariant = "primary" | "quiet" | "secondary" | "ghost" | "danger";
 export type ButtonSize = "sm" | "md" | "lg";
 
@@ -47,20 +42,17 @@ const QUIET_GLASS_OPTICS: GlassOptics = {
 type BaseProps = Omit<ComponentPropsWithRef<"button">, "children"> & {
   variant?: ButtonVariant;
   size?: ButtonSize;
-  /** Shows a spinner, keeps the width and blocks clicks while staying focusable. */
   loading?: boolean;
 };
 
 type LabelledButton = BaseProps & {
   children: ReactNode;
-  /** Leading icon, usually an <Icon />. */
   icon?: ReactNode;
 };
 
 type IconOnlyButton = BaseProps & {
   children?: undefined;
   icon: ReactNode;
-  /** An icon-only button has no visible text, so it needs an accessible name. */
   "aria-label": string;
 };
 
