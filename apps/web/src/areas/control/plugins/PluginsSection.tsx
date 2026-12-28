@@ -3,6 +3,7 @@ import type {
   PluginCatalogEntry,
   PluginInstallation,
   PluginManifest,
+  PluginManifestProcessTemplate,
   PluginScope,
   PluginToolInvokeResult,
 } from "@vanr/contract";
@@ -66,6 +67,7 @@ export function PluginsSection() {
   });
 
   const [manualOpen, setManualOpen] = useState(false);
+  const [pendingCatalog, setPendingCatalog] = useState<PluginCatalogEntry | null>(null);
   const [managingId, setManagingId] = useState<string | null>(null);
   const [removing, setRemoving] = useState<PluginInstallation | null>(null);
   const [installingSlug, setInstallingSlug] = useState<string | null>(null);
@@ -77,11 +79,15 @@ export function PluginsSection() {
     [installed, managingId],
   );
 
-  const installFromCatalog = (entry: PluginCatalogEntry) => {
+  const installFromCatalog = (entry: PluginCatalogEntry, grantedScopes: PluginScope[]) => {
     latch(async () => {
       setInstallingSlug(entry.slug);
       try {
-        await installMut.mutateAsync({ workspaceId, body: { catalogSlug: entry.slug } });
+        await installMut.mutateAsync({
+          workspaceId,
+          body: { catalogSlug: entry.slug, grantedScopes },
+        });
+        setPendingCatalog(null);
         toast.push({ tone: "success", title: t("plugins.installedToast", { name: entry.name }) });
       } catch (err) {
         toast.push({ tone: "danger", title: describe(err) });
@@ -236,7 +242,7 @@ export function PluginsSection() {
                         size="sm"
                         variant="quiet"
                         loading={installingSlug === entry.slug}
-                        onClick={() => installFromCatalog(entry)}
+                        onClick={() => setPendingCatalog(entry)}
                       >
                         {t("plugins.installAction")}
                       </Button>
@@ -248,6 +254,15 @@ export function PluginsSection() {
           </Group>
         )}
       </Block>
+
+      {pendingCatalog !== null && (
+        <CatalogInstallDialog
+          entry={pendingCatalog}
+          installing={installingSlug === pendingCatalog.slug}
+          onConfirm={(grantedScopes) => installFromCatalog(pendingCatalog, grantedScopes)}
+          onClose={() => setPendingCatalog(null)}
+        />
+      )}
 
       <InstallManifestDialog
         open={manualOpen}
@@ -322,9 +337,10 @@ function InstallManifestDialog({
     }
     setErrorText(null);
     try {
+      const grantedScopes = Array.isArray(preview.manifest.permissions) ? preview.manifest.permissions : [];
       const created = await installMut.mutateAsync({
         workspaceId,
-        body: { manifest: preview.manifest },
+        body: { manifest: preview.manifest, grantedScopes },
       });
       toast.push({ tone: "success", title: t("plugins.installedToast", { name: created.name }) });
       setRaw("");
@@ -429,19 +445,25 @@ function ManagePluginDialog({
   const [secretVal, setSecretVal] = useState("");
   const [tokenName, setTokenName] = useState("");
   const [tokenScopes, setTokenScopes] = useState<PluginScope[]>(() => [...plugin.grantedScopes]);
-  const [freshToken, setFreshToken] = useState<string | null>(null);
+  const [freshToken, setFreshToken] = useState<{ id: string; token: string } | null>(null);
   const [selectedTool, setSelectedTool] = useState(plugin.manifest.tools?.[0]?.name ?? "");
   const [toolArgsRaw, setToolArgsRaw] = useState("{}");
   const [toolResult, setToolResult] = useState<PluginToolInvokeResult | null>(null);
   const [toolError, setToolError] = useState<string | null>(null);
   const [selectedSectorId, setSelectedSectorId] = useState("");
   const [applyingIndex, setApplyingIndex] = useState<number | null>(null);
+  const [confirmingTemplate, setConfirmingTemplate] = useState<{
+    index: number;
+    template: PluginManifestProcessTemplate;
+  } | null>(null);
 
   const activeSectors = useMemo(
     () => (sectorsQuery.data ?? []).filter((sector) => sector.archivedAt === null),
     [sectorsQuery.data],
   );
   const effectiveSectorId = selectedSectorId || activeSectors[0]?.id || "";
+  const effectiveSectorName =
+    activeSectors.find((sector) => sector.id === effectiveSectorId)?.name ?? effectiveSectorId;
   const effectiveTokenScopes = useMemo(
     () => tokenScopes.filter((scope) => plugin.grantedScopes.includes(scope)),
     [plugin.grantedScopes, tokenScopes],
@@ -496,7 +518,7 @@ function ManagePluginDialog({
         body: { name, scopes: effectiveTokenScopes },
       });
       setTokenName("");
-      setFreshToken(created.token);
+      setFreshToken({ id: created.id, token: created.token });
     } catch (err) {
       toast.push({ tone: "danger", title: describe(err) });
     }
@@ -506,7 +528,7 @@ function ManagePluginDialog({
     if (freshToken === null) return;
     try {
       if (!navigator.clipboard?.writeText) throw new Error("clipboard_unavailable");
-      await navigator.clipboard.writeText(freshToken);
+      await navigator.clipboard.writeText(freshToken.token);
       toast.push({ tone: "success", title: t("plugins.detail.tokenCopied") });
     } catch {
       toast.push({ tone: "danger", title: t("plugins.detail.tokenCopyFailed") });
@@ -523,6 +545,7 @@ function ManagePluginDialog({
         templateIndex: String(templateIndex),
         body: { sectorId: effectiveSectorId },
       });
+      setConfirmingTemplate(null);
       toast.push({ tone: "success", title: t("plugins.detail.templateApplied", { name: created.name }) });
     } catch (err) {
       toast.push({ tone: "danger", title: describe(err) });
@@ -534,6 +557,7 @@ function ManagePluginDialog({
   const onRevokeToken = async (tokenId: string) => {
     try {
       await revokeTokenMut.mutateAsync({ workspaceId, pluginId: plugin.id, tokenId });
+      setFreshToken((current) => (current?.id === tokenId ? null : current));
       toast.push({ tone: "success", title: t("plugins.detail.tokenRevoked") });
     } catch (err) {
       toast.push({ tone: "danger", title: describe(err) });
@@ -571,6 +595,354 @@ function ManagePluginDialog({
   const tools = plugin.manifest.tools ?? [];
 
   return (
+    <>
+      <Dialog
+        open
+        onOpenChange={(next) => {
+          if (!next) onClose();
+        }}
+      >
+        <DialogContent
+          title={t("plugins.detail.title", { name: plugin.name })}
+          description={plugin.description}
+          closeLabel={common("action.close")}
+        >
+          <div className="plugin-manage">
+            <section className="plugin-manage__section">
+              <h4 className="plugin-manage__heading">{t("plugins.detail.scopes")}</h4>
+              {plugin.grantedScopes.length === 0 ? (
+                <p className="page__muted">{t("plugins.detail.noScopes")}</p>
+              ) : (
+                <ul className="plugin-scope-list">
+                  {plugin.grantedScopes.map((scope) => (
+                    <li key={scope}>{t(`plugins.scope.${scope}`)}</li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            <section className="plugin-manage__section">
+              <h4 className="plugin-manage__heading">{t("plugins.detail.secretsTitle")}</h4>
+              <p className="page__muted">{t("plugins.detail.secretsLead")}</p>
+              {plugin.secretKeys.length > 0 && (
+                <Group list>
+                  {plugin.secretKeys.map((key) => (
+                    <Row
+                      key={key}
+                      title={<span className="conn-mono">{key}</span>}
+                      trailing={
+                        <Button size="sm" variant="quiet" onClick={() => void removeSecret(key)}>
+                          {t("plugins.detail.secretRemove")}
+                        </Button>
+                      }
+                    />
+                  ))}
+                </Group>
+              )}
+              <form className="wire-pair" onSubmit={(event) => void saveSecret(event)}>
+                <Field label={t("plugins.detail.secretKey")}>
+                  <Input
+                    value={secretKey}
+                    placeholder="apiToken"
+                    onChange={(event) => setSecretKey(event.target.value)}
+                  />
+                </Field>
+                <Field label={t("plugins.detail.secretValue")}>
+                  <Input
+                    type="password"
+                    value={secretVal}
+                    onChange={(event) => setSecretVal(event.target.value)}
+                  />
+                </Field>
+                <Button type="submit" size="sm" variant="quiet" loading={secretsMut.isPending}>
+                  {t("plugins.detail.secretSave")}
+                </Button>
+              </form>
+            </section>
+
+            <section className="plugin-manage__section">
+              <h4 className="plugin-manage__heading">{t("plugins.detail.tokensTitle")}</h4>
+              <p className="page__muted">{t("plugins.detail.tokensLead")}</p>
+              {freshToken !== null && (
+                <Callout tone="info">
+                  <div className="plugin-token-box">
+                    <span>{t("plugins.detail.tokenCreated")}</span>
+                    <code className="conn-mono">{freshToken.token}</code>
+                    <Button size="sm" variant="quiet" onClick={() => void onCopyFreshToken()}>
+                      {t("plugins.detail.tokenCopy")}
+                    </Button>
+                  </div>
+                </Callout>
+              )}
+              {tokensQuery.isPending ? (
+                <PartLoading />
+              ) : tokensQuery.isError ? (
+                <PartError
+                  title={t("plugins.detail.tokensFailed")}
+                  error={tokensQuery.error}
+                  onRetry={() => void tokensQuery.refetch()}
+                />
+              ) : (tokensQuery.data ?? []).length === 0 ? (
+                <p className="page__muted">{t("plugins.detail.tokensEmpty")}</p>
+              ) : (
+                <Group list>
+                  {(tokensQuery.data ?? []).map((tok) => {
+                    const expiryLabel = tok.expiresAt
+                      ? t("plugins.detail.tokenExpires", { date: tok.expiresAt.slice(0, 10) })
+                      : t("plugins.detail.tokenNoExpiry");
+                    const hintLabel = tok.hint.includes("…") ? tok.hint : `…${tok.hint}`;
+                    return (
+                      <Row
+                        key={tok.id}
+                        leading={<Icon icon={KeyRound} size="sm" />}
+                        title={tok.name}
+                        detail={`${hintLabel} · ${tok.scopes.join(", ")} · ${expiryLabel}`}
+                        trailing={
+                          <Button size="sm" variant="quiet" onClick={() => void onRevokeToken(tok.id)}>
+                            {t("plugins.detail.tokenRevoke")}
+                          </Button>
+                        }
+                      />
+                    );
+                  })}
+                </Group>
+              )}
+              {plugin.grantedScopes.length > 0 && (
+                <form className="plugin-dialog-form" onSubmit={(event) => void onCreateToken(event)}>
+                  <fieldset className="plugin-scope-picks">
+                    <legend className="vr-visually-hidden">{t("plugins.detail.tokenScopes")}</legend>
+                    {plugin.grantedScopes.map((scope) => (
+                      <label key={scope} className="plugin-scope-pick">
+                        <input
+                          type="checkbox"
+                          checked={effectiveTokenScopes.includes(scope)}
+                          onChange={() => toggleTokenScope(scope)}
+                        />
+                        <span>{t(`plugins.scope.${scope}`)}</span>
+                      </label>
+                    ))}
+                  </fieldset>
+                  <div className="plugin-inline-form">
+                    <Input
+                      aria-label={t("plugins.detail.tokenName")}
+                      placeholder={t("plugins.detail.tokenName")}
+                      value={tokenName}
+                      onChange={(event) => setTokenName(event.target.value)}
+                    />
+                    <Button
+                      type="submit"
+                      size="sm"
+                      variant="quiet"
+                      disabled={effectiveTokenScopes.length === 0}
+                      loading={createTokenMut.isPending}
+                    >
+                      {t("plugins.detail.tokenCreate")}
+                    </Button>
+                  </div>
+                </form>
+              )}
+            </section>
+
+            {templates.length > 0 && (
+              <section className="plugin-manage__section">
+                <h4 className="plugin-manage__heading">{t("plugins.detail.templatesTitle")}</h4>
+                <p className="page__muted">{t("plugins.detail.templatesLead")}</p>
+                {activeSectors.length === 0 ? (
+                  <p className="page__muted">{t("plugins.detail.templateNoSectors")}</p>
+                ) : (
+                  <>
+                    <Field label={t("plugins.detail.templateSector")}>
+                      <Select value={effectiveSectorId} onValueChange={setSelectedSectorId}>
+                        {activeSectors.map((sector) => (
+                          <SelectItem key={sector.id} value={sector.id}>
+                            {sector.name}
+                          </SelectItem>
+                        ))}
+                      </Select>
+                    </Field>
+                    <Group list>
+                      {templates
+                        .map((template, index) => ({
+                          key: `${template.name}:${template.description}`,
+                          template,
+                          index,
+                        }))
+                        .map((entry) => (
+                          <Row
+                            key={entry.key}
+                            title={entry.template.name}
+                            detail={entry.template.description}
+                            trailing={
+                              <Button
+                                size="sm"
+                                variant="quiet"
+                                loading={applyingIndex === entry.index}
+                                onClick={() =>
+                                  setConfirmingTemplate({ index: entry.index, template: entry.template })
+                                }
+                              >
+                                {t("plugins.detail.templateApply")}
+                              </Button>
+                            }
+                          />
+                        ))}
+                    </Group>
+                  </>
+                )}
+              </section>
+            )}
+
+            {tools.length > 0 && (
+              <section className="plugin-manage__section">
+                <h4 className="plugin-manage__heading">{t("plugins.detail.testToolTitle")}</h4>
+                <form className="plugin-dialog-form" onSubmit={(event) => void onInvokeTool(event)}>
+                  <Field label={t("plugins.detail.testToolSelect")}>
+                    <Select value={selectedTool} onValueChange={setSelectedTool}>
+                      {tools.map((tool) => (
+                        <SelectItem key={tool.name} value={tool.name}>
+                          {tool.name} ({tool.access})
+                        </SelectItem>
+                      ))}
+                    </Select>
+                  </Field>
+                  <Field label={t("plugins.detail.testToolArgs")} error={toolError ?? undefined}>
+                    <Textarea
+                      rows={3}
+                      className="conn-mono"
+                      value={toolArgsRaw}
+                      onChange={(event) => {
+                        setToolArgsRaw(event.target.value);
+                        setToolError(null);
+                      }}
+                    />
+                  </Field>
+                  <Button type="submit" size="sm" variant="primary" loading={invokeMut.isPending}>
+                    <Icon icon={Play} size="sm" />
+                    {t("plugins.detail.testToolRun")}
+                  </Button>
+                </form>
+                {toolResult !== null &&
+                  (() => {
+                    const card = toolResult.card ? parsePluginCard(toolResult.card) : null;
+                    if (card !== null) {
+                      return (
+                        <PluginCardView
+                          card={toPluginCardData(card, {
+                            key: `test-${plugin.id}-${selectedTool}`,
+                            tool: `plugin_${plugin.slug}__${selectedTool}`,
+                            detail: plugin.name,
+                            raw: toolResult.content || JSON.stringify(card, null, 2),
+                          })}
+                        />
+                      );
+                    }
+                    return (
+                      <pre className="conn-command">{toolResult.content || JSON.stringify(toolResult)}</pre>
+                    );
+                  })()}
+              </section>
+            )}
+
+            {plugin.webhookCount > 0 && (
+              <section className="plugin-manage__section">
+                <h4 className="plugin-manage__heading">{t("plugins.detail.deliveriesTitle")}</h4>
+                {(deliveriesQuery.data ?? []).length === 0 ? (
+                  <p className="page__muted">{t("plugins.detail.deliveriesEmpty")}</p>
+                ) : (
+                  <Group list>
+                    {(deliveriesQuery.data ?? []).slice(0, 8).map((item) => (
+                      <Row
+                        key={item.id}
+                        title={`${item.webhookName} · ${item.eventType}`}
+                        detail={item.error ?? (item.httpStatus ? `HTTP ${item.httpStatus}` : item.status)}
+                      />
+                    ))}
+                  </Group>
+                )}
+              </section>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+      <ConfirmDialog
+        open={confirmingTemplate !== null}
+        onOpenChange={(next) => {
+          if (!next) setConfirmingTemplate(null);
+        }}
+        title={
+          confirmingTemplate
+            ? t("plugins.detail.templateConfirmTitle", { name: confirmingTemplate.template.name })
+            : ""
+        }
+        description={
+          confirmingTemplate
+            ? t("plugins.detail.templateConfirmBody", {
+                sector: effectiveSectorName,
+                triggers: describeTemplateTriggers(confirmingTemplate.template.spec, t),
+              })
+            : ""
+        }
+        confirmLabel={t("plugins.detail.templateConfirmAction")}
+        cancelLabel={common("action.cancel")}
+        confirming={applyingIndex !== null}
+        onConfirm={() => {
+          if (confirmingTemplate !== null) {
+            void onApplyTemplate(confirmingTemplate.index);
+          }
+        }}
+      />
+    </>
+  );
+}
+
+function describeTemplateTriggers(
+  spec: Record<string, unknown>,
+  t: ReturnType<typeof useMessages<"control">>,
+): string {
+  const raw = spec.triggers;
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return t("plugins.detail.templateTriggerManual");
+  }
+  const labels: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    if (record.kind === "event" && typeof record.event === "string" && record.event.trim() !== "") {
+      labels.push(t("plugins.detail.templateTriggerEvent", { event: record.event.trim() }));
+    } else if (record.kind === "schedule" && typeof record.cron === "string" && record.cron.trim() !== "") {
+      labels.push(t("plugins.detail.templateTriggerSchedule", { cron: record.cron.trim() }));
+    } else if (record.kind === "manual") {
+      labels.push(t("plugins.detail.templateTriggerManual"));
+    } else if (typeof record.kind === "string" && record.kind.trim() !== "") {
+      labels.push(record.kind.trim());
+    }
+  }
+  return labels.length > 0 ? labels.join(", ") : t("plugins.detail.templateTriggerManual");
+}
+
+function CatalogInstallDialog({
+  entry,
+  installing,
+  onConfirm,
+  onClose,
+}: {
+  entry: PluginCatalogEntry;
+  installing: boolean;
+  onConfirm: (grantedScopes: PluginScope[]) => void;
+  onClose: () => void;
+}) {
+  const t = useMessages("control");
+  const common = useMessages("common");
+  const declared = entry.manifest.permissions;
+  const [selectedScopes, setSelectedScopes] = useState<PluginScope[]>(() => [...declared]);
+
+  const toggleScope = (scope: PluginScope) => {
+    setSelectedScopes((prev) =>
+      prev.includes(scope) ? prev.filter((item) => item !== scope) : [...prev, scope],
+    );
+  };
+
+  return (
     <Dialog
       open
       onOpenChange={(next) => {
@@ -578,254 +950,47 @@ function ManagePluginDialog({
       }}
     >
       <DialogContent
-        title={t("plugins.detail.title", { name: plugin.name })}
-        description={plugin.description}
+        title={t("plugins.catalog.installTitle", { name: entry.name })}
+        description={t("plugins.catalog.installLead")}
         closeLabel={common("action.close")}
       >
-        <div className="plugin-manage">
-          <section className="plugin-manage__section">
-            <h4 className="plugin-manage__heading">{t("plugins.detail.scopes")}</h4>
-            {plugin.grantedScopes.length === 0 ? (
+        <div className="plugin-dialog-form">
+          <div className="plugin-manifest-preview">
+            <p className="plugin-manifest-preview__name">
+              {entry.name} · v{entry.version}
+            </p>
+            <p className="page__muted">{entry.description}</p>
+            {declared.length === 0 ? (
               <p className="page__muted">{t("plugins.detail.noScopes")}</p>
             ) : (
-              <ul className="plugin-scope-list">
-                {plugin.grantedScopes.map((scope) => (
-                  <li key={scope}>{t(`plugins.scope.${scope}`)}</li>
-                ))}
-              </ul>
-            )}
-          </section>
-
-          <section className="plugin-manage__section">
-            <h4 className="plugin-manage__heading">{t("plugins.detail.secretsTitle")}</h4>
-            <p className="page__muted">{t("plugins.detail.secretsLead")}</p>
-            {plugin.secretKeys.length > 0 && (
-              <Group list>
-                {plugin.secretKeys.map((key) => (
-                  <Row
-                    key={key}
-                    title={<span className="conn-mono">{key}</span>}
-                    trailing={
-                      <Button size="sm" variant="quiet" onClick={() => void removeSecret(key)}>
-                        {t("plugins.detail.secretRemove")}
-                      </Button>
-                    }
-                  />
-                ))}
-              </Group>
-            )}
-            <form className="wire-pair" onSubmit={(event) => void saveSecret(event)}>
-              <Field label={t("plugins.detail.secretKey")}>
-                <Input
-                  value={secretKey}
-                  placeholder="apiToken"
-                  onChange={(event) => setSecretKey(event.target.value)}
-                />
-              </Field>
-              <Field label={t("plugins.detail.secretValue")}>
-                <Input
-                  type="password"
-                  value={secretVal}
-                  onChange={(event) => setSecretVal(event.target.value)}
-                />
-              </Field>
-              <Button type="submit" size="sm" variant="quiet" loading={secretsMut.isPending}>
-                {t("plugins.detail.secretSave")}
-              </Button>
-            </form>
-          </section>
-
-          <section className="plugin-manage__section">
-            <h4 className="plugin-manage__heading">{t("plugins.detail.tokensTitle")}</h4>
-            <p className="page__muted">{t("plugins.detail.tokensLead")}</p>
-            {freshToken !== null && (
-              <Callout tone="info">
-                <div className="plugin-token-box">
-                  <span>{t("plugins.detail.tokenCreated")}</span>
-                  <code className="conn-mono">{freshToken}</code>
-                  <Button size="sm" variant="quiet" onClick={() => void onCopyFreshToken()}>
-                    {t("plugins.detail.tokenCopy")}
-                  </Button>
-                </div>
-              </Callout>
-            )}
-            {(tokensQuery.data ?? []).length === 0 ? (
-              <p className="page__muted">{t("plugins.detail.tokensEmpty")}</p>
-            ) : (
-              <Group list>
-                {(tokensQuery.data ?? []).map((tok) => {
-                  const expiryLabel = tok.expiresAt
-                    ? t("plugins.detail.tokenExpires", { date: tok.expiresAt.slice(0, 10) })
-                    : t("plugins.detail.tokenNoExpiry");
-                  const hintLabel = tok.hint.includes("…") ? tok.hint : `…${tok.hint}`;
-                  return (
-                    <Row
-                      key={tok.id}
-                      leading={<Icon icon={KeyRound} size="sm" />}
-                      title={tok.name}
-                      detail={`${hintLabel} · ${tok.scopes.join(", ")} · ${expiryLabel}`}
-                      trailing={
-                        <Button size="sm" variant="quiet" onClick={() => void onRevokeToken(tok.id)}>
-                          {t("plugins.detail.tokenRevoke")}
-                        </Button>
-                      }
+              <fieldset className="plugin-scope-picks">
+                <legend className="vr-visually-hidden">{t("plugins.detail.scopes")}</legend>
+                {declared.map((scope) => (
+                  <label key={scope} className="plugin-scope-pick">
+                    <input
+                      type="checkbox"
+                      checked={selectedScopes.includes(scope)}
+                      onChange={() => toggleScope(scope)}
                     />
-                  );
-                })}
-              </Group>
+                    <span>{t(`plugins.scope.${scope}`)}</span>
+                  </label>
+                ))}
+              </fieldset>
             )}
-            {plugin.grantedScopes.length > 0 && (
-              <form className="plugin-dialog-form" onSubmit={(event) => void onCreateToken(event)}>
-                <fieldset className="plugin-scope-picks">
-                  <legend className="vr-visually-hidden">{t("plugins.detail.tokenScopes")}</legend>
-                  {plugin.grantedScopes.map((scope) => (
-                    <label key={scope} className="plugin-scope-pick">
-                      <input
-                        type="checkbox"
-                        checked={effectiveTokenScopes.includes(scope)}
-                        onChange={() => toggleTokenScope(scope)}
-                      />
-                      <span>{t(`plugins.scope.${scope}`)}</span>
-                    </label>
-                  ))}
-                </fieldset>
-                <div className="plugin-inline-form">
-                  <Input
-                    aria-label={t("plugins.detail.tokenName")}
-                    placeholder={t("plugins.detail.tokenName")}
-                    value={tokenName}
-                    onChange={(event) => setTokenName(event.target.value)}
-                  />
-                  <Button
-                    type="submit"
-                    size="sm"
-                    variant="quiet"
-                    disabled={effectiveTokenScopes.length === 0}
-                    loading={createTokenMut.isPending}
-                  >
-                    {t("plugins.detail.tokenCreate")}
-                  </Button>
-                </div>
-              </form>
-            )}
-          </section>
-
-          {templates.length > 0 && (
-            <section className="plugin-manage__section">
-              <h4 className="plugin-manage__heading">{t("plugins.detail.templatesTitle")}</h4>
-              <p className="page__muted">{t("plugins.detail.templatesLead")}</p>
-              {activeSectors.length === 0 ? (
-                <p className="page__muted">{t("plugins.detail.templateNoSectors")}</p>
-              ) : (
-                <>
-                  <Field label={t("plugins.detail.templateSector")}>
-                    <Select value={effectiveSectorId} onValueChange={setSelectedSectorId}>
-                      {activeSectors.map((sector) => (
-                        <SelectItem key={sector.id} value={sector.id}>
-                          {sector.name}
-                        </SelectItem>
-                      ))}
-                    </Select>
-                  </Field>
-                  <Group list>
-                    {templates
-                      .map((template, index) => ({
-                        key: `${template.name}:${template.description}`,
-                        template,
-                        index,
-                      }))
-                      .map((entry) => (
-                        <Row
-                          key={entry.key}
-                          title={entry.template.name}
-                          detail={entry.template.description}
-                          trailing={
-                            <Button
-                              size="sm"
-                              variant="quiet"
-                              loading={applyingIndex === entry.index}
-                              onClick={() => void onApplyTemplate(entry.index)}
-                            >
-                              {t("plugins.detail.templateApply")}
-                            </Button>
-                          }
-                        />
-                      ))}
-                  </Group>
-                </>
-              )}
-            </section>
-          )}
-
-          {tools.length > 0 && (
-            <section className="plugin-manage__section">
-              <h4 className="plugin-manage__heading">{t("plugins.detail.testToolTitle")}</h4>
-              <form className="plugin-dialog-form" onSubmit={(event) => void onInvokeTool(event)}>
-                <Field label={t("plugins.detail.testToolSelect")}>
-                  <Select value={selectedTool} onValueChange={setSelectedTool}>
-                    {tools.map((tool) => (
-                      <SelectItem key={tool.name} value={tool.name}>
-                        {tool.name} ({tool.access})
-                      </SelectItem>
-                    ))}
-                  </Select>
-                </Field>
-                <Field label={t("plugins.detail.testToolArgs")} error={toolError ?? undefined}>
-                  <Textarea
-                    rows={3}
-                    className="conn-mono"
-                    value={toolArgsRaw}
-                    onChange={(event) => {
-                      setToolArgsRaw(event.target.value);
-                      setToolError(null);
-                    }}
-                  />
-                </Field>
-                <Button type="submit" size="sm" variant="primary" loading={invokeMut.isPending}>
-                  <Icon icon={Play} size="sm" />
-                  {t("plugins.detail.testToolRun")}
-                </Button>
-              </form>
-              {toolResult !== null &&
-                (() => {
-                  const card = toolResult.card ? parsePluginCard(toolResult.card) : null;
-                  if (card !== null) {
-                    return (
-                      <PluginCardView
-                        card={toPluginCardData(card, {
-                          key: `test-${plugin.id}-${selectedTool}`,
-                          tool: `plugin_${plugin.slug}__${selectedTool}`,
-                          detail: plugin.name,
-                          raw: toolResult.content || JSON.stringify(card, null, 2),
-                        })}
-                      />
-                    );
-                  }
-                  return (
-                    <pre className="conn-command">{toolResult.content || JSON.stringify(toolResult)}</pre>
-                  );
-                })()}
-            </section>
-          )}
-
-          {plugin.webhookCount > 0 && (
-            <section className="plugin-manage__section">
-              <h4 className="plugin-manage__heading">{t("plugins.detail.deliveriesTitle")}</h4>
-              {(deliveriesQuery.data ?? []).length === 0 ? (
-                <p className="page__muted">{t("plugins.detail.deliveriesEmpty")}</p>
-              ) : (
-                <Group list>
-                  {(deliveriesQuery.data ?? []).slice(0, 8).map((item) => (
-                    <Row
-                      key={item.id}
-                      title={`${item.webhookName} · ${item.eventType}`}
-                      detail={item.error ?? (item.httpStatus ? `HTTP ${item.httpStatus}` : item.status)}
-                    />
-                  ))}
-                </Group>
-              )}
-            </section>
-          )}
+          </div>
+          <GroupActions>
+            <Button type="button" variant="quiet" onClick={onClose}>
+              {common("action.cancel")}
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              loading={installing}
+              onClick={() => onConfirm(selectedScopes)}
+            >
+              {t("plugins.catalog.installConfirm")}
+            </Button>
+          </GroupActions>
         </div>
       </DialogContent>
     </Dialog>

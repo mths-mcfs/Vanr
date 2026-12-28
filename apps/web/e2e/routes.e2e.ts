@@ -434,6 +434,13 @@ test("every declared route, settings section, and redirect opens cleanly", async
       continue;
     }
     await checkRoute(page, t, fillPath(ROUTES[id as RouteId].path, params));
+    if (id === "pluginView") {
+      const frame = page.frameLocator('iframe[title="Workspace Pulse"]');
+      await expect(frame.locator("#status")).toHaveText("Atualizado.", { timeout: 15_000 });
+      await frame.locator("#note-input").fill("E2E sandbox note");
+      await frame.locator('#note-form button[type="submit"]').click();
+      await expect(frame.locator("#notes-list")).toContainText("E2E sandbox note", { timeout: 15_000 });
+    }
   }
 
   for (const redirect of REDIRECTS) {

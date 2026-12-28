@@ -342,7 +342,17 @@ function PluginStructuredCard({ card }: { card: PluginStructuredCardData }) {
         </dl>
       )}
       {card.table !== null && card.table.rows.length > 0 && (
-        <DataTable table={card.table} label={spec.title} />
+        <>
+          <DataTable table={card.table} label={spec.title} />
+          {card.table.parsedRowCount > card.table.rows.length && (
+            <p className="chat-tool-card__meta">
+              {t("toolCard.showingRows", {
+                shown: card.table.rows.length,
+                total: card.table.parsedRowCount,
+              })}
+            </p>
+          )}
+        </>
       )}
       {spec.callout && <p className="chat-tool-card__callout">{spec.callout}</p>}
       {spec.links && spec.links.length > 0 && (

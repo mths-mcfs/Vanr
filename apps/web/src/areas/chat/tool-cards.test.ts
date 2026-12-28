@@ -3,6 +3,7 @@ import type { LiveStep } from "./live.ts";
 import {
   parseCodeRunOutput,
   parsePluginCardOutput,
+  parsePluginServiceRef,
   parseQueryBaseOutput,
   parseSearchOutput,
   parseToolCards,
@@ -364,6 +365,50 @@ describe("parseToolCards", () => {
       },
       {
         kind: "tool",
+        key: "t_saved_sector_plugin",
+        tool: "connector_read",
+        detail: null,
+        input: JSON.stringify({ service: "plugin:plg_1", action: "pulse_summary", input: {} }),
+        output: sectorEnvelope,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+      {
+        kind: "tool",
+        key: "t_mismatched_installation",
+        tool: "connector_read",
+        detail: "plugin:plg_other.pulse_summary",
+        input: null,
+        output: sectorEnvelope,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+      {
+        kind: "tool",
+        key: "t_mismatched_action",
+        tool: "connector_read",
+        detail: null,
+        input: JSON.stringify({ service: "plugin:plg_1", action: "other_tool", input: {} }),
+        output: sectorEnvelope,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+      {
+        kind: "tool",
+        key: "t_invalid_direct_name",
+        tool: "plugin_without_separator",
+        detail: null,
+        input: null,
+        output: payload,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+      {
+        kind: "tool",
         key: "t_non_plugin_connector",
         tool: "connector_read",
         detail: "jira.list_issues",
@@ -388,7 +433,11 @@ describe("parseToolCards", () => {
     expect(cards.map((c) => [c.key, c.kind])).toEqual([
       ["t_plugin", "plugin_card"],
       ["t_sector_plugin", "plugin_card"],
+      ["t_saved_sector_plugin", "plugin_card"],
     ]);
+    expect(parsePluginServiceRef("plugin:plg_1")).toBe("plg_1");
+    expect(parsePluginServiceRef("jira")).toBeNull();
+    expect(parsePluginServiceRef("plugin:bad/id")).toBeNull();
   });
 
   test("rejects unsafe links, embedded JSON prose, invalid schemas, and error plugin card payloads", () => {
