@@ -7,6 +7,7 @@ import type { AppDeps, AppEnv, Ctx } from "./context";
 import { errorBody, HttpError } from "./http";
 import { redactDeskWebhookPath, resolveVerifiedClientAddress } from "./integrations/desk-bridges";
 import { log } from "./logger";
+import { registerPluginApi } from "./plugins/api-gateway";
 import { builderCompleter } from "./processes/completer";
 import { registerAccount } from "./routes/account";
 import { registerAgentLab } from "./routes/agent-lab";
@@ -31,6 +32,7 @@ import { registerIssues } from "./routes/issues";
 import { registerMcp } from "./routes/mcp";
 import { registerMemories } from "./routes/memories";
 import { registerNotifications } from "./routes/notifications";
+import { registerPlugins } from "./routes/plugins";
 import { registerProcesses } from "./routes/processes";
 import { registerProjectExtras } from "./routes/project-extras";
 import { registerProjectLinks } from "./routes/project-links";
@@ -61,6 +63,7 @@ const isRawXlsxType = (type: string) =>
     type,
   );
 const SIGNED_HOOK = /^\/api\/v1\/(?:hooks|webhooks\/bridges)\//;
+const PLUGIN_API = /^\/api\/v1\/plugin-api(?:\/|$)/;
 
 function sanitizeAuthRequest(c: Ctx): Request {
   const headers = new Headers(c.req.raw.headers);
@@ -144,7 +147,7 @@ export function createApp(
 
   // Signed webhooks authenticate by signature and never read or renew the session cookie.
   app.use("/api/v1/*", async (c, next) => {
-    if (SIGNED_HOOK.test(c.req.path)) return next();
+    if (SIGNED_HOOK.test(c.req.path) || PLUGIN_API.test(c.req.path)) return next();
     const session = await deps.auth.api.getSession({ headers: c.req.raw.headers });
     if (session) {
       c.set("sessionId", session.session.id);
@@ -155,6 +158,7 @@ export function createApp(
   });
 
   registerDeskWebhooks(app);
+  registerPluginApi(app);
 
   registerWorkspaceScope(app);
   registerArchivedAgentGuard(app);
@@ -197,6 +201,7 @@ export function createApp(
   registerSectors(app);
   registerProcesses(app, { motor: () => deps.processes ?? null, completer: builderCompleter(() => deps) });
   registerDecisions(app, { wiki: wikiTxWriter(deps), memory: memoryTxWriter(deps) });
+  registerPlugins(app);
 
   app.all("/api/*", (c) =>
     c.json(

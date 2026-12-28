@@ -519,6 +519,22 @@ async function grantable(
           .where(and(eq(t.workspaceId, workspaceId), eq(t.id, id))),
       );
     }
+    case "plugin": {
+      const t = schema.pluginInstallations;
+      return one(
+        db
+          .select({ id: t.id })
+          .from(t)
+          .where(
+            and(
+              eq(t.workspaceId, workspaceId),
+              eq(t.id, id),
+              eq(t.status, "active"),
+              isNull(t.uninstalledAt),
+            ),
+          ),
+      );
+    }
     case "runner":
     case "runner_folder": {
       const at = id.indexOf(":");
