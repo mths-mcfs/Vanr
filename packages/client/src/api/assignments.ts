@@ -44,6 +44,7 @@ export const assignments = {
     "/api/v1/workspaces/:workspaceId/assignments/:assignmentId",
     C.Assignment,
   ).body<{ resumeJobs: boolean }>(),
+  /** `null` when the thread has no assignment. */
   getThreadAssignment: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/threads/:threadId/assignment",
@@ -57,6 +58,7 @@ export const assignments = {
   getJobOutput: e("GET", "/api/v1/workspaces/:workspaceId/jobs/:jobId/output", C.JobOutput).query<{
     tail?: number;
   }>(),
+  /** `action` is an `AssignmentAction`; stopping also reports canceled job count. */
   runActionOnAssignment: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/assignments/:assignmentId/:action",
@@ -256,6 +258,7 @@ export const assignments = {
     "/api/v1/workspaces/:workspaceId/assignments/:assignmentId/proofs",
     s.field("proofs", s.array(C.AssignmentProof)),
   ),
+  /** Without `after`: latest events (or those before `before`); with `after`: events since that cursor. */
   listAssignmentEvents: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/assignments/:assignmentId/events",

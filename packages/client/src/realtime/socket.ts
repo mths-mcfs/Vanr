@@ -1,3 +1,5 @@
+// Workspace realtime WebSocket client. Close codes 4401 (session ended) and 4003 (removed) terminate
+// reconnecting. Events are signals, not durable state: after reconnecting, callers must refetch via `onReconnect`.
 import { decodeLiveFrame } from "@vanr/contract";
 import { type Clock, systemClock } from "../clock.ts";
 import * as C from "../contract-schemas.ts";
@@ -42,22 +44,31 @@ export interface RealtimeEvent<E extends BrowserEventName = BrowserEventName> {
   type: E;
   payload: EventPayload<E>;
   scope: EventScope;
+  /** Per-channel monotonic sequence number for cursor tracking and replay ordering. */
   seq?: number;
+  /** True when replayed by the server after reconnecting. */
   replay?: boolean;
 }
 
 export type AnyRealtimeEvent = { [E in BrowserEventName]: RealtimeEvent<E> }[BrowserEventName];
 
 export interface RealtimeOptions {
+  /** Server origin (`http`/`https` mapped to `ws`/`wss`); defaults to current window origin. */
   baseUrl?: string;
   workspaceId: string;
   createSocket?: (url: string) => SocketLike;
   clock?: Clock;
+  /** Jitter RNG for reconnect backoff (injectable for deterministic tests). */
   random?: () => number;
+  /** Called after reconnects (not initial connect) so callers refetch missed state over HTTP. */
   onReconnect?: () => void;
+  /** Called on terminal close (`4003` removed or `4401` signed_out); client stops reconnecting. */
   onEnded?: (status: "removed" | "signed_out") => void;
+  /** Called when an incoming frame fails schema validation or is unknown. */
   onIgnoredFrame?: (info: { reason: string; frame: unknown }) => void;
+  /** Called when the server revokes a channel subscription. */
   onUnsubscribed?: (channelId: string) => void;
+  /** Called when the server could not continuously replay a channel and full HTTP resync is required. */
   onChannelResync?: (channelId: string, reason: ChannelResyncReason) => void;
 }
 

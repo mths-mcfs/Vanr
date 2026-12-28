@@ -1,3 +1,6 @@
+// Maps every server realtime event to the cache keys it invalidates (or an explicit `{ none }` reason).
+// High-frequency message events (`message.posted`, `message.updated`, `message.deleted`) patch matching
+// message pages in place while invalidating derived lists; tests enforce full coverage of the server event table.
 import type { QueryClient } from "@tanstack/react-query";
 import type { Message } from "@vanr/contract";
 import type { MethodName } from "../api/index.ts";
@@ -874,7 +877,9 @@ function isPatchableMessageEvent(event: AnyRealtimeEvent): event is PatchableMes
 }
 
 interface PatchOutcome {
+  /** Filtered or non-standard message query keys that cannot be safely patched in place and must be invalidated. */
   fallbackKeys: (readonly unknown[])[];
+  /** Matching query keys currently fetching, so stale in-flight responses do not overwrite the patch. */
   inFlightKeys: (readonly unknown[])[];
 }
 
@@ -952,6 +957,7 @@ function patchMaskingOnly(current: readonly Message[], event: PatchableMessageEv
   return current;
 }
 
+/** Patches matching cached message pages in place and returns `fallbackKeys`/`inFlightKeys` needing invalidation or reconciliation. */
 export function patchMessageCacheForEvent(
   qc: QueryClient,
   event: PatchableMessageEvent,

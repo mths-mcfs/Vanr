@@ -3,10 +3,12 @@ export type AddressKind =
   | "loopback"
   | "link_local"
   | "private"
+  /** 100.64.0.0/10 (CGNAT / carrier shared space): non-public network. */
   | "shared"
   /** 0.0.0.0/8 and `::`: on Linux, connecting to it is connecting to the host itself. */
   | "unspecified"
   | "multicast"
+  /** Documentation, benchmark, broadcast, Teredo, discard: never openable for a browser. */
   | "reserved";
 
 /** Kinds that a range allowed by the owner can open. The others never open. */
@@ -179,6 +181,10 @@ export function rangeOpenable(text: string): boolean {
   return OPENABLE.has(a) && kind(last) === a;
 }
 
+/**
+ * Checks if an IP is connectable: public IPs are allowed; loopback, link-local, private, and CGNAT
+ * are allowed only if covered by an owner-configured CIDR range; all other kinds are never allowed.
+ */
 export function addressAllowed(text: string, ranges: readonly string[]): AddressVerdict {
   const ip = parseIp(text);
   if (!ip) return { ok: false, kind: "reserved" };

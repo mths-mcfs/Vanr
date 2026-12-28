@@ -2,8 +2,10 @@ import type { RecurrenceRule, Weekday } from "@vanr/contract";
 
 export const WEEKDAYS: readonly Weekday[] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
 const DAY_MS = 86_400_000;
+/** Cap on days walked in one expansion to prevent unbounded loops on sparse rules. */
 const MAX_DAYS = 366 * 12;
 const MAX_STEPS = 200_000;
+/** Budget cost per timezone conversion (~10 simple steps). */
 const ZONE_STEPS = 10;
 
 interface LocalDate {
@@ -200,21 +202,28 @@ function dayMatches(rule: RecurrenceRule, day: number, anchorDay: number): boole
 }
 
 export interface ExpandOptions {
+  /** Inclusive lower bound. */
   from: Date;
+  /** Exclusive upper bound. */
   to?: Date;
+  /** Maximum occurrences returned (default 500). */
   limit?: number;
+  /** Fallback start instant when the rule has no `start`. */
   anchor?: Date;
+  /** Shared mutable step budget across calls; throws `RecurrenceBudgetError` when exhausted. */
   budget?: { steps: number };
+  /** When true, hitting the walk cap before `to` throws `RecurrenceTruncatedError` instead of truncating. */
   strict?: boolean;
 }
 
-/** Cap reached before `to` in `strict` mode. */
+/** Thrown in `strict` mode when the walk cap is reached before `to`. */
 export class RecurrenceTruncatedError extends Error {
   constructor() {
     super("recurrence expansion stopped at its walk cap");
   }
 }
 
+/** Thrown when expansion exhausts `ExpandOptions.budget`. */
 export class RecurrenceBudgetError extends Error {
   constructor() {
     super("recurrence expansion is over its step budget");
@@ -319,10 +328,12 @@ function offsetChanges(date: LocalDate, tz: string, spend: (n: number) => void):
   return zonedTime(fromDayNumber(dayNumber(date) + 1), 0, 0, tz).getTime() - start !== DAY_MS;
 }
 
+/** Next `n` occurrences strictly after `after`. */
 export function nextRuns(rule: RecurrenceRule, after: Date, n = 1): Date[] {
   return occurrences(rule, { from: new Date(after.getTime() + 1), limit: n, anchor: after });
 }
 
+/** Returns a translatable validation error code, or `null` if valid. */
 export function validateRule(rule: RecurrenceRule): string | null {
   if (!isTimezone(rule.timezone)) return "rule.timezone";
   if (rule.interval !== undefined && (!Number.isInteger(rule.interval) || rule.interval < 1)) {

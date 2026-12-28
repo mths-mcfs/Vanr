@@ -21,6 +21,7 @@ export const PROP_TYPES = [
 ] as const;
 export type PropType = (typeof PROP_TYPES)[number];
 
+/** System-computed property types; direct writes are rejected. */
 export const COMPUTED_TYPES: ReadonlySet<PropType> = new Set([
   "created_time",
   "creator",
@@ -95,6 +96,7 @@ export type PropValue =
   | PropActor[]
   | null;
 
+/** Stored property map `{ [propId]: value }`; an unset property is absent rather than `null`. */
 export type Props = Record<string, PropValue>;
 
 /** Shared EN/PT-BR checkbox words for CSV and frontmatter. */
@@ -168,6 +170,10 @@ function schemaFor(def: PropDef): z.ZodType<PropValue> {
   return VALUE_SCHEMAS[def.type] ?? neverSchema;
 }
 
+/**
+ * Validates a partial property write: `null` clears a value; rejects unknown properties, computed types,
+ * and unknown select/status options. Returns merged props (`old + patch`).
+ */
 export function applyProps(
   defs: readonly PropDef[],
   current: Props,
@@ -401,6 +407,10 @@ export function rawText(value: unknown): string {
   return String(value);
 }
 
+/**
+ * Reconciles stored props after schema changes: drops deleted/computed properties, keeps valid values,
+ * converts compatible values via text, and drops values that fail conversion.
+ */
 export function normalizeProps(defs: readonly PropDef[], props: Props): Props {
   const byId = new Map(defs.map((d) => [d.id, d]));
   const out: Props = {};

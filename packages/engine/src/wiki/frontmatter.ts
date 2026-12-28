@@ -1,3 +1,6 @@
+// Untrusted YAML frontmatter boundary (import/export and external markdown writes).
+// Defends against untrusted YAML: aliases are capped (billion-laughs), prototype keys are stripped,
+// and output is restricted to finite JSON values.
 import { parseDocument, stringify } from "yaml";
 
 export type FrontmatterData = Record<string, unknown>;
@@ -27,6 +30,10 @@ function clean(value: unknown, depth: number): unknown {
   return null;
 }
 
+/**
+ * Splits YAML frontmatter from body. Absent frontmatter returns empty `data` with full body;
+ * invalid or non-map YAML returns empty `data`, sets `error`, and strips the frontmatter block.
+ */
 export function splitFrontmatter(text: string): {
   data: FrontmatterData;
   body: string;
@@ -60,6 +67,7 @@ const asList = (v: unknown): string[] =>
     .map((x) => (typeof x === "string" || typeof x === "number" ? String(x).trim() : ""))
     .filter(Boolean);
 
+/** Extracts case-insensitive wiki meta keys (`title`, `tags`/`tag`, `aliases`/`alias`); remaining keys stay in `rest`. */
 export function vaultMeta(data: FrontmatterData): {
   title: string | null;
   tags: string[];

@@ -1,3 +1,6 @@
+// Search contract: `search(viewer, query)` enforces viewer permissions inside the query/WHERE
+// before applying `LIMIT` or RRF fusion, never by post-filtering results after the cut.
+// `canRead` is the permission oracle that every implementation must match.
 import type { HasFacet, IsFacet } from "./search-query";
 import { matchesText, parseText, snippetFor } from "./search-query";
 
@@ -9,9 +12,11 @@ export interface SourceRef {
 }
 
 export type ChunkScope =
+  /** Readable by workspace members and workspace agents. */
   | { kind: "workspace" }
-  /** `also`: principals granted access outside channel membership (e.g. debate seats). */
+  /** Public channels: workspace people + member agents; private/DM: members only. `also`: extra principals (e.g. debate seats). */
   | { kind: "channel"; channelId: string; also?: readonly string[] }
+  /** Readable only by the listed principals (`user:<id>` or `agent:<id>`). */
   | { kind: "private"; principals: string[] };
 
 export interface ChunkInput {
@@ -74,8 +79,10 @@ export interface SearchHit {
 }
 
 export interface SearchIndex {
+  /** Replaces all chunks of the source; an empty list removes it from search. */
   upsert(source: SourceRef, chunks: readonly ChunkInput[]): Promise<void>;
   remove(source: SourceRef): Promise<void>;
+  /** Enforces viewer ACLs inside the query before `LIMIT`/RRF, never by post-filtering. */
   search(viewer: Viewer, query: string, opts?: SearchOptions): Promise<SearchHit[]>;
 }
 

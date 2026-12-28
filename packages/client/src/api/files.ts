@@ -82,6 +82,7 @@ export const files = {
     s.field("files", s.array(C.TrashedFile)),
   ),
 
+  /** Single-request multipart upload; use resumable uploads (`createFileUpload`/`replaceFileUpload`) for large files. */
   uploadFile: e("POST", "/api/v1/workspaces/:workspaceId/files/files", C.FileDetail).form<UploadFileBody>(),
   uploadFileVersion: e("POST", "/api/v1/workspaces/:workspaceId/files/:fileId/files", C.FileDetail).form<{
     file: { blob: Blob; fileName: string };
@@ -94,6 +95,7 @@ export const files = {
     C.UploadSession,
   ).body<StartUploadBody>(),
   getFileUpload: e("GET", "/api/v1/workspaces/:workspaceId/files/uploads/:uploadId", C.UploadSession),
+  /** Uploads one chunk starting at `offset`; 409 `upload.offset_mismatch` returns the expected offset in `params`. */
   replaceFileUpload: e("PUT", "/api/v1/workspaces/:workspaceId/files/uploads/:uploadId", C.UploadSession)
     .bytes()
     .query<{ offset: number }>(),

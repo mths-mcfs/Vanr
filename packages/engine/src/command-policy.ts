@@ -1,3 +1,13 @@
+// Command approval policy (separate from runner sandbox isolation):
+// - `manual`: asks for every command unless matched by an `allow` rule.
+// - `auto`: runs inside the sandbox, but asks on deletes, opaque/unread constructs, or `ask` rules;
+//   without a sandbox on the runner, falls back to asking like `manual`.
+// Recognized deletes always ask (even with `allow`). `deny` prefix rules refuse without running, including
+// inside wrappers (`sh -c`, `sudo`, `xargs`, `find -exec`).
+// Closed grammar: only literal command names, known wrappers, pipelines/lists/control-flow, redirections,
+// plain assignments, readable `$(...)`, and literal shell `-c` are read; anything else (dynamic command,
+// process substitution, `eval`/`source`/`exec`, dangerous env vars like `BASH_ENV`, scripts/stdin to shells,
+// excessive depth/length) is marked unread (asks in every mode; refused if any `deny` rule exists).
 import type { CommandApprovalMode, CommandRule, CommandRuleAction, CommandRuleKind } from "@vanr/contract";
 
 export type { CommandRule };
@@ -5,19 +15,25 @@ export type { CommandRule };
 export interface ApprovalPolicy {
   mode: CommandApprovalMode;
   rules: readonly CommandRule[];
+  /** Whether the runner's sandbox is active; without it, `auto` always asks. */
   sandboxed: boolean;
 }
 
 export interface CommandFacts {
+  /** Parsed simple commands in execution order with known wrappers unwrapped. */
   commands: string[][];
+  /** Recognized destructive operations (e.g. `rm`, `find -delete`, `git clean`). */
   deletes: string[];
+  /** Constructs whose behavior cannot be statically determined (`$(...)`, `eval`, `python -c`). */
   opaque: string[];
+  /** Constructs that hide which program runs (subset of `opaque`): asks in every mode, denied if any deny rule exists. */
   unread: string[];
 }
 
 export type AskWhy = "delete" | "opaque" | "rule" | "manual" | "unsandboxed";
 
 export type Verdict =
+  /** `unread`: part of the command could not be statically read, so a deny rule refuses fail-closed. */
   | { kind: "deny"; rule: CommandRule; unread?: string[] }
   | { kind: "ask"; why: AskWhy[]; deletes: string[]; opaque: string[] }
   | { kind: "run"; by: "auto" | "rule" };

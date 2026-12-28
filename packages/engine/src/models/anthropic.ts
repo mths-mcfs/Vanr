@@ -98,6 +98,9 @@ function stopOf(reason: string | null): StopReason {
   }
 }
 
+// Provider responses are untrusted external data: validate once into runtime types and fail with
+// `ModelError` on schema mismatches instead of guessing values.
+
 /** A token count: a non-negative integer. A negative one would turn a call into credit. */
 const tokenCount = z.number().int().nonnegative();
 const optionalCount = tokenCount.nullish();
@@ -112,6 +115,7 @@ const ApiText = z.object({
   text: z.string(),
   citations: z.array(z.looseObject({ type: z.string() })).nullish(),
 });
+/** Tool blocks require a non-empty `id` so tool results can be matched back to the call. */
 const ApiToolUse = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -135,6 +139,7 @@ const ApiUsage = z.object({
 });
 
 const isNumber = z.custom<number>((v) => typeof v === "number");
+/** Shape filter for iteration entries; malformed items without a type and numeric counts are dropped. */
 const IterationShape = z.object({ type: z.string(), input_tokens: isNumber, output_tokens: isNumber });
 /** An iteration with that shape whose counts are valid; invalid counts are an invalid response. */
 const ApiIteration = z.object({
@@ -216,6 +221,7 @@ function iterationsOf(raw: unknown): UsageIteration[] {
   return out;
 }
 
+/** Parses provider usage (cache tiers, speed, geo, iterations); falls back to top-level usage if no valid iterations exist. */
 export function usageOf(raw: unknown): Usage {
   const u = parse(ApiUsage, raw, "usage");
   const iterations = iterationsOf(u.iterations);

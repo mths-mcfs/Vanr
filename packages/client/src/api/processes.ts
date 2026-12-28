@@ -44,6 +44,7 @@ export const processes = {
     archived?: "0" | "1";
   }>(),
   createProcess: e("POST", W, ProcessSaved).body<CreateProcessBody>(),
+  /** Drafts a process spec from a description; persists nothing. */
   createProcessDraft: e("POST", `${W}/draft`, ProcessDraft).body<DraftProcessBody>(),
   getProcess: e("GET", P, One),
   updateProcess: e("PATCH", P, ProcessSaved).body<{
@@ -61,6 +62,7 @@ export const processes = {
   pauseProcess: e("POST", `${P}/pause`, One).body<{ reason?: string | null }>(),
   resumeProcess: e("POST", `${P}/resume`, One),
   archiveProcess: e("POST", `${P}/archive`, One),
+  /** Dry run of a draft or version: writes, calls, and sends nothing. */
   simulateProcess: e(
     "POST",
     `${P}/simulate`,

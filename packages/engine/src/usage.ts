@@ -1,3 +1,5 @@
+// Usage ledger and budget cap contract: reserve atomically across scopes before calling a model,
+// then settle (idempotently) at actual cost or release on failure.
 import { ModelError, type Usage, type UsageIteration } from "./models/types";
 
 export type UsageSource =
@@ -53,7 +55,10 @@ export interface UsageLine extends Omit<ModelCall, "usage" | "priceBook"> {
   priceVersion: string | null;
 }
 
-/** `workspace` scope counts all workspace spend except platform embeddings. */
+/**
+ * Cap scope. `month` counts spend in the UTC calendar month of `at`.
+ * The `workspace` scope counts all workspace spend except platform-paid embeddings (`platformEmbedding`).
+ */
 export interface BudgetScope {
   kind:
     | "agent"
@@ -87,7 +92,7 @@ export type ReserveResult =
   | { ok: false; scope: BudgetScope; spentUsd: number; reservedUsd: number; limitUsd: number };
 
 export interface UsageLedger {
-  /** Atomic across scopes; checks live sector cap and pause. */
+  /** Atomically reserves `estimateUsd` in every scope or rejects if any would exceed its cap; checks live sector cap/pause. */
   reserve(req: {
     workspaceId: string;
     scopes: readonly BudgetScope[];
@@ -95,9 +100,13 @@ export interface UsageLedger {
     at: Date;
     sectorId?: string | null;
   }): Promise<ReserveResult>;
+  /** Records actual cost and frees the reservation; idempotent (calling twice writes once). */
   settle(reservation: Reservation, call: ModelCall): Promise<{ costUsd: number }>;
+  /** Frees the reservation without recording cost when the call did not happen. */
   release(reservation: Reservation): Promise<void>;
+  /** Writes without a reservation and without checking limits (only for un-capped calls like environment plans). */
   record(call: ModelCall, scopes: readonly BudgetScope[]): Promise<{ costUsd: number }>;
+  /** Recorded spend in `scope` for the period of `at`, excluding open reservations. */
   spent(scope: BudgetScope, at: Date): Promise<number>;
 }
 

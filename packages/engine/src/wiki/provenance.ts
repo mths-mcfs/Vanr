@@ -19,6 +19,7 @@ export interface RevisionSnapshot {
   body: string;
   author: ProvenanceAuthor;
   createdAt: string;
+  /** Ordered intermediate author steps from a multi-author published collaborative draft. */
   subSteps?: readonly LiveProvenanceStep[];
 }
 
@@ -2540,6 +2541,7 @@ function collectNonBlankRuns(lines: readonly string[], stamps: readonly LineStam
   return runs;
 }
 
+/** Advances line stamps across a diff while preserving original authorship for unchanged moved lines/blocks. */
 function advanceLineStamps(
   prevBody: string,
   prevStamps: readonly LineStamp[],
@@ -2652,6 +2654,10 @@ function cloneAuthor(author: ProvenanceAuthor): ProvenanceAuthor {
     : { type: author.type, id: author.id };
 }
 
+/**
+ * Derives per-line and per-block authorship provenance from committed revisions (including multi-author
+ * collaborative draft `subSteps`) plus optional live session steps.
+ */
 export function deriveWikiProvenance(
   revisions: readonly RevisionSnapshot[],
   liveSteps: readonly LiveProvenanceStep[] = [],

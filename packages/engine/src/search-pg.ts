@@ -1,3 +1,5 @@
+// Postgres search over `search_chunks` (FTS + pg_trgm + optional pgvector).
+// All three legs enforce viewer permissions in SQL WHERE before `LIMIT` and only then fuse via RRF.
 import { createHash } from "node:crypto";
 import { type SQL, sql } from "drizzle-orm";
 import type { Db } from "./db";

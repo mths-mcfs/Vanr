@@ -1,3 +1,8 @@
+// Coalesces inbound message bursts per conversation into one turn. Each arrival bumps the generation
+// and aborts any unfenced running turn so its messages move into the next batch. A turn persists nothing
+// until `fence` accepts its generation; once fenced, newer messages wait for the next batch instead of
+// aborting it. A failed fenced turn retries as the same batch/key before newer messages; a deadline that
+// elapsed during a failed turn grants at most one follow-up run so failures never spin in a loop.
 import { createHash } from "node:crypto";
 
 export interface DebounceClock {
@@ -15,8 +20,10 @@ const systemClock: DebounceClock = {
 export interface DebounceBatch<T> {
   key: string;
   generation: number;
+  /** Order-independent key stable across restarts; callers use it as the durable persistence key. */
   batchIdempotencyKey: string;
   items: readonly T[];
+  /** Aborted when a newer message arrives before the batch is fenced. */
   signal: AbortSignal;
 }
 
@@ -28,9 +35,15 @@ export class StaleGenerationError extends Error {
 }
 
 export interface DebounceOptions<T> {
+  /** Silence after the last message before starting a turn. */
   quietMs: number;
+  /** Maximum wait for the oldest pending message regardless of burst length. */
   maxWaitMs: number;
   run(batch: DebounceBatch<T>): Promise<void>;
+  /**
+   * Called once the lane settles when a still-current turn fails (superseded turn failures are dropped);
+   * its messages stay pending so the handler may call `retry` immediately.
+   */
   onError?(err: unknown, batch: DebounceBatch<T>): void;
   clock?: DebounceClock;
 }
@@ -50,6 +63,7 @@ interface Lane<T> {
   failed: DebounceBatch<T> | null;
 }
 
+/** Order-independent, restart-stable idempotency key for a conversation and set of message ids. */
 export function batchIdempotencyKey(key: string, ids: readonly string[]): string {
   const encoded = JSON.stringify([key, [...ids].sort()]);
   return `desk-batch:${createHash("sha256").update(encoded).digest("hex")}`;
@@ -66,6 +80,7 @@ export class DebounceQueue<T extends { id: string }> {
     this.clock = options.clock ?? systemClock;
   }
 
+  /** Queues a message; returns false if its id is already pending/running or after `close`. */
   push(key: string, item: T): boolean {
     if (this.closed) return false;
     let lane = this.lanes.get(key);
@@ -92,7 +107,10 @@ export class DebounceQueue<T extends { id: string }> {
     return true;
   }
 
-  /** After fencing passes, newer messages wait for the next turn instead of aborting this one. */
+  /**
+   * Accepts the batch for persistence only if it is still the conversation's current generation.
+   * Once fenced, newer messages wait for the next turn instead of aborting this one.
+   */
   fence(batch: DebounceBatch<T>): boolean {
     const lane = this.lanes.get(batch.key);
     const running = lane?.running;
@@ -108,6 +126,7 @@ export class DebounceQueue<T extends { id: string }> {
     return this.generations.get(key) ?? 0;
   }
 
+  /** Re-runs the failed fenced batch as-is, or otherwise the currently queued messages. */
   retry(key: string): void {
     const lane = this.lanes.get(key);
     if (!lane || (!lane.failed && !lane.queued.length)) return;

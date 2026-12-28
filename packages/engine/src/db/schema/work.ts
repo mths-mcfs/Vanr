@@ -680,9 +680,11 @@ export const calendarProposals = pgTable(
       .notNull()
       .default("pending"),
     eventId: text("event_id"),
+    /** 1–3 offered times in agent order; `start`/`end` hold their bounding envelope for range queries; chosen becomes the event. */
     options: jsonb("options").$type<{ start: string; end: string }[]>().notNull().default([]),
     chosen: integer("chosen"),
     decidedBy: text("decided_by"),
+    /** Conversation where the proposal card was posted; controls who sees and picks it. */
     channelId: text("channel_id"),
     messageId: text("message_id"),
     createdAt: createdAt(),
@@ -690,6 +692,7 @@ export const calendarProposals = pgTable(
   (t) => [index("calendar_proposals_workspace_idx").on(t.workspaceId, t.start)],
 );
 
+/** Before/after audit log of calendar changes; agent entries link `actionId` to `reversible_actions` so undo restores `before`. */
 export const calendarEntryChanges = pgTable(
   "calendar_entry_changes",
   {
@@ -732,6 +735,7 @@ export const outsideCalendars = pgTable(
     name: text("name").notNull(),
     /** Address sealed with `seal`: the secret link of a Google or Apple calendar gives the whole calendar. */
     url: text("url").notNull(),
+    /** Host extracted from the secret URL so the UI displays it without revealing the secret path. */
     host: text("host").notNull(),
     fetchedAt: ts("fetched_at"),
     /** Cleared on incomplete read until next full read finishes. */
@@ -756,7 +760,7 @@ export const outsideBusyTimes = pgTable(
   (t) => [index("outside_busy_times_user_idx").on(t.workspaceId, t.userId, t.start)],
 );
 
-/** `syncingUntil` lease; `dirty` reruns sync when notices arrive mid-sync. */
+/** Two-way Google Calendar sync (`seal`-encrypted tokens). `syncToken` tracks incremental reads; `syncingUntil` holds the active lease; `dirty` re-runs sync when notices arrive mid-sync. */
 export const googleCalendarConnections = pgTable(
   "google_calendar_connections",
   {
@@ -774,14 +778,20 @@ export const googleCalendarConnections = pgTable(
     channelTokenHash: text("channel_token_hash"),
     channelExpiresAt: ts("channel_expires_at"),
     syncedAt: ts("synced_at"),
+    /** Last round start (failed or not); sweep prioritizes the longest-waiting connection. */
     attemptedAt: ts("attempted_at"),
+    /** Pagination resume cursor when a read hit the page cap. */
     pageToken: text("page_token"),
+    /** Active full-scan marker; unseen items missing this mark are pruned when the scan completes. */
     fullScanAt: ts("full_scan_at"),
+    /** High-water timestamp already imported from Google; moving the window past it backfills new days. */
     importedUntil: ts("imported_until"),
+    /** Target end of an in-progress window backfill (`backfillToken` resumes if it hit the page cap). */
     backfillTo: ts("backfill_to"),
     backfillToken: text("backfill_token"),
     syncingUntil: ts("syncing_until"),
     dirty: boolean("dirty").notNull().default(false),
+    /** Last sync error (`reconnect` when Google rejected the refresh token). */
     error: text("error"),
     createdAt: createdAt(),
   },
@@ -791,7 +801,7 @@ export const googleCalendarConnections = pgTable(
   ],
 );
 
-/** `hash` reflects last matching content to detect which side changed. */
+/** Maps a Vanr entry (or series occurrence) to a Google event. `origin` tracks creator side; `hash` reflects last matching content to detect which side changed. */
 export const googleCalendarPairs = pgTable(
   "google_calendar_pairs",
   {
@@ -803,7 +813,9 @@ export const googleCalendarPairs = pgTable(
     googleId: text("google_id").notNull(),
     origin: text("origin", { enum: ["here", "google"] }).notNull(),
     hash: text("hash").notNull(),
+    /** Occurrence start; entries that age out behind the sync window remain untouched on Google. */
     start: ts("start").notNull(),
+    /** Full-scan timestamp (`fullScanAt`) that last observed this copy on Google. */
     seenAt: ts("seen_at"),
     /** On an import shared in Vanr: never writes back to its Google original, not even to delete it. */
     frozen: boolean("frozen").notNull().default(false),
@@ -816,6 +828,7 @@ export const googleCalendarPairs = pgTable(
   ],
 );
 
+/** Outbound Google copies queued for deletion on unlink/account swap; retried until Google confirms removal. */
 export const googleCalendarCleanups = pgTable(
   "google_calendar_cleanups",
   {
@@ -829,6 +842,7 @@ export const googleCalendarCleanups = pgTable(
   (t) => [uniqueIndex("google_calendar_cleanups_uq").on(t.workspaceId, t.userId, t.email, t.googleId)],
 );
 
+/** Cached Google Calendar busy intervals for availability search, even for events absent from Vanr. */
 export const googleCalendarBusyTimes = pgTable(
   "google_calendar_busy_times",
   {
@@ -840,6 +854,7 @@ export const googleCalendarBusyTimes = pgTable(
     googleId: text("google_id").notNull(),
     start: ts("start").notNull(),
     end: ts("end").notNull(),
+    /** Full-scan timestamp (`fullScanAt`) that last observed this busy interval. */
     seenAt: ts("seen_at"),
   },
   (t) => [
@@ -855,6 +870,7 @@ export const notifications = pgTable(
     workspaceId: workspace(),
     userId: text("user_id").notNull(),
     kind: text("kind").notNull(),
+    /** Groups notices from the same source (e.g. reactions to one message) into a single row. */
     groupKey: text("group_key").notNull(),
     waiting: boolean("waiting").notNull().default(false),
     readAt: ts("read_at"),

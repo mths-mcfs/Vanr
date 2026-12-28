@@ -85,6 +85,7 @@ export const runners = pgTable(
   ],
 );
 
+/** Single-use session for WebSocket `hello` (2-minute lifetime). */
 export const runnerSessions = pgTable(
   "runner_sessions",
   {
@@ -136,6 +137,7 @@ export const networkRequests = pgTable(
   ],
 );
 
+/** Device-code pairing request (10-minute lifetime); `tokenSealed` stays sealed until runner fetch. */
 export const runnerPairings = pgTable(
   "runner_pairings",
   {
@@ -153,6 +155,7 @@ export const runnerPairings = pgTable(
     workspaceId: text("workspace_id"),
     runnerId: text("runner_id"),
     signedOffBy: text("signed_off_by"),
+    /** Token sealed between confirmation and runner fetch; cleared immediately once fetched. */
     tokenSealed: text("token_sealed"),
     lastPollAt: ts("last_poll_at"),
     intervalSeconds: integer("interval_seconds").notNull().default(3),
@@ -390,6 +393,7 @@ export const browserInterventions = pgTable(
     runId: text("run_id"),
     sectorId: text("sector_id"),
     createdAt: createdAt(),
+    /** When a person took control; restarts the intervention deadline (`expiresAt`). */
     takenAt: ts("taken_at"),
     expiresAt: ts("expires_at").notNull(),
     handledAt: ts("handled_at"),

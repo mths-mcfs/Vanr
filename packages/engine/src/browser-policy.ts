@@ -1,3 +1,7 @@
+// Browser access policy enforced before every load (CDP Fetch) and page action.
+// Allowed sites grant read-only or read-write; unlisted origins follow level (strict blocks, balanced reads,
+// free acts). Sensitive sites (bank, email, health, identity) are person-only even if listed.
+// Private network access is enforced by the runner proxy (`net-address.ts`) on the resolved IP.
 import type { BlockedReason, BrowserLevel, SecretBrowserBinding, SiteAccess, SiteRule } from "@vanr/contract";
 import { z } from "zod";
 import { addressAllowed, addressKind, rangeOpenable } from "./net-address";
@@ -10,6 +14,7 @@ export const DEFAULT_BROWSER_LEVEL: BrowserLevel = "balanced";
 const BROWSER_DRIVERS = ["agent", "person"] as const;
 export type BrowserDriver = (typeof BROWSER_DRIVERS)[number];
 
+/** `example.com` matches only itself; `*.example.com` matches itself and its subdomains. */
 export const SITE_PATTERN = /^(\*\.)?([a-z0-9-]+\.)+[a-z]{2,}$|^localhost$/;
 export const SITES_MAX = 200;
 export const PRIVATE_RANGES_MAX = 50;
@@ -152,7 +157,11 @@ function ruleFor(host: string, sites: readonly SiteRule[]): SiteRule | null {
   return best;
 }
 
-/** Blocked reasons; the runner proxy also checks resolved names for `private_network`. */
+/**
+ * Page block reasons: `scheme` allows only http/https (`about:blank` and Chrome error pages are read-only);
+ * `not_allowed` unlisted under `strict`; `sensitive` bank/email/health/identity under agent driver;
+ * `private_network` private IP outside allowed ranges (runner proxy also checks resolved hostnames).
+ */
 export type SiteVerdict =
   | { kind: "read" | "write" }
   | { kind: "blocked"; reason: BlockedReason; category?: SensitiveCategory };
@@ -254,7 +263,11 @@ const byLabel = (label: string): Consequence | null =>
 const byForm = (f: NonNullable<ElementFacts["form"]>): Consequence | null =>
   f.method === "dialog" || (f.method === "get" && f.search) ? null : "submit";
 
-/** Consequential actions escalated to K3 (uploads, non-search forms, Enter/space on non-controls). */
+/**
+ * Classifies irreversible actions for K3 human-approval escalation: uploads always escalate; any non-GET-search
+ * form submission escalates regardless of method; Enter in a field submits its form (outside a form or in a
+ * textarea/non-control element, page JS decides so it escalates); Enter/Space on non-controls escalates.
+ */
 export function consequenceOf(
   el: ElementFacts | null,
   action: AimedAction,

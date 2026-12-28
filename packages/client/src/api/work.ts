@@ -38,6 +38,7 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/routines/:routineId/draft",
     C.Routine,
   ).body<T.RoutineDraftBody>(),
+  /** Discards or publishes the opened draft (`revision`); fails with 409 if superseded. */
   discardRoutineDraft: e(
     "DELETE",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/draft",
@@ -58,16 +59,19 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/routines/:routineId/versions/:n",
     C.RoutineVersion,
   ),
+  /** Restores version `n` over the caller's `version`; fails with 409 if the current version moved. */
   restoreRoutineVersion: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/versions/:n/restore",
     C.Routine,
   ).query<{ version: number }>(),
+  /** Dry-runs draft or published version (writes become "would do"); `key` is idempotent. */
   testRoutine: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/test",
     C.RoutineStarted,
   ).body<T.RoutineTestBody>(),
+  /** Replays that run's payload against the published version; `key` is idempotent. */
   replayRoutineRun: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/runs/:runId/replay",
@@ -84,6 +88,7 @@ export const work = {
   ).body<{
     name?: string;
   }>(),
+  /** Client-chosen `key` deduplicates retries so double-clicks run once. */
   runRoutine: e("POST", "/api/v1/workspaces/:workspaceId/routines/:routineId/run", C.Routine).body<{
     key?: string;
   }>(),
@@ -140,6 +145,7 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/calendar/events/:eventId",
     NOTHING,
   ).query<SeriesScope>(),
+  /** Confirms one proposed time (`option`, default first) and turns it into a calendar event. */
   confirmCalendarProposal: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/calendar/proposals/:proposalId/confirm",
@@ -341,6 +347,7 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/notifications/:notificationId/save",
     C.AppNotification,
   ).body<{ saved: boolean }>(),
+  /** Keeps the notification and resurfaces it at `at` (`null` clears the reminder). */
   remindNotification: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/notifications/:notificationId/remind",

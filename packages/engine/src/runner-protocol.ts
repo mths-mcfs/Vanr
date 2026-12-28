@@ -55,6 +55,7 @@ export const RUNNER_TOOLS = [
 export type RunnerTool = (typeof RUNNER_TOOLS)[number];
 
 const runnerAccess = z.object({
+  /** Granted folders; empty `agents` grants access to every agent on the runner. */
   folders: z
     .array(
       z.object({ path: z.string().min(1).max(1024), agents: z.array(z.string().min(1).max(64)).max(100) }),
@@ -298,6 +299,7 @@ export const runnerFrame = z.discriminatedUnion("type", [
   z.object({ type: z.literal("runner.state"), paused: z.boolean() }),
   z.object({ type: z.literal("cli.changed"), cli: cliStates }),
   z.object({ type: z.literal("harness.event"), id: z.string().max(64), event: harnessEvent }),
+  /** Harness invoked an agent tool; executed server-side with full permission/approval checks and answered via `harness.tool_result`. */
   z.object({
     type: z.literal("harness.tool"),
     id: z.string().max(64),
@@ -342,7 +344,10 @@ const SCOPE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 export const MAX_SECTOR_SECRETS = 200;
 export const MAX_SECTOR_FOLDERS = 200;
 
-/** Server-authorized sector scope; runner intersects `folders` with local grants. */
+/**
+ * Server-authorized sector scope (never taken from op args). Every secret outside `secretAllowlist`
+ * stays closed (empty/missing opens none); server `folders` narrow runner grants and never widen them.
+ */
 export const sectorScope = z.object({
   workspaceId: z.string().regex(SCOPE_ID),
   sectorId: z.string().regex(SCOPE_ID),
@@ -438,6 +443,7 @@ export const opArgs = {
     command: z.string().min(1).max(20_000),
     cwd: z.string().max(1024).optional(),
     timeoutSeconds: z.number().int().min(1).max(3600).optional(),
+    /** Sandbox network policy; defaults to `off` when omitted. */
     network: networkPolicy.optional(),
     pty: z
       .object({ cols: z.number().int().min(20).max(400), rows: z.number().int().min(5).max(200) })
@@ -453,6 +459,7 @@ export const opArgs = {
     timeoutSeconds: z.number().int().min(1).max(60).default(30),
     /** Fail-closed to manual approval mode if omitted. */
     policy: approvalPolicyFrame.optional(),
+    /** Sandbox network policy; defaults to `off` when omitted. */
     network: networkPolicy.optional(),
     maxCalls: z.number().int().min(1).max(200).optional(),
   }),
@@ -489,6 +496,7 @@ export const opArgs = {
       .optional(),
     system: z.string().max(HARNESS_SYSTEM_MAX),
     prompt: z.string().min(1).max(HARNESS_PROMPT_MAX),
+    /** Tools executed on the server with the same permissions and approvals as API tools. */
     tools: z
       .array(
         z.object({
@@ -514,6 +522,7 @@ export const opArgs = {
     name: z.string().min(1).max(100),
     target: z.union([z.literal("env"), z.string().regex(/^file:.{1,300}$/)]),
     box: z.object({ v: z.literal(1), epk: z.string(), iv: z.string(), ct: z.string() }),
+    /** Site/field binding for browser typing; `null` means never typed in the browser. */
     browser: secretBrowserBinding.nullable().default(null),
   }),
   "secret.list": z.object({}),
@@ -637,9 +646,11 @@ export interface CodeModeUndoBoundary {
 }
 
 export interface CodeModeMutationSummary {
+  /** Workspace paths modified/created via `write`/`edit` that remain active (not rolled back by `undo()`). */
   filesChanged: string[];
   revertedCount: number;
   undoCalls: number;
+  /** Rollback boundary metadata for side effects outside file journaling (e.g. `bash`). */
   rollbackBoundary: CodeModeUndoBoundary;
 }
 
@@ -647,13 +658,18 @@ export interface CodeModeResult {
   kind: "ok" | "error" | "timeout" | "oom" | "killed";
   result: string | null;
   error: string | null;
+  /** Console output captured from the script (masked before truncation). */
   output: string;
+  /** Structured console log entries (masked before truncation). */
   logs: CodeModeLogEntry[];
+  /** Host tool calls attempted (including refused calls). */
   calls: number;
   /** Whether any op read workspace files or command output (raises Risk Flag A on the server). */
   readExternal: boolean;
   mutated: boolean;
+  /** Whether any `bash` call executed across this run. */
   bashRan: boolean;
+  /** Hosts blocked by the sandbox proxy across all `bash` calls in this run. */
   blocked: string[];
   mutations: CodeModeMutationSummary;
   truncated: boolean;
@@ -720,6 +736,7 @@ export interface HarnessTurnResult {
 export interface BlockedLoad {
   url: string;
   reason: BlockedReason;
+  /** Sensitive-site category or proxy-blocked address kind. */
   detail?: string;
   /** Blocked between the previous answer and this action (a timer or a background request of the page), not by it. */
   before?: boolean;
@@ -732,6 +749,7 @@ export interface BrowserActResult {
   text?: string;
   tabs?: { url: string; title: string; active: boolean }[];
   screenshot?: string;
+  /** Loads blocked since the last answer; pre-action blocks carry `before: true`. */
   blocked?: BlockedLoad[];
   dialogs?: { type: string; message: string }[];
   /** JPEG thumbnail (base64) of the page after the action, for the per-step log; none on a sensitive site. */
@@ -739,9 +757,13 @@ export interface BrowserActResult {
 }
 
 export interface BrowserInspectResult {
+  /** Current page URL (origin-only on sensitive sites). */
   url: string;
+  /** Whether the origin rule allows this action on the page. */
   allowed: boolean;
+  /** `null` when nothing matches the selector/focus or the agent may not read the page. */
   element: ElementFacts | null;
+  /** Page + element fingerprint echoed back in `browser.act.expect`. */
   fingerprint: string;
 }
 

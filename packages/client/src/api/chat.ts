@@ -99,10 +99,13 @@ export const chat = {
     "/api/v1/workspaces/:workspaceId/channels/:channelId/messages",
     C.Message,
   ).body<PostMessageBody>(),
+  /** Edits message text only; does not re-invoke the agent. */
   editMessage: e("PATCH", "/api/v1/workspaces/:workspaceId/messages/:messageId", C.Message).body<{
     body: string;
   }>(),
+  /** Soft-deletes the message (keeps the deleted tombstone); author or admin only. */
   deleteMessage: e("DELETE", "/api/v1/workspaces/:workspaceId/messages/:messageId", NOTHING),
+  /** Promotes a queued message into the active run at its next tool boundary. */
   steerMessage: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/messages/:messageId/steer",
@@ -177,7 +180,9 @@ export const chat = {
     omittedMessageIds?: string[];
   }>(),
   deleteThread: e("DELETE", "/api/v1/workspaces/:workspaceId/threads/:threadId", NOTHING),
+  /** `action` is a `ThreadAction`. */
   runActionOnThread: e("POST", "/api/v1/workspaces/:workspaceId/threads/:threadId/:action", C.ThreadInfo),
+  /** Muted agents stop replying in the thread unless explicitly @mentioned. */
   muteThreadAgent: e(
     "PUT",
     "/api/v1/workspaces/:workspaceId/threads/:threadId/muted-agents/:agentId",
@@ -214,6 +219,7 @@ export const chat = {
     "/api/v1/workspaces/:workspaceId/channels/:channelId/drafts",
     s.field("drafts", s.array(C.ReplyDraft)),
   ),
+  /** Posts the draft as the agent's message (with optional edited `body`). */
   postDraft: e("POST", "/api/v1/workspaces/:workspaceId/drafts/:draftId/post", C.Message).body<{
     body?: string;
   }>(),

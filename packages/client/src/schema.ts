@@ -1,4 +1,8 @@
+// Runtime boundary validators for client responses: every object schema constructs a fresh object
+// containing only declared fields so undeclared server fields never leak. `Schema<T>` invariance pins
+// generated schemas to `@vanr/contract` types.
 export interface Issue {
+  /** JSON-path expression pointing to the failing field (e.g. `$.items[0].id`). */
   path: string;
   expected: string;
 }
@@ -12,10 +16,12 @@ export interface Schema<T> {
   readonly __type?: (value: T) => T;
 }
 
+/** Marker interface for optional object properties (`T | undefined`). */
 export interface OptionalSchema<T> extends Schema<T | undefined> {
   readonly optional: true;
 }
 
+/** Erased schema interface accepted by combinators (`tuple`, `union`, `object`). */
 export interface AnySchema {
   readonly expected: string;
   check(value: unknown, path: string): Result<unknown>;
@@ -37,6 +43,7 @@ export const string = primitive("string", (v): v is string => typeof v === "stri
 export const number = primitive("number", (v): v is number => typeof v === "number" && Number.isFinite(v));
 export const boolean = primitive("boolean", (v): v is boolean => typeof v === "boolean");
 export const nullValue = primitive("null", (v): v is null => v === null);
+/** Raw bytes decoded from a binary frame (never JSON). */
 export const bytes = primitive("bytes", (v): v is Uint8Array => v instanceof Uint8Array);
 export const unknown: Schema<unknown> = { expected: "any value", check: (v) => ok(v) };
 
@@ -189,6 +196,7 @@ export type InferShape<S extends Shape> = Flatten<
 >;
 
 export function object<S extends Shape>(shape: S): Schema<InferShape<S>>;
+/** With `rest`, undeclared keys are preserved and validated against `rest` (index signature). */
 export function object<S extends Shape, R>(
   shape: S,
   rest: Schema<R>,
@@ -221,6 +229,7 @@ export function object(shape: Shape, rest?: AnySchema): Schema<Record<string, un
 
 const depth = (path: string) => (path.match(/[.[]/g) ?? []).length;
 
+/** First matching member wins; discriminated unions check their tag first. */
 export function union<const S extends readonly AnySchema[]>(...members: S): Schema<Infer<S[number]>> {
   const expected = () => members.map((m) => m.expected).join(" | ");
   return {
@@ -273,6 +282,7 @@ export function lazy<T>(get: () => Schema<T>): Schema<T> {
   };
 }
 
+/** Validates with `inner` and transforms the result (e.g. unwrapping `{ channels }` to an array). */
 export function map<A, B>(inner: Schema<A>, to: (a: A) => B): Schema<B> {
   return {
     get expected() {
@@ -285,6 +295,7 @@ export function map<A, B>(inner: Schema<A>, to: (a: A) => B): Schema<B> {
   };
 }
 
+/** Validates `{ [key]: T }` and unwraps `T`. */
 export function field<K extends string, T>(key: K, inner: Schema<T>): Schema<T> {
   return map(object({ [key]: inner } as Record<K, Schema<T>>), (o) => (o as Record<K, T>)[key]);
 }
@@ -296,6 +307,7 @@ export class ValidationError extends Error {
   }
 }
 
+/** Validates `value` against `schema` or throws `ValidationError`. */
 export function parse<T>(schema: Schema<T>, value: unknown): T {
   const r = schema.check(value, "$");
   if (!r.ok) throw new ValidationError(r.issue);

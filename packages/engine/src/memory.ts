@@ -1,3 +1,8 @@
+// Agent virtual memory tree under `/memories` (pure; Postgres persistence lives in the server):
+// - `/memories/agent/...`: agent read/write
+// - `/memories/you/...`: run requester read/write (visible only to that person)
+// - `/memories/workspace/...`: read-only for agents (changes via proposal or admin)
+// Sector and process precedents are stored memories too, but never exposed as model folders.
 import type { MemoryScope } from "@vanr/contract";
 import type { RiskTracker, RunRisk } from "./effects";
 
@@ -16,7 +21,11 @@ const SEGMENT_MAX = 100;
 const DEPTH_MAX = 8;
 const SEGMENT = /^[\p{L}\p{N}][\p{L}\p{N} ._()@-]*$/u;
 
-export type MemoryPath = { kind: "root" } | { kind: "store"; scope: VirtualMemoryScope; path: string };
+export type MemoryPath =
+  /** `/memories` root (`view` only). */
+  | { kind: "root" }
+  /** A store folder or entry inside it (empty `path` means the store root). */
+  | { kind: "store"; scope: VirtualMemoryScope; path: string };
 
 export class MemoryPathError extends Error {}
 
@@ -47,6 +56,7 @@ export function parseMemoryPath(raw: string): MemoryPath {
 
 export const isVirtualMemoryScope = (scope: MemoryScope): scope is VirtualMemoryScope => scope in STORE_DIRS;
 
+/** Returns the model-visible path under `/memories`; throws for non-virtual scopes (`sector`, `process`). */
 export function virtualPath(scope: MemoryScope, path: string): string {
   if (!isVirtualMemoryScope(scope))
     throw new MemoryPathError(`The ${scope} store has no path in ${MEMORY_ROOT}`);

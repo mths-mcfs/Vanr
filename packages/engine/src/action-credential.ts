@@ -1,14 +1,23 @@
+// Action credential policy: external actions use the agent's own or workspace credential (sector-granted
+// workspace accounts take priority in sector work; other agents' accounts never enter). The requester's
+// credential is never used except for the runner's environment plan; requester stays audit-only.
+// Two-level permissions: workspace grants read/write; channel rules can only restrict (never widen).
 import type { ChannelAccessLevel, ChannelAccessRule } from "@vanr/contract";
 
+/** Whose credential the action uses. */
 type CredentialOwner = "agent" | "workspace" | "requester";
 
+/** Concrete credential recorded in the audit trail. */
 export interface CredentialRef {
   kind: "connection" | "mailbox" | "database" | "environment_plan";
+  /** Id of the connection, mail account, database, or environment. */
   id: string;
   owner: CredentialOwner;
+  /** Display name (e.g. "Acme's Linear"). */
   label: string;
 }
 
+/** Actor, audit requester, and selected credential for gate decisions and approval cards. */
 interface ActionCredential {
   actorAgentId: string;
   /** Person who started the run; null for a routine. Audit only: it never picks the credential. */
@@ -16,16 +25,18 @@ interface ActionCredential {
   credential: CredentialRef | null;
 }
 
+/** Channel restriction: `off` denies, `read` caps at read-only, `approval` requires approval on writes. */
 type ChannelLevel = ChannelAccessLevel;
 type WorkspaceLevel = "read" | "write";
 
+/** Channel rule targeting one connection or `*` for all of the agent's connections. */
 export type ChannelRule = ChannelAccessRule;
 
 export const ALL_CONNECTIONS = "*";
 
 const RANK: Record<ChannelLevel, number> = { off: 0, read: 1, approval: 2 };
 
-/** Applies the strictest rule across `*` and any connection of the same service. */
+/** Applies the strictest channel rule across `*` and any connection of the same service; channel never widens workspace level. */
 export function effectiveLevel(
   workspace: WorkspaceLevel | null,
   rules: readonly ChannelRule[],
