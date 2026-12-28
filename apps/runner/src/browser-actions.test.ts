@@ -30,7 +30,6 @@ import {
 let secrets: SecretValue[] = [];
 useGuardBrowser(() => secrets);
 
-/** Opens a page and waits for its marker, retrying once if Chrome landed on an error page. */
 async function openLoaded(a: AgentRef, url: string, marker: string): Promise<BrowserActResult> {
   const want = new URL(url);
   let last: BrowserActResult | undefined;
@@ -62,7 +61,6 @@ test.skipIf(!chrome)(
     const navigate = Promise.withResolvers<void>();
     const navigateStarted = Promise.withResolvers<void>();
     try {
-      // The slow image holds the agent's action; in the middle of it, the page goes to the bank.
       sites.page("site.test", "/slow-bank", () =>
         html(`<img src="/hang"><script>fetch('/navigate-when-told').then(() => {
           location = ${JSON.stringify(bank)} })</script>`),
@@ -81,8 +79,6 @@ test.skipIf(!chrome)(
       await open(a, sites.http("site.test", "/start"));
       const running = open(a, sites.http("site.test", "/slow-bank"));
       await Promise.all([hangStarted.promise, navigateStarted.promise]);
-      // The page is parsed and waiting to navigate while the slow image keeps the action open. The person takes
-      // over: the server sends the policy with them driving while the action still runs.
       await browser.handle("browser.policy", a, { policy: policy({ driver: "person" }) }, send);
       const blocked = blockNoted(a.id, (b) => b.url.startsWith("https://www.itau.com.br"));
       navigate.resolve();
@@ -96,7 +92,6 @@ test.skipIf(!chrome)(
         detail: "bank",
       });
       expect(sites.hits).not.toContain("www.itau.com.br/saldo");
-      // With them in control, the agent neither acts nor closes the browser (the server waits for them to hand it back).
       expect(await failure(act(a, { action: "read" }))).toContain("person_driving");
       expect(await failure(browser.handle("browser.close", a, { driver: "agent" }, send))).toContain(
         "person_driving",
@@ -108,7 +103,6 @@ test.skipIf(!chrome)(
       await until(() => sites.hits.includes("www.itau.com.br/saldo") && committed());
       expect(committed()).toBe(true);
       expect(sites.hits).toContain("www.itau.com.br/saldo");
-      // Handed back. An input that arrives late no longer counts.
       await browser.handle("browser.policy", a, { policy: policy() }, send);
       sites.page("www.itau.com.br", "/pix", () => html("pix"));
       const late = await browser.handle(
@@ -119,7 +113,6 @@ test.skipIf(!chrome)(
       );
       expect(late).toEqual({ applied: 0 });
       expect(sites.hits).not.toContain("www.itau.com.br/pix");
-      // The agent sees the bank tab only by its origin, without the path or the query.
       const tabs = await act(a, { action: "tabs" });
       expect(tabs.url).toBe(`https://www.itau.com.br:${sites.tlsPort}/`);
       expect(tabs.tabs?.map((t) => t.url)).toEqual([`https://www.itau.com.br:${sites.tlsPort}/`]);
@@ -139,7 +132,6 @@ test.skipIf(!chrome)(
     const value = "s3cr3t-Value-1234";
     secrets = [{ name: "LOGIN", target: "env", browser: binding(["site.test"]), value }];
     try {
-      // Domain B: rejects without touching the field.
       sites.page("other.test", "/login", () => html(`<input id="u">`));
       await open(a, sites.https("other.test", "/login"));
       expect(await failure(act(a, { action: "type_secret", selector: "#u", name: "LOGIN" }))).toContain(
@@ -147,8 +139,6 @@ test.skipIf(!chrome)(
       );
       const b = await act(a, { action: "read" });
       expect(b.text).not.toContain("s3cr3t");
-      // Domain A with an iframe of B that steals the focus as soon as the field is focused. Before, the
-      // `Input.insertText` went wherever the focus was: B's iframe got the secret.
       sites.page("frame.test", "/steal", () =>
         html(`<input id="trap" autofocus oninput="window.__leaked = true">
           <script>fetch('/loaded')</script>`),
@@ -176,7 +166,6 @@ test.skipIf(!chrome)(
         frame[0],
       );
       expect(JSON.parse(state.result.value)).toEqual([false, ""]);
-      // A wrong field (a password bound to a password field) and an http page are rejected too.
       secrets = [{ name: "LOGIN", target: "env", browser: binding(["site.test"], "password"), value }];
       expect(await failure(act(a, { action: "type_secret", selector: "#u", name: "LOGIN" }))).toContain(
         "only goes into a password field",
@@ -186,7 +175,6 @@ test.skipIf(!chrome)(
       expect(await failure(act(a, { action: "type_secret", selector: "#u", name: "LOGIN" }))).toContain(
         "only typed on https",
       );
-      // A secret without a site binding does not go to the browser.
       secrets = [{ name: "LOGIN", target: "env", browser: null, value }];
       expect(await failure(act(a, { action: "type_secret", selector: "#u", name: "LOGIN" }))).toContain(
         "not bound to any site",
@@ -207,9 +195,6 @@ test.skipIf(!chrome)(
         `<body style="margin:0;background:#fff"><input id="u" style="caret-color:transparent;font:28px monospace;width:600px;margin:40px;outline:none"></body>`,
       ),
     );
-    // The live view's last frame once it stops changing, and is none of `unlike` (frames of an earlier
-    // state): a frame only comes when Chrome paints, and under load it comes late, so the wait is for a
-    // condition, not a time.
     const settledFrame = async (unlike: string[]) => {
       let frame = "";
       for (let i = 0, same = 0; i < 1000 && same < 10; i++) {
@@ -225,12 +210,10 @@ test.skipIf(!chrome)(
     const shots = async (how: "secret" | "fill", value: string, unlike: string[] = []) => {
       secrets = [{ name: "CODE", target: "env", browser: binding(["site.test"]), value }];
       await open(a, sites.https("site.test", "/mask"));
-      // The empty field, before anything is typed: the frame after typing must be a later one.
       blank ||= await settledFrame([]);
       if (how === "secret") await act(a, { action: "type_secret", selector: "#u", name: "CODE" });
       else await act(a, { action: "fill", selector: "#u", text: value });
       await act(a, { action: "scroll", dy: 0 });
-      // The page has settled when two screenshots in a row are the same.
       let shot = "";
       for (let i = 0, prev = ""; i < 100; i++, prev = shot) {
         shot = (await act(a, { action: "screenshot" })).screenshot as string;
@@ -245,11 +228,8 @@ test.skipIf(!chrome)(
       await browser.handle("live_view.start", a, { fps: 15, policy: policy() }, send);
       const s1 = await shots("secret", "AAAA1111");
       const s2 = await shots("secret", "WWWW9999");
-      // Same screen with different values: the value is not in the image.
       expect(s1.shot).toBe(s2.shot);
       expect(s1.frame).toBe(s2.frame);
-      // Control: the same text typed as plain text shows up, and the images change. The second waits for a
-      // frame painted after its own typing: the first one's frame may still be the last one for a moment.
       const f1 = await shots("fill", "AAAA1111");
       const f2 = await shots("fill", "WWWW9999", [f1.frame]);
       expect(f1.shot).not.toBe(f2.shot);
@@ -266,7 +246,6 @@ test.skipIf(!chrome)(
   "a secret value does not come back to the model: field, echo on the page, long, with spaces, cut and in the URL",
   async () => {
     const a = agent();
-    // The page copies what is typed to another field, to the text and to the title; the form is GET.
     sites.page("site.test", "/form", (_req, url) =>
       html(`<form><input id="u" name="q"><input id="echo" readonly><button>ir</button></form><p id="out"></p>
         <p>form ready</p>${url.search ? "<p>sent ready</p>" : ""}
@@ -308,8 +287,6 @@ test.skipIf(!chrome)(
         expect(sent.url).toContain("?q=");
         expect([name, leaks(sent, value)]).toEqual([name, []]);
       }
-      // The read cuts the label (80) and the text (15000) in the middle of the key; the page puts the raw value in the
-      // URL through JavaScript (Chrome only encodes the space).
       const key = `sk_live_${"Q7xZ9mPa2Lk8Rt5Vb3Nc6Wd1Ye4Hf0Gj".repeat(2)}`;
       const raw = "p@ss word!42";
       secrets = [
@@ -326,7 +303,6 @@ test.skipIf(!chrome)(
       expect(leaks(keys, key)).toEqual([]);
       expect(keys.text).toContain("Copiar a chave de produção [secret:KEY]…");
       expect(keys.url).toEndWith("?q=[secret:PW]");
-      // Short values are masked in page text as well as fields and URLs.
       secrets = [{ name: "CVV", target: "env", browser: binding(["site.test"]), value: "123" }];
       sites.page("site.test", "/cvv", (_req, url) =>
         html(
@@ -428,7 +404,6 @@ test.skipIf(!chrome)(
       posted++;
       return html("pedido feito");
     });
-    // With no browser open, Chrome does not even start.
     expect(await failure(inspect(a, { action: "click", selector: "#buy" }))).toStartWith("not_found:");
     await open(a, sites.http("site.test", "/loja"));
     const r = await inspect(a, { action: "click", selector: "#buy" });
@@ -440,12 +415,10 @@ test.skipIf(!chrome)(
       submits: true,
       form: { method: "post", action: sites.http("site.test", "/pedido") },
     });
-    // The focus on a field: only the name, never the value.
     await act(a, { action: "fill", selector: "#q", text: "CUPOM-SECRETO" });
     const field = await inspect(a, { action: "press" });
     expect(field.element).toMatchObject({ tag: "input", editable: true, label: "Cupom" });
     expect(JSON.stringify(field)).not.toContain("CUPOM-SECRETO");
-    // The page swaps the button after the check: the click with the old fingerprint does not happen.
     await act(a, { action: "click", selector: "#swap" });
     expect(await failure(act(a, { action: "click", selector: "#buy", expect: r.fingerprint }))).toStartWith(
       "page_changed:",
@@ -454,7 +427,6 @@ test.skipIf(!chrome)(
       "page_changed:",
     );
     expect(posted).toBe(0);
-    // With the current fingerprint, it clicks.
     const now = await inspect(a, { action: "click", selector: "#buy" });
     expect(now.element?.label).toBe("Doar tudo");
     await act(a, { action: "click", selector: "#buy", expect: now.fingerprint });
@@ -484,10 +456,8 @@ test.skipIf(!chrome)(
       return html("comprado");
     });
     await open(a, sites.http("site.test", "/truque"));
-    // Checking a purchase button would click it without the click check.
     expect(await failure(act(a, { action: "check", selector: "#buy" }))).toStartWith("bad_request:");
     await act(a, { action: "check", selector: "#ok" });
-    // "Ver mais" asks for nothing; when the mouse arrives, the page puts the purchase button in its place.
     const r = await inspect(a, { action: "click", selector: "#ver" });
     expect(r.element?.label).toBe("Ver mais");
     expect(await failure(act(a, { action: "click", selector: "#ver", expect: r.fingerprint }))).toStartWith(
@@ -534,17 +504,14 @@ test.skipIf(!chrome)(
       const r = await inspect(a, { action, selector });
       return consequenceOf(r.element, action, key);
     };
-    // The click on the host lands on the inner button, open or closed.
     expect(await kind("click", "#buy")).toBe("purchase");
     expect(await kind("click", "#closed")).toBe("delete");
-    // Enter in the field inside the component: the focus goes down through the shadow root.
     await act(a, { action: "fill", selector: "#box", text: "oi" });
     expect((await inspect(a, { action: "press" })).element).toMatchObject({
       tag: "input",
       form: { method: "post" },
     });
     expect(await kind("press", undefined, "Enter")).toBe("submit");
-    // A form without a method that the JavaScript sends by POST, and Enter in the search whose default button is POST.
     expect(await kind("click", "#say")).toBe("submit");
     await act(a, { action: "fill", selector: "#q", text: "x" });
     expect((await inspect(a, { action: "press" })).element?.form).toMatchObject({
@@ -577,15 +544,12 @@ test.skipIf(!chrome)(
         <div style="height:2400px">fim</div>`),
     );
     await open(a, sites.http("site.test", "/longa"));
-    // The button is below the fold and has a glow with pointer-events: none on top: the click hits it.
     const r = await inspect(a, { action: "click", selector: "#buy" });
     expect(r.element).toMatchObject({ tag: "button", label: "Comprar", form: { method: "post" } });
     expect(consequenceOf(r.element, "click")).toBe("purchase");
-    // The check's fingerprint matches at action time (scrolling does not change what is hit).
     await act(a, { action: "scroll", dy: -5000 });
     await act(a, { action: "click", selector: "#buy", expect: r.fingerprint });
     expect(posts).toEqual(["/comprar POST"]);
-    // Enter in a checkbox of a POST form submits the form.
     await open(a, sites.http("site.test", "/longa"));
     await act(a, { action: "check", selector: "#keep" });
     const keep = await inspect(a, { action: "press" });
@@ -617,7 +581,6 @@ test.skipIf(!chrome)(
         send,
         c.signal,
       );
-      // The page is being answered (a signal from the site, not a time): the request is canceled now.
       await reached.promise;
       c.abort();
       const result = await going.then(
@@ -651,7 +614,6 @@ test.skipIf(!chrome)(
     const c = new AbortController();
     const original = s.cdp.send.bind(s.cdp);
     const after: string[] = [];
-    // The commands the action tries after the cancel, sent or rejected: a signal that its next step came.
     const tried: Promise<unknown>[] = [];
     let release: () => void = () => {};
     const gate = new Promise<void>((r) => {
@@ -662,7 +624,6 @@ test.skipIf(!chrome)(
       reached = r;
     });
     let paused = false;
-    // The first step of `fill` (focus and clear the field) is held until the request is canceled.
     s.cdp.send = async (...x: unknown[]) => {
       const [method, params] = x as [string, { functionDeclaration?: string }];
       const late = c.signal.aborted;
@@ -698,7 +659,6 @@ test.skipIf(!chrome)(
       c.abort();
       expect(await acting).toBe("canceled");
       release();
-      // The canceled action's next step comes (rejected or not), and settles.
       while (!tried.length) await Bun.sleep(5);
       await Promise.all(tried);
       await Promise.allSettled([...s.unwinding]);
@@ -728,7 +688,6 @@ test.skipIf(!chrome)(
       posts.push(await req.text());
       return html("<title>feito</title><button>Outro</button>");
     });
-    // As in a design system: the label is slotted text, and one component sits inside another.
     sites.page("site.test", "/shadow", () =>
       html(`<title>Loja</title><my-form>Comprar agora</my-form><my-closed></my-closed><my-go>Confirmar <span style="display: contents">compra<i hidden>não</i></span></my-go>
         <my-go>Edit<span style="display: contents; visibility: hidden"> Archived <b style="visibility: visible">now</b></span><i hidden>never<my-go>ever</my-go></i></my-go>
@@ -772,25 +731,20 @@ test.skipIf(!chrome)(
     const r = await inspect(a, { action: "click", selector: buy });
     expect(r.element).toMatchObject({ tag: "button", label: "Comprar agora", submits: true });
     expect(consequenceOf(r.element, "click")).toBe("purchase");
-    // A component by its selector: the click lands on the button inside it, through the slotted text.
     expect((await inspect(a, { action: "click", selector: "my-go" })).element).toMatchObject({
       tag: "button",
       label: "Confirmar compra",
     });
-    // Hidden text does not make the label; what is shown again inside it does.
     expect(page.text).toContain('button "Edit now"');
     const edit = await inspect(a, { action: "click", selector: "my-go + my-go" });
     expect(edit.element?.label).toBe("Edit now");
-    // content-visibility hides what is in a block, and nothing in an inline box.
     expect((await inspect(a, { action: "click", selector: "my-skip" })).element?.label).toBe("Save now");
-    // An icon whose only text is hidden goes by its title, in the list and in the check.
     expect(page.text?.match(/button "Edit"/g)).toHaveLength(2);
     for (const selector of ["#boxless", "#skipped"])
       expect((await inspect(a, { action: "click", selector })).element?.label).toBe("Edit");
     expect(posts).toEqual([]);
     await act(a, { action: "click", selector: buy, expect: r.fingerprint });
     expect(posts).toEqual(["nota=rapido&chave=k3y-Shadow-77"]);
-    // The numbers were of the document that went away.
     expect(await failure(act(a, { action: "click", selector: buy }))).toStartWith("not_found:");
     expect((await inspect(a, { action: "click", selector: buy })).element).toBeNull();
   },
@@ -851,14 +805,12 @@ test.skipIf(!chrome)(
       ["#within", "within"],
       [number("inner"), `${cap}.lastChild`],
     ] as const;
-    // The field cannot take the focus, which stays on the editor around it.
     for (const [selector, field] of fields) {
       await t.run(`${field}.inert = true; draft.focus()`);
       expect(await failure(act(a, { action: "fill", selector, text: "new" }))).toStartWith("page_changed:");
       expect(await all()).toBe("draft,shadow,light,plain,within,inner");
       await t.run(`${field}.inert = false`);
     }
-    // Nor does a part of the editor take the text to a field inside it that has the focus.
     await t.run("within.focus()");
     expect(await failure(act(a, { action: "fill", selector: "#p", text: "new" }))).toStartWith(
       "page_changed:",
@@ -866,7 +818,6 @@ test.skipIf(!chrome)(
     expect(await all()).toBe("draft,shadow,light,plain,within,inner");
     for (const [selector] of fields) await act(a, { action: "fill", selector, text: "new" });
     expect(await all()).toBe("draft,new,new,new,new,new");
-    // The whole page as one editor.
     sites.page("site.test", "/body", () => html('<body contenteditable="true">old</body>'));
     await open(a, sites.https("site.test", "/body"));
     await act(a, { action: "fill", selector: "body", text: "page" });
@@ -881,7 +832,6 @@ test.skipIf(!chrome)(
   async () => {
     const a = agent();
     const slot = "<slot></slot>";
-    // What the component has around its slot: something not editable, nothing, or an editor of its own.
     for (const [around, outer, mode, tag = "my-box"] of [
       [`<div contenteditable="false">${slot}</div>`, true, "open"],
       [`<div contenteditable="false">${slot}</div>`, true, "closed"],
@@ -913,8 +863,6 @@ test.skipIf(!chrome)(
         ]);
         t.off();
       }
-    // Nor is the focus on such a field, or inside the component, taken for the focus on the editor, when a part of
-    // that one is filled. An inert part takes no text even with the focus on the editor.
     for (const mode of ["open", "closed"])
       for (const [focus, part] of ["c p", "i p", "c sub", "i sub", "o sub"].map((x) => x.split(" "))) {
         sites.page("site.test", "/part", () =>
@@ -959,7 +907,6 @@ test.skipIf(!chrome)(
       await open(a, sites.https("site.test", "/masked"));
       await act(a, { action: "type_secret", selector: "#token", name: "TOKEN" });
     } finally {
-      // From here on nothing masks the value by its text: only the field's own protection is left.
       secrets = [];
     }
     const s = Reflect.get(browser, "sessions").get(a.id);
@@ -1016,8 +963,6 @@ test.skipIf(!chrome)("keyboard rejects frame focus inside open and closed shadow
   }
 });
 
-// The op's answer after an abort: only once Chrome confirmed `Page.stopLoading`, and with the abort's own
-// reason, even when the work settles while the stop is still on its way. A fake session, no Chrome.
 test.each(["canceled", "timeout"] as const)(
   "an aborted op answers %s only after Chrome confirms the load stopped, even if its work ends first",
   async (how) => {
@@ -1063,7 +1008,6 @@ test.each(["canceled", "timeout"] as const)(
     await inWork.promise;
     if (how === "canceled") c.abort();
     else while (!session.signal?.aborted) await Bun.sleep(5);
-    // The work ends while the stop is still on its way: no answer yet.
     workDone.resolve();
     await Bun.sleep(0);
     expect(answer).toBe("");
@@ -1127,8 +1071,6 @@ test.skipIf(!chrome)(
   "fill's beforeinput in an editor carries the range the text replaces, as Chrome's typing does",
   async () => {
     const a = agent();
-    // An editor that inserts the text itself where the event's range says, and cancels the native insertion:
-    // without a range it does nothing, and the browser's own insertion goes in lowercase.
     sites.page("site.test", "/ranged", () =>
       html(`<div id="ed" contenteditable="true" style="min-height:20px">old</div>
         <script>

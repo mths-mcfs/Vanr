@@ -11,9 +11,7 @@ export interface ProcessTreeDeps {
 }
 
 export interface ProcessTreeKillResult {
-  /** A kill signal reached the process or its tree. */
   delivered: boolean;
-  /** The kill is already terminal: no follow-up escalation timer should be scheduled. */
   terminal: boolean;
 }
 
@@ -29,7 +27,6 @@ export function processTreeAlive(pid: number, deps: ProcessTreeDeps = {}): boole
   }
 }
 
-/** Whether the POSIX process group still has a live member; Windows `taskkill /T /F` already ended the tree. */
 export function processGroupAlive(pid: number, deps: ProcessTreeDeps = {}): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   const platform = deps.platform ?? process.platform;
@@ -42,7 +39,6 @@ export function processGroupAlive(pid: number, deps: ProcessTreeDeps = {}): bool
   }
 }
 
-/** Kills the tree and reports whether the kill was delivered and whether it is already terminal. */
 export function killProcessTreeResult(
   pid: number,
   signal: NodeJS.Signals = "SIGTERM",
@@ -57,9 +53,7 @@ export function killProcessTreeResult(
         windowsHide: true,
       });
       if (result.status === 0) return { delivered: true, terminal: true };
-    } catch {
-      // fall through to the direct kill
-    }
+    } catch {}
     try {
       (deps.kill ?? process.kill)(pid, signal);
       return { delivered: true, terminal: true };
@@ -75,7 +69,6 @@ export function killProcessTreeResult(
   }
 }
 
-/** Returns `true` when the kill was delivered; callers fall back to `child.kill` otherwise. */
 export function killProcessTree(
   pid: number,
   signal: NodeJS.Signals = "SIGTERM",

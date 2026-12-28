@@ -8,7 +8,6 @@ export const GRAIN_DIR = join(import.meta.dirname, "..", "src", "styles", "grain
 type Rgba = readonly [red: number, green: number, blue: number, alpha: number];
 type Tile = { name: string; seed: number; shade: Rgba; light: Rgba };
 
-/** `shade` and `light` carry the strongest alpha a pixel can get; the desk is the roughest plane. */
 const TILES: Tile[] = [
   { name: "desk-light", seed: 31, shade: [42, 43, 33, 28], light: [255, 254, 246, 18] },
   { name: "chrome-light", seed: 37, shade: [42, 43, 33, 22], light: [255, 254, 246, 15] },
@@ -26,7 +25,6 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-/** PNG scanlines: each row is a filter byte (0, none) and its RGBA pixels. */
 function scanlines({ seed, shade, light }: Tile): Uint8Array {
   const next = mulberry32(seed);
   const stride = 1 + TILE_SIZE * 4;
@@ -54,7 +52,7 @@ function encodePng(rows: Uint8Array): Buffer {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(TILE_SIZE, 0);
   header.writeUInt32BE(TILE_SIZE, 4);
-  header.set([8, 6, 0, 0, 0], 8); // 8 bits per channel, RGBA, no interlacing
+  header.set([8, 6, 0, 0, 0], 8);
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk("IHDR", header),
@@ -63,7 +61,6 @@ function encodePng(rows: Uint8Array): Buffer {
   ]);
 }
 
-/** Every tile by file name, as the scanlines its PNG holds. */
 export function grainTiles(): Map<string, Uint8Array> {
   return new Map(TILES.map((tile) => [`${tile.name}.png`, scanlines(tile)]));
 }

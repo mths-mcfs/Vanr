@@ -11,14 +11,9 @@ export const DrawerClose = DialogPrimitive.Close;
 export type DrawerContentProps = Omit<ComponentPropsWithRef<typeof DialogPrimitive.Content>, "title"> & {
   title: ReactNode;
   side?: "left" | "right";
-  /** edge: flush with the side of the window. floating: a card that stands clear of the edges. */
   variant?: "edge" | "floating";
 };
 
-/**
- * A panel that slides in from an edge over the page, for navigation on a small screen or the details
- * of something on the page. Escape and a press outside close it, and focus stays inside while it is open.
- */
 export function DrawerContent({
   title,
   side = "left",
@@ -57,7 +52,6 @@ export function DrawerContent({
 }
 
 export type FloatingPanelProps = {
-  /** Names the panel for assistive tech; not shown. */
   label: string;
   onClose: () => void;
   children: ReactNode;
@@ -65,22 +59,17 @@ export type FloatingPanelProps = {
   id?: string;
 };
 
-/**
- * The floating drawer without the page taken over: it stands on the right of its positioned parent, what is
- * behind stays in use, and only Escape inside it closes it. It takes the focus and gives it back.
- */
 export function FloatingPanel({ label, onClose, children, className, id }: FloatingPanelProps) {
   const ref = useRef<HTMLDivElement>(null);
   const opener = useRef<Element | null>(null);
   useEffect(() => {
     const panel = ref.current;
-    // React may run the effect again with the panel already focused: that is not what opened it.
+    // Effect re-runs while panel is focused must not overwrite opener.
     if (panel?.contains(document.activeElement) !== true) opener.current = document.activeElement;
     panel?.focus();
     return () => {
       const at = document.activeElement;
       const from = opener.current;
-      // The focus is given back only from here: wherever else the person went, it stays.
       if (!(from instanceof HTMLElement) || !(at === document.body || panel?.contains(at))) return;
       queueMicrotask(() => {
         if (panel?.isConnected !== true) from.focus();

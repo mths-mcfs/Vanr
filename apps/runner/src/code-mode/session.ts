@@ -3,7 +3,7 @@
 //
 // MODIFIED by the Vanr authors for Vanr Runner Local Code Mode:
 // - Strictly FIFO-serialized dispatch for runner local ops (`read`, `grep`, `glob`, `edit`, `write`, `bash`, `undo`).
-// - Counts every call attempt before admission (including refused/invalid calls) and aborts + awaits in-flight ops on exit.
+// - Counts every call attempt before admission; aborts/awaits in-flight ops on exit.
 
 import {
   type CallReply,
@@ -49,11 +49,6 @@ interface QueuedCall {
   readonly args: unknown;
 }
 
-/**
- * Host side of one runner Code Mode execution. Treats child stdout as hostile NDJSON,
- * enforces frame/byte/call caps, executes valid calls strictly FIFO, and cancels queued
- * and in-flight calls cleanly on every exit.
- */
 export class ChildSession {
   readonly outcome: Promise<SandboxOutcome>;
   readonly #limits: SandboxLimits;

@@ -73,7 +73,6 @@ describe("single-instance lock", () => {
     });
     expect(third.acquired).toBe(true);
     if (third.acquired) {
-      // Old handle releasing again must never unlink the new owner's lock.
       first.lock.release();
       expect(existsSync(lockPath)).toBe(true);
       third.lock.release();
@@ -88,7 +87,6 @@ describe("single-instance lock", () => {
     });
     expect(first.acquired).toBe(true);
 
-    // Simulate crash leaving lock behind without calling release().
     const reclaimed = acquireSingleInstanceLock(configDir, {
       pid: 5151,
       isProcessAlive: (p) => p === 5151,
@@ -297,7 +295,6 @@ describe("OS autostart generators and sync", () => {
       const decoyPath = join(tmpRoot, "decoy.txt");
       writeFileSync(decoyPath, "keep-me");
 
-      // Active symlink: enable fails closed without overwriting target; disable removes link only.
       const memActive = createMemoryFs();
       memActive.dirs.add(autostartDir);
       memActive.symlinks.add(targetPath);
@@ -325,7 +322,6 @@ describe("OS autostart generators and sync", () => {
       expect(disableActive.ok).toBe(true);
       expect(memActive.symlinks.has(targetPath)).toBe(false);
 
-      // Real broken symlink: existsSync returns false, lstat detects and removes it safely.
       mkdirSync(autostartDir, { recursive: true });
       symlinkSync(join(tmpRoot, "does-not-exist"), targetPath);
       expect(existsSync(targetPath)).toBe(false);
@@ -350,7 +346,6 @@ describe("OS autostart generators and sync", () => {
       expect(disableBroken.ok).toBe(true);
       expect(() => lstatSync(targetPath)).toThrow();
 
-      // Real active symlink: target decoy file remains untouched after disable.
       symlinkSync(decoyPath, targetPath);
       expect(
         syncAutostart({
@@ -364,7 +359,6 @@ describe("OS autostart generators and sync", () => {
       expect(() => lstatSync(targetPath)).toThrow();
       expect(readFileSync(decoyPath, "utf8")).toBe("keep-me");
 
-      // Symlinked parent directory fails closed on both enable and disable.
       const realDir = join(tmpRoot, "real-autostart");
       const symParentHome = join(tmpRoot, "sym-home");
       mkdirSync(realDir, { recursive: true });
@@ -389,7 +383,6 @@ describe("OS autostart generators and sync", () => {
         }),
       ).toMatchObject({ ok: false });
 
-      // Windows registry exec throwing is converted to { ok: false, error }.
       const threw = syncAutostart({
         enabled: true,
         platform: "win32",
@@ -511,7 +504,6 @@ describe("resolveElectrobunConfig environment overrides", () => {
     expect(cfg.release.updateAuthority).toBe("direct");
     expect(cfg.release.baseUrl).toBe("https://updates.vanr.dev/desktop");
 
-    // Explicit updateAuthority override works for external/none/direct.
     const external = resolveElectrobunConfig({
       VANR_DESKTOP_UPDATE_AUTHORITY: "external",
     });
@@ -522,13 +514,11 @@ describe("resolveElectrobunConfig environment overrides", () => {
       resolveElectrobunConfig({ VANR_DESKTOP_UPDATE_AUTHORITY: "https://updates.vanr.dev" }),
     ).toThrow(/VANR_DESKTOP_UPDATE_AUTHORITY/);
 
-    // Notarize without codesign fails closed.
     expect(() => resolveElectrobunConfig({ VANR_DESKTOP_NOTARIZE: "1" })).toThrow(/VANR_DESKTOP_CODESIGN=1/);
     expect(() => resolveElectrobunConfig({ VANR_DESKTOP_CODESIGN: "0", VANR_DESKTOP_NOTARIZE: "1" })).toThrow(
       /VANR_DESKTOP_CODESIGN=1/,
     );
 
-    // Non-"1" values keep signing disabled.
     const disabled = resolveElectrobunConfig({
       VANR_DESKTOP_CODESIGN: "true",
       VANR_DESKTOP_NOTARIZE: "0",
@@ -536,7 +526,6 @@ describe("resolveElectrobunConfig environment overrides", () => {
     expect(disabled.build.mac.codesign).toBe(false);
     expect(disabled.build.mac.notarize).toBe(false);
 
-    // Invalid update URLs fail closed.
     for (const badUrl of [
       "http://updates.vanr.dev",
       "https://user:pass@updates.vanr.dev",

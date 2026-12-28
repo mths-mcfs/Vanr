@@ -25,11 +25,9 @@ export type WorkspaceTab = "chat" | "tasks" | "schedules" | "knowledgeBase";
 
 export type MatrixColumn = "default" | "hover" | "focus" | "active" | "disabled" | "loading" | "error";
 
-/** A sample notice: the toast samples are passed straight to useToast().push. */
 type Sample = { title: string; description: string };
 
 export type Copy = {
-  /** The gallery's own header and page names. */
   chrome: {
     kitName: string;
     pageNames: { components: string; states: string };
@@ -42,7 +40,6 @@ export type Copy = {
   };
   sectionHeads: Record<SectionId, { title: string; note: string }>;
   typeSpecimen: { headline: string; paragraph: string; logLine: string };
-  /** Buttons section, also reused as dialog and state-matrix actions. */
   buttonLabels: {
     sendMessage: string;
     saveEdits: string;
@@ -55,7 +52,6 @@ export type Copy = {
     overflowMenuName: string;
     searchIconName: string;
   };
-  /** Fields section: an agent's settings form. */
   agentForm: {
     nameLabel: string;
     nameExample: string;
@@ -70,7 +66,6 @@ export type Copy = {
     digestChannelLabel: string;
     digestChannelGone: string;
   };
-  /** Choices section: toggles and the run cadence of an agent. */
   agentSettings: {
     notifyWhenDone: string;
     notifyWhenDoneHelp: string;
@@ -108,7 +103,6 @@ export type Copy = {
     samples: Record<Tone, Sample>;
   };
   noticeSamples: Record<CalloutTone, { title: string; body: string }>;
-  /** Work status section. */
   statusLabels: Record<WorkStatus, string>;
   filterTags: {
     designTopic: string;
@@ -117,7 +111,6 @@ export type Copy = {
     removeButtonName: (tag: string) => string;
     longCustomerTopic: string;
   };
-  /** Sectors section: what the sector hub and the decision queue are built from. */
   sectorSamples: {
     names: Record<SectorTone, string>;
     pausedLabel: string;
@@ -146,12 +139,10 @@ export type Copy = {
     taskTitles: string[];
   };
   emptyRoutines: { heading: string; explanation: string; createButton: string };
-  /** Faces section: the name of each part of a look, and what the rows under them show. */
   faceParts: Record<"body" | "color" | "eyes" | "ink", string>;
   providerCaption: string;
   followCaption: string;
   initialsCaption: string;
-  /** The parts the app frame is built from: working sigil, failed view, banner, drawer, choice menu. */
   frameParts: {
     workingName: (agent: string) => string;
     workingCaption: string;
@@ -168,7 +159,6 @@ export type Copy = {
     themeTrigger: string;
     themeChoices: { system: string; light: string; dark: string };
   };
-  /** Blocks section: the main blocks of the approved screens, on the light and the dark sheet. */
   blockSamples: {
     sheetNames: { light: string; dark: string };
     sector: {
@@ -198,7 +188,6 @@ export type Copy = {
     composer: { heading: string; label: string; placeholder: string };
   };
   loadingSample: { threadsLoading: string; tickerLine: string };
-  /** Glass section: WebGL2 surfaces and sliding lens with CSS fallback. */
   glassSamples: {
     clearLabel: string;
     tintedLabel: string;

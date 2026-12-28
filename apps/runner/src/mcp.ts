@@ -13,7 +13,7 @@ export const MCP_SERVER_NAME = "agent";
 const ENV_PREFIX = PRODUCT.slug.toUpperCase();
 export const MCP_TOKEN_ENV = `${ENV_PREFIX}_MCP_TOKEN`;
 export const MCP_SOCKET_ENV = `${ENV_PREFIX}_MCP_SOCKET`;
-/** Claude Code sees `mcp__agent__<name>` and the API accepts up to 64 characters in the tool name. */
+/** Claude Code prefixes mcp__agent__ and API caps tool names at 64 chars. */
 const EXPOSED_MAX = 50;
 
 export interface BridgeTool {
@@ -31,11 +31,9 @@ interface Turn {
   digest: Buffer;
   tools: Map<string, BridgeTool & { real: string }>;
   call: (name: string, input: unknown) => Promise<ToolOutcome>;
-  /** Connections of this turn's MCP server; they close with the turn. */
   sockets: Set<Socket>;
 }
 
-/** What the MCP server process sends the runner over the socket: the token first, then `list` and `call`. */
 const bridgeRequest = z.object({
   token: maybe.string,
   id: z.unknown().optional(),
@@ -44,7 +42,6 @@ const bridgeRequest = z.object({
   input: z.unknown().optional(),
 });
 
-/** The runner's answers on the socket (`{ ok: true }` first, then one per request id). */
 const bridgeReply = z.object({
   id: z.unknown().optional(),
   tools: z.unknown().optional(),
@@ -53,7 +50,6 @@ const bridgeReply = z.object({
 });
 type BridgeReply = z.output<typeof bridgeReply>;
 
-/** A JSON-RPC line from the CLI; a notification has no id (ids are strings or numbers). */
 const rpcRequest = z.object({
   id: z.union([z.string(), z.number()]).optional().catch(undefined),
   method: z.unknown().optional(),
@@ -68,14 +64,13 @@ const rpcRequest = z.object({
 
 const digestOf = (token: string) => createHash("sha256").update(token).digest();
 
-/** A short, stable name for the CLI; the runner maps it back before calling the server. */
 export function exposedName(name: string): string {
   if (name.length <= EXPOSED_MAX) return name;
   const hash = createHash("sha256").update(name).digest("hex").slice(0, 8);
   return `${name.slice(0, EXPOSED_MAX - 9)}_${hash}`;
 }
 
-/** Socket path: in the runner folder, or in tmp when it would go past the system limit (104). */
+/** Fall back to tmp when path exceeds the 104-byte Unix socket limit. */
 function socketPath(home: string): string {
   const inHome = join(home, "mcp.sock");
   if (Buffer.byteLength(inHome) < 100) return inHome;
@@ -109,7 +104,6 @@ export class McpBridge {
     return this.listening;
   }
 
-  /** Opens the turn on the bridge and returns the token (it goes to the MCP server's environment, never to argv). */
   async open(tools: BridgeTool[], call: Turn["call"]): Promise<{ token: string; close: () => void }> {
     await this.start();
     const token = randomBytes(24).toString("base64url");
@@ -195,10 +189,6 @@ export class McpBridge {
   }
 }
 
-/**
- * Speaks MCP (line-delimited JSON-RPC) on stdin/stdout and relays to the runner over the socket. It ends when
- * the CLI closes stdin or the runner closes the socket (end of the turn).
- */
 export async function runMcpStdio(env: Record<string, string | undefined> = process.env): Promise<number> {
   const token = env[MCP_TOKEN_ENV];
   const path = env[MCP_SOCKET_ENV];
@@ -244,7 +234,6 @@ export async function runMcpStdio(env: Record<string, string | undefined> = proc
   const rl = createInterface({ input: process.stdin });
   rl.on("line", async (line) => {
     const req = parseLine(rpcRequest, line);
-    // A notification (e.g. notifications/initialized) has no id.
     if (req?.id === undefined) return;
     const { id, params } = req;
     const ok = (result: unknown) => out({ jsonrpc: "2.0", id, result });

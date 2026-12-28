@@ -9,19 +9,13 @@ export const SITE_RANGE = "127.0.0.2/32";
 type Handler = (req: Request, url: URL) => Response | Promise<Response>;
 
 export interface AttackSites {
-  /** http port of the site (and of the victim). */
   port: number;
-  /** https port of the site. */
   tlsPort: number;
   http(host: string, path?: string): string;
   https(host: string, path?: string): string;
-  /** Page of a name (`host`) at the path `path`. */
   page(host: string, path: string, handler: Handler): void;
-  /** Every request the site got: `host/path`. */
   hits: string[];
-  /** Every request the victim on 127.0.0.1 got. */
   victimHits: string[];
-  /** Name → IPs; what is not here does not resolve. It may change the answer on each call. */
   dns: Map<string, string[] | (() => string[])>;
   resolve(host: string): Promise<string[]>;
   stop(): void;

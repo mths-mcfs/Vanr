@@ -12,9 +12,6 @@ import { pair } from "./pair";
 import { sandboxOff } from "./sandbox";
 import { seeded } from "./testing/random";
 
-// What the client sends, on its real way out: the pieces of one text go through one flow (a secret split
-// between two frames goes out in neither, and the tail goes before the last frame); a frame of no agent is
-// masked with every agent's secrets; a hello never fails because of how many jobs wait.
 const SECRET = "ABCD-SECRET";
 const MASKS: [string, string][] = [[SECRET, "[secret:S]"]];
 const agent = { id: "agt_0000000012345678", handle: "lia" };
@@ -61,7 +58,6 @@ test("a harness turn's text deltas go through one flow: the secret split in two 
   const texts = sent.flatMap((f) => (f.type === "harness.event" ? [f.event.text] : []));
   expect(texts.join("")).toBe("hi [secret:S] and ABCD-");
   for (const t of texts) expect(t.includes("SECRET") && t.includes("ABCD")).toBe(false);
-  // The tail the flow held goes before the result, and the result's model is masked too.
   expect(sent.at(-2)?.type).toBe("harness.event");
   expect(sent.at(-1)).toMatchObject({ type: "result", ok: true, data: { model: "[secret:S]" } });
   for (const f of sent) expect(runnerFrame.safeParse(f).success).toBe(true);
@@ -311,7 +307,6 @@ test("a job that ended before a secret existed is masked with it when it is deli
     } as unknown as ConstructorParameters<typeof Jobs>[0]);
     const made = fakeClient({ jobs, agents: [agent] });
     client = made;
-    // The journal on disk keeps what it had (the secret did not exist when the job ended).
     expect(readFileSync(join(home, "jobs", "journal.json"), "utf8")).toContain(SECRET);
     await made.call("refreshMasks");
     jobs.redeliver();
@@ -321,7 +316,6 @@ test("a job that ended before a secret existed is masked with it when it is deli
   }
 });
 
-/** Waits for a condition the code under test makes true, not for a time. */
 async function until(condition: () => boolean) {
   while (!condition()) await Bun.sleep(2);
 }
@@ -360,11 +354,9 @@ test("a read of the secrets that fails is not knowing: nothing from outside goes
   });
   await call("refreshMasks");
   expect(Reflect.get(c, "maskState")).toEqual({ kind: "unknown" });
-  // While it does not know, a finished job and the CLI state are held.
   call("send", { type: "job.done", job });
   call("recheckCli");
   expect(sent).toEqual([]);
-  // The read is tried again on its own, with a growing wait, and the held frames go once it works.
   await until(() => (Reflect.get(c, "maskState") as { kind: string }).kind === "known");
   expect(sent.map((f) => f.type)).toEqual(["job.done", "cli.changed"]);
   expect(JSON.stringify(sent)).not.toContain(SECRET);
@@ -451,7 +443,6 @@ test("the first hello, before the secrets are read, carries no text from outside
       cli: {},
       jobs: [],
     });
-    // The read works: the runner closes this connection to send the real hello on the next one.
     Reflect.set(c, "hadWelcome", true);
     await call("refreshMasks");
     expect(closes).toEqual([4006]);
@@ -502,7 +493,6 @@ test("property: reads of the secrets that end in any order never take a mask out
     });
     const n = 2 + r.int(4, "reads");
     const pending = Array.from({ length: n }, () => call("refreshMasks"));
-    // The reads end in an order the generator picks; each one, as it ends, may only add.
     const order = reads.map((_, i) => i).sort(() => r.int(3) - 1);
     const expected = new Set<string>();
     for (const i of order) {
@@ -529,7 +519,6 @@ test("property: a request aborted at any point of waiting has no effect and no a
     let points = 0;
     let abortAt = -1;
     let abort: () => void = () => {};
-    // Each async step of the secrets is a point where the request can be aborted (the connection drops).
     const gate = async <T>(value: T): Promise<T> => {
       const k = points++;
       await Promise.resolve();
@@ -537,20 +526,17 @@ test("property: a request aborted at any point of waiting has no effect and no a
       return value;
     };
     const removed: string[] = [];
-    // The point at which the op's effect happened: an abort after it is not "before the effect".
     let effectAt = Number.POSITIVE_INFINITY;
     const secrets = {
       masks: () => gate([] as [string, string][]),
       materialize: () => gate({ env: {}, masks: [] as [string, string][], release: () => {} }),
       secretFiles: () => [],
       lock: () => {},
-      // A sync op: only the check of the request itself stands between the abort and its effect.
       remove: (_a: unknown, name: string) => {
         effectAt = points;
         removed.push(name);
         return { removed: true };
       },
-      // The server's delete without a scope: the same sync effect, across the agent's vaults.
       removeEverywhere: (_a: unknown, name: string) => {
         effectAt = points;
         removed.push(name);
@@ -630,7 +616,6 @@ test("property: a request aborted at any point of waiting has no effect and no a
         const effect = kase.effect(n, jobs);
         const answered = sent.some((f) => f.type === "result");
         if (at === -1) {
-          // Not aborted: the op happens and answers (the check is not vacuous).
           expect([kase.op, effect, answered]).toEqual([kase.op, true, true]);
           continue;
         }
@@ -693,7 +678,6 @@ test("property: however many reconnections fail to read the secrets, each pendin
     expect(held().map((h) => h.frame.type === "job.done" && h.frame.job.jobId)).toEqual(
       journal.map((j) => j.jobId),
     );
-    // The read works: each job goes once.
     Reflect.set(made.c, "secrets", { masks: async () => MASKS, lock: () => {} });
     await made.call("refreshMasks");
     expect(
@@ -766,12 +750,10 @@ test("ready() resolves at the welcome of the connection with the real hello, not
       (Reflect.get(c, "ws") as FakeSocket).onopen?.();
       clearTimeout(Reflect.get(c, "watchdog") as ReturnType<typeof setTimeout>);
     };
-    // The first connection: a neutral hello; its welcome reads the secrets and the runner reconnects.
     connect();
     await call("onFrame", welcome);
     order.push("first welcome handled");
     expect(closes).toEqual([4006]);
-    // The second connection: the real hello; its welcome settles the runner.
     connect();
     await call("onFrame", welcome);
     await ready;
@@ -882,7 +864,6 @@ test("a browser result's numbers count only once its frame is written to the soc
     agent,
     args: { action: "read", policy: { driver: "agent", level: "free", sites: [], privateRanges: [] } },
   });
-  // Written: the hook runs once, after the frame went out.
   const committed: string[] = [];
   const open = fakeClient({});
   Reflect.set(open.c, "run", async () => result(committed, "open"));
@@ -890,8 +871,6 @@ test("a browser result's numbers count only once its frame is written to the soc
   expect(open.sent.at(-1)).toMatchObject({ type: "result", id: "req_1", ok: true });
   expect(open.sent.at(-1)?.type === "result" && Object.getOwnPropertySymbols(open.sent.at(-1))).toEqual([]);
   expect(committed).toEqual(["open"]);
-  // The socket is closing (the close event has not come yet, so the request is not aborted): the frame does
-  // not go and the read's numbers never replace the ones the agent has.
   const closing = fakeClient({});
   Reflect.set(closing.c, "ws", {
     readyState: WebSocket.CLOSING,
@@ -901,7 +880,6 @@ test("a browser result's numbers count only once its frame is written to the soc
   await closing.call("onRequest", request("req_2"));
   expect(closing.sent).toEqual([]);
   expect(committed).toEqual(["open"]);
-  // Held while the secrets are unknown: the hook waits for the frame to be written, on the same connection.
   const held = fakeClient({ maskState: { kind: "unknown" } });
   const frame: RunnerFrame = { type: "result", id: "req_3", ok: true, data: {} };
   const moved4: RunnerFrame = { type: "result", id: "req_4", ok: true, data: {} };
@@ -911,7 +889,6 @@ test("a browser result's numbers count only once its frame is written to the soc
   held.call("firstRead");
   expect(held.sent).toEqual([frame]);
   expect(committed).toEqual(["open", "held"]);
-  // Held on one connection and written on the next: that server never asked for it, so nothing commits.
   const moved = fakeClient({ maskState: { kind: "unknown" } });
   moved.call("send", moved4, [], () => committed.push("moved"));
   Reflect.set(moved.c, "ws", {
@@ -927,7 +904,6 @@ test("a browser result's numbers count only once its frame is written to the soc
 test("a successful read sent as a too_large error never commits its numbers", async () => {
   const committed: string[] = [];
   const { c, sent, call } = fakeClient({});
-  // Over the frame's size limit: what goes on the socket is the error that replaces it.
   Reflect.set(c, "run", async () => ({
     ok: true,
     url: "https://site.test/",

@@ -3,15 +3,12 @@ import { JobOutput } from "./jobs";
 import { maskSecrets } from "./secrets";
 import { seeded } from "./testing/random";
 
-// A job's output is masked before it is split into lines: a secret of several lines (a PEM key) never goes
-// out one line at a time, wherever the pieces of the output are cut.
 const PEM = "-----BEGIN KEY-----\nAAAASECRETLINE1\nBBBBSECRETLINE2\n-----END KEY-----";
 const MASKS: [string, string][] = [
   [PEM, "[secret:PEM]"],
   ["tok_abc123", "[secret:TOKEN]"],
 ];
 
-/** The lines the job reads from the whole output at once, masked: what any cut must give. */
 function wholeLines(text: string): string[] {
   const parts = maskSecrets(text, MASKS).split("\n");
   const last = (parts.pop() ?? "").trim();
@@ -58,7 +55,6 @@ test("property: for any cut of the output into pieces, the lines equal those of 
 });
 
 test("property: JSON events and text lines are two flows; a JSON line in the middle does not release the text", () => {
-  // The text flow carries secrets of several lines, whose lines can be valid JSON themselves (`1234`).
   const secrets: [string, string][] = [
     ["abcd\n1234\nwxyz", "[secret:A]"],
     ["two\nlines", "[secret:B]"],
@@ -70,7 +66,6 @@ test("property: JSON events and text lines are two flows; a JSON line in the mid
     JSON.stringify({ type: "result", result: r.pick(["ok", "tok_abc123", "two\nlines"], "value") });
   let cases = 0;
   for (let round = 0; round < 600; round++) {
-    // Text lines with events put between them anywhere.
     const textLines = Array.from({ length: 1 + r.int(6, "textLines") }, () =>
       r.pick(textPieces, "textPiece"),
     );
@@ -92,13 +87,11 @@ test("property: JSON events and text lines are two flows; a JSON line in the mid
         at += len;
       }
       out.end();
-      // The text that went out is the mask of the text that came in, whatever events were in between.
       const expected = maskSecrets(`${textLines.join("\n")}\n`, secrets)
         .split("\n")
         .map((l) => l.trimEnd())
         .filter(Boolean);
       expect([input, text]).toEqual([input, expected]);
-      // The events go to the runner raw, every one of them, in order.
       expect(events).toEqual(all.filter((l) => l.startsWith("{")));
       cases++;
     }

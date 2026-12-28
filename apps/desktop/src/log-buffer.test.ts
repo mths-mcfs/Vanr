@@ -27,7 +27,6 @@ describe("log ring buffer and secret redaction", () => {
     expect(buf.size).toBe(2);
     expect(buf.entries().map((e) => e.message)).toEqual(["b".repeat(25), "c".repeat(25)]);
 
-    // Oversized line with multi-byte UTF-8 chars truncates cleanly without breaching byte cap.
     const huge = buf.push("stdout", "🚀".repeat(50));
     expect(huge.bytes).toBeLessThanOrEqual(60);
     expect(huge.message.length).toBeLessThanOrEqual(32);
@@ -41,7 +40,7 @@ describe("log ring buffer and secret redaction", () => {
   });
 
   test("redacts headers, tokens, API keys, pairing codes, URL credentials, JSON secrets, and registered secrets", () => {
-    // Construct all synthetic values dynamically for gitleaks hygiene.
+    // Built dynamically for gitleaks hygiene.
     const bearerVal = ["eyJ", "demo", "payload", "sig"].join(".");
     const apiKeyVal = ["key", "alpha", "998877"].join("-");
     const pairVal = ["pair", "abc123def456"].join("_");
@@ -139,8 +138,6 @@ describe("log ring buffer and secret redaction", () => {
     push(`extra_cookie=${cookieB}`);
     push("Host: app.vanr.dev");
 
-    // 1b. Populated Cookie header without trailing `;`, followed by same-indent `token=...; other=...`,
-    // another same-indent cookie `more=...`, and a colon header `X-Status: ok`.
     push("Cookie: sid=populated0");
     push(`token=${cookieTokA}; other=${cookieTokOther}`);
     push(`more=${cookieTokMore}`);

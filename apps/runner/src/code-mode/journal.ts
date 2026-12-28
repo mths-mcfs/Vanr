@@ -42,7 +42,6 @@ interface CreatedSnapshot {
   readonly realPath: string;
   readonly displayPath: string;
   readonly stopRoot: string;
-  /** Ancestor directories created for this file, shallowest-first (reverted deepest-first). */
   readonly createdDirs: string[];
   post: FileRevision;
 }
@@ -76,10 +75,6 @@ export interface UndoResult {
   };
 }
 
-/**
- * Verifies the live file on disk STILL matches Code Mode's recorded post-mutation revision
- * (canonical non-symlink path, regular single-link file, matching dev/ino/size/mode/SHA-256).
- */
 function verifyMatchesRevision(
   stopRoot: string,
   realPath: string,
@@ -142,12 +137,6 @@ function verifyMatchesRevision(
   }
 }
 
-/**
- * Per-execution mutation journal for workspace `write` and `edit` calls.
- * Records exact post-mutation file identities (`dev`, `ino`, `size`, `mode`, SHA-256), verifies before
- * restoring atomically in reverse chronological order, and retains/reports conflicted or failed
- * entries rather than clobbering intervening edits/chmods or discarding snapshots.
- */
 export class FileJournal {
   #entries: JournalEntry[] = [];
   #storedBytes = 0;
@@ -171,10 +160,6 @@ export class FileJournal {
     this.#bashCalls++;
   }
 
-  /**
-   * Reserves space for an existing-file mutation using bytes and revision ALREADY read from the
-   * single opened file descriptor. Returns a commit callback accepting the post-mutation revision.
-   */
   prepareExisting(input: {
     readonly realPath: string;
     readonly displayPath: string;
@@ -205,10 +190,6 @@ export class FileJournal {
     };
   }
 
-  /**
-   * Reserves space for a newly-created file mutation. Returns a commit callback accepting the
-   * post-mutation revision and newly created ancestor directories.
-   */
   prepareCreated(input: {
     readonly realPath: string;
     readonly displayPath: string;
@@ -229,11 +210,6 @@ export class FileJournal {
     };
   }
 
-  /**
-   * Reverts active journaled `write`/`edit` mutations in reverse order without popping entries
-   * prior to successful restoration. Entries whose current on-disk revision diverged or fail I/O
-   * are retained intact and reported in `skipped`.
-   */
   undo(shouldStop?: () => boolean): UndoResult {
     this.#undoCalls++;
     const reverted: UndoStep[] = [];
@@ -289,8 +265,7 @@ export class FileJournal {
           this.#storedBytes = Math.max(0, this.#storedBytes - entry.bytes.byteLength);
           reverted.push({ path: entry.displayPath, action: "restored" });
 
-          // Chain the newly atomically-renamed inode to the immediately preceding journal entry for
-          // the same path ONLY when this entry's pre-mutation full revision (including mode) matched.
+          // Chain inode to prior entry only if pre-mutation revision and mode matched.
           for (let j = i - 1; j >= 0; j--) {
             const prior = this.#entries[j] as JournalEntry;
             if (prior.realPath !== entry.realPath) continue;
@@ -323,7 +298,6 @@ export class FileJournal {
             expectedRevision: entry.post,
             checkLive,
           });
-          // Remove empty ancestor dirs created for this write, deepest-first, via verified parent FDs.
           for (let d = entry.createdDirs.length - 1; d >= 0; d--) {
             const dir = entry.createdDirs[d];
             if (!dir) continue;

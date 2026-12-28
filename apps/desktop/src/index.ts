@@ -24,10 +24,6 @@ export interface BootstrappedDesktopApp {
   shutdown(): Promise<void>;
 }
 
-/**
- * Boots the Vanr desktop shell with either an injected runtime or dynamically loaded Electrobun
- * runtime, wiring SIGINT/SIGTERM to clean shutdown and full runner process-tree reap.
- */
 export async function bootstrapDesktopApp(
   options: BootstrapDesktopOptions = {},
 ): Promise<BootstrappedDesktopApp> {

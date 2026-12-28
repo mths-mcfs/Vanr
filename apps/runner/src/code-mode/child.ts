@@ -2,8 +2,8 @@
 // Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0 and NOTICE).
 //
 // MODIFIED by the Vanr authors for Vanr Runner Local Code Mode:
-// - Uses `@jitl/quickjs-singlefile-mjs-release-sync` (embedded WASM) loaded lazily so single-file bundles run on both Node 22+ and Bun with zero external `.wasm` lookup.
-// - Exposes runner local workspace API (`read`, `grep`, `glob`, `edit`, `write`, `bash`, `scratchDir`, `undo`, `console`) with prototype-pollution-safe argument normalization.
+// - Uses embedded QuickJS singlefile WASM lazily for Node 22+ and Bun.
+// - Exposes local workspace ops with prototype-pollution-safe arg normalization.
 // - Activates strictly when `isMainThread && process.argv[2] === CODE_MODE_CHILD_FLAG`.
 
 import { writeSync } from "node:fs";
@@ -719,9 +719,7 @@ class VmRun {
     }
     try {
       errorHandle.dispose();
-    } catch {
-      // Child exits immediately below.
-    }
+    } catch {}
     const info = toErrorInfo(raw);
     if (Date.now() > this.#deadline || info.message === "interrupted") {
       this.#finish({
@@ -795,7 +793,7 @@ export function startCodeModeChild(): void {
       }
       const memory = new WebAssembly.Memory({ initial: INITIAL_PAGES, maximum: pages });
       exitOnRefusedGrowth(memory);
-      // Lazy import: embedded WASM loads only inside the child process, never at runner startup.
+      // Lazy-load embedded WASM only inside the child process.
       Promise.all([import("quickjs-emscripten-core"), import("@jitl/quickjs-singlefile-mjs-release-sync")])
         .then(([{ newQuickJSWASMModuleFromVariant, newVariant }, variantMod]) =>
           newQuickJSWASMModuleFromVariant(newVariant(syncVariant(variantMod), { wasmMemory: memory })),

@@ -59,7 +59,6 @@ describe("native notification bridge", () => {
       now: () => clock,
     });
 
-    // Deduplication within 5s window.
     expect(bridge.notify({ title: "Agent 1 done", dedupeKey: "k1" }).delivered).toBe(true);
     clock += 1_000;
     expect(bridge.notify({ title: "Agent 1 done", dedupeKey: "k1" })).toEqual({
@@ -67,7 +66,6 @@ describe("native notification bridge", () => {
       reason: "deduplicated",
     });
 
-    // Different keys succeed up to rate limit (3 per 10s).
     expect(bridge.notify({ title: "Agent 2 done", dedupeKey: "k2" }).delivered).toBe(true);
     expect(bridge.notify({ title: "Agent 3 done", dedupeKey: "k3" }).delivered).toBe(true);
     expect(bridge.notify({ title: "Agent 4 done", dedupeKey: "k4" })).toEqual({
@@ -75,14 +73,12 @@ describe("native notification bridge", () => {
       reason: "rate_limited",
     });
 
-    // After dedupe window (5s) expires, rate limit still blocks until 10s passes.
-    clock += 4_500; // clock = 15_500 (still within 10s of 10_000)
+    clock += 4_500;
     expect(bridge.notify({ title: "Agent 1 done", dedupeKey: "k1" })).toEqual({
       delivered: false,
       reason: "rate_limited",
     });
 
-    // Advance past 10s from the first notification (clock = 20_001).
     clock = 20_001;
     expect(bridge.notify({ title: "Agent 1 done", dedupeKey: "k1" }).delivered).toBe(true);
     expect(runtime.notificationsShown).toHaveLength(4);

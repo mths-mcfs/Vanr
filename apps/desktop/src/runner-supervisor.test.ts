@@ -98,7 +98,6 @@ describe("embedded runner supervisor", () => {
     expect(started.pid).toBeNull();
     expect(Bun.file(markerFile).size).toBe(0);
 
-    // Partial config missing runnerId (which apps/runner/src/config.ts requires) is rejected.
     mkdirSync(runnerHome, { recursive: true, mode: 0o700 });
     writeFileSync(
       join(runnerHome, "config.json"),
@@ -107,7 +106,6 @@ describe("embedded runner supervisor", () => {
     expect(inspectRunnerPairing(runnerHome).paired).toBe(false);
     expect((await sup.start()).state).toBe("unpaired");
 
-    // Invalid field type matching runner CLI schema is rejected.
     writeFileSync(
       join(runnerHome, "config.json"),
       JSON.stringify({
@@ -119,7 +117,6 @@ describe("embedded runner supervisor", () => {
     );
     expect(inspectRunnerPairing(runnerHome).paired).toBe(false);
 
-    // Leaf symlinked runner config is rejected.
     const realTarget = join(root, "real-cfg.json");
     writeFileSync(
       realTarget,
@@ -134,7 +131,6 @@ describe("embedded runner supervisor", () => {
     expect(inspectRunnerPairing(runnerHome).reason).toBe("symlink_rejected");
     expect((await sup.start()).state).toBe("unpaired");
 
-    // Ancestor symlink above runnerHome is also rejected.
     const realParent = join(root, "real-parent");
     const realChildHome = join(realParent, "nested", "runner");
     writePairedRunnerConfig(realChildHome, "http://127.0.0.1:4000");
@@ -206,7 +202,6 @@ setInterval(() => {}, 1000);
     expect(seen.autoUpdateInConfig).toBe(false);
     expect(seen.leaked).toBeNull();
 
-    // Pause / Resume persist directly into config.json and update status.
     const paused = await sup.pause();
     expect(paused.paused).toBe(true);
     expect(JSON.parse(readFileSync(join(runnerHome, "config.json"), "utf8")).paused).toBe(true);
@@ -393,7 +388,6 @@ setInterval(() => {}, 1000);
       expect(isPidAlive(jobPid)).toBe(false);
     }
 
-    // unexpected-exit cleanup MUST kill the survivor before transitioning to stopped.
     const orphanPidFile = join(root, "orphan-after-exit0.pid");
     const fastExitEntry = join(root, "fast-exit-with-descendant.ts");
     writeFileSync(
@@ -418,7 +412,6 @@ process.exit(0);
     await waitFor(() => supExit0.status().state === "stopped", 4_000);
     const survivorPid = Number(readFileSync(orphanPidFile, "utf8").trim());
     expect(survivorPid).toBeGreaterThan(0);
-    // Must already be dead by the time state transitioned to stopped!
     expect(isPidAlive(survivorPid)).toBe(false);
 
     const stopOrphanFile = join(root, "orphan-on-stop.pid");
@@ -453,7 +446,6 @@ setInterval(() => {}, 1000);
     expect(isPidAlive(stopSurvivorPid)).toBe(true);
 
     await supStopOrphan.stop();
-    // stop() MUST NOT return until the surviving descendant is reaped (ESRCH).
     expect(isPidAlive(stopSurvivorPid)).toBe(false);
   });
 
@@ -562,7 +554,6 @@ process.exit(0);
         expect(msg).not.toContain(devCode);
       }
 
-      // Real runner starts, calls /api/v1/runners/session, gets 401, exits 2 -> terminal auth_required.
       await sup.start();
       await waitFor(() => sup.status().state === "auth_required", 8_000);
       expect(sessionAttempts).toBe(1);
@@ -714,7 +705,6 @@ setInterval(() => {}, 1000);
         promptSeen = true;
       },
     });
-    // Attach catch immediately so unhandled rejection never fires during shutdown race.
     const pairOutcome = pairPromise.then(
       () => ({ ok: true as const }),
       (err: unknown) => ({ ok: false as const, err }),

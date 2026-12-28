@@ -38,7 +38,6 @@ afterAll(async () => {
   await GlobalRegistrator.unregister();
 });
 
-/** Parses the server HTML into a detached document, to query it the way a browser would. */
 function dom(element: ReactElement): Document {
   const doc = document.implementation.createHTMLDocument("");
   doc.body.innerHTML = render(element);
@@ -67,7 +66,6 @@ describe("group semantics", () => {
     const list = doc.querySelector("ul.vr-group");
     expect(list?.getAttribute("role")).toBe("list");
     expect([...(list?.children ?? [])].map((item) => item.tagName)).toEqual(["LI", "LI", "LI", "LI"]);
-    // A static row is the item itself; a link row sits inside one.
     expect(list?.children[0]?.className).toContain("vr-row");
     expect(list?.children[1]?.querySelector("a.vr-row")?.getAttribute("href")).toBe("/Invoices");
   });

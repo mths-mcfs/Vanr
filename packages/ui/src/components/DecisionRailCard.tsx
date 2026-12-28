@@ -8,7 +8,6 @@ export type DecisionRailCardProps = Omit<ComponentPropsWithRef<"article">, "titl
   actions?: ReactNode;
 };
 
-/** One item waiting on a person, marked by the decision rail on its leading edge. */
 export function DecisionRailCard({
   title,
   kind,

@@ -38,7 +38,6 @@
     }
   }
 
-  /* The eyes of a working agent read from side to side, resting on each point. */
   @keyframes vr-scan {
     0%,
     88%,
@@ -106,7 +105,7 @@
     stroke-linecap: square;
   }
 
-  /* bg-active, not bg-sunken: the placeholder has to show on the page in both themes. */
+  /* bg-active (not bg-sunken) so skeletons stay visible in both themes. */
   .vr-skeleton {
     display: block;
     border-radius: var(--vr-radius-1);
@@ -246,8 +245,6 @@
     margin-top: var(--vr-space-2);
   }
 
-  /* Avatar (people) and sigil (agents) share sizes and nothing else. */
-
   .vr-avatar,
   .vr-sigil {
     --_size: 1.75rem;
@@ -309,7 +306,6 @@
     color: var(--vr-accent-fg);
   }
 
-  /* A working agent with no face: the tile is lit. A state, not an alert, so it does not move. */
   .vr-sigil[data-working] {
     border-color: var(--vr-accent);
     background-color: var(--vr-accent);
@@ -355,13 +351,11 @@
     letter-spacing: -0.03em;
   }
 
-  /* A working agent whose eyes don't scan is ringed: initials have no eyes, and motion can be off. */
   .vr-sigil--letters[data-working],
   :root[data-motion="off"] .vr-sigil--face[data-working] {
     outline: var(--vr-ring) solid var(--vr-accent);
   }
 
-  /* <html data-shape>: agents are squares and people are round unless the person wants one shape. */
   :root[data-shape="round"] .vr-sigil--face {
     border-radius: 50%;
   }
@@ -381,8 +375,6 @@
   .vr-ticker::before {
     content: "⠋";
   }
-
-  /* Status badge: tone, glyph and outline together, so status never rests on color alone. */
 
   .vr-status {
     display: inline-flex;
@@ -741,7 +733,6 @@
     letter-spacing: -0.02em;
   }
 
-  /* With no motion to show it, a working agent's face is ringed. */
   @media (prefers-reduced-motion: reduce) {
     .vr-sigil--face[data-working] {
       outline: var(--vr-ring) solid var(--vr-accent);

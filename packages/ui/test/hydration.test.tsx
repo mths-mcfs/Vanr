@@ -34,7 +34,6 @@ describe("hydration keeps the Field ids", () => {
         console.error = original;
       }
       expect(errors).toEqual([]);
-      // Same ids and the same label targets after hydration as in the server HTML.
       const server = facts(html);
       const client = facts(container.innerHTML);
       expect(client.ids).toEqual(server.ids);
@@ -65,7 +64,6 @@ describe("hydration keeps the sector and decision primitives, and the blocks", (
       }
       expect(errors).toEqual([]);
       expect(facts(container.innerHTML).ids).toEqual(facts(html).ids);
-      // Every label and labelledby still points at an element of the hydrated tree.
       const targets = [
         ...[...container.querySelectorAll("[aria-labelledby]")].flatMap((node) =>
           (node.getAttribute("aria-labelledby") ?? "").split(" "),

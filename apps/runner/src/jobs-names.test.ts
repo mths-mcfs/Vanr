@@ -9,8 +9,6 @@ import { type JobEvent, Jobs } from "./jobs";
 import { defaultPolicyContext, sandboxOff } from "./sandbox";
 import type { SecretStore } from "./secrets";
 
-// What a Claude Code job reports besides its output: the files it changed and the commands the permission
-// blocked. A secret's value in a file name or in a blocked command does not go to the server.
 const dir = mkdtempSync(join(tmpdir(), "runner-jobs-names-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const SECRET = "s3cr3t-value-0042";
@@ -26,7 +24,6 @@ test("the changed files and the blocked commands of a job are masked", async () 
   }));
   const root = access.agentRoot(agent);
   execFileSync("git", ["init", "-q"], { cwd: root });
-  // A Claude Code double: writes a file named after the secret and reports a blocked command that has it.
   const claude = join(dir, "claude");
   const denial = { tool_name: "Bash", tool_input: { command: `curl -H X-Key:${SECRET} https://x.test` } };
   writeFileSync(

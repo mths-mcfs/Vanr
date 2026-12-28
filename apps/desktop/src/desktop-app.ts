@@ -86,11 +86,8 @@ export interface DesktopAppOptions {
   readonly ssePath?: string;
   readonly onPairRequested?: () => void;
   readonly onAtWorkTransition?: (transition: AtWorkTransition) => void;
-  /** Debounce delay for persisting resized/moved window bounds (default 300ms). */
   readonly boundsSaveDebounceMs?: number;
-  /** Enforce single-instance PID lock in `configDir` (defaults to `persistConfig`). */
   readonly singleInstance?: boolean;
-  /** Optional OS autostart sync callback invoked when `launchAtLogin` changes. */
   readonly syncAutostart?: (enabled: boolean) => AutostartSyncResult;
 }
 
@@ -106,7 +103,6 @@ export interface DesktopAppSnapshot {
   readonly pairingPrompt: PairPromptInfo | null;
 }
 
-/** Resolves the initial URL loaded inside the sandboxed Vanr workspace BrowserWindow. */
 export function resolveWorkspaceWindowUrl(config: DesktopConfig): string {
   if (!config.serverUrl) return SETUP_VIEW_URL;
   if (config.workspaceId) {
@@ -117,10 +113,6 @@ export function resolveWorkspaceWindowUrl(config: DesktopConfig): string {
 
 const sectorIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
 
-/**
- * A page inside the configured workspace (`/workspace/<id>/<section>`), on the configured server's origin.
- * Without a workspace it falls back to the workspace window URL (the setup view when no server is set).
- */
 function resolveWorkspaceSectionUrl(config: DesktopConfig, section: string): string {
   if (!config.serverUrl || !config.workspaceId) return resolveWorkspaceWindowUrl(config);
   let server: string;
@@ -141,13 +133,11 @@ export function resolveWorkspaceSectorsUrl(config: DesktopConfig): string {
   return resolveWorkspaceSectionUrl(config, "sectors");
 }
 
-/** One sector: `/workspace/<id>/sectors/<sectorId>`; an invalid sector id falls back to the sectors hub. */
 export function resolveWorkspaceSectorUrl(config: DesktopConfig, sectorId: string): string {
   if (!sectorIdRe.test(sectorId)) return resolveWorkspaceSectorsUrl(config);
   return resolveWorkspaceSectionUrl(config, `sectors/${encodeURIComponent(sectorId)}`);
 }
 
-/** Resolves the bundled tray icon path (packaged `app/assets/tray.png`, or dev `assets/tray.png`). */
 export function resolveTrayIconPath(resourcesDir?: string | null): string | undefined {
   if (!resourcesDir) return undefined;
   const packaged = join(resourcesDir, "app", "assets", "tray.png");
@@ -282,7 +272,6 @@ export class DesktopApp {
     return this.trayController;
   }
 
-  /** Boots the native window (workspace or first-run setup), tray, hotkey, and paired runner. */
   start(): Promise<void> {
     if (this.shutdownPromise) {
       throw new Error("DesktopApp has already shut down");
@@ -292,7 +281,6 @@ export class DesktopApp {
     return this.startPromise;
   }
 
-  /** Focuses and reveals the main Vanr workspace window, or the setup view if unconfigured. */
   showWindow(): DesktopWindow | null {
     if (this.shuttingDown) return null;
     if (!this.config.serverUrl) {
@@ -306,10 +294,6 @@ export class DesktopApp {
     return this.window;
   }
 
-  /**
-   * Shows the main window on a page of the configured server (a tray deep link). A URL off the server's
-   * origin is refused and the window just comes forward; with no server configured the setup view opens.
-   */
   navigateMainWindow(url: string): DesktopWindow | null {
     if (this.shuttingDown) return null;
     const serverUrl = this.config.serverUrl;
@@ -319,8 +303,7 @@ export class DesktopApp {
       return this.showWindow();
     }
     if (this.window) {
-      // Always load on a tray deep-link click: SPA pushState/replaceState navigations can move the page away
-      // from the last URL reported to the native adapter, making a getUrl() equality skip land on the wrong screen.
+      // Always load: SPA pushState can diverge from adapter's last reported URL.
       this.window.loadUrl(url);
     } else {
       this.window = this.createMainWindow(serverUrl, url);
@@ -341,10 +324,6 @@ export class DesktopApp {
     return this.setupWindow;
   }
 
-  /**
-   * Brings Vanr to the foreground and dispatches quick-open inside the workspace webview only when
-   * the active page matches the configured trusted server origin.
-   */
   async triggerQuickOpen(): Promise<boolean> {
     if (this.shuttingDown) return false;
     if (!this.config.serverUrl) {
@@ -368,7 +347,6 @@ export class DesktopApp {
     return true;
   }
 
-  /** Validates and handles an incoming `vanr://` deep link. Open routes focus and navigate strictly on the configured server origin; pairing links only reveal Setup. */
   handleDeepLink(rawUrl: string): boolean {
     if (this.shuttingDown) return false;
     const parsed = parseDeepLinkUrl(rawUrl);
@@ -498,12 +476,7 @@ export class DesktopApp {
     return this.supervisor.pair(request);
   }
 
-  /**
-   * Starts the explicit device-confirmation pairing flow asynchronously and returns immediately
-   * with `{ ok: true, started: true, state }` so Setup RPC never hits Electrobun's 1-second
-   * request deadline while the runner waits for human approval. Progress and final outcome are
-   * pushed via `stateChanged` messages (and readable via `getSetupState()`).
-   */
+  /** Starts pairing asynchronously to avoid Electrobun's 1s RPC deadline. */
   beginInteractivePairing(params: StartPairingParams = {}): SetupActionResult {
     if (this.shuttingDown) {
       return {
@@ -557,10 +530,6 @@ export class DesktopApp {
     return { ok: true, started: true, state: this.getSetupState() };
   }
 
-  /**
-   * Starts explicit device-confirmation pairing and awaits its completion.
-   * For RPC handlers subject to short request timeouts, use `beginInteractivePairing()`.
-   */
   async startInteractivePairing(params: StartPairingParams = {}): Promise<SetupActionResult> {
     const started = this.beginInteractivePairing(params);
     if (!started.ok || !this.activePairingTask) {
@@ -664,11 +633,6 @@ export class DesktopApp {
     };
   }
 
-  /**
-   * Deterministic, idempotent clean shutdown: unregisters global hotkeys, aborts AtWork polling
-   * and WebSocket/SSE streams, destroys the tray, closes windows, and awaits full embedded runner
-   * process-tree reap before marking `shutdownCompleted = true`.
-   */
   shutdown(): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise;
     this.shuttingDown = true;
@@ -682,9 +646,7 @@ export class DesktopApp {
       for (const cleanup of this.cleanups.splice(0)) {
         try {
           cleanup();
-        } catch {
-          // Continue teardown even if one listener cleanup fails.
-        }
+        } catch {}
       }
 
       const setupWin = this.setupWindow;
@@ -710,8 +672,7 @@ export class DesktopApp {
       if (this.beforeQuitUnsub) {
         try {
           this.beforeQuitUnsub();
-        } catch {
-        }
+        } catch {}
         this.beforeQuitUnsub = null;
       }
       this.logBuffer.push("system", "Desktop app shutdown complete");
@@ -731,9 +692,7 @@ export class DesktopApp {
 
     this.started = true;
 
-    // Electrobun dispatches `before-quit` synchronously and inspects `event.response = { allow: false }`.
-    // Keep this veto active throughout async shutdown so a second quit during runner teardown is also
-    // vetoed until `supervisor.dispose()` finishes, then re-issue `runtime.quit()`.
+    // Electrobun checks before-quit veto synchronously via event.response = { allow: false }.
     this.beforeQuitUnsub = this.runtime.onBeforeQuit((event) => {
       if (this.shutdownCompleted) return;
       event.response = { allow: false };
@@ -796,7 +755,6 @@ export class DesktopApp {
 
     this.trayController.start();
 
-    // autoStartRunner only starts if the embedded runner is already explicitly paired.
     if (this.config.autoStartRunner) {
       await this.supervisor.start();
     }
@@ -865,12 +823,10 @@ export class DesktopApp {
       if (this.shuttingDown || !this.config.serverUrl) return;
       if (!isTrustedBridgeUrl(nextUrl, this.config.serverUrl)) return;
 
-      // Capture workspaceId from `/workspace/<id>` navigations when none was set yet.
       const workspaceMatch = /^\/workspace\/([a-zA-Z0-9_-]{1,128})(?:\/|$)/.exec(new URL(nextUrl).pathname);
       if (workspaceMatch?.[1] && !this.config.workspaceId) {
         this.updatePreferences({ workspaceId: workspaceMatch[1] });
       } else if (this.trayController?.getSnapshot().status === "auth_required") {
-        // User may have just signed in inside the webview; refresh authenticated AtWork immediately.
         void this.trayController.refreshNow();
       }
 
@@ -1122,7 +1078,6 @@ export class DesktopApp {
       return;
     }
     if (actionId === "runner.pair") {
-      // Explicit pairing only: open the setup/pairing UI so the user confirms pairing.
       this.openSetupWindow();
       this.onPairRequested?.();
       if (this.config.serverUrl && !this.pairingInProgress) {
@@ -1135,7 +1090,6 @@ export class DesktopApp {
       return;
     }
     if (actionId === "app.quit") {
-      // Routes through the same synchronous before-quit veto -> awaited shutdown -> final quit path.
       this.runtime.quit();
     }
   }

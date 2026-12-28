@@ -17,8 +17,6 @@ import { SwitchControl } from "./Choice.tsx";
 import { joinIds } from "./Field.tsx";
 import { Icon } from "./Icon.tsx";
 
-/** narrow: 680px, conversations and forms. default: 760px, lists. wide and full: real tables,
- *  boards and calendars only. */
 export type ScreenWidth = "narrow" | "default" | "wide" | "full";
 
 export type ScreenProps = HTMLAttributes<HTMLDivElement> & {
@@ -26,11 +24,6 @@ export type ScreenProps = HTMLAttributes<HTMLDivElement> & {
   width?: ScreenWidth;
 };
 
-/**
- * The content column of a screen inside the sheet: centered, with the first block 40px from the
- * top. It has no title slot on purpose: a screen about one thing opens with an IdentityRow, and a
- * list screen opens with its first group. Not for content outside the sheet (dialogs, panels).
- */
 export function Screen({ width = "default", className, ...props }: ScreenProps) {
   return <div {...props} className={cx("vr-screen", `vr-screen--${width}`, className)} />;
 }
@@ -50,36 +43,21 @@ function isListRow(node: ReactNode): boolean {
     : false;
 }
 
-/** Whether the group around a row rendered as a list, so the row renders as (or in) its item. */
 const InList = createContext(false);
 
 export type GroupLabelProps = HTMLAttributes<HTMLHeadingElement> & {
-  /** The heading level in the screen's outline. A label is a section heading, so h2 by default. */
   as?: "h2" | "h3" | "h4" | "p";
 };
 
-/**
- * The quiet label above a group: 13px, subtle, 34px above and 10px below. Prefer Group's `label`
- * prop, which also names the group; use this alone only above something that is not a Group.
- * Never a page title: screens have none.
- */
 export function GroupLabel({ as: Tag = "h2", className, ...props }: GroupLabelProps) {
   return <Tag {...props} className={cx("vr-group-label", className)} />;
 }
 
 export type GroupProps = HTMLAttributes<HTMLElement> & {
-  /** The quiet label above the box. It also names the group for assistive tech. */
   label?: ReactNode;
-  /** Forces list semantics on or off. By default the group is a list when every child is a Row or
-   *  a SwitchRow written directly inside it (arrays from .map() count). */
   list?: boolean;
 };
 
-/**
- * The one block type: a raised box of rows split by a faint hairline. Every piece of a screen is a
- * group: an identity, a list, a decision, a set of settings. Not for a single sentence or an empty
- * state (write the sentence on the sheet), and never nested in another group.
- */
 export function Group({ label, list, children, className, ...props }: GroupProps) {
   const labelId = useId();
   const asList = list ?? Children.toArray(children).every(isListRow);
@@ -88,7 +66,7 @@ export function Group({ label, list, children, className, ...props }: GroupProps
   const box = (
     <Tag
       {...props}
-      // An explicit role keeps the list a list where list-style: none would drop it (Safari).
+      // Explicit role="list" preserves list semantics in Safari with list-style: none.
       role={asList ? "list" : named ? "group" : props.role}
       aria-labelledby={named ? joinIds(labelId, props["aria-labelledby"]) : props["aria-labelledby"]}
       className={cx("vr-group", className)}
@@ -105,26 +83,16 @@ export function Group({ label, list, children, className, ...props }: GroupProps
   );
 }
 
-/** muted (default): a status or a date. strong: the figure the row is about. decision: waits for
- *  the person, in amber; nothing else uses it. */
 export type RowValueTone = "muted" | "strong" | "decision";
 
 type RowAction = {
-  /**
-   * Makes the row navigate. Pass the element that renders the anchor, with no children: an
-   * AppLink in the web app, or a plain <a href>. The row renders its content inside it and shows
-   * a chevron unless `trailing` says otherwise.
-   */
   link?: ReactElement;
-  /** Makes the row a button. Ignored when `link` is set. */
   onClick?: MouseEventHandler<HTMLButtonElement>;
-  /** Button rows only. */
   disabled?: boolean;
 };
 
 type Trailing = ReactNode | "chevron";
 
-/** The trailing slot a row ends up with: link rows default to a chevron, null drops it. */
 function resolveTrailing(trailing: Trailing | undefined, link: ReactElement | undefined): Trailing {
   if (trailing !== undefined) return trailing;
   return link !== undefined ? "chevron" : null;
@@ -145,29 +113,15 @@ function linkRow(link: ReactElement, className: string, trailing: boolean, conte
 
 export type RowProps = RowAction & {
   title: ReactNode;
-  /** A muted middle column: when it runs, where it lives. Aligned across the rows of a group. */
   detail?: ReactNode;
-  /**
-   * Right-aligned: a status, a date, a figure, people. A <small> inside it reads as a quiet note
-   * after the figure ("US$ 38 <small>of US$ 120</small>"); a Meter or Avatars sit in it as well.
-   */
   value?: ReactNode;
   valueTone?: RowValueTone;
   leading?: ReactNode;
-  /** After the value: "chevron" for navigation, or a short node. Link rows get a chevron by
-   *  default; pass null to drop it. A switch goes in a SwitchRow, not here. */
   trailing?: Trailing;
-  /** item (default): a thing in a list, 56px, title in weight 500. property: a key and its value,
-   *  50px, title in weight 400. */
   kind?: "item" | "property";
   className?: string;
 };
 
-/**
- * One line of a group. Static, a link (`link`) or a button (`onClick`); never a link that also
- * holds a button or a switch. Use IdentityRow for the first row of a group about one thing, and
- * SwitchRow for an on/off setting.
- */
 export function Row({
   title,
   detail,
@@ -228,9 +182,7 @@ export function Row({
 }
 
 export type SwitchRowProps = {
-  /** The setting, in words. It is the switch's label: clicking it toggles the switch. */
   title: ReactNode;
-  /** A muted line that explains the setting; it becomes the switch's description. */
   detail?: ReactNode;
   checked?: boolean;
   defaultChecked?: boolean;
@@ -243,11 +195,6 @@ export type SwitchRowProps = {
   className?: string;
 };
 
-/**
- * An on/off setting as a row of a group: the title on the left is the label, the switch on the
- * right applies at once. For a switch with a caption (an identity row's "Running"), use Switch with
- * labelPosition="start" in IdentityRow's `trailing`.
- */
 export function SwitchRow({ title, detail, className, id, ...props }: SwitchRowProps) {
   const inList = useContext(InList);
   const generated = useId();
@@ -283,22 +230,13 @@ export type IdentityRowProps = RowAction & {
   tile: ReactNode;
   name: ReactNode;
   description?: ReactNode;
-  /** The name's element. h2 by default; pass h1 when this identity opens the screen. A button row
-   *  always renders a span, since a button cannot hold a heading. */
   nameAs?: "h1" | "h2" | "h3" | "p";
   value?: ReactNode;
   valueTone?: RowValueTone;
-  /** "chevron" for navigation, or a node: a Switch with labelPosition="start". Link rows get a
-   *  chevron by default; pass null to drop it. */
   trailing?: Trailing;
   className?: string;
 };
 
-/**
- * The first row of a group that presents one thing: a sector, the agent, a decision, a process, a
- * person. A tile, the name (16px, 600) and one sentence under it. Only first, only once per group;
- * a list of things uses Row with a small leading tile instead.
- */
 export function IdentityRow({
   tile,
   name,
@@ -362,11 +300,6 @@ export function IdentityRow({
 
 export type GroupActionsProps = HTMLAttributes<HTMLElement>;
 
-/**
- * The last line of a group, holding its buttons on the right, 8px apart. One Button
- * variant="primary" at most, the others variant="quiet"; a destructive action goes last or in the
- * screen's "more" menu. Not for a lone link: make that a Row.
- */
 export function GroupActions({ className, ...props }: GroupActionsProps) {
   const Item = useContext(InList) ? "li" : "div";
   return <Item {...props} className={cx("vr-group-actions", className)} />;

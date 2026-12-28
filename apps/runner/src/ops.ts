@@ -74,19 +74,12 @@ export interface OpContext {
   secrets: SecretStore;
   sandbox: CommandSandbox;
   policy: PolicyContext;
-  /** With `scope`: a sector request (see `Principal`). */
   agent: Principal | null;
   signal: AbortSignal;
-  /** A chunk of streamed output (only when the server asked for it). */
   onOutput?: (stream: "stdout" | "stderr", chunk: string) => void;
-  /** Registers or clears an interactive PTY handle alongside its protocol acknowledgement state. */
   onTerminal?: (handle: InteractiveTerminalHandle | null, state: TerminalState) => void;
 }
 
-/**
- * Collects output up to the cap, keeping half from the start and half from the end. It masks before it
- * cuts: a secret that crosses the cap is replaced whole, never left half visible.
- */
 class Capture {
   private head = "";
   private tail = "";
@@ -111,7 +104,6 @@ class Capture {
     }
     this.tail = (this.tail + s).slice(-OUTPUT_MAX / 2);
   }
-  /** The masked output, with what the mask still held. Call once, at the end. */
   text() {
     this.add(this.mask.end());
     return this.cut ? `${this.head}\n[… cut …]\n${this.tail}` : this.head;
@@ -124,11 +116,6 @@ function blockedSecretFile(ctx: Pick<OpContext, "access" | "secrets" | "agent">,
   if (files.includes(path)) throw new RunnerError("bad_request", "Secret files are not readable by agents");
 }
 
-/**
- * The one check before any file leaves the agent's folders (read_file, the browser's upload): the path is
- * resolved to its real path (a symlink counts by its target) inside the agent's folder or one allowed for it,
- * is not one of the agent's secret files and is a file. Returns the real path to read.
- */
 export function readableFile(
   ctx: Pick<OpContext, "access" | "secrets" | "agent">,
   requested: string,
@@ -141,16 +128,10 @@ export function readableFile(
   return { path, size: st.size };
 }
 
-/** Without a policy from the server, no network. */
 const NO_NETWORK: NetworkPolicyFrame = { mode: "off", domains: [] };
 
-/** Domains the process takes to the proxy: none with the network off. */
 export const domainsFor = (network: NetworkPolicyFrame) => (network.mode === "off" ? [] : network.domains);
 
-/**
- * Starts an agent process inside the sandbox (or outside, if the person turned it off in this environment).
- * Returns the shell line and the wrapper, which reports the blocked hosts and releases the network list at the end.
- */
 export async function sandboxed(
   ctx: Pick<OpContext, "sandbox" | "policy">,
   input: {
@@ -164,7 +145,6 @@ export async function sandboxed(
     domains: string[];
     network: NetworkPolicyFrame;
     signal?: AbortSignal;
-    /** Fail closed even when the environment configured `sandbox: off`. */
     requireSandbox?: boolean;
   },
 ): Promise<Wrapped | null> {
@@ -187,17 +167,11 @@ export async function sandboxed(
   return unchecked.length ? { ...wrapped, unchecked } : wrapped;
 }
 
-/** A note on stderr when a folder became read-only for having too many files to check. */
 const uncheckedNote = (paths: readonly string[] = []) =>
   paths.length
     ? `[sandbox] ${paths.join(", ")} has more than ${WALK_MAX} entries, too many to check for git hooks and config; it is read-only for this command. Remove files you no longer need.\n`
     : "";
 
-/**
- * Environment of an agent process: without the API keys or the Claude Code/Codex login of whoever
- * paired, without the sockets of the person's session (SSH key agent, D-Bus, X11) and with a TMPDIR in the
- * agent's folder (/tmp is read-only in the sandbox).
- */
 export function agentEnv(
   root: string,
   add: { secrets?: Record<string, string>; internal?: Record<string, string>; tmpDir?: string },
@@ -209,7 +183,6 @@ export function agentEnv(
   return env;
 }
 
-/** Bun's PTY (POSIX only): the command believes it is in a terminal and sends color and progress. */
 export const ptyAvailable = () =>
   process.platform !== "win32" && typeof Bun !== "undefined" && "Terminal" in Bun;
 
@@ -220,28 +193,18 @@ export async function execOp(
     cwd?: string;
     timeoutSeconds?: number;
     network?: NetworkPolicyFrame;
-    /** Live terminal: runs in a PTY of this size; without a PTY on the system, through pipes. */
     pty?: { cols: number; rows: number };
-    /** Opt-in interactive PTY: keeps stdin open for keyboard takeover when no secrets are materialized. */
     interactive?: boolean;
-    /** Grace window between SIGTERM and SIGKILL on timeout/abort (defaults to 3000 ms). */
     killGraceMs?: number;
-    /** Require live OS sandbox isolation even if `sandbox: off` is set in the environment. */
     requireSandbox?: boolean;
-    /** Extra readable directories to mount into the sandbox (e.g. isolated Code Mode scratchDir). */
     extraReadable?: string[];
-    /** Explicit writable directories overriding the default workspace folders. */
     writable?: string[];
-    /** Additional read-denied paths enforced by the OS sandbox. */
     denyRead?: string[];
-    /** Additional write-denied paths enforced by the OS sandbox. */
     denyWrite?: string[];
-    /** Explicit TMPDIR override (avoids touching `<agentRoot>/.tmp` when isolated scratch is used). */
     tmpDir?: string;
   },
 ): Promise<ExecResult> {
   ctx.access.requireTool("commands");
-  // Every sector command runs in the live sandbox, even where the person turned it off.
   const requireSandbox = args.requireSandbox === true || !!ctx.agent?.scope;
   const root = ctx.access.agentRoot(ctx.agent);
   const extraReadable = (args.extraReadable ?? []).map((p) => real(p));
@@ -260,7 +223,6 @@ export async function execOp(
     readable: [...folders, ...extraReadable],
     writable: args.writable ?? folders,
     liberated: folders.slice(1),
-    // Without an agent the root is the work folder itself, already the whole reach.
     denyRead: [...(args.denyRead ?? []), ...(ctx.agent ? [ctx.access.workRoot()] : [])],
     denyWrite: args.denyWrite,
     domains: domainsFor(network),
@@ -274,7 +236,6 @@ export async function execOp(
         throw err;
       })
     : { env: {}, masks: [] as [string, string][], release: () => {} };
-  // Aborted while preparing (the sandbox, the secrets): no process starts.
   if (ctx.signal.aborted) {
     secrets.release();
     wrapped?.release();
@@ -289,8 +250,7 @@ export async function execOp(
         internal: noPlanEnv(root),
         tmpDir: args.tmpDir,
       });
-      // With secrets, no PTY: colors in a terminal can split a secret with escape sequences, which the live masking
-      // reads as plain text and wouldn't recognize. Piped, programs print it whole and the masking holds.
+      // Disable PTY when secrets exist so ANSI escapes cannot split secret values.
       const pty = args.pty && ptyAvailable() && secrets.masks.length === 0 ? args.pty : null;
       const interactive = Boolean(args.interactive && pty && secrets.masks.length === 0);
       let terminalOpen = false;
@@ -310,7 +270,6 @@ export async function execOp(
       const err = new Capture(secrets.masks);
       let streamed = 0;
       let pending: { stream: "stdout" | "stderr"; chunk: string }[] = [];
-      // One mask per stream: a secret cut between two pieces of the same stream is held, not sent.
       const live = { stdout: new StreamMasker(secrets.masks), stderr: new StreamMasker(secrets.masks) };
       const emit = (stream: "stdout" | "stderr", masked: string) => {
         if (!ctx.onOutput || !masked || streamed >= STREAM_MAX) return;
@@ -377,16 +336,14 @@ export async function execOp(
         clearInterval(flusher);
         ctx.signal.removeEventListener("abort", onAbort);
         flush();
-        // What the masks still held goes out at the end, masked, BEFORE closing the terminal stream
-        // so live interactive subscribers receive the final PTY output tail before SSE EOF.
+        // Flush masker tail before closing terminal so live SSE receives final bytes.
         emit("stdout", live.stdout.end());
         emit("stderr", live.stderr.end());
         closeTerminal(timedOut ? "timeout" : "exited");
         const stdout = out.text();
         resolve({
           exitCode: timedOut ? 124 : canceled ? 130 : code,
-          // In a PTY the output comes with color and `\r`: the model reads the clean version, masked again
-          // (a secret split by an escape sequence only shows once the sequence is gone); the person saw the raw.
+          // PTY output carries ANSI/CR; re-mask after stripping escapes so split secrets are caught.
           stdout: pty ? maskSecrets(plainTerminal(stdout), secrets.masks) : stdout,
           stderr: uncheckedNote(wrapped?.unchecked) + err.text(),
           truncated: out.cut || err.cut,
@@ -396,10 +353,7 @@ export async function execOp(
         });
       };
       if (pty) {
-        // Non-interactive commands close stdin (`</dev/null`), as with pipes: what asks a question gets EOF
-        // instead of waiting for the timeout. Opted-in interactive commands keep PTY stdin open for takeover
-        // and disable PTY line-discipline echo before advertising readiness so typed keystrokes never echo
-        // into runner output streams or persisted run_events.
+        // Interactive PTY disables echo before ready marker so keystrokes never leak to logs.
         const PTY_READY_MARKER = "\x1b_vanr:pty-ready\x1b\\";
         const shellCommand = interactive
           ? `stty -echo 2>/dev/null || true; printf '\\033_vanr:pty-ready\\033\\\\'; ${wrapped?.command ?? args.command}`
@@ -508,11 +462,9 @@ export async function execOp(
           }
         }
         void proc.exited.then(async (code) => {
-          // Stop accepting stdin/resize immediately on exit, but keep the terminal state open until
-          // all buffered PTY output is drained and flushed to the server.
+          // Stop accepting input on exit but keep terminal open until buffered tail flushes.
           inputOpen = false;
-          // What the terminal still had buffered arrives before the end; a background process that holds the
-          // terminal doesn't hold the result.
+          // 200ms cap stops background processes holding the PTY from blocking exit.
           await Promise.race([ended, new Promise<void>((resolve) => setTimeout(resolve, 200))]);
           const rest = decoder.decode();
           if (rest) pushPtyChunk(rest);
@@ -569,7 +521,6 @@ const looksBinary = (buf: Buffer) => {
   }
 };
 
-/** The masks of the agent's secrets (none without an agent, or while the secrets are locked). */
 const masksOf = (ctx: OpContext) => (ctx.agent ? ctx.secrets.masks(ctx.agent) : Promise.resolve([]));
 
 export async function codeEvalOp(
@@ -606,9 +557,7 @@ export async function readOp(ctx: OpContext, args: { path: string; maxBytes?: nu
   const { path, size } = readableFile(ctx, args.path);
   const max = Math.min(args.maxBytes ?? READ_MAX, READ_MAX);
   const all = readFileSync(path);
-  // Masked before the cut, in every byte form of a secret (UTF-8 and its escaped forms, UTF-16, Latin-1):
-  // what comes back is the start of the mask of the whole file, so a cut never leaves part of a secret.
-  // Text and binary alike: a real binary that holds a secret comes back changed.
+  // Mask in all byte encodings before slicing so cuts never leak secret prefixes.
   const { bytes: buf, truncated } = maskBytesPrefix(all, await masksOf(ctx), max);
   const binary = looksBinary(buf);
   return {
@@ -629,7 +578,6 @@ export function writeOp(
   blockedSecretFile(ctx, path);
   if (path === ctx.access.agentRoot(ctx.agent))
     throw new RunnerError("bad_request", "Cannot write the folder itself");
-  // The same rule as the sandbox: git hook, shell rc, config of a tool that runs outside it.
   const escalation = protectedPath(path, ctx.access.foldersFor(ctx.agent));
   if (escalation)
     throw new RunnerError("not_allowed", `${args.path} is protected (${escalation}); agents cannot write it`);
@@ -639,10 +587,8 @@ export function writeOp(
     args.encoding === "base64" ? Buffer.from(args.content, "base64") : Buffer.from(args.content, "utf8");
   if (data.byteLength > READ_MAX) throw new RunnerError("too_large", "File is larger than 5 MB");
   mkdirSync(dirname(path), { recursive: true });
-  // Aborted: nothing is written. The resolved file keeps its mode and owner.
   if (ctx.signal.aborted) throw new RunnerError("canceled", "Canceled");
-  // Node writes the whole buffer or throws (a size limit, a full disk, a quota): a short write is an error,
-  // never a success, and the error says the file may be cut.
+  // Short writes throw instead of succeeding with a truncated file.
   try {
     const fd = openSync(
       path,
@@ -673,7 +619,6 @@ export async function listOp(ctx: OpContext, args: { path: string }): Promise<Li
     ctx.agent ? ctx.secrets.secretFiles(ctx.agent, ctx.access.agentRoot(ctx.agent)) : [],
   );
   const names = readdirSync(path).sort();
-  // A file name can carry a secret's value too (`touch "$TOKEN"`).
   const masks = await masksOf(ctx);
   const entries: ListResult["entries"] = [];
   for (const name of names) {
@@ -697,7 +642,6 @@ function needAgent(ctx: Pick<OpContext, "agent">): Principal {
   return ctx.agent;
 }
 
-/** The folder a validation or a staging works on: the agent's own, or `path`, one of its folders. */
 function workFolder(ctx: OpContext, path?: string): string {
   const dir = path ? ctx.access.resolve(ctx.agent, path) : ctx.access.agentRoot(ctx.agent);
   if (!existsSync(dir)) throw new RunnerError("not_found", `${path} does not exist`);
@@ -723,7 +667,6 @@ export async function validateRunOp(
   const r = await validator.run({
     root,
     argv: args.argv,
-    // Outside every work folder, and one per agent and sector.
     workDir: join(run.home, "validate", agentDir(agent)),
     secretPaths: ctx.secrets.secretFiles(agent, ctx.access.agentRoot(agent)),
     secretMasks: run.masks,
@@ -740,7 +683,6 @@ export async function validateRunOp(
   };
 }
 
-/** The agent's stagings for this scope, in the runner folder: another sector's id finds nothing here. */
 const stagingsOf = (home: string, agent: Principal) => join(home, "staging", agentDir(agent));
 
 export function stagingCreateOp(
@@ -755,17 +697,12 @@ export function stagingCreateOp(
   return { stagingId: basename(staging.dir) };
 }
 
-/** Opens one of the agent's stagings; its folder must still be one the agent may use. */
 function openStaging(ctx: OpContext, home: string, stagingId: string): StagingWorkspace {
   const staging = StagingWorkspace.open(join(stagingsOf(home, needAgent(ctx)), stagingId));
   ctx.access.resolve(ctx.agent, staging.target);
   return staging;
 }
 
-/**
- * The same checks as `write` for the live path a staged file lands on: inside the agent's folders, not one of
- * its secret files, not a path that runs outside the sandbox (git hooks, shell rc, tool config).
- */
 function stageable(ctx: OpContext, staging: StagingWorkspace, rel: string): void {
   const lexical = join(staging.target, rel);
   if (!inside(lexical, staging.target))
@@ -808,15 +745,9 @@ export function stagingDiffOp(
   };
 }
 
-/** A keyed request's part in the ledger (see `OpLedger`); none for a request without a key. */
 type Keyed = Pick<LedgerRun, "key" | "resumed" | "mutating">;
 
-/**
- * Finishes a promote the runner was stopped in the middle of; when that undid it (or there was none), promotes.
- * Every staged path is checked again first: the work folder may have changed since it was staged. A keyed retry
- * whose first run may have completed without its answer being kept gets back that run's answer, from the commit
- * journal begun under its key.
- */
+/** Finishes interrupted promote before retrying; keyed retries read commit journal. */
 export function stagingPromoteOp(
   ctx: OpContext,
   args: { stagingId: string },
@@ -835,12 +766,7 @@ export function stagingPromoteOp(
   return staging.promote({ signal: ctx.signal, ...(keyed ? { key: keyed.key } : {}) });
 }
 
-/**
- * A keyed retry whose first run got as far as removing the staging finds it gone: then it is discarded. A discard
- * removes only the staging's own folder in the runner's home and never touches the work folder, so it does not
- * need the staging's folder to still be one the principal may use: a sector whose folder grant was revoked, or
- * whose server-side cleanup scope opens no folder, still drops what it staged.
- */
+/** Discard deletes only runner-owned staging, so revoked sectors may still clean up. */
 export function stagingDiscardOp(
   ctx: OpContext,
   args: { stagingId: string },

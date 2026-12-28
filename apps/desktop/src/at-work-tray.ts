@@ -8,11 +8,9 @@ import type { NotificationBridge } from "./notifications.ts";
 import { computeCrashBackoffMs, type RunnerStatus } from "./runner-supervisor.ts";
 
 export type AtWorkAgent = Pick<Agent, "id" | "name" | "handle" | "archivedAt"> & {
-  /** Whether it is the workspace's Principal Agent; an older server leaves it out. */
   readonly isPrimary?: boolean;
 };
 export type AtWorkRun = Pick<WorkingRun, "runId" | "status"> & {
-  /** Null for a sector's own run, which has no agent. */
   readonly agentId: string | null;
   readonly channelId?: string;
   readonly what?: string;
@@ -24,24 +22,18 @@ export interface AtWorkSector {
   readonly id: string;
   readonly name: string;
   readonly status: "active" | "paused";
-  /** Active non-terminal process runs of this sector the person can see; null when process data is unavailable. */
   readonly runningProcessRuns: number | null;
-  /** True when at least one active process or run page for this sector went unchecked or failed. */
   readonly processRunsTruncated?: boolean;
 }
 
-/** Decisions waiting on the person: exact, or a lower bound when the open queue was not fully checked. */
 export interface AtWorkDecisionCount {
   readonly count: number;
   readonly atLeast: boolean;
 }
 
-/** Sector and decision state; each part is null when the server can't tell (an older server, or a failed lookup). */
 export interface AtWorkOperations {
-  /** Non-archived sectors, in the server's order. */
   readonly sectors: readonly AtWorkSector[] | null;
   readonly decisions: AtWorkDecisionCount | null;
-  /** Running process runs across the scanned processes; a lower bound when `processRunsTruncated`. */
   readonly runningProcessRuns: number | null;
   readonly processRunsTruncated: boolean;
 }
@@ -132,9 +124,7 @@ export interface HttpAtWorkClientOptions {
   readonly fetch?: AtWorkFetchLike;
   readonly maxResponseBytes?: number;
   readonly requestTimeoutMs?: number;
-  /** Enables Vanr's native `/api/v1/realtime?workspaceId=...` WebSocket subscription (default `true`). */
   readonly realtimeWebSocket?: boolean;
-  /** Optional relative SSE path (same origin) to use instead of or alongside WebSocket realtime. */
   readonly ssePath?: string;
   readonly createWebSocket?: RealtimeSocketFactory;
   readonly realtimeReconnectBaseMs?: number;
@@ -170,12 +160,10 @@ const WS_READY_OPEN = 1;
 
 const MAX_TRAY_SECTOR_ITEMS = 6;
 const MAX_SSE_LINE_BYTES = 64 * 1024;
-/** Open-queue paging, as `apps/web/src/frame/waiting.ts`: 100 per page, at most 10 pages. */
 const DECISIONS_PAGE_LIMIT = 100;
 const DECISIONS_MAX_PAGES = 10;
 const MAX_SECTOR_MEMBER_LOOKUPS = 25;
 const MAX_PROCESS_RUN_SCANS = 10;
-/** Non-terminal process run states (`ACTIVE` in apps/server/src/processes/motor.ts). */
 const ACTIVE_PROCESS_RUN_STATUSES = ["queued", "running", "waiting", "paused"] as const;
 const ACTIVE_PROCESS_RUN_STATUS_SET: ReadonlySet<string> = new Set(ACTIVE_PROCESS_RUN_STATUSES);
 const RELEVANT_RUN_EVENTS: ReadonlySet<string> = new Set([
@@ -195,7 +183,6 @@ const CHANNEL_LIST_EVENTS: ReadonlySet<string> = new Set([
   "channel.member_removed",
 ]);
 
-/** Workspace-scoped and per-person events that change sectors, process runs or the decision queue. */
 const OPERATIONS_EVENT_PREFIXES = ["sector.", "process.", "decision."] as const;
 const OPERATIONS_EVENTS: ReadonlySet<string> = new Set([
   "approval.requested",
@@ -282,7 +269,6 @@ const processRunsPayloadSchema = z.object({
   nextCursor: z.string().nullable(),
 });
 
-/** An endpoint an older server may lack, or this member may not read. */
 type OptionalResult<T> =
   | { readonly kind: "ok"; readonly data: T }
   | { readonly kind: "forbidden" }
@@ -298,10 +284,6 @@ const channelsPayloadSchema = z.object({
   ),
 });
 
-/**
- * Formats in-memory session cookies matching the target trusted URL into a `Cookie` header value.
- * Filters expired cookies, `Secure` cookies on non-HTTPS URLs, and mismatched domains/paths.
- */
 export function formatCookieHeader(
   cookies: readonly DesktopCookie[],
   targetUrl: string,
@@ -336,11 +318,6 @@ export function formatCookieHeader(
   return pairs.length > 0 ? pairs.join("; ") : null;
 }
 
-/**
- * Computes active agents matching `apps/web/src/frame/at-work.ts`:
- * agents that have at least one active run, in agent list order, excluding archived agents. A run with no
- * agent (a sector's own) lights none.
- */
 export function selectAgentsAtWork<T extends AtWorkAgent>(
   agents: readonly T[],
   runs: readonly AtWorkRun[],
@@ -349,10 +326,6 @@ export function selectAgentsAtWork<T extends AtWorkAgent>(
   return agents.filter((agent) => busy.has(agent.id) && agent.archivedAt === null);
 }
 
-/**
- * The Principal Agent among the busy agents: the one marked `isPrimary`. An older server marks none, and then the
- * busy agent stands for it, as the workspace has only one.
- */
 export function principalOf<T extends AtWorkAgent>(agents: readonly T[]): T | undefined {
   const marked = agents.find((agent) => agent.isPrimary === true);
   if (marked !== undefined) return marked;
@@ -508,10 +481,6 @@ function createBunWebSocket(url: string, headers: Record<string, string>): Realt
   return adapter;
 }
 
-/**
- * Strict-origin, size-bounded HTTP + realtime client for Vanr workspace `listAgents`,
- * `listActiveRuns`, and `/api/v1/realtime` WebSocket (plus optional SSE with reconnect-on-EOF).
- */
 export class HttpAtWorkClient implements AtWorkClient {
   readonly serverUrl: string;
   readonly workspaceId: string;
@@ -571,7 +540,6 @@ export class HttpAtWorkClient implements AtWorkClient {
 
   async fetchAtWork(signal: AbortSignal): Promise<AtWorkData> {
     const ws = encodeURIComponent(this.workspaceId);
-    // Cancel sibling fan-out chains (decision paging, member lookups, run scans) as soon as any branch fails.
     const pollAbort = new AbortController();
     const onExternalAbort = () => pollAbort.abort(signal.reason);
     if (signal.aborted) {
@@ -636,11 +604,6 @@ export class HttpAtWorkClient implements AtWorkClient {
     return { decisions, ...activity };
   }
 
-  /**
-   * Counts the decisions waiting on the signed-in person, as `apps/web/src/frame/waiting.ts` does: the
-   * approvals they may answer (`myApprovalQueue`) plus the open non-approval items they may resolve (any
-   * item for a workspace admin, else items of sectors they lead). Null when the server can't tell.
-   */
   private async fetchWaitingDecisions(signal: AbortSignal): Promise<AtWorkDecisionCount | null> {
     const ws = encodeURIComponent(this.workspaceId);
     const [overview, me] = await Promise.all([
@@ -657,8 +620,7 @@ export class HttpAtWorkClient implements AtWorkClient {
     const scan = await this.scanOpenDecisions(signal, admin || !roleKnown);
     if (scan === null) return null;
     if (!roleKnown) {
-      // Without the person's role only their approvals are certain; any non-approval item (including sectorless
-      // items an admin could resolve) makes this count a lower bound.
+      // Without role, non-approval items (incl. sectorless) make count a lower bound.
       return { count: approvals, atLeast: scan.truncated || scan.items.length > 0 };
     }
     if (admin) return { count: approvals + scan.items.length, atLeast: scan.truncated };
@@ -679,7 +641,7 @@ export class HttpAtWorkClient implements AtWorkClient {
     );
     const led = new Set<string>();
     for (const [index, result] of members.entries()) {
-      // 403: not a member of that sector, so not its lead. Anything else leaves the count unknown.
+      // 403 means not a sector member/lead; other failures leave count unknown.
       if (result.kind === "unavailable") return null;
       if (result.kind === "ok" && result.data.members.some((m) => m.userId === userId && m.role === "lead")) {
         led.add(looked[index] as string);
@@ -692,11 +654,6 @@ export class HttpAtWorkClient implements AtWorkClient {
     };
   }
 
-  /**
-   * Pages the open queue for non-approval items the person might resolve. Approvals are skipped (they come
-   * from `myApprovalQueue`), and so are items with no sector unless the person is an admin. `truncated`
-   * says pages remained when the scan stopped, so the count is a lower bound.
-   */
   private async scanOpenDecisions(
     signal: AbortSignal,
     admin: boolean,
@@ -737,10 +694,6 @@ export class HttpAtWorkClient implements AtWorkClient {
     return { items, truncated: true };
   }
 
-  /**
-   * Lists the workspace's non-archived sectors and counts active (non-terminal) process runs across
-   * `queued`, `running`, `waiting` and `paused` runs of active processes in non-paused sectors.
-   */
   private async fetchSectorActivity(signal: AbortSignal): Promise<Omit<AtWorkOperations, "decisions">> {
     const ws = encodeURIComponent(this.workspaceId);
     const [sectorsRes, processesRes] = await Promise.all([
@@ -823,11 +776,6 @@ export class HttpAtWorkClient implements AtWorkClient {
     };
   }
 
-  /**
-   * GETs an endpoint the tray can live without. A 401 still ends the session, and abort or a refused
-   * redirect still fail the poll; a 403 reads as `forbidden`, and any other failure (404 on an older
-   * server, 5xx, bad payload) as `unavailable`.
-   */
   private async getOptionalJson<T>(
     path: string,
     schema: z.ZodType<T>,
@@ -849,12 +797,6 @@ export class HttpAtWorkClient implements AtWorkClient {
     return parsed.success ? { kind: "ok", data: parsed.data } : { kind: "unavailable" };
   }
 
-  /**
-   * Fetches the signed-in member's permission-checked workspace channels
-   * (`GET /api/v1/workspaces/:id/channels`) and reconciles Vanr WebSocket channel subscriptions
-   * (`{ type: "subscribe", channelId }` / `{ type: "unsubscribe", channelId }`) so channel-scoped
-   * `run.*` events from Vanr's `Hub` reach the tray immediately without an open channel window.
-   */
   private syncChannelSubscriptions(signal: AbortSignal, callbacks?: AtWorkEventCallbacks): Promise<void> {
     if (signal.aborted) return Promise.resolve();
     if (this.channelSyncInFlight) {
@@ -886,7 +828,6 @@ export class HttpAtWorkClient implements AtWorkClient {
         if (startedVersion === this.channelSyncVersion) {
           this.knownChannelIds = nextChannels;
         } else {
-          // A newer channel.created event arrived mid-fetch: keep newly learned channels and re-sync.
           for (const id of nextChannels) {
             this.knownChannelIds.add(id);
           }
@@ -899,11 +840,9 @@ export class HttpAtWorkClient implements AtWorkClient {
           callbacks?.onAuthEnded?.(err.status ?? 401);
           try {
             this.activeSocket?.close(WS_CLOSE_SESSION_ENDED, "auth_required");
-          } catch {
-          }
+          } catch {}
           return;
         }
-        // Gracefully ignore 404/405 or transient fetch errors; cached channel IDs remain subscribed.
       }
     })().finally(() => {
       if (this.channelSyncInFlight === run) {
@@ -1056,8 +995,7 @@ export class HttpAtWorkClient implements AtWorkClient {
       const onAbort = () => {
         try {
           socket?.close(1000, "aborted");
-        } catch {
-        }
+        } catch {}
         finish(1000);
       };
 
@@ -1082,8 +1020,7 @@ export class HttpAtWorkClient implements AtWorkClient {
           if (socket.readyState === WS_READY_OPEN) {
             try {
               socket.send(JSON.stringify({ type: "ping" }));
-            } catch {
-            }
+            } catch {}
           }
         }, this.realtimePingMs);
         pingTimer.unref?.();
@@ -1161,12 +1098,11 @@ export class HttpAtWorkClient implements AtWorkClient {
               void this.syncChannelSubscriptions(signal, handlers);
             }
           }
-        } catch {
-        }
+        } catch {}
       };
 
       socket.onerror = () => {
-        // Close event follows onerror; let onclose resolve cleanly.
+        // onclose follows onerror; resolve there.
       };
 
       socket.onclose = (ev) => {
@@ -1304,8 +1240,7 @@ export class HttpAtWorkClient implements AtWorkClient {
                 if (kind && isTrayRefreshEvent(kind)) {
                   currentEvent = kind;
                 }
-              } catch {
-              }
+              } catch {}
             }
           }
           nl = buffer.indexOf("\n");
@@ -1397,10 +1332,6 @@ function safeLabel(raw: string, maxChars = 60): string {
   return sanitizeLogLine(raw, { maxLineLength: maxChars }).text;
 }
 
-/**
- * The decisions badge, as the web rail draws it on its Decisions place (`apps/web/src/frame/Rail.tsx`): "99+" past
- * 99, "N+" for a lower bound, "…" for an unchecked queue, and null when nothing waits.
- */
 export function formatDecisionBadge(decisions: AtWorkDecisionCount | null | undefined): string | null {
   if (!decisions) return null;
   if (decisions.count === 0) return decisions.atLeast ? "…" : null;
@@ -1428,7 +1359,6 @@ function formatProcessRunSummary(
   return null;
 }
 
-/** Decisions and sectors menu items; counts only while the AtWork fetch is live. */
 function operationsMenu(operations: AtWorkOperations | null | undefined, live: boolean): TrayMenuItem[] {
   const ops = live ? operations : null;
   const sectors = ops?.sectors ?? null;
@@ -1460,7 +1390,6 @@ function operationsMenu(operations: AtWorkOperations | null | undefined, live: b
   }
   items.push({ type: "normal", id: "sectors.open", label: sectorsLabel, enabled: true });
 
-  // Sectors that need a look: paused ones first, then active ones with active, incomplete, or unavailable run scans.
   const notable = [
     ...paused,
     ...(sectors ?? []).filter(
@@ -1483,16 +1412,13 @@ function operationsMenu(operations: AtWorkOperations | null | undefined, live: b
   return items;
 }
 
-/** Pure presentation mapper turning live AtWork + Runner status into system tray title, tooltip, and menu items. */
 export function buildTrayPresentation(
   atWork: AtWorkSnapshot,
   runner: RunnerStatus,
   options: { readonly notificationsEnabled: boolean },
 ): TrayPresentation {
   const live = atWork.status === "ok";
-  // The workspace has one agent, its Principal Agent: no other face is shown, and other runs only count.
   const principal = principalOf(atWork.activeAgents);
-  // A busy Principal is at least one run, even when the list of runs came without it.
   const runs =
     atWork.status === "auth_required"
       ? 0
@@ -1768,10 +1694,6 @@ export class AtWorkTrayController {
     }
   }
 
-  /**
-   * Invalidates the active session epoch, aborts any in-flight HTTP poll or realtime socket,
-   * clears stale active agents/runs, and transitions the tray immediately into `auth_required`.
-   */
   private handleAuthLoss(reason: string, failures: number): void {
     this.sessionEpoch++;
     this.clearPollTimer();
@@ -1843,9 +1765,7 @@ export class AtWorkTrayController {
           this.handleAuthLoss("Session ended; sign in again", this.snapshot.consecutiveFailures);
         },
       })
-      .catch(() => {
-        // Polling remains authoritative if realtime fails.
-      })
+      .catch(() => {})
       .finally(() => {
         parentSignal.removeEventListener("abort", onParentAbort);
         if (this.realtimeAbort === rtAbort) {
@@ -2010,7 +1930,6 @@ export class AtWorkTrayController {
     this.onTransition?.({ started, finished, active: activeAgents });
 
     if (this.notifications) {
-      // Only the Principal Agent tells it finished: an older agent's run only counts.
       for (const agent of finished.filter((each) => principalOf([each]) === each)) {
         const displayName = agent.name || agent.handle;
         this.notifications.notify({

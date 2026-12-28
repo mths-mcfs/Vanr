@@ -1,6 +1,4 @@
 @layer vanr.components {
-  /* Sector badge: the sector's agent tone, and a pause glyph and word while its kill switch holds it. */
-
   .vr-sector {
     display: inline-flex;
     align-items: center;
@@ -77,9 +75,6 @@
     font-weight: var(--vr-weight-regular);
   }
 
-  /* Coverage bar: settled alone, blocked by a rule, missing knowledge. The legend carries the
-     numbers, so the bar is a picture of them. */
-
   .vr-coverage {
     display: flex;
     flex-direction: column;
@@ -149,9 +144,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* Effect scale: K0 only reads, K3 cannot be undone. The steps wear the tone; the class and its
-     meaning stay in text colors, which read on every plane. */
-
   .vr-effect {
     display: inline-flex;
     align-items: center;
@@ -205,8 +197,6 @@
     min-width: 0;
     color: var(--vr-fg-muted);
   }
-
-  /* Decision card: a card with the decision rail on its leading edge and an action bar under it. */
 
   .vr-decision-card {
     position: relative;
@@ -271,8 +261,6 @@
     padding-top: var(--vr-space-3);
     border-top: var(--vr-border) solid var(--vr-line);
   }
-
-  /* Kill switch: on while the sector runs. Engaged, the switch and its state word turn to danger. */
 
   .vr-killswitch-field {
     display: inline-flex;

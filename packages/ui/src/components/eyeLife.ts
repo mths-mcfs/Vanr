@@ -1,6 +1,5 @@
 const BLINK_EVERY_MS = 2400;
 const BLINK_MS = 260;
-/** How far the eyes turn, in units of the 100-unit tile, and how many tiles away they turn all the way. */
 const TURN = 3.4;
 const FULL_TURN_TILES = 2.5;
 
@@ -40,7 +39,6 @@ function track(event: PointerEvent) {
   frame ??= requestAnimationFrame(turn);
 }
 
-/** Gives life to a face's eyes until the returned function is called. */
 export function enliven(eyes: SVGGElement, { followPointer }: { followPointer: boolean }): () => void {
   faces.add(eyes);
   blinking ??= setInterval(blink, BLINK_EVERY_MS);

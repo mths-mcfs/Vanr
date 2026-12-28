@@ -23,7 +23,6 @@ const REDACTED = "[REDACTED]";
 const TRUNCATION_SUFFIX = "… [truncated]";
 const encoder = new TextEncoder();
 
-// Secret patterns applied across full sanitized text before truncating or splitting into entries.
 const URL_CREDENTIAL_RE = /\b(https?:\/\/)([^:@\s/]+):([^@\s/]+)@/gi;
 const AUTH_HEADER_RE = /\b((?:proxy-)?authorization\s*[:=]\s*(?:bearer|basic|token)\s+)\S+/gi;
 const AUTH_RAW_HEADER_RE = /\b((?:proxy-)?authorization\s*[:=]\s*)(?!\[REDACTED\])\S+/gi;
@@ -42,17 +41,13 @@ const SK_PREFIX_TOKEN_RE = /\bsk-[A-Za-z0-9._-]{8,}\b/g;
 const PEM_BEGIN_RE = /-----BEGIN\s+[A-Z0-9 _-]*(?:PRIVATE KEY|SECRET|TOKEN|KEY)[A-Z0-9 _-]*-----/i;
 const PEM_END_RE = /-----END\s+[A-Z0-9 _-]+-----/i;
 
-// Detects a secret-introducing header/key whose value may arrive on the following line(s).
 const PENDING_SECRET_VALUE_RE =
   /(?:^|[\s,{])(?:"?(?:(?:proxy-)?authorization|x-api-key|(?:set-)?cookie|token|access_token|refresh_token|apikey|api_key|secret|password|passwd|credential|device_code|user_code|pairing_code|session_id|session)"?\s*[:=]\s*(?:bearer|basic|token)?|\b(?:bearer|basic))\s*$/i;
-// Detects a line that introduced a header/credential whose value may fold onto indented continuation lines.
 const FOLDABLE_SECRET_HEADER_RE =
   /\b(?:(?:proxy-)?authorization|x-api-key|(?:set-)?cookie|bearer|basic|token|access_token|refresh_token|api_key|apikey|secret|password|credential)\b/i;
-// Detects a non-secret header or JSON/YAML key-value pair at column 0 / sibling indent.
 const HEADER_OR_KV_START_RE = /^(?:[A-Za-z][A-Za-z0-9_-]*\s*[:=]|"[A-Za-z0-9_.-]+"\s*:)/;
 const STRUCTURAL_CLOSE_RE = /^[}\]),;]+$/;
 
-/** Strips ANSI escape codes (CSI, OSC, ESC) and C0/C1 control characters in linear time. */
 export function stripAnsiAndControl(input: string, preserveNewlines = false): string {
   let out = "";
   let i = 0;
@@ -130,7 +125,6 @@ export function stripAnsiAndControl(input: string, preserveNewlines = false): st
   return out;
 }
 
-/** Redacts credentials, tokens, pairing codes, headers, and registered secrets from sanitized text. */
 export function redactSecrets(input: string, extraSecrets?: ReadonlySet<string> | readonly string[]): string {
   let out = input
     .replace(URL_CREDENTIAL_RE, `$1${REDACTED}:${REDACTED}@`)
@@ -208,11 +202,7 @@ function findUnescapedQuote(line: string, quote: '"' | "'"): number {
   return -1;
 }
 
-/**
- * Finds a secret key/header whose value opens with `"` or `'` and never closes with an unescaped
- * matching quote of the same character before end of line (so `"` inside `'...'` does not end a
- * single-quoted secret, and `'` inside `"..."` does not end a double-quoted secret).
- */
+// Match exact opening quote so ' inside "..." (or vice versa) won't close it.
 function findOpenSecretQuote(
   cleaned: string,
 ): { readonly quote: '"' | "'"; readonly valueStartIndex: number } | null {
@@ -253,13 +243,6 @@ function startsWithSecretKey(trimmed: string): boolean {
   );
 }
 
-/**
- * Stateful line-by-line redactor for a single log stream (`stdout` or `stderr`).
- * Preserves continuation context across newline-delimited writes so folded HTTP headers,
- * multi-line JSON/YAML secret values, same-indent cookie continuations, mixed-quote multi-line
- * secrets, backslash-continued credentials, and PEM key blocks are redacted before truncation
- * without leaking continuation values or clobbering non-secret sibling fields.
- */
 export class StreamLineRedactor {
   private state: ContinuationState = { kind: "none" };
 
@@ -278,7 +261,6 @@ export class StreamLineRedactor {
 
     const finalize = (value: string): string => (wasOversized ? `${value}${TRUNCATION_SUFFIX}` : value);
 
-    // 1. PEM block continuation.
     if (this.state.kind === "pem_block") {
       if (PEM_END_RE.test(cleaned)) {
         this.state = { kind: "none" };
@@ -287,7 +269,6 @@ export class StreamLineRedactor {
       return finalize(trimmed.length === 0 ? cleaned : `${leadingWs}${REDACTED}`);
     }
 
-    // 2. Unclosed quoted secret value spanning multiple lines (matches exact opening quote char).
     if (this.state.kind === "open_quote") {
       const closeIdx = findUnescapedQuote(cleaned, this.state.quote);
       if (closeIdx < 0) {
@@ -300,7 +281,6 @@ export class StreamLineRedactor {
       return finalize(`${leadingWs}${REDACTED}${quoteChar}${safeTail}`);
     }
 
-    // 3. Previous line introduced a secret header/key expecting its value on the next line.
     if (this.state.kind === "expect_value") {
       if (trimmed.length === 0 || STRUCTURAL_CLOSE_RE.test(trimmed)) {
         this.state = { kind: "none" };
@@ -342,7 +322,6 @@ export class StreamLineRedactor {
             isJsonKey: false,
           };
         } else if (isClosedSingleValue) {
-          // Complete next-line JSON/quoted secret value: clear state so same-indent sibling fields survive.
           this.state = { kind: "none" };
         } else {
           this.state = {
@@ -356,14 +335,12 @@ export class StreamLineRedactor {
       this.state = { kind: "none" };
     }
 
-    // 4. Previous line contained a redacted secret header/cookie; redact folded/indented continuations.
     if (this.state.kind === "folded_header") {
       if (trimmed.length === 0 || STRUCTURAL_CLOSE_RE.test(trimmed)) {
         this.state = { kind: "none" };
         return finalize(cleaned);
       }
-      // Keep cookie continuation active even when a continuation cookie is named `token`/`session`,
-      // handing off only when a non-cookie line (such as a colon header or unclosed quoted secret) arrives.
+      // Keep cookie continuation across token/session names until a non-cookie line.
       const isSameIndentCookiePair =
         this.state.isCookie &&
         indent >= this.state.baseIndent &&
@@ -382,8 +359,7 @@ export class StreamLineRedactor {
         }
         return finalize(`${leadingWs}${REDACTED}`);
       }
-      // Never swallow a non-secret JSON sibling property (`"status": "ok"`), and hand off a fresh
-      // same-indent secret key (`password='...`) so its own continuation state is tracked cleanly.
+      // Preserve non-secret JSON siblings; hand off fresh same-indent secret keys.
       if (
         (JSON_PROPERTY_START_RE.test(trimmed) && !startsWithSecretKey(trimmed)) ||
         (indent <= this.state.baseIndent && startsWithSecretKey(trimmed))
@@ -420,7 +396,6 @@ export class StreamLineRedactor {
       return redactSecrets(cleaned, extraSecrets);
     }
 
-    // Unclosed double- or single-quoted value on a secret key/JSON property (preserving exact quote char).
     const openQuote = findOpenSecretQuote(cleaned);
     if (openQuote) {
       this.state = { kind: "open_quote", quote: openQuote.quote };
@@ -428,7 +403,6 @@ export class StreamLineRedactor {
       return `${redactSecrets(prefix, extraSecrets)}${REDACTED}`;
     }
 
-    // Secret key/header with value deferred to the next line (e.g. `Authorization:`, `"token":`, `Cookie:`, `Bearer`).
     if (PENDING_SECRET_VALUE_RE.test(trimmed)) {
       this.state = {
         kind: "expect_value",
@@ -443,7 +417,6 @@ export class StreamLineRedactor {
     const redacted = redactSecrets(cleaned, extraSecrets);
     if (redacted !== cleaned) {
       const isCookie = /(?:set-)?cookie\s*:/i.test(cleaned);
-      // Backslash or semicolon line continuation right after a redacted credential.
       if (/\\$/.test(trimmed) || (isCookie && /;\s*$/.test(trimmed))) {
         this.state = {
           kind: "expect_value",
@@ -453,7 +426,6 @@ export class StreamLineRedactor {
           isJsonKey: false,
         };
       } else if (FOLDABLE_SECRET_HEADER_RE.test(cleaned) && !/["']\s*,?\s*$/.test(trimmed)) {
-        // Non-JSON-closed secret header/line may fold onto deeper-indented (or same-indent cookie) continuation lines.
         this.state = { kind: "folded_header", baseIndent: indent, isCookie };
       }
     }
@@ -461,7 +433,6 @@ export class StreamLineRedactor {
   }
 }
 
-/** Truncates a string to fit within both character and UTF-8 byte limits on clean Unicode code-point boundaries. */
 export function truncateUtf8(
   input: string,
   maxChars: number,
@@ -499,11 +470,7 @@ export function truncateUtf8(
   return { text, bytes: usedBytes + suffixBytes };
 }
 
-/**
- * Sanitizes and redacts a complete log line BEFORE truncating to `maxLineLength` / `maxBytes`.
- * When an input exceeds `MAX_REDACT_INPUT_CHARS`, its redacted prefix is kept and the remainder
- * is dropped rather than emitted as an uncontexted fragment.
- */
+/** Redacts full line before truncating; drops oversized tails to avoid fragment leaks. */
 export function sanitizeLogLine(
   line: string,
   options?: {
@@ -568,7 +535,6 @@ export class LogRingBuffer {
     return this.dropped;
   }
 
-  /** Registers an additional runtime secret value (minimum length 4) that will always be redacted. */
   registerSecret(secret: string): void {
     const trimmed = secret.trim();
     if (trimmed.length >= 4) {
@@ -585,7 +551,6 @@ export class LogRingBuffer {
     return this.appendSanitized(stream, text, bytes, now);
   }
 
-  /** Creates a stateful line pusher for one subprocess stream so continued credentials stay redacted. */
   createStreamPusher(stream: LogStream): (rawLine: string, now?: Date) => LogEntry {
     const redactor = new StreamLineRedactor();
     return (rawLine: string, now: Date = new Date()): LogEntry => {
@@ -595,10 +560,6 @@ export class LogRingBuffer {
     };
   }
 
-  /**
-   * Sanitizes and redacts a multi-line chunk BEFORE splitting into individual log entries so
-   * multi-line headers, folded continuations, or JSON secret payloads never leak across line breaks.
-   */
   pushChunk(stream: LogStream, chunk: string, now: Date = new Date()): LogEntry[] {
     if (!chunk) return [];
     const bounded = chunk.length > MAX_REDACT_INPUT_CHARS ? chunk.slice(0, MAX_REDACT_INPUT_CHARS) : chunk;

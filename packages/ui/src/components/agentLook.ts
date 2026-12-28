@@ -1,6 +1,5 @@
 import { AGENT_INKS, type AgentInk, OFFERED_AGENT_BODIES } from "@vanr/contract";
 
-/** The gradient of the tile behind the body. */
 export const AGENT_COLORS = [
   "lavanda",
   "violeta",
@@ -20,7 +19,6 @@ export type AgentColor = (typeof AGENT_COLORS)[number];
 export type AgentEyes = (typeof AGENT_EYES)[number];
 export type DrawnBody = (typeof OFFERED_AGENT_BODIES)[number];
 
-/** A look with every part known: what the sigil draws. */
 export interface AgentLook {
   body: DrawnBody;
   color: AgentColor;
@@ -28,7 +26,6 @@ export interface AgentLook {
   ink: AgentInk;
 }
 
-/** The parts of a look, in the order the picker offers them. */
 export const LOOK_PARTS = {
   body: OFFERED_AGENT_BODIES,
   color: AGENT_COLORS,
@@ -66,7 +63,6 @@ const EARLIER_EYES = new Map<unknown, AgentEyes>([
 const listed = <T extends string>(list: readonly T[], value: unknown, earlier?: Map<unknown, T>): T =>
   list.find((v) => v === value) ?? earlier?.get(value) ?? (list[0] as T);
 
-/** Reads anything stored as a look, part by part. */
 export function normalizeLook(value: unknown): AgentLook {
   const v: { [K in LookPart]?: unknown } = typeof value === "object" && value !== null ? value : {};
   return {
@@ -77,14 +73,12 @@ export function normalizeLook(value: unknown): AgentLook {
   };
 }
 
-/** Whether two stored looks draw the same agent: compared part by part, whatever the key order. */
 export function sameLook(a: unknown, b: unknown): boolean {
   const x = normalizeLook(a);
   const y = normalizeLook(b);
   return (Object.keys(LOOK_PARTS) as LookPart[]).every((part) => x[part] === y[part]);
 }
 
-/** A look for "Shuffle": the drawn parts only, so what else an agent has stored can stay. */
 export function randomLook(random: () => number = Math.random): AgentLook {
   const at = <T>(list: readonly T[]): T => list[Math.floor(random() * list.length) % list.length] as T;
   return {

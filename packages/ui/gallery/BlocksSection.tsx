@@ -22,12 +22,10 @@ import { Section } from "./Section.tsx";
 const PEOPLE = ["Ana Souza", "Jonas Lind", "Bruno Costa"];
 const SCOUT_LOOK = { color: "ceu", eyes: "oval", adornment: "none" };
 
-/** A link that goes nowhere: the gallery has no routes. The web app passes an AppLink instead. */
 function SampleLink(props: ComponentPropsWithoutRef<"a">) {
   return <a {...props} href="#blocks" />;
 }
 
-/** The main blocks of the five approved screens, built from the package alone. */
 function Sheet({ t }: { t: Copy }) {
   const b = t.blockSamples;
   const [running, setRunning] = useState(true);
@@ -130,8 +128,6 @@ function Sheet({ t }: { t: Copy }) {
   );
 }
 
-/** The --vr-* declarations of the loaded stylesheets' :root rules that change with the scheme:
- *  light-dark() as written, or the toggles the build turns it into. */
 function schemeTokens(): string[] {
   const found: string[] = [];
   const walk = (rules: CSSRuleList) => {
@@ -148,18 +144,12 @@ function schemeTokens(): string[] {
   for (const sheet of document.styleSheets) {
     try {
       walk(sheet.cssRules);
-    } catch {
-      // A stylesheet from another origin cannot be read; the package's own are same-origin.
-    }
+    } catch {}
   }
   return found;
 }
 
-/**
- * A token resolves its light or dark value where it is declared, on :root, so a nested
- * color-scheme alone cannot show the other theme. The sheets declare the tokens again on
- * themselves, under their own color-scheme (gallery.css).
- */
+/** Tokens resolve light-dark() on :root; sheets re-declare under own color-scheme. */
 function useSchemeTokens() {
   useEffect(() => {
     const style = document.createElement("style");

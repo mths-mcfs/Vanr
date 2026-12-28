@@ -10,9 +10,7 @@ export type ToastInput = {
   tone: Tone;
   title: ReactNode;
   description?: ReactNode;
-  /** One follow-up action, such as "Undo". */
   action?: { label: string; altText: string; onAction: () => void };
-  /** Milliseconds on screen. Defaults to the provider's duration. */
   duration?: number;
 };
 
@@ -32,11 +30,8 @@ export function useToast(): ToastApi {
 }
 
 export type ToastProviderProps = {
-  /** Name of the notification region, in the interface language (e.g. "Notifications"). */
   label: string;
-  /** Accessible name of each toast's close button. */
   closeLabel: string;
-  /** How many toasts are on screen at once; the rest wait in line. */
   visible?: number;
   duration?: number;
   children: ReactNode;

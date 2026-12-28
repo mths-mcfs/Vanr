@@ -83,10 +83,6 @@ function canonicalPrimaryKey(token: string): string | null {
   return NAMED_KEYS[token.toLowerCase()] ?? null;
 }
 
-/**
- * Validates and canonicalizes a desktop shortcut accelerator such as `CommandOrControl+Shift+Space`.
- * Rejects bare keys without modifiers, duplicate or conflicting modifiers, empty segments, and control chars.
- */
 export function validateAccelerator(input: string): string {
   if (typeof input !== "string") {
     throw new HotkeyError("invalid_accelerator", "Shortcut accelerator must be a string");
@@ -166,11 +162,6 @@ export class QuickOpenHotkeyManager {
     return this.current?.accelerator ?? null;
   }
 
-  /**
-   * Registers the global quick-open accelerator.
-   * Any previous binding is unregistered before registering the new one; if the OS rejects the new binding,
-   * the previous binding is restored so the app does not lose or leak shortcuts.
-   */
   register(accelerator: string, handler: () => void): boolean {
     if (this.disposed) return false;
     const canonical = validateAccelerator(accelerator);
@@ -208,7 +199,6 @@ export class QuickOpenHotkeyManager {
     return this.register(accelerator, this.current.handler);
   }
 
-  /** Unregisters the active shortcut if one is registered. Safe to call repeatedly. */
   unregister(): void {
     if (!this.current) return;
     const active = this.current;
@@ -216,7 +206,6 @@ export class QuickOpenHotkeyManager {
     this.shortcuts.unregister(active.accelerator);
   }
 
-  /** Unregisters any active shortcut and prevents further registrations. */
   dispose(): void {
     this.disposed = true;
     this.unregister();

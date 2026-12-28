@@ -86,12 +86,10 @@ export function MenuSeparator({
   return <DropdownPrimitive.Separator {...props} className={cx("vr-menu-separator", className)} />;
 }
 
-/** A set of <MenuRadioItem /> options where one is chosen, such as a language or a theme. */
 export const MenuRadioGroup = DropdownPrimitive.RadioGroup;
 
 export type MenuRadioItemProps = ComponentPropsWithRef<typeof DropdownPrimitive.RadioItem>;
 
-/** One option of a MenuRadioGroup. The chosen one carries a check mark. */
 export function MenuRadioItem({ children, className, ...props }: MenuRadioItemProps) {
   return (
     <DropdownPrimitive.RadioItem

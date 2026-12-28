@@ -69,7 +69,6 @@ describe("AtWork system tray controller", () => {
       { agentId: "a2", runId: "r2", status: "running" },
       { agentId: "a1", runId: "r3", status: "running" },
       { agentId: "a1", runId: "r4", status: "running" },
-      // A sector's own run has no agent: it lights none.
       { agentId: null, runId: "r5", status: "running" },
     ];
 
@@ -90,7 +89,6 @@ describe("AtWork system tray controller", () => {
     );
     expect(header).toBe(`vanr.session_token=${tokVal}`);
 
-    // Secure cookies are withheld on plain http loopback.
     expect(
       formatCookieHeader(
         [{ name: "vanr.session_token", value: tokVal, secure: true }],
@@ -138,7 +136,6 @@ describe("AtWork system tray controller", () => {
     expect(ids).toContain("runner.stop");
     expect(ids).toContain("runner.restart");
 
-    // Paused running runner shows Resume Runner and paused tooltip.
     const pausedPres = buildTrayPresentation(
       {
         status: "ok",
@@ -156,7 +153,6 @@ describe("AtWork system tray controller", () => {
     expect(pausedIds).toContain("runner.resume");
     expect(pausedIds).not.toContain("runner.pause");
 
-    // Unpaired runner offers Pair action, not Start/Stop.
     const unpairedPres = buildTrayPresentation(
       {
         status: "idle",
@@ -194,7 +190,6 @@ describe("AtWork system tray controller", () => {
     };
     const ada: AtWorkAgent = { id: "a1", name: "Ada", handle: "ada", archivedAt: null, isPrimary: true };
 
-    // An older agent busy while the Principal is idle: its run counts, and nobody is named.
     const older = buildTrayPresentation(
       snapshot([legacy], [{ agentId: "a2", runId: "r1", status: "running" }]),
       makeRunnerStatus("stopped"),
@@ -204,7 +199,6 @@ describe("AtWork system tray controller", () => {
     expect(older.tooltip).not.toContain("Old Bot");
     expect(items(older).some((item) => item.id.startsWith("agent:"))).toBe(false);
 
-    // Both busy: the one marked Principal is named, whatever the order.
     const both = buildTrayPresentation(
       snapshot(
         [legacy, ada],
@@ -223,7 +217,6 @@ describe("AtWork system tray controller", () => {
         .map((item) => item.id),
     ).toEqual(["agent:a1"]);
 
-    // A busy Principal whose runs did not come along is still one run, never "0 runs" above its name.
     const bare = buildTrayPresentation(snapshot([ada], []), makeRunnerStatus("stopped"), {
       notificationsEnabled: true,
     });
@@ -1232,7 +1225,6 @@ describe("AtWork system tray controller", () => {
 
 type Route = (url: URL) => Response | Promise<Response>;
 
-/** A mock Vanr server: exact-path routes, 404 for everything else, and a hit count per path. */
 function serveRoutes(routes: Record<string, Route>) {
   const hits = new Map<string, number>();
   const server = Bun.serve({
@@ -1342,7 +1334,6 @@ describe("AtWork tray: sectors, process runs and decisions", () => {
     });
     const data = await c.fetchAtWork(new AbortController().signal);
     expect(data.operations?.decisions).toEqual({ count: 4, atLeast: false });
-    // Admins resolve anything: no sector membership lookups.
     expect([...hits.keys()].some((path) => path.endsWith("/members"))).toBe(false);
   });
 
@@ -1398,7 +1389,6 @@ describe("AtWork tray: sectors, process runs and decisions", () => {
       [`${WS}/decisions`]: (url) => {
         pages++;
         const from = Number(url.searchParams.get("cursor") ?? "0");
-        // One item the owner may resolve, one approval (skipped), and always another page.
         return Response.json({
           decisions: [
             decision(`d_${from}`, "process_ask", "s1"),
@@ -1437,8 +1427,6 @@ describe("AtWork tray: sectors, process runs and decisions", () => {
       atLeast: true,
     });
 
-    // When /me fails with 0 approvals and an open sectorless item (e.g. admin's knowledge gap), the badge must
-    // stay a lower bound ("…") rather than disappearing as an exact 0.
     const noMeSectorless = client({
       [`${WS}/overview`]: () => Response.json({ myApprovalQueue: 0 }),
       "/api/v1/me": () => new Response("boom", { status: 500 }),
@@ -1568,7 +1556,6 @@ describe("AtWork tray: sectors, process runs and decisions", () => {
           queued: [{ id: "pr_q", sectorId: "s_sales", status: "queued" }],
           running: [
             { id: "pr_r", sectorId: "s_sales", status: "running" },
-            // Same id as queued (transitioned mid-poll): counted once.
             { id: "pr_q", sectorId: "s_sales", status: "running" },
           ],
           waiting: [{ id: "pr_w", sectorId: "s_sales", status: "waiting" }],
@@ -1588,13 +1575,11 @@ describe("AtWork tray: sectors, process runs and decisions", () => {
     ]);
     expect(data.operations?.runningProcessRuns).toBe(4);
     expect(data.operations?.processRunsTruncated).toBe(false);
-    // Drafts and processes of paused sectors are not scanned.
     expect(hits.has(`${WS}/processes/p_draft/runs`)).toBe(false);
     expect(hits.has(`${WS}/processes/p_close/runs`)).toBe(false);
   });
 
   test("marks incomplete or unavailable process run scans per sector and in the tray menu", async () => {
-    // 11 eligible processes: the 11th belongs to s_overflow and goes unscanned -> 0+ process runs + shortcut.
     const processes = Array.from({ length: 10 }, (_, idx) => ({
       id: `p_${idx}`,
       sectorId: "s_base",
@@ -1648,7 +1633,6 @@ describe("AtWork tray: sectors, process runs and decisions", () => {
     expect(overflowMenu.get("sector:s_base")?.label).toBe("▶ Base: 1+ process runs");
     expect(overflowMenu.get("sector:s_overflow")?.label).toBe("▶ Overflow: 0+ process runs");
 
-    // Failed process list leaves active sector counts null (unavailable), never 0.
     const failedProcesses = await client({
       [`${WS}/sectors`]: () =>
         Response.json({
@@ -1724,7 +1708,6 @@ describe("AtWork tray: sectors, process runs and decisions", () => {
     const zeroDecisions = zero.menu.find((item) => item.type !== "divider" && item.id === "decisions.open");
     expect(zeroDecisions?.type === "normal" && zeroDecisions.label).toBe("Decisions");
 
-    // Signed out: no stale counts.
     const signedOut = buildTrayPresentation(
       { ...okSnapshot(operations), status: "auth_required" },
       makeRunnerStatus("running"),

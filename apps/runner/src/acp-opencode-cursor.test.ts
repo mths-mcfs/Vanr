@@ -570,7 +570,6 @@ test("OpenCode Harnesses.turn end-to-end: per-turn isolated XDG state, sanitized
   const personalOpencode = join(personHome, ".local", "share", "opencode");
   mkdirSync(personalOpencode, { recursive: true });
   const authPath = join(personalOpencode, "auth.json");
-  // Mixed host auth.json (OAuth + API key + wellknown) strips non-OAuth entries before staging.
   writeFileSync(
     authPath,
     JSON.stringify({
@@ -584,7 +583,6 @@ test("OpenCode Harnesses.turn end-to-end: per-turn isolated XDG state, sanitized
   const policy = { ...defaultPolicyContext(runnerHome), home: personHome, cliDirs: {} };
   const baseStateDir = agentCliStateDir(policy, agent, "opencode");
 
-  // Concurrent turns get independent per-turn XDG dirs and sanitized OAuth-only auth.json (0600).
   const first = agentAcpState("opencode", policy, binPath, agent);
   const second = agentAcpState("opencode", policy, binPath, agent);
   expect(first.stateDir).not.toBe(second.stateDir);
@@ -602,7 +600,6 @@ test("OpenCode Harnesses.turn end-to-end: per-turn isolated XDG state, sanitized
   expect(firstRaw).not.toContain("test-api-val");
   expect(firstRaw).not.toContain("acme");
 
-  // Releasing turn 1 removes only turn 1's directory and leaves turn 2 intact.
   first.release();
   first.release();
   expect(existsSync(first.stateDir)).toBe(false);
@@ -611,7 +608,6 @@ test("OpenCode Harnesses.turn end-to-end: per-turn isolated XDG state, sanitized
   expect(existsSync(second.stateDir)).toBe(false);
   expect(readdirSync(baseStateDir)).toEqual([]);
 
-  // API-key-only auth.json on disk is rejected fail-closed without creating any turn directory.
   const apiOnlyHome = join(dir, "person-oc-api-only");
   mkdirSync(join(apiOnlyHome, ".local", "share", "opencode"), { recursive: true });
   writeFileSync(
@@ -657,7 +653,6 @@ test("OpenCode Harnesses.turn end-to-end: per-turn isolated XDG state, sanitized
   process.env.OPENROUTER_API_KEY = "test-key";
   process.env.OPENCODE_API_KEY = "test-key";
 
-  // Turn 1: runs with mixed host auth.json (OpenAI OAuth + Anthropic API key) and writes cached-db.sqlite.
   const io1 = makeIo();
   const result1 = await harnesses.turn(agent, turnArgs("opencode"), io1);
   expect(io1.calls).toEqual([{ name: "remember", input: { note: "hello-opencode" } }]);
@@ -678,7 +673,6 @@ test("OpenCode Harnesses.turn end-to-end: per-turn isolated XDG state, sanitized
   expect(existsSync(turn1Dir as string)).toBe(false);
   expect(readdirSync(baseStateDir)).toEqual([]);
 
-  // Switch host auth.json from OpenAI OAuth to Anthropic OAuth before Turn 2.
   writeFileSync(
     authPath,
     JSON.stringify({
@@ -701,13 +695,11 @@ test("OpenCode Harnesses.turn end-to-end: per-turn isolated XDG state, sanitized
   expect(started1?.opencodePrevCachePresent).toBe(false);
   expect(started1?.personalSecretPresent).toBe(false);
   expect(started1?.leakedEnv).toEqual([]);
-  // Turn 1 only received sanitized OpenAI OAuth (no Anthropic API key).
   expect(JSON.parse(String(started1?.opencodeAuthText))).toEqual({
     openai: { type: "oauth", access: "test-oauth", refresh: "test-refresh", expires: 9999999999999 },
   });
   expect(String(started1?.opencodeAuthText)).not.toContain("test-api-val");
 
-  // Turn 2 received a fresh per-turn XDG dir, saw the new Anthropic OAuth, and saw no stale cache from Turn 1.
   expect(started2?.xdgData).not.toBe(started1?.xdgData);
   expect(started2?.opencodePrevCachePresent).toBe(false);
   expect(JSON.parse(String(started2?.opencodeAuthText))).toEqual({
@@ -737,7 +729,6 @@ test("Cursor preset: discovers cursor-agent with validated fallback to agent, ne
   const symlinkedAgent = join(symlinkPathDir, "agent");
   symlinkSync(fallbackAgent.binPath, symlinkedAgent);
 
-  // Neutral `agent` binary (not under a cursor install path) must not be spawned on the host.
   const neutralMarker = join(dir, "neutral-agent-executed.marker");
   const neutralAgent = createFakeBin("agent", {
     subDir: "neutral-bin",
@@ -754,7 +745,6 @@ test("Cursor preset: discovers cursor-agent with validated fallback to agent, ne
   expect(preset?.resolveBin({ env: { PATH: symlinkPathDir } })).toBe(symlinkedAgent);
   expect(detectAcpExecutors({ env: { PATH: fallbackAgent.binDir } })).toEqual(["cursor"]);
 
-  // Neutral `agent` is rejected before spawning anything.
   expect(preset?.resolveBin({ env: { PATH: neutralAgent.binDir } })).toBeNull();
   expect(detectAcpExecutors({ env: { PATH: neutralAgent.binDir } })).toEqual([]);
   const watchNeutral = new CliWatch({
@@ -765,7 +755,6 @@ test("Cursor preset: discovers cursor-agent with validated fallback to agent, ne
   expect(watchNeutral.states()).toEqual({});
   expect(existsSync(neutralMarker)).toBe(false);
 
-  // --version and --help do not mention Cursor is rejected by detect (returns null), even if status says Logged in.
   const spoofedInCursorDir = createFakeBin("agent", {
     subDir: "fake-install/cursor-agent/bad",
     version: "acme-monitor 4.2.0",
@@ -858,7 +847,6 @@ test("Cursor Harnesses.turn end-to-end: isolated XDG state, auth.json refcountin
   );
   writeFileSync(join(personalCursor, "personal-notes.txt"), "PRIVATE-CURSOR-DATA");
 
-  // Also verify fallback discovery under ~/.cursor/auth.json.
   const dotCursorHome = join(dir, "person-dot-cursor-home");
   mkdirSync(join(dotCursorHome, ".cursor"), { recursive: true });
   writeFileSync(
@@ -869,7 +857,6 @@ test("Cursor Harnesses.turn end-to-end: isolated XDG state, auth.json refcountin
 
   const policy = { ...defaultPolicyContext(runnerHome), home: personHome, cliDirs: {} };
 
-  // Refcounting across concurrent turns.
   const first = agentAcpState("cursor", policy, binPath, agent);
   const second = agentAcpState("cursor", policy, binPath, agent);
   const stagedDir = join(first.stateDir, "config", "cursor");
@@ -987,7 +974,6 @@ test("CLI vanr tools enable/disable opencode & cursor and sandbox off refuses tu
     logSpy.mockRestore();
   }
 
-  // Sandbox off refuses both opencode and cursor turns with sandbox_not_ready before spawning.
   const oc = createFakeBin("opencode", {
     version: "opencode v2.5.1",
     authList: { stdout: '[{"provider":"anthropic","type":"oauth"}]', exit: 0 },

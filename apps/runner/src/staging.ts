@@ -56,12 +56,6 @@ export interface PromoteConflict {
   message: string;
 }
 
-/**
- * - `promoted`: every change is in the work folder.
- * - `conflicted`: a file changed under the staging; the work folder holds none of the changes.
- * - `rolled_back`: interrupted; every change made was undone.
- * - `rolled_back_partial`: some changes could not be undone; `conflicts` with phase `rollback` are those files.
- */
 export interface PromoteResult {
   status: "promoted" | "conflicted" | "rolled_back" | "rolled_back_partial";
   promoted: string[];
@@ -85,13 +79,11 @@ interface Change {
 
 type FileId = { dev: string; ino: string };
 
-/** A change the promote began: whatever of it landed is undone from this. */
 interface Started {
   index: number;
   path: string;
   base: Base;
   tmp: FileId | null;
-  /** What the promote writes there (`null` for a deletion). */
   wrote: Wrote | null;
   dirs: string[];
 }
@@ -103,7 +95,6 @@ type JournalRecord =
       t: "begin";
       txn: string;
       changes: { path: string; base: StoredBase; wrote: Wrote | null }[];
-      /** The idempotency key of the request that began it, when it had one. */
       key?: string;
     }
   | { t: "dirs"; i: number; dirs: string[] }
@@ -160,14 +151,12 @@ class Conflict extends Error {
   constructor(
     readonly reason: ConflictReason,
     message: string,
-    /** Nothing of the change is left in the work folder. */
     readonly untouched = false,
   ) {
     super(message);
   }
 }
 
-/** A relative path inside the work folder, normalized; anything else is refused. */
 function cleanRel(rel: string): string {
   const n = normalize(rel);
   if (!rel || rel.includes("\0") || isAbsolute(n) || n === "." || n === ".." || n.startsWith(`..${sep}`))
@@ -192,7 +181,6 @@ function writeAll(fd: number, bytes: Uint8Array, position?: number): void {
   }
 }
 
-/** Creates `path` (never over an existing entry) with `bytes`, synced to disk; returns its identity. */
 function writeDurable(path: string, bytes: Uint8Array, mode: number): FileId {
   const fd = openSync(
     path,
@@ -218,7 +206,6 @@ function fsyncDir(path: string): void {
   }
 }
 
-/** Links `from` at `to` unless something is already at `to`. */
 function linkNoClobber(from: string, to: string): boolean {
   try {
     linkSync(from, to);
@@ -233,7 +220,6 @@ function unlinkIf(path: string, id: FileId | null): void {
   if (isId(lst(path), id)) unlinkSync(path);
 }
 
-/** The revision of the file at `path`, read through a descriptor that never follows a link. */
 function revisionAt(path: string): FileRevision | null {
   let fd: number;
   try {
@@ -252,7 +238,6 @@ function revisionAt(path: string): FileRevision | null {
   }
 }
 
-/** Folders a new file at `rel` needs that do not exist yet, shallowest first; a non-folder on the way conflicts. */
 function missingDirs(target: string, rel: string): string[] {
   const parts = dirname(rel) === "." ? [] : dirname(rel).split(sep);
   const missing: string[] = [];
@@ -274,7 +259,6 @@ function missingDirs(target: string, rel: string): string[] {
   return missing;
 }
 
-/** Runs `fn` with the verified folder of `rel` in the work folder, synced afterwards. */
 function inParent<T>(target: string, rel: string, fn: (anchor: string) => T): T {
   const parent = openDirectorySafe(target, dirname(join(target, rel)), rel);
   try {
@@ -293,7 +277,6 @@ export class StagingWorkspace {
     private tracked: Map<string, Base>,
   ) {}
 
-  /** A new staging folder under `parent`, which must be outside the work folder `target`. */
   static create(opts: { target: string; parent: string }): StagingWorkspace {
     const target = realExisting(opts.target);
     const parent = real(opts.parent);
@@ -313,23 +296,19 @@ export class StagingWorkspace {
     return ws;
   }
 
-  /** Opens a staging folder again (after a restart). */
   static open(dir: string): StagingWorkspace {
     const meta = readMeta(dir);
     return new StagingWorkspace(dir, meta.target, trackedOf(meta));
   }
 
-  /** Another handle on the same staging may have staged since: the meta on disk is the truth. */
   private reload(): void {
     this.tracked = trackedOf(readMeta(this.dir));
   }
 
-  /** The staged tree: an agent may edit the files here directly. */
   get filesRoot(): string {
     return join(this.dir, "files");
   }
 
-  /** Copies the live file into the staging (or notes that it does not exist) and returns its staged path. */
   stage(rel: string): string {
     const path = cleanRel(rel);
     this.locked(() => this.capture(path));
@@ -369,14 +348,12 @@ export class StagingWorkspace {
     });
   }
 
-  /** The staged content of a file (`null` when the staging deletes it or never had it). */
   read(rel: string): Buffer | null {
     const path = cleanRel(rel);
     if (!lstatSync(join(this.filesRoot, path), { throwIfNoEntry: false })) return null;
     return readRegular(this.filesRoot, path).bytes;
   }
 
-  /** What `promote` would change, by path. */
   manifest(masks: [string, string][] = []): ManifestEntry[] {
     this.reload();
     const { changes } = this.changes();
@@ -389,7 +366,6 @@ export class StagingWorkspace {
     }));
   }
 
-  /** Unified diff of every change; secrets are masked in the contents before they are split into lines. */
   diff(masks: [string, string][] = []): string {
     this.reload();
     const { changes } = this.changes();
@@ -453,10 +429,6 @@ export class StagingWorkspace {
     return { status, promoted: [], rolledBack: undone.rolledBack, conflicts: [cause, ...undone.failed] };
   }
 
-  /**
-   * Finishes a promote cut short (the process died in the middle of it): past its last write it completes,
-   * otherwise it is undone. `null` when there is nothing to finish.
-   */
   recover(): PromoteResult | null {
     return this.locked(() => {
       const journal = this.journal();
@@ -480,7 +452,7 @@ export class StagingWorkspace {
         });
       }
       const paths = begin.changes.map((c) => c.path);
-      // A commit that a rollback followed (its record failed after it reached the disk) is not one.
+      // Ignore a commit record followed by rollback (failed record after hitting disk).
       const commit = records.findIndex((r) => r.t === "commit");
       const rolledBack = records
         .slice(commit + 1)
@@ -508,11 +480,7 @@ export class StagingWorkspace {
     });
   }
 
-  /**
-   * The answer of the last promote when it completed and was begun under `key`: what a retry of that same
-   * request gets back (a completed promote leaves nothing for `recover`). `null` otherwise, so another request's
-   * promote is never taken for this one.
-   */
+  /** Completed promote leaves nothing for recover(); key blocks cross-request replay. */
   committed(key: string): PromoteResult | null {
     return this.locked(() => {
       const records = this.journal().read();
@@ -529,7 +497,6 @@ export class StagingWorkspace {
     });
   }
 
-  /** Deletes the staging folder. Refused while a promote is unfinished. */
   discard(): void {
     const gone = `${this.dir}.discarded-${randomBytes(8).toString("hex")}`;
     this.locked(() => {
@@ -540,11 +507,7 @@ export class StagingWorkspace {
     forceRemoveTree(gone);
   }
 
-  /**
-   * Runs `fn` holding the staging's lock: a file with the holder's pid, linked into place whole. One held by a
-   * live process, this one included, refuses the call. A lock whose process is gone is removed only by the holder
-   * of `lock.reap` (taken the same way), and only while it is still that same file: a live lock is never touched.
-   */
+  /** Dead-PID lock removed only by lock.reap holder matching FileId. */
   private locked<T>(fn: () => T): T {
     const lock = join(this.dir, "lock");
     const reap = join(this.dir, "lock.reap");
@@ -646,7 +609,6 @@ export class StagingWorkspace {
     return readFileSync(join(this.dir, "base", base.backup));
   }
 
-  /** The staged tree against the bases: changed files, plus staged entries that are not plain files. */
   private changes(): { changes: Change[]; invalid: PromoteConflict[] } {
     const invalid: PromoteConflict[] = [];
     const staged = new Map<string, { bytes: Buffer; mode: number }>();
@@ -714,7 +676,6 @@ export class StagingWorkspace {
     }
   }
 
-  /** One change of a promote and its progress report; what stopped it, if anything. */
   private step(
     index: number,
     change: Change,
@@ -744,7 +705,6 @@ export class StagingWorkspace {
     return null;
   }
 
-  /** Commits one change; `started` gets it before anything of it is written. */
   private apply(index: number, c: Change, txn: string, journal: Journal, started: Started[]): void {
     const dirs = c.staged && c.base.kind === "absent" ? missingDirs(this.target, c.path) : [];
     const entry: Started = { index, path: c.path, base: c.base, tmp: null, wrote: wroteOf(c), dirs };
@@ -786,7 +746,6 @@ export class StagingWorkspace {
     });
   }
 
-  /** After the last write: the old files moved aside go. */
   private finish(started: Started[], txn: string): void {
     for (const s of started) {
       if (s.base.kind !== "file") continue;
@@ -797,7 +756,7 @@ export class StagingWorkspace {
     }
   }
 
-  /** Undoes `started`, newest first. Each step checks what is there first, so it can run again after a crash. */
+  /** Undo newest-first; each step checks disk state so rollback is crash-reentrant. */
   private rollback(
     started: Started[],
     txn: string,
@@ -821,7 +780,6 @@ export class StagingWorkspace {
     return { rolledBack, failed };
   }
 
-  /** `true` when something was put back, `false` when nothing of the change was there. */
   private undo(s: Started, txn: string): boolean {
     const names = scratchNames(txn, s.index);
     const base = s.base.kind === "file" ? idOf(s.base.revision) : null;
@@ -890,7 +848,6 @@ export class StagingWorkspace {
 const wroteOf = (c: Change): Wrote | null =>
   c.staged && { sha256: sha256Hex(c.staged.bytes), mode: c.staged.mode };
 
-/** The file at `path` still has the content and mode the promote wrote. */
 function holds(path: string, wrote: Wrote | null): boolean {
   try {
     const now = revisionAt(path);
@@ -900,14 +857,12 @@ function holds(path: string, wrote: Wrote | null): boolean {
   }
 }
 
-/** Names of a change's scratch entries next to its file in the work folder. */
 const scratchNames = (txn: string, index: number) => ({
   tmp: `.vanr-staging-${txn}-${index}.new`,
   aside: `.vanr-staging-${txn}-${index}.old`,
   back: `.vanr-staging-${txn}-${index}.back`,
 });
 
-/** Moves the file at `leaf` aside, keeping it there only when it is exactly `base`. */
 function moveAside(leaf: string, aside: string, base: FileRevision, rel: string): void {
   const st = lst(leaf);
   if (!st) throw new Conflict("missing", `${rel} was removed from the work folder during the promote`, true);
@@ -931,8 +886,7 @@ function moveAside(leaf: string, aside: string, base: FileRevision, rel: string)
   throw new Conflict("modified", `${rel} changed in the work folder during the promote`, back);
 }
 
-/** Puts what was moved aside back at `leaf`, never over something that appeared there: a file by `link(2)`,
- * anything else by `rename(2)` while `leaf` is empty. */
+/** Restore via link(2) for files or rename(2) for dirs without clobbering leaf. */
 function restoreAside(aside: string, leaf: string): boolean {
   const kind = lst(aside);
   if (kind?.isFile()) {
@@ -945,7 +899,6 @@ function restoreAside(aside: string, leaf: string): boolean {
   return true;
 }
 
-/** Who wrote the lock file at `path`, read through one descriptor; `null` when nothing is there. */
 function holderOf(path: string): { id: FileId; alive: boolean } | null {
   let fd: number;
   try {
@@ -994,10 +947,7 @@ function readRegular(root: string, rel: string): { bytes: Buffer; revision: File
   }
 }
 
-/**
- * Append-only, fsynced journal of one promote. A record cut by a crash can only be the last line: it is
- * ignored when read and cut off before the next record is written.
- */
+/** Append-only fsynced journal; partial trailing crash record is ignored/truncated. */
 class Journal {
   private readonly path: string;
 
@@ -1025,7 +975,7 @@ class Journal {
         writeAll(fd, Buffer.from(`${JSON.stringify(record)}\n`), keep);
         fsyncSync(fd);
       } catch (err) {
-        // A record the caller is told failed must not be read back later (a `commit` after its rollback).
+        // Truncate failed records so later recover() never replays a rejected commit.
         try {
           ftruncateSync(fd, keep);
           fsyncSync(fd);
@@ -1037,13 +987,10 @@ class Journal {
     }
   }
 
-  /** For records whose loss only makes a later `recover()` redo work that is safe to redo. */
   tryAppend(record: JournalRecord): void {
     try {
       this.append(record);
-    } catch {
-      // The next recover() replays from what is there.
-    }
+    } catch {}
   }
 
   read(): JournalRecord[] {

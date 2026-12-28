@@ -69,7 +69,7 @@ interface LockRecord {
   readonly token?: string;
 }
 
-/** Returns true when `pid` refers to a live process (`EPERM` counts as alive: fail-closed). */
+/** EPERM counts as alive (fail-closed). */
 export function defaultIsProcessAlive(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -83,8 +83,7 @@ export function defaultIsProcessAlive(pid: number): boolean {
 function safeCloseFd(fd: number): void {
   try {
     closeSync(fd);
-  } catch {
-  }
+  } catch {}
 }
 
 function readBoundedUtf8(fd: number, maxBytes: number): string | null {
@@ -213,12 +212,7 @@ function unlinkLock(lockPath: string, dirFd: number | null, ops: ReturnType<type
   }
 }
 
-/**
- * Acquires a fail-closed single-instance PID lock (`<configDir>/instance.lock`).
- * Refuses duplicate instances while the recorded PID is alive and rejects symlinked paths or
- * corrupt lock files instead of silently stealing them. Removes confirmed-orphan locks and retries
- * atomic `O_CREAT | O_EXCL | O_NOFOLLOW` creation.
- */
+/** Fail-closed PID lock: rejects symlinks/corrupt files; reclaims dead-PID orphans. */
 export function acquireSingleInstanceLock(
   configDir: string,
   options: SingleInstanceLockOptions = {},
@@ -301,7 +295,6 @@ export function acquireSingleInstanceLock(
                   unlinkLock(lockPath, relHandle.dirFd, relHandle.ops);
                 }
               } catch {
-                // Never throw during shutdown cleanup.
               } finally {
                 if (relHandle?.dirFd !== null && relHandle?.dirFd !== undefined) {
                   safeCloseFd(relHandle.dirFd);
@@ -333,7 +326,7 @@ export function acquireSingleInstanceLock(
           existing.record.pid,
         );
       }
-      // Confirmed orphan from a dead PID: remove and retry atomic creation.
+      // Dead-PID orphan: unlink and retry atomic create.
       unlinkLock(lockPath, handle.dirFd, handle.ops);
     }
 
@@ -615,7 +608,7 @@ export function syncAutostart(options: SyncAutostartOptions): AutostartSyncResul
           error: `Refusing to remove directory at autostart path: ${targetPath}`,
         };
       }
-      // Safe for both regular files and symlinks (including broken/dangling symlinks).
+      // Unlinks regular files and broken symlinks alike.
       fs.unlinkSync(targetPath);
       return { ok: true, platform, targetPath, method };
     }
@@ -715,11 +708,6 @@ function hasUnsafeDeepLinkChars(raw: string): boolean {
   return /%(?:2e|2f|5c)/i.test(preQuery);
 }
 
-/**
- * Parses and validates an incoming `vanr://` deep link strictly (fail-closed).
- * Accepts only known safe routes: `vanr://open[/workspace/<id>][/decisions|/sectors[ /<sectorId>]]`
- * and `vanr://pair[?code=<CODE>&server=<HTTPS_OR_LOOPBACK_URL>]`.
- */
 export function parseDeepLinkUrl(raw: string): ParsedDeepLink | null {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_DEEP_LINK_LENGTH) return null;
   if (!/^vanr:\/\//i.test(raw)) return null;

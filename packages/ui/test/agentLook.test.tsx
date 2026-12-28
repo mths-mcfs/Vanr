@@ -71,7 +71,6 @@ describe("sameLook", () => {
   test("keys in another order, parts left out and parts no longer drawn count as the same look", () => {
     const stored = { ink: "dark", eyes: "oval", extra: "tie", color: "rosa", body: "cat", mouth: "grin" };
     expect(sameLook({ ...DEFAULT, color: "rosa" }, stored)).toBe(true);
-    // An agent saved before bodies and inks existed.
     const early = { color: "moss", eyes: "sleepy", adornment: "leaf" };
     expect(sameLook(normalizeLook(early), early)).toBe(true);
   });
@@ -94,7 +93,6 @@ describe("randomLook", () => {
   });
 });
 
-/** The markup of one sigil, with the ids of its own drawing taken out. */
 const drawing = (look: AgentLook) =>
   renderToString(<AgentSigil agentId="a" name="" appearance={{ ...look, adornment: "none" }} />)
     .replace(/^<span[^>]*>/, "")
@@ -180,7 +178,6 @@ describe("the drawing", () => {
       </AgentLookProvider>,
     );
     expect(html).toContain('data-tone="violeta"');
-    // An agent the provider doesn't know (archived, still loading) keeps its rune.
     expect(html).toContain(sigilPath("agt_unknown"));
   });
 });
@@ -213,7 +210,6 @@ describe("initials", () => {
     for (const color of AGENT_COLORS) {
       const { initialsTile, initials } = paintOf({ ...DEFAULT, color });
       for (const at of [0.4, 0.6, 0.8]) {
-        // The gloss over the tile darkens it towards the bottom, up to 8%.
         const gloss = 1 - (0.08 * (at - 0.3)) / 0.7;
         const behind = [1, 3, 5].map((i) => {
           const [top, bottom] = initialsTile.map((hex) => Number.parseInt(hex.slice(i, i + 2), 16));

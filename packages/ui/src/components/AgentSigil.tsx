@@ -19,12 +19,10 @@ import { enliven } from "./eyeLife.ts";
 type Point = readonly [number, number];
 type Segment = readonly [Point, Point];
 
-// Nodes of a 3 x 3 grid inside a 24 x 24 box. The middle column is the stave every sigil has.
 const L = 5;
 const M = 12;
 const R = 19;
 
-/** Strokes a sigil can add to its stave: branches like a rune's, plus short side staves. */
 const BRANCHES: readonly Segment[] = [
   [
     [M, L],
@@ -100,7 +98,6 @@ const BRANCHES: readonly Segment[] = [
   ],
 ];
 
-/** FNV-1a over the id's UTF-16 code units. */
 function hash(id: string): number {
   let h = 0x811c9dc5;
   for (let i = 0; i < id.length; i++) {
@@ -110,7 +107,6 @@ function hash(id: string): number {
   return h >>> 0;
 }
 
-/** mulberry32: a small seeded generator, so the same id always draws the same sigil. */
 function generator(seed: number): () => number {
   let state = seed;
   return () => {
@@ -122,7 +118,6 @@ function generator(seed: number): () => number {
   };
 }
 
-/** The SVG path of an agent's sigil: the stave and three or four branches, picked from the id. */
 export function sigilPath(agentId: string): string {
   const next = generator(hash(agentId));
   const count = next() < 0.4 ? 3 : 4;
@@ -146,9 +141,7 @@ type KnownAgent = { appearance: AgentAppearance; name: string };
 
 interface Faces {
   agentOf: (agentId: string) => KnownAgent | undefined;
-  /** What stands on an agent's tile: its body, or the initials of its name. */
   face: "bot" | "initials";
-  /** The eyes turn to the pointer. */
   followPointer: boolean;
 }
 
@@ -158,10 +151,6 @@ const FacesContext = createContext<Faces>({
   followPointer: false,
 });
 
-/**
- * Where a sigil finds an agent it is given only the id of: the app passes the agents it knows, so every
- * sigil on a screen draws the same face for the same agent. It also says how all of them are drawn.
- */
 export function AgentLookProvider({
   agentOf,
   face = "bot",
@@ -173,25 +162,13 @@ export function AgentLookProvider({
 }
 
 export type AgentSigilProps = Omit<ComponentPropsWithRef<"span">, "children"> & {
-  /** Stable agent id. Without a look, the rune is drawn from it. */
   agentId: string;
-  /**
-   * The agent's stored look. Left out, it comes from the nearest <AgentLookProvider />; an agent no one
-   * knows the look of (archived, still loading) is drawn as its rune.
-   */
   appearance?: AgentAppearance;
-  /** The agent's name, used as the accessible name. */
   name: string;
-  /** `xl` is for a look being edited. */
   size?: "sm" | "md" | "lg" | "xl";
-  /**
-   * The agent is in the middle of a run: its eyes scan, and a rune's tile is lit. The name does not
-   * change, so say "working" in the text next to it or in `name`.
-   */
   working?: boolean;
 } & Partial<Pick<Faces, "face" | "followPointer">>;
 
-/** An agent: its face, drawn from its look, or its rune; people use the round <Avatar /> instead. */
 export function AgentSigil({
   agentId,
   appearance,
@@ -239,7 +216,6 @@ export function AgentSigil({
   );
 }
 
-/** The tile and what stands on it. Its gradients and filters carry ids of this one drawing. */
 function Face({
   look,
   letters,
@@ -332,7 +308,6 @@ function Face({
   );
 }
 
-/** Lights the silhouette from inside: each edge is the body minus itself moved and blurred. */
 function EdgeLight({ id, edges }: { id: string; edges: readonly Edge[] }) {
   return (
     <filter id={id} x="-10%" y="-10%" width="120%" height="120%" colorInterpolationFilters="sRGB">

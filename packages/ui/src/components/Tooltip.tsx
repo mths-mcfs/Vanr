@@ -2,15 +2,12 @@ import { Tooltip as TooltipPrimitive } from "radix-ui";
 import type { ReactElement, ReactNode } from "react";
 
 export type TooltipProps = {
-  /** The tooltip text. Supplements the trigger's name; never the only way to learn what it does. */
   content: ReactNode;
-  /** A single focusable element. */
   children: ReactElement;
   side?: "top" | "right" | "bottom" | "left";
   open?: boolean;
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
-  /** Milliseconds before it opens on hover. Keyboard focus opens it right away. */
   delay?: number;
 };
 

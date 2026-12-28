@@ -8,7 +8,6 @@ import { type JobEvent, Jobs } from "./jobs";
 import { defaultPolicyContext, sandboxOff } from "./sandbox";
 import type { SecretStore } from "./secrets";
 
-// A job's output with a multi-line secret (a PEM key) that arrives in pieces: no line of it goes out.
 const PEM = "-----BEGIN KEY-----\nAAAASECRETLINE1\nBBBBSECRETLINE2\n-----END KEY-----";
 const MASKS: [string, string][] = [[PEM, "[secret:PEM]"]];
 const dir = mkdtempSync(join(tmpdir(), "runner-jobs-pem-"));
@@ -42,7 +41,6 @@ test("a shell job that prints a PEM key in pieces sends no line of it, in events
     policy: defaultPolicyContext(home),
   });
   const script = join(dir, "pem.ts");
-  // The key in three pieces, each one cut in the middle of a line, with pauses so they arrive apart.
   writeFileSync(
     script,
     `const pem = ${JSON.stringify(PEM)};

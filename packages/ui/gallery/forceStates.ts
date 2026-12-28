@@ -11,7 +11,7 @@ function rewrite(selector: string): string | null {
 }
 
 function visit(list: CSSRuleList, owner: CSSStyleSheet | CSSGroupingRule): void {
-  // Walk backwards so inserted rules do not shift the indexes still to visit.
+  // Walk backwards so inserted rules do not shift pending indexes.
   for (let i = list.length - 1; i >= 0; i--) {
     const rule = list[i];
     if (rule instanceof CSSStyleRule) {
@@ -31,8 +31,6 @@ export function mirrorPointerStates(): void {
     done.add(sheet);
     try {
       visit(sheet.cssRules, sheet);
-    } catch {
-      // Cross-origin sheets (none expected) cannot be read.
-    }
+    } catch {}
   }
 }

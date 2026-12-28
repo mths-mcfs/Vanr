@@ -21,7 +21,6 @@ export class FrameGate<F> {
     private fps: number,
     private readonly emit: (frame: F) => void,
     private readonly clock: Clock = realClock,
-    /** A held frame a newer one replaced, or that was left behind on stop (its ack). */
     private readonly dropped: (frame: F) => void = () => {},
   ) {}
 
@@ -50,16 +49,12 @@ export class FrameGate<F> {
     );
   }
 
-  /**
-   * The first frame, taken the moment the stream starts. It sometimes arrives after the screencast:
-   * then it is older than what already went out and is left out.
-   */
+  /** First frame can arrive after screencast; skip if older than sent. */
   first(frame: F): void {
     if (this.started || this.stopped) return;
     this.send(frame);
   }
 
-  /** Stops for good: whatever arrives later (a late frame, a slow capture) does not go out. */
   stop(): void {
     this.stopped = true;
     if (this.timer !== null) this.clock.clearTimeout(this.timer);

@@ -122,10 +122,6 @@ const BashArgs = z.object({
 
 const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-/**
- * Validates that `buf` contains no NUL bytes and is valid UTF-8, returning the decoded string
- * in a single pass (preserving leading BOM like `Buffer.prototype.toString("utf8")`), or `null` if binary.
- */
 function decodeUtf8OrNull(buf: Buffer): string | null {
   if (buf.includes(0)) return null;
   try {
@@ -135,10 +131,7 @@ function decodeUtf8OrNull(buf: Buffer): string | null {
   }
 }
 
-/**
- * Strips up to 3 trailing bytes that form an incomplete multi-byte UTF-8 sequence when a buffer
- * was sliced mid-character, preventing false binary detection and `U+FFFD` replacement characters.
- */
+/** Strip up to 3 trailing incomplete UTF-8 bytes to avoid U+FFFD on slices. */
 function trimTrailingIncompleteUtf8(buf: Buffer): Buffer {
   const len = buf.byteLength;
   if (len === 0) return buf;
@@ -166,10 +159,6 @@ function trimTrailingIncompleteUtf8(buf: Buffer): Buffer {
   return buf;
 }
 
-/**
- * Slices `text` to the longest prefix of complete Unicode scalar values whose UTF-8 byte length
- * does not exceed `maxBytes` (never splitting surrogate pairs or multi-byte UTF-8 sequences).
- */
 export function cutUtf8Bytes(text: string, maxBytes: number): { text: string; cut: boolean } {
   if (maxBytes <= 0) return { text: "", cut: text.length > 0 };
   if (Buffer.byteLength(text, "utf8") <= maxBytes) return { text, cut: false };
@@ -187,10 +176,7 @@ export function cutUtf8Bytes(text: string, maxBytes: number): { text: string; cu
   return { text: text.slice(0, end), cut: true };
 }
 
-/**
- * Masks text with `StreamMasker` BEFORE cutting to `maxChars`. When cut, drops any buffered suffix that could
- * be the start of a secret so no secret fragment survives across a truncation boundary.
- */
+/** Mask before truncating; drop suffix when cut so secret prefixes never leak. */
 export function maskBoundedText(
   raw: string,
   masks: [string, string][],
@@ -229,7 +215,6 @@ function toPosix(p: string): string {
   return sep === "/" ? p : p.split(sep).join("/");
 }
 
-/** Formats a host path for `command-policy.ts`'s `judgePath`, preserving literal `\` on POSIX. */
 function toPolicyPath(p: string, flavor: PathFlavor): string {
   return flavor === "win32" ? p.replace(/\\/g, "/") : p;
 }
@@ -237,7 +222,6 @@ function toPolicyPath(p: string, flavor: PathFlavor): string {
 const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
 const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff;
 
-/** Returns true if `index` splits a UTF-16 surrogate pair inside `text`. */
 function splitsSurrogatePair(text: string, index: number): boolean {
   return (
     index > 0 &&
@@ -247,7 +231,6 @@ function splitsSurrogatePair(text: string, index: number): boolean {
   );
 }
 
-/** Returns true if `s` contains any unpaired UTF-16 surrogate code unit. */
 function hasLoneSurrogate(s: string): boolean {
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
@@ -283,11 +266,6 @@ interface ScratchAudit {
   readonly auditError: string | null;
 }
 
-/**
- * Audits `scratchDir` fail-closed using bounded streaming (`opendirSync` on verified directory FDs):
- * stops immediately on the first illegal entry, directory/depth/file/byte quota violation, or I/O error
- * without materializing huge directories into memory.
- */
 async function auditScratchDir(root: string): Promise<ScratchAudit> {
   let bytes = 0;
   let files = 0;
@@ -388,9 +366,7 @@ async function auditScratchDir(root: string): Promise<ScratchAudit> {
       } finally {
         try {
           await dirHandle.close();
-        } catch {
-          // ignore close error
-        }
+        } catch {}
       }
     } finally {
       closeSync(opened.fd);
@@ -399,11 +375,6 @@ async function auditScratchDir(root: string): Promise<ScratchAudit> {
   return snap();
 }
 
-/**
- * Checks whether a `ScratchAudit` failed or short-circuited on any existing violation.
- * Because `auditScratchDir` stops early on the first limit breach, callers MUST reject
- * any existing violation before treating `usage.bytes`/`usage.files`/`usage.dirs` as full totals.
- */
 function scratchAuditViolation(usage: ScratchAudit): CallReply | null {
   if (usage.auditError) return toolError("tool-error", usage.auditError);
   if (usage.illegalEntry) return denyError("not_allowed", `Disallowed scratch entry (${usage.illegalEntry})`);
@@ -424,8 +395,7 @@ function resetScratchDir(dir: string): void {
   forceRemoveTree(dir);
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-  } catch {
-  }
+  } catch {}
 }
 
 function denyError(code: string, message: string): CallReply {
@@ -480,10 +450,6 @@ export interface RunnerCodeHostOptions {
   readonly pathFlavor?: PathFlavor;
 }
 
-/**
- * Host dispatcher for a single Runner Local Code Mode execution.
- * Runs inside the runner host process and serves FIFO-serialized calls from the QuickJS child.
- */
 export class RunnerCodeHost {
   readonly #ctx: OpContext;
   readonly #agentRoot: string;
@@ -511,7 +477,6 @@ export class RunnerCodeHost {
     this.#agentRoot = opts.ctx.access.agentRoot(opts.ctx.agent);
     this.#realScratchDir = real(opts.scratchDir);
     this.#pathFlavor = opts.pathFlavor ?? (process.platform === "win32" ? "win32" : "posix");
-    // Never trust a caller claiming sandboxed=true when the runner's actual sandbox is off or unavailable.
     const runnerSandboxed = isolated(opts.ctx.sandbox.status());
     this.#effectivePolicy = {
       mode: opts.policy?.mode ?? "manual",
@@ -525,7 +490,7 @@ export class RunnerCodeHost {
           ? resolve(p)
           : resolve(this.#agentRoot, cleaned.replace(/^\/?workspace\//, ""));
       }
-      // On POSIX, backslashes are literal filename characters — never rewrite them to `/`.
+      // On POSIX, backslashes are literal filename chars; never rewrite to /.
       return isAbsolute(p) ? resolve(p) : resolve(this.#agentRoot, p.replace(/^\/?workspace\//, ""));
     };
     this.#anchoredRawPathRules = this.#effectivePolicy.rules
@@ -670,11 +635,6 @@ export class RunnerCodeHost {
     return judgePath(toPolicyPath(path, this.#pathFlavor), this.#anchoredPolicy, this.#pathFlavor);
   }
 
-  /**
-   * Resolves a caller-supplied path into either the isolated per-run `scratchDir` or an allowed
-   * workspace folder, rejecting escaping symlinks (`outside_work_dir`), broken symlinks
-   * (`not_allowed`), and any in-root symlink traversal (`not_allowed`).
-   */
   #resolveTarget(requestedPath: string): ResolvedTarget {
     if (requestedPath.length > 1024) throw new RunnerError("bad_request", "Path too long");
 
@@ -700,7 +660,7 @@ export class RunnerCodeHost {
 
     const cleaned = requestedPath.replace(/^\/?workspace\//, "");
     const lexical = resolve(this.#agentRoot, cleaned);
-    // Let Access.resolve run first so escaping symlinks keep `outside_work_dir` and broken ones keep `not_allowed`.
+    // Run Access.resolve first so escaping symlinks keep outside_work_dir.
     const resolved = this.#ctx.access.resolve(this.#ctx.agent, requestedPath);
     if (lexical !== resolved) {
       throw new RunnerError("not_allowed", "Cannot access through a symlink");
@@ -741,7 +701,6 @@ export class RunnerCodeHost {
     }
     const verdict = this.#judgeCanonicalPath(resolvedPath);
     if (verdict.kind === "deny") return denyError("policy_denied", explainDenied(verdict));
-    // Explicit path `ask` rules ALWAYS apply — even to scratch paths.
     if (verdict.kind === "ask" && verdict.why.includes("rule")) {
       return denyError("approval_required", explainAsk(verdict, action));
     }
@@ -755,11 +714,6 @@ export class RunnerCodeHost {
     return v.kind === "deny" || (v.kind === "ask" && v.why.includes("rule"));
   }
 
-  /**
-   * Walks files under `baseDir` strictly through verified directory FDs (`openDirectorySafe` +
-   * `readdir` on the FD anchor), masking entry names BEFORE sorting so raw secret-bearing filenames
-   * never leak ordering information via traversal order or entry caps.
-   */
   async #walkFiles(
     baseDir: string,
     root: string,
@@ -853,7 +807,6 @@ export class RunnerCodeHost {
             }
             batchCount++;
             seen++;
-            // Enforce enumeration bound BEFORE materializing, masking, or sorting wide directories.
             if (seen > opts.maxEntries) {
               truncated = true;
               return finalize(truncated);
@@ -890,12 +843,9 @@ export class RunnerCodeHost {
         } finally {
           try {
             await dirStream.close();
-          } catch {
-            // ignore close error
-          }
+          } catch {}
         }
         this.#assertLive(callSignal);
-        // Sort only the bounded collected subdirectories strictly by their masked visible name.
         subdirs.sort((a, b) => compareStrings(a.maskedName, b.maskedName));
         for (const sub of subdirs) queue.push(sub.full);
       } finally {
@@ -951,8 +901,6 @@ export class RunnerCodeHost {
         };
       }
 
-      // Preserve masking state across truncated source reads AND trim the masked byte slice to a
-      // complete UTF-8 character boundary BEFORE decoding so valid UTF-8 never yields `U+FFFD`.
       let fullText: string;
       let maskedTruncated = false;
       let trimmedBoundary = false;
@@ -1048,7 +996,6 @@ export class RunnerCodeHost {
       matchedFiles.push(f);
     }
 
-    // Re-filter against latest secret files if we yielded, then sort and truncate strictly on masked names.
     const allMatched = (
       yielded && secrets.size > 0 ? matchedFiles.filter((f) => !secrets.has(f.full)) : matchedFiles
     ).map((f) => f.safeRel);
@@ -1137,7 +1084,6 @@ export class RunnerCodeHost {
         if (fileMatcher && !fileMatcher(f.safeRel)) continue;
         candidates.push(f);
       }
-      // Sort candidates strictly by masked visible name before applying `GREP_MAX_FILES` / `maxMatches`.
       candidates.sort((a, b) => compareStrings(a.safeRel, b.safeRel));
     } else {
       return toolError("bad_request", `${targetReq} is not a file or folder`);
@@ -1182,13 +1128,12 @@ export class RunnerCodeHost {
       const rawText = decodeUtf8OrNull(fileBytes);
       if (rawText === null) continue;
       filesSearched++;
-      // Mask BEFORE any prefilter or matching so `grep` can NEVER be used as an oracle to discover secret characters.
+      // Mask before prefilter/match so grep cannot oracle secret chars.
       const masked =
         masks.length > 0
           ? maskBytesPrefix(fileBytes, masks, GREP_MAX_FILE_BYTES, false).bytes.toString("utf8")
           : rawText;
 
-      // Whole-file prefilter on masked content before splitting into lines.
       if (regexMatcher !== null) {
         if (!regexMatcher.mayMatchText(masked)) continue;
       } else if (args.caseSensitive) {
@@ -1400,7 +1345,6 @@ export class RunnerCodeHost {
         checkLive,
       });
     } catch (err) {
-      // Clean up any empty directories we just created if the write failed or was cancelled.
       for (let i = createdDirs.length - 1; i >= 0; i--) {
         const d = createdDirs[i];
         if (!d) continue;
@@ -1464,7 +1408,6 @@ export class RunnerCodeHost {
     if (raw === null) return toolError("bad_request", `${args.path} is a binary file`);
 
     const masks = await this.#allMasks();
-    // Recheck per-call cancellation and deadline immediately after awaiting masks.
     this.#assertLive(callSignal);
 
     if (hasLoneSurrogate(args.oldText) || hasLoneSurrogate(args.newText)) {
@@ -1474,8 +1417,7 @@ export class RunnerCodeHost {
       );
     }
 
-    // Run ALL visible match/count/error decisions strictly on the masked text so `edit` can NEVER
-    // act as a secret-probing oracle or leak raw match counts.
+    // Match/count on masked text so edit cannot oracle secrets.
     const { masked, segments } = maskSecretsWithSpans(raw, masks);
     const matches: { start: number; end: number }[] = [];
     let searchFrom = 0;
@@ -1511,7 +1453,6 @@ export class RunnerCodeHost {
       }
     }
 
-    // Check exact expected UTF-8 byte size BEFORE allocating or encoding the replacement output.
     const oldUtf8Bytes = Buffer.byteLength(args.oldText, "utf8");
     const newUtf8Bytes = Buffer.byteLength(args.newText, "utf8");
     const expectedOutBytes = rawBytes.byteLength + selected.length * (newUtf8Bytes - oldUtf8Bytes);
@@ -1541,7 +1482,6 @@ export class RunnerCodeHost {
     if (outBytes.byteLength > maxBytes) {
       return toolError("too_large", `Edited file exceeds ${maxBytes} bytes`);
     }
-    // Enforce scratch total quota against the actual encoded UTF-8 byte count before committing.
     if (
       isScratch &&
       scratchUsageBytes - rawBytes.byteLength + outBytes.byteLength > SCRATCH_TOTAL_MAX_BYTES
@@ -1610,9 +1550,7 @@ export class RunnerCodeHost {
     const writableSet = new Set<string>();
 
     if (this.#anchoredPolicy.mode === "manual") {
-      // In manual mode, workspace roots stay READ-ONLY in the OS sandbox; ONLY verified canonical
-      // non-symlink directories strictly inside an authorized root that pass escalation checks and
-      // re-pass `judgePath` on their canonical path become writable.
+      // Manual mode keeps workspace root RO; only verified rule dirs are writable.
       for (const r of this.#anchoredRawPathRules) {
         if (r.action !== "allow") continue;
         const lexical = resolve(r.anchoredNative);
@@ -1622,7 +1560,6 @@ export class RunnerCodeHost {
         try {
           canonical = verifyDirectorySafe(ownerRoot, lexical, r.rawPrefix);
         } catch {
-          // Non-existent, non-directory, or symlinked path: never widen writable mounts.
           continue;
         }
         if (canonical !== lexical) continue;
@@ -1666,12 +1603,10 @@ export class RunnerCodeHost {
     const args = parsed.data;
     this.#assertLive(callSignal);
 
-    // Enforce Vanr's real command policy (`judgeCommand`): fail closed on BOTH `deny` AND `ask`.
     const verdict = judgeCommand(args.command, this.#effectivePolicy);
     if (verdict.kind === "deny") return denyError("policy_denied", explainDenied(verdict));
     if (verdict.kind === "ask") return denyError("approval_required", explainAsk(verdict, "bash"));
 
-    // Require live OS sandbox isolation unconditionally (never inherit direct-tool sandbox-off fallback).
     const sbStatus = this.#ctx.sandbox.status();
     if (!isolated(sbStatus)) {
       const reason = sbStatus.reason ?? "Live OS sandbox is unavailable in this environment";
@@ -1712,7 +1647,7 @@ export class RunnerCodeHost {
     const maxSec = Math.max(1, Math.ceil(remainingMs / 1000));
     const timeoutSeconds = Math.min(args.timeoutSeconds ?? maxSec, maxSec);
 
-    // Record bash execution BEFORE spawning so rollback boundaries remain accurate even if bash fails or aborts.
+    // Record before spawn so rollback boundary holds on failure/abort.
     this.#journal.recordBash();
     this.#mutated = true;
     this.#readExternal = true;
@@ -1740,7 +1675,6 @@ export class RunnerCodeHost {
         tmpDir: mounts.scratchWritable ? this.#realScratchDir : undefined,
       });
 
-      // Enforce per-run scratchDir scope, directory/depth/size/file/type limits, and fail-closed audit.
       const postAudit = await auditScratchDir(this.#realScratchDir);
       if (postAudit.auditError) {
         resetScratchDir(this.#realScratchDir);
@@ -1793,7 +1727,6 @@ export class RunnerCodeHost {
       }
 
       for (const host of res.blocked) this.#blockedHosts.add(host);
-      // Mask again with ALL known runner secrets BEFORE truncating and BEFORE returning into QuickJS memory.
       const masks = await this.#allMasks();
       const stdout = maskBoundedText(res.stdout, masks, BASH_STDOUT_MAX);
       const stderr = maskBoundedText(res.stderr, masks, BASH_STDERR_MAX);
@@ -1838,11 +1771,6 @@ export class RunnerCodeHost {
   }
 }
 
-/**
- * Maps sorted, non-overlapping matched ranges in the masked text back to their exact raw source
- * ranges in a single O(N + M) two-pointer pass, returning `null` if ANY match overlaps a masked
- * secret span (or straddles across a secret span boundary).
- */
 function mapMaskedEditsToPlainRaw(
   matches: readonly { start: number; end: number }[],
   segments: readonly MaskedSpanSegment[],

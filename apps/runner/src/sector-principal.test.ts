@@ -30,9 +30,6 @@ import {
 import { defaultPolicyContext, sandboxOff } from "./sandbox";
 import { SecretStore } from "./secrets";
 
-// The sector itself on the runner (G11): a request with `scope` and no agent runs as the sector, for a validation
-// or a staging only, in a partition apart from the sector's agents and from every other sector. It uses only the
-// folders the server granted the sector among those the person opened to every agent of the runner.
 const dir = mkdtempSync(join(tmpdir(), "i287-sector-principal-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -86,9 +83,7 @@ test("the sector's own partition is apart from its agents' and from every other 
   const dirs = [sector("sec_a"), sector("sec_b"), { ...agent, scope: scope("sec_a") }, agent].map(agentDir);
   expect(new Set(dirs).size).toBe(4);
   expect(dirs[0]).toBe(join(".sectors", "workspace_1", "sec_a", "sector"));
-  // An agent whose handle is `sector` still gets `<handle>-<id>`: never the sector's own folder.
   expect(agentDir({ id: "agt_0000000000000001", handle: "sector", scope: scope("sec_a") })).not.toBe(dirs[0]);
-  // The wire's agent carries no `sector` flag: only `sectorPrincipal` makes one, and only inside a scope.
   expect(() => agentDir({ id: "sector:sec_a", handle: "sector", sector: true })).toThrow(RunnerError);
 });
 
@@ -99,9 +94,7 @@ test("the sector uses only folders open to every agent that the server granted i
     { path: mine, agents: [agent.id] },
     { path: other, agents: [] },
   ]);
-  // A folder the person restricted to an agent is not the sector's, even when the server granted it.
   expect(access.foldersFor(sector("sec_a", [open, mine]))).toEqual([open]);
-  // The server narrows: an open folder not granted to the sector stays out.
   expect(access.foldersFor(sector("sec_a", []))).toEqual([]);
   expect(() => access.resolve(sector("sec_a", [open]), join(other, "x.txt"))).toThrow(RunnerError);
   expect(() => access.resolve(sector("sec_a", [open]), join(mine, "x.txt"))).toThrow(RunnerError);
@@ -122,7 +115,6 @@ test("a sector stages, diffs and promotes on its granted folder with no agent at
     ["docs/b.txt", "added"],
   ]);
   expect(diff.diff).toContain("+new");
-  // Nothing reaches the folder before the promote.
   expect(readFileSync(join(folder, "a.txt"), "utf8")).toBe("old\n");
   expect(stagingPromoteOp(a, { stagingId }, home).status).toBe("promoted");
   expect(readFileSync(join(folder, "a.txt"), "utf8")).toBe("new\n");
@@ -150,7 +142,6 @@ test("another sector, the sector's agent, or a sector that lost the folder can't
       ),
     ).toBe("not_found");
   }
-  // Its own staging, from a scope whose folder grant was revoked: no read, no promote; a discard still goes.
   const revoked = ctx(sector("sec_a", []));
   expect(await codeOf(() => stagingDiffOp(revoked, { stagingId }, home, []))).not.toBe("went");
   expect(await codeOf(() => stagingPromoteOp(revoked, { stagingId }, home))).not.toBe("went");
@@ -168,7 +159,6 @@ test("the sector's stagings keep the folder's walls: no climbing out, no symlink
   mkdirSync(join(folder, ".git"));
   const { home, ctx } = setup([{ path: folder, agents: [] }]);
   const a = ctx(sector("sec_a", [folder]));
-  // A folder the sector was not granted is refused for a staging.
   expect(await codeOf(() => stagingCreateOp(a, { path: outside }, home))).not.toBe("went");
   const { stagingId } = stagingCreateOp(a, { path: folder }, home);
   for (const path of ["../escape.txt", "link/secret.txt", ".git/hooks/pre-commit", ".bashrc", "/etc/passwd"])
@@ -197,18 +187,15 @@ test("a promote keyed `process:<run>:<step>` runs once, replays its answer, and 
   };
   const first = await ledger.once(at, { stagingId }, live(), promote(stagingId));
   expect(first).toMatchObject({ status: "promoted", promoted: ["a.txt"] });
-  // The folder changes after the promote: a replay must not promote again (that would conflict or overwrite).
   writeFileSync(join(folder, "a.txt"), "edited by a person\n");
   expect(await ledger.once(at, { stagingId }, live(), promote(stagingId))).toEqual(first);
   expect(runs).toBe(1);
   expect(readFileSync(join(folder, "a.txt"), "utf8")).toBe("edited by a person\n");
-  // The same key for another staging is refused before it runs.
   const other = stagingCreateOp(a, { path: folder }, home).stagingId;
   stagingWriteOp(a, { stagingId: other, path: "a.txt", content: "other\n", encoding: "utf8" }, home);
   const reused = ledger.once(at, { stagingId: other }, live(), promote(other));
   expect(await codeOf(() => reused)).toBe("bad_request");
   expect(runs).toBe(1);
-  // The same key from another sector is another request: no answer of sector A leaks to it.
   const b = sector("sec_b", [folder]);
   const elsewhere = { ...at, scope: "workspace_1/sec_b", agentId: b.id };
   expect(await codeOf(() => ledger.once(elsewhere, { stagingId }, live(), promote(stagingId)))).not.toBe(
@@ -260,7 +247,6 @@ test("the client runs the sector without an agent only for its ops, in its works
   }
   await request("ws", { scope: { ...scope("sec_a"), workspaceId: "workspace_2" } });
   expect(last()).toMatchObject({ id: "ws", ok: false, error: { code: "not_allowed" } });
-  // An agent named like the sector never reaches the ledger, where it would get the sector's kept answers.
   const before = seen.length;
   await request("posing", {
     agent: { id: "sector:sec_a", handle: "sector" },
@@ -270,7 +256,6 @@ test("the client runs the sector without an agent only for its ops, in its works
   });
   expect(last()).toMatchObject({ id: "posing", ok: false, error: { code: "bad_request" } });
   expect(seen).toHaveLength(before);
-  // Without a scope and without an agent, a staging is the environment's: no sector partition is chosen for it.
   seen.length = 0;
   await request("bare", { scope: undefined });
   expect(seen).toEqual([null]);

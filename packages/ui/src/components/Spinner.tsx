@@ -3,7 +3,6 @@ import { cx } from "../internal/cx.ts";
 
 export type SpinnerProps = Omit<ComponentPropsWithRef<"span">, "children"> & {
   size?: "sm" | "md" | "lg";
-  /** Announced to screen readers. Leave it out when the surrounding control already says it is busy. */
   label?: string;
 };
 
@@ -23,7 +22,6 @@ export function Spinner({ size = "md", label, className, ...props }: SpinnerProp
   );
 }
 
-/** One character that turns while a run is going: for a line that already says so in words. */
 export function Ticker({ className, ...props }: Omit<ComponentPropsWithRef<"span">, "children">) {
   return <span {...props} aria-hidden="true" className={cx("vr-ticker", className)} />;
 }
@@ -32,7 +30,6 @@ export type SkeletonProps = Omit<ComponentPropsWithRef<"span">, "children"> & {
   shape?: "line" | "block" | "circle";
 };
 
-/** Placeholder for content that is loading. Decorative: mark the loading region with aria-busy instead. */
 export function Skeleton({ shape = "line", className, ...props }: SkeletonProps) {
   return (
     <span {...props} aria-hidden="true" className={cx("vr-skeleton", `vr-skeleton--${shape}`, className)} />

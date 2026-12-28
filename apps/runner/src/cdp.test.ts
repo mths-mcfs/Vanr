@@ -8,15 +8,7 @@ import type { Access } from "./access";
 import { CdpBrowser } from "./cdp";
 import type { SecretStore } from "./secrets";
 
-// Fake Chrome: prints the DevTools address and answers CDP; attaches the tab that already exists when the
-// runner turns on auto-attach; with FAKE_ATTACH=fail it rejects auto-attach (startup fails after the
-// process is born); with FAKE_SHOT=hang the screenshot
-// never answers (what Chrome does when the tab switches midway); with FAKE_FRAMES=1 the page changes
-// nonstop (a frame every 100 ms) and Chrome takes 800 ms to close.
 const dir = mkdtempSync(join(tmpdir(), "cdp-test-"));
-// Each fake Chrome writes its pid here when it starts. It is the process the runner spawned (the shell
-// wrapper `exec`s into it) and it starts no children, so its pid is all there is to stop: no process group
-// of its own (it shares the test's) and nothing found by name or path.
 const pids = join(dir, "pids");
 mkdirSync(pids);
 const started = () => readdirSync(pids).map(Number);
@@ -29,7 +21,6 @@ const running = (pid: number) => {
   }
 };
 afterAll(() => {
-  // Also after a failed test: whatever fake Chrome is still running stops here.
   for (const pid of started().filter(running)) process.kill(pid, "SIGKILL");
   rmSync(dir, { recursive: true, force: true });
 });
@@ -152,7 +143,6 @@ test("a stop for an older watch than the last start doesn't stop the stream", as
       return true;
     };
     await b.handle("live_view.start", agent, { fps: 1, policy, view: 1 }, send);
-    // The server's next watch started before the stop of the first one got here.
     await b.handle("live_view.start", agent, { fps: 1, policy, view: 2 }, send);
     expect(await b.handle("live_view.stop", agent, { view: 1 }, send)).toEqual({ streaming: true });
     out.length = 0;

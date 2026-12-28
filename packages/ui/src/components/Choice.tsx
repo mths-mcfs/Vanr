@@ -62,11 +62,6 @@ function ChoiceLabel({ ids, label, hint }: Labelled & { ids: ChoiceIds }) {
 
 type OwnAria = { id?: string; "aria-describedby"?: string; "aria-labelledby"?: string };
 
-/**
- * Ids and names for a control with its own inline label. The inline label always names the
- * control; a caller's aria-labelledby (and, inside a Field, the Field label) is added after it.
- * The hint joins the caller's and the Field's descriptions.
- */
 function useChoiceWiring<P extends OwnAria & { required?: boolean; disabled?: boolean }>(
   own: P,
   hint: ReactNode,
@@ -113,7 +108,6 @@ export function Checkbox({
   const { ids, aria } = useChoiceWiring(props, hint, { inField: true });
   const disabled = aria.disabled ?? props.disabled;
   const invalid = aria["aria-invalid"] === true || aria["aria-invalid"] === "true";
-  // Mirror the uncontrolled value so the glyph and WebGL2 cap follow the real state in both modes.
   const [uncontrolled, setUncontrolled] = useState<CheckboxPrimitive.CheckedState>(defaultChecked ?? false);
   const state = checked ?? uncontrolled;
   const active = state === true || state === "indeterminate";
@@ -291,7 +285,6 @@ export function Checkbox({
 
 type SwitchControlProps = Omit<ComponentPropsWithRef<typeof SwitchPrimitive.Root>, "children">;
 
-/** The bare track and thumb. Package-internal: SwitchRow names it with its row title. */
 export function SwitchControl({
   className,
   checked,
@@ -332,7 +325,6 @@ export function SwitchControl({
         s.press = { x: s.pressed ? 1 : 0, v: 0 };
         return false;
       }
-      // The knob swells into a clear lens while it crosses the track, then settles.
       const travelling = Math.abs(s.pos.x - target) > 0.08;
       const a = stepSpring(s.pos, target, 15, 1 - SWITCH_KNOB_BOUNCE, dt);
       const b = stepSpring(s.press, s.pressed || travelling ? 1 : 0, PRESS.omega, PRESS.zeta, dt);
@@ -447,17 +439,9 @@ export function SwitchControl({
 
 export type SwitchProps = SwitchControlProps &
   Labelled & {
-    /**
-     * Where the visible label sits. "end" (default): the setting's name after the switch, as in a
-     * form. "start": a short state caption before it, as in an identity row ("Running").
-     */
     labelPosition?: "start" | "end";
   };
 
-/**
- * On or off, applied at once. The switch is green while on. In a group of settings use SwitchRow,
- * which makes the row title the label; use Checkbox when the choice is only saved by a submit.
- */
 export function Switch({ label, hint, labelPosition = "end", className, ...props }: SwitchProps) {
   const { ids, aria } = useChoiceWiring(props, hint, { inField: true });
   const disabled = aria.disabled ?? props.disabled;
@@ -479,7 +463,6 @@ export function Switch({ label, hint, labelPosition = "end", className, ...props
 
 export type RadioGroupProps = ComponentPropsWithRef<typeof RadioPrimitive.Root>;
 
-/** A set of <Radio /> options. Inside a Field, the Field label names the group. */
 export function RadioGroup({ className, ...props }: RadioGroupProps) {
   const wiring = useFieldControl(props, { kind: "group" });
   return <RadioPrimitive.Root {...props} {...wiring} className={cx("vr-radio-group", className)} />;
@@ -487,7 +470,6 @@ export function RadioGroup({ className, ...props }: RadioGroupProps) {
 
 export type RadioProps = Omit<ComponentPropsWithRef<typeof RadioPrimitive.Item>, "children"> & Labelled;
 
-/** One option of a RadioGroup. The group, not the option, takes the Field's id and description. */
 export function Radio({ label, hint, className, ...props }: RadioProps) {
   const { ids, aria } = useChoiceWiring(props, hint, { inField: false });
   return (

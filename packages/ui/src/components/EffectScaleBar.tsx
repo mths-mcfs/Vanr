@@ -6,13 +6,10 @@ const SCALE: readonly EffectClass[] = ["K0", "K1", "K2", "K3"];
 
 export type EffectScaleBarProps = Omit<ComponentPropsWithRef<"div">, "children"> & {
   effect: EffectClass;
-  /** What this class means, in the interface language: "Cannot be undone". */
   description: string;
-  /** Accessible name of the scale: "Effect". */
   label: string;
 };
 
-/** Where an action sits from K0 (only reads) to K3 (cannot be undone): steps, class and meaning. */
 export function EffectScaleBar({ effect, description, label, className, ...props }: EffectScaleBarProps) {
   const level = SCALE.indexOf(effect);
   return (

@@ -12,9 +12,6 @@ import { defaultPolicyContext, sandboxOff } from "./sandbox";
 import { type FakeCliConfig, fakeCliBin, fakeCliLog, testMcpCommand } from "./testing/fake-cli";
 import { signedInPolicy } from "./testing/sandbox";
 
-// The harness in the environment with fake `claude` and `codex` (never the real ones): the CLI starts the runner's
-// MCP server, calls the agent's tool, which comes back here, and the answer arrives bit by bit. An
-// API key in the runner's environment does not reach the CLI, and a CLI that would fall back to the key stops at `init`.
 const dir = mkdtempSync(join(tmpdir(), "runner-harness-"));
 const agent = { id: "agt_0000000012345678", handle: "lia" };
 const tools = { files: true, commands: true, browser: true, claude: true, codex: true };
@@ -28,7 +25,6 @@ let bridge: McpBridge;
 let n = 0;
 
 beforeAll(() => {
-  // The runner has keys in its environment; they must not reach the CLI.
   process.env.ANTHROPIC_API_KEY = "sk-ant-test";
   process.env.OPENAI_API_KEY = "sk-test";
   bridge = new McpBridge(join(dir, "home"));
@@ -57,7 +53,6 @@ function setup(kind: FakeCliConfig["kind"], extra: Partial<FakeCliConfig> = {}) 
     cli,
     bridge,
     mcpCommand: testMcpCommand(),
-    // The harness's real sandbox has its own test (sandbox.test.ts).
     sandbox: sandboxOff(),
     policy: defaultPolicyContext(join(dir, "home")),
   });
@@ -111,7 +106,6 @@ test("Claude Code: calls the tool over MCP, the answer arrives bit by bit, no ke
   expect(argv).toContain("--strict-mcp-config");
   expect(argv[argv.indexOf("--setting-sources") + 1]).toBe("local");
   expect(argv[argv.indexOf("--allowedTools") + 1]).toBe("mcp__agent");
-  // The turn cleans up what it wrote (instructions and the MCP config with the token).
   expect(existsSync(join(dir, "home", "harness", "turns", turn.runId))).toBe(false);
 });
 
@@ -121,7 +115,6 @@ test("a Claude Code that would use an API key stops at init, before spending", a
   const err = await harnesses.turn(agent, args("claude_code", "hi"), io()).catch((e) => e);
   expect(err).toBeInstanceOf(RunnerError);
   expect((err as RunnerError).code).toBe("not_logged_in");
-  // The fake sleeps 30 s after init; the runner kills it first.
   expect(Date.now() - started).toBeLessThan(10_000);
   expect(fakeCliLog(log)[0]?.waitedForKill).toBe(true);
 });
@@ -202,7 +195,6 @@ test("a turn aborted while its sandbox opens does not start the CLI", async () =
   const bin = fakeCliBin(dir, `claude-${n}`, { kind: "claude", log });
   const bins = { claude: bin, codex: "/bin/false" };
   const controller = new AbortController();
-  // The sandbox the turn opens: the request is aborted while it opens (the connection dropped).
   const sandbox = {
     status: () => ({ state: "on" as const, engine: "bubblewrap" as const, reason: null }),
     wrap: async (input: { command: string }) => {

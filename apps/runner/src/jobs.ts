@@ -40,7 +40,6 @@ const LINE_EVERY_MS = 2000;
 const PROGRESS_EVERY_MS = 30_000;
 const LINE_MAX = 4000;
 const RESULT_MAX = 8000;
-/** Cap of the diff that goes to the server (it becomes proof in the assignment): start and end, the middle cut. */
 export const DIFF_MAX = 100_000;
 const GIT_TIMEOUT_MS = 10_000;
 
@@ -56,13 +55,11 @@ export type JobEvent =
   | { type: "job.done"; job: JobSnapshot };
 
 interface JournalEntry extends JobSnapshot {
-  /** With the sector the job started for: only requests of that sector reach it. */
   agent: Principal;
   executor: "claude_code" | "codex" | "shell";
   delivered: boolean;
 }
 
-/** `jobs/journal.json`, as this runner writes it; `denied` and `blocked` are missing in older files. */
 const journalFile = z.array(
   z.object({
     jobId: z.string(),
@@ -93,7 +90,6 @@ const journalFile = z.array(
   }),
 ) satisfies z.ZodType<JournalEntry[]>;
 
-/** Finds an executable in PATH (the executor only shows up in `hello` if it is installed). */
 export function which(bin: string, env: Record<string, string | undefined> = process.env): string | null {
   for (const dir of (env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
@@ -127,14 +123,11 @@ export function executorCommand(
       "--verbose",
       "--permission-mode",
       "acceptEdits",
-      // Without the person's settings, hooks and instructions (`user`); the project's own still apply.
       ...(cliKind === "own" ? ["--setting-sources", "project,local"] : []),
     ];
-    // The assignment rule `npm test *` becomes `Bash(npm test:*)` for Claude Code.
     if (input.allow?.length)
       args.push("--allowedTools", input.allow.map((r) => `Bash(${r.replace(/ \*$/, ":*")})`).join(","));
-    // The agent's "deny" rule: Claude Code refuses the exact command and everything that starts with it, above
-    // what `allow` lets through. Codex has no per-command list: it stays with its sandbox.
+    // Claude Code deny overrides allow; Codex has no per-command list (sandbox only).
     if (input.deny?.length)
       args.push("--disallowedTools", input.deny.flatMap((p) => [`Bash(${p})`, `Bash(${p}:*)`]).join(","));
     if (input.model) args.push("--model", input.model);
@@ -149,9 +142,7 @@ export function executorCommand(
     input.cwd,
     "--sandbox",
     "workspace-write",
-    // Without the person's config.toml (their MCP servers, another model provider) nor their rules.
     ...(cliKind === "own" ? ["--ignore-user-config", "--ignore-rules"] : []),
-    // Only with the ChatGPT login: with an API key Codex will not run.
     "-c",
     'forced_login_method="chatgpt"',
   ];
@@ -177,7 +168,6 @@ const tokenCounts = z
     cache_creation_input_tokens: 0,
   });
 
-/** A line of the Claude Code (`stream-json`) or Codex (`exec --json`) output, with the fields read below. */
 const executorEvent = z.object({
   type: z.unknown().optional(),
   subtype: z.unknown().optional(),
@@ -225,7 +215,6 @@ interface ExecutorLine {
   usage?: Omit<JobUsage, "model">;
 }
 
-/** Reads a line of the executor's output: text to show, final result and session (to resume). */
 export function parseExecutorLine(executor: "claude_code" | "codex" | "shell", raw: string): ExecutorLine {
   if (executor === "shell") return { text: raw };
   let value: unknown;
@@ -237,20 +226,16 @@ export function parseExecutorLine(executor: "claude_code" | "codex" | "shell", r
   return parseExecutorEvent(executor, value);
 }
 
-/** An event of the Claude Code or Codex output, already decoded from its JSON line. */
 export function parseExecutorEvent(executor: "claude_code" | "codex", value: unknown): ExecutorLine {
   const parsed = executorEvent.safeParse(value);
-  // JSON that is not an object (a number, a list) carries nothing the runner reads.
   if (!parsed.success) return {};
   const obj = parsed.data;
   const int = (v: number) => (Number.isFinite(v) && v >= 0 ? Math.round(v) : 0);
   if (executor === "claude_code") {
     if (obj.type === "result") {
-      // Commands the permission blocked: `permission_denials: [{ tool_name, tool_input: { command } }]`.
       const denied = obj.permission_denials
         .map((d) => (d.tool_input.command ? d.tool_input.command : d.tool_name))
         .filter((c: unknown): c is string => typeof c === "string");
-      // Usage at the end (`usage` and `total_cost_usd`): it runs on the plan of whoever paired, so it is only a measure.
       const u = obj.usage ? tokenCounts.parse(obj.usage) : undefined;
       const cost = obj.total_cost_usd !== undefined && obj.total_cost_usd >= 0 ? obj.total_cost_usd : null;
       const model = Object.keys(obj.modelUsage ?? {})[0];
@@ -279,7 +264,7 @@ export function parseExecutorEvent(executor: "claude_code" | "codex", value: unk
       return parts.length ? { text: parts.join(" ") } : {};
     }
     if (obj.type === "system" && obj.subtype === "init") {
-      // An `apiKeySource` other than `none`: Claude Code would bill an API key, not the plan.
+      // Any apiKeySource other than "none" bills an API key instead of the plan.
       const source = obj.apiKeySource;
       return {
         ...(obj.session_id ? { session: obj.session_id } : {}),
@@ -290,10 +275,8 @@ export function parseExecutorEvent(executor: "claude_code" | "codex", value: unk
     if (obj.type === "system" && obj.session_id) return { session: obj.session_id };
     return {};
   }
-  // codex exec --json: events with `item` (agent message, command) and the thread id.
   const { item } = obj;
   if (obj.thread_id) return { session: obj.thread_id };
-  // End of each Codex turn: `turn.completed` with the usage (summed at the end of the job; Codex sends no cost).
   if (obj.type === "turn.completed" && obj.usage && typeof obj.usage === "object") {
     const u = tokenCounts.parse(obj.usage);
     return {
@@ -314,15 +297,7 @@ export function parseExecutorEvent(executor: "claude_code" | "codex", value: unk
 const isEvent = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-/**
- * The output of a job, split into lines, in two flows. Text (a shell job, and the lines of Claude Code or
- * Codex that are not a JSON object): masked as one stream before the split, so a secret of several lines (a
- * PEM key) is replaced whole even when it arrives in pieces, and a JSON line in the middle does not make the
- * stream let go of what it holds. JSON (in `json` mode, each line that is a JSON object): handed over raw,
- * with the decoded event, for the runner to decide from (an API key in place of the plan) and to build the
- * frames from; their free text is masked when the frame is assembled (outbound.ts).
- * `onLine(line, event)`: a JSON line and its raw event, or a masked text line alone.
- */
+/** Text goes through one StreamMasker before line split; JSON objects go raw. */
 export class JobOutput {
   private buffer = "";
   private readonly text: StreamMasker;
@@ -370,7 +345,6 @@ export class JobOutput {
     } catch {
       value = undefined;
     }
-    // Only an object is an event: a line like `1234` is JSON too, and it stays in the text flow.
     if (isEvent(value)) this.onLine(line.trim(), value);
     else this.addText(newline ? `${line}\n` : line);
   }
@@ -391,7 +365,6 @@ export class JobOutput {
   }
 }
 
-/** Cuts in the middle, keeping the start and the end. */
 export function clipMiddle(text: string, max: number): string {
   if (text.length <= max) return text;
   const half = Math.floor((max - 40) / 2);
@@ -413,12 +386,7 @@ function git(cwd: string, args: string[], env: Record<string, string> = {}): str
   }
 }
 
-/**
- * The snapshot's git runs on the runner, outside the sandbox, so it cannot use anything the agent controls in
- * the folder: the repository belongs to the runner (`store`, in the job folder) and the agent's folder is only the tree.
- * No system or global config, no fsmonitor, hooks or submodules: the config, hooks and objects
- * of the folder's `.git` (or of a nested repository the job created) do not run and are not written.
- */
+/** Uses runner-owned snapshot store; disables hooks, fsmonitor, and submodules. */
 function snapGit(store: string, cwd: string, args: string[], env: Record<string, string> = {}) {
   return git(
     cwd,
@@ -441,11 +409,6 @@ function snapGit(store: string, cwd: string, args: string[], env: Record<string,
   );
 }
 
-/**
- * Snapshot of the folder as a git tree: what is on disk now, including new files outside
- * .gitignore. It uses a temporary index in a runner repository (`store`), so it does not touch the index,
- * the objects or the files of whoever works there. Outside git: null.
- */
 export function gitSnapshot(cwd: string, store: string, exclude: readonly string[] = []): string | null {
   const inside = git(cwd, ["-c", "core.fsmonitor=false", "rev-parse", "--is-inside-work-tree"], {
     GIT_CONFIG_NOSYSTEM: "1",
@@ -460,7 +423,6 @@ export function gitSnapshot(cwd: string, store: string, exclude: readonly string
     }) === null
   )
     return null;
-  // Secret files stay out of the snapshot (including those of another job of the same agent that is still running).
   const lines = exclude
     .map((path) => relative(cwd, path))
     .filter((rel) => rel && !rel.startsWith("..") && !isAbsolute(rel))
@@ -477,10 +439,6 @@ export function gitSnapshot(cwd: string, store: string, exclude: readonly string
   }
 }
 
-/**
- * What the job changed: the files and the diff between the starting snapshot and the current one. What was already
- * in the folder before (even a new file nobody committed) does not count as the job's.
- */
 export function gitChanges(
   cwd: string,
   store: string,
@@ -490,16 +448,14 @@ export function gitChanges(
 ): { files: string[]; diff: string | null } {
   const now = gitSnapshot(cwd, store, exclude);
   if (!now) return { files: [], diff: null };
-  // NUL-separated names, as they are: an accent, a space at either end or a line break in a name stays.
+  // -z preserves non-ASCII, trailing spaces, and newlines in filenames.
   const files = (snapGit(store, cwd, ["diff", "--name-only", "-z", "--no-renames", base, now]) ?? "")
     .split("\0")
     .filter(Boolean);
-  // With secrets, both sides are masked before the diff: the diff sent is the diff of the masked files.
   const changed = new Set(files);
   const content = diffMasks(masks);
   const from = masks.length ? maskedTree(store, cwd, base, changed, content) : base;
   const to = masks.length ? maskedTree(store, cwd, now, changed, content) : now;
-  // A file name can carry a secret's value too.
   const names = files.slice(0, 200).map((f) => maskSecrets(f, masks));
   if (!from || !to) return { files: names, diff: null };
   const diff = snapGit(store, cwd, [
@@ -511,16 +467,13 @@ export function gitChanges(
     from,
     to,
   ]);
-  // The files of this diff, in its order: the header lines are written from them, not taken from git.
   const blocks = (snapGit(store, cwd, ["diff", "--name-only", "-z", "--no-renames", from, to]) ?? "")
     .split("\0")
     .filter(Boolean);
   const written = diff?.trim() ? writeDiffHeaders(diff, blocks, masks) : null;
-  // Written before it is cut, so a secret across the cut is replaced whole.
   return { files: names, diff: written ? clipMiddle(written, DIFF_MAX) : null };
 }
 
-/** Git on the runner's snapshot repository with bytes in and out (blobs, the batch reader, the index). */
 function storeGit(
   store: string,
   cwd: string,
@@ -551,10 +504,7 @@ function storeGit(
   }
 }
 
-/**
- * The same tree with the given files masked: each blob is masked as a whole (`maskBytes`), so a secret of
- * several lines is replaced in the content before any diff splits it into `+`/`-` lines. `null` if git fails.
- */
+/** Mask whole blobs before diffing so multi-line secrets never split across +/- lines. */
 function maskedTree(
   store: string,
   cwd: string,
@@ -603,11 +553,6 @@ function maskedTree(
   }
 }
 
-/**
- * The masks of a diff's content: each secret whole, plus each line (of 4 characters or more, like any mask) of
- * a secret of several lines, under the same label. A key changed in one of its lines is no longer the
- * secret's value, but its other lines still are and stay hidden.
- */
 export function diffMasks(masks: [string, string][]): [string, string][] {
   const lines = masks.flatMap(([value, label]) =>
     value.includes("\n")
@@ -620,7 +565,6 @@ export function diffMasks(masks: [string, string][]): [string, string][] {
   return [...masks, ...lines];
 }
 
-/** A file name as the runner writes it in a diff header: masked, and a control character as `\xNN`. */
 function diffName(name: string, masks: [string, string][]): string {
   const shown = (c: string) => {
     const code = c.charCodeAt(0);
@@ -629,11 +573,7 @@ function diffName(name: string, masks: [string, string][]): string {
   return [...maskSecrets(name, masks)].map(shown).join("");
 }
 
-/**
- * The diff with its header lines written by the runner from the names (`names[i]` is the file of the i-th
- * block, in git's order), so no name goes out as git wrote or escaped it. The other lines stay. `null` when
- * the blocks and the names do not match.
- */
+/** Rewrite diff headers from masked names instead of trusting git's escaping. */
 function writeDiffHeaders(diff: string, names: string[], masks: [string, string][]): string | null {
   const lines = diff.split("\n");
   const out: string[] = [];
@@ -664,7 +604,6 @@ function writeDiffHeaders(diff: string, names: string[], masks: [string, string]
       out.push(`Binary files ${from} and ${to} differ`);
       inHeader = false;
     } else if (/^(index |new file mode |deleted file mode |old mode |new mode )/.test(line)) out.push(line);
-    // Any other header line (a rename, a copy, a similarity) names files too: it does not go out.
   }
   return block + 1 === names.length ? out.join("\n") : null;
 }
@@ -686,13 +625,9 @@ interface JobStartArgs {
 export class Jobs {
   private journal: JournalEntry[] = [];
   private readonly running = new Map<string, { kill: () => void }>();
-  /** Jobs between the checks of `start` and their process: they hold their id and a slot. */
   private readonly starting = new Set<string>();
-  /** The scope of each job still preparing (it has no journal entry yet). */
   private readonly startingScope = new Map<string, string>();
-  /** Jobs canceled while they were still preparing. */
   private readonly canceledStarts = new Set<string>();
-  /** The secrets of each running job, for what is sent while it runs. */
   private readonly liveMasks = new Map<string, () => Masks>();
 
   constructor(
@@ -704,7 +639,6 @@ export class Jobs {
       maxConcurrent: () => number;
       maxSeconds: () => number;
       send: (event: JobEvent) => boolean;
-      /** The masks of an agent the runner knows now (they grow while a job runs: a secret given mid-job). */
       knownMasks?: (agentId: string) => Masks;
       bins: { claude: string; codex: string };
       sandbox: CommandSandbox;
@@ -734,7 +668,7 @@ export class Jobs {
 
   private save() {
     ensureDir(this.dir);
-    // Keeps the open ones, the undelivered ones and the last 200.
+    // Retain open, undelivered, and the last 200 completed entries.
     const keep = this.journal
       .filter((t) => !t.delivered || t.status === "running")
       .concat(this.journal.filter((t) => t.delivered && t.status !== "running").slice(-200));
@@ -747,26 +681,19 @@ export class Jobs {
     return snap;
   }
 
-  /** For `hello`: the running ones and the ones that ended without the server confirming. */
   pending(): JobSnapshot[] {
     return this.journal.filter((t) => t.status === "running" || !t.delivered).map((t) => this.view(t));
   }
 
-  /**
-   * A job as it goes to the server: a running job's raw fields masked with its secrets; an ended one is in the
-   * journal as it was sent, masked when it ended.
-   */
   private view(t: JournalEntry): JobSnapshot {
     return assembleSnapshot(this.snapshot(t), this.liveMasks.get(t.jobId)?.() ?? []);
   }
 
-  /** Sends a job frame, assembled (masked, cut, valid) with the job's secrets. */
   private emit(frame: JobEvent, masks: Masks): void {
     const out = assemble(frame, masks);
     if (out?.type === "job.event" || out?.type === "job.done") this.opts.send(out);
   }
 
-  /** Sends again the `job.done` that were left unconfirmed (called after `welcome`). */
   redeliver() {
     for (const t of this.journal)
       if (!t.delivered && t.status !== "running" && t.status !== "queued")
@@ -777,13 +704,12 @@ export class Jobs {
     const t = this.journal.find((x) => x.jobId === jobId);
     if (t && t.status !== "running") {
       t.delivered = true;
-      // The server already stored the diff: the journal does not carry 200 diffs.
+      // Drop diff after server ack so journal does not keep 200 diffs.
       t.diff = null;
       this.save();
     }
   }
 
-  /** A job of another scope (another sector, or outside one) is as missing as one that never existed. */
   private ownedBy(jobId: string, scope: Principal["scope"]): boolean {
     const own = this.startingScope.get(jobId) ?? this.journal.find((x) => x.jobId === jobId)?.agent;
     const key = typeof own === "string" ? own : own ? scopeKey(own.scope) : null;
@@ -805,10 +731,6 @@ export class Jobs {
     return { lines: lines.slice(-n), truncated: lines.length > n };
   }
 
-  /**
-   * A sector's request cancels only that sector's jobs. Without a scope it is the server's own stop (a paused
-   * sector, a canceled assignment): it reaches the job whatever scope started it.
-   */
   cancel(jobId: string, scope?: Principal["scope"]): { canceled: boolean } {
     if (scope && !this.ownedBy(jobId, scope)) return { canceled: false };
     const r = this.running.get(jobId);
@@ -816,7 +738,6 @@ export class Jobs {
       r.kill();
       return { canceled: true };
     }
-    // Still preparing: when the preparation ends, nothing runs and the job ends as canceled.
     if (this.starting.has(jobId)) {
       this.canceledStarts.add(jobId);
       return { canceled: true };
@@ -838,8 +759,7 @@ export class Jobs {
     if (this.running.size + this.starting.size >= this.opts.maxConcurrent())
       throw new RunnerError("no_slot", "This environment is already running its maximum of jobs");
     if (args.executor !== "shell") this.opts.cli.requireSubscription(args.executor);
-    // The id and the slot are taken here, before the first await: a second start with the same id, or one
-    // past the cap, arriving while this one prepares, is rejected above instead of running the job twice.
+    // Claim id and slot before first await to prevent duplicate starts or cap races.
     this.starting.add(args.jobId);
     this.startingScope.set(args.jobId, scopeKey(agent.scope));
     try {
@@ -858,12 +778,8 @@ export class Jobs {
   ): Promise<{ jobId: string; startedAt: string; cwd: string }> {
     const root = this.opts.access.agentRoot(agent);
     const cwd = args.cwd ? this.opts.access.resolve(agent, args.cwd) : root;
-    // Claude Code and Codex read the login of whoever paired and talk to their own service; the rest is the
-    // same as a command: the agent's folders and the workspace's network.
     const network = args.network ?? { mode: "off" as const, domains: [] };
     const folders = [root, ...this.opts.access.foldersFor(agent)];
-    // Claude Code and Codex use the agent's own state (sessions, memories, configuration) with the person's
-    // login read-only; a session is resumed from there.
     const cli =
       args.executor === "shell"
         ? null
@@ -881,7 +797,7 @@ export class Jobs {
       stdin,
     } = executorCommand(args.executor, { ...args, cwd }, this.opts.bins, cli?.kind ?? null);
     for (const d of cli?.ensure ?? []) mkdirSync(d, { recursive: true, mode: 0o700 });
-    // The starting snapshot before the secret becomes a file in the folder: that way it does not enter the diff.
+    // Snapshot before materializing secret files so they never enter the diff.
     const snapStore = join(this.dir, args.jobId, "snapshot.git");
     const secretPaths = this.opts.secrets.secretFiles(agent, root);
     let base: ReturnType<typeof gitSnapshot> | null;
@@ -897,20 +813,18 @@ export class Jobs {
       readable: [...folders, ...(cli?.read ?? [])],
       writable: [...folders, ...(cli?.write ?? [])],
       liberated: folders.slice(1),
-      // Only the agent's own folders stay readable inside the work folder.
       denyRead: [...(cli?.denyRead ?? []), this.opts.access.workRoot()],
       denyWrite: cli?.denyWrite ?? [],
       runnerInner: { read: [], write: cli?.innerWrite ?? [] },
       domains: [...domainsFor(network), ...(args.executor === "shell" ? [] : CLI_DOMAINS[args.executor])],
       network,
-      // A sector job runs in the live sandbox, even where the person turned it off.
+      // Sector jobs always require the live sandbox even when sandbox is off.
       requireSandbox: !!agent.scope,
     }).catch((err) => {
       cli?.release();
       dropSnapshot();
       throw err;
     });
-    // The process's sandbox and the agent's CLI login link go together.
     const releaseBox = () => {
       wrapped?.release();
       cli?.release();
@@ -920,15 +834,12 @@ export class Jobs {
       dropSnapshot();
       throw err;
     });
-    // The request was aborted while the job prepared (the connection dropped): the job does not start, and
-    // nothing of it is kept.
     if (signal?.aborted) {
       secrets.release();
       releaseBox();
       dropSnapshot();
       throw new RunnerError("canceled", "Canceled");
     }
-    // The job's secrets and the ones the runner learns while it runs, read again at each line and each frame.
     let merged: Masks = secrets.masks;
     let mergedFrom: Masks | null = null;
     const masksNow = (): Masks => {
@@ -958,7 +869,6 @@ export class Jobs {
     };
     const jobDir = join(this.dir, args.jobId);
     if (canceledEarly) {
-      // Canceled before its process started: nothing runs, the slot goes back, the job ends as canceled.
       secrets.release();
       releaseBox();
       dropSnapshot();
@@ -979,7 +889,6 @@ export class Jobs {
       : { file: cmd, args: argv, detached: process.platform !== "win32" };
     const child = spawn(plan.file, plan.args, {
       cwd,
-      // A shell job does not use the plan of whoever paired; Claude Code and Codex do (checked above).
       env: agentEnv(root, {
         secrets: secrets.env,
         internal: args.executor === "shell" ? noPlanEnv(root) : (cli?.env ?? {}),
@@ -996,15 +905,13 @@ export class Jobs {
     let model: string | null = null;
     let usage: Omit<JobUsage, "model"> | null = null;
     const at = () => new Date().toISOString();
-    // Raised by the handling of the output (a bad event, a mask that throws): the job ends failed, never hangs.
     let handlerError: string | null = null;
     const fail = (err: unknown) => {
       if (handlerError !== null) return;
       handlerError = err instanceof Error ? err.message : String(err);
       stop();
     };
-    // Every value here is raw: what the runner decides, and what the frames are built from. The free text is
-    // masked when a frame is assembled (outbound.ts), and in the log when it is written.
+    // Keep event values raw for policy checks; free text is masked during outbound assembly.
     const onLine = (line: string, event?: Record<string, unknown>) => {
       const parsed =
         event && args.executor !== "shell" ? parseExecutorEvent(args.executor, event) : { text: line };
@@ -1016,7 +923,6 @@ export class Jobs {
       if (parsed.model) model = parsed.model;
       if (parsed.usage) {
         const u = parsed.usage;
-        // Claude Code sends the total at the end; Codex, one per turn (summed).
         usage =
           args.executor === "codex" && usage
             ? {
@@ -1031,15 +937,12 @@ export class Jobs {
       if (parsed.denied) entry.denied = [...new Set([...entry.denied, ...parsed.denied])].slice(0, 50);
       if (parsed.result !== undefined) entry.result = parsed.result;
       if (!parsed.text) return;
-      // One line of the job's text: masked whole, then through the flow of the job's lines, so a secret of
-      // two lines split between two events goes out in neither.
       const one = maskSecrets(parsed.text, masksNow()).replace(/\r?\n/g, " ");
       flowed += lines.push(`${one}\n`);
       takeLines(false);
     };
     const lines = new StreamMasker(masksNow);
     let flowed = "";
-    // The lines the flow let go: written to the log, and the newest sent (one every LINE_EVERY_MS).
     const takeLines = (last: boolean) => {
       const done = flowed.split("\n");
       flowed = last ? "" : (done.pop() ?? "");
@@ -1097,7 +1000,6 @@ export class Jobs {
       }, 10_000);
       killTimer.unref();
     };
-    // The job now holds its slot as a running one.
     this.starting.delete(args.jobId);
     this.liveMasks.set(args.jobId, masksNow);
     this.running.set(args.jobId, {
@@ -1134,7 +1036,7 @@ export class Jobs {
       try {
         try {
           output.end();
-          // The tail the flow of lines held goes before the job.done.
+          // Flush held line tail before emitting job.done.
           flowed += lines.end();
           takeLines(true);
         } catch (err) {
@@ -1157,7 +1059,6 @@ export class Jobs {
         entry.endedAt = at();
         if (entry.result === null && tailLine) entry.result = tailLine;
         if (usage) entry.usage = { model, ...usage };
-        // Files and diff against the start of the job (the server stores them as proof for the assignment).
         if (base) {
           const changes = gitChanges(cwd, snapStore, base, secretPaths, masksNow());
           entry.files = changes.files;
@@ -1169,17 +1070,13 @@ export class Jobs {
             masksNow(),
           );
       } catch (err) {
-        // Whatever failed after the process ended: the job still ends, failed, and its slot is back.
         entry.status = "failed";
         entry.endedAt = at();
         entry.result = `The runner could not finish this job: ${err instanceof Error ? err.message : String(err)}`;
       } finally {
         dropSnapshot();
-        // The journal keeps the job as it was sent: masked, cut and valid.
-        // A field the assembly left out (a usage that failed the schema) goes from the journal too.
         const sent = assembleSnapshot(this.snapshot(entry), masksNow());
         Object.assign(entry, { ...sent, usage: sent.usage ?? null, diff: sent.diff ?? null });
-        // The runner keeps a shorter result than the protocol allows.
         if (entry.result) entry.result = entry.result.slice(0, RESULT_MAX);
         this.liveMasks.delete(args.jobId);
         this.save();

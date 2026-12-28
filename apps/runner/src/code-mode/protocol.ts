@@ -2,35 +2,25 @@
 // Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0 and NOTICE).
 //
 // MODIFIED by the Vanr authors for Vanr Runner Local Code Mode:
-// - Adapted for single-file embedded QuickJS WASM (`@jitl/quickjs-singlefile-mjs-release-sync`) running on both Node 22+ and Bun.
-// - Added `CODE_MODE_CHILD_FLAG`, `scratchDir` start metadata, and runner local op names (`read`, `grep`, `glob`, `edit`, `write`, `bash`, `undo`).
+// - Adapted for embedded QuickJS WASM on both Node 22+ and Bun.
+// - Added CODE_MODE_CHILD_FLAG, scratchDir metadata, and local op names.
 
 import { z } from "zod";
 
-/** Internal argv flag indicating the runner process is executing as a single-run Code Mode QuickJS child. */
 export const CODE_MODE_CHILD_FLAG = "--vanr-code-mode-child";
 
-/**
- * Exit code of a child whose QuickJS WASM memory ran out: exited from inside refused memory growth before
- * any catch/finally runs. Must match `OOM_EXIT_CODE` in child.ts.
- */
+/** Exit code on QuickJS WASM OOM before catch/finally; matches child.ts. */
 export const OOM_EXIT_CODE = 86;
 
-/** Maximum accepted script length in characters. */
 export const MAX_CODE_CHARS = 100_000;
 
-/** Local workspace operations exposed inside the runner Code Mode VM. */
 export const RUNNER_CODE_TOOLS = ["read", "grep", "glob", "edit", "write", "bash", "undo"] as const;
 export type RunnerCodeTool = (typeof RUNNER_CODE_TOOLS)[number];
 
-/** Display truncation limits enforced on the runner host AFTER secret masking. */
 export const MAX_ERROR_NAME_CHARS = 200;
 export const MAX_ERROR_CHARS = 16_000;
 
-/**
- * Hard wire-protection caps enforced on the child without slicing.
- * Oversize values become fixed non-secret sentinels so no secret straddling a boundary can survive.
- */
+/** Oversize wire values become fixed sentinels to prevent boundary leaks. */
 export const MAX_WIRE_ERROR_NAME_CHARS = 4_096;
 export const MAX_WIRE_ERROR_CHARS = 65_536;
 export const MIN_WIRE_LOG_LINE_CHARS = 65_536;
@@ -73,7 +63,6 @@ export type SandboxOutcome =
       readonly error: ScriptError;
     };
 
-/** Limits of one runner Code Mode run, sent to the child in the `start` message. */
 export interface SandboxLimits {
   readonly memoryBytes: number;
   readonly stackBytes: number;
@@ -84,7 +73,6 @@ export interface SandboxLimits {
   readonly maxArgsChars: number;
 }
 
-/** First message of a run: what to execute, ephemeral scratchDir, and limits. */
 export interface StartMessage {
   readonly type: "start";
   readonly code: string;
@@ -93,7 +81,6 @@ export interface StartMessage {
   readonly limits: SandboxLimits;
 }
 
-/** Answer to one binding call. */
 export interface ReplyMessage {
   readonly type: "reply";
   readonly id: number;
@@ -108,7 +95,6 @@ const ScriptErrorSchema = z.strictObject({
   stack: z.string().max(MAX_WIRE_ERROR_CHARS).optional(),
 });
 
-/** Schema of child -> parent NDJSON frames, bounded by the run's limits. */
 export function childMessageSchema(limits: SandboxLimits) {
   return z.discriminatedUnion("type", [
     z.strictObject({

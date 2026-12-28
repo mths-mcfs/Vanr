@@ -51,8 +51,6 @@
     }
   }
 
-  /* Floating panels: menu, select list. A quiet edge and a deep shadow lift them off the page. */
-
   .vr-popover {
     z-index: var(--vr-z-dropdown);
     display: flex;
@@ -163,7 +161,6 @@
     color: var(--vr-accent-fg);
   }
 
-  /* An unchecked choice keeps the room of the check mark, so the labels of a group line up. */
   .vr-menu-item--choice {
     padding-inline-end: calc(var(--vr-space-2) + var(--vr-space-4) + 14px);
   }
@@ -217,9 +214,6 @@
   .vr-dialog--sm {
     --_width: 26rem;
   }
-
-  /* Drawer: a panel from the edge, for navigation on a small screen. The floating one stands clear
-     of the edges as a card, for the details of something on the page. */
 
   .vr-drawer {
     position: fixed;
@@ -280,7 +274,6 @@
     right: var(--_gap);
   }
 
-  /* On its parent, not on the window, and under anything that opens over the page. */
   .vr-drawer--inline {
     position: absolute;
     z-index: var(--vr-z-raised);

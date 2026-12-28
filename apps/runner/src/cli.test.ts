@@ -2,9 +2,6 @@ import { expect, test } from "bun:test";
 import { RunnerError } from "./access";
 import { CliWatch, cliEnv, reservedSecretName } from "./cli";
 
-// The CLI only runs on the plan: the environment goes out without API keys, a secret with a reserved name
-// does not get in and the login is checked before use.
-
 test("the CLI environment goes out without API keys and without secrets with a reserved name", () => {
   const env = cliEnv(
     {
@@ -71,7 +68,6 @@ function watch(
 }
 
 const ok = (stdout: string): Reply => ({ status: 0, stdout });
-/** The real `codex login status` writes to stderr. */
 const okErr = (stderr: string): Reply => ({ status: 0, stdout: "", stderr });
 
 test("detects the login of each CLI", () => {
@@ -109,7 +105,6 @@ test("requireSubscription: rejects a key and no login, and checks again before r
   });
   expect(() => w.requireSubscription("claude_code")).toThrow(RunnerError);
   expect(() => w.requireSubscription("codex")).toThrow(/API key/);
-  // The person logged in to the plan: the next check already sees it, without waiting for the cache.
   replies["claude auth status --json"] = ok(
     '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"pro"}',
   );

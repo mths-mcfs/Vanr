@@ -2,7 +2,6 @@ import { dirname, join } from "node:path";
 
 const PATTERNS = ["apps/*/tsconfig.json", "packages/*/tsconfig.json", "scripts/tsconfig.json"];
 
-/** Project directories under `root` that have a tsconfig.json, relative to `root` and sorted. */
 export async function findProjects(root: string): Promise<string[]> {
   const projects: string[] = [];
   for (const pattern of PATTERNS) {

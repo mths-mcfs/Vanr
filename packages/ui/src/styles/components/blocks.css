@@ -1,5 +1,4 @@
 @layer vanr.components {
-
   .vr-screen {
     --_width: 47.5rem;
     box-sizing: content-box;
@@ -51,7 +50,6 @@
     position: relative;
   }
 
-  /* The hairline between rows starts where the text does, 18px in, and runs to the right edge. */
   .vr-group > * + *::before {
     content: "";
     position: absolute;
@@ -137,7 +135,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* With a detail column the value takes a fixed width, so the details line up across rows. */
   .vr-row__detail ~ .vr-row__value {
     flex-basis: 8rem;
   }
@@ -165,7 +162,6 @@
     color: var(--vr-fg-subtle);
   }
 
-  /* People in a value overlap a little, each ringed in the group's fill. */
   .vr-row__value .vr-avatar {
     outline: 2px solid var(--vr-bg-raised);
   }
@@ -230,7 +226,7 @@
     padding-inline-start: var(--vr-space-3);
   }
 
-  /* A row that is a link or a button. The ring sits inside: the group clips what overflows it. */
+  /* Inset focus ring because .vr-group clips overflow. */
 
   .vr-row[data-interactive],
   .vr-identity[data-interactive] {

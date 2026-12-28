@@ -2,7 +2,6 @@ import type { AgentColor, AgentEyes, AgentLook, DrawnBody } from "./agentLook.ts
 
 type Hex = `#${string}`;
 
-/** Each tile's gradient, top to bottom. */
 export const TILES: Record<AgentColor, readonly [top: Hex, bottom: Hex]> = {
   lavanda: ["#d9cbff", "#9b7ff4"],
   violeta: ["#ae9fff", "#5440e4"],
@@ -18,14 +17,10 @@ export const TILES: Record<AgentColor, readonly [top: Hex, bottom: Hex]> = {
 };
 
 interface Body {
-  /** The silhouette. The ones that run past the bottom of the tile are cropped by it. */
   d: string;
-  /** The centre of each eye. */
   eyes: readonly (readonly [x: number, y: number])[];
   eyeScale: number;
-  /** Degrees the whole body leans. */
   tilt?: number;
-  /** A mark in the eyes' colour. */
   mark?: string;
 }
 
@@ -137,7 +132,6 @@ export const BODIES: Record<DrawnBody, Body> = {
 
 const at = (n: number) => Math.round(n * 100) / 100;
 
-/** One eye of size `k` centred on x, y. */
 const EYE: Record<AgentEyes, (x: number, y: number, k: number) => string> = {
   oval: (x, y, k) => ellipse(x, y, 4.5 * k, 6.8 * k),
   bean: (x, y, k) => {
@@ -162,7 +156,6 @@ function ellipse(x: number, y: number, rx: number, ry: number): string {
   return `M${at(x - rx)},${at(y)} ${arc(2 * rx)} ${arc(-2 * rx)} Z`;
 }
 
-/** Each eye of a look. A pair of beans leans inwards. */
 export function eyeParts({ body, eyes }: AgentLook): { d: string; transform?: string }[] {
   const { eyes: centres, eyeScale } = BODIES[body];
   return centres.map(([x, y], i) => ({
@@ -171,7 +164,6 @@ export function eyeParts({ body, eyes }: AgentLook): { d: string; transform?: st
   }));
 }
 
-/** `a` with `share` of `b` in it. */
 function mix(a: Hex, b: Hex, share: number): Hex {
   const channel = (hex: Hex, i: number) => Number.parseInt(hex.slice(i, i + 2), 16);
   const mixed = [1, 3, 5].map((i) => {
@@ -183,20 +175,16 @@ function mix(a: Hex, b: Hex, share: number): Hex {
   return `#${mixed.join("")}`;
 }
 
-/** A light or a tint along the inside of the silhouette, on the side away from `dx`, `dy`. */
 export type Edge = { blur: number; color: Hex; dx: number; dy: number; opacity: number };
 
 export interface Paint {
   body: readonly [top: Hex, bottom: Hex];
   edges: readonly Edge[];
   eyes: Hex;
-  /** The outline of the tile. */
   rim: number;
-  /** The colour initials take in place of the body, and the tile they read on. */
   initials: Hex;
   initialsTile: readonly [top: Hex, bottom: Hex];
   shadow: { blur: number; color: Hex; dy: number; opacity: number };
-  /** The light on the tile's top corner. */
   shine: number;
   tile: readonly [top: Hex, bottom: Hex];
 }
@@ -211,7 +199,7 @@ export function paintOf({ color, ink }: AgentLook): Paint {
   const night = color === "noite";
   const tint = snow ? "#8e95a6" : bottom;
   const shade = snow ? "#1b1f2a" : mix(bottom, BLACK, 0.55);
-  // Violeta's own bottom is too dark for dark letters.
+  // Violeta's bottom is too dark for dark initials.
   const initialsTile: Paint["initialsTile"] = color === "violeta" ? [top, "#8270f2"] : tile;
   const common = {
     tile,

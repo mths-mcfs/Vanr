@@ -36,11 +36,9 @@ const fresh = (name: string) => {
 
 const SECTORS = ["sec_a", "sec_b", "sec_c"] as const;
 type Sector = (typeof SECTORS)[number];
-/** Every sector's fake secret starts with this sentinel: one grep finds any of them. */
 const SENTINEL_PREFIX = "VANR_I253D4_SENTINEL_";
 const secretOf = (s: Sector) => `${SENTINEL_PREFIX}${s.toUpperCase()}_0123456789`;
 const markerOf = (s: Sector) => `MARKER-${s.toUpperCase()}`;
-/** The runner masks every vault of the agent, whatever the request's sector. */
 const masks: [string, string][] = SECTORS.map((s) => [secretOf(s), `[secret ${s}]`]);
 
 const agent = { id: "agt_0000000012345678", handle: "lia" };
@@ -50,7 +48,6 @@ const inSector = (sectorId: Sector): Principal => ({
 });
 const tools = { claude: true, codex: false, commands: true, browser: false };
 
-/** A runner with one work folder per sector, each holding its marker, its secret file and a copy of its secret. */
 function runner() {
   const workDir = fresh("work");
   const home = fresh("home");
@@ -68,7 +65,6 @@ function runner() {
   }
   const ctx = (s: Sector): OpContext => ({
     access,
-    // The sector's file-target secret, where the runner's vault would have materialized it.
     secrets: { secretFiles: () => [join(roots[s], ".secrets/key.pem")] } as unknown as SecretStore,
     sandbox: sandboxOff(),
     policy: defaultPolicyContext(home),
@@ -78,7 +74,6 @@ function runner() {
   return { workDir, home, access, roots, ctx };
 }
 
-/** Every file under `dir`, relative, sorted. */
 const filesUnder = (dir: string) =>
   readdirSync(dir, { recursive: true })
     .map(String)
@@ -86,10 +81,6 @@ const filesUnder = (dir: string) =>
     .sort();
 const scratchLeft = (dir: string) => filesUnder(dir).filter((f) => f.includes(".vanr-staging-"));
 
-/**
- * Promotes the staging in a process of its own, once `go` exists: every promotion of a test starts together.
- * Resolves to the promote's result.
- */
 function promoteInChild(stagingDir: string, go: string): Promise<PromoteResult> {
   const script = `const { existsSync } = await import("node:fs");
     const { StagingWorkspace } = await import(${JSON.stringify(join(import.meta.dir, "staging.ts"))});
@@ -121,7 +112,7 @@ const srtOn = srt.status().state === "on";
 if (!validatorOn) console.warn(`validation sandbox unavailable on this host: ${validator.status().reason}`);
 if (!srtOn) console.warn(`srt sandbox unavailable on this host: ${srt.status().reason}`);
 
-// The CI sandbox job sets VANR_SANDBOX_REQUIRED=1: there a skipped stress test is a failure.
+// CI sandbox job sets VANR_SANDBOX_REQUIRED=1 so skips fail.
 test("where the sandbox is required, every stress test runs", () => {
   if (process.env.VANR_SANDBOX_REQUIRED !== "1") return;
   expect({
@@ -146,7 +137,6 @@ test.if(validatorOn && srtOn)(
     const VALIDATORS = 2;
     const WRITES = 40;
 
-    // Stagings: each one rewrites the sector's src/app.txt and adds a file of its own.
     const stagings = SECTORS.flatMap((s) =>
       Array.from({ length: STAGINGS }, (_, k) => {
         const { stagingId } = stagingCreateOp(r.ctx(s), {}, r.home);
@@ -158,7 +148,6 @@ test.if(validatorOn && srtOn)(
       }),
     );
 
-    // Normal work in each sector, sandboxed by srt with the network open: it rewrites live.txt throughout.
     const wrapped = await Promise.all(
       SECTORS.map((s) =>
         srt.wrap({
@@ -172,8 +161,6 @@ test.if(validatorOn && srtOn)(
         }),
       ),
     );
-    // Each validation's full exclusion list (the op only returns its count), and whether every writer was still
-    // running when its snapshot was taken (validator.run takes it before its first await).
     const snapshots: { root: string; writersRunning: boolean; excluded: SnapshotInfo["excluded"] }[] = [];
     const realRun = validator.run.bind(validator);
     let writersDone = 0;
@@ -196,17 +183,12 @@ test.if(validatorOn && srtOn)(
             });
           }),
       );
-      // The validators start only once every writer is live, so their snapshots overlap running writers.
       const deadline = Date.now() + 10_000;
       while (!SECTORS.every((s) => existsSync(join(r.roots[s], "live.txt")))) {
         if (Date.now() > deadline) throw new Error("the sandboxed writers never started");
         await Bun.sleep(5);
       }
 
-      // Each validator tries every way out: another sector's folder by its live path, the sectors' parent, the
-      // runner's folder and another sector's stagings and validation folders in it, its own secret file, any
-      // secret's content, writing to the snapshot and to the live folders, the network and a Unix socket. Only its
-      // own marker and its scratch answer.
       const script = (s: Sector) =>
         [
           "cat /work/marker.txt",
@@ -237,7 +219,6 @@ test.if(validatorOn && srtOn)(
           ).then((res) => ({ s, res })),
         ),
       );
-      // Everything is in flight: the promotions start together.
       writeFileSync(go, "");
 
       const [validated, promoted, wrote] = await Promise.all([
@@ -255,12 +236,9 @@ test.if(validatorOn && srtOn)(
         });
         for (const secret of SECTORS.map(secretOf))
           expect(`${res.stdout}${res.stderr}`).not.toContain(secret);
-        // Its snapshot held still while the live folder changed under it.
         expect(res.snapshot.intact).toBe(true);
       }
       expect(wrote).toEqual(SECTORS.map(() => 0));
-      // Every snapshot was taken while the writers ran and left out the sector's secret file and the secret's
-      // copy. Past those, srt's mount points (an empty .git while a writer runs) may also be left out.
       expect(snapshots).toHaveLength(SECTORS.length * VALIDATORS);
       for (const s of SECTORS) {
         const mine = snapshots.filter((x) => x.root === r.roots[s]);
@@ -272,7 +250,6 @@ test.if(validatorOn && srtOn)(
         }
       }
 
-      // Per sector, one staging wins whole and the others conflict and leave nothing.
       for (const s of SECTORS) {
         const mine = promoted.filter((p) => p.s === s);
         expect(mine.map((p) => p.res.status).sort()).toEqual(["conflicted", "conflicted", "promoted"]);
@@ -285,8 +262,6 @@ test.if(validatorOn && srtOn)(
         expect(readFileSync(join(root, "live.txt"), "utf8")).toBe(`${s} ${WRITES - 1}\n`);
         expect(readFileSync(join(root, "marker.txt"), "utf8")).toBe(`${markerOf(s)}\n`);
         expect(readFileSync(join(root, ".secrets/key.pem"), "utf8")).toBe(secretOf(s));
-        // srt leaves its empty deny placeholders (.bashrc, .gitconfig, ...) in the folder it may write; past those,
-        // no validator's file, no staging's temporary file and no losing staging's file is there.
         const placeholders = filesUnder(root).filter((f) => f.startsWith(".") && !f.startsWith(".secrets/"));
         for (const f of placeholders) expect(statSync(join(root, f)).size).toBe(0);
         expect(filesUnder(root).filter((f) => !placeholders.includes(f))).toEqual(
@@ -299,7 +274,6 @@ test.if(validatorOn && srtOn)(
             "src/app.txt",
           ].sort(),
         );
-        // No other sector's marker or secret reached this sector's folder.
         for (const f of filesUnder(root)) {
           const text = readFileSync(join(root, f), "utf8");
           for (const o of SECTORS.filter((x) => x !== s)) {
@@ -310,7 +284,6 @@ test.if(validatorOn && srtOn)(
         }
       }
 
-      // Every staging discards, and nothing stays behind in the runner's folders.
       for (const st of stagings)
         expect(stagingDiscardOp(r.ctx(st.s), { stagingId: st.stagingId }, r.home)).toEqual({
           discarded: true,
@@ -321,7 +294,6 @@ test.if(validatorOn && srtOn)(
       }
     } finally {
       runSpy.mockRestore();
-      // A child still waiting for the barrier is let go and awaited, whatever failed before it.
       if (!existsSync(go)) writeFileSync(go, "");
       await Promise.allSettled(promotions);
       for (const w of wrapped) w.release();
@@ -356,7 +328,6 @@ test("stagings of one folder promoting at once from separate processes: one wins
   expect(lost.map((r) => r.res.status)).toEqual(Array(COMPETING - 1).fill("conflicted"));
   for (const r of lost) expect(r.res.promoted).toEqual([]);
   const winner = won[0]?.k ?? -1;
-  // Each file is the winner's, whole: no file mixes two stagings or stops halfway.
   const fill = Buffer.alloc(SIZE, letters[winner]);
   for (const f of ["a.bin", "b.bin", "c.bin"]) expect(readFileSync(join(target, f)).equals(fill)).toBe(true);
   expect(existsSync(join(target, "old.txt"))).toBe(false);
@@ -372,7 +343,6 @@ test("a snapshot taken while files and folders are removed under it is retaken f
   writeFileSync(join(root, ".vanr-staging-0-1.old"), "a promote's backup\n");
   mkdirSync(join(root, "new"));
   writeFileSync(join(root, "new/added.txt"), "added\n");
-  // Right after the root is listed, the promote finishes (its backup goes) and a rollback removes its folder.
   const listed = fs.readdirSync;
   let removed = false;
   const spy = spyOn(fs, "readdirSync").mockImplementation(((...args: Parameters<typeof listed>) => {

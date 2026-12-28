@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { inflateSync } from "node:zlib";
 import { GRAIN_DIR, grainTiles, TILE_SIZE } from "../scripts/generate-grain.ts";
 
-/** The header and the scanlines of a PNG. Pixels are compared, not bytes: zlib may pack them differently. */
 function readPng(file: string): { header: number[]; rows: Uint8Array } {
   const png = readFileSync(join(GRAIN_DIR, file));
   const chunks = new Map<string, Buffer>();

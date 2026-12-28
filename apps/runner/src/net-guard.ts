@@ -8,15 +8,12 @@ const CONNECT_TIMEOUT_MS = 15_000;
 export interface NetBlock {
   host: string;
   port: number;
-  /** IP behind the block (the first one outside the rule), when there was a resolution. */
   ip: string | null;
   kind: AddressKind | "unresolved";
 }
 
 export interface NetGuardOptions {
-  /** Ranges allowed now (read on every connection: the policy changes while the agent runs). */
   ranges: () => readonly string[];
-  /** Name resolver; the tests pass a fake one to point names at local addresses. */
   resolve?: (host: string) => Promise<string[]>;
   onBlock?: (block: NetBlock) => void;
 }
@@ -31,16 +28,13 @@ const defaultResolve = async (host: string) =>
 
 type Target = { ok: true; ip: string } | { ok: false; block: NetBlock };
 
-/**
- * Checks the target. Any IP outside the rule blocks the whole name (a name that points to a public IP
- * and a private one at the same time is a name to avoid); connects to the first IP of the answer.
- */
+/** Reject host if any resolved IP breaks policy; dial first checked IP directly. */
 async function check(opts: NetGuardOptions, ownPort: number, host: string, port: number): Promise<Target> {
   const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
   const name = bare.toLowerCase().replace(/\.+$/, "");
   let ips: string[];
   if (parseIp(bare)) ips = [bare];
-  // `localhost` and `*.localhost` are always loopback (RFC 6761), without asking DNS.
+  // RFC 6761: localhost and *.localhost are always loopback without DNS.
   else if (name === "localhost" || name.endsWith(".localhost")) ips = ["127.0.0.1", "::1"];
   else {
     try {
@@ -54,7 +48,7 @@ async function check(opts: NetGuardOptions, ownPort: number, host: string, port:
   for (const ip of ips) {
     const v = addressAllowed(ip, ranges);
     if (!v.ok) return { ok: false, block: { host, port, ip, kind: v.kind } };
-    // The proxy itself: with loopback allowed, the page would make the proxy call itself.
+    // Block dialing proxy itself when loopback is allowed.
     if (port === ownPort && parseIp(ip) && /^(127\.|::1$|::ffff:127\.)/.test(ip))
       return { ok: false, block: { host, port, ip, kind: "loopback" } };
   }
@@ -81,7 +75,6 @@ function reject(socket: net.Socket, status: string, body = "") {
   );
 }
 
-/** Request headers in origin form (`GET /path`), without the proxy ones, with `Connection: close`. */
 function originHead(lines: string[], method: string, url: URL): string {
   const out = [`${method} ${url.pathname}${url.search} HTTP/1.1`];
   for (const l of lines.slice(1)) {
@@ -93,10 +86,7 @@ function originHead(lines: string[], method: string, url: URL): string {
   return `${out.join("\r\n")}\r\n\r\n`;
 }
 
-/**
- * The target's answer with `Connection: close`: Chrome does not reuse this connection to the proxy
- * for another target (each connection here leads to a single checked IP).
- */
+/** Force Connection: close so Chrome never reuses a socket for another target. */
 function closeResponses(upstream: net.Socket, client: net.Socket) {
   let buf = Buffer.alloc(0);
   const onData = (chunk: Buffer) => {
@@ -175,7 +165,7 @@ export function startNetGuard(opts: NetGuardOptions): Promise<NetGuard> {
     }
     const upstream = net.connect({ host: t.ip, port });
     sockets.add(upstream);
-    // `end`, not `destroy`: what is still in the client's buffer goes out before closing.
+    // end(), not destroy(), so buffered bytes flush before closing.
     upstream.on("close", () => {
       sockets.delete(upstream);
       client.end();

@@ -21,12 +21,9 @@ export interface WindowOptions {
   readonly frame: WindowBounds;
   readonly titleBarStyle?: TitleBarStyle;
   readonly preloadScript?: string;
-  /** Native Electrobun webview sandbox (defaults to `true` for remote content). */
   readonly sandbox?: boolean;
   readonly allowedProtocols?: AllowedProtocols;
-  /** Native Electrobun last-match navigation rules (e.g. `["^*", "https://app.vanr.dev/*"]`). */
   readonly navigationRules?: readonly string[] | null;
-  /** Host-side RPC handlers (only active on local trusted views with `sandbox: false`). */
   readonly rpcHandlers?: WindowRpcConfig;
 }
 
@@ -91,23 +88,20 @@ export interface DesktopCookie {
   readonly expirationDate?: number;
 }
 
-/** Matches Electrobun 2.0.8's synchronous `before-quit` event veto (`event.response = { allow: false }`). */
+/** Electrobun 2.0.8 synchronous before-quit veto (event.response = { allow: false }). */
 export interface BeforeQuitEvent {
   response?: { allow: boolean };
 }
 
 export interface DesktopRuntime {
   readonly kind: "electrobun" | "headless";
-  /** Packaged Electrobun `Resources/` folder when running inside an app bundle. */
   readonly resourcesDir?: string | null;
   createWindow(options: WindowOptions): DesktopWindow;
   createTray(options: TrayOptions): DesktopTray;
   readonly shortcuts: DesktopShortcutManager;
   readonly notifications: DesktopNotifier;
   openExternal(url: string): boolean;
-  /** Reads in-memory session cookies for the given trusted URL (never written to desktop config). */
   getSessionCookies?(url: string): readonly DesktopCookie[];
-  /** Registers a synchronous `before-quit` handler; set `event.response = { allow: false }` to veto. */
   onBeforeQuit(handler: (event: BeforeQuitEvent) => void): () => void;
   onOpenUrl?(handler: (url: string) => void): () => void;
   quit(): boolean;
@@ -283,11 +277,7 @@ function extractTrayAction(event: unknown): string | null {
   return null;
 }
 
-/**
- * Builds a `DesktopRuntime` adapter directly from an Electrobun 2.0.8 main module.
- * Used statically by `electrobun-entry.ts` inside packaged Electrobun builds (so the bundler
- * resolves `electrobun/main` at build time) and by tests verifying adapter behavior.
- */
+/** Static factory so bundlers resolve electrobun/main in packaged builds. */
 export function createElectrobunRuntimeFromModule(mod: RawElectrobunModule): DesktopRuntime {
   const BrowserWindowCtor = mod.BrowserWindow ?? mod.default?.BrowserWindow;
   const BrowserViewStatic = mod.BrowserView ?? mod.default?.BrowserView;
@@ -641,11 +631,6 @@ export function createElectrobunRuntimeFromModule(mod: RawElectrobunModule): Des
   };
 }
 
-/**
- * Dynamically loads the Electrobun 2.x main-process runtime (`electrobun/main`, fallback `electrobun/bun`).
- * Packaged builds use static imports in `electrobun-entry.ts`; this loader supports dynamic invocation
- * and adapter tests.
- */
 export async function loadElectrobunRuntime(options?: {
   readonly importer?: ModuleImporter;
 }): Promise<DesktopRuntime> {

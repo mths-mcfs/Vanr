@@ -24,8 +24,6 @@ import { defaultPolicyContext, sandboxOff } from "./sandbox";
 import { type FileId, maskBytes, SecretStore, StreamMasker, sameId } from "./secrets";
 import { seeded } from "./testing/random";
 
-// What an operation leaves behind: a write keeps the file it writes into (mode, link), the secrets a command
-// gets are taken back without touching a file that was there before, and an abort stops the effect.
 const dir = mkdtempSync(join(tmpdir(), "runner-effects-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const agent = { id: "agt_0000000012345678", handle: "lia" };
@@ -61,13 +59,11 @@ test("a write goes into the file itself: its mode and a link stay, a read-only f
       "new",
     ]);
   }
-  // Read-only: the write fails and the file stays as it was (a rename would have replaced it).
   const ro = join(root, "ro.txt");
   writeFileSync(ro, "old");
   chmodSync(ro, 0o444);
   expect(() => write("ro.txt")).toThrow();
   expect([statSync(ro).mode & 0o777, readFileSync(ro, "utf8")]).toEqual([0o444, "old"]);
-  // A link: the target gets the content and the link stays a link.
   writeFileSync(join(root, "target.txt"), "old");
   symlinkSync(join(root, "target.txt"), join(root, "link.txt"));
   write("link.txt");
@@ -75,7 +71,6 @@ test("a write goes into the file itself: its mode and a link stay, a read-only f
     "link",
     "new",
   ]);
-  // A new file: the usual mode (0666 less the umask).
   write("fresh.txt");
   expect(statSync(join(root, "fresh.txt")).mode & 0o777).toBe(0o666 & ~process.umask());
 });
@@ -106,7 +101,6 @@ const codeOf = (p: Promise<unknown>) =>
     (e) => (e instanceof RunnerError ? `${e.code}: ${e.message}` : String(e)),
   );
 
-/** A store whose values the test sets per agent (the read path of `materialize`), unlocked. */
 async function storeOf(home: string, values: Map<string, { name: string; target: string; value: string }[]>) {
   const store = new SecretStore(home);
   await store.unlock(Buffer.alloc(32, 3).toString("base64"), "rnr_1");
@@ -127,7 +121,6 @@ test("table: nothing at the path is created 0600 and removed at release; a pre-e
   ]).toEqual(["secret key", 0o600]);
   m.release();
   expect(existsSync(join(root, "t-new.pem"))).toBe(false);
-  // Equal content does not establish ownership for removal.
   writeFileSync(join(root, "t-new.pem"), "secret key", { mode: 0o600 });
   const again = await (await storeOf(mkdtempSync(join(dir, "home-")), values)).materialize(agent, root);
   again.release();
@@ -183,7 +176,6 @@ test("table: other content, a link (inside, outside, broken) or a folder at the 
       true,
       true,
     ]);
-    // Untouched, and the secret that was fine was taken back (nothing runs).
     expect([label, look(), existsSync(join(root, "t-ok.pem"))]).toEqual([label, before, false]);
     expect(why).not.toContain("secret conf");
   }
@@ -256,7 +248,6 @@ test("table: a FIFO or a socket at the path is rejected at once, never waited on
     Date.now() - started < 2000,
   ]).toEqual([true, true, true]);
   rmSync(join(root, "t-special"));
-  // A device cannot be made without root here; a socket is the other kind of special file a user can make.
   const server = await socketAt(join(root, "t-special"));
   try {
     const sock = await codeOf(
@@ -286,7 +277,6 @@ const out = await s.materialize({ id: "agt_0000000012345678", handle: "lia" }, $
 console.log(out);`,
   );
   const child = Bun.spawnSync([process.execPath, script], { timeout: 3000, stdout: "pipe", stderr: "pipe" });
-  // Not adopted (the empty value matches a FIFO's size 0) and not hung on the open.
   expect([child.exitCode, child.stdout.toString().trim()]).toEqual([0, "not_allowed"]);
   expect(lstatSync(join(work, "conf")).isFIFO()).toBe(true);
 }, 10_000);
@@ -323,7 +313,6 @@ test("table: a folder on the way that is a link or a file: nothing is created an
       (await storeOf(mkdtempSync(join(dir, "home-")), values)).materialize(agent, root),
     );
     if (target.startsWith("file:t-new")) {
-      // No link on the way: the missing folders are created one by one and the file goes in.
       expect(why).toBe("went");
       continue;
     }
@@ -354,7 +343,6 @@ test("release: what the agent put in place of the file during the command is lef
     (values.get(a.id) ?? []).map((v) => ({ ...v, browser: null })),
   );
   const m = await store.materialize(agent, root);
-  // During the command: the first becomes a folder, the second a file of the person (the same inode back).
   rmSync(join(root, "t-r1"));
   mkdirSync(join(root, "t-r1"));
   rmSync(join(root, "t-r2"));
@@ -390,14 +378,12 @@ test("release: a file that cannot be removed now does not keep the others, is lo
   const m = await store.materialize(agent, root);
   chmodSync(join(root, "t-ro"), 0o500);
   m.release();
-  // The one that failed does not keep the next from going.
   expect([
     existsSync(join(root, "t-ro", "conf")),
     existsSync(join(root, "t-after")),
     logs.some((l) => l.includes("tries again")),
   ]).toEqual([true, false, true]);
   chmodSync(join(root, "t-ro"), 0o700);
-  // The next release (of any op) tries it again.
   (await store.materialize(bob, root)).release();
   expect(existsSync(join(root, "t-ro", "conf"))).toBe(false);
   rmSync(join(root, "t-ro"), { recursive: true });
@@ -426,7 +412,6 @@ test("property: the agent changes what is at a path at any point between the run
     }
   };
   writeFileSync(join(root, "inside.txt"), "inside");
-  // What the agent put at each path (a swap), which the runner must leave as it is.
   const foreign = new Map<string, string>();
   const swap = (path: string) => {
     if (r.int(3, "swap?") !== 0) return;
@@ -472,20 +457,17 @@ test("property: the agent changes what is at a path at any point between the run
         );
         if (got) {
           const files = new Map((values.get(a.id) ?? []).map((v) => [v.target.slice(5), v.value]));
-          // The command gets what is configured, or does not run.
           for (const [rel, value] of files) if (look(join(root, rel)) !== `file:${value}`) violations++;
           live.push({ release: got.release, files });
         }
       } else if (action === 1 && live.length) live.splice(r.int(live.length), 1)[0]?.release();
       else for (const rel of rels) if (r.int(4) === 0) swap(join(root, rel));
-      // What the agent put is as it put it (unless the runner was right to take it: it never is).
       for (const [rel, was] of foreign)
         if (look(join(root, rel)) !== was && !live.some((l) => l.files.has(rel))) violations++;
       if (Date.now() - started > 2000) hung++;
       steps++;
     }
     for (const l of live.splice(0)) l.release();
-    // Released: nothing of the runner is left; what is there is the agent's.
     for (const rel of rels) {
       const now = look(join(root, rel));
       if (now !== "gone" && foreign.get(rel) !== now) violations++;
@@ -518,7 +500,6 @@ test("property: in any sequence (materialize, release, abort, stop, new value), 
   };
   for (let round = 0; round < 150; round++) {
     for (const rel of rels) rmSync(join(root, rel), { recursive: true, force: true });
-    // Some paths are taken before anything runs: the person's file, a link, a folder.
     const foreign = new Map<string, string>();
     for (const rel of rels) {
       const k = r.int(5, "pre");
@@ -544,7 +525,6 @@ test("property: in any sequence (materialize, release, abort, stop, new value), 
     const home = mkdtempSync(join(dir, "home-"));
     let store = await storeOf(home, current);
     let live: { release: () => void; files: Map<string, string> }[] = [];
-    // What a stopped process had in use: it may stay (left out on purpose) until adopted again.
     const leftovers = new Set<string>();
     for (let i = 0; i < 12; i++) {
       const action = r.int(5, "action");
@@ -557,7 +537,6 @@ test("property: in any sequence (materialize, release, abort, stop, new value), 
           () => null,
         );
         if (got) {
-          // The command gets what is configured, or does not run.
           const files = new Map((current.get(a.id) ?? []).map((v) => [v.target.slice(5), v.value]));
           for (const [rel, value] of files) if (readFileSync(join(root, rel), "utf8") !== value) violations++;
           live.push({ release: got.release, files });
@@ -565,7 +544,6 @@ test("property: in any sequence (materialize, release, abort, stop, new value), 
       } else if (action === 2 && live.length) {
         live.splice(r.int(live.length), 1)[0]?.release();
       } else if (action === 3) {
-        // A stop: a new process on the same folders; what the old one had in use is left as it was.
         for (const l of live) for (const rel of l.files.keys()) leftovers.add(rel);
         live = [];
         store = await storeOf(home, current);
@@ -574,11 +552,9 @@ test("property: in any sequence (materialize, release, abort, stop, new value), 
         const v = list[r.int(Math.max(list.length, 1))];
         if (v) v.value = r.pick(pool, "value");
       }
-      // The person's things are as they were.
       for (const [rel, was] of foreign) if (look(join(root, rel)) !== was) violations++;
       steps++;
     }
-    // Released, nothing created or adopted by the live process is left.
     for (const l of live.splice(0)) l.release();
     for (const rel of rels)
       if (!foreign.has(rel) && !leftovers.has(rel) && look(join(root, rel)) !== "gone") violations++;
@@ -609,7 +585,6 @@ test("aborted while the values are read, nothing is materialized", async () => {
 test("a secret.store or a secret.prepare aborted while it opens and seals writes nothing", async () => {
   const home = mkdtempSync(join(dir, "home-"));
   const { store, add } = await storeWith(home);
-  // store: aborted right after it starts (it is at its first await); the check before the write stops it.
   const c = new AbortController();
   const stored = add("LATE", "env", "secret late", c.signal);
   await Promise.resolve();
@@ -621,7 +596,6 @@ test("a secret.store or a secret.prepare aborted while it opens and seals writes
     ),
   ).toBe("canceled");
   expect(store.list(agent).map((s) => s.name)).toEqual([]);
-  // prepare: the key of the request is not written.
   const p = new AbortController();
   const prepared = store.prepare("sreq_aborted", p.signal);
   p.abort();
@@ -677,7 +651,6 @@ test("exec and job.start with a secret path taken by the person run nothing", as
   rmSync(join(root, "taken.json"));
 });
 
-/** Runs `code` (importing the store) in a child under `ulimit -f 1` (1 KiB files), with a deadline. */
 function underFileLimit(code: string): string {
   const work = mkdtempSync(join(dir, "limit-"));
   const script = join(work, "run.ts");
@@ -751,7 +724,6 @@ test("release: past the cap of files waiting for a new try, a new one stays and 
   Reflect.set(store, "values", async (a: { id: string }) =>
     (values.get(a.id) ?? []).map((v) => ({ ...v, browser: null })),
   );
-  // 1000 files already waiting, under a folder the runner cannot look into now: they stay in the list.
   mkdirSync(join(root, "t-cap-locked"));
   const waiting = Reflect.get(store, "toRemove") as Map<string, unknown>;
   for (let i = 0; i < 1000; i++)
@@ -792,7 +764,6 @@ test("the root by its real path: a work folder that is a link works (the file go
   expect((await codeOf(store.materialize(agent, join(dir, "missing-root")))).startsWith("not_found")).toBe(
     true,
   );
-  // The ops' root is the same real path.
   const access2 = new Access(() => ({ access: { folders: [], tools }, workDir: linked, paused: false }));
   expect(access2.agentRoot(null)).toBe(realpathSync(target));
 });
@@ -821,10 +792,8 @@ test("the log of a release names the secret and the path in the work folder, mas
 });
 
 test("what is at the path is read without following a link, and a file longer than the value is other content", async () => {
-  // A link to a file that holds exactly the value: still a link, not adopted.
   writeFileSync(join(root, "t-same.txt"), "secret conf");
   symlinkSync(join(root, "t-same.txt"), join(root, "t-linkv"));
-  // A file that starts with the value and goes on: not the value.
   writeFileSync(join(root, "t-longer"), "secret confAND MORE");
   for (const rel of ["t-linkv", "t-longer"]) {
     const values = new Map([[agent.id, [{ name: "CONF", target: `file:${rel}`, value: "secret conf" }]]]);

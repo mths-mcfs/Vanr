@@ -29,14 +29,8 @@ export class RunnerError extends Error {
 
 export const LIMITS = { folders: 100, agentsPerFolder: 100, path: 1024 } as const;
 
-/**
- * Who a request runs as: the agent and, for a sector request, the sector the server authorized. The runner sets
- * `scope` from the request frame's own field (the agent on the wire has none), so every partition below keys on
- * both. A sector request with no agent is the sector itself (`sector: true`, made only by `sectorPrincipal`).
- */
 export type Principal = AgentRef & { scope?: SectorScope; sector?: true };
 
-/** The sector acting as itself, from the request's server-authorized scope: no agent, no agent grant. */
 export const sectorPrincipal = (scope: SectorScope): Principal => ({
   id: `sector:${scope.sectorId}`,
   handle: "sector",
@@ -44,15 +38,9 @@ export const sectorPrincipal = (scope: SectorScope): Principal => ({
   sector: true,
 });
 
-/** The folder of a sector acting as itself: `sector` has no `-`, so no agent folder (`<handle>-<id>`) is it. */
+/** No "-" in name, so sector cannot collide with <handle>-<id> agent folders. */
 const SECTOR_OWN = "sector";
 
-/**
- * The agent's own folder name under each tree the runner keeps per agent: its work folder, its secrets, its
- * browser profile and its CLI state. A sector request gets one per `(workspaceId, sectorId)` under `.sectors`,
- * a name no agent folder (`<handle>-<id>`) can take, so sectors share nothing with each other or with the
- * agent's requests outside a sector. The sector acting as itself gets `SECTOR_OWN` there, apart from its agents.
- */
 export function agentDir(agent: Principal): string {
   if (agent.sector) {
     if (!agent.scope) throw new RunnerError("bad_request", "A sector acts only inside its scope");
@@ -64,7 +52,6 @@ export function agentDir(agent: Principal): string {
   return agent.scope ? join(".sectors", agent.scope.workspaceId, agent.scope.sectorId, own) : own;
 }
 
-/** One string per scope: `""` outside a sector. */
 export const scopeKey = (scope: SectorScope | null | undefined) =>
   scope ? `${scope.workspaceId}/${scope.sectorId}` : "";
 
@@ -102,7 +89,6 @@ export const inside = (child: string, parent: string) => {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 };
 
-/** Escalation paths: files that another program runs or reads as configuration outside the sandbox. Writing them would give the agent a command running as the person (git hook, the project's MCP server, shell rc, Claude Code and Codex hooks and commands). They apply at any depth, inside any folder the agent may write. */
 const PROTECTED_FILES = [
   ".bashrc",
   ".bash_profile",
@@ -121,23 +107,10 @@ const PROTECTED_FILES = [
   ".mcp.json",
 ] as const;
 const PROTECTED_DIRS = [".vscode", ".idea", ".claude", ".codex", ".cursor", ".husky"] as const;
-/**
- * Inside `.git`: hooks and config run outside the sandbox; `config.worktree` and `commondir` lead git to
- * another config; `modules` and `worktrees` hold the `.git` of the submodules and of the other working copies
- * (with their own hooks and config). The rest (objects, refs, index) is git's normal work.
- */
 const PROTECTED_GIT = ["hooks", "config", "config.worktree", "commondir", "modules", "worktrees"] as const;
-/**
- * The ones the sandbox denies even when they do not exist (an empty read-only file or folder takes their place). The
- * others only when they exist: an empty `commondir` in place breaks git ("failed to read commondir").
- */
+/** Only hooks/config get empty RO placeholders; empty commondir breaks git. */
 const GIT_ALWAYS = new Set<string>(["hooks", "config"]);
 
-/**
- * Rejection reason if the path is an escalation one; `null` if it may be written. It is the same rule the
- * sandbox applies (`protectedUnder`): the file ops and the commands reject the same paths. `wholeGit` are the
- * folders the person allowed: there the whole `.git` of a repository is read-only, index and HEAD included.
- */
 export function protectedPath(path: string, wholeGit: readonly string[] = []): string | null {
   const full = resolve(path);
   const parts = full.split(sep).filter(Boolean);
@@ -145,7 +118,7 @@ export function protectedPath(path: string, wholeGit: readonly string[] = []): s
     const part = parts[i] as string;
     const last = i === parts.length - 1;
     if (last && (PROTECTED_FILES as readonly string[]).includes(part)) return part;
-    // A `.git` file tells git where the repository of that folder is (submodule, worktree).
+    // A .git file points to submodule/worktree gitdir.
     if (last && part === ".git") return part;
     if ((PROTECTED_DIRS as readonly string[]).includes(part)) return part;
     if (part === ".git" && (PROTECTED_GIT as readonly string[]).includes(parts[i + 1] ?? ""))
@@ -155,9 +128,7 @@ export function protectedPath(path: string, wholeGit: readonly string[] = []): s
   return null;
 }
 
-/** Entries the scan reads in each writable folder before giving up on it. */
 export const WALK_MAX = 100_000;
-/** Package folders the manager builds without `.git`: they stay out of the scan. */
 const WALK_SKIP = new Set(["node_modules", ".venv", "venv"]);
 
 const protectedAt = (dir: string) => [
@@ -169,23 +140,11 @@ const protectedAt = (dir: string) => [
 ];
 
 export interface ProtectedScan {
-  /** Paths for the sandbox's `denyWrite`. */
   paths: string[];
-  /** Folders with more than `WALK_MAX` entries: they could not be checked, so they stay read-only. */
   unchecked: string[];
 }
 
-/**
- * The same rules as a list of paths for the sandbox's `denyWrite`: at the root of each folder, the ones that
- * exist and the ones that do not exist yet; below it, at any depth, each git repository
- * found gets the same list, each `.git` file goes in whole and each protected file or folder that already
- * exists goes in too. In the `wholeGit` folders (the ones the person allowed, where their repositories
- * are) the whole `.git` stays read-only: with a writable index the agent would register a submodule
- * pointing to a `.git` of its own, and the person's `git status` would read that `.git`'s config. The count of
- * entries is per folder: filling one does not hide the others. A folder past `WALK_MAX` goes in whole (it stays
- * read-only): locking the writes is better than leaving a hook unchecked. A repository created
- * by the command itself (`git init`) is not on the list: the sandbox sets up the rules before the command runs.
- */
+/** Lock whole .git RO in allowed folders to block submodule/index escapes. */
 export function protectedUnder(
   roots: string[],
   wholeGit: readonly string[] = [],
@@ -226,24 +185,18 @@ export function protectedUnder(
   return { paths: [...out], unchecked };
 }
 
-/** Root, the whole home or a system folder. */
 function systemFolder(p: string): "too_broad" | "system" | null {
   if (EXACT_REJECTED.includes(p) || p === resolve(homedir())) return "too_broad";
   if (TREE_REJECTED.some((t) => inside(p, t))) return "system";
   return null;
 }
 
-/**
- * A folder that cannot be allowed: root, the whole home, the system, the runner's, or one that contains the
- * work folder. Both the written and the real path count: a symlink to /etc is /etc.
- */
 export function rejectedFolder(path: string, ctx: { runnerHome: string; workDir: string }): string | null {
   for (const p of new Set([resolve(path), real(path)])) {
     const system = systemFolder(p);
     if (system) return system;
     const home = resolve(ctx.runnerHome);
     if (inside(p, home) || inside(home, p)) return "runner";
-    // The work folder by its written and its real path too (a work folder that is a link is its target).
     if (inside(resolve(ctx.workDir), p) || inside(real(ctx.workDir), p)) return "contains_work_dir";
   }
   return null;
@@ -257,11 +210,7 @@ function makeFsError(code: string, message: string): NodeJS.ErrnoException {
   return err;
 }
 
-/**
- * Resolves a POSIX path component-by-component left-to-right WITHOUT lexically collapsing `..`
- * beforehand, so symlinks are always followed before any subsequent `..` is applied and literal
- * backslashes remain ordinary filename characters (matching POSIX `realpath -e` on both Node and Bun).
- */
+/** Walk left-to-right before collapsing ".."; keeps POSIX literal backslashes. */
 function walkPosixPath(inputPath: string, allowMissingTail: boolean): string {
   if (inputPath === "") {
     if (!allowMissingTail) {
@@ -275,8 +224,7 @@ function walkPosixPath(inputPath: string, allowMissingTail: boolean): string {
   const stack: string[] = [];
   const missingTail: string[] = [];
   let hops = 0;
-  // Number of leading segments in `queue` originating from expanded symlink targets:
-  // an `ENOENT` on any of these indicates a broken symlink even when `allowMissingTail` is true.
+  // Track symlink-expanded segments so ENOENT flags broken links even if tail allowed.
   let symlinkRemaining = 0;
 
   while (queue.length > 0) {
@@ -329,7 +277,7 @@ function walkPosixPath(inputPath: string, allowMissingTail: boolean): string {
       if (target.startsWith("/")) stack.length = 0;
       const targetSegs = target.split("/").filter(Boolean);
       if (target.length > 1 && target.endsWith("/")) {
-        // Force a directory check on the resolved target even when no caller segments follow.
+        // Force directory check on resolved symlink target even with no trailing segments.
         targetSegs.push(".");
       }
       if (targetSegs.length > 0) {
@@ -353,16 +301,11 @@ function walkPosixPath(inputPath: string, allowMissingTail: boolean): string {
   return result;
 }
 
-/**
- * Canonicalizes an existing path, following symlinks before resolving `..` and preserving literal
- * backslashes on POSIX (matching POSIX `realpath -e` on both Node and Bun).
- */
 export function realExisting(path: string): string {
   if (process.platform === "win32") return realpathSync(path);
   return walkPosixPath(path, false);
 }
 
-/** Real path (follows symlinks before resolving `..`); if the tail does not exist yet, resolves the existing prefix. */
 export function real(path: string): string {
   if (process.platform !== "win32") return walkPosixPath(path, true);
   let cur = resolve(path);
@@ -382,7 +325,6 @@ export function isRunnerTool(name: string): name is RunnerTool {
   return (RUNNER_TOOLS as readonly string[]).includes(name);
 }
 
-/** Fail-closed tool check: absent optional tools default to false. */
 export function isToolEnabled(tools: RunnerAccess["tools"], tool: RunnerTool): boolean {
   return tools[tool] === true;
 }
@@ -408,7 +350,7 @@ export function reduceRunnerAccess(
     if (f.path !== path) return [f];
     if (!agentId) return [];
     const agents = f.agents.filter((a) => a !== agentId);
-    // A folder for everyone (empty list) does not become "for no one": without the agent, the folder goes.
+    // Empty agents list means everyone; removing last named agent drops the folder.
     return f.agents.length === 0 || agents.length === 0 ? [] : [{ ...f, agents }];
   });
   return next;
@@ -421,19 +363,10 @@ export class Access {
     return this.get().access;
   }
 
-  /**
-   * The work folder by its real path. An agent process gets it denied for reading, with only its own folders
-   * open inside it: the other agents' folders and every sector's stay out of reach, wherever the work folder is.
-   */
   workRoot(): string {
     return real(this.get().workDir);
   }
 
-  /**
-   * The agent's folder in the work folder (created the first time), by its real path: the one root every op
-   * starts from (the ops on files, the secret files, the sandbox's folders, the jobs). A work folder that is a
-   * link is the person's choice, and its target is the work folder; a link that leads nowhere fails here.
-   */
   agentRoot(agent: Principal | null, workDir = this.get().workDir): string {
     const ws = resolve(workDir);
     const root = agent ? join(ws, agentDir(agent)) : ws;
@@ -451,11 +384,6 @@ export class Access {
     }
   }
 
-  /**
-   * Folders allowed for the agent, already by their real path. A folder that became a symlink to the system
-   * after it was allowed stops counting. In a sector, only those the server also granted to the sector. The
-   * sector acting as itself is no agent: it gets only the folders the person opened to every agent.
-   */
   foldersFor(agent: Principal | null): string[] {
     return this.access.folders
       .filter(
@@ -479,7 +407,6 @@ export class Access {
     if (this.get().paused) throw new RunnerError("paused", "This environment is paused");
   }
 
-  /** Resolves a path the agent asked for into an allowed real path. */
   resolve(agent: Principal | null, path: string): string {
     if (path.length > LIMITS.path) throw new RunnerError("bad_request", "Path too long");
     const root = this.agentRoot(agent);

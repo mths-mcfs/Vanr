@@ -18,11 +18,9 @@ export type DialogContentProps = Omit<ComponentPropsWithRef<typeof DialogPrimiti
   size?: "sm" | "md" | "lg";
 } & (
     | {
-        /** Accessible name of the close button, in the interface language. */
         closeLabel: string;
         bare?: false;
       }
-    /** No header: the title is for assistive tech only. For a dialog that is one field and its list. */
     | { bare: true; closeLabel?: never }
   );
 
@@ -82,25 +80,17 @@ export type ConfirmDialogProps = {
   open?: boolean;
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
-  /** Element that opens the dialog, rendered as-is. */
   trigger?: ReactNode;
   title: ReactNode;
   description: ReactNode;
   confirmLabel: string;
   cancelLabel: string;
   onConfirm: () => void;
-  /** "danger" for actions that delete or cannot be undone. */
   tone?: "default" | "danger";
-  /** Keeps the dialog open with a busy confirm button while the action runs. */
   confirming?: boolean;
-  /**
-   * Where the focus goes when it closes, for a dialog opened without `trigger` (the default sends it
-   * to the element focused before it opened, which may be gone by then).
-   */
   returnFocus?: () => void;
 };
 
-/** Asks before an action. Escape and the cancel button close it; focus starts on cancel. */
 export function ConfirmDialog({
   open,
   defaultOpen,
@@ -159,7 +149,7 @@ export function ConfirmDialog({
             <AlertPrimitive.Action
               asChild
               onClick={(event) => {
-                // Caller-managed open/busy flows decide when the action is complete.
+                // Controlled open/busy callers decide when to close.
                 if (open !== undefined || confirming !== undefined) event.preventDefault();
               }}
             >

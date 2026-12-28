@@ -435,7 +435,6 @@ describe("Electrobun adapter, webview sandboxing, setup/pairing UI, and DesktopA
     expect(mainWin.allowedProtocols).toEqual({ views: false, appData: false });
     expect(mainWin.navigationRules).toEqual(buildWebviewNavigationRules({ serverUrl }));
 
-    // startPairing MUST return immediately (<200ms) so Electrobun's 1s RPC deadline is never hit.
     const t0 = Date.now();
     const pairStarted = await setupWin.invokeRpcRequest<SetupActionResult>("startPairing", {
       name: "First Run Runner",
@@ -530,7 +529,6 @@ describe("Electrobun adapter, webview sandboxing, setup/pairing UI, and DesktopA
       { mode: 0o600 },
     );
 
-    // Delayed-exit runner child (takes ~120ms to exit on SIGTERM) to prove synchronous before-quit veto!
     const runnerStub = join(root, "delayed-runner-stub.ts");
     writeFileSync(
       runnerStub,
@@ -554,7 +552,6 @@ setInterval(() => {}, 1000);
     expect(resolveWorkspaceWindowUrl(initialConfig)).toBe(`${serverUrl}/workspace/ws_main`);
 
     const runtime = createHeadlessDesktopRuntime();
-    // Provide signed-in session cookie in memory (never written to desktop.json).
     runtime.sessionCookies = [{ name: "vanr.session_token", value: sessToken, domain: "127.0.0.1" }];
 
     const app = new DesktopApp({
@@ -574,7 +571,6 @@ setInterval(() => {}, 1000);
     expect(win.sandbox).toBe(true);
     expect(win.getUrl()).toBe(`${serverUrl}/workspace/ws_main`);
 
-    // External new-window-open opens https: in OS browser and ignores file:/javascript:.
     win.simulateNewWindow("https://docs.vanr.dev");
     win.simulateNewWindow("file:///etc/passwd");
     expect(runtime.openedExternalUrls).toEqual(["https://docs.vanr.dev"]);
@@ -594,19 +590,16 @@ setInterval(() => {}, 1000);
     runtime.trays[0]?.simulateAction("runner.resume");
     await waitFor(() => app.supervisor.status().paused === false);
 
-    // Triggering quit MUST synchronously veto until delayed runner PID is fully reaped!
     const firstQuitResult = runtime.quit();
     expect(firstQuitResult).toBe(false);
     expect(runtime.quitCalled).toBe(false);
     expect(runtime.quitVetoCount).toBe(1);
     expect(isPidAlive(runnerPid)).toBe(true);
 
-    // A second quit while teardown is mid-flight is ALSO vetoed.
     expect(runtime.quit()).toBe(false);
     expect(runtime.quitCalled).toBe(false);
     expect(runtime.quitVetoCount).toBe(2);
 
-    // Once delayed runner finishes exiting and is reaped, shutdown re-issues quit() and succeeds!
     await waitFor(() => runtime.quitCalled, 3_000);
     expect(isPidAlive(runnerPid)).toBe(false);
     expect(runtime.registeredShortcuts.size).toBe(0);
@@ -745,7 +738,6 @@ setInterval(() => {}, 1000);
 
     const configDir = join(root, "quit-pair-cfg");
     const runtime = createHeadlessDesktopRuntime();
-    // Deliberately use DEFAULT DesktopApp/RunnerSupervisor options (no gracefulStopTimeoutMs or pairCancelGraceMs override!).
     const app = new DesktopApp({
       runtime,
       configDir,
@@ -776,7 +768,6 @@ setInterval(() => {}, 1000);
     expect(isPidAlive(detachedChildPid)).toBe(true);
 
     const t0 = Date.now();
-    // Synchronous before-quit veto initiates async shutdown which MUST cancel & reap the pairing tree in <1s under defaults.
     expect(runtime.quit()).toBe(false);
     expect(runtime.quitCalled).toBe(false);
 
@@ -880,7 +871,6 @@ describe("tray deep links into the workspace's decisions and sectors", () => {
       tray.simulateAction("sectors.open");
       expect(win.getUrl()).toBe(`${server}/workspace/ws_main/sectors`);
 
-      // A crafted sector id never leaves the sectors hub.
       tray.simulateAction("sector:../../evil");
       expect(win.getUrl()).toBe(`${server}/workspace/ws_main/sectors`);
 
@@ -944,14 +934,12 @@ describe("tray icon resolution, window bounds persistence, single-instance lock,
     expect(resolveTrayIconPath(null)).toBeUndefined();
     expect(resolveTrayIconPath(resourcesDir)).toBeUndefined();
 
-    // Dev layout fallback (`Resources/assets/tray.png`).
     const devAssetsDir = join(resourcesDir, "assets");
     mkdirSync(devAssetsDir, { recursive: true });
     const devTrayIcon = join(devAssetsDir, "tray.png");
     writeFileSync(devTrayIcon, "dev-png");
     expect(resolveTrayIconPath(resourcesDir)).toBe(devTrayIcon);
 
-    // Packaged Electrobun layout (`Resources/app/assets/tray.png`) takes precedence.
     const packagedAssetsDir = join(resourcesDir, "app", "assets");
     mkdirSync(packagedAssetsDir, { recursive: true });
     const packagedTrayIcon = join(packagedAssetsDir, "tray.png");
@@ -1086,7 +1074,6 @@ describe("tray icon resolution, window bounds persistence, single-instance lock,
       expect(mainWin.getUrl()).toBe("https://vanr.example.com/workspace/ws_main/decisions");
       expect(mainWin.visible && mainWin.focused).toBe(true);
 
-      // Invalid / malicious deep links are blocked without changing URL.
       expect(app.handleDeepLink("javascript:alert(1)")).toBe(false);
       expect(app.handleDeepLink("vanr://open/decisions?redirect=https://evil.com")).toBe(false);
       expect(mainWin.getUrl()).toBe("https://vanr.example.com/workspace/ws_main/decisions");
@@ -1159,7 +1146,6 @@ describe("tray icon resolution, window bounds persistence, single-instance lock,
       await app.shutdown();
     }
 
-    // Startup reconciliation logs (without crashing) if syncAutostart fails for saved true config.
     const app2 = new DesktopApp({
       runtime: createHeadlessDesktopRuntime(),
       configDir,

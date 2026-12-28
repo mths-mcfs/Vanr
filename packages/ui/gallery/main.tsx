@@ -14,5 +14,4 @@ createRoot(root).render(
   </StrictMode>,
 );
 
-// Styles are in the document once the module graph has run.
 requestAnimationFrame(mirrorPointerStates);

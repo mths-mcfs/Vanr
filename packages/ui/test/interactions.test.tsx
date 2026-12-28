@@ -5,7 +5,7 @@ import { copy } from "../gallery/copy/index.ts";
 import { mirrorPointerStates } from "../gallery/forceStates.ts";
 import { contrast, parseColorTokens, readStyles } from "./tokens.ts";
 
-// Radix must load after the DOM exists, independently of the server-render specs' module cache.
+// Radix caches DOM presence at module load; isolate after DOM setup.
 if (process.env.VANR_DOM_TEST !== "1") {
   test("interactive regressions in an isolated DOM", async () => {
     const child = Bun.spawn([process.execPath, "test", import.meta.path], {
@@ -25,9 +25,9 @@ if (process.env.VANR_DOM_TEST !== "1") {
   const { useState } = await import("react");
   const tokens = parseColorTokens(readStyles("tokens.css"));
   const style = document.createElement("style");
-  // Happy DOM lacks cascade layers. Preserve their order while testing the actual declarations.
+  // Happy DOM lacks cascade layers; preserve layer order inline.
   style.textContent = [
-    // Happy DOM misserializes var() colors in outline shorthands when cloning via CSSOM.
+    // Happy DOM misserializes var() in outline shorthands via CSSOM.
     readStyles("base.css")
       .match(/:focus-visible\s*\{[^}]*\}/)?.[0]
       ?.replace("var(--vr-focus)", tokens.get("focus")?.light ?? ""),
@@ -305,7 +305,6 @@ if (process.env.VANR_DOM_TEST !== "1") {
     await draw(true);
     const [scout, tally] = container.querySelectorAll<SVGGElement>(".vr-sigil__eyes");
     if (scout === undefined || tally === undefined) throw new Error("both faces have eyes");
-    // Happy DOM has no layout: the tile is where the test says it is.
     const tile = scout.ownerSVGElement;
     if (tile === null) throw new Error("the eyes are in a tile");
     tile.getBoundingClientRect = () => new DOMRect(100, 100, 40, 40);
@@ -322,7 +321,6 @@ if (process.env.VANR_DOM_TEST !== "1") {
     reduced = false;
     await point("pointermove", 120, 1120);
     expect(scout.style.translate).toBe("0.00px 3.40px");
-    // Turned off, the eyes go back to rest and the pointer moves nothing.
     await draw(false);
     await point("pointermove", 1120, 120);
     expect(scout.style.translate).toBe("");
