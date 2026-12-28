@@ -1,5 +1,4 @@
-// Fake IMAP and SMTP servers, but real ones: local TCP, no TLS, in-memory mailbox. The email
-// tests point the account at them (host 127.0.0.1, a port the system picked).
+// Fake IMAP and SMTP servers on local TCP (no TLS, in-memory mailbox); tests point accounts at 127.0.0.1 with a picked port.
 import { createServer, type Server, type Socket } from "node:net";
 
 export interface FakeMessage {

@@ -1,7 +1,3 @@
-// One whole agent turn through the chat route and the agent runtime, with the engine's fake model behind a recorder:
-// what the model is given (the agent's instructions, the workspace's context, the agent's memory and skills, the
-// conversation and the tools), the tool it calls, the reservation on the agent's budget and the usage ledger, the
-// streamed reply and the run's record. Sending the same post again (the same clientId) runs nothing a second time.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

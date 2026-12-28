@@ -1,5 +1,3 @@
-// A channel says which sector it belongs to, so a sector's page lists its exception channels by that link
-// instead of guessing from their names.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";

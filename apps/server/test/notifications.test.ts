@@ -1,5 +1,3 @@
-// Bulk notification reclassify: groups updates by (tab, ruleId), skips unchanged rows,
-// publishes exact notification.shown/hidden SSE events + counts_updated, and stays O(groups) SQL.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { AppNotification, NotificationSettings } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

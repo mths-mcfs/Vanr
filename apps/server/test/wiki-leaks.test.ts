@@ -1,11 +1,3 @@
-// What a restricted page must never leak, after the adversarial review of the wiki P1 layer:
-// - a request whose access check passed before the page was restricted never answers (or writes) what came
-//   after: the write re-checks the read on the row it locked, and a read answers from one snapshot;
-// - a restricted page's title is never written where someone who doesn't read the page can read it (a
-//   rename doesn't rewrite the links of pages outside its audience);
-// - a page the reader can't read changes nothing they see: a link is resolved among the pages they read.
-// The real snapshot (a read held right after its check while the page changes) needs concurrent transactions
-// and is in wiki-annotations-postgres.test.ts.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
@@ -564,7 +556,6 @@ describe("the base's limits on this layer's paths", () => {
       fileName: "v.zip",
     });
     expect([asAna.created, asAna.skipped]).toEqual([0, 2]);
-    // The restricted page itself is untouched.
     const restricted = (await ana.api.wiki.listWikiPages(workspaceId)).find((p) => p.restricted);
     expect((await rowOf(workspaceId, String(restricted?.slug))).body).toBe("secret");
   });

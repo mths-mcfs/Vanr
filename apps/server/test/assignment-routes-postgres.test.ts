@@ -1,11 +1,4 @@
-// Answering a submission on a real Postgres, where the server's pool runs two people's requests on two
-// connections: accepting it (which closes the assignment) and asking for changes (which sends it back to work)
-// read the assignment and the submission and write both, in one transaction with the assignment's row locked.
-//
-// The "forced" test doesn't count on the scheduler: the database double of lock-double.ts holds the first
-// transaction right after it locked the row until the second one is seen waiting on that lock. With
-// VANR_TEST_DROP_LOCKS=1 the double leaves the lock out: the CI postgres job runs that mode too and expects the
-// forced test to fail on its outcome, which proves it catches a missing lock. These run only there.
+// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds the locked assignment row while the second transaction waits; VANR_TEST_DROP_LOCKS=1 removes the lock and CI expects the forced test to fail.
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

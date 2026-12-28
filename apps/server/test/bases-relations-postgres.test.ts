@@ -1,15 +1,4 @@
-// Relation and rollup on a real Postgres (the CI `postgres` job): what PGlite can't prove, since it runs one
-// transaction at a time. The propagation between linked sources never waits for a lock: a dependent row or
-// source another write holds is skipped and its notice stays for the next round, so two writes that cross
-// (A rolls up B and B rolls up A) never end in a deadlock or a 500.
-//
-// VANR_TEST_BASES_LINKS swaps one of the propagation's locks for a double, and the CI runs the forced
-// interleavings that way too and expects exactly one of them to FAIL each time:
-// - `late`: `linkLocks.claimSource` doesn't take the dependent source before its rows, and the propagation
-//   then waits for the held source ("forced interleaving: links: a source ...");
-// - `wait`: `linkLocks.lockRows` waits for a held dependent row instead of skipping it, and the write then
-//   waits for the other transaction ("forced interleaving: links: a dependent row ...").
-// Here, without VANR_TEST_POSTGRES_URL, the file skips with the reason in the name.
+// Real Postgres propagation (needs VANR_TEST_POSTGRES_URL): crossing link/rollup writes skip a held row instead of deadlocking. VANR_TEST_BASES_LINKS removes each propagation lock in turn and CI expects exactly one forced test to fail per mode.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { BasePropDef } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

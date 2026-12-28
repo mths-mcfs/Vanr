@@ -1,7 +1,3 @@
-// Ported from the origin's cap test, on a real Postgres: runs at once for the same agent (or the same channel), each
-// holding the worst-case reservation while the model answers slowly. The reservation locks the counter's row, so
-// only the ones that fit the cap go through; the rest stop without calling the model. PGlite runs one transaction
-// at a time, so only here does the lock show. CI postgres job only.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq, ne } from "drizzle-orm";

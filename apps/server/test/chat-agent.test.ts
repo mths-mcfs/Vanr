@@ -1,7 +1,3 @@
-// A conversation with an agent through the chat routes and the agent runtime (the engine's fake model): another
-// workspace's ids answer as missing ones; a double submit routes once; the live runs
-// follow the run detail's reveal rule; and the reply rule decides who answers, with a notice to the author when the
-// agent they mentioned can't.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

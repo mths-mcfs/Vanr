@@ -1,7 +1,3 @@
-// Threads with the workspace's Principal Agent (`/agents/principal/threads`): starting one posts its first message in the
-// person's DM with the agent, the thread lists at once (before the agent wrote in it) and the agent answers inside it.
-// The list holds only the person's own DM threads: one where the Principal Agent answered in a channel, or someone
-// else's thread with it, never shows. A resend with the same clientId answers the same thread.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";

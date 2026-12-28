@@ -1,6 +1,4 @@
-// The real agent runtime with what the chat tests watch around it: the messages the route handed to it, a hold
-// before routing (to race a resend against the first post), and extra live runs for the active-runs routes'
-// reveal rules (a debate's turn or a delegation is never a conversation run, so the runtime itself lists none).
+// The real agent runtime wrapped for chat tests: routed message ids, an optional hold before routing to race a resend, and extra live runs for active-runs reveal rules.
 import type { ActiveRun, Message } from "@vanr/contract";
 import type { RuntimePort } from "../src/context";
 

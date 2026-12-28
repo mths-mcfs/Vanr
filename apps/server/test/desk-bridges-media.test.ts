@@ -1,4 +1,3 @@
-// Desk bridges deliver real media attachments outbound and keep captionless WhatsApp media inbound.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { schema } from "@vanr/engine/db";

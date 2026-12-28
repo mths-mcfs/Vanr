@@ -1,7 +1,3 @@
-// Bases over HTTP: the API, the SQL query against the oracle, formulas and the recalculation (stopping the
-// server halfway through it included), CSV, the Drive, isolation between workspaces, writes at the same time,
-// the search and the undo of an agent's write. The workspace, its members, channels and wiki pages are rows
-// seeded in the database (seed.ts): their routes come with later slices.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -78,7 +74,7 @@ async function createFile(who: Person, workspaceId: string, input: Record<string
   return body(res);
 }
 
-/** A wiki page row, as the wiki route writes it (the wiki routes come with a later slice). */
+/** A wiki page row, as the wiki route writes it. */
 async function seedPage(workspaceId: string, who: Person, title: string, opts: { trashed?: boolean } = {}) {
   const slug = `${title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${++n}`;
   await server.deps.db.insert(schema.knowledgePages).values({
@@ -1119,7 +1115,7 @@ describe("bases: formulas and recalculation", () => {
   test(
     "editing a row the recalculation didn't reach yet takes its other values to the new type",
     async () => {
-      // adversarial review, round 2: the edit saved the new calc_version with the old text in a number
+      // The edit saved the new calc_version with the old text in a number
       // column, and the recalculation skipped the row for good
       const { workspaceId, ana } = await team();
       const base = await ana.api.create(workspaceId, { title: "Types" });
@@ -2804,8 +2800,8 @@ describe("bases: a write that starts over, and a deadlock answered as busy", () 
 
 describe("bases: undo and redo of an agent's write", () => {
   // The agent's tool that writes rows and records the action (runtime/base-tools) and the undo route
-  // (routes/control) come with later slices; here the action is the row the tool writes, and the undo is
-  // called as the control registry calls it.
+  // The agent's tool that writes rows and records the action (runtime/base-tools) and the undo route
+  // (routes/control); here the action is the row the tool writes, and the undo is called as the control registry calls it.
   async function withAction() {
     const t = await team();
     const agentId = newId("agt");

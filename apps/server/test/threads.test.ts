@@ -1,8 +1,3 @@
-// The threads routes over HTTP: create, read, edit, the state actions, the lists and who may do what.
-//
-// Messages come from `postMessage` (messages.ts), the function the chat route calls when it saves a post:
-// the chat route (S6) comes later. Following and unfollowing a thread are chat routes too, so they wait
-// with it. Ana owns the workspace; Beto and Caio are members; #sales is private with Ana and Beto.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -746,7 +741,6 @@ describe("threads: who may see and change them", () => {
       expect(info2.openingText).toBe(`${"A".repeat(139)}…`);
       expect(info2.lastMessage?.excerpt).toBe(`${"B".repeat(139)}…`);
 
-      // Verify exact parity with roleOf + waitingFor for both owner (Ana) and member (Beto) and outsider (Caio)
       for (const viewer of [
         anaViewer,
         { workspaceId, userId: beto.user.id, role: "member" as const },

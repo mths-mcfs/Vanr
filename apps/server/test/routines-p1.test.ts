@@ -1,7 +1,3 @@
-// Routines P1 through routes/routines: a test run and the draft, the event filter and the edit, many triggers per
-// routine, versions and replay, the failure alert, and review mode tied to the control center. The access attacks
-// keep what the base already does: an event from a private channel reaches only the routines that may see it, and
-// configuring the workspace doesn't open a private channel's routine.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { MessageMeta, Routine, RoutineInput, RoutineTrigger } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -181,7 +177,6 @@ describe("a test run and the draft against the published version", () => {
         tool: "create_issue",
         title: expect.stringContaining("Two"),
       });
-      // "Run now" uses the published one.
       ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
       await settle();
       expect((await issuesOf(workspaceId)).map((i) => i.title)).toEqual(["One"]);
@@ -243,7 +238,6 @@ describe("a test run and the draft against the published version", () => {
       // Bob can't change it, so he can't test it or read its draft through an edit either.
       expect((await call(bob, "POST", `${routine(r.id)}/test`, {})).status).toBe(403);
       expect((await call(bob, "PUT", `${routine(r.id)}/draft`, { prompt: "x" })).status).toBe(403);
-      // Ana, who edits it, sees both.
       expect((await listed(ana, r.id))?.draft?.prompt).toBe("ANA-SECRET");
       const hers = ok(await call(ana, "GET", `${routine(r.id)}/runs`)).runs as { trigger: string }[];
       expect(hers.map((x) => x.trigger).sort()).toEqual(["manual", "test"]);

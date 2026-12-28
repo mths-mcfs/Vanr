@@ -1,13 +1,4 @@
-// The official wiki on a real Postgres with pgvector (the CI `postgres` job). The promotion check finds an
-// official page that contradicts the draft without a [[link]] and without a single word in common: only the
-// search's vector leg (pgvector, HNSW) can bring it, and a lexical-only search proves it doesn't. The embedder
-// is a deterministic stand-in behind the local endpoint: words of the same concept land on the same axis, so
-// "refunds ... days ... purchase" sits next to "reimbursed ... week ... orders". Pages still waiting for their
-// embedding never push out what the search found, and under a cloud embedder (Voyage, the same stand-in) a
-// restricted draft is never sent and restricted pages are never waited for. Also on Postgres: owners
-// overriding blocked promotions of pages that link each other at the same time (no deadlock), the writer's
-// rollback and post-commit callback inside a caller's transaction, concurrent watcher checks firing
-// `knowledge.premise_challenged` once, and the external FAQ's stable hash.
+// Official wiki vector search on Postgres with pgvector (needs VANR_TEST_POSTGRES_URL): deterministic stand-in embeddings, plus concurrent promotion and watcher checks.
 import { describe, expect, test } from "bun:test";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
 import { EMBED_DIMS } from "@vanr/engine/embeddings";

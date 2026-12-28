@@ -1,9 +1,3 @@
-// A sector's process on a real runner (G11), end to end on PGlite: the server's motor and executors, the hub, and a
-// paired `RunnerClient` with a folder the person opened. No agent is granted to any sector and none runs: the sector
-// itself is the runner's principal. Business CI checks go through `validate.run` (a scripted validator stands in for
-// the sandbox, which the runner's own tests cover): a pass goes on, a failure blocks, a check that can't run is a
-// gap. A staged write shows a person the runner's real diff; a no, a cancel or a revoked grant discards the staging
-// and leaves the folder as it was; a yes promotes it once, under `process:<run>:<step>`.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   existsSync,

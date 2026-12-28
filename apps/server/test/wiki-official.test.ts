@@ -1,7 +1,3 @@
-// The official wiki on PGlite: document fields and who may change them, the promotion with its check (broken
-// links, an official neighbor the search finds without a [[link]], the owner's override and proposals), the
-// writer inside a caller's transaction, the compiled external FAQ and the knowledge watchers over a Base. The
-// vector leg of the search needs pgvector: `wiki-pgvector.test.ts` proves it on a real Postgres.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { embedderStorageKey, fakeEmbedder } from "@vanr/engine/embeddings";

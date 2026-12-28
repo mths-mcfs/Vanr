@@ -1,7 +1,3 @@
-// Databases end to end: the "customer database" is an in-memory Postgres (PGlite); connecting, the tables, the
-// per-agent policy go through the real routes, and the db_* tools run through runtime/tools' gate in a run built
-// by hand (integration-run.ts) until the runtime comes. Every agent query is the guarded run (sql-identity): the guard
-// rejects a write, the network rule rejects an internal host, and the password never comes back.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { memoryPostgres } from "@vanr/engine/sqlconn";
@@ -573,7 +569,7 @@ describe("the guard and the network rule on a connected database", () => {
         database: "Ruled",
       });
       expect(there.content).toContain("public.customers");
-      // The run's tool list never carries a database tool: the Principal Agent has no external database (S8).
+      // The run's tool list never carries a database tool: the Principal Agent has no external database.
       const dbTools = async (where: ChannelRow) =>
         (await toolsFor(server.deps, lia, { channel: where, threadId: null }))
           .map((t) => t.name)

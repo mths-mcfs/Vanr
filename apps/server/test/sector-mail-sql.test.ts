@@ -1,7 +1,3 @@
-// A sector's own mailbox and outside SQL data source, used by a process `connector_action` with no agent (G9):
-// `data_source:<id>` reads under the grant's DatabasePolicyRow and `mail:<id>` reads (K0) or sends (always asked)
-// under its MailPolicyRow, each on the sector's own daily quota in `integration_usage` (`agent_id` null). The
-// outside database is an in-memory PGlite and the mail server a local fake; the motor and the gate are the real ones.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

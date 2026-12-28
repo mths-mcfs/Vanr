@@ -1,5 +1,4 @@
-// Regression for #252: the old connector-tasks suite was retired in S8; this test preserves its keep-alive
-// transport regression: a sign-up after the test server's idle timeout must reconnect instead of resetting.
+// Keep-alive transport: a sign-up after the test server's idle timeout must reconnect instead of resetting.
 import { expect, test } from "bun:test";
 import { connect } from "node:net";
 import { Browser, SERVER_TEST_MS, startTestServer } from "./harness";

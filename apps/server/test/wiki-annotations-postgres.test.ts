@@ -1,9 +1,4 @@
-// The wiki's annotations and checks on a real Postgres, where transactions do run at once (PGlite runs one
-// at a time, so it can't prove a lock): two decisions on the same change of a proposal, a decision that lands
-// while the page is saved, comments at once on a page one short of the ceiling, and two checks of the same
-// workspace. They run only in the CI `postgres` job (VANR_TEST_POSTGRES_URL). The CI runs the decision test
-// a second time with VANR_TEST_WIKI_ANNOTATIONS_UNLOCKED=1, which swaps the row locks for unlocked reads,
-// and expects it to fail by its result, so it can't pass without the locks it has.
+// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): VANR_TEST_WIKI_ANNOTATIONS_UNLOCKED=1 swaps the row locks for unlocked reads and CI expects the decision test to fail.
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

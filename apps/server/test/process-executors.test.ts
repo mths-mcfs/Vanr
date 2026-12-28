@@ -1,7 +1,3 @@
-// The server's process executors, through the real motor on PGlite: a wiki update needs its page and leaves it in
-// its sector, a new page goes into the run's sector even when an agent started it (S3, A3), a Base query reads only
-// the table's own columns (A7), and an agent task's data can't close its <data> block (A9). Every model call runs on
-// the sector itself (`completeForSector`): no agent is granted to any sector here, and no run row names one.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -167,7 +163,7 @@ describe("wiki writes (S3, A3)", () => {
       officialVersion: 1,
       body: "Refunds within 30 days!",
     });
-    // S3: writeVersion materialized v1 before writing v2 so Business CI keeps reading the pinned official text.
+    // writeVersion materialized v1 before writing v2 so Business CI keeps reading the pinned official text.
     const active = await officialPolicies(server.deps.db)({ workspaceId, sectorIds: [], actor: by() });
     expect(active.find((p) => p.id === id)?.body).toBe("Refunds within 30 days.");
   });
@@ -688,11 +684,11 @@ describe("business_ci facts, restricted policies and missing pages (R1-R3)", () 
     };
     const blocked = { status: "failed", errorCode: "business_ci.blocked" };
     try {
-      // R1: the upstream step's amount overrides the run input's, as in the dry run.
+      // The upstream step's amount overrides the run input's, as in the dry run.
       expect((await launch([capped], { amount: 1 }, { amount: 5000 })).run).toMatchObject(blocked);
       expect((await launch([capped], {}, { amount: 50 })).run?.status).toBe("succeeded");
 
-      // R3: a sibling's block wins over a missing page, with or without a gap edge, and no model is asked.
+      // A sibling's block wins over a missing page, with or without a gap edge, and no model is asked.
       const before = reviews.length;
       for (const gapEdge of [false, true]) {
         const r = await launch(
@@ -706,7 +702,7 @@ describe("business_ci facts, restricted policies and missing pages (R1-R3)", () 
       }
       expect(reviews.length).toBe(before);
 
-      // R2: a restricted policy the starter reads still leaves no trace in what the sector reads.
+      // A restricted policy the starter reads still leaves no trace in what the sector reads.
       const texted = await launch([secret], {});
       expect(texted.run?.status).toBe("waiting");
       expect(texted.items).toHaveLength(1);
@@ -796,7 +792,7 @@ describe("mutate_workspace issue and base_row", () => {
 
   /**
    * An active routine of the sector on `event` that starts a one-step process, and how many times it fired so far
-   * (an agentless process routine is PR-6's, so each execution may end early: its row is what counts here).
+   * (each execution may end early: its row is what counts here).
    */
   async function routineOn(event: string) {
     const { db } = server.deps;
@@ -1414,7 +1410,7 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
       expect(run?.costUsd).toBeGreaterThan(0);
       expect(run?.costUsd).toBeCloseTo(lineSum, 9);
 
-      // S10: Interrupted running step with `_progress.inFlight: true` fails closed without re-billing.
+      // Interrupted running step with `_progress.inFlight: true` fails closed without re-billing.
       let replayProviderCalls = 0;
       handler = async function* () {
         replayProviderCalls++;
@@ -1555,7 +1551,7 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
         summary: "Batch summary: 5 ok, 1 failed",
       });
 
-      // S12: process_runs.cost_usd MUST equal the sum of ALL usage_lines (including the billed failure on i4).
+      // process_runs.cost_usd MUST equal the sum of ALL usage_lines (including the billed failure on i4).
       const runRows = await db.select().from(runs).where(eq(runs.processRunId, launched.run.id));
       expect(runRows).toHaveLength(7); // 6 workers + 1 reducer
       const lines = await db
@@ -1572,7 +1568,7 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
       expect(totalUsageCost).toBeGreaterThan(0);
       expect(run?.costUsd).toBeCloseTo(totalUsageCost, 9);
 
-      // S11: 50 items of 1,400 chars + summary succeed without hitting 64 KiB output_too_large.
+      // 50 items of 1,400 chars + summary succeed without hitting 64 KiB output_too_large.
       const bigSummary = `Summary: ${"S".repeat(1500)}`;
       handler = async function* (req) {
         const prompt = req.messages[0]?.content[0];
@@ -1778,7 +1774,7 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
       expect(plannerCalls).toBe(1);
       expect(subCalls).toEqual({ "sub-1": 1, "sub-2": 1, "sub-3": 1 });
 
-      // Part B: connector_read refuses K2/K3/ask/unknown/runner (S7) and propagates Flag A to downstream Effect Gate (S8).
+      // Part B: connector_read refuses K2/K3/ask/unknown/runner and propagates Flag A to downstream Effect Gate.
       const crmConn = newId("con");
       const slackConn = newId("con");
       const dsId = newId("ds");

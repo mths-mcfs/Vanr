@@ -1,14 +1,4 @@
-// Invitations, notices and a private channel's last leave at the same time on a real Postgres. The server's pool
-// runs transactions on several connections, so what keeps one pending invitation per email is the invitee's lock
-// (pg_advisory_xact_lock), what keeps the actors and the latest message of a notice is the group's row lock (FOR
-// UPDATE), and what keeps an archived channel empty is the channel's row lock, taken by the add and the leave.
-//
-// The "forced" tests don't count on the scheduler: a double of the database, injected only here, holds the
-// first transaction at the point where the lock matters until the second one is seen waiting on that lock (in
-// pg_locks) or done; each transaction records its pg_backend_pid(), so two real connections took part.
-// With VANR_TEST_DROP_LOCKS=1 the same double leaves the lock out (no advisory lock, no FOR UPDATE): the CI
-// postgres job runs that mode too and expects these tests to fail, which proves they catch a missing lock.
-// These run only in the CI postgres job.
+// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds a transaction at the lock point while the second waits on it (seen in pg_locks); VANR_TEST_DROP_LOCKS=1 removes the advisory/row locks and CI expects the tests to fail.
 import { describe, expect, test } from "bun:test";
 import type { Message } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

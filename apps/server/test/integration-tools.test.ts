@@ -1,5 +1,3 @@
-// The pure parts of integrations/tools: a connector tool's arguments, its schema's texts and the redaction of its
-// output. The agent's own connector calls left with the Principal Agent's MCP tools (S8, #287).
 import { describe, expect, test } from "bun:test";
 import {
   argsValidator,

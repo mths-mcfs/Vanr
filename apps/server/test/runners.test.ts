@@ -29,10 +29,7 @@ import type { RunningServer } from "../src/server";
 import { type Browser, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
 import { swapPrincipal } from "./principal";
 
-// Runners end to end: the real runner pairs by code, connects to the runners' WebSocket and serves the server's
-// requests. It includes the two problems of the original this step fixes: secrets written in the clear on disk
-// and an install.sh that didn't check the download. The workspace is created with members.createWorkspace and the
-// agent is a row in the database (the workspaces and agents routes come with slices S4 and S5).
+// Runners end to end: pairing by code, WebSocket connection and server requests; workspaces come from members.createWorkspace and agents are database rows.
 let server: RunningServer;
 const clients: RunnerClient[] = [];
 beforeAll(async () => {
@@ -252,7 +249,6 @@ describe("runners", () => {
       expect(row?.tokenHash).toBe(createHash("sha256").update(config.token).digest("hex"));
       expect(JSON.stringify(row)).not.toContain(config.token);
 
-      // A used code doesn't work again.
       const used = await api(t.ana.browser, "GET", `/api/v1/runner-pairings/${seen.userCode}`);
       expect(used.body.error.code).toBe("runner.pairing_invalid");
 
@@ -420,7 +416,6 @@ describe("runners", () => {
       expect(second.config.token).not.toBe(first.config.token);
       expect(await runnersOf(t)).toHaveLength(1);
 
-      // The old token stopped working.
       const runner = await connect(home);
       expect(runner.runnerId).toBe(first.config.runnerId);
       await runner.stop();

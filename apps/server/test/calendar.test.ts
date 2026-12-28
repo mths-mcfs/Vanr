@@ -1,7 +1,3 @@
-// The calendar routes (routes/calendar.ts): single events and who sees them, series expanded by the engine's
-// recurrence (with a daylight-saving change), "this", "this and the following" and "all" when changing or
-// deleting, the routines' times, the issues' due dates and the agents' proposals in a range; who may call each
-// route; and two answers to one proposal, or two changes of one series, at the same time.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { CalendarEvent, CalendarRange } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -701,7 +697,6 @@ describe("calendar", () => {
           delegate: null,
         },
       ]);
-      // Beto isn't in the proposal.
       expect((await range(beto, workspaceId, from, to)).proposals).toEqual([]);
       expect((await call(beto, workspaceId, "POST", `/calendar/proposals/${p1?.id}/confirm`)).status).toBe(
         404,
@@ -1016,7 +1011,6 @@ describe("who may call", () => {
         scope: "following",
         instanceStart: "2026-11-05T12:00:00Z",
       });
-      // Ana, the owner (an admin), sees only the later part.
       const edit = await call(ana, workspaceId, "PATCH", `/calendar/events/${later.id}`, {
         title: "Admin title",
         scope: "all",
@@ -1099,7 +1093,6 @@ describe("who may call", () => {
         participants: [{ type: "person", id: beto.user.id }],
         rule: { freq: "daily", count: 4, timezone: "UTC" },
       });
-      // Caio is in the later part only.
       await update(ana, workspaceId, daily.id, {
         scope: "following",
         instanceStart: "2026-11-17T10:00:00Z",
@@ -1135,7 +1128,6 @@ describe("who may call", () => {
         timezone: "UTC",
         rule: { freq: "daily", interval: 1, timezone: "UTC", count: 5 },
       });
-      // Caio is in the later part only.
       const part = await update(ana, workspaceId, daily.id, {
         scope: "following",
         instanceStart: "2026-11-17T10:00:00Z",
@@ -1161,7 +1153,6 @@ describe("who may call", () => {
         (await call(caio, workspaceId, "DELETE", `/calendar/events/${part.id}?${following}`)).status,
       ).toBe(403);
       expect(await listed()).toEqual(before);
-      // His own part he still changes on its own.
       await ok(
         call(caio, workspaceId, "PATCH", `/calendar/events/${part.id}`, {
           scope: "this",

@@ -1,6 +1,4 @@
-// The desk runtime scenarios (desk-runtime-scenarios.ts) on a real Postgres, where the save's fence takes row
-// locks on separate connections: the sector and the bridge `FOR SHARE`, the conversation `FOR NO KEY UPDATE`, in the
-// order a sector's delete takes them. These run only where VANR_TEST_POSTGRES_URL points to a throwaway Postgres.
+// Desk runtime scenarios on a real Postgres (needs VANR_TEST_POSTGRES_URL): the save fence locks sector/bridge FOR SHARE and conversation FOR NO KEY UPDATE in sector-delete order.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq, sql } from "drizzle-orm";

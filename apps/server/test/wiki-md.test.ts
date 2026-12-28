@@ -1,4 +1,3 @@
-// The server's md ↔ editor ↔ Yjs converter (the same schema as the browser).
 import { describe, expect, test } from "bun:test";
 import { Fragment, Slice } from "@milkdown/kit/prose/model";
 import { Transform } from "@milkdown/kit/prose/transform";
@@ -175,7 +174,7 @@ describe("wiki-md schema v2 (toggle, highlight, wiki_mention)", () => {
     const md = await wikiMarkdown();
     const save = (s: string) => md.serializePreserving(md.fromYDoc(md.toYDoc(s)), s);
 
-    // S1 + A1: comments, raw HTML, and non-canonical `<details open>` inside a canonical toggle.
+    // Comments, raw HTML, and non-canonical `<details open>` inside a canonical toggle.
     const withComment =
       "Before\n\n<details><summary>A</summary>\n\n- [x] B\n\n<!-- note -->\n\n</details>\n\nAfter\n";
     expect(save(withComment)).toBe(withComment);
@@ -200,13 +199,13 @@ describe("wiki-md schema v2 (toggle, highlight, wiki_mention)", () => {
     ].join("\n");
     expect(save(innerOpen)).toBe(innerOpen);
 
-    // A5: 3,000 nested toggles (~129 KB, below MAX_BODY) open and serialize without stack overflow.
+    // 3,000 nested toggles (~129 KB, below MAX_BODY) open and serialize without stack overflow.
     const deep = `${"<details><summary>A</summary>\n\n".repeat(3000)}X\n\n${"</details>\n\n".repeat(3000)}`;
     const deepDoc = md.fromYDoc(md.toYDoc(deep));
     expect(deepDoc.childCount).toBe(1);
     expect(md.serialize(deepDoc).trim()).toBe(deep.trim());
 
-    // S3: marks and links around atoms survive Yjs round-trip losslessly.
+    // Marks and links around atoms survive Yjs round-trip losslessly.
     for (const sample of [
       "==[[A]]==\n",
       "==@(vanr:person:usr_1)==\n",
@@ -216,14 +215,14 @@ describe("wiki-md schema v2 (toggle, highlight, wiki_mention)", () => {
       expect(save(sample)).toBe(sample);
     }
 
-    // S6 + S8: toggle first in list item and Unicode `İ` summary survive Yjs.
+    // Toggle first in list item and Unicode `İ` summary survive Yjs.
     const listToggle = "- <details><summary>A</summary>\n\n  B\n\n  </details>\n";
     expect(save(listToggle)).toBe(listToggle);
     const istanbul = "<details><summary>İstanbul</summary>\n\n- [x] B\n\n</details>\n";
     expect(save(istanbul)).toBe(istanbul);
 
-    // S2/A6 + S4/S7/S11/S12: toYDoc stamps schemaVersion=2, legacy docs read 1 without mutating doc.share,
-    // and Round 3 edge cases survive Yjs round-trip losslessly.
+    // toYDoc stamps schemaVersion=2, legacy docs read 1 without mutating doc.share,
+    // and edge cases survive Yjs round-trip losslessly.
     const stamped = md.toYDoc("Hello\n");
     expect(readSchemaVersion(stamped)).toBe(WIKI_EDITOR_SCHEMA_VERSION);
     expect(stamped.share.has(YMETA)).toBe(true);

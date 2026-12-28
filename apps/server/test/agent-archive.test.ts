@@ -1,5 +1,3 @@
-// Archiving closes the agent everywhere, not only over HTTP: its live runs stop, what they wait on closes, a decision
-// that would run its action is refused, and its tools refuse even when the archive lands mid-call.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

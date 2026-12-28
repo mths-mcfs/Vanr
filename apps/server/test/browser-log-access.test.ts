@@ -1,7 +1,3 @@
-// Who reads the agent's browser steps: the log carries page addresses, page text the detector flagged and
-// screenshots, so a step follows the visibility of its run (or of its channel, outside a run). Someone who
-// may talk to the agent but doesn't read a private channel or a DM sees none of the steps taken there, and
-// loses them when they lose the channel.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

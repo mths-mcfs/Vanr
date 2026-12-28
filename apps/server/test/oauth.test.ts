@@ -1,6 +1,3 @@
-// The token response's lifetime read at the boundary, and the one door outside text goes through before it
-// reaches an error or a log line.
-
 import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { guardedFetch } from "../src/integrations/net";

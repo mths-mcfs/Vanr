@@ -221,7 +221,7 @@ export async function signedIn(server: RunningServer, name: string, email: strin
   return { browser, user };
 }
 
-/** Waits until the server's background work ended (the notification queue and, later, runs and routines). */
+/** Waits until the server's background work ended. */
 export function settle(server: RunningServer): Promise<void> {
   return server.deps.runtime.settle();
 }

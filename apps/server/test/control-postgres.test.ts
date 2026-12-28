@@ -1,11 +1,4 @@
-// Undo at the same time as another undo, a person's edit and the send, on a real Postgres, where the server's pool
-// runs them on several connections. Undoing checks, changes the content and marks the action in one transaction
-// with the action's row locked (FOR UPDATE) and the content's row locked before the comparison.
-//
-// The "forced" tests don't count on the scheduler: the database double of lock-double.ts holds the first
-// transaction at the point where the lock matters until the second one is seen waiting on that lock (or done).
-// With VANR_TEST_DROP_LOCKS=1 the same double leaves the locks out: the CI postgres job runs that mode too and
-// expects these tests to fail on their outcome, which proves they catch a missing lock. These run only there.
+// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds the first transaction at the lock point while the second waits; VANR_TEST_DROP_LOCKS=1 removes the locks and CI expects the forced tests to fail.
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

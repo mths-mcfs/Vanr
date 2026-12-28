@@ -1,8 +1,3 @@
-// The server as it boots, with sectors, processes and decisions wired in: the routes answer, the domain event bus
-// delivers what the services record (to the subscribers and, as id-only signals, to the browsers), a decision's
-// wiki page and precedent commit or roll back together, and the stop undoes the boot in reverse (the bus, the motor,
-// then the agent runtime). It runs on PGlite, and on a real Postgres with the local loop and with DBOS where the CI
-// postgres job gives one.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

@@ -1,9 +1,4 @@
-// The connection's row lock on a real Postgres, where the server's pool runs two transactions at once. The
-// refresh of an expiring OAuth token and the step-up's attempt counter read, decide and write under that lock, and
-// so does a save of an agent's access under the agent's row lock.
-// The forced tests hold the first transaction right after its locked select until the second one is seen
-// waiting on the lock (lock-double.ts); with VANR_TEST_DROP_LOCKS=1 the double leaves FOR UPDATE out and the
-// CI postgres job expects them to fail on their outcome. These run only in that job.
+// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds the locked select while the second transaction waits; VANR_TEST_DROP_LOCKS=1 removes FOR UPDATE and CI expects the forced tests to fail.
 import { afterAll, beforeAll, describe, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";

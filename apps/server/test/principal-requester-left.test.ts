@@ -1,5 +1,3 @@
-// The Principal Agent acts on its requester's authority, so an approval it got runs only while that person is still in
-// the workspace: approved, then removed before the run resumes, the effect never happens and the run reads a rejection.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";

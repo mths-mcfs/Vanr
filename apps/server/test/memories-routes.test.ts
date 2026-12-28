@@ -1,7 +1,3 @@
-// The memory routes (routes/memories.ts) one by one: who may call each (a workspace member, who edits the agent,
-// the store's owner, who decides a review, who writes in the channel), what of another workspace never answers,
-// the size limits rejected before anything is written, two people deciding the same review at once, feedback on an
-// answer and reminders.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Memory, MemoryReview, Message, Reminder } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -85,7 +81,7 @@ const ok = async <T>(p: ReturnType<typeof call>, status = 200): Promise<T> => {
   return res.json;
 };
 
-/** A note in the agent's store, as `remember` writes it (the run comes with S6). */
+/** A note in the agent's store, as `remember` writes it. */
 async function noteOf(t: Team, agentId: string, text = "The client pays on the 10th") {
   const at = clock;
   return createMemory(
@@ -836,7 +832,6 @@ describe("reminders", () => {
       expect(
         (await ok<Reminder>(call(t.caio, t.workspaceId, "DELETE", `/reminders/${open.id}`))).status,
       ).toBe("canceled");
-      // Canceling again changes nothing.
       expect(
         (await ok<Reminder>(call(t.caio, t.workspaceId, "DELETE", `/reminders/${mine.id}`))).status,
       ).toBe("canceled");

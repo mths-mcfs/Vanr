@@ -1,10 +1,4 @@
-// Bases on a real Postgres (the CI `postgres` job): the manual order with collate "C", the filters, groups and
-// formulas, the fuzz against the oracle with accents, LIKE and jsonb, and the locks PGlite can't prove (it
-// runs one transaction at a time): the row cap with 20 creations at once, a linked base created while its
-// source is deleted, the same cell edited at the same time, a formula change while rows are being edited, the
-// view cap and the last view, the schema version and the order of the views; and the one lock order, by
-// interleavings forced with a held transaction (no `40P01` between a source's delete and its linked base).
-// Here, without VANR_TEST_POSTGRES_URL, the file skips with the reason in the name.
+// Concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): caps and deadlock-free lock ordering, with interleavings forced by held transactions; VANR_TEST_BASES_LOCKS swaps the database lock for a double and CI expects the forced tests to fail.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { BaseRow } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -95,7 +89,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases on Postgres"), () => {
   test(
     "a linked base created while its source is deleted isn't left without a view",
     async () => {
-      // adversarial review, round 3: the linked base's transaction already has its view and commits with the
+      // The linked base's transaction already has its view and commits with the
       // delete waiting; the sweep of the orphans has to see the linked base that came in the middle
       const { workspaceId, ana } = await owner("PG4");
       const src = await ana.api.create(workspaceId, { title: "Source" });
@@ -307,9 +301,8 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases on Postgres"), () => {
 
 /**
  * VANR_TEST_BASES_LOCKS swaps the lock of the one order (`baseLocks.databases`) for a double, so the forced
- * interleavings below are shown to depend on it; the CI runs them that way too and expects them to FAIL:
- * - `own`: each write locks only its own database (the order before round 3); the deletes then deadlock and
- *   one side answers `base.busy`.
+ * interleavings below are shown to depend on it; CI runs them that way too and expects them to FAIL:
+ * - `own`: each write locks only its own database; the deletes then deadlock and one side answers `base.busy`.
  * - `none`: no database lock at all; the view writes then pass the cap, take the last view or share a place.
  */
 const LOCKS = process.env.VANR_TEST_BASES_LOCKS;

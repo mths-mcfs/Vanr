@@ -1,5 +1,3 @@
-// A knowledge watcher on a linked view reads rows of another Base: whoever creates, changes, checks or lists it
-// must read that source Base's host page too, and a host page in the trash reads as no access.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { type Db, schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";

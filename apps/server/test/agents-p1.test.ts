@@ -1,9 +1,3 @@
-// The agent lab routes (routes/agent-lab.ts): test cases and the before/after run, the memory consolidation and
-// who may do what in them; "describe it and I build it" and the skill draft from a run, rejected at their entry
-// while the runtime isn't there. A run of the lab asks the runtime for each answer (`complete`): the server here
-// gets a test runtime whose `complete` answers by the side's instructions, as the origin's scripted model did, and
-// writes the run it would have written. The advisor's run and the builder and consolidation scenarios that need the
-// real runtime wait for P16; see the ledger.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { AgentEval, AgentTestCase, MemoryConsolidation } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -17,7 +11,7 @@ import { type Called, call, principalAgent, ws } from "./route-calls";
 import { memberOf } from "./seed";
 
 let server: RunningServer;
-/** The runtime's answer for one call: by the instructions in the system prompt, as the origin's scripted model. */
+/** The runtime's answer for one call: by the instructions in the system prompt, as a scripted model. */
 let answer: (input: CompleteInput) => string = () => "Hi.";
 const asked: CompleteInput[] = [];
 
@@ -313,7 +307,6 @@ describe("on the real runtime", () => {
       );
       expect(consolidations.map((x) => x.status)).toEqual(["ready"]);
       expect((await call(ana, "POST", `${ws(workspaceId)}/runs/run_nope/skill-draft`)).status).toBe(404);
-      // Who may not ask gets 403.
       for (const path of [
         `${ws(workspaceId)}/agent-drafts`,
         `${liaLab}/builder`,

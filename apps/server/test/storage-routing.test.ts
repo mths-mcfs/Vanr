@@ -1,8 +1,3 @@
-// The routed blobs the boot wires in (integrations/storage): a workspace's Drive files go to its S3 bucket
-// once it saved one (a real local fake S3 over HTTP), the old ones stay readable from the server, the
-// migration copies them, going back to the builtin storage still reads what went to the bucket, and the rest
-// of the keys (not under `files/<workspace>/`) never leave the server. The storage routes come with
-// routes/integrations (S5); here the module's own functions are called, the same ones those routes call.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";

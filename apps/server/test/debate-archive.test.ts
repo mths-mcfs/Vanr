@@ -1,5 +1,3 @@
-// A debate turn that is at the model when its agent is archived: the turn isn't posted in the archived agent's name,
-// and the agent leaves the round. Each debate call is scripted; everything else goes to the fake model.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

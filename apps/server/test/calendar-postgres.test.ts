@@ -1,10 +1,4 @@
-// Changes of one calendar series at the same time on a real Postgres. Every write to a series locks the whole
-// family (the root and its parts) in id order before anything else: so a split and an edit of the whole family
-// run one after the other, and two edits of the whole family from different parts don't deadlock.
-//
-// The "forced" test runs in the CI mode VANR_TEST_DROP_LOCKS=1 (no locks) and the "ordered" test in
-// VANR_TEST_DROP_ORDERED_LOCKS=1 (the family's ordered lock left out, the per-row locks kept); in each mode CI
-// expects them to fail on their outcome (LOCK_OUTCOME_MISMATCH). These run only in the CI postgres job.
+// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): series writes lock the whole family in id order; VANR_TEST_DROP_LOCKS=1 and VANR_TEST_DROP_ORDERED_LOCKS=1 remove the locks and CI expects the forced tests to fail (LOCK_OUTCOME_MISMATCH).
 import { describe, expect, test } from "bun:test";
 import type { CalendarEvent } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

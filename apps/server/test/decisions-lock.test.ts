@@ -1,15 +1,4 @@
-// Resolving decision items at the same time on a real Postgres. The server's pool runs transactions on several
-// connections, so what keeps one item resolved once (its wiki page, its precedent and its wake intent written
-// once, the second caller answered 409) is the item's row lock (`select ... for update`), taken before any
-// write.
-//
-// The "forced" tests don't count on the scheduler: the database double of lock-double.ts holds the first
-// transaction at the point where the lock matters, until the second one is seen waiting on that lock or done.
-// With VANR_TEST_DROP_LOCKS=1 the same double leaves the locks out: the CI postgres job runs that mode too and
-// expects each to fail on its outcome, which proves it catches a missing lock: the item's row lock
-// (LOCK_OUTCOME_MISMATCH(decision-resolve)), the agent's under an approval's decision (decision-owner) and the
-// workspace's against a role change (decision-role) and against the owner rejoining (decision-rejoin). These run
-// only in the CI postgres job.
+// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds a transaction at the lock point while the second waits; VANR_TEST_DROP_LOCKS=1 removes the locks and CI expects each forced test to fail (LOCK_OUTCOME_MISMATCH).
 import { describe, expect, test } from "bun:test";
 import type { ActorRef } from "@vanr/contract";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
@@ -290,7 +279,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
 
   test("forced: a Principal's decision waits on the workspace's row lock, so a requester removed first can't approve", async () => {
     await withServer("dec_requester", async (server, admin, { me }) => {
-      // The Principal Agent's approval is its requester's to decide (S3); Bia asked, and is removed as she decides.
+      // The Principal Agent's approval is its requester's to decide; Bia asked, and is removed as she decides.
       const bia = await memberOf(server, me.workspaceId, "Bia", "bia@dec-requester.test");
       const biaMember: WorkspaceMember = {
         workspaceId: me.workspaceId,

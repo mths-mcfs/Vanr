@@ -1,9 +1,3 @@
-// Local Private Search (PR-2C) integration tests:
-// - Strict loopback config & redirect-off-loopback rejection against real local HTTP servers.
-// - Viewer-scoped wiki page_links PageRank ranking (zero rank delta from restricted pages).
-// - Real Postgres + pgvector lifecycle (when VANR_TEST_POSTGRES_URL is set): Voyage -> local -> Voyage
-//   provider switch, embedding_model provenance, cloud dequeue rejection of local-queued private/DM
-//   chunks, existing chat history backfill, local loopback embedder + reranker, and 0-USD ledger lines.
 import { afterAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { EMBED_DIMS, fakeEmbedder, localEmbedder, localReranker } from "@vanr/engine/embeddings";
@@ -249,7 +243,7 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       const anaBounded = await viewerWikiEdges(server.deps.db, { workspaceId, userId: ana.user.id }, 2);
       expect(anaBounded).toHaveLength(2);
 
-      // S4: unreadable target links ahead in source_id order MUST NOT consume scan budget and hide eligible edges.
+      // Unreadable target links ahead in source_id order MUST NOT consume scan budget and hide eligible edges.
       const secretTargetId = await savePage({
         slug: "aaa-secret-target",
         title: "AAA Secret Target",
@@ -327,7 +321,7 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       expect(caioShadow).toContainEqual({ from: aSourceId, to: liveShadowDId });
       expect(caioShadow.some((e) => e.to === deletedTargetId)).toBe(false);
 
-      // S11: shadow SQL pre-filter strips `.md` and matches folder-qualified titles/aliases.
+      // Shadow SQL pre-filter strips `.md` and matches folder-qualified titles/aliases.
       const anaOnly = { kind: "private" as const, principals: [`user:${ana.user.id}`] };
       const secDep = await savePage({ slug: "sec-dep", title: "Ops/Deploy", body: "x", access: anaOnly });
       const secRel = await savePage({ slug: "sec-rel", title: "Ops/Release", body: "x", access: anaOnly });
@@ -353,7 +347,7 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       expect(s11.get("ops-dep") as number).toBeGreaterThan(s11.get("ops-base") as number);
       expect(s11.get("ops-rel") as number).toBeGreaterThan(s11.get("ops-base") as number);
 
-      // S11 whitespace: non-ASCII/tab JS trim whitespace before `.md`/`.MD` on folder title and nested folder alias.
+      // Whitespace: non-ASCII/tab JS trim whitespace before `.md`/`.MD` on folder title and nested folder alias.
       const secWsDep = await savePage({ slug: "sec-ws-dep", title: "Ops/Run", body: "x", access: anaOnly });
       const secWsRel = await savePage({
         slug: "sec-ws-rel",
@@ -383,7 +377,7 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       expect(s11Ws.get("ops-ws-dep") as number).toBeGreaterThan(s11Ws.get("ops-ws-base") as number);
       expect(s11Ws.get("ops-ws-rel") as number).toBeGreaterThan(s11Ws.get("ops-ws-base") as number);
 
-      // S7: live wiki reindexing uses balanced fence-aware chunking and heading breadcrumbs on continuations.
+      // Live wiki reindexing uses balanced fence-aware chunking and heading breadcrumbs on continuations.
       const longWikiBody = [
         "# Deploy Guide",
         "",
@@ -1098,7 +1092,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
     try {
       const ana = await signedIn(s1, "Ana", "ana@s258.test");
       const { workspaceId, general } = await seedWorkspace(s1, ana, "TeiAndFallback");
-      // S5: insert 48 messages and run one searchTick (batch=64) -> localEmbedder splits into 32 + 16!
+      // Insert 48 messages and run one searchTick (batch=64) -> localEmbedder splits into 32 + 16!
       for (let i = 0; i < 48; i++) {
         const id = newId("msg");
         await s1.deps.db.insert(schema.messages).values({
@@ -1115,7 +1109,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
       expect(await searchTick(s1.deps)).toBe(48);
       expect(teiBatchSizes).toEqual([32, 16]);
 
-      // S8: when local embedder returns 503, /search still answers HTTP 200 with lexical hits.
+      // When local embedder returns 503, /search still answers HTTP 200 with lexical hits.
       failEmbed503 = true;
       const res = await ana.browser.fetch(`${W(workspaceId)}/search?q=albatross`);
       expect(res.status).toBe(200);
@@ -1125,7 +1119,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
       await s1.stop();
     }
 
-    // S2: atomic SQL publicChannelSql guard under Voyage when channel flips private mid-flight.
+    // Atomic SQL publicChannelSql guard under Voyage when channel flips private mid-flight.
     const voyageUrl = await testDatabaseUrl("local_s2_cloud");
     let flipChannelId = "";
     const voyageFake = fakeEmbedder({ model: "voyage-4" });

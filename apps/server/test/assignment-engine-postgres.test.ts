@@ -1,8 +1,4 @@
-// The assignment engine on a real Postgres: the loop as a DBOS workflow takes an assignment on the runner to its
-// submission, and two steps on the same work send one turn. PGlite runs one transaction at a time, so only here
-// does the work row's lock show: a double of the database (lock-double.ts) holds the first step right after it
-// read the row until the second is seen waiting on it, and with VANR_TEST_DROP_LOCKS=1 (the lock left out) the
-// CI postgres job expects the forced test to fail on its outcome (LOCK_OUTCOME_MISMATCH(work-claim)).
+// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds the first step after reading the work row; VANR_TEST_DROP_LOCKS=1 leaves the lock out and CI expects LOCK_OUTCOME_MISMATCH(work-claim).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";

@@ -1,8 +1,3 @@
-// Who decides the Principal Agent's approvals and who sees an approval asked outside any conversation. The Principal
-// Agent acts for whoever asked it, so only that person decides its approvals, on the card and in the decision queue:
-// never its owner, nor an admin standing in, and not once they left the workspace. Its approvals are never
-// remembered, and a rule left from before the agent took the role never matches. An approval with no channel but a
-// sector is for that sector's members and leads and workspace admins, not the whole workspace.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -161,7 +156,7 @@ describe("the Principal Agent's approvals", () => {
       expect(remembered.status).toBe(400);
       expect((await body(remembered)).error.code).toBe("approval.not_rememberable");
 
-      // A rule left on the agent from before it took the role (written here as one) never matches (S2).
+      // A rule left on the agent from before it took the role (written here as one) never matches.
       const at = new Date();
       const rule = {
         workspaceId: w.workspaceId,

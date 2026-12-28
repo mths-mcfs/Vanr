@@ -1,7 +1,3 @@
-// The calendar with agents: what the agents will do (routine runs by the scheduler's rule, the queue, the
-// event-triggered routines, due dates and sessions), an agent's change with its history and undo, available
-// time in the asking person's zone, a past proposal refused, the per-person ICS feed and outside calendars that
-// come in as busy time only. Every issue-derived entry follows the issue's visibility.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type {
   AppNotification,

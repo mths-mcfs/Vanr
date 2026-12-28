@@ -1,7 +1,3 @@
-// The live wiki's limits against one abusive member: the live document holds only the editor's fragment and
-// its encoded state has a cap (a saved state from before them opens trimmed), a message under any key but the
-// plain document name closes its socket before the page's queue, and one connection's incoming buffer and
-// one person's sockets have caps. Whoever passes one closes alone: the others on the page go on.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";

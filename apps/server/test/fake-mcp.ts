@@ -1,12 +1,4 @@
-// A fake remote MCP server, but a real one: local HTTP with JSON-RPC, a session, the reply in SSE, a 401 with
-// resource metadata, OAuth with dynamic registration and PKCE. The tests point at it.
-//
-// Options: `iss` on the authorization response (RFC 9207: right, absent or from another issuer), an issuer with
-// a path (RFC 8414 §3.1), a different published issuer (mix-up attack), scopes per token with a 403
-// `insufficient_scope`, the 2026-07-28 mode (`server/discover`, `_meta`, `resultType`), short-lived tokens and
-// refresh tokens that only work once (rotation). In the 2026-07-28 mode, `archive_item` asks for a confirmation
-// (MRTR: `input_required` with a `requestState`) and `count_stock` becomes a long task (the Tasks extension),
-// which can stop to ask for the batch.
+// A real local fake remote MCP server (HTTP, JSON-RPC, sessions, SSE) for the connector tests.
 import { createHash } from "node:crypto";
 
 export interface FakeMcp {

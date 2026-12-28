@@ -1,7 +1,3 @@
-// Workspaces and invitations: creating a workspace, its settings, overview, usage, logo, people and roles; and
-// invitations by email, in bulk, by link, expired, on a closed sign-up, and who may invite with which role. The
-// invitation tests create the workspace with members.createWorkspace, the workspace tests through its route;
-// every route is called over HTTP.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId, sha256Hex } from "@vanr/engine/ids";
@@ -507,7 +503,7 @@ describe("roles", () => {
   });
 });
 
-// Rules of the invitation routes the origin didn't test, one test each.
+// Rules of the invitation routes, one test each.
 describe("invitation rules", () => {
   test("every workspace route of invitations: 401 without a session, 404 outside, 403 for a member", async () => {
     const vera = await owner(server, "Vera", "vera@ws.test", "Fences");
@@ -545,7 +541,6 @@ describe("invitation rules", () => {
     }
     // Nothing changed: the invitation is still pending and its link still works.
     expect((await preview(new Browser(server.url), tokenOf(url))).status).toBe(200);
-    // Accepting needs a session.
     expect((await accept(new Browser(server.url), tokenOf(url))).status).toBe(401);
   });
 
@@ -717,7 +712,6 @@ describe("invitation rules", () => {
       const bogus = new Browser(closed.url);
       bogus.cookies.set("vanr.invite", "made-up-token");
       expect((await bogus.signUp("Bogus", "bogus@ws.test")).status).toBe(403);
-      // The invited email in another case gets in.
       expect((await new Browser(closed.url).signUp("Only", "ONLY@ws.test")).ok).toBe(true);
     });
 
@@ -801,7 +795,7 @@ describe("invitation rules", () => {
   });
 });
 
-// Rules of the workspace routes the origin didn't test, one test each.
+// Rules of the workspace routes, one test each.
 describe("workspace route rules", () => {
   /** Every route under the workspace, with a body that would pass its schema. */
   const ROUTES = (id: string, userId: string): [string, string, unknown?][] => [
@@ -888,7 +882,6 @@ describe("workspace route rules", () => {
     expect(await (await yara.browser.fetch(`${ws(id)}/settings`)).json()).toMatchObject({
       agentBudgetDefaultUsd: null,
     });
-    // Anyone can leave on their own.
     expect((await call(yara.browser, "DELETE", `${ws(id)}/members/${yara.user.id}`)).status).toBe(204);
     expect((await call(yara.browser, "GET", ws(id))).status).toBe(404);
   });

@@ -1,4 +1,4 @@
-// Real PostgreSQL regression test for /api/mcp (the lastUsedAt throttle UPDATE must bind cleanly on Postgres).
+// Real PostgreSQL test for /api/mcp (the lastUsedAt throttle UPDATE must bind cleanly on Postgres).
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";

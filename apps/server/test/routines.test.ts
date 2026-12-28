@@ -1,6 +1,3 @@
-// Ported from the origin's routine tests, through routes/routines: the runtime's tick runs a scheduled routine in a
-// channel and a "once" routine that writes a document; the webhook runs one in the DM and another that opens a
-// debate.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
@@ -299,7 +296,7 @@ describe("routines", () => {
         })
       ).body;
       expect(r.nextFireAt).toBeNull();
-      // routes/issues (slice S4, track S) fires the event when a person creates an issue; here, the same call.
+      // The issue route fires this event when a person creates an issue; here, the same call.
       await fireRoutineEvent(server.deps, {
         workspaceId,
         event: "issue.created",

@@ -1,6 +1,3 @@
-// AI on issues: a spec from the conversation, the evidence and the check of a criterion by a checker that only
-// sees the evidence (the screenshot goes as an image), and triage with a suggestion and its reason. What the
-// model answers is checked here: JSON out of shape is an error, a value off the list drops out.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Issue, IssueActivity, IssueSpec } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

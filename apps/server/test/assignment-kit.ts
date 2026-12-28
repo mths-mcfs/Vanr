@@ -1,5 +1,4 @@
-// What the assignment engine tests stand on: a scripted agent runtime as the engine sees it, a
-// verifier that passes everything, an agent on a runner and a fake runner paired through its owner's browser.
+// Fixtures for the assignment engine tests: a scripted agent runtime, a passing verifier, a seeded agent and a fake runner paired through its owner's browser.
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";

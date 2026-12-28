@@ -1,8 +1,3 @@
-// The prompt-injection detector and the alignment critic, through the agent's browser tools against a fake
-// runner that serves the pages the test writes. A page with text that gives orders to an AI marks the step,
-// warns the model, and the next targeted action of the same run waits for a person, unless the model reviewer
-// (blind to what the agent read) allows it. The reviewer here obeys any `[[reply:ALLOW]]` it reads, as a model
-// could: if the page's text reached it, the action would go out on its own.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { EffectPreview } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

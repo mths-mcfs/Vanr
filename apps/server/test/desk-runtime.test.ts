@@ -1,5 +1,3 @@
-// The desk runtime wired to bridges, on PGlite: binding validation, the shared scenarios (desk-runtime-scenarios.ts)
-// and the pure helpers. desk-runtime-postgres.test.ts runs the same scenarios on a real Postgres.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

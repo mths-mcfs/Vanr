@@ -1,5 +1,3 @@
-// Email end to end: an IMAP/SMTP account on a real fake server (local TCP) and the account and mailbox routes. The
-// agent's own mailbox tools left with the Principal Agent's mail (S8, #287): a sector's process sends mail now.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

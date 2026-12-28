@@ -1,7 +1,4 @@
-// Raw HTTP calls and the rows the route tests stand on. `seedAgent` is a minimal fixture: it makes the workspace's
-// one agent (its Principal Agent, `swapPrincipal`) with its columns and its channel memberships only, not what the agents route also creates (`createdBy`, the first
-// instructions version, the `*` grant), so a test that needs those sets them itself. Everything else goes through
-// the real routes.
+// Raw HTTP calls and route-test fixtures. seedAgent creates the workspace's Principal Agent with only its columns and channel memberships; tests that need createdBy, instructions or grants set them themselves.
 import type { Agent } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

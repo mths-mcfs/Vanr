@@ -1,7 +1,3 @@
-// The Principal Agent never acts through a connector, a mailbox, an account of its own, a runner, the cloud or an
-// external database. Whatever is stored for it, it gets none of them: not on the tool list (`toolsFor`), not on a
-// queued connector continuation (`toolAccess`) and not on the readers outside the tools (`mailboxesOf`, `grantsOf`,
-// `agentConnections`). What is stored stays, unused.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

@@ -1,7 +1,3 @@
-// The harness's built-in tools on a real database: the registry an agent gets from its grants, each tool's
-// writes and refusals, and the once-only rule of outside effects in a routine execution. The runtime (the
-// model loop that builds the context) comes with a later module, so the context here is built by hand: the
-// real deps and rows, with recorders for what the runtime would do (approvals, cards, receipts).
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { AgentAction } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

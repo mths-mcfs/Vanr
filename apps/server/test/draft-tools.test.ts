@@ -1,7 +1,3 @@
-// In a draft-first run the answer is the requester's private draft, so a runner tool that writes a request and
-// posts its card in the channel is refused before it writes anything: a secret request, a person's turn in the
-// browser, and the network requests a blocked command would open. A memory change is refused too: the channel
-// hears of it.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";

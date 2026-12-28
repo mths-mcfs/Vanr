@@ -1,7 +1,3 @@
-// Attacks on the read-only boundary of the agents' database queries. The connection of @vanr/engine/sqlconn opens
-// a read-only transaction with a timeout, but a first statement such as `set transaction read write`, `commit` or
-// `set local statement_timeout = 0` would undo either of them: the guard has to stop every one of these before
-// anything reaches the database, and has to split statements exactly where Postgres does.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { memoryPostgres } from "@vanr/engine/sqlconn";
 import { checkPlan, guardStatement } from "../src/integrations/sql-guard";

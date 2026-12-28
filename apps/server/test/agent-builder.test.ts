@@ -1,6 +1,3 @@
-// "Describe it and I build it" (agent-builder.ts). Drafting calls the agent runtime (the workspace's provider for a
-// new agent, a completion paid by the agent for an existing one); the draft's validation (`toDraft`, where everything
-// the model returns goes through) is proven on its own, with replies a model could send.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

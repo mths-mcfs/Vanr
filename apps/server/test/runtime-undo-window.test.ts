@@ -1,8 +1,3 @@
-// The receipts a live run writes inside a transaction of its own (the engine's fake model calling the tool):
-// an approved post with the undo window on (the send queue's transaction), a reminder, an issue comment and base rows
-// (each with its receipt). The runtime's `recordAction` must write in the transaction it is given: on the
-// single connection of PGlite a write beside it waits on it forever. The rest of the tests run with the
-// window off (harness.ts), so this file is the one that takes the runtime through `queueSend`.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { replaceGrants } from "../src/integrations/access";
 import type { RunningServer } from "../src/server";

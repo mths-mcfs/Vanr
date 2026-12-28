@@ -1,6 +1,3 @@
-// The functions a data-source query may call: only known built-ins that compute on what they receive. A function
-// of the customer's own reads any table without the plan showing it; xpath and xmltable parse what they are given.
-// The cases are generated: each rejected call in each place a query can hold one, plus the allowed families.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { memoryPostgres } from "@vanr/engine/sqlconn";
 import { checkPlan, type GuardFailure, guardStatement } from "../src/integrations/sql-guard";

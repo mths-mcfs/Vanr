@@ -1,6 +1,3 @@
-// The databases integration on a real Postgres as the customer's database, through the server's own connector
-// (postgres.js, one connection per use): connect over the route, a read query through the tool, the guard and the
-// read-only transaction against a write, and the statement timeout. Only in the CI `postgres` job.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import postgres from "postgres";
 import { channelInWorkspace } from "../src/channels";

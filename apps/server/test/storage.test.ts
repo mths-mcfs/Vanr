@@ -1,7 +1,3 @@
-// The workspace's storage through its routes, on a real fake S3 (local HTTP): testing the bucket, saving, new Drive
-// files in the bucket, reading the old ones from the server, the migration and going back. Only `configure` may see
-// or change it. The restart of a migration left running waits for the runtime's start (the ledger lists it);
-// storage-routing.test.ts covers the module's resume.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { migrationDone } from "../src/integrations/storage";
 import type { RunningServer } from "../src/server";

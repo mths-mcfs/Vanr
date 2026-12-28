@@ -1,6 +1,3 @@
-// The agent's base tools (runtime/base-tools.ts) on a real database: the schema, a query by names, an upsert with
-// the version read, a conflict, undo and redo through the route, relations by title and id, and the tools only
-// with the bases' scope. Each write reads back through the bases routes.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { BasePropDef } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

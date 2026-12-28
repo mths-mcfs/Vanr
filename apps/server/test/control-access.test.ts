@@ -1,6 +1,3 @@
-// What the control center's routes let through: an edit-and-approve the gate would deny is refused, and the counts
-// and numbers about approvals leave out conversations the viewer can't read. The edit runs through a live run (the
-// engine's fake model calling the mail tools against the local IMAP/SMTP fake); the counts read rows seeded here.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

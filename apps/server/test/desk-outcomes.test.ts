@@ -1,7 +1,3 @@
-// The desk runtime's outcomes as the workspace acts on them (desk.ts), through the real bus and routes on PGlite: a
-// handoff or a knowledge gap queues a decision, a process request starts the intake process, and a conversation's read
-// says where it stands (its sector, why auto-reply stopped, its open handoff and its latest run) to whoever may see
-// each part.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ProcessLaunchInput, ProcessLaunchPort } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

@@ -1,6 +1,3 @@
-// What the server rejects at its edges: a revoked credential, the values of a failed query in the log, a JSON
-// body too large or of another type, a reservation that would lower the spending, a server URL that would
-// break the install script, and password guessing past the auth rate limits.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type Db, openDb } from "@vanr/engine/db";
 import { createSealer } from "@vanr/engine/seal";

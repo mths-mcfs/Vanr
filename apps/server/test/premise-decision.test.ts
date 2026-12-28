@@ -1,6 +1,3 @@
-// Wiring between `knowledge.premise_challenged` domain events and the Decisions queue: a Base row update
-// breaking a watcher opens one `premise_challenged` decision item per event, respects page ACLs, and stays
-// idempotent if the event bus redelivers after resolution.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";

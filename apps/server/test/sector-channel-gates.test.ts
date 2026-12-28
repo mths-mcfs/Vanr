@@ -1,7 +1,3 @@
-// An agent's work in a sector's channel, through the real tool gate and the real runtime: Business CI reads the
-// call's own numbers and the Base figures its policies name (S4), a knowledge gap shows only to the readers of its
-// channel and never quotes a restricted policy (A2), a sector paused while a person decided runs nothing (A4), and
-// the sector's pause, cap and spend cover its channels and the reviewer's calls (A5).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -235,7 +231,7 @@ for (const target of TARGETS) {
         expect(over.content).toContain("The discount is above the cap");
         expect(given).toEqual([40]);
 
-        // An unrelated tool's policy reusing `discount_cap` with a different query must not discard this one (S6).
+        // An unrelated tool's policy reusing `discount_cap` with a different query must not discard this one.
         const otherDbId = newId("db");
         const otherTableId = newId("dbt");
         await db.insert(dbDatabases).values({ id: otherDbId, workspaceId, title: "MailCaps", createdBy: by });
@@ -273,7 +269,7 @@ for (const target of TARGETS) {
           false,
         );
         // Even an applicable sector policy reusing the same query name with a looser Base cannot weaken a
-        // global policy's deterministic block into a gap or approval (A11).
+        // global policy's deterministic block into a gap or approval.
         await policy(w.sectorId, {
           policySpec: {
             version: 1,

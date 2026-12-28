@@ -1,7 +1,3 @@
-// Cross-sector debates on the real server (PGlite): sectors seated at the table speak through `completeForSector`
-// (runs with no agent, on the sector), each from its own official policies open to the workspace, and the
-// Principal Agent writes the synthesis. Who may seat a sector (404 before any 400, #286), what a paused sector does,
-// and debate routines that seat sectors.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

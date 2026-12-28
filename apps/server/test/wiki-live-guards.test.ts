@@ -1,8 +1,3 @@
-// The live wiki's guards: a connection doesn't outlive the right that opened it (removed, signed out, session
-// expired, demoted, page locked), every draft save checks again who is in it, nothing over MAX_BODY is stored
-// or relayed, and the socket survives what a client shouldn't send (a malformed message, an unknown type, an
-// invalid Yjs update, an update before its authentication or for another document). Then the stop: the
-// draft is saved, an automatic publish in progress ends, nothing is written once the database closes.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";

@@ -1,7 +1,3 @@
-// A line break in a header, an envelope address or an IMAP string starts a header or a command of its own (a
-// hidden Bcc, a second RCPT TO, `A99 DELETE INBOX`): the value is rejected, never cleaned. An attachment's name
-// comes from outside and keeps only its last path part. A message that gives orders to the agent that reads it is
-// handed over with a warning first.
 import { describe, expect, test } from "bun:test";
 import { createServer } from "node:net";
 import { HttpError } from "../src/http";

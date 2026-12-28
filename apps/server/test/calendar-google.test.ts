@@ -1,6 +1,3 @@
-// Google Calendar both ways against a Google simulated through `fetchExternal`: OAuth (code, refresh,
-// `invalid_grant`), events.list with `syncToken` and pages, the 410, writes (insert, patch, delete) and the push
-// channel (`watch`, `channels/stop`). The server's clock moves to expire a token and a channel without waiting.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { CalendarEvent, CalendarRange, GoogleCalendarStatus } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -1515,7 +1512,7 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     }
     await settle();
     expect(await titles(beto, w)).toEqual(["Dinner", "Lunch"]);
-    // Renamed on Google: the one here rules, and Vanr doesn't write over the person's own event either (A39).
+    // Renamed on Google: the one here rules, and Vanr doesn't write over the person's own event either.
     google.edit(gid, { summary: "Lunch moved" });
     ok(await sync(ana, w));
     expect(await titles(beto, w)).toEqual(["Dinner", "Lunch"]);

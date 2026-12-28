@@ -63,8 +63,7 @@ async function team() {
   const { workspaceId, general } = await seedWorkspace(server, ana, "Table P1");
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
   const caio = await memberOf(server, workspaceId, "Caio", email("caio"));
-  // The workspace's one agent: each call makes a new one its Principal Agent. A table of several agents was a
-  // multi-bot debate (sectors debate now, #287).
+  // The workspace's one agent: each call makes a new one its Principal Agent.
   const agent = (handle: string) => seedAgent(server, workspaceId, ana, handle, [general]);
   return { workspaceId, general, ana, beto, caio, agent, base: `${ws(workspaceId)}/debates` };
 }
@@ -224,7 +223,7 @@ describe("the person takes part", () => {
         [ana.user.id, beto.user.id].sort(),
       );
       expect((await vote(beto, "   ")).status).toBe(400);
-      // A reader who isn't seated only reads: no vote, and no seat taken by themselves (#173, card A4).
+      // A reader who isn't seated only reads: no vote, and no seat taken by themselves.
       expect((await vote(caio, "Yes")).status).toBe(403);
       expect((await call(caio, "POST", `${base}/${t.id}/role`, { role: "devil" })).status).toBe(403);
       d = (await call(ana, "GET", `${base}/${t.id}`)).body;

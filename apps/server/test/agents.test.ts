@@ -1,9 +1,3 @@
-// The agent routes (routes/agents.ts): the registry (create, the @ shared with people, edit, who may change what,
-// archive), the agent's channels, its harness and the models, the sealed credentials, importing instructions from
-// GitHub, the advisor pair, the appearance checked against the contract's lists, and the access boundary: a member
-// of another workspace finds no agent by id, and a run of a channel the person doesn't read stays hidden.
-// The run scenarios of the origin's file (a mention runs the agent, stop, budget...) wait for the runtime (P16) and
-// the chat routes; see the ledger.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   type Agent,
@@ -846,7 +840,6 @@ describe("agent registry", () => {
       await lookup({ ...liaRow, credentialId: c2.id });
       expect(opens).toBe(8);
 
-      // Purged credential evicts cached entry.
       await server.deps.db.delete(schema.credentials).where(eq(schema.credentials.id, c2.id));
       expect(await lookup({ ...liaRow, credentialId: c2.id })).toEqual({ error: "no_credential" });
     },
@@ -1061,7 +1054,6 @@ describe("advisor", () => {
       const opus = await ok<Agent>(update({ model: "claude-opus-5-5" }));
       expect(opus.advisor).toBeNull();
       // In Vanr's catalog only Haiku takes an advisor (Opus): Sonnet with Opus is rejected too, and Haiku with
-      // Opus holds again.
       expect(
         (await update({ model: "claude-sonnet-5-5", advisor: { model: "claude-opus-5-5", maxUses: 1 } }))
           .status,
@@ -1094,7 +1086,6 @@ describe("appearance", () => {
         const res = await patch(bad);
         expect([res.status, res.body.error.code]).toEqual([400, "invalid_request"]);
       }
-      // None of the rejected ones was saved.
       expect((await ok<Agent>(call(ana, "GET", agentPath(workspaceId, lia.id)))).appearance).toEqual(base);
       const full: AgentAppearance = { ...base, body: "cloud", mouth: "grin", extra: "scarf" };
       expect((await ok<Agent>(patch(full))).appearance).toEqual(full);
@@ -1196,7 +1187,6 @@ describe("access", () => {
         // The route is there (the app's fallback answers route_not_found): the 404 is the access rule's.
         expect([method, path, res.status, res.body.error.code]).toEqual([method, path, 404, "not_found"]);
       }
-      // Nothing changed.
       const after = await ok<Agent>(call(ana, "GET", here));
       expect([after.name, after.archivedAt]).toEqual(["Lia", null]);
     },

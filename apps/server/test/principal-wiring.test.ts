@@ -1,8 +1,3 @@
-// The Principal Agent's control plane, wired on the real server: a run of it offers every coordinator tool once, each
-// with an object schema every model API takes, keeps its core four loaded while the rest defer, and reads the
-// control-plane section of its prompt (another agent reads neither). Driven through `/agents/principal/threads`, the
-// owner creates a sector (the card asks every time and offers nothing to remember), drafts and dry-runs a process (the
-// draft's card lands in the thread) and reads the sectors' status and activity.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { fakeProvider } from "@vanr/engine/models/fake";

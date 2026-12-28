@@ -1,4 +1,4 @@
-// Routine webhook rate limiting (#60): per hook id and per verified client IP on 401 failures.
+// Routine webhook rate limiting: per hook id and per verified client IP on 401 failures.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   WEBHOOK_AUTH_FAIL_LIMIT,
@@ -99,7 +99,6 @@ describe("routine webhook rate limits (#60)", () => {
       expect(body.error.code).toBe("rate_limited");
       expect(body.error.params.retryAfterSeconds).toBeGreaterThanOrEqual(1);
       expect(Number(blocked.headers.get("retry-after"))).toBe(body.error.params.retryAfterSeconds);
-      // Another hook id still works.
       expect((await sendSigned(server, hookB.path, hookB.secret, "ok-b", "198.51.100.10")).status).toBe(202);
       // After the window passes, hookA accepts again.
       skewMs += WEBHOOK_HOOK_LIMIT.windowMs + 1000;

@@ -1,7 +1,3 @@
-// A sector's own model call (`RuntimePort.completeForSector`): no agent on the run or the ledger lines, the model from
-// the step, then the sector's execution profile, then the default, and the reservation on the workspace's month and the
-// sector's cap. A credential the profile names runs only while the sector holds a live grant on it: missing or revoked,
-// the call fails before anything goes out and leaves no run and no spend.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

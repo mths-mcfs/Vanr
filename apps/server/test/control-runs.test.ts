@@ -1,8 +1,3 @@
-// Ported from the origin's control tests: approvals and questions asked by a live run of the agent (the engine's
-// fake model calling the tool), over raw HTTP and the real-time socket. The request and its card, who decides, the
-// hash of the effect the person saw, the effect carried out with its trail and receipt; a rejection becomes the
-// tool's error and the agent goes on; no decision in 24 h expires; stopping the run cancels; the boot closes what a
-// dead run left waiting; a question answered from its card wakes the run.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";

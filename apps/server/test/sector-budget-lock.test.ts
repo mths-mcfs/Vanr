@@ -1,16 +1,4 @@
-// A sector's monthly cap under concurrent reservations on a real Postgres. What keeps two reservations from
-// spending the same room is the sector counter's row lock (`budget_counters`, `FOR UPDATE`): the second
-// reservation waits for the first to commit before it adds up the spend and the open reservations.
-//
-// The "forced" test doesn't count on the scheduler: the database double (lock-double.ts) holds the first
-// transaction right after it read the open reservations, with the counter locked, until the second is seen
-// waiting on that lock or past the same read. With VANR_TEST_DROP_LOCKS=1 the double leaves `FOR UPDATE` out,
-// both read an empty sector and both pass: the test then fails with LOCK_OUTCOME_MISMATCH(sector-budget), which
-// proves it catches a missing lock. The second forced test does the same for deleting a sector while its first
-// reservation is in flight: the reservation share-locks the sector's row, the delete waits for it and then sees it
-// open (LOCK_OUTCOME_MISMATCH(sector-delete) without the locks). The third holds a December reservation and starts
-// a January one, whose counter row is another: only the sector's row lock orders them (LOCK_OUTCOME_MISMATCH(sector-month)). These run only where VANR_TEST_POSTGRES_URL points
-// to a throwaway Postgres.
+// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds the locked sector counter/reservation while the second waits; VANR_TEST_DROP_LOCKS=1 removes the locks and CI expects each forced test to fail (LOCK_OUTCOME_MISMATCH).
 import { describe, expect, test } from "bun:test";
 import { type Db, openDb, schema } from "@vanr/engine/db";
 import type { BudgetScope, ModelCall } from "@vanr/engine/usage";

@@ -128,8 +128,6 @@ export function connect(
   };
 }
 
-// ---- A bare socket speaking the wire format, to send what the provider never would.
-
 const enc = new TextEncoder();
 export function varUintBytes(n: number): number[] {
   const out: number[] = [];

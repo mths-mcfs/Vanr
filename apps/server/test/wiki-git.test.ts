@@ -1,12 +1,3 @@
-// Manual, ACL-bound, SSRF-guarded Wiki Git Sync tests (D5-3):
-// - Real local HTTP Git Smart Protocol round-trip (push markdown+frontmatter -> external commit -> pull ->
-//   3-way clean merge -> 3-way conflict preservation)
-// - ACL enforcement (private & channel-restricted pages excluded from push & protected from pull overwrite)
-// - Admin-only authorization (`configure`)
-// - SSRF rejection (private, loopback, link-local/metadata, CGNAT, ULA, DNS rebinding, redirects, plaintext, user:pass@)
-// - Path traversal, dotfile, backslash, and symlink rejection
-// - Encrypted token storage + redaction in responses, errors, and connector listings
-// - Size/file caps & concurrent sync lock
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -365,7 +356,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
         expect(savedCfg.tokenPreview).toBe("…lder");
         expect(JSON.stringify(savedCfg)).not.toContain(token);
 
-        // Verify token is stored encrypted in DB and hidden from GET /connectors.
         const [connRow] = await server.deps.db
           .select()
           .from(schema.connections)
@@ -444,7 +434,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
           kind: "path_unsupported",
         });
 
-        // Verify pulled pages & frontmatter properties.
         const updatedGuide = await ana.api.wiki.getWikiPage(workspaceId, guide.slug);
         expect(updatedGuide.body).toContain("Run deploy with canary check.");
         expect(updatedGuide.props.prop_owner).toBe("Ana");
@@ -456,7 +445,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
         expect(onboarding).toBeDefined();
         expect(onboarding?.folder).toBe("Guides");
         expect(onboarding?.tags).toContain("team");
-        // Symlink and dotfile were NEVER imported!
         expect(allPagesNow.some((p) => p.title.includes("evil-link") || p.title.includes("hidden"))).toBe(
           false,
         );
@@ -693,7 +681,6 @@ describe("Wiki Git Sync security guards (production defaults)", () => {
           { netPolicy: LOOPBACK_TEST_POLICY },
         );
 
-        // Oversized blob rejected with 413.
         await remote.commitFile("Big.md", "A".repeat(2048));
         await expect(
           syncWikiGit(
@@ -905,7 +892,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
         expect(missingBranchRes.summary.deleted).toBe(0);
         expect(missingBranchRes.summary.conflicts).toHaveLength(1);
         expect(missingBranchRes.summary.conflicts[0]?.kind).toBe("branch_missing");
-        // Synced page MUST still be intact!
         expect((await ana.api.wiki.getWikiPage(workspaceId, page.slug)).body).toBe("Alpha body.\n");
       } finally {
         await remote.close();
@@ -1246,7 +1232,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
         const { workspaceId, ana } = await team();
         const adminMember = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
 
-        // Reject query strings in remote URL.
         await expect(
           saveWikiGitConfig(
             server.deps,
@@ -1256,7 +1241,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
           ),
         ).rejects.toMatchObject({ status: 400, code: "invalid_url" });
 
-        // Save remote with PAT.
         await saveWikiGitConfig(
           server.deps,
           adminMember,
@@ -1295,7 +1279,7 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
         );
         expect(initPush.summary.pushed).toBe(1);
 
-        // Finding 9b: Remote commits an invalid typed property value AND echoes the token in body ->
+        // Remote commits an invalid typed property value AND echoes the token in body ->
         // MUST report frontmatter_error conflict, retain local prop_checked=true, AND redact secretToken!
         await remote.commitFile(
           "PropsCheck.md",
@@ -1690,7 +1674,7 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
         const { workspaceId, ana } = await team();
         const adminMember = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
 
-        // P2 #8a: Slow DNS resolver on a hostname exceeding timeoutMs aborts with 504 BEFORE acquiring sync lock!
+        // Slow DNS resolver on a hostname exceeding timeoutMs aborts with 504 BEFORE acquiring sync lock!
         await saveWikiGitConfig(
           server.deps,
           adminMember,
@@ -1726,7 +1710,7 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
           { netPolicy: LOOPBACK_TEST_POLICY },
         );
 
-        // P2 #8b: In-tx write lease fence rolls back Wiki page creation when lease is lost inside writeTx!
+        // In-tx write lease fence rolls back Wiki page creation when lease is lost inside writeTx!
         await remote.commitFile("ShouldRollback.md", "Never committed if lease is lost in-tx.\n");
         await expect(
           syncWikiGit(
@@ -1752,7 +1736,7 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
         const allPages = await ana.api.wiki.listWikiPages(workspaceId);
         expect(allPages.some((p) => p.title === "ShouldRollback")).toBe(false);
 
-        // P2 #9: Preview redaction keeps >300-char multi-line previews while scrubbing secrets, AND redacts conflict slug!
+        // Preview redaction keeps >300-char multi-line previews while scrubbing secrets, AND redacts conflict slug!
         const secret = "super-secret-pat-xyz-98765";
         const longText = `${"line of markdown content\n".repeat(25)}leaked=${secret}\n${"trailing line\n".repeat(15)}`;
         const scrubbedPreview = redactGitPreview(longText, [secret], 4096);
@@ -1992,7 +1976,7 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
     const trailingAfterFlush = Buffer.concat([nakPkt, dataPkt, flushPkt, progPkt]);
     expect(() => extractPackBytes(trailingAfterFlush, 100_000, { strict: true })).toThrow(/trailing packets/);
 
-    // Round 4 P2 #2: trailing control packets (0001 delim, 0000 flush, 0002 response-end) AFTER
+    // Trailing control packets (0001 delim, 0000 flush, 0002 response-end) AFTER
     // terminal flush (`0000`) or response-end (`0002`) MUST fail closed with 502!
     const delimPkt = Buffer.from("0001", "ascii");
     const responseEndPkt = Buffer.from("0002", "ascii");

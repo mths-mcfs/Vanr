@@ -1,5 +1,3 @@
-// All 15 `mutate_workspace` target/operation pairs through the real motor on PGlite: happy paths, access
-// refusals (cross-workspace, role/creator/scope, archived actor) and invalid Zod input.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

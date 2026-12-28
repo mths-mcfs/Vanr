@@ -1,6 +1,4 @@
-// Desk runtime scenarios, registered by desk-runtime.test.ts (PGlite) and desk-runtime-postgres.test.ts (a real
-// Postgres): debounce across webhook bursts, the generation fence, the save's database fence, idempotent flushes,
-// the unbound and paused-sector rules, the scoped Base and calendar projections, the domain events and the budget.
+// Desk runtime scenarios registered by desk-runtime.test.ts (PGlite) and desk-runtime-postgres.test.ts (a real Postgres).
 import { describe, expect, test } from "bun:test";
 import type { SectorBudgetPort } from "@vanr/contract";
 import { batchIdempotencyKey, DeskToolset } from "@vanr/desk-runtime";
@@ -930,7 +928,7 @@ export function registerDeskScenarios(
           .where(eq(schema.outsideCalendars.id, cal));
         expect(await check()).toHaveLength(5);
 
-        // Busy time in the owner's other (ungranted) outside calendar still blocks availability (A5).
+        // Busy time in the owner's other (ungranted) outside calendar still blocks availability.
         const personal = newId("ocal");
         await server.deps.db.insert(schema.outsideCalendars).values({
           id: personal,

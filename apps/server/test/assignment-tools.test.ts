@@ -1,11 +1,3 @@
-// The agent's assignment tools and its commands on a runner, against a fake runner paired through its owner's
-// browser (it answers the server's requests as the test says). The agent's runtime comes with a later module, so
-// each call goes through `runTool` with the tools the runtime would pick for the run (`assignmentToolsFor`,
-// `environmentToolsFor`), in the assignment's thread and as the person who asked.
-//
-// What a command may reach is the point here: only the runner lent to the agent and paired to this workspace,
-// through the approval gates (the workspace's rule and the assignment's command policy), with its output capped,
-// and a runner that goes away in the middle leaves an error, never an assignment stuck on it.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";

@@ -1,5 +1,3 @@
-// The harness's held index write always opens: a test that fails inside the hold must not leave the request
-// parked, where it holds the page's queue and makes the file's server.stop() wait out its hook timeout.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { RunningServer } from "../src/server";
 import { holdNextIndexWrite, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";

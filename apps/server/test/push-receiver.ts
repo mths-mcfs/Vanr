@@ -1,6 +1,3 @@
-// The browser's side of Web Push, written from scratch from the RFCs, to check what the server sends without
-// a network: the "browser" keys, decrypting the aes128gcm body (RFC 8291) and checking the VAPID JWT
-// (RFC 8292). It is a second implementation, independent from `web-push`: if the two disagree, the test fails.
 import { createDecipheriv, createECDH, createHmac, createPublicKey, verify } from "node:crypto";
 
 export interface Browser {

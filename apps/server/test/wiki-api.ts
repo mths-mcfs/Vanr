@@ -1,6 +1,4 @@
-// The wiki routes as the wiki tests call them: one function per route, named by the route's operation (the
-// vocabulary's client methods), over the real HTTP of a signed-in `Browser`. The typed client package comes
-// with a later slice; until then this is the wiki's share of it, with the response types of @vanr/contract.
+// One function per wiki route over the real HTTP of a signed-in Browser, with the response types of @vanr/contract.
 import type {
   File,
   WikiAccessInput,

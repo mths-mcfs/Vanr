@@ -1,6 +1,3 @@
-// Where the conversation's notices come from (notify-sources): a mention, a DM, a reply in a followed thread
-// and a reaction, with the reading fence of a private channel. The messages are written straight to the
-// database, as chat would (the chat routes come with slice S6).
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

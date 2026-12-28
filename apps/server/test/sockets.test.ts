@@ -1,6 +1,3 @@
-// The server's three WebSockets on one listener: the browser's real time, a paired runner and the live wiki.
-// A sign-out closes the browser's and the wiki's sockets of that session at once (one session hook for both),
-// and the stop closes all three and frees the port.
 import { describe, expect, test } from "bun:test";
 import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";
 import type { RunningServer } from "../src/server";

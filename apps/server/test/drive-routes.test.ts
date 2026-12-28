@@ -1,8 +1,3 @@
-// The Drive over HTTP: who may read and write each file (workspace scope, private channel, DM, another
-// workspace's id in the path), the chunked resumable upload, Range downloads, the real type from the bytes,
-// the extraction queue (text per page, thumbnail), the trash and the search over the content. Every attack
-// is reproduced: HTML disguised as PNG, another person's upload session, a part out of place, a hash that
-// doesn't match, a raw body outside the part route (CSRF).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -399,7 +394,6 @@ describe("chunked upload", () => {
     expect(big.status).toBe(413);
     expect((await failure(big)).code).toBe("upload.part_too_large");
     expect((await body(await ana.browser.fetch(base))).offset).toBe(0);
-    // Completing before everything arrived.
     expect((await failure(await ana.browser.json(`${base}/complete`, "POST"))).code).toBe(
       "upload.incomplete",
     );
@@ -429,7 +423,6 @@ describe("chunked upload", () => {
       channelId: board,
     });
     expect(closed.status).toBeGreaterThanOrEqual(403);
-    // Cancelling deletes the session.
     expect((await ana.browser.json(base, "DELETE")).status).toBe(204);
     expect((await ana.browser.fetch(base)).status).toBe(404);
   });
@@ -645,7 +638,6 @@ describe("documents, versions and the trash", () => {
       [2, "edit"],
       [1, null],
     ]);
-    // A document has no file to download.
     expect(
       await failure(await ana.browser.fetch(`${W(workspaceId)}/files/${doc.id}/download`)),
     ).toMatchObject({
@@ -874,7 +866,6 @@ describe("extraction, preview and search in the content", () => {
     ).toMatchObject({
       extract: "failed",
     });
-    // No preview without a converter: 404.
     expect((await ana.browser.fetch(blobUrl(workspaceId, img.id, "?variant=preview"))).status).toBe(404);
   });
 
@@ -904,7 +895,6 @@ describe("extraction, preview and search in the content", () => {
     expect(v).toMatchObject({ extractStatus: "failed", extractError: "gave up after repeated failures" });
   });
 
-  // Limits of the origin that had no test of their own.
   test("a file over the extraction limit (100 MB) is not read: it fails with the reason", async () => {
     const { workspaceId, ana } = await team();
     const file = await uploaded(ana, workspaceId, makePdf(["small"]), "small.pdf");
@@ -1059,7 +1049,6 @@ describe("audio", () => {
         return origOpen(...args);
       };
       try {
-        // Claim skips trashed files completely.
         expect(await extractPending(server.deps)).toBe(0);
         expect(opened).toBe(0);
       } finally {

@@ -1,8 +1,3 @@
-// The writes to an agent's own state (its row, its memory and instructions, its environment, its grants, its standing
-// rules, its accounts) in the server and the packages, found by what they write, not by the route they sit under:
-// Drizzle's update/insert/delete on those tables (on one line or several) and raw SQL on them. Each one says how an
-// archived agent is kept from it, so a new one (a helper, a route in any family) fails until it is placed here. It
-// doesn't see a table renamed into another variable or passed to a helper as a parameter; none exists today.
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";

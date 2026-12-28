@@ -1,7 +1,3 @@
-// Wiki P1 (T6): per-page access with the SQL against JS fuzz, anchored comments, proposals reviewed change by
-// change, index.md and the change log, the wiki check and the local graph. The agent tools (an agent reading,
-// replying to a comment or proposing through a run) and "act on this comment" come with the agent tools and
-// the chat; until then the proposal is created through the domain function those tools call.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -48,7 +44,7 @@ const email = (who: string) => `${who}${++n}@wiki-p1.test`;
 const withApi = (p: Person) => ({ ...p, api: { wiki: wikiApi(p.browser) } });
 const db = () => server.deps.db;
 
-/** The workspace's Principal Agent, taking over from the one before (the agents routes come later). */
+/** The workspace's Principal Agent, taking over from the one before. */
 async function seedAgent(workspaceId: string, owner: Person, name: string, channelIds: string[] = []) {
   const id = newId("agt");
   await swapPrincipal(db(), {
@@ -132,7 +128,7 @@ describe("per-page access", () => {
       expect((await beto.api.wiki.listWikiPages(workspaceId)).map((p) => p.slug)).toEqual([open.slug]);
       expect(await beto.api.wiki.getWikiSearch(workspaceId, "zebrafish")).toEqual([]);
       expect((await ana.api.wiki.getWikiSearch(workspaceId, "zebrafish")).map((p) => p.slug)).toEqual([slug]);
-      // The search index (seam 5): the chunks carry the page's audience.
+      // The search index: the chunks carry the page's audience.
       const hits = (who: Person) =>
         server.deps.search.search({ workspaceId, userId: who.user.id }, "zebrafish");
       expect(await hits(beto)).toEqual([]);
@@ -493,7 +489,6 @@ describe("per-page access", () => {
     expect((await apiError(beto.api.wiki.getWikiChecks(workspaceId))).status).toBe(404);
     // Someone of another workspace, with the page's address in their own workspace's path.
     expect((await apiError(other.ana.api.wiki.getWikiPage(other.workspaceId, set.slug))).status).toBe(404);
-    // Signed out: 401 on every new route.
     const anon = wikiApi(new Browser(server.url));
     for (const call of [
       () => anon.setWikiPageAccess(workspaceId, set.slug, null),
@@ -956,7 +951,6 @@ describe("anchored comments", () => {
     expect((await apiError(beto.api.wiki.deleteWikiAnnotation(workspaceId, reply.id))).status).toBe(403);
     await ana.api.wiki.deleteWikiAnnotation(workspaceId, root.id);
     expect((await ana.api.wiki.listWikiPageAnnotations(workspaceId, page.slug)).comments).toEqual([]);
-    // A quote over the limit is a 400.
     const long = await apiError(
       ana.api.wiki.createWikiPageComment(workspaceId, page.slug, {
         body: "x",
@@ -1374,7 +1368,6 @@ describe("proposals", () => {
     expect(first.proposal.status).toBe("pending");
     const history = await ana.api.wiki.getWikiPage(workspaceId, page.slug);
     expect(history.history[0]?.author).toMatchObject({ type: "agent", id: lia, actingFor: ana.user.id });
-    // Deciding again what was decided: 409.
     expect(
       (await apiError(ana.api.wiki.decideWikiAnnotation(workspaceId, id, [{ hunkId: "h1", accept: true }])))
         .status,

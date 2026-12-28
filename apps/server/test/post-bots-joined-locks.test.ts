@@ -1,20 +1,4 @@
-// The post-bots modules joined on a real Postgres: decisions, the wiki and memory writers, the domain event bus,
-// the process motor, sectors (members, the kill switch) and the sector budget ledger, each locking its own rows, all
-// on the server's pool at once. Each module's own lock tests (decisions-lock, process-runs-lock, sector-budget-lock,
-// domain-events-lock, routines-process) cover one lock at a time; these cover what only holds when they run together:
-//
-// - A waiting run's decision resolved by two people at once writes one wiki page, one precedent and one wake intent,
-//   and the bus wakes the run once, on the local motor and on the DBOS-backed one.
-// - Role changes, sector member changes, decisions writing pages and precedents, and reservations at the sector's
-//   monthly cap, all at once: no deadlock, the cap is never overspent and the counter matches the ledger.
-// - A sector's pause racing launches that domain events trigger: a run committed before the pause, or none at all.
-//
-// The "forced" tests don't count on the scheduler: the database double of lock-double.ts holds the first transaction
-// at the point where the lock matters, until the second one is seen waiting on that lock or past its read. With
-// VANR_TEST_DROP_LOCKS=1 the double leaves the locks out, and the CI postgres job expects each to fail on its outcome:
-// the decision item's lock under the real wiki and memory writers (LOCK_OUTCOME_MISMATCH(joined-decision-wake)), the
-// sector's row against a reservation (joined-pause-reserve) and against an event's launch (joined-pause-launch).
-// These run only where VANR_TEST_POSTGRES_URL points to a throwaway Postgres.
+// Cross-module forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds a transaction at the lock point while the second waits; VANR_TEST_DROP_LOCKS=1 removes the locks and CI expects each forced test to fail (LOCK_OUTCOME_MISMATCH).
 import { describe, expect, test } from "bun:test";
 import type { ProcessLaunchInput, SectorBudgetPort } from "@vanr/contract";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";

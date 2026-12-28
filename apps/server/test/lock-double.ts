@@ -1,7 +1,4 @@
-// A double of the database for the lock tests on Postgres (concurrency-postgres.test.ts): it instruments each
-// transaction (records its pg_backend_pid(), runs a hook before or after its first select or update, so a test
-// can hold one transaction at the point where the lock matters) and, with VANR_TEST_DROP_LOCKS=1, leaves the
-// locks out (no pg_advisory_xact_lock, no FOR UPDATE), so CI can see the tests fail without them.
+// Instruments each transaction (records pg_backend_pid() and runs hooks before/after its first select or update) so a test can hold it at the lock point. With VANR_TEST_DROP_LOCKS=1 the locks are left out so CI sees the forced tests fail.
 import { type Db, schema } from "@vanr/engine/db";
 import { sql } from "drizzle-orm";
 import type postgres from "postgres";

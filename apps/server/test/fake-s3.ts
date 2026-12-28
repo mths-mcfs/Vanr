@@ -1,5 +1,4 @@
-// Fake S3, but a real one: local HTTP in path style (/bucket/key), with PUT, GET, HEAD,
-// DELETE, multipart and paginated ListObjectsV2. Signature vectors live in s3.test.ts.
+// Fake S3 over local HTTP in path style (/bucket/key): PUT, GET, HEAD, DELETE, multipart and paginated ListObjectsV2. Signature vectors live in s3.test.ts.
 export interface FakeS3 {
   endpoint: string;
   bucket: string;

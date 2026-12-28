@@ -1,9 +1,4 @@
-// Changing the bucket while a Drive file is being saved into it. The bytes reach the bucket, the test holds
-// the save before its row is recorded and changes the destination, in both orders:
-//   change first: the change finds no row yet and is accepted; the save then sees another destination, undoes
-//     itself (the object leaves the old bucket, no row) and answers storage.destination_changed;
-//   save first: the row is recorded, the change counts it and is rejected.
-// Without the check at the row, the first order leaves a file whose download answers 404 (the visible defect).
+// Changing the bucket while a Drive file is being saved: the test holds the save before its row is recorded and checks both orders; without the row check the change-first order leaves a 404 download.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";

@@ -611,7 +611,6 @@ describe("the product's MCP server", () => {
     const a = await team();
     const b = await team();
 
-    // ---- Seed Bases ----
     const secretWikiRaw = await ok(
       call(a.ana, "POST", `${a.w}/wiki/pages`, { title: "Private Base Host", body: "Secret host" }),
       201,
@@ -634,7 +633,6 @@ describe("the product's MCP server", () => {
     );
     const baseB = await ok(call(b.ana, "POST", `${b.w}/bases`, { title: "Other WS Base" }), 201);
 
-    // ---- Seed Drive ----
     const docPublic = await ok(
       call(a.ana, "POST", `${a.w}/files`, {
         title: "Public Spec",
@@ -677,7 +675,6 @@ describe("the product's MCP server", () => {
     expect(txtUploadRes.status).toBe(200);
     const txtFile = (await txtUploadRes.json()) as { id: string };
 
-    // ---- Seed Memories ----
     const wsMem = await ok(
       call(a.ana, "POST", `${a.w}/memories`, {
         scope: "workspace",
@@ -757,7 +754,6 @@ describe("the product's MCP server", () => {
       201,
     );
 
-    // ---- Seed Calendar ----
     const now = server.deps.now();
     const in1h = new Date(now.getTime() + 3_600_000).toISOString();
     const in2h = new Date(now.getTime() + 7_200_000).toISOString();
@@ -813,7 +809,6 @@ describe("the product's MCP server", () => {
     ]);
     expect(allTools.every((x) => x.annotations.readOnlyHint)).toBe(true);
 
-    // ---- Verify Bases ----
     const anaBases = await text(anaFull.token, "list_bases", {});
     expect(anaBases).toContain("Roadmap");
     expect(anaBases).toContain("Private Base Host");
@@ -832,7 +827,6 @@ describe("the product's MCP server", () => {
       (await rpc(caioFull.token, "resources/read", { uri: `vanr://bases/${baseB.id}` })).body.error.code,
     ).toBe(-32002);
 
-    // ---- Verify Drive ----
     const anaFiles = await text(anaFull.token, "list_files", {});
     expect(anaFiles).toContain("Public Spec");
     expect(anaFiles).toContain("Board Financials");
@@ -871,7 +865,6 @@ describe("the product's MCP server", () => {
       (await rpc(caioFull.token, "resources/read", { uri: `vanr://drive/${docPrivate.id}` })).body.error.code,
     ).toBe(-32002);
 
-    // ---- Verify Memories ----
     const anaMems = await text(anaFull.token, "list_memories", {});
     expect(anaMems).toContain("Workspace guideline");
     expect(anaMems).toContain("ANA PERSONAL SECRET PREFERENCE");
@@ -912,7 +905,6 @@ describe("the product's MCP server", () => {
         .result.contents?.[0]?.text,
     ).not.toContain("#board");
 
-    // ---- Verify Calendar ----
     const fromIso = new Date(now.getTime() - 3_600_000).toISOString();
     const toIso = new Date(now.getTime() + 86_400_000).toISOString();
     const anaCal = await text(anaFull.token, "list_calendar_events", { from: fromIso, to: toIso });
@@ -951,7 +943,6 @@ describe("the product's MCP server", () => {
         .code,
     ).toBe(-32002);
 
-    // ---- Verify revocation & channel removal ----
     await ok(call(a.ana, "DELETE", `${a.w}/channels/${a.board}/members/people/${a.beto.user.id}`), 204);
     expect(await tool(betoFull.token, "read_file", { fileId: docPrivate.id })).toMatchObject({
       isError: true,

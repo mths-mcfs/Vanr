@@ -1,9 +1,3 @@
-// The skill routes (routes/skills.ts) and the GitHub import (github.ts): create, edit with versions, import a
-// folder and reimport it, export the SKILL.md, delete; who may call (a member reads, whoever manages agents
-// writes, another workspace never); saving a run's draft (only whoever reads the run, a private one only with the
-// confirmation, the same draft twice makes one skill); a private repository read with the workspace's own GitHub
-// App installation and never another's; a file too large or too many files rejected before anything is saved,
-// with the read stopped at the limit; and the draft from a run rejected at its entry while the runtime isn't there.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import type { SkillDetail, SkillMarkdown } from "@vanr/contract";

@@ -1,6 +1,3 @@
-// A runner that speaks the protocol by hand, for the tests that need what the real runner (apps/runner) can't be
-// told to do: claim a browser, send a malformed frame, stream live view frames. Every frame the server sends it is
-// checked against the protocol's schema (`serverFrame`), so a frame the server builds wrong fails the test.
 import {
   BROWSER_FILL_EXPECT_FEATURE,
   BROWSER_GUARD_FEATURE,
@@ -49,7 +46,7 @@ export async function connectProtocolRunner(
   session: string,
   opts: {
     browser?: boolean;
-    /** More features to announce (the browser guard comes with `browser`). */
+    /** More features to announce (the browser guard needs `browser`). */
     features?: string[];
     /** Announce only BROWSER_GUARD_FEATURE (without BROWSER_FILL_EXPECT_FEATURE) to simulate an older runner. */
     legacyBrowser?: boolean;

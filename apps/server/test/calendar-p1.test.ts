@@ -1,6 +1,3 @@
-// The calendar's second half: an agent's proposal with up to three times, picked in the conversation (the card,
-// who decides, two picks at once, a private channel), and the routines' future runs with their estimated cost and
-// "skip this one", which the scheduler honours and the history shows only once its time comes.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { CalendarEvent, CalendarRange, Message, RoutineEstimate } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

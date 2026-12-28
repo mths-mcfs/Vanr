@@ -1,5 +1,3 @@
-// Server tests for conditional Drive file versioning (`parentVersion` 409 conflicts) and
-// authenticated live Excalidraw whiteboard co-editing rooms (`/api/v1/wiki/whiteboard/collab`).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";

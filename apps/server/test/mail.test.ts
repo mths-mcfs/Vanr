@@ -1,7 +1,3 @@
-// Ported from the origin's email tests: the routine fired by email (integrations/mail-trigger), against a real
-// IMAP server on a local port (fake-mail.ts). The check is the runtime's tick; the tests call `pollEmailRoutines`
-// the way the tick does. An agent's routine reads no mailbox now that the Principal Agent has none (S8, #287); what
-// stays is that an archived agent's routine opens nothing.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -56,7 +52,7 @@ async function team() {
   const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
   const lia = await seedAgent(server, workspaceId, ana, "lia", [general]);
   const me: WorkspaceMember = { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" };
-  // routes/integrations (slice S5) connects the account and gives the agent its mailbox; here, the same calls.
+  // The integration routes connect the account and give the agent its mailbox; here, the same calls.
   const connect = () =>
     connectImap(server.deps, me, {
       preset: "other",

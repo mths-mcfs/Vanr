@@ -1,7 +1,3 @@
-// The desk answers for its bridge's sector alone (#287 PR-5), through the real server's routes, bus and desk binding on
-// PGlite (only the model provider is scripted): a bridge with no agent replies to a customer on the sector's desk model
-// and bills the sector with no agent, a draft runs on the sector, and the bridge keeps answering only on the authority
-// of the admin who set it up (S6).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";

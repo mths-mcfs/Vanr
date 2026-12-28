@@ -1,7 +1,3 @@
-// The undo window of an agent's post and email, undone through the control center's route. The tools that queue
-// (runtime/tools, mail-tools) come with S6: here the send is queued with `queueSend` the way those tools do, with
-// the runtime's `wakeAt` only (as outbox.test.ts does), and the runtime's tick is `deliverDue`. The clock is
-// injected: the deadline passes when the test moves it, never by waiting. The IMAP/SMTP server is the local fake.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -43,7 +39,7 @@ const later = async () => {
   await deliverDue(server.deps);
 };
 
-/** The runtime as S6 brings it, for `wakeAt` only. */
+/** The runtime with `wakeAt` replaced by a no-op, for tests that deliver manually. */
 const withWakeAt = (): AppDeps => ({ ...server.deps, runtime: { ...server.deps.runtime, wakeAt: () => {} } });
 
 async function team() {

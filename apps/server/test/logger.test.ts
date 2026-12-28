@@ -1,5 +1,3 @@
-// The log (src/logger.ts): one JSON line on stderr, with the credentials cut wherever they come in: a field's
-// name, the middle of a text, a nested object, an error, its cause or the values of a failed query.
 import { test as bunTest, describe, expect } from "bun:test";
 import { join } from "node:path";
 import { DrizzleQueryError } from "drizzle-orm";

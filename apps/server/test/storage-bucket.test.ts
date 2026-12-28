@@ -1,6 +1,3 @@
-// The bucket itself, beyond one object: a bucket that is gone (its 404 says nothing about the object), a call
-// that never ends, a rejected connection, an empty file, ranges of a healthy download, and a client that leaves
-// in the middle of one (the bucket's stream is closed too).
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";

@@ -1,5 +1,3 @@
-// Regression tests for W3A-8: single-pass ROW_NUMBER() top-K queries in recentFires/recentRoutineCosts,
-// preloaded ACL/speaker batching in GET /routines, toRoutines, GET /routines/:id/versions, and calendar-agenda.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { CalendarRange, Routine, RoutineTrigger } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -267,7 +265,6 @@ describe("routines & calendar performance + ACL parity", () => {
         }
       }
 
-      // Spot-check the critical Phase 3 guards directly as well
       const byName = (name: string) => {
         const found = rows.find((r) => r.name === name);
         if (!found) throw new Error(`missing seeded routine ${name}`);
@@ -486,7 +483,7 @@ describe("routines & calendar performance + ACL parity", () => {
           id: `rex_tie_${String(i).padStart(2, "0")}`,
           routineId: tieRoutineId,
           at: sameAt,
-          // Distinct status for the highest ID (#20 = "failed", #19 = "silent", ...)
+          // Distinct status for the highest index (20 = "failed", 19 = "silent", ...)
           status: statusFor(i),
           trigger: "schedule",
           channelId: general,
@@ -607,7 +604,6 @@ describe("routines & calendar performance + ACL parity", () => {
         await db.insert(schema.routines).values(routineRows);
         await db.insert(schema.runs).values(runRows);
         await db.insert(schema.routineExecutions).values(execRows);
-        // Verify seeded count
         const seeded = await db
           .select({ id: schema.routines.id })
           .from(schema.routines)

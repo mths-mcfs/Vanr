@@ -1,6 +1,3 @@
-// The agent routes follow the channel and runner rules: a live run in a private channel, an
-// agent's spend and a memory's channel don't show to whoever can't see them, the browser on a runner is driven only
-// by whoever may use the runner, and an archived agent takes no writes.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ActiveRun } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

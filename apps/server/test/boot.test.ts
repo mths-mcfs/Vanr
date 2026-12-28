@@ -1,8 +1,3 @@
-// A boot that fails at a step undoes what came up before it, and the error thrown is the step's own. Each
-// test breaks one step through `steps` (the instance lock, the database, the VAPID keys read after the
-// listener) or for real (the port), and checks the undo on the resource itself: the lock released, the
-// database closed, the port free, the runner connections closed. The lock on a real Postgres is in
-// production.test.ts.
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";

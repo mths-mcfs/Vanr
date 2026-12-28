@@ -1,5 +1,3 @@
-// Workspace-wide Drive storage quota enforcement across HTTP uploads, versions, trash/restore,
-// concurrent writes, and agent generate_drive_artifact tool calls.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";

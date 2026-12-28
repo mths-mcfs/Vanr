@@ -1,5 +1,3 @@
-// A fake runner for the agent's runner tools: paired over HTTP through its owner's browser, it answers the
-// server's requests as the test says (by default it does what it is asked and `exec` echoes the command).
 import { schema } from "@vanr/engine/db";
 import type { ServerFrame } from "@vanr/engine/runner-protocol";
 import { eq } from "drizzle-orm";

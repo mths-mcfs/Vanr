@@ -1,8 +1,4 @@
-// Parts of one chunked upload arriving at the same time. Each request's body is a stream the test drives:
-// the server asks for the next piece only after it handled the last one (the stream's `pull`), so every
-// interleaving is reached without timers. The property: whatever the order (the same offset twice,
-// different offsets, a part that pauses in the middle, a part that drops), the stored file is exactly the
-// concatenation of the parts the server accepted, and its recorded hash is that file's.
+// Interleavings of one chunked upload: the test drives each request body stream so the server pulls the next piece only after handling the last (no timers). The stored file and hash must equal the accepted parts.
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq, sql } from "drizzle-orm";

@@ -1,7 +1,3 @@
-// Bases XLSX export & guarded binary import tests: typed round-trip (preserving text postal codes and
-// midnight datetimes), formula-injection defense, binary HTTP upload/download transport, polyglot ZIP
-// sanitization, chunk-boundary XML comment scanning, worksheet-scoped <mergeCell> limits, and reserved
-// Excel worksheet name normalization.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createClient } from "@vanr/client";
 import { schema } from "@vanr/engine/db";
@@ -319,7 +315,6 @@ describe("bases XLSX export and import", () => {
       expect(xlsxBytes[0]).toBe(0x50);
       expect(xlsxBytes[1]).toBe(0x4b);
 
-      // Verify typed cells, date numFmts, string postal codes, and formula-injection neutralization
       const wb = new ExcelJS.Workbook();
       await wb.xlsx.load(
         xlsxBytes.buffer.slice(
@@ -614,7 +609,7 @@ describe("bases XLSX export and import", () => {
           { level: 0 },
         );
 
-      // Major 1 regression (variant A): concatenated ZIP polyglot is rejected due to duplicate entries.
+      // Concatenated ZIP polyglot is rejected due to duplicate entries.
       const goodPolyglotHead = makeSheetZip("", {}, "SafeRow");
       const evilPolyglotTail = makeSheetZip(
         '<mergeCells count="1"><mergeCell ref="A1:XFD1048576"/></mergeCells>',
@@ -626,7 +621,7 @@ describe("bases XLSX export and import", () => {
       expect(polyglotRes.status).toBe(400);
       expect(polyglotRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Fix 2 regression: Central-Directory offset smuggling (inconsistent CD vs Local File Headers)
+      // Central-Directory offset smuggling (inconsistent CD vs Local File Headers)
       // MUST be rejected outright BEFORE rebuilding the canonical STORE ZIP.
       const benignEntries: Record<string, Uint8Array> = {
         "[Content_Types].xml": enc.encode(
@@ -667,7 +662,7 @@ describe("bases XLSX export and import", () => {
       expect(smuggledRes.status).toBe(400);
       expect(smuggledRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Fix 1 regression: non-canonical ZIP entry names (./, //, leading /, /./, \) are strictly rejected
+      // Non-canonical ZIP entry names (./, //, leading /, /./, \) are strictly rejected
       // before duplicate detection, worksheet classification, XML scanning, or STORE ZIP rebuilding.
       for (const badPath of [
         "./xl/worksheets/sheet1.xml",
@@ -685,7 +680,7 @@ describe("bases XLSX export and import", () => {
         expect(nonCanonicalRes.body.error?.code).toBe("base.xlsx_unsafe");
       }
 
-      // Fix 3 regression: worksheet structural limits (<row>, <c>, col bounds) are enforced across ALL
+      // Worksheet structural limits (<row>, <c>, col bounds) are enforced across ALL
       // worksheets during streaming preflight BEFORE ExcelJS materializes the workbook.
       // Variant A: compact multi-sheet cell bomb (> 500,000 cells on Sheet 2, under 40 MB and < 100x ratio)
       const fiftyCells = "<c/>".repeat(50);
@@ -750,7 +745,7 @@ describe("bases XLSX export and import", () => {
       expect(relColRes.status).toBe(400);
       expect(relColRes.body.error?.code).toBe("base.xlsx_too_many_columns");
 
-      // Round 3 Fix 1: validate BOTH <col min> and <col max> + workbook-wide expanded column budget
+      // Validate BOTH <col min> and <col max> + workbook-wide expanded column budget
       for (const badColsXml of [
         '<cols><col min="100000" max="100000" width="10"/></cols>',
         '<cols><col min="100000" width="10"/></cols>',
@@ -788,7 +783,7 @@ describe("bases XLSX export and import", () => {
       expect(expandedColsRes.status).toBe(400);
       expect(expandedColsRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Round 4 Fix 1: narrow high-index <col min="16384" max="16384"/> across 3 sheets still triggers
+      // Narrow high-index <col min="16384" max="16384"/> across 3 sheets still triggers
       // 3 * 16,384 = 49,152 gap-filled column allocations in ExcelJS and must be rejected pre-load.
       const narrowHighColSheet = enc.encode(
         '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="16384" max="16384" width="10"/></cols><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c></row></sheetData></worksheet>',
@@ -806,7 +801,7 @@ describe("bases XLSX export and import", () => {
       expect(gapFillColsRes.status).toBe(400);
       expect(gapFillColsRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Round 3 Fix 4 + Round 4 Fix 2: O(N) segment trie rejects file collisions with implicit parent
+      // O(N) segment trie rejects file collisions with implicit parent
       // directories in EITHER order as well as overlong (> 512 bytes) and overly deep (> 32 segments) paths.
       for (const collidingEntries of [
         [
@@ -842,7 +837,7 @@ describe("bases XLSX export and import", () => {
         expect(collidingRes.body.error?.code).toBe("base.xlsx_unsafe");
       }
 
-      // Round 3 Fix 2: valid 2-row workbooks whose final ZIP entry uses a 12-byte unsigned OR
+      // Valid 2-row workbooks whose final ZIP entry uses a 12-byte unsigned OR
       // 16-byte signed data descriptor both inflate directly from validated CD/LFH slices and import cleanly.
       const twoRowSheet = enc.encode(
         '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1" t="inlineStr"><is><t>Note</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Row1</t></is></c><c r="B2" t="inlineStr"><is><t>First</t></is></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>Row2</t></is></c><c r="B3" t="inlineStr"><is><t>Second</t></is></c></row></sheetData></worksheet>',
@@ -905,7 +900,7 @@ describe("bases XLSX export and import", () => {
       expect(relTargetRes.status).toBe(400);
       expect(relTargetRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Minor 8 regression: unrelated customXml part containing non-worksheet <mergeCell> imports cleanly
+      // Unrelated customXml part containing non-worksheet <mergeCell> imports cleanly
       const customXmlValid = makeSheetZip("", {
         "customXml/item1.xml": enc.encode(
           '<?xml version="1.0" encoding="UTF-8"?><root xmlns:app="urn:example"><app:mergeCell/><mergeCell ref="A1:XFD1048576"/></root>',
@@ -925,7 +920,7 @@ describe("bases XLSX export and import", () => {
       expect(manyMergesRes.status).toBe(400);
       expect(manyMergesRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Minor 7 regression: XML comment opener "<!--" split right at chunk boundary before ">" + oversized mergeCell
+      // XML comment opener "<!--" split right at chunk boundary before ">" + oversized mergeCell
       const fullComment = '<!--><mergeCell ref="A1:XFD1048576"/> -->';
       const wholeScan = scanMergeCellRefs(fullComment, { tail: "", mode: "normal" }, true);
       expect(wholeScan.invalid).toBe(false);
@@ -1096,7 +1091,7 @@ describe("bases XLSX export and import", () => {
         defs: [...table.defs, { id: "col2_prop", name: "Column 2", type: "text" }],
       });
 
-      // Exact regression: A1=" Column 2 ", A2="Original", B1 missing, B2="Substituto"
+      // A1=" Column 2 ", A2="Original", B1 missing, B2="Substituto"
       // Must NOT synthesize "Column 2" for B and overwrite A's "Original" value.
       const wb = new ExcelJS.Workbook();
       const wsSheet = wb.addWorksheet("Trimmed");
@@ -1218,7 +1213,7 @@ describe("bases XLSX export and import", () => {
         { isolationLevel: "repeatable read", accessMode: "read only" },
       ]);
 
-      // Fix 4 regression: schema + view config are loaded INSIDE the REPEATABLE READ READ ONLY
+      // Schema + view config are loaded INSIDE the REPEATABLE READ READ ONLY
       // transaction snapshot, so passing a stale pre-deletion table/view snapshot never emits headers
       // for a deleted column with blank values.
       const schemaBase = await api.create(ws, { title: "Snapshot Schema Base" });
@@ -1285,7 +1280,7 @@ describe("bases XLSX export and import", () => {
       expect(numFmtHasTime('"hours; "yyyy-mm-dd')).toBe(false);
       expect(numFmtHasTime("yyyy-mm-dd\\\\;hh:mm:ss")).toBe(false);
 
-      // Quick Win 7 + Round 2 Fix 7: single-pass edge whitespace + apostrophe stripping and
+      // Single-pass edge whitespace + apostrophe stripping and
       // whole-code-point UTF-16 truncation within 31 code units (never splitting surrogate pairs)
       expect(safeExcelSheetName("' 'Resumo' '")).toBe("Resumo");
       expect(safeExcelSheetName("O'Brien")).toBe("O'Brien");

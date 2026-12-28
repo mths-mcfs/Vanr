@@ -1,6 +1,3 @@
-// Who lets people into an assignment, and what creating one does to the creator's channels, over HTTP on the real
-// server (PGlite). Only who manages the assignment (its owner, or an admin with `configure`) lists, answers and
-// counts the join requests; a refused creation leaves the person outside the channel.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";

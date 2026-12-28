@@ -1,4 +1,4 @@
-// Regression tests for batched sessionsOfIssue activities and pre-indexed toIssues lookups.
+// Batched sessionsOfIssue activity lookups and pre-indexed toIssues lookups.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -253,7 +253,6 @@ describe("issue-sessions and toIssues batching", () => {
       expect(byId.get(sReadableEmptyRun)?.activities).toEqual([]);
       // Requester + readable channel + readable run with steps -> non-empty array
       expect(byId.get(sReadableWithSteps)?.activities?.length).toBeGreaterThan(0);
-      // Non-requester -> null
       expect(byId.get(sOtherRequester)?.activities).toBeNull();
     },
     SERVER_TEST_MS,

@@ -1,6 +1,4 @@
-// A run of an agent as runtime/tools sees it, for the tests of the integration tools. The runtime (the model loop
-// that builds this context) comes with a later module, so the context is built by hand on the real deps and rows,
-// with recorders for what the runtime would do: approvals (decided by the test), receipts and gate decisions.
+// A hand-built run context for the integration tool tests, with recorders for approvals, gate decisions and receipts.
 import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import type { AgentRow } from "../src/agents";

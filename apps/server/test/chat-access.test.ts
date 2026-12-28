@@ -1,7 +1,3 @@
-// Chat access on the real server (PGlite, the real hub and runtime): a retracted post reaches nobody with its
-// text, losing a private channel is announced on the socket, "stop" typed in chat follows the Stop button's rule,
-// reacting needs the channel's membership, and a channel's budget notice names a private channel only to whoever
-// reads it.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

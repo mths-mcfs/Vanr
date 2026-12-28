@@ -1,9 +1,3 @@
-// Messages and threads at the same time on a real Postgres, where the server's pool runs requests on several
-// connections. Each guard here is one statement, not a lock: the unique index on (channel, author, clientId)
-// keeps one message per resend, `reply_count + 1` counts every reply, and a thread's state action is one
-// conditional UPDATE (the second click re-reads the row after the first one's commit and finds nothing to
-// change). PGlite runs one statement at a time, so only this file shows them under real concurrency.
-// These run only in the CI postgres job.
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";

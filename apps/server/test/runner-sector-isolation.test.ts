@@ -1,7 +1,3 @@
-// Two sectors on one runner, over raw HTTP on PGlite: each sector's secrets, allowed domains, browser requests,
-// browser steps and rules stay its own. A member of one sector neither lists, decides nor deletes the other's, the
-// agent's own (outside any sector) never shows a sector's, and the runner is told which vault a secret goes to or
-// leaves (a sector's vault, or the agent's own).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

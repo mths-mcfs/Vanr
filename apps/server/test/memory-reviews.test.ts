@@ -1,5 +1,3 @@
-// Batched memory review queue ACL checks: origin.runId private-channel denial, sourceChannelId fallback,
-// includeWorkspace opt-in, 300-row pre-ACL limit, and bounded SQL count.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

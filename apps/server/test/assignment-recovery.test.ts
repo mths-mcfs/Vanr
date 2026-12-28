@@ -1,12 +1,4 @@
-// The assignment engine on the real agent runtime, after a crash or a change between its steps: a card that never
-// went out is posted again, a pause whose cancel failed halfway is finished, a job whose end nobody processed (one
-// the agent started has no work row, one never reached the runner) is processed, a step decided before a pause, a
-// cancel or the end sends nothing, a late attempt can't go into (or stop) the run a later attempt holds, the next
-// turn hears of a job that ended during the previous one, a crash in the middle of a validation doesn't spend a
-// round, and removing an item removes its fixes. Nothing wakes these assignments' loops: the tests run the steps.
-//
-// The fence test is forced (the later attempt goes in while the earlier one is about to send): with
-// VANR_TEST_DROP_LOCKS=1 the double takes the fence out, and CI expects it to fail on its outcome.
+// The assignment engine on the real runtime across crashes and restarts. The fence test is forced: VANR_TEST_DROP_LOCKS=1 removes the fence and CI expects it to fail on its outcome.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -1067,7 +1059,6 @@ describe("two steps on one validation", () => {
       const { row } = await active("Rounds", ["Docs", "Tests"]);
       await doneItems(row, ["p1", "p2"]);
       let calls = 0;
-      // Round 1's verifier fails: it counts as a round (checks + 1) and frees the claim.
       const unparsed: Verifier = async () => {
         calls++;
         return { ok: false, code: "unparsed", error: "no verdict" };
@@ -1084,7 +1075,7 @@ describe("two steps on one validation", () => {
       const out = barrier();
       const slow: Verifier = async (_deps, _row, items) => {
         calls++;
-        // Only round 2's call waits; a round-3 call (a regression) returns at once.
+        // Only round 2's call waits; a round-3 call returns at once.
         if (calls === 2) await out.wait();
         return verdicts(items, false);
       };
@@ -1358,7 +1349,6 @@ describe("telling the executor after a person's answer", () => {
   );
 });
 
-// Wait for the runtime's slow runs of these tests to end before the server stops.
 afterAll(async () => {
   await waitFor(async () => server.deps.runtime.busyAgents().size === 0).catch(() => {});
 }, SERVER_TEST_MS);

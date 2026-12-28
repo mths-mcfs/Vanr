@@ -1,10 +1,4 @@
-// The allowlist holds by the function's resolved identity, not by the name the plan prints: a customer function
-// named like an allowed one (any schema, any argument types), one the planner would fold, one behind a view or
-// an operator, is rejected before the query is planned. Each customer function here raises when it runs, so a
-// rejection that comes back without that error proves it never ran, not even while planning.
-// On PGlite always; on a real Postgres too in the CI `postgres` job (VANR_TEST_POSTGRES_URL), each case in a
-// database of its own. The databases are left in place, as with every other Postgres test: a `drop database`
-// forces an immediate checkpoint, which would flush, inside the test, every buffer the earlier CI steps dirtied.
+// The allowlist holds by resolved function identity, not by the name the plan prints; every customer function raises if run, so a rejection proves it never ran. On Postgres (VANR_TEST_POSTGRES_URL) each case gets its own database, left in place because DROP DATABASE forces a checkpoint.
 import { expect, test } from "bun:test";
 import { memoryPostgres } from "@vanr/engine/sqlconn";
 import postgres from "postgres";
@@ -222,7 +216,7 @@ for (const kind of ["PGlite", "Postgres"] as const) {
     async () => {
       const setup = `create table "Customers" (id int, ssn text, secret text); insert into "Customers" values (2, 'other-ssn', 'other table');`;
       await withDatabase(kind, setup, async (q) => {
-        // #73: allowing customers does not open "Customers".
+        // Allowing customers does not open "Customers".
         expect(await q('select * from "Customers"')).toEqual({
           failure: { reason: "table", table: 'public."Customers"' },
         });

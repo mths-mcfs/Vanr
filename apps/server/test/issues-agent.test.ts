@@ -1,8 +1,3 @@
-// Issues with an agent: a delegate apart from the assignee, the agent's session tied to the issue and moving with
-// the run, the delegation triggers (create, edit, column, @mention, ask, the agent's own tool), "My sessions",
-// the delegation limit, `issue.updated`, sub-issues and blocking without cycles, editable criteria, the order in
-// a column and the spending cap per session. The attacks: delegating without talking to the agent, and a
-// private channel's issue reaching someone outside it (an event, a sub-issue, a blocker, a session).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Issue, IssueActivity, IssueColumn, IssueSession } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -765,7 +760,7 @@ describe("an issue of a private channel and its sessions", () => {
       });
       const hidden = await api(ana).create({ title: "Layoffs plan", channelId: secret });
       const open = await api(ana).create({ title: "Open one" });
-      // Cross-channel reparenting is refused by S6; seed the legacy parent link directly to verify read-side filtering.
+      // Cross-channel reparenting is refused; seed the legacy parent link directly to verify read-side filtering.
       expect(
         (await failed(call(ana, workspaceId, "PATCH", `/issues/${hidden.id}`, { parentId: open.id }))).status,
       ).toBe(400);
@@ -933,7 +928,7 @@ describe("an issue of a private channel and its sessions", () => {
         .returning();
       if (!privIssue) throw new Error("missing private issue");
 
-      // S1: list_issues (both list and by-number) resolves the project column stage instead of undefined.
+      // list_issues (both list and by-number) resolves the project column stage instead of undefined.
       const listed = (await runTool("list_issues", {})).content;
       expect(listed).toContain("#1 Project card · in_progress");
       expect(listed).not.toContain("undefined");
@@ -942,7 +937,7 @@ describe("an issue of a private channel and its sessions", () => {
       expect(byNum).toContain("#1 Project card · in_progress · priority none");
       expect((await runTool("list_issues", { number: 2 })).content).toBe("Issue not found");
 
-      // S2: update_issue moves the project card to its own project's todo column.
+      // update_issue moves the project card to its own project's todo column.
       const moved = await runTool("update_issue", { number: 1, status: "todo" });
       expect(moved.isError).toBeFalsy();
       expect(moved.content).toBe("Updated issue #1.");

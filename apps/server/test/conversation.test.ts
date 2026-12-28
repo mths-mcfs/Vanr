@@ -1,7 +1,3 @@
-// The conversation layer through the real routes and runtime (the engine's fake model): edit and delete, when the
-// agent speaks (reply modes, the no-@ triage, muting in a thread), the queue and "send now", the 👀 ack, the activity
-// contract for whoever joins mid-run, the recap with sources, and the agent's private draft, whose run stays the
-// requester's until the posted message exists (a slow and a failed post included).
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { ActiveRun, Message, Recap, ReplyDraft, Run, ThreadInfo } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -360,7 +356,6 @@ describe("edit and delete", () => {
       expect((await call(beto, "PATCH", `${w}/messages/${asked.id}`, { body: "other" })).status).toBe(403);
       const [reply] = await agentLines(ana, w, general);
       expect((await call(ana, "PATCH", `${w}/messages/${reply?.id}`, { body: "swapped" })).status).toBe(403);
-      // Empty text without a file: 400.
       expect((await call(ana, "PATCH", `${w}/messages/${asked.id}`, { body: "   " })).status).toBe(400);
       socket.close();
     },
@@ -789,7 +784,6 @@ describe("edit and delete", () => {
 
       // A plain member doesn't delete someone else's message.
       expect((await call(beto, "DELETE", `${w}/messages/${anas.id}`)).status).toBe(403);
-      // The owner (an admin) deletes Beto's.
       expect((await call(ana, "DELETE", `${w}/messages/${mine.id}`)).status).toBe(204);
       const ev = await eventFor(socket, "message.deleted", (e) => e.messageId === mine.id);
       expect(ev).toMatchObject({ channelId: general, threadId: null });
@@ -810,9 +804,7 @@ describe("edit and delete", () => {
       expect((await call(ana, "POST", `${w}/channels/${general}/pinned-messages/${mine.id}`)).status).toBe(
         409,
       );
-      // Deleting twice changes nothing.
       expect((await call(ana, "DELETE", `${w}/messages/${mine.id}`)).status).toBe(204);
-      // The author deletes their own.
       expect((await call(ana, "DELETE", `${w}/messages/${anas.id}`)).status).toBe(204);
       expect((await list(ana, w, general)).find((m) => m.id === anas.id)?.deletedAt).not.toBeNull();
       socket.close();
@@ -1382,7 +1374,6 @@ describe("the queue and send now", () => {
       expect((await list(ana, w, general)).find((m) => m.id === later.id)?.receipts.queuedBy).toEqual([
         lia.id,
       ]);
-      // It didn't join the run: no steer for it.
       expect(socket.frames.some((f) => isEvent(f, "run.steered") && f.event.messageId === later.id)).toBe(
         false,
       );
@@ -1397,7 +1388,6 @@ describe("the queue and send now", () => {
       expect(await eventFor(socket, "run.steered", (e) => e.messageId === later.id)).toMatchObject({
         runId: run.runId,
       });
-      // Again: it no longer waits.
       expect(await ok(call(ana, "POST", `${w}/messages/${later.id}/steer`))).toEqual({ steered: false });
       await done();
       const receipts = (await list(ana, w, general)).find((m) => m.id === later.id)?.receipts;
@@ -1883,7 +1873,6 @@ describe("when the agent speaks", () => {
 
       const mute = `${w}/threads/${root.id}/muted-agents/${lia.id}`;
       expect((await ok<ThreadInfo>(call(beto, "PUT", mute))).mutedAgentIds).toEqual([lia.id]);
-      // Again doesn't repeat it.
       expect((await ok<ThreadInfo>(call(beto, "PUT", mute))).mutedAgentIds).toEqual([lia.id]);
       await post(ana, w, general, { body: "and the alignment?", clientId: "t3", threadId: root.id });
       await done();
@@ -1901,14 +1890,12 @@ describe("when the agent speaks", () => {
       await done();
       expect(await runsOf(ana, w, lia.id)).toHaveLength(4);
 
-      // Another workspace's agent: 404.
       const zed = await signedIn(server, "Zed", email("zed"));
       const other = await seedWorkspace(server, zed, "Other");
       const stranger = await seedAgent(server, other.workspaceId, zed, `zeca${n}`);
       expect((await call(ana, "PUT", `${w}/threads/${root.id}/muted-agents/${stranger.id}`)).status).toBe(
         404,
       );
-      // A reply isn't a thread root: 404.
       const [reply] = (await list(ana, w, general, root.id)).filter((m) => m.id !== root.id);
       expect((await call(ana, "PUT", `${w}/threads/${reply?.id}/muted-agents/${lia.id}`)).status).toBe(404);
     },
@@ -1993,7 +1980,6 @@ describe("ack and activity", () => {
       const actions = (mine?.activities ?? []).filter((a) => a.kind === "action");
       expect(actions.map((a) => [a.tool, a.ok, a.output])).toEqual([["react", true, "Reacted with 👍."]]);
       expect(actions[0]?.toolUseId).toBeTruthy();
-      // The plan doesn't become a tool line.
       expect((mine?.activities ?? []).some((a) => a.tool === "update_plan")).toBe(false);
       await done();
       socket.close();
@@ -2106,9 +2092,7 @@ describe("access to the new routes (E4)", () => {
           ),
         );
       expect((await Promise.all(routes(beto, mine.id))).map((r) => r.status)).toEqual(Array(8).fill(404));
-      // Caio never had it.
       expect((await Promise.all(routes(caio, anas.id))).map((r) => r.status)).toEqual(Array(8).fill(404));
-      // Nothing changed.
       const kept = await list(ana, w, board);
       expect(kept.find((m) => m.id === mine.id)).toMatchObject({ body: "Beto's numbers", deletedAt: null });
       expect(kept.find((m) => m.id === anas.id)).toMatchObject({ deletedAt: null });
@@ -2598,7 +2582,6 @@ describe("the agent's private draft", () => {
       expect(mine?.runId).toBe(String(run?.id));
       expect(mine?.meta.toolSteps ?? 0).toBeGreaterThan(0);
       expect((await call(ana, "GET", `${w}/runs/${run?.id}`)).status).toBe(200);
-      // Beto: no run anywhere, and 404.
       expect((await call(beto, "GET", `${w}/runs/${run?.id}`)).status).toBe(404);
       expect(JSON.stringify(await list(beto, w, general))).not.toContain(String(run?.id));
       await betoSocket.subscribe(general);

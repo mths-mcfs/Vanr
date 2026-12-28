@@ -1,6 +1,3 @@
-// Routines that start a process (`ProcessRoutineTarget`) through a `ProcessLaunchPort` double, the input mapped from
-// each kind of fire, a routine's sector (who may set it, and its pause stopping every run) and the domain event
-// subscriber (`handleDomainEventForRoutines`): filters, at-least-once delivery, recursion and provenance.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import type {
@@ -407,7 +404,6 @@ describe("process target", () => {
       sku: "S1",
       raw: { customer: { email: "c@x.test" }, items: [{ sku: "S1" }] },
     });
-    // The same message again runs nothing.
     expect((await post("msg_1", body)).status).toBe(200);
     expect((await post("msg_2", "plain words")).status).toBe(202);
     await deps.runtime.settle();
@@ -611,8 +607,8 @@ describe("sector", () => {
       const his = await call(beto, "POST", base(), { ...fields(), sectorId: sales });
       expect(his).toMatchObject({ status: 201, body: { sectorId: sales } });
       // A lead of sales doesn't move it to finance (he doesn't lead it); an admin can't move it there either while
-      // its creator doesn't hold finance (A11). Once Beto leads finance, an admin moves it; removing Beto from
-      // finance leaves him unable to take it out or change it (A2).
+      // its creator doesn't hold finance. Once Beto leads finance, an admin moves it; removing Beto from
+      // finance leaves him unable to take it out or change it.
       expect((await call(beto, "PATCH", `${base()}/${his.body.id}`, { sectorId: finance })).status).toBe(403);
       expect((await call(ana, "PATCH", `${base()}/${his.body.id}`, { sectorId: finance })).status).toBe(400);
       await deps.db
@@ -634,7 +630,6 @@ describe("sector", () => {
     }
     await deps.db.update(sectors).set({ archivedAt: new Date() }).where(eq(sectors.id, finance));
     expect((await call(ana, "POST", base(), { ...fields(), sectorId: finance })).status).toBe(404);
-    // Without a sector, nothing changes.
     expect((await call(beto, "POST", base(), fields())).body.sectorId).toBeNull();
   });
 
@@ -682,7 +677,6 @@ describe("sector", () => {
     });
     expect(res.status).toBe(409);
     expect(((await res.json()) as { error: { code: string } }).error.code).toBe("routine.sector_paused");
-    // Resumed, it runs again.
     await deps.db.update(sectors).set({ status: "active", pausedAt: null }).where(eq(sectors.id, sales));
     expect((await fireRoutine(deps, row.id, { trigger: "manual" })).run).toMatchObject({ status: "ok" });
   });
@@ -752,7 +746,6 @@ describe("domain events", () => {
     expect(await fired(domainEvent({ payload: { title: "new lead", labels: ["vip"] } }))).toEqual(
       [byAna.id, vip.id, lead.id].sort(),
     );
-    // Another type, another workspace: none.
     expect(await fired(domainEvent({ type: "base.row_updated" }))).toEqual([]);
     expect(await fired(domainEvent({ workspaceId: otherWorkspace, sectorId: foreignSector }))).toEqual([]);
   });
@@ -943,7 +936,7 @@ describe("who may run and change a sector's routine (A2, A3, A7, A8)", () => {
     // He still sees the routine (a file's is the workspace's), but no longer its test runs.
     expect(await triggers()).not.toContain("test");
     expect(await routineRow(made.body.id)).toMatchObject({ prompt: "By the creator" });
-    // What runs in his name he can still stop (A8).
+    // What runs in his name he can still stop.
     expect((await call(beto, "DELETE", path)).status).toBe(204);
   });
 
@@ -1096,7 +1089,7 @@ describe("who may run and change a sector's routine (A2, A3, A7, A8)", () => {
       [null, null],
     ] as const) {
       await inSector(beto, sales, loss);
-      // ToolInputError turns into a clean tool error result instead of crashing the run as internal (A10).
+      // ToolInputError turns into a clean tool error result instead of crashing the run as internal.
       const refused = await rewrite(who, scoped.id);
       expect([who?.user.name ?? "nobody", loss, refused.isError, refused.content]).toEqual([
         who?.user.name ?? "nobody",
@@ -1105,7 +1098,7 @@ describe("who may run and change a sector's routine (A2, A3, A7, A8)", () => {
         expect.stringContaining("Sector routines cannot be modified by an agent tool"),
       ]);
     }
-    // End-to-end chat run: asking the agent to update a sector routine finishes `done` without touching the routine (A10).
+    // End-to-end chat run: asking the agent to update a sector routine finishes `done` without touching the routine.
     await inSector(beto, sales, "lead");
     const mention = await call(ana, "POST", `${ws(workspaceId)}/channels/${general}/messages`, {
       body: `@${lia.handle} pause [[tool:update_routine ${JSON.stringify({ routineId: scoped.id, active: false })}]]`,
@@ -1276,7 +1269,6 @@ describe("who may run and change a sector's routine (A2, A3, A7, A8)", () => {
     await deps.db.update(routines).set({ sectorId: finance }).where(eq(routines.id, row.id));
     expect(await fire()).toMatchObject({ status: "failed", reason: "process_sector_mismatch" });
     expect(calls).toHaveLength(0);
-    // None of them retries.
     expect((await executionsOf(row.id)).map((r) => r.trigger)).toEqual(["manual", "manual", "manual"]);
   });
 });
@@ -1463,7 +1455,6 @@ describe("events and sectors (A1, A4)", () => {
     ).toBe(0);
     if (!queued) throw new Error("no fire");
     expect(await startRoutineRun(deps, queued)).toMatchObject({ status: "failed", reason: "sector_context" });
-    // No retry.
     expect(await executionsOf(his.id)).toHaveLength(1);
   });
 

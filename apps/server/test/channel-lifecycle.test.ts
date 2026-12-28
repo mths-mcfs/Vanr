@@ -1,5 +1,3 @@
-// A channel's people and agents on the real server (PGlite): who may add someone else's agent to a channel, and a
-// private channel whose last person leaves (archived, its name free, brought back only by the workspace's owner).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";

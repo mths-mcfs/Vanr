@@ -1,7 +1,3 @@
-// The three rules every agent route follows, checked from the routes themselves: an archived agent takes no writes,
-// a runner acts for a person only if they may use it, and a memory's origin names its channel only to whoever
-// reads it. The first test reads the router: a new family, a new write of a family that reaches agents, or a new
-// route that names an agent, fails it until it is classified here.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -124,8 +120,6 @@ const interventionStatus = async (id: string) =>
       .from(schema.browserInterventions)
       .where(eq(schema.browserInterventions.id, id))
   )[0]?.status;
-
-// ---- the router's classification ----
 
 /**
  * Every workspace write sits in a family, its first path segment. The writes of an agent family can reach an agent's
@@ -439,8 +433,6 @@ describe("the writes an archived agent still takes", () => {
   );
 });
 
-// ---- A: the archived agent's writes that reach it by reference ----
-
 describe("an archived agent, reached by reference", () => {
   test(
     "A5: taking its browser request is refused",
@@ -672,8 +664,6 @@ describe("an archive that lands after the first read", () => {
   );
 });
 
-// ---- B: a runner acts for a person only if they may use it ----
-
 describe("a runner someone else paired", () => {
   test(
     "B1: ending an intervention on it (cancel, complete, fail) is refused to who can't use it",
@@ -804,8 +794,6 @@ describe("a runner someone else paired", () => {
   );
 });
 
-// ---- the agent's integrations ----
-
 describe("the agent's integrations", () => {
   test(
     "its mail list reads like its other integrations: open to any member, missing for another workspace",
@@ -824,8 +812,6 @@ describe("the agent's integrations", () => {
     SERVER_TEST_MS,
   );
 });
-
-// ---- C: a memory review's origin ----
 
 describe("a memory review's origin", () => {
   test(
@@ -884,8 +870,6 @@ describe("a memory review's origin", () => {
     SERVER_TEST_MS,
   );
 });
-
-// ---- D: spend follows view_usage ----
 
 describe("spend outside the usage page", () => {
   test(

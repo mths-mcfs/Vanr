@@ -1,6 +1,3 @@
-// Closed sign-up on a new installation: the requests that may create the first user go one at a time, and
-// the queue is exposed to the internet. The worst client is slow, mute, huge or gives up halfway; none of
-// them may hold the sign-ups behind it, and exactly one person still gets in.
 import { describe, expect, spyOn, test } from "bun:test";
 import net from "node:net";
 import { schema } from "@vanr/engine/db";

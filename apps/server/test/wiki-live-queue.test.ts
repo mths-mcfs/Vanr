@@ -1,8 +1,3 @@
-// The live wiki's page queue and its automatic retries: an update that arrives while a discard or a publish
-// holds the page waits and is applied after it (acknowledged only then), a publish cleans the draft only if
-// nothing came in since its snapshot, the queue has a cap, a deadlock in a write answers wiki.busy, the
-// automatic publish and draft save try again and say so when they give up, a slow stop warns on its own
-// timer, and every write changes the shared document only after its transaction committed.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";

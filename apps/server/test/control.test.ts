@@ -1,7 +1,3 @@
-// The control center over raw HTTP: approvals, "always allow" rules, proposals, questions and undo. The rows a run
-// writes (an approval, a proposal, a question, the receipt of an action) come from the agent runtime and its tools;
-// here the test writes the same rows the tools write, and everything after that goes through the routes, so no run
-// waits on them (control-runs.test.ts drives the same routes through a live run). The clock is injected.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -251,7 +247,7 @@ describe("approvals", () => {
       );
       expect((await edit(row.id, { input: "x", payloadHash: "hash-1" })).status).toBe(400);
 
-      // The Principal Agent keeps no standing rule (S2): "remember" is refused even on a K2 request.
+      // The Principal Agent keeps no standing rule: "remember" is refused even on a K2 request.
       expect(await code(await approve(t.beto, { payloadHash: "hash-1", remember: true }))).toBe(
         "approval.not_rememberable",
       );
@@ -648,14 +644,12 @@ describe("proposals", () => {
       expect(undo.status).toBe(403);
       expect(await code(undo)).toBe("action.not_yours");
       expect(await contextNow()).toBe("Approved context");
-      // The action stays open.
       const [action] = await server.deps.db
         .select()
         .from(reversibleActions)
         .where(eq(reversibleActions.id, accepted.actionId));
       expect(action?.revertedAt).toBeNull();
 
-      // Ana, who configures, can.
       expect((await t.ana.browser.json(t.url(`/actions/${accepted.actionId}/undo`), "POST")).status).toBe(
         200,
       );

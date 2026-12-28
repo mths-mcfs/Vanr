@@ -1,14 +1,4 @@
-// Debates and routines at the same time on a real Postgres. The server's pool runs transactions on several
-// connections, so what keeps a round's queue right when people answer at once, or when an answer meets the stop,
-// is the debate's row lock (FOR NO KEY UPDATE); what keeps one execution per fire, per scheduled time and per
-// queued run is a conditional UPDATE or a unique index (one statement each, no lock to take out).
-//
-// The "forced" tests don't count on the scheduler: the database double of lock-double.ts holds the first
-// transaction right after its first UPDATE (its row lock is held then) until the second one is seen waiting on a
-// lock or done. With VANR_TEST_DROP_LOCKS=1 the same double leaves the FOR NO KEY UPDATE out, so the second one reads
-// the state from before the first and writes over it: the CI postgres job runs that mode too and expects these tests
-// to fail on their outcome (LOCK_OUTCOME_MISMATCH), which proves they catch a missing lock.
-// These run only in the CI postgres job.
+// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds the first UPDATE until the second waits; VANR_TEST_DROP_LOCKS=1 removes FOR NO KEY UPDATE and CI expects the tests to fail (LOCK_OUTCOME_MISMATCH).
 import { describe, expect, test } from "bun:test";
 import type { ActorRef } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

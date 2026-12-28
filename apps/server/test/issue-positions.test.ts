@@ -1,6 +1,3 @@
-// Where issues land on the board at volume: thousands of moves to the same spot use up the halves between two
-// positions many times over, and the column is renumbered each time without losing the order. It has a file of its
-// own so the CI shards balance it by its time.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

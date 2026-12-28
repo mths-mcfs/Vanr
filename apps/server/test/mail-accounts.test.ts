@@ -1,7 +1,3 @@
-// The workspace's mail accounts, called as the integration routes will call them (they come with a later
-// slice): an IMAP account is checked against the server before it is kept, and the hosted (Composio) account's
-// callback spends its state once, for the same person and session, before it expires. The IMAP/SMTP server and
-// Composio are local fakes; nothing goes out to the network.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createServer, type Socket } from "node:net";
 import { schema } from "@vanr/engine/db";

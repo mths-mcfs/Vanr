@@ -1,10 +1,3 @@
-// The assignment routes over HTTP: an assignment on a runner from creation to done with its proofs read back, who
-// may see and do what (another workspace's member and a reader outside the private channel get 404, a reader
-// can't act, only the owner or an admin manages), the person's plan edits, the answers (commands, decisions,
-// reviews, submissions, suggestions, join requests), the wiki copy of a private channel's assignment, two
-// people at once on the same transition, and telling, pausing and closing on the real agent runtime.
-// The server runs on `agentRuntime` (a scripted runtime as the engine sees it) with a verifier that
-// passes everything; the runner is a fake one speaking the protocol, paired through its owner's browser.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -927,7 +920,6 @@ describe("who sees and does what", () => {
           goal: "x",
         });
         expect(channel404.status).toBe(404);
-        // Nothing was created by the rejected calls.
         expect((await call(t.ana, "GET", base)).body.assignments).toHaveLength(1);
 
         const bare = await seedChannel(server, t.workspaceId, { name: `bare${n}`, members: [t.ana] });
@@ -1048,7 +1040,6 @@ describe("the person's answers", () => {
       expect(approve.status).toBe(400);
       const stale = await call(t.ana, "PUT", `${t.path}/plan`, { parentVersion: 0, items: [] });
       expect([stale.status, code(stale)]).toEqual([409, "assignment.plan_changed"]);
-      // A reader edits nothing.
       expect((await call(t.caio, "PUT", `${t.path}/plan`, { parentVersion: 1, items: [] })).status).toBe(403);
 
       await server.deps.db

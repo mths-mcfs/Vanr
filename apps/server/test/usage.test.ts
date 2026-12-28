@@ -1,6 +1,3 @@
-// The integrations' daily quota is atomic: N requests at once at the limit don't go past it. Before, each one
-// counted the use and then wrote it; they all read the same total and all passed. The db_query runs are built by
-// hand (integration-run.ts) until the runtime comes; each one is a run of its own, and they run together.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { memoryPostgres } from "@vanr/engine/sqlconn";

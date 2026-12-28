@@ -1,5 +1,3 @@
-// The usage ledger on Postgres: the same contract as the in-memory reference, on PGlite and on a real
-// Postgres (the CI `postgres` job).
 import { describe, expect, test } from "bun:test";
 import { type Db, openDb, schema } from "@vanr/engine/db";
 import type { BudgetScope, ModelCall } from "@vanr/engine/usage";

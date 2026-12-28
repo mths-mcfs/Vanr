@@ -1,7 +1,3 @@
-// A sector's process steps on a workspace whose primary key is OpenAI's, through the real provider lookup and a
-// local server in place of OpenAI's API: with no model on the step or the sector, an agent task, a Business CI check
-// and a debate run on OpenAI's fast model (never a Claude name the key can't run), and two explicit OpenAI models
-// never share a cached Business CI verdict.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { createClient } from "@vanr/client";
 import { schema } from "@vanr/engine/db";

@@ -1,6 +1,3 @@
-// The Drive's extraction without a server: text per page of PDF, Office, OpenDocument, EPUB and HTML, and the limits
-// against a hostile file (zip bomb, a zip with thousands of entries, a document that repeats itself, the Worker's
-// deadline).
 import { describe, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
@@ -325,7 +322,6 @@ test("past the deadline, the process that was reading the document ends with the
   expect(running()).toBe(0);
 }, 15_000);
 
-// Limits of the origin that had no test of their own.
 describe("hostile file: limits without a test in the origin", () => {
   test("the zip's total cap: entries each under the per-entry limit stop at the total", () => {
     const zip = zipSync({ "a.xml": strToU8("a".repeat(600_000)), "b.xml": strToU8("b".repeat(600_000)) });

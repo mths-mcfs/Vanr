@@ -1,7 +1,4 @@
-// A workspace has one agent, its Principal Agent (migration 0021). A test that needs an agent with its own owner,
-// handle, model or id makes that row the workspace's agent: whatever agent was active before is archived first, as
-// the database requires, and the new row is the Principal. A test that needs a second agent next to the first is a
-// multi-bot test, and those were retired with the multi-bot agents.
+// A workspace has one agent, its Principal Agent (migration 0021). Helpers archive any active agent first so the new row becomes principal.
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, isNull, ne } from "drizzle-orm";
 import type { AgentRow } from "../src/agents";

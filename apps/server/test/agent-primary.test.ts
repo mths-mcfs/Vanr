@@ -1,9 +1,3 @@
-// The workspace's one agent, its Principal Agent (`agents.is_primary`, migration 0021): every new workspace starts
-// with it (`ensurePrincipal`), `POST /agents` answers 409 `agent.singleton` while it exists and creates nothing, the
-// role is never handed over (no `isPrimary` on create or edit), and the Principal Agent can't be archived. The
-// database holds it too: a second active agent fails `agents_workspace_singleton_uq` and an active agent without the
-// flag fails `agents_principal_chk`. An owner without the admin role can't change who talks to the Principal Agent or
-// where it answers. On a real Postgres, creations at once on a workspace without an agent leave exactly one.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

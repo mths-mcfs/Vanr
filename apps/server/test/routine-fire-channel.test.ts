@@ -1,5 +1,3 @@
-// The channel a routine's run records on every path that writes one (a scheduled fire, its missed row, a retry), what
-// opening the fire's DM does with an archived agent, and the `running` flag only for a run the person sees.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

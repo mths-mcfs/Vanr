@@ -1,11 +1,4 @@
-// The runtime's admission and the durable effects around a run, with the interleavings forced by barriers (no
-// sleeps): two messages for one conversation at once open one run; messages steered while the run ends wait for one
-// next run; no next run starts while the server stops; a message steered on the last allowed turn gets its own
-// run; a reminder survives a fall before or after its post; a post's resend runs what the first request left undone
-// (its search and events, a person's routing); a runner's refusal before it starts counts as not reached.
-//
-// The forced tests ("forced: ...") run again in CI with the admission taken out of the runtime
-// (drop-admission.ts) and must fail there on their outcome (LOCK_OUTCOME_MISMATCH).
+// The runtime's admission and durable effects, with interleavings forced by barriers (no sleeps). In CI, drop-admission.ts removes the admission and the forced tests must fail (LOCK_OUTCOME_MISMATCH).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -1007,7 +1000,6 @@ describe("durable effects", () => {
         const replayed = writes;
         const [settled] = await server.deps.db.select().from(messages).where(eq(messages.id, row.id));
         expect(settled?.effectsPending).toBe(false);
-        // Settled: a third send runs nothing more.
         await postMessage(server.deps, input);
         expect([writes, events.filter((id) => id === row.id).length]).toEqual([replayed, 1]);
       } finally {

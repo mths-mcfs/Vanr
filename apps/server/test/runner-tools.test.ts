@@ -1,7 +1,3 @@
-// The agent using the runner lent to it, end to end with the real runner (a sandbox that only reports on): commands and files,
-// the workspace's command timeout, and a secret request delivered sealed from the card. The agent's runtime
-// (the model loop) comes with a later module, so each tool call goes through `runTool` with the tools the runtime
-// would pick for the agent (`environmentToolsFor`), as the person who asked; the people's side goes over HTTP.
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

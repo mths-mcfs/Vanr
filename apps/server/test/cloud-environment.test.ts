@@ -1,6 +1,3 @@
-// The cloud environment behind the ComputerProvider, with the fake provider and the test's clock: the machine
-// opens on first use, pauses by itself after the idle time and comes back with its files; the minutes count per
-// day, and the day's limit and the month's budget refuse before anything runs.
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -1697,13 +1694,11 @@ describe("the cloud environment, review attacks", () => {
   test(
     "R2 Blocker 5: truncating after storableText never leaves a lone surrogate in terminal, approval trail, or cut()",
     async () => {
-      // Check cut() when a 4-byte emoji straddles TOOL_OUTPUT_MAX (19999..20000).
       const cutInput = `${"a".repeat(runtimeTools.TOOL_OUTPUT_MAX - 1)}😀tail`;
       const cutOut = runtimeTools.cut(cutInput);
       expect(isStorable(cutOut)).toBe(true);
       expect(cutOut.endsWith("\n[…cut]")).toBe(true);
 
-      // Check real runtime toolTerminal (at TERMINAL_MAX boundary) and settleApproval (at 200-char boundary)
       // persisted into PGlite JSONB columns.
       const t = await setup();
       await t.settings({ enabled: true });

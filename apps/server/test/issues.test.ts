@@ -1,8 +1,3 @@
-// The issue routes (routes/issues.ts): numbers per workspace, criteria, moving between stages, the timeline and
-// the notices; the board's columns; who may call each route (a member of the workspace, never another one's);
-// a short number of another workspace, missing or malformed answered the same; attachments the person can't
-// open rejected; an agent assignee and "ask an agent" rejected at their entry while the runtime isn't there; and
-// the routines subscribed to `issue.created` fired once per issue a person opens.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Issue, IssueActivity, IssueColumn, RoutineTarget } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -413,7 +408,6 @@ describe("who may call", () => {
         const res = await call(stranger, workspaceId, method, path, data);
         expect([path, res.status, res.json.error.code]).toEqual([path, 404, "not_found"]);
       }
-      // Nothing changed.
       const still = await ok<Issue>(call(ana, workspaceId, "GET", `/issues/seq/${issue.number}`));
       expect([still.title, still.criteria[0]?.done]).toEqual(["Ours", false]);
       expect((await ok<{ issues: Issue[] }>(call(ana, workspaceId, "GET", "/issues"))).issues).toHaveLength(

@@ -1,6 +1,3 @@
-// Pausing an assignment is for whoever may act on it (`actOn`). Its run stops at once, in the person's name, only when
-// they may also stop that run elsewhere (`mayStopRun`); otherwise the engine's halt ends it, in nobody's name.
-// Whoever may not act on the assignment stops nothing.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

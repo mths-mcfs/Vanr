@@ -1,7 +1,3 @@
-// The connectors' OAuth (MCP spec 2026-07-28), through the connector routes: the issuer is checked and recorded
-// with the credential, `iss` is validated before the code is exchanged (RFC 9207), and the first scope comes from
-// the challenge. The agent's own step on `insufficient_scope` left with the Principal Agent's MCP tools (S8, #287). The attacks (a return from another issuer, a swapped issuer, the internal network in the new
-// addresses) show the block.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";

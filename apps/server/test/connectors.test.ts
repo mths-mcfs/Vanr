@@ -1,6 +1,3 @@
-// The catalog connectors (key and OAuth), the own MCP server and the agent's repositories, end to end through the
-// connector routes: the server talks to a real fake MCP server (local HTTP). The catalog's addresses answer from
-// the fake, rewritten to the catalog's origin both ways. The Principal Agent calls no MCP tool (S8, #287).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { asc, eq } from "drizzle-orm";
@@ -433,7 +430,6 @@ describe("the agent's access", () => {
   });
 
   test("argsValidator: a schema in another draft's form checks without refusing a valid call", () => {
-    // Findings of the adversarial review.
     const draft7 = argsValidator({
       properties: { a: { $ref: "#/definitions/A" }, format: { type: "string" } },
       definitions: { A: { type: "string" } },
@@ -478,7 +474,7 @@ describe("the agent's access", () => {
       );
       expect(again.scopes).toEqual(expect.arrayContaining([alpha, beta]));
 
-      // PUT /access requires version for scopes and tools (including empty lists) (#167); incremental keys stay free.
+      // PUT /access requires version for scopes and tools (including empty lists); incremental keys stay free.
       const accessPath = `${t.w}/agents/${t.lia.id}/access`;
       const acc0 = await ok(call(t.ana, "GET", accessPath));
       for (const body of [

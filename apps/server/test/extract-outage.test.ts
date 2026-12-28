@@ -1,6 +1,3 @@
-// The extraction queue during a bucket outage (the fake S3's `override` answers in its place): the attempts
-// are for failures of the file itself; an outage gives the attempt back and waits, 1 min doubling to 1 h, and
-// after 24 h of waits the version is marked with its own reason, which a pass once an hour undoes.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";

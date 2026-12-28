@@ -1,6 +1,3 @@
-// Where integrations may connect: one decision point (integrations/net.ts) for MCP, S3, IMAP and SMTP, the
-// connection to the IP it checked, every redirect checked again, TLS unless the operator allows plain text, and
-// replies with a byte cap and a deadline.
 import { afterEach, describe, expect, test } from "bun:test";
 import { createServer, type Server, type Socket } from "node:net";
 import { HttpError } from "../src/http";

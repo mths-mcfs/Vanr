@@ -1,12 +1,3 @@
-// Wave 2E verification suite:
-// 1. Live WebSocket resumable stream tests (real server + real sockets): disconnect/reconnect mid-stream
-//    with two concurrent runs, strict replay-before-live ordering with zero duplicates, requester-only
-//    private draft isolation on replay, permission revocation denial before replay, and buffer eviction /
-//    cursor-ahead resync fallback wired into RealtimeClient + runs-store.
-// 2. Real Postgres DBOS durability tests (run when VANR_TEST_POSTGRES_URL is set, matching CI's postgres
-//    job): boot-order verification, debate & routine crash-after-side-effect recovery without duplicate
-//    paid calls or duplicate side effects, interrupted agent run recovery, and one-recovery-owner legacy
-//    cutover safety.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { EventType } from "@ag-ui/core";
 import { DBOS } from "@dbos-inc/dbos-sdk";
@@ -190,7 +181,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
         [6, false, "run_B"],
       ]);
 
-      // Verify zero duplicates across disconnect + reconnect and complete reconstructed text for both runs
       const all = [...sock1.frames, ...sock2.frames].filter((f) => f.type === "event");
       const seqs = all.map((f) => f.seq);
       expect(seqs).toEqual([1, 2, 3, 4, 5, 6]);
@@ -395,7 +385,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
         reason: "epoch_mismatch",
       });
 
-      // Verify RealtimeClient receives the real server's eviction resync signal, resets cursor, and refetches HTTP active-runs
       const clock = new ManualClock();
       const resyncEvents: Array<[string, string]> = [];
       const httpRefetches: Array<{ channelId: string; status: number; runs: unknown }> = [];
@@ -903,7 +892,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         expect(doneExec.messageId).toBeTruthy();
         const callsAfterFirst = modelCalls;
 
-        // Verify `runs.status = 'done'` and `runs.finalMessageId` match the exact committed reply,
         // and NO bogus error notice message was inserted under that run!
         const [runRow] = await srv.deps.db
           .select()
@@ -1001,7 +989,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect.objectContaining({ tool: "reply", title: "Reply in #general", decision: "allow" }),
         ]);
         const callsAfterDry = modelCalls;
-        // Verify `runs.wouldDo` and `runs.finalMessageId` were persisted on the `runs` row itself!
         const [dryRunRow] = await srv.deps.db
           .select()
           .from(runs)
@@ -2792,7 +2779,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
             .where(eq(schema.issueSessions.issueId, issue.id));
           expect(sessionAfter?.state).toBe("complete");
 
-          // Second healthy tick emits nothing further.
           await srv.runtime.tick();
           expect(runEnds.filter((e) => e.runId === runId)).toHaveLength(1);
           expect(completedEvents.filter((e) => e.runId === runId)).toHaveLength(1);
@@ -2882,7 +2868,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect(dispatch?.state).toBe("handled");
           expect(dispatch?.status).toBe("failed");
 
-          // Second tick must not emit a duplicate `draft.created`, `run.completed`, or `onRunEnd`.
           await srv.runtime.tick();
           expect(draftEvents.filter((e) => e.draft?.runId === runId)).toHaveLength(1);
           expect(completedEvents.filter((e) => e.runId === runId)).toHaveLength(1);
@@ -3568,7 +3553,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
             .where(eq(schema.issueSessions.issueId, issueB.id));
           expect(sessBAfter?.state).toBe("canceled");
 
-          // Second healthy tick emits nothing further.
           await srv.runtime.tick();
           expect(stoppedEvents.filter((e) => e.runId === runIdB)).toHaveLength(1);
           expect(runEnds.filter((e) => e.runId === runIdB)).toHaveLength(1);
@@ -4033,7 +4017,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         }
 
         try {
-          // Next healthy tick MUST preserve `canceled` (NOT overwrite with `failed/internal`)!
           await srv.runtime.tick();
           await srv.deps.runtime.settle();
 
@@ -4292,7 +4275,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect(injectedConcurrentCancel).toBe(true);
           expect(failedReactionDelete).toBe(true);
 
-          // Verify the queued fallback upgraded from generic `failed/internal` to `canceled`!
           const queue = (
             srv.runtime as unknown as {
               unresolvedFinishes: Array<{
@@ -4535,7 +4517,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         expect(dbosCalls.filter((c) => !c.synth && c.agent === "Beta")).toHaveLength(1);
         expect(dbosCalls.filter((c) => c.synth)).toHaveLength(1);
 
-        // Verify Alpha's cached post was persisted once (no duplicate posts!)
         const postsAfter = await server2.deps.db
           .select()
           .from(debatePosts)
@@ -4544,7 +4525,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         expect(alphaPosts).toHaveLength(1);
         expect(alphaPosts[0]?.body).toContain("CachedAlpha");
 
-        // Verify DBOS recovered the original `deb:<id>` workflow with ZERO fork/double-recovery
         const wfAfter = await admin<{ workflow_uuid: string; status: string }[]>`
           select workflow_uuid, status
           from ${admin(DURABLE_SCHEMA)}.workflow_status
@@ -4552,7 +4532,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         `;
         expect([...wfAfter]).toEqual([{ workflow_uuid: wfId, status: "SUCCESS" }]);
 
-        // Verify legacy pre-upgrade debate completed WITHOUT creating any DBOS workflow (zero forced cutover!)
         const legacyWfs = await admin<{ workflow_uuid: string }[]>`
           select workflow_uuid
           from ${admin(DURABLE_SCHEMA)}.workflow_status
@@ -5067,7 +5046,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         if (regVer.duplicate) throw new Error("unexpected duplicate");
         const firstVer = await startRoutineRun(s1.deps, regVer.run);
         expect(firstVer.status).toBe("ok");
-        // Now edit routine to v2 pointing to `general` channel
         await saveRoutine(
           s1.deps,
           versionedRtn,
@@ -5517,7 +5495,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         expect(afterFallback?.status).toBe("open");
         expect(afterFallback?.phase).toBe("human_turn");
 
-        // 12. Crash recovery of transactional `debate.concluded` outbox (S11 + S5):
+        // 12. Crash recovery of transactional `debate.concluded` outbox:
         //     Interrupt right AFTER `synthesize`'s real DB transaction commits `status: "done"` AND inserts
         //     the real `debate:concluded:<id>` marker (never inserting the marker manually!), then verify
         //     `debateDeadlines` / server #2 drains the real marker once without re-synthesizing.
@@ -5583,7 +5561,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           );
         expect(outboxExecsBefore).toHaveLength(0);
 
-        // 13. Routine conversation recovery edge cases (S2, S3, S4, S6):
+        // 13. Routine conversation recovery edge cases:
         //     - User cancellation (`status: "canceled", errorCode: null`) -> terminal `canceled` (no re-run)
         //     - Terminal failure (`status: "failed", errorCode: "step_limit"`) -> terminal `step_limit` (no re-run)
         //     - Interrupted failure (`status: "failed", errorCode: "interrupted"`) WITH a failure-notice message
@@ -5694,7 +5672,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         await s1.deps.db.delete(messages).where(eq(messages.runId, ucPriorRun.id));
         await s1.deps.db.delete(messages).where(eq(messages.runId, siPriorRun.id));
         await s1.deps.db.delete(messages).where(eq(messages.runId, tfPriorRun.id));
-        // Keep a failure-notice message on `ncPriorRun` to prove S3 does NOT turn it into `ok`!
+        // Keep a failure-notice message on `ncPriorRun` to prove recovery does NOT turn it into `ok`!
         await s1.deps.db
           .update(messages)
           .set({ body: "I couldn't finish this (step_limit)." })
@@ -5740,7 +5718,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
             .where(eq(routines.id, rtnRow.id));
         }
 
-        // S4: Set `regDeadlineExp` to `running` with an ALREADY-EXPIRED `deadlineAt` -> recovery MUST fail `time_limit` without calling `runFor`!
+        // Set `regDeadlineExp` to `running` with an ALREADY-EXPIRED `deadlineAt` -> recovery MUST fail `time_limit` without calling `runFor`!
         const pastDeadline = new Date(Date.now() - 5_000);
         await s1.deps.db
           .update(routineExecutions)
@@ -5762,7 +5740,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           : [];
         expect(dlRuns).toHaveLength(0);
 
-        // S6: Seed `regOldVer` as an expired `running` execution (past `STALE_GRACE_MS`) whose DBOS workflow
+        // Seed `regOldVer` as an expired `running` execution (past `STALE_GRACE_MS`) whose DBOS workflow
         // is `PENDING` on an OLDER `application_version` ("v0-old") -> `drainQueues` on server #2 MUST cancel
         // & fork `:f1` (closing with `time_limit`) instead of failing it `interrupted` as legacy!
         const oldVerStart = new Date(Date.now() - 4 * 60 * 60_000);
@@ -5857,7 +5835,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         });
         const s2 = dbosSrv2;
 
-        // Trigger a periodic tick (`debateDeadlines` + `drainQueues`) on server #2 to also exercise S5 + S6!
+        // Trigger a periodic tick (`debateDeadlines` + `drainQueues`) on server #2!
         await debateDeadlines(s2.deps);
         await drainQueues(s2.deps);
 
@@ -5953,7 +5931,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           await s2.deps.db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, ncTrigger.id)),
         ).toHaveLength(2);
 
-        // S6: Expired old-version DBOS workflow was canceled and forked onto `:f1`, which closed it
+        // Expired old-version DBOS workflow was canceled and forked onto `:f1`, which closed it
         // cleanly as `time_limit` rather than `recoverInterrupted` failing it as legacy `interrupted`!
         const [oldVerExecAfter] = await s2.deps.db
           .select()
@@ -6013,8 +5991,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         const s = dbosSrv;
         const ana = await signedIn(s, "Ana", "ana@w2e-s5.test");
         const { workspaceId } = await seedWorkspace(s, ana, "W2E S5");
-        // One seat is enough: S5 is the durable recovery of a debate's workflow, not who sits at it. (The S4 half,
-        // a debate routine's deadline with two agents, left with the multi-agent cutover.)
+        // One seat is enough: this is the durable recovery of a debate's workflow, not who sits at it.
         const agtA = await swapPrincipal(s.deps.db, {
           id: newId("agt"),
           workspaceId,

@@ -1,7 +1,3 @@
-// When the agent's commands and file writes wait for a person, apart from the sandbox, end to end with a real
-// runner: Manual and Auto, prefix rules, deleting that always asks a person (K3, no "remember"), and the
-// "deny" rule that also holds in a job's Claude Code. Each call goes through `runTool` with the tools the runtime
-// would pick (`environmentToolsFor`); the approval card is the request the gate builds.
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

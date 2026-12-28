@@ -1,9 +1,3 @@
-// A key revoked while an agent is being saved on it. The save checks the key and the model inside the transaction that
-// writes the agent, after holding the workspace's keys, and the revocation holds the same row: whichever comes first,
-// no agent ends up on a revoked key, nor on a model whose provider just lost the workspace's last key.
-// The test forces each order on the real server. Revoked first: the revocation runs right before the save's
-// transaction opens, after everything the save checked before it (the old window). Saved first: the revocation is
-// asked while the save's transaction is open, and lands after it commits.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type Api, ApiError, createClient } from "@vanr/client";
 import type { CredentialProvider } from "@vanr/contract";

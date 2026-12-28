@@ -1,6 +1,4 @@
-// The bases routes over raw HTTP, with the shape the origin's typed client had (`api.bases.*`), for the bases
-// tests. The typed client comes with the client package; until then each call is a real request through the
-// browser's session, and a rejected one throws `ApiError` with the status and the code of the envelope.
+// The bases routes over raw HTTP through the signed-in browser session; failures throw ApiError with the envelope's status and code.
 import type {
   Base,
   BaseAggregateInput,

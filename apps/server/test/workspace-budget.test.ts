@@ -1,7 +1,3 @@
-// The calls no agent pays (a search answer, a wiki check, a new agent's draft) go on the workspace's month budget:
-// each one reserves before the model call and stops with 402 workspace.budget once the month's spend (every call
-// of the workspace, agents' included) reaches it. The usage report shows what they cost to whoever has view_usage.
-// The test server answers through the test model, which costs nothing; these calls take the paid path instead.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createClient } from "@vanr/client";
 import { schema } from "@vanr/engine/db";

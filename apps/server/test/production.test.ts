@@ -1,4 +1,3 @@
-// With Postgres the server is a single instance. These run only on a real Postgres (the CI `postgres` job).
 import { describe, expect, test } from "bun:test";
 import postgres from "postgres";
 import { INSTANCE_LOCK } from "../src/instance-lock";

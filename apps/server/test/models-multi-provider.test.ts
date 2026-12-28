@@ -1,7 +1,3 @@
-// OpenAI, Google and OpenRouter credentials on the real server, through the real client, with a local server in place
-// of each provider's API: what a workspace registers and picks, what an agent's turn costs to the micro and what its
-// cap refuses, and that the product's own calls stay on the workspace's key. The installation has its own Anthropic
-// and OpenAI keys all along: no call may use them.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { type Api, ApiError, createClient } from "@vanr/client";
 import type { CredentialProvider, HarnessKind } from "@vanr/contract";

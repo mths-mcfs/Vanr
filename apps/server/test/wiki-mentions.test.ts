@@ -1,5 +1,3 @@
-// Wiki mentions: search (`GET /wiki/mentions`), batch ACL resolution (`POST /wiki/mentions/resolve`),
-// immediate revocation on channel/project removal, and opaque `.zip` export without leaking restricted titles.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type {
   ResolveWikiMentionsResult,
@@ -123,7 +121,6 @@ describe("wiki mentions search & ACL resolution", () => {
 
     const principal = await principalIn(server, workspaceId);
 
-    // Seed an active sector and an archived sector.
     const activeSector = await createSector(db(), {
       workspaceId,
       name: "Financeiro Ops",
@@ -143,7 +140,6 @@ describe("wiki mentions search & ACL resolution", () => {
       .set({ archivedAt: server.deps.now() })
       .where(eq(sectors.id, archivedSector.id));
 
-    // Seed active, trashed, and ILIKE-special pages.
     const pubPage = await createPage(server.deps, {
       workspaceId,
       title: "Playbook Financeiro",
@@ -200,7 +196,6 @@ describe("wiki mentions search & ACL resolution", () => {
       author: { type: "person", id: ana.user.id },
     });
 
-    // Seed standalone Base + Row.
     const publicBase = await createDatabase(server.deps, {
       workspaceId,
       title: "Clientes Ativos",
@@ -216,7 +211,6 @@ describe("wiki mentions search & ACL resolution", () => {
       props: { [publicTable.titlePropId]: "Acme Corp" },
     });
 
-    // Seed active issue and archived issue.
     const activeIssue = await createIssue(server.deps, {
       workspaceId,
       title: "Revisar contrato Acme",
@@ -327,7 +321,6 @@ describe("wiki mentions search & ACL resolution", () => {
     expect(clampedLim.status).toBe(200);
     expect(clampedLim.data.items).toHaveLength(50);
 
-    // 6. Outsider (non-member) gets 404.
     const foreignRes = await searchMentions(outsider, workspaceId, { q: "Playbook" });
     expect(foreignRes.status).toBe(404);
   });
@@ -403,7 +396,6 @@ describe("wiki mentions search & ACL resolution", () => {
     });
     await db().update(issues).set({ projectId: secretProject.id }).where(eq(issues.id, secretIssue.id));
 
-    // 4. Validate payload errors (400).
     expect((await resolveMentions(beto, workspaceId, { refs: [{ kind: "page", id: "pg_1" }] })).status).toBe(
       400,
     );
@@ -439,7 +431,6 @@ describe("wiki mentions search & ACL resolution", () => {
     // 5. Authorized reader (`beto`) sees all 6 kinds in workspaceId, and `accessible: false` for foreign/missing.
     const betoRes = await resolveMentions(beto, workspaceId, { refs });
     expect(betoRes.status).toBe(200);
-    // 12 input refs -> 11 deduplicated results.
     expect(betoRes.data.mentions).toHaveLength(11);
     const betoByKey = new Map<string, WikiResolvedMention>(
       betoRes.data.mentions.map((m) => [`${m.kind}:${m.id}`, m]),
@@ -853,7 +844,7 @@ describe("wiki mentions search & ACL resolution", () => {
     expect(deltaSingle.data.items[0]?.id).toBe(exactDelta.id);
     expect(deltaSingle.data.items[0]?.label).toBe("Delta");
 
-    // (b) 101 issues (#1..#101) where #1 is oldest and #101 is newest.
+    // (b) 101 issues (1..101) where 1 is oldest and 101 is newest.
     const firstIssue = await createIssue(server.deps, {
       workspaceId,
       title: "Primeira tarefa",

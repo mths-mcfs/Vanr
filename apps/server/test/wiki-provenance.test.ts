@@ -1,4 +1,3 @@
-// Server route, Hocuspocus live-origin, and ACL tests for Human vs Agent Wiki Provenance.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { WikiPageProvenance } from "@vanr/contract";
 import type { BlobStore } from "@vanr/engine/blobs";
@@ -304,7 +303,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
         // Close both sockets: because the draft has a conflict, beforeUnloadDocument leaves it dirty on disk!
         liveAna.close();
         liveBeto.close();
-        // Wait for unload + persisted offline read:
         await Bun.sleep(150);
         const offlineDraft = (
           await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${created.slug}/provenance`)
@@ -581,7 +579,7 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
       );
       await server.deps.blobs.put(wikiProvDraftKey(workspaceId, bigRow.id), payload, "application/json");
 
-      // Adding sidecar #2006 via writeProvenanceSidecar MUST preserve all 2,005 prior versions (no 2,000-entry cliff!).
+      // Adding provenance sidecar 2006 via writeProvenanceSidecar MUST preserve all 2,005 prior versions (no 2,000-entry cliff!).
       await writeProvenanceSidecar(server.deps.blobs, wikiProvRevKey(workspaceId, bigRow.id, 2006), {
         steps: [
           {
@@ -700,7 +698,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
         await beforeWriteReached;
 
         // Page is now at v2 in DB while publish is paused right before writing rev-2.json.
-        // Trash and permanently purge the page!
         const latestA = await pageBySlug(server.deps.db, { workspaceId, system: true }, pageA.slug);
         const trashedA = await trashPage(server.deps, latestA, member);
         expect(await purgePage(server.deps, trashedA, member)).toBe(true);

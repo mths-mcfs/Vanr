@@ -1,7 +1,3 @@
-// The send queue with an undo window (outbox.ts). The agent tools queue (runtime/tools, mail-tools), the runtime's
-// tick and timer deliver and the undo route cancels; here the tests call
-// `queueSend`, `deliverDue` and `cancelQueued` the way those callers do, with the clock injected: the deadline
-// passes when the test moves the clock, never by waiting. The IMAP/SMTP server is the local fake.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -947,8 +943,8 @@ function failingQuotaDelete(deps: AppDeps): AppDeps["db"] {
 }
 
 /**
- * Module-test double: projects `agentMailboxes` rows as `isPrimary: false` without relaxing S8 or the DB's
- * `agents_principal_chk` constraint, so `deliverMail` reaches `transmitComposioMail` against real SQL tables.
+ * Module-test double: projects `agentMailboxes` rows as `isPrimary: false` without relaxing the Principal Agent
+ * rule or the DB's `agents_principal_chk` constraint, so `deliverMail` reaches `transmitComposioMail` against real SQL tables.
  */
 function asNonPrincipalMailbox(deps: AppDeps): AppDeps["db"] {
   return new Proxy(deps.db, {

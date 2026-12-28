@@ -1,7 +1,4 @@
-// A fake cloud machine for the tests: each machine is a temporary folder and the commands really run in a shell,
-// with the machine's folder in place of /home/user. It pauses when idle by the test's clock, as E2B does, and logs
-// what the server asked, to check the session and the network. The screen keeps the mouse, what was typed and the
-// keys, and the shot is a real PNG of the screen's size.
+// Fake cloud machine: each machine is a temp folder where commands really run (folder in place of /home/user), pausing when idle by the test's clock as E2B does.
 import {
   appendFileSync,
   existsSync,

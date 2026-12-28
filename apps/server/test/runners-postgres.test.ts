@@ -1,6 +1,3 @@
-// Runner decisions at the same time on a real Postgres: the server's pool runs the requests on several connections
-// at once, so the agent's lock (pg_advisory_xact_lock) when a person takes over the browser and the single conditional
-// UPDATE of a pairing confirmation and of a delivered secret are what keep one outcome. These run only in the CI postgres job.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

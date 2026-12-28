@@ -1,9 +1,3 @@
-// The guard's lexer against Postgres itself (PGlite) as the oracle, on texts drawn from templates over the tricky
-// parts of the lexical structure: comments and their line ends, string constants with every prefix and their
-// continuation across a newline, dollar quotes, quoted identifiers, odd whitespace, each one trying to hide a
-// second command. Property: a text the guard accepts runs as at most one command and changes nothing, under both
-// standard_conforming_strings settings. The seed is fixed, so a failure always reproduces; a wider run of the same
-// grammar lives outside the repo.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { memoryPostgres } from "@vanr/engine/sqlconn";
 import { guardStatement } from "../src/integrations/sql-guard";

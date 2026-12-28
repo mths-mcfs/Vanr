@@ -1,8 +1,3 @@
-// The agent's content tools (runtime/content-tools.ts) on a real database: Drive, wiki, issues, calendar,
-// routines and debates, their undo through the route, and what the agent and the person who asked may read
-// (a private channel's file, a restricted wiki page, a page that takes only proposals, a private debate). Each
-// write reads back through its own route; the routines and debates routes come with a later module, so those
-// read back from their rows.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { CalendarRange, FileDetail, Issue, IssueActivity, IssueSession } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -973,7 +968,6 @@ describe("content tools", () => {
       expect(updated.isError).toBe(true);
       expect(updated.content).toContain("permission to update");
 
-      // Version remains 1.
       const detail = await api<FileDetail>(beto, ws, "GET", `/files/${file?.id}`);
       expect(detail.version).toBe(1);
     },

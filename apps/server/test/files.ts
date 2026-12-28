@@ -1,5 +1,4 @@
-// Test files made on the spot (a PDF with text per page, docx, pptx, xlsx, odt, epub, PNG), with no binary kept
-// in the repository.
+// Builds test files on the spot (PDF, PPTX, XLSX, ODT, EPUB, PNG), with no binary kept in the repository.
 import { strToU8, zipSync } from "fflate";
 import sharp from "sharp";
 

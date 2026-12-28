@@ -1,7 +1,3 @@
-// Wiki Notion metadata API (#392 PR 2a): parent_id FK ON DELETE SET NULL (parent_id),
-// optional untitled creation with 23505 slug collision retry, template ACL inheritance &
-// apply-template guards, icon/cover validation with Drive ACL, and per-reader favorites &
-// readable parentId projection across list, search and detail.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type Api, ApiError, createClient } from "@vanr/client";
 import { schema } from "@vanr/engine/db";
@@ -101,7 +97,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     const searchWhileTrashed = await ana.api.getWikiSearch({ workspaceId, query: { q: "Child Page" } });
     expect(searchWhileTrashed.find((p) => p.slug === child.slug)?.parentId).toBeNull();
 
-    // Restoring brings parentId back.
     await ana.api.restoreWikiTrash({ workspaceId, trashId: parent.slug });
     expect((await ana.api.getWikiPage({ workspaceId, pageId: child.slug })).parentId).toBe(parent.id);
 
@@ -326,7 +321,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(dirtyErr.status).toBe(409);
     expect(dirtyErr.rawCode).toBe("wiki.dirty_draft");
 
-    // Trashed template returns 404.
     await ana.api.deleteWikiPage({ workspaceId, pageId: openTemplate.slug });
     expect(
       (await clientError(ana.api.createWikiPage({ workspaceId, body: { fromTemplateId: openTemplate.id } })))
@@ -385,7 +379,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     });
     expect(nulIcon.status).toBe(400);
 
-    // Deleted Drive fileId is rejected.
     const deletedCoverErr = await clientError(
       ana.api.createWikiPage({
         workspaceId,
@@ -431,7 +424,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(patched.cover).toEqual({ kind: "preset", value: "sunrise_1", positionY: 80 });
     expect(patched.isTemplate).toBe(true);
 
-    // PATCH /meta rejects unreadable fileId.
     expect(
       (
         await clientError(
@@ -512,7 +504,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(betoDetail.parentId).toBeNull();
     expect(betoDetail.favorited).toBe(false);
 
-    // List projection: independent per reader.
     const [anaList, betoList] = await Promise.all([
       ana.api.listWikiPages({ workspaceId }),
       beto.api.listWikiPages({ workspaceId }),
@@ -526,7 +517,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(anaList.find((p) => p.slug === otherPage.slug)?.favorited).toBe(false);
     expect(betoList.find((p) => p.slug === otherPage.slug)?.favorited).toBe(true);
 
-    // Search projection: independent per reader.
     const [anaSearch, betoSearch] = await Promise.all([
       ana.api.getWikiSearch({ workspaceId, query: { q: "Public Handbook" } }),
       beto.api.getWikiSearch({ workspaceId, query: { q: "Public Handbook" } }),
@@ -723,7 +713,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     const unchanged = await ana.api.getWikiPage({ workspaceId, pageId: policy.slug });
     expect([unchanged.icon, unchanged.cover]).toEqual([null, null]);
 
-    // Governor can apply the style template.
     const governed = await tryApply(ana, archived.version);
     expect([governed.icon, governed.cover]).toEqual(["💡", { kind: "preset", value: "sky" }]);
   });
@@ -849,7 +838,7 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       "Public Subpage",
     );
 
-    // A1 with templates: open workspace template + private parent + inheritParentAccess -> private child.
+    // With templates: open workspace template + private parent + inheritParentAccess -> private child.
     const openTemplate = await ana.api.createWikiPage({
       workspaceId,
       body: { title: "Open Template", body: "Template text", isTemplate: true },

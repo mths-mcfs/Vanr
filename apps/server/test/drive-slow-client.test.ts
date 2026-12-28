@@ -1,8 +1,3 @@
-// A healthy download to a client that reads slowly. The server here gets a 1 s inactivity limit for every
-// request (the option the harness passes on; Bun's default is 10 s). Bun checks the limit in steps of about
-// 4 s (measured: with 1 s, a 2.5 s pause passes and a 6 s pause is cut), so a 9 s pause stands for the 65 s
-// pause of a slow phone. The Drive's transfers keep their own, longer limit, and the bucket's deadline for each
-// next piece (shortened to 200 ms) doesn't fire while the server is waiting on the client, not on the bucket.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { bucketDeadlines, saveStorage } from "../src/integrations/storage";
 import { isTransfer, TRANSFER_IDLE_SECONDS } from "../src/routes/drive";

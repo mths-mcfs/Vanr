@@ -1,13 +1,3 @@
-// The debate benchmark, part A (accuracy): questions with an answer key, the methods on the same item and the
-// paired comparison. One debate per item: a single agent's answer is the lead's round 0, the vote is round 0's
-// majority and the debate is the last round's majority. The three come from the same samples, so the difference
-// debate − vote measures only the effect of the challenge rounds (Choi et al., 2025).
-//
-// With the simulated provider (below), the number measures the plumbing and the simulation's model, not an LLM.
-// Every turn is a runtime `complete`.
-//
-// Part B (the decision) is the metrics of `GET debates/metrics`: a verdict accepted and reverted, a claim that
-// changed and the blind read.
 import type { DebateCalibration, DebateStyle } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import {
@@ -59,8 +49,6 @@ function arithmetic(expr: string): number {
   }
   return total;
 }
-
-// ---- the simulated provider ----
 
 const textEvents = (text: string, req: ModelRequest): AsyncIterable<ModelEvent> => ({
   async *[Symbol.asyncIterator]() {
@@ -148,8 +136,6 @@ export function simulatedPanel(opts: { accuracy: number; conformity: number; see
     return `My answer is ${answer}.\n${JSON.stringify({ answer: String(answer), confidence, reason: "", evidence: [] })}`;
   });
 }
-
-// ---- running and comparing ----
 
 export interface ItemResult {
   id: string;

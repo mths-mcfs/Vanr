@@ -1,6 +1,3 @@
-// The GitHub App installation, called as the connector routes will call it (they come with a later slice).
-// GitHub is a local fake that checks the app's JWT with the app's public key, turns a user's `code` into a user
-// token and lists the installations accessible to that user; nothing goes out to the network.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createVerify, generateKeyPairSync } from "node:crypto";
 import { schema } from "@vanr/engine/db";

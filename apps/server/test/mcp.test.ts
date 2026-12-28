@@ -88,7 +88,6 @@ test("OAuth with discovery, dynamic registration and PKCE gives a token the serv
   const back = await mcp.authorize(url);
   expect(back.state).toBe("st-1");
   const now = new Date("2026-10-20T12:00:00Z");
-  // Wrong verifier: the server rejects it.
   await expect(
     exchangeCode(
       fetch,

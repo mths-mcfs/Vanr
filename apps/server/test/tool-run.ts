@@ -1,6 +1,4 @@
-// A run of an agent's tools, built by hand on the real deps: the runtime (the model loop that builds the context)
-// comes with a later module. The receipts are real reversible actions (the undo route reads them) and the cards
-// are real messages in the channel, so what a tool did reads back through the routes.
+// A hand-built run of an agent's tools on the real deps: real reversible actions whose receipts and cards read back through the routes.
 
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";

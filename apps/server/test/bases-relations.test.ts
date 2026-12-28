@@ -1,7 +1,3 @@
-// Bases: relation and rollup (the propagation between sources, isolation between workspaces, cycles, the
-// recovery after a crash), the footer's summary and the chart in SQL against the JS oracle (`rollupValue`),
-// the calendar's window, and the grid's bulk write (all or nothing, the caps before any write). The locks
-// only Postgres proves are in bases-postgres.test.ts.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";

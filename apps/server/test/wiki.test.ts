@@ -1,5 +1,3 @@
-// Wiki (T6): links and rename (P0-05), panel (P0-06), properties (P0-07), diff, authorship, restore and
-// trash (P0-09), the zip vault (P0-10) and the search through seam 5.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { WikiPropDef } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -40,7 +38,7 @@ import { memberOf, type Person, seedWorkspace } from "./seed";
 import { apiError, wikiApi } from "./wiki-api";
 import { until } from "./wiki-live";
 
-/** The real search index (T8, Postgres), with the permission in the WHERE. */
+/** The real search index (Postgres), with the permission in the WHERE. */
 const search = { search: (viewer: Viewer, q: string) => server.deps.search.search(viewer, q) };
 let skew = 0;
 const DAY = 86_400_000;
@@ -1877,7 +1875,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki hierarchy moves on Postgres
       const triReason = triRej[0]?.reason as { status?: number; code?: string } | undefined;
       expect(triReason?.code).toBe("wiki.move.cycle");
 
-      // Verify the entire workspace parent graph in Postgres is strictly acyclic.
       const allRows = await pg.deps.db
         .select({ id: schema.knowledgePages.id, parentId: schema.knowledgePages.parentId })
         .from(schema.knowledgePages)
@@ -1925,7 +1922,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki hierarchy moves on Postgres
       expect((await ana.api.wiki.getWikiPage(workspaceId, low.slug)).body).toBe("Template body");
       pageLock.row = originalRow;
 
-      // 4. Cross-workspace parentId never locks the foreign row (A3): editing a page in workspace B
+      // 4. Cross-workspace parentId never locks the foreign row: editing a page in workspace B
       // completes immediately while a move in workspace A targeting it (with foreign.id < local.id) is paused.
       const otherWs = (await seedWorkspace(pg, ana, "Postgres Move Foreign")).workspaceId;
       const inWs1 = await ana.api.wiki.createWikiPage(workspaceId, { title: "Cross A", body: "a" });
@@ -1950,7 +1947,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki hierarchy moves on Postgres
       expect(await badMove).toBe(404);
       pageLock.row = originalRow;
 
-      // 5. Interleave importVault with expired trashed attachment purge (S3): files -> wiki_attachments
+      // 5. Interleave importVault with expired trashed attachment purge: files -> wiki_attachments
       // lock order completes with 0 deadlocks in both forced interleaving and parallel purgeTrash.
       const past = new Date(pg.deps.now().getTime() - 1000);
       const seedExpired = async (fileName: string) => {
@@ -2610,7 +2607,6 @@ describe("wiki read-path projections and batching (W3A-12)", () => {
         })),
       );
 
-      // Check parity against requireDeleter() for every row, for both admin (Ana) and member (Beto).
       const rows = await server.deps.db
         .select()
         .from(schema.knowledgePages)
@@ -2830,7 +2826,6 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
     expect(trashedCycleErr.message).not.toContain("TrashedMidTitle");
     expect(trashedCycleErr.message).not.toContain(trashedMid.slug);
 
-    // Cross-workspace parent returns 404.
     const foreignParent = await ana.api.wiki.createWikiPage(otherWs, { title: "Foreign", body: "other" });
     const foreignErr = await apiError(
       ana.api.wiki.moveWikiPage(workspaceId, a.slug, { parentId: foreignParent.id }),
@@ -2959,7 +2954,7 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
     expect(Object.keys(intersectZip)).toEqual(["wiki/assets/open.txt"]);
 
     // Re-importing a vault with a path occupied by a private-channel attachment preserves the active
-    // wiki_attachments fileId and creates no duplicate Drive file (A1).
+    // wiki_attachments fileId and creates no duplicate Drive file.
     const driveFilesBefore = await server.deps.db
       .select({ id: schema.files.id })
       .from(schema.files)

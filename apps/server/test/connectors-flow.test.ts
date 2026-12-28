@@ -1,8 +1,3 @@
-// The connectors' OAuth round trip and their credential, called as the connector routes will call them (the
-// routes come with a later slice): the state is spent on first use and only counts for the same person, in the
-// same session, before it expires and while that person can still configure the workspace; a refresh that two
-// runs need at once is one exchange; and two servers whose paths differ only in case keep separate credentials.
-// The OAuth server is the local fake MCP; nothing goes out to the network.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";

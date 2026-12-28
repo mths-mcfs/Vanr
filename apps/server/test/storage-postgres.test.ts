@@ -1,10 +1,4 @@
-// The destination change against a Drive write on a real Postgres, from two connections (the CI `postgres`
-// job). The write is held inside its own transaction, right after it read the storage row shared; the change
-// runs on a second connection and must wait for that lock, then count the new row and be rejected.
-//
-// VANR_TEST_STORAGE_UNLOCKED=1 swaps the locked read for one without the lock (a double of `storageLock.row`):
-// then the change doesn't wait, is accepted, and the file it leaves behind answers 404. The CI runs it that
-// way too and expects this test to FAIL, which proves the test depends on the locks.
+// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): the write holds the storage row shared while the destination change waits. VANR_TEST_STORAGE_UNLOCKED=1 removes the lock and CI expects the test to fail.
 import { describe, expect, test } from "bun:test";
 import { openDb, schema } from "@vanr/engine/db";
 import { eq, sql } from "drizzle-orm";

@@ -1,7 +1,3 @@
-// Notifications: the inbox routes, Web Push subscriptions and notification delivery from end to end (a notice is created,
-// goes out by push and email, and the final state is saved). No network: push goes out through the fake fetch
-// and the test decrypts the body the way the browser would (push-receiver.ts). The notices are created with
-// `notify`, the function chat, control and the other areas call (those routes come with later slices).
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { NotificationSettings } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

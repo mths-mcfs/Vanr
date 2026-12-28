@@ -1,6 +1,3 @@
-// Memory: immutable versions and restore, the three stores, the store cap, and the agent's instruction versions
-// (through the agent routes). The agent's tools (remember, the memory tool, flag A) wait for the runtime (P16). Where the origin had the agent
-// write a memory through a run, the test writes the same row with `createMemory` and the agent as its author.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { InstructionVersion, Memory, MemoryVersion } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -83,7 +80,7 @@ const update = (who: Person, workspaceId: string, memoryId: string, data: Record
 const create = (who: Person, workspaceId: string, data: Record<string, unknown>) =>
   call<Memory>(who, workspaceId, "POST", "/memories", data);
 
-/** What `remember` writes in the agent's store (the run comes with S6). */
+/** What `remember` writes in the agent's store. */
 async function remembered(t: Awaited<ReturnType<typeof team>>, text: string) {
   const at = new Date();
   return createMemory(
@@ -310,7 +307,7 @@ describe("instruction versions", () => {
       });
 
       // An accepted proposal writes a version with the proposal; undoing it writes another. The proposal is the
-      // row the agent's propose tool writes (the run comes with the runtime, P16).
+      // row the agent's propose tool writes.
       const proposalId = newId("prp");
       await server.deps.db.insert(schema.proposals).values({
         id: proposalId,

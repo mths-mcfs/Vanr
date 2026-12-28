@@ -1,6 +1,3 @@
-// Posting and reading messages (messages.ts): the safe resend by clientId, mentions, quotes, thread replies,
-// the page cursor, what the hub tells and the search index entry each post writes. The tests call `postMessage` the
-// way the chat route does.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

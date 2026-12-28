@@ -1,7 +1,3 @@
-// The memory tool (runtime/memory-tool.ts) on a real database: the six commands on the agent's store with the
-// texts of the tool's docs, the three stores and what each run may open, the workspace's store read only (it
-// changes by proposal), and a write under flag A going to the review queue. What the tool wrote reads back
-// through the memory routes.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Memory, MemoryReview, MemoryVersion, Proposal, ProposalList } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

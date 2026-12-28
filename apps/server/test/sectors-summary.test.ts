@@ -1,5 +1,3 @@
-// Regression and parity tests for batched `summarizeSectorActivity`, `countOpenDecisionsBySector`,
-// `coverageFor().coverageBatch()`, and `sectorBudget().statuses()` on PGlite.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { CoveragePort, KnowledgeCoverage, SectorBudgetPort, SectorBudgetStatus } from "@vanr/contract";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";

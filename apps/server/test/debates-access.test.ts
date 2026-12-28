@@ -1,6 +1,3 @@
-// Who seats which agent at a debate, who reads a private channel's debate, what a stalled turn tells while the
-// debate is anonymous, and the estimate's amount, on the real server (PGlite). Rui's model call fails with a message
-// that names him; Gate's turns wait for the test; Syn fails only the synthesis.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { fakeProvider } from "@vanr/engine/models/fake";

@@ -1,13 +1,4 @@
-// Issues and memory consolidations at the same time on a real Postgres. The server's pool runs transactions on
-// several connections, so what keeps the workspace's issue numbers one after another is the workspace's lock
-// (pg_advisory_xact_lock), what keeps each change of an issue compared with the one before is the issue's row
-// lock, and what keeps a consolidation applied once is its row lock.
-//
-// The "forced" tests don't count on the scheduler: the database double of lock-double.ts holds the first
-// transaction at the point where the lock matters until the second one is seen waiting on a lock or done. With
-// VANR_TEST_DROP_LOCKS=1 the same double leaves the locks out: the CI postgres job runs that mode too and expects
-// these tests to fail on their outcome (LOCK_OUTCOME_MISMATCH), which proves they catch a missing lock.
-// These run only in the CI postgres job.
+// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds a transaction at the lock point while the second waits; VANR_TEST_DROP_LOCKS=1 removes the locks and CI expects the tests to fail (LOCK_OUTCOME_MISMATCH).
 import { describe, expect, spyOn, test } from "bun:test";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -1237,7 +1228,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         await Promise.allSettled(pending2);
       }
 
-      // Interleaving 3 (S3): non-column bulk edits (priority/dueDate, which skip `lockBoard`) running
+      // Interleaving 3: non-column bulk edits (priority/dueDate, which skip `lockBoard`) running
       // concurrently with `deleteProjectStatus(..., moveTo)` when `board_position` order is the reverse of
       // ascending `id` order. Both transactions pre-lock `issues` in ascending `id` order so neither deadlocks.
       const { project: p3, statuses: st3 } = await createProject(server.deps, me, {
@@ -1430,7 +1421,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
       await db.update(schema.issues).set({ boardPosition: 200 }).where(eq(schema.issues.id, idLow));
       await db.update(schema.issues).set({ boardPosition: 100 }).where(eq(schema.issues.id, idHigh));
 
-      // Direction A (S11): deleteColumn pre-locks global issues asc id FOR NO KEY UPDATE first;
+      // Direction A: deleteColumn pre-locks global issues asc id FOR NO KEY UPDATE first;
       // concurrent non-column bulk edit (which skips lockBoard) waits on the same ordered issue lock.
       const heldA = gate();
       const releaseA = gate();
@@ -1491,7 +1482,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         await Promise.allSettled(pendingA);
       }
 
-      // Direction B (S11): non-column bulk holds global issues asc id FOR NO KEY UPDATE first;
+      // Direction B: non-column bulk holds global issues asc id FOR NO KEY UPDATE first;
       // concurrent deleteColumn waits on the same ordered issue lock and remaps cleanly afterward.
       const afterAddB = await addColumn(db, workspaceId, { name: "Global Queue B", stage: "todo" });
       const extraB = afterAddB.find((c) => c.name === "Global Queue B");

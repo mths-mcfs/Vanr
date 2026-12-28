@@ -1,5 +1,3 @@
-// Typed fields of the issues (each value checked against its kind) and saved views with an AND/OR filter (its
-// shape checked, personal or the workspace's), and who may remove each.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Issue, IssueActivity, IssueField, IssueFilter, IssueView } from "@vanr/contract";
 import type { RunningServer } from "../src/server";
@@ -179,7 +177,6 @@ describe("typed fields", () => {
         channelId: theirs,
         fields: { [phase.id]: a?.id ?? "" },
       });
-      // The kind doesn't change.
       expect((await failed(api(ana).updateField(phase.id, { kind: "text" }))).status).toBe(400);
       expect((await failed(api(beto).deleteField(phase.id))).status).toBe(403);
       expect((await ok<{ fields: IssueField[] }>(api(ana).deleteField(phase.id))).fields).toEqual([]);

@@ -1,5 +1,3 @@
-// Batched GET /dms (including self-DM, person DMs, and agent DMs) and batched channel ACL checks
-// in visibleApprovals (GET /approvals, GET /approvals/:id) and visibleProposals (GET /proposals).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

@@ -1,6 +1,4 @@
-// Rows the Drive and search tests stand on. The tests call the functions the workspace, invitation and DM routes
-// call: `createWorkspace` and `joinWorkspace` (members.ts) and `openDm` (channels.ts). A plain channel has no such
-// function; `seedChannel` writes the same columns the channel route writes (with its creator) and nothing else. Every person is a real account (`signedIn`), and roles are `Role`.
+// Fixtures for the route tests: createWorkspace/joinWorkspace/openDm call the real functions, seedChannel writes the same columns as the channel route, and every person is a real signed-in account.
 import type { Role } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

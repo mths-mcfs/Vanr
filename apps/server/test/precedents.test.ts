@@ -1,8 +1,3 @@
-// Sector and process precedents (agent-memory.ts, routes/memories.ts): two processes of one sector each keep their
-// own file at the same path, the search answers by valid time with the process's precedents before the sector's
-// and never another store's, the writer commits only with its caller's transaction, and only a sector's lead or an
-// admin writes (the workspace's agent only for one of them, who asked it), while its members read and everyone else
-// sees nothing.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Memory, MemoryVersion, PrecedentWrite } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -384,7 +379,6 @@ describe("search", () => {
     expect(later).toContain(second);
     expect(later).toContain(scheduled);
     expect(later).not.toContain(first);
-    // Before the first one started: nothing.
     expect(await find(new Date(t0.getTime() - 1))).toEqual([]);
 
     // memoriesAt reads the same windows over the sector's store.
@@ -527,7 +521,6 @@ describe("writer in the caller's transaction", () => {
       { author: { type: "system" } },
     );
     expect((await failure(write(t, { text: "x", supersedes: ws.id }))).status).toBe(404);
-    // Nothing above changed the targets.
     expect((await rowOf(inQuote)).archived).toBe(false);
     expect((await rowOf(inSector)).archived).toBe(false);
 
@@ -983,7 +976,6 @@ describe("the writer is read again under the lock", () => {
 
     expect((await rowOf(p)).text).toBe("Net 30");
     expect(await versionsOf(p)).toHaveLength(1);
-    // The owner still writes.
     expect((await edit({ type: "person", id: t.ana.user.id })).text).toBe("Net 15");
   });
 });

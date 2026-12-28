@@ -1,8 +1,3 @@
-// The access boundary of the runners, over raw HTTP and the two WebSockets: pairing codes (deadline, single use,
-// who may pair or deny), the credential kept as a hash, revocation that drops the live connection, a runner seen or
-// lent across people and workspaces, frames a runner gets wrong, the requests to a person and their notices, two
-// decisions at once, the live view of the agent's browser and the browser's real-time socket. The workspace is
-// created with members.createWorkspace and agents are rows in the database (their routes come with S4 and S5).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -570,7 +565,7 @@ describe("who may call each runner route", () => {
         expiresAt: new Date(server.deps.now().getTime() + 60_000),
       });
       const runnerPath = `${t.ws}/runners/${paired.runnerId}`;
-      // Each route with who may call it in the origin: the runner's manager (who paired it or configures the
+      // Each route with who may call it: the runner's manager (who paired it or configures the
       // workspace), who manages agents, who configures, the agent's editor (owner or agent manager), who may
       // talk to the agent.
       const forbiddenCalls: [string, string, unknown?][] = [

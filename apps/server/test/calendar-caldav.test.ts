@@ -274,7 +274,7 @@ END:VCALENDAR</cal:calendar-data>
           });
         }
 
-        // S2: Depth 1 home listing with HTTP 500 on child resourcetype.
+        // Depth 1 home listing with HTTP 500 on child resourcetype.
         if (u.pathname === "/dav/broken-home/" && req.method === "PROPFIND") {
           const depth = req.headers.get("depth");
           const body =
@@ -287,7 +287,7 @@ END:VCALENDAR</cal:calendar-data>
           });
         }
 
-        // S3: Multiple calendar-home-set hrefs (two same-origin homes; also one with foreign second home).
+        // Multiple calendar-home-set hrefs (two same-origin homes; also one with foreign second home).
         if (u.pathname === "/dav/multi-home/" && req.method === "PROPFIND") {
           return new Response(
             `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/multi-home/</d:href><d:propstat><d:prop><c:calendar-home-set><d:href>/dav/multi-home/one/</d:href><d:href>/dav/multi-home/two/</d:href></c:calendar-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
@@ -321,7 +321,7 @@ END:VCALENDAR</cal:calendar-data>
           );
         }
 
-        // S8: Nested calendar under ordinary collection, cyclic collections, depth/count caps, cross-origin subfolder.
+        // Nested calendar under ordinary collection, cyclic collections, depth/count caps, cross-origin subfolder.
         if (req.method === "PROPFIND") {
           const ms = (inner: string) =>
             new Response(
@@ -957,7 +957,7 @@ END:VCALENDAR</c:calendar-data>
         await unreadOutside(server.deps, workspaceId, [ana.user.id], new Date(BASE + 7 * 86_400_000)),
       ).toEqual([]);
 
-      // S1: Restore events, then truncated XML must NOT clear busy times.
+      // Restore events, then truncated XML must NOT clear busy times.
       reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
       expect(
         ok<OutsideCalendar>(await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`)),
@@ -1037,14 +1037,14 @@ END:VCALENDAR</c:calendar-data>
     expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([]);
 
     try {
-      // S1/S4: Listed event with 200 ETag and missing calendar-data must fail incomplete and clear readAt.
+      // Listed event with 200 ETag and missing calendar-data must fail incomplete and clear readAt.
       reportEventsXml = `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/calendars/alice/work/ev1.ics</d:href><d:propstat><d:prop><d:getetag>"e1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
       expect(
         ok<OutsideCalendar>(await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`)),
       ).toMatchObject({ error: "calendar.outside_incomplete", busyCount: 3 });
       expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([ana.user.id]);
 
-      // S1: Empty/attributed response or propstat and malformed optional-prop status must fail incomplete, preserve busy times, and clear readAt.
+      // Empty/attributed response or propstat and malformed optional-prop status must fail incomplete, preserve busy times, and clear readAt.
       const okCalPropstat = `<d:propstat><d:prop><cal:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:bad-status-1\r\nDTSTART:20261103T140000Z\r\nDTEND:20261103T150000Z\r\nEND:VEVENT\r\nEND:VCALENDAR</cal:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>`;
       for (const badXml of [
         `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response/></d:multistatus>`,
@@ -1268,7 +1268,6 @@ END:VCALENDAR</c:calendar-data>
     expect(busy).toEqual([
       { start: new Date("2026-11-03T14:00:00.000Z"), end: new Date("2026-11-03T15:00:00.000Z") },
     ]);
-    // Verify guardedFetch really pinned the hostname to PUBLIC_IP and preserved Host + Authorization.
     expect(seen).toHaveLength(2);
     expect(
       seen.every((s) => s.url === `https://${PUBLIC_IP}/dav/work/` && s.host === "cal.example.test"),
@@ -1384,7 +1383,7 @@ END:VCALENDAR</c:calendar-data>
       ),
     ).rejects.toMatchObject({ code: "calendar.outside_cross_origin" });
 
-    // S6: Delayed DNS resolution past the sync deadline aborts before dialing raw fetch.
+    // Delayed DNS resolution past the sync deadline aborts before dialing raw fetch.
     let dialed = 0;
     const slowDnsFetch = guardedFetch(
       Object.assign(
@@ -1440,7 +1439,7 @@ END:VCALENDAR</c:calendar-data>
         201,
       );
 
-    // S2: Depth 1 home listing with HTTP 500 on child resourcetype must fail incomplete (not silent empty).
+    // Depth 1 home listing with HTTP 500 on child resourcetype must fail incomplete (not silent empty).
     expect(await addDav("Broken Home", "/dav/broken-home/")).toMatchObject({
       error: "calendar.outside_incomplete",
       busyCount: 0,
@@ -1449,7 +1448,7 @@ END:VCALENDAR</c:calendar-data>
       await unreadOutside(server.deps, workspaceId, [ana.user.id], new Date(BASE + 7 * 86_400_000)),
     ).toEqual([ana.user.id]);
 
-    // S3: Two same-origin calendar-home-set hrefs are both discovered and synced; foreign second href rejected.
+    // Two same-origin calendar-home-set hrefs are both discovered and synced; foreign second href rejected.
     expect(await addDav("Multi Home", "/dav/multi-home/")).toMatchObject({ error: null, busyCount: 2 });
     trapRequests.length = 0;
     expect(await addDav("Multi Home Trap", "/dav/multi-home-trap/")).toMatchObject({
@@ -1478,7 +1477,7 @@ END:VCALENDAR</c:calendar-data>
       return { u, workspaceId, addDav };
     };
 
-    // S2: Two homes sync 2 intervals, then malformed discovery entries in home one must fail incomplete, keep 2 busy, and mark unread.
+    // Two homes sync 2 intervals, then malformed discovery entries in home one must fail incomplete, keep 2 busy, and mark unread.
     const s2 = await makeUser("S2MalformedHome");
     const mh = await s2.addDav("Two Homes", "/dav/multi-home/");
     expect(mh).toMatchObject({ error: null, busyCount: 2 });
@@ -1520,13 +1519,13 @@ END:VCALENDAR</c:calendar-data>
       multiHomeOneOverride = null;
     }
 
-    // S8: Nested calendar under an ordinary collection and cyclic collection links both discover and sync cleanly.
+    // Nested calendar under an ordinary collection and cyclic collection links both discover and sync cleanly.
     const nested = await makeUser("S8Nested");
     expect(await nested.addDav("Nested", "/dav/nested/")).toMatchObject({ error: null, busyCount: 1 });
     expect(await nested.addDav("Cycle", "/dav/cycle/")).toMatchObject({ error: null, busyCount: 1 });
     expect(await unreadOutside(server.deps, nested.workspaceId, [nested.u.user.id], until)).toEqual([]);
 
-    // S8: Exceeding nested depth or collection-visit caps fails with outside_too_complex and marks unread.
+    // Exceeding nested depth or collection-visit caps fails with outside_too_complex and marks unread.
     for (const [label, path] of [
       ["S8Deep", "/dav/deep/0/"],
       ["S8Wide", "/dav/wide/"],
@@ -1541,7 +1540,7 @@ END:VCALENDAR</c:calendar-data>
       ]);
     }
 
-    // S8: Cross-origin nested subfolder href is rejected before connecting.
+    // Cross-origin nested subfolder href is rejected before connecting.
     const trap = await makeUser("S8Trap");
     trapRequests.length = 0;
     expect(await trap.addDav("Nested Trap", "/dav/nested-trap/")).toMatchObject({

@@ -1,7 +1,3 @@
-// The Principal Agent's gaps closed in review: it starts with every built-in area; it posts only where whoever asked
-// reads, checked again when it runs; a queued email of an agent that became the Principal never goes; its access
-// saves and its identity revoke work on what was stored before it took the role; an approval of a sector it was asked
-// outside any conversation counts only for that sector's people.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

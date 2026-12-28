@@ -1,8 +1,3 @@
-// Custom OpenAI-compatible provider (Ollama, LM Studio, vLLM, gateways) on the real server through the
-// typed client: empty API key with no Authorization header, tool calls, $0 and custom per-credential
-// pricing on reservation and settlement (including colliding catalog model IDs across two credentials),
-// custom context window and utility model resolution, SSRF/metadata blocking, and workspace-scoped
-// GET /api/v1/models.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { type Api, ApiError, createClient } from "@vanr/client";
 import { schema } from "@vanr/engine/db";
@@ -611,7 +606,7 @@ describe("custom OpenAI-compatible provider", () => {
       expect(cloudRun?.errorCode).toBe("bad_request");
       expect(sent).toHaveLength(0);
 
-      // S6: localhost is pinned to validated IPs (never left unpinned), preserving Host and falling back across validated IPs.
+      // localhost is pinned to validated IPs (never left unpinned), preserving Host and falling back across validated IPs.
       const tried: { url: string; host: string | null }[] = [];
       const ipv4Only = Bun.serve({
         hostname: "127.0.0.1",
@@ -717,7 +712,7 @@ describe("custom OpenAI-compatible provider", () => {
       );
       expect(memberProbe.status).toBe(403);
 
-      // S3: primary custom credential wins ID collisions in workspace list, and legacy list omits custom defaultModel.
+      // Primary custom credential wins ID collisions in workspace list, and legacy list omits custom defaultModel.
       const addCustom = (
         label: string,
         customModels: { id: string; label?: string; inputPricePerMillion?: number }[],
@@ -745,7 +740,7 @@ describe("custom OpenAI-compatible provider", () => {
         "",
       ]);
 
-      // S4: sector execution profile accepts custom models on its granted custom credential and rejects unknown or native ones.
+      // Sector execution profile accepts custom models on its granted custom credential and rejects unknown or native ones.
       const sector = await wsA.client.createSector({
         workspaceId: wsA.workspaceId,
         body: { name: "Inference" },
@@ -776,7 +771,7 @@ describe("custom OpenAI-compatible provider", () => {
         expect(err.status).toBe(400);
       }
 
-      // S5: custom credential rejects explicit advisor, clears prior advisor on switch, and ignores stale DB advisor at runtime.
+      // Custom credential rejects explicit advisor, clears prior advisor on switch, and ignores stale DB advisor at runtime.
       const credHaiku = await addCustom("Custom Haiku", [
         { id: "claude-haiku-5-5", inputPricePerMillion: 1 },
       ]);

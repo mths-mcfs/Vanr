@@ -1,5 +1,3 @@
-// The live wiki (T6): a draft with autosave and reconciliation by parentVersion (P0-03), co-editing, the
-// agent's presence and cursor (P0-04), and the attacks on the collaboration socket.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -951,7 +949,7 @@ describe("the live session without a test in the origin", () => {
   test("rejects same-value wiki_meta rewrites and deletes while preserving authorship (A6)", async () => {
     const { workspaceId, ana, beto } = await team();
 
-    // A6: same-value `schemaVersion = 2` rewrite and deletion both get SyncStatus false + 4413, keeping Ana sole author.
+    // Same-value `schemaVersion = 2` rewrite and deletion both get SyncStatus false + 4413, keeping Ana sole author.
     const metaPage = await ana.api.wiki.createWikiPage(workspaceId, { title: "Meta lock", body: "Start.\n" });
     const metaName = `wiki/${workspaceId}/${metaPage.slug}`;
     const a = connect(server, ana.browser, workspaceId, metaName);

@@ -1,11 +1,4 @@
-// The domain event bus on a real Postgres, where buses on several connections claim the same outbox at once.
-// The claim selects the due rows FOR UPDATE SKIP LOCKED and marks them `processing` in the same transaction:
-// a second bus skips a row the first one holds, so no event runs on two buses at the same time.
-// The forced tests hold the first claim right after its locked select until the second one has passed its own
-// select (lock-double.ts); with VANR_TEST_DROP_LOCKS=1 the double leaves FOR UPDATE out, both claim the row
-// and both deliver it, and each must fail on its outcome (LOCK_OUTCOME_MISMATCH). Also here: many buses over
-// one queue, the crash between a decision wake and its acknowledgement (P7), the lease that brings back a row
-// whose worker died, and the backoff into the dead letter. These run only where VANR_TEST_POSTGRES_URL is set.
+// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds the FOR UPDATE SKIP LOCKED claim while a second bus reads; VANR_TEST_DROP_LOCKS=1 removes FOR UPDATE and CI expects each forced test to fail (LOCK_OUTCOME_MISMATCH).
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { DomainEventInput } from "@vanr/contract";
 import { type Db, insertDomainEvent, type OpenDb, openDb, schema } from "@vanr/engine/db";

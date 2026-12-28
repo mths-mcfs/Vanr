@@ -1,6 +1,3 @@
-// Ported from the origin's debate tests, through routes/debates. An agent's turn and the synthesis ask the runtime
-// for a text, which answers with the test's script (`script`): the debate calls follow it, anything else is the
-// fake model.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { fakeProvider } from "@vanr/engine/models/fake";
@@ -65,7 +62,7 @@ async function team() {
   const { workspaceId, general } = await seedWorkspace(server, ana, "Debate");
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
   const caio = await memberOf(server, workspaceId, "Caio", email("caio"));
-  // The workspace's one agent; a table of several agents was a multi-bot debate (sectors debate now, #287).
+  // The workspace's one agent.
   const lia = await seedAgent(server, workspaceId, ana, "lia", [general]);
   const base = `${ws(workspaceId)}/debates`;
   const open = async (who: Person, input: Record<string, unknown>) => {

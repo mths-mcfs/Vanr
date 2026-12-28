@@ -1,6 +1,3 @@
-// Reliable routines through routes/routines: starts paused, one execution per key, the signed webhook (the
-// `webhook-id` as the dedupe key, the secret out of every JSON, the body read with a cap before the signature is
-// checked), and "run now" and the webhook running the agent in a channel on the runtime.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { RoutineInput } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

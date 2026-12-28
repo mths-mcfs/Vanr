@@ -1,4 +1,3 @@
-// Composio mailboxes wired through the workspace consumers: agent tools, sector mail and the Desk email bridge.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -278,7 +277,7 @@ describe("Composio mail runtime", () => {
       });
       // `agents_principal_chk` forbids an active non-Principal row; swapping Principal produces an archived
       // non-Principal row strictly for testing `mail-tools.ts` parity with IMAP (`mail-tools.test.ts`).
-      // Module parity (`mail-tools.ts` non-Principal archived fixture per S8; mirrors `mail-tools.test.ts`).
+      // Module parity (`mail-tools.ts` non-Principal archived fixture; mirrors `mail-tools.test.ts`).
       await seedAgent(server, t.workspaceId, t.admin, `kai${n}`, []);
       gmail.messages.push({
         id: "m1",
@@ -609,7 +608,7 @@ describe("Composio mail runtime", () => {
         deletable: false,
         policy: { folders: [], recipientAllowlist: [], sendsPerDay: 5 },
       });
-      // Module parity (`mail-tools.ts` non-Principal archived fixture per S8; mirrors `mail-tools.test.ts`).
+      // Module parity (`mail-tools.ts` non-Principal archived fixture; mirrors `mail-tools.test.ts`).
       await seedAgent(server, t.workspaceId, t.admin, `kai${n}`, []);
       const run = toolRun(locDeps, t.agent, t.channel, { decide: () => "approved" });
       const organize = (await mailToolsFor(run.ctx)).find((tool) => tool.name === "mail_organize");
@@ -857,7 +856,7 @@ describe("Composio mail runtime", () => {
           .set({ version: 3, target: { kind: "channel", channelId: otherChannelId } })
           .where(eq(schema.routines.id, routineId));
       };
-      // Module-test double projects agentMailboxes as non-Principal without altering S8 or agents_principal_chk.
+      // Module-test double projects agentMailboxes as non-Principal without relaxing the Principal Agent rule or agents_principal_chk.
       // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle query builder for module-layer test
       const wrapMailboxes = (db: any): any =>
         new Proxy(db, {
@@ -1083,7 +1082,7 @@ describe("Composio mail runtime", () => {
 
       gmail.failMetadataIds.clear();
       if (!rAfter1) throw new Error("routine missing");
-      // Module-test double projects agentMailboxes as non-Principal without altering S8 or agents_principal_chk.
+      // Module-test double projects agentMailboxes as non-Principal without relaxing the Principal Agent rule or agents_principal_chk.
       // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle query builder for module-layer test
       const wrapMailboxes = (db: any): any =>
         new Proxy(db, {
@@ -1150,7 +1149,7 @@ describe("Composio mail runtime", () => {
           lookbackDays: 7,
         },
       });
-      // Module parity (`mail-tools.ts` non-Principal archived fixture per S8; mirrors `mail-tools.test.ts`).
+      // Module parity (`mail-tools.ts` non-Principal archived fixture; mirrors `mail-tools.test.ts`).
       await seedAgent(server, t.workspaceId, t.admin, `kai${n}`, []);
       gmail.messages.push({
         id: "m_in",
@@ -1472,7 +1471,7 @@ describe("Composio mail runtime", () => {
     SERVER_TEST_MS,
   );
 
-  // Module-test double projects agentMailboxes as non-Principal without altering S8 or agents_principal_chk.
+  // Module-test double projects agentMailboxes as non-Principal without relaxing the Principal Agent rule or agents_principal_chk.
   // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle query builder for module-layer test
   const wrapMailboxes = (db: any): any =>
     new Proxy(db, {
@@ -2411,7 +2410,7 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.routineExecutions.routineId, routineId));
       expect(new Set(execs.map((e) => e.dedupeKey)).size).toBe(7);
 
-      // Caller-slice defense in planComposioContinuation: deferred item retains deltaLink as deltaPendingLink.
+      // Caller-side guard in planComposioContinuation: deferred item retains deltaLink as deltaPendingLink.
       const existingCur = parseComposioCursor(
         {
           accountId: account.id,
@@ -4222,7 +4221,6 @@ describe("Composio mail runtime", () => {
         senderAddress: null,
       };
 
-      // --- Gmail: terminal history.list returns [m1, m2] -> historyId 102 ---
       const gmailAddr = `r7b1g-${++n}@gmail.com`;
       const gmailAcct = await accountOf(t.workspaceId, t.admin.user.id, gmailAddr, "gmail");
       const gMsgs = [1, 2].map((idx) => ({
@@ -4427,7 +4425,6 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.routineExecutions.routineId, gRtnId));
       expect(gExecs).toHaveLength(2);
 
-      // --- Graph: terminal delta page returns [om1, om2] -> d2 ---
       const outlookAddr = `r7b1o-${++n}@outlook.com`;
       const outlook = await accountOf(t.workspaceId, t.admin.user.id, outlookAddr, "outlook");
       const d1 = "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=d1";

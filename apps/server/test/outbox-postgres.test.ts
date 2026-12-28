@@ -1,8 +1,3 @@
-// The send queue on a real Postgres, where the server's pool runs the passes on several connections at once. Each
-// guard is one statement, not a lock: the claim of an item is one conditional UPDATE (`pending` -> `sending`), and
-// so is the cancel (`pending` -> `canceled`), so the second writer re-reads the row after the first one's commit and
-// finds nothing to take. PGlite runs one statement at a time; outbox.test.ts fails there on the same race without
-// the condition. These run only in the CI postgres job.
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

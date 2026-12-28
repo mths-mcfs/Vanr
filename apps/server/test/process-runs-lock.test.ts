@@ -1,19 +1,4 @@
-// Processes on a real Postgres: the locks of publishing and launching, and the DBOS motor's durability.
-//
-// The "forced" tests don't count on the scheduler: the database double of lock-double.ts holds the first transaction
-// right after it locked the process's row, until the second one is seen waiting on that lock or past its own read.
-// With VANR_TEST_DROP_LOCKS=1 the double leaves the locks out and each must fail on its outcome
-// (LOCK_OUTCOME_MISMATCH), which proves it catches the missing lock: two publishes numbering the same version
-// (process-publish), a launch reading a process a pause already decided to stop (process-launch-pause) and a launch
-// slipping a run under a delete (process-delete-launch).
-//
-// The DBOS tests run the motor's `proc:<runId>` workflows on the server's DBOS at `DURABLE_POOL = 4`: waiting runs
-// hold no slot of their sector (P6), a run survives a restart on the version it pinned while a new one is published,
-// an outside call cut by a crash is not sent again on the replay while a committed workspace write is not redone, the
-// step links of agent runs and decision items hold, and a decision resolved while its wake was lost still moves the
-// run once its workflow forks; canceling a run that waits on a decision ends its workflow at once, and a fork the
-// row never learned of is found and adopted by the sweep. These run only where VANR_TEST_POSTGRES_URL points to a
-// throwaway Postgres.
+// Forced process locks on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds the locked process row while the second waits; VANR_TEST_DROP_LOCKS=1 removes the locks and CI expects each forced test to fail (LOCK_OUTCOME_MISMATCH).
 import { describe, expect, test } from "bun:test";
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import type { ProcessLaunchInput, SectorBudgetPort } from "@vanr/contract";
@@ -272,8 +257,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("process locks on Postgres"), () 
     });
   }, 60_000);
 });
-
-// ---- DBOS ----
 
 interface Durable {
   server: RunningServer;

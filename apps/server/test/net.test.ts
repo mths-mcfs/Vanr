@@ -209,8 +209,7 @@ describe("SSRF attacks (cloud edition)", () => {
   });
 });
 
-// The origin runs this through the custom connector route (a later slice); here it calls the function that
-// route calls, with a real workspace and member.
+// The connector route calls this function; here it runs with a real workspace and member.
 describe("an MCP connector on the cloud edition", () => {
   const { fetch: external, seen } = fakeFetch({
     "https://93.184.216.34/mcp": () =>
