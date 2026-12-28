@@ -16,6 +16,7 @@ import { assignmentToolsFor } from "../assignments/tools";
 import type { ChannelRow } from "../channels";
 import type { AppDeps } from "../context";
 import { coverageFor } from "../decisions/coverage";
+import { pluginToolsFor } from "../plugins/agent-tools";
 import { builderCompleter } from "../processes/completer";
 import { environmentToolsFor } from "../runners/agent-tools";
 import { cloudToolsFor } from "../runners/cloud-tools";
@@ -693,6 +694,7 @@ export async function toolsFor(
     for (const t of await inboxToolsFor(run)) if (!allow.denied(t.name)) tools.push(t);
     for (const t of [...(await environmentToolsFor(run)), ...(where.cloud ? await cloudToolsFor(run) : [])])
       if (!allow.denied(t.name)) tools.push(t);
+    tools.push(...(await pluginToolsFor(deps, agent, where.channel, taken, allow.denied)));
   }
   // Assignment `update_plan` replaces the run's short plan of the same name.
   const assignment = (await assignmentToolsFor(deps, agent, where.threadId)).filter(
