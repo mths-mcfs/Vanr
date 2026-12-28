@@ -1,11 +1,18 @@
 // Step executors act strictly for the run's sector; unknown targets/operations fail closed.
-import type { ActorRef, EffectClass, SectorBudgetPort, SectorGrantMode } from "@vanr/contract";
+import type {
+  ActorRef,
+  EffectClass,
+  PluginManifestTool,
+  SectorBudgetPort,
+  SectorGrantMode,
+} from "@vanr/contract";
 import { effectiveFilter } from "@vanr/engine/bases/view";
 import { type BusinessCIFinding, worstOutcome } from "@vanr/engine/business-ci";
 import { type Db, schema } from "@vanr/engine/db";
 import { type GateCall, gate } from "@vanr/engine/effects";
 import { DEFAULT_MODEL, utilityModel, utilityModelFor } from "@vanr/engine/models/catalog";
 import type { ModelProvider } from "@vanr/engine/models/types";
+import { parsePluginCard } from "@vanr/engine/plugin-card";
 import { RUNNER_WRITE_ACTION, runnerOfService } from "@vanr/engine/process-spec";
 import { and, asc, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
@@ -22,6 +29,7 @@ import {
 } from "../ci/evaluator";
 import type { AppDeps, SectorCompleteInput } from "../context";
 import { runHeadlessVerificationDebate } from "../debates";
+import { HttpError } from "../http";
 import type { ConnectionRow } from "../integrations/access";
 import { SENSITIVE_TOOL } from "../integrations/catalog";
 import { mcpFor, secretsSentBy } from "../integrations/connectors";
@@ -34,7 +42,10 @@ import {
   sectorMailDestinationAllowed,
   unknownMailAction,
 } from "../integrations/sector-mail";
-import { redactToolOutput } from "../integrations/tools";
+import { argsValidator, redactToolOutput } from "../integrations/tools";
+import { classifyPluginTool, pluginModeAllows } from "../plugins/agent-tools";
+import { createPluginOpAuthorizer, type PluginOpAuthorizer, runPluginScript } from "../plugins/sandbox";
+import { openPluginSecrets, type PluginRow } from "../plugins/secrets";
 import { authorizeSectorPrincipal } from "../runners/sector-scope";
 import { BusinessCIReviewCache, REVIEWER_MODEL } from "../runtime/reviewer";
 import { type SectorRow, sectorCredentials, sectorIn, sectorStopped } from "../sectors";
@@ -59,7 +70,7 @@ import { runnerPort } from "./runner-port";
 import { factsOf, inputSummary, policyVerdict, stricter } from "./simulate";
 import { runSectorAgentTaskWorker, runSectorFanOut, type SectorConnectorReader } from "./worker-loop";
 
-const { connections, credentials, dbTables, dbViews } = schema;
+const { connections, credentials, dbTables, dbViews, pluginInstallations, sectorGrants } = schema;
 
 const QUERY_ROWS_MAX = 200;
 
@@ -93,19 +104,56 @@ function splitTool(tool: string): { service: string; action: string } | null {
   return { service: tool.slice(0, dot), action: tool.slice(dot + 1) };
 }
 
-type SectorResource = { kind: "mail" | "data_source"; id: string };
+type SectorResource = { kind: "mail" | "data_source" | "plugin"; id: string };
 
 function sectorResourceOf(service: string): SectorResource | null {
   const at = service.indexOf(":");
   const kind = service.slice(0, at);
   const id = service.slice(at + 1);
-  if (at <= 0 || !id || (kind !== "mail" && kind !== "data_source")) return null;
+  if (at <= 0 || !id || (kind !== "mail" && kind !== "data_source" && kind !== "plugin")) return null;
   return { kind, id };
+}
+
+async function sectorPluginGrant(
+  db: Db,
+  where: { workspaceId: string; sectorId: string },
+  installationId: string,
+): Promise<{ row: PluginRow; mode: SectorGrantMode } | null> {
+  const sector = await sectorIn(db, where.workspaceId, where.sectorId);
+  if (!sector || sectorStopped(sector)) return null;
+  const [grant] = await db
+    .select({ mode: sectorGrants.mode })
+    .from(sectorGrants)
+    .where(
+      and(
+        eq(sectorGrants.workspaceId, where.workspaceId),
+        eq(sectorGrants.sectorId, where.sectorId),
+        eq(sectorGrants.resourceKind, "plugin"),
+        eq(sectorGrants.resourceId, installationId),
+        isNull(sectorGrants.revokedAt),
+      ),
+    )
+    .limit(1);
+  if (!grant) return null;
+  const [row] = await db
+    .select()
+    .from(pluginInstallations)
+    .where(
+      and(
+        eq(pluginInstallations.workspaceId, where.workspaceId),
+        eq(pluginInstallations.id, installationId),
+        eq(pluginInstallations.status, "active"),
+        isNull(pluginInstallations.uninstalledAt),
+      ),
+    )
+    .limit(1);
+  return row ? { row, mode: grant.mode } : null;
 }
 
 function sectorResourceClass(resource: SectorResource, action: string): EffectClass {
   if (resource.kind === "data_source")
     return (SECTOR_DB_ACTIONS as readonly string[]).includes(action) ? "K0" : "K3";
+  if (resource.kind === "plugin") return "K3";
   const mail = sectorMailAction(action);
   if (!mail) return "K3";
   return isSectorMailOutgoing(mail) ? "K2" : "K0";
@@ -114,14 +162,145 @@ function sectorResourceClass(resource: SectorResource, action: string): EffectCl
 const jsonRows = (rows: Record<string, unknown>[]): Record<string, unknown>[] =>
   JSON.parse(JSON.stringify(rows, (_k, v) => (typeof v === "bigint" ? v.toString() : v)));
 
+function redactPluginOutput(value: unknown, redact: (text: string) => string): unknown {
+  if (typeof value === "string") return redact(value);
+  if (Array.isArray(value)) return value.map((item) => redactPluginOutput(item, redact));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      Object.defineProperty(out, redact(k), {
+        value: redactPluginOutput(v, redact),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  }
+  return value;
+}
+
+interface PluginAuthSnapshot {
+  row: PluginRow;
+  mode: SectorGrantMode;
+  tool: PluginManifestTool;
+  manifestHash: string;
+  forceReadOnly: true;
+}
+
 async function sectorResourceAction(
   deps: AppDeps,
   ctx: StepContext & { action: string; input: Record<string, unknown> },
   resource: SectorResource,
+  opts?: {
+    expectedManifestHash?: string;
+    expectedAccess?: string;
+    pluginSnapshot?: PluginAuthSnapshot;
+  },
 ): Promise<StepResult> {
   if (!(await liveSector(deps, ctx.workspaceId, ctx.sectorId)))
     throw new EffectNotSent("The sector is paused or archived");
   const where = { workspaceId: ctx.workspaceId, sectorId: ctx.sectorId };
+  if (resource.kind === "plugin") {
+    const snap = opts?.pluginSnapshot;
+    const picked = snap
+      ? { row: snap.row, mode: snap.mode }
+      : await sectorPluginGrant(deps.db, where, resource.id);
+    if (!picked) throw new EffectNotSent("The sector holds no active grant for this plugin");
+    const tool = snap ? snap.tool : (picked.row.manifestJson.tools ?? []).find((t) => t.name === ctx.action);
+    if (!tool) throw new EffectNotSent(`Plugin "${picked.row.slug}" has no tool "${ctx.action}"`);
+    if (!pluginModeAllows(picked.mode, tool)) {
+      throw new EffectNotSent(`Plugin "${picked.row.slug}": the sector grant does not allow "${ctx.action}"`);
+    }
+    if (!snap) {
+      if (!opts?.expectedManifestHash || !opts?.expectedAccess) {
+        throw new EffectNotSent("Plugin execution requires pinned authorization metadata", false);
+      }
+      if (picked.row.manifestHash !== opts.expectedManifestHash) {
+        throw new EffectNotSent("Plugin manifest changed after authorization", false);
+      }
+      if (tool.access !== opts.expectedAccess) {
+        throw new EffectNotSent("Plugin tool access changed after authorization", false);
+      }
+    }
+    const parsed = argsValidator(tool.inputSchema).safeParse(ctx.input);
+    if (!parsed.success) {
+      throw new EffectNotSent(
+        `Invalid tool arguments: ${parsed.error.issues[0]?.message ?? "invalid input"}`,
+      );
+    }
+    let secretValues: string[] = [];
+    if (picked.row.sealedSecrets) {
+      try {
+        secretValues = Object.values(openPluginSecrets(deps, picked.row.sealedSecrets)).filter(Boolean);
+      } catch {
+        throw new EffectNotSent("Plugin credentials could not be opened");
+      }
+    }
+    const readOnly = snap ? true : tool.access === "read";
+    const allowWrites = snap ? false : !readOnly && picked.mode !== "read";
+    const pinnedHash = snap ? snap.manifestHash : (opts?.expectedManifestHash ?? picked.row.manifestHash);
+    const baseAuthorize = createPluginOpAuthorizer({
+      workspaceId: ctx.workspaceId,
+      sectorId: ctx.sectorId,
+      installationId: picked.row.id,
+      expectedManifestHash: pinnedHash,
+      readOnly,
+      requireActive: true,
+      signal: ctx.signal,
+    });
+    const authorizeOp: PluginOpAuthorizer = async (tx, op) => {
+      await baseAuthorize(tx, op);
+      const [liveGrant] = await tx
+        .select({ mode: sectorGrants.mode })
+        .from(sectorGrants)
+        .where(
+          and(
+            eq(sectorGrants.workspaceId, ctx.workspaceId),
+            eq(sectorGrants.sectorId, ctx.sectorId),
+            eq(sectorGrants.resourceKind, "plugin"),
+            eq(sectorGrants.resourceId, picked.row.id),
+            isNull(sectorGrants.revokedAt),
+          ),
+        )
+        .for("share");
+      if (!liveGrant || !pluginModeAllows(liveGrant.mode, tool)) {
+        throw new HttpError(403, "sector.grant_disallowed", `Sector grant no longer allows "${tool.name}"`);
+      }
+    };
+    const res = await runPluginScript(deps, {
+      workspaceId: ctx.workspaceId,
+      installationId: picked.row.id,
+      slug: picked.row.slug,
+      label: `process_tool:${tool.name}`,
+      code: tool.code,
+      bindings: { kind: "tool", args: parsed.data },
+      grantedScopes: picked.row.grantedScopes,
+      secretValues,
+      timeoutMs: tool.timeoutMs,
+      allowWrites,
+      readOnly,
+      expectedManifestHash: pinnedHash,
+      authorizeOp,
+      signal: ctx.signal,
+    });
+    if (!res.outcome.ok) {
+      const msg = res.redactText(`${res.outcome.error.name}: ${res.outcome.error.message}`);
+      if (readOnly) throw new EffectNotSent(msg);
+      throw new Error(msg);
+    }
+    const safeValue = redactPluginOutput(res.outcome.value, res.redactText);
+    const card = parsePluginCard(safeValue);
+    return {
+      output: {
+        plugin: picked.row.slug,
+        installationId: picked.row.id,
+        tool: tool.name,
+        value: safeValue,
+        ...(card ? { card } : {}),
+      },
+    };
+  }
   if (resource.kind === "data_source") {
     const action = SECTOR_DB_ACTIONS.find((a) => a === ctx.action);
     if (!action)
@@ -167,6 +346,12 @@ export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
     async classify({ workspaceId, sectorId, service, action }): Promise<EffectClass | null> {
       if (runnerOfService(service)) return action === RUNNER_WRITE_ACTION ? "K2" : "K3";
       const resource = sectorResourceOf(service);
+      if (resource?.kind === "plugin") {
+        const picked = await sectorPluginGrant(getDeps().db, { workspaceId, sectorId }, resource.id);
+        const tool = picked ? (picked.row.manifestJson.tools ?? []).find((t) => t.name === action) : null;
+        if (!picked || !tool || !pluginModeAllows(picked.mode, tool)) return null;
+        return classifyPluginTool(tool);
+      }
       if (resource) return sectorResourceClass(resource, action);
       const picked = await sectorConnection(getDeps().db, { workspaceId, sectorId }, service);
       const tool = picked ? toolOf(picked.row, action) : null;
@@ -185,6 +370,10 @@ export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
       const resource = sectorResourceOf(service);
       if (resource?.kind === "mail")
         return sectorMailDestinationAllowed(getDeps().db, { workspaceId, sectorId }, resource.id, input);
+      if (resource?.kind === "plugin") {
+        const picked = await sectorPluginGrant(getDeps().db, { workspaceId, sectorId }, resource.id);
+        return picked !== null && (picked.mode === "use" || picked.mode === "write");
+      }
       if (resource) return false;
       return (await sectorConnection(getDeps().db, { workspaceId, sectorId }, service)) !== null;
     },
@@ -195,6 +384,14 @@ export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
       if (runnerOfService(parts.service)) return "ask";
       const resource = sectorResourceOf(parts.service);
       if (resource?.kind === "data_source") return null;
+      if (resource?.kind === "plugin") {
+        const picked = await sectorPluginGrant(getDeps().db, { workspaceId, sectorId }, resource.id);
+        const found = picked
+          ? (picked.row.manifestJson.tools ?? []).find((t) => t.name === parts.action)
+          : null;
+        if (!found) return null;
+        return found.access === "approval" || SENSITIVE_TOOL.test(found.name) ? "ask" : null;
+      }
       if (resource) {
         const mail = sectorMailAction(parts.action);
         if (!mail || isSectorMailOutgoing(mail)) return "ask";
@@ -203,6 +400,20 @@ export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
       }
       const picked = await sectorConnection(getDeps().db, { workspaceId, sectorId }, parts.service);
       return picked && toolOf(picked.row, parts.action)?.access === "approval" ? "ask" : null;
+    },
+    async pluginSnapshot({ workspaceId, sectorId, service, action }) {
+      const resource = sectorResourceOf(service);
+      if (resource?.kind !== "plugin") return null;
+      const picked = await sectorPluginGrant(getDeps().db, { workspaceId, sectorId }, resource.id);
+      const tool = picked ? (picked.row.manifestJson.tools ?? []).find((t) => t.name === action) : null;
+      if (!picked || !tool || !pluginModeAllows(picked.mode, tool)) return null;
+      return {
+        effect: classifyPluginTool(tool),
+        access: tool.access,
+        approval: tool.access === "approval" || SENSITIVE_TOOL.test(tool.name) ? "ask" : null,
+        destinationAllowed: picked.mode === "use" || picked.mode === "write",
+        manifestHash: picked.row.manifestHash,
+      };
     },
   };
 }
@@ -220,7 +431,32 @@ export function createSectorConnectorReader(getDeps: () => AppDeps): SectorConne
     }
     const where = { workspaceId: stepCtx.workspaceId, sectorId: stepCtx.sectorId };
     const toolName = `${service}.${action}`;
-    const serverEffect = (await policy.classify?.({ ...where, service, action })) ?? null;
+    const resource = sectorResourceOf(service);
+    let pluginSnapshot: PluginAuthSnapshot | undefined;
+    let serverEffect: EffectClass | null;
+    let approvalPolicy: "ask" | null;
+    if (resource?.kind === "plugin") {
+      const picked = await sectorPluginGrant(deps.db, where, resource.id);
+      const tool = picked ? (picked.row.manifestJson.tools ?? []).find((t) => t.name === action) : null;
+      if (!picked || !tool || !pluginModeAllows(picked.mode, tool) || tool.access !== "read") {
+        throw new Error(`Plugin action "${toolName}" is not available for connector_read`);
+      }
+      if (SENSITIVE_TOOL.test(tool.name)) {
+        throw new Error(`Plugin action "${toolName}" is sensitive and not allowed for connector_read`);
+      }
+      pluginSnapshot = {
+        row: picked.row,
+        mode: picked.mode,
+        tool,
+        manifestHash: picked.row.manifestHash,
+        forceReadOnly: true,
+      };
+      serverEffect = classifyPluginTool(tool);
+      approvalPolicy = null;
+    } else {
+      serverEffect = (await policy.classify?.({ ...where, service, action })) ?? null;
+      approvalPolicy = (await policy.approval?.({ ...where, tool: toolName })) ?? null;
+    }
     if (serverEffect === null) {
       throw new Error(`Unknown or unavailable connector action "${toolName}"`);
     }
@@ -230,7 +466,6 @@ export function createSectorConnectorReader(getDeps: () => AppDeps): SectorConne
         `Action "${toolName}" has effect class ${effectiveClass}; connector_read only allows K0 reads`,
       );
     }
-    const approvalPolicy = (await policy.approval?.({ ...where, tool: toolName })) ?? null;
     let call: GateCall = {
       tool: toolName,
       effect: "K0",
@@ -264,7 +499,6 @@ export function createSectorConnectorReader(getDeps: () => AppDeps): SectorConne
       );
     }
 
-    const resource = sectorResourceOf(service);
     if (resource) {
       if (resource.kind === "data_source" && !(SECTOR_DB_ACTIONS as readonly string[]).includes(action)) {
         throw new Error(`Data source action "${action}" is not read-only`);
@@ -274,7 +508,12 @@ export function createSectorConnectorReader(getDeps: () => AppDeps): SectorConne
         if (!mail || isSectorMailOutgoing(mail)) throw new Error(`Mail action "${action}" is not read-only`);
       }
       onDispatched(toolName);
-      const res = await sectorResourceAction(deps, { ...stepCtx, action, input }, resource);
+      const res = await sectorResourceAction(
+        deps,
+        { ...stepCtx, action, input },
+        resource,
+        pluginSnapshot ? { pluginSnapshot } : undefined,
+      );
       return { text: JSON.stringify(res.output), source: toolName };
     }
 
@@ -308,7 +547,12 @@ function connectorPort(getDeps: () => AppDeps): ConnectorActionPort {
     async execute(ctx) {
       const deps = getDeps();
       const resource = sectorResourceOf(ctx.service);
-      if (resource) return sectorResourceAction(deps, ctx, resource);
+      if (resource) {
+        return sectorResourceAction(deps, ctx, resource, {
+          expectedManifestHash: ctx.expectedManifestHash,
+          expectedAccess: ctx.expectedAccess,
+        });
+      }
       const picked = await sectorConnection(deps.db, ctx, ctx.service);
       const row = picked?.row;
       if (!picked || row?.status !== "active")

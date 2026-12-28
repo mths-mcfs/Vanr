@@ -6,6 +6,8 @@ import type {
   PluginManifest,
   PluginManifestConnector,
   PluginPatchInput,
+  PluginProcessTemplateApplyInput,
+  PluginProcessTemplateApplyResult,
   PluginProvisionedRefs,
   PluginScope,
   PluginSecretsInput,
@@ -17,6 +19,7 @@ import type {
   PluginToolInvokeResult,
   PluginUiSession,
   PluginWebhookDelivery,
+  ProcessSpecDocument,
 } from "@vanr/contract";
 import { can, PLUGIN_SCOPES } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -24,6 +27,7 @@ import { canonicalJson } from "@vanr/engine/effects";
 import { newId, sha256Hex } from "@vanr/engine/ids";
 import { PLUGIN_CATALOG, pluginCatalogEntry } from "@vanr/engine/plugin-catalog";
 import { parsePluginCard, validatePluginManifest } from "@vanr/engine/plugin-manifest";
+import { validateProcessSpec } from "@vanr/engine/process-spec";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { pgCode } from "../db-errors";
@@ -31,6 +35,8 @@ import { badRequest, conflict, forbidden, HttpError, notFound, unauthorized } fr
 import { integrationSealer } from "../integrations/connectors";
 import { checkServerUrl, netPolicy, type Resolver } from "../integrations/net";
 import { argsValidator } from "../integrations/tools";
+import { sectorProcessAccess, specHash, stillManages } from "../processes/service";
+import { processChanged } from "../realtime/signals";
 import {
   createPluginOpAuthorizer,
   type KvOp,
@@ -49,7 +55,10 @@ const {
   pluginKv,
   pluginTokens,
   pluginWebhookDeliveries,
+  processes,
+  processVersions,
   sectorGrants,
+  sectors,
   skills,
 } = schema;
 
@@ -1223,4 +1232,99 @@ export async function invokePluginTool(
   const card = parsePluginCard(run.outcome.value);
   const content = redact(JSON.stringify(run.outcome.value) ?? "null").slice(0, MAX_TOOL_CONTENT_CHARS);
   return { ok: true, content, isError: false, card, durationMs: run.durationMs };
+}
+
+export async function applyPluginProcessTemplate(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  pluginId: string,
+  templateIndex: number,
+  input: PluginProcessTemplateApplyInput,
+): Promise<PluginProcessTemplateApplyResult> {
+  if (!Number.isInteger(templateIndex) || templateIndex < 0) {
+    throw notFound("Process template not found");
+  }
+  const access = await sectorProcessAccess(deps.db, me, input.sectorId);
+  if (!access.manage) {
+    throw forbidden("Only the sector's leads and workspace admins change its processes");
+  }
+  const at = deps.now();
+  const published = await deps.db.transaction(async (tx) => {
+    const [sector] = await tx
+      .select({ archivedAt: sectors.archivedAt })
+      .from(sectors)
+      .where(and(eq(sectors.workspaceId, me.workspaceId), eq(sectors.id, input.sectorId)))
+      .for("share");
+    if (!sector) throw notFound("Sector not found");
+    if (sector.archivedAt) throw conflict("sector.archived", "The sector is archived");
+    await stillManages(tx, me.workspaceId, input.sectorId, me.userId);
+    const [row] = await tx
+      .select()
+      .from(pluginInstallations)
+      .where(
+        and(
+          eq(pluginInstallations.workspaceId, me.workspaceId),
+          eq(pluginInstallations.id, pluginId),
+          isNull(pluginInstallations.uninstalledAt),
+        ),
+      )
+      .for("share");
+    if (!row) throw notFound("Plugin not found");
+    if (row.status !== "active") throw conflict("plugin.paused", "Plugin is paused");
+    const templates = row.manifestJson.processTemplates ?? [];
+    const template = templates[templateIndex];
+    if (!template) throw notFound("Process template not found");
+    const name = input.name?.trim() || template.name;
+    const spec = { ...template.spec, name };
+    const checked = validateProcessSpec(spec);
+    if (!checked.ok) {
+      throw new HttpError(400, "process.invalid_spec", "The process template spec is invalid", {
+        issues: checked.issues,
+      });
+    }
+    const [proc] = await tx
+      .insert(processes)
+      .values({
+        id: newId("prc"),
+        workspaceId: me.workspaceId,
+        sectorId: input.sectorId,
+        name,
+        description: template.description ?? "",
+        status: "active",
+        version: 1,
+        draftSpec: null,
+        createdBy: me.userId,
+        createdAt: at,
+        updatedAt: at,
+      })
+      .returning();
+    if (!proc) throw new Error("process insert returned nothing");
+    const [version] = await tx
+      .insert(processVersions)
+      .values({
+        id: newId("prv"),
+        workspaceId: me.workspaceId,
+        processId: proc.id,
+        n: 1,
+        spec: checked.spec as ProcessSpecDocument,
+        specHash: specHash(checked.spec),
+        author: { type: "person", id: me.userId },
+        note: `Applied from plugin ${row.slug}`,
+        restoredFrom: null,
+        createdAt: at,
+      })
+      .returning();
+    if (!version) throw new Error("process version insert returned nothing");
+    return { row: proc, version };
+  });
+  await processChanged(deps, me.workspaceId, {
+    processId: published.row.id,
+    sectorId: published.row.sectorId,
+  }).catch(() => {});
+  return {
+    processId: published.row.id,
+    sectorId: published.row.sectorId,
+    name: published.row.name,
+    version: published.version.n,
+  };
 }

@@ -15,7 +15,14 @@ import type {
 } from "@vanr/contract";
 import { type BusinessCIOutcome, worstOutcome } from "@vanr/engine/business-ci";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
-import { type GateCall, gate, type Preview, type RiskFlag, type RiskTracker } from "@vanr/engine/effects";
+import {
+  type GateCall,
+  gate,
+  type Preview,
+  payloadHash,
+  type RiskFlag,
+  type RiskTracker,
+} from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import {
   type ProcessSpec,
@@ -107,6 +114,7 @@ const {
   sectorGrants,
   connections,
   mailConnections,
+  pluginInstallations,
   issues,
   projects,
   debates,
@@ -279,6 +287,8 @@ export interface ConnectorActionPort {
       effect: string;
       input: Record<string, unknown>;
       idempotencyKey: string;
+      expectedManifestHash?: string;
+      expectedAccess?: string;
     },
   ): Promise<StepResult>;
 }
@@ -298,6 +308,11 @@ export interface WorkspaceMutationPort {
 
 export class EffectNotSent extends Error {
   readonly dispatched = false;
+  readonly retryable: boolean;
+  constructor(message?: string, retryable = true) {
+    super(message);
+    this.retryable = retryable;
+  }
 }
 
 const notSent = (err: unknown) =>
@@ -330,6 +345,18 @@ export interface EffectPolicyPort {
     input: Record<string, unknown>;
   }): Promise<boolean>;
   approval?(input: { workspaceId: string; sectorId: string; tool: string }): Promise<"ask" | null>;
+  pluginSnapshot?(input: {
+    workspaceId: string;
+    sectorId: string;
+    service: string;
+    action: string;
+  }): Promise<{
+    effect: EffectClass;
+    access: string;
+    approval: "ask" | null;
+    destinationAllowed: boolean;
+    manifestHash: string;
+  } | null>;
 }
 
 export interface ProcessMotorOptions {
@@ -418,6 +445,11 @@ async function stepRow(db: Db | Tx, runId: string, stepId: string, attempt: numb
     );
   return row ?? null;
 }
+
+const isApprovedPluginStep = (step: ProcessStep, row: StepRow) =>
+  row.decisionItemId !== null &&
+  step.kind === "connector_action" &&
+  step.config.service.startsWith("plugin:");
 
 const stepOf = (spec: ProcessSpec, id: string) => spec.steps.find((s) => s.id === id) ?? null;
 const isWaitKind = (s: ProcessStep) =>
@@ -674,7 +706,7 @@ export async function stepNext(deps: AppDeps, cfg: MotorConfig, runId: string): 
       continue;
     }
     if (run.mode === "dry_run") {
-      await finishDryRun(deps, run, spec);
+      await finishDryRun(deps, cfg, run, spec);
       continue;
     }
     const latest = await latestSteps(db, run);
@@ -690,7 +722,12 @@ export async function stepNext(deps: AppDeps, cfg: MotorConfig, runId: string): 
     const failed = rows.find((r) => r.status === "failed");
     if (failed) {
       const step = stepOf(spec, failed.stepId);
-      if (step && failed.output?.retryable === true && failed.attempt < maxAttempts(spec, step)) {
+      if (
+        step &&
+        !isApprovedPluginStep(step, failed) &&
+        failed.output?.retryable === true &&
+        failed.attempt < maxAttempts(spec, step)
+      ) {
         const a = await execAction(
           deps,
           cfg,
@@ -767,15 +804,22 @@ async function recordSkips(deps: AppDeps, run: RunRow, spec: ProcessSpec, ids: s
     .onConflictDoNothing();
 }
 
-async function finishDryRun(deps: AppDeps, run: RunRow, spec: ProcessSpec) {
+async function finishDryRun(deps: AppDeps, cfg: MotorConfig, run: RunRow, spec: ProcessSpec) {
   const scope = { workspaceId: run.workspaceId, sectorId: run.sectorId };
   const provenance = await provenanceOf(deps.db, run);
+  const effectContexts: Record<string, EffectContext> = {};
+  for (const s of spec.steps) {
+    if (s.kind === "connector_action" && s.config.service.startsWith("plugin:")) {
+      effectContexts[s.id] = await effectContextFor(deps, cfg, run, s);
+    }
+  }
   const sim = simulateProcess({
     spec,
     input: run.input,
     policies: await policiesFor(deps.db, scope, spec, null),
     toolPolicies: await toolPoliciesFor(deps.db, scope, effectTools(spec), null),
     allowedServices: await allowedServicesFor(deps.db, scope),
+    effectContexts,
     trigger: run.trigger,
     untrusted: provenance.untrusted,
     untrustedSource: provenance.source,
@@ -886,7 +930,7 @@ export async function toolPoliciesFor(
 
 /** `use`/`write` grants allow writes; `read` allows reads only. Runners narrow to granted folders. */
 export async function allowedServicesFor(db: Db, scope: Scope): Promise<string[]> {
-  const live = (kind: "connection" | "mail_connection" | "runner") =>
+  const live = (kind: "connection" | "mail_connection" | "runner" | "plugin") =>
     and(
       eq(sectorGrants.workspaceId, scope.workspaceId),
       eq(sectorGrants.sectorId, scope.sectorId),
@@ -921,11 +965,29 @@ export async function allowedServicesFor(db: Db, scope: Scope): Promise<string[]
       and(eq(runnerRows.id, sectorGrants.resourceId), eq(runnerRows.workspaceId, sectorGrants.workspaceId)),
     )
     .where(and(live("runner"), isNull(runnerRows.revokedAt), isNull(runnerRows.removedAt)));
+  const plugins = await db
+    .select({ id: pluginInstallations.id })
+    .from(sectorGrants)
+    .innerJoin(
+      pluginInstallations,
+      and(
+        eq(pluginInstallations.id, sectorGrants.resourceId),
+        eq(pluginInstallations.workspaceId, sectorGrants.workspaceId),
+      ),
+    )
+    .where(
+      and(
+        live("plugin"),
+        eq(pluginInstallations.status, "active"),
+        isNull(pluginInstallations.uninstalledAt),
+      ),
+    );
   return [
     ...new Set([
       ...rows.map((r) => r.connector),
       ...mailboxes.map((m) => `mail:${m.id}`),
       ...machines.map((m) => `runner:${m.id}`),
+      ...plugins.map((p) => `plugin:${p.id}`),
     ]),
   ];
 }
@@ -1473,7 +1535,7 @@ export async function stepExecute(
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
-        reject(timedOut(step, limit, effect));
+        reject(timedOut(step, limit, effect, row));
       }, limit);
     });
     let result: KindResult;
@@ -1554,7 +1616,7 @@ interface EffectProgress {
 }
 
 /** Timeouts after claiming an effect key fail as `process.effect_unknown` (non-retryable). */
-function timedOut(step: ProcessStep, limit: number, effect: EffectProgress): StepError {
+function timedOut(step: ProcessStep, limit: number, effect: EffectProgress, row: StepRow): StepError {
   if (step.kind === "connector_action" && effect.claimed)
     return new StepError(
       "process.effect_unknown",
@@ -1562,6 +1624,8 @@ function timedOut(step: ProcessStep, limit: number, effect: EffectProgress): Ste
     );
   if (step.kind === "mutate_workspace")
     return new StepError("process.step_timeout", `The workspace write ran past ${limit} ms`);
+  if (isApprovedPluginStep(step, row))
+    return new StepError("process.step_timeout", `The approved action ran past ${limit} ms`, false);
   return new StepError("process.step_timeout", `The step ran past ${limit} ms`, true);
 }
 
@@ -1967,6 +2031,26 @@ async function effectContextFor(
 ): Promise<EffectContext> {
   const port = cfg.effects;
   const where = { workspaceId: run.workspaceId, sectorId: run.sectorId };
+  if (step.kind === "connector_action" && step.config.service.startsWith("plugin:")) {
+    const snap = port?.pluginSnapshot
+      ? await port.pluginSnapshot({
+          ...where,
+          service: step.config.service,
+          action: step.config.action,
+        })
+      : null;
+    if (!snap) {
+      return { serverEffect: null, destinationAllowed: false, policy: null };
+    }
+    return {
+      serverEffect: snap.effect,
+      destinationAllowed: snap.destinationAllowed,
+      policy: snap.approval,
+      pluginManifestHash: snap.manifestHash,
+      pluginAccess: snap.access,
+      pluginEffect: snap.effect,
+    };
+  }
   const tool =
     step.kind === "connector_action"
       ? `${step.config.service}.${step.config.action}`
@@ -1999,8 +2083,17 @@ async function gateEffect(
   ctx: StepContext,
   risk: RiskTracker,
   staged?: StagedGate,
+  preloadedContext?: EffectContext,
 ): Promise<GateCall | null> {
-  let call = effectCall(step, await effectContextFor(deps, cfg, run, step));
+  const effectiveEc = preloadedContext ?? (await effectContextFor(deps, cfg, run, step));
+  if (
+    step.kind === "connector_action" &&
+    step.config.service.startsWith("plugin:") &&
+    (!effectiveEc.pluginManifestHash || !effectiveEc.pluginAccess)
+  ) {
+    throw new StepError("process.effect_denied", "The sector holds no active authorization for this plugin");
+  }
+  let call = effectCall(step, effectiveEc);
   if (staged) call = { ...call, input: staged.input, preview: staged.preview, policy: "ask" };
   const policies = await toolPoliciesFor(
     deps.db,
@@ -2023,20 +2116,21 @@ async function gateEffect(
     if (verdict.outcome !== "approved") call = { ...call, policy: "ask" };
   }
   const decision = gate(risk, call);
-  if (decision.kind === "allow") return call;
   if (decision.kind === "deny")
     throw new StepError("process.effect_denied", `The effect gate denies this action: ${decision.reason}`);
   if (row.decisionItemId) {
     const d = await decisionOf(deps.db, run, row.decisionItemId);
+    const currentHash = decision.kind === "ask" ? decision.payloadHash : payloadHash(call.tool, call.input);
     if (
       d?.status === "resolved" &&
       d.resolution?.choice === "approve" &&
-      d.payload.payloadHash === decision.payloadHash
+      d.payload.payloadHash === currentHash
     )
       return call;
     if (d?.status === "pending") return null;
     throw new StepError("process.effect_rejected", "A person did not approve the action");
   }
+  if (decision.kind === "allow") return call;
   const destination = call.destination.kind === "external" ? call.destination.target : call.destination.kind;
   await suspendStep(
     deps,
@@ -2110,12 +2204,19 @@ async function connectorEffect(
   if (staged) return stagedEffect(deps, cfg, run, step, row, ctx, risk, effect, staged.write);
   const port = cfg.executors.connector;
   if (!port) throw missing("connector runner");
-  const call = await gateEffect(deps, cfg, run, step, row, ctx, risk);
+  const ec = await effectContextFor(deps, cfg, run, step);
+  const call = await gateEffect(deps, cfg, run, step, row, ctx, risk, undefined, ec);
   if (!call) return "waiting";
   const { db } = deps;
   const key = effectKeyOf(run, step);
   const tool = `${step.config.service}.${step.config.action}`;
-  if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit", true);
+  if (ctx.signal.aborted)
+    throw new StepError(
+      "process.step_timeout",
+      "The step ran past its limit",
+      !isApprovedPluginStep(step, row),
+    );
+  const readSources = (call.raises ?? []).filter((r) => r.flag === "A").map((r) => r.source);
   const claimed = await db.transaction(async (tx) => {
     const [mine] = await tx
       .insert(effectKeys)
@@ -2127,7 +2228,23 @@ async function connectorEffect(
   });
   if (!claimed) {
     const [prior] = await db.select().from(effectKeys).where(eq(effectKeys.key, key));
-    if (prior?.status === "done") return { output: fromKey(prior.output) };
+    if (prior?.status === "done") {
+      const output = fromKey(prior.output);
+      if (step.config.service.startsWith("plugin:")) {
+        const cachedRisk = readStepRisk(output);
+        if (cachedRisk || readSources.length > 0) {
+          return {
+            output,
+            risk: {
+              ...cachedRisk,
+              ...(cachedRisk?.readExternal || readSources.length > 0 ? { readExternal: true } : {}),
+              sources: [...(cachedRisk?.sources ?? []), ...readSources],
+            },
+          };
+        }
+      }
+      return { output };
+    }
     throw effectUnknown();
   }
   effect.claimed = true;
@@ -2140,11 +2257,16 @@ async function connectorEffect(
       effect: call.effect,
       input: step.config.input ?? {},
       idempotencyKey: key,
+      ...(ec.pluginManifestHash ? { expectedManifestHash: ec.pluginManifestHash } : {}),
+      ...(ec.pluginAccess ? { expectedAccess: ec.pluginAccess } : {}),
     });
   } catch (err) {
     if (notSent(err)) {
       await db.delete(effectKeys).where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
-      throw new StepError("process.effect_failed", errorText(err), true);
+      const retryable =
+        (err instanceof EffectNotSent ? err.retryable : true) &&
+        !(row.decisionItemId && step.config.service.startsWith("plugin:"));
+      throw new StepError("process.effect_failed", errorText(err), retryable);
     }
     await db
       .update(effectKeys)
@@ -2155,16 +2277,25 @@ async function connectorEffect(
       `The action failed after it may have gone out: ${errorText(err)}`.slice(0, 2_000),
     );
   }
-  const big = outputTooLarge(result.output);
+  const persistedOutput =
+    readSources.length > 0 && step.config.service.startsWith("plugin:")
+      ? withServerRisk(result.output, {
+          ...result.risk,
+          readExternal: true,
+          sources: [...(result.risk?.sources ?? []), ...readSources],
+        })
+      : result.output;
+  const persistedResult: StepResult = { ...result, output: persistedOutput };
+  const big = outputTooLarge(persistedOutput);
   await db.transaction(async (tx) => {
     await tx
       .update(effectKeys)
-      .set({ status: "done", output: keyOutput(big ? { truncated: true } : result.output) })
+      .set({ status: "done", output: keyOutput(big ? { truncated: true } : persistedOutput) })
       .where(eq(effectKeys.key, key));
-    if (!big) await writeSuccess(tx, deps, run, row, result);
+    if (!big) await writeSuccess(tx, deps, run, row, persistedResult);
   });
   // Call already fired; oversize output must fail non-retryably to avoid double-send.
-  if (big) tooLarge(result.output);
+  if (big) tooLarge(persistedOutput);
   return "recorded";
 }
 
