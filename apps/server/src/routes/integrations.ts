@@ -1,7 +1,3 @@
-// The workspace's email, databases and storage, and what each agent gets of each one. Reading the list is for
-// members; connecting, changing and disconnecting is `configure`; giving an agent a mailbox or a database (and
-// listing a database's tables to choose from) is `manage_agents`. Every id in a path is looked up inside the
-// caller's workspace: an id of another workspace is 404.
 import type {
   ConnectImapInput,
   DatabaseConnectInput,
@@ -119,7 +115,6 @@ const dbUpdateInput = z
     path: ["rulesVersion"],
   }) satisfies z.ZodType<DatabaseUpdateInput>;
 
-/** A policy (its lists) is written over the setting the caller read: `version` null when it read none. */
 const withVersion = <T extends { policy?: unknown; version?: string | null }>(input: T) =>
   input.policy === undefined || input.version !== undefined;
 const versionRequired = { message: "Send the setting's version with the policy", path: ["version"] };
@@ -141,7 +136,6 @@ const agentDatabaseInput = z
   })
   .refine(withVersion, versionRequired) satisfies z.ZodType<SetAgentDatabaseInput>;
 
-/** The person who starts a hosted-mail round trip, with the session the callback must come back in. */
 function starter(c: Ctx, permission: "configure") {
   const me = requirePermission(c, permission);
   const sessionId = c.get("sessionId");
@@ -150,8 +144,6 @@ function starter(c: Ctx, permission: "configure") {
 }
 
 export function registerIntegrations(app: Hono<AppEnv>) {
-  // ---- Email ----
-
   app.get(`${WORKSPACE}/mail/providers`, (c) => {
     requireMember(c);
     return c.json(mailProviders(c.get("deps")));
@@ -229,8 +221,6 @@ export function registerIntegrations(app: Hono<AppEnv>) {
     return c.json(toMailbox(await setAgentMailbox(deps, me.workspaceId, agent.id, account, input)));
   });
 
-  // ---- Databases ----
-
   app.get(`${WORKSPACE}/databases`, async (c) => {
     const me = requireMember(c);
     return c.json({ connections: await databasesOf(c.get("deps").db, me.workspaceId) });
@@ -284,8 +274,6 @@ export function registerIntegrations(app: Hono<AppEnv>) {
     const input = await readJson(c, agentDatabaseInput);
     return c.json(toAgentDatabase(await setAgentDatabase(deps, me.workspaceId, agent.id, row, input)));
   });
-
-  // ---- Storage ----
 
   app.get(`${WORKSPACE}/storage`, async (c) => {
     const me = requirePermission(c, "configure");

@@ -1,12 +1,4 @@
-// Rules of each agent's browser and the per-step log.
-//
-// The policy goes to the runner with every browser operation: the agent always operates as "agent", and only
-// the input of whoever took control goes as "person". The runner applies it before every load and every
-// action (apps/runner/src/cdp.ts); the server only builds the policy from the settings.
-//
-// The log keeps each step of the agent in the browser: time, tool, what it asked for, URL, result and the
-// page thumbnail. The table only grows (a database trigger) and the thumbnail stays in the server's blobs,
-// outside the Drive: no agent tool reaches it.
+// Browser origin policy builder and append-only per-step log (thumbnails stored outside Drive).
 import type {
   AgentBrowserSettings,
   BrowserLevel,
@@ -56,10 +48,6 @@ export function toBrowserSettings(row: BrowserSettingsRow | undefined): AgentBro
   };
 }
 
-/**
- * The agent's open browser request in one scope (at most one): a sector's browser on the runner is its own, so a
- * sector's request never stands for the agent's own browser or another sector's.
- */
 export async function openIntervention(db: Db, agentId: string, sectorId: string | null, now = new Date()) {
   const [h] = await db
     .select()
@@ -75,7 +63,6 @@ export async function openIntervention(db: Db, agentId: string, sectorId: string
   return h ?? null;
 }
 
-/** Who drives the scope's browser now: the person who took over (active request) or the agent. */
 export async function driverOf(
   db: Db,
   agentId: string,
@@ -85,11 +72,6 @@ export async function driverOf(
   return (await openIntervention(db, agentId, sectorId, now))?.status === "active" ? "person" : "agent";
 }
 
-/**
- * The browser policy on runner `runnerId`. In a sector, the sector's own rules (`policy.browser`; missing means the
- * default level and no site), never the agent's lists or private ranges. Outside a sector, the agent's; a private
- * range only holds on the runner where it was allowed.
- */
 export async function policyFor(
   deps: Pick<AppDeps, "db">,
   scope: { workspaceId: string; agentId: string; sectorId: string | null },
@@ -114,11 +96,6 @@ export async function policyFor(
   };
 }
 
-/**
- * Sends the current policy to the scope's open Chrome (the agent's own, or a sector's): the driver changed or the
- * lists changed. With no runner online, or a sector the agent may no longer work for there, nothing (the next
- * operation already carries the new policy, or is refused).
- */
 export async function pushPolicy(deps: AppDeps, agentId: string, sectorId: string | null = null) {
   const [agent] = await deps.db
     .select({ handle: agents.handle, environmentId: agents.environmentId, workspaceId: agents.workspaceId })
@@ -151,8 +128,6 @@ export async function pushPolicy(deps: AppDeps, agentId: string, sectorId: strin
     .catch((err) => log.warn("browser.policy_push_failed", { err, agentId, sectorId }));
 }
 
-// ---- per-step log ----
-
 const STEP_TEXT_MAX = 500;
 
 const clipValue = (v: unknown): unknown =>
@@ -164,26 +139,20 @@ const entryShotKey = (workspaceId: string, agentId: string, entryId: string) =>
 interface StepInput {
   workspaceId: string;
   agentId: string;
-  /** The sector the step ran for; null for the agent's own browser. */
   sectorId: string | null;
   runnerId: string;
   runId: string | null;
   channelId: string | null;
   tool: string;
-  /** What the tool asked for. Never carries a secret's value (the secret goes by name). */
   action: Record<string, unknown>;
   url: string | null;
   outcome: BrowserLogEntryRow["outcome"];
   message: string | null;
   blocked: BlockedLoad[];
-  /** What the prompt-injection detector found in what the action returned (`@vanr/engine/injection`). */
   signals?: InjectionSignal[];
-  /** JPEG thumbnail in base64, from the runner. */
   shot?: string;
 }
 
-/** Records the step. A failure to record doesn't undo the action, which already happened: it stays in the server log. */
-/** Writes the step; false when it could not be stored. A thumbnail that fails to upload only loses the image. */
 export async function recordStep(deps: AppDeps, input: StepInput): Promise<boolean> {
   const id = newId("bs");
   let shotKey: string | null = null;
@@ -242,10 +211,6 @@ export function toBrowserLogEntry(row: BrowserLogEntryRow): BrowserLogEntry {
 
 export const STEPS_PAGE_MAX = 100;
 
-/**
- * The agent's steps in one scope (a sector's browser, or its own with `sectorId` null), newest to oldest (`before` =
- * id of the last one on the previous page).
- */
 export async function listSteps(
   db: Db,
   agentId: string,

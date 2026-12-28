@@ -1,9 +1,5 @@
-// The one door for text that comes from an outside service (an MCP server, Composio, an OAuth or GitHub
-// endpoint, an IMAP or SMTP server) on its way into an error the person sees or a log line. A service can echo
-// what we sent it, so every secret of that connection is taken out, in the forms it travels in (plain, base64,
-// base64url, percent-encoded in any hex case), then control characters go and the text is cut to a fixed length.
+// Sanitizes text from outside services: strips secrets (plain, base64, percent/form-encoded), control chars, and caps length.
 
-/** The longest outside text kept in an error or a log line. */
 export const OUTSIDE_TEXT_MAX = 300;
 const REDACTED = "[redacted]";
 
@@ -24,7 +20,6 @@ function forms(secret: string): string[] {
   ];
 }
 
-/** A form as a pattern whose percent escapes match in any case of their hex digits (`%2f`, `%2F`, `%c3%A9`). */
 function pattern(form: string): RegExp {
   const parts = form
     .split(/(%[0-9A-Fa-f]{2})/)
@@ -36,10 +31,6 @@ function pattern(form: string): RegExp {
   return new RegExp(parts.join(""), "g");
 }
 
-/**
- * The message of `raw` (an error or anything thrown) safe to show and to log: without the connection's
- * `secrets`, without control characters, at most OUTSIDE_TEXT_MAX characters.
- */
 export function outsideText(raw: unknown, secrets: ReadonlyArray<string | null | undefined>): string {
   let text = raw instanceof Error ? raw.message : String(raw);
   const all = new Set<string>();

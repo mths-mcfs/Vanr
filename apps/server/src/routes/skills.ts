@@ -1,5 +1,3 @@
-// The workspace's skills: written by hand, saved from a run ("save this flow as a skill") or imported from a
-// GitHub folder (SKILL.md and text files).
 import type {
   Skill,
   SkillDetail,
@@ -82,11 +80,6 @@ const importBody = z
 const nameTaken = (n: string) =>
   conflict("skill.name_taken", "A skill with this name already exists", { name: n });
 
-/**
- * A skill written by hand has to make a valid SKILL.md by the standard (description required and up to 1024
- * characters; the standard's name comes from the name the workspace gave). An invalid older one stays editable, as
- * long as the edit doesn't touch the name, the description or the body.
- */
 function requireValid(skill: { name: string; description: string; body: string }) {
   const problems = skillProblems(skill);
   if (problems.length)
@@ -153,8 +146,7 @@ export function registerSkills(app: Hono<AppEnv>) {
     const { db } = c.get("deps");
     const input = await readJson(c, createSkillBody);
     requireValid({ name: input.name, description: input.description ?? "", body: input.body });
-    // From a run: whoever saves has to read the run (a skill can't be tied to a run from outside), and one from a
-    // private channel or a DM only with the confirmation that the whole workspace will read the flow.
+    // Saving from a private channel or DM run requires confirmation to expose the flow workspace-wide.
     if (input.sourceRunId) {
       const run = await readableRun(me.workspaceId, me.userId, input.sourceRunId, db);
       if ((await runIsPrivate(db, run)) && input.shareFromPrivate !== true)
@@ -239,7 +231,6 @@ export function registerSkills(app: Hono<AppEnv>) {
     }
   });
 
-  // Reads GitHub again and raises the version. Keeps the name the workspace gave.
   app.post(`${WORKSPACE}/skills/:skillId/reimport`, async (c) => {
     const me = requirePermission(c, "manage_agents");
     const deps = c.get("deps");
@@ -265,7 +256,6 @@ export function registerSkills(app: Hono<AppEnv>) {
     return c.json(toDetail(row));
   });
 
-  // SKILL.md in the Agent Skills standard and the text files: the same skill in Claude Code or in Codex.
   app.get(`${WORKSPACE}/skills/:skillId/skill-md`, async (c) => {
     const me = requireMember(c);
     const row = await byId(c.get("deps").db, me.workspaceId, param(c, "skillId"));

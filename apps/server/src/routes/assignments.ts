@@ -1,8 +1,3 @@
-// Assignment routes: list and create, the lifecycle (start, pause, resume, stop, close), participants and join
-// requests, autonomy (commands and rules), the harness, decisions, reviews, submissions, suggestions, files and
-// the jobs on the runner. Every route checks the workspace membership and the person's role on the
-// assignment: an assignment the person doesn't see (another workspace, a private channel they don't read)
-// answers 404.
 import type {
   AssignmentCloseInput,
   AssignmentCommandRetryInput,
@@ -121,7 +116,6 @@ const id = z.string().min(1).max(64);
 const executorEnum = z.enum(["agent", "claude_code", "codex"]);
 const policyEnum = z.enum(["always", "when_safe", "never"]);
 const participantRole = z.enum(["decide", "comment"]);
-/** What the runner answers to `job.output`: checked before it reaches the response. */
 const liveOutput = z.object({ lines: z.array(z.string().max(100_000)).max(2000) });
 
 export const createAssignmentBody = z
@@ -190,7 +184,6 @@ const retryBody = z
   .object({ jobId: id, commands: z.array(z.string().trim().min(1).max(2000)).min(1).max(50) })
   .strict() satisfies z.ZodType<AssignmentCommandRetryInput>;
 
-/** A member of this workspace (who an assignment is handed to or shared with). */
 async function memberOfWorkspace(deps: AppDeps, workspaceId: string, userId: string) {
   const [m] = await deps.db
     .select({ userId: members.userId, role: members.role })
@@ -215,8 +208,6 @@ const notStarted = (start: boolean) =>
     : conflict("assignment.not_paused", "This assignment is not paused");
 
 export function registerAssignments(app: Hono<AppEnv>) {
-  // ---- list and create ----
-
   app.get(`${WORKSPACE}/assignments`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -305,8 +296,7 @@ export function registerAssignments(app: Hono<AppEnv>) {
       }
       const goal = input.goal;
       const title = input.title || goal.split("\n")[0]?.slice(0, 80) || "Assignment";
-      // Every check passed: the person joins the channel only now, in one transaction with a last look that the
-      // agent is still there (held until the join commits, so a removal in between waits for it).
+      // Join the channel only after all checks pass, under the agent lock.
       if (!isMember)
         await deps.db.transaction(async (tx) => {
           if (!(await agentInChannel(tx, channel.id, agent.id, true))) throw agentNotInChannel();
@@ -413,8 +403,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     return c.json(out);
   });
 
-  // ---- lifecycle ----
-
   app.post(`${AI}/:action{start|pause|resume|stop}`, async (c) => {
     const action = z.enum(["start", "pause", "resume", "stop"]).parse(param(c, "action"));
     const me = requireMember(c);
@@ -426,9 +414,7 @@ export function registerAssignments(app: Hono<AppEnv>) {
       const start = action === "start";
       const from = start ? "proposed" : "paused";
       if (row.status !== from) throw notStarted(start);
-      // Without the runner the assignment doesn't move: say why before starting.
       if (row.executor !== "agent") await environmentReady(deps, row);
-      // Resuming with the cap still hit would stop again at once: raise the cap first.
       if (!start) {
         const hit = ceilingState(row.limits, await assignmentUsage(deps, row)).hit;
         if (hit) throw conflict("assignment.ceiling", `Raise the ${hit} limit first`, { which: hit });
@@ -462,7 +448,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     );
     if (moved) await assignmentEvent(deps, moved, { kind: "paused", actor: person(me), data: { action } });
     deps.assignmentEngine.wake(row.id);
-    // Not moved: someone else paused it (or it changed) meanwhile; answer with what it is now.
     const now$ = moved ?? (await assignmentInWorkspace(deps.db, me.workspaceId, row.id));
     return c.json({
       ...(await toAssignment(deps, now$, me)),
@@ -493,8 +478,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     const { text } = await readJson(c, z.object({ text: z.string().trim().min(1).max(10_000) }).strict());
     return c.json(await tell(deps, row, me.userId, text));
   });
-
-  // ---- people ----
 
   app.get(`${AI}/participants`, async (c) => {
     const me = requireMember(c);
@@ -549,7 +532,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // Listed by whoever answers them (accept and decline ask the same `requireManager`).
   app.get(`${AI}/join-requests`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -597,7 +579,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const { row } = await viewAssignment(deps, me, param(c, "assignmentId"));
     requireManager(me, row);
-    // A join request is the requester's: its id is their user id.
     const userId = param(c, "joinRequestId");
     const role =
       action === "accept"
@@ -640,10 +621,7 @@ export function registerAssignments(app: Hono<AppEnv>) {
     if (input.userId === row.ownerId) throw badRequest("That person already owns it", { field: "userId" });
     const target = await memberOfWorkspace(deps, me.workspaceId, input.userId);
     await requireReadsChannel(deps, row, target.userId);
-    // Without lending the runner, the assignment still moves, but leaves the runner the new owner can't use and
-    // comes back with `assignment.needs_environment`. Lending pins the runner on the assignment (with no
-    // explicit choice it would use the agent's, which the new owner can't use); only who may use the runner
-    // lends it.
+    // Lending pins the runner on the assignment (only users permitted to use the runner may lend it).
     const runner = await runnerOfAssignment(deps.db, row);
     const lend = !!runner && !!input.lendRunner;
     if (lend && !canUseRunner(me, runner)) throw forbidden("Only who paired that runner can lend it");
@@ -659,8 +637,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     const out = await toAssignment(deps, next, me);
     return c.json(dropRunner ? { ...out, code: "assignment.needs_environment" } : out);
   });
-
-  // ---- settings ----
 
   app.patch(AI, async (c) => {
     const me = requireMember(c);
@@ -762,8 +738,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     return c.json({ rules: (await settingsOf(deps, me, row)).rules });
   });
 
-  // ---- commands ----
-
   app.get(`${AI}/commands`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -802,7 +776,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     return c.json(toCommand(cmd));
   });
 
-  // Allows commands a job was denied (they become the assignment's rules) and resumes the job with them.
   app.post(`${AI}/commands/retry`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -847,8 +820,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     return c.json({ rules: [...have], delivered });
   });
 
-  // ---- decisions ----
-
   app.get(`${AI}/decisions`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -891,7 +862,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     if (!d) throw notFound("Decision not found");
     if (d.status === "taken") throw conflict("assignment.decision_taken", "This decision was already taken");
     if (!d.options.includes(option)) throw badRequest("Not one of the options", { field: "option" });
-    // A provisional choice that changes the course is told to the agent through the thread (the runtime).
     const changesCourse =
       d.status === "provisional" &&
       option !== d.chosen &&
@@ -940,8 +910,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     publishAssignment(deps, row, "decision");
     return c.json(toDecision(next));
   });
-
-  // ---- reviews ----
 
   app.get(`${AI}/reviews`, async (c) => {
     const me = requireMember(c);
@@ -993,8 +961,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     );
     return c.json(toReview(next));
   });
-
-  // ---- submissions ----
 
   app.get(`${AI}/submissions`, async (c) => {
     const me = requireMember(c);
@@ -1060,15 +1026,12 @@ export function registerAssignments(app: Hono<AppEnv>) {
     return c.json(await toAssignment(deps, next, me));
   });
 
-  // ---- suggestions ----
-
   app.post(`${AI}/suggestions/:suggestionId/:action{accept|decline}`, async (c) => {
     const action = z.enum(["accept", "decline"]).parse(param(c, "action"));
     const me = requireMember(c);
     const deps = c.get("deps");
     const { row } = await actOn(deps, me, param(c, "assignmentId"));
     const status = action === "accept" ? ("accepted" as const) : ("declined" as const);
-    // A suggestion is a message of the assignment's thread: its id is the message's.
     const messageId = param(c, "suggestionId");
     const { suggestion, authorId } = await answerSuggestion(deps, {
       workspaceId: me.workspaceId,
@@ -1090,8 +1053,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     }
     return c.json({ messageId, status });
   });
-
-  // ---- reading ----
 
   app.get(`${AI}/files`, async (c) => {
     const me = requireMember(c);
@@ -1139,7 +1100,7 @@ export function registerAssignments(app: Hono<AppEnv>) {
     return c.json({ current: items.length ? { version, items: items.map(toPlanItem) } : null });
   });
 
-  // A person edits the plan midway (P0-03): version and author; an old `parentVersion` gets 409.
+  // Concurrent plan edits fail with 409 on stale parentVersion.
   app.put(`${AI}/plan`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -1187,7 +1148,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     });
   });
 
-  // The assignment's trail (events) and how far the person has seen ("what changed since you looked").
   app.get(`${AI}/events`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -1229,7 +1189,6 @@ export function registerAssignments(app: Hono<AppEnv>) {
     return c.json({ proofs: (await proofsOf(deps, row.id)).map(toProof) });
   });
 
-  // A stuck item: the person has it tried again (turns and rounds back to zero; the verdict stays in the history).
   app.post(`${AI}/items/:itemId/retry`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");

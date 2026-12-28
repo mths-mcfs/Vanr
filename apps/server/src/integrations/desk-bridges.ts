@@ -1,6 +1,4 @@
-// Atendimento (Desk) omnichannel core & direct platform adapters
-// (WhatsApp: uazapi/zapi/whatsapp_cloud; Instagram: instagram_meta; Facebook: messenger_meta; Email: email_imap).
-// Sealed secrets, constant-time auth, verified-peer rate limits, SSRF pinning, epoch isolation, FOR SHARE outbox.
+// Desk omnichannel core and platform adapters (WhatsApp, Instagram, Facebook, Email).
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type * as T from "@vanr/contract";
 import { can } from "@vanr/contract";
@@ -429,11 +427,7 @@ export function toDeskMessage(row: MsgRow): T.DeskMessage {
   };
 }
 
-/**
- * Why the bridge's creator no longer vouches for its auto-replies, or null while they do: the bridge answers
- * customers on the authority of whoever set it up, so it stops once they leave the workspace or lose `configure` (S6).
- * Checked when a turn is admitted and again when its reply is sent.
- */
+/** Stops auto-replies once the bridge creator leaves the workspace or loses `configure`. */
 async function creatorRevoked(db: Db, b: BridgeRow, lock: boolean) {
   if (!b.createdBy) return "creator_missing";
   const q = db
@@ -1183,7 +1177,7 @@ async function evalLiveGate(
     mailAccount = mc;
   }
   if (p.isAutoReply) {
-    // An unbound bridge never answers on its own (P4); a paused, archived or deleted sector stops it.
+    // Unbound bridges never auto-reply; paused, archived, or deleted sectors stop them.
     if (b.sectorId === null) return { ok: false as const, reason: "bridge_unbound", deleted: false };
     if (sector && sector.id !== b.sectorId)
       return { ok: false as const, reason: "bridge_config_changed", deleted: false };
@@ -1569,10 +1563,6 @@ async function saveMsg(
   return row;
 }
 
-/**
- * A suggested reply, written by the bridge's sector on its desk model (else the sector's own default) and paid from the
- * sector's month.
- */
 async function runDeskDraft(
   deps: AppDeps,
   bridge: BridgeRow,
@@ -1641,10 +1631,6 @@ async function runDeskDraft(
   });
 }
 
-/**
- * What the desk runtime asks of the bridge around a turn: before it, the allowlist, the mail connection and the
- * creator's authority; after it, the outbox.
- */
 function turnHooks(deps: AppDeps, opts?: RuntimeOpts): DeskTurnHooks {
   return {
     async admit(b, c) {
@@ -1662,10 +1648,6 @@ function turnHooks(deps: AppDeps, opts?: RuntimeOpts): DeskTurnHooks {
   };
 }
 
-/**
- * Queues the inbound message for the conversation's next desk turn. An unbound bridge (no sector) never answers on
- * its own; operators still reply, retry, note and draft.
- */
 function queueAutoReply(
   deps: AppDeps,
   bridge: BridgeRow,
@@ -2156,7 +2138,7 @@ export async function createDeskDraft(
 ): Promise<T.DeskDraftResult> {
   const conv = await deskConversationById(deps.db, me.workspaceId, cid);
   const bridge = await deskBridgeById(deps.db, me.workspaceId, conv.bridgeId);
-  // The sector drafts (P4): an unbound bridge has no one to write for it. `input.agentId` is no longer read.
+  // The sector drafts; unbound bridges cannot draft and `input.agentId` is ignored.
   const [sector] = bridge.sectorId
     ? await deps.db
         .select()
@@ -2165,7 +2147,7 @@ export async function createDeskDraft(
     : [];
   if (!sector)
     throw badRequest("Bind this bridge to a sector before asking for a draft", { field: "sectorId" });
-  // The draft runs on the sector's key and budget: only its members and workspace admins ask for one (Card 5).
+  // Drafts bill the sector's key and budget, so only its members and workspace admins may request one.
   if (!(await seesSector(deps.db, me, sector.id)))
     throw forbidden("Only the sector's members and workspace admins ask for its drafts");
   if (sectorStopped(sector))

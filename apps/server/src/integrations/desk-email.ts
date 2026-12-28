@@ -1,5 +1,4 @@
-// Atendimento (Desk) E-mail (IMAP/SMTP) adapter: inbound polling, bounce/loop filtering,
-// RFC 5322 threading, and fenced SMTP reply delivery reusing mail.ts + mime.ts.
+// Desk IMAP/SMTP adapter: inbound polling, sender authentication, threading, and fenced SMTP delivery.
 import { createHash } from "node:crypto";
 import { isIPv4, isIPv6 } from "node:net";
 import type * as T from "@vanr/contract";

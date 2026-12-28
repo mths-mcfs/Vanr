@@ -1,5 +1,3 @@
-// The product's MCP server: personal tokens in the settings and the `/api/mcp` endpoint, which doesn't use the
-// browser's session: the token is the only credential.
 import { MCP_SCOPES } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";

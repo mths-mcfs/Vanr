@@ -1,5 +1,4 @@
-// The agent's own identity (seam 7): the agent's accounts on services, revoking all of them at once and the
-// per-channel rules that lower the level the workspace granted.
+// Agent own-service accounts, revocation, and per-channel rules that only lower workspace grants.
 import type {
   AgentIdentity,
   ChannelAccessRule,
@@ -23,7 +22,6 @@ const { agentChannelAccess, agents, channels, connections } = schema;
 const alreadyConnected = () =>
   new HttpError(409, "identity.exists", "The agent already has its own account on this service");
 
-/** The agent's channel rules on the channels the viewer may see of it (`visibleAgentChannel`). */
 function visibleRules(db: Db, agent: AgentRow, viewer: ChannelViewer): Promise<ChannelAccessRule[]> {
   return db
     .select({
@@ -51,10 +49,6 @@ export async function identityOf(
   return { connections: own.map(toConnection), channels: await visibleRules(deps.db, agent, viewer) };
 }
 
-/**
- * Connects the agent's account on a catalog service: with a key right away; without one, OAuth (who configures
- * signs in, on the service, with the account made for the agent). One account per service.
- */
 export async function connectIdentity(
   deps: AppDeps,
   me: Starter,
@@ -80,18 +74,13 @@ export async function connectIdentity(
   return { status: "oauth", consentUrl };
 }
 
-/** Revokes every own account of the agent (the sealed credentials go; the tokens are useless here). */
 export async function revokeIdentity(deps: AppDeps, agent: AgentRow): Promise<number> {
   const own = await ownedConnections(deps.db, agent.id);
   await disconnectAll(deps, own);
   return own.length;
 }
 
-/**
- * Replaces the agent's per-channel rules the viewer may see; the rules on channels hidden from them stay as they
- * are. The channel must be one the viewer may see (a hidden one, a DM or another workspace's answers like an
- * unknown one) and the connection `*`, one of the workspace's or an own account of this agent.
- */
+/** Replaces only channel rules the viewer can see; hidden channels retain their existing rules. */
 export async function setChannelRules(
   deps: AppDeps,
   agent: AgentRow,
@@ -113,8 +102,7 @@ export async function setChannelRules(
   await deps.db.transaction(async (tx) => {
     // One writer per agent at a time: two saves of the same agent's rules don't mix.
     await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agent.id)).for("no key update");
-    // Checked and read under the lock, on one snapshot: each new rule is on a channel the viewer sees now, and
-    // what is replaced is what they see now, and only that.
+    // Rechecked under the agent lock on one snapshot so only currently visible channels are validated and replaced.
     if (channelIds.length) {
       const found = await tx
         .select({ id: channels.id })
@@ -144,9 +132,7 @@ export async function setChannelRules(
           [...unique.values()].map((r) => ({ ...r, agentId: agent.id, workspaceId: agent.workspaceId })),
         )
         .catch((err: unknown) => {
-          // Each statement reads its own snapshot: a channel the viewer stopped seeing between the check and the
-          // read of what to replace keeps its rule, and the new one collides with it. For the viewer it is a
-          // channel they don't see, so it answers as one.
+          // A channel hidden between check and delete keeps its rule; unique violation reports it as unseen.
           throw isUniqueViolation(err)
             ? new HttpError(400, "identity.unknown_channel", "Unknown channel")
             : err;
@@ -155,7 +141,6 @@ export async function setChannelRules(
   return visibleRules(deps.db, agent, viewer);
 }
 
-/** A connection (the workspace's or an agent's) waiting for the extra scope step. */
 export async function scopeTarget(deps: AppDeps, workspaceId: string, id: string) {
   const [row] = await deps.db
     .select()

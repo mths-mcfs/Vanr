@@ -37,7 +37,6 @@ const ThreadQuery = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(30),
 });
 
-/** Opaque cursor: the last activity time and the id of the page's last thread. */
 const encodeCursor = (row: ThreadRow) =>
   Buffer.from(`${row.lastTouchedAt.toISOString()}|${row.id}`).toString("base64url");
 
@@ -149,7 +148,6 @@ async function requireManage(c: Ctx, viewer: Viewer, row: ThreadRow) {
   if (!info?.manageable) throw forbidden("Only who started the thread or an admin can change it");
 }
 
-/** The valid transitions of each action. "move" takes the thread out of the channel (it stays only in Threads); "return" brings it back. */
 const ACTIONS = {
   close: { from: ["open"], to: "closed" },
   reopen: { from: ["closed"], to: "open" },
@@ -159,7 +157,6 @@ const ACTIONS = {
   return: { from: ["open", "closed"], to: null },
 } as const satisfies Record<string, { from: readonly ThreadState[]; to: ThreadState | null }>;
 
-/** The workspace's Principal Agent, as the threads with it need it: 404 while the workspace has none. */
 async function principalFor(c: Ctx, workspaceId: string) {
   const principal = await principalOf(c.get("deps").db, workspaceId);
   if (!principal) throw notFound("The workspace has no Principal Agent");
@@ -172,9 +169,7 @@ export function registerThreads(app: Hono<AppEnv>) {
     return c.json(await listThreads(c.get("deps").db, viewer, readQuery(c, ThreadQuery)));
   });
 
-  // The person's threads with the Principal Agent: only those of their own DM with it, by the thread's channel, so a
-  // thread shows from its first message (before the agent wrote in it) and one where the agent answered elsewhere (a
-  // channel, someone else's DM) never does. No DM yet: no threads, and nothing is created.
+  // Scoped to the viewer's own DM with the Principal Agent; never creates a DM.
   app.get(`${WORKSPACE}/agents/principal/threads`, async (c) => {
     const viewer = requireMember(c);
     const { db } = c.get("deps");
@@ -195,9 +190,7 @@ export function registerThreads(app: Hono<AppEnv>) {
     return c.json(await listThreads(db, viewer, { ...q, tab: "all", channelId: dm }));
   });
 
-  // Starts a thread with the Principal Agent from its first message, in the person's DM with it (opened if needed): the
-  // root message spawns the thread, the thread exists before the agent is called (so the list shows it while the agent
-  // works), and the agent answers inside it. A resend with the same `clientId` answers the same thread.
+  // Creates the thread row with its root message before invoking the agent (idempotent by clientId).
   app.post(`${WORKSPACE}/agents/principal/threads`, async (c) => {
     const viewer = requireMember(c);
     const deps = c.get("deps");
@@ -234,7 +227,6 @@ export function registerThreads(app: Hono<AppEnv>) {
         throw badRequest("Attach files from this conversation", { field: "attachments", fileId });
       attached.push({ id: file.id, version: file.version, title: file.title, deleted: false });
     }
-    // The thread is written with its root message, so it lists before the agent is called; a resend only runs `then`.
     const then: PostEffects = async (message) => {
       await publishThread(deps, message.id);
       try {
@@ -285,9 +277,7 @@ export function registerThreads(app: Hono<AppEnv>) {
     return c.json(await infoOf(c, viewer, row.id));
   });
 
-  // Opens a thread from a channel message (before any reply). Opening is idempotent: on a root that already
-  // has a thread it answers that thread as it is and changes nothing (the title and the rest change only
-  // through the PATCH, which checks who manages the thread).
+  // Idempotent open: returns existing thread unchanged without overwriting title or settings.
   app.post(`${WORKSPACE}/threads`, async (c) => {
     const viewer = requireMember(c);
     const deps = c.get("deps");
@@ -332,10 +322,8 @@ export function registerThreads(app: Hono<AppEnv>) {
           lastMessageId: id.optional(),
           omittedMessageIds: z.array(id).max(500).optional(),
         })
-        // A body without anything to change is rejected here: an UPDATE with nothing to set can't run.
         .refine((p) => Object.values(p).some((v) => v !== undefined), { message: "Nothing to change" }),
     );
-    // The context cut only takes messages of the thread itself (or the root).
     for (const mid of [patch.rootMessageId, patch.lastMessageId, ...(patch.omittedMessageIds ?? [])]) {
       if (!mid || mid === row.id) continue;
       const m = await messageInWorkspace(deps.db, viewer.workspaceId, mid);
@@ -354,7 +342,6 @@ export function registerThreads(app: Hono<AppEnv>) {
     return c.json(await infoOf(c, viewer, row.id));
   });
 
-  // Undoes the thread: the replies stay, only the state (title, cut, follows) goes.
   app.delete(`${WORKSPACE}/threads/:threadId`, async (c) => {
     const { viewer, row } = await loadThread(c);
     await requireManage(c, viewer, row);
@@ -369,8 +356,6 @@ export function registerThreads(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // Muting an agent in the thread: whoever writes in the channel may; a mention still calls it. The thread is born
-  // here if it has no state yet (muting before the first reply).
   const setMute = async (c: Ctx, muted: boolean) => {
     const viewer = requireMember(c);
     const deps = c.get("deps");
@@ -422,8 +407,7 @@ export function registerThreads(app: Hono<AppEnv>) {
     }
     const deps = c.get("deps");
     const at = deps.now();
-    // One conditional UPDATE per action: two people acting at once can't both pass the check above and
-    // write over each other (an archived thread closed by a click that read it open).
+    // Conditional status UPDATE prevents concurrent actions from clobbering each other.
     const from = inArray(threads.state, [...rule.from]);
     const where =
       action.data === "move"

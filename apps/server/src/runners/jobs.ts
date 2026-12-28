@@ -1,6 +1,3 @@
-// Jobs on the runners, on the server's side: start one (sends `job.start`), take its events and its end,
-// keep the last lines (to show the output with the runner offline) and tell the thread.
-
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { type AgentRef, JOB_DENY_FEATURE, type JobSnapshot } from "@vanr/engine/runner-protocol";
@@ -18,7 +15,6 @@ const TAIL_MAX = 200;
 export type JobDoneListener = (deps: AppDeps, job: JobRow, snap: JobSnapshot) => Promise<void>;
 const doneListeners: JobDoneListener[] = [];
 
-/** Who wants to know when a job ends (the assignments). */
 export function onJobDone(listener: JobDoneListener) {
   doneListeners.push(listener);
 }
@@ -44,14 +40,11 @@ export async function startJob(
     session?: string;
     resumedJobId?: string | null;
     allow?: string[];
-    /** A fixed id (the assignment engine): if it already exists, returns the job without sending it to the runner again. */
     id?: string;
-    /** The assignment's plan item the job works on. */
     planItemId?: string | null;
   },
 ): Promise<JobRow> {
   const id = input.id ?? newId("job");
-  // A fixed id that already exists (or that another start is inserting now) is that job, sent once.
   const existing = async () => {
     const [found] = await deps.db.select().from(runnerJobs).where(eq(runnerJobs.id, id));
     return found;
@@ -92,12 +85,10 @@ export async function startJob(
       agentId: input.agent.id,
       sectorId: null,
     });
-    // The agent's "deny" rule holds in the job's Claude Code too.
     const deny = (await storedPolicy(deps, input.agent.id)).rules
       .filter((rule) => rule.kind === "command" && rule.action === "deny")
       .map((rule) => rule.prefix);
-    // Only Claude Code takes the deny list (`--disallowedTools`): a shell job runs its command as is and Codex has
-    // no per-command list, so an agent with a deny rule gets neither.
+    // Only Claude Code accepts `--disallowedTools`; refuse shell and Codex jobs when deny rules exist.
     if (deny.length && input.executor !== "claude_code")
       throw new ToolInputError(
         `Not run: a deny rule on your environment holds, and a ${input.executor === "codex" ? "Codex" : "shell"} job can't keep it. Use Claude Code, or ask a person to remove the rule.`,
@@ -148,14 +139,8 @@ export async function startJob(
   }
 }
 
-/** A job is in a terminal state: nothing the runner sends about it changes it again. */
 const TERMINAL: ReadonlySet<JobRow["status"]> = new Set(["done", "failed", "canceled", "interrupted"]);
 
-/**
- * Runs `change` on the job of this runner under the row's lock (`FOR UPDATE`), so an event and the job's end (or
- * two events) that arrive at once apply one after the other on the row as it is now. Null when the job isn't
- * this runner's.
- */
 function withJob<T>(
   deps: AppDeps,
   runnerId: string,
@@ -172,10 +157,6 @@ function withJob<T>(
   });
 }
 
-/**
- * A line, progress or files of a job. It changes only a job that isn't in a terminal state (a late event after
- * the end changes nothing), and the line goes onto the tail as the row is now, so two lines at once both stay.
- */
 export async function applyJobEvent(
   deps: AppDeps,
   runnerId: string,
@@ -203,10 +184,6 @@ export async function applyJobEvent(
 
 const PR_RE = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/;
 
-/**
- * A job's end (or its state in the `hello`), under the row's lock. Idempotent: the same end twice changes
- * nothing, and a terminal state is final.
- */
 export async function finishJob(deps: AppDeps, runnerId: string, snap: JobSnapshot) {
   const changed = await withJob(deps, runnerId, snap.jobId, async (tx, row) => {
     if (snap.status === "running" || snap.status === "queued") {
@@ -246,7 +223,6 @@ export async function finishJob(deps: AppDeps, runnerId: string, snap: JobSnapsh
     return;
   }
   emitJob(deps, updated);
-  // Hosts the proxy blocked become domain requests on the agent's list (the job has no card).
   if (snap.blocked.length)
     await recordBlocked(deps, {
       workspaceId: updated.workspaceId,
@@ -261,7 +237,6 @@ export async function finishJob(deps: AppDeps, runnerId: string, snap: JobSnapsh
     try {
       await l(deps, updated, snap);
     } catch (err) {
-      // a listener that fails doesn't stop the others
       log.error("job.listener_failed", { err, jobId: updated.id });
     }
   }

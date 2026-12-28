@@ -1,6 +1,3 @@
-// An agent's secrets and browser: the person delivers the sealed secret (the server only relays the box to the
-// runner), lists and deletes them; sets the allowed sites; answers a browser intervention, takes the control
-// or stops the browser.
 import { type AgentSecret, isSealedBox, SECRET_MAX_BYTES } from "@vanr/contract";
 import {
   BROWSER_LEVELS,
@@ -63,10 +60,6 @@ const {
   runs,
 } = schema;
 
-/**
- * The agent's browser policy is read and written under the agent's lock: two changes at once (the sites, the
- * level and private ranges) apply one after the other, each on the row as the other left it.
- */
 /** A browser policy write: one at a time per agent, and none once the agent is archived (read under its row lock). */
 const underAgentPolicyLock = <T>(deps: AppDeps, agentId: string, fn: (tx: Db) => Promise<T>) =>
   deps.db.transaction(async (tx) => {
@@ -86,11 +79,7 @@ const isEditor = (me: WorkspaceMember, agent: AgentRow) => {
   }
 };
 
-/**
- * The intervention, if the person may see it. With `act`, they also act on it through its runner: driving it
- * (`drive`: the runner must be there and the agent not archived) or ending it (`end`: cancel, complete, fail),
- * both only for whoever may use that runner.
- */
+/** Fetches a visible intervention; `act` enforces runner permission (`drive` also requires online runner and active agent). */
 async function interventionIn(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -123,12 +112,10 @@ async function interventionIn(
   return { row, agent };
 }
 
-/** A runner call whose answer never came: the runner may have done it. */
 const UNSURE: ReadonlySet<string> = new Set(["offline", "timeout", "canceled"]);
 const runnerOffline = () => conflict("runner.offline", "The runner is offline");
 const closed = () => conflict("browser.intervention_closed", "This request is already finished");
 const inControl = () => conflict("browser.in_control", "Someone else has control");
-/** Who took over, and their deadline, counted from now. */
 const takenBy = (deps: AppDeps, userId: string) => {
   const now = deps.now();
   return {
@@ -137,22 +124,18 @@ const takenBy = (deps: AppDeps, userId: string) => {
     expiresAt: new Date(now.getTime() + INTERVENTION_TAKEN_MS),
   };
 };
-/** A closed secret request: an expired one has its own code so the page doesn't say "someone answered". */
 const secretClosed = (status: string) =>
   status === "expired"
     ? conflict("secret_request.expired", "This request expired")
     : conflict("secret.closed", "This request is no longer open");
 
 export function registerRunnerRequests(app: Hono<AppEnv>) {
-  // ---- secrets ----
-
   app.post(`${WORKSPACE}/secret-requests/:secretRequestId/deliver`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
     const { box } = await readJson(c, z.object({ box: z.unknown() }));
     if (!isSealedBox(box))
       throw new HttpError(400, "invalid_request", "Malformed sealed value", { field: "box" });
-    // The box carries the ciphertext in base64 plus the AES-GCM tag.
     if (Math.floor((box.ct.length * 3) / 4) > SECRET_MAX_BYTES + 64)
       throw new HttpError(413, "secret.exceeds_limit", "Secrets can have up to 16 KB");
     const [row] = await deps.db
@@ -162,7 +145,6 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         and(eq(secretPrompts.id, param(c, "secretRequestId")), eq(secretPrompts.workspaceId, me.workspaceId)),
       );
     if (!row) throw notFound("Secret request not found");
-    // A sector's request belongs to the sector: who isn't its member neither answers nor finds it.
     if (row.sectorId !== null && !(await sectorOfMember(deps, me, row.sectorId)))
       throw notFound("Secret request not found");
     const authorized = deps.runners.authorization(row.runnerId, row.agentId);
@@ -184,8 +166,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
       throw secretClosed("expired");
     }
     if (!deps.runners.isOnline(row.runnerId)) throw runnerOffline();
-    // A sector's secret goes to that sector's vault on the runner (sealed with the sector), never to the agent's own:
-    // the agent must still be allowed to work for the sector there.
+    // Sector secrets go to that sector's vault on the runner, never the agent's own.
     let sector: AuthorizedSectorScope | undefined;
     if (row.sectorId !== null) {
       const res = await authorizeSectorScope(deps.db, {
@@ -200,11 +181,8 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         });
       sector = res.scope;
     }
-    // The database decides first: one statement takes the request out of `pending` (a decline, or another
-    // attempt to deliver, that lost gets `secret.closed`), and the secret's row is written with it, so a secret on the
-    // runner's disk always has its row. Only the winner sends the box to the runner.
+    // Claim request and write secret row atomically before sending the sealed box to the runner.
     const at = deps.now();
-    // The secret belongs to the request's sector, or to the agent itself (null sector): one row each.
     const key = and(
       eq(runnerSecrets.agentId, agent.id),
       eq(runnerSecrets.runnerId, row.runnerId),
@@ -294,10 +272,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         },
       );
     } catch (err) {
-      // The runner didn't store it: the request can be answered again. When the runner answered with an error
-      // nothing was stored and the secret's row goes back to what it was; when the answer never came (no
-      // answer in time, the connection dropped on the way) the value may be on the disk, so the row stays and
-      // the secret can still be listed and deleted.
+      // Roll back the row only on definite runner rejection; keep it on ambiguous timeout/disconnect.
       const notStored = err instanceof RunnerCallError && !UNSURE.has(err.code);
       const reopened = await deps.db.transaction(async (tx) => {
         const [runner] = await tx.select().from(runners).where(eq(runners.id, row.runnerId)).for("share");
@@ -334,7 +309,6 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         and(eq(secretPrompts.id, param(c, "secretRequestId")), eq(secretPrompts.workspaceId, me.workspaceId)),
       );
     if (!row) throw notFound("Secret request not found");
-    // A sector's request belongs to the sector: who isn't its member neither answers nor finds it.
     if (row.sectorId !== null && !(await sectorOfMember(deps, me, row.sectorId)))
       throw notFound("Secret request not found");
     const agent = await agentInWorkspace(deps.db, me.workspaceId, row.agentId);
@@ -352,7 +326,6 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     return c.json(toSecretRequest(next));
   });
 
-  /** The agent's own secrets, or one sector's with `?sectorId=` (only for that sector's members). */
   app.get(`${WORKSPACE}/agents/:agentId/secrets`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -380,8 +353,6 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
     const query = readQuery(c, z.object({ runnerId: z.string().min(1).max(64) }).extend(sectorQuery.shape));
     const { runnerId } = query;
-    // The secret is keyed by its name on the agent, the runner and the scope: one sector's (`?sectorId=`), or the
-    // agent's own outside any sector. A delete never reaches another scope's row.
     const sectorId = await listScope(deps, me, query.sectorId);
     const name = param(c, "secretId");
     const [runner] = await deps.db
@@ -399,8 +370,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     );
     const [row] = await deps.db.select().from(runnerSecrets).where(key);
     if (!row) throw notFound("Secret not found");
-    // The runner deletes a sector's secret only in that sector's vault. Without a scope it takes the name out of
-    // every vault of the agent, so the agent's own secret can't go while a sector keeps one with the same name.
+    // Unscoped delete removes from all vaults so the agent's own secret cannot go while a sector keeps the same name.
     const sector =
       sectorId === null
         ? undefined
@@ -450,8 +420,6 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // ---- browser ----
-
   app.get(`${WORKSPACE}/agents/:agentId/browser`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -459,7 +427,6 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     return c.json(toBrowserSettings(await browserSettingsOf(deps.db, agent.id)));
   });
 
-  /** Read-and-write sites (the list from before the level). Takes the ones that come in here off the read list. */
   app.put(`${WORKSPACE}/agents/:agentId/browser`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -481,7 +448,6 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
       }),
     );
     const unique = [...new Set(permittedDomains)];
-    // The read list kept comes from the row as it is now: two changes at once apply one after the other.
     const row = await underAgentPolicyLock(deps, agent.id, async (tx) => {
       const before = await browserSettingsOf(tx, agent.id);
       const readDomains = (before?.readDomains ?? []).filter((d) => !unique.includes(d));
@@ -499,11 +465,7 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     return c.json(toBrowserSettings(row));
   });
 
-  /**
-   * Level, sites with access and private network ranges. Level and sites: who edits the agent. Private ranges
-   * open the home or company network to the agent: only who administers the workspace or paired the agent's
-   * runner, and they only hold on that runner.
-   */
+  /** Updates browser policy; opening private network ranges requires a workspace admin or the current runner's owner. */
   app.put(`${WORKSPACE}/agents/:agentId/browser/policy`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -518,7 +480,6 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         privateRanges: z.array(z.string().trim().max(64)).max(PRIVATE_RANGES_MAX).optional(),
       }),
     );
-    // The same site on both lists: write wins.
     const write = [...new Set(body.sites.filter((r) => r.access === "write").map((r) => r.pattern))];
     const read = [...new Set(body.sites.filter((r) => r.access === "read").map((r) => r.pattern))].filter(
       (d) => !write.includes(d),
@@ -588,7 +549,6 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     return c.json(toBrowserSettings(row));
   });
 
-  // The browser log: read only. No route edits or deletes a step.
   const canSeeLog = async (deps: AppDeps, me: WorkspaceMember, agent: AgentRow) =>
     isEditor(me, agent) || canTalkTo(await withPlanOwner(deps.db, agent), me.userId);
 
@@ -607,7 +567,6 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
         })
         .extend(sectorQuery.shape),
     );
-    // The agent's own browser, or one sector's with `?sectorId=` (only for that sector's members).
     const sectorId = await listScope(deps, me, q.sectorId);
     const rows = await listSteps(deps.db, agent.id, { ...q, sectorId }, me);
     return c.json({ entries: rows.map(toBrowserLogEntry) });
@@ -628,7 +587,6 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
           readableSteps(deps.db, me),
         ),
       );
-    // A sector's step shows only to that sector's members.
     const hidden = row?.sectorId != null && !(await sectorOfMember(deps, me, row.sectorId));
     const blob = row?.shotKey && !hidden ? await deps.blobs.get(row.shotKey) : null;
     if (!blob) throw notFound("No screenshot for this step");
@@ -642,7 +600,6 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
-    // The agent's own browser, or one sector's with `?sectorId=` (only for that sector's members).
     const sectorId = await listScope(deps, me, readQuery(c, sectorQuery).sectorId);
     if (!canTalkTo(await withPlanOwner(deps.db, agent), me.userId)) return c.json({ intervention: null });
     const [row] = await deps.db
@@ -678,7 +635,6 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
       interventionSession(deps, row.id) === c.get("sessionId")
     )
       return c.json(toIntervention(row));
-    // Someone else took over first: the same code as who tries through the runner, not "finished".
     if (row.status === "active") throw inControl();
     if (row.status !== "pending") throw closed();
     if (!deps.runners.isOnline(row.runnerId)) throw conflict("runner.offline", "The runner is offline");
@@ -702,8 +658,6 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     return c.json(toIntervention(next));
   });
 
-  // The person ends the intervention with a structured result: `complete` (Done, with what they did) or
-  // `fail` (I couldn't, with the reason), each with an optional note for the agent.
   const finishBody = {
     done: z.object({ note: z.string().trim().max(500).optional() }),
     failed: z.object({
@@ -773,21 +727,17 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     if (!agent.environmentId) throw conflict("browser.no_environment", "This agent has no runner");
     const [runner] = await deps.db.select().from(runners).where(eq(runners.id, agent.environmentId));
     if (!runner || runner.removedAt) throw conflict("browser.no_environment", "This agent has no runner");
-    // Driving the browser is using the runner: only whoever may use it (who paired it or manages agents).
     requireRunnerUse(me, runner);
     if (!deps.runners.isOnline(runner.id)) throw conflict("runner.offline", "The runner is offline");
     if (!runner.browser || !runner.access.tools.browser)
       throw conflict("browser.disabled", "The browser is turned off on this runner");
-    // Taken over from the run's card: the notice goes to the run's channel (everyone there sees who drives).
     const [run] = runId
       ? await deps.db
           .select({ channelId: runs.channelId, threadId: runs.threadId })
           .from(runs)
           .where(and(eq(runs.id, runId), eq(runs.workspaceId, me.workspaceId), eq(runs.agentId, agent.id)))
       : [];
-    // At most one open intervention per agent on its own browser (the live view's; a sector's browser has its own
-    // requests): reading the open one and taking it (or opening a new one) is one step, under the agent's lock, so
-    // two people taking over at once leave one of them in control.
+    // Serialize takeover/open checks under the agent row lock (at most one open intervention per scope).
     const expired: InterventionRow[] = [];
     const outcome = await deps.db.transaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`intervention:${agent.id}`}, 0))`);
@@ -896,14 +846,12 @@ export function registerRunnerRequests(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const agent = await agentInWorkspace(deps.db, me.workspaceId, param(c, "agentId"));
     if (!canTalkTo(await withPlanOwner(deps.db, agent), me.userId) && !isEditor(me, agent)) throw forbidden();
-    // Closing the browser acts on the runner: as starting a takeover, only whoever may use it. The runner checked
-    // is the one the close goes to, so a move in between doesn't reach one they can't use.
+    // Check permission on the exact runner receiving the close command.
     const [runner] = agent.environmentId
       ? await deps.db.select().from(runners).where(eq(runners.id, agent.environmentId))
       : [];
     if (runner) requireRunnerUse(me, runner);
-    // Only the interventions of the agent's own browser (the one closed here) on a runner the person may use: one
-    // opened on another runner (after a move, or with no runner when this read) isn't theirs to end, nor a sector's.
+    // Close only the agent's own browser interventions on an authorized runner (never sector interventions).
     const open = (
       await deps.db
         .select({ id: browserInterventions.id, runner: runners })

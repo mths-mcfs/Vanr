@@ -1,5 +1,3 @@
-// The browser's Web Push subscription. The subscription belongs to the person (it works in all their
-// workspaces); sending is the delivery queue's job (notify-delivery.ts).
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, notInArray } from "drizzle-orm";
@@ -10,7 +8,6 @@ import { HttpError, readJson, readQuery } from "../http";
 import { pushEndpointProblem, pushKeysProblem } from "../push";
 
 const { pushSubscriptions } = schema;
-/** Devices per person; the oldest goes away past this. */
 const MAX_SUBSCRIPTIONS = 20;
 
 export function registerPush(app: Hono<AppEnv>) {
@@ -66,7 +63,6 @@ export function registerPush(app: Hono<AppEnv>) {
     return c.json({ id: row?.id ?? "" });
   });
 
-  // Signing out or turning push off on this device. Only deletes the person's own subscription.
   app.delete("/api/v1/push/subscriptions", async (c) => {
     const user = requireUser(c);
     const deps = c.get("deps");

@@ -1,4 +1,3 @@
-// Atendimento (Desk) routes: cookie-free webhooks + admin bridge CRUD + workspace conversations/messages/drafts.
 import type * as T from "@vanr/contract";
 import {
   DESK_AUTO_REPLY_OVERRIDES,
@@ -38,8 +37,6 @@ const bridgeBase = {
   allowlist: z.array(s(160)).max(desk.MAX_ALLOWLIST_ENTRIES),
   autoReplyEnabled: z.boolean(),
   enabled: z.boolean(),
-  // Binding: the sector the bridge answers for (null = unbound, auto-reply paused), its intake process, how it
-  // presents itself and what its runtime may read. The service checks each against the workspace.
   sectorId: s(80).nullable(),
   intakeProcessId: s(80).nullable(),
   outboundPersona: deskPersonaBody.nullable(),
@@ -207,7 +204,6 @@ export function registerDesk(app: Hono<AppEnv>) {
     ),
   );
 
-  // What the sector a bridge is bound (or about to be bound) to answers from and may reach.
   app.get(
     `${WORKSPACE}/desk/sectors/:sectorId/resources`,
     adm(async (d, me, c) => c.json(await deskSectorResources(d, me, param(c, "sectorId")))),

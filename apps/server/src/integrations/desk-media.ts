@@ -1,7 +1,3 @@
-// Outbound provider media requests and inbound WhatsApp media parsing for Desk bridges.
-// Attachment URLs come from outside: only https (unless the installation allows plaintext), never
-// credentials or a private host, are accepted before a provider request is built. Inbound media blocks
-// become structured attachments and are accepted even without a caption.
 import type * as T from "@vanr/contract";
 import { badRequest, HttpError } from "../http";
 import { checkServerUrl, type NetPolicy, raceSignal } from "./net";
@@ -168,7 +164,6 @@ export interface ProviderSendInput {
   signal?: AbortSignal;
 }
 
-/** Builds every HTTP request for one outbound Desk message (caption/text and each attachment in order). */
 export async function buildProviderSendRequests(input: ProviderSendInput): Promise<OutboundRequest[]> {
   const text = input.text.trim();
   const rawAttachments = input.attachments ?? [];

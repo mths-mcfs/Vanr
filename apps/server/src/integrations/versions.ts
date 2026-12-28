@@ -1,6 +1,3 @@
-// The expected version a whole-list write carries (an agent's scopes, a mailbox's or a database's rules, an
-// agent's setting on one of them). The version is a hash of the value as saved, so it needs no column: a write
-// made from a read that someone else's save has since replaced gets 409 and changes nothing.
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { conflict } from "../http";

@@ -1,11 +1,4 @@
-// The agent's own mailbox. The address is created at a provider of mailboxes for agents (AgentMail; in memory in
-// tests and journeys) and belongs to the agent, not to a person. What arrives comes through the signed webhook
-// (Svix, the Standard Webhooks format) and is kept; the agent reads with `inbox_list`/`inbox_read` (outside data,
-// flag A) and sends with `inbox_send`, which goes through the gate like `mail_send` (a new recipient is K3) and the
-// atomic daily quota. Like the workspace's mailboxes, it follows the run's channel: a channel rule (on every
-// connection) can turn it off, leave it read-only or make every send ask a person, never widen it.
-// Mail that arrives neither wakes the agent nor goes to a channel: the text is from outside and could mention
-// agents or people. Whoever edits the agent sees the mailbox on its access tab.
+// Agent-owned mailboxes: inbound webhook mail never wakes the agent or posts to channels; outbound goes through the approval gate and daily quota.
 import type { AgentMailInbox, AgentMailInboxMessage, AgentMailInboxView } from "@vanr/contract";
 import { effectiveLevel } from "@vanr/engine/action-credential";
 import { schema } from "@vanr/engine/db";
@@ -35,7 +28,6 @@ type MessageRow = typeof agentMailInboxMessages.$inferSelect;
 
 /** The body kept and handed to the agent (AgentMail sends it inline up to 64 KiB). */
 const MAX_TEXT = 65_536;
-/** The webhook's body: past this, 413 without reading the rest. */
 export const MAX_INBOX_WEBHOOK_BODY = 512 * 1024;
 
 export interface OutgoingMail {
@@ -152,7 +144,6 @@ const addressList = z
   .optional()
   .transform((v) => (v === undefined ? [] : Array.isArray(v) ? v : [v]));
 
-/** AgentMail's `message.received` (only what is used; the rest of the event is ignored). */
 const receivedEvent = z.object({
   event_type: z.literal("message.received"),
   message: z.object({
@@ -203,8 +194,7 @@ export async function receiveInboxWebhook(
     .where(and(eq(agentMailInboxes.provider, provider.kind), eq(agentMailInboxes.remoteId, m.inbox_id)));
   if (!inbox) return { status: 200, body: { ok: true, stored: false } };
   const at = m.timestamp && !Number.isNaN(Date.parse(m.timestamp)) ? new Date(m.timestamp) : deps.now();
-  // An HTML-only mail (or an empty `text`) keeps its readable text, from at most MAX_TEXT of HTML; like every body,
-  // the tools hand it to the agent as outside data.
+  // Fall back to sanitized text from at most MAX_TEXT of HTML; treated as untrusted data.
   const text = (m.text || (m.html ? htmlToText(m.html.slice(0, MAX_TEXT)) : "") || m.preview || "").slice(
     0,
     MAX_TEXT,
@@ -278,7 +268,6 @@ const seenIn = (channels: readonly string[]) =>
     channels.length ? inArray(agentMailInboxMessages.channelId, [...channels]) : sql`false`,
   );
 
-/** What the tab shows: whether the feature is on, the mailbox and the latest messages. Only for the agent's editors. */
 export async function inboxView(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -366,7 +355,6 @@ const untrusted = (what: string) => [{ flag: "A" as const, source: what }];
 
 type InboxRun = Pick<ToolContext, "deps" | "agent" | "workspaceId" | "channel">;
 
-/** The agent's mailbox as the run's channel leaves it, or null when the channel turns it off. */
 async function boxIn(
   ctx: InboxRun,
 ): Promise<{ box: InboxRow; level: "read" | "write"; ask: boolean } | null> {
@@ -465,8 +453,7 @@ const inboxSend = define({
     const all = [...input.to, ...input.cc];
     const { fresh } = classifyRecipients(all, {
       workspaceDomains: await workspaceDomains(ctx.deps.db, ctx.workspaceId),
-      // Whoever wrote to the mailbox doesn't become a known recipient: an outside email with a hidden instruction
-      // can't open the send to the sender's domain.
+      // Incoming senders never join the allowlist, so outside mail cannot unlock sends to their domain.
       allowList: [],
       thread: [],
     });
@@ -506,7 +493,7 @@ const inboxSend = define({
     });
     if (!reserved)
       throw new ToolInputError(`Daily limit of ${box.dailySendCap} emails reached for ${box.address}.`);
-    // E19: the same undo window as the workspace's mailboxes; the outbox sends it when the window ends.
+    // Same undo window as workspace mailboxes; the outbox dispatches once it elapses.
     await queueSend(ctx, {
       kind: "agent_mail",
       payload: {
@@ -523,12 +510,7 @@ const inboxSend = define({
   },
 });
 
-/**
- * The outbox's delivery of a queued send, when its window ends. The mailbox may have gone, the agent been archived
- * or lost `inbox_send`, or the channel the send came from turned the mailbox off or read-only, or made sends ask
- * for an approval this one lacks, in the window: then nothing goes out. A failed send keeps its quota unit (E20): the provider may have
- * sent it before the answer was lost.
- */
+/** Outbox delivery: rechecks mailbox, agent, and channel rules before sending; failed sends keep their quota unit because the provider may have accepted them. */
 export async function deliverAgentMail(
   deps: AppDeps,
   row: { workspaceId: string; agentId: string },
@@ -538,7 +520,7 @@ export async function deliverAgentMail(
     .select({ archivedAt: agents.archivedAt, isPrimary: agents.isPrimary })
     .from(agents)
     .where(and(eq(agents.id, row.agentId), eq(agents.workspaceId, row.workspaceId)));
-  // The Principal Agent sends no email (S8), even one queued before it took the role.
+  // The Principal Agent never sends email, including sends queued before it took the role.
   if (!agent || agent.archivedAt || agent.isPrimary) throw new Error("The agent can no longer send email");
   const [box] = await deps.db
     .select()
@@ -578,7 +560,6 @@ export async function deliverAgentMail(
     .catch((err) => log.warn("agent_mail_inbox.sent_copy_failed", { inboxId: box.id, err }));
 }
 
-/** Every inbox tool, whatever the box's level (the draft allowlist walks them). */
 export const INBOX_TOOLS: readonly ToolDef<unknown>[] = [inboxList, inboxRead, inboxSend];
 
 export async function inboxToolsFor(run: InboxRun): Promise<ToolDef<unknown>[]> {

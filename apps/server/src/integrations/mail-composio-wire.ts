@@ -1,5 +1,3 @@
-// Low-level Composio mail proxy wire helpers: auth sealing, bounded streaming HTTP calls, safe error generation,
-// opaque ID / Graph URL / folder normalization, and strict RFC 2822 header/address verification.
 import { createSealer } from "@vanr/engine/seal";
 import { z } from "zod";
 import type { AppDeps } from "../context";
@@ -295,7 +293,6 @@ export function advanceComposioCursor(
   };
 }
 
-/** Updates only continuation / pending metadata while holding the existing watermark. */
 export function cursorWithMeta(
   prev: ComposioCursor,
   accountId: string,
@@ -378,7 +375,6 @@ const safeFailure = (message: string, uncertain: boolean) =>
 
 const isAmbiguousStatus = (status: number) => status === 408 || status >= 500;
 
-/** Returns true when a provider/folder error indicates the message is terminally absent from the folder. */
 export function isProviderNotFoundError(err: unknown): boolean {
   return (
     err instanceof HttpError &&
@@ -387,7 +383,6 @@ export function isProviderNotFoundError(err: unknown): boolean {
   );
 }
 
-/** Reads a response body as UTF-8 while enforcing a hard byte cap before allocating the full string. */
 export async function readCappedResponse(res: Response, maxBytes: number): Promise<string> {
   const lengthHeader = res.headers.get("content-length");
   if (lengthHeader !== null) {
@@ -508,7 +503,6 @@ const OPAQUE_ID_RE = /^[A-Za-z0-9._\-+=:]{1,1024}$/;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting control chars is intentional
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
-/** Validates an opaque provider identifier before interpolating it into any URL path or payload. */
 export function assertValidOpaqueId(id: string, kind: "message" | "folder" | "thread" = "message"): string {
   if (!id || !OPAQUE_ID_RE.test(id) || id === "." || id === ".." || id.includes("..")) {
     throw new HttpError(400, "invalid_request", `Invalid ${kind} id`);
@@ -516,7 +510,6 @@ export function assertValidOpaqueId(id: string, kind: "message" | "folder" | "th
   return id;
 }
 
-/** Validates a folder name before lookup; rejects traversal, separators, query/fragment markers, and controls. */
 export function normalizeFolderKey(name: string): string {
   return name.trim().replace(/\s+/g, " ").toLowerCase();
 }
@@ -573,14 +566,11 @@ export function assertValidAddress(field: "from" | "to" | "cc", address: string)
   return normalized;
 }
 
-// ---- strict RFC 2822 header inspection ----
-
 export function rawHeaderSlice(raw: string): string {
   const at = raw.search(/\r?\n\r?\n/);
   return at < 0 ? raw : raw.slice(0, at);
 }
 
-/** Returns all unfolded values for `name` (case-insensitive) in header order. */
 export function rawHeaderValues(raw: string, name: string): string[] {
   const head = rawHeaderSlice(raw).replace(/\r\n/g, "\n");
   const target = name.toLowerCase();
@@ -607,7 +597,6 @@ export function singleMailboxOf(headerValue: string): string | null {
   return senderOf(`From: ${headerValue}\r\n\r\n`);
 }
 
-/** Returns the Reply-To address only when there is exactly one Reply-To header naming one unambiguous mailbox. */
 export function replyToOfRaw(raw: string): string | null {
   const values = rawHeaderValues(raw, "reply-to");
   if (values.length !== 1) return null;

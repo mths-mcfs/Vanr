@@ -1,7 +1,4 @@
-// Reading and building email messages (RFC 5322 + MIME): enough for the agent to read the text of a
-// message and reply. HTML becomes plain text; attachments only show up by name. postal-mime decodes the parts and
-// their charsets; who sent the message and what a file is called are read here, from the raw header, because they
-// fail closed and postal-mime doesn't.
+// Email parsing/building (RFC 5322 + MIME): sender and filename checks read raw headers to fail closed where postal-mime does not.
 import { randomBytes } from "node:crypto";
 import PostalMime, { decodeWords } from "postal-mime";
 import { HttpError } from "../http";
@@ -10,7 +7,6 @@ export interface ParsedMail {
   messageId: string | null;
   /** The From header as people read it (encoded words decoded). Never a sender's address: see `fromAddress`. */
   from: string;
-  /** The sender's address when the raw From is one unambiguous mailbox, else null (see `senderOf`). */
   fromAddress: string | null;
   to: string[];
   cc: string[];
@@ -50,7 +46,6 @@ function headersOf(raw: string): Map<string, string> {
   return headers;
 }
 
-/** The values of every header named `name` (unfolded), in order: how many From headers a message has. */
 function headerValues(raw: string, name: string): string[] {
   const norm = raw.replace(/\r\n/g, "\n");
   const at = norm.indexOf("\n\n");
@@ -73,11 +68,7 @@ function headerValues(raw: string, name: string): string[] {
 
 type AddressToken = { kind: "atom" | "quoted"; text: string } | { kind: "special"; text: string };
 
-/**
- * Splits a raw address header into atoms, quoted strings and specials in one pass (RFC 5322 §3.2), dropping
- * whitespace and comments. Comments nest and take `\` escapes; a quote inside a comment is just text. null when a
- * comment or a quoted string doesn't close, or for a domain literal or a character outside the grammar.
- */
+/** RFC 5322 §3.2 address tokenizer; returns null on unclosed comment/quote, domain literal, or invalid char. */
 function addressTokens(value: string): AddressToken[] | null {
   const tokens: AddressToken[] = [];
   let i = 0;
@@ -118,16 +109,14 @@ function addressTokens(value: string): AddressToken[] | null {
       let text = "";
       while (i < value.length && ATEXT.test(value[i] as string)) text += value[i++];
       tokens.push({ kind: "atom", text });
-    } else return null; // `[` (a domain literal), `]`, `\` or a control character
+    } else return null;
   }
   return tokens;
 }
 
-/** atext (RFC 5322 §3.2.3), and UTF-8 beyond ASCII (RFC 6532). */
 const ATEXT = /[A-Za-z0-9!#$%&'*+\-/=?^_`{|}~\u0080-\uffff]/;
 const DOMAIN_LABEL = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i;
 
-/** `local@domain` from the tokens of an addr-spec, or null: a dot-atom or quoted local part, a host name domain. */
 function addrSpec(tokens: AddressToken[]): string | null {
   const at = tokens.findIndex((t) => t.kind === "special" && t.text === "@");
   if (at <= 0) return null;
@@ -160,13 +149,7 @@ function addrSpec(tokens: AddressToken[]): string | null {
   return `${localText.toLowerCase()}@${labels.join(".")}`;
 }
 
-/**
- * The sender of a raw message, or null when it isn't one unambiguous mailbox: exactly one From header holding
- * exactly one `addr-spec` or `[display-name] <addr-spec>`. A list, a group, an empty group, a source route, a
- * display name with specials (an encoded word with `<`, `@` or `,` in it), a second From header or anything that
- * doesn't parse is null, and a check that trusts the sender acts on nothing (fail closed). The display name is
- * words only (atoms, quoted strings, obsolete dots) and is never read for the address.
- */
+/** Returns the single unambiguous From address, or null (fail closed on multiple From headers, lists, groups, or malformed syntax). */
 export function senderOf(raw: string): string | null {
   const values = headerValues(raw, "from");
   if (values.length !== 1) return null;
@@ -183,15 +166,10 @@ export function senderOf(raw: string): string | null {
   return addrSpec(inner);
 }
 
-/** A tag that becomes a new line: a line break or a block's end. */
 const BREAK = /^(br\s*\/?|\/(p|div|li|tr|h\d))$/i;
 const RAW = ["script", "style"] as const;
 
-/**
- * Readable text of an HTML body, in one pass: comments, script and style go with their content (left open, they
- * take the rest, as in a browser), a line break or a block's end becomes a new line, every other tag goes. Linear
- * on any input, since the body comes from outside: each search either moves forward or ends the scan.
- */
+/** Single-pass HTML-to-text (linear time); unclosed comment/script/style consume the remainder. */
 export function htmlToText(html: string): string {
   // ASCII only, so the indexes stay those of `html`.
   const lower = html.replace(/[A-Z]+/g, (s) => s.toLowerCase());
@@ -239,10 +217,7 @@ export function htmlToText(html: string): string {
     .trim();
 }
 
-/**
- * An attachment's name as the sender wrote it, reduced to its last path part: the name comes from outside, and
- * whoever saves the file uses it (`../../etc/passwd` becomes `passwd`). Control characters go away.
- */
+/** Strips path traversal and control characters from untrusted attachment names. */
 export function attachmentName(raw: string | null | undefined): string {
   // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what is removed
   const decoded = decodeWords(raw ?? "").replace(/[\u0000-\u001f\u007f]/g, "");
@@ -257,8 +232,7 @@ export function attachmentName(raw: string | null | undefined): string {
 export function addresses(value: string | undefined): string[] {
   if (!value) return [];
   const out: string[] = [];
-  // Without quoted strings and comments, a comma only separates mailboxes.
-  // An angle address is kept whole (its local part may be quoted: `<"ana"@client.test>`).
+  // Preserve angle-bracketed addresses while ignoring commas inside quotes and comments.
   const bare = value.replace(/<[^>]*>|"(?:[^"\\]|\\.)*"|\([^()]*\)/g, (m) => (m.startsWith("<") ? m : " "));
   for (const mailbox of bare.split(",")) {
     // In `name <addr>` the address ends the mailbox: a display name can't add one after it.
@@ -269,17 +243,14 @@ export function addresses(value: string | undefined): string[] {
   return out;
 }
 
-/** A part as postal-mime decoded it. The tree is not in its types: what is (`text`, `html`) joins every part. */
 interface MimePart {
   childNodes: MimePart[];
   contentType: MimeHeader & { multipart: string | false };
   contentDisposition: MimeHeader;
-  /** The content in the part's own charset. */
   getTextContent(): string;
   parseStructuredHeader(value: string): MimeHeader["parsed"];
 }
 interface MimeHeader {
-  /** As it was sent, unfolded. */
   value: string;
   parsed: { value: string; params: Record<string, string> };
 }
@@ -292,7 +263,6 @@ interface RawHeaderParam {
   value: string;
 }
 
-/** Parameters of a structured header as sent, without collapsing RFC 2231 star/continuation keys. */
 function rawHeaderParams(raw: string): RawHeaderParam[] {
   const out: RawHeaderParam[] = [];
   let i = 0;
@@ -349,7 +319,6 @@ function decodeRfc2231Percent(value: string, charset: string): string {
   }
 }
 
-/** Decodes an RFC 2231 `name*=` or `name*0*=...` parameter, or null when the header has none. */
 function rfc2231Param(raw: string, base: string): string | undefined {
   const parts: { nr: number; encoded: boolean; value: string }[] = [];
   for (const param of rawHeaderParams(raw)) {
@@ -409,13 +378,7 @@ function fileName(part: MimePart): string | undefined {
   );
 }
 
-/**
- * The readable text and the attachments' names. The text is the first part that has any, in this order: plain,
- * HTML, another kind of text (an invitation may be nothing but text/calendar), then the same three among the named
- * parts shown inline (`invite.ics`). Every other named part is a file. A message past postal-mime's limits
- * (thousands of parts, deep nesting) has neither: it comes from outside, and one that can't be read must not stop
- * the ones after it.
- */
+/** Extracts text (plain, HTML, other text, then inline named) and attachments; returns empty on oversized/deeply-nested messages. */
 async function bodyOf(raw: string | Buffer): Promise<{ text: string; attachments: string[] }> {
   const parser = new PostalMime({ forceRfc822Attachments: true });
   try {
@@ -444,7 +407,6 @@ async function bodyOf(raw: string | Buffer): Promise<{ text: string; attachments
   return { text, attachments: files.map(({ name }) => attachmentName(name)) };
 }
 
-/** `raw` as bytes when it comes from a server: each part decodes in its own charset. */
 export async function parseMail(raw: string | Buffer): Promise<ParsedMail> {
   const source = raw.toString();
   const headers = headersOf(source);
@@ -527,11 +489,6 @@ const wrapBase64 = (buf: Buffer): string =>
     .replace(/.{1,76}/g, "$&\r\n")
     .replace(/\r\n$/, "");
 
-/**
- * Builds a UTF-8 text message (base64 body, 76-character lines), or multipart/mixed when attachments are present.
- * Attachment names and types come from outside: CR/LF/NUL reject the message, quotes and control characters can't
- * leave their header.
- */
 export function buildMail(input: {
   from: string;
   to: readonly string[];

@@ -1,6 +1,3 @@
-// Server integration tests for Wave 3 PR-3G: Runner Local Code Mode (`codeMode: true`, `runner_code_mode`).
-// Verifies capability negotiation, backwards compatibility with legacy 0.2.0 runners, full server gate /
-// RiskTracker / approvalPolicyFor / audit / redaction pipeline, and fail-closed refusal on disconnect or swap.
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -136,7 +133,6 @@ describe("server runner local code mode", () => {
       expect(tools.map((x) => x.name)).toContain(RUNNER_CODE_MODE_TOOL);
       expect(tools.map((x) => x.name)).toContain("code_eval");
 
-      // Switch Lia to a legacy 0.2.0 runner that does NOT advertise `codeMode: true`.
       const legacy = await pairFake(server, t.ana, t.workspaceId, { open: fakes });
       expect(server.deps.runners.hasCodeMode(legacy.runnerId)).toBe(false);
       expect(server.deps.runners.has(legacy.runnerId, CODE_MODE_FEATURE)).toBe(false);
@@ -154,7 +150,6 @@ describe("server runner local code mode", () => {
       expect(legacyTools.map((x) => x.name)).toContain("execute_code");
       expect(legacyTools.map((x) => x.name)).toContain("read_file");
 
-      // Existing runner tools keep working seamlessly on legacy 0.2.0 runners.
       const cmd = await t.ask(
         "execute_code",
         { command: "echo legacy-ok" },
@@ -189,16 +184,13 @@ describe("server runner local code mode", () => {
       expect(ran.result).toContain("alpha gamma");
       expect(ran.result).toContain("done-cm");
       expect(ran.result).toContain("undo: 1 call(s), 2 journaled write/edit op(s) reverted");
-      // RiskTracker recorded C (external environment) and A (read output).
       expect(ran.risk.flags.has("C")).toBe(true);
       expect(ran.risk.flags.has("A")).toBe(true);
 
-      // Audit hook (`recordDecision`) recorded the gate allow decision.
       expect(ran.decisions.some((d) => d.tool === RUNNER_CODE_MODE_TOOL && d.decision.kind === "allow")).toBe(
         true,
       );
 
-      // Configure agent deny rules (`deny command: curl`, `deny path: blocked`) -> runner enforces them fail-closed!
       expect(
         (
           await api(t.ana, "PUT", `${t.ws}/agents/${t.lia.id}/environment/approval`, {
@@ -222,7 +214,6 @@ describe("server runner local code mode", () => {
       expect(policyCheck.result).toContain("PermissionDenied:policy_denied");
       expect(policyCheck.result).toContain("PermissionDenied:approval_required");
 
-      // Workspace `requireApproval: true` forces `mode: "manual"` in `approvalPolicyFor` -> workspace writes fail closed!
       expect((await api(t.ana, "PUT", `${t.ws}/sandbox-settings`, { requireApproval: true })).status).toBe(
         200,
       );
@@ -244,7 +235,6 @@ describe("server runner local code mode", () => {
     "enforces Rule of Two approval with delivered secrets and redacts both runner and server secrets before truncation",
     async () => {
       const t = await setup();
-      // Deliver an agent secret to the runner so hasSecrets(ctx) raises B.
       const askedSecret = await t.ask("request_secret", { name: "RUNNER_API_KEY", purpose: "Test secret" });
       const reqMeta = askedSecret.cards.find((c) => (c.meta as { secretRequest?: unknown }).secretRequest)
         ?.meta as { secretRequest: { id: string; publicKey: string } };
@@ -260,7 +250,6 @@ describe("server runner local code mode", () => {
           .status,
       ).toBe(200);
 
-      // In a run that ALREADY has flag A (untrusted content), calling runner_code_mode (B + C) MUST ask a person!
       const { agent, tools } = await t.toolsForLia();
       const run = await toolRun(server, {
         workspaceId: t.workspaceId,
@@ -296,7 +285,6 @@ describe("server runner local code mode", () => {
       expect(approvals[0]?.gateReason).toBe("rule_of_two");
       expect(approvals[0]?.flags).toEqual(["A", "B", "C"]);
       expect(out.isError).toBe(false);
-      // Runner masked the agent secret before QuickJS saw it; server redacted the server secret too.
       expect(out.content).toContain('"runnerMaskedBeforeVm": true');
       expect(out.content).not.toContain(runnerMaskFixture);
       expect(out.content).not.toContain(serverMaskFixture);
@@ -310,7 +298,6 @@ describe("server runner local code mode", () => {
     async () => {
       const t = await setup();
 
-      // 1. Runner swaps to a legacy runner without codeMode between check and dispatch -> canceled, zero code.mode sent.
       const hub = server.deps.runners;
       const legacySent: string[] = [];
       const fakeSocket = {
@@ -337,7 +324,6 @@ describe("server runner local code mode", () => {
       expect(afterSwap.isError).toBe(true);
       expect(legacySent).toEqual([]);
 
-      // 2. Fresh runner with commands disabled -> fails closed before RPC.
       const t2 = await setup();
       const callsSpy = spyOn(server.deps.runners, "call");
       expect(
@@ -354,12 +340,10 @@ describe("server runner local code mode", () => {
       expect(callsSpy).not.toHaveBeenCalled();
       callsSpy.mockRestore();
 
-      // 3. Runner disconnects -> fails closed as offline.
       await t2.runner.stop();
       const offline = await t2.ask(RUNNER_CODE_MODE_TOOL, { code: "return 1;" });
       expect(offline.isError).toBe(true);
 
-      // 4. Runner sending features:[CODE_MODE_FEATURE] WITHOUT explicit `codeMode: true` does NOT opt in.
       const pairRes = await body(
         await fetch(`${server.url}/api/v1/runner-pairings`, {
           method: "POST",
@@ -414,7 +398,6 @@ describe("server runner local code mode", () => {
       expect(server.deps.runners.has(tokenRes.runnerId as string, CODE_MODE_FEATURE)).toBe(false);
       spoofWs.close();
 
-      // 5. Malformed `code.mode` result from a runner fails closed via schema validation.
       const t3 = await setup();
       const callSpy = spyOn(server.deps.runners, "call").mockResolvedValueOnce({ bogus: true } as never);
       const malformed = await t3.ask(RUNNER_CODE_MODE_TOOL, { code: "return 1;" });

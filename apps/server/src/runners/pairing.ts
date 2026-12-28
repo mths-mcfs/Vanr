@@ -1,6 +1,4 @@
-// Pairing by device code (RFC 8628). The runner asks for a code; the person confirms it on /connect, choosing
-// the workspace; the runner fetches the device credential. It only exists sealed between the confirmation and
-// the fetch, and after that the database keeps only its hash (it rotates on every session, see credentials.ts).
+// RFC 8628 device-code pairing: device credential is sealed only until fetch, then only its hash is stored.
 import { can, type Runner, type RunnerPairing } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId, newToken, sha256Hex } from "@vanr/engine/ids";
@@ -26,7 +24,6 @@ export const pairingStartInput = z.object({
   previousRunnerId: z.string().max(64).optional(),
 });
 
-/** Normalizes what the person typed or the `?code=`: uppercase, without separators or ambiguous letters. */
 export const normalizeUserCode = (raw: string) =>
   raw
     .toUpperCase()
@@ -110,7 +107,6 @@ export async function pollPairing(deps: AppDeps, deviceCode: string): Promise<Po
       .returning({ userCode: runnerPairings.userCode });
     return { status: 400, body: { error: tooSoon || !polled ? "slow_down" : "authorization_pending" } };
   }
-  // approved: handed over once only.
   const [claimed] = await deps.db
     .update(runnerPairings)
     .set({ status: "claimed", tokenSealed: null })
@@ -147,7 +143,6 @@ export async function describePairing(deps: AppDeps, raw: string, userId: string
       .from(runners)
       .innerJoin(members, and(eq(members.workspaceId, runners.workspaceId), eq(members.userId, userId)))
       .where(and(eq(runners.id, row.previousRunnerId), isNull(runners.removedAt)));
-    // The same rule as confirmPairing: only who manages the runner reuses it; everyone else pairs another one.
     if (m && canManageRunner({ userId, role: m.role }, m.runner)) {
       reconnect = { runnerId: m.runner.id, workspaceId: m.runner.workspaceId };
     }
@@ -258,5 +253,4 @@ export async function denyPairing(deps: AppDeps, raw: string, userId: string): P
     .where(and(eq(runnerPairings.userCode, row.userCode), eq(runnerPairings.status, "pending")));
 }
 
-/** Pairing requires being able to post in the workspace (the same the pairing page asks to show the workspace). */
 export const canPair = (member: WorkspaceMember) => can(member.role, "post");

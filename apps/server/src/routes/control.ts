@@ -1,9 +1,4 @@
-// Approvals, proposals, questions and undo.
-//
-// Approving and editing send the `payloadHash` of the version the person saw: if the effect changed after that
-// (another edit, another request), the route answers `approval.changed` instead of approving something else.
-//
-// Deciding an approval, editing it and answering a question wake the run that waits on them (the agent runtime).
+// Approvals, proposals, questions, and undo; approvals/edits require matching payloadHash to prevent approving modified effects.
 import type {
   AgentAction,
   AgentQuestion,
@@ -53,7 +48,6 @@ import { actorName, toAction } from "../messages";
 import { rememberRule, revokeRule, rulesView } from "../standing-rules";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 
-/** Trail: the person remembered the request for 30 days. */
 const rememberedEntry = (at: Date, name: string, label: string) =>
   trailEntry(at, "remembered", `${name} allowed this for 30 days (${label})`, { name, label });
 
@@ -75,13 +69,7 @@ const ID_CHUNK = 10_000;
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-/**
- * The decider's authority as of the locks the decision commits under, in the decision queue's order
- * (decisions/service.ts `resolveApprovalItem`): the workspace's row (role changes and removals lock it), the agent's,
- * then the owner and the caller's role read again. A change of owner, role, membership or Principal Agent role after
- * the request's checks doesn't let the old authority decide, and either entry point decides once. Approving runs the
- * agent's action: an archived agent's is refused.
- */
+/** Locks workspace -> agent in decision-queue order, rechecks owner/role/membership, and rejects archived agents. */
 async function lockDecider(
   tx: Tx,
   me: WorkspaceMember,
@@ -115,7 +103,6 @@ async function lockDecider(
   if (!role || !canDecideFor({ ...me, role }, owner, approval)) throw forbidden(notDecider(owner));
 }
 
-/** Who the refusal names: the requester for the Principal Agent's approvals, the owner for any other agent's. */
 const notDecider = (owner: { isPrimary: boolean } | undefined) =>
   owner?.isPrimary ? "Only the person who asked decides" : "Only the agent's owner decides";
 
@@ -134,10 +121,7 @@ const editBody = z.object({
 
 const alreadyResolved = () => conflict("approval.already_resolved", "Already decided");
 
-/**
- * "Approve and remember" only where the gate let it be remembered (the runtime saves the key only on those), and never
- * for the Principal Agent: a rule would let it act without asking for everyone, not only for the one who remembered.
- */
+/** Disables "remember" for non-rememberable gates and for the Principal Agent (whose rules would apply to everyone). */
 function rememberCheck(
   row: { ruleKey: string | null; effect: string | null },
   owner: { isPrimary: boolean } | undefined,
@@ -148,13 +132,11 @@ function rememberCheck(
     });
 }
 
-/** The person decided about another version of the effect (or without seeing the hash): it doesn't count. */
 function sameEffect(row: { payloadHash: string | null }, seen: string | undefined) {
   if (row.payloadHash && seen !== row.payloadHash)
     throw conflict("approval.changed", "What would run is not what you saw; reload and decide again");
 }
 
-/** The sectors the person belongs to (as a member or a lead). */
 async function sectorsOfMember(db: Db, me: WorkspaceMember): Promise<Set<string>> {
   const rows = await db
     .select({ sectorId: schema.sectorMembers.sectorId })
@@ -188,10 +170,6 @@ async function readableChannelSet(
   return out;
 }
 
-/**
- * Whoever doesn't decide only sees approvals of conversations they can read. One asked outside any conversation for a
- * sector is the sector's: its members and leads and workspace admins see it, not the whole workspace.
- */
 async function visibleApprovals(
   db: Db,
   me: WorkspaceMember,
@@ -226,10 +204,6 @@ async function visibleApprovals(
   return out;
 }
 
-/**
- * A proposal made in a channel (its why and its evidence quote the conversation): whoever neither decides nor
- * decided only sees it if they can read the channel, as with approvals.
- */
 async function visibleProposals(
   db: Db,
   me: WorkspaceMember,
@@ -254,7 +228,6 @@ async function visibleProposals(
   return out;
 }
 
-/** The action as the API shows it (a kind this server doesn't know never gets here: applyUndo turns it down). */
 function actionOut(row: ActionRow): AgentAction {
   const out = toAction(row);
   if (!out) throw notFound("Action not found");
@@ -288,8 +261,6 @@ function visibleProposalsSql(me: WorkspaceMember, at: Date): SQL {
 }
 
 export function registerControl(app: Hono<AppEnv>) {
-  // ---- approvals ----
-
   app.get(`${WORKSPACE}/approvals`, async (c) => {
     const me = requireMember(c);
     const { db } = c.get("deps");
@@ -318,8 +289,6 @@ export function registerControl(app: Hono<AppEnv>) {
     } satisfies ApprovalList);
   });
 
-  // The gate's telemetry per class: how many calls, how many asked a person, how they ended and the time to the
-  // decision (p50, p90). Only whoever sees the workspace's usage.
   app.get(`${WORKSPACE}/approvals/stats`, async (c) => {
     const me = requirePermission(c, "view_usage");
     const { db, now } = c.get("deps");
@@ -352,8 +321,7 @@ export function registerControl(app: Hono<AppEnv>) {
         and(
           eq(gateDecisions.workspaceId, me.workspaceId),
           gte(gateDecisions.createdAt, since),
-          // Only calls made in conversations the viewer reads (or in none): seeing usage is not reading every
-          // private channel and DM.
+          // `view_usage` does not grant visibility into unreadable private channels or DMs.
           sql`(${decisionChannel} is null or ${decisionChannel} in ${readableChannelsSql(me)})`,
         ),
       )
@@ -387,14 +355,12 @@ export function registerControl(app: Hono<AppEnv>) {
         const owner = (await ownersOf(db, me.workspaceId, [row.agentId])).get(row.agentId);
         if (!canDecideFor(me, owner, row)) throw forbidden(notDecider(owner));
         if (row.status !== "pending") throw alreadyResolved();
-        // Rejecting runs nothing: it doesn't need the hash. Approving only counts for the effect the person saw.
         if (decision === "approved") sameEffect(row, payloadHash);
         const remembers = decision === "approved" && remember === true;
         if (remembers) rememberCheck(row, owner);
         const at = deps.now();
         const name = await actorName(db, me.workspaceId, { type: "person", id: me.userId });
         if (!runtime.awaitsApproval(row.id)) {
-          // The run that asked already ended (it shouldn't happen: the end of a run cancels its pending ones).
           const entry = trailEntry(at, "canceled", "The work stopped before a decision");
           const ended = await db.transaction(async (tx) => {
             const [ended] = await tx
@@ -406,7 +372,6 @@ export function registerControl(app: Hono<AppEnv>) {
               })
               .where(and(eq(approvals.id, row.id), eq(approvals.status, "pending")))
               .returning();
-            // Its item in the decision queue closes with it.
             if (ended) await settleApprovalItem(tx, ended, at);
             return ended;
           });
@@ -430,7 +395,6 @@ export function registerControl(app: Hono<AppEnv>) {
             entries,
           });
           if (!next) throw alreadyResolved();
-          // The approval's item in the decision queue closes in the same transaction.
           await settleApprovalItem(tx, next, at, reason ?? null);
           if (remembers && next.ruleKey && next.ruleLabel)
             await rememberRule(tx, {
@@ -462,8 +426,6 @@ export function registerControl(app: Hono<AppEnv>) {
   decide("approved");
   decide("rejected");
 
-  // Edit and approve: only the editable fields; the run validates with the tool's schema, plans again and returns
-  // the preview and the hash of the new effect, which is the only one that runs.
   app.post(`${WORKSPACE}/approvals/:approvalId/edit`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -480,8 +442,7 @@ export function registerControl(app: Hono<AppEnv>) {
     if (!revised) throw conflict("approval.gone", "The agent is no longer waiting for this");
     if ("error" in revised)
       throw new HttpError(400, revised.code ?? "invalid_request", revised.error, { field: "input" });
-    // The edit may change the predicate (or the class): the edited effect's one counts. The Principal Agent's never
-    // carries one (`rememberCheck`).
+    // Principal Agent edited approvals never carry a reusable rule.
     const rule = owner?.isPrimary === false ? revised.rule : null;
     if (body.remember) rememberCheck({ ruleKey: rule?.key ?? null, effect: revised.effect }, owner);
     const at = deps.now();
@@ -544,8 +505,6 @@ export function registerControl(app: Hono<AppEnv>) {
     return c.json(view satisfies Approval);
   });
 
-  // ---- always allow ----
-
   app.get(`${WORKSPACE}/approval-rules`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -561,8 +520,6 @@ export function registerControl(app: Hono<AppEnv>) {
     if (out === "forbidden") throw forbidden("Only who answers for the agent revokes its rules");
     return c.body(null, 204);
   });
-
-  // ---- proposals ----
 
   app.get(`${WORKSPACE}/proposals`, async (c) => {
     const me = requireMember(c);
@@ -612,8 +569,6 @@ export function registerControl(app: Hono<AppEnv>) {
       const { row, view } = await lockedProposal(tx, me, id, at);
       if (view.stale) throw conflict("proposal.stale", "The text changed since the proposal");
       const finalText = text ?? row.after;
-      // The swap only counts if the text is still `before` (another person may have changed it in the middle).
-      // Instructions and the workspace memory get a version with the proposal, who accepted and the title as reason.
       const applied = await applyProposalText(
         { ...deps, db: tx },
         row,
@@ -645,7 +600,6 @@ export function registerControl(app: Hono<AppEnv>) {
         .where(and(eq(proposals.id, row.id), eq(proposals.status, "pending")))
         .returning();
       if (!next) throw conflict("proposal.decided", "Already decided");
-      // Accepting gets an undo: the text from before comes back as long as nobody touches it after.
       await tx.insert(reversibleActions).values({
         id: newId("act"),
         workspaceId: me.workspaceId,
@@ -686,7 +640,6 @@ export function registerControl(app: Hono<AppEnv>) {
         .where(and(eq(proposals.id, row.id), eq(proposals.status, "pending")))
         .returning();
       if (!next) throw conflict("proposal.decided", "Already decided");
-      // The rejection becomes a lesson: the agent doesn't propose the same thing again.
       await createMemory(
         tx,
         at,
@@ -708,8 +661,6 @@ export function registerControl(app: Hono<AppEnv>) {
     if (!out) throw notFound("Proposal not found");
     return c.json(out satisfies Proposal);
   });
-
-  // ---- questions ----
 
   app.post(`${WORKSPACE}/questions/:questionId/answer`, async (c) => {
     const me = requireMember(c);
@@ -736,15 +687,12 @@ export function registerControl(app: Hono<AppEnv>) {
       }
       answer = input.choice;
     } else answer = input.text;
-    // The runtime closes the question and wakes the run that waits on it, if one still does. Only whoever was asked
-    // answers (the answer becomes a decision in another person's run): it checks who that is now (rule A3).
+    // Verifies the current target respondent before closing the question and waking the run.
     const next = await runtime.answerQuestion(row.id, answer, me.userId);
     if (next === "not_asked") throw forbidden("Only the person who was asked can answer");
     if (!next) throw conflict("question.closed", "The question is no longer open");
     return c.json(toQuestion(next) satisfies AgentQuestion);
   });
-
-  // ---- undo ----
 
   const undoRoute = (direction: "undo" | "redo") =>
     app.post(`${WORKSPACE}/actions/:actionId/${direction}`, async (c) => {
@@ -772,7 +720,6 @@ export function registerControl(app: Hono<AppEnv>) {
       .select({ channelId: messages.channelId })
       .from(messages)
       .where(and(eq(messages.id, messageId), eq(messages.workspaceId, me.workspaceId)));
-    // A message in a channel the person can't read has nothing for them, like one that doesn't exist.
     if (
       !message ||
       !(await canReadChannel(db, {
@@ -788,14 +735,12 @@ export function registerControl(app: Hono<AppEnv>) {
       .where(
         and(eq(reversibleActions.workspaceId, me.workspaceId), eq(reversibleActions.messageId, messageId)),
       );
-    // Only the actions the person may undo are listed or touched; the others don't show at all.
     const mine = new Set<string>();
     for (const row of rows) if (await canUndo(db, me, row)) mine.add(row.id);
     if (mine.size === 0) throw none();
     const now = deps.now().getTime();
     const failed: UndoAllResult["failed"] = [];
     for (const row of rows) {
-      // "Undo all" only takes what is still open; the rest stays as it is.
       if (!mine.has(row.id)) continue;
       if (row.revertedAt || !row.revertibleUntil || row.revertibleUntil.getTime() <= now) continue;
       try {
@@ -805,7 +750,6 @@ export function registerControl(app: Hono<AppEnv>) {
         failed.push({ actionId: row.id, code: err.code });
       }
     }
-    // Committed: a failed refresh of the receipt is logged, and the result still says what was undone.
     await publishActions(deps, messageId).catch((err) =>
       log.error("undo.publish_failed", { messageId, direction: "undo", err }),
     );

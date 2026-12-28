@@ -1,5 +1,3 @@
-// A domain the sandbox blocked becomes a request in one scope: a sector's, or the agent's own outside any sector.
-// What one sector allows, denies or asks for is never another sector's, nor the agent's own, and the reverse.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { swapPrincipal } from "../../test/principal";
@@ -50,14 +48,12 @@ test("a domain allowed for one sector opens nothing for another sector or for th
   expect(await domains(A)).toEqual(["api.example.com"]);
   expect(await domains(B)).toEqual([]);
   expect(await domains(null)).toEqual([]);
-  // The same host blocked again: allowed in A, a new request of its own in B and outside the sectors.
   expect((await blocked(A, "api.example.com")).allowed).toEqual(["api.example.com"]);
   const inB = await blocked(B, "api.example.com");
   expect(inB.fresh.map((r) => r.sectorId)).toEqual([B]);
   const own = await blocked(null, "api.example.com");
   expect(own.fresh.map((r) => r.sectorId)).toEqual([null]);
 
-  // B's denial and the agent's own denial leave A's allowance as it was.
   for (const r of [...inB.fresh, ...own.fresh]) await decideNetwork(deps, r, "denied", "u1");
   expect(await domains(A)).toEqual(["api.example.com"]);
   expect((await blocked(B, "api.example.com")).denied).toEqual(["api.example.com"]);

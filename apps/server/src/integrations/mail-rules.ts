@@ -1,4 +1,3 @@
-// Pure rules of the agents' email: addresses, access policy and what each action requires.
 import type { schema } from "@vanr/engine/db";
 import { z } from "zod";
 
@@ -17,7 +16,6 @@ export const addressOrDomain = z
   .max(254)
   .refine(isAddressOrDomain, { message: "Use name@domain.com or @domain.com" });
 
-/** Does the address match the list (exact address or @domain)? An empty list = anyone. */
 export function allowedBy(list: readonly string[], address: string): boolean {
   if (list.length === 0) return true;
   const a = address.toLowerCase();
@@ -41,7 +39,6 @@ export const MAIL_ACTIONS = [
 ] as const;
 export type MailAction = (typeof MAIL_ACTIONS)[number];
 
-/** What needs write access to the mailbox; the rest is read access. */
 export const WRITE_ACTIONS: readonly MailAction[] = [
   "draft",
   "organize",
@@ -50,7 +47,6 @@ export const WRITE_ACTIONS: readonly MailAction[] = [
   "forward",
   "delete",
 ];
-/** They leave the mailbox: they ask for approval, unless the policy allows known recipients. */
 export const OUTGOING: readonly MailAction[] = ["send", "reply", "forward"];
 
 export function defaultPolicy(): MailPolicyRow {
@@ -65,7 +61,6 @@ export function defaultPolicy(): MailPolicyRow {
   };
 }
 
-/** With no allowed recipients, sending without asking does not apply. */
 export function normalizePolicy(p: MailPolicyRow): MailPolicyRow {
   return { ...p, autoSend: p.autoSend && p.recipientAllowlist.length > 0 };
 }
@@ -88,11 +83,6 @@ export const policyInput = z
   .partial()
   .strict();
 
-/**
- * How the action runs for this agent: `off` (disabled on the account or no level), `ask` (approval)
- * or `run`. Sending asks for approval, unless every recipient is allowed and the policy says to
- * send without asking. Deleting requires "can delete" and always asks.
- */
 export function actionMode(input: {
   action: MailAction;
   level: "none" | "read" | "read_write";

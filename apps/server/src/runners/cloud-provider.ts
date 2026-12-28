@@ -1,7 +1,3 @@
-// The cloud machine behind an interface. The server talks to the machine through the same ops it sends a paired
-// runner (exec, read, write, list), with the same results: the agent's tools don't know where the command runs.
-// E2B is the real provider (only with E2B_API_KEY); tests use a fake one that runs in a temporary folder. The
-// screen is an op of its own: an Xvfb on the machine, with xdotool for mouse and keyboard and scrot for the shot.
 import { posix } from "node:path";
 import { type ComputerAction, SCREEN } from "@vanr/engine/models/computer";
 import type {
@@ -24,14 +20,11 @@ export interface CloudResults {
 }
 
 export interface CloudCallOpts {
-  /** A piece of the command's output, in order (it goes to the live terminal). */
   onOutput?: (chunk: string) => void;
   signal?: AbortSignal;
-  /** Remaining budget-capped TTL (ms) to pass if the provider must reconnect to the sandbox. */
   connectTimeoutMs?: number;
 }
 
-/** A screen action, in the API toolset's fields (`action` is the name of the tool the model called). */
 export interface ScreenAction {
   action: ComputerAction;
   coordinate?: [number, number] | undefined;
@@ -45,31 +38,24 @@ export interface ScreenAction {
 }
 
 export interface ScreenResult {
-  /** `OK`, the mouse's position, or the screenshot's size. */
   text: string;
-  /** A shot of the whole screen, at its size (clicks use the same coordinates). */
   image?: { mediaType: "image/png"; data: string; width: number; height: number };
 }
 
 export interface ComputerProvider {
   readonly name: string;
-  /** The machine has a screen: without it, screen control doesn't show up for the agent. */
   readonly hasScreen: boolean;
-  /** Creates the machine, which pauses on its own after `idleMs` without `keepAlive`. Returns its id. */
   create(input: {
     idleMs: number;
     network: NetworkPolicyFrame;
     metadata: Record<string, string>;
   }): Promise<string>;
-  /** Starts the paused machine again (or confirms it is still running). false: it no longer exists. */
   resume(id: string, idleMs: number): Promise<boolean>;
-  /** The automatic pause moves to `idleMs` from now. */
   keepAlive(id: string, idleMs: number): Promise<void>;
   setNetwork(id: string, network: NetworkPolicyFrame): Promise<void>;
   pause(id: string): Promise<void>;
   kill(id: string): Promise<void>;
   call<O extends CloudOp>(id: string, op: O, args: OpArgs<O>, opts: CloudCallOpts): Promise<CloudResults[O]>;
-  /** An action on the machine's screen (already checked by `screenProblem`). */
   screen(
     id: string,
     action: ScreenAction,
@@ -77,18 +63,14 @@ export interface ComputerProvider {
   ): Promise<ScreenResult>;
 }
 
-/** The screen action failed on the machine (xdotool failed, time ran out): the model reads it and tries another way. */
 export class ScreenActionError extends Error {}
 
-/** Actions that only look: they don't change the screen nor leave the machine. */
 export const LOOK_ACTIONS: readonly ComputerAction[] = ["screenshot", "cursor_position", "wait", "zoom"];
 
 const MODIFIERS = /^(shift|ctrl|alt|super)(\+(shift|ctrl|alt|super))*$/;
-/** An xdotool key or combination (`Return`, `ctrl+s`, `alt+Tab`): no space, quote or leading `-`. */
 const KEYS = /^[A-Za-z0-9][A-Za-z0-9_+-]{0,63}$/;
 const TYPE_MAX = 5000;
 
-/** What is wrong with the action, for the model; null when it can be done. */
 export function screenProblem(a: ScreenAction): string | null {
   const inside = (c: [number, number] | undefined, field: string) => {
     if (!c) return null;
@@ -157,7 +139,6 @@ export function screenProblem(a: ScreenAction): string | null {
   }
 }
 
-/** Shell single quotes (typed text never becomes a command). */
 export const shellQuote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 
 const BUTTON = { left_click: 1, right_click: 3, middle_click: 2, double_click: 1, triple_click: 1 } as const;
@@ -165,10 +146,6 @@ const CLICKS = { left_click: 1, right_click: 1, middle_click: 1, double_click: 2
 const WHEEL = { up: 4, down: 5, left: 6, right: 7 } as const;
 const TYPE_CHUNK = 100;
 
-/**
- * The shell command that does the action on the machine's Xvfb (DISPLAY=:0), with xdotool. `screenshot` and
- * `zoom` don't go through here; `cursor_position` prints `X=..` and `Y=..`.
- */
 export function screenCommand(a: ScreenAction): string {
   const wrap = (parts: string[]) =>
     a.text && MODIFIERS.test(a.text) ? [`keydown ${a.text}`, ...parts, `keyup ${a.text}`] : parts;
@@ -215,30 +192,25 @@ export function screenCommand(a: ScreenAction): string {
   }
 }
 
-/** A PNG's width and height (the IHDR header). */
 export function pngSize(bytes: Uint8Array): { width: number; height: number } | null {
   if (bytes.length < 24 || bytes[0] !== 0x89 || bytes[1] !== 0x50) return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return { width: view.getUint32(16), height: view.getUint32(20) };
 }
 
-/** The text of a `cursor_position` result, from xdotool's `--shell`. */
 export function cursorText(out: string): string {
   const x = /^X=(\d+)/m.exec(out)?.[1];
   const y = /^Y=(\d+)/m.exec(out)?.[1];
   return x !== undefined && y !== undefined ? `[${x}, ${y}]` : out.trim();
 }
 
-/** The agent's folder on the machine: a relative path starts there. The whole machine is the agent's. */
 export const CLOUD_HOME = "/home/user";
 export const cloudPath = (path: string) => posix.resolve(CLOUD_HOME, path);
 
-/** Cap of what a command returns and of what streams live to the screen (the runner's own). */
 const OUTPUT_MAX = 2_000_000;
 const STREAM_MAX = 1_000_000;
 const LIST_MAX = 5000;
 
-/** Keeps only the end of the output: a command that prints without end doesn't fill the server's memory. */
 class OutputTail {
   private text = "";
   cut = false;
@@ -256,7 +228,6 @@ class OutputTail {
   }
 }
 
-/** UTF-8 text, or null when the bytes aren't (a cut at the end of a character still counts as text). */
 function utf8(part: Uint8Array, truncated: boolean): string | null {
   if (part.includes(0)) return null;
   try {
@@ -266,10 +237,6 @@ function utf8(part: Uint8Array, truncated: boolean): string | null {
   }
 }
 
-/**
- * Bytes with a NUL, or that aren't UTF-8, are binary: they come back in base64, as on the runner. `size`: the
- * file's size when `bytes` is only its start.
- */
 export function readResult(
   path: string,
   bytes: Uint8Array,
@@ -288,7 +255,6 @@ export function readResult(
   };
 }
 
-/** The start of a stream, at most `max` bytes; then it lets go of it, so a big file never sits whole in memory. */
 export async function readUpTo(stream: ReadableStream<Uint8Array>, max: number): Promise<Uint8Array> {
   const reader = stream.getReader();
   const out = new Uint8Array(max);
@@ -307,7 +273,6 @@ export async function readUpTo(stream: ReadableStream<Uint8Array>, max: number):
   return out.subarray(0, total);
 }
 
-/** How many links `targetSize` follows before it gives up (as the kernel's ELOOP). */
 const MAX_LINKS = 40;
 
 /** The size of what the path names, following its links: E2B's `getInfo` gives a link's own size. */
@@ -321,13 +286,10 @@ async function targetSize(files: E2BSandbox["files"], path: string): Promise<num
   throw new ToolInputError(`Too many links to follow from ${path}.`);
 }
 
-/** The largest screenshot read back from the machine: a bigger one is refused before it fills the server's memory. */
 export const SHOT_MAX = 5_000_000;
 
-/** The largest file an append reads back to write it again (E2B has no append). */
 export const APPEND_MAX = 5_000_000;
 
-/** The workspace's and agent's network in E2B's shape: off, the list only, or open. */
 export function e2bNetwork(network: NetworkPolicyFrame, all: string) {
   // Only the way out: nobody outside reaches a server the agent starts on the machine.
   if (network.mode === "open") return { allowOut: [], denyOut: [], allowPublicTraffic: false };
@@ -338,7 +300,6 @@ export function e2bNetwork(network: NetworkPolicyFrame, all: string) {
   };
 }
 
-/** The part of E2B's SDK the provider uses (tests pass a fake one of the same shape). */
 export interface E2BSdk {
   ALL_TRAFFIC: string;
   Sandbox: {
@@ -360,7 +321,6 @@ interface E2BRunOpts {
   onStderr?: (d: string) => void;
 }
 
-/** The background process: `wait` throws as `run` does (a non-zero code, a timeout). */
 export interface E2BCommandHandle {
   wait(): Promise<{ exitCode: number; stdout: string; stderr: string }>;
   kill(): Promise<boolean>;
@@ -376,12 +336,10 @@ export interface E2BSandbox {
       cmd: string,
       opts: E2BRunOpts & { background?: false },
     ): Promise<{ exitCode: number; stdout: string; stderr: string }>;
-    /** In the background (Xvfb, XFCE and the agent's commands): returns at once, the process goes on. */
     run(cmd: string, opts: E2BRunOpts & { background: true }): Promise<E2BCommandHandle>;
   };
   files: {
     read(path: string, opts: { format: "stream" }): Promise<ReadableStream<Uint8Array>>;
-    /** Of the path itself (a link is not followed): `symlinkTarget` says where a link points. */
     getInfo(path: string): Promise<{ size: number; symlinkTarget?: string }>;
     write(path: string, data: string | ArrayBuffer): Promise<unknown>;
     list(path: string): Promise<{ name: string; type?: string; size?: number }[]>;
@@ -389,7 +347,6 @@ export interface E2BSandbox {
   };
 }
 
-/** The command's exit error (a non-zero code) and the timeout, as the SDK throws them. */
 const exitOf = (err: unknown): { exitCode: number; stdout: string; stderr: string } | null => {
   const e = err as { exitCode?: unknown; stdout?: unknown; stderr?: unknown };
   return typeof e?.exitCode === "number"
@@ -397,13 +354,11 @@ const exitOf = (err: unknown): { exitCode: number; stdout: string; stderr: strin
     : null;
 };
 const isTimeout = (err: unknown) => (err as { name?: string })?.name === "TimeoutError";
-/** The SDK's "no such sandbox" (it expired for good, or was deleted). */
 const notFound = (err: unknown) => {
   const name = (err as { name?: string })?.name;
   return name === "NotFoundError" || name === "SandboxNotFoundError";
 };
 
-/** The machine's display (the same as E2B's desktop SDK). */
 const DISPLAY = ":0";
 const SCREEN_ENV = { DISPLAY };
 const SHOT_PATH = "/tmp/agent-screen.png";
@@ -422,7 +377,6 @@ const SAFE_CLOUD_ERROR_NAMES = new Set([
   "InvalidArgumentError",
 ]);
 
-/** Collects sanitized error text across `err` and any nested `cause` chain without attaching raw causes. */
 export function sanitizeCloudError(err: unknown, apiKey: string): Error {
   const parts: string[] = [];
   const seen = new Set<unknown>();
@@ -453,12 +407,10 @@ function assertPositiveTimeout(ms: number): number {
 
 export class E2BProvider implements ComputerProvider {
   readonly name = "e2b";
-  /** E2B's `desktop` template brings Xvfb, XFCE, xdotool and scrot; another template may not. */
   readonly hasScreen: boolean;
   private readonly handles = new Map<string, E2BSandbox>();
   private readonly writing = new Map<string, Promise<unknown>>();
 
-  /** One write at a time per machine: two paths can name one file (a link, `a/../b`, a hard link). */
   private async onePerMachine<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const mine = (this.writing.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
     const tail = mine.catch(() => {});
@@ -469,7 +421,6 @@ export class E2BProvider implements ComputerProvider {
       if (this.writing.get(key) === tail) this.writing.delete(key);
     }
   }
-  /** Machines with Xvfb up, in this process (a pause keeps the memory: it comes back running). */
   private readonly displays = new Set<string>();
 
   constructor(
@@ -530,7 +481,6 @@ export class E2BProvider implements ComputerProvider {
         ...this.api,
         timeoutMs,
         metadata: input.metadata,
-        // Idle pauses (with memory), it doesn't delete: the agent's files stay for the next session.
         lifecycle: { onTimeout: "pause", autoResume: false },
         network: e2bNetwork(input.network, this.sdk.ALL_TRAFFIC),
       });
@@ -575,7 +525,6 @@ export class E2BProvider implements ComputerProvider {
   async pause(id: string) {
     return this.guard(async () => {
       this.handles.delete(id);
-      // `false` is "already paused"; a machine that no longer exists isn't running either (the next op makes another).
       await this.sdk.Sandbox.betaPause(id, this.api).catch((err) => {
         if (!notFound(err)) throw err;
       });
@@ -586,12 +535,10 @@ export class E2BProvider implements ComputerProvider {
     return this.guard(async () => {
       this.handles.delete(id);
       this.displays.delete(id);
-      // `false` is "not found": gone either way.
       await this.sdk.Sandbox.kill(id, this.api);
     });
   }
 
-  /** Starts Xvfb and XFCE on the first screen action (the same commands as E2B's desktop SDK). */
   private async display(id: string, sbx: E2BSandbox, deadlineAt: number) {
     if (this.displays.has(id)) {
       this.remainingTimeout(deadlineAt);
@@ -734,8 +681,7 @@ export class E2BProvider implements ComputerProvider {
       const out = new OutputTail();
       const err = new OutputTail();
       let streamed = 0;
-      // The SDK adds each chunk to its own copy of the output before it calls back: emptied at each chunk, so that
-      // copy stays one chunk long and only the tails here keep the output.
+      // Clear SDK's internal output copy per chunk so only local tails retain output.
       let sdkCopy: { _stdout?: string; _stderr?: string } | null = null;
       const push = (to: OutputTail) => (d: string) => {
         if (sdkCopy) {
@@ -751,7 +697,6 @@ export class E2BProvider implements ComputerProvider {
       let exitCode: number | null = 0;
       let timedOut = false;
       let canceled = false;
-      // Stopped before it went out: nothing starts on the machine.
       if (opts.signal?.aborted)
         return {
           exitCode: 130,
@@ -762,7 +707,6 @@ export class E2BProvider implements ComputerProvider {
           durationMs: 0,
           blocked: [],
         } satisfies ExecResult;
-      // In the background so it can be killed: stopping the run (the `signal`) kills the command on the machine at once.
       const requestedMs = (a.timeoutSeconds ?? 60) * 1000;
       const handle = await sbx.commands.run(a.command, {
         background: true,
@@ -796,9 +740,7 @@ export class E2BProvider implements ComputerProvider {
         opts.signal?.removeEventListener("abort", onAbort);
       }
       if (canceled) {
-        // 130 only once the machine says the command ended (a result, an exit code, or the end event the handle
-        // already read): a connection that drops before the end says nothing, and the command may still be
-        // changing files.
+        // Return 130 only once end event is confirmed; a dropped connection may still be mutating files.
         const exited = () => typeof handle.exitCode === "number";
         const ended = await Promise.race([
           done.then(
@@ -823,7 +765,6 @@ export class E2BProvider implements ComputerProvider {
         truncated: out.cut || err.cut,
         timedOut,
         durationMs: Date.now() - started,
-        // E2B doesn't say which hosts it blocked: the cloud has no domain request.
         blocked: [],
       } satisfies ExecResult;
     }
@@ -831,7 +772,6 @@ export class E2BProvider implements ComputerProvider {
       const a = args as OpArgs<"read">;
       const path = cloudPath(a.path);
       const max = a.maxBytes ?? 1_000_000;
-      // One byte past the cap says it was cut; only then is the size asked.
       const bytes = await readUpTo(await sbx.files.read(path, { format: "stream" }), max + 1);
       const size = bytes.length > max ? await targetSize(sbx.files, path) : bytes.length;
       return readResult(path, bytes, max, size);
@@ -843,12 +783,10 @@ export class E2BProvider implements ComputerProvider {
         a.encoding === "base64"
           ? new Uint8Array(Buffer.from(a.content, "base64"))
           : new TextEncoder().encode(a.content);
-      // E2B has no "append": it reads what is there and writes both, one write at a time per machine, so two appends
-      // at once don't both start from the same old content.
+      // E2B lacks native append; serialize read-modify-write per machine.
       return this.onePerMachine(sbx.sandboxId, async () => {
         if (a.append && (await sbx.files.exists(path))) {
-          // What is there is counted as it is read (one byte past the room says it is too big), not by its stated
-          // size: through a link, that size is the link's.
+          // Bound by streamed bytes, not `getInfo` size (which reports a symlink's own size).
           const room = Math.max(0, APPEND_MAX - bytes.length);
           const before = await readUpTo(await sbx.files.read(path, { format: "stream" }), room + 1);
           if (bytes.length > APPEND_MAX || before.length > room)
@@ -877,7 +815,6 @@ export class E2BProvider implements ComputerProvider {
   }
 }
 
-/** The installation's provider: E2B with the key; without it, none (only paired runners). */
 export async function cloudProviderFor(
   config: { cloud: { apiKey: string; template: string } | null },
   loadSdk: () => Promise<E2BSdk> = async () => (await import("e2b")) as unknown as E2BSdk,

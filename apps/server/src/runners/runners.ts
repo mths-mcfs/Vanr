@@ -1,5 +1,3 @@
-// Rules of the paired runners: the API format, who manages them, which agents use each one and the
-// workspace events that notify the screens.
 import type { AgentEnvironment, EnvironmentTarget, Job, Runner } from "@vanr/contract";
 import { can, type Role } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -21,17 +19,10 @@ export interface Viewer {
   role: Role;
 }
 
-/** Whoever paired the runner manages it; whoever configures the workspace too. */
 export const canManageRunner = (viewer: Viewer, row: RunnerRow) =>
   row.pairedByUserId === viewer.userId || can(viewer.role, "configure");
 
-/**
- * Using the runner: lending it to an agent, or making it act for a person (a run on their behalf, driving or
- * watching its browser, starting or stopping the agent's environment, ending an intervention on it). Whoever
- * administers agents, or whoever paired it. Every such entry asks here: a route through `requireRunnerUse`, a
- * socket, a sweep or a run through `personMayUseRunner`. The agent's cloud computer takes the same rule, as a
- * runner its owner paired (`cloudComputer`).
- */
+/** Runner use (lending, browser, environment start/stop): agent admins or the pairing user (cloud computers count as owner-paired). */
 export const canUseRunner = (viewer: Viewer, row: { pairedByUserId: string | null }) =>
   row.pairedByUserId === viewer.userId || can(viewer.role, "manage_agents");
 
@@ -40,7 +31,6 @@ export function requireRunnerUse(viewer: Viewer, row: RunnerRow) {
     throw new HttpError(403, "forbidden", "Only who paired this runner can use it");
 }
 
-/** The same rule for a person known only by id (a socket, a sweep, a run): their role is read now. */
 export async function personMayUseRunner(
   db: Db,
   person: { workspaceId: string; userId: string },
@@ -53,7 +43,6 @@ export async function personMayUseRunner(
   return !!member && canUseRunner({ userId: person.userId, role: member.role }, row);
 }
 
-/** The agent's cloud computer, for `canUseRunner`: it is its owner's, as if they had paired it. */
 export const cloudComputer = (agent: { ownerUserId: string | null }) => ({
   pairedByUserId: agent.ownerUserId,
 });
@@ -128,7 +117,6 @@ export async function toRunner(deps: AppDeps, row: RunnerRow, viewer: Viewer): P
   return m as Runner;
 }
 
-/** Sends the runner the list of agents that use it (the CLI finds an agent by its handle). */
 export async function pushAgents(deps: AppDeps, runnerId: string) {
   if (!deps.runners.isOnline(runnerId)) return;
   const list = await agentsUsing(deps.db, [runnerId]);

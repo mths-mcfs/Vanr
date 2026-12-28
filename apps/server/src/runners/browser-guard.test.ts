@@ -1,6 +1,3 @@
-// A sector's browser on the runner is its own: its rules come from the sector's policy (never the agent's lists or
-// private ranges), and its requests to a person and its steps never stand for another sector's browser or the
-// agent's own, nor the reverse.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { swapPrincipal } from "../../test/principal";
@@ -117,7 +114,6 @@ test("a sector's browser steps list only in that sector", async () => {
   expect(await urls(A)).toEqual(["https://api.example.com/a"]);
   expect(await urls(B)).toEqual([]);
   expect(await urls(null)).toEqual(["https://agent.example.com/own"]);
-  // The site a sector's approval card names is its own last one, never another scope's.
   const site = (sectorId: string | null) =>
     lastSite({ deps, agent: { id: agentId }, channel: { sectorId } } as never);
   expect(await site(A)).toContain("api.example.com");

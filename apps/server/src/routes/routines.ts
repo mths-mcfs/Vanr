@@ -1,6 +1,3 @@
-// Routines: list, create, edit and publish (a new version), the draft, test, replay, the versions, pause, run now,
-// history, duplicate, delete, understand schedule phrases ("every Monday at 9am"), the webhook's secret and the
-// public (signed) webhook that fires the routine from outside.
 import type {
   ActorRef,
   DescribeRuleBody,
@@ -101,13 +98,8 @@ import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { routines, routineExecutions, agents, channelMemberships, reversibleActions, sectors } = schema;
 
-/**
- * The most the webhook reads of a body (the origin's limit). The signature covers the body, so it is read whole
- * (up to this) before it is checked; past it the read stops and nothing is written.
- */
 export const MAX_WEBHOOK_BODY = 10_000;
 export const HOOK_ID_RE = /^hook_[a-zA-Z0-9_-]{1,64}$/;
-/** Per-hook, per-(IP, hook) 401, unknown-hook miss, and pre-auth IP ceilings (sliding 1-minute window). */
 export const WEBHOOK_HOOK_LIMIT = { max: 60, windowMs: 60_000 };
 export const WEBHOOK_AUTH_FAIL_LIMIT = { max: 15, windowMs: 60_000 };
 export const WEBHOOK_UNKNOWN_HOOK_LIMIT = { max: 15, windowMs: 60_000 };
@@ -124,16 +116,13 @@ function webhookRateLimited(c: Ctx, retryAfterSeconds: number) {
 
 const routineFields = {
   name: z.string().trim().max(120).optional(),
-  /** Null (or left out at creation): none for a sector's process routine, the Principal Agent for any other. */
   agentId: z.string().min(1).nullable(),
   prompt: z.string().trim().min(1).max(10_000),
   target: targetSchema,
-  /** One trigger: the same as `triggers: [trigger]`. */
   trigger: triggerSchema.optional(),
   triggers: triggersSchema.optional(),
   policy: policySchema.optional(),
 };
-/** The sector the routine runs for: a setting of the routine (like `active`), outside its versions and drafts. */
 const sectorField = z.string().min(1).max(80).nullable().optional();
 const routineInput = z
   .object({
@@ -171,11 +160,6 @@ const triggersFrom = (input: { trigger?: RoutineTrigger; triggers?: RoutineTrigg
 
 const personOf = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 
-/**
- * A body's structured payload for the fire (`RoutineContext.data`): the JSON it holds, or the text itself when it
- * isn't JSON, shaped by `wrap`. Without `wrap`, only a JSON object counts (a test's sample stands for the whole
- * payload). Past FIRE_DATA_CHARS it is left out.
- */
 function dataOf(
   raw: string,
   wrap?: (body: unknown) => Record<string, unknown>,
@@ -204,10 +188,7 @@ const parseRuleBody = z
   .strict() satisfies z.ZodType<ParseRuleBody>;
 const describeRuleBody = z.object({ rule: ruleSchema }).strict() satisfies z.ZodType<DescribeRuleBody>;
 
-/**
- * The body as text, reading at most `max` bytes; past that it cancels the read and returns null. Local to the
- * webhook: the base's `readJson` doesn't cap the body yet (the server base's cap arrives at the next merge).
- */
+/** Reads body up to `max` bytes; cancels the stream and returns null if exceeded. */
 export async function readCapped(
   body: ReadableStream<Uint8Array> | null,
   max: number,
@@ -229,7 +210,6 @@ export async function readCapped(
   return new TextDecoder().decode(Buffer.concat(parts));
 }
 
-/** Cipher of the webhook's secret: its own key (the HKDF `info` keeps it apart from the credentials' one). */
 const sealers = new Map<string, Sealer>();
 function webhookSealer(deps: AppDeps): Sealer {
   const key = deps.config.authSecret;
@@ -241,12 +221,6 @@ function webhookSealer(deps: AppDeps): Sealer {
   return sealer;
 }
 
-/**
- * Checks what only the server knows: the agent, the channel, the process, the rule, the time, the inbox and each
- * trigger's filter. `askedBy` is whom the routine runs for (its creator): a debate it opens is asked by that
- * person. With the routine as it was (`current`), a trigger already published isn't checked again: a "once" that
- * already ran stays editable. `sectorId` is the sector the routine will run for (a process must be of it).
- */
 async function checkInput(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -260,9 +234,7 @@ async function checkInput(
   current?: RoutineRow,
   sectorId: string | null = current?.sectorId ?? null,
 ) {
-  // Review mode holds the writes the agent makes through a tool. A file, a debate and a process don't go through
-  // the agent's tools (the routine saves the result, or the process gates its own steps): the mode would have
-  // nothing to hold, so it isn't accepted.
+  // Review mode only holds tool writes; file, debate, and process targets do not use agent tools.
   const kind = input.target.kind;
   if (input.policy?.review && (kind === "file" || kind === "debate" || kind === "process"))
     throw new HttpError(
@@ -272,7 +244,6 @@ async function checkInput(
     );
   if (input.target.kind === "process")
     await requireRoutineProcess(deps.db, me.workspaceId, me.userId, input.target, sectorId);
-  // Only a sector's process routine runs with no agent (`withAgent` gives any other the Principal Agent).
   const agent = input.agentId ? await agentInWorkspace(deps.db, me.workspaceId, input.agentId) : null;
   if (!agent && input.target.kind !== "process") throw notFound("Agent not found");
   if (agent?.archivedAt) throw notFound("Agent not found");
@@ -300,8 +271,7 @@ async function checkInput(
       });
   }
   if (target.kind === "debate") {
-    // Each seated sector is one the editor reads (404 for any other, as for one that doesn't exist), and one its
-    // creator reads too: the debate spends from its month in the creator's name.
+    // Every seated sector must be readable by both the editor and the routine creator.
     const sectorIds = target.sectorIds ?? [];
     for (const sectorId of sectorIds) {
       const [sector] = await deps.db
@@ -330,7 +300,6 @@ async function checkInput(
     await requirePlanOwners(deps.db, table, askedBy);
   }
   const kept = current ? triggersOf(current) : [];
-  // A kept inbox is checked again for a new agent: it reads the mailbox as the agent.
   const newAgent = current !== undefined && current.agentId !== input.agentId;
   for (const trigger of input.triggers)
     if (!kept.some((k) => sameTriggers([k], [trigger])) || (newAgent && trigger.kind === "email"))
@@ -356,7 +325,6 @@ async function checkTrigger(
     if (new Date(trigger.at) <= deps.now()) throw new HttpError(400, "rule.past", "That time has passed");
   }
   if (trigger.kind === "email") {
-    // The routine reads the inbox as the agent: it needs one, with access to the inbox and to the folder.
     if (!agent)
       throw new HttpError(400, "routine.email_no_agent", "A routine with no agent can't read an inbox");
     const account = await mailAccountById(deps.db, me.workspaceId, trigger.accountId);
@@ -376,10 +344,6 @@ async function checkTrigger(
   }
 }
 
-/**
- * The content with the agent it answers through: a sector's process routine may have none; any other routine with
- * none answers through the workspace's Principal Agent.
- */
 async function withAgent<T extends { agentId: string | null; target: StoredTarget }>(
   deps: AppDeps,
   workspaceId: string,
@@ -420,7 +384,6 @@ async function checkSectorMove(
   }
 }
 
-/** Only an admin, or whoever created the routine (still leading its sector, for a routine in one), changes it. */
 async function requireEditor(db: Db, me: WorkspaceMember, row: RoutineRow) {
   if (await editsRoutine(db, me, row)) return;
   throw forbidden(
@@ -430,7 +393,6 @@ async function requireEditor(db: Db, me: WorkspaceMember, row: RoutineRow) {
   );
 }
 
-/** Turning it off and deleting it: also its creator always, and any lead of its sector (`stopsRoutine`). */
 async function requireStopper(db: Db, me: WorkspaceMember, row: RoutineRow) {
   if (await stopsRoutine(db, me, row)) return;
   throw forbidden("Only who created the routine, its sector's lead or an admin can stop it");
@@ -438,7 +400,6 @@ async function requireStopper(db: Db, me: WorkspaceMember, row: RoutineRow) {
 
 type Authorize = (db: Db, me: WorkspaceMember, row: RoutineRow) => Promise<void>;
 
-/** The routine, if the person may see it (otherwise 404, the same as one that doesn't exist). */
 async function routineOf(c: Ctx, me: WorkspaceMember, opts: { edit?: boolean; authorize?: Authorize } = {}) {
   const deps = c.get("deps");
   const row = await routineById(deps.db, me.workspaceId, param(c, "routineId"));
@@ -472,7 +433,7 @@ function draftContent(row: RoutineRow): StoredContent | null {
 const changed = () =>
   new HttpError(409, "routine.changed", "Someone changed this routine; reload and try again");
 
-/** A5: an editor who can't read the draft (where it answers) can't test, save over, publish or discard it. */
+/** True when an editor cannot read the draft's target channel. */
 async function draftHidden(deps: AppDeps, me: WorkspaceMember, row: RoutineRow): Promise<boolean> {
   const d = draftOf(row);
   return !!d && !(await readsContent(deps, me, row, d.target));
@@ -483,15 +444,9 @@ async function requireReadableDraft(deps: AppDeps, me: WorkspaceMember, row: Rou
     throw new HttpError(409, "routine.draft_hidden", "Someone else is editing a draft of this routine");
 }
 
-/**
- * The one way to change a routine's draft (save it, publish with it, discard it) and to publish or restore: in one
- * transaction under the routine's row lock (a fire claiming it and another edit wait), it reads the routine and
- * its draft, checks that the caller still sees the routine, reads the draft it touches (A5) and is on the version
- * and draft revision it opened, and only then writes. `kept` carries a draft kept over a newer version (E13).
- */
+/** Applies draft/publish/restore under row lock after rechecking visibility, draft readability, version, and revision. */
 async function lockedEdit(
   c: Ctx,
-  /** What the screen opened (the version, the draft revision or null); `draft`: this edit writes or clears it. */
   opened: { version?: number | undefined; draftRevision?: string | null | undefined; draft: boolean },
   write: (
     scoped: AppDeps,
@@ -499,9 +454,7 @@ async function lockedEdit(
     me: WorkspaceMember,
     kept: (content: StoredContent) => StoredContent,
   ) => Promise<RoutineRow>,
-  /** Who may make this edit: whoever changes the routine, unless it only turns it off (`requireStopper`). */
   authorize: Authorize = requireEditor,
-  /** Expire any chat `routine_scheduled` receipt when attaching to a sector, matching `applyUndo`'s lock order. */
   expireReceipt = false,
 ) {
   const me = requireMember(c);
@@ -510,8 +463,7 @@ async function lockedEdit(
   await routineOf(c, me, { authorize });
   const updated = await deps.db.transaction(async (tx) => {
     const scoped = { ...deps, db: tx };
-    // Lock `reversible_actions` before `routines` to match `control.ts#applyUndo`, avoiding deadlocks while ensuring
-    // a routine moved into a sector can no longer be paused or resumed through an earlier chat undo/redo receipt.
+    // Lock `reversible_actions` before `routines` to match `control.ts#applyUndo` and prevent deadlocks.
     if (expireReceipt) {
       await tx
         .update(reversibleActions)
@@ -536,7 +488,6 @@ async function lockedEdit(
     if (opened.version !== undefined && opened.version !== row.version) throw changed();
     if (opened.draftRevision !== undefined && (draftOf(row)?.revision ?? null) !== opened.draftRevision)
       throw changed();
-    // The screen keeps a draft over the version it now knows of: only what the draft changed from its base goes.
     const d = draftOf(row);
     const base =
       opened.draft && d && d.baseVersion !== row.version && opened.version === row.version
@@ -547,10 +498,6 @@ async function lockedEdit(
   return c.json<Routine>(await toRoutine(deps, me, updated));
 }
 
-/**
- * Publishes a draft (with what a PATCH changed over it) or restores a version: the whole content is checked, and
- * only triggers different from the published ones start the series again.
- */
 async function publish(
   scoped: AppDeps,
   row: RoutineRow,
@@ -633,7 +580,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
     if (sectorId) await requireRoutineSector(deps.db, me, sectorId);
     const { agentId } = await withAgent(deps, me.workspaceId, input);
     await checkInput(deps, me, { ...input, agentId, triggers }, me.userId, undefined, sectorId);
-    // It starts paused: turning it on is an explicit action (`active: true` here, or the switch later).
     const row = await insertRoutine(deps, {
       workspaceId: me.workspaceId,
       content: {
@@ -652,16 +598,13 @@ export function registerRoutines(app: Hono<AppEnv>) {
     return c.json<Routine>(await toRoutine(deps, me, row), 201);
   });
 
-  // One PATCH pauses/resumes and edits (only the fields that came). New content publishes a new version; the
-  // draft stays, unless the screen publishes from the draft it opened (`draftRevision`): then it goes in the same
-  // locked write, not in a second request a save could slip into.
+  // Publishing a draft clears it in the same locked write.
   app.patch(`${WORKSPACE}/routines/:routineId`, async (c) => {
     const patch = await readJson(c, routinePatch);
     const { version, draftRevision, active, sectorId, ...fields } = patch;
     const draft = draftRevision !== undefined;
-    // Publishing the draft it opened needs the version it opened (none: 0, which never matches), and starts from it.
     const opened = { version: draft ? (version ?? 0) : version, draftRevision, draft };
-    // Only turning it off, and nothing else: whoever may stop it (A8), not only whoever changes it.
+    // Pause-only updates allow stoppers, not only editors.
     const pauseOnly = active === false && Object.keys(patch).every((k) => k === "active");
     return lockedEdit(
       c,
@@ -675,8 +618,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
         );
         const edit = { content, active: active ?? row.active, paused: active === false, sectorId };
         if (draft) return publish(scoped, row, me, { ...edit, clearDraft: true });
-        // The screen sends the triggers on every publication: only different triggers start the series again (the
-        // `count` and a "once" that already ran stay as they were).
+        // Only changed triggers reset the series schedule (preserving count and completed once runs).
         const sent = triggersFrom(fields);
         const restart = !!sent && !sameTriggers(content.triggers, triggersOf(row));
         if (fields.agentId !== undefined || fields.target || sent || fields.policy || sectorId !== undefined)
@@ -695,8 +637,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
     );
   });
 
-  // Two partial saves at once both stay. A screen that keeps a draft published over sends the current version,
-  // which becomes the draft's base.
+  // Concurrent partial draft saves preserve both edits.
   app.put(`${WORKSPACE}/routines/:routineId/draft`, async (c) => {
     const { version, draftRevision, ...patch } = await readJson(c, draftBody);
     return lockedEdit(c, { version, draftRevision, draft: true }, async (scoped, row, me, kept) => {
@@ -710,7 +651,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
     });
   });
 
-  // Discards the draft the screen opened (`?revision=`; none: it opened no draft): one saved since stays.
   app.delete(`${WORKSPACE}/routines/:routineId/draft`, (c) =>
     lockedEdit(c, { draftRevision: c.req.query("revision") ?? null, draft: true }, async (scoped, row) => {
       const [cleared] = await scoped.db
@@ -723,7 +663,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
     }),
   );
 
-  // Publishing the draft the caller opened (`?revision=`) follows a PATCH's rules for turning on.
   app.post(`${WORKSPACE}/routines/:routineId/publish`, (c) =>
     lockedEdit(
       c,
@@ -761,11 +700,9 @@ export function registerRoutines(app: Hono<AppEnv>) {
     return c.json<RoutineVersion>(version);
   });
 
-  // Restoring publishes a new version with the old one's content (the history isn't rewritten).
   app.post(`${WORKSPACE}/routines/:routineId/versions/:n/restore`, async (c) => {
     const n = Number(param(c, "n"));
     if (!Number.isInteger(n) || n < 1) throw notFound("Version not found");
-    // Over the version the confirmation showed (`?version=`).
     const version = Number(c.req.query("version"));
     return lockedEdit(c, { version, draft: false }, async (scoped, row, me) => {
       const content = await versionOf(scoped.db, row, n);
@@ -774,7 +711,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
     });
   });
 
-  // Runs the draft (or the published version) on an example payload; writes only become "would do".
   app.post(`${WORKSPACE}/routines/:routineId/test`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -788,8 +724,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const reg = await registerFire(deps, row.id, {
       trigger: "test",
       key: input.key ? `test:${input.key}` : null,
-      // The example goes in as the outside content would: marked, so the gate decides as in a real run. A JSON
-      // object sample is also what a process target maps its input from (`{"event": {"payload": ...}}`).
+      // Sample payload enters marked as untrusted and wrapped for process mapping.
       ...(input.sample
         ? {
             context: {
@@ -799,7 +734,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
             },
           }
         : {}),
-      // What was chosen runs as it is now, even if it changes while the test waits; its sample goes to the tester.
       params: { by: me.userId, content: JSON.stringify(content), version: row.version },
     });
     if (!reg.duplicate) deps.runtime.track(startRoutineRun(deps, reg.run), "routine.test");
@@ -810,7 +744,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
     });
   });
 
-  // Replays a run's payload on the published version.
   app.post(`${WORKSPACE}/routines/:routineId/runs/:runId/replay`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -852,8 +785,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // It runs in the background; the answer already says `running` and the history shows the result. With the
-  // client's key, the same request repeated (a double click, a resend) runs once.
   app.post(`${WORKSPACE}/routines/:routineId/run`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -864,7 +795,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
     return c.json<Routine>({ ...(await toRoutine(deps, me, row)), running: true });
   });
 
-  // The webhook's secret (Standard Webhooks): makes a new one and shows it only here; the old one stops working.
   app.post(`${WORKSPACE}/routines/:routineId/webhook-secret`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -884,17 +814,14 @@ export function registerRoutines(app: Hono<AppEnv>) {
     return c.json<RoutineWebhookSecret>({ url, secret });
   });
 
-  // The cost before running: the cap when there is one and what the latest executions measured.
   app.get(`${WORKSPACE}/routines/:routineId/estimate`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await routineOf(c, me);
-    // What the latest runs cost is spend: only with view_usage, and only the runs the person sees.
     const recent = seesSpend(me) ? ((await recentRoutineCosts(deps.db, [row.id], me)).get(row.id) ?? []) : [];
     return c.json<RoutineEstimate>(await estimateRoutine(deps.db, me.workspaceId, row, recent, deps.now()));
   });
 
-  // "Skip this one": only a future time the routine runs at; undoing works only before that time.
   app.post(`${WORKSPACE}/routines/:routineId/skips`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -905,8 +832,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
     );
     const at = new Date(input.at);
     if (at <= deps.now()) throw new HttpError(400, "routine.skip_past", "That time has already passed");
-    // Checked and written under the lock an edit of the routine takes: a new schedule saved meanwhile either
-    // comes first (and this time is checked against it) or waits for the skip and then clears it.
+    // Validate and write skip under the routine edit lock so concurrent schedule edits stay ordered.
     await deps.db.transaction(async (tx) => {
       const scoped = { ...deps, db: tx };
       const [locked] = await tx.select().from(routines).where(eq(routines.id, row.id)).for("no key update");
@@ -916,7 +842,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
         throw new HttpError(400, "routine.skip_not_run", "The routine does not run at that time");
       if (input.skip) await skipRun(scoped, locked, at, c.get("user")?.name ?? me.handle);
       else if ((await unskipRuns(scoped, locked.id, at)) === 0 && at <= deps.now())
-        // The time came while the request ran: the skip is history now.
         throw new HttpError(400, "routine.skip_past", "That time has already passed");
     });
     return c.json({ at: at.toISOString(), skipped: input.skip });
@@ -926,7 +851,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await routineOf(c, me);
-    // A test run runs the draft, with the tester's example: only whoever may change the routine sees it.
     const edits = await editsRoutine(deps.db, me, row);
     const rows = await deps.db
       .select()
@@ -934,7 +858,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
       .where(
         and(
           eq(routineExecutions.routineId, row.id),
-          // A "skip this one" marked for later joins the history when its time comes.
           lte(routineExecutions.at, deps.now()),
           visibleRunsSql(deps.db, me),
           edits ? undefined : ne(routineExecutions.trigger, "test"),
@@ -951,12 +874,11 @@ export function registerRoutines(app: Hono<AppEnv>) {
     const row = await routineOf(c, me);
     const { name } = await readJson(c, duplicateBody);
     const content = contentOf(row);
-    // The copy stays in the sector: whoever duplicates it must manage that sector, and change the routine (A7).
+    // Duplicating a sector routine requires managing that sector.
     if (row.sectorId) {
       await requireRoutineSector(deps.db, me, row.sectorId);
       await requireEditor(deps.db, me, row);
     }
-    // A "once" already past doesn't count in the check: the copy starts paused and needs a new time to turn on.
     await checkInput(
       deps,
       me,
@@ -968,7 +890,6 @@ export function registerRoutines(app: Hono<AppEnv>) {
       undefined,
       row.sectorId,
     );
-    // The copy starts paused: whoever duplicated it reviews it before turning it on.
     const copy = await insertRoutine(deps, {
       workspaceId: me.workspaceId,
       content: { ...content, name: name ?? `${row.name} (copy)` },
@@ -1033,10 +954,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
     return c.json<RuleInfo>(ruleInfo(rule, deps.now()));
   });
 
-  // The public webhook, Standard Webhooks: the path only says which routine (it carries the public hook id, never
-  // the secret); the signature proves the sender (`webhook-id`, `webhook-timestamp`, `webhook-signature`). The
-  // `webhook-id` is the dedupe key: the same message repeated doesn't run again and comes back 200 with
-  // `duplicate`, so the sender stops resending. The body goes into the request marked as outside data.
+  // Public Standard Webhooks endpoint: HMAC signature authenticates and `webhook-id` dedupes retries.
   app.post("/api/v1/hooks/routines/:routineId", async (c) => {
     const deps = c.get("deps");
     const hookId = param(c, "routineId");
@@ -1091,10 +1009,8 @@ export function registerRoutines(app: Hono<AppEnv>) {
       return c.json(errorBody(check.code, "Invalid webhook signature"), 401);
     }
     if (!row.active) return c.json(errorBody("routine.inactive", "This routine is paused"), 409);
-    // The sender keeps the message and delivers it again once the sector resumes.
     if (await sectorStop(deps.db, row.workspaceId, row.sectorId))
       return c.json(errorBody("routine.sector_paused", "This routine's sector is paused"), 409);
-    // A sector's process routine has no agent; any other routine needs its own to still exist.
     if (row.agentId !== null) {
       const [agent] = await deps.db.select({ id: agents.id }).from(agents).where(eq(agents.id, row.agentId));
       if (!agent) return c.json(errorBody("not_found", "Unknown webhook"), 404);

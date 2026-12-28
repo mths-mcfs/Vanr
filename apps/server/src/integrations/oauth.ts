@@ -1,9 +1,4 @@
-// OAuth 2.1 with PKCE for connectors: discovery of a remote MCP server's authorization server
-// (RFC 9728 + RFC 8414), dynamic client registration (RFC 7591) and the exchange of the code for the token.
-// oauth4webapi writes the requests and the PKCE pair. Every request goes out through the caller's guarded fetch
-// (never the global one), and plain http only when the installation allows it. What comes back is read by the
-// schemas here: the library's own readers refuse servers that work today (a 200 to a registration, a token
-// response without `token_type`).
+// OAuth 2.1 + PKCE connector client (RFC 9728, 8414, 7591, 9207) over caller-supplied guarded fetch.
 import {
   allowInsecureRequests,
   ClientSecretPost,
@@ -38,56 +33,36 @@ const serverMetadata = z.object({
 });
 type AuthServerMetadata = z.infer<typeof serverMetadata>;
 
-/** Authorization server found, with the issuer checked and the initial scope to request. */
 export interface AuthServer extends AuthServerMetadata {
-  /** Checked issuer (identical to the identifier used to build the `.well-known`, RFC 8414 §3.3). */
   issuer: string;
-  /** The server promises to send `iss` on the way back: without it, the response is rejected (RFC 9207). */
   issParameterSupported: boolean;
-  /**
-   * Initial scope (MCP spec 2026-07-28, "Scope Selection Strategy"): the `scope` of the 401 challenge wins;
-   * without it, the resource's `scopes_supported`; without both, none.
-   */
   scope: string | null;
 }
 
-/** The longest token lifetime a provider may announce: ten years, in seconds. */
 export const MAX_EXPIRES_IN_S = 10 * 365 * 24 * 60 * 60;
 
 const tokenResponse = z.object({
   access_token: z.string().min(1),
   token_type: z.string().optional(),
   refresh_token: z.string().optional(),
-  /** Seconds; 0 is expired now (the next call refreshes); absent is "doesn't expire". */
   expires_in: z.number().int().min(0).max(MAX_EXPIRES_IN_S).optional(),
   scope: z.string().optional(),
 });
 
-/** What we keep sealed after the exchange: enough to refresh without the person. */
 export interface OAuthTokens {
   accessToken: string;
   refreshToken: string | null;
-  /** ISO; null when the server doesn't say. */
   expiresAt: string | null;
   tokenEndpoint: string;
   clientId: string;
   clientSecret: string | null;
-  /**
-   * Issuer that gave the token and the client (the credential is bound to it: MCP spec 2026-07-28,
-   * "Authorization Server Binding"). Absent on connections from before this version.
-   */
+  /** Issuer bound to this token and client (MCP Authorization Server Binding). */
   issuer?: string | null;
-  /** Granted scope (the response's) or, without it, the requested one. Base of the union in the step-up. */
   scope?: string | null;
-  /** Resource (RFC 8707) requested in the authorization; it also goes in the refresh. */
   resource?: string | null;
 }
 
-/**
- * The options of every oauth4webapi request. The library asks for `redirect: "manual"`, which a token request
- * keeps; discovery and registration follow redirects (the guarded fetch checks each hop), since servers do move
- * their metadata. `at` replaces the address the library built, for the ones it doesn't know.
- */
+/** Token requests keep `redirect: "manual"`; discovery and registration follow guarded redirects. */
 const http = (fetchFn: typeof fetch, net: NetPolicy, opts: { follow?: boolean; at?: string } = {}) => ({
   [customFetch]: (url: string, init: RequestInit) =>
     fetchFn(opts.at ?? url, opts.follow ? { ...init, redirect: "follow" } : init),
@@ -95,7 +70,6 @@ const http = (fetchFn: typeof fetch, net: NetPolicy, opts: { follow?: boolean; a
   signal: AbortSignal.timeout(10_000),
 });
 
-/** The JSON a metadata address answers with, or null when there is none. */
 async function metadata(pending: Promise<Response>): Promise<unknown | null> {
   const res = await pending.catch(() => null);
   return res?.ok ? res.json().catch(() => null) : null;
@@ -103,10 +77,6 @@ async function metadata(pending: Promise<Response>): Promise<unknown | null> {
 
 const noSlash = (path: string) => path.replace(/\/+$/, "");
 
-/**
- * The resource metadata (RFC 9728 §3.1): at the challenge's `resource_metadata` when it came; otherwise at the
- * `.well-known` with the MCP server's path and then the root one. Each comes with the resource it has to name.
- */
 async function resourceMetadata(
   fetchFn: typeof fetch,
   resourceUrl: string,
@@ -123,10 +93,6 @@ async function resourceMetadata(
   return null;
 }
 
-/**
- * The authorization server metadata (RFC 8414 §3.1 and OIDC Discovery): with a path in the issuer, the
- * `.well-known` goes between the origin and the path; OIDC also at the end.
- */
 async function authServerMetadata(
   fetchFn: typeof fetch,
   issuer: string,
@@ -147,11 +113,7 @@ async function authServerMetadata(
   return null;
 }
 
-/**
- * Finds the authorization server of a protected resource (remote MCP). The published issuer has to be identical
- * to the one that built the address (RFC 8414 §3.3): otherwise one authorization server passes for another
- * (mix-up attack) and the whole discovery fails.
- */
+/** Discovers the auth server; requires exact issuer match (RFC 8414 §3.3) to block mix-up attacks. */
 export async function discoverAuthServer(
   fetchFn: typeof fetch,
   resourceUrl: string,
@@ -191,11 +153,7 @@ function safeUrl(raw: string, net: NetPolicy): string {
   }
 }
 
-/**
- * The authorization response (RFC 9207 §2.4), before sending the code to any token endpoint: with `iss`, it has
- * to be identical to the issuer recorded at the start; without `iss`, it only passes if the server didn't
- * promise to send it. Exact comparison, without normalizing.
- */
+/** Verifies RFC 9207 §2.4 `iss` with exact comparison before exchanging the authorization code. */
 export function checkIssuer(input: { iss: string | undefined; expected: string; supported: boolean }): void {
   if (input.iss === undefined) {
     if (input.supported) throw new OAuthError("The authorization response has no issuer");
@@ -205,7 +163,6 @@ export function checkIssuer(input: { iss: string | undefined; expected: string; 
     throw new OAuthError("The authorization response came from another issuer");
 }
 
-/** Union of scopes (RFC 6749 §3.3): each one once, in the order it appeared. */
 export function scopeUnion(...scopes: ReadonlyArray<string | null | undefined>): string | null {
   const seen: string[] = [];
   for (const s of scopes)
@@ -213,17 +170,12 @@ export function scopeUnion(...scopes: ReadonlyArray<string | null | undefined>):
   return seen.length ? seen.join(" ") : null;
 }
 
-/** `union` asks for some scope that `current` doesn't have. */
 export function widens(union: string | null, current: string | null): boolean {
   const have = new Set((current ?? "").split(/\s+/).filter(Boolean));
   return (union ?? "").split(/\s+/).some((t) => t && !have.has(t));
 }
 
-/**
- * Addresses the remote server publishes: the authorization one goes to the person's browser and the others are
- * called by our server. A scheme that isn't http(s) (`javascript:`, `file:`), http outside the allowed local
- * network or a user and password in the URL bring the whole discovery down.
- */
+/** Rejects non-http(s), disallowed plaintext, or userinfo in published endpoints. */
 function safeEndpoints(meta: AuthServerMetadata, net: NetPolicy): AuthServerMetadata {
   const urls = [meta.authorization_endpoint, meta.token_endpoint, meta.registration_endpoint];
   try {
@@ -234,11 +186,6 @@ function safeEndpoints(meta: AuthServerMetadata, net: NetPolicy): AuthServerMeta
   return meta;
 }
 
-/**
- * The client metadata document (CIMD, MCP spec 2025-11-25 onwards): the `client_id` is this document's https URL,
- * and the authorization server fetches it to learn the name and the redirect addresses. Nothing here is secret; the
- * redirect only goes to our callback.
- */
 export function clientMetadataDocument(input: {
   clientId: string;
   redirectUri: string;
@@ -257,7 +204,6 @@ export function clientMetadataDocument(input: {
   };
 }
 
-/** Dynamic registration: the server returns a client_id that is ours alone. */
 export async function registerClient(
   fetchFn: typeof fetch,
   registrationEndpoint: string,
@@ -327,8 +273,7 @@ async function tokenRequest(
     resource: string | null;
   },
 ): Promise<OAuthTokens> {
-  // The form holds the code, the verifier and the secrets: a redirect would carry it elsewhere (a 307 or 308
-  // resends the body), so a redirect is a failed exchange.
+  // Prevent resending code, verifier, or secret on 307/308 redirects.
   const res = await genericTokenEndpointRequest(
     { issuer: previous.issuer ?? endpoint, token_endpoint: endpoint },
     { client_id: client.clientId },
@@ -393,10 +338,8 @@ export function exchangeCode(
   );
 }
 
-/** How long before the expiry a token is refreshed. */
 export const REFRESH_MARGIN_MS = 60_000;
 
-/** The token expires within the margin and there is a refresh token to renew it with. */
 export function needsRefresh(tokens: OAuthTokens, now: Date): boolean {
   if (!tokens.expiresAt || !tokens.refreshToken) return false;
   const at = Date.parse(tokens.expiresAt);
@@ -404,7 +347,6 @@ export function needsRefresh(tokens: OAuthTokens, now: Date): boolean {
   return !Number.isFinite(at) || at - now.getTime() <= REFRESH_MARGIN_MS;
 }
 
-/** Refreshes when less than a minute is left; without a refresh token, returns what it has. */
 export async function freshTokens(
   fetchFn: typeof fetch,
   tokens: OAuthTokens,

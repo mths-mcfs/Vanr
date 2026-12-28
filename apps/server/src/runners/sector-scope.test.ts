@@ -1,5 +1,3 @@
-// The sector scope a runner request carries is made only here, from the database: a sector of another workspace,
-// archived, paused or without a live grant for the runner gets none, and the allowlist is none when missing.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { MAX_SECTOR_FOLDERS, MAX_SECTOR_SECRETS } from "@vanr/engine/runner-protocol";
@@ -45,7 +43,6 @@ async function grant(
     .values({ id, workspaceId, sectorId, resourceKind, resourceId, mode });
   return id;
 }
-/** A sector granted runner `rnr_1`. */
 async function granted(policy: { secretAllowlist?: string[] } = {}, more: Record<string, unknown> = {}) {
   const id = await sector(policy, more);
   await grant(id, "runner", "rnr_1");
@@ -103,7 +100,6 @@ test("no agent grant is read: the runner's grant decides, and the scope is bound
   const id = await granted();
   const other = await check(id, { agentId: "agt_2" });
   expect(other.ok && other.scope.agentId).toBe("agt_2");
-  // Without the runner's grant, no agent gets a scope.
   expect(await check(await sector(), { agentId: "agt_1" })).toEqual({ ok: false, reason: "no_runner_grant" });
 });
 
@@ -128,8 +124,6 @@ test("a sector past the wire's caps gets no scope instead of a frame the runner 
     await grant(wide, "runner_folder", runnerFolderResource("rnr_1", `/srv/f${i}`));
   expect(await check(wide)).toEqual({ ok: false, reason: "too_many_grants" });
 });
-
-// ---- the sector itself, with no agent (G11) ----
 
 async function runnerRow(id: string, more: Record<string, unknown> = {}) {
   await opened.db.insert(schema.runners).values({
@@ -163,7 +157,6 @@ test("the sector itself needs no agent grant: its runner and folder grants make 
       runnerId: "rnr_self",
     } as never,
   });
-  // A folder it holds no live grant of is refused, and so is a read grant of one.
   await grant(id, "runner_folder", runnerFolderResource("rnr_self", "/srv/ro"), "read");
   for (const folder of ["/srv/other", "/srv/ro", "/srv/app/sub"])
     expect(await self(id, { folder })).toEqual({ ok: false, reason: "no_folder_grant" });

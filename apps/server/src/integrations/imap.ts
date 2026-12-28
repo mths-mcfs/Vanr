@@ -1,6 +1,4 @@
-// IMAP over ImapFlow: only what an agent's mailbox uses (list folders, search, read, flag and move). Direct TLS
-// (993) or plain text in the tests. ImapFlow speaks the protocol; what it doesn't bound is kept here: where the
-// connection goes, and how many bytes and how long one call may take.
+// Bounded ImapFlow wrapper: enforces NetPolicy IP pinning, total reply byte caps, and per-call deadlines.
 import { connect as netConnect } from "node:net";
 import { connect as tlsConnect } from "node:tls";
 import { PRODUCT } from "@vanr/product";
@@ -12,7 +10,6 @@ import { normalizeMailHost, tlsServerName } from "./smtp";
 export class ImapError extends Error {
   constructor(
     message: string,
-    /** `auth` when the server rejected the login; `unreachable` when it did not even connect. */
     readonly kind: "auth" | "unreachable" | "protocol" = "protocol",
   ) {
     super(message);
@@ -22,45 +19,32 @@ export class ImapError extends Error {
 export interface ImapOptions {
   host: string;
   port: number;
-  /** Direct TLS; `false` (plain text) only when the installation allows it (`policy.allowPlaintext`). */
   secure: boolean;
-  /** Where the connection may go: checked by `socketAddress` before connecting, to the IP it checked. */
   policy: NetPolicy;
   user: string;
   password: string;
-  /** Silence the server may keep while a reply is due. */
   timeoutMs?: number;
-  /** Time a whole call's replies may take, however the server trickles them (default 120 s). */
   commandMs?: number;
-  /** Bytes a call's replies may hold together, literals included (default `IMAP_MAX_REPLY_BYTES`). */
   maxReplyBytes?: number;
 }
 
-/** A call answered with more than 32 MiB is a server misbehaving: the client stops reading and closes. */
 export const IMAP_MAX_REPLY_BYTES = 32 * 1024 * 1024;
 
 export interface ImapFolder {
-  /** The name as the server writes it (modified UTF-7), which is what mailbox policies and cursors keep. */
   name: string;
-  /** Special use announced by the server (RFC 6154): the folder's one role for the screen, in a fixed order. */
   special: FolderRole | null;
-  /**
-   * Every special use the server announced. A folder may have several (`\Sent \Trash`), and a check that cares
-   * about one role (is this a trash?) reads it here, not in `special`.
-   */
+  /** All RFC 6154 special-use roles; folders may carry several (e.g. `\Sent \Trash`). */
   roles: FolderRole[];
 }
 
 export interface FetchedMessage {
   uid: number;
   flags: string[];
-  /** Raw message (up to the requested limit), as bytes: each part has its own charset. */
   raw: Buffer;
 }
 
 type FolderRole = "inbox" | "sent" | "drafts" | "trash" | "archive" | "junk";
 
-/** The special-use attributes (RFC 6154) and the role each one announces. */
 const ROLE_FLAGS: readonly [string, FolderRole][] = [
   ["\\sent", "sent"],
   ["\\drafts", "drafts"],
@@ -70,16 +54,13 @@ const ROLE_FLAGS: readonly [string, FolderRole][] = [
   ["\\junk", "junk"],
 ];
 
-/** The codes ImapFlow fails with when one reply alone passes a limit. */
 const TOO_LARGE = new Set(["LineTooLarge", "LiteralTooLarge", "ResponseTooLarge", "TooManyTokens"]);
 const tooLarge = () => new ImapError("The mail server sent a reply that is too large", "protocol");
 const tooSlow = () => new ImapError("Mail server did not answer in time", "unreachable");
 
 export class ImapClient {
   private readonly flow: ImapFlow;
-  /** Why the connection ended, when the client ended it or the server broke the protocol. */
   private stopped: ImapError | null = null;
-  /** Bytes received since the current call started. */
   private received = 0;
   private silence: ReturnType<typeof setTimeout> | undefined;
   /** The last tagged reply (`NO TRYCREATE`): ImapFlow returns `false` for some refusals, without the reason. */
@@ -135,7 +116,6 @@ export class ImapClient {
     });
   }
 
-  /** Connects and logs in. */
   static async open(opts: ImapOptions): Promise<ImapClient> {
     const address = await socketAddress(normalizeMailHost(opts.host), opts.secure, opts.policy);
     const client = new ImapClient(opts, address);
@@ -151,13 +131,11 @@ export class ImapClient {
     return client;
   }
 
-  /** Closes the connection on the client's side; whoever waits for a reply gets `reason`. */
   private stop(reason: ImapError) {
     this.stopped ??= reason;
     this.flow.close();
   }
 
-  /** Runs one call with the whole byte budget and a deadline of its own. */
   private async run<T>(what: string, call: () => Promise<T>): Promise<T> {
     this.received = 0;
     this.silence = setTimeout(() => this.stop(tooSlow()), this.opts.timeoutMs ?? 15_000);
@@ -186,7 +164,6 @@ export class ImapClient {
     return new ImapError(`${what} failed: ${e.message}`);
   }
 
-  /** The value of a call ImapFlow answers with `false` when the server refuses it. */
   private accepted<T>(value: T | false | undefined, what: string): T {
     if (value === false || value === undefined) throw new ImapError(`${what} failed: ${this.answer}`);
     return value;
@@ -219,7 +196,6 @@ export class ImapClient {
     });
   }
 
-  /** Opens the folder; `readOnly` uses EXAMINE and does not change flags. */
   async open(folder: string, readOnly = true): Promise<{ exists: number; uidValidity: number | null }> {
     const path = this.path(folder);
     const box = await this.run("SELECT", () => this.flow.mailboxOpen(path, { readOnly }));
@@ -230,7 +206,6 @@ export class ImapClient {
     return this.accepted(await this.run("SEARCH", () => this.flow.search(query, { uid: true })), "SEARCH");
   }
 
-  /** Fetches the raw messages (up to `maxBytes` each) without marking them as read. */
   async fetch(uids: readonly number[], maxBytes = 65_536): Promise<FetchedMessage[]> {
     if (uids.length === 0) return [];
     const rows = await this.run("FETCH", () =>

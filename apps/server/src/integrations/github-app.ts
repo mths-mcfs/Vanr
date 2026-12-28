@@ -1,6 +1,3 @@
-// The installation's GitHub App: the workspace installs the app on a GitHub account and the agents work in the
-// repositories the app sees (the runners' git proxy uses the installation token).
-// Without GITHUB_APP_* in the config, `installable` is false and nothing here runs.
 import { createSign } from "node:crypto";
 import type { GitHubAppInstallation, GitHubAppRemoval, GitHubRepositories } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -17,7 +14,6 @@ const { githubInstallations } = schema;
 type InstallationRow = typeof githubInstallations.$inferSelect;
 type AppConfig = NonNullable<AppDeps["config"]["integrations"]["githubApp"]>;
 
-/** Tools of the GitHub connector that touch no repository (they pass even with a restriction). */
 const REPO_FREE_TOOLS = new Set(["get_me"]);
 
 // These tools consume owner/repo directly. Unknown tools and implicit destinations are refused.
@@ -73,12 +69,7 @@ function repoTargets(tool: string, args: Record<string, unknown>): string[] {
   return [...out];
 }
 
-/**
- * The agent's repository restriction applied to a call of the GitHub connector. `null`/`undefined` means no
- * restriction; an explicit empty list `[]` fails closed and allows no repositories. With a non-empty list, the
- * call has to name only allowed repositories; a call that names none (a loose search, listing the owner's) is
- * rejected, because it would reach the others. Returns the reason for the rejection or null.
- */
+/** Enforces agent repo restrictions: null/undefined = unrestricted, `[]` = fail-closed none, non-empty = explicit repos only. */
 export function repoRefusal(
   patterns: readonly string[] | null | undefined,
   tool: string,
@@ -164,7 +155,6 @@ const installationInfo = z.object({
   suspended_at: z.string().nullable().optional(),
 });
 
-/** Installation token (1 hour). */
 async function installationToken(deps: AppDeps, installationId: string): Promise<string> {
   const cfg = appConfig(deps);
   const out = await githubJson(
@@ -201,7 +191,6 @@ export async function installations(deps: AppDeps, workspaceId: string): Promise
     .orderBy(githubInstallations.createdAt);
 }
 
-/** The App's OAuth client, without which an installation can't be verified (and so not started). */
 function oauthClientOf(cfg: AppConfig) {
   if (!cfg.oauthClient)
     throw new HttpError(400, "github_app.not_configured", "The GitHub App is not set up on this server");
@@ -292,12 +281,7 @@ export async function installUrl(deps: AppDeps, me: Starter, nextPath: string): 
   return `${cfg.webUrl}/apps/${encodeURIComponent(cfg.slug)}/installations/new?state=${state}`;
 }
 
-/**
- * The return from the installation (the app's Setup URL). The state binds it to the workspace, to whoever
- * started and to that session. Ownership of the account or organization is checked before reading with the
- * app's JWT. Without that proof nothing is kept (`github_app=unverified`). An installation belongs to a single workspace: the upsert only updates the
- * row of the same workspace, in one statement.
- */
+/** Setup URL callback: verifies ownership before reading with the app JWT and upserts to a single workspace. */
 export async function finishInstall(
   deps: AppDeps,
   viewer: Viewer,
@@ -343,11 +327,7 @@ export async function finishInstall(
   return back("github_app=installed");
 }
 
-/**
- * Takes the install out of the workspace and asks GitHub to uninstall the app. GitHub may refuse or not answer: the
- * install still leaves the workspace, and the answer says the app may still be installed there. One GitHub no longer
- * knows counts as uninstalled.
- */
+/** Removes the installation locally even if GitHub rejects or times out on uninstall. */
 export async function removeInstallation(
   deps: AppDeps,
   workspaceId: string,
@@ -387,7 +367,6 @@ const repoPage = z.object({
   repositories: z.array(z.object({ full_name: z.string(), private: z.boolean() })),
 });
 
-/** Repositories of each installation (up to 500 per account). */
 export async function repositoriesOf(deps: AppDeps, workspaceId: string): Promise<GitHubRepositories> {
   const rows = await installations(deps, workspaceId);
   const cfg = deps.config.integrations.githubApp;
@@ -416,7 +395,6 @@ export async function repositoriesOf(deps: AppDeps, workspaceId: string): Promis
   return { connected: true, accounts };
 }
 
-/** Is the repository `owner/repo` allowed for the agent? An empty list allows none (fail-closed). */
 function repoAllowed(patterns: readonly string[], fullName: string): boolean {
   const [owner] = fullName.toLowerCase().split("/");
   return patterns.some((p) => {

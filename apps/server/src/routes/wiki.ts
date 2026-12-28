@@ -1,8 +1,3 @@
-// Wiki: tree, page, search, create, edit with a version, rename (rewriting the [[links]]), move, lock, pin,
-// trash, history with diff and restore, properties, links panel, live draft, graph, the pages agents read
-// most and the Obsidian vault (zip). Saving a quote from a message, debate or assignment (`append`) comes
-// with the slice of the chat, debates and assignments routes. The official wiki: a page's document fields,
-// the promotion to official with its check, the knowledge watchers over Bases and the compiled external FAQ.
 import type {
   ActorRef,
   WikiDecision,
@@ -155,16 +150,12 @@ const coverInput = z
   .nullable();
 const watcherName = z.string().trim().min(1).max(200);
 const isAdmin = (me: WorkspaceMember) => can(me.role, "configure");
-/** Versions and other numbers of the routes are Postgres integers: past 32 bits they are rejected here. */
 const INT32_MAX = 2_147_483_647;
 const version = z.number().int().min(1).max(INT32_MAX);
-/** The largest JSON body a wiki route reads: room for an import of many notes at the page's cap. */
 export const WIKI_JSON_BYTES = 32 * 1024 * 1024;
-/** A wiki route's JSON body, within the wiki's own cap (a page's body passes the default 1 MB). */
 const readWikiJson = <S extends ZodType>(c: Context, schema: S): Promise<z.infer<S>> =>
   readJson(c, schema, WIKI_JSON_BYTES);
 
-/** The request's body, read up to `max` bytes (413 past it, also when it comes without a length). */
 async function cappedText(req: Request, max: number): Promise<string> {
   const tooLarge = () =>
     new HttpError(413, "payload_too_large", "The request is too large", { maxBytes: max });
@@ -214,10 +205,6 @@ const propDef = z
   })
   .strict();
 
-/**
- * The page of the path (`:pageId` is the page's slug, which stays across renames), among the pages the
- * person reads: a restricted page they don't read is 404, like one that doesn't exist.
- */
 async function page(c: Ctx, me: WorkspaceMember) {
   return pageBySlug(c.get("deps").db, viewerOf(me), param(c, "pageId"));
 }
@@ -275,8 +262,7 @@ async function versionRow(db: Db, row: WikiRow, version: number) {
 }
 
 export function registerWiki(app: Hono<AppEnv>) {
-  // At the border of every wiki route: no NUL in the path, the query or the JSON body (Postgres text can't
-  // hold it), and no JSON body past WIKI_JSON_BYTES. The body read here is the one the route reads after.
+  // Reject NUL bytes and enforce WIKI_JSON_BYTES before route parsing.
   app.use(`${WORKSPACE}/wiki/*`, async (c, next) => {
     const url = new URL(c.req.url);
     rejectNul([decoded(url.pathname), [...url.searchParams].flat()]);
@@ -287,9 +273,7 @@ export function registerWiki(app: Hono<AppEnv>) {
       let body: unknown = null;
       try {
         body = JSON.parse(text);
-      } catch {
-        // Not JSON: the route's own reading says so.
-      }
+      } catch {}
       rejectNul(body);
     }
     await next();
@@ -325,7 +309,6 @@ export function registerWiki(app: Hono<AppEnv>) {
             ),
           ),
         )
-        // A title (or alternate title) that matches comes before the body.
         .orderBy(
           sql`case when ${knowledgePages.title} ilike ${like} or ${knowledgePages.aliases}::text ilike ${like} then 0 else 1 end`,
           desc(knowledgePages.updatedAt),
@@ -414,7 +397,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     const props = input.props
       ? writeProps((await propSchemaOf(deps.db, me.workspaceId)).defs, {}, input.props)
       : undefined;
-    // A new page is a draft: making it official is the promotion's.
     const doc = { docKind: input.docKind, sectorId: input.sectorId, policySpec: input.policySpec };
     const row = await createPageFromRoute(
       deps,
@@ -471,7 +453,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json(await pageView(c, me, saved.slug));
   });
 
-  // Properties, alternate titles and tags: a partial write, with a new version and 409 on a stale parent.
   app.patch(`${WORKSPACE}/wiki/pages/:pageId/meta`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -498,8 +479,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     const props = input.props
       ? writeProps((await propSchemaOf(deps.db, me.workspaceId)).defs, row.props, input.props)
       : undefined;
-    // One transaction over the version the person read: a refused part (a stale version, a sector) writes
-    // nothing. The agents' edit mode is not a version; the document fields are (official only by promotion).
     const current = await patchMeta(deps, row, me, {
       parentVersion: input.parentVersion,
       props,
@@ -519,7 +498,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json(await pageView(c, me, current.slug));
   });
 
-  // The promotion's check alone, for the owner to read before promoting (it asks the model: the governor's).
   app.post(`${WORKSPACE}/wiki/pages/:pageId/promotion/check`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -532,8 +510,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     );
   });
 
-  // Draft (or archived) to official: the check runs on `parentVersion`. Its findings block the promotion until
-  // the owner cancels, overrides with a reason, or opens proposals on the pages in conflict.
   app.post(`${WORKSPACE}/wiki/pages/:pageId/promote`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -585,9 +561,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json(out);
   });
 
-  // The slug stays: addresses keep working. The [[links]] by the old title are rewritten in the pages that
-  // point to this one; the ones that can't be rewritten (locked page) keep working because the old title
-  // becomes an alternate title.
   app.post(`${WORKSPACE}/wiki/pages/:pageId/rename`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -596,7 +569,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     if (input.title === row.title) return c.json(await pageView(c, me, row.slug));
     if (row.locked && !isAdmin(me)) throw new HttpError(403, "wiki.page_locked", "This page is locked");
     const linkers = (await linkingPages(deps.db, row.id)).filter((p) => p.id !== row.id);
-    // By id: a linking page's slug can change before the answer is built.
     const rewritten: string[] = [];
     const skipped: string[] = [];
     const [self, ...planned] = await planRenames(deps.db, row, input.title, [
@@ -604,10 +576,7 @@ export function registerWiki(app: Hono<AppEnv>) {
       ...linkers.map((p) => p.body),
     ]);
     const plans = linkers.map((p, i) => ({ p, plan: planned[i] ?? { md: p.body, count: 0 } }));
-    // A linking page is left as it is when it's locked, or when someone who doesn't read this page could
-    // read it: a restricted page's new title is never written where whoever can't read the page would see
-    // it. The old title becomes an alternate title, so those links keep leading here for whoever reads it
-    // (and stay "missing" for whoever doesn't).
+    // Skip rewriting linkers that are locked or visible to users who cannot read the renamed page.
     const blocked = plans.filter(
       ({ p, plan }) =>
         plan.count > 0 && ((p.locked && !isAdmin(me)) || !audienceWithin(p.access, row.access)),
@@ -635,11 +604,9 @@ export function registerWiki(app: Hono<AppEnv>) {
           parentVersion: p.version,
           body: plan.md,
           note: `link: "${row.title}" → "${input.title}"`,
-          // The audience is checked again on the locked linker against this page's access now: either may
-          // have changed since the plan, and a change of access is not a version.
+          // Recheck audience on the locked linker against current page access.
           inTx: async (tx, linker) => {
-            // Shared, so a restriction of this page waits for the commit; one already holding it skips this
-            // linker (no wait, no deadlock), which keeps the old title as an alias.
+            // `FOR SHARE` skips concurrently restricted linkers to avoid deadlock (keeps old title as alias).
             const [now] = await tx
               .select({ access: knowledgePages.access })
               .from(knowledgePages)
@@ -655,14 +622,11 @@ export function registerWiki(app: Hono<AppEnv>) {
         skipped.push(p.id);
       }
     }
-    // A page that couldn't be rewritten (a newer version in between) keeps pointing to the old title: it
-    // becomes an alternate title, as on the locked ones, so the link doesn't break.
+    // Pages not rewritten keep the old title as an alternate title.
     let final = saved;
     const oldName = row.title.toLowerCase();
     if (skipped.length && !final.aliases.some((a) => a.toLowerCase() === oldName)) {
-      // The rename already committed: if this save is refused (a newer version, a lock, the trash or a
-      // restriction in between), the answer still describes the rename, and `skipped` names the pages
-      // that kept the old title.
+      // Rename already committed; if saving aliases fails, still report the rename and skipped pages.
       final = await savePage(deps, {
         row: final,
         author: me$(me),
@@ -674,8 +638,7 @@ export function registerWiki(app: Hono<AppEnv>) {
         throw err;
       });
     }
-    // The relinking holds in every page that links here; the answer names only the ones the person reads
-    // now (read again: one may have been restricted since `linkingPages`).
+    // Answer lists only linkers readable right now.
     const readable = new Map(
       linkers.length
         ? (
@@ -771,7 +734,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json(await pageView(c, me, updated.slug));
   });
 
-  // Deleting sends it to the trash (30 days). Deleting for good is in the trash.
   app.delete(`${WORKSPACE}/wiki/pages/:pageId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -937,8 +899,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json({ version: v.version, body: v.body });
   });
 
-  // The difference between two versions (by default: the previous and the current), with the properties
-  // that changed.
   app.get(`${WORKSPACE}/wiki/pages/:pageId/diff`, async (c) => {
     const me = requireMember(c);
     const q = readQuery(
@@ -981,7 +941,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json(out);
   });
 
-  // Restoring creates a new version with the old one's body and properties (nothing is lost).
   app.post(`${WORKSPACE}/wiki/pages/:pageId/versions/:versionId/restore`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -1005,7 +964,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json(await readPage(c, me, (db, row) => panelOf(db, row, viewerOf(me))));
   });
 
-  // Live draft: publish now (the button) or throw it away.
   app.post(`${WORKSPACE}/wiki/pages/:pageId/draft/publish`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -1027,7 +985,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json(await pageView(c, me, row.slug));
   });
 
-  // The pages' properties (seam 4): the definitions belong to the workspace.
   app.get(`${WORKSPACE}/wiki/props`, async (c) => {
     const me = requireMember(c);
     return c.json(await propSchemaOf(c.get("deps").db, me.workspaceId));
@@ -1052,8 +1009,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json(await savePropSchema(deps, me.workspaceId, input.defs, input.parentVersion, me$(me)));
   });
 
-  // The graph: the whole wiki, or the local one around a page (`pageId`) up to `depth` steps. Only pages
-  // the person reads and the links between them.
   app.get(`${WORKSPACE}/wiki/graph`, async (c) => {
     const me = requireMember(c);
     const { db } = c.get("deps");
@@ -1064,7 +1019,6 @@ export function registerWiki(app: Hono<AppEnv>) {
         depth: z.coerce.number().int().min(1).max(3).default(1),
       }),
     );
-    // The pages and the links between them in one snapshot, each link where it leads for the person.
     const { pages, all } = await snapshot(db, async (tx) => ({
       pages: await listPageNodes(tx, viewerOf(me)),
       all: await viewerEdges(tx, viewerOf(me)),
@@ -1101,7 +1055,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json(out);
   });
 
-  // The pages agents read most in the last 7 days.
   app.get(`${WORKSPACE}/wiki/reads`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -1134,7 +1087,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json([...bySlug.values()].sort((a, b) => b.total - a.total).slice(0, 10));
   });
 
-  // Loose notes (.md files read in the browser); the whole vault goes through the zip.
   app.post(`${WORKSPACE}/wiki/import`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -1174,7 +1126,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     }
     const file = await readFormFile(form);
     const target = form.get("folder");
-    // The zip is read whole, within the upload limit (readFormFile).
     const bytes = "bytes" in file ? file.bytes : new Uint8Array(await file.blob.arrayBuffer());
     const { entries, failed } = unzipVault(bytes);
     const result = await importVault(deps, {
@@ -1204,16 +1155,13 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json({ attachments: await attachmentsOf(c.get("deps"), viewerOf(me)) });
   });
 
-  // Who reads the page: the workspace, whoever reads a channel, or a list of people and agents. Only who
-  // created the page or an admin changes it (checked with the role read in the write's transaction).
   app.put(`${WORKSPACE}/wiki/pages/:pageId/access`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await page(c, me);
     const { access } = await readWikiJson(c, z.object({ access: accessInput }).strict());
     const next = await parseAccess(deps.db, me, access);
-    // Restricting draws a new end for the slug: with the title's slug, someone else's new page with the same
-    // title would become `-2` and confirm the restricted one exists.
+    // Randomize slug suffix on restriction so duplicate-title `-2` slugs do not leak existence.
     const slug = !row.access && next ? restrictedSlug(row.title) : undefined;
     const updated = await patchPage(
       deps,
@@ -1221,18 +1169,15 @@ export function registerWiki(app: Hono<AppEnv>) {
       slug ? { access: next, slug } : { access: next },
       async (tx, p) => {
         await accessManagerOnly(me.userId)(tx, p);
-        // The page leaves the search in the same commit; the reindex after it brings it back with the new
-        // audience. If that reindex fails, the page is missing from the search, never shown to the old one.
+        // Unindex in the same commit so a failed reindex omits the page rather than leaking the old audience.
         await unindex(tx, deps, { kind: "wiki", id: p.id });
       },
     );
-    // Whoever is editing live and lost the read is closed now: patchPage checks the page's connections,
-    // and a new slug leaves the ones at the old address to check here.
+    // Recheck live connections still attached to the previous slug.
     if (updated.slug !== row.slug) await deps.wikiLive.recheckPage(row);
     return c.json(await pageView(c, me, updated.slug));
   });
 
-  // The page's comments and proposals.
   app.get(`${WORKSPACE}/wiki/pages/:pageId/annotations`, async (c) => {
     const me = requireMember(c);
     return c.json(await readPage(c, me, (db, row) => annotationsOf(db, row)));
@@ -1256,7 +1201,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json(await createComment(deps, me, row, input), 201);
   });
 
-  // Resolving a thread is a state of it: PUT resolves, DELETE opens it again.
   app.put(`${WORKSPACE}/wiki/annotations/:annotationId/resolution`, async (c) => {
     const me = requireMember(c);
     return c.json(await resolveComment(c.get("deps"), me, param(c, "annotationId"), true));
@@ -1297,7 +1241,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json(out);
   });
 
-  // index.md and log.md, built for whoever reads.
   app.get(`${WORKSPACE}/wiki/index`, async (c) => {
     const me = requireMember(c);
     return c.json(await readIndex(c.get("deps").db, viewerOf(me)));
@@ -1319,7 +1262,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json({ changes });
   });
 
-  // The wiki check: the last result, and "run now" (once a minute per workspace).
   app.get(`${WORKSPACE}/wiki/checks`, async (c) => {
     const me = requireMember(c);
     return c.json(await snapshot(c.get("deps").db, (tx) => readChecks(tx, viewerOf(me))));
@@ -1328,19 +1270,16 @@ export function registerWiki(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/wiki/checks`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    // The model is looked up before the claim.
     const ran = await checkWorkspace(deps, me.workspaceId, {
       gapMs: CHECK_NOW_GAP_MS,
       model: () => deps.runtime.providerForWorkspace(me.workspaceId),
     });
     if (ran === "busy")
       throw new HttpError(429, "wiki.checks.too_soon", "The wiki was checked less than a minute ago");
-    // What it could check is stored; the pairs left wait for a check with budget.
     if (ran === "out_of_budget") throw workspaceOutOfBudget();
     return c.json(await snapshot(deps.db, (tx) => readChecks(tx, viewerOf(me))));
   });
 
-  // Knowledge watchers: a premise of a page checked against a Base's rows.
   app.get(`${WORKSPACE}/wiki/watchers`, async (c) => {
     const me = requireMember(c);
     const q = readQuery(
@@ -1407,7 +1346,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     });
   });
 
-  // The external FAQ as a customer channel gets it: the official `faq_external` pages, compiled.
   app.get(`${WORKSPACE}/wiki/faq`, async (c) => {
     const me = requireMember(c);
     const q = readQuery(c, z.object({ sectorId: z.string().min(1).max(64).optional() }));
@@ -1418,7 +1356,6 @@ export function registerWiki(app: Hono<AppEnv>) {
     return c.json({ ...pkg, compiledAt: pkg.compiledAt.toISOString() });
   });
 
-  // Manual, ACL-bound, SSRF-guarded Wiki Git sync (workspace admins only; zero auto-sync).
   app.get(`${WORKSPACE}/wiki/git`, async (c) => {
     const me = requirePermission(c, "configure");
     return c.json(await getWikiGitConfig(c.get("deps"), me.workspaceId, viewerOf(me)));

@@ -1,4 +1,3 @@
-// ACL-safe task links (Wiki pages, Bases, Base rows, http/https URLs) over HTTP.
 import type { IssueLinkInput, IssueLinkKind } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";

@@ -1,4 +1,3 @@
-// Shared Composio polling continuation planner consumed by both routine email triggers and Desk email bridges.
 import type { ComposioCursor, ComposioCursorMeta, ComposioPollBatch } from "./mail-composio-wire";
 
 export const EMPTY_BATCH_FIELDS = {

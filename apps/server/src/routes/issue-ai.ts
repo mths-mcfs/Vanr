@@ -1,6 +1,3 @@
-// AI on issues: a spec from a conversation (it only answers the draft; the person creates through the usual
-// routes), the evidence and the check of the criteria, and the triage's suggestion (accepting or dismissing it
-// goes through the issue's PATCH, with the same checks as an edit).
 import type {
   ActorRef,
   CriterionEvidence,
@@ -59,7 +56,6 @@ const evidenceBody = z
 
 const agentBody = z.object({ agentId: id64 }).strict() satisfies z.ZodType<IssueAgentInput>;
 
-/** The issue in the path, checked for visibility (404) and edit permission (403). */
 const issueAccessOf = (c: Ctx, me: WorkspaceMember) =>
   requireTaskAccess(c.get("deps").db, me, param(c, "issueId"), "edit");
 const issueOf = async (c: Ctx, me: WorkspaceMember) => (await issueAccessOf(c, me)).issue;
@@ -98,12 +94,7 @@ class AiProjectLockRetryError extends Error {
   }
 }
 
-/**
- * Locks the task's project (`FOR SHARE`, when set) before the task row (`FOR UPDATE`), preserving the
- * canonical `projects -> issues` lock order, revalidates person edit access and D4 executor access, and
- * verifies the live audience scope still matches `expectedScope` before writing any AI result or event
- * (S15, S24, S25).
- */
+/** Locks project (`FOR SHARE`) before issue (`FOR UPDATE`) in canonical order, revalidates access and scope, then writes. */
 async function withLockedAiIssue<T>(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -172,7 +163,6 @@ export function registerIssueAi(app: Hono<AppEnv>) {
     return c.json({ spec: await draftSpec(c.get("deps"), me, input) });
   });
 
-  // A criterion's evidence: changing it drops the earlier check (it held for the other evidence).
   app.put(`${WORKSPACE}/issues/:issueId/criteria/:criterionId/evidence`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -181,7 +171,6 @@ export function registerIssueAi(app: Hono<AppEnv>) {
     const id = param(c, "criterionId");
     const crit = row.criteria.find((x) => x.id === id);
     if (!crit) throw notFound("Criterion not found");
-    // The screenshot has to be a file whoever attaches it sees.
     for (const e of evidence)
       if (e.kind === "image") await fileFor(deps.db, me.workspaceId, e.fileId, me$(me));
     const next: CriterionEvidence[] = evidence;
@@ -221,8 +210,6 @@ export function registerIssueAi(app: Hono<AppEnv>) {
     );
     const byId = new Map(checked.map((x) => [x.id, x]));
     const asAsked = new Map(row.criteria.map((x) => [x.id, JSON.stringify([x.text, x.evidence ?? []])]));
-    // Revalidate person, executor, and scope under canonical lock order (`projects FOR SHARE -> issues FOR UPDATE`)
-    // and write the criteria update + `criteria_checked` event atomically inside the same transaction (S15, S24).
     const saved = await withLockedAiIssue(deps, me, row, agentId, scope, async (txDb, current) => {
       let total = 0;
       let passed = 0;

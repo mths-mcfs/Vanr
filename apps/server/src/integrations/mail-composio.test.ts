@@ -621,7 +621,6 @@ describe("Composio proxy failures", () => {
     expect(batch.failedIds).toEqual(["p2_fail"]);
     expect(batch.items.some((m) => m.id === "old_msg")).toBe(false);
 
-    // Gmail historyId 404 falls back cleanly to temporal watermark query.
     const hHist = harness((call) => {
       const url = new URL(call.endpoint);
       if (url.pathname.endsWith("/profile"))
@@ -651,7 +650,6 @@ describe("Composio proxy failures", () => {
     });
     expect(fbBatch.items.map((m) => m.id)).toEqual(["fb1"]);
 
-    // Graph delta bootstrap, nextLink continuation, and 410 recovery.
     const seenEndpoints: string[] = [];
     const hDelta = harness((call) => {
       seenEndpoints.push(call.endpoint);

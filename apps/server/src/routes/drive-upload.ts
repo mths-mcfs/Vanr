@@ -1,8 +1,3 @@
-// The Drive's chunked upload (resumable): creates the session, sends the parts in order (each goes straight
-// to a work file on disk, without putting the file together in memory), asks for the offset after the
-// connection drops and completes. Completing writes the blob as a stream and creates the file (or the new
-// version); repeating "complete" returns the same result.
-
 import { mkdir, open, readdir, rm, statfs } from "node:fs/promises";
 import { join } from "node:path";
 import type { UploadSession } from "@vanr/contract";
@@ -32,15 +27,12 @@ import { me$, placement } from "./drive";
 const { uploadSessions } = schema;
 type SessionRow = typeof uploadSessions.$inferSelect;
 
-/** The largest file per chunked upload (the size column is int4). */
 export const MAX_RESUMABLE_BYTES = 1024 * 1024 * 1024;
 export const PART_SIZE = 8 * 1024 * 1024;
-/** A part larger than this is rejected (the browser may send the whole part at once). */
 const MAX_PART_BYTES = 16 * 1024 * 1024;
 const MAX_OPEN_PER_USER = 20;
 const SESSION_MS = 24 * 60 * 60_000;
 const STUCK_COMPLETE_MS = 10 * 60_000;
-/** Space left on the disk after reserving the file. */
 const DISK_MARGIN = 512 * 1024 * 1024;
 
 /**
@@ -64,7 +56,6 @@ function toSession(row: SessionRow): UploadSession {
   };
 }
 
-/** The asker's session (another person's, another workspace's or an expired one: 404, like one that doesn't exist). */
 async function sessionFor(deps: AppDeps, me: WorkspaceMember, id: string): Promise<SessionRow> {
   const [row] = await deps.db
     .select()
@@ -83,10 +74,8 @@ async function sessionFor(deps: AppDeps, me: WorkspaceMember, id: string): Promi
 const offsetMismatch = (row: SessionRow) =>
   new HttpError(409, "upload.offset_mismatch", "The server expects another offset", { offset: row.received });
 
-/** Where one part arrives before it is accepted (each request has a file of its own). */
 const partPath = (deps: AppDeps, id: string) => `${stagingPath(deps, id)}.part-${randomId(8)}`;
 
-/** Writes all of `bytes` at `position` of the file. */
 async function writeAt(path: string, bytes: Uint8Array, position: number): Promise<void> {
   const fh = await open(path, "r+");
   try {
@@ -108,7 +97,6 @@ async function dropSession(deps: AppDeps, id: string): Promise<void> {
   await deps.db.delete(uploadSessions).where(eq(uploadSessions.id, id));
 }
 
-/** Expired sessions: deletes the work file and the row (the runtime's tick). */
 export async function expireUploads(deps: AppDeps): Promise<number> {
   const due = await deps.db
     .select({ id: uploadSessions.id })
@@ -152,7 +140,6 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
     if (input.fileId && input.issueId) {
       throw new HttpError(400, "invalid_request", "issueId cannot be combined with fileId");
     }
-    // Where it will land is checked now (an error before sending 1 GB) and again when completing.
     let sessionProjectId: string | null = null;
     if (input.fileId) {
       const row = await fileFor(deps.db, me.workspaceId, input.fileId, me$(me));
@@ -247,10 +234,7 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
     return c.json(toSession(await sessionFor(c.get("deps"), me, param(c, "uploadId"))));
   });
 
-  // A part, from the offset the server expects. Its bytes are streamed to a file of the part's own; only
-  // the part that wins the offset goes into the work file, inside the transaction that locks the session and
-  // moves the offset. A part that loses (another one at the same offset finished first), drops in the middle
-  // or goes past the limit never touches the work file, so the file is always exactly the accepted parts.
+  // Stream each part to its own file and append only after winning the offset under the session lock.
   app.put(`${WORKSPACE}/files/uploads/:uploadId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -397,7 +381,6 @@ export function registerDriveUploads(app: Hono<AppEnv>) {
       await rm(stagingPath(deps, id), { force: true });
       return c.json(await fileDetailFor(deps.db, saved.row, saved.version, me));
     } catch (err) {
-      // Back to open: completing can be tried again (or cancelled).
       await deps.db
         .update(uploadSessions)
         .set({ status: "open", updatedAt: deps.now() })

@@ -1,4 +1,3 @@
-// Drive: list, open (any version), download, upload a file, create and edit a document, trash.
 import type { ActorRef, FileKind } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { isSafeInline, isTextual, SNIFF_BYTES, sniffType } from "@vanr/engine/file-type";
@@ -32,12 +31,7 @@ import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { files, fileVersions, threads } = schema;
 const KINDS = ["document", "table", "diff", "diagram", "html", "file"] as const satisfies readonly FileKind[];
-/**
- * The inactivity limit of the Drive's transfers (download of a file, its thumbnail or preview; a form upload
- * and a part of a chunked upload): a slow phone between two cells may go quiet for a while without the
- * transfer being dead. Bun's per-request limit is used (`server.timeout`); the server option caps at 255 s
- * (measured: `idleTimeout: 256` is rejected). 120 s keeps a dead client from holding its connection for long.
- */
+/** Per-request transfer idle limit (Bun caps `idleTimeout` at 255s). */
 export const TRANSFER_IDLE_SECONDS = 120;
 const TRANSFER_PATHS = [
   /\/files\/[^/]+\/blob$/,
@@ -51,7 +45,6 @@ export const isTransfer = (path: string) =>
 export const me$ = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 const versionQuery = z.object({ version: z.coerce.number().int().min(1).optional() });
 
-/** `Range: bytes=a-b` (a single range). null = no Range or a format we don't handle (send it all). */
 export function parseRange(
   header: string | undefined,
   size: number,
@@ -61,7 +54,6 @@ export function parseRange(
   let start: number;
   let end: number;
   if (!m[1]) {
-    // Suffix: the last N bytes.
     const n = Number(m[2]);
     if (n === 0) return "invalid";
     start = Math.max(0, size - n);
@@ -177,7 +169,6 @@ export function registerDrive(app: Hono<AppEnv>) {
       )
       .orderBy(desc(files.updatedAt))
       .limit(500);
-    // The current version's thumbnail (the grid shows the image instead of the icon).
     const uploaded = rows.filter((r) => r.kind === "file");
     const thumbs = uploaded.length
       ? await db
@@ -359,7 +350,6 @@ export function registerDrive(app: Hono<AppEnv>) {
     return c.json(await fileDetailFor(deps.db, saved.row, saved.version, me));
   });
 
-  // The link is good while the session is (the cookie authenticates the file route).
   app.get(`${WORKSPACE}/files/:fileId/download`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -371,8 +361,7 @@ export function registerDrive(app: Hono<AppEnv>) {
     return c.json({ url, expiresAt: new Date(deps.now().getTime() + 10 * 60_000).toISOString() });
   });
 
-  // The version's file as a stream, with Range (video, audio, a large PDF). Served with the type the bytes
-  // say, never the one the uploader declared: HTML named .png doesn't run on the app's origin.
+  // Serves the byte-sniffed MIME type instead of the uploader-declared type.
   app.get(`${WORKSPACE}/files/:fileId/blob`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");

@@ -1,8 +1,4 @@
-// Claude Code and Codex use the plan (Claude Pro/Max, ChatGPT) of whoever paired the runner. The login stays
-// in that runner's CLI; the server never sees a token. The subscription is personal (Anthropic's and
-// OpenAI's terms treat the plan that way), and this is a lock, not an option: the agent that thinks with the
-// plan only talks to whoever paired it (`planOwnerUserId` in the rule of `runtime/route.ts`), and only that
-// person's messages, routines and assignments run on the plan. Not even the API fallback serves another person.
+// Personal CLI subscriptions (Claude Code / Codex): strictly locked to the user who paired the runner, with no API fallback for others.
 import {
   type AgentHarness,
   type CredentialProvider,
@@ -128,7 +124,6 @@ export const EXECUTOR_NAME: Record<Executor, string> = Object.fromEntries(
   HARNESS_EXECUTORS.map((executor) => [executor, EXECUTOR_SPECS[executor].label]),
 ) as Record<Executor, string>;
 
-/** Models of each CLI (empty = the CLI's default, which follows the plan). */
 export const EXECUTOR_MODELS: Record<Executor, { value: string; label: string; recommended?: boolean }[]> =
   Object.fromEntries(
     HARNESS_EXECUTORS.map((executor) => [executor, EXECUTOR_SPECS[executor].models]),
@@ -138,7 +133,6 @@ export const executorModelOk = (executor: Executor, model: string) =>
   EXECUTOR_MODELS[executor].some((m) => m.value === model) ||
   (executor !== "claude_code" && HARNESS_MODEL_ID_RE.test(model));
 
-/** Why this runner doesn't do for the executor (null: it does, it only has to be online). */
 export function executorProblem(
   runner: RunnerRow | null,
   executor: Executor,
@@ -154,17 +148,11 @@ export function executorProblem(
   return null;
 }
 
-/** Using the plan of whoever paired it: only that person. */
 export const canUsePlan = (userId: string | null, runner: Pick<RunnerRow, "pairedByUserId">) =>
   userId !== null && runner.pairedByUserId === userId;
 
-/** The agent with whoever paired its runner, if it thinks with the plan (the rule of who talks to it). */
 export type Talker = AgentRow & { planOwnerUserId: string | null };
 
-/**
- * Loads who paired the runner of each agent that thinks with the plan. Without a runner (or with it
- * removed) the agent uses no plan at all, and its audience applies.
- */
 export async function withPlanOwners(db: Db, rows: AgentRow[]): Promise<Talker[]> {
   const ids = [
     ...new Set(rows.flatMap((r) => (r.harnessKind !== "model" && r.environmentId ? [r.environmentId] : []))),
@@ -194,13 +182,11 @@ export const PERSONAL_PLAN_TEXT =
 export const personalPlanError = () =>
   new HttpError(403, "agent.personal_plan", `This agent ${PERSONAL_PLAN_TEXT}`);
 
-/** A personal-plan agent only takes part in what was asked by whoever paired its runner (a debate's table). */
 export async function requirePlanOwners(db: Db, rows: AgentRow[], askedBy: string | null): Promise<void> {
   for (const a of await withPlanOwners(db, rows))
     if (a.planOwnerUserId !== null && a.planOwnerUserId !== askedBy) throw personalPlanError();
 }
 
-/** Blocks whoever doesn't talk to the agent: outside the audience, or another person on a personal-plan agent. */
 export async function requireCanTalk(db: Db, agent: AgentRow, userId: string): Promise<void> {
   const block = talkBlock(await withPlanOwner(db, agent), userId);
   if (block === "personal_plan") throw personalPlanError();
@@ -262,7 +248,6 @@ export async function executorOptionFor(
   return executorOption(executor, environment, viewerId, hasFeature);
 }
 
-/** The agent's harness as seen by whoever opens the screen (the options depend on who may use the plan). */
 export async function harnessView(deps: AppDeps, agent: AgentRow, viewerId: string): Promise<AgentHarness> {
   const environment = await liveRunner(deps.db, agent.environmentId);
   const mine = await deps.db
@@ -349,11 +334,6 @@ export type RunHarness =
   | { kind: "remote"; executor: Executor; runner: RunnerRow; model: string | null }
   | { kind: "unavailable"; executor: Executor; code: UnavailableCode; runner: RunnerRow | null };
 
-/**
- * Who thinks in this run. `userId` is the person who asked (their message or routine). A request from
- * another person gives `personal_plan`, which doesn't fall to the API fallback: the plan's agent serves
- * no one but whoever paired it.
- */
 export async function runHarnessFor(
   deps: AppDeps,
   agent: AgentRow,

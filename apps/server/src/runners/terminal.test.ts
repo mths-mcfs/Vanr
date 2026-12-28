@@ -1,4 +1,3 @@
-// Live HTTP + WebSocket + POSIX Bun.Terminal integration tests for interactive terminal keyboard takeover.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -240,7 +239,6 @@ async function setupFixture() {
     role: "member",
   });
 
-  // Private channel that outsider cannot read.
   const privateChannelId = newId("ch");
   await server.deps.db.insert(schema.channels).values({
     id: privateChannelId,
@@ -311,7 +309,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     if (!ptyAvailable()) return;
     const fx = await setupFixture();
     const runId = await fx.makeRun(fx.defaultChannelId);
-    // Initiator pairs their own runner so they satisfy both D5-1 initiator and runner-use checks.
     const paired = await pairRunner(fx.initiator, fx.workspaceId, "live-pty");
     const home = join(tmpDir, `runner-${++seq}`);
     writeConfig(home, {
@@ -363,14 +360,12 @@ describe("interactive live terminal HTTP endpoints", () => {
       },
     );
 
-    // Wait for runner to confirm live POSIX PTY ready.
     const deadline = Date.now() + 5000;
     while (!server.deps.runners.getTerminalStatus(fx.workspaceId, runId).interactive) {
       if (Date.now() > deadline) throw new Error("timed out waiting for interactive PTY ready");
       await Bun.sleep(15);
     }
 
-    // Channel viewer and cancel-only agent owner both receive 403 (D5-1).
     expect(
       mayStopRun(
         { userId: fx.agentOwner.user.id, role: "member" },
@@ -435,7 +430,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       return true;
     }) as typeof process.stderr.write;
     try {
-      // Initiator acquires keyboard takeover; admin cannot steal while initiator holds lease.
       const take = await api(fx.initiator, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
         action: "acquire",
         attemptId,
@@ -449,7 +443,6 @@ describe("interactive live terminal HTTP endpoints", () => {
         heldByMe: true,
         canTakeover: true,
       });
-      // Other users never see any leaseId field.
       const adminStatus = await api(fx.admin, "GET", `${fx.ws}/runs/${runId}/terminal`);
       expect("leaseId" in adminStatus.body).toBe(false);
       expect(adminStatus.body).toMatchObject({ heldByMe: false });
@@ -463,7 +456,6 @@ describe("interactive live terminal HTTP endpoints", () => {
         ).status,
       ).toBe(409);
 
-      // Resize PTY and send live keystroke while capturing stderr audit logs.
       const resizeRes = await api(fx.initiator, "POST", `${fx.ws}/runs/${runId}/terminal/resize`, {
         attemptId,
         leaseId,
@@ -484,7 +476,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       process.stderr.write = origWrite;
     }
 
-    // Audit log records takeover lifecycle only — zero per-keystroke/resize telemetry and zero raw keystrokes.
     const auditLog = capturedLogs.join("");
     expect(auditLog).toContain("runner.terminal_takeover");
     expect(auditLog).toContain(fx.initiator.user.id);
@@ -498,7 +489,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     expect(execResult.stdout).toContain("38 124");
     expect(execResult.stdout).toContain(`GOT:${typedInput}`);
 
-    // Once command exits, terminal endpoints return 409.
     expect(
       (
         await api(fx.initiator, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
@@ -525,7 +515,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     const paired = await pairRunner(fx.owner, fx.workspaceId, "lease-attempt-runner");
     const runner = await connectMockRunner(paired.credential, [INTERACTIVE_TERMINAL_FEATURE]);
 
-    // Attempt A becomes ready and Tab 1 acquires it.
     const attemptA = newId("ta");
     const callA = server.deps.runners.call(
       paired.runnerId,
@@ -567,8 +556,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     expect("leaseId" in acq1.body).toBe(false);
     expect(acq1.body).toMatchObject({ attemptId: attemptA, heldByMe: true });
 
-    // Major 2: GET /terminal NEVER discloses leaseId; Tab 2 of the SAME user (no header or different
-    // X-Terminal-Lease-Id) gets heldByMe: false, while Tab 1 sending its own X-Terminal-Lease-Id gets heldByMe: true.
     const tab2NoHeader = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`);
     expect(tab2NoHeader.status).toBe(200);
     expect("leaseId" in tab2NoHeader.body).toBe(false);
@@ -586,7 +573,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       controllerUserId: fx.owner.user.id,
       heldByMe: false,
     });
-    // Minor 5: query-string ?leaseId= fallback is NOT accepted on GET /terminal.
     const tab1QueryOnly = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal?leaseId=${tab1}`);
     expect(tab1QueryOnly.status).toBe(200);
     expect("leaseId" in tab1QueryOnly.body).toBe(false);
@@ -604,7 +590,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       controllerUserId: fx.owner.user.id,
       heldByMe: true,
     });
-    // POST /terminal/status (used by @vanr/client to pass leaseId in JSON body) matches identically.
     const tab1PostStatus = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/status`, {
       leaseId: tab1,
     });
@@ -626,7 +611,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       heldByMe: false,
     });
 
-    // Same user + same leaseId retry is idempotent (200).
     expect(
       (
         await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
@@ -637,7 +621,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       ).status,
     ).toBe(200);
 
-    // Same user in a SECOND tab (distinct leaseId) is rejected with 409 on acquire, input, resize, and release.
     expect(
       (
         await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
@@ -676,7 +659,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       ).status,
     ).toBe(409);
 
-    // Finish Attempt A and start Attempt B on the SAME run, acquired by the same user.
     runner.send({ type: "result", id: reqAId, ok: true, data: { exitCode: 0 } });
     await callA;
 
@@ -717,7 +699,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     });
     expect(acqB.status).toBe(200);
 
-    // Late input, resize, and release carrying Attempt A's attemptId all fail with 409 and leave Attempt B intact.
     expect(
       (
         await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
@@ -747,7 +728,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       ).status,
     ).toBe(409);
 
-    // Attempt B is still held by tab1 and accepts valid Attempt B input.
     const statusB = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`, undefined, {
       "x-terminal-lease-id": tab1,
     });
@@ -775,7 +755,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     const publicRun = await fx.makeRun(fx.defaultChannelId);
     const privateRun = await fx.makeRun(fx.privateChannelId);
 
-    // Outsider cannot see private channel run -> 404.
     expect((await api(fx.outsider, "GET", `${fx.ws}/runs/${privateRun}/terminal`)).status).toBe(404);
     expect(
       (
@@ -787,7 +766,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       ).status,
     ).toBe(404);
 
-    // Older runner without INTERACTIVE_TERMINAL_FEATURE -> 409.
     const oldPaired = await pairRunner(fx.admin, fx.workspaceId, "old-runner");
     const oldRunner = await connectMockRunner(oldPaired.credential, []);
     const oldAttemptId = newId("ta");
@@ -824,7 +802,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     });
     await oldCall;
 
-    // Runner with INTERACTIVE_TERMINAL_FEATURE reporting secrets or pipe fallback -> 409.
     const newPaired = await pairRunner(fx.admin, fx.workspaceId, "new-runner");
     const newRunner = await connectMockRunner(newPaired.credential, [INTERACTIVE_TERMINAL_FEATURE]);
 
@@ -872,7 +849,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       await call;
     }
 
-    // Revocation mid-lease: admin holds lease, then is demoted to member on owner's runner -> 403 and lease released.
     const revAttemptId = newId("ta");
     const call = server.deps.runners.call(
       newPaired.runnerId,
@@ -902,7 +878,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       publicRun,
       (s) => s.interactive === true && s.attemptId === revAttemptId,
     );
-    // Oversized input (> 4 KB) is rejected with 400.
     expect(
       (
         await api(fx.admin, "POST", `${fx.ws}/runs/${publicRun}/terminal/takeover`, {
@@ -922,8 +897,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       ).status,
     ).toBe(400);
 
-    // Major 2: Open an SSE stream BEFORE demoting admin; once demoted, new live output MUST NOT be
-    // delivered, the open SSE stream closes immediately, and the lease is released automatically.
     const adminStream = await fx.admin.browser.fetch(
       `${fx.ws}/runs/${publicRun}/terminal/stream?attemptId=${encodeURIComponent(revAttemptId)}`,
       { method: "GET", headers: { "x-terminal-lease-id": "lease-admin" } },
@@ -936,8 +909,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     expect(firstRead?.done).toBe(false);
     expect(adminDecoder.decode(firstRead?.value ?? new Uint8Array())).toContain(": connected");
 
-    // Demote admin to member (not initiator of this run) -> open SSE stream sees zero post-demotion
-    // chunks, closes cleanly, and releases the lease so owner can immediately take over.
     await server.deps.db
       .update(schema.members)
       .set({ role: "member" })
@@ -967,7 +938,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     }
     expect(adminStreamClosed).toBe(true);
     expect(postDemotionText).not.toContain("POST-DEMOTION-SECRET");
-    // Lease was already released by the SSE revalidation gate so owner can acquire immediately.
     expect(
       (
         await api(fx.owner, "POST", `${fx.ws}/runs/${publicRun}/terminal/takeover`, {
@@ -1028,7 +998,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       (s) => s.interactive === true && s.attemptId === attemptId,
     );
 
-    // Acquire lease while agent is active.
     const acquired = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
       action: "acquire",
       attemptId,
@@ -1037,18 +1006,15 @@ describe("interactive live terminal HTTP endpoints", () => {
     expect(acquired.status).toBe(200);
     expect(acquired.body.heldByMe).toBe(true);
 
-    // Archive the agent mid-session.
     await server.deps.db
       .update(schema.agents)
       .set({ archivedAt: new Date() })
       .where(and(eq(schema.agents.id, fx.agentId), eq(schema.agents.workspaceId, fx.workspaceId)));
 
-    // Status marks canTakeover false; input, resize, and acquire all return 409 agent.archived.
     const statusAfter = await api(fx.owner, "GET", `${fx.ws}/runs/${runId}/terminal`);
     expect(statusAfter.status).toBe(200);
     expect(statusAfter.body.canTakeover).toBe(false);
 
-    // Stale leaseId on a failing input transaction must NOT clear the active holder's lease.
     const staleInputRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/input`, {
       attemptId,
       leaseId: "lease-stale-l1",
@@ -1073,7 +1039,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     expect("leaseId" in statusAfterMatching.body).toBe(false);
     expect(statusAfterMatching.body).toMatchObject({ heldByMe: false, controllerUserId: null });
 
-    // Lease was cleared when input hit archived agent; resize and re-acquire also refuse with agent.archived.
     const resizeRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/resize`, {
       attemptId,
       leaseId,
@@ -1095,7 +1060,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     });
     expect([streamRes.status, streamRes.body?.error?.code]).toEqual([409, "agent.archived"]);
 
-    // Releasing an existing lease stays open cleanly even after archival.
     const releaseRes = await api(fx.owner, "POST", `${fx.ws}/runs/${runId}/terminal/takeover`, {
       action: "release",
       attemptId,
@@ -1156,8 +1120,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     ).toBe(200);
     server.deps.runners.pushTerminalLiveOutput(fx.workspaceId, runId, attemptId, "BUFFERED-INITIAL-SECRET\n");
 
-    // Demote admin strictly AFTER withActiveTerminalAgent subscribes (returning initialChunks) and
-    // BEFORE ReadableStream.start() runs: initialChunks MUST go through revalidateStreamAccess().
     const origTx = server.deps.db.transaction.bind(server.deps.db);
     let intercepted = false;
     server.deps.db.transaction = (async (...args: Parameters<typeof origTx>) => {
@@ -1184,15 +1146,12 @@ describe("interactive live terminal HTTP endpoints", () => {
         });
         expect(streamRes.status).toBe(200);
         bodyText = await streamRes.text();
-      } catch {
-        // Expected: controller.error() aborts the HTTP response stream immediately on revocation.
-      }
+      } catch {}
       expect(bodyText).not.toContain("BUFFERED-INITIAL-SECRET");
     } finally {
       server.deps.db.transaction = origTx;
     }
 
-    // Lease must have been released automatically when initial replay failed access revalidation.
     const statusAfter = server.deps.runners.getTerminalStatus(fx.workspaceId, runId);
     expect(statusAfter.controllerUserId).toBeNull();
 
@@ -1204,7 +1163,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     const fx = await setupFixture();
     const runId = await fx.makeRun(fx.defaultChannelId, fx.owner.user.id);
 
-    // Part A: runner disconnect/revocation closes hub with lease_ended -> immediate close, zero drain.
     const pairedA = await pairRunner(fx.owner, fx.workspaceId, "revoke-immediate-runner");
     const runnerA = await connectMockRunner(pairedA.credential, [INTERACTIVE_TERMINAL_FEATURE]);
     const attemptA = newId("ta");
@@ -1258,7 +1216,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     const firstA = await readerA?.read();
     expect(decoder.decode(firstA?.value ?? new Uint8Array())).toContain(": connected");
 
-    // Push a live chunk and immediately revoke/close the runner connection on the hub before deliveryChain drains.
     server.deps.runners.pushTerminalLiveOutput(fx.workspaceId, runId, attemptA, "MUST-NOT-DRAIN-ON-REVOKE\n");
     server.deps.runners.close(pairedA.runnerId, null);
     let restA = "";
@@ -1268,14 +1225,10 @@ describe("interactive live terminal HTTP endpoints", () => {
         if (!next || next.done) break;
         if (next.value) restA += decoder.decode(next.value, { stream: true });
       }
-    } catch {
-      // Expected: controller.error() aborts the stream immediately on abnormal disconnect.
-    }
+    } catch {}
     expect(restA).not.toContain("MUST-NOT-DRAIN-ON-REVOKE");
     expect(await callAErr).toBeInstanceOf(Error);
 
-    // Part B: normal exit clears hub entry (session.runnerId === null), yet revalidateStreamAccess MUST
-    // still check originalRunnerId against the runners table so a revoked runner blocks final chunk drain.
     const pairedB = await pairRunner(fx.owner, fx.workspaceId, "revoke-drain-runner");
     const runnerB = await connectMockRunner(pairedB.credential, [INTERACTIVE_TERMINAL_FEATURE]);
     const attemptB = newId("ta");
@@ -1327,7 +1280,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     const firstB = await readerB?.read();
     expect(decoder.decode(firstB?.value ?? new Uint8Array())).toContain(": connected");
 
-    // Mark runnerB revoked in DB, push final chunk, then end normally (clearing session.runnerId to null).
     await server.deps.db
       .update(schema.runners)
       .set({ revokedAt: new Date() })
@@ -1347,9 +1299,7 @@ describe("interactive live terminal HTTP endpoints", () => {
         if (!next || next.done) break;
         if (next.value) restB += decoder.decode(next.value, { stream: true });
       }
-    } catch {
-      // Expected: controller.error() aborts the stream when originalRunnerId is revoked.
-    }
+    } catch {}
     expect(restB).not.toContain("REVOKED-RUNNER-FINAL-CHUNK");
   }, 20_000);
 
@@ -1409,7 +1359,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     const first = await reader?.read();
     expect(decoder.decode(first?.value ?? new Uint8Array())).toContain(": connected");
 
-    // Inject a DB rejection on the next select() call inside revalidateStreamAccess (session/member query).
     const origSelect = server.deps.db.select.bind(server.deps.db);
     let injected = false;
     server.deps.db.select = ((...args: Parameters<typeof origSelect>) => {
@@ -1458,7 +1407,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     const fx = await setupFixture();
     const runId = await fx.makeRun(fx.defaultChannelId, fx.owner.user.id);
 
-    // Part A: normal exit arrives AFTER subscribeTerminalLiveOutput and BEFORE ReadableStream.start().
     const pairedA = await pairRunner(fx.owner, fx.workspaceId, "pre-start-exit-runner");
     const runnerA = await connectMockRunner(pairedA.credential, [INTERACTIVE_TERMINAL_FEATURE]);
     const attemptA = newId("ta");
@@ -1508,7 +1456,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       const result = await origTx(...args);
       if (!intercepted) {
         intercepted = true;
-        // Push one more live chunk and complete the terminal normally BEFORE ReadableStream.start() runs.
         server.deps.runners.pushTerminalLiveOutput(fx.workspaceId, runId, attemptA, "PRE-START-FINAL\n");
         runnerA.send({
           type: "output",
@@ -1537,7 +1484,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       server.deps.db.transaction = origTx;
     }
 
-    // Part B: in-flight heartbeat overlaps final chunk + normal exit -> final chunk STILL drains before EOF.
     const pairedB = await pairRunner(fx.owner, fx.workspaceId, "heartbeat-overlap-runner");
     const runnerB = await connectMockRunner(pairedB.credential, [INTERACTIVE_TERMINAL_FEATURE]);
     const attemptB = newId("ta");
@@ -1590,8 +1536,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     const firstB = await readerB?.read();
     expect(decoder.decode(firstB?.value ?? new Uint8Array())).toContain(": connected");
 
-    // Pause the next select() call (the 2s heartbeat's first DB query) so we deterministically overlap
-    // final chunk + normal exit while the heartbeat's revalidateStreamAccess(true) is mid-flight.
     let heartbeatEntered = () => {};
     const waitHeartbeat = new Promise<void>((resolve) => {
       heartbeatEntered = resolve;
@@ -1623,7 +1567,6 @@ describe("interactive live terminal HTTP endpoints", () => {
 
     try {
       await waitHeartbeat;
-      // Heartbeat is now mid-flight awaiting DB. Push final chunk and close terminal normally.
       server.deps.runners.pushTerminalLiveOutput(
         fx.workspaceId,
         runId,
@@ -1639,7 +1582,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       });
       runnerB.send({ type: "result", id: reqBId, ok: true, data: { exitCode: 0 } });
       await callB;
-      // Unblock the in-flight heartbeat: it sees the cleared lease, must NOT abort drain, and final chunk arrives!
       releaseHeartbeat();
       let restB = "";
       for (;;) {
@@ -1700,9 +1642,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       ).status,
     ).toBe(200);
 
-    // Invoke the real route handler on a local Hono app so we hold the exact server-side Response
-    // ReadableStream without pulling from its reader yet (simulating a paused/slow reader with chunks
-    // sitting inside controller's internal queue).
     const localApp = new Hono<AppEnv>();
     localApp.use("*", async (c, next) => {
       c.set("deps", server.deps);
@@ -1724,18 +1663,14 @@ describe("interactive live terminal HTTP endpoints", () => {
     });
     expect(res.status).toBe(200);
 
-    // Enqueue a chunk into the server ReadableStream controller while nobody is reading yet.
     server.deps.runners.pushTerminalLiveOutput(
       fx.workspaceId,
       runId,
       attemptId,
       "UNREAD-BUFFERED-CHUNK-BEFORE-REVOKE\n",
     );
-    // Allow deliveryChain's revalidateStreamAccess() to complete and call controller.enqueue(...)
-    // so the chunk is genuinely sitting inside the ReadableStream controller's internal queue.
     await Bun.sleep(100);
 
-    // Now demote admin and trigger another chunk so revokeAndClose() runs controller.error(...).
     await server.deps.db
       .update(schema.members)
       .set({ role: "member" })
@@ -1748,7 +1683,6 @@ describe("interactive live terminal HTTP endpoints", () => {
       attemptId,
       "TRIGGER-REVOKE-AFTER-DEMOTION\n",
     );
-    // Wait for revokeAndClose() to release the lease and error the ReadableStream controller.
     const waitDeadline = Date.now() + 5000;
     while (
       Date.now() < waitDeadline &&
@@ -1758,8 +1692,6 @@ describe("interactive live terminal HTTP endpoints", () => {
     }
     expect(server.deps.runners.getTerminalStatus(fx.workspaceId, runId).controllerUserId).toBeNull();
 
-    // Now the paused reader finally pulls: the errored ReadableStream MUST reject and discard the
-    // unread buffered chunk instead of delivering it!
     const reader = res.body?.getReader();
     expect(reader).toBeDefined();
     let pulled = "";

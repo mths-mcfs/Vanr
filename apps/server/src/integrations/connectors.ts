@@ -1,6 +1,3 @@
-// The workspace's connections: a catalog connector (key or OAuth) and an own MCP server (address + key or
-// OAuth), tools kept with the workspace's decision, and the MCP client of each connection for the runtime.
-
 import {
   type Connection,
   type CustomConnectStart,
@@ -87,7 +84,6 @@ const stateSecret = stateBinding.extend({
 });
 type StateSecret = z.infer<typeof stateSecret>;
 
-/** Attempts of the same set of scopes before it stops asking (the spec asks for "a few"). */
 export const MAX_SCOPE_ATTEMPTS = 2;
 
 export const integrationSealer = (deps: AppDeps): Sealer =>
@@ -109,7 +105,6 @@ function openSecret(deps: AppDeps, sealed: string): ConnSecret {
   return parsed.data;
 }
 
-/** Every value of a credential that a service could echo back in its error text. */
 function secretsOf(secret: ConnSecret | null): string[] {
   if (secret?.kind === "api_key") return [secret.apiKey];
   if (secret?.kind === "oauth")
@@ -122,7 +117,6 @@ function secretsOf(secret: ConnSecret | null): string[] {
 /** The shortest part of an address treated as a credential: a shorter one would blank common words in errors. */
 const ADDRESS_SECRET_MIN = 6;
 
-/** A percent-decoded form, or the text itself when it doesn't decode. */
 const decoded = (text: string) => {
   try {
     return decodeURIComponent(text);
@@ -153,7 +147,6 @@ function addressSecrets(url: string | null | undefined): string[] {
   return [...new Set(parts.filter((part) => part.length >= ADDRESS_SECRET_MIN))];
 }
 
-/** The kept credential of a row (and what its address carries) for redaction, or none when it can't be opened. */
 function rowSecrets(deps: AppDeps, row: { secret: string | null; serverUrl?: string | null }): string[] {
   const inAddress = addressSecrets(row.serverUrl);
   if (!row.secret) return inAddress;
@@ -176,7 +169,6 @@ export async function connectionSecrets(deps: AppDeps, row: ConnectionRow): Prom
   return [...rowSecrets(deps, row), ...(current ? rowSecrets(deps, current) : [])];
 }
 
-/** The server couldn't be used: its own words, without the credential we sent it. */
 const unreachable = (err: unknown, secrets: readonly string[]) =>
   new HttpError(400, "connector.unreachable", outsideText(err, secrets) || "Server unreachable");
 
@@ -201,19 +193,13 @@ export function safeReturnTo(raw: string, workspaceId: string): string {
   return `/workspace/${encodeURIComponent(workspaceId)}/settings/connectors`;
 }
 
-/** Who starts an authorization round trip: the member and the session it happens in. */
 export type Starter = WorkspaceMember & { sessionId: string };
 
-/** Who comes back from one: the account and the session of the request that carries the callback. */
 export interface Viewer {
   userId: string;
   sessionId: string;
 }
 
-/**
- * Records the state of a round trip (connector, GitHub App, hosted mail) bound to the workspace, the person and
- * the session; `payload` goes sealed with the session.
- */
 export async function saveState(
   deps: AppDeps,
   me: Starter,
@@ -235,19 +221,11 @@ export async function saveState(
 }
 
 export type TakenState =
-  /** No state of this kind: nowhere in the app to go back to. */
   | { ok: false; row: null }
-  /** The state existed (and is now spent) but doesn't count for this request. */
   | { ok: false; row: StateRow }
   | { ok: true; row: StateRow; payload: unknown };
 
-/**
- * Takes the state of a callback. It is spent on the first use (the delete returns it once, whatever comes
- * next) and only counts for the same person in the same session, before it expires and while that person can
- * still do what started it: configure the workspace, or, for an agent's own account, edit that agent (as the
- * routes that start those trips require). A removed member, a lowered role or another session gets the state
- * error.
- */
+/** Atomically consumes OAuth state once, validating matching user, session, expiry, and current permission. */
 export async function takeState(
   deps: AppDeps,
   kind: StateRow["kind"],
@@ -270,7 +248,6 @@ export async function takeState(
     .from(members)
     .where(and(eq(members.workspaceId, st.workspaceId), eq(members.userId, viewer.userId)));
   if (!m) return { ok: false, row: st };
-  // An agent's own account needs whoever edits that agent; anything else of the workspace needs `configure`.
   const own = await ownAccountAgent(deps, st);
   const allowed = own
     ? can(m.role, "manage_agents") || own.ownerUserId === viewer.userId
@@ -279,7 +256,6 @@ export async function takeState(
   return { ok: true, row: st, payload };
 }
 
-/** The agent whose own account the state's target is, or null for a workspace connection or another kind. */
 async function ownAccountAgent(deps: AppDeps, st: StateRow): Promise<{ ownerUserId: string | null } | null> {
   if (st.kind !== "connector" || !st.targetId) return null;
   const [target] = await deps.db
@@ -290,13 +266,11 @@ async function ownAccountAgent(deps: AppDeps, st: StateRow): Promise<{ ownerUser
   return target ?? null;
 }
 
-/** A server address under the installation's network rule (the local network and plain text switches). */
 const serverUrlOf = (deps: AppDeps, raw: string) => {
   const { allowPrivate, allowPlaintext } = netPolicy(deps.config.integrations);
   return checkServerUrl(raw, allowPrivate, undefined, allowPlaintext);
 };
 
-/** The app path of a state with the result in its query. */
 export const backTo = (st: StateRow, params: string) =>
   `${st.nextPath}${st.nextPath.includes("?") ? "&" : "?"}${params}`;
 
@@ -419,7 +393,6 @@ async function liveSecret(deps: AppDeps, row: ConnectionRow): Promise<ConnSecret
   });
 }
 
-/** The connection's MCP client; refreshes the OAuth token when it is about to expire. */
 export async function mcpFor(
   deps: AppDeps,
   row: ConnectionRow,
@@ -443,7 +416,6 @@ const sentBy = new WeakMap<McpClient, string[]>();
 export const secretsSentBy = (client: McpClient | undefined): string[] =>
   (client && sentBy.get(client)) || [];
 
-/** The service rejected the kept credential: the connection shows as "Reconnect". */
 export async function markNeedsReconnect(deps: AppDeps, connectionId: string): Promise<void> {
   await deps.db
     .update(connections)
@@ -451,7 +423,6 @@ export async function markNeedsReconnect(deps: AppDeps, connectionId: string): P
     .where(and(eq(connections.id, connectionId), isNull(connections.revokedAt)));
 }
 
-/** Lists the tools; a rejected credential marks the connection to reconnect. */
 async function listToolsOf(deps: AppDeps, row: ConnectionRow): Promise<McpTool[]> {
   let used: ConnSecret | null = null;
   try {
@@ -493,10 +464,7 @@ async function probe(deps: AppDeps, url: string, secret: ConnSecret): Promise<Mc
   return client.listTools();
 }
 
-/**
- * Connects with a key. With `agentId`, the connection is that agent's own account (seam 7): only it uses it,
- * instead of the workspace's connection to the same service.
- */
+/** Connects with an API key. With `agentId`, scopes the connection as that agent's own account. */
 export async function connectWithKey(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -541,16 +509,11 @@ export async function connectWithKey(
   return row;
 }
 
-/** What the server's challenge said: where the metadata is and the scope it wants. */
 interface Challenge {
   resourceMetadata: string | null;
   scope: string | null;
 }
 
-/**
- * Discovers the server's OAuth, registers the client (or reuses the one of the same issuer) and keeps the
- * state with the checked issuer; returns the authorization URL.
- */
 async function beginOAuth(
   deps: AppDeps,
   me: Starter,
@@ -560,8 +523,7 @@ async function beginOAuth(
   reuse: { issuer: string; clientId: string; clientSecret: string | null } | null = null,
 ): Promise<string> {
   const url = row.serverUrl ?? "";
-  // The resource the sign-in is for (RFC 8707): the address without its query, fragment or sign-in part, which can
-  // carry a key. The consent link goes to the authorization server and to whoever asks for more scope later.
+  // RFC 8707 resource URI strips query, fragment, and userinfo so credentials never leak into consent links.
   const resource = shownAddress(url).serverUrl;
   if (!challenge.resourceMetadata) {
     try {
@@ -584,7 +546,6 @@ async function beginOAuth(
   // The credential is bound to the issuer: a client registered with another issuer doesn't serve here.
   let client: { clientId: string; clientSecret: string | null } | null =
     reuse && reuse.issuer === server.issuer ? reuse : null;
-  // CIMD first: without registering, the client_id is our document's URL. Without CIMD, dynamic registration.
   if (!client && server.client_id_metadata_document_supported === true && cimdReachable(deps))
     client = { clientId: clientMetadataUrl(deps), clientSecret: null };
   if (!client) {
@@ -696,7 +657,6 @@ export async function connectCustom(
   } catch (err) {
     if (!(err instanceof McpAuthRequired))
       throw unreachable(err, [...secretsOf(secret), ...addressSecrets(url)]);
-    // With a rejected key, or without OAuth on the server, the person needs (another) key.
     if (input.apiKey) return { status: "key_missing", serverId: null };
     const row = await pendingConnection(deps, me, {
       connector: "custom",
@@ -746,11 +706,7 @@ async function archivedAgent(db: AppDeps["db"], agentId: string): Promise<boolea
   return !agent || agent.archivedAt !== null;
 }
 
-/**
- * The OAuth callback: checks the issuer, exchanges the code, turns the connection on and lists the tools.
- * Returns where to go. The `iss` is checked before everything, including showing the `error` (RFC 9207 §2.4):
- * a response from another issuer neither exchanges a code nor becomes a message on the screen.
- */
+/** OAuth callback: verifies RFC 9207 §2.4 `iss` before surfacing `error` or exchanging the code. */
 export async function finishOAuth(
   deps: AppDeps,
   viewer: Viewer,
@@ -795,7 +751,6 @@ export async function finishOAuth(
     await dropPending();
     return back(`connector_error=${encodeURIComponent(query.error ?? "denied")}`);
   }
-  /** What the token endpoint gave, kept out of the log if anything after it fails. */
   const received: string[] = [];
   try {
     const tokens = await exchangeCode(
@@ -881,7 +836,6 @@ const scopeCard = z.object({
   tool: z.string(),
 }) satisfies z.ZodType<NonNullable<MessageMeta["connectorScope"]>>;
 
-/** This connection's "needs permission" cards turn "granted" in the conversation. */
 async function settleScopeCards(deps: AppDeps, connectionId: string, scope: string | null): Promise<void> {
   const rows = await deps.db
     .select({ id: messages.id, meta: messages.meta, channelId: messages.channelId })
@@ -902,20 +856,12 @@ async function settleScopeCards(deps: AppDeps, connectionId: string, scope: stri
   }
 }
 
-/** What the run does when the service asks for more scope. */
 type ScopeOutcome =
-  /** Asked (new, with a card in the conversation; or repeated, with the earlier card still standing). */
   | { kind: "ask"; scope: string; missing: string[]; first: boolean }
-  /** It asked for this set enough times, or the service asks for what was already given: it doesn't ask again. */
   | { kind: "exhausted" }
-  /** API key (no OAuth): only by changing the key. */
   | { kind: "key" };
 
-/**
- * Step-up on `insufficient_scope` (MCP spec 2026-07-28, "Step-Up Authorization Flow"): the scope to request is
- * the union of what was already requested and the challenge's. It asks for the same set a few times only and
- * never asks again for what doesn't widen what was already given (or the run enters an authorization loop).
- */
+/** Step-up authorization on `insufficient_scope`: requests the scope union and caps retries to avoid auth loops. */
 export async function requestScope(
   deps: AppDeps,
   row: ConnectionRow,
@@ -950,10 +896,6 @@ export async function requestScope(
   });
 }
 
-/**
- * The person authorizes the requested scope: a new authorization with the union (the client of the same issuer
- * is reused; with another issuer, it registers again). The connection stays active until the return.
- */
 export async function startScopeStepUp(
   deps: AppDeps,
   me: Starter,
@@ -1016,7 +958,6 @@ export async function saveCustomTools(
   const tools = row.tools.map((t) => {
     const d = decided.get(t.name);
     if (!d) return t;
-    // A sensitive one can only ask for approval or be off.
     const access: ToolAccessLevel =
       SENSITIVE_TOOL.test(t.name) && (d.access === "read" || d.access === "write") ? "approval" : d.access;
     return { ...t, access, label: d.label.trim().slice(0, 120), confirmed: d.confirmed ?? true };
@@ -1029,10 +970,8 @@ export async function saveCustomTools(
   return updated ?? row;
 }
 
-/** Revokes and takes it away from the agents (their grants and channel rules on it). */
 export const disconnect = (deps: AppDeps, row: ConnectionRow) => disconnectAll(deps, [row]);
 
-/** Revokes several connections at once: all of them change, or none does. */
 export async function disconnectAll(deps: AppDeps, rows: readonly ConnectionRow[]) {
   const ids = rows.map((r) => r.id);
   if (ids.length === 0) return;
