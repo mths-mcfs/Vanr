@@ -1,8 +1,3 @@
-// Public entrypoint for Runner Local Code Mode (`code.mode`).
-// Creates an ephemeral per-execution `scratchDir`, runs the isolated QuickJS WASM sandbox with
-// FIFO-serialized Vanr workspace ops, guarantees cleanup of `scratchDir` and child PIDs on every exit,
-// and masks all logs, results, and errors with `StreamMasker` BEFORE truncation.
-
 import { chmodSync, mkdtempSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -56,12 +51,6 @@ function requireExistingRealDir(path: string, label: string): string {
   return canonical;
 }
 
-/**
- * Creates an isolated per-execution `scratchDir` strictly disjoint from verified existing
- * `runnerHome`, `agentRoot`, and every allowed workspace folder. Tries `tmpdir()` followed by
- * system temp fallbacks and fails closed if any required root is invalid or no isolated parent
- * outside those locations can be created.
- */
 export function createIsolatedScratchDir(
   runnerHome: string,
   agentRoot: string,
@@ -86,7 +75,6 @@ export function createIsolatedScratchDir(
     }
     if (seenParents.has(parentReal)) continue;
     seenParents.add(parentReal);
-    // Reject any candidate parent that already lies inside a forbidden root (e.g. TMPDIR inside agentRoot).
     if (forbidden.some((f) => inside(parentReal, f))) continue;
 
     let created: string;
@@ -97,9 +85,7 @@ export function createIsolatedScratchDir(
     }
     try {
       chmodSync(created, 0o700);
-    } catch {
-      // best effort
-    }
+    } catch {}
     let canonical: string;
     try {
       canonical = realExisting(created);
@@ -134,7 +120,6 @@ export async function runCodeMode(
   const timeoutMs = Math.max(100, args.timeoutSeconds * 1000);
   const deadlineMs = startedAt + timeoutMs;
 
-  // Keep per-run scratchDir strictly outside agentRoot, allowed folders, and runnerHome.
   const agentRoot = ctx.access.agentRoot(ctx.agent);
   const scratchDir = createIsolatedScratchDir(
     ctx.policy.runnerHome,
@@ -183,7 +168,6 @@ export async function runCodeMode(
           logs.push({ level, text });
           return;
         }
-        // Preserve the truncation marker within the wire entry cap without exceeding `maxLogEntries`.
         logsCapped = true;
         if (maxLogEntries > 0) {
           logs[maxLogEntries - 1] = { level: "warn", text };
@@ -242,7 +226,7 @@ export async function runCodeMode(
       durationMs: Date.now() - startedAt,
     };
   } finally {
-    // Always remove ephemeral scratchDir AFTER sandbox child PID and all in-flight host ops have settled.
+    // Remove scratchDir only after child PID and in-flight host ops settle.
     forceRemoveTree(scratchDir);
   }
 }

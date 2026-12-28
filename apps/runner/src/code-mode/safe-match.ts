@@ -1,11 +1,3 @@
-// Linear-time pattern matchers for Runner Local Code Mode (`glob` and `grep`).
-// Uses dynamic programming for globs and a lockstep Thompson NFA simulation for regexes so
-// caller-supplied patterns NEVER trigger catastrophic backtracking (ReDoS) on the runner host.
-
-// ---------------------------------------------------------------------------
-// 1. Linear-time DP glob matcher (`**`, `*`, `?`, `[abc]`, `[!abc]`, `{a,b}`)
-// ---------------------------------------------------------------------------
-
 type GlobToken =
   | { readonly kind: "starstar_dir" }
   | { readonly kind: "starstar" }
@@ -16,7 +8,6 @@ type GlobToken =
 
 const SLASH_CODE = 47;
 
-/** Expands a single-level `{a,b}` brace group into concrete patterns (bounded to avoid blowup). */
 function expandBraces(pattern: string): string[] {
   const open = pattern.indexOf("{");
   if (open === -1) return [pattern];
@@ -119,13 +110,11 @@ function compileGlobVariant(tokens: readonly GlobToken[]): (str: string) => bool
     if ((tokens[i] as GlobToken).kind !== "lit") wildIndices.push(i);
   }
 
-  // Exact literal path (e.g. `src/index.ts`).
   if (wildIndices.length === 0) {
     const exact = tokensToLiteral(tokens, 0, tokens.length);
     return (s) => s === exact;
   }
 
-  // Single wildcard fast paths (`*`, `*.ext`, `dir/*.ext`, `**/file`, `prefix/**`, `**`).
   if (wildIndices.length === 1) {
     const w = wildIndices[0] as number;
     const tok = tokens[w] as GlobToken;
@@ -167,7 +156,6 @@ function compileGlobVariant(tokens: readonly GlobToken[]): (str: string) => bool
     }
   }
 
-  // Two-wildcard fast paths (`**/*.ext`, `prefix/**/*.ext`, `prefix/**/name*.ext`, `*sub*`).
   if (wildIndices.length === 2) {
     const w1 = wildIndices[0] as number;
     const w2 = wildIndices[1] as number;
@@ -218,7 +206,6 @@ function compileGlobVariant(tokens: readonly GlobToken[]): (str: string) => bool
     }
   }
 
-  // Merge adjacent literal tokens into runs and peel head/tail literal guards for O(1) prefix/suffix rejection.
   type MergedToken = GlobToken | { readonly kind: "lits"; readonly text: string };
   const merged: MergedToken[] = [];
   for (let i = 0; i < tokens.length; ) {
@@ -257,7 +244,6 @@ function compileGlobVariant(tokens: readonly GlobToken[]): (str: string) => bool
   const tLen = tailLit.length;
   const minTotal = hLen + tLen;
 
-  // General linear-time DP matcher with reusable scratch buffers (zero per-path allocations).
   let prevBuf = new Uint8Array(128);
   let nextBuf = new Uint8Array(128);
   return (str: string): boolean => {
@@ -296,7 +282,6 @@ function compileGlobVariant(tokens: readonly GlobToken[]): (str: string) => bool
           break;
         }
         case "starstar_dir": {
-          // Matches empty string OR any sequence ending with `/`.
           let seen = false;
           for (let i = hLen; i <= endPos; i++) {
             if (prev[i]) {
@@ -370,7 +355,6 @@ function compileGlobVariant(tokens: readonly GlobToken[]): (str: string) => bool
   };
 }
 
-/** Compiles a POSIX-like glob pattern (`**`, `*`, `?`, `[abc]`, `{a,b}`) into a guaranteed O(P*S) matcher. */
 export function compileGlob(pattern: string): (relPosix: string) => boolean {
   const normalized = pattern.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+/g, "/");
   const matchers = expandBraces(normalized).map((v) => compileGlobVariant(tokenizeGlob(v)));
@@ -382,10 +366,6 @@ export function compileGlob(pattern: string): (relPosix: string) => boolean {
     return false;
   };
 }
-
-// ---------------------------------------------------------------------------
-// 2. Linear-time Thompson NFA regex matcher for `grep({ regex: true })`
-// ---------------------------------------------------------------------------
 
 const MAX_NFA_STATES = 1_024;
 const MAX_REPEAT_BOUND = 200;
@@ -410,7 +390,6 @@ type RegexAst =
 const isWordCode = (c: number): boolean =>
   (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
 const isDigitCode = (c: number): boolean => c >= 48 && c <= 57;
-/** Matches full ECMAScript `\s` whitespace + line terminator code units (ECMA-262 §22.2.2.9.1). */
 const isSpaceCode = (c: number): boolean =>
   c === 0x20 ||
   (c >= 0x09 && c <= 0x0d) ||
@@ -530,14 +509,14 @@ class RegexParser {
     if (atom.kind === "anchor") {
       throw new Error("Cannot apply quantifier to an anchor");
     }
-    // Optional non-greedy modifier (`*?`, `+?`, `??`, `{m,n}?`) does not change boolean matchability.
+    // Lazy modifier does not affect boolean matchability.
     if (this.#peek() === "?") this.#pos++;
     return { kind: "repeat", body: atom, min, max };
   }
 
   #tryParseBraceQuantifier(): { min: number; max: number | null } | null {
     const save = this.#pos;
-    this.#pos++; // skip `{`
+    this.#pos++;
     const m = /^(\d+)(,(\d*))?\}/.exec(this.#src.slice(this.#pos));
     if (!m) {
       this.#pos = save;
@@ -610,7 +589,7 @@ class RegexParser {
   }
 
   #parseEscape(): RegexAst {
-    this.#pos++; // skip `\`
+    this.#pos++;
     if (this.#pos >= this.#src.length) throw new Error("Trailing backslash in regex");
     const ch = this.#src[this.#pos] as string;
     if (ch >= "1" && ch <= "9") {
@@ -670,7 +649,7 @@ class RegexParser {
   }
 
   #parseCharClass(): RegexAst {
-    this.#pos++; // skip `[`
+    this.#pos++;
     let negated = false;
     if (this.#peek() === "^") {
       negated = true;
@@ -717,7 +696,7 @@ class RegexParser {
         continue;
       }
       if (this.#peek() === "-" && this.#src[this.#pos + 1] !== "]" && this.#pos + 1 < this.#src.length) {
-        this.#pos++; // skip `-`
+        this.#pos++;
         const end = readItem();
         if (end.pred || end.ch === undefined || start.ch === undefined) {
           throw new Error("Invalid character range in character class");
@@ -884,9 +863,7 @@ function anchorPasses(anchor: AnchorKind, line: string, pos: number): boolean {
 export interface SafeRegexMatcher {
   readonly stateCount: number;
   test(line: string): boolean;
-  /** Runs the NFA in bounded chunks, calling `checkLive()` and yielding via `setImmediate` so long lines never stall cancellation/deadline handlers. */
   testAsync(line: string, checkLive: () => void): Promise<boolean>;
-  /** Sound literal prefilter on a full file or line; returning false guarantees no match in `text`. */
   mayMatchText(text: string): boolean;
 }
 
@@ -935,12 +912,7 @@ function bestAnyOf(a: readonly string[] | null, b: readonly string[] | null): re
   return a.length <= b.length ? a : b;
 }
 
-/**
- * Extracts sound required literal(s) from `RegexAst` for fast prefiltering before Thompson NFA confirmation.
- * When `caseSensitive` is false, restricts literals to pure ASCII (`<= 0x7f`) so whole-string `.toLowerCase()`
- * matches the NFA's per-character `foldCode` semantics on every BMP code unit (preventing Unicode context
- * mismatches such as Greek `Σ` lowercasing to final `ς` in `"ΟΣ"` while `foldCode` maps `Σ` to `σ`).
- */
+/** ASCII-only fold for prefilter; avoids context rules like Greek sigma. */
 function compileRegexPrefilter(ast: RegexAst, caseSensitive: boolean): ((text: string) => boolean) | null {
   const extract = (node: RegexAst): LiteralInfo => {
     switch (node.kind) {
@@ -1075,10 +1047,6 @@ function yieldOnce(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-/**
- * Compiles a regular expression into a guaranteed linear-time O(S * L) Thompson NFA matcher
- * with both synchronous (`test`) and chunked interruptible (`testAsync`) entrypoints.
- */
 export function compileSafeRegexMatcher(pattern: string, caseSensitive: boolean): SafeRegexMatcher {
   const ast = new RegexParser(pattern, caseSensitive).parse();
   const { states, start } = buildNfa(ast);
@@ -1203,10 +1171,6 @@ export function compileSafeRegexMatcher(pattern: string, caseSensitive: boolean)
   return { stateCount, test, testAsync, mayMatchText };
 }
 
-/**
- * Compiles a regular expression into a guaranteed linear-time O(S * L) Thompson NFA boolean matcher.
- * Rejects non-regular features (backreferences, lookarounds) and oversized state expansions.
- */
 export function compileSafeRegex(pattern: string, caseSensitive: boolean): (line: string) => boolean {
   return compileSafeRegexMatcher(pattern, caseSensitive).test;
 }

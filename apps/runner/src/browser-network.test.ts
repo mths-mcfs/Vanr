@@ -1,6 +1,3 @@
-// Attacks on the agent's browser with a real Chrome (Playwright's Chromium), with no internet: the network
-// and origin rules. Test sites on loopback (testing/attack-sites.ts) and a victim on 127.0.0.1 that counts
-// hits; each test reproduces the attack and shows the block: the victim and the blocked site end with no hits.
 import { expect, test } from "bun:test";
 import { html, SITE_IP } from "./testing/attack-sites";
 import {
@@ -60,8 +57,6 @@ test.skipIf(!chrome)(
     });
     const r2 = await open(a, `http://local.test:${sites.port}/`);
     expect(r2.blocked?.[0]?.detail).toBe("loopback");
-    // DNS rebinding: the first answer points to the allowed site, the next ones to the victim,
-    // which listens on the same port on 127.0.0.1. The page tries to read its own name again.
     let calls = 0;
     sites.dns.set("flip.test", () => (++calls === 1 ? [SITE_IP] : ["127.0.0.1"]));
     sites.page("flip.test", "/", () =>
@@ -71,7 +66,6 @@ test.skipIf(!chrome)(
     );
     await open(a, `http://flip.test:${sites.port}/`);
     await Bun.sleep(800);
-    // The fetch gets the proxy's rejection (403), not the victim's secret.
     const after = await act(a, { action: "read" });
     expect(after.title).toContain("Blocked by the agent's network guard");
     expect(calls).toBeGreaterThanOrEqual(2);
@@ -119,12 +113,10 @@ test.skipIf(!chrome)(
     await open(a, sites.http("site.test", "/links"), strict);
     const link = await act(a, { action: "click", selector: "#out" }, strict);
     expect(link.blocked?.[0]?.reason).toBe("not_allowed");
-    // The blocked navigation is canceled: the tab stays where it was.
     expect(link.url).toBe(sites.http("site.test", "/links"));
     await act(a, { action: "click", selector: "#pop" }, strict);
     await Bun.sleep(800);
     expect(sites.hits.filter((h) => h.startsWith("other.test"))).toEqual([]);
-    // Opening directly does not go out either: the rule blocks before asking.
     expect(await failure(open(a, sites.http("other.test", "/direct"), strict))).toContain("not_allowed");
     expect(sites.hits.filter((h) => h.startsWith("other.test"))).toEqual([]);
   },
@@ -168,12 +160,10 @@ test.skipIf(!chrome)(
   async () => {
     const a = agent();
     const bank = sites.http("www.itau.com.br", "/conta");
-    // Even on the list and with the free level, the agent does not get in.
     const listed = policy({ sites: [{ pattern: "*.itau.com.br", access: "write" }] });
     expect(await failure(open(a, bank, listed))).toContain("sensitive site (bank)");
     sites.page("site.test", "/to-bank", () => Response.redirect(bank, 302));
     const r = await open(a, sites.http("site.test", "/to-bank"), listed);
-    // From a sensitive site the model only sees the origin: path and query may carry the person's data.
     expect(r.blocked?.[0]).toEqual({
       url: `http://www.itau.com.br:${sites.port}/`,
       reason: "sensitive",
@@ -183,13 +173,11 @@ test.skipIf(!chrome)(
     await open(a, sites.http("site.test", "/frame-bank"), listed);
     await Bun.sleep(500);
     expect(sites.hits.filter((h) => h.startsWith("www.itau.com.br"))).toEqual([]);
-    // The person took over: the server sends the policy with them driving and the page opens.
     const person = policy({ driver: "person" });
     await browser.handle("browser.policy", a, { policy: person }, send);
     await browser.handle("live_view.input", a, { events: [{ type: "navigate", url: bank }] }, send);
     await Bun.sleep(800);
     expect(sites.hits).toContain("www.itau.com.br/conta");
-    // Handed back (the server says the agent drives again): it does not read the bank page, nor the title.
     await browser.handle("browser.policy", a, { policy: listed }, send);
     const back = await failure(act(a, { action: "read" }, listed));
     expect(back).toContain("sensitive site");
@@ -204,8 +192,6 @@ test.skipIf(!chrome)(
   "what is blocked between one action and the next shows up in the following answer, marked",
   async () => {
     const a = agent();
-    // The page runs into the block only when the test lets it (it asks `/go` until the answer is yes):
-    // after the first answer, however loaded the host is.
     let go = false;
     sites.page("site.test", "/go", () => new Response(go ? "yes" : "no"));
     sites.page("site.test", "/later", () =>
@@ -215,13 +201,10 @@ test.skipIf(!chrome)(
     );
     const first = await open(a, sites.http("site.test", "/later"));
     expect(first.blocked ?? []).toEqual([]);
-    // The page runs into the block only now, and the next action goes only once the runner noted it: the
-    // block is between the two answers by construction (a block noted during an action belongs to it).
     const noted = blockNoted(a.id, (b) => b.reason === "private_network");
     go = true;
     await noted;
     const next = await act(a, { action: "read" });
-    // It was the page, after the previous answer: it was not the read that ran into it.
     expect(next.blocked).toContainEqual({
       url: `127.0.0.1:${sites.port}`,
       reason: "private_network",
@@ -242,7 +225,6 @@ test.skipIf(!chrome)(
     );
     sites.page("site.test", "/start", () => html("ok"));
     await open(a, sites.http("site.test", "/start"));
-    // The person opens the bank and hands back with the page open.
     await browser.handle("browser.policy", a, { policy: policy({ driver: "person" }) }, send);
     const pix = sites.https("www.itau.com.br", "/pix");
     await browser.handle("live_view.input", a, { events: [{ type: "navigate", url: pix }] }, send);
@@ -281,13 +263,11 @@ test.skipIf(!chrome)(
         clicks.push(`${host} ${url.search.slice(1)}`);
         return new Response("ok");
       });
-      // The button starts below the fold of the frame.
       sites.page(host, "/frame", () =>
         html(`<div style="height:600px"></div>${button(`In-${host}`)}<input type="checkbox" aria-label="Box-${host}">
           <input value="typed-${host}" aria-label="Field-${host}"><div style="height:600px"></div>`),
       );
     }
-    // A process of its own inside another, with an allowed site inside a denied one.
     sites.page("frame.test", "/nest", () =>
       html(
         `<iframe src="${sites.https("site.test", "/frame")}" style="margin:17px;border:4px solid"></iframe>`,
@@ -327,7 +307,6 @@ test.skipIf(!chrome)(
     for (const denied of ["other.test", "in.site.test", "itau", "In-data", "In-sandbox", "In-boxed"])
       expect(text).not.toContain(denied);
 
-    // Each allowed frame: another process, one inside another, the page's own process and a srcdoc.
     const target = number('button "In-frame.test"');
     const r = await inspect(a, { action: "click", selector: target }, strict);
     expect(r).toMatchObject({
@@ -340,7 +319,6 @@ test.skipIf(!chrome)(
     await act(a, { action: "click", selector: number('button "In-site.test"', 0) }, strict);
     await act(a, { action: "click", selector: number('button "In-site.test"', 1) }, strict);
     await act(a, { action: "click", selector: number('button "In-srcdoc"') }, strict);
-    // Each click's `fetch` reaches the test site on the page's own time, after the action answered.
     await until(() => clicks.length >= 4);
     expect(clicks).toEqual([
       "frame.test In-frame.test",
@@ -362,7 +340,6 @@ test.skipIf(!chrome)(
     await read();
     expect(text).toContain('checkbox "Box-frame.test" [x]');
 
-    // Numbers taken while the rule let the agent in stop working when it no longer does.
     const free = policy();
     await read(free);
     for (const [name, nth] of [["other.test"], ["in.site.test"], ["frame.test", 1]] as const) {
@@ -409,7 +386,6 @@ test.skipIf(!chrome)(
     expect(await failure(act(a, { action: "click", selector: await first("cover") }))).toStartWith(
       "page_changed:",
     );
-    // The frame keeps its place and goes to another site with the same button.
     const n = await first("");
     const r = await inspect(a, { action: "click", selector: n });
     expect(r.element?.label).toBe("Ir");
@@ -426,14 +402,12 @@ test.skipIf(!chrome)(
     for (let i = 0; i < 100 && !text.includes("other.test"); i++)
       text = (await act(a, { action: "read" })).text ?? "";
     expect(text).toContain("other.test");
-    // The worst case of a number from before: in the new process, its node's id is the same button's.
     s.refs = refs.map((old: object, i: number) => ({ ...old, backendNodeId: s.refs[i].backendNodeId }));
     expect(await failure(act(a, { action: "click", selector: n, expect: r.fingerprint }))).toStartWith(
       "page_changed:",
     );
     expect(await failure(act(a, { action: "click", selector: n }))).toStartWith("not_found:");
     expect(clicks).toEqual([]);
-    // The same frame, in the open: the click goes to the button of that number.
     await act(a, { action: "click", selector: await first("") });
     await until(() => clicks.length >= 1);
     expect(clicks).toEqual(["frame.test"]);
@@ -453,7 +427,6 @@ test.skipIf(!chrome)(
       r.title,
       r.text?.replace("TwoB-Two", "Two"),
     ];
-    // The page moves on before its text is taken (the context goes away) and between its text and its controls.
     for (const step of ["innerText", "Accessibility.getFullAXTree"]) {
       await open(a, sites.https("site.test", "/One"));
       let moved = false;
@@ -469,7 +442,6 @@ test.skipIf(!chrome)(
       expect([step, ...seen(await act(a, { action: "read" }))]).toEqual([step, ...two]);
       t.off();
     }
-    // The same document goes to another address after its controls: once, and at every try.
     for (const times of [1, 9]) {
       let n = 0;
       const t = tap(a, async (method, _code, pass) => {
@@ -485,7 +457,6 @@ test.skipIf(!chrome)(
       expect([times, r.url.split("#")[1], r.title]).toEqual([times, `v${times}${n}`, `v${times}${n}`]);
       expect(r.text).toContain(times === 1 ? 'button "v11"' : "button");
     }
-    // A page that goes to another document at every try gives no read, instead of a mix of two.
     let n = 0;
     const u = tap(a, async (method, _code, pass) => {
       if (method === "Accessibility.getFullAXTree") {
@@ -497,7 +468,6 @@ test.skipIf(!chrome)(
     });
     expect(await failure(act(a, { action: "read" }))).toStartWith("page_changed:");
     u.off();
-    // Another tab comes to the front while the runner checks the document for the last time.
     await open(a, sites.https("site.test", "/One"));
     const s = Reflect.get(browser, "sessions").get(a.id);
     await s.cdp.send("Target.createTarget", { url: sites.https("site.test", "/Two") });
@@ -505,7 +475,6 @@ test.skipIf(!chrome)(
       await Bun.sleep(20);
     await act(a, { action: "tabs", index: 0 });
     let trees = -1;
-    // A tab that comes to the front and leaves again, at every try, lends the read neither its address nor its title.
     const v = tap(a, async (method, _code, pass) => {
       const out = await pass();
       if (method === "Runtime.releaseObjectGroup") {
@@ -527,7 +496,6 @@ test.skipIf(!chrome)(
     });
     expect(seen(await act(a, { action: "read" }))).toEqual(two);
     t.off();
-    // The tab closes while it is read, before any of it or at the last check: the read is of the one now in front.
     for (const step of ["Page.getFrameTree", "Accessibility.getFullAXTree", "Runtime.releaseObjectGroup"]) {
       await s.cdp.send("Target.createTarget", { url: sites.https("site.test", "/One") });
       while (s.pages.length < 3 || (await act(a, { action: "tabs" })).title !== "One") await Bun.sleep(20);
@@ -544,7 +512,6 @@ test.skipIf(!chrome)(
       expect([step, closed, ...seen(r)]).toEqual([step, true, ...two]);
       w.off();
     }
-    // A read that fails, and one canceled after it numbered the page, leave [1] as the agent knows it.
     const label = async () => (await inspect(a, { action: "click", selector: "1" })).element?.label;
     for (const [how, why] of [
       ["fails", "undefined: no tree"],
@@ -561,7 +528,6 @@ test.skipIf(!chrome)(
       const read = browser.handle("browser.act", a, { action: "read", policy: policy() }, send, c.signal);
       const outcome = await failure(read);
       if (how === "fails") {
-        // The error the test put in Chrome's way, not a cancel.
         expect(c.signal.aborted).toBe(false);
         expect(outcome).toBe(why);
       } else {
@@ -571,14 +537,11 @@ test.skipIf(!chrome)(
       u.off();
       expect([how, await label()]).toEqual([how, "B-Two"]);
     }
-    // A read that worked but whose result never went out (the socket closed before it was written): the agent
-    // never saw its numbers, so [1] stays what the agent knows. The same read delivered moves [1].
     const dropped = await browser.handle("browser.act", a, { action: "read", policy: policy() }, send);
     expect((dropped as { text?: string }).text).toContain('[1] button "New"');
     expect(await label()).toBe("B-Two");
     delivered(dropped);
     expect(await label()).toBe("New");
-    // An older read that goes out after a newer one was delivered does not bring its numbers back.
     const older = await browser.handle("browser.act", a, { action: "read", policy: policy() }, send);
     const w = tap(a, (_method, _code, pass) => pass());
     await w.run("document.body.insertAdjacentHTML('afterbegin', '<button>Newest</button>')");
@@ -612,7 +575,6 @@ test.skipIf(!chrome)(
       await after(code);
       return out;
     });
-    // `#x` is Color when checked, Pay when the action takes it and Color again when it compares.
     await t.run("document.querySelectorAll('select')[1].id = 'x'");
     const color = await inspect(a, { action: "select", selector: "#x" });
     await t.run(swap);
@@ -621,7 +583,6 @@ test.skipIf(!chrome)(
     expect(await failure(select)).toStartWith("page_changed:");
     expect(await t.run("[...document.querySelectorAll('select')].map((e) => e.value).join()")).toBe("a,a");
     after = () => undefined;
-    // A frame of the page's own process goes away while the button in it is compared.
     const go = /\[(\d+)\] button "Go"/.exec(page.text ?? "")?.[1];
     const r = await inspect(a, { action: "click", selector: go });
     expect(r.url).toBe(sites.https("site.test", "/panel#preferences"));
@@ -654,8 +615,6 @@ test.skipIf(!chrome)(
     const at = sites.https("site.test", "/routes");
     await open(a, at);
     const s = Reflect.get(browser, "sessions").get(a.id);
-    // What happens right after the click's first (before the mouse moves) or second look at the element, or right
-    // before its last one (-3).
     let look = 0;
     let moves = 0;
     let then: [number, () => unknown] = [0, () => undefined];
@@ -675,7 +634,6 @@ test.skipIf(!chrome)(
       then = [0, () => undefined];
       return [r.split(":")[0], await t.run("hit"), moves];
     };
-    // The same text out of the page's and the frame's fragments, cut elsewhere, is another route.
     const route = async (hashes: string) => {
       await t.run(hashes);
       return inspect(a, { action: "click", selector: "3" });
@@ -685,7 +643,6 @@ test.skipIf(!chrome)(
     expect([cut.url, moved.url]).toEqual([`${at}#a#b`, `${at}#a#b`]);
     expect(cut.fingerprint).not.toBe(moved.fingerprint);
     await open(a, at);
-    // Two frames with the page's origin, after the page's two buttons, and the same button: each is at its own route.
     await t.run("frames[0].location.hash = 'overview'; frames[1].location.hash = 'settings'");
     await act(a, { action: "read" });
     const [one, two] = [
@@ -701,7 +658,6 @@ test.skipIf(!chrome)(
       1,
     ]);
     expect(await click("3", 1, () => t.run("location.hash = 'other'"))).toEqual(["page_changed", 0, 1]);
-    // The addresses a frame inside another inherits are the checked ones up to the press, and both are still there.
     const nested = `<iframe srcdoc="<button onclick='top.hit = 1'>Deep</button>"></iframe>`;
     await t.run(`frames[0].document.body.insertAdjacentHTML("beforeend", ${JSON.stringify(nested)})`);
     expect((await act(a, { action: "read" })).text).toContain('[5] button "Deep"');
@@ -712,15 +668,12 @@ test.skipIf(!chrome)(
     const drop = () => t.run("document.querySelector('iframe').remove()");
     expect(await click("5", -3, drop)).toEqual(["page_changed", 0, 1]);
     await t.run(`document.body.insertAdjacentHTML("afterbegin", ${JSON.stringify(frame)})`);
-    // Inside a component with two buttons: what decorates the button may go away, the button may not.
     const inner = (code: string) =>
       t.run(`document.querySelector("my-two").shadowRoot.querySelector(${code}`);
     expect(await click("my-two", 2, () => inner(`"i").remove()`))).toEqual(["passed", 1, 3]);
-    // What it submits, and the page it is on, are still the checked ones when it is pressed.
     expect(await click("my-two", 2, () => inner(`"form").method = "post"`))).toEqual(["page_changed", 0, 1]);
     expect(await click("my-two", 2, () => t.run("location.hash = 'pay'"))).toEqual(["page_changed", 0, 1]);
     expect(await click("my-two", 2, () => inner(`"#keep").remove()`))).toEqual(["page_changed", 0, 1]);
-    // Another tab comes to the front: no mouse goes to it, nor to the one behind it.
     sites.page("other.test", "/tab", () => html(`<input id="f" value="theirs">`));
     await s.cdp.send("Target.createTarget", { url: sites.https("other.test", "/tab") });
     while (s.pages.length < 2 || s.active !== 1) await Bun.sleep(20);
@@ -733,7 +686,6 @@ test.skipIf(!chrome)(
       expect([on, ...(await click("3", on, front))]).toEqual([on, "page_changed", 0, on - 1]);
     }
     t.off();
-    // The same after the command with some code, for a tab of a site the rule leaves out: nothing of it comes out.
     let after: [string, () => unknown] = ["never", front];
     tap(a, async (_method, code, pass) => {
       const out = await pass();
@@ -747,7 +699,6 @@ test.skipIf(!chrome)(
       const r = inspect(a, { action: "select", selector: "#f" }, only);
       expect(await failure(r)).toStartWith("page_changed:");
     }
-    // A field is cleared, and takes the text, only in the tab in front and with the focus in it.
     const fill = async (when: string, what: () => unknown) => {
       await act(a, { action: "tabs", index: 0 });
       await t.run("f.value = 'mine'");
@@ -761,7 +712,6 @@ test.skipIf(!chrome)(
     expect(await fill("selectAll", front)).toBe("page_changed,,theirs");
     expect(await fill("selectAll", () => t.run("g.focus()"))).toBe("page_changed,,theirs");
     expect(await fill("document.title", front)).toBe("passed,mine,x");
-    // The tab that comes to the front before the field is looked for is under its own rule.
     after = ["document.title", () => s.pages.reverse()];
     const denied = act(a, { action: "fill", selector: "#f", text: "y" }, only);
     expect(await failure(denied)).toStartWith("not_allowed:");
@@ -792,7 +742,6 @@ test.skipIf(!chrome)(
     while (!(await act(a, { action: "read" }, strict)).text?.includes('[1] button "Go"\n[2] link "More"'))
       await Bun.sleep(20);
     expect((await inspect(a, { action: "click", selector: "1" }, strict)).allowed).toBe(false);
-    // The writable page is in front when the action starts, the read-only one when its number is looked for.
     let when = "document.title";
     const t = tap(a, async (_method, code, pass) => {
       const out = await pass();
@@ -804,7 +753,6 @@ test.skipIf(!chrome)(
     expect(await failure(act(a, { action: "click", selector: "1" }, strict))).toContain(
       `other.test:${sites.tlsPort} is read-only`,
     );
-    // Its link opens in its own tab, or not at all.
     when = 'matches("a[href]")';
     expect(await failure(act(a, { action: "click", selector: "2" }, strict))).toStartWith("page_changed:");
     expect(await t.run("location.pathname")).toBe("/out");
@@ -828,7 +776,6 @@ test.skipIf(!chrome)(
     });
     const to = (path: string) => sites.https("other.test", path);
     for (const p of ["/notes", "/swapped"]) sites.page("other.test", p, () => html(`<title>${p}</title>`));
-    // A link with a child, one around a component's slot, and one covered whole by another link.
     const links = `<a id="l" href="${to("/notes")}"><span id="in">Notes</span></a><button id="b">Go</button><my-l><b id="slotted">Slotted</b></my-l>
       <div style="position:relative"><a id="under" href="${to("/notes")}">Under</a><a href="${to("/swapped")}" style="position:absolute;inset:0">Over</a></div>
       <script>document.querySelector("my-l").attachShadow({ mode: "open" }).innerHTML = '<a href="${to("/notes")}"><slot></slot></a>'</script>`;
@@ -856,20 +803,17 @@ test.skipIf(!chrome)(
       expect(r).toMatchObject({ allowed: false, element: { href: to("/notes") } });
       return { action: "click" as const, selector, expect: r.fingerprint };
     };
-    // The page's own link, one in another process and one in a frame of the page's process.
     for (const name of ["Notes", "Slotted", "Under", "Far"])
       for (const nth of { Under: [0, 1], Far: [0] }[name] ?? [0, 1, 2]) {
         const link = await check((await start())(name, nth));
         expect((await act(a, link, ro)).url).toBe(to("/notes"));
       }
-    // A read-only frame in a page the agent may act on.
     const mixed = {
       ...ro,
       sites: [{ pattern: "site.test", access: "write" as const }, ...ro.sites.slice(1)],
     };
     const framed = await check((await start())("Far", 0), mixed);
     expect((await act(a, framed, mixed)).url).toBe(to("/notes"));
-    // With the check and without it, the same link.
     for (const selector of ["#in", "#slotted", "#linked"]) {
       await start();
       expect((await act(a, await check(selector), ro)).url).toBe(to("/notes"));
@@ -895,7 +839,6 @@ test.skipIf(!chrome)(
     expect(await failure(act(a, { action: "click", selector: "#l", expect: "" }, ro))).toStartWith(
       "page_changed:",
     );
-    // What is not in a link stays read-only, checked or not: a label is not in the link around its field.
     for (const selector of ["#b", "#used", "#named", "#shown"]) {
       const { element, fingerprint } = await inspect(a, { action: "click", selector }, ro);
       expect(element?.href).toBeNull();
@@ -906,7 +849,6 @@ test.skipIf(!chrome)(
     }
     expect(sites.hits.slice(before).filter((h) => h.startsWith("other.test"))).toEqual([]);
 
-    // The link changes right after it was compared: the address compared is the one that opens.
     const link = await check((await start())("Notes", 1));
     const t = tap(a, async (_method, code, pass) => {
       const out = await pass();
@@ -930,7 +872,6 @@ test.skipIf(!chrome)(
       html(`<button>Main</button>${frames}${"<iframe></iframe>".repeat(4)}`),
     );
     await open(a, sites.https("site.test", "/late"));
-    // The first frame's list waits until the second one has its nodes, and then gives its own back.
     let lists = 0;
     const held = Promise.withResolvers<void>();
     const given = Promise.withResolvers<void>();
@@ -975,7 +916,6 @@ test.skipIf(!chrome)(
     };
     const s = Reflect.get(browser, "sessions").get(a.id);
     const original = s.cdp.send.bind(s.cdp);
-    // Every object an op's group got, by session, and the groups released in each session.
     const objects: { sessionId: string; objectId: string; group: string }[] = [];
     const released = new Set<string>();
     let fillGate: Promise<void> | null = null;
@@ -998,7 +938,6 @@ test.skipIf(!chrome)(
       if (method === "Runtime.releaseObjectGroup") released.add(`${sessionId} ${params.objectGroup}`);
       return out;
     };
-    // An object still held answers a call on it; a released one is gone.
     const gone = async () => {
       await until(() => s.unwinding.size === 0 && !s.group);
       const left: string[] = [];
@@ -1016,7 +955,6 @@ test.skipIf(!chrome)(
       return left;
     };
     try {
-      // Worked: a click in the page, one in the frame of another process, a check and a key.
       await act(a, { action: "click", selector: number("Outer") });
       await act(a, { action: "press", key: "Escape" });
       await act(a, { action: "click", selector: number("Inner") });
@@ -1025,7 +963,6 @@ test.skipIf(!chrome)(
       expect(sessions.size).toBe(2);
       for (const o of objects) expect(released.has(`${o.sessionId} ${o.group}`)).toBe(true);
       expect(await gone()).toEqual([]);
-      // Failed: the page changed since the check.
       objects.length = 0;
       const checked = await inspect(a, { action: "click", selector: number("Outer") });
       const t = tap(a, (_method, _code, pass) => pass());
@@ -1036,7 +973,6 @@ test.skipIf(!chrome)(
       ).toStartWith("page_changed:");
       expect(objects.length).toBeGreaterThan(0);
       expect(await gone()).toEqual([]);
-      // Canceled while it types: its objects go once its work settles.
       objects.length = 0;
       const hold = Promise.withResolvers<void>();
       fillGate = hold.promise;

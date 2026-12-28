@@ -1,7 +1,3 @@
-// Fake `claude` and `codex` for the tests (never the real one). They speak the same protocol the runner
-// uses: `--version`, the login check (`claude auth status --json`, `codex login status`) and the harness
-// turn in line-delimited JSON. In the turn, they start the runner's MCP server as the real CLI would
-// and call the tool asked for in the conversation with `[[call:name {json}]]`. Everything they saw goes to the log.
 import { spawn } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -9,26 +5,18 @@ import { createInterface } from "node:readline";
 
 export interface FakeCliConfig {
   kind: "claude" | "codex";
-  /** Line-delimited JSON file with what the CLI saw on each call. */
   log: string;
-  /** `claude auth status --json` (default: logged in to the max plan). */
   auth?: Record<string, unknown>;
-  /** `codex login status` (default: "Logged in using ChatGPT"). */
   codexLogin?: string;
-  /** `apiKeySource` of Claude Code's `init` (default: "none", which is the subscription). */
   apiKeySource?: string;
-  /** The turn ends with the plan limit. */
   limit?: boolean;
-  /** Files the CLI tries to read during the turn (the sandbox test checks which ones opened). */
   probe?: string[];
 }
 
 const RUNNER_MAIN = resolve(import.meta.dir, "..", "main.ts");
 
-/** Command of the runner's MCP server for the tests (the same `mcp` of the runner CLI). */
 export const testMcpCommand = (): string[] => [process.execPath, RUNNER_MAIN, "mcp"];
 
-/** Writes the fake executable in `dir` and returns its path. */
 export function fakeCliBin(dir: string, name: string, config: FakeCliConfig): string {
   const cfg = join(dir, `${name}.json`);
   writeFileSync(cfg, JSON.stringify(config));
@@ -41,7 +29,6 @@ export function fakeCliBin(dir: string, name: string, config: FakeCliConfig): st
   return bin;
 }
 
-/** Lines of the fake CLI's log. */
 export function fakeCliLog(path: string): Record<string, unknown>[] {
   let text = "";
   try {
@@ -55,8 +42,6 @@ export function fakeCliLog(path: string): Record<string, unknown>[] {
     .map((l) => JSON.parse(l) as Record<string, unknown>);
 }
 
-// ---- the executable ----
-
 const out = (obj: unknown) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 
 async function readStdin(): Promise<string> {
@@ -65,7 +50,6 @@ async function readStdin(): Promise<string> {
   return text;
 }
 
-/** Minimal MCP client (line-delimited JSON-RPC on the server's stdio). */
 function mcpClient(command: string, args: string[], env: Record<string, string>) {
   const child = spawn(command, args, { env, stdio: ["pipe", "pipe", "inherit"] });
   const pending = new Map<number, (msg: Record<string, unknown>) => void>();
@@ -107,10 +91,6 @@ function flagValue(args: string[], name: string): string | undefined {
   return i >= 0 ? args[i + 1] : undefined;
 }
 
-/**
- * Tools asked for after the agent's last answer (`You: ...`): `[[call:name {"a":1}]]`.
- * Several directives become calls at the same time, as the CLI does with parallel tools.
- */
 function requestedCalls(prompt: string): { name: string; input: unknown }[] {
   const fresh = prompt.slice(Math.max(0, prompt.lastIndexOf("You: ")));
   return [...fresh.matchAll(/\[\[call:([A-Za-z0-9_-]+) (\{.*?\})\]\]/gs)].map((m) => ({
@@ -119,7 +99,6 @@ function requestedCalls(prompt: string): { name: string; input: unknown }[] {
   }));
 }
 
-/** Calls the requested tools (in parallel) and builds the answer. */
 async function callAll(
   mcp: ReturnType<typeof mcpClient>,
   prompt: string,
@@ -133,7 +112,6 @@ async function callAll(
   return `Done: ${results.map((r) => r.text).join(" | ")}`;
 }
 
-/** Like the real one: with the config folder pointed elsewhere and no credential there, there is no login. */
 const noLogin = (env: string, file: string) => {
   const dir = process.env[env];
   return !!dir && !existsSync(join(dir, file));
@@ -172,7 +150,6 @@ async function claude(cfg: FakeCliConfig, args: string[]) {
     }),
   };
   const apiKey = (cfg.apiKeySource ?? "none") !== "none";
-  // Writes before init: the runner may kill the process as soon as it reads an init with an API key.
   if (apiKey) appendFileSync(cfg.log, `${JSON.stringify({ ...entry, waitedForKill: true })}\n`);
   out({
     type: "system",
@@ -223,7 +200,6 @@ async function claude(cfg: FakeCliConfig, args: string[]) {
 
 async function codex(cfg: FakeCliConfig, args: string[]) {
   if (args[0] === "--version") return console.log("codex-cli 9.9.9");
-  // The real one writes the login state to stderr.
   if (args[0] === "login") {
     if (noLogin("CODEX_HOME", "auth.json")) {
       console.error("Not logged in");

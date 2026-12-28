@@ -5,13 +5,11 @@ import { cx } from "../internal/cx.ts";
 export type AvatarSize = "sm" | "md" | "lg";
 
 export type AvatarProps = Omit<ComponentPropsWithRef<typeof AvatarPrimitive.Root>, "children"> & {
-  /** The person's name: the accessible name and the source of the initials. */
   name: string;
   src?: string;
   size?: AvatarSize;
 };
 
-/** Up to two initials: first and last word, so "Ana Beatriz Souza" becomes "AS". */
 export function initials(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean);
   const first = words[0];
@@ -21,7 +19,6 @@ export function initials(name: string): string {
   return letters.join("").toLocaleUpperCase();
 }
 
-/** A person. Round, with a photo or initials; agents use <AgentSigil /> instead. */
 export function Avatar({ name, src, size = "md", className, ...props }: AvatarProps) {
   return (
     <AvatarPrimitive.Root

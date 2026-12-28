@@ -1,8 +1,3 @@
-// `code.eval`: JavaScript an agent wrote, run by QuickJS compiled to WebAssembly. The code gets the language and
-// a `console`, and nothing of the environment: no files, network, processes or variables.
-// It runs in a worker because QuickJS only checks its deadline between the code's own steps: a long built-in call
-// would hold the runner past it, so the worker is killed. The worker starts from this same file, which in the
-// bundle is the whole runner (main.ts runs no command there).
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import type { CodeEvalResult } from "@vanr/engine/runner-protocol";
 import { cutText } from "@vanr/engine/text";
@@ -11,10 +6,8 @@ import { StreamMasker } from "./secrets";
 
 const MEMORY_MAX = 64 * 1024 * 1024;
 const STACK_MAX = 256 * 1024;
-/** Characters kept of the console, of the result and of the error. */
 const TEXT_MAX = 200_000;
 const LOAD_MS = 10_000;
-/** What a built-in call gets past the deadline before the worker is killed. */
 const KILL_AFTER_MS = 500;
 
 interface Job {
@@ -28,7 +21,6 @@ const isJob = (data: unknown): data is Job => typeof data === "object" && data !
 export function evaluate(input: {
   code: string;
   timeoutMs: number;
-  /** Every secret the runner knows, read when the code ends: a secret cut here is out of reach of later masks. */
   masks: () => [string, string][];
   signal: AbortSignal;
 }): Promise<CodeEvalResult> {
@@ -69,10 +61,7 @@ export function evaluate(input: {
   });
 }
 
-/**
- * Masks before the cut. In a text that goes on past the cap, what could be the start of a secret is dropped.
- * The masked text is cut again: a mask, or a NUL shown escaped (Postgres stores none), can take it past the cap.
- */
+/** Mask before cut; re-cut after mask/NUL escaping since both can grow text. */
 function maskText(raw: string, masks: [string, string][]): { text: string; cut: boolean } {
   const mask = new StreamMasker(masks);
   const cut = raw.length > TEXT_MAX;
@@ -99,7 +88,7 @@ async function runInWorker(
   { code, timeoutMs }: Job["codeEval"],
   post: (message: Message) => void,
 ): Promise<void> {
-  // Loaded only here: a QuickJS that doesn't load on some system fails the call, never the runner's start.
+  // Lazy load so QuickJS load failure fails only the call, not runner startup.
   const [{ newQuickJSWASMModuleFromVariant }, { default: variant }] = await Promise.all([
     import("quickjs-emscripten-core"),
     import("@jitl/quickjs-singlefile-mjs-release-sync"),
@@ -118,16 +107,13 @@ async function runInWorker(
   });
   const vm = runtime.newContext();
   type Handle = typeof vm.undefined;
-  // One character past the cap tells the runner the text was cut.
   const clip = (text: string) => text.slice(0, TEXT_MAX + 1);
-  // A string crosses to the host as C text, which ends at a NUL: it goes as JSON, where a NUL is escaped.
+  // Host C-string crossing truncates at NUL; transport via JSON escaping.
   const quote = vm.unwrapResult(
     vm.evalCode(`((apply, stringify, slice, string) => (value) =>
       stringify(apply(slice, string(value), [0, ${TEXT_MAX + 1}])))(Reflect.apply, JSON.stringify, String.prototype.slice, String)`),
   );
-  // `vm.dump` of an object JSON can't hold (a cycle, a BigInt) falls back to its `toString` as C text, cut at a
-  // NUL. This is the same dump done inside QuickJS, sent as JSON text whose value is what `vm.dump` returns. A
-  // fallback that isn't JSON is cut before it is quoted, or a long one would run QuickJS out of memory.
+  // Non-JSON fallback dumps inside QuickJS and cuts before quoting to cap memory.
   const dumpJson = vm.unwrapResult(
     vm.evalCode(`((apply, stringify, parse, slice, string) => (value) => {
       let props;
@@ -163,7 +149,6 @@ async function runInWorker(
   );
   const fromVm = (fn: Handle, handle: Handle): string =>
     vm.unwrapResult(vm.callFunction(fn, vm.undefined, handle)).consume((text) => vm.getString(text));
-  // What `vm.dump` gives, NUL included: a promise shows its state and its value or reason.
   const dumped = (handle: Handle): unknown => {
     const type = vm.typeof(handle);
     if (type === "string") return JSON.parse(fromVm(quote, handle));
@@ -191,7 +176,7 @@ async function runInWorker(
   let output = "";
   const log = vm.newFunction("log", (...args) => {
     if (output.length > TEXT_MAX) return;
-    // Formatted before `output` is read: a `toJSON` can write to the console too.
+    // Format before reading output because toJSON may write to console.
     const line = args.map(textOf).join(" ");
     output = clip(`${output}${line}\n`);
   });

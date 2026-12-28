@@ -1,6 +1,4 @@
 @layer vanr.components {
-  /* Button */
-
   .vr-button {
     --_height: var(--vr-control-md);
     --_pad: var(--vr-space-3);
@@ -124,8 +122,6 @@
     border-color: var(--vr-danger-hover);
   }
 
-  /* Disabled keeps readable text and loses its fill; the dashed edge says "not now". */
-
   .vr-button:disabled {
     background-color: var(--vr-bg-sunken);
     border-color: var(--vr-line-control);
@@ -144,7 +140,7 @@
     cursor: progress;
   }
 
-  /* Transparent, not hidden: the label stays the button's accessible name while it is busy. */
+  /* Opacity keeps the accessible label while busy. */
 
   .vr-button[data-loading] .vr-button__content {
     opacity: 0;
@@ -155,9 +151,6 @@
     inset: 0;
     margin: auto;
   }
-
-  /* Text controls: Input, Textarea, Select trigger. A raised fill with a soft shadow, never an
-     outlined box; the border stays transparent so an error or a disabled field can show one. */
 
   .vr-control {
     --_height: var(--vr-control-md);
@@ -205,7 +198,6 @@
     outline-offset: 1px;
   }
 
-  /* Flat depth takes the shadow away, so the field gets its edge back. */
   [data-depth="flat"] .vr-control {
     border-color: var(--vr-line-control);
   }
@@ -255,8 +247,6 @@
   .vr-select[data-state="open"] .vr-select__chevron {
     rotate: 180deg;
   }
-
-  /* Field */
 
   .vr-field {
     display: flex;
@@ -313,8 +303,6 @@
     color: var(--vr-fg-disabled);
   }
 
-  /* Checkbox, Radio, Switch */
-
   .vr-choice {
     display: inline-flex;
     align-items: flex-start;
@@ -339,7 +327,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* A switch with a state caption before it, as in an identity row. */
   .vr-choice--label-start {
     flex-direction: row-reverse;
     align-items: center;
@@ -392,8 +379,6 @@
     display: inline-flex;
   }
 
-  /* Round against the square checkbox: the shape says a radio picks one of many. */
-
   .vr-radio {
     border-radius: 50%;
   }
@@ -416,8 +401,7 @@
     gap: var(--vr-space-2);
   }
 
-  /* Switch: 38 x 22 with an 18 px thumb. Off is a neutral fill that reads as an edge by itself
-     (3:1); on is the success green. The border stays transparent until an error or disabled. */
+  /* Off fill provides 3:1 edge contrast; border stays transparent until error/disabled. */
 
   .vr-switch {
     position: relative;
@@ -481,7 +465,6 @@
     color: var(--vr-fg-disabled);
   }
 
-  /* Motion exists only for readers who have not asked for less of it. */
   @media (prefers-reduced-motion: no-preference) {
     .vr-button {
       transition:

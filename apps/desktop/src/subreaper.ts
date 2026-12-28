@@ -1,18 +1,7 @@
-// Linux child-subreaper launcher for Vanr Desktop's embedded runner supervisor.
-// Runs inside a tiny dedicated Bun helper child (leaving the desktop / test process untouched)
-// that enables `PR_SET_CHILD_SUBREAPER` before spawning the runner, guaranteeing that detached
-// (`setsid`) runner jobs and their grandchildren reparent directly to this helper instead of PID 1
-// and are completely terminated + reaped before the helper exits on either graceful stop OR
-// unexpected runner exit.
-
 export const SUPERVISOR_TREE_ID_ENV = "VANR_SUPERVISOR_TREE_ID";
 export const SUBREAPER_GRACE_MS_ENV = "VANR_SUBREAPER_GRACE_MS";
 
-/**
- * Self-contained Bun script executed via `bun -e <script> -- <execPath> <args...>` on Linux.
- * Kept inline as a string constant so it bundles inside `Resources/app/bun/index.js` without any
- * extra packaged file lookup or external path dependency.
- */
+/** Inlined so Resources/app/bun/index.js needs no extra packaged file lookup. */
 export const LINUX_SUBREAPER_SCRIPT = `
 import { spawn } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";

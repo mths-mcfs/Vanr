@@ -1,13 +1,3 @@
-// Every frame the runner sends is assembled here. The rule is to mask: every string of the frame, at any depth,
-// goes through the secret mask, except
-//   (a) a value of a closed set the protocol schema defines (a literal, an enum, the discriminator of a union),
-//       derived from the schema itself and kept only when the value is one of that set; and
-//   (b) an id the runner generated or the server sent in its request, listed in EXEMPT_IDS with the reason.
-// Keys of an object the protocol defines are not data and stay; keys of a free value (a tool input) are masked.
-// A field new in the protocol is masked without anyone listing it. Then every string and list is cut to its
-// limit in the schema, and the frame is validated with that schema before it leaves. A frame that still fails
-// becomes the minimal valid frame of its type (built from the ids and the error only, masked the same way), or
-// is not sent, as INVALID says for each type.
 import { types } from "node:util";
 import { type JobSnapshot, type RunnerFrame, runnerFrame } from "@vanr/engine/runner-protocol";
 import type { z } from "zod";
@@ -15,11 +5,6 @@ import { maskSecrets, StreamMasker } from "./secrets";
 
 export type Masks = [string, string][];
 
-/**
- * (b): the strings that go as they are, by `type:path`. Each is an id the runner made or the server sent: it
- * is how the server matches the frame to what it asked, and the runner did not read it from a CLI, a file or a
- * page.
- */
 export const EXEMPT_IDS: Record<string, string> = {
   "hello:session": "the single-use session the server issued for this connection",
   "hello:jobs[].jobId": "the job id the server chose in job.start",
@@ -37,13 +22,8 @@ export const EXEMPT_IDS: Record<string, string> = {
     "made by the runner (a counter) for this dialog; the person's answer names it",
 };
 
-/**
- * The free values (`z.unknown()`) whose keys stay: `result.data` is the result of an op, whose keys are the
- * result interfaces of the protocol (ExecResult, ReadResult, …), not data. Every string in it is masked.
- */
+/** result:data keys are protocol fields (not data); string values are still masked. */
 export const PROTOCOL_KEYS = new Set(["result:data"]);
-
-// ---- the schema ----
 
 type Def = {
   type: string;
@@ -59,7 +39,6 @@ type Def = {
 const defOf = (s: z.ZodType) => (s as unknown as { _zod: { def: Def } })._zod.def;
 const WRAPPERS = new Set(["optional", "nullable", "default", "prefault", "readonly", "catch", "nonoptional"]);
 
-/** The closed set of a literal or an enum schema, or `null` when the schema is not one. */
 function closedSet(schema: z.ZodType): unknown[] | null {
   const d = defOf(schema);
   if (d.type === "literal") return d.values ?? [];
@@ -67,7 +46,6 @@ function closedSet(schema: z.ZodType): unknown[] | null {
   return null;
 }
 
-/** The values a union option takes at `key` (its discriminator). */
 function valuesAt(option: z.ZodType, key: string): unknown[] {
   const d = defOf(option);
   if (d.type === "object") {
@@ -98,15 +76,10 @@ function setProp(out: Record<string, unknown>, key: string, value: unknown): voi
   }
 }
 
-// ---- the walk ----
-
 const DEPTH_MAX = 64;
 const TOO_DEEP = "[too deep]";
 
-/**
- * A free value (one the schema does not describe) with each string masked, keys too unless `keepKeys`, without
- * recursion: below `DEPTH_MAX` levels a value becomes a marker (a CLI can send a list nested 100,000 times).
- */
+/** Iterative walk capped at DEPTH_MAX (hostile CLIs can emit 100k-deep arrays). */
 export function maskDeep(value: unknown, masks: Masks, keepKeys = false): unknown {
   if (typeof value === "string") return maskText(value, masks);
   if (value === null || typeof value !== "object") return value;
@@ -170,7 +143,6 @@ type CompiledNode =
   | { kind: "primitive" }
   | { kind: "free"; keepKeys: boolean };
 
-/** Precompiles a Zod schema into a static walker tree so per-frame walks skip `_zod.def` reflection. */
 function compileNode(schema: z.ZodType, path: string, frameType: string): CompiledNode {
   let unwrapped = schema;
   let d = defOf(unwrapped);
@@ -248,7 +220,6 @@ function compileUnwrapped(schema: z.ZodType, d: Def, path: string, frameType: st
 
 const COMPILED_FRAME = compileNode(runnerFrame, "", "");
 
-/** The value shaped by its compiled schema: masked by default, exempt per (a) and (b), cut to limits. */
 function walkCompiled(node: CompiledNode, value: unknown, masks: Masks): unknown {
   switch (node.kind) {
     case "wrapped":
@@ -294,7 +265,6 @@ function walkCompiled(node: CompiledNode, value: unknown, masks: Masks): unknown
       return maskDeep(value, masks);
     }
     case "primitive":
-      // A number is not text and stays; anything else in its place is masked like a free value.
       if (typeof value === "string") return maskText(value, masks);
       return value !== null && typeof value === "object" ? maskDeep(value, masks) : value;
     case "free":
@@ -302,14 +272,10 @@ function walkCompiled(node: CompiledNode, value: unknown, masks: Masks): unknown
   }
 }
 
-/** The frame with every string masked (but the exemptions) and cut; not validated yet. */
 function shapeFrame(frame: unknown, masks: Masks): unknown {
   return walkCompiled(COMPILED_FRAME, frame, masks);
 }
 
-// ---- the exemptions, listed (for the tests and the review) ----
-
-/** Every string path of each frame type, with what the walk does with it: `masked`, `closed` (a) or `id` (b). */
 export function framePaths(): Map<string, Map<string, "masked" | "closed" | "id" | "free">> {
   const out = new Map<string, Map<string, "masked" | "closed" | "id" | "free">>();
   const visit = (
@@ -337,7 +303,6 @@ export function framePaths(): Map<string, Map<string, "masked" | "closed" | "id"
   return out;
 }
 
-/** Each object schema of a frame (the two `result` frames apart), cached once. */
 const FRAME_OPTIONS: z.ZodType[] = (() => {
   const out: z.ZodType[] = [];
   const add = (s: z.ZodType) => {
@@ -369,28 +334,18 @@ const OPTION_BY_TYPE = (() => {
   return out;
 })();
 
-/** The most jobs a `hello` carries (the rest goes as `job.done` after the welcome). */
 export const HELLO_JOBS_MAX = (() => {
   const hello = OPTION_BY_TYPE.get("hello");
   const jobs = hello && !(hello instanceof Map) ? defOf(hello).shape?.jobs : undefined;
   return (jobs && maxOf(jobs)) ?? 200;
 })();
 
-// ---- an invalid frame ----
-
 const ID_MAX = 64;
 const idOf = (v: unknown): string | null =>
   typeof v === "string" && v.length > 0 && v.length <= ID_MAX ? v : null;
 const field = (frame: unknown, key: string): unknown => (isRecord(frame) ? frame[key] : undefined);
 
-/**
- * What goes in place of an invalid frame, by type. First the frame is repaired: only the part that failed goes
- * (an item of a list, an optional field, a nullable one set to null, a required one set to the neutral value
- * of its type), the rest stays as it is, since the server stores what it gets (a hello overwrites the
- * environment's row, a job.done finishes the task); the outcome (`status`, `exitCode`, `ok`) changes only when
- * it is the field that failed. What cannot be repaired (a closed value, an id) becomes the form below, built only from the frame's ids and the error; `null`: the frame is dropped
- * and the runner goes on (the log says it). A frame over the socket's size limit is invalid too (see fit).
- */
+/** Repair invalid frames in place; fall back to INVALID form or drop (null). */
 export const INVALID: Record<RunnerFrame["type"], string> = {
   hello:
     "each failing field neutral (unknown, none, paused); a failing job leaves the hello and goes after the welcome",
@@ -414,7 +369,6 @@ export const INVALID: Record<RunnerFrame["type"], string> = {
 };
 
 const NO_TOOLS = { claude: false, codex: false, commands: false, browser: false };
-/** The neutral value of each field of a hello, for the one that fails. */
 const HELLO_NEUTRAL: Record<string, unknown> = {
   version: "unknown",
   protocol: 0,
@@ -433,7 +387,6 @@ const HELLO_NEUTRAL: Record<string, unknown> = {
   features: [],
 };
 
-// The values of `process.platform` and `process.arch`: a closed set Node defines.
 const OS_NAMES = new Set([
   "aix",
   "android",
@@ -463,14 +416,7 @@ const ARCH_NAMES = new Set([
 ]);
 const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 
-/**
- * The hello of a runner that does not know its secrets yet (it just started, or every read failed): nothing in
- * it is text from outside. Closed values, numbers and booleans stay; the version, the system and the features
- * stay only when they are what the runner itself makes (a version number, a Node platform, a known feature);
- * the session is the server's. The host name, the work folder, the folders, the CLI states, the sandbox's
- * reason and the jobs go neutral, and the real hello follows once the secrets are read (a new connection: the
- * server reads only the first hello of each one).
- */
+/** Neutral hello omits external text until masks load; reconnects for real hello. */
 export function neutralHello(
   frame: Extract<RunnerFrame, { type: "hello" }>,
   features: readonly string[],
@@ -556,7 +502,6 @@ function minimal(type: string, frame: unknown, why: string): unknown {
   }
 }
 
-/** The frame's own schema (the option of the union its `type`, and `ok`, choose). */
 function optionOf(frame: unknown): z.ZodType | undefined {
   const entry = OPTION_BY_TYPE.get(field(frame, "type"));
   return entry instanceof Map ? entry.get(field(frame, "ok")) : entry;
@@ -567,25 +512,11 @@ type Fix =
   | { holder: Record<string, unknown>; key: string; how: "delete" | "null" }
   | { holder: Record<string, unknown>; key: string; how: "set"; value: unknown };
 
-/**
- * Where the part of `frame` at an issue's path can be taken out: the deepest item of a list, optional field
- * (or field with a default) or nullable field on the way. A job that fails leaves a hello whole, and a hello's
- * field with no such place becomes its neutral value. `null`: nothing to take out (the frame is replaced).
- */
 const NONE = Symbol("no neutral value");
 
-/**
- * Required fields whose neutral value would do harm on the other side, so a frame that fails there is not
- * repaired: the size of a live frame is how the viewer maps the person's clicks onto the page (0 would put
- * every click at the left edge); the next frame replaces a dropped one.
- */
+/** Zeroing live_view dimensions breaks viewer click mapping; drop instead. */
 export const NO_NEUTRAL = new Set(["live_view.frame:width", "live_view.frame:height"]);
 
-/**
- * The neutral value of a schema's type: a list `[]`, a text `""`, a number 0, a record `{}`, and an object
- * made of the neutral values of its required fields (an optional one left out, a nullable one null). `NONE`
- * when some part has none (an enum, a literal, a boolean, a free value).
- */
 function neutralOf(schema: z.ZodType): unknown {
   const d = defOf(schema);
   if (d.type === "array") return [];
@@ -619,7 +550,6 @@ function fixAt(frame: Record<string, unknown>, path: PropertyKey[]): Fix | null 
   let schema = optionOf(frame);
   let holder: unknown = frame;
   let best: Fix | null = null;
-  // The failing field itself, when the walk reaches it: where a required field gets its neutral value.
   let last: { holder: Record<string, unknown>; key: string; schema: z.ZodType; at: string } | null = null;
   const steps: string[] = [];
   for (const key of path) {
@@ -646,9 +576,6 @@ function fixAt(frame: Record<string, unknown>, path: PropertyKey[]): Fix | null 
     schema = child;
   }
   if (best) return best;
-  // A required field with no optional part around it takes the neutral value of its type: the rest of the
-  // frame, and its outcome (`status`, `exitCode`, `ok`), stay. A closed value (an enum, a literal, a boolean),
-  // an id and a free value have no neutral one.
   if (last && path.length === steps.length) {
     const neutral = neutralOf(last.schema);
     const at = `${String(frame.type)}:${last.at}`;
@@ -662,11 +589,6 @@ function fixAt(frame: Record<string, unknown>, path: PropertyKey[]): Fix | null 
   return null;
 }
 
-/**
- * Takes out, in one pass, the place of every issue (the items of a list are filtered at once, from the last),
- * and goes again until the frame is valid or nothing is left to take out. No count limits it: each pass takes
- * something out of a finite frame.
- */
 function repair(frame: Record<string, unknown>): RunnerFrame | null {
   for (;;) {
     const parsed = runnerFrame.safeParse(frame);
@@ -838,12 +760,7 @@ function toWireRec(value: unknown, key: string, ancestors: Set<object>, depth: n
   }
 }
 
-/**
- * In-memory normalizer matching `JSON.stringify(value, bigintReplacer)` + `JSON.parse`: calls `.toJSON(key)`,
- * normalizes `-0` to `0`, `NaN`/`Infinity` to `null`, `bigint` to string, omits `undefined`/functions/symbols
- * in objects (converting them and sparse array holes to `null` in arrays), unwraps boxed primitives, accepts
- * shared DAG references while rejecting true cycles (`null`), and switches to an iterative stack past depth 512.
- */
+/** Matches JSON.stringify(v, bigintReplacer)+parse; iterative past depth 512. */
 export function toWireFast(value: unknown): unknown {
   try {
     const out = toWireRec(value, "", new Set<object>(), 0);
@@ -853,22 +770,17 @@ export function toWireFast(value: unknown): unknown {
   }
 }
 
-/**
- * The frame as it goes to the server: as the wire will carry it, masked (all but the exemptions), cut to the
- * schema, valid. A frame that still fails the schema is repaired or replaced as INVALID says for its type (or
- * `null`: it is not sent).
- */
 export function assemble(frame: RunnerFrame, masks: Masks): RunnerFrame | null {
   const wire = toWireFast(frame);
   const shaped = wire === null ? null : shapeFrame(wire, masks);
   const parsed = runnerFrame.safeParse(shaped);
   if (parsed.success) return parsed.data;
-  // The error text names where the frame failed and how, not the value; it is masked like any other text.
+  // Error text names failing path/rule, never the value; masked like any other text.
   const issue = parsed.error.issues[0];
   const why = `The runner could not send this ${frame.type} (${issue ? `${issue.path.join(".")}: ${issue.code}` : "invalid"})`;
   if (isRecord(shaped)) {
     const repaired = repair(shaped);
-    // A cli.changed with nothing left would erase what the server knows: it does not go.
+    // Dropping cli.changed avoids clearing known CLI states on the server.
     if (shaped.type === "cli.changed")
       return repaired?.type === "cli.changed" && Object.keys(repaired.cli).length ? repaired : null;
     if (repaired) return repaired;
@@ -877,26 +789,18 @@ export function assemble(frame: RunnerFrame, masks: Masks): RunnerFrame | null {
   return fallback ? validated(shapeFrame(toWireFast(fallback), masks)) : null;
 }
 
-/** A job snapshot as it goes to the server (in `job.done`, `hello` and `job.status`), masked and valid. */
 export function assembleSnapshot(job: JobSnapshot, masks: Masks): JobSnapshot {
   const frame = assemble({ type: "job.done", job }, masks);
   if (frame?.type !== "job.done") throw new Error("a job.done frame with a valid job id always assembles");
   return frame.job;
 }
 
-// ---- the size of a frame ----
-
-/**
- * The most a frame takes on the socket, in bytes. The server closes the runner's socket over 4 MiB
- * (its `MAX_FRAME` for this socket counts characters: a byte count is never smaller).
- */
+/** Server closes sockets over 4 MiB (char count, so UTF-8 byte count is safer). */
 export const FRAME_BYTES_MAX = 4 * 1024 * 1024;
-/** What the jobs of a hello may take, with room for the rest; the jobs that do not fit go after the welcome. */
 export const HELLO_JOBS_BYTES = 1024 * 1024;
 const CUT_MARK = "\n[cut by the runner: the frame was over the size limit]";
 const bytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v));
 
-/** The longest string of a value, where it is, without recursion. */
 function longest(
   value: unknown,
 ): { holder: Record<PropertyKey, unknown>; key: PropertyKey; size: number } | null {
@@ -916,12 +820,6 @@ function longest(
   return best;
 }
 
-/**
- * A valid frame over the size limit, made to fit, or `null`: a hello leaves its last jobs out (they go after
- * the welcome), a result becomes `too_large`, a browser frame is dropped (the next one replaces it), and any
- * other frame has its longest strings cut, marked, until it fits (a job.done with a huge diff goes with the
- * diff cut, not lost).
- */
 function fit(frame: RunnerFrame, masks: Masks): RunnerFrame | null {
   if (frame.type === "live_view.frame") return null;
   if (frame.type === "result")
@@ -954,10 +852,6 @@ export interface SerializedFrame {
   json: string;
 }
 
-/**
- * The one way a frame becomes what goes on the socket: assembled (masked, cut, valid), serialized, and made
- * to fit the socket's size limit. Returns both the post-`fit` frame and its JSON string, or `null`.
- */
 export function prepare(frame: RunnerFrame, masks: Masks): SerializedFrame | null {
   const out = assemble(frame, masks);
   if (!out) return null;
@@ -967,22 +861,11 @@ export function prepare(frame: RunnerFrame, masks: Masks): SerializedFrame | nul
   return fitted ? { frame: fitted, json: JSON.stringify(fitted) } : null;
 }
 
-/**
- * The one way a frame becomes what goes on the socket: assembled (masked, cut, valid), serialized, and made
- * to fit the socket's size limit. `null`: nothing goes.
- */
 export function serialize(frame: RunnerFrame, masks: Masks): string | null {
   return prepare(frame, masks)?.json ?? null;
 }
 
-// ---- flows ----
-
-/**
- * Frames that carry pieces of one text (the text deltas of a harness turn, the output of a command, the lines
- * of a job) go through one stream masker per flow, so a secret split between two frames does not go out in
- * either; `end` gives the tail it held, which goes before the flow's last frame. The masks are read again at
- * each piece (`masks()`): a secret that appears in the middle of a flow masks what comes after it.
- */
+/** Per-flow StreamMasker holds partial secret tails; end() flushes before final frame. */
 export class Flows {
   private readonly open = new Map<string, StreamMasker>();
 

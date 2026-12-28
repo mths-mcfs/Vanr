@@ -1,7 +1,3 @@
-// Ambient TypeScript declarations for Electrobun 2.0.8 main and browser SDKs.
-// Mirrors `.hutch/devkit/api/sdks/main/index.ts` and `.hutch/devkit/api/browser/index.ts`
-// so `bun run typecheck` and headless CI pass cleanly without projecting `.hutch/devkit`.
-
 declare module "electrobun/main" {
   export interface ElectrobunEvent<DataType = unknown, ResponseType = unknown> {
     name: string;

@@ -131,7 +131,6 @@ describe.skipIf(!Bun.which("docker"))("docker compose config", () => {
 
 test("the restore drill counts only a recovered copy, always stops it, and fails if it didn't count", async () => {
   const text = await Bun.file(join(dir, "pgbackrest.conf.example")).text();
-  // To the end of the drill's block, so that its exit status is the one a scheduler sees.
   const steps = text.match(/^# +rc=0\n[\s\S]*?(?=\n#\n)/m)?.[0].replace(/^# +/gm, "") ?? "";
   const run = (recovery: string, start = "true") => {
     const psql = `psql() { case "$*" in *pg_is_in_recovery*) ${recovery};; *) echo counted;; esac; }; export -f psql`;

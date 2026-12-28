@@ -82,7 +82,6 @@ describe("global quick-open hotkeys", () => {
     mgr.dispose();
     expect(mgr.currentAccelerator).toBeNull();
     expect(active.size).toBe(0);
-    // Dispose is idempotent and blocks future registrations.
     mgr.dispose();
     expect(mgr.register("Control+K", () => hits++)).toBe(false);
   });
@@ -96,7 +95,6 @@ describe("global quick-open hotkeys", () => {
     runtime.rejectShortcutRegistration = true;
 
     expect(mgr.rebind("Control+Alt+O")).toBe(false);
-    // Reject flag was true during rollback too; now allow rollback on a targeted reject backend:
     mgr.dispose();
 
     const active = new Set<string>();

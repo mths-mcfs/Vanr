@@ -2,7 +2,6 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import net from "node:net";
 import { type NetBlock, type NetGuard, startNetGuard } from "./net-guard";
 
-// Test destination on 127.0.0.2 (allowed by the range) and a "victim" on 127.0.0.1 on the same port.
 const BIG = "x".repeat(4 * 1024 * 1024);
 let site: ReturnType<typeof Bun.serve>;
 let victim: ReturnType<typeof Bun.serve>;
@@ -37,7 +36,6 @@ afterAll(() => {
   victim.stop(true);
 });
 
-/** Talks to the proxy in raw text and returns everything it answered until it closed. */
 function raw(text: string, after?: (sock: net.Socket, first: string) => void): Promise<string> {
   return new Promise((resolve, reject) => {
     const sock = net.connect({ host: "127.0.0.1", port: guard.port }, () => sock.write(text));
@@ -113,7 +111,6 @@ test("an allowed CONNECT becomes a tunnel; CONNECT to the internal network is re
 });
 
 test("DNS rebinding: the name is resolved once per connection and the connection goes to the checked IP", async () => {
-  // A check and a connection with different resolutions (the attack) would reach the victim on the even answer.
   let n = 0;
   dns.set("flip.test", () => (++n % 2 === 1 ? ["127.0.0.2"] : ["127.0.0.1"]));
   const results = [];

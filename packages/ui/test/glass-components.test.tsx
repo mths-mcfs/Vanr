@@ -5,7 +5,7 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { act, useEffect } from "react";
 import { renderToString } from "react-dom/server";
 
-// Radix caches DOM presence at module load time, so load it in an isolated process after registering DOM.
+// Radix caches DOM presence at module load; isolate after DOM setup.
 if (process.env.VANR_GLASS_DOM_TEST !== "1") {
   test("Liquid Glass components SSR, hydration, fallback, and scroll separation", async () => {
     const child = Bun.spawn([process.execPath, "test", import.meta.path], {
@@ -308,23 +308,18 @@ if (process.env.VANR_GLASS_DOM_TEST !== "1") {
           );
         });
 
-        // Zero warnings (no console.warn from useGlassCanvas or runtime).
         expect(logged).toEqual([]);
-        // Without WebGL2, no host is marked ready.
         expect(document.querySelectorAll("[data-glass-ready]").length).toBe(0);
 
-        // Toast root is a glass host; the viewport is not.
         const toastRoot = document.querySelector(".vr-toast");
         const toastViewport = document.querySelector(".vr-toast__viewport");
         expect(toastRoot?.hasAttribute("data-glass-host")).toBe(true);
         expect(toastViewport?.hasAttribute("data-glass-host")).toBe(false);
 
-        // Dialog is a glass host with inner .vr-dialog__body.
         const dialog = document.querySelector(".vr-dialog");
         expect(dialog?.hasAttribute("data-glass-host")).toBe(true);
         expect(dialog?.querySelector(".vr-dialog__body")).not.toBeNull();
 
-        // Floating drawer and FloatingPanel are glass hosts with inner scroll; edge drawer is flat.
         const drawers = [...document.querySelectorAll(".vr-drawer")];
         const edgeDrawer = drawers.find((el) => !el.classList.contains("vr-drawer--floating"));
         const floatingDrawers = drawers.filter((el) => el.classList.contains("vr-drawer--floating"));
@@ -336,18 +331,15 @@ if (process.env.VANR_GLASS_DOM_TEST !== "1") {
           expect(drawer.querySelector(".vr-drawer__scroll")).not.toBeNull();
         }
 
-        // Menu and Select items carry data-glass-item.
         expect(document.querySelectorAll('[role="menuitem"][data-glass-item]').length).toBeGreaterThan(0);
         expect(document.querySelectorAll('[role="menuitemradio"][data-glass-item]').length).toBeGreaterThan(
           0,
         );
         expect(document.querySelectorAll('[role="option"][data-glass-item]').length).toBeGreaterThan(0);
 
-        // Popover and Menu place content inside .vr-popover__scroll.
         expect(document.querySelector(".vr-popover--panel > .vr-popover__scroll")).not.toBeNull();
         expect(document.querySelector(".vr-menu > .vr-popover__scroll")).not.toBeNull();
 
-        // Uncontrolled Switch and Tabs still work interactively.
         const sw = container.querySelector<HTMLButtonElement>('[role="switch"]:not(:disabled)');
         expect(sw?.getAttribute("aria-checked")).toBe("true");
         await act(async () => {
@@ -425,12 +417,10 @@ if (process.env.VANR_GLASS_DOM_TEST !== "1") {
       stubMedia(false);
       expect(themeOf(el)).toBe("light");
 
-      // Explicit data-theme on root wins over OS scheme.
       stubMedia(true);
       document.documentElement.dataset.theme = "light";
       expect(themeOf(el)).toBe("light");
 
-      // Scoped data-theme on an ancestor wins over root.
       const scoped = document.createElement("div");
       scoped.dataset.theme = "dark";
       scoped.append(el);
@@ -457,7 +447,6 @@ if (process.env.VANR_GLASS_DOM_TEST !== "1") {
       expect(darkRgb[1]).toBeCloseTo(237 / 255, 3);
       expect(darkRgb[2]).toBeCloseTo(237 / 255, 3);
 
-      // Computed rgb() strings also parse cleanly.
       const parsed = cssColorToRgb("rgb(157, 144, 248)", "#000000", probe, "dark");
       expect(parsed[0]).toBeCloseTo(157 / 255, 3);
       expect(parsed[1]).toBeCloseTo(144 / 255, 3);
@@ -505,15 +494,12 @@ if (process.env.VANR_GLASS_DOM_TEST !== "1") {
         return getComputedStyle(el);
       };
 
-      // Hosts with data-glass-host must never scroll directly.
       expect(make("vr-dialog").overflow).toBe("visible");
       expect(make("vr-popover").overflow).toBe("visible");
       expect(make("vr-drawer vr-drawer--floating").overflow).toBe("visible");
 
-      // Edge drawer stays flat and keeps its own scroll.
       expect(make("vr-drawer").overflowY).toBe("auto");
 
-      // Inner containers own vertical scrolling with min-height: 0.
       for (const inner of [
         "vr-dialog__body",
         "vr-popover__scroll",

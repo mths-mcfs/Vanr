@@ -1,6 +1,3 @@
-// Runner config on the customer's host: `~/.vanr-runner/config.json`, folder 0700, file 0600,
-// atomic write (temporary file + rename). The token authenticates the runner; the agents' secrets
-// live in another file, encrypted (see secrets.ts).
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -25,17 +22,13 @@ export interface RunnerConfig {
   token: string;
   workspaceId: string;
   workspaceName: string;
-  /** Work folder: each agent gets a subfolder `<handle>-<last 8 of the id>`. */
   workDir: string;
   access: RunnerAccess;
   paused: boolean;
   maxConcurrentJobs: number;
   jobMaxSeconds: number;
-  /** Agent processes inside the sandbox (default). Only the person turns it off, here (`sandbox off`). */
   sandbox: boolean;
-  /** Updates itself when the server offers a new signed version (default). */
   autoUpdate: boolean;
-  /** Optional generic ACP agent configured explicitly on this host (`vanr acp set`). */
   acp?: AcpConfig;
 }
 
@@ -50,7 +43,6 @@ export function ensureDir(path: string): void {
   chmodSync(path, 0o700);
 }
 
-/** Writes without leaving a half-written file: writes next to it and renames. */
 export function writePrivate(path: string, data: string): void {
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, data, { mode: 0o600 });
@@ -120,7 +112,6 @@ function normalizeAccess(access?: RunnerAccess): RunnerAccess {
   return { folders: access.folders, tools };
 }
 
-/** The file as written by any runner version: every field may be missing and gets its default below. */
 const configFile = z.object({
   server: z.string().optional(),
   runnerId: z.string().optional(),
@@ -183,7 +174,6 @@ export function configMtime(home: string): number {
   }
 }
 
-/** Server address: http(s) only, no trailing slash, no query. */
 export function normalizeServer(input: string): string {
   const u = new URL(input);
   if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("Server must be http(s)");

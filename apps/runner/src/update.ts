@@ -1,7 +1,3 @@
-// Runner update (F5-3.3-P0-01). Asks the server for the latest version, checks the manifest signature
-// with the public key pinned here (the private one lives only on the server, in RUNNER_SIGNING_KEY),
-// rejects an equal or older version, downloads the bundle, checks size and sha256, runs the new bundle with
-// `version` before swapping, and only then swaps the file (the old one stays in `.prev`). The caller restarts.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -14,7 +10,6 @@ import {
 import { PRODUCT } from "@vanr/product";
 import { RUNNER_VERSION } from "./config";
 
-/** The updater's default public key. The matching seed only exists on the server (RUNNER_SIGNING_KEY). */
 export const RUNNER_UPDATE_PUBLIC_KEY = "UxlTUh+tn+rWXx/RoZ4Z4cL6xSzPDTyHxazD/EXmd4c=";
 export const RUNNER_UPDATE_PUBLIC_KEYS: readonly string[] = [RUNNER_UPDATE_PUBLIC_KEY];
 const UPDATE_KEYS_ENV = `${PRODUCT.slug.toUpperCase()}_RUNNER_UPDATE_PUBLIC_KEY`;
@@ -43,13 +38,11 @@ export class UpdateError extends Error {
 
 export interface UpdateOptions {
   server: string;
-  /** File of the running bundle (`<runner home>/<name>.mjs`). */
   bundlePath: string | null;
   current?: string;
   publicKey?: string;
   publicKeys?: readonly string[];
   fetch?: typeof fetch;
-  /** Runtime that runs the bundle (Node or Bun); used to check the new bundle before swapping. */
   runtime?: string;
 }
 
@@ -66,12 +59,7 @@ function validUpdatePublicKey(raw: string, source: string): string {
   return key;
 }
 
-/**
- * Trusted Ed25519 public keys: an explicit option overrides everything; otherwise, when either
- * `VANR_RUNNER_UPDATE_PUBLIC_KEY` or `VANR_RUNNER_UPDATE_PUBLIC_KEYS` is explicitly set (comma or
- * whitespace separated), that environment list is authoritative so a compromised built-in key can be
- * revoked. An explicitly set but empty or malformed list fails closed.
- */
+/** Env key list overrides built-in key for revocation; empty/malformed fails closed. */
 export function trustedUpdatePublicKeys(
   opts: Pick<UpdateOptions, "publicKey" | "publicKeys"> = {},
   env: NodeJS.ProcessEnv = process.env,
@@ -99,13 +87,11 @@ export function trustedUpdatePublicKeys(
   return [...RUNNER_UPDATE_PUBLIC_KEYS];
 }
 
-/** The bundle this process runs, if it runs from one (in development it runs from the source). */
 export function runningBundle(argv: string[] = process.argv): string | null {
   const script = argv[1];
   return script?.endsWith(".mjs") ? script : null;
 }
 
-/** Checked manifest of a newer version, or `null` if it is already on the latest. */
 export async function checkUpdate(opts: UpdateOptions): Promise<UpdateManifest | null> {
   const doFetch = opts.fetch ?? fetch;
   let res: Response;
@@ -138,7 +124,6 @@ export async function checkUpdate(opts: UpdateOptions): Promise<UpdateManifest |
   return m;
 }
 
-/** Downloads, checks and swaps the bundle. Returns the installed version. */
 async function installUpdate(m: UpdateManifest, opts: UpdateOptions): Promise<string> {
   if (!opts.bundlePath || !existsSync(opts.bundlePath))
     throw new UpdateError("not_installed", "This runner runs from source; update it with git");
@@ -154,7 +139,7 @@ async function installUpdate(m: UpdateManifest, opts: UpdateOptions): Promise<st
   const next = `${opts.bundlePath}.new.mjs`;
   writeFileSync(next, bytes, { mode: 0o644 });
   chmodSync(next, 0o644);
-  // The new bundle has to start and report the signed version before it takes the place of the current one.
+  // Verify new bundle executes and prints the signed version before swapping.
   const check = spawnSync(opts.runtime ?? process.execPath, [next, "version"], {
     encoding: "utf8",
     timeout: 30_000,
@@ -172,14 +157,12 @@ async function installUpdate(m: UpdateManifest, opts: UpdateOptions): Promise<st
   return m.version;
 }
 
-/** Goes back to the bundle from before the last update. */
 export function rollbackUpdate(bundlePath: string | null): boolean {
   if (!bundlePath || !existsSync(`${bundlePath}.prev`)) return false;
   renameSync(`${bundlePath}.prev`, bundlePath);
   return true;
 }
 
-/** Checks and installs; `null` when it is already on the latest version. */
 export async function update(opts: UpdateOptions): Promise<string | null> {
   const m = await checkUpdate(opts);
   if (!m) return null;

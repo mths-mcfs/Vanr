@@ -1,26 +1,7 @@
-/*
- * Vanr design tokens.
- *
- * Every color is written once as light-dark(<sage>, <obsidian>). The active scheme comes from
- * `color-scheme`: it follows the OS by default and is pinned by <html data-theme="light|dark">.
- * Portalled overlays (dialog, menu, tooltip, select, toast) live in <body>, so they inherit the
- * scheme from the document root.
- *
- * More attributes on <html> restyle the same tokens:
- *   data-accent="violet|amber|sage"  trades the monochrome accent for a color
- *   data-depth="flat|rich"           takes the shadows off, or makes them deeper
- *   data-grain="off"                 makes every surface smooth
- *   data-motion="off"                stills everything, as prefers-reduced-motion does (base.css)
- *   data-shape="round|square"        draws agents and people in one shape (components/display.css)
- *
- * The contrast test (test/contrast.test.ts) parses this file: keep color values as literal hex.
- */
 @layer vanr.tokens {
   :root {
     color-scheme: light dark;
 
-    /* Surfaces, from the back of the room to the front: desk, list column, sheet, card, panel.
-       Sage light is warm, obsidian dark is a pure gray. */
     --vr-bg-desk: light-dark(#d8d5c7, #090909);
     --vr-bg-sunken: light-dark(#e1ded0, #111111);
     --vr-bg-canvas: light-dark(#eae7dc, #171717);
@@ -29,39 +10,31 @@
     --vr-bg-hover: light-dark(#e4e1d5, #262626);
     --vr-bg-active: light-dark(#dcd9cb, #2e2e2e);
     --vr-bg-inverse: light-dark(#1e201b, #ededed);
-    /* Behind a dialog: always darkens the page, in both themes. */
     --vr-scrim: light-dark(#1b1c18, #000000);
 
-    /* Text: all four read (4.5:1) on every surface above, its darkest and lightest grain included, and
-       on every wash below. */
     --vr-fg: light-dark(#1b1c18, #f0f0f0);
     --vr-fg-muted: light-dark(#45463e, #b8b8b8);
     --vr-fg-subtle: light-dark(#4b4b43, #a6a6a6);
     --vr-fg-disabled: light-dark(#505047, #9d9d9d);
     --vr-fg-inverse: light-dark(#f5f3eb, #111111);
 
-    /* Lines: `line` separates and may fade; `line-control` is the edge of a control and reads (3:1). */
     --vr-line: light-dark(#d2cfc2, #2d2d2d);
     --vr-line-control: light-dark(#696a62, #858585);
     --vr-focus: light-dark(#1e201b, #ededed);
 
-    /* Accent: ink by default, so the agents own the color. The variants are at the end. */
     --vr-accent: light-dark(#1e201b, #ededed);
     --vr-accent-hover: light-dark(#34372f, #ffffff);
     --vr-on-accent: light-dark(#f5f3eb, #111111);
     --vr-accent-fg: light-dark(#1e201b, #ededed);
     --vr-accent-wash: light-dark(#d9d6ca, #2c2c2c);
 
-    /* Waiting on a person's decision: an approval, a question. Other warnings use the warning tone. */
     --vr-decision: light-dark(#7a4100, #eda33c);
     --vr-decision-wash: light-dark(#f3e0bf, #3a2a12);
 
-    /* Destructive fill */
     --vr-danger: light-dark(#b42318, #ee8579);
     --vr-danger-hover: light-dark(#961c13, #f5a39a);
     --vr-on-danger: light-dark(#ffffff, #2b0b07);
 
-    /* Tones: text and wash pairs for callouts, toasts and status badges */
     --vr-info-fg: light-dark(#2944c8, #9aacff);
     --vr-info-wash: light-dark(#dde2f6, #252b47);
     --vr-success-fg: light-dark(#2b6637, #7ccb8f);
@@ -73,7 +46,6 @@
     --vr-neutral-fg: light-dark(#45463e, #b8b8b8);
     --vr-neutral-wash: light-dark(#e1ded0, #111111);
 
-    /* Agent tones: the wash and the ink of what belongs to an agent in the calendar */
     --vr-agent-teal-wash: light-dark(#d3ebe7, #173430);
     --vr-agent-teal-ink: light-dark(#12665f, #6fd0c3);
     --vr-agent-cobalt-wash: light-dark(#dde2f6, #252b47);
@@ -91,9 +63,7 @@
     --vr-agent-ink-wash: light-dark(#e2e0d9, #2a2722);
     --vr-agent-ink-ink: light-dark(#3d3a34, #d6d0c4);
 
-    /* Tiles: the solid tone a sector wears on its tile (components/blocks.css), under a white glyph.
-       Light is the tone's ink; dark is lifted until the tile stands off every dark surface (3:1)
-       and still carries white (4.5:1). */
+    /* Dark tiles lifted for 3:1 surface separation and 4.5:1 white glyphs. */
     --vr-agent-teal-tile: light-dark(#12665f, #1f847b);
     --vr-agent-cobalt-tile: light-dark(#2944c8, #586ed8);
     --vr-agent-amber-tile: light-dark(#7f4d00, #9c6d24);
@@ -104,7 +74,6 @@
     --vr-agent-ink-tile: light-dark(#3d3a34, #7a766c);
     --vr-on-tile: light-dark(#ffffff, #ffffff);
 
-    /* Type */
     --vr-font-ui: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
     --vr-font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace;
     --vr-font-title: var(--vr-font-ui);
@@ -126,7 +95,6 @@
     --vr-weight-medium: 500;
     --vr-weight-strong: 600;
 
-    /* Space: 4 px grid */
     --vr-space-1: 0.25rem;
     --vr-space-2: 0.5rem;
     --vr-space-3: 0.75rem;
@@ -137,17 +105,14 @@
     --vr-space-10: 2.5rem;
     --vr-space-12: 3rem;
 
-    /* Shape */
     --vr-radius-1: 4px;
     --vr-radius-2: 8px;
     --vr-radius-3: 12px;
     --vr-radius-pill: 999px;
     --vr-border: 1px;
     --vr-ring: 2px;
-    /* Surfaces and washes are solid colors of their own, never another one seen through. */
     --vr-opacity-solid: 1;
 
-    /* Elevation: decoration only. A shadow never stands in for the edge of a control. */
     --vr-shadow-control:
       inset 0 1px 0 light-dark(rgb(255 254 249 / 0.7), rgb(255 255 255 / 0.06)),
       0 1px 2px light-dark(rgb(38 39 28 / 0.08), rgb(0 0 0 / 0.3));
@@ -160,13 +125,11 @@
       inset 0 1px 0 light-dark(rgb(255 254 249 / 0.7), rgb(255 255 255 / 0.08)),
       0 14px 36px light-dark(rgb(38 39 28 / 0.14), rgb(0 0 0 / 0.56));
 
-    /* Control heights */
     --vr-control-sm: 1.5rem;
     --vr-control-md: 2rem;
     --vr-control-lg: 2.5rem;
 
-    /* Layers. Everything that floats from a control (list, menu, tooltip) sits above the modal,
-       because those controls can live inside a dialog. */
+    /* Floating control overlays sit above modals (controls can live inside dialogs). */
     --vr-z-raised: 10;
     --vr-z-overlay: 300;
     --vr-z-modal: 400;
@@ -174,7 +137,6 @@
     --vr-z-toast: 600;
     --vr-z-tooltip: 700;
 
-    /* Motion */
     --vr-duration-fast: 120ms;
     --vr-duration-base: 150ms;
     --vr-duration-slow: 180ms;
@@ -189,14 +151,7 @@
     color-scheme: dark;
   }
 
-  /*
-   * Surface grain: a tile for the `background-image` of a plane, painted on the plane itself. Only
-   * the frame is grained: the desk (page background and icon rail) and the chrome. The sheet and
-   * whatever floats over it are smooth, so their tokens are `none`; they stay defined so a rule that
-   * still paints them stays valid. The tiles come from scripts/generate-grain.ts. light-dark() takes
-   * only colors, so the theme picks the tile here; :where() keeps these rules weaker than
-   * data-grain="off".
-   */
+  /* light-dark() accepts colors only; :where() lets data-grain="off" override. */
   :where(:root) {
     --vr-grain-desk: url("./grain/desk-light.png");
     --vr-grain-chrome: url("./grain/chrome-light.png");
@@ -250,7 +205,6 @@
     --vr-accent-wash: light-dark(#d3e1d1, #1d3026);
   }
 
-  /* Flat: what sits on the page loses its shadow; what floats over it keeps one. */
   [data-depth="flat"] {
     --vr-shadow-control: none;
     --vr-shadow-well: none;

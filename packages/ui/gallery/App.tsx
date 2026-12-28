@@ -93,7 +93,6 @@ import { SectorsSection } from "./SectorsSection.tsx";
 type Theme = "light" | "dark" | "system";
 type Page = "components" | "states";
 
-/** The finish attributes of <html>, each with its default first; the default leaves the attribute out. */
 const FINISH = {
   accent: ["default", "violet", "amber", "sage"],
   depth: ["default", "flat", "rich"],
@@ -162,7 +161,6 @@ export function App() {
   const [page, setPage] = useState<Page>(readPage);
   const t = copy[locale];
 
-  // The theme lives on <html> so portalled overlays in <body> pick it up too.
   useEffect(() => {
     const root = document.documentElement;
     if (theme === "system") delete root.dataset.theme;
@@ -447,7 +445,6 @@ function OverlaysSection({ t }: { t: Copy }) {
             <Field label={t.agentForm.nameLabel} hint={t.agentForm.nameShownInChat}>
               <Input defaultValue="Scout" />
             </Field>
-            {/* A select list and a menu opened from inside the dialog must float above it. */}
             <Field label={t.agentForm.modelPickerLabel}>
               <Select placeholder={t.agentForm.modelPrompt}>
                 <SelectItem value="haiku">claude-haiku-5-5</SelectItem>
@@ -708,7 +705,6 @@ function IdentitySection({ t }: { t: Copy }) {
   );
 }
 
-/** The face each option is swapped into: plain enough that the option is what you see. */
 const BASE_LOOK: AgentLook & AgentAppearance = {
   color: "lavanda",
   body: "cat",
@@ -989,8 +985,6 @@ function EmptySection({ t }: { t: Copy }) {
     </Section>
   );
 }
-
-/* States page: one row per control, one column per state, all drawn by the package's own CSS. */
 
 type Column = keyof Copy["stateMatrix"]["columnNames"];
 const COLUMNS: Column[] = ["default", "hover", "focus", "active", "disabled", "loading", "error"];

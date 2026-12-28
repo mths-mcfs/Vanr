@@ -6,18 +6,12 @@ export type KillSwitchToggleProps = Omit<
   ComponentPropsWithRef<typeof SwitchPrimitive.Root>,
   "asChild" | "children" | "checked" | "defaultChecked" | "onCheckedChange"
 > & {
-  /** Visible label: what the switch stops, such as the sector's name. */
   label: ReactNode;
   paused: boolean;
   onPausedChange?: (paused: boolean) => void;
-  /** The visible state words, in the interface language. */
   stateLabels: { running: string; paused: string };
 };
 
-/**
- * Pauses or resumes everything a sector runs. The switch is on while the sector runs; the state
- * word beside it says which, so the state never rests on color alone.
- */
 export function KillSwitchToggle({
   label,
   paused,

@@ -36,7 +36,6 @@ function setup() {
 const live = (target: string, rel: string) =>
   existsSync(join(target, rel)) ? readFileSync(join(target, rel), "utf8") : null;
 
-/** The work folder as it was before staging, read back file by file. */
 const untouched = (target: string) => ({
   a: live(target, "a.txt"),
   b: live(target, "b.txt"),
@@ -46,7 +45,6 @@ const untouched = (target: string) => ({
 });
 const ORIGINAL = { a: "a1\n", b: "b1\n", c: "c1\n", old: "old\n", added: null };
 
-/** Three edits, a delete and a file in new folders: five writes in promote order. */
 function stageAll(ws: StagingWorkspace) {
   ws.write("a.txt", "a2\n");
   ws.write("b.txt", "b2\n");
@@ -238,7 +236,6 @@ describe("staging", () => {
   });
 });
 
-/** Promotes in a child process that SIGKILLs itself right after `path` is reported. */
 function crashAfter(ws: StagingWorkspace, path: string) {
   const r = spawnSync(process.execPath, [
     "-e",
@@ -622,12 +619,10 @@ describe("staging, round 2", () => {
     const locks = () => readdirSync(ws.dir).filter((f) => f.startsWith("lock"));
     const real = { link: fs.linkSync, unlink: fs.unlinkSync };
 
-    // A dead reaper and a dead lock: both are cleared.
     writeFileSync(join(ws.dir, "lock.reap"), "999999999:reaper");
     writeFileSync(lock, "999999999:dead");
     expect(ws.recover()).toBeNull();
 
-    // Someone else removes the dead lock first: its ENOENT is not an error.
     writeFileSync(lock, "999999999:dead");
     let raced = false;
     const unlinkSpy = spyOn(fs, "unlinkSync").mockImplementation(((path: fs.PathLike) => {
@@ -644,7 +639,6 @@ describe("staging, round 2", () => {
     }
     expect([raced, locks()]).toEqual([true, []]);
 
-    // A live holder takes the lock while the dead one is being reaped: it keeps it, a third waits.
     writeFileSync(lock, "999999999:dead");
     let taken = false;
     const linkSpy = spyOn(fs, "linkSync").mockImplementation(((from: fs.PathLike, to: fs.PathLike) => {

@@ -8,9 +8,6 @@ import { RunnerClient } from "./client";
 import { writeConfig } from "./config";
 import { sandboxOff } from "./sandbox";
 
-// Nothing runs before the connection is authenticated: until the welcome of THAT connection only a welcome,
-// a ping and a rejection are taken. A server that sends a write, a command or a browser request first gets
-// the connection closed, on the first connection and on a reconnection alike, and nothing of it runs.
 const dir = mkdtempSync(join(tmpdir(), "runner-welcome-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -92,8 +89,6 @@ test("a write, a command and a browser request before the welcome close the conn
         const frame = runnerFrame.parse(JSON.parse(String(raw)));
         sent.push(frame);
         if (frame.type !== "hello") return;
-        // Connections 1 and 3 (the first one, and the one after the welcome made the runner reconnect with the
-        // real hello) send the requests before the welcome; the others welcome at once.
         const n = ws.data.n;
         const frames = n === 1 || n === 3 ? [...early(n), welcome] : [welcome];
         for (const f of frames) ws.send(JSON.stringify(serverFrame.parse(f)));
@@ -135,11 +130,9 @@ test("a write, a command and a browser request before the welcome close the conn
     client.start();
     await secondEarlyClosed;
     await client.ready();
-    // The runner closed both connections that spoke before the welcome (4001), and only those.
     expect(closes.slice(0, 1)).toEqual([4001]);
     expect(closes.filter((c) => c === 4001)).toHaveLength(2);
     expect(welcomes).toBeGreaterThanOrEqual(2);
-    // Nothing ran: no file, no command, no browser call, no result for any early request.
     expect(existsSync(written)).toBe(false);
     expect(existsSync(marker)).toBe(false);
     expect(browserCalls).toEqual([]);

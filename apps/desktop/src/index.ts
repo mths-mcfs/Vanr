@@ -1,6 +1,3 @@
-// Public library exports and programmatic bootstrap for @vanr/desktop.
-// Packaged Electrobun builds execute `src/electrobun-entry.ts` (which statically imports
-// `electrobun/main` and runs unconditionally inside Electrobun's worker).
 import { DesktopApp, type DesktopAppOptions } from "./desktop-app.ts";
 import { type DesktopRuntime, loadElectrobunRuntime } from "./electrobun-adapter.ts";
 
@@ -27,10 +24,6 @@ export interface BootstrappedDesktopApp {
   shutdown(): Promise<void>;
 }
 
-/**
- * Boots the Vanr desktop shell with either an injected runtime or dynamically loaded Electrobun
- * runtime, wiring SIGINT/SIGTERM to clean shutdown and full runner process-tree reap.
- */
 export async function bootstrapDesktopApp(
   options: BootstrapDesktopOptions = {},
 ): Promise<BootstrappedDesktopApp> {

@@ -1,4 +1,3 @@
-// JSON-RPC over the DevTools WebSocket of one Chrome: commands with an id and their answer, events to the listeners.
 import { z } from "zod";
 
 export function within<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
@@ -11,21 +10,15 @@ export function within<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/**
- * The longest a command waits for Chrome's answer: past it, the command is dropped from `pending` and fails.
- * A frame whose process hangs never answers, and its entries would stay until the socket closed. Longer than
- * any op (the op's own deadline cuts it first), so it only reaps what nobody waits for any more.
- */
+/** Exceeds op deadlines; reaps commands from hung iframe processes. */
 export const COMMAND_TIMEOUT_MS = 60_000;
 
-/** Chrome did not answer the command in time; its late answer, if one comes, is ignored. */
 export class CdpTimeout extends Error {
   constructor(method: string) {
     super(`The browser did not answer ${method} in time`);
   }
 }
 
-/** A message from Chrome: the answer to a command (`id`) or an event (`method`). */
 const cdpMessage = z.object({
   id: z.number().optional(),
   result: z.unknown().optional(),
@@ -49,7 +42,6 @@ export class Cdp {
   >();
   private readonly listeners = new Set<Listener>();
   closed = false;
-  /** Called before each command: it throws to keep the command from going (an aborted action's next step). */
   guard: ((method: string) => void) | null = null;
 
   private constructor(private readonly ws: WebSocket) {
@@ -90,12 +82,10 @@ export class Cdp {
     });
   }
 
-  /** Commands waiting for Chrome's answer (tests check that none is left behind). */
   get waiting(): number {
     return this.pending.size;
   }
 
-  /** `timeoutMs`: how long this command may wait; past it, it fails and leaves `pending`. */
   send<T = Record<string, unknown>>(
     method: string,
     params: Record<string, unknown> = {},
@@ -118,7 +108,6 @@ export class Cdp {
       try {
         this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
       } catch (err) {
-        // Not serializable, or the socket refused it: nothing will answer, so nothing waits.
         clearTimeout(timer);
         this.pending.delete(id);
         reject(err);
@@ -133,8 +122,6 @@ export class Cdp {
   close(): void {
     try {
       this.ws.close();
-    } catch {
-      // already closed
-    }
+    } catch {}
   }
 }

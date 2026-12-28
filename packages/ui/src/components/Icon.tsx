@@ -9,7 +9,6 @@ const PIXELS: Record<IconSize, number> = { sm: 14, md: 16, lg: 20 };
 export type IconProps = Omit<ComponentPropsWithRef<"svg">, "children"> & {
   icon: LucideIcon;
   size?: IconSize;
-  /** Accessible name. Without it the icon is decorative and hidden from assistive tech. */
   label?: string;
 };
 

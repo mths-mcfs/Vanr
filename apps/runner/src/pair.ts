@@ -1,5 +1,3 @@
-// Pairing with a device code: the runner asks for a code, shows the link and asks the server every
-// few seconds whether someone confirmed. Once confirmed, it writes the token to the config.
 import { arch, homedir, hostname, platform } from "node:os";
 import { join } from "node:path";
 import { PRODUCT } from "@vanr/product";
@@ -23,7 +21,6 @@ const deviceStart = z.object({
   interval: z.number(),
 }) satisfies z.ZodType<DeviceStart>;
 
-/** The server's answer while polling: the credential once someone confirmed, or the RFC 8628 error. */
 const pollAnswer = z.union([
   z.object({
     token: z.string(),
@@ -39,13 +36,10 @@ export interface PairOptions {
   home: string;
   name?: string;
   workDir?: string;
-  /** false: paired without commands, Claude Code or Codex (`--no-exec`). */
   exec?: boolean;
-  /** A new runner, even if one is already paired with this server. */
   fresh?: boolean;
   print?: (line: string) => void;
   sleep?: (ms: number) => Promise<void>;
-  /** Reports the code as soon as it exists (the test uses it to confirm through the UI). */
   onCode?: (start: DeviceStart) => void;
 }
 
@@ -60,7 +54,6 @@ export class PairingError extends Error {
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** `ABCDEF` → `ABC·DEF` (the same way the UI shows it). */
 const formatCode = (code: string) => (code.length === 6 ? `${code.slice(0, 3)}·${code.slice(3)}` : code);
 
 export async function pair(opts: PairOptions): Promise<RunnerConfig> {

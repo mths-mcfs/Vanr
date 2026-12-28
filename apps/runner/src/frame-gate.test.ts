@@ -39,7 +39,6 @@ describe("FrameGate", () => {
     clock.advance(200);
     gate.offer("c");
     expect(out).toEqual(["a"]);
-    // The page stopped changing after "c": the last state still arrives.
     clock.advance(600);
     expect(out).toEqual(["a", "c"]);
     expect(clock.pending()).toBe(0);
@@ -83,7 +82,6 @@ describe("FrameGate", () => {
     clock.advance(2000);
     expect(out).toEqual(["a"]);
     expect(clock.pending()).toBe(0);
-    // A late frame or a slow capture, after the end: they do not go out.
     gate.offer("c");
     gate.first("photo");
     clock.advance(2000);

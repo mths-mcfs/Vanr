@@ -1,8 +1,6 @@
 import { expect, test } from "bun:test";
 import { CdpBrowser } from "./cdp";
 
-// The browser's ops after an aborted one: they wait for it to finish unwinding (its own steps after the abort
-// do not go), and a wait that is itself aborted ends at once with `canceled`, not at the deadline.
 function browserWithOneSession(timeout = 60_000) {
   const b = Object.create(CdpBrowser.prototype) as Record<string, unknown>;
   const agent = { id: "agt_0000000012345678", handle: "lia" };
@@ -31,7 +29,6 @@ function browserWithOneSession(timeout = 60_000) {
     calls.push("inspect");
     if (calls.length === 1) {
       entered();
-      // The first op's work does not settle until the test lets it.
       await new Promise<void>((r) => {
         hang = r;
       });
@@ -57,7 +54,6 @@ test("a wait for an aborted op ends at once with canceled when the waiting op is
   expect(await one).toBe("canceled");
   const second = new AbortController();
   const two = handle(second.signal);
-  // The second op is waiting for the first to unwind when it is aborted.
   for (let i = 0; i < 5; i++) await Promise.resolve();
   second.abort();
   const started = Date.now();
@@ -74,7 +70,6 @@ test("the next op does not begin while an aborted one is still unwinding", async
   first.abort();
   expect(await one).toBe("canceled");
   const two = handle(new AbortController().signal);
-  // Still unwinding: the second op has not begun its work.
   await Promise.resolve();
   await Promise.resolve();
   expect(calls).toEqual(["inspect"]);

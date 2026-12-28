@@ -19,11 +19,9 @@ export type SelectProps = Omit<ComponentPropsWithRef<typeof SelectPrimitive.Trig
   name?: string;
   required?: boolean;
   disabled?: boolean;
-  /** Shown while nothing is selected. */
   placeholder?: ReactNode;
   size?: "sm" | "md" | "lg";
   dir?: RootProps["dir"];
-  /** <SelectItem /> elements. */
   children: ReactNode;
 };
 

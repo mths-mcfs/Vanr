@@ -1,6 +1,3 @@
-// Declarative registry of ACP harness presets for the runner.
-// Each preset describes binary discovery, ACP launch arguments, sandbox network domains,
-// blocked/reserved environment variables, and clean login/configuration detection.
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, join, resolve, sep } from "node:path";
 import type { HarnessExecutor, RunnerCli } from "@vanr/contract";
@@ -69,10 +66,6 @@ function isExecutableFile(path: string): boolean {
   }
 }
 
-/**
- * Resolves a command name (via PATH or an injected lookup) or explicit file path to an executable.
- * Returns `null` when missing, a directory, or not executable.
- */
 export function resolveExecutable(
   command: string,
   env: Record<string, string | undefined> = process.env,
@@ -123,9 +116,7 @@ function isCursorInstallPath(candidate: string): boolean {
   try {
     const real = realpathSync(candidate);
     if (real !== candidate) paths.push(real);
-  } catch {
-    // ignore unresolvable realpath; check candidate path only
-  }
+  } catch {}
   return paths.some((p) => p.split(/[\\/]+/).some((seg) => CURSOR_PATH_SEGMENT_RE.test(seg)));
 }
 
@@ -144,10 +135,6 @@ function extractCredentialMode(entry: Record<string, unknown>): string | null {
   return null;
 }
 
-/**
- * Strictly classifies stdout from `opencode auth list --format json --standalone`.
- * OpenCode exits 0 with `[]` when no credentials exist; only OAuth/subscription entries count as `"subscription"`.
- */
 export function classifyOpencodeAuthList(rawStdout: string): "subscription" | "api_key" | "none" {
   const trimmed = rawStdout.trim();
   if (!trimmed) return "none";
@@ -214,9 +201,7 @@ function parseCursorStatus(r: { status: number | null; stdout: string; stderr?: 
           return { recognized: true, login: "none" };
         }
       }
-    } catch {
-      // fall through to text parsing
-    }
+    } catch {}
   }
 
   if (/api[\s_-]?key/i.test(combined)) return { recognized: true, login: "api_key" };
@@ -431,12 +416,10 @@ function parseAuthStatusOutput(r: {
           return { recognized: true, login: "none" };
         }
       }
-    } catch {
-      // fall through to text parsing
-    }
+    } catch {}
   }
 
-  // Always check negative states before positives so "Not logged in" never matches "logged in".
+  // Check negative states first so "Not logged in" never matches "logged in".
   if (
     /not (logged|signed) in|not authenticated|unauthenticated|logged out|no (active )?(account|auth|credentials|login)/i.test(
       combined,
@@ -455,10 +438,6 @@ function parseAuthStatusOutput(r: {
 
 const BARE_VERSION_RE = /^v?\d+(?:\.\d+)+(?:[-+][A-Za-z0-9._-]+)?$/;
 
-/**
- * Confirms product identity via `--version` (matching `productRe`), or via `--help` only when
- * `--version` prints a bare version number without another product name.
- */
 function verifyProductVersion(run: CliRun, bin: string, productRe: RegExp): string | null {
   const versionRun = run(bin, ["--version"]);
   if (versionRun.error || versionRun.status !== 0) return null;
@@ -516,7 +495,6 @@ const clinePreset: AcpPreset = {
       }
       return { version, login: "subscription", plan: null };
     }
-    // Without a mountable local OAuth file, turns cannot authenticate; never report "subscription".
     return { version, login: parsed.login === "api_key" ? "api_key" : "none", plan: null };
   },
 };
@@ -570,14 +548,12 @@ const copilotPreset: AcpPreset = {
       return { version, login: "api_key", plan: null };
     }
 
-    // Without mountable local auth files, turns fail closed with not_logged_in; never report "subscription".
     const status = run(bin, ["auth", "status"], { timeoutMs: 4000 });
     const parsed = parseAuthStatusOutput(status);
     return { version, login: parsed.login === "api_key" ? "api_key" : "none", plan: null };
   },
 };
 
-// Hermes operates under the "configured" model: local configuration controlled by the machine owner in ~/.hermes/.
 const hermesPreset: AcpPreset = {
   executor: "hermes",
   name: "Hermes",
@@ -629,10 +605,7 @@ export function detectAcpExecutors(ctx: AcpResolveContext): AcpExecutor[] {
   return found;
 }
 
-/**
- * Env vars stripped only for presets that declare them (e.g. `copilot`), never blocked globally
- * so ordinary agents can still store and use `GITHUB_TOKEN`/`GH_TOKEN` secrets.
- */
+/** Preset-scoped only so regular agents can still use GITHUB_TOKEN/GH_TOKEN. */
 const PRESET_SCOPED_BLOCKED_ENV: ReadonlySet<string> = new Set(["GH_TOKEN", "GITHUB_TOKEN"]);
 
 export const ACP_BLOCKED_ENV: ReadonlySet<string> = new Set(

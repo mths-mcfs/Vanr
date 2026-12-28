@@ -7,9 +7,7 @@ import { GlassLayer } from "../liquid-glass/index.ts";
 import { Icon } from "./Icon.tsx";
 
 type ItemExtras = {
-  /** Leading icon, usually an <Icon />. */
   icon?: ReactNode;
-  /** Keyboard shortcut hint, usually a <Kbd />. */
   shortcut?: ReactNode;
   tone?: "default" | "danger";
 };
@@ -23,8 +21,6 @@ function ItemInner({ icon, shortcut, children }: ItemExtras & { children: ReactN
     </>
   );
 }
-
-/* Dropdown menu */
 
 export const Menu = DropdownPrimitive.Root;
 export const MenuTrigger = DropdownPrimitive.Trigger;
@@ -90,12 +86,10 @@ export function MenuSeparator({
   return <DropdownPrimitive.Separator {...props} className={cx("vr-menu-separator", className)} />;
 }
 
-/** A set of <MenuRadioItem /> options where one is chosen, such as a language or a theme. */
 export const MenuRadioGroup = DropdownPrimitive.RadioGroup;
 
 export type MenuRadioItemProps = ComponentPropsWithRef<typeof DropdownPrimitive.RadioItem>;
 
-/** One option of a MenuRadioGroup. The chosen one carries a check mark. */
 export function MenuRadioItem({ children, className, ...props }: MenuRadioItemProps) {
   return (
     <DropdownPrimitive.RadioItem
@@ -110,8 +104,6 @@ export function MenuRadioItem({ children, className, ...props }: MenuRadioItemPr
     </DropdownPrimitive.RadioItem>
   );
 }
-
-/* Context menu */
 
 export const ContextMenu = ContextPrimitive.Root;
 export const ContextMenuTrigger = ContextPrimitive.Trigger;

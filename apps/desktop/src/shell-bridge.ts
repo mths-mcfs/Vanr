@@ -1,7 +1,3 @@
-// Origin-checked desktop webview bridge scripts, native Electrobun navigation rules, and
-// external-link URL validation.
-// Remote Vanr workspace pages run sandboxed with strict last-match navigation rules locked to the
-// exact trusted Vanr origin; local setup/pairing views are locked to `views://setup/*`.
 import { isLoopbackHost, isSameTrustedOrigin, validateServerUrl } from "./config.ts";
 
 export type DesktopHostPlatform = "macos" | "linux" | "windows";
@@ -21,15 +17,10 @@ export function normalizeDesktopPlatform(platform: NodeJS.Platform = process.pla
   return "linux";
 }
 
-/** Verifies whether `currentUrl` belongs to the exact trusted origin configured for the desktop shell. */
 export function isTrustedBridgeUrl(currentUrl: string, trustedServerUrl: string): boolean {
   return isSameTrustedOrigin(currentUrl, trustedServerUrl);
 }
 
-/**
- * Validates whether a URL is safe to hand to the OS default browser (`Utils.openExternal`).
- * Permits only `https:` (or exact loopback `http:`) without embedded credentials or control chars.
- */
 export function isAllowedExternalUrl(candidateUrl: string): boolean {
   if (typeof candidateUrl !== "string") return false;
   for (let i = 0; i < candidateUrl.length; i++) {
@@ -58,10 +49,7 @@ export function isAllowedExternalUrl(candidateUrl: string): boolean {
   }
 }
 
-/**
- * Builds native Electrobun 2.x last-match navigation rules (`["^*", ...]`) restricting a remote
- * workspace webview strictly to the configured trusted Vanr origin (and optional explicit origins).
- */
+/** Electrobun 2.x last-match rules: deny all ("^*"), then allow exact origins. */
 export function buildWebviewNavigationRules(options: {
   readonly serverUrl: string;
   readonly extraAllowedOrigins?: readonly string[];
@@ -73,7 +61,6 @@ export function buildWebviewNavigationRules(options: {
     origins.add(new URL(validateServerUrl(extra)).origin);
   }
 
-  // Deny everything by default (`^*`), then allow only exact origin forms (no suffix spoofing).
   const rules: string[] = ["^*"];
   for (const origin of origins) {
     rules.push(origin, `${origin}/*`, `${origin}?*`, `${origin}#*`);
@@ -86,7 +73,6 @@ function wildcardToRegExp(pattern: string): RegExp {
   return new RegExp(`^${escaped}$`);
 }
 
-/** Evaluates Electrobun's last-match navigation rule dialect (`^` negation + `*` wildcard). */
 export function matchesNavigationRules(url: string, rules: readonly string[]): boolean {
   if (rules.length === 0) return true;
   let allowed = true;
@@ -100,12 +86,6 @@ export function matchesNavigationRules(url: string, rules: readonly string[]): b
   return allowed;
 }
 
-/**
- * Generates an origin-guarded preload script for the native BrowserWindow.
- * On the trusted origin, marks `<html data-vanr-desktop="1" data-vanr-platform="...">` so Vanr's
- * tabbed workspace shell recognizes the native host and attaches a frozen `window.__VANR_DESKTOP__`
- * helper with zero host filesystem or secret access. On any other origin, does nothing.
- */
 export function buildDesktopPreloadScript(options: DesktopBridgeScriptOptions): string {
   const normalizedServer = validateServerUrl(options.serverUrl);
   const trustedOrigin = new URL(normalizedServer).origin;
@@ -151,11 +131,6 @@ export function buildDesktopPreloadScript(options: DesktopBridgeScriptOptions): 
 })();`;
 }
 
-/**
- * Generates an origin-guarded script that opens Vanr's quick-open command palette inside the active window.
- * Emits both the `vanr:desktop-quick-open` custom event and a standard `Mod+K` keydown event so Vanr's
- * workspace frame command palette responds without extra web-app coupling.
- */
 export function buildQuickOpenDispatchScript(options: {
   readonly serverUrl: string;
   readonly platform?: NodeJS.Platform;

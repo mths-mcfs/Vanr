@@ -1,6 +1,3 @@
-// Gallery only. Copies every rule that styles :hover, :focus-visible or :active into a rule keyed
-// on [data-gallery-state], inside the same cascade layer, so the States page can pin an element
-// in a pointer state using the package's real CSS instead of a hand-written imitation.
 const STATES: Array<[pseudo: RegExp, attribute: string]> = [
   [/:hover/g, '[data-gallery-state~="hover"]'],
   [/:focus-visible/g, '[data-gallery-state~="focus"]'],
@@ -14,7 +11,7 @@ function rewrite(selector: string): string | null {
 }
 
 function visit(list: CSSRuleList, owner: CSSStyleSheet | CSSGroupingRule): void {
-  // Walk backwards so inserted rules do not shift the indexes still to visit.
+  // Walk backwards so inserted rules do not shift pending indexes.
   for (let i = list.length - 1; i >= 0; i--) {
     const rule = list[i];
     if (rule instanceof CSSStyleRule) {
@@ -34,8 +31,6 @@ export function mirrorPointerStates(): void {
     done.add(sheet);
     try {
       visit(sheet.cssRules, sheet);
-    } catch {
-      // Cross-origin sheets (none expected) cannot be read.
-    }
+    } catch {}
   }
 }

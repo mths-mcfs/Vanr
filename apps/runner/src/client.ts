@@ -1,10 +1,3 @@
-// The runner's connection to the server. Before each connection it trades the device credential for a
-// short single-use session (`POST /api/v1/runners/session`), which also returns the new credential (the
-// old one stops working once the new one is used). It opens the WebSocket, authenticates in `hello` with the session,
-// answers pings, reconnects with a growing wait (1 s to 60 s, ±20%) and serves the requests
-// (`request`) with the ops. A rejection (`rejected`) ends it for good: invalid credential, runner removed
-// or revoked, or another connection in place of this one. An old version (`outdated`) or a hint of a new version in
-// `welcome`: the runner updates itself with the signed bundle and exits with `updated` to start the new one.
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -92,13 +85,9 @@ import { openValidator, type Validator } from "./validate-run";
 
 export type ExitReason = "stopped" | "updated" | RejectReason;
 
-/** A frame's hook for when it is written, bound to the connection it was meant for. */
 type Sent = { ws: WebSocket; run: () => void };
 
-/**
- * What was written is still the frame the hook belongs to: a result over the size limit goes out as a
- * `too_large` error instead, and the success it replaced never reached the server.
- */
+/** Hook fires only if sent frame matches (not replaced by too_large). */
 function carried(frame: RunnerFrame, out: RunnerFrame): boolean {
   if (frame.type !== "result") return true;
   return out.type === "result" && out.ok === frame.ok;
@@ -112,32 +101,21 @@ function mergeMasks(masks: Masks, all: Masks | null): Masks {
 
 export interface RunnerClientOptions {
   home: string;
-  /** Installed executors; without it, looks for `claude`, `codex`, and registered ACP presets. */
   executors?: HarnessExecutor[];
-  /** The agent's browser; without it, uses the Chrome/Chromium of this environment if it finds one. */
   browser?: BrowserDriver | null;
-  /** For tests: name resolver of the browser proxy and an accepted self-signed certificate. */
   browserTest?: Pick<CdpBrowserOptions, "resolve" | "insecureTls">;
   log?: (line: string) => void;
-  /** For tests: CLI executables (a fake in place of the real one). */
   bins?: Partial<CliBins>;
-  /** For tests: base wait of the backoff. */
   backoffBaseMs?: number;
-  /** How to start this runner's MCP server (the harness CLI starts that command). */
   mcpCommand?: string[];
-  /** Sandbox of the agent's processes; without it, opens `srt` (or the off one, if the config asks). */
   sandbox?: CommandSandbox;
-  /** For tests: the updater's public key, the bundle that would be swapped and the version this runner claims. */
   updatePublicKey?: string;
   bundlePath?: string | null;
   version?: string;
-  /** Advertise opt-in `codeMode: true` local Code Mode capability (default true on 0.3.0). */
   codeMode?: boolean;
-  /** For tests: the `validate.run` sandbox; without it, opens this environment's on first use. */
   validator?: Validator;
 }
 
-/** What every runner of this version does beyond the protocol; browser, codeMode and PTY depend on config/host. */
 const FEATURES = [
   JOB_DENY_FEATURE,
   CODE_EVAL_FEATURE,
@@ -148,10 +126,7 @@ const FEATURES = [
   ACP_HARNESS_FEATURE,
 ];
 
-/**
- * The ops a sector request may carry. The rest (the harness, which has no sector state yet, and `access.reduce`,
- * which is the environment's) refuse a sector rather than run outside it.
- */
+/** Harness lacks sector state; access.reduce is env-wide; both refuse sectors. */
 const SECTOR_OPS: ReadonlySet<string> = new Set<RunnerOp>([
   "exec",
   "code.eval",
@@ -182,7 +157,6 @@ const SECTOR_OPS: ReadonlySet<string> = new Set<RunnerOp>([
   "staging.promote",
   "staging.discard",
 ]);
-/** The ops a sector runs as itself, with no agent on the request. */
 const SECTOR_SELF_OPS: ReadonlySet<string> = new Set(SECTOR_PRINCIPAL_OPS);
 const IDEMPOTENT: ReadonlySet<string> = new Set(IDEMPOTENT_OPS);
 export const featuresOf = (hasBrowser: boolean, codeMode = true) => [
@@ -192,15 +166,9 @@ export const featuresOf = (hasBrowser: boolean, codeMode = true) => [
   ...(ptyAvailable() ? [INTERACTIVE_TERMINAL_FEATURE] : []),
 ];
 
-/** A runner without an installed update asks again only after this. */
 const UPDATE_RETRY_MS = 30 * 60_000;
 
-/** How often the runner checks the Claude Code and Codex login again. */
-/**
- * What the runner knows of its secrets. `unknown`: it has not read them yet, or every read failed, or the read
- * is in progress; no text from outside goes. `empty`: read, and no agent has a secret. `known`: read, with the
- * masks of each agent (they only grow while the process lives, across reconnections).
- */
+/** unknown blocks outside text; masks only grow across reconnections. */
 type MaskState =
   | { kind: "unknown" }
   | { kind: "empty" }
@@ -215,14 +183,12 @@ const CLI_CHECK_MS = 10 * 60_000;
 
 type WsLike = WebSocket;
 
-/** `POST /api/v1/runners/session`: the session and the new credential, or the error. */
 const sessionAnswer = z.object({
   session: z.string().optional(),
   credential: z.string().optional(),
   error: z.object({ code: z.string().optional(), message: z.string().optional() }).optional(),
 });
 
-/** The only frames a connection takes before its welcome. */
 const PRE_WELCOME: ReadonlySet<ServerFrame["type"]> = new Set(["welcome", "ping", "rejected"]);
 
 export class RunnerClient {
@@ -250,18 +216,11 @@ export class RunnerClient {
   private cliSent = "";
   private cliCheckedAt = 0;
   agents: { id: string; handle: string; name: string }[] = [];
-  /** What the runner knows of its secrets: the masks of every frame come from here (see MaskState). */
   private maskState: MaskState = { kind: "unknown" };
-  /** The read of the masks in progress, which a request waits for before it runs. */
   private reading: Promise<void> | null = null;
   private readRetry: ReturnType<typeof setTimeout> | null = null;
   private readFailures = 0;
-  /**
-   * Frames that carry text from outside, held while the runner does not know its secrets, in order. `sent` is
-   * the frame's hook for when it is written, kept only for the connection it was meant for (`ws`).
-   */
   private heldFrames: { frame: RunnerFrame; masks: Masks; sent?: Sent }[] = [];
-  /** This connection's hello went neutral: the real one goes on a new connection once the secrets are read. */
   private helloNeutral = false;
   private welcomeWaiters: (() => void)[] = [];
   private readonly executors: HarnessExecutor[] | null;
@@ -269,7 +228,6 @@ export class RunnerClient {
   private sandbox: CommandSandbox;
   private readonly policy: PolicyContext;
   private sandboxReady: Promise<void>;
-  /** A new version offered and not installed yet (it waits for the environment to have no work). */
   private pendingUpdate: string | null = null;
   private get version() {
     return this.opts.version ?? RUNNER_VERSION;
@@ -295,7 +253,6 @@ export class RunnerClient {
     if (opts.validator) this.validator = Promise.resolve(opts.validator);
     this.secrets = new SecretStore(opts.home, (line) => this.log(line));
     this.policy = defaultPolicyContext(opts.home);
-    // Until the sandbox opens, nothing runs: the off one rejects `wrap` and the `unavailable` state does too.
     this.sandbox = {
       status: () => ({ state: "unavailable", engine: null, reason: "Starting" }),
       wrap: async () => {
@@ -336,7 +293,6 @@ export class RunnerClient {
       installed: () => this.currentExecutors(),
       acp: () => this.config.acp,
     });
-    // Getter: the sandbox may reopen (the person turns it on or off in the CLI) without recreating jobs and harnesses.
     const client = this;
     this.jobs = new Jobs({
       home: opts.home,
@@ -378,10 +334,6 @@ export class RunnerClient {
     ];
   }
 
-  /**
-   * Executors announced in `hello.executors`: keeps explicit test overrides, and otherwise omits ACP
-   * executors whose binary failed product-identity detection (`cli[executor]` is absent).
-   */
   private announcedExecutors(cli: CliStates, known: boolean): HarnessExecutor[] {
     if (this.executors) return this.executors;
     const candidates = this.currentExecutors();
@@ -400,10 +352,6 @@ export class RunnerClient {
     if (s.state === "off") this.log("sandbox turned off in this environment: commands run without isolation");
   }
 
-  /**
-   * Every line the runner logs goes out masked with the secrets it knows (a path, a command, a server or
-   * system message can carry a value); not knowing them yet, the line goes as the runner wrote it.
-   */
   private log(line: string) {
     const state = this.maskState;
     this.opts.log?.(state?.kind === "known" ? maskSecrets(line, state.all) : line);
@@ -417,16 +365,10 @@ export class RunnerClient {
     return this.hadWelcome && this.ws?.readyState === WebSocket.OPEN;
   }
 
-  /**
-   * Settled: the server accepted the connection whose hello carried the real state (not the neutral hello of a
-   * runner that had not read its secrets yet, which the runner replaces with a new connection), and the
-   * masks are read. What the server knows of this runner is then what the runner is.
-   */
   private get settled() {
     return this.connected && !this.helloNeutral && this.maskState.kind !== "unknown";
   }
 
-  /** For tests and for the CLI: resolves once the runner is settled with the server (see `settled`). */
   ready(): Promise<void> {
     if (this.settled) return Promise.resolve();
     return new Promise((r) => this.welcomeWaiters.push(r));
@@ -458,19 +400,11 @@ export class RunnerClient {
     this.exit(reason);
   }
 
-  /**
-   * The one way out to the server: the frame is assembled in outbound.ts (every string masked with `masks`
-   * and the secrets of every agent, cut to the schema, validated); a frame that cannot be made valid goes in
-   * its minimal form, or not at all. `onSent` runs once the frame was written to this connection's socket: never
-   * for a frame that did not go out, nor for a held one that goes out on another connection.
-   */
   private send(frame: RunnerFrame, masks: Masks = [], onSent?: (() => void) | Sent): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
     const sent = typeof onSent === "function" ? { ws: this.ws, run: onSent } : onSent;
     const all = this.allMasks();
     if (all === null) {
-      // Not knowing the secrets, no text from outside goes: a hello goes neutral, a pong as it is, the rest
-      // waits for the read, in order.
       if (frame.type === "hello") {
         const hello = assemble(frame, []);
         if (hello?.type !== "hello") return false;
@@ -488,11 +422,7 @@ export class RunnerClient {
     return written;
   }
 
-  /**
-   * Holds a frame until the secrets are read. Invariant: at most one held copy per job (a job.done) and one
-   * CLI state (a cli.changed), however many times the runner reconnects and redelivers; a newer copy takes
-   * the place of the older one, so the order of first arrival is kept.
-   */
+  /** Keep latest frame per job/CLI while held, preserving first-arrival order. */
   private hold(frame: RunnerFrame, masks: Masks, sent?: Sent) {
     const key = heldKey(frame);
     const at = key === null ? -1 : this.heldFrames.findIndex((h) => heldKey(h.frame) === key);
@@ -521,11 +451,9 @@ export class RunnerClient {
     this.retry = setTimeout(() => this.connect(), delay);
   }
 
-  /** Final rejection: stops trying and exits with the reason. */
   private rejected(reason: RejectReason, message: string) {
     this.log(`the server rejected this runner: ${message}`);
     if (reason === "outdated") {
-      // Old version: tries the signed update; without it, exits asking to install again.
       void this.tryUpdate(true).then((updated) => {
         if (!updated) this.finish(reason);
       });
@@ -539,10 +467,7 @@ export class RunnerClient {
     void this.stop(reason);
   }
 
-  /**
-   * Trades the device credential for a single-use session. The answer carries the new credential,
-   * written before the session is used: if the write fails, the old one still works on the next try.
-   */
+  /** Persist rotated credential before using session so write failure keeps old token. */
   private async openSession(): Promise<{ session: string } | { reject: RejectReason; message: string }> {
     const res = await fetch(`${this.config.server}/api/v1/runners/session`, {
       method: "POST",
@@ -587,8 +512,6 @@ export class RunnerClient {
     this.hadWelcome = false;
     this.armWatchdog();
     ws.onopen = () => {
-      // A runner that has not read its masks yet (it just started) sends no text from outside in the hello:
-      // the CLI states and the pending jobs go after the welcome, masked (cli.changed, redeliver).
       const known = this.maskState.kind !== "unknown";
       const cli = known ? this.cli.states(true) : {};
       this.cliSent = known ? JSON.stringify(cli) : "";
@@ -607,18 +530,15 @@ export class RunnerClient {
         browser: !!this.browser,
         executors: this.announcedExecutors(cli, known),
         cli,
-        // The rest of the pending jobs goes as job.done after the welcome (redeliver), in the journal's order.
         jobs: known ? this.helloJobs() : [],
         sandbox: this.sandbox.status(),
         ...(this.codeModeEnabled ? { codeMode: true } : {}),
         features: featuresOf(!!this.browser, this.codeModeEnabled),
       });
     };
-    // Until the welcome of THIS connection the server has not proven who it is: only the welcome, a ping and a
-    // rejection are taken; any other frame ends the connection without running anything.
+    // Only welcome, ping, and rejected are accepted before THIS connection is welcomed.
     let welcomed = false;
     ws.onmessage = (ev) => {
-      // A socket that is no longer the current one (a reconnection replaced it) runs nothing.
       if (this.ws !== ws) return;
       this.armWatchdog();
       let frame: ServerFrame | null = null;
@@ -652,9 +572,7 @@ export class RunnerClient {
       if (this.stopped) return;
       this.retryLater();
     };
-    ws.onerror = () => {
-      // the close comes right after
-    };
+    ws.onerror = () => {};
   }
 
   private armWatchdog() {
@@ -676,7 +594,6 @@ export class RunnerClient {
         if (frame.name !== this.config.name) this.saveConfig({ name: frame.name });
         this.log(`connected as ${frame.name}`);
         this.jobs.redeliver();
-        // A hello sent without the CLI states (before any mask): they go now.
         if (this.cliSent === "") this.recheckCli();
         if (this.settled) for (const w of this.welcomeWaiters.splice(0)) w();
         if (frame.update && this.config.autoUpdate && newer(frame.update.version, this.version)) {
@@ -742,8 +659,6 @@ export class RunnerClient {
       return this.fail(id, { code: "bad_request", message: parsed.error.issues[0]?.message ?? "" });
     if (frame.idempotencyKey && !IDEMPOTENT.has(op))
       return this.fail(id, { code: "bad_request", message: `${op} takes no idempotency key` });
-    // A sector request runs only as what the server authorized: an agent of this runner's workspace, in an op
-    // that keeps the sector's partition, or the sector itself (no agent) in a validation or a staging.
     const { scope } = frame;
     if (scope) {
       if (!frame.agent && !SECTOR_SELF_OPS.has(op))
@@ -753,8 +668,7 @@ export class RunnerClient {
       if (scope.workspaceId !== this.config.workspaceId)
         return this.fail(id, { code: "not_allowed", message: "This environment is not in that workspace" });
     }
-    // An agent's id is a plain name (as its folder needs), never a `sector:` one: the ledger keys on it before any
-    // folder is made, and must not hand an agent the sector's answers.
+    // Agent IDs stay plain names so they never collide with sector: ledger keys.
     if (frame.agent && !/^[a-zA-Z0-9_-]+$/.test(frame.agent.id))
       return this.fail(id, { code: "bad_request", message: "Invalid agent identity" });
     const principal: Principal | null = scope
@@ -764,8 +678,7 @@ export class RunnerClient {
       : frame.agent;
     const controller = new AbortController();
     this.inflight.set(id, controller);
-    // The agent's secrets, for every frame this request sends.
-    // Not knowing the secrets yet: the request waits for the read in progress, and is rejected if it fails.
+    // Wait for initial mask read before running so outside text never leaves unmasked.
     if (this.maskState.kind === "unknown") await this.reading;
     if (controller.signal.aborted) {
       this.inflight.delete(id);
@@ -781,16 +694,13 @@ export class RunnerClient {
         { type: "result", id, ok: false, error: { code: "internal", message: SECRETS_UNREAD } },
       );
     }
-    // The agent's secrets, for every frame this request sends (the last ones read if this read fails).
     const agentRef = frame.agent;
     const masks = agentRef ? await this.secrets.masks(agentRef).catch(() => this.masksOf(agentRef.id)) : [];
-    // Invariant: a request aborted (the connection dropped, the server canceled) has no effect and gets no
-    // answer. Checked here, after the last await before the op, and by each op before its own effect.
+    // Aborted requests must have no effect and send no reply; recheck before effects.
     if (controller.signal.aborted) {
       this.inflight.delete(id);
       return;
     }
-    // The pieces of one text (a command's output, a harness turn's text) go through one flow each.
     const flows = new Flows(() => mergeMasks(masks, this.allMasks()));
     const piece = (key: string, text: string) => flows.push(key, text);
     const flushOutputStream = (key: "stdout" | "stderr") => {
@@ -833,8 +743,7 @@ export class RunnerClient {
                 this.terminals?.set(id, handle);
               } else {
                 this.terminals?.delete(id);
-                // Drain any bytes buffered by the outbound StreamMasker strictly before closing the
-                // terminal so live SSE subscribers receive the final tail prior to EOF.
+                // Flush StreamMasker tail before closing terminal so SSE gets final bytes before EOF.
                 flushOutputStream("stdout");
                 flushOutputStream("stderr");
               }
@@ -865,7 +774,6 @@ export class RunnerClient {
             : await this.run(op as RunnerOp, parsed.data, ctx, masks);
       if (controller.signal.aborted) return;
       flush();
-      // The op's effects that only count once the server has the result (the browser's new numbers).
       this.send({ type: "result", id, ok: true, data }, masks, sentHook(data));
       if (op === "secret.store" || op === "secret.remove") await this.refreshMasks();
     } catch (err) {
@@ -880,7 +788,6 @@ export class RunnerClient {
     }
   }
 
-  /** An agent tool asked for by the harness: it runs on the server, which returns `harness.tool_result`. */
   private callTool(id: string, name: string, input: unknown, masks: Masks): Promise<ToolOutcome> {
     const callId = randomUUID();
     return new Promise((resolve) => {
@@ -898,7 +805,6 @@ export class RunnerClient {
     this.toolCalls.clear();
   }
 
-  /** The Claude Code/Codex login changed (logged in, logged out, switched to an API key): tells the server. */
   private recheckCli() {
     if (!this.connected || Date.now() - this.cliCheckedAt < CLI_CHECK_MS) return;
     this.cliCheckedAt = Date.now();
@@ -940,7 +846,6 @@ export class RunnerClient {
       case "job.status":
         return this.jobs.status(args.jobId, ctx.agent?.scope);
       case "job.cancel":
-        // Without a scope, the server's own stop (a kill switch, a canceled assignment) reaches any job.
         return this.jobs.cancel(args.jobId, ctx.agent?.scope);
       case "job.output":
         return this.jobs.output(args.jobId, args.tail, ctx.agent?.scope);
@@ -952,7 +857,6 @@ export class RunnerClient {
       case "secret.list":
         return { secrets: this.secrets.list(this.needAgent(ctx.agent)) };
       case "secret.remove": {
-        // Without a scope, the server's own delete takes the name out of every vault of the agent.
         const agent = this.needAgent(ctx.agent);
         return agent.scope
           ? this.secrets.remove(agent, args.name)
@@ -1003,11 +907,7 @@ export class RunnerClient {
     }
   }
 
-  /**
-   * The running jobs first (only the hello reports them), then the ended ones, in the journal's order, while
-   * they fit the hello's count and byte budget. The server finishes a task from the hello's snapshot, so a job
-   * goes whole or not at all; the rest goes as job.done after the welcome.
-   */
+  /** Running jobs first; overflow ended jobs arrive as job.done after welcome. */
   private helloJobs() {
     const pending = this.jobs.pending();
     const ordered = [
@@ -1024,13 +924,6 @@ export class RunnerClient {
     return out;
   }
 
-  /**
-   * Reads the masks of every known agent's secrets (at the welcome, when a secret changes, again after a
-   * failure) and adds them to what the runner knows. A read that fails leaves the state as it was: not
-   * knowing stays not knowing (nothing from outside goes), knowing keeps the last list that was read; it is
-   * tried again with a growing wait. The first read that works lets the held frames go, in order, and, when
-   * this connection's hello went neutral, opens a new connection for the real one.
-   */
   private refreshMasks(): Promise<void> {
     const run = async () => {
       const read = new Map<string, Masks>();
@@ -1055,11 +948,7 @@ export class RunnerClient {
     return reading;
   }
 
-  /**
-   * The one place the masks change. Invariant: the list only grows while the process lives; a read joins what
-   * is known (a union taken now, not from a copy made before the read's awaits), so reads that end out of
-   * order never take a mask out, and a secret removed from the store stays masked until a restart.
-   */
+  /** Union masks in place (never pre-await snapshot) so out-of-order reads only grow. */
   private learn(read: ReadonlyMap<string, Masks>) {
     const before = this.maskState;
     const next = new Map(before.kind === "known" ? before.byAgent : []);
@@ -1085,7 +974,6 @@ export class RunnerClient {
     this.readRetry.unref?.();
   }
 
-  /** The secrets are known for the first time: the held frames go, then the real hello on a new connection. */
   private firstRead() {
     for (const { frame, masks, sent } of this.heldFrames.splice(0)) this.send(frame, masks, sent);
     if (this.cliSent === "") {
@@ -1099,12 +987,10 @@ export class RunnerClient {
     }
   }
 
-  /** The masks of one agent the runner knows (for the jobs, which read them at each line). */
   masksOf(agentId: string): Masks {
     return this.maskState.kind === "known" ? (this.maskState.byAgent.get(agentId) ?? []) : [];
   }
 
-  /** Every mask the runner knows; `null` while it does not know them. */
   private allMasks(): Masks | null {
     if (this.maskState.kind === "unknown") return null;
     return this.maskState.kind === "known" ? this.maskState.all : [];
@@ -1122,7 +1008,6 @@ export class RunnerClient {
     this.mtime = configMtime(this.opts.home);
   }
 
-  /** The server only reduces (removing a folder or an agent, turning a tool off); allowing happens here in the environment. */
   private reduceAccess(
     input: { removeFolder: { path: string; agentId?: string } } | { disableTool: RunnerTool },
   ): RunnerAccess {
@@ -1133,7 +1018,6 @@ export class RunnerClient {
     return access;
   }
 
-  /** The CLI (`folders`, `tools`, `acp`, `pause`) changes the config on disk; the runner notices and tells the server. */
   private reloadConfig() {
     const m = configMtime(this.opts.home);
     if (m === this.mtime) return;
@@ -1156,15 +1040,11 @@ export class RunnerClient {
       });
   }
 
-  /** No job, harness or request running: the bundle can be swapped and the runner restarted. */
   private idle(): boolean {
     return this.inflight.size === 0 && this.jobs.runningCount() === 0;
   }
 
-  /**
-   * Installs the offered version, if the signature and the version check out. `now`: the server rejected this
-   * version, so it does not wait for the environment to be free (no work is coming anyway).
-   */
+  /** now=true skips idle wait when the server rejected this runner version. */
   private async tryUpdate(now = false): Promise<boolean> {
     if (this.updating || (!now && !this.idle())) return false;
     if (!now && Date.now() - this.lastUpdateTry < UPDATE_RETRY_MS) return false;

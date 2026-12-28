@@ -27,7 +27,6 @@ describe("log ring buffer and secret redaction", () => {
     expect(buf.size).toBe(2);
     expect(buf.entries().map((e) => e.message)).toEqual(["b".repeat(25), "c".repeat(25)]);
 
-    // Oversized line with multi-byte UTF-8 chars truncates cleanly without breaching byte cap.
     const huge = buf.push("stdout", "🚀".repeat(50));
     expect(huge.bytes).toBeLessThanOrEqual(60);
     expect(huge.message.length).toBeLessThanOrEqual(32);
@@ -41,7 +40,7 @@ describe("log ring buffer and secret redaction", () => {
   });
 
   test("redacts headers, tokens, API keys, pairing codes, URL credentials, JSON secrets, and registered secrets", () => {
-    // Construct all synthetic values dynamically for gitleaks hygiene.
+    // Built dynamically for gitleaks hygiene.
     const bearerVal = ["eyJ", "demo", "payload", "sig"].join(".");
     const apiKeyVal = ["key", "alpha", "998877"].join("-");
     const pairVal = ["pair", "abc123def456"].join("_");
@@ -94,7 +93,6 @@ describe("log ring buffer and secret redaction", () => {
     expect(stored[7]).toContain('"ok":true');
     expect(stored[8]).toBe("echoing registered secret [REDACTED] here");
 
-    // Direct helpers work identically.
     expect(redactSecrets(`token=${jsonTok}`)).toBe("token=[REDACTED]");
     expect(sanitizeLogLine(`Bearer ${bearerVal}`).text).toBe("Bearer [REDACTED]");
   });
@@ -135,30 +133,24 @@ describe("log ring buffer and secret redaction", () => {
     const doubleQuoteP2 = ["dq", "cont", "part3"].join("_");
     const jsonNextTok = ["json", "next", "val4"].join("_");
 
-    // 1. Same-indent cookie continuations (with and without trailing semicolon).
     push("Cookie: session=init;");
     push(`refresh=${cookieA};`);
     push(`extra_cookie=${cookieB}`);
     push("Host: app.vanr.dev");
 
-    // 1b. Populated Cookie header without trailing `;`, followed by same-indent `token=...; other=...`,
-    // another same-indent cookie `more=...`, and a colon header `X-Status: ok`.
     push("Cookie: sid=populated0");
     push(`token=${cookieTokA}; other=${cookieTokOther}`);
     push(`more=${cookieTokMore}`);
     push("X-Status: ok");
 
-    // 2. Unclosed single-quoted password containing a double quote, continued across lines.
     push(`password='${singleQuoteP1}"embedded_dq`);
     push(`${singleQuoteP2}"still_inside`);
     push(`final_tail'`);
     push("after-single-quote");
 
-    // 3. Unclosed double-quoted secret containing a single quote, continued on next line.
     push(`"secret": "open'quote`);
     push(`${doubleQuoteP2}'end"`);
 
-    // 4. Next-line JSON token followed by a same-indent non-secret `"status": "ok"` sibling field.
     push("{");
     push('"token":');
     push(`  "${jsonNextTok}",`);

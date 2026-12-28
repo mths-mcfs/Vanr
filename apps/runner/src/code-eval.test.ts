@@ -60,7 +60,6 @@ test("text keeps what follows a NUL, and is never cut in half a character", asyn
   const shown = "A\\u0000B";
   expect(await run(`console.log(${nul}); ${nul}`)).toMatchObject({ result: shown, output: `${shown}\n` });
   expect((await run(`throw new Error(${nul})`)).error).toContain(`Error: ${shown}`);
-  // JSON can't hold a cycle: the object is shown by its `toString`, NUL included.
   const circular = `const o = { toString: () => ${nul} }; o.self = o;`;
   expect(await run(`${circular} console.log(o); o`)).toMatchObject({ result: shown, output: `${shown}\n` });
   expect((await run(`const e = new Error(${nul}); e.self = e; throw e`)).error).toBe(`Error: ${shown}`);
@@ -83,14 +82,12 @@ test("an object JSON can't hold is cut before it leaves QuickJS, not run out of 
     expect(evaluated.truncated).toBe(true);
     expect(evaluated[field]?.startsWith("A\u0001")).toBe(true);
   }
-  // Parsed whole, never by its cut start: a long fallback stays cut, and a long JSON one keeps its value.
   const spaced = await run(`const o = { toString: () => "1" + " ".repeat(200_000) + "x" }; o.self = o; o`);
   expect(spaced).toMatchObject({ result: `1${" ".repeat(199_999)}`, truncated: true });
   const quoted = await run(
     `const o = { toString: () => JSON.stringify("y".repeat(300_000)) }; o.self = o; o`,
   );
   expect(quoted).toMatchObject({ result: "y".repeat(200_000), truncated: true });
-  // A JSON fallback is shown as written: no toJSON hook runs on it, and a number too big stays Infinity.
   const hooked =
     await run(`Array.prototype.toJSON = function () { console.log("hook"); return ["rewritten"]; };
     const o = { toString: () => "[1,2]" }; o.self = o; o`);
@@ -104,7 +101,6 @@ test("objects are dumped like QuickJS does, also when the prototype is hooked", 
   const toJSON =
     "Object.prototype.toJSON = function () { if (this.source) return { x: 1 }; }; ({ source: true })";
   expect(await run(toJSON)).toMatchObject({ result: "undefined", error: null });
-  // A second pass that throws shows nothing, as QuickJS does, and never calls `toString`.
   const second =
     await run(`Object.prototype.toJSON = function () { if (this.source) return { x: 1 }; throw Error("no"); };
     ({ source: true, toString() { console.log("called"); return "fallback"; } })`);
@@ -153,7 +149,6 @@ test("a loop that never ends is stopped at the deadline and keeps its console, w
 test("memory and stack have a ceiling, and the next evaluation is not touched", async () => {
   expect((await run("'x'.repeat(100e6).length")).error).toContain("out of memory");
   expect((await run("const f = () => f() + 1; f()")).error).toMatch(/stack/i);
-  // The collector runs between allocations, where QuickJS does not look at the deadline: the worker is killed.
   const greedy = await run("const a = []; for (;;) a.push('x'.repeat(1e6) + a.length)", 1);
   expect(greedy.timedOut || greedy.error?.includes("out of memory")).toBe(true);
   expect(greedy.durationMs).toBeLessThan(3000);
@@ -216,7 +211,7 @@ test("emitted standalone bundle embeds the full Apache-2.0 license and upstream 
 test.each(["node", "bun"])(
   "the emitted bundle, alone in a non-ASCII folder without node_modules, runs code.eval and code.mode under %s",
   async (runtime) => {
-    // Outside the repo AND with non-ASCII / `%20` characters in its path: proves fileURLToPath + embedded WASM.
+    // Non-ASCII and %20 path verifies fileURLToPath + embedded WASM.
     const alone = mkdtempSync(join(tmpdir(), "runner-bundle-café %20-"));
     const bundle = join(alone, BUNDLE_NAME);
     writeFileSync(bundle, await bundleRunner());
@@ -264,7 +259,6 @@ test.each(["node", "bun"])(
             storeKey: Buffer.alloc(32, 7).toString("base64"),
             agents: [{ ...agent, name: "Lia" }],
           });
-          // The first hello is neutral; the runner reconnects with the real one, which gets the requests.
           if (frame.hostname === "unknown") return;
           for (const [i, code] of evalCodes.entries())
             push({

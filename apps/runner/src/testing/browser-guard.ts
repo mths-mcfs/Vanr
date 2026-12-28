@@ -1,6 +1,3 @@
-// The real Chrome of the browser attack tests (browser-network.test.ts and browser-actions.test.ts): the
-// loopback test sites and their victim, the browser with the test proxy resolver, and the calls the tests
-// make. Each test file starts its own sites and browser in its own beforeAll.
 import { afterAll, beforeAll } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,7 +23,6 @@ export let sites: AttackSites;
 export let browser: CdpBrowser;
 let n = 0;
 
-/** Starts the sites and the browser for the test file; `secrets` is what the browser may type. */
 export function useGuardBrowser(secrets: () => SecretValue[]): void {
   const home = mkdtempSync(join(tmpdir(), "guard-test-"));
   beforeAll(async () => {
@@ -47,8 +43,6 @@ export function useGuardBrowser(secrets: () => SecretValue[]): void {
         }
       },
     });
-    // Chrome's first start on a cold machine (a CI runner) is the slow one: it happens here, outside the time
-    // of whichever test comes first.
     if (!chrome) return;
     const warm = agent();
     await browser.handle("live_view.start", warm, { fps: 1, policy: policy() }, () => true);
@@ -61,7 +55,6 @@ export function useGuardBrowser(secrets: () => SecretValue[]): void {
   });
 }
 
-/** A new agent per test: its own Chrome and profile, with no history from another test. */
 export const agent = (): AgentRef => ({
   id: `agt_guardtest${String(++n).padStart(8, "0")}`,
   handle: `g${n}`,
@@ -75,13 +68,11 @@ export const policy = (over: Partial<BrowserPolicy> = {}): BrowserPolicy => ({
   ...over,
 });
 
-/** Live view frames per agent. A single send for everything, like the real runner's. */
 const blockWaiters: {
   agentId: string;
   match: (b: BlockedLoad) => boolean;
   done: (b: BlockedLoad) => void;
 }[] = [];
-/** Resolves when the runner notes a block for the agent (call it before what makes the page run into it). */
 export const blockNoted = (agentId: string, match: (b: BlockedLoad) => boolean = () => true) =>
   new Promise<BlockedLoad>((done) => blockWaiters.push({ agentId, match, done }));
 
@@ -90,7 +81,6 @@ export const send = (f: RunnerFrame) => {
   if (f.type === "live_view.frame") frames.set(f.agentId, [...(frames.get(f.agentId) ?? []), f.data]);
   return true;
 };
-/** What the client does once a result went out to the server: the read's numbers start to count. */
 export const delivered = <T>(result: T): T => {
   sentHook(result)?.();
   return result;
@@ -101,7 +91,6 @@ export const act = (a: AgentRef, args: Omit<OpArgs<"browser.act">, "policy">, p 
   browser.handle("browser.act", a, { ...args, policy: p }, send).then(delivered) as Promise<BrowserActResult>;
 export const inspect = (a: AgentRef, args: Omit<OpArgs<"browser.inspect">, "policy">, p = policy()) =>
   browser.handle("browser.inspect", a, { ...args, policy: p }, send) as Promise<BrowserInspectResult>;
-/** Stands between the runner and the agent's Chrome: `step` sees each command, with `pass` to send it. */
 export const tap = (
   a: AgentRef,
   step: (method: string, code: string, pass: () => Promise<unknown>) => Promise<unknown>,
@@ -123,10 +112,6 @@ export const tap = (
     },
   };
 };
-/**
- * Waits for a condition the page brings about on its own time (a `fetch` the click started reaching the test
- * site), instead of a fixed sleep; past `ms` it gives up and the test's assertion says what was missing.
- */
 export async function until(ok: () => boolean, ms = 10_000): Promise<void> {
   const end = Date.now() + ms;
   while (!ok() && Date.now() < end) await Bun.sleep(20);

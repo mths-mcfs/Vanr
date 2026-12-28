@@ -1,5 +1,3 @@
-// Native OS notification bridge with text sanitization, length/byte caps, per-key deduplication,
-// and sliding-window rate limiting.
 import { stripAnsiAndControl, truncateUtf8 } from "./log-buffer.ts";
 
 export interface NotificationPayload {
@@ -39,7 +37,6 @@ export const SUBTITLE_MAX_BYTES = 256;
 export const BODY_MAX_CHARS = 300;
 export const BODY_MAX_BYTES = 1_024;
 
-/** Sanitizes notification text by stripping ANSI/control chars, normalizing whitespace, and capping length & UTF-8 bytes. */
 export function sanitizeNotificationText(input: string, maxChars: number, maxBytes: number): string {
   const cleaned = stripAnsiAndControl(input).replace(/\s+/g, " ").trim();
   return truncateUtf8(cleaned, maxChars, maxBytes).text;

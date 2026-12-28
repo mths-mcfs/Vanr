@@ -1,14 +1,3 @@
-// The agents' secrets in this environment. Nothing stays in plain text in store.json: each value (and
-// each private key of an open request) is encrypted with AES-256-GCM
-// using the key the server sends in `welcome`. The key only exists in the runner's memory while
-// it is connected, and the server never sees the values (only the sealed box, which it does not open).
-// A file secret becomes a file only while a command runs, and goes away at the end.
-//
-// A sector request has a vault of its own per `(workspaceId, sectorId)`, whose entries are sealed with the sector
-// in the authenticated data: an entry copied between vaults (between two sectors, or from the agent's vault outside
-// a sector) does not open. Nothing moves between vaults: a secret the agent had before sectors is stored again for
-// the sector, through `secret.prepare` and `secret.store` with the sector's scope (re-provisioning, never
-// re-sealing). A sector request opens only the entries its allowlist names; the masks still cover every vault.
 import {
   closeSync,
   constants,
@@ -45,7 +34,6 @@ import { ensureDir, writePrivate } from "./config";
 interface StoredEntry {
   name: string;
   target: string;
-  /** Sites and field where the browser may type it. It is part of the authenticated data: changing it on disk breaks the opening. */
   browser?: SecretBrowserBinding;
   iv: string;
   ct: string;
@@ -76,7 +64,6 @@ function cloneStoreFile(file: StoreFile): StoreFile {
   };
 }
 
-/** A value sealed with the store key (an entry, or the private key of an open request). */
 const sealedValue = z.object({ iv: z.string(), ct: z.string() });
 
 const storeFile = z.object({
@@ -96,9 +83,7 @@ const dec = new TextDecoder();
 const b64 = (b: ArrayBuffer | Uint8Array) =>
   Buffer.from(b instanceof Uint8Array ? b : new Uint8Array(b)).toString("base64");
 const unb64 = (s: string) => new Uint8Array(Buffer.from(s, "base64"));
-/** An open request lasts 24 h; after that the private key goes away. */
 const PENDING_TTL_MS = 24 * 3600_000;
-/** Every nonempty secret is masked. */
 export const MIN_MASK = 1;
 
 export interface SecretValue {
@@ -108,18 +93,13 @@ export interface SecretValue {
   value: string;
 }
 
-/** Each nonempty value becomes `[secret:NAME]`, longest first. */
 const masksOf = (values: readonly SecretValue[]): [string, string][] =>
   values
     .filter((v) => v.value.length >= MIN_MASK)
     .sort((a, b) => b.value.length - a.value.length)
     .map((v) => [v.value, `[secret:${v.name}]`]);
 
-/**
- * The identity of a file, read from a descriptor the runner holds: device and inode, and its birth time,
- * since a file the agent creates right after removing the runner's can get the same inode back. Where the
- * file system keeps no birth time (0), the device and the inode decide alone.
- */
+/** File identity from an open FD; birthTime guards against immediate inode reuse. */
 export interface FileId {
   dev: bigint;
   ino: bigint;
@@ -133,11 +113,7 @@ const idOf = (st: { dev: bigint; ino: bigint; birthtimeNs: bigint }): FileId => 
 });
 export const sameId = (a: FileId, b: FileId) => a.dev === b.dev && a.ino === b.ino && a.birth === b.birth;
 
-/**
- * What the path holds now, against the runner's file: `own` (a plain file with that identity), `other`
- * (checked: it is not the runner's file), `gone`, or `unknown` (the check itself failed, e.g. no access): only
- * `other` and `gone` are answers; `unknown` is asked again later.
- */
+/** unknown (e.g. EACCES) is retried later; only other/gone are definitive. */
 function holds(path: string, id: FileId): "own" | "other" | "gone" | "unknown" {
   try {
     const st = lstatSync(path, { bigint: true });
@@ -147,14 +123,12 @@ function holds(path: string, id: FileId): "own" | "other" | "gone" | "unknown" {
   }
 }
 
-/** A secret file that could not be written whole (a limit, a full disk, a quota): nothing runs. */
 class ShortWrite extends Error {
   constructor(readonly code: string) {
     super(code);
   }
 }
 
-/** A secret file of this process: its identity, and for the log its secret's name, its path and the masks. */
 interface OwnFile {
   id: FileId;
   name: string;
@@ -162,7 +136,6 @@ interface OwnFile {
   masks: [string, string][];
 }
 
-/** How many secret files may wait for a new try at removal; past it, a file stays (logged once). */
 const TO_REMOVE_MAX = 1000;
 
 const OPEN_NEW = constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW;
@@ -170,11 +143,7 @@ const OPEN_LOOK = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLO
 
 const errno = (err: unknown) => (err instanceof Error && "code" in err ? String(err.code) : "");
 
-/**
- * Creates the file only where nothing is: `O_CREAT | O_EXCL | O_NOFOLLOW` is one call, so a link or a file put
- * there at any moment makes it fail instead of being followed or written over. The value goes through the
- * descriptor, and the identity comes from it. `null` when something is there.
- */
+/** O_CREAT | O_EXCL | O_NOFOLLOW avoids following links or clobbering existing files. */
 function createOnly(path: string, value: string): FileId | null {
   let fd: number;
   try {
@@ -184,7 +153,7 @@ function createOnly(path: string, value: string): FileId | null {
     throw err;
   }
   const id = idOf(fstatSync(fd, { bigint: true }));
-  // Written in a loop until the whole value is out, each return checked: a short write is not success.
+  // Loop until all bytes are written; short writes fail closed.
   const data = Buffer.from(value, "utf8");
   let failed: string | null = null;
   try {
@@ -202,17 +171,11 @@ function createOnly(path: string, value: string): FileId | null {
     closeSync(fd);
   }
   if (failed === null) return id;
-  // The partial file is this call's own: it goes (if it is still that file).
   if (holds(path, id) === "own") unlinkSync(path);
   throw new ShortWrite(failed);
 }
 
-/**
- * What is at the path is a plain file holding exactly `value`, judged on the object opened, not on the name:
- * opened once without following a link and without blocking (a FIFO or a device opens and is rejected by
- * `fstat`, never waited on), a size other than the value's means other content (not read), and at most the
- * value's size is read. Neither side is logged or returned. Its identity, or `null`.
- */
+/** Open O_NOFOLLOW | O_NONBLOCK so FIFOs never block; match exact size/bytes on FD. */
 function sameFile(path: string, value: string): FileId | null {
   let fd: number;
   try {
@@ -239,14 +202,7 @@ function sameFile(path: string, value: string): FileId | null {
   }
 }
 
-/**
- * The folders from the root to the file's folder: each existing one checked without following a link (a link
- * or anything but a folder rejects the path), then the missing ones created one by one, each checked again
- * right after (a link put in its place stops it). Nothing is created before every existing part is checked.
- * Left open by Node, which has no `openat`: an agent swapping a folder of its own work folder for a link
- * between this check and the file's creation can place the new file (with the value the command gets anyway)
- * outside; `O_EXCL` still keeps it from writing over anything.
- */
+/** Check dirs without following links; Node lacks openat, so O_EXCL guards leaf. */
 function folderInside(root: string, rel: string): boolean {
   const parts = rel.split("/").slice(0, -1);
   if (parts.some((p) => p === "" || p === "." || p === "..")) return false;
@@ -287,22 +243,14 @@ function folderInside(root: string, rel: string): boolean {
 export class SecretStore {
   private key: CryptoKey | null = null;
   private runnerId = "";
-  /**
-   * The secret files this process created or adopted and still has in use: how many commands use each and
-   * the value it holds (another command with another value at the same path is rejected, not given this one).
-   */
   private readonly materialized = new Map<string, OwnFile & { count: number; value: string }>();
-  /** Secret files whose removal failed (at most TO_REMOVE_MAX), with their identity: tried again later. */
   private readonly toRemove = new Map<string, OwnFile>();
-  /** What was logged once about a file. */
   private readonly noted = new Set<string>();
-  /** Parsed `store.json` cache keyed by path and validated by file identity and stat timestamps. */
   private readonly storeCache = new Map<string, CachedStoreFile>();
 
   constructor(
     private readonly home: string,
     private readonly log: (line: string) => void = () => {},
-    /** Tests: called between the runner's steps on a path, where the agent could change what is there. */
     private readonly hooks?: {
       beforeCreate?: (path: string) => void;
       beforeLook?: (path: string) => void;
@@ -318,7 +266,6 @@ export class SecretStore {
     this.purgePending();
   }
 
-  /** No store key: the secrets cannot be read (before the welcome, between connections). */
   get locked(): boolean {
     return this.key === null;
   }
@@ -446,7 +393,6 @@ export class SecretStore {
     return browser ? `${base}|${JSON.stringify([browser.sites, browser.field])}` : base;
   }
 
-  /** Generates the request's key pair: the public one goes to the server, the private one stays encrypted until the value arrives. */
   async prepare(requestId: string, signal?: AbortSignal): Promise<{ publicKey: string }> {
     const r = await createRecipient();
     const sealed = await this.seal(await exportRecipient(r.privateKey), `pending|${requestId}`);
@@ -456,7 +402,6 @@ export class SecretStore {
     return { publicKey: r.publicKey };
   }
 
-  /** Opens the browser's box and stores the value encrypted with the server's key. */
   async store(
     agent: Principal,
     input: {
@@ -469,7 +414,7 @@ export class SecretStore {
     },
     signal?: AbortSignal,
   ): Promise<{ stored: true }> {
-    // An API key as a variable secret would make Claude Code/Codex bill the API instead of the plan.
+    // Reserved env names would make Claude Code/Codex bill an API key instead of plan.
     if (input.target === "env" && reservedSecretName(input.name))
       throw new RunnerError("bad_request", `${input.name} is reserved in this environment`);
     if (agent.scope && agent.scope.workspaceId !== input.workspaceId)
@@ -500,7 +445,6 @@ export class SecretStore {
     };
     const file = this.read(agent);
     file.entries = [...file.entries.filter((e) => e.name !== input.name), entry];
-    // Aborted while the value was opened and sealed: the store does not change.
     if (signal?.aborted) throw new RunnerError("canceled", "Canceled");
     this.write(agent, file);
     unlinkSync(path);
@@ -523,10 +467,6 @@ export class SecretStore {
     return { removed: true };
   }
 
-  /**
-   * The server's own delete (no scope: it also reaches a paused or archived sector): the name goes out of the
-   * agent's vault and out of every sector vault it has.
-   */
   removeEverywhere(agent: AgentRef, name: string): { removed: boolean } {
     const own = { id: agent.id, handle: agent.handle };
     let removed = this.remove(own, name).removed;
@@ -535,10 +475,6 @@ export class SecretStore {
     return { removed };
   }
 
-  /**
-   * The values a request may use (a command's variables and files, the browser's typing): in a sector, only the
-   * entries its allowlist names, none when the list is empty.
-   */
   async values(agent: Principal): Promise<SecretValue[]> {
     const all = await this.known(agent);
     if (!agent.scope) return all;
@@ -546,7 +482,6 @@ export class SecretStore {
     return all.filter((v) => allowed.has(v.name));
   }
 
-  /** Every opened value of the agent's vault for this scope, used or not: what the masks of its output hide. */
   async known(agent: Principal): Promise<SecretValue[]> {
     const out: SecretValue[] = [];
     for (const e of this.read(agent).entries) {
@@ -560,10 +495,6 @@ export class SecretStore {
     return out;
   }
 
-  /**
-   * The masks of what goes to the server, without writing any secret file; none while locked. They cover the
-   * agent's vault outside a sector and every sector vault it has, whatever scope the request has.
-   */
   async masks(agent: AgentRef): Promise<[string, string][]> {
     if (!this.key) return [];
     const values = await this.known({ id: agent.id, handle: agent.handle });
@@ -571,7 +502,6 @@ export class SecretStore {
     return masksOf(values);
   }
 
-  /** The sectors that have a vault for the agent, read from the folders (`secrets/.sectors/<ws>/<sector>/<agent>`). */
   private sectorsOf(agent: AgentRef): SectorScope[] {
     const own = agentDir({ id: agent.id, handle: agent.handle });
     const base = join(this.home, "secrets", ".sectors");
@@ -583,35 +513,7 @@ export class SecretStore {
     return out;
   }
 
-  /**
-   * Writes the agent's file secrets into the work folder for one command; `release` takes back what this
-   * call created or adopted, and nothing else. No state about these files is kept on disk: what is the
-   * runner's is known in memory, for this process, by the identity (device, inode, birth) of the file it created
-   * or adopted. The work folder is the agent's, which can change what is at a path between two calls, so the
-   * runner decides on the object it opened, not on the name.
-   *
-   *   | at the path                                   | creating                            | releasing                  |
-   *   |-----------------------------------------------|-------------------------------------|----------------------------|
-   *   | nothing                                       | created 0600 (O_EXCL, no link)      | removed if still that file |
-   *   | a plain file with exactly the current value   | adopted (a leftover of a stop)      | removed if still that file |
-   *   | a plain file with other content (or size)     | untouched; the op fails, names it   | -                          |
-   *   | a link (inside, outside, broken)              | untouched; the op fails             | -                          |
-   *   | a folder, a FIFO, a device                    | untouched; the op fails, no wait    | -                          |
-   *   | a target outside the root, or a folder on     | nothing created; the op fails       | -                          |
-   *   |   the way that is a link or not a folder      |                                     |                            |
-   *   | in use here by another command, same value    | shared (use count), if still the    | removed by the last one    |
-   *   |                                               |   runner's file; else the op fails  |                            |
-   *   | in use here by another command, other value   | untouched; the op fails ("in use")  | -                          |
-   *   | changed by the agent during the command       | -                                   | untouched, logged          |
-   *
-   * Every path is settled before the command runs; when one fails, what this call created or adopted goes
-   * back and nothing runs. Each file is released on its own: one that cannot be removed does not keep the
-   * others, and it is logged (without the value) and tried again at the next release. Left out on purpose:
-   * after a stop in the middle of a command its secret file stays in the work folder until the same secret,
-   * with the same value, is used there again (adopted, then removed) or the person deletes it; and two runner
-   * processes on the same work folder do not know of each other's use (the count is per process: the first to
-   * release removes a file the other still uses), since knowing would take state shared on disk.
-   */
+  /** Tracks created/adopted files in memory by (dev,ino,birth); leaves others untouched. */
   async materialize(
     agent: Principal,
     givenRoot: string,
@@ -619,9 +521,6 @@ export class SecretStore {
   ): Promise<{ env: Record<string, string>; masks: [string, string][]; release: () => void }> {
     this.retryRemovals();
     if (!this.key) return { env: {}, masks: [], release: () => {} };
-    // The work folder by its real path, once: a work folder that is a link is the person's choice, and its
-    // target is the work folder. Every check below (the folders on the way, "inside", the identities) starts
-    // from this path.
     let root: string;
     try {
       root = realpathSync(givenRoot);
@@ -629,7 +528,6 @@ export class SecretStore {
       throw new RunnerError("not_found", `The work folder is not there (${errno(err) || "error"})`);
     }
     const values = await this.values(agent);
-    // Aborted while the values were read: nothing is written.
     if (signal?.aborted) throw new RunnerError("canceled", "Canceled");
     const env: Record<string, string> = {};
     const wanted: { name: string; path: string; rel: string; value: string }[] = [];
@@ -639,8 +537,7 @@ export class SecretStore {
         `The secret ${w.name} goes to ${w.rel}, ${why}; move it away or change the secret's target`,
       );
     for (const v of values) {
-      // A browser secret only goes to the field of its site: in a command, the agent would read the value and
-      // could type it into any other site.
+      // Browser secrets never enter shell env; they only type into their bound origin.
       if (v.browser) continue;
       if (v.target === "env") {
         if (!reservedSecretName(v.name)) env[v.name] = v.value;
@@ -648,7 +545,6 @@ export class SecretStore {
       }
       const rel = v.target.slice("file:".length);
       const path = join(root, rel);
-      // A target out of the work folder fails before anything runs (the command would run without it).
       if (!path.startsWith(`${root}/`))
         throw reject({ name: v.name, rel }, "which is outside the work folder");
       wanted.push({ name: v.name, path, rel: path.slice(root.length + 1), value: v.value });
@@ -660,7 +556,6 @@ export class SecretStore {
         const use = this.materialized.get(w.path);
         if (use) {
           if (use.value !== w.value) throw reject(w, "which another command is using with another secret");
-          // Shared only while it is still the file the runner wrote: the agent may have changed it meanwhile.
           if (holds(w.path, use.id) !== "own")
             throw reject(w, "which was changed while another command was using it");
           use.count += 1;
@@ -711,7 +606,6 @@ export class SecretStore {
     };
   }
 
-  /** Each path on its own: one that fails does not keep the others. */
   private releaseAll(paths: string[]) {
     for (const path of paths.splice(0)) {
       const use = this.materialized.get(path);
@@ -726,7 +620,6 @@ export class SecretStore {
     this.retryRemovals();
   }
 
-  /** A log line about a secret file: the secret's name and its path in the work folder, both masked. */
   private note(f: OwnFile, what: string, once: string) {
     const key = `${once}\0${f.rel}`;
     if (this.noted.has(key)) return;
@@ -736,13 +629,7 @@ export class SecretStore {
     );
   }
 
-  /**
-   * Removes the file at `path` only if it is still the one this process created (a plain file
-   * with the same identity). Checked to be something else: the agent's now, left and logged. The check or
-   * the removal failing (no access): kept for a new try, logged once. Left open by Node, which has no
-   * `unlinkat` on a descriptor: an agent swapping the file between this check and the removal loses its own
-   * new file, in its own work folder.
-   */
+  /** Node lacks unlinkat; verify identity first and retry transient failures later. */
   private removeOwn(path: string, f: OwnFile) {
     this.hooks?.beforeRemove?.(path);
     const now = holds(path, f.id);
@@ -766,12 +653,10 @@ export class SecretStore {
     this.note(f, "could not be removed now; the runner tries again at each release", "retry");
   }
 
-  /** The removals that failed before, tried again (at each release and each materialize). */
   private retryRemovals() {
     for (const [path, f] of [...this.toRemove]) if (!this.materialized.has(path)) this.removeOwn(path, f);
   }
 
-  /** Paths of the agent's secret files (the agent neither reads nor writes them through the ops). */
   secretFiles(agent: Principal, root: string): string[] {
     return this.read(agent)
       .entries.filter((e) => e.target.startsWith("file:"))
@@ -788,12 +673,7 @@ export class SecretStore {
   }
 }
 
-/**
- * The text forms of each secret the masks look for, under its label: the value itself; its escaped form inside
- * a JSON string (the middle of `JSON.stringify(value)`), for a JSON line cut midway; and, for a value with line
- * breaks, the same two with `\r\n` (what a terminal sends back). Any other transformation (another escape, a
- * base64 the command makes itself) stays out on purpose: the mask is against accidental leaks.
- */
+/** Covers raw, JSON-escaped, and CRLF forms; other encodings (e.g. base64) stay out. */
 export function secretTextForms(value: string): string[] {
   const forms = new Set([value, JSON.stringify(value).slice(1, -1)]);
   if (value.includes("\n")) {
@@ -829,19 +709,9 @@ interface PreparedLabel {
 
 interface PreparedMasks {
   forms: PreparedForm[];
-  /**
-   * Unambiguous single-credential self-referential label forms `{ form, credId }` where one of that
-   * credential's own secret forms appears strictly inside `form`. Preserved on rescan ONLY when no
-   * configured secret overlaps across or past the label, and every secret matching inside it belongs
-   * to the exact same `credId`.
-   */
   labels: PreparedLabel[];
 }
 
-/**
- * Returns `true` if `candidate` shares any non-empty boundary overlap with `form`: a non-empty suffix
- * of `candidate` is a prefix of `form`, or a non-empty prefix of `candidate` is a suffix of `form`.
- */
 function hasTextBoundaryOverlap(candidate: string, form: string): boolean {
   const max = Math.min(candidate.length, form.length);
   for (let len = 1; len <= max; len++) {
@@ -850,10 +720,6 @@ function hasTextBoundaryOverlap(candidate: string, form: string): boolean {
   return false;
 }
 
-/**
- * Returns `true` if `candidate` collides with any form in `forms` via containment (either direction)
- * or non-empty boundary overlap.
- */
 function hasBoundaryOrSubstrCollision(candidate: string, forms: readonly { form: string }[]): boolean {
   if (!candidate.length) return false;
   for (const { form } of forms) {
@@ -865,10 +731,6 @@ function hasBoundaryOrSubstrCollision(candidate: string, forms: readonly { form:
   return false;
 }
 
-/**
- * Picks a short replacement placeholder guaranteed to have zero containment and zero boundary overlap
- * against every configured secret text form (and optionally an extra byte-level validator).
- */
 function safePlaceholder(
   forms: readonly { form: string }[],
   extraCheck?: (candidate: string) => boolean,
@@ -881,7 +743,6 @@ function safePlaceholder(
   for (const candidate of PLACEHOLDER_CANDIDATES) {
     if (isSafe(candidate)) return candidate;
   }
-  // Synthesize a short printable ASCII placeholder avoiding characters at any form's edges.
   const edgeChars = new Set<number>();
   for (const { form } of forms) {
     if (!form.length) continue;
@@ -948,9 +809,7 @@ function prepare(masks: readonly [string, string][]): PreparedMasks {
   for (const { value, label, ownForms } of entries) {
     const labelForms = label ? secretTextForms(label) : [];
     const sharedLabel = label ? (credsByLabel.get(label)?.size ?? 0) > 1 : false;
-    // Reject emitting `label` whenever it collides (containment or boundary overlap) with another
-    // credential's form, or is a shared label colliding with any configured secret, or boundary-overlaps
-    // even its own secret (which would synthesize that secret against adjacent output).
+    // Reject labels that collide or overlap with any secret (prevents synthesis).
     const collides =
       labelForms.length > 0 &&
       labelForms.some((lf) =>
@@ -975,13 +834,6 @@ function prepare(masks: readonly [string, string][]): PreparedMasks {
   return { forms, labels };
 }
 
-/**
- * Checks whether a candidate emitted label `[i, end)` is free of any conflicting secret match:
- * - `"blocked"` if any configured secret overlapping `[i, end)` extends past `end` or belongs to a
- *   different credential value (even one that shares the same display label);
- * - `"hold"` if `!final` and such a conflicting secret could still complete with more input;
- * - `"ok"` when only the label's own credential (`labelCredId`) matches strictly inside `[i, end)`.
- */
 function checkLabelPreservation(
   text: string,
   i: number,
@@ -1116,8 +968,7 @@ function getMaskEntry(masks: readonly [string, string][]): MaskCacheEntry {
     if (same) return lastMaskEntry;
   }
 
-  // Deduplicate identical [value, label] pairs in arrival order without sorting,
-  // preserving first-seen label tie-breaking when two pairs share a secret.
+  // Deduplicate in arrival order to keep first-seen label tie-breaking.
   const deduped: [string, string][] = [];
   const seenPairs = new Set<string>();
   let sig = "";
@@ -1175,11 +1026,6 @@ function compiledByteForms(masks: readonly [string, string][]): CompiledMasks {
   return entry.bytes;
 }
 
-/**
- * One pass over `text`: at each position, the longest secret that starts there is replaced by its label and
- * the scan goes on after it (leftmost match, no overlap). Not `final`: the scan stops at the first position
- * where a secret could still start with more input, and returns the rest to be held.
- */
 function scan(
   text: string,
   compiled: CompiledMasks,
@@ -1218,7 +1064,7 @@ function scan(
     plain = end;
   };
 
-  // Before `safeEnd`, `text.length - pos >= maxLen`, so no form or label can still be an incomplete prefix.
+  // Past safeEnd, no form or label can still be a partial prefix.
   const safeEnd = final ? text.length : Math.max(0, text.length - maxLen + 1);
 
   if (regex && safeEnd > 0) {
@@ -1284,7 +1130,6 @@ function scan(
           if (!match || v.length > match.form.length) match = m;
         } else if (!final && text.length - i < v.length && v.startsWith(text.slice(i))) open = true;
       }
-      // A longer secret could still match here: wait for the next piece before deciding.
       if (open) break;
       if (labels.length) {
         let labelMatch: PreparedLabel | null = null;
@@ -1332,13 +1177,11 @@ function scan(
   return { out, rest: pos < text.length ? text.slice(pos) : "", changed: true };
 }
 
-/** Replaces each secret (in all its forms) with its label: leftmost match first, the longest one there, no overlap. */
 export function maskSecrets(text: string, masks: [string, string][]): string {
   const prepared = compiledTextMasks(masks);
   return prepared.forms.length ? scan(text, prepared, true).out : text;
 }
 
-/** Masks secrets and returns exact raw-to-masked span mappings so callers can reject edits touching masked spans. */
 export function maskSecretsWithSpans(
   text: string,
   masks: [string, string][],
@@ -1357,21 +1200,11 @@ export function maskSecretsWithSpans(
   return { masked: out, segments };
 }
 
-/**
- * Mask for output that arrives in pieces (the stream of a command, the capture that cuts it). What it
- * returns, concatenated, is `maskSecrets` of the whole output. It holds only the end of the text where a
- * secret could still start, so at most the longest form of a secret minus one character; `end` releases it.
- */
 export class StreamMasker {
   private held = "";
   private source: [string, string][] | null = null;
   private prepared: CompiledMasks = EMPTY_COMPILED;
 
-  /**
-   * `masks`: the list, or a function that gives the current one. With a function the list is read again at
-   * each piece: a secret that appears in the middle of a flow masks what comes after, and what is still held
-   * is scanned with the new list before it goes. What already went out before the secret existed stays out.
-   */
   constructor(private readonly masks: [string, string][] | (() => [string, string][])) {}
 
   private current(): CompiledMasks {
@@ -1467,10 +1300,6 @@ function hasByteBoundaryOverlap(
   return false;
 }
 
-/**
- * Returns `true` if `candidateBytes` collides with any byte form in `forms` via containment (either
- * direction) or non-empty boundary overlap.
- */
 function hasByteCollision(candidateBytes: Uint8Array, forms: readonly Uint8Array[]): boolean {
   if (!candidateBytes.length) return false;
   for (const formBytes of forms) {
@@ -1486,10 +1315,6 @@ function hasByteCollision(candidateBytes: Uint8Array, forms: readonly Uint8Array
   return false;
 }
 
-/**
- * Selects a byte-encoded placeholder for `encoding` verified against BOTH text forms and ALL byte forms
- * across every encoding (zero containment and zero boundary overlap).
- */
 function safeBytePlaceholder(
   encoding: ByteEncoding,
   textForms: readonly { form: string }[],
@@ -1532,8 +1357,7 @@ function safeBytePlaceholder(
     }
   }
   if (encoding !== "latin1") {
-    // Prefer block/symbol code points when 0x25 isn't a boundary byte, then scan diverse BMP high bytes
-    // (0x01..0xD7, skipping surrogates and any edge bytes) so no single-byte secret can exhaust the pool.
+    // Skip 0x25 if it is an edge byte; scan diverse BMP high bytes to avoid exhaustion.
     if (!edgeBytes.has(0x25)) {
       for (let cp = 0x2588; cp <= 0x25ff; cp++) {
         if (edgeBytes.has(cp & 0xff)) continue;
@@ -1568,12 +1392,6 @@ function safeBytePlaceholder(
   throw new Error(`cannot synthesize a collision-free ${encoding} secret placeholder`);
 }
 
-/**
- * The byte forms of each secret, as one latin1 character per byte, with the label in the same encoding: the
- * UTF-8 of each text form, and the value in UTF-16LE, UTF-16BE and, when every character fits, Latin-1 (a
- * legacy file). Every emitted byte replacement is validated against all byte forms across all encodings, and
- * unambiguous single-credential same-encoding self-referential labels are returned for double-pass idempotency.
- */
 function buildByteForms(prepared: PreparedMasks): PreparedMasks {
   if (!prepared.forms.length) return { forms: [], labels: [] };
 
@@ -1607,7 +1425,7 @@ function buildByteForms(prepared: PreparedMasks): PreparedMasks {
     const formKey = latin1(formBytes);
     const existing = entryByKey.get(formKey);
     if (existing) {
-      // Preserve every credential and encoding that maps to identical raw bytes (e.g. UTF-8 "AB" and UTF-16LE "\u4241").
+      // Retain all creds sharing raw bytes (e.g. UTF-8 "AB" == UTF-16LE "\u4241").
       existing.credIds.add(credId);
       existing.encodings.add(encoding);
       existing.sources.push({ encoding, textForm: f });
@@ -1671,9 +1489,7 @@ function buildByteForms(prepared: PreparedMasks): PreparedMasks {
           hasByteBoundaryOverlap(candidateBytes, other.formBytes)
         );
       }
-      // Single-credential own forms: allow `candidateBytes` to contain `other.formBytes` ONLY when
-      // every source of `other` is a genuine text self-reference of `label` in the same encoding
-      // (never exempting cross-encoding byte containment such as UTF-16LE bytes inside a UTF-8 label).
+      // Allow label containment only for same-credential, same-encoding self-references.
       const genuineSameEncodingSelfRef = other.sources.every(
         (src) =>
           sameTextEncoding(encoding, src.encoding, src.textForm) &&
@@ -1682,8 +1498,7 @@ function buildByteForms(prepared: PreparedMasks): PreparedMasks {
       if (!genuineSameEncodingSelfRef && bytesContain(candidateBytes, other.formBytes)) {
         return true;
       }
-      // Exempt ONLY pure-0x00 boundary overlaps between opposite UTF-16 endiannesses of the same
-      // single credential.
+      // Exempt only pure-0x00 overlaps between opposite UTF-16 endiannesses of one cred.
       const oppositeUtf16Only =
         (encoding === "utf16le" && other.encodings.size === 1 && other.encodings.has("utf16be")) ||
         (encoding === "utf16be" && other.encodings.size === 1 && other.encodings.has("utf16le"));
@@ -1710,7 +1525,6 @@ function buildByteForms(prepared: PreparedMasks): PreparedMasks {
       const labelForms = secretTextForms(label);
       const collides = labelBytesCollide(candidateBytes, encoding, ownerCredId, sharedLabel, labelForms);
       emittedBytes = collides ? getFallback(encoding) : candidateBytes;
-      // Preserve strictly unambiguous single-credential same-encoding self-referential labels on rescan.
       if (!collides && ownerCredId !== null && !sharedLabel) {
         const entryIsSelfRef =
           candidateBytes.length > entry.formBytes.length &&
@@ -1739,7 +1553,6 @@ function buildByteForms(prepared: PreparedMasks): PreparedMasks {
   return { forms, labels };
 }
 
-/** `maskSecrets` over bytes: each byte form of a secret becomes the bytes of its label in that encoding. */
 export function maskBytes(data: Uint8Array, masks: [string, string][]): Buffer {
   const compiled = compiledByteForms(masks);
   if (!compiled.forms.length) return Buffer.from(data);
@@ -1747,17 +1560,11 @@ export function maskBytes(data: Uint8Array, masks: [string, string][]): Buffer {
   return changed ? Buffer.from(out, "latin1") : Buffer.from(data);
 }
 
-/** Maximum encoded byte length of any configured secret form (used for bounded read lookahead). */
 export function maxSecretFormBytes(masks: [string, string][]): number {
   return compiledByteForms(masks).maxLen;
 }
 
-/**
- * The first `max` bytes of `maskBytes(data)`, without masking all of a large file: it masks a growing window
- * that stops where a secret could still go on, which is always a prefix of the mask of the whole file.
- * When `sourceTruncated` is true, `data` is itself a prefix of a larger file, so EOF is never assumed and
- * any trailing bytes that could start a secret are held rather than emitted unmasked.
- */
+/** When sourceTruncated is true, hold trailing bytes that could start a secret. */
 export function maskBytesPrefix(
   data: Uint8Array,
   masks: [string, string][],
@@ -1786,10 +1593,6 @@ export function maskBytesPrefix(
   }
 }
 
-/**
- * Forms in which a typed value comes back: as is, with the spaces collapsed (page text) and
- * encoded as in a URL (GET form, the page's JavaScript in the query, the path or the fragment).
- */
 function secretForms(value: string): string[] {
   const forms = new Set([
     value,
@@ -1809,13 +1612,11 @@ function secretForms(value: string): string[] {
   return [...forms].filter(Boolean);
 }
 
-/** What the model reads from the browser, without secrets: `text` for text and title, `url` for addresses. */
 export interface BrowserMasker {
   text(text: string): string;
   url(url: string): string;
 }
 
-/** Masks browser text and URLs, including encoded and truncated forms of secrets. */
 export function browserMasker(values: readonly SecretValue[]): BrowserMasker {
   const long: [string, string][] = [];
   for (const v of values) {
@@ -1859,7 +1660,6 @@ export function browserMasker(values: readonly SecretValue[]): BrowserMasker {
   return { text, url };
 }
 
-/** The names in a folder that are valid scope ids; none when it is missing. */
 function listDir(dir: string): string[] {
   try {
     return readdirSync(dir).filter((n) => /^[A-Za-z0-9_-]{1,64}$/.test(n));

@@ -1,7 +1,3 @@
-// POSIX dirfd-relative filesystem syscalls and Linux subreaper control via Bun FFI.
-// Provides kernel-anchored `openat`, `mkdirat`, `renameat`, and `unlinkat` relative to an
-// already-verified directory descriptor so private config reads and atomic writes never resolve
-// mutable ancestor pathnames through `AT_FDCWD`.
 import { dlopen, FFIType, read } from "bun:ffi";
 import { constants as osConstants } from "node:os";
 
@@ -21,12 +17,7 @@ export const POSIX_ERRNO = {
 
 export interface PosixDirOps {
   readonly cloexecFlag: number;
-  /**
-   * True when 4-argument `openat(dirfd, name, flags, mode)` passes `mode` in a register matching
-   * our non-variadic FFI signature (Linux x64/arm64 and macOS x64). On macOS arm64, C variadic
-   * `mode` is passed on the stack, so callers use `O_CREAT` fallback while keeping `openat` for
-   * 3-arg non-create opens and `mkdirat`/`renameat`/`unlinkat` (all non-variadic).
-   */
+  /** False on macOS arm64 where variadic openat mode passes on stack; skip O_CREAT FFI. */
   readonly canCreateViaOpenat: boolean;
   openat(dirfd: number, name: string, flags: number, mode?: number): { fd: number; errno: number };
   mkdirat(dirfd: number, name: string, mode: number): { ok: boolean; errno: number };
@@ -119,9 +110,7 @@ function loadLinuxDirOps(): PosixDirOps | null {
           return rc >= 0n;
         },
       };
-    } catch {
-      // Try next libc candidate.
-    }
+    } catch {}
   }
   return null;
 }
@@ -196,7 +185,6 @@ function loadDarwinDirOps(): PosixDirOps | null {
 
 let cachedPosixDirOps: PosixDirOps | null | undefined;
 
-/** Returns POSIX dirfd-relative syscall wrappers on Linux/macOS under Bun, or null on Windows/fallback. */
 export function getPosixDirOps(): PosixDirOps | null {
   if (cachedPosixDirOps !== undefined) return cachedPosixDirOps;
   if (process.platform === "linux") {
@@ -209,10 +197,7 @@ export function getPosixDirOps(): PosixDirOps | null {
   return cachedPosixDirOps;
 }
 
-/**
- * Enables Linux `PR_SET_CHILD_SUBREAPER` on the calling process so orphaned grandchildren and
- * detached (`setsid`) descendant jobs reparent directly to this process instead of PID 1.
- */
+/** Linux PR_SET_CHILD_SUBREAPER: detached descendants reparent here instead of PID 1. */
 export function enableLinuxChildSubreaper(): boolean {
   if (process.platform !== "linux") return false;
   const candidates = ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1", "libc.so"];
@@ -225,9 +210,7 @@ export function enableLinuxChildSubreaper(): boolean {
         },
       });
       return lib.symbols.prctl(LINUX_PR_SET_CHILD_SUBREAPER, 1n, 0n, 0n, 0n) === 0;
-    } catch {
-      // Try next libc candidate.
-    }
+    } catch {}
   }
   return false;
 }

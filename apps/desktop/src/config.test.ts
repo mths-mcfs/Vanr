@@ -152,7 +152,6 @@ describe("desktop config", () => {
       expect(statSync(desktopConfigPath(configDir)).mode & 0o777).toBe(0o600);
     }
 
-    // No temp files remain after atomic rename.
     expect(readdirSync(configDir)).toEqual(["desktop.json"]);
 
     const loaded = readDesktopConfig(configDir);
@@ -191,7 +190,6 @@ describe("desktop config", () => {
       DesktopConfigError,
     );
 
-    // Ancestor symlink component above the target config dir is also refused on read and write.
     const realAncestor = join(root, "real-ancestor");
     const realNested = join(realAncestor, "nested", "vanr-desktop");
     writeDesktopConfig(realNested, createDefaultDesktopConfig());

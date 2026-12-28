@@ -105,7 +105,6 @@ function globToRegExp(pattern: string): RegExp {
   return new RegExp(`${regex}$`);
 }
 
-/** Docker ignores a path when the path or any parent directory matches an earlier pattern. */
 function dockerignoreIgnores(path: string): boolean {
   let ignored = false;
   const segments = path.split("/");
@@ -258,7 +257,7 @@ describe("docker-compose.yml", () => {
     expect(postgres?.environment?.POSTGRES_PASSWORD).toMatch(/^\$\{POSTGRES_PASSWORD:\?/);
     expect(postgres?.environment?.POSTGRES_HOST_AUTH_METHOD).toBeUndefined();
     expect(postgres?.healthcheck?.test?.join(" ")).toContain("pg_isready");
-    // Postgres 18 stores PGDATA under /var/lib/postgresql/18/docker; the volume covers the parent.
+    // Postgres 18 stores PGDATA under /var/lib/postgresql/18/docker.
     expect(postgres?.volumes).toEqual(["postgres_data:/var/lib/postgresql"]);
     expect(compose.volumes).toHaveProperty("postgres_data");
   });

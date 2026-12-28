@@ -18,7 +18,6 @@ function packageCss(): Array<{ file: string; css: string }> {
     }));
 }
 
-/** Every animation or transition declaration, with the at-rules that enclose it. */
 function motionDeclarations(css: string): Array<{ decl: string; context: string[] }> {
   const found: Array<{ decl: string; context: string[] }> = [];
   const stack: string[] = [];

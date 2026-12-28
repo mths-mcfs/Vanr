@@ -10,8 +10,6 @@ import { sandboxOff } from "./sandbox";
 import type { SecretStore } from "./secrets";
 import { signedInPolicy } from "./testing/sandbox";
 
-// Two `job.start` arriving in the same tick: the id and the slot are taken before the first await, so the
-// job runs once and the cap is never exceeded; a start that fails gives both back.
 const dir = mkdtempSync(join(tmpdir(), "runner-jobs-start-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const agent = { id: "agt_0000000012345678", handle: "lia" };
@@ -90,7 +88,6 @@ test("two starts of different jobs in the same tick never pass the cap", async (
     "no_slot: This environment is already running its maximum of jobs",
   ]);
   await untilDone(1);
-  // The slot is free again once the job ended.
   await jobs.start(agent, shell("job_00000003", mark));
   await untilDone(2);
   expect(readFileSync(mark, "utf8")).toBe("ranran");
@@ -122,7 +119,6 @@ test("a job canceled while it prepares runs nothing, ends as canceled and gives 
   expect(end?.type === "job.done" && end.job.status).toBe("canceled");
   await Bun.sleep(200);
   expect(existsSync(mark)).toBe(false);
-  // The slot is free again.
   await jobs.start(agent, shell("job_00000002", mark));
   await untilDone(2);
   expect(readFileSync(mark, "utf8")).toBe("ran");

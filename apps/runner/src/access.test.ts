@@ -40,7 +40,6 @@ test("a plain folder and a symlink to a plain folder are valid; swapping the fol
   expect(rejectedFolder(viaLink, ctx)).toBeNull();
   expect(accessWith([viaLink]).resolve(agent, join(docs, "a.txt"))).toBe(join(docs, "a.txt"));
 
-  // Allowed while it was a plain folder; later it became a symlink to /etc.
   const swapped = join(dir, "swapped");
   mkdirSync(swapped);
   const access = accessWith([swapped]);
@@ -82,11 +81,9 @@ test("POSIX realExisting, real, and Access.resolve follow symlinks before collap
   writeFileSync(join(targetDir, "sibling.txt"), "sibling\n");
   writeFileSync(join(bsRoot, "plain.txt"), "plain\n");
 
-  // Relative symlink to nested directory, absolute symlink, and chained symlink.
   symlinkSync("target/sub", join(bsRoot, "rel-lnk"));
   symlinkSync(nestedDir, join(bsRoot, "abs-lnk"));
   symlinkSync("rel-lnk", join(bsRoot, "chain-lnk"));
-  // Symlink to a regular file + symlink loop.
   symlinkSync("plain.txt", join(bsRoot, "file-lnk"));
   symlinkSync("loop-b", join(bsRoot, "loop-a"));
   symlinkSync("loop-a", join(bsRoot, "loop-b"));
@@ -100,7 +97,6 @@ test("POSIX realExisting, real, and Access.resolve follow symlinks before collap
   const canonicalTarget = posixRealpath(targetDir);
   const canonicalSibling = join(canonicalTarget, "sibling.txt");
 
-  // Must match portable POSIX `realpath` and the known canonical fixture paths (targetDir, NOT bsRoot!).
   for (const [probe, expectedFixture] of [
     [`${bsRoot}/rel-lnk/..`, canonicalTarget],
     [`${bsRoot}/abs-lnk/..`, canonicalTarget],
@@ -115,14 +111,12 @@ test("POSIX realExisting, real, and Access.resolve follow symlinks before collap
   }
   expect(realExisting(`${bsRoot}/rel-lnk/..`)).toBe(realExisting(targetDir));
 
-  // Non-existing tail after symlink + `..` resolves under the symlink target's parent.
   expect(real(`${bsRoot}/rel-lnk/../new-child.txt`)).toBe(join(realExisting(targetDir), "new-child.txt"));
   expect(real(`${bsRoot}/chain-lnk/../new-dir/file.txt`)).toBe(
     join(realExisting(targetDir), "new-dir", "file.txt"),
   );
   expect(() => realExisting(`${bsRoot}/rel-lnk/../new-child.txt`)).toThrow();
 
-  // Relative path resolution from process.cwd() without pre-collapsing `..`.
   const prevCwd = process.cwd();
   try {
     process.chdir(bsRoot);
@@ -132,13 +126,11 @@ test("POSIX realExisting, real, and Access.resolve follow symlinks before collap
     process.chdir(prevCwd);
   }
 
-  // Symlink loops fail with ELOOP; `..` through a regular file or symlink-to-file fails with ENOTDIR.
   expect(() => realExisting(`${bsRoot}/loop-a`)).toThrow(/ELOOP/);
   expect(() => real(`${bsRoot}/loop-a`)).toThrow(/ELOOP/);
   expect(() => realExisting(`${bsRoot}/plain.txt/..`)).toThrow(/ENOTDIR/);
   expect(() => realExisting(`${bsRoot}/file-lnk/..`)).toThrow(/ENOTDIR/);
 
-  // Access.resolve preserves symlink-before-`..` inside an agent workspace with literal backslashes.
   const bsWork = join(dir, "ws\\bs");
   mkdirSync(bsWork, { recursive: true });
   const bsAccess = new Access(() => ({
@@ -159,7 +151,6 @@ test("POSIX realExisting, real, and Access.resolve follow symlinks before collap
   expect(bsAccess.resolve(agent, "jump/../brand-new.txt")).toBe(join(agentDir, "nested", "brand-new.txt"));
   expect(bsAccess.resolve(agent, `${agentDir}/jump/..`)).toBe(join(agentDir, "nested"));
 
-  // A symlink pointing outside the workspace followed by `/..` MUST still be rejected as escaping!
   const outsideSub = join(dir, "outside-parent", "child");
   mkdirSync(outsideSub, { recursive: true });
   symlinkSync(outsideSub, join(agentDir, "escape-lnk"));

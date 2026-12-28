@@ -4,8 +4,6 @@ import { SECTOR_TONES } from "../src/components/SectorBadge.tsx";
 import { computedColors, derivePairs, SURFACES } from "./colorPairs.ts";
 import { accentPalettes, contrast, parseColorBlocks, readStyles, type Theme } from "./tokens.ts";
 
-// The pairs come from the component CSS itself (see colorPairs.ts): every element, every state
-// the CSS distinguishes, on every surface a component can sit on. Nothing here is hand-listed.
 const pairs = derivePairs();
 const blocks = parseColorBlocks(readStyles("tokens.css"));
 const palettes = accentPalettes(readStyles("tokens.css"));
@@ -18,14 +16,11 @@ function color(name: string, theme: Theme, accent: string): string {
   return token[theme];
 }
 
-/** The grain tile each surface can carry. Only the frame is grained: the sheet (bg-canvas) and the
- *  planes that float over it (bg-raised, bg-overlay) are smooth and are measured flat. */
 const GRAIN = new Map([
   ["bg-desk", "desk"],
   ["bg-sunken", "chrome"],
 ]);
 
-/** Every color the pixels of a surface take once its tile is painted over it. */
 function grainPixels(plane: string, base: string, theme: Theme): string[] {
   const rows = grainTiles().get(`${plane}-${theme}.png`);
   if (rows === undefined) throw new Error(`no ${theme} tile for ${plane}`);
@@ -51,7 +46,6 @@ const grained = new Map(
   ),
 );
 
-/** The contrast at the worst pixel of `bg`: the flat color, and each grain pixel where it has a tile. */
 function ratio(fg: string, bg: string, theme: Theme, accent: string): number {
   const ink = color(fg, theme, accent);
   const under = [color(bg, theme, accent), ...(grained.get(`${bg} ${theme}`) ?? [])];
@@ -69,7 +63,6 @@ describe("the derived pair list", () => {
     expect(pairs.flatMap((p) => [p.fg, p.bg]).filter((name) => !blocks.get(":root")?.has(name))).toEqual([]);
   });
 
-  // Pairs a hand-written list once missed; they must come out of the CSS on their own.
   test.each([
     ["line-control", "bg-active", "secondary button, pressed: border on its fill"],
     ["danger", "bg-overlay", "danger button inside a dialog"],
@@ -127,7 +120,6 @@ describe("token contrast", () => {
   });
 
   for (const accent of palettes.keys()) {
-    // A variant changes only the accent family: the other pairs are the default's.
     const own = pairs.filter(
       (p) => accent === "default" || ACCENT_TOKENS.includes(p.fg) || ACCENT_TOKENS.includes(p.bg),
     );
@@ -140,7 +132,6 @@ describe("token contrast", () => {
     }
   }
 
-  // The screens put these on any plane, whether or not a component of the package does.
   const TEXT = ["fg", "fg-muted", "fg-subtle", "fg-disabled", "accent-fg", "accent", "decision"];
   const PLANES = [...SURFACES, "bg-hover", "bg-active", "accent-wash", "neutral-wash"];
   for (const accent of palettes.keys()) {
@@ -154,7 +145,6 @@ describe("token contrast", () => {
 });
 
 describe("control edges", () => {
-  // Their fill is too close to the surface to show where they end, and a shadow is not an edge.
   test.each([
     ["secondary button", ["vr-button", "vr-button--secondary"]],
     ["checkbox", ["vr-checkbox"]],
@@ -165,8 +155,6 @@ describe("control edges", () => {
     expect(computedColors(classes, []).border).toBe("line-control");
   });
 
-  // A text field is a raised fill with a soft shadow, never an outlined box: its label or
-  // placeholder says what it is, and the focus ring and an error draw a line when one is needed.
   test.each([
     ["text field", ["vr-control", "vr-input"]],
     ["pill field", ["vr-control", "vr-input", "vr-control--pill"]],
@@ -180,8 +168,6 @@ describe("control edges", () => {
     expect(computedColors(["vr-control", "vr-input"], ['[data-depth="flat"]']).border).toBe("line-control");
   });
 
-  // The switch's fill is its edge: off is the control line itself, on is the success green, both
-  // 3:1 on every surface (see the derived pairs), and the thumb stands out from either.
   test.each([
     ["off", ['[data-state="unchecked"]'], "line-control"],
     ["on", ['[data-state="checked"]'], "success-fg"],
@@ -238,7 +224,6 @@ describe("state colors", () => {
       color: "on-tile",
       background: `agent-${tone}-tile`,
     });
-    // White reads as text on the tile, and the tile stands off every surface.
     expect(pairs.some((p) => p.fg === "on-tile" && p.bg === `agent-${tone}-tile` && p.min === 4.5)).toBe(
       true,
     );

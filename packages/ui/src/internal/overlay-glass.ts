@@ -1,10 +1,6 @@
 import type { GlassOptics } from "../liquid-glass/index.ts";
 
-/**
- * Shared frosted glass optics for floating overlays (Dialog, Popover, Menu, Select, Toast,
- * floating Drawer, FloatingPanel). Keeps `light: 0`, `mirror: 0`, and `shadow: 0` so overlays
- * rely on Vanr's own CSS drop shadows and avoid per-frame surroundings captures.
- */
+/** Zero light/mirror/shadow so overlays use CSS shadows and skip surroundings capture. */
 export const OVERLAY_GLASS_OPTICS: GlassOptics = {
   bendMode: "radial",
   tintColor: "var(--vr-bg-overlay)",

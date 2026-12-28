@@ -7,8 +7,6 @@ import { diffMasks, gitChanges, gitSnapshot } from "./jobs";
 import { maskBytes, maskSecrets } from "./secrets";
 import { seeded } from "./testing/random";
 
-// The diff a job sends to the server: a secret of several lines written to a file (not a secret file) does
-// not come out line by line just because each line of the diff starts with `+`, `-` or a space.
 const PEM = "-----BEGIN KEY-----\nAAAASECRETLINE1\nBBBBSECRETLINE2\nCCCCSECRETLINE3\n-----END KEY-----";
 const MASKS: [string, string][] = [[PEM, "[secret:PEM]"]];
 const PIECES = ["AAAASECRETLINE1", "BBBBSECRETLINE2", "CCCCSECRETLINE3", "BEGIN KEY", "END KEY"];
@@ -16,10 +14,7 @@ const PIECES = ["AAAASECRETLINE1", "BBBBSECRETLINE2", "CCCCSECRETLINE3", "BEGIN 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd, encoding: "utf8" });
 
-/** The diff of one change to notes.txt, between its `before` and `after` content. */
-/** The `diff --git` lines of a diff. */
 const headers = (diff: string) => diff.split("\n").filter((l) => l.startsWith("diff --git "));
-/** The lines of a diff that are not header lines (from `diff --git` to the first hunk or `Binary files`). */
 function body(diff: string): string[] {
   const out: string[] = [];
   let header = false;
@@ -107,7 +102,6 @@ test("property: the diff sent is the diff between the masked old file and the ma
     const before = file();
     const after = file();
     if (before === after) continue;
-    // The oracle: plain git on the masked files.
     const dir = mkdtempSync(join(tmpdir(), "runner-diff-oracle-"));
     git(dir, "init", "-q");
     writeFileSync(join(dir, "README.md"), "base\n");
@@ -178,7 +172,6 @@ test("property: every changed file is in the diff, whatever its name, and the di
         writeFileSync(join(dir, name), mask ? maskBytes(Buffer.from(body), diffMasks(masks)) : body);
       }
     };
-    // The job's folder, raw.
     const dir = mkdtempSync(join(tmpdir(), "runner-diff-names-"));
     git(dir, "init", "-q");
     write(dir, before, false);
@@ -187,7 +180,6 @@ test("property: every changed file is in the diff, whatever its name, and the di
     for (const name of before.keys()) rmSync(join(dir, name), { force: true });
     write(dir, after, false);
     const got = gitChanges(dir, store, base, [], masks);
-    // The oracle: plain git on the masked files, with the names in the header lines masked.
     const oracle = mkdtempSync(join(tmpdir(), "runner-diff-names-oracle-"));
     git(oracle, "init", "-q");
     writeFileSync(join(oracle, ".keep"), "");
@@ -210,8 +202,6 @@ test("property: every changed file is in the diff, whatever its name, and the di
     );
     const changed = names.filter((n) => before.get(n) !== after.get(n)).map((n) => maskSecrets(n, masks));
     expect([...got.files].sort()).toEqual(changed.sort());
-    // The content lines are git's on the masked files; the header lines are the runner's, one block per file
-    // of git's diff, in its order, with the masked name (a control character as \xNN), never git's quoting.
     const order = git(oracle, "diff", "--cached", "--name-only", "-z", "--no-renames")
       .split("\0")
       .filter(Boolean);

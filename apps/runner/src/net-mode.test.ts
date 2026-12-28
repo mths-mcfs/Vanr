@@ -11,16 +11,11 @@ import {
 } from "./sandbox";
 import { realSandbox } from "./testing/sandbox";
 
-// The network mode belongs to each process: nothing global carries an `open` from one process to the ones
-// running next to it or after it, and in every mode a name that resolves to a private range is rejected by
-// the address the proxy is about to dial.
-
 test("an unlisted host goes through only while every live process is open, and a mode ends with its process", () => {
   const modes = new NetworkModes();
   expect(modes.unlistedAllowed()).toBe(false);
   modes.add("open-1", "open");
   expect(modes.unlistedAllowed()).toBe(true);
-  // An allowlist process starts next to the open one: it is never widened by it.
   modes.add("list-1", "allowlist");
   expect(modes.unlistedAllowed()).toBe(false);
   modes.remove("list-1");
@@ -28,7 +23,6 @@ test("an unlisted host goes through only while every live process is open, and a
   modes.add("off-1", "off");
   expect(modes.unlistedAllowed()).toBe(false);
   modes.remove("off-1");
-  // The open process ends: the next process does not inherit its mode.
   modes.remove("open-1");
   expect(modes.unlistedAllowed()).toBe(false);
   modes.add("list-2", "allowlist");
@@ -40,7 +34,6 @@ test("two processes started at the same time with different modes each take thei
   const sandbox: CommandSandbox = {
     status: () => ({ state: "on", engine: "bubblewrap", reason: null }),
     wrap: async (input) => {
-      // Both wraps are in flight before either one is recorded.
       await new Promise((r) => setTimeout(r, input.mode === "open" ? 20 : 0));
       seen.push({ command: input.command, mode: input.mode, domains: input.domains });
       return { command: input.command, blocked: () => [], release: () => {} };

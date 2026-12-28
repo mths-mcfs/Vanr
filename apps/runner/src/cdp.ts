@@ -1,8 +1,3 @@
-// The agent's browser on the environment's Chrome/Chromium, through the DevTools protocol (CDP).
-// Each agent has its own headless Chrome, with a persistent profile in the runner folder (the login
-// the person did through the browser request keeps working). The elements get numbers in `read`: the page's,
-// with its open shadow roots, and those of the iframes the agent may read. The actions take that number or a
-// CSS selector of the page.
 import { type ChildProcess, spawn } from "node:child_process";
 import { join } from "node:path";
 import {
@@ -48,37 +43,31 @@ import {
 import { browserMasker, type SecretStore } from "./secrets";
 
 const VIEWPORT = { width: 1280, height: 800 };
-/** Chrome only returns the screenshot after drawing a frame; a tab that does not draw does not hang the op. */
+/** Chrome returns captureScreenshot only after drawing a frame; avoid hanging idle tabs. */
 const SHOT_TIMEOUT_MS = 5000;
 
-/** Only documents (page and iframes) stop at Fetch: that is where the origin rule applies. */
+/** Fetch intercepts Document only: that is where the origin rule applies. */
 const DOCUMENTS = [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }];
 const BLOCKED_MAX = 10;
 const DIALOGS_MAX = 5;
 const DIALOG_TYPES = new Set(["alert", "confirm", "prompt", "beforeunload"]);
-/** Over this many bytes waiting on the server's socket, the frame's ack waits (the network can't keep up). */
 const ACK_RETRY_MS = 50;
 const TOUCH = { start: "touchStart", move: "touchMove", end: "touchEnd", cancel: "touchCancel" } as const;
-/**
- * A watcher's Cmd on a Mac becomes Ctrl on an agent's computer that isn't a Mac: Cmd+A, Cmd+C and Cmd+Z do
- * what the person expects. Alt=1, Ctrl=2, Meta=4, Shift=8.
- */
+/** Map Mac Cmd to Ctrl on non-Mac hosts. Alt=1, Ctrl=2, Meta=4, Shift=8. */
 export function localModifiers(m: number | undefined, platform: string = process.platform): number {
   const mods = m ?? 0;
   return platform !== "darwin" && mods & 4 ? (mods & ~4) | 2 : mods;
 }
-/** Windows key code for a letter or digit (Chrome needs it for a shortcut such as Ctrl+A). */
+/** Windows virtual key code required by Chrome for shortcuts like Ctrl+A. */
 const virtualKey = (key: string): number | undefined =>
   /^[a-z0-9]$/i.test(key) ? key.toUpperCase().charCodeAt(0) : undefined;
-/** An action that does not come back (a page in a loop, a dialog nobody answered) releases the browser after this. */
 const OP_TIMEOUT_MS = 55_000;
-/** A cold Chrome on a busy machine (a CI runner, a small VPS) takes well over 20 s to open its DevTools. */
+/** Cold Chrome on busy CI/VPS takes well over 20s to open DevTools. */
 const LAUNCH_TIMEOUT_MS = 45_000;
-/** How long a canceled op waits for Chrome to confirm it stopped the load before it answers. */
 const STOP_WAIT_MS = 2000;
 const SETTLE_TRY_MS = 1000;
 const ELEMENTS_MAX = 300;
-/** A frame of another process that does not answer is left out, instead of holding the page's read or click. */
+/** Hung cross-origin iframe is skipped instead of blocking read/click. */
 const FRAME_TIMEOUT_MS = 2000;
 const FRAMES_TIMEOUT_MS = 5000;
 const FRAME_SCROLL_TRIES = 10;
@@ -90,14 +79,11 @@ interface Page {
   sessionId: string;
   url: string;
   title: string;
-  /** The tab already showed a document of its own (a new tab opened by the page starts with none). */
   shown: boolean;
 }
 
-/** CDP session of a tab or of a cross-origin iframe, with Fetch on. */
 interface Frame {
   targetId: string;
-  /** Tab: the main frame has the target id. Iframe: everything in it is a subframe. */
   kind: "page" | "iframe";
 }
 
@@ -108,65 +94,49 @@ interface FrameTree {
 
 const urlOf = ({ url, urlFragment = "" }: FrameTree["frame"]) => url + urlFragment;
 
-/** Chrome's answer about a tab or a frame that closed, or moved on, with the command on the way. */
 const ifClosed = (err: unknown) => {
   const gone = /^(Session with given id not found|Inspected target navigated or closed)/;
   if (err instanceof Error && gone.test(err.message)) return null;
   throw err;
 };
 
-/** A document, by its frame and the CDP session that reaches it. */
 interface At {
   sessionId: string;
   frameId: string;
 }
 
-/** A document of the active tab the agent may read: the page or, with `parent`, an iframe under its own origin's rule. */
 interface Doc extends At {
   loaderId: string;
-  /** Where the frame is; `url` is whose rule applies, with the frame's own fragment (a srcdoc has its parent's). */
   address: string;
   url: string;
   site: SiteVerdict;
   parent: Doc | null;
 }
 
-/**
- * An element the last `read` numbered. Chrome repeats node ids from one process to another, so the id only holds
- * with the document it came from.
- */
+/** Node IDs repeat across processes, so each ref is scoped to its document. */
 interface Ref extends At {
   loaderId: string;
   backendNodeId: number;
 }
 
-/** A result with the numbers it gives; they only count once the agent gets the result. */
 type Read = BrowserActResult & { refs?: Ref[] };
 
-/**
- * On an op's result: what the runner does once the result frame was written to the server's socket, and only
- * then (the client calls it). A result that never goes out (the socket closed, the frame did not validate)
- * leaves it uncalled.
- */
+/** Fires only once the result frame is written to the socket (never on drop/error). */
 export const ON_SENT = Symbol("vanr.onSent");
 
-/** The hook a result carries for when it goes out, if any. */
 export function sentHook(data: unknown): (() => void) | undefined {
   if (typeof data !== "object" || data === null) return undefined;
   const hook = (data as { [ON_SENT]?: unknown })[ON_SENT];
   return typeof hook === "function" ? (hook as () => void) : undefined;
 }
 
-/** The element of an action, in the runner's isolated world of its document. */
 interface Target {
   doc: Doc;
   objectId: string;
 }
 
-/** The tab's own document, around an iframe's. */
 const rootOf = (doc: Doc): Doc => (doc.parent ? rootOf(doc.parent) : doc);
 
-/** How many documents up a srcdoc or blank iframe inherits its address from, all of its own origin. */
 const inherits = (doc?: Doc): number =>
   doc?.parent && /^about:/i.test(doc.address) ? 1 + inherits(doc.parent) : 0;
 
@@ -175,12 +145,10 @@ interface Point {
   y: number;
 }
 
-/** A click point: in the element's document, in the viewport its session draws, and in the tab, where the mouse goes. */
 interface Spot {
   own: Point;
   drawn: Point;
   tab: Point;
-  /** The frames of other processes the mouse goes through: each must be what is at the point, in its parent. */
   through: { doc: Doc; point: Point; owner: number }[];
 }
 
@@ -203,21 +171,17 @@ interface StreamFrame {
   data: string;
   width: number;
   height: number;
-  /** The screencast frame's id: its ack goes out only after the frame went to the server (`ackWhenDrained`). */
   ack?: number;
 }
 
 type DialogType = "alert" | "confirm" | "prompt" | "beforeunload";
 
-/** A native dialog waiting for the person who drives to answer through the live view. */
 interface PendingDialog {
-  /** The person's answer names the dialog it answers: with two tabs, each can have its own. */
   id: string;
   type: DialogType;
   message: string;
   defaultPrompt?: string;
   sessionId: string | undefined;
-  /** The dialog page's site: from a sensitive site, the agent doesn't get the text. */
   host: string;
 }
 
@@ -227,52 +191,30 @@ let groupSeq = 0;
 
 interface Session {
   agent: Principal;
-  /** Opened by a person's live view before any agent action: an agent of another scope may take its place. */
   watchOnly?: boolean;
   proc: ChildProcess;
   cdp: Cdp;
   pages: Page[];
   active: number;
-  /** `unsent`: the ack of a frame the socket refused, sent when the server starts the stream again. */
   stream: { fps: number; sessionId: string; gate: FrameGate<StreamFrame>; unsent?: number } | null;
-  /** The server's watch that started the stream last (`live_view.start`'s `view`). */
   view: number;
   send: (frame: RunnerFrame) => boolean;
   lock: Promise<unknown>;
-  /**
-   * Who drives now, by the server's last notice (`browser.policy`, the stream and the agent's
-   * action while it drives). The person's mouse and keyboard only get through with `driver: person` here.
-   */
   policy: BrowserPolicy;
-  /** Policy of the agent's action in progress: it applies in place of the one above until the action ends (`policyOf`). */
   op: BrowserPolicy | null;
   guard: NetGuard;
   frames: Map<string, Frame>;
-  /** What the last `read` that reached the agent numbered, in order: element 1 is the first. */
   refs: Ref[];
-  /** The read whose numbers `refs` holds; an older one that goes out late does not replace newer numbers. */
   refsSeq: number;
-  /** The remote objects of the op in progress: one group, released in each session that got some when it ends. */
   group: { name: string; sessions: Set<string> } | null;
-  /** What was blocked since the last answer to the agent (including between one action and the next). */
   blocked: BlockedLoad[];
-  /** Dialogs the page opened since the last answer to the agent. */
   dialogs: { type: string; message: string }[];
-  /**
-   * Dialogs open while a person drives, in order: they see the first and answer it by its id. Each tab has
-   * at most one.
-   */
   asking: PendingDialog[];
-  /** The signal of the op in progress (its request's); `null` between ops. */
   signal: AbortSignal | null;
-  /** The work of aborted ops still settling: no command that acts on the page goes meanwhile. */
   unwinding: Set<Promise<void>>;
 }
 
-/**
- * The commands that act on the page: once the op's request is aborted, none of them goes (the next step of an
- * action does not happen). Reading, the network rule (Fetch) and stopping the load still go.
- */
+/** Acting commands blocked once aborted; reads, Fetch, and stopLoading still run. */
 const ACTING = new Set([
   "Page.navigate",
   "Input.dispatchMouseEvent",
@@ -288,17 +230,9 @@ const ACTING = new Set([
 ]);
 
 const canceled = () => new RunnerError("canceled", "Canceled");
-/** How long a new op waits for an aborted one to finish unwinding. */
 const UNWIND_WAIT_MS = 15_000;
 
-/**
- * Runs an op of the browser under its request's signal. Invariant: once the request is aborted, the op counts
- * as aborted until all of its work has settled, not only until it answers: no command that acts on the page
- * goes after the abort (the guard on each command, while the op is unwinding), the load in progress is
- * stopped (`Page.stopLoading` still goes) and no result comes back. The next op waits for an aborted one to
- * finish unwinding before it begins. What the browser already got (a click already dispatched, a page
- * already loaded) is not undone. `timeoutMs` aborts pending effects and rejects with `timeout`.
- */
+/** Aborted op stays unwinding until settled; next op waits and stopLoading finishes. */
 async function underSignal<T>(
   s: Session,
   signal: AbortSignal | undefined,
@@ -308,7 +242,6 @@ async function underSignal<T>(
 ): Promise<T> {
   if (signal?.aborted) throw canceled();
   if (s.unwinding.size) {
-    // Waiting for an aborted op to unwind, this op answers its own abort at once.
     let leave: () => void = () => {};
     const own = new Promise<"aborted">((done) => {
       leave = () => done("aborted");
@@ -328,7 +261,6 @@ async function underSignal<T>(
   let timedOut = false;
   s.signal = signal;
   const inner = work();
-  // The op's own work, however long it takes after its answer: the signal stays on until it settles.
   const unwind = inner.then(
     () => {},
     () => {},
@@ -336,8 +268,7 @@ async function underSignal<T>(
   void unwind.then(() => {
     if (s.signal === signal) s.signal = null;
   });
-  // Once the abort starts, the op answers only after Chrome confirmed it stopped the load (a response that
-  // comes after it no longer commits), and with the abort's own reason, even if the work settles first.
+  // Wait for Page.stopLoading confirmation before replying with the abort reason.
   const abort: { stopped: Promise<never> | null } = { stopped: null };
   let fail: (err: unknown) => void = () => {};
   const aborted = new Promise<never>((_, reject) => {
@@ -376,13 +307,9 @@ async function underSignal<T>(
   }
 }
 
-/**
- * The rule that applies now. During an agent action, the agent's, even if the person takes over midway:
- * the page the action opened does not start counting as if the person had opened it.
- */
+/** During an agent action, its policy holds even if the person takes over midway. */
 const policyOf = (s: Session): BrowserPolicy => s.op ?? s.policy;
 
-/** The URL of a sensitive site goes to the model with only the origin (path and query may carry the person's data). */
 const forModel = (url: string): string => {
   try {
     const u = new URL(url);
@@ -392,7 +319,6 @@ const forModel = (url: string): string => {
   }
 };
 
-/** Alt=1, Ctrl=2, Meta/Cmd=4, Shift=8, as in CDP. */
 const modifiers = z.number().int().min(0).max(15).optional();
 const inputEvent = z.discriminatedUnion("type", [
   z.object({
@@ -401,7 +327,6 @@ const inputEvent = z.discriminatedUnion("type", [
     x: z.number(),
     y: z.number(),
     button: z.enum(["left", "right", "middle"]).optional(),
-    /** Buttons held (left=1, right=2, middle=4): moving with a button held drags. */
     buttons: z.number().int().min(0).max(7).optional(),
     clickCount: z.number().int().min(1).max(3).optional(),
     modifiers,
@@ -422,7 +347,6 @@ const inputEvent = z.discriminatedUnion("type", [
     text: z.string().max(4).optional(),
     modifiers,
   }),
-  /** A phone's or tablet's touch: end and cancel go without points, as CDP asks. */
   z.object({
     type: z.literal("touch"),
     action: z.enum(["start", "move", "end", "cancel"]),
@@ -432,7 +356,6 @@ const inputEvent = z.discriminatedUnion("type", [
       .default([]),
     modifiers,
   }),
-  /** The person's answer to the open native dialog (alert, confirm, prompt, leave warning). */
   z.object({
     type: z.literal("dialog"),
     id: z.string().min(1).max(64),
@@ -440,7 +363,6 @@ const inputEvent = z.discriminatedUnion("type", [
     promptText: z.string().max(2000).optional(),
   }),
   z.object({ type: z.literal("text"), text: z.string().max(2000) }),
-  /** Address bar of whoever took over control (it goes through the same origin rule and the proxy). */
   z.object({ type: z.literal("navigate"), url: z.string().max(4000) }),
 ]);
 
@@ -455,7 +377,6 @@ const hostOf = (url: string) => {
 type InspectAction = OpArgs<"browser.inspect">["action"];
 type Action = OpArgs<"browser.act">["action"];
 
-/** Actions on an element; the others act on the page or on the focus. */
 const ON_ELEMENT: ReadonlySet<Action> = new Set([
   "click",
   "fill",
@@ -464,7 +385,6 @@ const ON_ELEMENT: ReadonlySet<Action> = new Set([
   "check",
   "upload",
 ]);
-/** What the agent does inside an iframe. Text, files and secrets only go to the page itself. */
 const IN_FRAME: ReadonlySet<Action> = new Set(["click", "select", "check"]);
 const FRAME_LIMIT =
   "Inside an embedded frame you can only click, check and select. Open the frame's page with browser_navigate to do the rest.";
@@ -476,10 +396,6 @@ const missing = (selector: string | undefined) =>
 const targetInfo = z.object({ targetId: z.string(), type: z.string(), url: z.string(), title: z.string() });
 const maybeString = z.string().optional().catch(undefined);
 
-/**
- * The Chrome events the runner reads, with the fields it reads. A frame of the live view is checked as a
- * whole too: `data` is only checked to be a string (the JPEG is not decoded here).
- */
 const CDP_EVENTS = {
   "Fetch.requestPaused": z.object({
     requestId: z.string(),
@@ -510,7 +426,6 @@ const CDP_EVENTS = {
 
 const personDriving = () => new RunnerError("person_driving", "A person has control of this browser");
 
-/** The agent's browser is open in another scope (a sector, or outside one): this request does not touch it. */
 function sameScope(open: Principal, asked: Principal) {
   if (scopeKey(open.scope) !== scopeKey(asked.scope))
     throw new RunnerError("not_allowed", "Your browser is open for another sector; close it there first");
@@ -522,30 +437,18 @@ export interface CdpBrowserOptions {
   access: Access;
   secrets: SecretStore;
   headless?: boolean;
-  /** Without Chrome's sandbox. Only by explicit choice (a Linux that blocks namespaces, a container). */
   noSandbox?: boolean;
-  /** Tests: name resolver of the proxy, to point test names at local addresses. */
   resolve?: (host: string) => Promise<string[]>;
-  /** Tests: accepts the self-signed certificate of the https test pages. */
   insecureTls?: boolean;
-  /** Tests: a shorter deadline for an action that does not come back. */
   opTimeoutMs?: number;
-  /** Tests: told of each block when it is noted (a signal that it happened, instead of a wait). */
   onBlocked?: (agentId: string, load: BlockedLoad) => void;
-  /**
-   * Bytes waiting on the server's socket. Until they are all written, the frame's ack waits: Chrome stops
-   * producing frames instead of a queue growing on a slow network, and the next frame is the latest.
-   */
   backlog?: () => number;
 }
 
 export class CdpBrowser implements BrowserDriver {
   private readonly sessions = new Map<string, Session>();
-  /** Chrome starting: whoever asks for the session meanwhile waits for the same one, instead of opening another on the same profile. */
   private readonly starting = new Map<string, Promise<Session>>();
-  /** Who is launching each browser in `starting`: its scope counts before the session exists. */
   private readonly launching = new Map<string, Principal>();
-  /** Agents whose browser is launching for a person's live view only (see `Session.watchOnly`). */
   private readonly watching = new Set<string>();
   private closing = false;
 
@@ -559,11 +462,9 @@ export class CdpBrowser implements BrowserDriver {
     signal?: AbortSignal,
   ): Promise<unknown> {
     if (signal?.aborted) throw canceled();
-    // One browser per agent, bound to the scope that opened it: a request from another scope (a sector, or outside
-    // one) neither drives, reads, watches, rules nor closes it; a person's too, live view included.
+    // One browser per agent, scoped to the opener; other scopes cannot drive or close it.
     let open = this.sessions.get(agent.id)?.agent ?? this.launching.get(agent.id);
-    // A browser a person's live view opened, with no person driving it, gives way to the agent's action of
-    // another scope instead of keeping that scope out.
+    // Watch-only browser (no person driving) yields to a sector agent action.
     if (
       (op === "browser.open" || op === "browser.act") &&
       open &&
@@ -577,7 +478,6 @@ export class CdpBrowser implements BrowserDriver {
     if (open) sameScope(open, agent);
     switch (op) {
       case "browser.close": {
-        // The agent does not close a browser a person took over; the person (without `driver`) closes it.
         const by = (args as OpArgs<"browser.close">).driver;
         if (by === "agent" && this.sessions.get(agent.id)?.policy.driver === "person") throw personDriving();
         await this.closeSession(agent.id, "closed", signal);
@@ -586,7 +486,6 @@ export class CdpBrowser implements BrowserDriver {
       case "live_view.stop": {
         const s = this.sessions.get(agent.id);
         const { view } = args as OpArgs<"live_view.stop">;
-        // A stop for an older watch came after the next one started: that one keeps streaming.
         if (s?.stream && (view === undefined || view >= s.view)) await this.stopStream(s, "stopped");
         return { streaming: !!s?.stream };
       }
@@ -605,7 +504,6 @@ export class CdpBrowser implements BrowserDriver {
       }
       case "live_view.start": {
         const a = args as OpArgs<"live_view.start">;
-        // A person's live view that opens the agent's own browser only to watch it gives way to a sector's agent.
         const watch = !agent.scope && !this.sessions.has(agent.id) && !this.starting.has(agent.id);
         if (watch) this.watching.add(agent.id);
         let s: Session;
@@ -615,7 +513,6 @@ export class CdpBrowser implements BrowserDriver {
           if (watch) this.watching.delete(agent.id);
         }
         if (watch) s.watchOnly = true;
-        // Aborted while the browser started: the stream does not start (the browser stays open).
         if (signal?.aborted) throw canceled();
         if (a.view !== undefined) s.view = a.view;
         this.setPolicy(s, a.policy);
@@ -645,12 +542,8 @@ export class CdpBrowser implements BrowserDriver {
         const policy: BrowserPolicy = { ...a.policy, driver: "agent" };
         const s = await this.session(agent, send, policy);
         const run = s.lock.then(async () => {
-          // Aborted while the browser started or another action ran: this one does not begin.
           if (signal?.aborted) throw canceled();
-          // The person took over after the server checked: the action does not happen (the server waits for them to hand it back).
           if (s.policy.driver === "person") throw personDriving();
-          // The secrets and folders this action may use are this request's (a sector narrowed since the launch
-          // narrows the open browser too).
           s.agent = agent;
           s.watchOnly = false;
           this.setPolicy(s, policy);
@@ -676,8 +569,7 @@ export class CdpBrowser implements BrowserDriver {
           );
           const out = await this.forAgent(s, await this.withEvidence(s, r));
           if (!refs) return out;
-          // The numbers count from when the agent can have them: the client calls this once the result went
-          // out. Until then (and for good, if it never goes), a number resolves against the read the agent has.
+          // Refs take effect only once the result frame reaches the socket (ON_SENT).
           const seq = ++readSeq;
           const commit = () => {
             if (signal?.aborted || this.sessions.get(agent.id) !== s || seq < s.refsSeq) return;
@@ -700,11 +592,6 @@ export class CdpBrowser implements BrowserDriver {
       await this.closeSession(id, "closed");
   }
 
-  /**
-   * Runs an op's work with its own object group: the elements, hits and focus it resolves are remote objects
-   * that hold their nodes alive in the page (removed ones too). They are released in every session that got
-   * some when the work ends, however it ends (an error, a cancel, a timeout that the work outlives).
-   */
   private async holding<T>(s: Session, work: () => Promise<T>): Promise<T> {
     const group = { name: `vanr-op-${++groupSeq}`, sessions: new Set<string>() };
     s.group = group;
@@ -722,17 +609,12 @@ export class CdpBrowser implements BrowserDriver {
     }
   }
 
-  /** The op's object group for what is resolved in that session (none outside an op). */
   private held(s: Session, sessionId: string): { objectGroup?: string } {
     if (!s.group) return {};
     s.group.sessions.add(sessionId);
     return { objectGroup: s.group.name };
   }
 
-  /**
-   * What the model reads: without the value of any secret (neither encoded in the URL, nor with the spaces
-   * collapsed by the page text) and, from a sensitive site, only the origin of the URL.
-   */
   private async forAgent(s: Session, r: BrowserActResult): Promise<BrowserActResult> {
     const mask = browserMasker(await this.opts.secrets.known(s.agent).catch(() => []));
     const url = (u: string) => mask.url(forModel(u));
@@ -747,9 +629,7 @@ export class CdpBrowser implements BrowserDriver {
     };
   }
 
-  /** What was blocked during the action and the page thumbnail for the per-step log. */
   private async withEvidence(s: Session, r: BrowserActResult): Promise<BrowserActResult> {
-    // This action's first: the cap cuts what the page tried before, not what the action ran into.
     const blocked = [...s.blocked.filter((b) => !b.before), ...s.blocked.filter((b) => b.before)].slice(
       0,
       BLOCKED_MAX,
@@ -766,7 +646,6 @@ export class CdpBrowser implements BrowserDriver {
     };
   }
 
-  /** Screen thumbnail (half size). A page the agent may not see (a sensitive site) gets none. */
   private async thumbnail(s: Session): Promise<string | undefined> {
     const p = this.page(s);
     if (siteAccess({ ...policyOf(s), driver: "agent" }, p.url).kind === "blocked") return undefined;
@@ -781,10 +660,6 @@ export class CdpBrowser implements BrowserDriver {
     return shot?.data;
   }
 
-  // ---- session (one Chrome per agent) ----
-
-  // The agent opens the page and someone starts watching at the same time: both operations arrive
-  // before Chrome finishes starting and need the same session.
   private async session(
     agent: Principal,
     send: (frame: RunnerFrame) => boolean,
@@ -820,7 +695,6 @@ export class CdpBrowser implements BrowserDriver {
   ): Promise<Session> {
     const profile = join(this.opts.home, "browser", agentDir(agent));
     ensureDir(profile);
-    // The proxy reads the session policy on each connection; before the session exists, the one that asked for Chrome.
     let ref: Session | null = null;
     const guard = await startNetGuard({
       ranges: () => (ref ? policyOf(ref) : policy).privateRanges,
@@ -839,9 +713,7 @@ export class CdpBrowser implements BrowserDriver {
       "--hide-scrollbars",
       "--mute-audio",
       `--window-size=${VIEWPORT.width},${VIEWPORT.height}`,
-      // Every connection through the proxy, including localhost (which Chrome skips by default); no name
-      // resolved by Chrome (if something escapes the proxy, it does not find the target); WebRTC without direct UDP;
-      // no QUIC, which Alt-Svc would open outside the proxy.
+      // Route all traffic incl. localhost via proxy; disable Chrome DNS, UDP WebRTC, QUIC.
       `--proxy-server=http://127.0.0.1:${guard.port}`,
       "--proxy-bypass-list=<-loopback>",
       "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
@@ -918,8 +790,7 @@ export class CdpBrowser implements BrowserDriver {
       });
       cdp.on((method, params, sessionId) => this.onEvent(s, method, params, sessionId));
       await cdp.send("Target.setDiscoverTargets", { discover: true });
-      // A new tab (target=_blank, window.open) and a cross-origin iframe are born paused until Fetch
-      // is on in them: the first navigation already goes through the origin rule.
+      // New tabs and cross-origin iframes start paused until Fetch attaches.
       await cdp.send("Target.setAutoAttach", {
         autoAttach: true,
         waitForDebuggerOnStart: true,
@@ -927,12 +798,10 @@ export class CdpBrowser implements BrowserDriver {
         filter: [{ type: "page" }, { exclude: true }],
       });
       await this.firstPage(s);
-      // It only enters the list with the tab ready: before that, whoever arrives waits in `starting`.
       this.sessions.set(agent.id, s);
       return s;
     } catch (err) {
-      // Started halfway (no DevTools, no tab): outside `sessions` nobody would close this Chrome,
-      // and it would hold the profile for the next start.
+      // Partial launch outside sessions would leak Chrome and hold the profile lock.
       cdp?.close();
       guard.close();
       proc.kill("SIGKILL");
@@ -940,7 +809,6 @@ export class CdpBrowser implements BrowserDriver {
     }
   }
 
-  /** Waits for the tab that already exists to arrive through auto-attach; with none, opens one. */
   private async firstPage(s: Session) {
     const ready = async (ms: number) => {
       const end = Date.now() + ms;
@@ -956,10 +824,6 @@ export class CdpBrowser implements BrowserDriver {
     if (!(await ready(5000))) throw new RunnerError("browser_not_running", "The browser has no page open");
   }
 
-  /**
-   * An attached tab or iframe. Fetch goes on before anything else and only then the target proceeds: one that could not
-   * turn Fetch on is closed, instead of navigating without a rule.
-   */
   private async attached(s: Session, params: z.output<(typeof CDP_EVENTS)["Target.attachedToTarget"]>) {
     const { sessionId, targetInfo: info } = params;
     const waiting = params.waitingForDebugger === true;
@@ -991,7 +855,6 @@ export class CdpBrowser implements BrowserDriver {
         s.pages.push(page);
       }
       if (waiting) await s.cdp.send("Runtime.runIfWaitingForDebugger", {}, sessionId);
-      // A new tab opened by the page after startup: it becomes the active one, as in a browser.
       if (page && this.sessions.get(s.agent.id) === s) await this.activate(s, s.pages.indexOf(page));
     } catch {
       s.frames.delete(sessionId);
@@ -1008,7 +871,6 @@ export class CdpBrowser implements BrowserDriver {
     if (s.active >= s.pages.length) s.active = Math.max(0, s.pages.length - 1);
   }
 
-  /** Before a document request goes out: the origin rule decides. */
   private paused(
     s: Session,
     params: z.output<(typeof CDP_EVENTS)["Fetch.requestPaused"]>,
@@ -1020,14 +882,11 @@ export class CdpBrowser implements BrowserDriver {
     const main = frame?.kind === "page" && params.frameId === frame.targetId;
     const shown = main && s.pages.some((p) => p.sessionId === sessionId && p.shown);
     const site = siteAccess(policyOf(s), url);
-    // An iframe of a site outside the list loads (the agent neither reads it nor acts inside it); sensitive,
-    // private network and an odd scheme, not even in an iframe.
+    // Unlisted iframes still load; block sensitive/private/odd schemes even in iframes.
     const block = site.kind === "blocked" && (main || site.reason !== "not_allowed");
     if (block)
       this.noteBlocked(s, { url, reason: site.reason, ...(site.category ? { detail: site.category } : {}) });
-    // A tab that already shows a page: `Aborted` cancels the navigation and it stays where it was. A tab that
-    // has not shown anything yet (the page's new tab, Chrome's first one) and an iframe: `BlockedByClient`
-    // puts up the error page; a tab with no document does not even draw and its screenshot never comes back.
+    // Blank tabs/iframes use BlockedByClient so they render instead of hanging screenshot.
     void s.cdp
       .send(
         block ? "Fetch.failRequest" : "Fetch.continueRequest",
@@ -1038,16 +897,11 @@ export class CdpBrowser implements BrowserDriver {
   }
 
   private netBlocked(s: Session, b: NetBlock) {
-    // A name that does not resolve is not a rule block (and Chrome makes background requests all the time).
     if (b.kind === "unresolved") return;
     const host = b.host.includes(":") && !b.host.startsWith("[") ? `[${b.host}]` : b.host;
     this.noteBlocked(s, { url: `${host}:${b.port}`, reason: "private_network", detail: b.kind });
   }
 
-  /**
-   * Keeps the block for the op's answer, without repeating (Chrome tries the same target again). What
-   * came before the action does not count: the action that runs into the same target has its own block.
-   */
   private noteBlocked(s: Session, b: BlockedLoad) {
     const now = s.blocked.filter((o) => !o.before);
     if (now.length >= BLOCKED_MAX) return;
@@ -1056,12 +910,6 @@ export class CdpBrowser implements BrowserDriver {
     this.opts.onBlocked?.(s.agent.id, b);
   }
 
-  /**
-   * A native dialog (alert, confirm, prompt, leave warning): the page stops until someone answers, and with it
-   * every following action. With a person driving, they answer it through the live view: they see the whole
-   * page, sensitive site included, so they see the whole text. With the agent driving, the runner answers
-   * right away (`answerForAgent`).
-   */
   private dialog(
     s: Session,
     params: z.output<(typeof CDP_EVENTS)["Page.javascriptDialogOpening"]>,
@@ -1088,9 +936,7 @@ export class CdpBrowser implements BrowserDriver {
     this.answerForAgent(s, type, sensitiveCategory(host) ? "" : (params.message ?? ""), sessionId);
   }
 
-  /** Shows whoever watches the first dialog in the queue, or none. */
   private showDialog(s: Session) {
-    // A closing Chrome still reports dialogs after its stream ended: they no longer go out.
     if (this.sessions.get(s.agent.id) !== s) return;
     const d = s.asking[0];
     const dialog = d
@@ -1104,17 +950,13 @@ export class CdpBrowser implements BrowserDriver {
     s.send({ type: "live_view.dialog", agentId: s.agent.id, dialog });
   }
 
-  /** That tab's dialog closed (answered, tab closed, the page moved on): it leaves the queue. */
   private dropDialogs(s: Session, sessionId: string | undefined) {
     const head = s.asking[0];
     s.asking = s.asking.filter((d) => d.sessionId !== sessionId);
     if (s.asking[0] !== head) this.showDialog(s);
   }
 
-  /**
-   * The runner's answer while the agent drives: it accepts the alert and the leave warning, cancels confirm
-   * and prompt (the agent does not confirm what it did not see) and tells the agent what the dialog said.
-   */
+  /** Agent auto-accepts alert/beforeunload and cancels confirm/prompt. */
   private answerForAgent(s: Session, type: string, message: string, sessionId: string | undefined) {
     void s.cdp
       .send("Page.handleJavaScriptDialog", { accept: type === "alert" || type === "beforeunload" }, sessionId)
@@ -1123,10 +965,7 @@ export class CdpBrowser implements BrowserDriver {
     s.dialogs.push({ type, message: message.slice(0, 300) });
   }
 
-  /**
-   * Who drives changed. The person handed back (or the request expired) with a dialog open: the runner
-   * answers it as it would for the agent, or the page would sit waiting for someone who already left.
-   */
+  // Handing back with an open dialog auto-answers it so the page cannot stall.
   private setPolicy(s: Session, policy: BrowserPolicy) {
     s.policy = policy;
     if (s.asking.length === 0 || policy.driver === "person") return;
@@ -1145,7 +984,7 @@ export class CdpBrowser implements BrowserDriver {
   ) {
     switch (method) {
       case "Fetch.requestPaused": {
-        // An invalid one stays paused: the request never goes out without the origin rule.
+        // Invalid event stays paused so requests never bypass origin rules.
         const e = CDP_EVENTS[method].safeParse(params);
         if (e.success) this.paused(s, e.data, sessionId);
         return;
@@ -1209,7 +1048,6 @@ export class CdpBrowser implements BrowserDriver {
     }
   }
 
-  /** The active tab; with a session, it must still be that one. */
   private page(s: Session, sessionId?: string): Page {
     const p = s.pages[s.active] ?? s.pages[0];
     if (!p) throw new RunnerError("browser_not_running", "The browser has no page open");
@@ -1228,7 +1066,6 @@ export class CdpBrowser implements BrowserDriver {
     if (wasStreaming) await this.startStream(s, wasStreaming.fps, true);
   }
 
-  /** The agent's browser was opened only for a person to watch, and no person is driving it. */
   private watchedOnly(agentId: string): boolean {
     const s = this.sessions.get(agentId);
     if (s) return s.watchOnly === true && s.policy.driver !== "person";
@@ -1236,13 +1073,11 @@ export class CdpBrowser implements BrowserDriver {
   }
 
   private async closeSession(agentId: string, reason: "closed" | "error", signal?: AbortSignal) {
-    // Closing while Chrome starts: waits for it to start so it really closes.
     await this.starting.get(agentId)?.catch(() => {});
     if (signal?.aborted) throw canceled();
     const s = this.sessions.get(agentId);
     if (!s) return;
     this.sessions.delete(agentId);
-    // Frames that still arrive while Chrome closes no longer go out after ended.
     const st = s.stream;
     s.stream = null;
     st?.gate.stop();
@@ -1255,17 +1090,11 @@ export class CdpBrowser implements BrowserDriver {
     s.proc.kill("SIGTERM");
   }
 
-  // ---- page ----
-
-  /** The active tab's own document. */
   private top(s: Session, page = this.page(s)): At {
     return { sessionId: page.sessionId, frameId: page.targetId };
   }
 
-  /**
-   * Context of the isolated world in the frame's current document. The runner's scripts run there: the page does not
-   * swap `querySelector` or `getBoundingClientRect` to divert a click, nor read what goes through there.
-   */
+  /** Isolated world prevents page from spoofing DOM prototypes or reading script state. */
   private async world(s: Session, at: At = this.top(s), timeoutMs?: number): Promise<number> {
     const { executionContextId } = await s.cdp.send<{ executionContextId: number }>(
       "Page.createIsolatedWorld",
@@ -1276,7 +1105,6 @@ export class CdpBrowser implements BrowserDriver {
     return executionContextId;
   }
 
-  /** `timeoutMs` bounds each command: one that runs out leaves nothing waiting on Chrome's answer. */
   private async eval<T>(
     s: Session,
     expression: string,
@@ -1301,10 +1129,6 @@ export class CdpBrowser implements BrowserDriver {
     return r.result.value as T;
   }
 
-  /**
-   * A function on an element (`on`) or on the document, with arguments by value or by object: what goes in the
-   * arguments does not enter the script text.
-   */
   private async call<T>(
     s: Session,
     at: At,
@@ -1329,8 +1153,7 @@ export class CdpBrowser implements BrowserDriver {
   private async settle(s: Session, ms = 10_000) {
     const end = Date.now() + ms;
     while (Date.now() < end) {
-      // Chrome loses the answer now and then while the page's iframes change process: ask again.
-      // Bounded as a whole (the try ends on time) and per command (a lost answer leaves nothing waiting).
+      // Chrome occasionally drops answers while iframes swap processes; retry bounded.
       const state = await within(
         this.eval<string>(s, "document.readyState", undefined, SETTLE_TRY_MS),
         SETTLE_TRY_MS,
@@ -1347,7 +1170,6 @@ export class CdpBrowser implements BrowserDriver {
     return { ok: true, url: r.url, title: r.title };
   }
 
-  /** The page the agent is on and what it may do there. Sensitive: not even the title goes to the model. */
   private async here(s: Session): Promise<{ info: BrowserActResult; site: SiteVerdict }> {
     const info = await this.info(s);
     const site = siteAccess(policyOf(s), info.url);
@@ -1355,10 +1177,6 @@ export class CdpBrowser implements BrowserDriver {
     return { info, site };
   }
 
-  /**
-   * The page text only if the agent may read there. Address, title, text and numbers are of one document, at one
-   * address; a page that never stops changing its address is given with the last one.
-   */
   private async readable(s: Session): Promise<Read> {
     for (let i = 0; i < READ_TRIES; i++) {
       const root = await this.root(s, policyOf(s)).catch(ifClosed);
@@ -1369,11 +1187,9 @@ export class CdpBrowser implements BrowserDriver {
         const read = async () => ({
           text: await this.eval<string>(s, READ_SCRIPT, root.doc),
           ...(await this.elements(s, root)),
-          // From the document itself: another tab may be the active one by now.
           info: { ...info, ...(await this.eval<{ url: string; title: string }>(s, ADDRESS, root.doc)) },
         });
         const got = await read().catch(async (err) => {
-          // A navigation takes the document's context with it: the next try reads the new one.
           if (err instanceof RunnerError || (await this.still(s, root.doc))) throw err;
           return null;
         });
@@ -1396,14 +1212,6 @@ export class CdpBrowser implements BrowserDriver {
     );
   }
 
-  // ---- documents and elements ----
-
-  /**
-   * The documents the agent may read in the active tab: the page first, then the iframes, each under its own
-   * origin's rule and only inside a document that passed. An iframe the rule blocks, one whose origin is not
-   * known (a data: URL, a sandboxed frame, an error page) and everything inside them stay out of what the
-   * agent sees and of what it acts on.
-   */
   private async *docs(s: Session, policy: BrowserPolicy, root: Root, end: number): AsyncGenerator<Doc> {
     if (root.doc.site.kind === "blocked") return;
     yield root.doc;
@@ -1429,7 +1237,6 @@ export class CdpBrowser implements BrowserDriver {
         const { id: frameId, loaderId } = kid.tree.frame;
         const at = { sessionId: kid.sessionId, frameId };
         const address = urlOf(kid.tree.frame);
-        // The whole check within the frame's time, and each of its commands too (none is left waiting).
         const ms = left();
         const url = await within(this.originUrl(s, at, address, parent, ms), ms).catch(() => undefined);
         const site = url ? siteAccess(policy, url) : null;
@@ -1440,7 +1247,6 @@ export class CdpBrowser implements BrowserDriver {
       }
   }
 
-  /** The active tab's own document, with its frames. */
   private async root(s: Session, policy: BrowserPolicy): Promise<Root> {
     const top = this.top(s);
     const tree = await this.tree(s, top.sessionId);
@@ -1457,7 +1263,6 @@ export class CdpBrowser implements BrowserDriver {
       .frameTree;
   }
 
-  /** The frame still shows the document the rule was checked on: what was taken from it since is that document's. */
   private async still(s: Session, doc: Doc): Promise<FrameTree["frame"] | null> {
     const tree = await this.tree(s, doc.sessionId).catch(ifClosed);
     const frames = tree ? [tree] : [];
@@ -1468,7 +1273,6 @@ export class CdpBrowser implements BrowserDriver {
     return null;
   }
 
-  /** The element is still in the document it was taken from; in a frame, its `url` still holds too. */
   private async alive(s: Session, t: Target): Promise<boolean> {
     const here = "function () { return this.isConnected && this.ownerDocument === document; }";
     if (!(await this.call<boolean>(s, t.doc, t.objectId, here).catch(() => false))) return false;
@@ -1479,10 +1283,7 @@ export class CdpBrowser implements BrowserDriver {
     return true;
   }
 
-  /**
-   * The URL whose rule applies to an iframe: its own or, for a srcdoc or blank one of the same origin, the parent's
-   * with the iframe's fragment after it.
-   */
+  /** srcdoc/blank inherits parent origin with its own fragment. */
   private async originUrl(
     s: Session,
     at: At,
@@ -1499,7 +1300,6 @@ export class CdpBrowser implements BrowserDriver {
       : undefined;
   }
 
-  /** Numbers what the agent can use, document by document, and keeps where each number is. */
   private async elements(s: Session, root: Root): Promise<{ refs: Ref[]; lines: string[] }> {
     const refs: Ref[] = [];
     const lines: string[] = [];
@@ -1523,10 +1323,6 @@ export class CdpBrowser implements BrowserDriver {
     return { refs, lines };
   }
 
-  /**
-   * The controls of one document, in page order, from the accessibility tree: it goes through shadow roots and knows
-   * the role of what is not a native control. Only the role and the node come from it (`LIST_FN` says why).
-   */
   private async controls(
     s: Session,
     doc: Doc,
@@ -1547,7 +1343,6 @@ export class CdpBrowser implements BrowserDriver {
       }
       const role = String(n.role?.value ?? "");
       const control = !n.ignored && CONTROL_ROLES.has(role);
-      // A page that hides from screen readers what it shows still shows it.
       const maybe =
         n.properties?.some((p) => p.name === "focusable" && p.value.value === true) ||
         n.ignoredReasons?.some((r) => r.name.startsWith("ariaHidden"));
@@ -1556,7 +1351,7 @@ export class CdpBrowser implements BrowserDriver {
     }
     const out: { backendNodeId: number; line: string }[] = [];
     const executionContextId = await this.world(s, doc);
-    // Its own: a frame that ran out of time still releases its group, while another frame uses the next one.
+    // Dedicated objectGroup lets a timed-out frame release without affecting siblings.
     const objectGroup = `vanr-read-${++readSeq}`;
     try {
       for (let i = 0; i < candidates.length && out.length < max; i += ELEMENTS_MAX) {
@@ -1586,7 +1381,6 @@ export class CdpBrowser implements BrowserDriver {
     return (await this.still(s, doc)) ? out : [];
   }
 
-  /** The node in the document's isolated world; none if it left the document or is of another one. */
   private async resolve(
     s: Session,
     at: At,
@@ -1596,7 +1390,6 @@ export class CdpBrowser implements BrowserDriver {
     const r = await s.cdp
       .send<{ object: { objectId?: string } }>(
         "DOM.resolveNode",
-        // A caller with its own group (a read's list) releases it; the rest go in the op's.
         { backendNodeId, ...(how.objectGroup ? {} : this.held(s, at.sessionId)), ...how },
         at.sessionId,
       )
@@ -1604,10 +1397,6 @@ export class CdpBrowser implements BrowserDriver {
     return r?.object.objectId;
   }
 
-  /**
-   * The element the agent named: a number of the last `read`, in the same document as then and only while the rule
-   * still lets the agent read it, or a CSS selector of the page.
-   */
   private async locate(s: Session, selector: string, policy = policyOf(s)): Promise<Target | null> {
     const root = await this.root(s, policy);
     const ref = REF.exec(selector.trim());
@@ -1669,10 +1458,6 @@ export class CdpBrowser implements BrowserDriver {
     return this.readable(s);
   }
 
-  /**
-   * Waits for the new document to enter the tab. Without it, the `readyState` read right after navigate may
-   * be the old document's (an error page, for example) and the answer would go out with the wrong URL.
-   */
   private async committed(s: Session, loaderId: string, ms = 10_000) {
     const page = this.page(s);
     const end = Date.now() + ms;
@@ -1685,7 +1470,6 @@ export class CdpBrowser implements BrowserDriver {
     }
   }
 
-  /** Scrolls to the element and says where its center is, in its document. */
   private async center(s: Session, t: Target): Promise<Point> {
     const pos = await this.call<Point & { frame: boolean }>(
       s,
@@ -1706,7 +1490,6 @@ export class CdpBrowser implements BrowserDriver {
     return { x: pos.x, y: pos.y };
   }
 
-  /** Where the iframe's document starts in the viewport its parent's session draws, and the iframe element. */
   private async inset(s: Session, doc: Doc, parent: Doc): Promise<Point & { owner: number }> {
     const { backendNodeId: owner } = await s.cdp.send<{ backendNodeId: number }>(
       "DOM.getFrameOwner",
@@ -1721,7 +1504,7 @@ export class CdpBrowser implements BrowserDriver {
     const size = await this.eval<{ w: number; h: number }>(s, "({ w: innerWidth, h: innerHeight })", doc);
     const [x = 0, y = 0] = model.content;
     const plain = [x, y, x + size.w, y, x + size.w, y + size.h, x, y + size.h];
-    // Scaled or turned, a point of the document is somewhere else on the screen: the click would hit another element.
+    // Transformed elements offset screen coordinates; refuse mismatched click boxes.
     if (!plain.every((v, i) => Math.abs(v - (model.content[i] ?? Number.NaN)) <= 1))
       throw new RunnerError(
         "not_allowed",
@@ -1730,10 +1513,7 @@ export class CdpBrowser implements BrowserDriver {
     return { x, y, owner };
   }
 
-  /**
-   * The element's click point, when it stands still: scrolling a frame of another process into view also scrolls its
-   * parent, a moment later.
-   */
+  /** Scrolling a cross-origin iframe also scrolls its parent asynchronously. */
   private async spot(s: Session, t: Target): Promise<Spot> {
     let spot = await this.measure(s, t);
     for (let i = 0; spot.through.length; i++) {
@@ -1747,12 +1527,10 @@ export class CdpBrowser implements BrowserDriver {
     return spot;
   }
 
-  /** The element's click point now, through the frames around it. */
   private async measure(s: Session, t: Target): Promise<Spot> {
     const own = await this.center(s, t);
     const spot: Spot = { own, drawn: own, tab: own, through: [] };
-    // A session places everything it draws in one viewport: after the element's own iframe, the point only moves
-    // again when it enters the viewport of another session.
+    // Viewport coords only shift across cross-process session boundaries.
     for (let doc = t.doc; doc.parent; doc = doc.parent) {
       const remote = doc.parent.sessionId !== doc.sessionId;
       if (!remote && doc !== t.doc) continue;
@@ -1773,13 +1551,11 @@ export class CdpBrowser implements BrowserDriver {
     await s.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sid);
     const { hit, control } = await this.aimed(s, t, spot, kind);
     await this.expectSame(s, { ...action, expect }, kind, t, hit);
-    // Once more, now that the check took its time: the mouse is about to press the same control, with the same facts.
     const last = await this.aimed(s, t, spot, kind, control);
     const { fingerprint } = await this.facts(s, t, t.doc, kind === "check" ? t.objectId : last.hit);
     if (fingerprint !== expect)
       throw new RunnerError("page_changed", "The control changed since it was checked; nothing was clicked");
-    // The point is checked last, right before the press: the facts took their time, and a page that moves the
-    // control (or puts something over it) in that time gets no click. `was` holds it to the same control node.
+    // Re-check hit target right before press to defeat mid-check DOM swaps.
     await this.aimed(s, t, spot, kind, control);
     this.page(s, sid);
     await s.cdp.send(
@@ -1794,11 +1570,6 @@ export class CdpBrowser implements BrowserDriver {
     );
   }
 
-  /**
-   * The node at the click point and its control, with the page as it is now; it must give the click to the element.
-   * An element that moved a little (a button that lifts under the mouse) is still at the point; one that left it gets
-   * no click. With `was`, the control that was there before, it must still be that one.
-   */
   private async aimed(
     s: Session,
     t: Target,
@@ -1821,10 +1592,6 @@ export class CdpBrowser implements BrowserDriver {
     return { hit, control };
   }
 
-  /**
-   * The node with the focus, inside open and closed components too. Keys and text go to it: if the page moved the
-   * focus into an iframe, they do not go.
-   */
   private async focusInPage(s: Session, at: At = this.top(s)): Promise<string | undefined> {
     const sid = at.sessionId;
     let focused = await s.cdp.send<{ result: { objectId?: string } }>(
@@ -1847,7 +1614,7 @@ export class CdpBrowser implements BrowserDriver {
           "not_allowed",
           "The focus is inside an embedded frame from another page; typing there is not allowed.",
         );
-      // What Chrome draws inside a field of its own is that field.
+      // Skip user-agent shadow roots (Chrome's internal input UI).
       const root = node.shadowRoots?.find((r) => r.shadowRootType !== "user-agent");
       if (!root) break;
       const { object } = await s.cdp.send<{ object: { objectId: string } }>(
@@ -1871,10 +1638,7 @@ export class CdpBrowser implements BrowserDriver {
     return deepest;
   }
 
-  /**
-   * Whether a component inside an editor shows the element in its slot: by the document it is of that editor, by what
-   * is drawn of the component, and Chrome mixes the two. The page's scripts do not see the slot of a closed component.
-   */
+  /** Chrome mixes document and flat-tree ownership for slotted elements in editors. */
   private async slottedInEditor(s: Session, t: Target): Promise<boolean> {
     for (let at = t.objectId; ; ) {
       const up = await this.nodeOf(
@@ -1899,7 +1663,7 @@ export class CdpBrowser implements BrowserDriver {
 
   private async fill(s: Session, t: Target, text: string | undefined) {
     const sid = this.page(s, t.doc.sessionId).sessionId;
-    // A page without the focus only hears of `focus()` when the text comes, and may then move it elsewhere.
+    // Unfocused pages defer focus() until typing and may redirect focus elsewhere.
     await s.cdp.send("Page.bringToFront", {}, sid);
     this.page(s, sid);
     await this.call(
@@ -1908,10 +1672,6 @@ export class CdpBrowser implements BrowserDriver {
       t.objectId,
       "function () { this.scrollIntoView({ block: 'center' }); this.focus(); }",
     );
-    // What clears an editor and the text go to the focus: it must be in the field, or on the editor it is part of.
-    // Another editor around that one ends where something not editable, or a shadow root, stands between them; a field
-    // inside an editor is its own. Chrome may give an editor the focus that was on something in it when the tab comes to
-    // the front: an inert part still takes no text. `run` goes in the same call, if the focus is still on that node.
     const focused = async (run = "", text = "") => {
       const focus = await this.focusInPage(s, t.doc);
       if (!focus) return false;
@@ -1942,7 +1702,7 @@ export class CdpBrowser implements BrowserDriver {
         [{ objectId: focus }, { value: text }],
       );
     };
-    // `selectAll` would go up to the outermost editor, even with the focus on one inside it.
+    // selectAll expands to the outermost editor even when focused inside a nested one.
     const cleared = await focused(`if (this.isContentEditable) {
             if (own.select) own.select(); else getSelection().selectAllChildren(own);
             document.execCommand('delete'); return true; }
@@ -1955,12 +1715,7 @@ export class CdpBrowser implements BrowserDriver {
         "The field did not take the focus, or is in a component inside another editor; nothing was cleared or typed",
       );
     if (!text) return;
-    // The text goes in the same call that finds the focus still in the field: no script of the page runs
-    // between the check and the typing to move the focus elsewhere (another field, an iframe of another site).
-    // Chrome's editing command does not send `beforeinput`: it goes first, as typing would send it, with the
-    // range the text will replace in an editor (a field's is empty, as Chrome's own), and a page that cancels it
-    // (a field that refuses digits, an editor that inserts the text itself) keeps its say. Its listeners may
-    // move the focus: the check runs again right before the text goes.
+    // Check focus atomically and fire beforeinput range first; re-check focus after.
     const typed = await focused(
       `const root = this.getRootNode();
           const selection = root.getSelection ? root.getSelection() : getSelection();
@@ -1974,17 +1729,12 @@ export class CdpBrowser implements BrowserDriver {
     );
     if (typed === true) return;
     if (!typed) throw new RunnerError("page_changed", "The field lost the focus; nothing was typed");
-    // A field that takes no editing command: typed by Chrome, right after the same check.
     if (!(await focused()))
       throw new RunnerError("page_changed", "The field lost the focus; nothing was typed");
     this.page(s, sid);
     await s.cdp.send("Input.insertText", { text }, sid);
   }
 
-  /**
-   * A key goes to the tab whose focus was checked, while it is still the one in front and shows the same
-   * document: the check, the tab and the document are taken once, and confirmed again right before the key.
-   */
   private async press(s: Session, key: string) {
     const k = KEYS[key];
     if (!k && [...key].length !== 1) throw new RunnerError("bad_request", `Unknown key ${key}`);
@@ -2012,14 +1762,13 @@ export class CdpBrowser implements BrowserDriver {
       (error: unknown) => ({ error }),
     );
     const after = await s.cdp.send<typeof before>("Page.getFrameTree", {}, sid);
-    // A keyDown can replace the document and destroy its focus context. Its keyUp must not act on the new page.
+    // keyDown may navigate; skip keyUp if loaderId changed.
     if (after.frameTree.frame.loaderId !== before.frameTree.frame.loaderId) return;
     if (focusFailure) throw focusFailure.error;
     this.page(s, sid);
     await s.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...base }, sid);
   }
 
-  /** The tab is still the one in front and shows the document `loaderId`: what was checked on it still holds. */
   private async sameDocument(s: Session, sid: string, loaderId: string) {
     this.page(s, sid);
     const now = await s.cdp.send<{ frameTree: { frame: { loaderId: string } } }>(
@@ -2032,7 +1781,6 @@ export class CdpBrowser implements BrowserDriver {
     this.page(s, sid);
   }
 
-  /** The link to follow without clicking on a read-only origin, when no check came with the action. */
   private async linkOf(s: Session, t: Target): Promise<string | null> {
     return this.call<string | null>(s, t.doc, t.objectId, LINK_FN);
   }
@@ -2069,10 +1817,6 @@ export class CdpBrowser implements BrowserDriver {
     );
   }
 
-  /**
-   * The page and the element the action will hit now, with the fingerprint of both. `url` is that of the element's
-   * document: what happens inside an iframe happens on its site.
-   */
   private async describe(
     s: Session,
     action: InspectAction,
@@ -2081,7 +1825,7 @@ export class CdpBrowser implements BrowserDriver {
   ): Promise<{ url: string; element: ElementFacts | null; fingerprint: string }> {
     const tab = this.page(s, t ? rootOf(t.doc).sessionId : undefined);
     const { url } = await this.info(s, tab);
-    // On a read-only page no mouse goes out: the link itself is followed, whatever is drawn at its center.
+    // Read-only origins follow links directly without dispatching a mouse click.
     const pressed = t && action === "click" && ![rootOf(t.doc), t.doc].some((d) => d.site.kind === "read");
     const on = pressed ? (hit ?? (await this.hitNow(s, t))) : t?.objectId;
     const seen =
@@ -2092,10 +1836,6 @@ export class CdpBrowser implements BrowserDriver {
     return t?.doc.parent ? { ...seen, url: t.doc.url } : seen;
   }
 
-  /**
-   * What a node (without one, the focus) is and its document's addresses at that moment, with their fingerprint. For
-   * a link to `follow`, the address is the node's own: a label's field may be inside a link the label is not in.
-   */
   private async facts(s: Session, t: Target | null, at: At, on = "", follow = false) {
     const fn = `function (focus, up, follow) {
       const route = [];
@@ -2112,17 +1852,12 @@ export class CdpBrowser implements BrowserDriver {
     return { url, element, fingerprint: fingerprintOf([url, ...route], element) };
   }
 
-  /**
-   * What really gets the click: the node at the element's center (where `click` presses), taken by
-   * Chrome, which sees inside a shadow root (`querySelector` stops at the component host) and skips what
-   * has `pointer-events: none`, like the click. Without the node, no click is approved.
-   */
+  /** Hit-test via Chrome to pierce shadow roots and skip pointer-events: none. */
   private async hitNow(s: Session, t: Target): Promise<string | undefined> {
     const spot = await this.spot(s, t).catch(() => null);
     return spot ? this.hit(s, t, spot).catch(() => undefined) : undefined;
   }
 
-  /** The node of the element's document at the point, if nothing on the way covers its frames. */
   private async hit(s: Session, t: Target, spot: Spot): Promise<string | undefined> {
     for (const { doc, point, owner } of spot.through)
       if ((await this.nodeAt(s, doc, point))?.backendNodeId !== owner) return undefined;
@@ -2134,7 +1869,6 @@ export class CdpBrowser implements BrowserDriver {
     return this.nodeOf(s, t.doc, objectId, SLOTTED_FN, [{ value: spot.own.x }, { value: spot.own.y }]);
   }
 
-  /** The node a function on another one gives. */
   private async nodeOf(s: Session, at: At, objectId: string, functionDeclaration: string, args: object[]) {
     const r = await s.cdp.send<{ result: { objectId?: string }; exceptionDetails?: object }>(
       "Runtime.callFunctionOn",
@@ -2144,7 +1878,6 @@ export class CdpBrowser implements BrowserDriver {
     return r.exceptionDetails ? undefined : r.result.objectId;
   }
 
-  /** The node at a point of the viewport the document's session draws. Chrome takes the point of its root document. */
   private async nodeAt(
     s: Session,
     doc: Doc,
@@ -2162,11 +1895,6 @@ export class CdpBrowser implements BrowserDriver {
       .catch(() => null);
   }
 
-  /**
-   * For the server to classify the action before the gate. A page the agent does not read (a sensitive site,
-   * outside the list) comes back without the element and with only the origin; the fingerprint holds anyway, and the action
-   * that comes with it is rejected by the rule or by the page that changed.
-   */
   private async inspect(s: Session, a: OpArgs<"browser.inspect">): Promise<BrowserInspectResult> {
     const policy: BrowserPolicy = { ...a.policy, driver: "agent" };
     const t = a.selector && a.action !== "press" ? await this.locate(s, a.selector, policy) : null;
@@ -2191,10 +1919,6 @@ export class CdpBrowser implements BrowserDriver {
     };
   }
 
-  /**
-   * Click, fill, key and upload only happen on the element the server checked (`expect`): the one the action holds. It
-   * returns what was compared; without `expect`, nothing was.
-   */
   private async expectSame(
     s: Session,
     a: OpArgs<"browser.act">,
@@ -2217,8 +1941,6 @@ export class CdpBrowser implements BrowserDriver {
       if (!v) throw new RunnerError("bad_request", `${a.action} needs ${what}`);
       return v;
     };
-    // The file to upload passes the same check as read_file (the agent's folders, the secret files, the
-    // symlinks), before any command to the browser.
     const upload =
       a.action === "upload"
         ? readableFile(
@@ -2235,7 +1957,6 @@ export class CdpBrowser implements BrowserDriver {
       if (ON_ELEMENT.has(a.action) && (verdict.ok || verdict.reason === "read_only"))
         t = await this.locate(s, need(a.selector, "an element"));
       if (t) {
-        // The rules of the page it was found in, which may be another tab's by now, and of its frame.
         const root = rootOf(t.doc);
         verdict = actionAllowed(root.site, a.action);
         where = root.url;
@@ -2246,9 +1967,7 @@ export class CdpBrowser implements BrowserDriver {
         }
       }
       if (!verdict.ok) {
-        // A read-only origin: a link becomes a navigation (the rule checks the target), without a click event.
         if (verdict.reason === "read_only" && a.action === "click" && t) {
-          // The address that was checked, not a second look at the link: it may have changed in between.
           const seen = await this.expectSame(s, a, "click", t);
           const href = seen ? seen.element?.href : await this.linkOf(s, t);
           this.page(s, rootOf(t.doc).sessionId);
@@ -2313,8 +2032,7 @@ export class CdpBrowser implements BrowserDriver {
       case "check": {
         await this.expectSame(s, a, "check", t);
         const { doc, objectId } = target();
-        // Only a checkbox and a radio: on another element the click here would bypass the click
-        // check (a purchase button marked as a "checkbox").
+        // Restrict check action to checkbox/radio so it cannot bypass click approval.
         const checked = await this.call<boolean | null>(
           s,
           doc,
@@ -2382,14 +2100,11 @@ export class CdpBrowser implements BrowserDriver {
     }
   }
 
-  // ---- live view ----
-
   private async startStream(s: Session, fps: number, force = false) {
     const sessionId = this.page(s).sessionId;
     if (s.stream && s.stream.sessionId === sessionId && !force) {
       s.stream.fps = fps;
       s.stream.gate.setFps(fps);
-      // The server may have lost the last dialog frame with a dropped connection: send where it stands.
       this.showDialog(s);
       const unsent = s.stream.unsent;
       s.stream.unsent = undefined;
@@ -2397,7 +2112,7 @@ export class CdpBrowser implements BrowserDriver {
       return { streaming: true, fps };
     }
     s.stream?.gate.stop();
-    // It runs from a timer: without `this.page`, which throws when the tab goes away midway.
+    // Timer callback avoids this.page, which throws if the tab closed midway.
     const gate = new FrameGate<StreamFrame>(
       fps,
       ({ ack, ...f }) => {
@@ -2407,20 +2122,18 @@ export class CdpBrowser implements BrowserDriver {
           ...f,
           url: (s.pages[s.active] ?? s.pages[0])?.url,
         });
-        // A stopped gate doesn't emit: the stream now is this gate's. A frame the socket refused keeps its ack.
         if (ack === undefined || !s.stream) return;
         if (sent) this.ackWhenDrained(s, s.stream, ack);
         else s.stream.unsent = ack;
       },
       undefined,
-      // A frame that won't go out (replaced by a newer one, or the stream stopped): its ack goes now.
+      // Ack dropped/replaced frames immediately so Chrome screencast never stalls.
       ({ ack }) => {
         if (ack !== undefined)
           void s.cdp.send("Page.screencastFrameAck", { sessionId: ack }, sessionId).catch(() => {});
       },
     );
     s.stream = { fps, sessionId, gate };
-    // A dialog waiting for the person since before anyone watched (or before the stream restarted).
     if (s.asking.length > 0) this.showDialog(s);
     await s.cdp.send(
       "Page.startScreencast",
@@ -2429,15 +2142,12 @@ export class CdpBrowser implements BrowserDriver {
         quality: fps > 5 ? 60 : 50,
         maxWidth: VIEWPORT.width,
         maxHeight: VIEWPORT.height,
-        // One frame in flight at a time; what the page changed while the ack waited goes out once it lands.
         maxFramesInFlight: 1,
         sendLastFrame: true,
       },
       sessionId,
     );
-    // The screencast only sends a frame when the page changes: the first one goes out right away, without waiting. The capture
-    // never answers if the stream restarts midway (the browser_navigate that started Chrome switches
-    // the active tab), and the stream request would be stuck until the server gave up.
+    // Screencast capture hangs if stream restarts on tab switch; never block forever.
     const stream = s.stream;
     void s.cdp
       .send<{ data: string }>(
@@ -2453,7 +2163,6 @@ export class CdpBrowser implements BrowserDriver {
     return { streaming: true, fps };
   }
 
-  /** The frame's ack once the server's socket wrote everything; a stream that stopped or restarted gets none. */
   private ackWhenDrained(s: Session, stream: NonNullable<Session["stream"]>, ack: number) {
     if (s.stream !== stream) return;
     if ((this.opts.backlog?.() ?? 0) > 0) {
@@ -2471,12 +2180,9 @@ export class CdpBrowser implements BrowserDriver {
     s.send({ type: "live_view.stream_ended", agentId: s.agent.id, reason });
   }
 
-  /** Mouse and keyboard of whoever took over control (the server only relays from whoever has control). */
   private async input(agent: Principal, args: OpArgs<"live_view.input">) {
     const s = this.sessions.get(agent.id);
     if (!s) throw new RunnerError("browser_not_running", "The browser is not open");
-    // Input that arrives after the person hands back (or before the server says they took over)
-    // does not count: only the server's notice says a person drives.
     if (s.policy.driver !== "person") return { applied: 0 };
     const sid = this.page(s).sessionId;
     let applied = 0;
@@ -2486,7 +2192,6 @@ export class CdpBrowser implements BrowserDriver {
       const e = parsed.data;
       if (e.type === "navigate") {
         const url = /^https?:\/\//i.test(e.url) ? e.url : `https://${e.url}`;
-        // The person goes to any public site; the rule (with the current driver) and the proxy check it.
         if (siteAccess(policyOf(s), url).kind !== "blocked")
           await s.cdp.send("Page.navigate", { url }, sid).catch(() => {});
       } else if (e.type === "dialog") {
@@ -2508,7 +2213,7 @@ export class CdpBrowser implements BrowserDriver {
         const type =
           e.action === "move" ? "mouseMoved" : e.action === "down" ? "mousePressed" : "mouseReleased";
         const held = e.buttons ?? 0;
-        // Moving with a button held drags (select text, a slider, a map): CDP wants the button too.
+        // CDP requires held button mask while moving to drag (select, sliders, maps).
         const moving = held & 1 ? "left" : held & 2 ? "right" : held & 4 ? "middle" : "none";
         await s.cdp.send(
           "Input.dispatchMouseEvent",
