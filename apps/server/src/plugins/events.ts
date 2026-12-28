@@ -17,6 +17,7 @@ import {
 import { log } from "../logger";
 import { createPluginOpAuthorizer } from "./agent-tools";
 import { applyStagedKvOpsTx, type PluginTx, pluginRedactor, runPluginScript } from "./sandbox";
+import { openPluginSecretValues } from "./secrets";
 import { deriveWebhookSecret, openPluginSecrets, type PluginRow } from "./service";
 
 const {
@@ -110,7 +111,7 @@ async function canPluginSeeEvent(
   if (family === "issue") {
     if (!row.grantedScopes.includes("issues:read")) return false;
     if (!event.subjectId) return false;
-    const issueQuery = db
+    const [peek] = await db
       .select({ channelId: issues.channelId, projectId: issues.projectId })
       .from(issues)
       .where(
@@ -121,22 +122,18 @@ async function canPluginSeeEvent(
         ),
       )
       .limit(1);
-    const [issue] = await (lock === "share" ? issueQuery.for("share") : issueQuery);
-    if (!issue) return false;
-    if (
-      issue.channelId !== null &&
-      !(await isPublicChannelRow(db, event.workspaceId, issue.channelId, lock))
-    ) {
+    if (!peek) return false;
+    if (peek.channelId !== null && !(await isPublicChannelRow(db, event.workspaceId, peek.channelId, lock))) {
       return false;
     }
-    if (issue.projectId !== null) {
+    if (peek.projectId !== null) {
       const projQuery = db
         .select({ id: projects.id })
         .from(projects)
         .where(
           and(
             eq(projects.workspaceId, event.workspaceId),
-            eq(projects.id, issue.projectId),
+            eq(projects.id, peek.projectId),
             eq(projects.visibility, "workspace"),
             isNull(projects.archivedAt),
           ),
@@ -144,6 +141,27 @@ async function canPluginSeeEvent(
         .limit(1);
       const [proj] = await (lock === "share" ? projQuery.for("share") : projQuery);
       if (!proj) return false;
+    }
+    if (lock === "share") {
+      const [lockedIssue] = await db
+        .select({ channelId: issues.channelId, projectId: issues.projectId })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.workspaceId, event.workspaceId),
+            eq(issues.id, event.subjectId),
+            isNull(issues.archivedAt),
+          ),
+        )
+        .limit(1)
+        .for("share");
+      if (
+        !lockedIssue ||
+        lockedIssue.channelId !== peek.channelId ||
+        lockedIssue.projectId !== peek.projectId
+      ) {
+        return false;
+      }
     }
     return true;
   }
@@ -696,12 +714,14 @@ async function deliverHook(
         .returning({ id: pluginWebhookDeliveries.id });
       if (!completed) throw new ClaimSupersededError();
       if (stagedOps.length > 0) {
+        const liveSecrets = inst.sealedSecrets ? openPluginSecretValues(deps, inst.sealedSecrets) : [];
+        const allSecrets = liveSecrets.length > 0 ? [...secretValues, ...liveSecrets] : secretValues;
         await applyStagedKvOpsTx(tx, {
           workspaceId: inst.workspaceId,
           installationId: inst.id,
           ops: stagedOps,
           now: deps.now(),
-          secretValues,
+          secretValues: allSecrets,
         });
       }
     });

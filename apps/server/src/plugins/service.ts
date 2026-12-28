@@ -27,8 +27,7 @@ import { newId, sha256Hex } from "@vanr/engine/ids";
 import { PLUGIN_CATALOG, pluginCatalogEntry } from "@vanr/engine/plugin-catalog";
 import { parsePluginCard, validatePluginManifest } from "@vanr/engine/plugin-manifest";
 import { validateProcessSpec } from "@vanr/engine/process-spec";
-import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { pgCode } from "../db-errors";
 import { badRequest, conflict, forbidden, HttpError, notFound, unauthorized } from "../http";
@@ -75,15 +74,9 @@ const SECRET_KEY_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 const MAX_TOOL_CONTENT_CHARS = 20_000;
 const MAX_DELIVERIES_LIMIT = 100;
 
-const sealers = new Map<string, Sealer>();
-const sealerOf = (deps: AppDeps): Sealer => {
-  let s = sealers.get(deps.config.authSecret);
-  if (!s) {
-    s = createSealer(deps.config.authSecret, "plugins");
-    sealers.set(deps.config.authSecret, s);
-  }
-  return s;
-};
+import { openPluginSecrets, sealerOf } from "./secrets";
+
+export { openPluginSecrets } from "./secrets";
 
 export const listPluginCatalog = (): PluginCatalogEntry[] => [...PLUGIN_CATALOG];
 
@@ -106,19 +99,6 @@ function validateSecretsRecord(input: Record<string, string | null>): void {
       throw badRequest(`Secret "${key}" exceeds ${MAX_SECRET_VALUE_BYTES} bytes`, { field: "secrets" });
     }
   }
-}
-
-export function openPluginSecrets(deps: AppDeps, sealed: string | null): Record<string, string> {
-  if (!sealed) return {};
-  const parsed: unknown = JSON.parse(sealerOf(deps).open(sealed));
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("Invalid sealed plugin secrets");
-  }
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-    if (typeof v === "string") out[k] = v;
-  }
-  return out;
 }
 
 function sealPluginSecrets(deps: AppDeps, secrets: Record<string, string>): string | null {
@@ -292,6 +272,11 @@ async function provisionSkills(
 ): Promise<string[]> {
   const skillIds: string[] = [];
   const orderedSkills = [...(manifest.skills ?? [])].sort((a, b) => a.name.localeCompare(b.name));
+  if (orderedSkills.length > 0) {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtextextended(${`plugin_skills:${workspaceId}`}, 0))`,
+    );
+  }
   for (const item of orderedSkills) {
     const candidates = [
       item.name,

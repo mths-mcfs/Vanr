@@ -194,10 +194,10 @@ async function sectorResourceAction(
       throw new EffectNotSent(`Plugin "${picked.row.slug}": the sector grant does not allow "${ctx.action}"`);
     }
     if (!snap && opts?.expectedManifestHash && picked.row.manifestHash !== opts.expectedManifestHash) {
-      throw new EffectNotSent("Plugin manifest changed after authorization");
+      throw new EffectNotSent("Plugin manifest changed after authorization", false);
     }
     if (!snap && opts?.expectedAccess && tool.access !== opts.expectedAccess) {
-      throw new EffectNotSent("Plugin tool access changed after authorization");
+      throw new EffectNotSent("Plugin tool access changed after authorization", false);
     }
     const parsed = argsValidator(tool.inputSchema).safeParse(ctx.input);
     if (!parsed.success) {

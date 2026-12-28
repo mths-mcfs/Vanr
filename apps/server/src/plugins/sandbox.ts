@@ -8,6 +8,7 @@ import { log } from "../logger";
 import type { CallReply, SandboxOutcome } from "../runtime/code-mode/protocol";
 import { CodeRunAdmission, QuickJsSandbox } from "../runtime/code-mode/quickjs-sandbox";
 import { configSecrets, createRedactor } from "../runtime/code-mode/redact";
+import { openPluginSecretValues } from "./secrets";
 
 const { pluginInstallations, pluginKv } = schema;
 
@@ -631,6 +632,7 @@ export async function appendPluginKv(
     signal?: AbortSignal;
     authorizeOp?: PluginOpAuthorizer;
     secretValues?: readonly string[];
+    openSecrets?: (sealed: string) => readonly string[];
   },
 ): Promise<PluginKvEntry> {
   const key = assertValidKvKey(input.key);
@@ -650,6 +652,13 @@ export async function appendPluginKv(
       },
       "kv:write",
     );
+    const secrets = await resolveTxSecretValues(
+      tx,
+      input.workspaceId,
+      input.installationId,
+      input.secretValues,
+      input.openSecrets,
+    );
     const [existing] = await tx
       .select({ valueJson: pluginKv.valueJson })
       .from(pluginKv)
@@ -661,7 +670,7 @@ export async function appendPluginKv(
         ),
       );
     const next = computeAppendValue(Boolean(existing), existing?.valueJson, item, limit);
-    const { normalized } = assertValidKvValue(next, input.secretValues);
+    const { normalized } = assertValidKvValue(next, secrets);
     return upsertKvWithLimit(
       tx,
       {
@@ -889,6 +898,7 @@ export async function runPluginScript(
           signal: opSignal,
           authorizeOp: input.authorizeOp,
           secretValues: input.secretValues,
+          openSecrets: (sealed) => openPluginSecretValues(deps, sealed),
         });
         return { ok: true, value: { ok: true, key } };
       }
@@ -933,6 +943,7 @@ export async function runPluginScript(
           signal: opSignal,
           authorizeOp: input.authorizeOp,
           secretValues: input.secretValues,
+          openSecrets: (sealed) => openPluginSecretValues(deps, sealed),
         });
         return { ok: true, value: { ok: true } };
       }
@@ -962,6 +973,7 @@ export async function runPluginScript(
           signal: opSignal,
           authorizeOp: input.authorizeOp,
           secretValues: input.secretValues,
+          openSecrets: (sealed) => openPluginSecretValues(deps, sealed),
         });
         return { ok: true, value: { ok: true } };
       }

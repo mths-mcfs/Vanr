@@ -135,7 +135,9 @@ export async function runPluginDeskInbound(
   }
   const adapter = row.manifestJson.deskAdapter;
   if (!adapter) return { kind: "unavailable", message: "Plugin does not declare a deskAdapter" };
-  const pluginSecrets = row.sealedSecrets ? openPluginSecrets(deps, row.sealedSecrets) : {};
+  const hasCustomBaseUrl = Boolean(bridge.baseUrl?.trim());
+  const pluginSecrets =
+    !hasCustomBaseUrl && row.sealedSecrets ? openPluginSecrets(deps, row.sealedSecrets) : {};
   const mergedSecrets = mergeDeskSecrets(pluginSecrets, bridgeSecrets);
   const res = await runPluginScript(deps, {
     workspaceId: row.workspaceId,
@@ -229,7 +231,9 @@ export async function runPluginDeskOutbound(
   const row = await requireActiveDeskPlugin(deps.db, bridge.workspaceId, bridge.pluginInstallationId);
   const adapter = row.manifestJson.deskAdapter;
   if (!adapter) throw badRequest("Plugin does not declare a deskAdapter");
-  const pluginSecrets = row.sealedSecrets ? openPluginSecrets(deps, row.sealedSecrets) : {};
+  const hasCustomBaseUrl = Boolean(bridge.baseUrl?.trim());
+  const pluginSecrets =
+    !hasCustomBaseUrl && row.sealedSecrets ? openPluginSecrets(deps, row.sealedSecrets) : {};
   const mergedSecrets = mergeDeskSecrets(pluginSecrets, bridgeSecrets);
   const secretValues = Object.values(mergedSecrets).filter(Boolean);
   const res = await runPluginScript(deps, {

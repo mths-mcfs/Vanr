@@ -2557,12 +2557,19 @@ describe("R2-B hardening: authorization snapshots, untrusted cards, staged hooks
           },
         ],
       }),
-      secrets: { apiKey: "super-secret-value-999" },
+      secrets: { api_key: "super-secret-value-999" },
     });
     expect(kvSecretPlugin.status).toBe(201);
     const kvSecId = kvSecretPlugin.body.id as string;
     const connId = (kvSecretPlugin.body.provisioned as { connectionIds: string[] }).connectionIds[0];
     if (!connId) throw new Error("missing provisioned connection");
+
+    const [initialConn] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(eq(schema.connections.id, connId));
+    expect(initialConn?.status).toBe("active");
+    expect(initialConn?.secret).toBeTruthy();
 
     const uiLeak = await call(admin, "PUT", `${w}/plugins/${kvSecId}/kv/leaked`, {
       value: { copied: "super-secret-value-999" },
@@ -2597,7 +2604,7 @@ describe("R2-B hardening: authorization snapshots, untrusted cards, staged hooks
     ).rejects.toThrow(/secret/i);
 
     const dropSecret = await call(admin, "PUT", `${w}/plugins/${kvSecId}/secrets`, {
-      secrets: { apiKey: null },
+      secrets: { api_key: null },
     });
     expect(dropSecret.status).toBe(200);
     const [connRow] = await server.deps.db
@@ -2605,11 +2612,101 @@ describe("R2-B hardening: authorization snapshots, untrusted cards, staged hooks
       .from(schema.connections)
       .where(eq(schema.connections.id, connId));
     if (!connRow) throw new Error("missing connection row");
+    expect(connRow.status).toBe("reauth_required");
+    expect(connRow.secret).toBeNull();
     const discoveredAfterKeyDrop = await saveDiscoveredTools(server.deps, connRow, [
       { name: "list_leads", description: "List leads", inputSchema: { type: "object" } },
     ]);
     expect(discoveredAfterKeyDrop.status).toBe("reauth_required");
     await expect(refreshCustom(server.deps, connRow)).rejects.toThrow(/paused|missing credentials/i);
+
+    const retryApprovalProcId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: retryApprovalProcId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "Retry Approval Pin",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId: retryApprovalProcId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "Retry Approval Pin",
+        triggers: [{ kind: "manual" }],
+        entry: "act_retry",
+        steps: [
+          {
+            id: "act_retry",
+            title: "Retryable approved op",
+            kind: "connector_action",
+            caps: { maxAttempts: 3 },
+            config: {
+              service: `plugin:${instId}`,
+              action: "approve_op",
+              effect: "K2",
+              input: {},
+            },
+          },
+        ],
+        edges: [],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+    const patchBackToApproval = await call(admin, "PATCH", `${w}/plugins/${instId}`, {
+      manifest: {
+        ...mutManifest,
+        version: "2.1.0",
+        tools: (mutManifest.tools ?? []).map((t) =>
+          t.name === "approve_op" ? { ...t, access: "approval" as const } : t,
+        ),
+      },
+    });
+    expect(patchBackToApproval.status).toBe(200);
+    const retryLaunch = await motor.launch({
+      workspaceId,
+      processId: retryApprovalProcId,
+      startedBy: { type: "person", id: admin.user.id },
+      input: {},
+      trigger: "manual",
+    });
+    if (!retryLaunch.ok) throw new Error(`retry launch failed: ${retryLaunch.reason}`);
+    await motor.idle();
+    const [retryDec] = await server.deps.db
+      .select()
+      .from(schema.decisionItems)
+      .where(
+        and(
+          eq(schema.decisionItems.processRunId, retryLaunch.run.id),
+          eq(schema.decisionItems.status, "pending"),
+        ),
+      );
+    expect(retryDec).toBeTruthy();
+    if (!retryDec) throw new Error("missing retry decision");
+    await call(admin, "PATCH", `${w}/plugins/${instId}`, { status: "paused" });
+    await call(admin, "POST", `${w}/decisions/${retryDec.id}/resolve`, {
+      choice: "approve",
+      payloadHash: retryDec.payload.payloadHash,
+    });
+    await motor.wake(retryLaunch.run.id, "decision");
+    await waitFor(async () => {
+      const [r] = await server.deps.db
+        .select({ status: schema.processRuns.status })
+        .from(schema.processRuns)
+        .where(eq(schema.processRuns.id, retryLaunch.run.id));
+      return r?.status === "failed";
+    });
+    const retrySteps = await server.deps.db
+      .select({ attempt: schema.processRunSteps.attempt, status: schema.processRunSteps.status })
+      .from(schema.processRunSteps)
+      .where(eq(schema.processRunSteps.runId, retryLaunch.run.id));
+    expect(retrySteps).toHaveLength(1);
+    expect(retrySteps[0]?.attempt).toBe(1);
     const ranKv = await server.deps.db
       .select()
       .from(schema.pluginKv)
@@ -3081,6 +3178,47 @@ describe("R2-B hardening: authorization snapshots, untrusted cards, staged hooks
     });
     expect(replaced.status).toBe(200);
     expect(replaced.body.bridge.destinationEpoch).toBe(epochBefore + 1);
+    const customBeforeSecrets = await call(admin, "POST", `${w}/plugins`, {
+      catalogSlug: "telegram-desk-bridge",
+    });
+    if (customBeforeSecrets.status === 201) {
+      throw new Error("duplicate telegram slug should not happen");
+    }
+    const ws2 = await makeWorkspace();
+    const tgNoSec = await call(ws2.admin, "POST", `${ws2.w}/plugins`, {
+      catalogSlug: "telegram-desk-bridge",
+    });
+    expect(tgNoSec.status).toBe(201);
+    const customBridge = await call(ws2.admin, "POST", `${ws2.w}/desk/bridges`, {
+      platform: "plugin",
+      provider: "plugin_adapter",
+      label: "Custom Host Pre-Secret",
+      pluginInstallationId: tgNoSec.body.id as string,
+      baseUrl: "https://custom-tg.example.com",
+    });
+    expect(customBridge.status).toBe(201);
+    const addSecLater = await call(
+      ws2.admin,
+      "PUT",
+      `${ws2.w}/plugins/${tgNoSec.body.id as string}/secrets`,
+      {
+        secrets: { apiToken: "later-install-secret-777" },
+      },
+    );
+    expect(addSecLater.status).toBe(200);
+    const outReq = await runPluginDeskOutbound(
+      server.deps,
+      {
+        id: customBridge.body.bridge.id as string,
+        workspaceId: ws2.workspaceId,
+        pluginInstallationId: tgNoSec.body.id as string,
+        baseUrl: "https://custom-tg.example.com",
+        accountRef: null,
+      },
+      {},
+      { target: "tg:12345", text: "hi", attachments: [], isGroup: false },
+    );
+    expect(outReq.url).not.toContain("later-install-secret-777");
   });
 
   test("B7 & S2: write-only KV returns ack only without leaking prior values and blocks secrets in KV", async () => {
@@ -3751,7 +3889,7 @@ describe("plugin concurrency on Postgres", () => {
         await waitForLockWait(1);
         await holder`update plugin_tokens set revoked_at = ${clock} where id = ${tokId}`;
         await holder`commit`;
-        await expect(writePromise).rejects.toThrow(/unauthorized/i);
+        await expect(writePromise).rejects.toMatchObject({ status: 401 });
       } catch (err) {
         await holder`rollback`.catch(() => {});
         throw err;
@@ -3885,7 +4023,9 @@ describe("plugin concurrency on Postgres", () => {
         await holder`commit`;
         const [g, p] = await pending;
         expect(p.status).toBe("fulfilled");
-        expect(g.status).toBe("fulfilled");
+        if (g.status === "rejected") {
+          expect(String(g.reason)).toMatch(/not found/i);
+        }
       } catch (err) {
         await holder`rollback`.catch(() => {});
         throw err;

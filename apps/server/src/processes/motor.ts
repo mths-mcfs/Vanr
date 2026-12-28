@@ -308,6 +308,11 @@ export interface WorkspaceMutationPort {
 
 export class EffectNotSent extends Error {
   readonly dispatched = false;
+  readonly retryable: boolean;
+  constructor(message?: string, retryable = true) {
+    super(message);
+    this.retryable = retryable;
+  }
 }
 
 const notSent = (err: unknown) =>
@@ -2207,7 +2212,8 @@ async function connectorEffect(
   } catch (err) {
     if (notSent(err)) {
       await db.delete(effectKeys).where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
-      throw new StepError("process.effect_failed", errorText(err), true);
+      const retryable = (err instanceof EffectNotSent ? err.retryable : true) && !row.decisionItemId;
+      throw new StepError("process.effect_failed", errorText(err), retryable);
     }
     await db
       .update(effectKeys)
