@@ -210,7 +210,7 @@ export function registerPlugins(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const pluginId = param(c, "pluginId");
     const caller = await resolvePluginCaller(c, pluginId);
-    if (false && caller.kind === "ui" && !caller.session.allowKvWrite) {
+    if (caller.kind === "ui" && !caller.session.allowKvWrite) {
       throw forbidden("Plugin UI session cannot delete KV");
     }
     await deletePluginKv(
