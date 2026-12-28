@@ -5367,6 +5367,185 @@ describe("Desk bridge plugin adapter", () => {
       }),
     ).rejects.toThrow(/desk:bridge/i);
   });
+
+  test("Codex R1 hardening: target plugin secret reuse, manifest drift under lock, account isolation, short secret redaction, clientToken rejection, and case-sensitive IDs", async () => {
+    const { admin, member, workspaceId, w } = await makeWorkspace();
+    const manifestA = customManifest({
+      slug: `deska-${newId("a").toLowerCase().slice(-8)}`,
+      permissions: ["desk:bridge"],
+      deskAdapter: {
+        platformLabel: "Desk A",
+        inboundCode:
+          'if (payload.failShort) throw new Error("leak " + secrets.apiToken); return { externalMessageId: String(payload.id), senderId: String(payload.chat), chatId: String(payload.chat), accountRef: payload.acct ?? null, text: payload.echoSecret ? ("val:" + secrets.apiToken) : String(payload.text) };',
+        outboundCode:
+          'return { url: "https://api.example.com/send/" + payload.target, method: "POST", headers: {}, body: { text: payload.text } };',
+      },
+    });
+    const manifestB = customManifest({
+      slug: `deskb-${newId("b").toLowerCase().slice(-8)}`,
+      permissions: ["desk:bridge"],
+      deskAdapter: {
+        platformLabel: "Desk B",
+        inboundCode: 'return { externalMessageId: "mb1", senderId: "u1", text: "ok" };',
+        outboundCode: 'return { url: "https://api.example.com/b", method: "POST", headers: {}, body: {} };',
+      },
+    });
+    const instA = await call(admin, "POST", `${w}/plugins`, {
+      manifest: manifestA,
+      secrets: { apiToken: "secret-inst-A-1111" },
+    });
+    const instB = await call(admin, "POST", `${w}/plugins`, {
+      manifest: manifestB,
+      secrets: { apiToken: "secret-inst-B-2222" },
+    });
+    expect(instA.status).toBe(201);
+    expect(instB.status).toBe(201);
+    const idA = instA.body.id as string;
+    const idB = instB.body.id as string;
+
+    const badClientTok = await call(admin, "POST", `${w}/desk/bridges`, {
+      platform: "plugin",
+      provider: "plugin_adapter",
+      label: "No Client Tok",
+      pluginInstallationId: idA,
+      clientToken: "unsupported-tok",
+    });
+    expect(badClientTok.status).toBe(400);
+
+    const shortTok = await call(admin, "POST", `${w}/desk/bridges`, {
+      platform: "plugin",
+      provider: "plugin_adapter",
+      label: "Short Tok",
+      pluginInstallationId: idA,
+      apiToken: "12345",
+    });
+    expect(shortTok.status).toBe(400);
+
+    const created = await call(admin, "POST", `${w}/desk/bridges`, {
+      platform: "plugin",
+      provider: "plugin_adapter",
+      label: "Desk A Bridge",
+      pluginInstallationId: idA,
+      accountRef: "acct-alpha",
+      allowlist: ["plugin:ChatAbc"],
+    });
+    expect(created.status).toBe(201);
+    const bridgeId = created.body.bridge.id as string;
+    const whSecret = created.body.webhookSecret as string;
+
+    const shortErr = await runPluginDeskInbound(
+      server.deps,
+      {
+        id: bridgeId,
+        workspaceId,
+        pluginInstallationId: idA,
+        baseUrl: "https://custom.example.com",
+        accountRef: null,
+      },
+      Buffer.from(JSON.stringify({ failShort: true })),
+      { apiToken: "s3crt" },
+    );
+    expect(shortErr.kind).toBe("invalid");
+    if (shortErr.kind === "invalid") {
+      expect(shortErr.message).not.toContain("s3crt");
+    }
+
+    const shortEcho = await runPluginDeskInbound(
+      server.deps,
+      {
+        id: bridgeId,
+        workspaceId,
+        pluginInstallationId: idA,
+        baseUrl: "https://custom.example.com",
+        accountRef: null,
+      },
+      Buffer.from(JSON.stringify({ id: "m-short", chat: "u1", echoSecret: true })),
+      { apiToken: "s3crt" },
+    );
+    expect(shortEcho.kind).toBe("messages");
+    if (shortEcho.kind === "messages") {
+      expect(shortEcho.events[0]?.text).not.toContain("s3crt");
+    }
+
+    const wrongAcct = await receiveDeskWebhook(
+      server.deps,
+      bridgeId,
+      { webhookSecret: whSecret, unauthAdmitted: true },
+      Buffer.from(JSON.stringify({ id: "m-acct", chat: "ChatAbc", acct: "acct-beta", text: "spoof" })),
+    );
+    expect(wrongAcct.status).toBe(403);
+
+    const upperIn = await receiveDeskWebhook(
+      server.deps,
+      bridgeId,
+      { webhookSecret: whSecret, unauthAdmitted: true },
+      Buffer.from(JSON.stringify({ id: "m-up", chat: "ChatAbc", acct: "acct-alpha", text: "upper" })),
+    );
+    const lowerIn = await receiveDeskWebhook(
+      server.deps,
+      bridgeId,
+      { webhookSecret: whSecret, unauthAdmitted: true },
+      Buffer.from(JSON.stringify({ id: "m-lo", chat: "chatabc", acct: "acct-alpha", text: "lower" })),
+    );
+    expect(upperIn.status).toBe(200);
+    expect(lowerIn.status).toBe(200);
+    const upperConv = (upperIn as { body: { conversationId: string } }).body.conversationId;
+    const lowerConv = (lowerIn as { body: { conversationId: string } }).body.conversationId;
+    expect(upperConv).not.toBe(lowerConv);
+
+    const convs = await call(member, "GET", `${w}/desk/conversations`);
+    const keys = (convs.body.conversations as { id: string; externalKey: string }[]).map(
+      (c) => c.externalKey,
+    );
+    expect(keys).toContain("plugin:ChatAbc");
+    expect(keys).toContain("plugin:chatabc");
+
+    const origTx = server.deps.db.transaction.bind(server.deps.db);
+    let mutatedManifest = false;
+    const manifestDriftDeps = {
+      ...server.deps,
+      db: new Proxy(server.deps.db, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return async (...args: Parameters<typeof origTx>) => {
+              if (!mutatedManifest) {
+                mutatedManifest = true;
+                await origTx(async (tx) => {
+                  await tx
+                    .update(schema.pluginInstallations)
+                    .set({ manifestHash: "drifted-manifest-hash" })
+                    .where(eq(schema.pluginInstallations.id, idA));
+                });
+              }
+              return origTx(...args);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      }),
+    };
+    const driftedIn = await receiveDeskWebhook(
+      manifestDriftDeps,
+      bridgeId,
+      { webhookSecret: whSecret, unauthAdmitted: true },
+      Buffer.from(JSON.stringify({ id: "m-drift", chat: "ChatAbc", acct: "acct-alpha", text: "drift" })),
+    );
+    expect(driftedIn.status).toBe(409);
+
+    const reuseTargetSecret = await call(admin, "PATCH", `${w}/desk/bridges/${bridgeId}`, {
+      pluginInstallationId: idB,
+      baseUrl: "https://custom-b.example.com",
+      apiToken: "secret-inst-B-2222",
+    });
+    expect(reuseTargetSecret.status).toBe(400);
+
+    const freshSwitch = await call(admin, "PATCH", `${w}/desk/bridges/${bridgeId}`, {
+      pluginInstallationId: idB,
+      baseUrl: "https://custom-b.example.com",
+      apiToken: "brand-new-bridge-token-9999",
+    });
+    expect(freshSwitch.status).toBe(200);
+  });
 });
 
 describe("plugin concurrency on Postgres", () => {
@@ -5543,26 +5722,31 @@ describe("plugin concurrency on Postgres", () => {
         await holder`begin`;
         try {
           await holder`select id from plugin_installations where id = ${plgId} for update`;
-          const pGrant = grantToSector(db.db, access, {
-            resourceKind: "plugin",
-            resourceId: plgId,
-            mode: "read",
-            by: userId,
-            at: clock,
-          });
-          const cGrant = grantToSector(db.db, access, {
-            resourceKind: "connection",
-            resourceId: connId,
-            mode: "use",
-            by: userId,
-            at: clock,
-          });
+          const grantsSettled = Promise.allSettled([
+            grantToSector(db.db, access, {
+              resourceKind: "plugin",
+              resourceId: plgId,
+              mode: "read",
+              by: userId,
+              at: clock,
+            }),
+            grantToSector(db.db, access, {
+              resourceKind: "connection",
+              resourceId: connId,
+              mode: "use",
+              by: userId,
+              at: clock,
+            }),
+          ]);
           await waitForLockWait(2);
           await holder`update plugin_installations set uninstalled_at = ${clock}, status = 'paused' where id = ${plgId}`;
           await holder`update connections set revoked_at = ${clock}, status = 'reauth_required' where id = ${connId}`;
           await holder`commit`;
-          await expect(pGrant).rejects.toThrow(/not found/i);
-          await expect(cGrant).rejects.toThrow(/not found/i);
+          const [pGrant, cGrant] = await grantsSettled;
+          expect(pGrant.status).toBe("rejected");
+          if (pGrant.status === "rejected") expect(String(pGrant.reason)).toMatch(/not found/i);
+          expect(cGrant.status).toBe("rejected");
+          if (cGrant.status === "rejected") expect(String(cGrant.reason)).toMatch(/not found/i);
         } catch (err) {
           await holder`rollback`.catch(() => {});
           throw err;
@@ -5688,28 +5872,32 @@ describe("plugin concurrency on Postgres", () => {
       await holder`begin`;
       try {
         await holder`select id from plugin_tokens where id = ${tokId} for update`;
-        const writePromise = putPluginKvValue(db.db, {
-          workspaceId: wsId,
-          installationId: plgId,
-          key: "after_revoke",
-          value: { ok: true },
-          now: clock,
-          requireActive: true,
-          requireWriteScope: true,
-          authorizeOp: async (tx) => {
-            await revalidatePluginTokenTx(
-              tx,
-              { tokenId: tokId, installationId: plgId, workspaceId: wsId },
-              () => clock,
-              "kv:write",
-              "update",
-            );
-          },
-        });
+        const writeSettled = Promise.allSettled([
+          putPluginKvValue(db.db, {
+            workspaceId: wsId,
+            installationId: plgId,
+            key: "after_revoke",
+            value: { ok: true },
+            now: clock,
+            requireActive: true,
+            requireWriteScope: true,
+            authorizeOp: async (tx) => {
+              await revalidatePluginTokenTx(
+                tx,
+                { tokenId: tokId, installationId: plgId, workspaceId: wsId },
+                () => clock,
+                "kv:write",
+                "update",
+              );
+            },
+          }),
+        ]);
         await waitForLockWait(1);
         await holder`update plugin_tokens set revoked_at = ${clock} where id = ${tokId}`;
         await holder`commit`;
-        await expect(writePromise).rejects.toMatchObject({ status: 401 });
+        const [writeRes] = await writeSettled;
+        expect(writeRes.status).toBe("rejected");
+        if (writeRes.status === "rejected") expect(writeRes.reason).toMatchObject({ status: 401 });
       } catch (err) {
         await holder`rollback`.catch(() => {});
         throw err;

@@ -270,12 +270,14 @@ function normSender(raw: string): string {
   return /^\+?[\d\s().-]+$/.test(bare) && d.length >= 7 ? d : bare.toLowerCase();
 }
 
-function normAllowlist(entries?: readonly string[]): string[] {
+const MIN_PLUGIN_BRIDGE_TOKEN_LEN = 6;
+
+function normAllowlist(entries?: readonly string[], preserveCase = false): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of entries ?? []) {
     const t = raw.trim();
-    const k = normSender(t);
+    const k = preserveCase ? t : normSender(t);
     if (t && k && !seen.has(k)) {
       seen.add(k);
       out.push(t);
@@ -284,7 +286,11 @@ function normAllowlist(entries?: readonly string[]): string[] {
   return out;
 }
 
-const allowed = (list: readonly string[], sender: string) => {
+const allowed = (list: readonly string[], sender: string, preserveCase = false) => {
+  if (preserveCase) {
+    const t = sender.trim();
+    return Boolean(t) && list.some((e) => e.trim() === t);
+  }
   const t = normSender(sender);
   return Boolean(t) && list.some((e) => normSender(e) === t);
 };
@@ -535,12 +541,20 @@ export async function createDeskBridge(
   } else if (isPlugin) {
     if (input.mailConnectionId)
       throw badRequest("mailConnectionId is only supported for email_imap", { field: "mailConnectionId" });
+    if (input.clientToken?.trim())
+      throw badRequest("clientToken is not supported for plugin_adapter", { field: "clientToken" });
     const pluginRow = await requireActiveDeskPlugin(deps.db, me.workspaceId, input.pluginInstallationId);
     pluginInstallationId = pluginRow.id;
+    const apiToken = input.apiToken?.trim() ?? "";
+    if (apiToken && apiToken.length < MIN_PLUGIN_BRIDGE_TOKEN_LEN) {
+      throw badRequest(`API token must be at least ${MIN_PLUGIN_BRIDGE_TOKEN_LEN} characters`, {
+        field: "apiToken",
+      });
+    }
     const rawUrl = input.baseUrl?.trim();
     if (rawUrl) {
       baseUrl = await validateUrl(deps, input.provider, rawUrl, opts);
-      if (!input.apiToken?.trim() && pluginRow.sealedSecrets !== null) {
+      if (!apiToken && pluginRow.sealedSecrets !== null) {
         throw badRequest(
           "A bridge apiToken is required when setting a custom baseUrl on a plugin with configured secrets",
           { field: "apiToken" },
@@ -549,9 +563,8 @@ export async function createDeskBridge(
     }
     webhookSecret = nextSecret(input.webhookSecret, null, false, "webhookSecret", "whsec");
     secrets = {
-      apiToken: input.apiToken?.trim() ?? "",
+      apiToken,
       webhookSecret,
-      ...(input.clientToken?.trim() ? { clientToken: input.clientToken.trim() } : {}),
     };
   } else {
     if (input.mailConnectionId)
@@ -601,7 +614,7 @@ export async function createDeskBridge(
       webhookSecretHash: webhookSecret ? sha256Hex(webhookSecret) : "",
       verifyTokenHash: verifyToken ? sha256Hex(verifyToken) : null,
       autoReplyEnabled: input.autoReplyEnabled ?? false,
-      allowlistJson: normAllowlist(input.allowlist),
+      allowlistJson: normAllowlist(input.allowlist, isPlugin),
       enabled: input.enabled ?? true,
       ...binding,
       createdBy: me.userId,
@@ -682,6 +695,13 @@ export async function updateDeskBridge(
     } else if (isPlugin) {
       if (input.mailConnectionId)
         throw badRequest("mailConnectionId is only supported for email_imap", { field: "mailConnectionId" });
+      if (input.clientToken?.trim())
+        throw badRequest("clientToken is not supported for plugin_adapter", { field: "clientToken" });
+      if (input.apiToken !== undefined && nextTok && nextTok.length < MIN_PLUGIN_BRIDGE_TOKEN_LEN) {
+        throw badRequest(`API token must be at least ${MIN_PLUGIN_BRIDGE_TOKEN_LEN} characters`, {
+          field: "apiToken",
+        });
+      }
       if (
         input.pluginInstallationId !== undefined ||
         input.enabled === true ||
@@ -722,7 +742,7 @@ export async function updateDeskBridge(
           ...new Set([curRow.pluginInstallationId, nextPlugin].filter((id): id is string => Boolean(id))),
         ].sort();
         let hasPluginFallback = false;
-        let prevPluginSecrets: string[] = [];
+        const pluginSecretValues: string[] = [];
         if (pluginIds.length > 0) {
           const pluginRows = await tx
             .select({ id: pluginInstallations.id, sealedSecrets: pluginInstallations.sealedSecrets })
@@ -735,12 +755,16 @@ export async function updateDeskBridge(
             )
             .for("share");
           hasPluginFallback = pluginRows.some((r) => r.sealedSecrets !== null);
-          const prevRow = pluginRows.find((r) => r.id === curRow.pluginInstallationId);
-          if (prevRow?.sealedSecrets) {
+          for (const row of pluginRows) {
+            if (!row.sealedSecrets) continue;
             try {
-              prevPluginSecrets = openPluginSecretValues(deps, prevRow.sealedSecrets);
+              pluginSecretValues.push(...openPluginSecretValues(deps, row.sealedSecrets));
             } catch {
-              prevPluginSecrets = [];
+              throw new HttpError(
+                409,
+                "desk.plugin_secrets_unreadable",
+                "Stored plugin secrets cannot be verified",
+              );
             }
           }
         }
@@ -754,7 +778,7 @@ export async function updateDeskBridge(
         if (
           input.apiToken !== undefined &&
           nextTok &&
-          prevPluginSecrets.some((s) => hashEq(nextTok, sha256Hex(s)))
+          pluginSecretValues.some((s) => hashEq(nextTok, sha256Hex(s)))
         ) {
           throw badRequest("Changing destination requires a new, different API token", { field: "apiToken" });
         }
@@ -779,7 +803,10 @@ export async function updateDeskBridge(
       "pluginInstallationId",
       isPlugin && input.pluginInstallationId !== undefined ? nextPlugin : undefined,
     );
-    set("allowlistJson", input.allowlist !== undefined ? normAllowlist(input.allowlist) : undefined);
+    set(
+      "allowlistJson",
+      input.allowlist !== undefined ? normAllowlist(input.allowlist, isPlugin) : undefined,
+    );
     set("autoReplyEnabled", input.autoReplyEnabled);
     set("enabled", input.enabled);
     Object.assign(patch, await resolveDeskBinding(tx as unknown as Db, me.workspaceId, curRow, input));
@@ -1100,7 +1127,7 @@ function parsePayload(provider: T.DeskProvider, rawBytes: Uint8Array): ParseRes 
 
 const convKeyOf = (provider: T.DeskProvider, ev: PluginInboundEvent) =>
   provider === "plugin_adapter"
-    ? ev.externalKey || `plugin:${(ev.chatId || ev.senderId).trim().toLowerCase()}`
+    ? ev.externalKey || `plugin:${(ev.chatId || ev.senderId).trim()}`
     : provider === "instagram_meta"
       ? `ig:${ev.senderId}`
       : provider === "messenger_meta"
@@ -1171,7 +1198,7 @@ async function sendProviderMessage(
     messageId: string;
     isGroup?: boolean;
     signal?: AbortSignal;
-    runFenced?: (launch: () => Promise<Response>) => Promise<FencedResult>;
+    runFenced?: (launch: () => Promise<Response>, expectedManifestHash?: string) => Promise<FencedResult>;
   },
 ): Promise<SendRes> {
   const text = bodyText.trim();
@@ -1179,7 +1206,7 @@ async function sendProviderMessage(
   const red = secVals(sec);
   const provider = bridge.provider;
   if (provider === "email_imap") return failSend("Unsupported provider");
-  let specs: (OutboundRequest & { method?: string })[];
+  let specs: (OutboundRequest & { method?: string; manifestHash?: string })[];
   const preTimeout = AbortSignal.timeout(OUT_TIMEOUT);
   const preSignal = h?.signal ? AbortSignal.any([h.signal, preTimeout]) : preTimeout;
   try {
@@ -1236,6 +1263,7 @@ async function sendProviderMessage(
     let launched = false;
     try {
       const method = spec.method ?? "POST";
+      const runFenced = h?.runFenced;
       const out = await sendReq(
         deps,
         spec.url,
@@ -1246,7 +1274,7 @@ async function sendProviderMessage(
           signal,
         },
         opts,
-        h?.runFenced,
+        runFenced ? (launch) => runFenced(launch, spec.manifestHash) : undefined,
         () => {
           launched = true;
         },
@@ -1314,7 +1342,7 @@ async function evalLiveGate(
   db: Db,
   msg: MsgRow,
   p: DeliveryPayload,
-  opts?: { url?: string | null; lock?: boolean },
+  opts?: { url?: string | null; lock?: boolean; expectedManifestHash?: string },
 ) {
   // Every desk transaction locks in one order: the sector, the bridge, the conversation (a sector's delete locks the
   // sector, then its bridges). So an auto-reply finds its sector before it locks the bridge.
@@ -1352,6 +1380,7 @@ async function evalLiveGate(
     try {
       await requireActiveDeskPlugin(db, b.workspaceId, b.pluginInstallationId, {
         lock: opts?.lock === true ? "share" : undefined,
+        expectedManifestHash: opts?.expectedManifestHash,
       });
     } catch {
       return { ok: false as const, reason: "plugin_unavailable", deleted: false };
@@ -1369,7 +1398,7 @@ async function evalLiveGate(
     if (!c) return { ok: false as const, reason: "conversation_deleted", deleted: true };
     if (!autoReplyOn(b, c) && !(await closingReply(db, msg, c)))
       return { ok: false as const, reason: "auto_reply_disabled", deleted: false };
-    if (!allowed(b.allowlistJson, p.target))
+    if (!allowed(b.allowlistJson, p.target, b.provider === "plugin_adapter"))
       return {
         ok: false as const,
         reason: p.isGroup ? "group_chat_not_allowlisted" : "sender_not_allowlisted",
@@ -1420,6 +1449,7 @@ async function fencedLaunch<R>(
   launch: () => Promise<R>,
   onSending: () => void,
   extraSendingPatch?: Partial<typeof msgs.$inferInsert>,
+  expectedManifestHash?: string,
 ): Promise<FencedResult<R>> {
   const rev = (reason: string, deleted = reason === "bridge_deleted") => ({
     kind: "revoked" as const,
@@ -1428,7 +1458,7 @@ async function fencedLaunch<R>(
   });
   if (sig.aborted) return rev(abortReason(null, sig));
   const stepA = await deps.db.transaction(async (tx) => {
-    const g = await evalLiveGate(tx as unknown as Db, msg, p, { url, lock: true });
+    const g = await evalLiveGate(tx as unknown as Db, msg, p, { url, lock: true, expectedManifestHash });
     if (!g.ok) return g;
     const now = deps.now();
     await tx
@@ -1551,10 +1581,21 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
                   messageId: claimed.id,
                   isGroup: p.isGroup === true,
                   signal: sig,
-                  runFenced: (launch) =>
-                    fencedLaunch(deps, claimed, p, pre.bridge.baseUrl, prev, sig, launch, () => {
-                      sending = true;
-                    }),
+                  runFenced: (launch, expectedManifestHash) =>
+                    fencedLaunch(
+                      deps,
+                      claimed,
+                      p,
+                      pre.bridge.baseUrl,
+                      prev,
+                      sig,
+                      launch,
+                      () => {
+                        sending = true;
+                      },
+                      undefined,
+                      expectedManifestHash,
+                    ),
                 },
               );
             }
@@ -1817,7 +1858,7 @@ function turnHooks(deps: AppDeps, opts?: RuntimeOpts): DeskTurnHooks {
   return {
     async admit(b, c) {
       const { target, isGroup } = await resolveTargetOf(deps.db, c);
-      if (!allowed(b.allowlistJson, target)) return null;
+      if (!allowed(b.allowlistJson, target, b.provider === "plugin_adapter")) return null;
       if (b.provider === "email_imap" && !(await activeImapConn(deps.db, b.workspaceId, b.mailConnectionId)))
         return null;
       if (b.provider === "plugin_adapter") {
@@ -1859,7 +1900,7 @@ function queueAutoReply(
   if (
     !deskAutoReplies(bridge) ||
     !autoReplyOn(bridge, conv) ||
-    !allowed(bridge.allowlistJson, targetOf(conv).target)
+    !allowed(bridge.allowlistJson, targetOf(conv).target, bridge.provider === "plugin_adapter")
   )
     return false;
   return queueDeskTurn(deps, turnHooks(deps, opts), bridge, conv, messageId);
@@ -1912,22 +1953,15 @@ export async function receiveDeskWebhook(
     if (parsed.kind === "invalid") return rej(400 as const, "invalid_request", parsed.message);
     if (parsed.kind === "ignore")
       return { status: 200 as const, body: { ok: true as const, ignored: true, reason: parsed.reason } };
-    const acctMismatch =
-      bridge.provider === "plugin_adapter"
-        ? false
-        : META.has(bridge.provider)
-          ? !bridge.accountRef ||
-            parsed.events.some(
-              (ev) =>
-                !ev.accountRef ||
-                ev.accountRef !== bridge.accountRef ||
-                (ev.recipientId !== null &&
-                  ev.recipientId !== undefined &&
-                  ev.recipientId !== bridge.accountRef),
-            )
-          : parsed.events.some(
-              (ev) => ev.accountRef && bridge.accountRef && ev.accountRef !== bridge.accountRef,
-            );
+    const acctMismatch = META.has(bridge.provider)
+      ? !bridge.accountRef ||
+        parsed.events.some(
+          (ev) =>
+            !ev.accountRef ||
+            ev.accountRef !== bridge.accountRef ||
+            (ev.recipientId !== null && ev.recipientId !== undefined && ev.recipientId !== bridge.accountRef),
+        )
+      : parsed.events.some((ev) => ev.accountRef && bridge.accountRef && ev.accountRef !== bridge.accountRef);
     if (acctMismatch)
       return rej(
         403 as const,
@@ -1975,6 +2009,10 @@ export async function receiveDeskWebhook(
                 locked.pluginInstallationId,
                 {
                   lock: "share",
+                  expectedManifestHash:
+                    "manifestHash" in parsed && typeof parsed.manifestHash === "string"
+                      ? parsed.manifestHash
+                      : undefined,
                 },
               );
             } catch {

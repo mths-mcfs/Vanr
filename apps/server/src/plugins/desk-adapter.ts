@@ -26,6 +26,7 @@ export interface PluginOutboundRequest {
   headers: Record<string, string>;
   body: unknown;
   secretValues: string[];
+  manifestHash: string;
 }
 
 const attachmentSchema = z.object({
@@ -60,6 +61,42 @@ const outboundOutputSchema = z.object({
 
 const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
 
+function redactDeskText(
+  text: string,
+  redactBase: (value: string) => string,
+  secretValues: readonly string[],
+): string {
+  let out = redactBase(text);
+  const forms = new Set<string>();
+  for (const s of secretValues) {
+    if (!s) continue;
+    forms.add(s);
+    const enc = encodeURIComponent(s);
+    if (enc) forms.add(enc);
+  }
+  for (const form of [...forms].sort((a, b) => b.length - a.length)) {
+    out = out.split(form).join("[REDACTED]");
+  }
+  return out;
+}
+
+function redactDeskValue(
+  value: unknown,
+  redactBase: (value: string) => string,
+  secretValues: readonly string[],
+): unknown {
+  if (typeof value === "string") return redactDeskText(value, redactBase, secretValues);
+  if (Array.isArray(value)) return value.map((item) => redactDeskValue(item, redactBase, secretValues));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactDeskValue(v, redactBase, secretValues);
+    }
+    return out;
+  }
+  return value;
+}
+
 function mergeDeskSecrets(
   pluginSecrets: Record<string, string>,
   bridgeSecrets: Record<string, string>,
@@ -75,7 +112,7 @@ export async function requireActiveDeskPlugin(
   db: Db | PluginTx,
   workspaceId: string,
   pluginInstallationId: string | null | undefined,
-  opts?: { lock?: "share" },
+  opts?: { lock?: "share"; expectedManifestHash?: string },
 ): Promise<PluginRow> {
   if (!pluginInstallationId?.trim()) {
     throw badRequest("pluginInstallationId is required for plugin_adapter bridges", {
@@ -106,6 +143,9 @@ export async function requireActiveDeskPlugin(
   if (!row.grantedScopes.includes("desk:bridge")) {
     throw new HttpError(403, "plugin.scope_missing", "Plugin lacks desk:bridge scope");
   }
+  if (opts?.expectedManifestHash !== undefined && row.manifestHash !== opts.expectedManifestHash) {
+    throw new HttpError(409, "plugin.manifest_changed", "Plugin manifest changed during execution");
+  }
   return row;
 }
 
@@ -121,7 +161,7 @@ export async function runPluginDeskInbound(
   rawBytes: Uint8Array,
   bridgeSecrets: Record<string, string>,
 ): Promise<
-  | { kind: "messages"; events: PluginInboundEvent[] }
+  | { kind: "messages"; events: PluginInboundEvent[]; manifestHash: string }
   | Extract<InboundParse, { kind: "ignore" | "invalid" }>
   | { kind: "unavailable"; message: string }
 > {
@@ -143,6 +183,7 @@ export async function runPluginDeskInbound(
   const pluginSecrets =
     !hasCustomBaseUrl && row.sealedSecrets ? openPluginSecrets(deps, row.sealedSecrets) : {};
   const mergedSecrets = mergeDeskSecrets(pluginSecrets, bridgeSecrets);
+  const secretValues = Object.values(mergedSecrets).filter(Boolean);
   const res = await runPluginScript(deps, {
     workspaceId: row.workspaceId,
     installationId: row.id,
@@ -156,7 +197,7 @@ export async function runPluginDeskInbound(
       secrets: mergedSecrets,
     },
     grantedScopes: row.grantedScopes,
-    secretValues: Object.values(mergedSecrets).filter(Boolean),
+    secretValues,
     timeoutMs: adapter.timeoutMs ?? PLUGIN_DESK_MAX_TIMEOUT_MS,
     maxTimeoutMs: PLUGIN_DESK_MAX_TIMEOUT_MS,
     allowWrites: false,
@@ -175,13 +216,18 @@ export async function runPluginDeskInbound(
   if (!res.outcome.ok) {
     return {
       kind: "invalid",
-      message: res.redactText(`Desk adapter failed: ${res.outcome.error.message}`),
+      message: redactDeskText(
+        `Desk adapter failed: ${res.outcome.error.message}`,
+        res.redactText,
+        secretValues,
+      ),
     };
   }
   if (res.outcome.value === null || res.outcome.value === undefined) {
     return { kind: "ignore", reason: "adapter_ignored" };
   }
-  const parsed = inboundOutputSchema.safeParse(res.outcome.value);
+  const redactedOutput = redactDeskValue(res.outcome.value, res.redactText, secretValues);
+  const parsed = inboundOutputSchema.safeParse(redactedOutput);
   if (!parsed.success) {
     return {
       kind: "invalid",
@@ -211,7 +257,7 @@ export async function runPluginDeskInbound(
     ...(v.externalKey ? { externalKey: v.externalKey } : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
   };
-  return { kind: "messages", events: [ev] };
+  return { kind: "messages", events: [ev], manifestHash: row.manifestHash };
 }
 
 export async function runPluginDeskOutbound(
@@ -274,7 +320,7 @@ export async function runPluginDeskOutbound(
     throw new HttpError(
       502,
       "desk.plugin_adapter_failed",
-      res.redactText(`Desk adapter failed: ${res.outcome.error.message}`),
+      redactDeskText(`Desk adapter failed: ${res.outcome.error.message}`, res.redactText, secretValues),
     );
   }
   const parsed = outboundOutputSchema.safeParse(res.outcome.value);
@@ -296,9 +342,11 @@ export async function runPluginDeskOutbound(
     );
   } catch (err) {
     if (err instanceof HttpError) {
-      throw new HttpError(err.status, err.code, res.redactText(err.message));
+      throw new HttpError(err.status, err.code, redactDeskText(err.message, res.redactText, secretValues));
     }
-    throw new Error(res.redactText(err instanceof Error ? err.message : String(err)));
+    throw new Error(
+      redactDeskText(err instanceof Error ? err.message : String(err), res.redactText, secretValues),
+    );
   }
   const headers: Record<string, string> = {};
   for (const [k, v] of Object.entries(parsed.data.headers)) {
@@ -313,5 +361,6 @@ export async function runPluginDeskOutbound(
     headers,
     body: parsed.data.body,
     secretValues,
+    manifestHash: row.manifestHash,
   };
 }

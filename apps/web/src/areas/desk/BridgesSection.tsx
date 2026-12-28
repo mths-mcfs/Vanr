@@ -642,7 +642,9 @@ function BridgeDialog({
   const mailQuery = useApiQuery("listMailAccounts", { workspaceId }, { enabled: platform === "email" });
   const activeImap = (mailQuery.data ?? []).filter((a) => a.via === "imap" && a.status === "active");
   const pluginsQuery = useApiQuery("listPlugins", { workspaceId }, { enabled: platform === "plugin" });
-  const deskPlugins = (pluginsQuery.data ?? []).filter((p) => p.status === "active" && p.hasDeskAdapter);
+  const deskPlugins = (pluginsQuery.data ?? []).filter(
+    (p) => p.status === "active" && p.hasDeskAdapter && p.grantedScopes.includes("desk:bridge"),
+  );
   const inv = () => [{ method: "listDeskBridges" as const, args: { workspaceId } }];
   const createMut = useApiMutation("createDeskBridge", { invalidates: inv, ...SECRET_OPT });
   const updateMut = useApiMutation("updateDeskBridge", { invalidates: inv, ...SECRET_OPT });
@@ -679,8 +681,21 @@ function BridgeDialog({
     activeImap.length > 0 &&
     !hasValidImap;
 
+  const selectedPlugin = deskPlugins.find((p) => p.id === f.pluginInstallationId);
+  const prevPlugin = (pluginsQuery.data ?? []).find((p) => p.id === bridge?.pluginInstallationId);
+  const pluginApiTokenRequired =
+    bridge === null
+      ? f.baseUrl.trim() !== "" && (selectedPlugin?.secretKeys.length ?? 0) > 0
+      : destChanged &&
+        (bridge.apiTokenConfigured ||
+          (selectedPlugin?.secretKeys.length ?? 0) > 0 ||
+          (prevPlugin?.secretKeys.length ?? 0) > 0);
   const apiTokenRequired =
-    f.provider !== "email_imap" && f.provider !== "plugin_adapter" && (bridge === null || destChanged);
+    f.provider === "email_imap"
+      ? false
+      : f.provider === "plugin_adapter"
+        ? pluginApiTokenRequired
+        : bridge === null || destChanged;
   const webhookSecretTrim = f.webhookSecret.trim();
   const verifyTokenTrim = f.verifyToken.trim();
   const webhookSecretRequired = isMeta && (bridge === null || destChanged);
@@ -959,8 +974,14 @@ function BridgeDialog({
                   <TextField
                     type="password"
                     label={t("bridges.dialog.apiToken")}
+                    required={apiTokenRequired}
                     value={f.apiToken}
-                    placeholder={bridge ? t("bridges.dialog.apiTokenKeep") : undefined}
+                    placeholder={bridge && !apiTokenRequired ? t("bridges.dialog.apiTokenKeep") : undefined}
+                    hint={
+                      bridge !== null && destChanged && apiTokenRequired
+                        ? t("bridges.dialog.apiTokenDestHint")
+                        : undefined
+                    }
                     onChange={(v) => set({ apiToken: v })}
                   />
                 </>
