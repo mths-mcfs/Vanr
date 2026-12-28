@@ -1,6 +1,3 @@
-// A conversation that stays right while things change under it: losing a private channel while it is
-// open, older pages kept current, a run that survives leaving and coming back, a clock that stops once
-// runs end, and what a run says while it consults or can't work.
 import { describe, expect, spyOn, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { Message } from "@vanr/contract";
@@ -54,7 +51,6 @@ function addBoard(server: FakeServer) {
 const open = (path: string, signedInAs = "usr_ana", server = newServer()) =>
   renderApp({ path: `/workspace/${WS}${path}`, server, signedInAs });
 
-/** What of a channel is left in the cache. */
 function cached(app: Awaited<ReturnType<typeof open>>, channelId: string) {
   return app.runtime.queryClient
     .getQueryCache()
@@ -85,7 +81,6 @@ describe("losing a private channel while it is open", () => {
     expect(await screen.findByText("There's no conversation here")).toBeDefined();
     expect(screen.queryByText("Pricing for next year") === null).toBe(true);
     expect(screen.queryByText("Raise it 4% secret") === null).toBe(true);
-    // Its name leaves the sidebar and the tab with the next read of the lists.
     await waitFor(() => expect(screen.queryByText("board-room") === null).toBe(true));
     expect(cached(app, "ch_board")).toBe(0);
   });
@@ -147,7 +142,6 @@ describe("a live run", () => {
     });
     await act(() => app.runtime.router.navigate({ to: `/workspace/${WS}/channel/ch_print` }));
     await screen.findByRole("heading", { name: /print-queue/ });
-    // Away from the channel, it is still followed while the run is live.
     expect(server.openSockets().some((socket) => socket.channels.includes("ch_general"))).toBe(true);
     await act(async () => {
       server.emit(WS, { type: "run.text_delta", ...base, seq: 1, text: "bravo" }, "ch_general");
@@ -161,7 +155,6 @@ describe("a live run", () => {
     });
     await act(() => app.runtime.router.navigate({ to: `/workspace/${WS}/channel/ch_print` }));
     await screen.findByRole("heading", { name: /print-queue/ });
-    // Once its runs ended, the channel is let go.
     await waitFor(() =>
       expect(server.openSockets().some((socket) => socket.channels.includes("ch_general"))).toBe(false),
     );
@@ -183,7 +176,6 @@ describe("a live run", () => {
     await act(async () => {
       server.emit(WS, { type: "run.completed", ...base, messageId: "msg_never" }, "ch_general");
     });
-    // The list read again after the end has landed before time moves on.
     const lists = () => server.calls.filter((call) => call.method === "listChannelActiveRuns").length;
     await waitFor(() => expect(lists()).toBe(2));
     await act(async () => {});
@@ -247,7 +239,6 @@ describe("a direct message with an agent", () => {
     await open("/channel/dm_ledger", "usr_ana", server);
     const facts = await screen.findByRole("list", { name: "About this agent" });
     expect(within(facts).getByText("Looked after by Ana Beatriz Souza")).toBeDefined();
-    // An agent on the API is told by its model; the kind's label adds nothing there.
     expect(within(facts).getByText(/^Uses /)).toBeDefined();
     expect(within(facts).queryByText(/Model/) === null).toBe(true);
   });
@@ -284,7 +275,6 @@ describe("what CodeRabbit found on the second head", () => {
     expect(await screen.findByRole("region", { name: "Scout at work" })).toBeDefined();
     await app.advance(1000);
     const before = lists();
-    // A reconnect reads the list again; the run ended while the connection was down.
     await act(async () => {
       await app.runtime.queryClient.invalidateQueries({
         predicate: (query) => query.queryKey[2] === "listChannelActiveRuns",
@@ -348,7 +338,6 @@ describe("regaining a channel after the server ended its subscription", () => {
       const room = board(server);
       if (room !== undefined) room.memberIds = ["usr_ana"];
       await act(async () => server.dropFromChannel("usr_iris", "ch_board"));
-      // Held for its run, the channel hears the end of its subscription: nothing of it stays in memory.
       if (withRun) expect(cached(app, "ch_board")).toBe(0);
       if (room !== undefined) room.memberIds = ["usr_ana", "usr_iris"];
       await act(async () => {
@@ -368,7 +357,6 @@ describe("what the second round of review found", () => {
     const server = newServer();
     await open("/channel/ch_general", "usr_ana", server);
     await screen.findByRole("textbox", { name: "Write in #general" });
-    // As the server sends it: to the author alone, with no run, a code and a sentence.
     const notice = (reason: string, messageId: string) => ({
       type: "run.agent_unavailable",
       agentId: "agt_scout",
@@ -383,7 +371,6 @@ describe("what the second round of review found", () => {
       await screen.findByText("Scout isn't in this conversation. Add it to the channel to bring it in."),
     ).toBeDefined();
     expect(screen.queryByText(/not_in_channel/) === null).toBe(true);
-    // A code the web doesn't know yet shows the server's sentence.
     await act(async () => server.emit(WS, notice("something_new", "msg_2")));
     expect(await screen.findByText("Scout isn't in this conversation.")).toBeDefined();
     await act(async () => screen.getAllByRole("button", { name: "Dismiss" })[0]?.click());
@@ -484,7 +471,6 @@ describe("a receipt for an agent that was held back", () => {
       held("usr_ana", [
         { agentId: "agt_scout", reason: "not_in_channel" },
         { agentId: "agt_ledger", reason: "something_new" },
-        // A code that happens to match another key of the catalog is still only "held back".
         { agentId: "agt_tally", reason: "dismiss" },
       ]),
     );
@@ -578,7 +564,6 @@ test("streaming run.text_delta updates do not re-render history MessageItems whi
     expect(messageItemRenders).toBe(0);
     expect(screen.getByRole("region", { name: "Scout at work" }).textContent).toContain("tok49");
 
-    // Pin toggle still updates aria-pressed cleanly when pins change.
     await app.user.click(firstPinButton);
     await waitFor(() => expect(firstPinButton.getAttribute("aria-pressed")).toBe("true"));
   } finally {
@@ -605,10 +590,8 @@ describe("live run streaming isolation and delivery updates", () => {
       const app = await open("/channel/ch_general", "usr_ana", server);
       const field = await screen.findByRole("textbox", { name: "Write in #general" });
       fireEvent.change(field, { target: { value: "@scout check this" } });
-      // Before any run starts, no delivery selector is shown.
       expect(screen.queryByRole("radio", { name: "After it finishes" })).toBeNull();
 
-      // Run starts in the channel -> liveAgents updates immediately and delivery options appear.
       const base = { runId: "run_iso_ch", agentId: "agt_scout", channelId: "ch_general", threadId: null };
       server.chat.startRun({
         workspaceId: WS,
@@ -624,7 +607,6 @@ describe("live run streaming isolation and delivery updates", () => {
       const queueRadio = await screen.findByRole("radio", { name: "After it finishes" });
       await app.user.click(queueRadio);
 
-      // Stream text, thinking, and tool deltas -> 0 Composer renders, 0 MessageLog renders, 0 layout reflows.
       composerSpy.mockClear();
       messageLogRenders = 0;
       rectCalls = 0;
@@ -652,7 +634,6 @@ describe("live run streaming isolation and delivery updates", () => {
       expect(rectCalls).toBe(0);
       expect(screen.getByRole("region", { name: "Scout at work" }).textContent).toContain("chunk39");
 
-      // Sending while the run is live attaches the selected delivery mode.
       await app.user.click(screen.getByRole("button", { name: "Send after it finishes" }));
       await waitFor(() =>
         expect(server.calls.filter((call) => call.method === "createChannelMessage")).toHaveLength(1),
@@ -661,7 +642,6 @@ describe("live run streaming isolation and delivery updates", () => {
         "queue",
       );
 
-      // Run ends -> liveAgents clears immediately, delivery selector disappears, next send omits delivery.
       server.chat.endRun("run_iso_ch");
       await act(async () => {
         server.emit(WS, { type: "run.stopped", ...base }, "ch_general");
@@ -712,7 +692,6 @@ describe("live run streaming isolation and delivery updates", () => {
       fireEvent.change(field, { target: { value: "check progress" } });
       expect(within(panel).queryByRole("radio", { name: "After it finishes" })).toBeNull();
 
-      // Run starts in this thread -> thread liveAgents updates immediately.
       const base = {
         runId: "run_iso_th",
         agentId: "agt_scout",
@@ -734,7 +713,6 @@ describe("live run streaming isolation and delivery updates", () => {
       const queueRadio = await within(panel).findByRole("radio", { name: "After it finishes" });
       await app.user.click(queueRadio);
 
-      // Stream deltas in the thread -> 0 Composer renders and 0 MessageItem renders.
       composerSpy.mockClear();
       messageItemRenders = 0;
       for (let seq = 0; seq < 40; seq += 1) {
@@ -746,7 +724,6 @@ describe("live run streaming isolation and delivery updates", () => {
       expect(messageItemRenders).toBe(0);
       expect(within(panel).getByRole("region", { name: "Scout at work" }).textContent).toContain("ttok39");
 
-      // Sending attaches delivery: "queue".
       await app.user.click(within(panel).getByRole("button", { name: "Send after it finishes" }));
       await waitFor(() =>
         expect(server.calls.filter((call) => call.method === "createChannelMessage")).toHaveLength(1),
@@ -755,7 +732,6 @@ describe("live run streaming isolation and delivery updates", () => {
         "queue",
       );
 
-      // Run ends -> thread liveAgents clears immediately, delivery selector disappears, next send omits delivery.
       server.chat.endRun("run_iso_th");
       await act(async () => {
         server.emit(WS, { type: "run.completed", ...base, messageId: "msg_done" }, "ch_general");
@@ -788,7 +764,6 @@ describe("live run streaming isolation and delivery updates", () => {
       channelId: "ch_general",
       initiatedBy: "usr_ana",
     });
-    // Hold listChannelMessages so listChannelActiveRuns completes while history is still loading.
     const historyGate = server.delay("listChannelMessages");
     const app = await open("/channel/ch_general", "usr_ana", server);
 
@@ -799,7 +774,6 @@ describe("live run streaming isolation and delivery updates", () => {
     await act(async () => {});
     expect(screen.queryByRole("textbox", { name: "Write in #general" })).toBeNull();
 
-    // Release history: Composer immediately has liveAgents hydrated with no duplicate active-runs fetch.
     await act(async () => {
       historyGate.release();
     });
@@ -855,7 +829,6 @@ describe("live run streaming isolation and delivery updates", () => {
       const box = document.querySelector<HTMLDivElement>(".chat__scroll");
       if (box === null) throw new Error("missing .chat__scroll");
 
-      // Unvirtualized (happy-dom clientHeight === 0): baseline scrollHeight=1000, scrollTop=40.
       let boxHeight = 1000;
       let boxTop = 40;
       Object.defineProperty(box, "scrollHeight", { get: () => boxHeight, configurable: true });
@@ -867,7 +840,6 @@ describe("live run streaming isolation and delivery updates", () => {
         configurable: true,
       });
 
-      // Sync MessageLog's lastMetrics to scrollHeight=1000, scrollTop=40.
       await act(async () => {
         server.emit(
           WS,
@@ -881,7 +853,6 @@ describe("live run streaming isolation and delivery updates", () => {
       await screen.findByText("History line 101 (synced)");
       fireEvent.scroll(box);
 
-      // Live run grows scrollHeight 1000 -> 1200 below MessageLog with 0 MessageLog renders and 0 reflows.
       messageLogRenders = 0;
       rectCalls = 0;
       HTMLElement.prototype.getBoundingClientRect = function countedRect(...args) {
@@ -900,7 +871,6 @@ describe("live run streaming isolation and delivery updates", () => {
       expect(messageLogRenders).toBe(0);
       expect(rectCalls).toBe(0);
 
-      // Load older messages: captures live scrollHeight=1200, then +300px of older rows arrive -> 1500.
       const olderGate = server.delay("listChannelMessages");
       await app.user.click(screen.getByRole("button", { name: "Show earlier messages" }));
       boxHeight = 1500;
@@ -909,7 +879,6 @@ describe("live run streaming isolation and delivery updates", () => {
       });
       await screen.findByText("History line 1");
 
-      // Compensates only the +300px prepend (40 + 300 = 340), excluding the prior +200px live-run growth.
       expect(boxTop).toBe(340);
     } finally {
       HTMLElement.prototype.getBoundingClientRect = origRect;

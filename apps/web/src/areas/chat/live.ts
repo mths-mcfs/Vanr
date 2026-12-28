@@ -1,12 +1,7 @@
-// An agent's runs in one conversation while they happen, built from the run events. Nothing here goes
-// to the server: the answer the run posts (`message.posted`) takes the place of the streamed text, and
-// the list of active runs (`listChannelActiveRuns`) is the truth whenever it is read again. Whoever opens
-// the conversation mid-run starts from what that list says the run already did, and its plan.
 import type { ActiveRun, RunActivity, RunPlanStep } from "@vanr/contract";
 import { TERMINAL_MAX } from "@vanr/engine/terminal";
 import { PLAN_TOOL, planOf } from "@vanr/engine/work-state";
 
-/** A step of a live run: a note the agent made between tools, or a tool it called. */
 export type LiveStep =
   | { kind: "note"; key: string; text: string }
   | {
@@ -14,7 +9,6 @@ export type LiveStep =
       key: string;
       tool: string;
       detail: string | null;
-      /** What the tool was asked, when the saved steps carry it. */
       input: string | null;
       output: string | null;
       isError: boolean;
@@ -22,11 +16,6 @@ export type LiveStep =
       terminal: StepTerminal | null;
     };
 
-/**
- * What the screen has of a command's terminal, only its end (up to TERMINAL_MAX). `end` is where the last
- * character sits in the whole output (to write only what is new); `from`, where what this tab saw began (above
- * zero: it opened the conversation with the command already running); `cut`, the saved transcript lost its start.
- */
 export type StepTerminal = { text: string; end: number; from: number; cut: boolean };
 
 export type LiveRun = {
@@ -34,25 +23,18 @@ export type LiveRun = {
   agentId: string;
   threadId: string | null;
   status: string;
-  /** The person who asked for this work; null for a routine, or before the server says. */
   initiatedBy: string | null;
   startedAt: number;
-  /** The text of the current turn, as it streams. */
   text: string;
-  /** The last text delta applied; a delta at or below it is a repeat. */
   lastSeq: number;
   steps: LiveStep[];
   lastEventAt: number;
-  /** Set once the run ended with an answer: the line stays until that answer is on screen. */
   answerId: string | null;
   endedAt: number | null;
-  /** The agent this run is asking right now, while a delegation is open. */
   consulting: string | null;
-  /** The agent's short plan (its last `update_plan`); null without one. */
   plan: RunPlanStep[] | null;
 };
 
-/** The run events this file reads, by name, with the fields it reads. */
 export type RunEvent =
   | { type: "run.status_changed"; status?: string; initiatedBy?: string | null; startedAt?: string }
   | { type: "run.text_delta"; text?: string; seq?: number }
@@ -75,7 +57,6 @@ export type RunEvent =
 
 export type RunEventBase = { runId?: string; agentId: string; threadId?: string | null };
 
-/** A run without a word or an event for this long is shown as quiet, with a way to check on it. */
 export const QUIET_AFTER_MS = 3 * 60_000;
 /** An ended run whose answer never shows (it was hidden, or went to a thread) leaves after this. */
 export const LANDING_MS = 10_000;
@@ -99,7 +80,6 @@ function fresh(base: RunEventBase & { runId: string }, now: number): LiveRun {
   };
 }
 
-/** The steps a run already took, from the activities the server saved: notes and tool calls. */
 export function stepsOf(activities: readonly RunActivity[]): LiveStep[] {
   return activities.flatMap((activity): LiveStep[] => {
     if (activity.kind === "thought" && activity.text)
@@ -141,7 +121,6 @@ function withRun(
   return found === undefined ? [...runs, next] : runs.map((run) => (run === found ? next : run));
 }
 
-/** The runs after one event. An event without a run id changes nothing. */
 export function applyRunEvent(
   runs: readonly LiveRun[],
   base: RunEventBase,
@@ -280,11 +259,6 @@ export function resetStreamForResync(runs: readonly LiveRun[]): readonly LiveRun
   return changed ? next : runs;
 }
 
-/**
- * The runs once the server's list of active runs arrived. The list is the truth for what is running;
- * a run the list lacks stays only while it is newer than the list (it started after the list was read)
- * or is waiting for its answer to show.
- */
 export function reconcile(
   runs: readonly LiveRun[],
   active: readonly ActiveRun[],
@@ -335,7 +309,6 @@ export function reconcile(
   return [...kept, ...added];
 }
 
-/** The runs still worth a line: an ended one goes once its answer is on screen, or after a while. */
 export function showing(runs: readonly LiveRun[], answers: ReadonlySet<string>, now: number): LiveRun[] {
   return runs.filter(
     (run) =>
@@ -347,7 +320,6 @@ export function showing(runs: readonly LiveRun[], answers: ReadonlySet<string>, 
 export const isQuiet = (run: LiveRun, now: number) =>
   run.endedAt === null && now - run.lastEventAt >= QUIET_AFTER_MS;
 
-/** The runs without the ended ones whose time to land has passed. */
 export function prune(runs: readonly LiveRun[], now: number): readonly LiveRun[] {
   const kept = runs.filter((run) => run.endedAt === null || now - run.endedAt < LANDING_MS);
   return kept.length === runs.length ? runs : kept;

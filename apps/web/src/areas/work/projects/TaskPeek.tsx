@@ -1,6 +1,3 @@
-// Shared side-peek panel for an issue, reused by Issues, ProjectShell and My Work.
-// Keyed by sequence number so switching tasks resets local editors, and discards any cached
-// issue immediately when a read fails (especially 404 after access revocation).
 import { isApiError } from "@vanr/client";
 import { useApiQuery } from "@vanr/client/react";
 import type { IssueColumn } from "@vanr/contract";
@@ -20,7 +17,6 @@ export type TaskPeekProps = {
   onClose: () => void;
 };
 
-/** Side-peek landmark for one issue, keyed by workspace and sequence number. */
 export function TaskPeek({ workspaceId, issueSeq, columns, onClose }: TaskPeekProps) {
   const t = useMessages("work");
   const seq = String(issueSeq);

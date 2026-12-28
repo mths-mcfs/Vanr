@@ -1,7 +1,3 @@
-// The conversations in the sidebar, in two groups that fold: channels and people (the Principal Agent
-// has a place of its own, with its threads in the sidebar). Only what the server lists is drawn, so a
-// private channel someone is not in never shows, not even its count. A conversation with something
-// unread stands out and says how much.
 import { useApiQuery } from "@vanr/client/react";
 import { Avatar, Icon, Skeleton } from "@vanr/ui";
 import { ChevronDown, Compass, Hash, Lock, Plus } from "lucide-react";
@@ -20,12 +16,9 @@ function Group({
   actions,
   children,
 }: {
-  /** Buttons beside the heading: make or find something of the group. */
   actions?: ReactNode;
   title: string;
-  /** What the fold button says to a screen reader; it holds the visible title. */
   label: string;
-  /** Unread messages in the whole group, said on the folded heading. */
   count: number;
   children: ReactNode;
 }) {

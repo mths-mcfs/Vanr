@@ -1,5 +1,3 @@
-// The router, built from the route table. The shell owns it: an area fills the ids the table
-// reserves for it (see src/routes.ts) and never adds a route here.
 import {
   createRootRoute,
   createRoute,
@@ -29,7 +27,6 @@ import { loadScreen } from "./areas.ts";
 
 export type RouterDeps = { session: Session; store: KeyValueStore; language: { current: Locale } };
 
-/** The message namespaces a route's screen reads: its area's, and the ones every screen shares. */
 function namespacesOf(id: RouteId): Namespace[] {
   const shared: Namespace[] = ["common", "errors"];
   const { area, access } = ROUTES[id];
@@ -53,11 +50,9 @@ function stringifySearch(search: Record<string, unknown>): string {
 
 type GuardInput = { location: ParsedLocation; params: Record<string, string> };
 
-/** The address of a location, to come back to after signing in. */
 const addressOf = (location: ParsedLocation) =>
   `${location.pathname}${location.searchStr}${location.hash === "" ? "" : `#${location.hash}`}`;
 
-/** The check a route runs before it renders, by who may open it. */
 function guardFor(deps: RouterDeps, id: RouteId, access: Access) {
   return async ({ location, params }: GuardInput) => {
     if (access === "public") {

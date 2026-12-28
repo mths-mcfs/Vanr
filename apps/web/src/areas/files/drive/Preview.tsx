@@ -1,8 +1,3 @@
-// One file, open in a drawer over the Drive: its identity, the content of the chosen version on the
-// sheet, its facts as key-value rows, the history, and what the person may do with it. A new version of
-// an uploaded file goes up the same resumable way as the list's uploads. A document's edit keeps the
-// version it started from; if someone saved first, the server refuses it and the person picks between
-// dropping their text and saving it over the newer one.
 import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { File as DriveFile, FileDetail } from "@vanr/contract";
 import {
@@ -394,7 +389,6 @@ function Opened({
   );
 }
 
-/** What the file is, as key-value rows: its kind, who made and changed it, where it lives, its bytes. */
 function Facts({ workspaceId, detail }: { workspaceId: string; detail: FileDetail }) {
   const t = useMessages("files");
   const { locale } = useLocale();
@@ -443,7 +437,6 @@ function Facts({ workspaceId, detail }: { workspaceId: string; detail: FileDetai
   );
 }
 
-/** Where a file came from: its channel when the person sees it, a conversation, or only the Drive. */
 function useOrigin(workspaceId: string): (file: DriveFile) => string {
   const t = useMessages("files");
   const channels = useApiQuery("listChannels", { workspaceId });

@@ -1,10 +1,5 @@
-// The Drive and the search, for the fake server: files with their versions, the trash, resumable upload
-// sessions (the bytes are only counted, never kept), the search over titles and written text, and an
-// answer to a question built from the hits. Every change announces itself on the workspace's socket as
-// the real server does. Wired into FakeServer's operations; never part of the production build.
 import type * as T from "@vanr/contract";
 
-/** What an operation answers: JSON, or raw bytes for a file's content. */
 export type FilesReply = {
   status: number;
   body: unknown;
@@ -13,26 +8,19 @@ export type FilesReply = {
 
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
 
-/** What the fake server lends this module. */
 export type FilesHost = {
   now: () => Date;
   id: (prefix: string) => string;
-  /** The workspace and the caller of a member-only call, or the error answer. */
   scope: (params: Record<string, unknown>, session: string | undefined) => Scope | FilesReply;
   emit: (workspaceId: string, event: { type: string } & Record<string, unknown>) => void;
-  /** Whether the person reads the channel (optional; defaults to allowed when omitted). */
   readsChannel?: (userId: string, channelId: string, workspaceId: string) => boolean;
-  /** Whether the person can view a project-scoped file (optional; defaults to allowed when omitted). */
   canSeeProject?: (scope: Scope, projectId: string) => boolean;
-  /** Validates upload/write access to a project (404 invisible, 403 viewer, null allowed). */
   checkProjectUpload?: (scope: Scope, projectId: string) => FilesReply | null;
-  /** Validates that an issue exists, is writable, and matches `(projectId, channelId)` before uploading. */
   checkIssueUploadScope?: (
     scope: Scope,
     issueId: string,
     expected: { projectId: string | null; channelId: string | null },
   ) => FilesReply | null;
-  /** Whether a project is restricted (private/sector) so search omits its files' snippets. */
   isProjectRestricted?: (workspaceId: string, projectId: string) => boolean;
 };
 
@@ -113,9 +101,7 @@ export const uploaded = (
 export class FakeFiles {
   files: FakeFile[] = [];
   uploads: Upload[] = [];
-  /** The part size upload sessions announce; tests make it small to see a file go up in parts. */
   partSize = 8 * 1024 * 1024;
-  /** The pages of text read from every uploaded file. */
   pages: { page: number; markdown: string }[] = [];
 
   constructor(private readonly host: FilesHost) {}
@@ -338,7 +324,6 @@ export class FakeFiles {
     };
   }
 
-  /** The operations, by the client's method names; `raw` is the request body as sent. */
   operations(): Record<
     string,
     (

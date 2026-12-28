@@ -1,7 +1,3 @@
-// When the agent's commands and file writes wait for a person, apart from the sandbox: the prefix rules (the
-// switch on the agent's place turns waiting off as a whole). Whoever edits the agent changes them; changes
-// wait until saved. And, for an agent on
-// the cloud environment, the minutes it used and its own month's budget.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentDetail } from "@vanr/contract";
 import {
@@ -20,7 +16,6 @@ import { useMessages } from "../../i18n/react.tsx";
 import { type AgentRights, PartError, PartLoading, Section, useOutcome } from "./shared.tsx";
 
 type Props = { agent: AgentDetail; workspaceId: string; rights: AgentRights };
-/** `screen`: the agent is on the cloud with screen control on, which only the mode governs. */
 type ApprovalProps = Props & { screen: boolean };
 
 const pick = <T extends string>(all: readonly T[], value: string, fallback: T): T =>
@@ -170,7 +165,6 @@ function ApprovalForm({
   );
 }
 
-/** The minutes an agent's cloud environment used, and its own budget for the month. */
 export function CloudUsage({ agent, workspaceId, rights }: Props) {
   const t = useMessages("agents");
   const args = { workspaceId, agentId: agent.id };

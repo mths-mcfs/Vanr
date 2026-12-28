@@ -13,7 +13,7 @@ afterEach(cleanup);
 
 describe("TerminalView helpers", () => {
   test("chunkUtf8 splits multi-byte strings without exceeding maxBytes", () => {
-    const emoji = "🔥".repeat(5); // 20 bytes
+    const emoji = "🔥".repeat(5);
     const chunks = chunkUtf8(emoji, 8);
     expect(chunks.join("")).toBe(emoji);
     for (const chunk of chunks) expect(new TextEncoder().encode(chunk).byteLength).toBeLessThanOrEqual(8);
@@ -206,9 +206,7 @@ describe("RunStepsView interactive terminal takeover", () => {
             const onAbort = () => {
               try {
                 controller.close();
-              } catch {
-                // Already closed.
-              }
+              } catch {}
             };
             if (opts?.signal?.aborted) onAbort();
             else opts?.signal?.addEventListener("abort", onAbort, { once: true });
@@ -579,7 +577,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     const releaseBtn = await screen.findByRole("button", { name: "Release keyboard" });
     const termRegion = await screen.findByRole("region", { name: "The command's terminal" });
 
-    // Paste > 4 KB so TerminalView splits into two sequential chunks on the input queue.
     const helper = termRegion.querySelector("textarea");
     expect(helper).not.toBeNull();
     const bigPaste = `${"a".repeat(4096)}${"b".repeat(128)}`;
@@ -662,7 +659,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     expect(screen.getByRole("button", { name: "Release keyboard" })).toBeTruthy();
     expect(termRegion.getAttribute("data-interactive")).toBe("true");
 
-    // Subsequent fresh input succeeds and clears the interrupted-delivery alert.
     const followUp = new Event("paste", { bubbles: true, cancelable: true }) as ClipboardEvent;
     Object.defineProperty(followUp, "clipboardData", {
       value: { getData: (type: string) => (type === "text/plain" ? "ok" : "") },
@@ -693,7 +689,6 @@ describe("RunStepsView interactive terminal takeover", () => {
         onTakeover: async (body) => {
           if (body.action === "acquire") {
             pendingLeaseId = body.leaseId;
-            // Network error before server finishes committing the acquire (first poll still sees heldByMe: false).
             throw new TypeError("Failed to fetch");
           }
           return {
@@ -712,7 +707,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     await user.click(screen.getByRole("button", { name: /execute_code/ }));
     await user.click(await screen.findByRole("button", { name: "Take over keyboard" }));
 
-    // Wait for the immediate post-error negative poll to complete.
     await waitFor(() =>
       expect(view.calls.filter((c) => c.method === "getRunTerminal").length).toBeGreaterThanOrEqual(2),
     );
@@ -786,7 +780,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     });
 
     await screen.findByRole("button", { name: "Take over keyboard" });
-    // Trigger an additional GET /terminal status poll and confirm the interrupted-delivery alert stays visible.
     await act(async () => {
       await view.queryClient.refetchQueries();
     });
@@ -820,9 +813,7 @@ describe("RunStepsView interactive terminal takeover", () => {
                 streamAborted = true;
                 try {
                   controller.close();
-                } catch {
-                  // Already closed.
-                }
+                } catch {}
               };
               if (signal?.aborted) onAbort();
               else signal?.addEventListener("abort", onAbort, { once: true });
@@ -889,9 +880,7 @@ describe("RunStepsView interactive terminal takeover", () => {
                 abortCount += 1;
                 try {
                   controller.close();
-                } catch {
-                  // Already closed.
-                }
+                } catch {}
               };
               if (signal?.aborted) onAbort();
               else signal?.addEventListener("abort", onAbort, { once: true });
@@ -914,7 +903,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     await waitFor(() => expect(streamCalls).toHaveLength(1));
     expect(streamCalls[0]?.afterOffset).toBe(0);
 
-    // Push chunk 1 AND force multiple status refetches (causing rerenders with fresh TanStack status objects).
     await act(async () => {
       activeController?.enqueue(
         encoder.encode(
@@ -937,7 +925,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     await waitFor(() => expect(streamCalls).toHaveLength(2));
     expect(streamCalls[1]?.afterOffset).toBe(10);
 
-    // Push a duplicate offset (<= 10) followed by chunk 2 (offset 20): duplicate is ignored, chunk 2 appends cleanly.
     await act(async () => {
       activeController?.enqueue(
         encoder.encode(
@@ -1004,9 +991,7 @@ describe("RunStepsView interactive terminal takeover", () => {
               streamAborted = true;
               try {
                 controller.close();
-              } catch {
-                // Already closed.
-              }
+              } catch {}
             };
             if (signal?.aborted) onAbort();
             else signal?.addEventListener("abort", onAbort, { once: true });
@@ -1095,9 +1080,7 @@ describe("RunStepsView interactive terminal takeover", () => {
                 streamAborted = true;
                 try {
                   controller.close();
-                } catch {
-                  // Already closed.
-                }
+                } catch {}
               };
               if (signal?.aborted) onAbort();
               else signal?.addEventListener("abort", onAbort, { once: true });
@@ -1123,14 +1106,12 @@ describe("RunStepsView interactive terminal takeover", () => {
     const termRegion = await screen.findByRole("region", { name: "The command's terminal" });
     expect(termRegion.getAttribute("data-interactive")).toBe("true");
 
-    // Tool-finished event arrives (`running: false`) BEFORE the open SSE stream delivers its final chunk & EOF.
     view.setStep({
       ...step,
       running: false,
       output: "[interactive output omitted after human keyboard input]",
     });
 
-    // Keyboard input & takeover controls are disabled immediately, while the open SSE reader stays alive!
     await waitFor(() => expect(termRegion.getAttribute("data-interactive")).toBeNull());
     expect(screen.queryByRole("button", { name: "Release keyboard" })).toBeNull();
     expect(streamAborted).toBe(false);
@@ -1147,7 +1128,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     });
     expect(inputCalls).toEqual([]);
 
-    // Server drains final authorized PTY chunk and closes cleanly with EOF.
     await act(async () => {
       activeController?.enqueue(
         encoder.encode(
@@ -1159,7 +1139,6 @@ describe("RunStepsView interactive terminal takeover", () => {
       await Promise.resolve();
     });
 
-    // Final chunk renders and remains visible after clean server EOF, with zero reconnect attempts!
     await waitFor(() => expect(termRegion.textContent).toContain("DEPLOYED: ok"));
     expect(streamCalls).toHaveLength(1);
     view.unmount();
@@ -1199,9 +1178,7 @@ describe("RunStepsView interactive terminal takeover", () => {
                 streamAborted = true;
                 try {
                   controller.close();
-                } catch {
-                  // Already closed.
-                }
+                } catch {}
               };
               if (signal?.aborted) onAbort();
               else signal?.addEventListener("abort", onAbort, { once: true });
@@ -1220,7 +1197,6 @@ describe("RunStepsView interactive terminal takeover", () => {
 
     await user.click(screen.getByRole("button", { name: /execute_code/ }));
     const termRegion = await screen.findByRole("region", { name: "The command's terminal" });
-    // Give the terminal container non-zero dimensions so TerminalView triggers sendResize on takeover.
     Object.defineProperty(termRegion, "clientWidth", { value: 640, configurable: true });
     Object.defineProperty(termRegion, "clientHeight", { value: 320, configurable: true });
 
@@ -1245,7 +1221,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     });
     expect(streamAborted).toBe(false);
 
-    // Server emits final chunk and clean EOF -> final chunk renders and stays visible!
     await act(async () => {
       activeController?.enqueue(
         encoder.encode(
@@ -1264,9 +1239,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     const user = userEvent.setup();
     const encoder = new TextEncoder();
 
-    // Ordering (a): clean SSE EOF arrives BEFORE `running` flips false, triggering a status poll
-    // returning `{ active: false, interactive: false, reason: "inactive", heldByMe: false }`,
-    // followed by a second status poll AND THEN `running` flipping false.
     let controllerA: ReadableStreamDefaultController<Uint8Array> | null = null;
     const viewA = mountSteps(
       {
@@ -1287,9 +1259,7 @@ describe("RunStepsView interactive terminal takeover", () => {
               const onAbort = () => {
                 try {
                   controller.close();
-                } catch {
-                  // Already closed.
-                }
+                } catch {}
               };
               if (signal?.aborted) onAbort();
               else signal?.addEventListener("abort", onAbort, { once: true });
@@ -1311,7 +1281,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     await screen.findByRole("button", { name: "Release keyboard" });
     await waitFor(() => expect(controllerA).not.toBeNull());
 
-    // Server ends the attempt normally BEFORE `running` flips false on the client.
     viewA.setStatus(
       {
         active: false,
@@ -1376,9 +1345,7 @@ describe("RunStepsView interactive terminal takeover", () => {
               const onAbort = () => {
                 try {
                   controller.close();
-                } catch {
-                  // Already closed.
-                }
+                } catch {}
               };
               if (signal?.aborted) onAbort();
               else signal?.addEventListener("abort", onAbort, { once: true });
@@ -1400,7 +1367,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     await screen.findByRole("button", { name: "Release keyboard" });
     await waitFor(() => expect(controllerB).not.toBeNull());
 
-    // Push final chunk and clean EOF after `running` flips false.
     viewB.setStep({
       ...step,
       running: false,
@@ -1419,7 +1385,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     const regionB = await screen.findByRole("region", { name: "The command's terminal" });
     await waitFor(() => expect(regionB.textContent).toContain("POST-EOF-POLL"));
 
-    // Simulate a late status poll settling in query cache after clean EOF with inactive/heldByMe:false.
     viewB.setStatus(
       {
         active: false,
@@ -1489,9 +1454,7 @@ describe("RunStepsView interactive terminal takeover", () => {
                 streamAbortedInput = true;
                 try {
                   controller.close();
-                } catch {
-                  // Already closed.
-                }
+                } catch {}
               };
               if (signal?.aborted) onAbort();
               else signal?.addEventListener("abort", onAbort, { once: true });
@@ -1585,9 +1548,7 @@ describe("RunStepsView interactive terminal takeover", () => {
                 streamAbortedResize = true;
                 try {
                   controller.close();
-                } catch {
-                  // Already closed.
-                }
+                } catch {}
               };
               if (signal?.aborted) onAbort();
               else signal?.addEventListener("abort", onAbort, { once: true });
@@ -1647,7 +1608,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     const user = userEvent.setup();
     const encoder = new TextEncoder();
 
-    // Case 1: SSE body rejects (simulating server revocation controller.error) and checkRunTerminal returns heldByMe: false.
     const streamCallsRevoked: { attemptId: string; leaseId: string; afterOffset?: number }[] = [];
     let controllerRevoked: ReadableStreamDefaultController<Uint8Array> | null = null;
     let resolvePendingCheck: ((next: RunTerminalStatus) => void) | null = null;
@@ -1691,9 +1651,7 @@ describe("RunStepsView interactive terminal takeover", () => {
               const onAbort = () => {
                 try {
                   controller.close();
-                } catch {
-                  // Already closed.
-                }
+                } catch {}
               };
               if (signal?.aborted) onAbort();
               else signal?.addEventListener("abort", onAbort, { once: true });
@@ -1727,7 +1685,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     await waitFor(() => expect(regionRevoked.textContent).toContain("REVOKED-LIVE-SECRET!"));
     expect(regionRevoked.getAttribute("data-interactive")).toBe("true");
 
-    // Hold the fresh checkRunTerminal() validation and error the SSE body stream (server revocation).
     holdNextCheck = true;
     await act(async () => {
       controllerRevoked?.error(new TypeError("terminal stream revoked"));
@@ -1775,7 +1732,6 @@ describe("RunStepsView interactive terminal takeover", () => {
     expect(streamCallsRevoked).toHaveLength(1);
     viewRevoked.unmount();
 
-    // Case 2: Transient body error where fresh checkRunTerminal confirms `heldByMe: true` restores control and reconnects from afterOffset.
     const streamCallsTransient: { attemptId: string; leaseId: string; afterOffset?: number }[] = [];
     let controllerTransient: ReadableStreamDefaultController<Uint8Array> | null = null;
     let resolveTransientCheck: ((next: RunTerminalStatus) => void) | null = null;
@@ -1819,9 +1775,7 @@ describe("RunStepsView interactive terminal takeover", () => {
               const onAbort = () => {
                 try {
                   controller.close();
-                } catch {
-                  // Already closed.
-                }
+                } catch {}
               };
               if (signal?.aborted) onAbort();
               else signal?.addEventListener("abort", onAbort, { once: true });
@@ -1861,7 +1815,6 @@ describe("RunStepsView interactive terminal takeover", () => {
       await Promise.resolve();
     });
     await waitFor(() => expect(resolveTransientCheck).not.toBeNull());
-    // Fail-closed while validation is pending.
     await waitFor(() => expect(regionTransient.getAttribute("data-interactive")).toBeNull());
     await waitFor(() => expect(regionTransient.textContent).not.toContain("PART-ONE!"));
 
@@ -1942,9 +1895,7 @@ describe("RunStepsView interactive terminal takeover", () => {
               const onAbort = () => {
                 try {
                   controller.close();
-                } catch {
-                  // Already closed.
-                }
+                } catch {}
               };
               if (signal?.aborted) onAbort();
               else signal?.addEventListener("abort", onAbort, { once: true });

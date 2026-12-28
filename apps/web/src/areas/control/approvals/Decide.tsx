@@ -1,11 +1,8 @@
-// The two dialogs of a decision: rejecting with an optional reason (with ready ones to pick), and
-// editing the fields the gate lets change before approving. Each only collects; the card decides.
 import type { Approval } from "@vanr/contract";
 import { Button, Dialog, DialogContent, Field, Textarea } from "@vanr/ui";
 import { useState } from "react";
 import { useLookup, useMessages } from "../../../i18n/react.tsx";
 
-/** The server's limit for a reason. */
 export const REASON_MAX = 1000;
 const SUGGESTIONS = ["later", "review", "tests", "smaller"] as const;
 
@@ -68,7 +65,6 @@ export function RejectDialog({
   );
 }
 
-/** A field's value as the text to edit: a list of addresses reads "a, b". */
 const fieldText = (value: unknown) =>
   Array.isArray(value)
     ? value.join(", ")
@@ -78,7 +74,6 @@ const fieldText = (value: unknown) =>
         ? ""
         : JSON.stringify(value);
 
-/** Only the fields that changed, each back in its own shape (a list stays a list). */
 export function editedInput(
   original: Record<string, unknown>,
   editable: readonly string[],
@@ -106,7 +101,6 @@ export function EditDialog({
   onClose,
 }: {
   approval: Approval;
-  /** "Always allow" is ticked on the card: say it does not carry over to the edit. */
   remembering: boolean;
   busy: boolean;
   onSave: (input: Record<string, unknown>) => void;

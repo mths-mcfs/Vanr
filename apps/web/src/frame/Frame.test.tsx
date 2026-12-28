@@ -8,16 +8,13 @@ const HOME = "/workspace/workspace_birchwood";
 const open = (path = HOME, options: Partial<Parameters<typeof renderApp>[0]> = {}) =>
   renderApp({ path, signedInAs: "usr_ana", ...options });
 const rail = () => screen.getByRole("navigation", { name: "Areas" });
-/** The context column beside the sheet: only what belongs to the open place. */
 const column = () => screen.getByRole("complementary", { name: "Workspace sidebar" });
 const findColumn = () => screen.findByRole("complementary", { name: "Workspace sidebar" });
-/** The Principal Agent's runs going on now, in its column. */
 const inProgress = () => screen.findByRole("region", { name: "In progress" });
 const runsListed = () => {
   const region = screen.queryByRole("region", { name: "In progress" });
   return region === null ? 0 : within(region).getAllByRole("button").length;
 };
-/** Every link of that name in the frame: a count lives on the Decisions place alone. */
 const both = (name: string) => screen.findAllByRole("link", { name });
 const visit = (app: App, path: string) =>
   act(() => app.runtime.router.navigate({ to: `${HOME}${path}` as "/" }));
@@ -49,7 +46,6 @@ describe("navigation", () => {
         .filter((link) => link.hasAttribute("aria-current"))
         .map((link) => link.getAttribute("aria-label")),
     ).toEqual(["Knowledge"]);
-    // Each place says what it opens, by name, in a tooltip; the settings sit at the foot.
     expect(links.map((link) => link.getAttribute("href"))).toEqual([
       HOME,
       `${HOME}/decisions`,
@@ -100,7 +96,6 @@ describe("navigation", () => {
       .map((link) => link.getAttribute("href")?.replace(HOME, ""));
     expect(hrefs.slice(-2)).toEqual(["/threads", "/desk"]);
     expect(new Set(hrefs).size).toBe(hrefs.length);
-    // No list of other areas and no list of what waits: the rail, the bell and the palette lead there.
     expect(within(column()).queryByRole("link", { name: "Wiki" }) === null).toBe(true);
     expect(within(column()).queryByRole("region", { name: "Waiting on you" }) === null).toBe(true);
   });
@@ -128,7 +123,6 @@ describe("navigation", () => {
   });
 
   test("no screen repeats the column's list inside the content", async () => {
-    /** How many of the docked column's destinations each `<nav>` inside the content links to. */
     const repeated = async () => {
       const docked = await waitFor(() => {
         const hrefs = [...column().querySelectorAll<HTMLAnchorElement>("a.col__item")].map((link) =>
@@ -168,7 +162,6 @@ describe("navigation", () => {
       app.unmount();
     }
     expect(offenders).toEqual([]);
-    // A breadcrumb back to an area the column also lists is one shared destination, not a list.
     await open(`${HOME}/wiki/press-checklist`);
     await waitFor(() => expect(screen.getByRole("main").querySelector("nav")).not.toBeNull());
     expect(await repeated()).toEqual([1]);
@@ -447,7 +440,6 @@ describe("in progress, in the Principal Agent's column", () => {
     await act(async () => {
       for (const id of ["agt_scout", "agt_ledger", "agt_tally"]) app.server.setAgentBusy(id, false);
     });
-    // Asserting on the element itself makes a failing try print the whole document, which Bun can't.
     await waitFor(() => expect(screen.queryByRole("region", { name: "In progress" }) === null).toBe(true));
   });
 
@@ -476,7 +468,6 @@ describe("a lost connection", () => {
     });
     const banner = (await screen.findByText("Connection lost. Reconnecting.")).closest('[role="status"]');
     expect(banner).not.toBeNull();
-    // Changed while the web could not hear about it.
     app.server.setAgentBusy("agt_tally", true, false);
     app.server.blockConnections(false);
     const before = calls(app, "listAgents");
@@ -526,7 +517,6 @@ describe("the column on a small screen", () => {
     await app.user.click(toggle);
     const drawer = await screen.findByRole("dialog");
     await app.user.click(within(drawer).getByRole("link", { name: "Work" }));
-    // The page behind is out of reach while the drawer is open: its column says where it went.
     await within(screen.getByRole("dialog")).findByRole("heading", { level: 2, name: "Work" });
     const calendar = within(screen.getByRole("dialog")).getByRole("link", { name: "Calendar" });
     await app.user.click(calendar);
@@ -602,7 +592,6 @@ describe("the column on a wide screen", () => {
 });
 
 describe("the home of a workspace", () => {
-  /** A server whose answers to the paths ending in a key are what its function makes of them. */
   const answering = (changes: Record<string, (body: Record<string, unknown>, url: URL) => unknown>) => {
     const server = newServer();
     const fetch = server.fetch.bind(server);
@@ -649,7 +638,6 @@ describe("the home of a workspace", () => {
         .map((button) => button.textContent),
     ).toEqual(["Set up a purchasing sector", "Draw a refund process", "Summarize the sectors' week"]);
     const main = screen.getByRole("main");
-    // The workspace's name heads the page for screen readers; nothing else is titled.
     expect(
       within(main)
         .getAllByRole("heading")
@@ -702,7 +690,6 @@ describe("where focus goes when the drawer or a menu closes", () => {
     return { opener, drawer: await screen.findByRole("dialog", { name: "Workspace sidebar" }) };
   };
   const closed = () => waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
-  // What has focus, said shortly: a failed comparison of two elements prints the whole page.
   const focused = () => {
     const element = document.activeElement;
     if (element === null || element === document.body) return "the page";
@@ -797,7 +784,6 @@ describe("leaving a workspace", () => {
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
     await waitFor(() => expect(app.server.openSockets()).toEqual([]));
     expect(app.server.closed).toEqual([{ workspaceId: "workspace_birchwood", code: 1000 }]);
-    // Longer than the longest wait between two tries: nothing asks for a socket again.
     await app.advance(120_000);
     expect(app.server.socketsAsked).toBe(asked);
     expect(app.clock.pending()).toEqual([]);
@@ -823,7 +809,6 @@ describe("desktop host chrome", () => {
     const browserFrame = browserView.container.querySelector(".frame");
     expect(browserFrame?.getAttribute("data-desktop")).toBeNull();
 
-    // Setting the desktop marker dynamically (as shell-bridge preload does) adapts the frame in place.
     await act(async () => {
       document.documentElement.dataset.vanrDesktop = "1";
       document.documentElement.dataset.vanrPlatform = "macos";

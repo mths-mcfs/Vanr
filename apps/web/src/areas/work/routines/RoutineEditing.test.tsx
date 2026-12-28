@@ -11,7 +11,6 @@ const ROUTINES = "/workspace/workspace_birchwood/routines";
 type App = Awaited<ReturnType<typeof renderApp>>;
 const routine = (name: string) => within(screen.getByRole("region", { name }));
 
-/** Opens a routine's own view: from the list, or back from one of its sub-views (the link back bears its name). */
 async function openRoutine(app: App, name: string) {
   if (screen.queryByRole("region", { name }) === null)
     await app.user.click(await screen.findByRole("link", { name }));
@@ -33,7 +32,6 @@ describe("editing a routine", () => {
     const instruction = form.getByRole("textbox", { name: "Instruction" });
     await app.user.clear(instruction);
     await app.user.type(instruction, "Sum up the print queue and the paper left.");
-    // The schedule it had stays when no new one is written.
     expect(form.getByText("Now: Every day at 09:00. Write a new schedule to replace it.")).toBeDefined();
     await app.user.click(form.getByRole("button", { name: "Save draft" }));
     expect(await screen.findByText("Draft of Morning digest saved")).toBeDefined();
@@ -55,7 +53,6 @@ describe("editing a routine", () => {
     expect(digest()?.triggers).toEqual([
       { kind: "schedule", rule: { freq: "daily", times: ["09:00"], timezone: "UTC" } },
     ]);
-    // Each request says what the editor opened; publishing clears that draft in the same request.
     const saved = app.server.calls.find((call) => call.method === "saveRoutineDraft");
     expect([saved?.params.version, saved?.params.draftRevision]).toEqual([1, null]);
     const publish = app.server.calls.find((call) => call.method === "updateRoutine");
@@ -142,7 +139,6 @@ describe("editing a routine", () => {
       event: "issue.created",
       filter: { authors: ["person:usr_jonas"], labels: ["bug", "urgent"], match: "paper" },
     });
-    // Two triggers don't fit the sentence under the name: each is a row of its own, the filter beside it.
     const schedule = within(
       await routine("Morning digest").findByRole("group", { name: "Schedule and trigger" }),
     );
@@ -255,7 +251,6 @@ describe("testing, replaying and restoring", () => {
     await app.user.click((await openRoutine(app, "Morning digest")).getByRole("button", { name: "More" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Test" }));
     const form = within(await screen.findByRole("form", { name: "Test Morning digest" }));
-    // Without a draft there's only what's published to test.
     expect(form.queryByRole("radiogroup") === null).toBe(true);
     await app.user.type(
       form.getByRole("textbox", { name: "An example of what the trigger would bring" }),
@@ -265,7 +260,6 @@ describe("testing, replaying and restoring", () => {
     fireEvent.click(start);
     fireEvent.click(start);
     expect(await screen.findByText("Test of Morning digest started")).toBeDefined();
-    // Back on the routine, the test is its newest run: it opens on what it would do.
     const runs = within(await routine("Morning digest").findByRole("list", { name: "Recent runs" }));
     await app.user.click(runs.getAllByRole("link")[0] as HTMLElement);
     expect(within(await screen.findByRole("group", { name: "Run" })).getByText("Test")).toBeDefined();
@@ -311,7 +305,6 @@ describe("testing, replaying and restoring", () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_ana", server });
     const digest = await openRoutine(app, "Morning digest");
     const runs = within(await digest.findByRole("list", { name: "Recent runs" }));
-    // The newest is the test run: nothing to replay.
     await app.user.click(runs.getAllByRole("link")[0] as HTMLElement);
     await screen.findByRole("group", { name: "Run" });
     expect(screen.queryByRole("button", { name: "Replay" }) === null).toBe(true);
@@ -361,7 +354,6 @@ describe("testing, replaying and restoring", () => {
     await waitFor(() => expect(runs.getByText("Done")).toBeDefined(), { timeout: RUNNING_REFRESH_MS * 2 });
     const settled = reads();
     expect(settled).toBeGreaterThan(before);
-    // Once it ended, the history stops reading on its own.
     await new Promise((done) => setTimeout(done, RUNNING_REFRESH_MS + 500));
     expect(reads()).toBe(settled);
   }, 20_000);
@@ -386,7 +378,6 @@ describe("testing, replaying and restoring", () => {
     expect(saved?.params.triggers).toEqual([trigger]);
   });
 
-  /** Ana's draft renamed version 1; someone else then published up to `latest`, each with a new instruction. */
   const overtakenDraft = (latest: number) => {
     const server = newServer();
     const digest = server.work.routines.find((routine) => routine.id === "rtn_digest");
@@ -412,10 +403,8 @@ describe("testing, replaying and restoring", () => {
     return { server, digest };
   };
 
-  /** Types an instruction the draft's base didn't have, keeps the draft and publishes over `latest`. */
   const keepAndPublish = async (app: Awaited<ReturnType<typeof renderApp>>, form: Form, latest: number) => {
     expect(form.queryByText(/Both changed/) === null).toBe(true);
-    // The draft only renamed it; the instruction typed now would replace the newest version's.
     const instruction = form.getByRole("textbox", { name: "Instruction" });
     await app.user.clear(instruction);
     await app.user.type(instruction, "My draft.");
@@ -466,7 +455,6 @@ describe("testing, replaying and restoring", () => {
     const versions = within(await screen.findByRole("list", { name: "Versions" }));
     await app.user.click(versions.getByRole("button", { name: "Restore version 1" }));
     const confirm = within(await screen.findByRole("alertdialog", { name: "Restore version 1?" }));
-    // Someone publishes version 3 while the confirmation is open, and the list reads it.
     if (digest !== undefined) digest.version = 3;
     await act(() => app.runtime.queryClient.invalidateQueries());
     await app.user.click(confirm.getByRole("button", { name: "Restore version 1" }));
@@ -496,7 +484,6 @@ describe("who a routine answers through, and the sectors at its debate", () => {
     await app.user.click(form.getByRole("button", { name: "Create routine" }));
     expect(await screen.findByText("Paper check created")).toBeDefined();
     expect(app.server.calls.find((call) => call.method === "createRoutine")?.params.agentId).toBeNull();
-    // The server gives it the workspace's Principal Agent.
     expect(app.server.work.routines.find((routine) => routine.name === "Paper check")?.agentId).toBe(
       "agt_scout",
     );
@@ -512,7 +499,6 @@ describe("who a routine answers through, and the sectors at its debate", () => {
       form.getByRole("combobox", { name: "Where it answers" }),
       "As a debate between sectors",
     );
-    // Íris leads Print: the other sectors aren't hers to seat.
     await app.user.click(await form.findByRole("checkbox", { name: "Print" }));
     expect(form.queryByRole("checkbox", { name: "Shipping" }) === null).toBe(true);
     await chooseOption(app, form.getByRole("combobox", { name: "Rounds of challenge" }), "2");

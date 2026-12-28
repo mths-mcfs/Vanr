@@ -1,8 +1,3 @@
-// The ways a view shows rows as they are. The grid edits cells in place, opens a row from its title and
-// mounts only the rows near the screen; the list shows up to four properties and a gallery card two, or
-// six when large. With a group, each one shows a section per group with its count and a new row that
-// starts in that group when it can. The board, which moves cards, is in BoardView.tsx.
-
 import {
   type ColumnDef,
   type HeaderContext,
@@ -52,9 +47,7 @@ export type ViewProps = {
   table: BaseTable;
   view: BaseView;
   rows: BaseRow[];
-  /** How many rows the view has, also the ones not loaded yet. */
   total: number;
-  /** How many rows each group has, when the server sent only the first of them. */
   counts: readonly GroupCount[] | undefined;
   context: CellContext;
   relationTargets: readonly BaseRelationTarget[];
@@ -62,9 +55,7 @@ export type ViewProps = {
   onSave: (row: BaseRow, propId: string, value: unknown) => void;
   onMove: (row: BaseRow, move: Move) => void;
   onNewRow: (props?: Record<string, unknown>) => void;
-  /** The grid's column headers open their property; its last header adds one ("new"). */
   onEditProperty: (def: BasePropDef | "new") => void;
-  /** The view's name as shown (a nameless view goes by its type). */
   name: string;
 };
 
@@ -74,10 +65,8 @@ export type Group = RowGroup & {
   newProps: Record<string, unknown> | undefined;
 };
 
-/** A group among the others: no value is not the text "none". */
 export const groupId = (group: Group) => JSON.stringify(group.key);
 
-/** The view's groups, or one group of every row when it has none. */
 function groupsOf(
   props: Pick<ViewProps, "table" | "view" | "rows" | "counts" | "context">,
   t: ReturnType<typeof useMessages<"files">>,
@@ -115,7 +104,6 @@ function groupsOf(
   return { def, groups, every };
 }
 
-/** The same, kept while the rows are: a grid asks for them on every turn of the wheel. */
 export function useGroups({ table, view, rows, counts, context }: ViewProps) {
   const t = useMessages("files");
   return useMemo(
@@ -124,7 +112,6 @@ export function useGroups({ table, view, rows, counts, context }: ViewProps) {
   );
 }
 
-/** A group's heading: its name, how many rows, and a new row that starts in it. */
 function GroupHead({ group, onNewRow }: { group: Group; onNewRow: ViewProps["onNewRow"] }) {
   const t = useMessages("files");
   return (
@@ -143,7 +130,6 @@ function GroupHead({ group, onNewRow }: { group: Group; onNewRow: ViewProps["onN
   );
 }
 
-/** Delete or Backspace on a focused cell that is not a text field empties it. */
 const clearOnDelete =
   (def: BasePropDef, save: (value: unknown) => void) => (event: KeyboardEvent<HTMLTableCellElement>) => {
     if (event.key !== "Delete" && event.key !== "Backspace") return;
@@ -207,17 +193,12 @@ function GridHead({ table, column }: HeaderContext<typeof features, BaseRow>) {
   );
 }
 
-/** The space between two rows, the same the stylesheet puts there (`border-spacing`). */
 const ROW_GAP = 2;
-/** A row's height until it is measured. */
 const ROW_HEIGHT = 38;
-/** Rows kept ready on each side of the screen, so Tab and a quick scroll find them there. */
 const OVERSCAN = 8;
 
-/** What scrolls a base: the page itself. */
 const scroller = () => document.getElementById("content");
 
-/** A line of the grid, and its place among all the view's lines, the ones not loaded included. */
 type Line = { key: string; group: Group; row: BaseRow | null; at: number };
 
 /**
@@ -258,7 +239,6 @@ function useMountedLines(lines: Line[]) {
   const mounted = virtual
     ? virtualizer.getVirtualItems().map((item) => item.index)
     : lines.map((_, index) => index);
-  /** The height of the lines from one index up to another, which are not mounted. */
   const skipped = (from: number, to: number) => {
     const [first, last] = [virtualizer.measurementsCache[from], virtualizer.measurementsCache[to - 1]];
     return first === undefined || last === undefined ? 0 : last.end - first.start;
@@ -319,7 +299,6 @@ export const TableView = memo(function TableView(props: ViewProps) {
       </tr>
     );
   };
-  /** The room of the lines from one index up to another, which are not mounted. */
   const gap = (from: number, to: number) => (
     // biome-ignore lint/a11y/noAriaHiddenOnFocusable: an empty row, with nothing to focus.
     <tr key={`gap:${from}`} className="bases__gap" aria-hidden="true">
@@ -432,14 +411,12 @@ export const Card = memo(
 export const others = (props: Pick<ViewProps, "table" | "view">) =>
   viewColumns(props.table, props.view.config).filter((def) => def.id !== props.table.titlePropId);
 
-/** Estimated item heights (px) before DOM measurement, matching files.css defaults. */
 const LIST_ITEM_HEIGHT = 56;
 const GALLERY_CARD_HEIGHT = 108;
 const GALLERY_LARGE_CARD_HEIGHT = 180;
 const GROUP_HEAD_HEIGHT = 36;
 const LIST_OVERSCAN = 6;
 const GALLERY_OVERSCAN = 4;
-/** Mirrors `.bases__gallery`: `repeat(auto-fill, minmax(14rem, 1fr))` with `gap: var(--vr-space-3)` (0.75rem). */
 const GALLERY_MIN_CARD_REM = 14;
 const GALLERY_GAP_REM = 0.75;
 const DEFAULT_REM_PX = 16;
@@ -478,7 +455,6 @@ type GroupMeta = {
   endSlot: number;
 };
 
-/** List and gallery: the same rows as items or cards, one section per group when there are groups. */
 function Items({
   props,
   layout,

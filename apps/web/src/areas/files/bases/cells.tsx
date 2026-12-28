@@ -1,7 +1,3 @@
-// Reading and editing one cell. Text and links save on leaving the field or on Enter, and Escape puts
-// the old value back; a number takes a comma or a dot and refuses anything that is not a finite number;
-// a choice saves when picked; several choices (options, people, files, linked rows) are picked in a
-// dialog and saved together; dates take a start and keep a day as a day. Computed values only show.
 import { useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { ActorRef, BaseLinkedRow, BasePropDef, BaseRelationTarget, BaseRow } from "@vanr/contract";
 import { Button, Callout, Dialog, DialogContent, Input } from "@vanr/ui";
@@ -21,7 +17,6 @@ import {
   relationIds,
 } from "./model.ts";
 
-/** The longest text a title or a text cell takes. */
 export const TEXT_MAX = 2000;
 const PICKER_LIMIT = 30;
 
@@ -30,17 +25,14 @@ export type CellProps = {
   def: BasePropDef;
   row: BaseRow;
   context: CellContext;
-  /** The row's title, to name the control ("Status of Wash"). */
   rowTitle: string;
   relationTargets: readonly BaseRelationTarget[];
   onSave: (value: unknown) => void;
   onPicked?: (linked: Linked) => void;
-  /** In a form: the field's own name, and the id its label points at. */
   label?: string;
   id?: string;
 };
 
-/** A cell as text, with options as colored marks, people and agents with their faces, and a formula's error named. */
 export function CellValue({ def, row, context }: Pick<CellProps, "def" | "row" | "context">) {
   const t = useMessages("files");
   const value = rawCell(def, row);
@@ -91,7 +83,6 @@ function Option({ def, id }: { def: BasePropDef; id: string }) {
   );
 }
 
-/** The control that edits a cell in place, by the property's type. */
 export function CellEditor(props: CellProps) {
   const t = useMessages("files");
   const { def, row, rowTitle, onSave, id } = props;
@@ -182,7 +173,6 @@ function TextCell({
   );
 }
 
-/** A number typed with a comma or a dot: null when empty, undefined when it is not a finite number. */
 export function parseNumber(text: string): number | null | undefined {
   const trimmed = text.trim();
   if (trimmed === "") return null;
@@ -235,7 +225,6 @@ function NumberCell({
   );
 }
 
-/** An instant as the local "YYYY-MM-DDTHH:mm" a datetime field shows (the field has no time zone). */
 export function localInstant(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
@@ -282,7 +271,6 @@ function DateCell({
 type Choice = { id: string; name: string };
 type Linked = Record<string, BaseLinkedRow>;
 
-/** Several choices: options, people and agents, files or rows of another table, picked in a dialog. */
 function PickCell(props: CellProps & { label: string }) {
   const t = useMessages("files");
   const common = useMessages("common");
@@ -409,7 +397,6 @@ function Picker(props: CellProps & { initial: string[]; onDone: (ids: string[], 
   );
 }
 
-/** What a picker offers, by the property's type. */
 function useChoices(
   props: CellProps,
   query: string,

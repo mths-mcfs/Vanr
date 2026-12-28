@@ -43,18 +43,15 @@ describe("ProjectCalendarView", () => {
     const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
 
-    // Switch to Calendar tab from List view.
     await app.user.click(screen.getByRole("tab", { name: "Calendar" }));
     expect(await screen.findByRole("region", { name: "Project calendar" })).toBeDefined();
     expect(app.address()).toBe(`${HOME}/projects/prj_catalogue?view=calendar`);
 
-    // Monthly grid: 42 day cells, current month label, Today highlighted with aria-current="date".
     expect(screen.getByText("November 2026")).toBeDefined();
     expect(screen.getAllByRole("region", { name: /, (October|November|December) \d+$/ })).toHaveLength(42);
     const todayCell = screen.getByRole("region", { name: "Saturday, November 14" });
     expect(todayCell.getAttribute("aria-current")).toBe("date");
 
-    // Month navigation: Next -> December, Previous -> November, Previous -> October, Today -> November.
     await app.user.click(screen.getByRole("button", { name: "Next month" }));
     expect(screen.getByText("December 2026")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Previous month" }));
@@ -64,7 +61,6 @@ describe("ProjectCalendarView", () => {
     await app.user.click(screen.getByRole("button", { name: "Today" }));
     expect(screen.getByText("November 2026")).toBeDefined();
 
-    // Switch to Weekly mode: 7 day columns and week range header, navigate Next/Today.
     await app.user.click(screen.getByRole("button", { name: "Week" }));
     expect(screen.getByText("Nov 9 – Nov 15, 2026")).toBeDefined();
     expect(screen.getAllByRole("region", { name: /, November \d+$/ })).toHaveLength(7);
@@ -77,7 +73,6 @@ describe("ProjectCalendarView", () => {
   test("distributes startDate..dueDate spans, due-only and start-only tasks, opens TaskPeek, and shows undated tray", async () => {
     const server = newServer();
     const { third } = seedCatalogueTasks(server);
-    // Add an undated task in the same project.
     const undatedIssue = {
       ...third,
       id: "iss_undated",
@@ -97,7 +92,6 @@ describe("ProjectCalendarView", () => {
     });
     await screen.findByRole("region", { name: "Project calendar" });
 
-    // Task #1 spans Nov 10 (Start), Nov 11 (Cont.), Nov 12 (Due).
     const tue = within(screen.getByRole("region", { name: "Tuesday, November 10" }));
     const wed = within(screen.getByRole("region", { name: "Wednesday, November 11" }));
     const thu = within(screen.getByRole("region", { name: "Thursday, November 12" }));
@@ -109,13 +103,11 @@ describe("ProjectCalendarView", () => {
     );
     expect(thu.getByRole("button", { name: /#1 Reprint the spring catalogue/ }).textContent).toContain("Due");
 
-    // Task #2 (dueDate only) shows on Nov 14; Task #3 (startDate only) shows on Nov 16 with Start badge.
     const sat = within(screen.getByRole("region", { name: "Saturday, November 14" }));
     expect(sat.getByRole("button", { name: /#2 Draft the release notes/ })).toBeDefined();
     const mon16 = within(screen.getByRole("region", { name: "Monday, November 16" }));
     expect(mon16.getByRole("button", { name: /#3 Archive the old invoices/ }).textContent).toContain("Start");
 
-    // Clicking a task opens TaskPeek.
     await app.user.click(tue.getByRole("button", { name: /#1 Reprint the spring catalogue/ }));
     const peek = await screen.findByRole("complementary", { name: "Issue open on the side" });
     expect(
@@ -123,7 +115,6 @@ describe("ProjectCalendarView", () => {
     ).toBeDefined();
     expect(app.address()).toBe(`${HOME}/projects/prj_catalogue?view=calendar&task=1`);
 
-    // Undated tasks tray toggle shows the undated task and opens it in TaskPeek on click.
     await app.user.click(screen.getByRole("button", { name: "1 unscheduled" }));
     const tray = within(screen.getByRole("region", { name: "Unscheduled tasks" }));
     await app.user.click(tray.getByRole("button", { name: /#99 Unplanned brochure/ }));
@@ -141,7 +132,6 @@ describe("ProjectCalendarView", () => {
     });
     await screen.findByRole("region", { name: "Project calendar" });
 
-    // Click the add button on Friday, November 13.
     await app.user.click(screen.getByRole("button", { name: "Add task on Friday, November 13" }));
     const input = await screen.findByRole("textbox", { name: "New task due Friday, November 13" });
     await app.user.type(input, "Send proof to press{Enter}");
@@ -167,7 +157,6 @@ describe("ProjectCalendarView", () => {
     });
     await screen.findByRole("region", { name: "Project calendar" });
 
-    // Open reschedule popover for task #1 (currently 2026-11-10..2026-11-12).
     const tue = within(screen.getByRole("region", { name: "Tuesday, November 10" }));
     await app.user.click(tue.getByRole("button", { name: "Reschedule #1" }));
     const popover = within(await screen.findByRole("dialog", { name: "Reschedule task #1" }));
@@ -177,14 +166,12 @@ describe("ProjectCalendarView", () => {
     expect(startInput.value).toBe("2026-11-10");
     expect(dueInput.value).toBe("2026-11-12");
 
-    // Attempt invalid range: startDate > dueDate -> alert shown, Save disabled, no PATCH sent.
     const updatesBefore = server.calls.filter((call) => call.method === "updateIssue").length;
     fireEvent.change(startInput, { target: { value: "2026-11-15" } });
     expect(popover.getByRole("alert").textContent).toBe("Start date must be on or before the due date.");
     expect((popover.getByRole("button", { name: "Save dates" }) as HTMLButtonElement).disabled).toBe(true);
     expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(updatesBefore);
 
-    // Fix to a valid range 2026-11-11..2026-11-13 and save.
     fireEvent.change(startInput, { target: { value: "2026-11-11" } });
     fireEvent.change(dueInput, { target: { value: "2026-11-13" } });
     await app.user.click(popover.getByRole("button", { name: "Save dates" }));
@@ -195,7 +182,6 @@ describe("ProjectCalendarView", () => {
       expect(updated?.dueDate).toBe("2026-11-13");
     });
 
-    // Shift +1d preserves the 2-day duration (2026-11-11..13 -> 2026-11-12..14).
     const wed = within(screen.getByRole("region", { name: "Wednesday, November 11" }));
     await app.user.click(wed.getByRole("button", { name: "Reschedule #1" }));
     const popover2 = within(await screen.findByRole("dialog", { name: "Reschedule task #1" }));
@@ -236,13 +222,11 @@ describe("ProjectCalendarView", () => {
     });
     await screen.findByRole("region", { name: "Project calendar" });
 
-    // Viewer can read the task span, but sees no add or reschedule buttons.
     const tue = within(screen.getByRole("region", { name: "Tuesday, November 10" }));
     expect(tue.getByRole("button", { name: /#1 Reprint the spring catalogue/ })).toBeDefined();
     expect(screen.queryByRole("button", { name: /^Add task on / })).toBeNull();
     expect(screen.queryByRole("button", { name: /^Reschedule #/ })).toBeNull();
 
-    // Clicking empty space in a day cell does not open quick-create.
     await app.user.click(screen.getByRole("region", { name: "Friday, November 13" }));
     expect(screen.queryByRole("textbox", { name: /^New task due / })).toBeNull();
   });
@@ -261,7 +245,6 @@ describe("ProjectCalendarView", () => {
     expect(await screen.findByText("The project's tasks could not be loaded")).toBeDefined();
     expect(screen.queryByRole("button", { name: /^Add task on / })).toBeNull();
 
-    // Retry clears the 503 and renders the interactive calendar.
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("region", { name: "Project calendar" })).toBeDefined();
     expect(
@@ -270,7 +253,6 @@ describe("ProjectCalendarView", () => {
       }),
     ).toBeDefined();
 
-    // A subsequent 503 while tasks are already loaded shows PartError above the grid and locks writes.
     server.force("listIssues", { kind: "error", status: 503, code: "unavailable" }, 4);
     await act(async () => {
       await app.runtime.queryClient.invalidateQueries({
@@ -328,7 +310,6 @@ describe("ProjectCalendarView", () => {
     const thuCell = screen.getByRole("region", { name: "Thursday, November 12" });
     const dataTransfer = { setData: () => undefined, getData: () => "iss_1", effectAllowed: "" };
 
-    // First drag-to-day dispatches PATCH #1 and holds it in flight.
     fireEvent.dragStart(taskBtn, { dataTransfer });
     fireEvent.dragOver(wedCell, { dataTransfer });
     fireEvent.drop(wedCell, { dataTransfer });
@@ -337,7 +318,6 @@ describe("ProjectCalendarView", () => {
       expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
     });
 
-    // While PATCH #1 is held, force listIssues to 503 and attempt another drag-to-day.
     server.force("listIssues", { kind: "error", status: 503, code: "unavailable" }, 4);
     await act(async () => {
       await app.runtime.queryClient.invalidateQueries({
@@ -355,7 +335,6 @@ describe("ProjectCalendarView", () => {
       await Promise.resolve();
     });
 
-    // Even after PATCH #1 settles, sync error lock keeps further reschedules blocked.
     fireEvent.dragStart(taskBtn, { dataTransfer });
     fireEvent.dragOver(thuCell, { dataTransfer });
     fireEvent.drop(thuCell, { dataTransfer });
@@ -382,18 +361,15 @@ describe("ProjectCalendarView", () => {
     await app.user.click(tue.getByRole("button", { name: "Reschedule #1" }));
     const popover = within(await screen.findByRole("dialog", { name: "Reschedule task #1" }));
 
-    // Trigger PATCH #1 (+1d) and wait for it to be held in flight.
     await app.user.click(popover.getByRole("button", { name: "Move #1 one day later" }));
     await waitFor(() => {
       expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
     });
 
-    // While PATCH #1 is in flight, shift buttons are disabled and cannot queue another PATCH.
     expect(
       (popover.getByRole("button", { name: "Move #1 one day earlier" }) as HTMLButtonElement).disabled,
     ).toBe(true);
 
-    // Release 403 while getProject revalidation stays held -> auth lock blocks any second PATCH.
     const listCallsBefore403 = server.calls.filter((call) => call.method === "listIssues").length;
     heldPatch.release();
     await waitFor(() => {
@@ -411,8 +387,6 @@ describe("ProjectCalendarView", () => {
 
     expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(1);
 
-    // Wait for listIssues revalidation to finish BEFORE releasing getProject -> once getProject resolves,
-    // editing MUST unlock immediately without needing another listIssues fetch.
     await waitFor(() => {
       expect(server.calls.filter((call) => call.method === "listIssues").length).toBeGreaterThan(
         listCallsBefore403,
@@ -441,14 +415,12 @@ describe("ProjectCalendarView", () => {
     });
     await screen.findByRole("region", { name: "Project calendar" });
 
-    // Open popover while task #1 is 2026-11-10..2026-11-12.
     const tue = within(screen.getByRole("region", { name: "Tuesday, November 10" }));
     await app.user.click(tue.getByRole("button", { name: "Reschedule #1" }));
     const popover = within(await screen.findByRole("dialog", { name: "Reschedule task #1" }));
     expect((popover.getByLabelText("Start date of #1") as HTMLInputElement).value).toBe("2026-11-10");
     expect((popover.getByLabelText("Due date of #1") as HTMLInputElement).value).toBe("2026-11-12");
 
-    // Remotely move startDate to 2026-11-09 and refresh listIssues while popover stays open.
     first.startDate = "2026-11-09";
     await act(async () => {
       await app.runtime.queryClient.invalidateQueries({
@@ -459,7 +431,6 @@ describe("ProjectCalendarView", () => {
       expect((popover.getByLabelText("Start date of #1") as HTMLInputElement).value).toBe("2026-11-09");
     });
 
-    // Edit only dueDate to 2026-11-13 and save -> untouched startDate (09/11) must be preserved.
     fireEvent.change(popover.getByLabelText("Due date of #1"), { target: { value: "2026-11-13" } });
     await app.user.click(popover.getByRole("button", { name: "Save dates" }));
 
@@ -485,12 +456,10 @@ describe("ProjectCalendarView", () => {
     });
     await screen.findByRole("region", { name: "Project calendar" });
 
-    // Legacy inverted task renders on dueDate (Thu Nov 12) without draggable enabled.
     const thu = within(screen.getByRole("region", { name: "Thursday, November 12" }));
     const taskBtn = thu.getByRole("button", { name: /#1 Reprint the spring catalogue/ });
     expect(taskBtn.getAttribute("draggable")).toBeNull();
 
-    // Attempting drag-to-day sends zero PATCHes.
     const friCell = screen.getByRole("region", { name: "Friday, November 13" });
     const dataTransfer = { setData: () => undefined, getData: () => first.id, effectAllowed: "" };
     fireEvent.dragStart(taskBtn, { dataTransfer });
@@ -498,7 +467,6 @@ describe("ProjectCalendarView", () => {
     fireEvent.drop(friCell, { dataTransfer });
     expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(0);
 
-    // Popover disables shift buttons (-1d, +1d, +1w) and shows range validation alert; clicking +1d sends 0 PATCHes.
     await app.user.click(thu.getByRole("button", { name: "Reschedule #1" }));
     const popover = within(await screen.findByRole("dialog", { name: "Reschedule task #1" }));
     const prevBtn = popover.getByRole("button", { name: "Move #1 one day earlier" }) as HTMLButtonElement;

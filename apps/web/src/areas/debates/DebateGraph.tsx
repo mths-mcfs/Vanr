@@ -1,5 +1,3 @@
-// Visual flow graph of a debate: participants (preserving anonymity while blind), round-by-round
-// positions and replies, synthesis/outcome verdict, and proposed destinations/issues.
 import type { DebateDetail, DebatePost, DebateSpeaker } from "@vanr/contract";
 import { useMemo } from "react";
 import { useMessages } from "../../i18n/react.tsx";
@@ -51,7 +49,6 @@ interface Lane {
 const laneKey = (post: DebatePost) =>
   post.author !== null ? `${post.author.type}:${post.author.id}` : `letter:${post.pseudonym ?? "?"}`;
 
-/** Pure derivation of participants, positions, rounds, replies, and outcome flow for a debate. */
 export function buildDebateGraph(
   debate: DebateDetail,
   labels: DebateGraphLabels,

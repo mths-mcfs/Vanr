@@ -1,4 +1,3 @@
-// The issues in Portuguese. Assertions on Portuguese text live in a `*.pt-BR.test.tsx` file.
 import { expect, test } from "bun:test";
 
 // The fixtures are in UTC: the screens read them in the same zone wherever the tests run.
@@ -60,7 +59,6 @@ test("the calendar and the routines, in Portuguese", async () => {
   expect(dialog.getByRole("combobox", { name: "Repete" }).textContent).toBe("Não repete");
   await app.user.click(dialog.getByRole("button", { name: "Cancelar" }));
 
-  // The routines sit in the Sectors place: its rail button, then the routines in its column.
   await app.user.click(
     within(screen.getByRole("navigation", { name: "Áreas" })).getByRole("link", { name: "Setores" }),
   );
@@ -142,7 +140,6 @@ test("o limite de gasto de uma atribuição usa a vírgula decimal", async () =>
   const panel = within(await screen.findByRole("region", { name: "Atribuição" }));
   await app.user.click(panel.getByRole("button", { name: "Como roda" }));
   const dollars = await panel.findByRole("textbox", { name: "Limite de gasto (USD)" });
-  // What is saved shows as Portuguese writes it.
   expect((dollars as HTMLInputElement).value).toBe("2,5");
   await app.user.clear(dollars);
   await app.user.type(dollars, "1.000");
@@ -199,30 +196,25 @@ test("o projeto, as 4 visões, templates e a paleta de comandos falam português
   expect(screen.getByRole("button", { name: "Status" })).toBeDefined();
   expect(screen.getByRole("button", { name: "Configurações" })).toBeDefined();
 
-  // List view headers in Portuguese.
   const listRegion = await screen.findByRole("region", { name: "Lista de tarefas do projeto" });
   expect(within(listRegion).getAllByText("Tarefa").length).toBeGreaterThan(0);
   expect(within(listRegion).getAllByText("Responsável").length).toBeGreaterThan(0);
   expect(within(listRegion).getAllByText("Prioridade").length).toBeGreaterThan(0);
   expect(within(listRegion).getAllByText("Prazo").length).toBeGreaterThan(0);
 
-  // Board view in Portuguese.
   await app.user.click(screen.getByRole("tab", { name: "Quadro" }));
   await screen.findByRole("region", { name: "Quadro do projeto" });
 
-  // Calendar view in Portuguese.
   await app.user.click(screen.getByRole("tab", { name: "Calendário" }));
   await screen.findByRole("region", { name: "Calendário do projeto" });
   expect(screen.getByRole("button", { name: "Hoje" })).toBeDefined();
   expect(screen.getByRole("group", { name: "Escala do calendário" })).toBeDefined();
 
-  // Timeline view in Portuguese.
   await app.user.click(screen.getByRole("tab", { name: "Cronograma" }));
   await screen.findByRole("region", { name: "Cronograma do projeto" });
   expect(screen.getByRole("group", { name: "Zoom do cronograma" })).toBeDefined();
   expect(screen.getByRole("region", { name: "Sem data" })).toBeDefined();
 
-  // Templates menu and project template gallery in Portuguese.
   await app.user.click(screen.getByRole("button", { name: "Templates" }));
   expect(await screen.findByRole("menuitem", { name: "Nova tarefa a partir de template" })).toBeDefined();
   expect(screen.getByRole("menuitem", { name: "Salvar projeto como template" })).toBeDefined();
@@ -232,7 +224,6 @@ test("o projeto, as 4 visões, templates e a paleta de comandos falam português
   await app.user.keyboard("{Escape}");
   await waitFor(() => expect(screen.queryByRole("dialog") === null).toBe(true));
 
-  // CommandPalette projects group in Portuguese.
   await act(async () => {
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "k", ctrlKey: true });
   });
@@ -264,11 +255,9 @@ test("detalhes humanos da tarefa (subtarefas, checklists, anexos, links e menç�
   expect(within(relationsRegion).getByRole("textbox", { name: "Título da nova subtarefa" })).toBeDefined();
   expect(within(relationsRegion).getByRole("combobox", { name: "Bloqueada por…" })).toBeDefined();
   expect(screen.getByRole("button", { name: "Anexar arquivo ao comentário" })).toBeDefined();
-  // AI/delegation controls stay tucked away behind the drawer by default.
   expect(screen.queryByText("Teto por sessão (US$)") === null).toBe(true);
   expect(screen.queryByText("Cap per session (US$)") === null).toBe(true);
 
-  // Expanding the delegation drawer reveals the session cap in Portuguese (never English).
   await app.user.click(screen.getByRole("button", { name: "Delegação e IA" }));
   expect(await screen.findByText("Teto por sessão (US$)")).toBeDefined();
   expect(screen.queryByText("Cap per session (US$)") === null).toBe(true);

@@ -63,7 +63,6 @@ describe("a runner's page", () => {
     const tools = screen.getByRole("list", { name: "What it may run" });
     expect(within(tools).getByRole("switch", { name: "Codex" }).getAttribute("aria-checked")).toBe("false");
     expect(screen.getByRole("group", { name: "Work" }).textContent).toContain("Scout");
-    // Someone who may not manage it only reads it.
     expect(within(tools).getByRole("switch", { name: "Commands" }).hasAttribute("disabled")).toBe(true);
     expect(screen.queryByRole("button", { name: "Rename" }) === null).toBe(true);
     expect(screen.queryByRole("button", { name: "Stop using this machine" }) === null).toBe(true);
@@ -91,7 +90,6 @@ describe("a runner's page", () => {
   test("whoever may manage it stops using it after asking, and then it can be removed", async () => {
     const app = await renderApp({ path: page("rnr_shed"), signedInAs: "usr_jonas" });
     await screen.findByRole("heading", { level: 1, name: "Shed box" });
-    // A machine in use offers only to stop using it: removing comes after.
     expect(screen.queryByRole("button", { name: "Remove this machine" }) === null).toBe(true);
     await app.user.click(screen.getByRole("button", { name: "Stop using this machine" }));
     const dialog = await screen.findByRole("alertdialog", { name: "Stop using Shed box?" });
@@ -100,7 +98,6 @@ describe("a runner's page", () => {
     const name = await screen.findByRole("heading", { level: 1, name: "Shed box" });
     await waitFor(() => expect(name.parentElement?.textContent).toContain("No longer in use."));
     expect(screen.queryByRole("button", { name: "Stop using this machine" }) === null).toBe(true);
-    // The tools of a machine no longer in use cannot be changed.
     expect(screen.getByRole("switch", { name: "Commands" }).hasAttribute("disabled")).toBe(true);
     expect(screen.getByRole("button", { name: "Remove this machine" })).toBeDefined();
   });
@@ -142,7 +139,6 @@ describe("a runner's page", () => {
         "workspace_nightshift",
       ),
     );
-    // Night Shift's runners are already in the cache, so the switch shows no loading screen in between.
     const night = "/workspace/workspace_nightshift/settings/runners/rnr_night";
     const app = await renderApp({ path: night, signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Studio Mac" });
@@ -151,7 +147,6 @@ describe("a runner's page", () => {
     );
     await app.user.click(await screen.findByRole("button", { name: "Stop using this machine" }));
     await screen.findByRole("alertdialog", { name: "Stop using Studio Mac?" });
-    // Ana is only a member of Night Shift, where another runner has the same name.
     await act(() => app.runtime.router.navigate({ to: night }));
     await screen.findByRole("heading", { level: 1, name: "Studio Mac" });
     await waitFor(() => expect(screen.queryByRole("alertdialog") === null).toBe(true));
@@ -323,7 +318,6 @@ describe("a runner's page", () => {
       expect(updated.hasAttribute("disabled")).toBe(true);
     });
 
-    // Reload the runner page and confirm the disabled state persisted.
     app.unmount();
     await renderApp({ path: page("rnr_studio"), signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Studio Mac" });

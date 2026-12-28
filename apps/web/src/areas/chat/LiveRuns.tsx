@@ -1,8 +1,3 @@
-// The agent at work in this conversation: one quiet line a run, never a card per tool call. The line says
-// where the run stands, what it does now and how far its plan is; pressed, it shows the latest steps and
-// what the tools returned, and from there the run panel shows everything. The answer streams under its
-// line as plain text. Whoever may stop a run gets a stop button (and two quick Escapes stop the latest one
-// they may stop); a run that went quiet offers to check on it.
 import { useApiQuery } from "@vanr/client/react";
 import { plainTerminal } from "@vanr/engine/terminal";
 import { Icon, Spinner } from "@vanr/ui";
@@ -18,22 +13,17 @@ import { ChatApproval } from "./Message.tsx";
 import { RunDetails } from "./Steps.tsx";
 import { ToolOutputCards } from "./ToolCards.tsx";
 
-/** The preview is the end of the run: this many steps, and this many lines of a command's output. */
 const PREVIEW_STEPS = 5;
 const TAIL_LINES = 6;
-/** Enough of a transcript for the lines above, with their colors and progress bars. */
 const TAIL_CHARS = 4000;
 
-/** What the agent does now: the tool that is running, else its last step. */
 const currentStep = (steps: readonly LiveStep[]) =>
   steps.findLast((step) => step.kind === "tool" && step.running) ?? steps.at(-1);
 
-/** The last lines a command printed, as plain text. */
 export function terminalTail(raw: string): string {
   return plainTerminal(raw.slice(-TAIL_CHARS)).trimEnd().split("\n").slice(-TAIL_LINES).join("\n");
 }
 
-/** How far the plan is, a block a step; nothing without a plan. */
 function Progress({ plan }: { plan: LiveRun["plan"] }) {
   const t = useMessages("shell");
   const steps = (plan ?? []).filter((step) => step.status !== "canceled");
@@ -47,7 +37,6 @@ function Progress({ plan }: { plan: LiveRun["plan"] }) {
   );
 }
 
-/** The run's plan, its latest steps and what the running command last printed. */
 function Preview({ run, id, name }: { run: LiveRun; id: string; name: string }) {
   const t = useMessages("chat");
   const earlier = run.steps.length - PREVIEW_STEPS;
@@ -70,7 +59,6 @@ function Preview({ run, id, name }: { run: LiveRun; id: string; name: string }) 
   );
 }
 
-/** Inline approval cards for a live run currently paused for approval (deduped against message cards). */
 function LiveRunApprovals({
   runId,
   shownApprovalIds,
@@ -254,11 +242,8 @@ export function LiveRuns({
   runs: readonly LiveRun[];
   now: number;
   onCheck: () => void;
-  /** Where two quick Escapes stop a run: the conversation. */
   scope: RefObject<HTMLElement | null>;
-  /** The thread shown, or null for the conversation itself. */
   thread?: string | null;
-  /** Approvals already rendered by messages in this view, so live runs don't duplicate them. */
   shownApprovalIds?: ReadonlySet<string>;
 }) {
   const t = useMessages("chat");

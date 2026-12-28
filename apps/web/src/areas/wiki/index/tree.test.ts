@@ -1,5 +1,3 @@
-// The wiki's tree helpers: flat index rows (`treeLines`) and the Notion-style nested page tree
-// (`buildPageTree`, `canMoveUnder`, `filterPageTree`, `findPageAncestorIds`, `planSiblingReorder`).
 import { describe, expect, test } from "bun:test";
 import {
   buildPageTree,

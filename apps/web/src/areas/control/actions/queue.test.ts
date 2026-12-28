@@ -1,5 +1,3 @@
-// What a receipt offers for one action: undo while the window is open, redo after an undo, nothing for a
-// post canceled in the send queue, and only to whoever the server lets undo.
 import { describe, expect, test } from "bun:test";
 import type { AgentAction } from "@vanr/contract";
 import { mayUndo, offer, queueOf } from "./queue.ts";

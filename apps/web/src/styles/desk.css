@@ -1,6 +1,4 @@
-/* Desk (Atendimento): the queue, one conversation, and Settings -> Bridges. Tokens only; no motion. */
 @layer vanr.app {
-  /* The Desk: the queue as groups of rows, and one conversation in a calm column beside the queue. */
   .desk {
     height: 100%;
     min-height: 0;
@@ -81,7 +79,6 @@
     background-color: var(--vr-fg);
   }
 
-  /* Beside an open conversation the queue is a quiet column of names, shown where there is room for it. */
   .desk-side {
     display: none;
     min-height: 0;
@@ -162,7 +159,6 @@
     }
   }
 
-  /* One conversation: the outside person's messages and the replies, no boxes, the composer at the foot. */
   .desk-convo {
     display: flex;
     flex-direction: column;
@@ -199,7 +195,6 @@
       display: none;
     }
 
-    /* The queue beside it names the conversation; the heading stays for assistive tech. */
     .desk-convo__name {
       position: absolute;
       width: 1px;
@@ -310,7 +305,6 @@
     margin-inline-end: 6px;
   }
 
-  /* A delivery that is not a plain success: each note on its own line, the way out after them. */
   .desk-msg__state {
     display: grid;
     justify-items: start;
@@ -346,7 +340,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* The composer: a raised fill, the text field inside it borderless. */
   .desk-composer {
     display: grid;
     gap: var(--vr-space-2);
@@ -393,7 +386,6 @@
     border-radius: 50%;
   }
 
-  /* The details drawer: groups of rows on the drawer's own surface. */
   .desk-details {
     padding: var(--vr-space-3) var(--vr-space-5) var(--vr-space-8);
     overflow-y: auto;
@@ -412,7 +404,6 @@
     min-width: 0;
   }
 
-  /* A label stays whole; a long value wraps under itself rather than being cut. */
   .desk-details .vr-row__title {
     flex: 1 0 auto;
   }
@@ -429,7 +420,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* A select sits under its label, as wide as the row, so no option is ever cut. */
   .desk-details .vr-row:has(.desk-details__select) {
     flex-wrap: wrap;
     row-gap: var(--vr-space-2);
@@ -558,7 +548,6 @@
     color: var(--vr-success-fg);
   }
 
-  /* Settings -> Bridges: a group per bridge; its parts open in dialogs made of one group. */
   .bridges {
     max-width: 42.5rem;
   }
@@ -576,7 +565,6 @@
     color: var(--vr-fg);
   }
 
-  /* A bridge on the list: the whole row opens it, the switch beside the name stays its own control. */
   .bridges-open {
     display: grid;
     min-width: 0;
@@ -756,7 +744,6 @@
     grid-row: 1 / span 2;
   }
 
-  /* What the sector did in a conversation: one quiet line each, amber only when it waits for a person. */
   .desk-did {
     display: grid;
     gap: var(--vr-space-1);

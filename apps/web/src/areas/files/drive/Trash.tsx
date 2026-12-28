@@ -1,7 +1,3 @@
-// The trash, one group of rows: what was deleted, by whom it was made, when it went, and how many days
-// are left before it is gone for good. Restoring is offered to the person who made the file and to the
-// workspace's admins; when some file can't be restored by this person, a line under the group says who can.
-
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { TrashedFile } from "@vanr/contract";
 import { can } from "@vanr/contract";
@@ -15,7 +11,6 @@ import { useSession } from "../../../session/react.tsx";
 import { KindTile, useActorName, useRelativeTime } from "../shared.tsx";
 
 const DAY_MS = 86_400_000;
-/** The last days before a file is gone are marked. */
 const SOON_DAYS = 3;
 const REFRESH_MS = 60_000;
 

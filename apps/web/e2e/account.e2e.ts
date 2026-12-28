@@ -1,6 +1,3 @@
-// The account journeys: a person signs up, names a workspace, signs out and signs back in, is turned
-// away with a wrong password, picks the language before signing in, and opens an invitation that was
-// already accepted. Each one checks what the person sees on the way, in the project's language.
 import accountEn from "../src/messages/account/en.ts";
 import accountPt from "../src/messages/account/pt-BR.ts";
 import { expect, test } from "./fixtures.ts";
@@ -24,18 +21,15 @@ test("new workspace: a signed-in person names a workspace and lands in it", asyn
   const user = await seedUser();
   await signIn(user);
   await page.goto("/");
-  // No workspace yet: the app sends the person to name one.
   await expect(page.getByRole("heading", { level: 1, name: t("account", "workspace.title") })).toBeVisible();
 
   const name = "Birchwood Studio";
   await page.getByLabel(t("account", "workspace.name")).fill(name);
-  // One question per step: the name, then what the team does.
   await page.getByRole("button", { name: t("account", "workspace.next") }).click();
   await page.getByLabel(t("account", "workspace.context")).fill("A small design studio.");
   await page.getByRole("button", { name: t("account", "workspace.submit") }).click();
 
   await expect(page.getByRole("heading", { level: 1, name })).toBeVisible();
-  // The rail holds the workspace's menu at its top and the person's at its foot.
   await expect(
     page.getByRole("button", { name: t("shell", "workspace.menu", { workspace: name }) }),
   ).toBeVisible();
@@ -130,7 +124,6 @@ test("an invitation already accepted leads its member in and is closed to a visi
   expect(accepted.ok()).toBe(true);
   const link = new URL(invitation.url).pathname;
 
-  // The member who accepted it is only led into the workspace.
   const workspace = owner.workspace.name;
   await signIn(member);
   await page.goto(link);

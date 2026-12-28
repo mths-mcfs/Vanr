@@ -1,6 +1,3 @@
-// An S3-compatible bucket for the storage journeys: the server's own test double, in a Bun child
-// process (see bucket-main.ts). The E2E server reaches it on 127.0.0.1 over plain HTTP, which a
-// self-hosted, non-production server allows.
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 
@@ -8,15 +5,12 @@ const ENTRY = join(import.meta.dirname, "bucket-main.ts");
 const START_MS = 15_000;
 
 export interface Bucket {
-  /** The endpoint to type in the storage form, e.g. `http://127.0.0.1:41234`. */
   readonly endpoint: string;
   readonly name: string;
   stop(): Promise<void>;
 }
 
 export async function startBucket(): Promise<Bucket> {
-  // stdin stays open while this process lives; the child leaves when it closes (see bucket-main.ts),
-  // so a worker that dies without its teardown leaves no bucket behind.
   const child = spawn("bun", [ENTRY], { stdio: ["pipe", "pipe", "inherit"] });
   const stop = async () => {
     if (child.exitCode !== null || child.signalCode !== null) return;

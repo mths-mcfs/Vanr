@@ -8,17 +8,12 @@ import { useMessages } from "../../i18n/react.tsx";
 /** A run still in flight: anything but a run that ended. */
 const LIVE_RUN: ReadonlySet<T.ProcessRunStatus> = new Set(["queued", "running", "waiting", "paused"]);
 
-/** A sector's tone, the same on every screen: picked from its id. */
 export function sectorTone(sectorId: string): UI.SectorTone {
   let hash = 0;
   for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
   return UI.SECTOR_TONES[hash % UI.SECTOR_TONES.length] ?? "ink";
 }
 
-/**
- * Who the conversation belongs to: the sector its bridge answers for, as the identity row of the details, and in one
- * sentence whether it answers here on its own. A bridge bound to no sector says auto-reply is paused.
- */
 export function SectorIdentity({
   workspaceId,
   conversation,
@@ -66,11 +61,6 @@ export function SectorIdentity({
   );
 }
 
-/**
- * What the sector did in the conversation, one quiet line each: the handoff to a person (in the decision tone, since it
- * waits for one), the latest process run started from it, and why the bridge won't reply on its own (no sector, or a
- * paused or archived one).
- */
 export function ConversationStatus({
   workspaceId,
   conversation,

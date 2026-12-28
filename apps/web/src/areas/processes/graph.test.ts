@@ -31,7 +31,6 @@ describe("the spec on the canvas and back", () => {
     const back = graphToSpec(spec, graph.nodes, graph.edges, make);
     expect(back.issues).toEqual([]);
     expect(back.spec).toEqual(spec);
-    // Config, context and model survive though no card carries them.
     expect(back.spec.steps[1]).toEqual(spec.steps[1] as (typeof back.spec.steps)[number]);
   });
 
@@ -101,7 +100,6 @@ describe("the spec on the canvas and back", () => {
     ).spec;
     expect(removed.steps.map((step) => step.id)).toEqual(["approve", "pay"]);
     expect(removed.entry).toBe("approve");
-    // Undo hands back the graph from before the removal, each card with the data it was drawn with.
     const back = graphToSpec(removed, graph.nodes, graph.edges, make);
     expect(back.issues).toEqual([]);
     expect(back.spec).toEqual(spec);
@@ -116,14 +114,12 @@ describe("the spec on the canvas and back", () => {
     expect(linked.entry).toBe("a-1");
     const removed = graphToSpec(linked, nodes.slice(1), [], make).spec;
     expect(removed.entry).toBe("a-2");
-    // Without the entry recalled, the card comes back under the step that took its place.
     expect(graphToSpec(removed, nodes, edges, make).issues.map((issue) => issue.code)).toContain(
       "entry_has_incoming",
     );
     const back = graphToSpec(removed, nodes, edges, make, "a-1");
     expect(back.issues).toEqual([]);
     expect(back.spec.entry).toBe("a-1");
-    // The shape leaves positions aside and tells arrows apart by their branch.
     expect(graphShape(nodes, edges)).toBe(
       graphShape(
         nodes.map((node) => ({ ...node, position: { x: 9, y: 9 } })),

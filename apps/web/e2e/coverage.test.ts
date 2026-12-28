@@ -1,5 +1,3 @@
-// The coverage table stays true to the journeys: every file and test title it names exists and runs, and
-// each of the 31 journeys has one entry. It runs in the web's `bun test`, not in Playwright.
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -12,10 +10,6 @@ const SKIP_CALL = /\btest\.(skip|fixme)\(/;
 // Bun's transpiler drops comments, so a test that is commented out no longer counts.
 const transpiler = new Bun.Transpiler({ loader: "ts" });
 
-/**
- * The `test("…")` calls in a journey's source, with their titles as the string literals spell them. A
- * test is skipped when `test.skip(` or `test.fixme(` appears between its title and the next test's.
- */
 function testsIn(source: string): { title: string; skipped: boolean }[] {
   const code = transpiler.transformSync(source);
   const calls = [...code.matchAll(TEST_CALL)];

@@ -1,10 +1,3 @@
-/*
- * The agents area: the Principal Agent's place, the lab, the skills catalog and the runners. Loaded with
- * the area's chunk. Tokens only, as in app.css (styles.test.ts reads this file too).
- *
- * The agent's place is built from the shared blocks (groups of rows); the rules here only lay out what
- * sits inside a group: a form, a list of notes, a history. The face of the agent is the only color.
- */
 @layer vanr.app {
   .agents-head {
     display: flex;
@@ -13,8 +6,6 @@
     justify-content: space-between;
     gap: var(--vr-space-4);
   }
-
-  /* ---------- Facts, lists and sections shared by the screens ---------- */
 
   .agent-facts {
     display: grid;
@@ -32,7 +23,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* An empty part of a group needs no frame of its own. */
   .agent-section .vr-empty {
     padding: 0;
     border: 0;
@@ -54,7 +44,6 @@
     list-style: none;
   }
 
-  /* A titled part of the agent's place: a quiet label over a group that holds a form or a list. */
   .agent-section {
     min-width: 0;
   }
@@ -66,7 +55,6 @@
     padding: 1.125rem;
   }
 
-  /* The box holds blocks, not rows: no hairline between them. */
   .agent-section__box > * + *::before {
     content: none;
   }
@@ -93,7 +81,6 @@
     min-width: 0;
   }
 
-  /* A lone button in a group keeps its own width. */
   .agent-section__body > .vr-button {
     align-self: flex-start;
   }
@@ -104,7 +91,6 @@
     margin-top: 0;
   }
 
-  /* Lists inside a group: one line each, split by the same faint hairline as rows. */
   .agent-history {
     display: flex;
     flex-direction: column;
@@ -129,7 +115,6 @@
     border: 0;
   }
 
-  /* The look: the preview stays in view beside the rows of options. */
   .agent-look {
     display: grid;
     grid-template-columns: max-content minmax(0, 1fr);
@@ -223,8 +208,6 @@
     font-size: var(--vr-text-sm);
   }
 
-  /* ---------- The profile ---------- */
-
   .agent-page {
     gap: var(--vr-space-5);
   }
@@ -308,8 +291,6 @@
     color: var(--vr-fg-subtle);
   }
 
-  /* ---------- The lab ---------- */
-
   .lab-cases {
     display: flex;
     flex-direction: column;
@@ -368,7 +349,6 @@
     background-color: var(--vr-bg-raised);
   }
 
-  /* The new text changed the outcome of this case. */
   .lab-side[data-change="better"] {
     background: var(--vr-success-wash);
   }
@@ -395,9 +375,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* ---------- The skills catalog, the runners and connecting a machine ---------- */
-
-  /* The bar above a list holds its one action on the right; above a sub-view, the way back. */
   .skills-bar,
   .runners-bar {
     justify-content: flex-end;
@@ -429,7 +406,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* A skill's row: its name opens it, the switch says whether the agent has it. */
   .skills-row {
     min-height: 3.5rem;
   }
@@ -461,7 +437,6 @@
     list-style: none;
   }
 
-  /* A skill's instructions, as text at reading width. */
   .skills-text {
     max-width: 68ch;
     padding: var(--vr-space-4) 1.125rem var(--vr-space-5);
@@ -480,14 +455,12 @@
     resize: none;
   }
 
-  /* Removing, at the end of a page: quiet, in the danger tone. */
   .skills-remove .vr-row__title,
   .runner-remove .vr-row__title {
     color: var(--vr-danger-fg);
     font-weight: var(--vr-weight-regular);
   }
 
-  /* A long folder or address is cut at its end. */
   .skills-source .vr-row__value,
   .runner-folder .vr-row__value {
     flex: 0 1 auto;
@@ -516,7 +489,6 @@
     flex: 1 1 14rem;
   }
 
-  /* Connecting a machine: the command to run there, the code it shows, large. */
   .pair-command {
     margin: 0;
     padding: var(--vr-space-3) var(--vr-space-4);
@@ -588,8 +560,6 @@
     gap: var(--vr-space-2);
   }
 
-  /* ---------- Memory, access, environment and runners ---------- */
-
   .agent-back {
     display: inline-flex;
     align-items: center;
@@ -597,8 +567,6 @@
     align-self: flex-start;
   }
 
-  /* The agent's place: one column of groups; a sub-view opens under a quiet way back. In the
-     settings it is the section's body, so it starts at the section's heading. */
   .agent-place--section {
     max-width: 42.5rem;
   }
@@ -623,13 +591,11 @@
     margin-block-end: 1.125rem;
   }
 
-  /* A loading or failed part stands between groups with the same air as a group. */
   .agent-place > .page__loading,
   .agent-place > .vr-error {
     margin-block-start: 1.125rem;
   }
 
-  /* Lists inside a group of the place: lines split by a hairline, not wells. */
   .agent-place .agent-plain {
     gap: 0;
   }
@@ -638,12 +604,10 @@
     white-space: nowrap;
   }
 
-  /* A run's time stays whole; its title takes what is left. */
   .agent-runs .vr-row__detail {
     flex: 0 0 auto;
   }
 
-  /* A label or a state beside an item: quiet text, in amber only when it waits for a person. */
   .agent-meta {
     font-size: var(--vr-text-md);
     color: var(--vr-fg-muted);
@@ -654,7 +618,6 @@
     font-weight: var(--vr-weight-medium);
   }
 
-  /* An empty list is one sentence on the sheet. */
   .agent-empty {
     margin: 0 4px;
     color: var(--vr-fg-muted);
@@ -723,7 +686,6 @@
     border-top: 1px solid var(--vr-line);
   }
 
-  /* The groups of notes inside the memory's box: a quiet label each, close to its notes. */
   .memory-group > .vr-group-label {
     margin: var(--vr-space-2) 0 0;
   }
@@ -820,8 +782,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* ---------- Narrow screens ---------- */
-
   @media (max-width: 48rem) {
     .agent-look {
       grid-template-columns: minmax(0, 1fr);
@@ -844,7 +804,6 @@
       flex-basis: auto;
     }
 
-    /* Eight options, the longest short row, fit on one line of a phone. */
     .agent-look__option {
       width: 2.5rem;
       height: 2.5rem;
@@ -857,10 +816,6 @@
     }
   }
 
-  /*
-   * The agent's browser, live: a window onto another machine. Its frame says who drives: the accent
-   * when it's you, amber when it's someone else. Bars for the address and typing show only in control.
-   */
   .live {
     display: grid;
     gap: var(--vr-space-2);
@@ -1003,7 +958,6 @@
     font-size: var(--vr-text-sm);
   }
 
-  /* The browser steps: a plain list that scrolls inside its box, newest first. */
   .browser-history {
     display: grid;
     gap: var(--vr-space-2);
@@ -1117,8 +1071,6 @@
     justify-content: center;
     padding: var(--vr-space-2);
   }
-
-  /* ---------- AI providers and credentials ---------- */
 
   .providers-section {
     display: flex;

@@ -1,5 +1,3 @@
-// The small form controls the document view is made of: a text, a number, a choice, a list of ids and a JSON
-// object, each labeled, each reporting a value only when it can be one.
 import { Field, Input, Textarea } from "@vanr/ui";
 import { useId, useState } from "react";
 import { readJsonObject } from "./shared.tsx";
@@ -43,7 +41,6 @@ export function TextField({
   );
 }
 
-/** A whole number; empty is "not set" (undefined), and only a valid number is reported. */
 export function NumberField({
   label,
   value,
@@ -119,7 +116,6 @@ export function ChoiceField<T extends string>({
   );
 }
 
-/** Ids separated by commas. */
 export function IdListField({
   label,
   value,
@@ -157,7 +153,6 @@ const split = (text: string) =>
     .map((each) => each.trim())
     .filter((each) => each !== "");
 
-/** A JSON object; empty is "not set". Text that is not an object stays in the box with an error. */
 export function JsonField({
   label,
   value,

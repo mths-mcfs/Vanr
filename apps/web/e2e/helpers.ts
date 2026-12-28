@@ -1,4 +1,3 @@
-// Small pieces more than one journey uses: locators, a second browser, and the sign-up form.
 import type { APIRequestContext, Browser, Locator, Page } from "@playwright/test";
 import { expect, type Text } from "./fixtures.ts";
 import type { RunningServer } from "./server.ts";
@@ -53,7 +52,6 @@ export async function browserOf(
   });
 }
 
-/** A day of the calendar's open week, by the label the page gives it in the browser's language. */
 export function dayRegion(page: Page, locale: string | undefined, at: Date) {
   const label = new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long" }).format(
     at,
@@ -67,7 +65,6 @@ export const lane = (page: Page, t: Text, stage: "todo" | "in_progress" | "revie
 export const card = (column: Locator, title: string) =>
   column.getByRole("listitem").filter({ has: column.page().getByRole("link", { name: title }) });
 
-/** Signs a new person up through the form, up to the page that asks them to name a workspace. */
 export async function signUpThroughForm(
   page: Page,
   t: Text,

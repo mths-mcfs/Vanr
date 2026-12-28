@@ -1,7 +1,3 @@
-// Where a wiki page stands as the workspace's knowledge: its scope (the workspace or a sector), its kind, its
-// status, the promotion's check with each way out of its findings, and the premises watched against a Base.
-// The fake server keeps none of the document fields, the check, the promotion, sectors or watchers: this file
-// answers those, over the fake's own page reads and writes.
 import { beforeEach, describe, expect, test } from "bun:test";
 import { Editor as Milkdown, parserCtx } from "@milkdown/kit/core";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
@@ -67,28 +63,19 @@ type Call = { verb: string; path: string; body: Record<string, unknown> };
 type Answer = { status?: number; body: unknown };
 type Options = {
   meta?: { docKind?: string; docStatus?: string; officialVersion?: number | null; sectorId?: string | null };
-  /** Overrides the page version returned by `GET /wiki/pages/press-checklist` (for preflight mismatch tests). */
   version?: number;
-  /** Overrides the page Markdown body returned by `GET /wiki/pages/press-checklist`. */
   body?: string;
-  /** The page's shared draft as the server reads it. */
   draft?: WikiDraft;
-  /** Members of the sectors: each sector's list holds its own. */
   members?: SectorMember[];
   check?: () => WikiPromotionReport;
-  /** Whether the nth check (from 1) fails. */
   checkFails?: (n: number) => boolean;
-  /** The first write of the page's fields answers that someone saved in between. */
   metaConflict?: boolean;
-  /** The promotion's answer; `page` reads the page as it is now (for a promoted outcome). */
   promote?: (body: Record<string, unknown>, page: () => Promise<unknown>) => Answer;
   watchers?: KnowledgeWatcher[];
   watcherValue?: number;
-  /** The page's live document syncs over a socket that speaks the server's protocol. */
   live?: boolean;
 };
 
-/** Answers what the fake server doesn't keep, and records each such call. */
 function governed(server: FakeServer, options: Options = {}) {
   const meta = {
     docKind: "doc",
@@ -219,15 +206,10 @@ function governed(server: FakeServer, options: Options = {}) {
   return { calls, meta, watchers };
 }
 
-/**
- * Where the page stands, in its drawer, read again at each query: the drawer shows it again after a tool such
- * as the promotion takes its place.
- */
 const bar = new Proxy({} as ReturnType<typeof within>, {
   get: (_, key) => Reflect.get(within(screen.getByRole("region", { name: "Where this page stands" })), key),
 });
 
-/** The page with its drawer open: on where it stands, or on its watched premises. */
 async function open(options: Options = {}, signedInAs = "usr_ana", view: "page" | "watchers" = "page") {
   const server = newServer();
   const state = governed(server, options);
@@ -252,7 +234,6 @@ async function open(options: Options = {}, signedInAs = "usr_ana", view: "page" 
 const DOC_NAME = "wiki/workspace_birchwood/press-checklist";
 const DIRTY: WikiDraft = { dirty: true, editedAt: "2026-11-14T12:00:00.000Z", editors: [], parentVersion: 2 };
 
-/** Seeds a Y.Doc from Markdown via the same Milkdown -> y-prosemirror conversion the server uses. */
 async function seedMarkdown(markdown: string): Promise<(doc: Y.Doc) => void> {
   const editor = await Milkdown.make().config(configureWikiMarkdown).use(wikiMarkdownPlugins).create();
   const seeded = new Y.Doc();
@@ -269,7 +250,6 @@ async function seedMarkdown(markdown: string): Promise<(doc: Y.Doc) => void> {
   }
 }
 
-/** Someone else's text reaching the live document from the server, as the Hocuspocus sync update carries it. */
 async function remoteEdit(text: string) {
   const other = new Y.Doc();
   seedBlocks([{ type: "paragraph", text }])(other);
@@ -287,8 +267,8 @@ async function remoteEdit(text: string) {
     out.push(...data);
   };
   bytes(new TextEncoder().encode(DOC_NAME));
-  uint(0); // Sync
-  uint(2); // Update
+  uint(0);
+  uint(2);
   bytes(Y.encodeStateAsUpdate(other));
   const socket = FakeCollabSocket.instances.at(-1) as unknown as {
     emit: (type: string, event: unknown) => void;
@@ -308,7 +288,6 @@ const member = (sectorId: string, userId: string, role: SectorMember["role"]): S
   createdAt: "2026-11-01T10:00:00.000Z",
 });
 
-/** The options of an open select, by their names. */
 async function optionsOf(app: App, combobox: HTMLElement) {
   await app.user.click(combobox);
   const names = (await screen.findAllByRole("option")).map((option) => option.textContent);
@@ -341,7 +320,6 @@ describe("where a wiki page stands", () => {
     await waitFor(() =>
       expect(calls.filter((call) => call.verb === "PATCH")[1]?.body).toMatchObject({ docKind: "policy" }),
     );
-    // Back to the whole workspace is a null sector, not a missing one.
     await chooseOption(app, bar.getByRole("combobox", { name: "Belongs to" }), "The whole workspace");
     await waitFor(() =>
       expect(calls.filter((call) => call.verb === "PATCH")[2]?.body).toMatchObject({ sectorId: null }),
@@ -386,7 +364,6 @@ describe("where a wiki page stands", () => {
       "usr_iris",
     );
     expect(official.bar.getByRole("note").textContent).toBe("Official (v2)");
-    // Not the governor: no fields to change and no way back to draft.
     expect(official.bar.queryByRole("combobox", { name: "Kind" }) === null).toBe(true);
     expect(official.bar.queryByRole("button", { name: "Remove official status" }) === null).toBe(true);
     expect(official.bar.getByText("Policy")).toBeDefined();
@@ -398,7 +375,6 @@ describe("who changes where a page stands", () => {
   test("a member doesn't archive, nor change an archived page, and puts a page only in their own sectors", async () => {
     const iris = [member("sec_ops", "usr_iris", "member")];
     const draft = await open({ members: iris }, "usr_iris");
-    // Archiving is the governor's: the server refuses it to anyone else.
     expect(draft.bar.queryByRole("button", { name: "Archive" }) === null).toBe(true);
     const scope = draft.bar.getByRole("combobox", { name: "Belongs to" });
     await waitFor(async () =>
@@ -480,7 +456,6 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     await remoteEdit("Jonas: rollers are cleaned twice a day.");
     expect(await drawer.findByText("The page has unpublished changes")).toBeDefined();
     expect(drawer.queryByRole("button", { name: "Make official" }) === null).toBe(true);
-    // Back in the drawer, the page's own controls wait too.
     await app.user.click(screen.getByRole("button", { name: "Back to About this page" }));
     await screen.findByRole("region", { name: "Where this page stands" });
     expect(bar.getByRole("button", { name: "Make official" }).hasAttribute("disabled")).toBe(true);
@@ -513,7 +488,6 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     const options: Options = { meta: { docKind: "policy" } };
     const { app, bar, calls } = await open(options);
     const drawer = await startPromotion(app, bar);
-    // Page moved to version 3 before the governor clicked Make official.
     options.version = 3;
     await app.user.click(drawer.getByRole("button", { name: "Make official" }));
     expect(await drawer.findByRole("button", { name: "Check again" })).toBeDefined();
@@ -524,7 +498,6 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     const options: Options = { meta: { docKind: "policy" } };
     const { app, bar, calls } = await open(options);
     const drawer = await startPromotion(app, bar);
-    // A member's text reached the shared draft; this screen hasn't read the page since.
     options.draft = DIRTY;
     await app.user.click(drawer.getByRole("button", { name: "Make official" }));
     expect(await drawer.findByText(/Publish or discard the unpublished changes first/)).toBeDefined();
@@ -593,7 +566,6 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     expect(held.bar.getByRole("combobox", { name: "Belongs to" }).hasAttribute("disabled")).toBe(true);
     held.app.unmount();
 
-    // Someone else's live edit holds them as well.
     const live = await open({ meta: { docStatus: "official", docKind: "doc" }, live: true });
     await remoteEdit("Iris: a new step.");
     await waitFor(() =>
@@ -601,7 +573,6 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     );
     live.app.unmount();
 
-    // A draft saved since the page was read stops the change when it's confirmed: nothing is written.
     const options: Options = { meta: { docStatus: "official", docKind: "doc" } };
     const { app, bar, calls } = await open(options);
     options.draft = DIRTY;
@@ -646,7 +617,6 @@ describe("where a page stands waits for everyone's unpublished text", () => {
     const { app, bar, calls, meta } = await open({ live: true });
     await app.user.click(bar.getByRole("button", { name: "Archive" }));
     await screen.findByRole("alertdialog", { name: "Archive Press checklist?" });
-    // Another governor makes it official as version 3, and the page hears of it.
     const page = app.server.wiki.pages.find((each) => each.slug === "press-checklist");
     const last = page?.versions.at(-1);
     if (page === undefined || last === undefined) throw new Error("no page");
@@ -698,7 +668,6 @@ describe("making a page official", () => {
     expect(drawer.getByText("Contradicts 1 official page")).toBeDefined();
     expect(drawer.getByText(/rollers are cleaned weekly/)).toBeDefined();
     expect(drawer.getByText("The process Print run")).toBeDefined();
-    // Nothing is chosen for the governor.
     expect(drawer.queryByRole("button", { name: /^Make official/ }) === null).toBe(true);
     await app.user.click(drawer.getByRole("radio", { name: "Cancel" }));
     await app.user.click(drawer.getByRole("button", { name: "Cancel the promotion" }));
@@ -832,7 +801,6 @@ describe("the promotion's check on what the page is now", () => {
     await app.user.click(drawer.getByRole("button", { name: "Make official" }));
     expect(await drawer.findByText("The page changed")).toBeDefined();
     await app.user.click(drawer.getByRole("button", { name: "Check again" }));
-    // The check failed: the old report stays on screen, but nothing promotes it.
     await waitFor(() =>
       expect(calls.filter((call) => call.path.endsWith("/promotion/check")).length).toBe(2),
     );
@@ -919,7 +887,6 @@ describe("premises watched against a Base", () => {
     await app.user.clear(limit);
     await app.user.type(limit, "20");
     await app.user.click(edit.getByRole("button", { name: "Save" }));
-    // Only what changed is sent: the same query would re-arm nothing, but it isn't sent either.
     await waitFor(() =>
       expect(calls.find((call) => call.verb === "PATCH")?.body).toEqual({
         assertion: { op: "lt", value: 20 },
@@ -1127,7 +1094,6 @@ describe("official version pinning, simulated Wiki CI and history exception card
     expect(await history.findByText("Reason: Approved during Q4 audit despite missing link")).toBeDefined();
     expect(history.getByText(/1 broken link/)).toBeDefined();
     expect(history.getByText("Check ran in simulation (test model).")).toBeDefined();
-    // Note in version list is translated, not raw English key string.
     expect(history.getAllByText("Made official with an exception").length).toBeGreaterThanOrEqual(2);
   });
 
@@ -1226,7 +1192,6 @@ describe("discrete PageStatusStrip (status pill and watchers CI indicator)", () 
       const strip = await screen.findByRole("toolbar", { name: "Page status" });
       const pill = within(strip).getByRole("button", { name: item.label });
       expect(pill.getAttribute("data-status")).toBe(item.state);
-      // Pages with no active watchers stay uncluttered.
       expect(within(strip).queryByRole("button", { name: /premise/i }) === null).toBe(true);
       await app.user.click(pill);
       expect(await screen.findByRole("region", { name: "Where this page stands" })).toBeDefined();
@@ -1258,7 +1223,6 @@ describe("discrete PageStatusStrip (status pill and watchers CI indicator)", () 
       expect(screen.queryByRole("dialog", { name: "Premises watched" }) === null).toBe(true),
     );
 
-    // 4403 revocation suppresses click immediately in the same tick and hides the cached pill.
     const sock = FakeCollabSocket.instances[0];
     expect(sock).toBeDefined();
     await act(async () => {
@@ -1271,7 +1235,6 @@ describe("discrete PageStatusStrip (status pill and watchers CI indicator)", () 
     );
     app.unmount();
 
-    // A 403 on watchers refetch must synchronously block same-act clicks and hide the cached pill.
     const errServer = newServer();
     governed(errServer, { watchers: [watcher({ id: "kw_2", fireCount: 0 })] });
     const origFetch = errServer.fetch.bind(errServer);
@@ -1293,7 +1256,6 @@ describe("discrete PageStatusStrip (status pill and watchers CI indicator)", () 
       await errApp.runtime.queryClient.invalidateQueries({
         predicate: (query) => query.queryKey.includes("listWikiWatchers"),
       });
-      // Same-act click before React re-renders must see the live error state and NOT open Watchers.
       fireEvent.click(cachedPill);
     });
     expect(screen.queryByRole("dialog", { name: "Premises watched" }) === null).toBe(true);
@@ -1302,7 +1264,6 @@ describe("discrete PageStatusStrip (status pill and watchers CI indicator)", () 
     );
     errApp.unmount();
 
-    // Clicking during an in-flight refetch that resolves to 404 must hide stale cached rules in Watchers.
     const raceServer = newServer();
     governed(raceServer, { watchers: [watcher({ id: "kw_3", name: "Discount ceiling", fireCount: 0 })] });
     const raceOrigFetch = raceServer.fetch.bind(raceServer);
@@ -1327,7 +1288,6 @@ describe("discrete PageStatusStrip (status pill and watchers CI indicator)", () 
     const refetchPromise = raceApp.runtime.queryClient.invalidateQueries({
       predicate: (query) => query.queryKey.includes("listWikiWatchers"),
     });
-    // Click while the refetch is still in flight, then let the 404 arrive.
     await raceApp.user.click(racePill);
     const raceDialog = within(await screen.findByRole("dialog", { name: "Premises watched" }));
     await waitFor(() => expect(releaseRace !== null).toBe(true));

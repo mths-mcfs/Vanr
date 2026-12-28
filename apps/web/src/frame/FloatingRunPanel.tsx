@@ -1,6 +1,3 @@
-// What an agent is doing, or did, beside whatever screen is open: where the run stands, its plan, its
-// steps with what each tool answered, and the memories it saved. A live run is drawn from its channel's
-// list of active runs and the events that follow; once it ends, from the steps it saved.
 import { useQueryClient } from "@tanstack/react-query";
 import { queryKey, useApiQuery, useRealtime, useVanrClient } from "@vanr/client/react";
 import type { Run, WorkingRun } from "@vanr/contract";
@@ -26,7 +23,6 @@ const ENDED = {
 type PanelProps = {
   workspaceId: string;
   runId: string;
-  /** The runs going on now that the person may see, to switch between. */
   working: readonly WorkingRun[];
   onOpen: (runId: string) => void;
   onClose: () => void;
@@ -44,7 +40,6 @@ export default function FloatingRunPanel({ id, ...props }: PanelProps & { id: st
 function OpenRun(props: PanelProps) {
   const { workspaceId, runId, working } = props;
   const saved = useApiQuery("getRun", { workspaceId, runId });
-  // Refused: the run is not there for this person, whatever was read of it before.
   const refused = saved.isError && (saved.error.status === 404 || saved.error.status === 403);
   const listed = refused ? undefined : working.find((run) => run.runId === runId);
   const run = refused ? undefined : saved.data?.run;
@@ -59,7 +54,6 @@ function OpenRun(props: PanelProps) {
       if (lost === channelId) close();
     });
   }, [realtime, channelId]);
-  // Refused what it had shown: the person lost it without the connection saying so.
   const queryClient = useQueryClient();
   const client = useVanrClient();
   const lost = refused && saved.data !== undefined;
@@ -81,15 +75,12 @@ type DetailsProps = PanelProps & {
   listed: WorkingRun | undefined;
   run: Run | undefined;
   live: LiveRun | undefined;
-  /** The read of what runs in the channel, until it says whether this run is there. */
   reading: { error: unknown; retry: () => void } | undefined;
   error: unknown;
   retry: () => void;
-  /** Reads again what is running, after a stop that came too late. */
   check: () => void;
 };
 
-/** A run that may still be going: its channel is followed while the panel is open. */
 function Followed({
   channelId,
   ...props
@@ -134,7 +125,6 @@ function Details({
   const going = live !== undefined ? live.endedAt === null : run?.finishedAt === null;
   const now = useTicker(going, 1000);
 
-  // Not loaded yet, or a sector's own run (no agent): the panel shows no agent's work.
   if (agentId === undefined || agentId === null)
     return (
       <>
@@ -158,7 +148,6 @@ function Details({
       </>
     );
 
-  // A sector's own run has no agent to switch to: the switcher lists the agents' runs.
   const agentRuns = working.filter((each): each is WorkingRun & { agentId: string } => each.agentId !== null);
   const name = directory.agentName(agentId);
   const what = listed?.what || run?.what || name;
@@ -292,7 +281,6 @@ function ClosePanel({ onClose }: { onClose: () => void }) {
   );
 }
 
-/** What the agent wrote down during this run; nothing at all when it wrote nothing. */
 function SavedMemories({
   workspaceId,
   agentId,

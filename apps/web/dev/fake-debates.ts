@@ -1,11 +1,3 @@
-// Debates for the fake server: the list, one debate, opening one, the estimate of what it can cost and
-// the numbers of the last days. The answers follow the server's rules: a debate of a channel the caller
-// doesn't read is one that doesn't exist (unless they take part), an agent or a sector at an open table
-// shows only by its pseudonym, the table has 1 to 8 sectors (or, made before, live agents) and 20 seats at
-// most, a sector is seated once and only by someone who reads it (when the test installs sectors), an agent
-// on someone's personal
-// plan sits only at its owner's table, a debate opened from an issue of a private channel stays in that
-// channel, and spend goes only to who may see usage. Never part of the production build.
 import type * as T from "@vanr/contract";
 import { can } from "@vanr/contract";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
@@ -13,10 +5,8 @@ import type { FilesHost, FilesReply } from "./fake-files.ts";
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
 type Host = FilesHost & {
   agents: (workspaceId: string) => T.Agent[];
-  /** Whether the person reads the channel, which must be one of this workspace. */
   readsChannel: (userId: string, channelId: string, workspaceId: string) => boolean;
   isMember: (workspaceId: string, userId: string) => boolean;
-  /** Makes an issue as the person, in the channel/project given; its id and number, or the error answer. */
   createIssue: (
     workspaceId: string,
     userId: string,
@@ -28,7 +18,6 @@ type Host = FilesHost & {
       parentId?: string | null;
     },
   ) => { id: string; number: number; title: string } | FilesReply;
-  /** An issue the person sees, with its channel, project scope, and audience. */
   issue: (
     workspaceId: string,
     userId: string,
@@ -44,25 +33,20 @@ type Host = FilesHost & {
         projectAudience: "workspace" | string[];
       }
     | undefined;
-  /** Whether an issue exists in the workspace regardless of caller visibility, for S21 scope checks. */
   issueExists?: (workspaceId: string, issueId: string) => boolean;
-  /** Channel visibility and member ids, for validating restricted-project debate channels. */
   channelInfo?: (
     workspaceId: string,
     channelId: string,
   ) => { isPublic: boolean; memberIds: string[] } | undefined;
 };
-/** As kept: the real author of every post, and each agent's letter, which show only once revealed. */
 export type StoredDebate = T.DebateDetail & {
   workspaceId: string;
   spent: number;
   letters: Record<string, string>;
-  /** Positions given in the open round: sealed (counted, never sent) until the round closes. */
   sealed: T.DebatePost[];
   sourceIssueId?: string | null;
 };
 const LETTERS = "ABCDEFGH";
-/** While the debate hasn't closed, an agent shows only by its letter (the server's `isAnonymous`). */
 const isBlind = (row: Pick<T.Debate, "status">) => row.status === "open" || row.status === "stalled";
 
 const reply = (status: number, body: unknown): FilesReply => ({ status, body });
@@ -75,12 +59,7 @@ const DAY_MS = 86_400_000;
 
 export class FakeDebates {
   debates: StoredDebate[] = [];
-  /** Who paired each personal-plan agent's runner, by agent id: only they can seat it. */
   planOwners = new Map<string, string>();
-  /**
-   * Each person's blind read, by `${debateId}/${userId}`: whether the synthesis came first (drawn once,
-   * as the server does) and what they picked, as "debate", "single" or "tie" (null until they pick).
-   */
   picks = new Map<string, { debateFirst: boolean; pick: "debate" | "single" | "tie" | null }>();
 
   constructor(private readonly host: Host) {}
@@ -91,7 +70,6 @@ export class FakeDebates {
     this.picks = new Map();
   }
 
-  /** The majority of a round's positions (agents' turns and people's answers), as the server counts it. */
   roundMajority(row: StoredDebate, ids: readonly string[]): T.DebateMajority | null {
     // Grouped by the answer's key, as the server does: "Yes" and "yes" are one answer, labelled as first seen.
     const groups = new Map<string, { answer: string; count: number }>();
@@ -110,7 +88,6 @@ export class FakeDebates {
       : this.majority([...groups.values()].map((group): [string, number] => [group.answer, group.count]));
   }
 
-  /** Closes the debate with a synthesis from the last round's majority, revealing who spoke. */
   synthesize(workspaceId: string, row: StoredDebate): void {
     if (row.status !== "open" || row.phase !== "concluding") return;
     // The round closes: what was sealed in it is published, as the server's `revealHidden` does.
@@ -149,7 +126,6 @@ export class FakeDebates {
     this.host.emit(workspaceId, { type: "debate.concluded", debateId: row.id, title: row.title });
   }
 
-  /** The blind pair in the order drawn for this person, and their pick as "a", "b" or "tie". */
   pair(
     row: StoredDebate,
     read: { debateFirst: boolean; pick: "debate" | "single" | "tie" | null },
@@ -361,7 +337,6 @@ export class FakeDebates {
     }
   }
 
-  /** A debate as the server would keep it, with the defaults of a fresh one. */
   make(
     workspaceId: string,
     fields: Partial<T.DebateDetail> &
@@ -477,14 +452,8 @@ export class FakeDebates {
     };
   }
 
-  /** Who steers: who opened, asked for or leads the debate, or who sets the workspace up. */
-  /**
-   * Who reads a sector (an admin, or one of its members), when a test installs the workspace's sectors; without
-   * it, every sector is read.
-   */
   sectorReader: ((userId: string, role: T.Role, sectorId: string) => boolean) | null = null;
 
-  /** Whether the person may seat the sector. */
   readsSector(scope: Scope, sectorId: string): boolean {
     return this.sectorReader?.(scope.user.id, scope.role, sectorId) ?? true;
   }
@@ -499,7 +468,6 @@ export class FakeDebates {
     );
   }
 
-  /** The server's rule: a debate without a channel, or of a channel the person reads, or one they take part in. */
   sees(scope: Scope, row: StoredDebate): boolean {
     if (row.workspaceId !== scope.workspaceId) return false;
     const me = scope.user.id;
@@ -511,7 +479,6 @@ export class FakeDebates {
     return row.channelId === null || part || this.host.readsChannel(me, row.channelId, row.workspaceId);
   }
 
-  /** The list's shape: what `toDebate` sends, without the detail's fields. */
   summary(row: StoredDebate, scope?: Scope): T.Debate {
     const {
       workspaceId: _workspace,
@@ -537,7 +504,7 @@ export class FakeDebates {
     const stallInfo = (
       stall === null ? null : { ...stall, pseudonym: stall.pseudonym ?? null }
     ) as T.Debate["stallInfo"];
-    // S21: strip `origin.issueSeq` when the referenced source issue is invisible (or missing) for `scope`.
+    // Strip `origin.issueSeq` when the referenced source issue is invisible (or missing) for `scope`.
     let origin = debate.origin;
     if (
       scope !== undefined &&
@@ -552,10 +519,6 @@ export class FakeDebates {
     return { ...debate, origin, stallInfo, anonymous: blind, pseudonyms: blind ? null : letters };
   }
 
-  /**
-   * The detail as the person reads it: while blind an agent's or a sector's post loses its author and run (its letter
-   * stays), and spend goes only to who may see usage, null for everyone else.
-   */
   detail(scope: Scope, row: StoredDebate): T.DebateDetail {
     const blind = isBlind(row);
     const posts = row.posts.map((post) =>
@@ -845,7 +808,7 @@ export class FakeDebates {
           if ([...(text(item.step) ?? "")].length > 500) return invalid("A step of up to 500 characters");
         }
         // The issues live where the debate lives and inherit the origin issue's project/compatible parent.
-        // S21: if the origin issue still exists in the workspace but is inaccessible to the actor, refuse with 403.
+        // If the origin issue still exists in the workspace but is inaccessible to the actor, refuse with 403.
         const originIssue =
           row.sourceIssueId !== undefined && row.sourceIssueId !== null
             ? this.host.issue(scope.workspaceId, scope.user.id, row.sourceIssueId)

@@ -1,11 +1,9 @@
-// The wiki journeys. Each one checks what the people see, in the project's language.
 import { inflateRawSync } from "node:zlib";
 import type { APIRequestContext } from "@playwright/test";
 import type { SeededMember } from "./fixtures.ts";
 import { expect, test } from "./fixtures.ts";
 import { browserOf, principalAgent } from "./helpers.ts";
 
-/** A page made through the API, as the owner would through the form. */
 async function createPage(
   api: APIRequestContext,
   owner: SeededMember,
@@ -29,7 +27,6 @@ test("edit a page together: each sees the other's change before it is published"
   const teammate = await seedUser({ joins: { by: owner } });
   const title = "Shift handover";
   const slug = await createPage(await apiAs(owner), owner, { title, body: "Doors open at nine." });
-  // Both open the page to edit it.
   const address = `/workspace/${owner.workspace.id}/wiki/${slug}?mode=edit`;
 
   await signIn(owner);
@@ -43,7 +40,6 @@ test("edit a page together: each sees the other's change before it is published"
       tab.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 1 }) }),
     ).toBeVisible();
   }
-  // Each sees the other on the page.
   await expect(
     page.getByRole("list", { name: t("wiki", "live.presence") }).getByRole("img", { name: teammate.name }),
   ).toBeVisible();
@@ -56,12 +52,10 @@ test("edit a page together: each sees the other's change before it is published"
   await page.keyboard.press("Control+End");
   await page.keyboard.type(" Bring the keys.");
 
-  // The change reaches the other editor before anyone publishes it.
   const theirs = second.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
   await expect(theirs).toContainText("Doors open at nine. Bring the keys.");
   await expect(page.getByRole("status").filter({ hasText: t("wiki", "draft.unpublished") })).toBeVisible();
 
-  // The other person adds a line of their own, and the first sees it.
   await theirs.click();
   await second.keyboard.press("Control+End");
   await second.keyboard.press("Enter");
@@ -101,11 +95,9 @@ test("restrict a page: another member no longer finds it in the tree, the search
   await dialog.getByRole("radio", { name: t("wiki", "access.private") }).click();
   await dialog.getByRole("button", { name: t("wiki", "access.save") }).click();
   await expect(page.getByText(t("wiki", "access.byPeople", { names: owner.name }))).toBeVisible();
-  // The restricted page has a new address: the old one no longer answers, even for the owner.
   await expect(page).not.toHaveURL(new RegExp(`/wiki/${slug}$`));
   const restricted = new URL(page.url()).pathname;
 
-  // The owner still sees it in the tree, marked as restricted.
   await page.goto(`/workspace/${owner.workspace.id}/wiki`);
   const ownTree = page.getByRole("navigation", { name: t("wiki", "index.tree") });
   await expect(
@@ -148,7 +140,6 @@ test("comment on a passage: the comment keeps the quoted passage", async ({
     page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 1 }) }),
   ).toBeVisible();
 
-  // Select "open at nine" in the editor, as a person would by dragging over it.
   const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
   await editor.click();
   await editor.evaluate((element) => {
@@ -172,13 +163,11 @@ test("comment on a passage: the comment keeps the quoted passage", async ({
   await expect(comments.getByText("Nine on weekdays, ten on Sundays.")).toBeVisible();
   await expect(page.getByRole("heading", { name: t("wiki", "comments.title", { count: 1 }) })).toBeVisible();
 
-  // After a reload the comment is still anchored to the passage.
   await page.reload();
   await expect(comments.getByText("open at nine", { exact: true })).toBeVisible();
   await expect(comments.getByText(t("wiki", "comments.orphan"))).toHaveCount(0);
 });
 
-/** Selects from the first `start` to the end of the first `end` after it, in the editor's text. */
 async function pick(editor: import("@playwright/test").Locator, start: string, end: string) {
   await editor.click();
   await editor.evaluate(
@@ -251,7 +240,6 @@ test("comment on text not published yet: the person is told to publish, and it n
   await page.keyboard.press("Enter");
   await page.keyboard.type("Clean the oven.");
   await expect(page.getByRole("status").filter({ hasText: t("wiki", "draft.unpublished") })).toBeVisible();
-  // "oven" in the new sentence: the published text has the word, but not this passage.
   await editor.evaluate((element) => {
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
@@ -287,7 +275,6 @@ test("who reads a page by channel offers channels, not direct messages", async (
   };
   const dmChannel = listed.channels.find((each) => each.id === dmId);
   const real = listed.channels.filter((each) => each.id !== dmId);
-  // The list has the direct message too, which is why the dialog leaves it out.
   expect(dmChannel !== undefined && real.length > 0).toBe(true);
   const title = "Rota";
   const slug = await createPage(api, owner, { title, body: "Mondays." });
@@ -320,7 +307,6 @@ test("comment on a passage across formatting: the person is told instead of leav
     page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 1 }) }),
   ).toBeVisible();
 
-  // Select "the spare keys", from the plain text into and past the bold word.
   const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
   await editor.click();
   await editor.evaluate((element) => {
@@ -339,7 +325,6 @@ test("comment on a passage across formatting: the person is told instead of leav
   await expect(refused).toBeVisible();
   await expect(page.getByRole("textbox", { name: t("wiki", "comments.new") })).toHaveCount(0);
 
-  // A plain passage then opens the comment, and the refusal goes.
   await pick(editor, "Bring the", "Bring the");
   await page.getByRole("button", { name: t("wiki", "comments.onSelection") }).click();
   await expect(page.getByRole("textbox", { name: t("wiki", "comments.new") })).toBeVisible();
@@ -365,7 +350,6 @@ test("comment on published text near formatting while the page has unpublished c
     page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 1 }) }),
   ).toBeVisible();
   const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
-  // The new line goes at the very end, far from the passage picked below.
   await expect(editor).toHaveAttribute("contenteditable", "true");
   await editor.click();
   await editor.evaluate((element) => {
@@ -423,7 +407,6 @@ test("comment on a passage while another comment is still sending: the new one s
     }, passage);
     await page.getByRole("button", { name: t("wiki", "comments.onSelection") }).click();
   };
-  // The first comment answers slowly, as on a slow connection.
   await page.route(/\/comments$/, async (route) => {
     if (route.request().method() === "POST") await new Promise((resolve) => setTimeout(resolve, 1500));
     await route.continue();
@@ -443,10 +426,6 @@ test("comment on a passage while another comment is still sending: the new one s
   await expect(composer).toHaveValue("Both sets.");
 });
 
-/**
- * An agent's proposed change to a page, made through its `propose_wiki_edit` tool: the fake model's
- * directive in a direct message, run by the harness runtime. Returns once the proposal is on the page.
- */
 async function propose(
   api: APIRequestContext,
   owner: SeededMember,
@@ -472,7 +451,6 @@ async function propose(
     data: { body: `[[tool:propose_wiki_edit ${directive}]]`, clientId: `proposal-${slug}` },
   });
   if (!posted.ok()) throw new Error(`post: HTTP ${posted.status()} ${await posted.text()}`);
-  // The agent's run is asynchronous: the proposal is there once its tool ran.
   await expect
     .poll(
       async () => {
@@ -504,7 +482,6 @@ test("accept a proposal: an agent's change lands on the page as a new version", 
   await proposals.getByRole("button", { name: t("wiki", "proposals.accept") }).click();
   await expect(page.getByText(t("wiki", "proposals.decided", { version: 2 })).first()).toBeVisible();
   const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
-  // The change leaves the text's margin once it is the text.
   await expect(editor.getByRole("region")).toHaveCount(0);
   await expect(editor).toContainText("Cover the oven and switch it off.");
 });
@@ -540,7 +517,6 @@ for (const colorScheme of ["light", "dark"] as const)
     await expect(editor).toHaveAttribute("contenteditable", "true");
     const change = editor.getByRole("region", { name: t("wiki", "proposals.by", { who: "Scribe" }) });
     await expect(change).toContainText(image);
-    // Typing goes on beside it, and is not lost when it is decided.
     await editor.getByText("Lock the door.").click();
     await page.keyboard.press("End");
     await page.keyboard.type(" Twice.");
@@ -551,7 +527,6 @@ for (const colorScheme of ["light", "dark"] as const)
     await expect(page.getByText(t("wiki", "proposals.decided", { version: 2 })).first()).toBeVisible();
     await expect(change).toHaveCount(0);
     await expect(editor).toContainText("Lock the door. Twice.");
-    // Accepting publishes the proposal alone: what was typed beside it is still a draft.
     const accepted = (await (
       await api.get(`/api/v1/workspaces/${owner.workspace.id}/wiki/pages/${slug}`)
     ).json()) as { version: number; body: string };
@@ -561,7 +536,6 @@ for (const colorScheme of ["light", "dark"] as const)
     await page.reload();
     await expect(editor).toContainText("Cover the oven and switch it off.");
     await expect(editor).toContainText("Lock the door. Twice.");
-    // A diagram that loads something from outside stays as its code, also once it is the page's.
     await expect(editor.getByText(t("wiki", "diagram.outside"))).toBeVisible();
     expect(asked.filter((url) => url.includes("/shape"))).toEqual([]);
   });
@@ -597,7 +571,6 @@ for (const colorScheme of ["light", "dark"] as const)
     await page.keyboard.type("graph LR; A-->B");
     const drawing = editor.getByRole("img", { name: t("wiki", "diagram.label") });
     await expect(drawing.locator("svg .node")).toHaveCount(2, { timeout: 15_000 });
-    // Who is writing it keeps the code in view; for a reader it starts folded.
     await expect(editor.getByText("graph LR; A-->B")).toBeVisible();
     await page.getByRole("button", { name: t("wiki", "draft.publish") }).click();
     await expect(
@@ -623,10 +596,8 @@ const standsOut = async (shape: SVGGeometryElement, by: "stroke" | "fill") => {
   const painted = drawn && style.visibility === "visible";
   const svg = shape.ownerSVGElement;
   let solid = Number(style[`${by}Opacity`]) === 1;
-  // What a group, or anything the drawing is in, is drawn with, all in it is.
   for (let each: Element | null = shape; each; each = each.parentElement)
     solid &&= Number(getComputedStyle(each).opacity) === 1;
-  // No outline, or one that can be seen through, stands out from nothing.
   if (!/^rgb\(/.test(color) || !painted || !solid) return 1;
   const matrix = shape.getCTM();
   if (svg === null || matrix === null) throw new Error("the shape is in no drawing");
@@ -685,7 +656,6 @@ for (const colorScheme of ["light", "dark"] as const)
       [".legend rect", 2, "stroke"],
       ["[class^=radarCurve], [class^=radarLegendBox]", 4, "stroke"],
       ["[class^=bar-plot] rect, [class^=line-plot] path", 3, "stroke"],
-      // The list of people; on a task the same dots lie over one another.
       ["circle[class^=actor][cx='20']", 17, "fill"],
     ] as const) {
       const shapes = page.locator("figure svg").locator(drawn);
@@ -693,7 +663,6 @@ for (const colorScheme of ["light", "dark"] as const)
       for (const shape of await shapes.all())
         expect(await shape.evaluate(standsOut, by), drawn).toBeGreaterThanOrEqual(3);
     }
-    // A figure hidden, or one that can be seen through, hides what it draws: none of it stands out.
     const legend = page.locator("figure svg .legend rect").first();
     const figureOpacity = (opacity: string) =>
       legend.evaluate((shape, value) => {
@@ -707,7 +676,6 @@ for (const colorScheme of ["light", "dark"] as const)
     }
     await figureOpacity("");
     expect(await legend.evaluate(standsOut, "stroke" as const)).toBeGreaterThanOrEqual(3);
-    // Eight tones in turns, the same on the list of people and on the task.
     const people = await page.locator("figure circle[class^=actor]").evaluateAll((dots) => {
       const probe = document.body.appendChild(document.createElement("i"));
       const tones = ["teal", "amber", "cobalt", "rose", "moss", "violet", "clay", "ink"].map((tone) => {
@@ -751,7 +719,6 @@ test("a proposal on a passage someone rewrites is by the page alone, never by an
   const theirs = second.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
   await expect(theirs).toHaveAttribute("contenteditable", "true");
   const panel = page.getByRole("region", { name: t("wiki", "proposals.title", { count: 1 }) });
-  // It is rewritten, a paragraph comes in above it, and the ones around it trade places.
   for (const [block, key, typed, all] of [
     ["Wash.", "End", " Use cold water.", ["Prepare.", "Wash. Use cold water.", "Pack.", "The end."]],
     ["Prepare.", "Enter", "Note.", ["Prepare.", "Note.", "Wash. Use cold water.", "Pack.", "The end."]],
@@ -761,7 +728,6 @@ test("a proposal on a passage someone rewrites is by the page alone, never by an
     const paragraph = theirs.locator(":scope > p").filter({ hasText: new RegExp(`^${block}$`) });
     await paragraph.last().click();
     await second.keyboard.press("End");
-    // All of its text, and not the start of the next one, as three clicks may take.
     if (key === "Backspace") await second.keyboard.press("Shift+Home");
     await second.keyboard.press(key);
     await second.keyboard.type(typed);
@@ -805,8 +771,6 @@ test("a proposal on a line of a quoted code block strikes that alone, also once 
 });
 
 const section = ["Pack.", "Inventory.", "Milk.", "Wash."];
-// After each step of the other person: the page's blocks, with what is struck in <> and the card as |,
-// followed by the published text it shows.
 for (const { what, blocks, oldStr, newStr, opens, steps } of [
   {
     what: "copies it with the next one, and edits that",
@@ -875,7 +839,6 @@ for (const { what, blocks, oldStr, newStr, opens, steps } of [
     for (const [block, key, does, seen] of steps) {
       if (key === "Backspace")
         for (const each of does) {
-          // All of its text, and then the empty block.
           await named(each).click();
           await second.keyboard.press("End");
           await second.keyboard.press("Shift+Home");
@@ -918,10 +881,8 @@ test("a table's controls and its / menu add rows and align a column, and the pag
   await editor.locator('[data-role="col-drag-handle"]').click();
   await editor.getByRole("button", { name: t("wiki", "table.align_col_right") }).click();
   await expect(price).toHaveCSS("text-align", "right");
-  // The line under the last row, where a new one goes.
   const box = await price.boundingBox();
   if (box === null) throw new Error("the cell is not on screen");
-  // The controls hide a moment after the pointer left for the buttons above, also once it is back.
   await expect(async () => {
     await price.hover();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height - 3);
@@ -930,7 +891,6 @@ test("a table's controls and its / menu add rows and align a column, and the pag
   await expect(editor.getByRole("row")).toHaveCount(3);
   await editor.getByRole("cell").last().click();
   await page.keyboard.type("15");
-  // The same by the keyboard alone, from the menu of the cell: the arrows move in it, not in the table.
   await page.keyboard.type(" /");
   const menu = page.getByRole("listbox", { name: t("wiki", "slash.table.label") });
   const item = (id: "rowBelow" | "colRight") => menu.getByRole("option", { name: t("wiki", `slash.${id}`) });
@@ -970,7 +930,6 @@ test("a wide table beside a proposal scrolls in the text column: no cell lies un
   const slug = await createPage(api, owner, { title, body });
   await propose(api, owner, slug, { oldStr: "Count the boxes.", newStr: "Count the boxes twice." });
 
-  // Narrow enough to squeeze the text, wide enough to keep the proposal beside it.
   await page.setViewportSize({ width: 820, height: 900 });
   await signIn(owner);
   await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}?mode=edit&about=notes`);
@@ -985,7 +944,6 @@ test("a wide table beside a proposal scrolls in the text column: no cell lies un
   expect(notes.y).toBeLessThan(text.y + text.height);
   expect(text.x + text.width).toBeLessThanOrEqual(notes.x);
 
-  // The last column is reached by scrolling the table, and still takes typing.
   const last = table.getByRole("cell", { name: "Warehouse8" }).first();
   await last.click();
   await page.keyboard.press("End");
@@ -1006,7 +964,6 @@ test("accept a proposal that no longer applies: the person is told, and nothing 
   const api = await apiAs(owner);
   const slug = await createPage(api, owner, { title, body: "Cover the oven." });
   await propose(api, owner, slug, { oldStr: "Cover the oven.", newStr: "Cover the oven well." });
-  // Someone publishes a new text of that sentence before the review.
   const base = `/api/v1/workspaces/${owner.workspace.id}`;
   const edited = await api.put(`${base}/wiki/pages/${slug}`, {
     data: { body: "Cover the stove.", parentVersion: 1 },
@@ -1019,7 +976,6 @@ test("accept a proposal that no longer applies: the person is told, and nothing 
   await proposals.getByRole("button", { name: t("wiki", "proposals.accept") }).click();
   await expect(page.getByText(t("wiki", "proposals.staleCount", { count: 1 })).first()).toBeVisible();
   await expect(page.getByText(t("wiki", "proposals.state.stale"), { exact: true })).toBeVisible();
-  // Counted at once: both notices would come together, and a waiting check passes once one fades.
   expect(await page.getByText(/^(Saved as version|Salva como versão)/).count()).toBe(0);
   const now = (await (await api.get(`${base}/wiki/pages/${slug}`)).json()) as {
     version: number;
@@ -1056,7 +1012,6 @@ test("a shared address with ?at= opens the page at that heading", async ({
     const server = socket.connectToServer();
     server.onMessage((message) => setTimeout(() => socket.send(message), 1200));
   });
-  // Opened straight from the address, as a new tab or a shared link would.
   await page.goto(
     `/workspace/${owner.workspace.id}/wiki/${slug}?at=${encodeURIComponent("Closing")}&mode=edit`,
   );
@@ -1067,7 +1022,6 @@ test("a shared address with ?at= opens the page at that heading", async ({
   await expect(editor).toHaveAttribute("contenteditable", "true");
   const heading = editor.getByRole("heading", { name: "Closing" });
   await expect(heading).toBeInViewport();
-  // Still there once everything settled: nothing put the page back at the top.
   await page.waitForTimeout(1500);
   await expect(heading).toBeInViewport();
 });

@@ -1,5 +1,3 @@
-// What the sector screens share that needs no React: the tone and icon a sector wears, the list's search,
-// which wiki pages belong to a sector, and the budget a person typed.
 import type { Sector, WikiPageSummary } from "@vanr/contract";
 import { SECTOR_TONES, type SectorTone } from "@vanr/ui";
 import {
@@ -20,20 +18,17 @@ import {
   Warehouse,
 } from "lucide-react";
 
-/** The server's own limits on a sector's fields: the forms stop at them instead of being refused. */
 export const NAME_MAX = 80;
 export const BUDGET_MAX = 1_000_000;
 export const DESCRIPTION_MAX = 2_000;
 export const REASON_MAX = 500;
 
-/** The same sector always wears the same tone, picked from its id. */
 export function toneOf(id: string): SectorTone {
   let hash = 0;
   for (const char of id) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
   return SECTOR_TONES[hash % SECTOR_TONES.length] ?? "ink";
 }
 
-/** The word stems that say what a sector does, in English and Portuguese, and the glyph each one wears. */
 const ICON_STEMS: readonly (readonly [LucideIcon, readonly string[]])[] = [
   [Wallet, ["financ", "billing", "account", "contab", "fiscal", "pagament", "payment", "tesour", "treasur"]],
   [Headset, ["support", "suport", "atendiment", "help", "ajuda", "servic", "customer", "cliente"]],
@@ -50,7 +45,6 @@ const ICON_STEMS: readonly (readonly [LucideIcon, readonly string[]])[] = [
   [Cog, ["opera", "ops", "admin"]],
 ];
 
-/** The glyph a sector wears beside its tone: read from the words of its name and slug, Blocks otherwise. */
 export function iconOf(sector: Pick<Sector, "name" | "slug">): LucideIcon {
   const words = `${sector.name} ${sector.slug}`
     .normalize("NFD")
@@ -67,7 +61,6 @@ export function iconOf(sector: Pick<Sector, "name" | "slug">): LucideIcon {
 export const isArchived = (sector: Pick<Sector, "archivedAt">) => sector.archivedAt !== null;
 export const isPaused = (sector: Pick<Sector, "status">) => sector.status === "paused";
 
-/** The sectors whose name, slug or description holds the search, in name order. */
 export function filterSectors(sectors: readonly Sector[], search: string): Sector[] {
   const needle = search.trim().toLocaleLowerCase();
   return sectors
@@ -81,7 +74,6 @@ export function filterSectors(sectors: readonly Sector[], search: string): Secto
 
 const KIND_ORDER = { policy: 0, faq_external: 1, doc: 2 } as const;
 
-/** The wiki pages of a sector: its policies first, then its FAQ, then the rest, each by title. */
 export function sectorPages(pages: readonly WikiPageSummary[], sectorId: string): WikiPageSummary[] {
   return pages
     .filter((page) => page.sectorId === sectorId)
@@ -91,7 +83,6 @@ export function sectorPages(pages: readonly WikiPageSummary[], sectorId: string)
     );
 }
 
-/** A monthly cap as typed: blank is no cap, otherwise dollars from 0 to the server's ceiling. */
 export function parseBudget(text: string): { ok: true; value: number | null } | { ok: false } {
   const trimmed = text.trim().replace(",", ".");
   if (trimmed === "") return { ok: true, value: null };

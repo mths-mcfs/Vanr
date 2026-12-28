@@ -12,7 +12,6 @@ function setup() {
   return { server, sectors };
 }
 
-/** The live sectors' rows, by their names, in the order shown. */
 function rowNames(list: HTMLElement) {
   return within(list)
     .getAllByRole("link")
@@ -31,7 +30,6 @@ describe("the sectors list", () => {
     expect(within(print).queryByText(/running/i) === null).toBe(true);
     const support = within(live).getByRole("link", { name: /Support/ });
     expect(within(support).getByText("paused")).toBeDefined();
-    // The list carries no budget, no reason and no count: the sector's own page has them.
     expect(screen.queryByText(/a month/) === null).toBe(true);
     expect(screen.queryByText("Refund storm") === null).toBe(true);
   });
@@ -44,7 +42,6 @@ describe("the sectors list", () => {
     expect(within(screen.getByRole("list", { name: "Sectors" })).queryByText("Wholesale") === null).toBe(
       true,
     );
-    // The shell's own tab bar is outside the screen: the screen itself has no tab strip.
     expect(within(screen.getByRole("main")).queryByRole("tab") === null).toBe(true);
   });
 
@@ -174,7 +171,6 @@ describe("what the sector screens work out", () => {
     expect(icon("Comercial")).toBe(icon("Sales"));
     expect(icon("Logística")).toBe(icon("Shipping"));
     expect(icon("Finance")).not.toBe(icon("Support"));
-    // A name that says nothing known wears the sectors' own glyph.
     expect(icon("Kiln B")).toBe(icon("Zebra"));
     expect(icon("Kiln B")).not.toBe(icon("Finance"));
   });

@@ -1,7 +1,3 @@
-// A property of a table, new or changed: name, type and what the type needs (options and their colors,
-// the status groups, a number's format, a date's time, the table a relation links to, what a rollup
-// works out over a relation, and a formula with its result previewed on the first row as the person
-// types, from the same engine the server runs). The title property keeps its type and stays.
 import { useApiQuery } from "@vanr/client/react";
 import type {
   Base,
@@ -51,7 +47,6 @@ const newId = (prefix: string) => {
   return `${prefix}_${Date.now().toString(36)}${sequence.toString(36)}`;
 };
 
-/** A native choice under a label, wired the way the package's fields are. */
 function SelectField({
   label,
   hint,
@@ -84,7 +79,6 @@ export function PropertyDialog({
   workspaceId: string;
   base: Base;
   table: BaseTable;
-  /** null: a new property. */
   def: BasePropDef | null;
   sample: BaseRow | null;
   names: Names;
@@ -386,7 +380,6 @@ function OptionsEditor({
   );
 }
 
-/** The table a relation links to: the source of any base of the workspace. */
 function RelationTarget({
   workspaceId,
   value,
@@ -417,7 +410,6 @@ function RelationTarget({
 
 type Rollup = NonNullable<BasePropDef["rollup"]>;
 
-/** A rollup: a relation of this table, a property of the linked table, and what to work out over it. */
 function RollupEditor({
   workspaceId,
   base,

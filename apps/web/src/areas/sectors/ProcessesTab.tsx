@@ -1,8 +1,3 @@
-// The sector's processes, one row each: its name, when it runs and how it last went. A process whose last
-// run waits on a person's decision says "waits for you" and opens that decision; any other opens the
-// process's own page, where it is built, run, paused and resumed. When it runs comes from the routines that
-// start it; a process no routine starts runs when someone starts it. The server lists a sector's processes
-// only to its members: anyone else is told so instead of an empty list.
 import { useApiQuery } from "@vanr/client/react";
 import type { Process, Routine } from "@vanr/contract";
 import { Group, Row, type RowValueTone } from "@vanr/ui";
@@ -51,7 +46,6 @@ export function ProcessesGroup({ workspaceId, sector, access }: SectorTabProps) 
   );
 }
 
-/** The routines that start a process, the active ones first. */
 function startersOf(routines: readonly Routine[], processId: string): Routine[] {
   return routines
     .filter((routine) => routine.target.kind === "process" && routine.target.processId === processId)
@@ -65,7 +59,6 @@ function ProcessRow({
 }: {
   workspaceId: string;
   process: Process;
-  /** Undefined until the workspace's routines are read, or when they could not be. */
   routines: Routine[] | undefined;
 }) {
   const t = useMessages("sectors");
@@ -98,7 +91,6 @@ function ProcessRow({
 
 type LastState = { value?: string; tone: RowValueTone; decisionId?: string };
 
-/** How the process stands: draft, paused or archived, or else how its newest run went. */
 function useLastState(workspaceId: string, process: Process): LastState {
   const t = useMessages("sectors");
   const when = useRelativeTime();

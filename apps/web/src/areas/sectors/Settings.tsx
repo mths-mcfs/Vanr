@@ -1,9 +1,3 @@
-// The last group of a sector's page, with the rows that open what it may use and its settings, and the
-// settings sub-view: its name and what it is for (its lead or an admin), its monthly cap (an admin), how its
-// own model calls run (model, fast model and effort: its lead or an admin; the credential, runner and
-// concurrency limit: an admin), and, for an admin, archiving or deleting it. Only a sector with no history can
-// be deleted; the server answers 409 `sector.has_history` for any other, and the person is offered to archive
-// it instead. An archived sector takes no change, so it has no settings to open.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { SectorExecutionProfile, SectorPatch } from "@vanr/contract";
@@ -30,7 +24,6 @@ import { useResources } from "./resources.ts";
 import { DESCRIPTION_MAX, isArchived, NAME_MAX, parseBudget } from "./shared.ts";
 import { SectorLink } from "./TabState.tsx";
 
-/** The rows that open what the sector may use (its members and admins) and its settings (its lead or an admin). */
 export function SetupGroup({ workspaceId, sector, access }: SectorTabProps) {
   const t = useMessages("sectors");
   const seesAccess = !(access.known && !access.member);
@@ -67,7 +60,6 @@ export function SettingsView(props: SectorTabProps) {
   );
 }
 
-/** What the person typed and not saved yet; a field left out shows the sector as the server has it. */
 type Draft = { name?: string; description?: string; budget?: string };
 
 const budgetText = (usd: number | null) => (usd === null ? "" : String(usd));
@@ -146,7 +138,6 @@ function SettingsForm({ workspaceId, sector, access }: SectorTabProps) {
   );
 }
 
-/** A select's value for "nothing picked": the workspace's default, or no credential or runner. */
 const UNSET = "__unset__";
 const EFFORTS = ["low", "medium", "high"] as const;
 type Effort = (typeof EFFORTS)[number];
@@ -155,7 +146,6 @@ const isEffort = (value: string): value is Effort => EFFORTS.some((each) => each
 const CONCURRENCY_MIN = 1;
 const CONCURRENCY_MAX = 50;
 
-/** What the person picked and not saved yet; a field left out shows the sector's. */
 type ProfileDraft = {
   model?: string;
   fastModel?: string;
@@ -212,11 +202,6 @@ function profilePatch(
   return body;
 }
 
-/**
- * How the sector's own model calls run. The models offered are the ones the workspace can run, plus a saved one it
- * no longer offers. An admin picks the credential and the runner among the ones granted to the sector for use, the
- * only ones the server takes; a lead sees which ones run without a control to change them.
- */
 function ExecutionProfileForm({ workspaceId, sector, access }: SectorTabProps) {
   const t = useMessages("sectors");
   const describe = useErrorMessage("sectors");

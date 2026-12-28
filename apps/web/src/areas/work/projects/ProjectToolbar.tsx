@@ -1,6 +1,3 @@
-// Unified project toolbar mounted inside ProjectShell and reusable across List, Board, Calendar,
-// and Timeline views: local search (title/#number/tag), project-scoped FilterBuilder, groupBy,
-// sortBy, showArchived toggle, and project-scoped saved views (including layout-only views).
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { IssueView } from "@vanr/contract";
 import {

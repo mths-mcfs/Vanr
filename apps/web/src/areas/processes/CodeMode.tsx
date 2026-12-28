@@ -1,9 +1,3 @@
-// The code view of a spec, in one group: the spec as JSON in CodeMirror. Each change is read at once: a text that
-// is a spec replaces the working copy, and its problems are underlined where they are and listed under the editor.
-// A text that is not one (broken JSON, a field of the wrong shape) leaves the working copy as it was and hands the
-// screen that text with its problems, which then keeps the person here until they fix it or put the code back.
-// The screen keeps the text, so the view opens on it again after the person looks at a sub-view. For a person who
-// may not change the process the text is locked and nothing is handed back.
 import {
   autocompletion,
   type Completion,
@@ -30,7 +24,6 @@ import {
   TRIGGER_KINDS,
 } from "./spec.ts";
 
-/** The words the spec is written with, offered as the person types inside quotes. */
 const WORDS = [
   ...new Set([
     ...[
@@ -80,7 +73,6 @@ export function completeSpecWord(context: CompletionContext): CompletionResult |
   };
 }
 
-/** A code text that is not a spec, with what is wrong with it. */
 export type BrokenCode = { text: string; problems: CodeProblem[] };
 
 const locked = (readOnly: boolean) => [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)];
@@ -93,12 +85,9 @@ export function CodeMode({
   onBlocked,
 }: {
   spec: ProcessSpec;
-  /** The text the view was left with when it was not a spec; the view opens on it instead of `spec`. */
   broken: BrokenCode | null;
-  /** Locks the text: nothing typed, nothing handed back. */
   readOnly: boolean;
   onChange: (spec: ProcessSpec) => void;
-  /** The text that is not a spec with its problems, or null once the text is one again. */
   onBlocked: (broken: BrokenCode | null) => void;
 }) {
   const t = useMessages("processes");
@@ -106,7 +95,6 @@ export function CodeMode({
   const id = useId();
   const box = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
-  /** The spec this editor's text says: a spec from anywhere else replaces the text. */
   const written = useRef(spec);
   const latest = useRef({ onChange, onBlocked, readOnly });
   const lock = useRef(new Compartment());

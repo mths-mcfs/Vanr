@@ -1,11 +1,3 @@
-// The one part of the server the shared client does not cover: the sign-in service under
-// `/api/auth`. It is not in the server's route table, so its seven operations are declared here,
-// and only here. Calls take the client's argument shape (`{ body }`, `{ query }`) and reject with
-// the client's ApiError, so a screen handles them like any other call.
-//
-// The service answers errors as `{ code, message }` with upper-case codes; the sign-up queue in
-// front of it answers the server's envelope. Both become an ApiError whose `rawCode` is the code in
-// lower case and whose `params.retryAfterSeconds` carries what a Retry-After header asked for.
 import { ApiError, type Clock } from "@vanr/client";
 import { z } from "zod";
 import type { WebTransport } from "./wire.ts";
@@ -31,7 +23,6 @@ export type AuthApi = {
   signIn: Call<{ email: string; password: string }>;
   signUp: Call<{ name: string; email: string; password: string; callbackURL?: string }>;
   signOut: (args?: undefined, options?: { signal?: AbortSignal }) => Promise<void>;
-  /** `redirectTo` is where the emailed link ends: the web's reset screen. */
   requestPasswordReset: Call<{ email: string; redirectTo: string }>;
   resetPassword: Call<{ token: string; newPassword: string }>;
   verifyEmail: (args: { query: { token: string } }, options?: { signal?: AbortSignal }) => Promise<void>;

@@ -36,7 +36,6 @@ function errorKey(err: unknown): ErrorKey | null {
   return null;
 }
 
-/** The parts of a bridge's customer service, each opened from its own row and addressed by `?view=`. */
 export const RUNTIME_PARTS = ["speaks", "sector", "may", "limits"] as const;
 export type RuntimePart = (typeof RUNTIME_PARTS)[number];
 

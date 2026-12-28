@@ -1,6 +1,5 @@
 import type { Catalog } from "../../i18n/format.ts";
 
-/** Desk: customer conversations across direct bridges and Settings -> Bridges. */
 export default {
   "area.purpose": "Customer conversations from WhatsApp, Instagram, Facebook and email in one queue.",
   title: "Desk",

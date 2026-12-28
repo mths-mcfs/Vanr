@@ -42,9 +42,7 @@ describe("an issue's page", () => {
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana" });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
     expect(screen.getByText(/^#1, opened by Ana Beatriz Souza /)).toBeDefined();
-    // The stage lives in the column control only, not again under the title.
     expect(screen.queryAllByText(/· To do/)).toHaveLength(0);
-    // On its own page the title is the h1 and each part's label an h2.
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
     expect(screen.getByRole("heading", { level: 2, name: "Details" })).toBeDefined();
     const details = screen.getByRole("region", { name: "Details" });
@@ -52,7 +50,6 @@ describe("an issue's page", () => {
     expect(within(details).getByText("Whole workspace")).toBeDefined();
     expect(screen.getByText("Friday").tagName).toBe("STRONG");
 
-    // Zero technical AI pollution by default: criteria, USD cap and agent controls stay hidden until opened.
     expect(screen.queryByRole("region", { name: "Acceptance criteria" }) === null).toBe(true);
     expect(screen.queryByRole("region", { name: "Agent" }) === null).toBe(true);
     expect(screen.queryByLabelText("Cap per session (US$)") === null).toBe(true);
@@ -90,13 +87,11 @@ describe("an issue's page", () => {
 
     await app.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
     const agent = screen.getByRole("region", { name: "Agent" });
-    // One agent in the workspace's eyes: no list of agents to pick from.
     expect(within(agent).queryByRole("combobox") === null).toBe(true);
     await app.user.click(within(agent).getByRole("button", { name: "Hand to Scout" }));
     expect(await screen.findByText("Scout is on it")).toBeDefined();
     const session = await screen.findByRole("region", { name: "Agent session" });
     expect(await within(session).findByText("Working")).toBeDefined();
-    // The agent is named once: its row says who, the session says how it goes.
     expect(within(agent).getAllByText("Scout")).toHaveLength(1);
     expect(app.server.work.issues[0]?.delegate).toEqual({ type: "agent", id: "agt_scout" });
     expect(within(agent).queryByRole("button", { name: "Hand to Scout" }) === null).toBe(true);
@@ -109,7 +104,6 @@ describe("an issue's page", () => {
     const session = server.work.extras.sessions.find((each) => each.issueNumber === 2);
     if (session !== undefined) Object.assign(session, { state: "error", reason: "E_SOCKET_HUP_42" });
     const app = await renderApp({ path: issuePage("2"), signedInAs: "usr_ana", server });
-    // Closed by default: session logs stay hidden while the trigger shows the delegated agent summary chip.
     expect(screen.queryByRole("region", { name: "Agent session" }) === null).toBe(true);
     expect(await screen.findByText("Scout")).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
@@ -187,7 +181,6 @@ describe("an issue's page, after it opened", () => {
     const app = await renderApp({ path: issuePage("2"), signedInAs: "usr_ana" });
     const due = (await screen.findByLabelText("Due")) as HTMLInputElement;
     fireEvent.change(due, { target: { value: "2026-12-01" } });
-    // Long enough for a call sent on the change to reach the server.
     await act(async () => new Promise((resolve) => setTimeout(resolve, 50)));
     expect(app.server.calls.some((call) => call.method === "updateIssue")).toBe(false);
     fireEvent.blur(due);
@@ -241,7 +234,6 @@ describe("human task detail (PR-13)", () => {
     const app = await renderApp({ path: issuePage("2"), signedInAs: "usr_ana" });
     await screen.findByRole("heading", { level: 1, name: "Draft the release notes" });
 
-    // Edit title inline.
     await app.user.click(screen.getByRole("button", { name: "Edit title" }));
     const titleInput = screen.getByRole("textbox", { name: "Title" });
     await app.user.clear(titleInput);
@@ -251,7 +243,6 @@ describe("human task detail (PR-13)", () => {
     ).toBeDefined();
     expect(app.server.work.issues[1]?.title).toBe("Draft the Q4 release notes");
 
-    // Edit description inline with Markdown lists: must stay plain Markdown, never split into criteria.
     await app.user.click(screen.getByRole("button", { name: "Add a description" }));
     const descBox = screen.getByRole("textbox", { name: "Description" });
     await app.user.click(descBox);
@@ -268,7 +259,6 @@ describe("human task detail (PR-13)", () => {
   test("startDate and dueDate validate startDate <= dueDate on the UI before calling the server", async () => {
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana" });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
-    // Seeded dueDate for #1 is 2026-11-11.
     const start = screen.getByLabelText("Start") as HTMLInputElement;
     fireEvent.change(start, { target: { value: "2026-11-20" } });
     expect(screen.getByRole("alert").textContent).toBe("Start date must be on or before the due date.");
@@ -276,7 +266,6 @@ describe("human task detail (PR-13)", () => {
     await act(async () => new Promise((resolve) => setTimeout(resolve, 40)));
     expect(app.server.calls.some((call) => call.method === "updateIssue")).toBe(false);
 
-    // Fix startDate <= dueDate -> saves cleanly.
     fireEvent.change(start, { target: { value: "2026-11-05" } });
     expect(screen.queryByRole("alert") === null).toBe(true);
     fireEvent.blur(start);
@@ -306,14 +295,12 @@ describe("human task detail (PR-13)", () => {
     expect(await within(section).findByText("Pre-press")).toBeDefined();
     expect(within(section).getByText("0/0")).toBeDefined();
 
-    // Rename checklist inline.
     await app.user.click(within(section).getByRole("button", { name: "Rename Pre-press" }));
     const renameInput = within(section).getByRole("textbox", { name: "Checklist name" });
     await app.user.clear(renameInput);
     await app.user.type(renameInput, "Press checklist{Enter}");
     expect(await within(section).findByText("Press checklist")).toBeDefined();
 
-    // Quick-add two items with Enter.
     const addItem = within(section).getByRole("textbox", { name: "Add item to Press checklist" });
     await app.user.type(addItem, "Check ink levels{Enter}");
     expect(await within(section).findByRole("checkbox", { name: "Check ink levels" })).toBeDefined();
@@ -321,11 +308,9 @@ describe("human task detail (PR-13)", () => {
     expect(await within(section).findByRole("checkbox", { name: "Verify paper weight" })).toBeDefined();
     expect(within(section).getByText("0/2")).toBeDefined();
 
-    // Toggle first item -> progress updates to 1/2.
     await app.user.click(within(section).getByRole("checkbox", { name: "Check ink levels" }));
     await waitFor(() => expect(within(section).getByText("1/2")).toBeDefined());
 
-    // Set item assignee and due date.
     await chooseOption(
       app,
       within(section).getByRole("combobox", { name: "Assignee for Check ink levels" }),
@@ -345,7 +330,6 @@ describe("human task detail (PR-13)", () => {
       ),
     );
 
-    // Delete second item and then delete checklist.
     await app.user.click(within(section).getByRole("button", { name: "Remove Verify paper weight" }));
     await waitFor(() =>
       expect(within(section).queryByRole("checkbox", { name: "Verify paper weight" }) === null).toBe(true),
@@ -362,7 +346,6 @@ describe("human task detail (PR-13)", () => {
     const details = screen.getByRole("region", { name: "Details" });
     expect(within(details).getByText("No tags")).toBeDefined();
 
-    // Open tags popover, create a new rose-colored tag, and verify it applies to the task.
     await app.user.click(within(details).getByRole("button", { name: "Manage tags" }));
     const popover = await screen.findByRole("dialog", { name: "Task tags" });
     await app.user.type(within(popover).getByRole("textbox", { name: "Filter tags" }), "Print");
@@ -371,15 +354,12 @@ describe("human task detail (PR-13)", () => {
     await waitFor(() => expect(app.server.work.issues[0]?.labels).toEqual(["Print"]));
     expect(app.server.work.workTags.find((tag) => tag.name === "Print")?.color).toBe("rose");
 
-    // Admin sees delete button for workspace tag (D7).
     expect(await within(popover).findByRole("button", { name: "Delete tag Print" })).toBeDefined();
     await app.user.keyboard("{Escape}");
 
-    // Remove tag chip from task.
     await app.user.click(within(details).getByRole("button", { name: "Remove tag Print" }));
     await waitFor(() => expect(app.server.work.issues[0]?.labels).toEqual([]));
 
-    // Non-admin member cannot see delete button on workspace-global tag (D7).
     app.unmount();
     const memberApp = await renderApp({ path: issuePage("1"), signedInAs: "usr_iris", server: app.server });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
@@ -398,19 +378,16 @@ describe("human task detail (PR-13)", () => {
     first.projectId = "prj_catalogue";
     first.columnId = "col_prj_catalogue_todo";
     first.channelId = "ch_general";
-    // Make #1 block #2 so we verify the `Blocks` direction directly as well.
     server.work.extras.blocks.push({ blockerId: first.id, blockedId: second.id });
 
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
     const related = screen.getByRole("region", { name: "Related" });
 
-    // `Blocks` direction is displayed with navigable link.
     const blocksLink = within(related).getByRole("link", { name: /#2 Draft the release notes/ });
     expect(blocksLink.getAttribute("href")).toBe("/workspace/workspace_birchwood/issues/2");
     expect(within(related).getByText("Blocks")).toBeDefined();
 
-    // Quick-add subtask inline: inherits projectId and channelId from parent #1.
     const subInput = within(related).getByRole("textbox", { name: "New subtask title" });
     await app.user.type(subInput, "Confirm gloss finish{Enter}");
     const subLink = await within(related).findByRole("link", { name: /#4 Confirm gloss finish/ });
@@ -419,7 +396,6 @@ describe("human task detail (PR-13)", () => {
     expect(createdSub?.projectId).toBe("prj_catalogue");
     expect(createdSub?.channelId).toBe("ch_general");
 
-    // Toggle subtask done inline.
     const subCheck = within(related).getByRole("checkbox", { name: "Mark #4 Confirm gloss finish as done" });
     await app.user.click(subCheck);
     await waitFor(() => expect(server.work.issues.find((i) => i.number === 4)?.status).toBe("done"));
@@ -448,9 +424,7 @@ describe("human task detail (PR-13)", () => {
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
 
-    // Open Delegation & AI drawer on a private project task.
     await app.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
-    // D4: clear notice instead of agent handoff controls.
     expect(
       await screen.findByText(
         "This task belongs to a private project. AI agents cannot access or be delegated to private project tasks.",
@@ -459,7 +433,6 @@ describe("human task detail (PR-13)", () => {
     expect(screen.queryByRole("button", { name: "Hand to Scout" }) === null).toBe(true);
     expect(screen.queryByRole("button", { name: "Suggest a triage" }) === null).toBe(true);
 
-    // Sector delegation works via delegatedSectorId.
     await chooseOption(app, screen.getByRole("combobox", { name: "Delegated sector" }), "Print room");
     await waitFor(() => expect(server.work.issues[0]?.delegatedSectorId).toBe("sec_print"));
     expect(await screen.findByText("Sector: Print room")).toBeDefined();
@@ -483,7 +456,6 @@ describe("human task detail (PR-13)", () => {
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_iris", server });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
 
-    // While listProjectMembers is still pending: fail closed on editing, comments, checklists, tags and AI.
     expect(screen.queryByRole("button", { name: "Edit title" }) === null).toBe(true);
     expect(screen.queryByRole("button", { name: "Edit description" }) === null).toBe(true);
     expect(screen.getByRole("combobox", { name: "Priority" }).hasAttribute("disabled")).toBe(true);
@@ -491,7 +463,6 @@ describe("human task detail (PR-13)", () => {
     expect(screen.queryByRole("button", { name: "Add checklist" }) === null).toBe(true);
     expect(screen.queryByRole("button", { name: "Manage tags" }) === null).toBe(true);
 
-    // Delegation & AI drawer on a private project never offers Hand to Scout even while members load.
     await app.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
     expect(
       await screen.findByText(
@@ -500,7 +471,6 @@ describe("human task detail (PR-13)", () => {
     ).toBeDefined();
     expect(screen.queryByRole("button", { name: "Hand to Scout" }) === null).toBe(true);
 
-    // Release membership (viewer): all editing and commenting stays disabled.
     await act(async () => heldMembers.release());
     await waitFor(() => expect(server.calls.some((call) => call.method === "listProjectMembers")).toBe(true));
     expect(screen.queryByRole("button", { name: "Edit title" }) === null).toBe(true);
@@ -509,7 +479,6 @@ describe("human task detail (PR-13)", () => {
   });
 
   test("S1: 503 on listProjects or getProject for a private project never offers Hand to Scout and offers Retry", async () => {
-    // 1) listProjects 503: getProject still confirms privacy so D4 holds and Hand to Scout is never shown.
     const server1 = newServer();
     const issue1 = server1.work.issues.find((i) => i.number === 1);
     if (issue1 === undefined) throw new Error("Expected seeded issue #1");
@@ -528,7 +497,6 @@ describe("human task detail (PR-13)", () => {
     expect(screen.queryByRole("button", { name: "Hand to Scout" }) === null).toBe(true);
     app1.unmount();
 
-    // 2) getProject 503: fail closed (read-only + Retry, never offering Hand to Scout) and recover on Retry.
     const server2 = newServer();
     const issue2 = server2.work.issues.find((i) => i.number === 1);
     if (issue2 === undefined) throw new Error("Expected seeded issue #1");
@@ -545,7 +513,6 @@ describe("human task detail (PR-13)", () => {
     await app2.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
     expect(screen.queryByRole("button", { name: "Hand to Scout" }) === null).toBe(true);
 
-    // Clicking Retry refetches getProject, confirms private project D4 notice, and restores admin edit access.
     const retryBtn = screen.getAllByRole("button", { name: "Retry" })[0];
     if (retryBtn === undefined) throw new Error("Expected Retry button");
     await app2.user.click(retryBtn);
@@ -587,7 +554,6 @@ describe("human task detail (PR-13)", () => {
       },
     );
 
-    // Task #1 has projectId === null: must NOT show prj_roadmap or prj_catalogue tags.
     const app1 = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
     await app1.user.click(
@@ -600,7 +566,6 @@ describe("human task detail (PR-13)", () => {
     );
     app1.unmount();
 
-    // Task #2 in prj_catalogue has both global and project tags named "UrgentPrint": one toggle, two scoped delete buttons.
     const second = server.work.issues.find((i) => i.number === 2);
     if (second === undefined) throw new Error("Expected seeded issue #2");
     second.projectId = "prj_catalogue";
@@ -615,7 +580,6 @@ describe("human task detail (PR-13)", () => {
     expect(await within(popover2).findAllByRole("button", { name: "Toggle tag UrgentPrint" })).toHaveLength(
       1,
     );
-    // S2: never show two identical icon-only trash buttons side by side; one trigger opens a menu with visible scope text.
     const deleteTriggers = within(popover2).getAllByRole("button", { name: "Delete tag UrgentPrint" });
     expect(deleteTriggers).toHaveLength(1);
     expect(within(popover2).queryByRole("button", { name: "Delete project tag UrgentPrint" }) === null).toBe(
@@ -679,13 +643,11 @@ describe("human task detail (PR-13)", () => {
     await app.user.click(within(details).getByRole("button", { name: "Manage tags" }));
     const popover = await screen.findByRole("dialog", { name: "Task tags" });
 
-    // Hold createWorkTag("B").
     const heldCreate = server.hold("createWorkTag");
     const filter = within(popover).getByRole("textbox", { name: "Filter tags" });
     await app.user.type(filter, "B");
     await app.user.click(within(popover).getByRole("button", { name: "Create “B”" }));
 
-    // While "B" is in-flight: apply "A", remove "Drop", and simulate a remote label "Remote".
     await app.user.clear(filter);
     await app.user.click(within(popover).getByRole("button", { name: "Toggle tag A" }));
     await waitFor(() => expect(first.labels).toEqual(["Keep", "Drop", "A"]));
@@ -693,10 +655,8 @@ describe("human task detail (PR-13)", () => {
     await app.user.click(within(popover).getByRole("button", { name: "Toggle tag Drop" }));
     await waitFor(() => expect(first.labels).toEqual(["Keep", "A"]));
 
-    // Remote actor adds "Remote" on the server before "B" resolves.
     first.labels = [...first.labels, "Remote"];
 
-    // Release createWorkTag("B"): final labels must preserve A, Keep, Remote and append B (without resurrecting Drop).
     await act(async () => heldCreate.release());
     await waitFor(() => expect(first.labels).toEqual(["Keep", "A", "Remote", "B"]));
   });
@@ -792,7 +752,6 @@ describe("human task detail (PR-13)", () => {
     const checklistsA = () => screen.getByRole("region", { name: "Checklists" });
     expect(await within(checklistsA()).findByText("Pre-press")).toBeDefined();
 
-    // Start editing checklist title and Check ink's dueDate locally (unsaved).
     await app.user.click(within(checklistsA()).getByRole("button", { name: "Rename Pre-press" }));
     const renameInput = within(checklistsA()).getByRole("textbox", { name: "Checklist name" });
     await app.user.clear(renameInput);
@@ -800,7 +759,6 @@ describe("human task detail (PR-13)", () => {
     const inkDue = within(checklistsA()).getByLabelText("Due date for Check ink") as HTMLInputElement;
     fireEvent.change(inkDue, { target: { value: "2026-12-20" } });
 
-    // Switch A -> B -> A: drafts must survive intact.
     await act(async () => {
       await app.runtime.router.navigate({ to: issuePage("2") });
     });
@@ -817,7 +775,6 @@ describe("human task detail (PR-13)", () => {
     const returnedInkDue = within(checklistsA()).getByLabelText("Due date for Check ink") as HTMLInputElement;
     expect(returnedInkDue.value).toBe("2026-12-20");
 
-    // Remote update changes dueDate on both items: Check ink keeps local draft, untouched Verify paper syncs.
     const checklist = server.work.checklists[0];
     const item0 = checklist?.items[0];
     const item1 = checklist?.items[1];
@@ -836,7 +793,6 @@ describe("human task detail (PR-13)", () => {
       "2026-12-20",
     );
 
-    // 403 on updateIssueChecklist must keep rename editor open with typed draft and error visible.
     server.force("updateIssueChecklist", { kind: "error", status: 403, code: "forbidden" }, 1);
     await app.user.click(within(checklistsA()).getByRole("button", { name: "Save" }));
     expect(await within(checklistsA()).findByRole("alert")).toBeDefined();
@@ -866,7 +822,6 @@ describe("human task detail (PR-13)", () => {
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
     const details = screen.getByRole("region", { name: "Details" });
 
-    // Remove button on existing chip stays enabled.
     expect(within(details).getByRole("button", { name: "Remove tag Tag 1" }).hasAttribute("disabled")).toBe(
       false,
     );
@@ -876,7 +831,6 @@ describe("human task detail (PR-13)", () => {
     expect(
       await within(popover).findByText("This task reached the limit of 20 tags. Remove one to add another."),
     ).toBeDefined();
-    // Unapplied tag toggle is disabled; already-applied tag toggle stays enabled for removal.
     expect(within(popover).getByRole("button", { name: "Toggle tag Tag 21" }).hasAttribute("disabled")).toBe(
       true,
     );
@@ -884,14 +838,12 @@ describe("human task detail (PR-13)", () => {
       false,
     );
 
-    // Inline create-and-apply is disabled at the 20-tag limit.
     const filter = within(popover).getByRole("textbox", { name: "Filter tags" });
     await app.user.type(filter, "BrandNew");
     expect(within(popover).getByRole("button", { name: "Create “BrandNew”" }).hasAttribute("disabled")).toBe(
       true,
     );
 
-    // Removing one tag brings count to 19, clears the limit notice, and re-enables Tag 21.
     await app.user.clear(filter);
     await app.user.click(within(popover).getByRole("button", { name: "Toggle tag Tag 1" }));
     await waitFor(() => expect(first.labels).toHaveLength(19));
@@ -907,7 +859,6 @@ describe("human task detail (PR-13)", () => {
   });
 
   test("S1 (revalidation): 503 on getProject or listProjectMembers overrides cached data, closes open editors, blocks AI, and recovers on Retry", async () => {
-    // 1) Open title editor in prj_catalogue -> 503 on getProject revalidation -> closes editor, blocks AI/tags/comment, shows Retry.
     const server1 = newServer();
     const issue1 = server1.work.issues.find((i) => i.number === 1);
     if (issue1 === undefined) throw new Error("Expected seeded issue #1");
@@ -932,7 +883,6 @@ describe("human task detail (PR-13)", () => {
     await app1.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
     expect(screen.queryByRole("button", { name: "Hand to Scout" }) === null).toBe(true);
 
-    // Retry recovers getProject and restores editing, commenting, tags, and AI.
     const retry1 = screen.getAllByRole("button", { name: "Retry" })[0];
     if (retry1 === undefined) throw new Error("Expected Retry button");
     await app1.user.click(retry1);
@@ -941,7 +891,6 @@ describe("human task detail (PR-13)", () => {
     expect(await screen.findByRole("button", { name: "Hand to Scout" })).toBeDefined();
     app1.unmount();
 
-    // 2) Iris as editor in private prj_roadmap with open title editor -> 503 on listProjectMembers -> locks editing/comments until Retry.
     const server2 = newServer();
     const issue2 = server2.work.issues.find((i) => i.number === 1);
     if (issue2 === undefined) throw new Error("Expected seeded issue #1");
@@ -978,7 +927,6 @@ describe("human task detail (PR-13)", () => {
   });
 
   test("S3 (concurrency): explicit click intent skips PATCH when remote already applied tag, and refetch preserves remote tag added after PATCH", async () => {
-    // 1) Clicking unapplied "A" after another person already applied "A" + "Remote" does NOT remove "A".
     const server1 = newServer();
     const issue1 = server1.work.issues.find((i) => i.number === 1);
     if (issue1 === undefined) throw new Error("Expected seeded issue #1");
@@ -1000,7 +948,6 @@ describe("human task detail (PR-13)", () => {
     const toggleA1 = await within(popover1).findByRole("button", { name: "Toggle tag A" });
     expect(toggleA1.getAttribute("aria-pressed")).toBe("false");
 
-    // Remote user adds A and Remote before Ana's click reaches the server.
     issue1.labels = ["A", "Remote"];
     await app1.user.click(toggleA1);
     await waitFor(() => expect(within(details1).getByText("Remote")).toBeDefined());
@@ -1008,8 +955,6 @@ describe("human task detail (PR-13)", () => {
     expect(server1.calls.filter((call) => call.method === "updateIssue")).toHaveLength(0);
     app1.unmount();
 
-    // 2) Remote user adds "Remote" right after PATCH("A") returns and before getIssueBySeq refetch completes:
-    // cache and screen must end with ["A", "Remote"], never overwritten by the older PATCH response ["A"].
     const server2 = newServer();
     const issue2 = server2.work.issues.find((i) => i.number === 1);
     if (issue2 === undefined) throw new Error("Expected seeded issue #1");
@@ -1092,7 +1037,6 @@ describe("human task detail (PR-13)", () => {
     const checklistsA = () => screen.getByRole("region", { name: "Checklists" });
     expect(await within(checklistsA()).findByText("Press checks")).toBeDefined();
 
-    // 1) Hold createIssueChecklist on A, navigate to B, release success while unmounted, return to A -> form stays closed.
     await app.user.click(within(checklistsA()).getByRole("button", { name: "Add checklist" }));
     const createInput = within(checklistsA()).getByRole("textbox", { name: "Checklist name" });
     const heldCreate = server.hold("createIssueChecklist");
@@ -1113,7 +1057,6 @@ describe("human task detail (PR-13)", () => {
     expect(await within(checklistsA()).findByText("My list")).toBeDefined();
     expect(within(checklistsA()).queryByRole("textbox", { name: "Checklist name" }) === null).toBe(true);
 
-    // 2) Simultaneous saves of two distinct items sharing updateIssueChecklistItem clear both drafts independently.
     const heldItems = server.hold("updateIssueChecklistItem");
     const inkDue = within(checklistsA()).getByLabelText("Due date for Check ink") as HTMLInputElement;
     fireEvent.change(inkDue, { target: { value: "2026-12-21" } });
@@ -1152,7 +1095,6 @@ describe("human task detail (PR-13)", () => {
     await app.user.type(createInput, "My list{Enter}");
     expect((createInput as HTMLInputElement).disabled).toBe(true);
 
-    // Navigate to B and back to A BEFORE releasing the in-flight createIssueChecklist.
     await act(async () => {
       await app.runtime.router.navigate({ to: issuePage("2") });
     });
@@ -1169,7 +1111,6 @@ describe("human task detail (PR-13)", () => {
     expect(remountedInput.value).toBe("My list");
     expect(remountedInput.disabled).toBe(true);
 
-    // Attempting to submit again while still pending must NOT send a duplicate request.
     fireEvent.submit(remountedInput.form as HTMLFormElement);
     expect(server.calls.filter((c) => c.method === "createIssueChecklist").length).toBe(1);
 
@@ -1181,7 +1122,6 @@ describe("human task detail (PR-13)", () => {
     expect(server.calls.filter((c) => c.method === "createIssueChecklist").length).toBe(1);
     expect(server.work.checklists.filter((c) => c.title === "My list").length).toBe(1);
 
-    // Also verify createIssueChecklistItem error (403) after A -> B -> A remount reactively unlocks input for correction & retry.
     const itemInputBefore = within(checklistsA()).getByRole("textbox", {
       name: "Add item to My list",
     }) as HTMLInputElement;

@@ -1,9 +1,4 @@
-// A `mermaid` code block drawn as its diagram. The block stays Markdown code; the drawing stands under
-// it, and the code folds away once drawn. Mermaid is large, so it loads when a page has a diagram.
-//
-// A diagram's text can name an image or a style to load, and loading one tells another server who reads
-// the page. So a text that names any is never drawn: it stays as code. What Mermaid made is looked over
-// again, before it enters the page, for anything written in a way the first look missed.
+// Draws fenced mermaid blocks; rejects any text referencing external loads to prevent leaks.
 import { codeBlockSchema } from "@milkdown/kit/preset/commonmark";
 import type { Node } from "@milkdown/kit/prose/model";
 import type { EditorView, NodeView } from "@milkdown/kit/prose/view";
@@ -15,7 +10,6 @@ const character = (code: string | undefined, otherwise: string) => {
   return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : otherwise;
 };
 
-/** The text with its YAML, JSON and CSS escapes undone. */
 const unescaped = (text: string) =>
   text
     .replace(/\\(?:x([0-9a-f]{2})|u([0-9a-f]{4})|u\{([0-9a-f]{1,6})\}|U([0-9a-f]{8}))/gi, (all, ...codes) =>
@@ -27,7 +21,6 @@ const unescaped = (text: string) =>
     .replace(/\\([0-9a-f]{1,6})\s?/gi, (all, code) => character(code, all))
     .replace(/\\/g, "");
 
-/** CSS that loads: an import, or an image that is not a part of the same drawing. */
 const CSS_LOADS = /@import|image-set\s*\(|cross-fade\s*\(|url\s*\(\s*["']?\s*(?!["'#\s])/i;
 const LOADS = [
   CSS_LOADS,
@@ -39,16 +32,12 @@ const LOADS = [
   /"icon"\s*:/i,
 ];
 
-/**
- * Whether a diagram's text asks for anything outside it, read as each of Mermaid's parsers may read it: as
- * written, with its escapes undone, and with a backslash before any letter dropped.
- */
+/** True if diagram source requests external loads under raw, unescaped, or backslash-stripped parsing. */
 export const loadsOutside = (source: string) =>
   [source, unescaped(source), source.replaceAll("\\", "")].some((text) =>
     LOADS.some((each) => each.test(text)),
   );
 
-/** What Mermaid made, as elements that load nothing yet; null when putting it on the page would. */
 export function checkedDrawing(svg: string): SVGElement | null {
   const inert = document.createElement("template");
   inert.innerHTML = svg;
@@ -67,10 +56,8 @@ export function checkedDrawing(svg: string): SVGElement | null {
   return drawing;
 }
 
-/** The agents' tones tell apart the slices, branches and sections of a diagram; text reads on every wash. */
 const TONES = ["teal", "amber", "cobalt", "rose", "moss", "violet", "clay", "ink"] as const;
 
-/** Mermaid's configuration in the colors of the page now. */
 function configuration(): MermaidConfig {
   const probe = document.createElement("span");
   document.body.append(probe);
@@ -128,7 +115,6 @@ function configuration(): MermaidConfig {
           [`cScale${n}`, wash],
           [`cScalePeer${n}`, line],
           [`cScaleLabel${n}`, text],
-          // A branch is a line, so it takes the ink, and its name the page's own color on it.
           [`git${n}`, ink],
           [`gitBranchLabel${n}`, canvas],
         ];
@@ -146,15 +132,12 @@ function configuration(): MermaidConfig {
     theme: "base",
     fontFamily,
     themeVariables,
-    // What tells one thing from another has to read: an arrow's label, a swatch, a line over a bar, a curve.
     themeCSS: [
       `.edgeLabel rect { opacity: 1 } .legend rect { stroke: ${line} !important }`,
       "[class^=bar-plot] rect { fill-opacity: 0.3; stroke-width: 2px }",
-      // A curve may lie inside another, so what one fills is faint.
       ...inks.map((ink, n) => `.radarCurve-${n}, .radarLegendBox-${n} { fill: ${ink}; stroke: ${ink} }`),
       "[class^=radarCurve] { fill-opacity: 0.1 } [class^=radarLegendBox] { fill-opacity: 1 }",
     ].join(" "),
-    // What a diagram's own text may not change.
     secure: [
       "secure",
       "securityLevel",
@@ -198,7 +181,6 @@ export async function drawDiagram(source: string): Promise<Drawing> {
 }
 
 export type DiagramText = {
-  /** The drawing's accessible name. */
   label: string;
   showSource: string;
   hideSource: string;
@@ -214,7 +196,6 @@ export type DiagramLanguagePicker = {
   editableListeners: Set<() => void>;
 };
 
-/** Typing settles before the next drawing. */
 const SETTLE_MS = 300;
 
 class Diagram implements NodeView {
@@ -230,7 +211,6 @@ class Diagram implements NodeView {
   readonly #scheme = matchMedia("(prefers-color-scheme: dark)");
   readonly #repaint = () => this.#schedule(0);
   #timer: ReturnType<typeof setTimeout> | undefined;
-  /** Each drawing asked for: an older one that ends later is dropped. */
   #asked = 0;
 
   constructor(
@@ -323,7 +303,6 @@ class Diagram implements NodeView {
     const source = this.node.textContent;
     const drawing = source.trim() === "" ? null : await this.draw(source);
     if (asked !== this.#asked) return;
-    // Who is writing the diagram keeps the text they are on.
     if (drawing?.kind === "drawn" && this.#writing()) this.#open(true);
     this.#show(drawing);
   }
@@ -371,7 +350,6 @@ class Diagram implements NodeView {
   }
 }
 
-/** Creates the Mermaid diagram NodeView for a `code_block` with `language === "mermaid"`. */
 export function createDiagramView(
   node: Node,
   view: EditorView,
@@ -383,7 +361,6 @@ export function createDiagramView(
   return new Diagram(node, view, getPos, text, draw, languagePicker);
 }
 
-/** Every code block is the schema's own, but a `mermaid` one, which shows its diagram. */
 export const diagrams = (text: () => DiagramText, draw = drawDiagram) =>
   $view(codeBlockSchema.node, () => (node, view, getPos) => {
     if (node.attrs.language === "mermaid") return createDiagramView(node, view, getPos, text, draw);

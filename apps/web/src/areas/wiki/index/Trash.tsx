@@ -1,7 +1,3 @@
-// The wiki's trash, a sub-view of the index (`?view=trash`): one group, a row per page moved there,
-// with its folder, who moved it and when, and when it is gone for good (30 days after). Who may bring
-// one back or delete it for good is the server's answer per page (its author or an admin); everyone
-// else is told who can.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import { Button, Callout, EmptyState, Group, Icon, Row } from "@vanr/ui";
 import { RotateCcw, Trash2 } from "lucide-react";

@@ -22,14 +22,12 @@ import {
 const toggle = (xs: readonly string[], x: string, on: boolean) =>
   on ? (xs.includes(x) ? [...xs] : [...xs, x]) : xs.filter((y) => y !== x);
 
-/** What a tool needs granted before the runtime offers it, as a message key. */
 const NEEDS: Partial<Record<DeskTool, "bases" | "calendars" | "intake">> = {
   catalog_search: "bases",
   calendar_check: "calendars",
   trigger_sector_process: "intake",
 };
 
-/** A sentence under a group: a warning (warn), a failure (bad) or plain. */
 function Note({ tone, children }: { tone?: "warn" | "bad"; children: ReactNode }) {
   return (
     <p className="bridges-note" data-tone={tone}>
@@ -38,17 +36,12 @@ function Note({ tone, children }: { tone?: "warn" | "bad"; children: ReactNode }
   );
 }
 
-/** The customer-service actions the bridge may take on its own, as switch rows. A person is always one handoff away. */
 export function ToolGrants({
   tools,
   has,
   onToolsChange,
 }: {
   tools: DeskTool[];
-  /**
-   * What is granted, so a tool switched on without it can say so. `intake`: an active intake process; one that
-   * isn't active (or couldn't be checked) is `intakeInactive`.
-   */
   has: { bases: boolean; calendars: boolean; intake: boolean; intakeInactive: boolean };
   onToolsChange: (next: DeskTool[]) => void;
 }) {
@@ -103,13 +96,11 @@ export function GrantEditor({
   onBaseStatus,
 }: {
   workspaceId: string;
-  /** The sector the bridge will answer for: the runtime reaches only what that sector may. */
   sectorId: string | null;
   bases: T.DeskBaseGrant[];
   calendarIds: string[];
   onBasesChange: (next: T.DeskBaseGrant[]) => void;
   onCalendarsChange: (next: string[]) => void;
-  /** Where each granted Base stands against the Base as it is now. */
   onBaseStatus: (databaseId: string, status: BaseGrantStatus) => void;
 }) {
   const t = useMessages("desk");
@@ -241,7 +232,6 @@ export function GrantEditor({
   );
 }
 
-/** A granted Base as it is now, and where the grant stands against it, reported to the dialog. */
 function useBaseGrant(
   workspaceId: string,
   grant: T.DeskBaseGrant,
@@ -270,10 +260,6 @@ function BaseGrantCheck({
   return null;
 }
 
-/**
- * Checks every granted Base without showing it, for the parts of the dialog that don't list the grants: the server
- * checks a changed config whole, so a save waits on every Base however the dialog was opened.
- */
 export function BaseGrantChecks({
   workspaceId,
   bases,
@@ -288,7 +274,6 @@ export function BaseGrantChecks({
   ));
 }
 
-/** One granted Base: the views it may read, then the columns, each a switch; the grant ends with its removal. */
 function BaseGrant({
   workspaceId,
   grant,
@@ -301,7 +286,6 @@ function BaseGrant({
   workspaceId: string;
   grant: T.DeskBaseGrant;
   title: string | undefined;
-  /** The bound sector's name when it neither owns this Base nor holds a grant on it. */
   outsideSector: string | null;
   onChange: (next: T.DeskBaseGrant) => void;
   onRemove: () => void;

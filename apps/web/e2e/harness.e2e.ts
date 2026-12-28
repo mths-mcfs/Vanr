@@ -1,4 +1,3 @@
-// The fixtures' own promises, checked where a journey would trip over them.
 import { expect, test } from "./fixtures.ts";
 
 test("signIn after a sign-out gives a session that works again", async ({

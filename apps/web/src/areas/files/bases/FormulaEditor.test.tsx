@@ -1,5 +1,3 @@
-// The formula editor: what completes at the cursor and what it writes, where an error is underlined, and a
-// sheet of its own made only of Vanr's tokens.
 import { describe, expect, test } from "bun:test";
 import { CompletionContext, currentCompletions, startCompletion } from "@codemirror/autocomplete";
 import { EditorState } from "@codemirror/state";
@@ -19,7 +17,6 @@ const defs: BasePropDef[] = [
 ];
 const labels = { property: "Property", function: "Function" };
 
-/** The completions where the text has a "|". */
 function at(text: string, explicit = false) {
   const pos = text.indexOf("|");
   const state = EditorState.create({ doc: text.replace("|", ""), selection: { anchor: pos } });
@@ -27,7 +24,6 @@ function at(text: string, explicit = false) {
 }
 const names = (text: string, explicit?: boolean) => at(text, explicit).result?.options.map((o) => o.label);
 
-/** The text (with "|" at the cursor) after a completion is taken. */
 function taken(text: string, label: string) {
   const { state, result } = at(text);
   const option = result?.options.find((each) => each.label === label);
@@ -74,7 +70,6 @@ describe("completion", () => {
     expect(taken("round(prop('Ho|urs' ) * 2)", "Hours")).toBe('round(prop("Hours")| * 2)');
     expect(taken('prop("The| \\"big\\" one") + 1', "Hours")).toBe('prop("Hours")| + 1');
     expect(taken('prop("prop|")', "Hours")).toBe('prop("Hours")|');
-    // Not closed: what comes after is another part of the formula.
     expect(taken('prop("Ho| + prop("Hours")', "Hours")).toBe('prop("Hours")| + prop("Hours")');
     expect(taken('prop("Ho|) + 1', "Hours")).toBe('prop("Hours")| + 1');
     expect(taken('prop("Ho|" + 1', "Hours")).toBe('prop("Hours")| + 1');

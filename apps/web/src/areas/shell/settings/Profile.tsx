@@ -1,6 +1,3 @@
-// How the signed-in person appears in this workspace: their name, their handle (what others type
-// after @) and their own time zone, or the workspace's when they leave it empty. Each value is a
-// row that opens its own small editor.
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Person } from "@vanr/contract";
@@ -90,7 +87,6 @@ export function ProfileSection() {
   );
 }
 
-/** One value's editor. A change typed while the save is on its way keeps the dialog open with it. */
 function Editor({
   field,
   workspaceId,

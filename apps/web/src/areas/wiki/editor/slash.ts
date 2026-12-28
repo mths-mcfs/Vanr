@@ -1,6 +1,3 @@
-// The items of the editor's `/` menu, grouped by category (basic text, lists, rich blocks,
-// tables & diagrams; and table controls when the cursor is inside a table). Search reads the
-// localized label, optional description, and English + Portuguese keywords without accents.
 import { type CmdKey, commandsCtx, editorViewCtx, parserCtx, serializerCtx } from "@milkdown/kit/core";
 import type { Ctx } from "@milkdown/kit/ctx";
 import {
@@ -87,7 +84,7 @@ export type SlashCategory = "basic" | "lists" | "blocks" | "media" | "table";
 
 export const SLASH_CATEGORIES: readonly SlashCategory[] = ["basic", "lists", "blocks", "media", "table"];
 
-/** Where the cursor is: in a table, its first row can't be deleted, since Markdown has no table without it. */
+/** Table header rows cannot be deleted in Markdown. */
 export type SlashPlace = "text" | "tableHead" | "tableBody";
 
 export type SlashRunActions = {
@@ -104,7 +101,6 @@ export type SlashItem = {
 
 const call = <T>(ctx: Ctx, key: CmdKey<T>, payload?: T) => ctx.get(commandsCtx).call(key, payload);
 
-/** A task: a bulleted item with `checked`, which the Markdown keeps as `[ ]`. */
 function taskList(ctx: Ctx) {
   call(ctx, wrapInBulletListCommand.key);
   const view = ctx.get(editorViewCtx);
@@ -120,7 +116,6 @@ function taskList(ctx: Ctx) {
   }
 }
 
-/** A callout: a blockquote whose first paragraph starts with `[!<kind>]`. */
 const insertCallout = (kind: CalloutKind) => (ctx: Ctx) => {
   const view = ctx.get(editorViewCtx);
   const { $from } = view.state.selection;
@@ -152,7 +147,6 @@ const insertCallout = (kind: CalloutKind) => (ctx: Ctx) => {
   updated.dispatch(tr.setSelection(TextSelection.create(tr.doc, caret)));
 };
 
-/** A toggle: converts the targeted block via `blockOps` so sibling items and inline atoms survive. */
 function insertToggle(ctx: Ctx) {
   const view = ctx.get(editorViewCtx);
   if (!view.editable) return;
@@ -167,7 +161,6 @@ function insertToggle(ctx: Ctx) {
   });
 }
 
-/** Aligns the cursor's whole column, as Markdown keeps it, and leaves the cursor where it was. */
 const align = (to: "left" | "center" | "right") => (ctx: Ctx) => {
   const view = ctx.get(editorViewCtx);
   const { from } = view.state.selection;
@@ -237,7 +230,6 @@ const TABLE_ITEMS: readonly SlashItem[] = [
 
 // Ordered by `SLASH_CATEGORIES` so the flat keyboard-navigation list matches the visual groups.
 const TEXT_ITEMS: readonly SlashItem[] = [
-  // Basic / Text
   {
     id: "text",
     category: "basic",
@@ -280,7 +272,6 @@ const TEXT_ITEMS: readonly SlashItem[] = [
     keywords: ["divider", "hr", "rule", "separator", "divisor", "divisoria", "linha"],
     run: (ctx) => call(ctx, insertHrCommand.key),
   },
-  // Lists
   {
     id: "bullet",
     category: "lists",
@@ -302,7 +293,6 @@ const TEXT_ITEMS: readonly SlashItem[] = [
     keywords: ["task", "todo", "checkbox", "checklist", "tarefa", "tarefas", "check"],
     run: taskList,
   },
-  // Rich blocks (Callouts, Toggle, Code)
   {
     id: "callout",
     category: "blocks",
@@ -345,7 +335,6 @@ const TEXT_ITEMS: readonly SlashItem[] = [
     keywords: ["code", "snippet", "fence", "codigo", "bloco"],
     run: (ctx) => call(ctx, createCodeBlockCommand.key),
   },
-  // Media, tables & diagrams
   {
     id: "image",
     category: "media",
@@ -403,7 +392,6 @@ const itemsAt: Record<SlashPlace, readonly SlashItem[]> = {
   tableBody: TABLE_ITEMS,
 };
 
-/** The items for where the cursor is whose label, optional description, or keywords hold the query. */
 export function filterSlash(
   query: string,
   label: (item: SlashItem) => string,

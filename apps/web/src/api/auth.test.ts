@@ -1,4 +1,3 @@
-// The sign-in service's calls: the one part of the server the shared client does not cover.
 import { describe, expect, test } from "bun:test";
 import { type FetchLike, isApiError } from "@vanr/client";
 import { createAuthApi } from "./auth.ts";
@@ -78,7 +77,6 @@ describe("a failed sign-in call is the client's ApiError", () => {
     const error = authError(502, "<html>Bad gateway</html>", null);
     expect(error.status).toBe(502);
     expect(error.code).toBe("http_502");
-    // With no code in the body, the only code there is is the status.
     expect(error.rawCode).toBe("http_502");
   });
 
@@ -88,7 +86,6 @@ describe("a failed sign-in call is the client's ApiError", () => {
     expect(parseRetryAfter(" 12 ", now)).toBe(12);
     expect(parseRetryAfter("86400", now)).toBe(86_400);
     expect(parseRetryAfter("Sat, 14 Nov 2026 12:00:10 GMT", now)).toBe(10);
-    // A date that already passed is a wait that is over, not a missing one.
     expect(parseRetryAfter("Sat, 14 Nov 2026 11:59:00 GMT", now)).toBe(-60);
     for (const header of [null, "", "soon", "-3", "1.5", "1e3", "12:00:10"]) {
       expect(parseRetryAfter(header, now), String(header)).toBeUndefined();

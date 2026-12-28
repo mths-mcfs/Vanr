@@ -13,11 +13,9 @@ function setup() {
   return { server, sectors };
 }
 
-/** A group of the page, by its label: a list when it holds only rows. */
 async function group(name: string) {
   const found = await waitFor(() => {
     const each = screen.queryByRole("list", { name }) ?? screen.queryByRole("group", { name });
-    // A group still loading is replaced by the loaded one, so wait for that.
     if (each === null || each.getAttribute("aria-busy") === "true") throw new Error(`No group named ${name}`);
     return each;
   });
@@ -33,7 +31,6 @@ describe("a sector's page", () => {
     expect((await screen.findByRole("switch", { name: "Running" })).getAttribute("aria-checked")).toBe(
       "true",
     );
-    // The frame keeps its own strip of open tabs; the page itself has none.
     const main = within(screen.getByRole("main"));
     expect(main.queryByRole("tablist") === null).toBe(true);
     expect(main.queryByRole("tab") === null).toBe(true);
@@ -112,7 +109,6 @@ describe("a sector's page", () => {
     expect(detail.getByText("Left this month")).toBeDefined();
     expect(detail.getByText("$140")).toBeDefined();
     expect(detail.getByText("$200 a month")).toBeDefined();
-    // The sub-view has no switch of its own; its first row leads back to the sector.
     expect(screen.queryByRole("switch") === null).toBe(true);
     expect(screen.getByRole("link", { name: /Print jobs for the shops/ }).getAttribute("href")).toBe(PRINT);
 
@@ -212,7 +208,6 @@ describe("a sector's processes", () => {
     expect(within(quotes).getByText("draft")).toBeDefined();
     expect(quotes.getAttribute("href")).toBe(`/workspace/${WORKSPACE}/processes/proc_quotes`);
     expect(processes.queryByText("Ticket triage") === null).toBe(true);
-    // Pausing and resuming a process happens on its own page.
     expect(processes.queryByRole("button") === null).toBe(true);
   });
 
@@ -371,7 +366,6 @@ describe("a sector's settings", () => {
     await app.user.click(danger.getAllByRole("button", { name: "Archive sector" })[0] as HTMLElement);
     const archive = within(await screen.findByRole("alertdialog", { name: "Archive Print?" }));
     await app.user.click(archive.getByRole("button", { name: "Archive sector" }));
-    // Archived, it takes no change: the page shows the sector, whose switch says so and does not move.
     expect(
       await screen.findByText("This sector is archived: it keeps its history and runs nothing."),
     ).toBeDefined();
@@ -499,7 +493,6 @@ describe("how a sector runs", () => {
     ).toBe(true);
     const runner = profile.getByRole("combobox", { name: /^Runner/ });
     await app.user.click(runner);
-    // Granted only to read: the server would refuse it.
     expect(await screen.findByRole("option", { name: "None" })).toBeDefined();
     expect(screen.queryByRole("option", { name: "Shed box" }) === null).toBe(true);
     await app.user.click(await screen.findByRole("option", { name: "Studio Mac" }));
@@ -554,7 +547,6 @@ describe("how a sector runs", () => {
     expect(screen.queryByRole("option", { name: "Secret Other Model" })).toBeNull();
     await app.user.keyboard("{Escape}");
 
-    // Selecting the custom credential scopes listModels to that credential, offers Llama 3.2, and saves cleanly.
     await chooseOption(app, profile.getByRole("combobox", { name: /^Credential/ }), "Birchwood Ollama");
     await waitFor(() =>
       expect(
@@ -595,7 +587,6 @@ describe("how a sector runs", () => {
     let profile = within(await screen.findByRole("form", { name: "How it runs" }));
     await app.user.click(profile.getByRole("combobox", { name: /^Runner/ }));
     expect(await screen.findByRole("option", { name: "Studio Mac" })).toBeDefined();
-    // The grant is live but the runner is not: the server would refuse it (`sector.not_granted`).
     expect(screen.queryByRole("option", { name: "Shed box" }) === null).toBe(true);
     app.unmount();
 
@@ -623,7 +614,6 @@ describe("how a sector runs", () => {
     expect((field as HTMLInputElement).value).toBe("");
     expect(save().hasAttribute("disabled")).toBe(true);
 
-    // Out of range values show an error and block saving.
     await app.user.type(field, "51");
     expect(profile.getByText("Write a whole number from 1 to 50, or leave it blank.")).toBeDefined();
     expect(save().hasAttribute("disabled")).toBe(true);
@@ -636,7 +626,6 @@ describe("how a sector runs", () => {
       server.calls.filter((call) => call.method === "updateSector").at(-1)?.params.executionProfile,
     ).toEqual({ maxConcurrency: 16 });
 
-    // Editing another profile field without touching maxConcurrency leaves it out of the patch and preserves it.
     await chooseOption(app, profile.getByRole("combobox", { name: /^Effort/ }), "High");
     await app.user.click(save());
     await waitFor(() => expect(print.executionProfile).toEqual({ effort: "high", maxConcurrency: 16 }));
@@ -644,7 +633,6 @@ describe("how a sector runs", () => {
       server.calls.filter((call) => call.method === "updateSector").at(-1)?.params.executionProfile,
     ).toEqual({ effort: "high" });
 
-    // Clearing the field sends null so the sector returns to the default (8).
     await app.user.clear(field);
     await app.user.click(save());
     await waitFor(() => expect(print.executionProfile).toEqual({ effort: "high" }));
@@ -670,7 +658,6 @@ describe("a sector's projects", () => {
     expect(within(catalogue).getByText("Workspace")).toBeDefined();
     expect(within(catalogue).getByText("1 open")).toBeDefined();
 
-    // ProjectsGroup mounts as a Group beside ProcessesGroup: still zero tablist/tab inside <main>.
     const main = within(screen.getByRole("main"));
     expect(main.queryByRole("tablist") === null).toBe(true);
     expect(main.queryByRole("tab") === null).toBe(true);
@@ -725,7 +712,6 @@ describe("a sector's projects", () => {
     await app.user.click(projects.getByRole("button", { name: "New project" }));
     await screen.findByRole("dialog", { name: "New project" });
 
-    // Archive the sector while the New project dialog is open.
     const print = sectors.sectors[0];
     if (print === undefined) throw new Error("Expected Print sector");
     print.archivedAt = "2026-11-15T12:00:00.000Z";

@@ -1,6 +1,3 @@
-// Lazy-loaded Base view embedded inside a wiki page. Imports `files.css` on demand so cold-opening
-// a wiki page with a ```base block renders tables, boards, lists, galleries, charts, calendars, and
-// forms with full Bases styling without pulling `files.css` into pages without embeds.
 import "../../../styles/files.css";
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";

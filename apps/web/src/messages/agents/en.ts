@@ -1,10 +1,8 @@
 import type { Catalog } from "../../i18n/format.ts";
 
-/** Agents, skills and runners. `area.purpose` is shown on the routes of the area that are not built yet. */
 export default {
   "area.purpose": "The workspace's Principal Agent, its skills and the runners its tools may work on.",
 
-  // The cover.
   "team.working": "At work",
   "team.someAgent": "An agent",
   "principal.none": "This workspace has no Principal Agent yet.",
@@ -23,10 +21,8 @@ export default {
   "limits.where.cloud": "In the cloud",
   "limits.where.runner": "On a runner",
 
-  // The card of a picked agent.
   "card.role": "Role",
 
-  // Roles.
   "role.assistant": "Assistant",
   "role.support": "Support",
   "role.sales": "Sales",
@@ -56,10 +52,8 @@ export default {
   "roleHint.people": "Supports recruiting, onboarding and day-to-day team matters.",
   "roleHint.custom": "You write what it does from scratch.",
 
-  // Loading what the forms need.
   "new.membersFailed": "The members could not be loaded",
 
-  // Fields.
   "field.name": "Name",
   "field.instructions": "Instructions",
   "field.count": "{count} of {max} characters",
@@ -107,7 +101,6 @@ export default {
   "audience.owner": "Only its owner",
   "audience.pickOne": "Choose one person or more.",
 
-  // The profile.
   "profile.title": "Agent",
   "profile.failed": "The agent could not be loaded",
   "profile.archived": "This agent is archived: it no longer answers, and nothing here can change.",
@@ -133,7 +126,6 @@ export default {
   "run.failed": "Failed",
   "run.canceled": "Canceled",
 
-  // Instructions and their history.
   "instructions.title": "Instructions",
   "instructions.help": "What the agent reads before every answer.",
   "instructions.adminOnly": "Only admins change the instructions.",
@@ -170,7 +162,6 @@ export default {
   "history.source.undo": "Undone",
   "history.source.redo": "Redone",
 
-  // The lab.
   "lab.denied": "The lab is for the agent's owner and admins",
   "lab.deniedBody": "Ask them to test a change before it goes live.",
   "lab.archived": "The lab is closed for an archived agent",
@@ -213,7 +204,6 @@ export default {
   "lab.present": "Says “{snippet}”",
   "lab.errored": "No answer ({code})",
 
-  // The model.
   "model.title": "Model",
   "model.testValue": "Test model",
   "model.help": "The model Vanr calls to answer for the agent.",
@@ -248,14 +238,12 @@ export default {
   "harness.reason.runner_old": "{harness} requires a newer runner version.",
   "harness.reason.tool_off": "{harness} is turned off on the agent's runner.",
 
-  // The agent's skills.
   "agentSkills.title": "Skills",
   "agentSkills.failed": "The skills could not be loaded",
   "agentSkills.empty": "The workspace has no skills yet",
   "agentSkills.on": "{name} is on for this agent",
   "agentSkills.off": "{name} is off for this agent",
 
-  // Activity and saving a run as a skill.
   "activity.title": "Activity",
   "activity.help": "The agent's latest runs, newest first.",
   "activity.failed": "The activity could not be loaded",
@@ -274,7 +262,6 @@ export default {
   "saveSkill.saved": "{name} was added to the skills",
   "saveSkill.enable": "Turn it on for {name}",
 
-  // The workspace's skills.
   "skills.failed": "The skills could not be loaded",
   "skills.add": "Add a skill",
   "skills.empty": "No skills yet",
@@ -335,7 +322,6 @@ export default {
   "skill.save": "Save",
   "skill.saved": "{name} was saved",
 
-  // The profile's settings.
   "settings.title": "Name and face",
   "settings.ownerOnly": "As its owner you change its appearance and who may talk to it.",
   "settings.handle": "Mentioned as @{handle}",
@@ -343,7 +329,6 @@ export default {
   "settings.unsaved": "Unsaved changes",
   "settings.saved": "Settings saved",
 
-  // The area's own error codes.
   "error.agent.archived": "This agent is archived.",
   "error.agent.handle_taken": "That handle is taken. Pick another.",
   "error.agent_test_case.full": "This agent already has the most test cases it can hold.",
@@ -361,7 +346,6 @@ export default {
   "error.memory_review.same_path":
     "Two memories cannot stay active at the same file path. Supersede the old one or reject this change.",
 
-  // Memory.
   "memory.title": "Memory",
   "memory.help": "What the agent keeps between conversations.",
   "memory.failed": "The memory could not be loaded",
@@ -442,7 +426,6 @@ export default {
   "memory.review.approved": "Memory approved",
   "memory.review.rejected": "Review rejected",
 
-  // Environment, secrets, network and browser.
   "env.title": "Where its tools run",
   "env.help": "The runner where the agent runs commands, Claude Code, Codex and its browser.",
   "env.failed": "The agent's environment could not be loaded",
@@ -601,7 +584,6 @@ export default {
   "takeover.failSubmit": "Tell the agent it didn't work",
   "takeover.reported": "The agent knows it didn't work",
 
-  // The browser, live.
   "live.label": "{agent}'s browser",
   "live.loading": "Connecting to the browser…",
   "live.ended": "The browser closed.",
@@ -630,7 +612,6 @@ export default {
   "live.dialog.stay": "Stay",
   "live.dialog.driverAnswers": "Whoever is driving answers it.",
 
-  // The browser steps of a run.
   "browserLog.title": "Browser steps",
   "browserLog.loading": "Loading the browser steps…",
   "browserLog.failed": "The browser steps could not be loaded",
@@ -641,7 +622,6 @@ export default {
   "browserLog.injection": "The page tried to give orders",
   "browserLog.blockedBefore": "Asked a person first",
 
-  // Runners and pairing.
   "runners.title": "Runners",
   "runners.connect": "Connect a machine",
   "runners.failed": "The runners could not be loaded",
@@ -759,7 +739,6 @@ export default {
   "reach.area.debate": "Debates",
   "reach.area.bases": "Bases",
 
-  // AI providers and credentials.
   "provider.name.anthropic": "Anthropic",
   "provider.name.openai": "OpenAI",
   "provider.name.google": "Google",

@@ -1,7 +1,3 @@
-// Pure ProseMirror operations for the wiki editor's BubbleMenu and BlockMenu: safe link validation,
-// inline mark inspection and toggling, lossless block conversion (including toggle and nested
-// blocks), duplication, sibling reordering with selection preservation, safe deletion, and
-// inserting a new paragraph below a block.
 import { toggleMark } from "@milkdown/kit/prose/commands";
 import { Fragment, type Mark, type Node as ProseMirrorNode, type Schema } from "@milkdown/kit/prose/model";
 import { type EditorState, Selection, TextSelection } from "@milkdown/kit/prose/state";
@@ -54,7 +50,6 @@ export type BlockTarget = {
   pos: number;
   node: ProseMirrorNode;
   parent: ProseMirrorNode;
-  /** Start position of `parent` in the document (`0` when `parent` is `doc`). */
   parentPos: number;
   index: number;
   canMoveUp: boolean;
@@ -69,12 +64,7 @@ const HAS_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const HAS_WHITESPACE = /\s/;
 const SAFE_ORIGIN = "https://vanr.invalid";
 
-/**
- * Validates a link URL from the bubble menu: allows explicit `http://` / `https://`, `mailto:`,
- * root-relative paths starting with `/` (rejecting `//` and `/\`), and `#` hash anchors. Rejects
- * control characters, internal whitespace, `javascript:`, `data:`, `vbscript:`, and all other
- * schemes. Always returns the exact validated `trimmed` string.
- */
+/** Allows http(s), mailto, root-relative (not // or /\), and # links; rejects control chars and other schemes. */
 export function validateLinkUrl(raw: string): { ok: true; href: string } | { ok: false } {
   const trimmed = raw.trim();
   if (trimmed === "" || HAS_CONTROL.test(trimmed) || HAS_WHITESPACE.test(trimmed)) return { ok: false };
@@ -210,7 +200,6 @@ const STRUCTURAL_INCOMPATIBLE_FOR_TEXT = new Set([
 ]);
 const STRUCTURAL_INCOMPATIBLE_FOR_CODE = new Set(["table", "hr"]);
 
-/** Returns whether `node` can be converted to `kind` without destructively flattening incompatible structure. */
 export function canConvertBlockTo(node: ProseMirrorNode, kind: TurnIntoKind): boolean {
   const name = node.type.name;
   if (NON_CONVERTIBLE_BLOCKS.has(name)) return false;
@@ -350,8 +339,7 @@ function makeTarget(
   parentPos: number,
   index: number,
 ): BlockTarget {
-  // Inside a toggle or list_item, child 0 is `toggle_summary` or the item's main paragraph, so
-  // movable nested blocks start at index 1.
+  // Child 0 in toggle/list_item is toggle_summary or main paragraph.
   const minIndex = parent.type.name === "toggle" || parent.type.name === "list_item" ? 1 : 0;
   const allowedTurnInto = allowedTurnIntoFor(node);
   return {
@@ -368,19 +356,11 @@ function makeTarget(
   };
 }
 
-/**
- * Resolves the block targeted by a position (either the hovered block from `BlockProvider` or the
- * current cursor position). Preserves nested targets (`list_item` in a multi-item list, nested
- * sublist/block inside a `list_item`, `paragraph` in a multi-block `blockquote`, body block in a
- * `toggle`) while promoting single-child wrappers (`blockquote` or list with 1 child) to the
- * container itself.
- */
 export function resolveBlockTarget(state: EditorState, hintPos?: number): BlockTarget | null {
   const { doc } = state;
   if (doc.childCount === 0) return null;
   const rawPos = Math.max(0, Math.min(doc.content.size, hintPos ?? state.selection.$from.pos));
 
-  // Fast path: `hintPos` already sits directly before a targetable block child of a container.
   const directNode = doc.nodeAt(rawPos);
   if (directNode?.isBlock && !WALK_UP_ONLY_NODES.has(directNode.type.name)) {
     const $direct = doc.resolve(rawPos);
@@ -401,7 +381,6 @@ export function resolveBlockTarget(state: EditorState, hintPos?: number): BlockT
     }
   }
 
-  // Otherwise resolve inside the node and walk up to the closest targetable child of a container.
   const insidePos = directNode?.isBlock && rawPos + 1 <= doc.content.size ? rawPos + 1 : rawPos;
   const $pos = doc.resolve(insidePos);
 
@@ -428,7 +407,6 @@ export function resolveBlockTarget(state: EditorState, hintPos?: number): BlockT
   return first === null ? null : makeTarget(0, first, doc, 0, 0);
 }
 
-/** Resolves the enclosing block that can accept a sibling `paragraph` (child of `doc` or `toggle`). */
 function resolveParagraphHostTarget(state: EditorState, hintPos?: number): BlockTarget | null {
   const { doc } = state;
   if (doc.childCount === 0) return null;
@@ -592,8 +570,7 @@ function hasBalancedParens(text: string): boolean {
 }
 
 function formatMarkdownDestination(dest: string): string {
-  // CommonMark bare destinations cannot contain whitespace, ASCII control chars, `<`, `>`, `\`,
-  // or unbalanced parentheses; wrap in `<...>` and escape `\`, `<`, `>` when any apply.
+  // Wrap destinations violating CommonMark bare syntax in <...> and escape \, <, >.
   const needsAngleBrackets =
     dest === "" ||
     // biome-ignore lint/suspicious/noControlCharactersInRegex: CommonMark forbids ASCII control chars in bare destinations
@@ -670,11 +647,6 @@ function markDelimiters(mark: Mark): [string, string] | null {
   }
 }
 
-/**
- * Serializes inline content of a textblock into Markdown text preserving inline atoms (`wiki_link`,
- * `wiki_mention`, `wiki_raw`, `image`) and active marks (`strong`, `emphasis`, `strike_through`,
- * `highlight`, `inlineCode`, `link`).
- */
 function serializeInlineToMarkdown(node: ProseMirrorNode, preserveMarks: boolean): string {
   const out: string[] = [];
   const active: Mark[] = [];
@@ -718,7 +690,6 @@ function serializeInlineToMarkdown(node: ProseMirrorNode, preserveMarks: boolean
   return out.join("");
 }
 
-/** Splits an inline fragment at `hardbreak` nodes and raw newlines so single-line nodes like headings never carry breaks. */
 function splitInlineOnHardbreak(fragment: Fragment, schema: Schema): Fragment[] {
   const lines: ProseMirrorNode[][] = [[]];
   fragment.forEach((child) => {
@@ -980,11 +951,7 @@ export type MarkdownCodec = {
   serialize: (doc: ProseMirrorNode) => string;
 };
 
-/**
- * Ensures replacement nodes are already at their canonical Markdown fixpoint (`md1 === md2`) so
- * raw text like `#tag` or `https://example.com` coming from a `code_block` parses into `wiki_raw`
- * / `link` immediately instead of drifting between the 1st and 2nd serialization.
- */
+/** Canonicalize replacement nodes to a Markdown fixpoint so raw tokens parse immediately. */
 function canonicalizeBlocks(
   blocks: ProseMirrorNode[],
   schema: Schema,
@@ -1035,10 +1002,6 @@ function markEnclosingListItemSpread(
   }
 }
 
-/**
- * Converts the block at `targetPos` into `kind` while preserving inline formatting, inline atoms,
- * and nested siblings. Rejects incompatible structural conversions cleanly.
- */
 export function turnBlockInto(
   view: EditorView,
   targetPos: number,
@@ -1058,13 +1021,11 @@ export function turnBlockInto(
     return true;
   }
 
-  // Converting a single `list_item` inside a multi-item list operates only on THAT item so sibling
-  // items keep their checkboxes and list type intact.
+  // Operating on one list_item inside a multi-item list preserves sibling items.
   if (
     node.type.name === "list_item" &&
     (parent.type.name === "bullet_list" || parent.type.name === "ordered_list")
   ) {
-    // Toggling bullet <-> task inside a bullet_list only flips `checked` on this single list_item.
     if (parent.type.name === "bullet_list" && (kind === "bullet" || kind === "task")) {
       const nextAttrs = {
         ...node.attrs,
@@ -1079,7 +1040,6 @@ export function turnBlockInto(
       return true;
     }
 
-    // For ordered <-> bullet/task or non-list targets, split the enclosing list around this item.
     const rawReplacement =
       kind === "bullet" || kind === "ordered" || kind === "task"
         ? buildList(parent.type.create(parent.attrs, [node]), schema, kind)
@@ -1122,7 +1082,6 @@ export function turnBlockInto(
   const tr = view.state.tr.replaceWith(pos, end, Fragment.from(replacement));
   markEnclosingListItemSpread(tr, pos, replacement);
 
-  // If converting a single textblock directly from BubbleMenu, keep the highlighted text selected.
   const firstNew = replacement[0];
   if (
     preserveSelection !== undefined &&
@@ -1147,7 +1106,6 @@ export function turnBlockInto(
   return true;
 }
 
-/** Inserts an empty paragraph below the targeted block, focuses it, and opens the `/` menu with zero residual text. */
 export function insertParagraphAfterBlock(view: EditorView, targetPos?: number): number | null {
   if (!view.editable) return null;
   const target = resolveParagraphHostTarget(view.state, targetPos);
@@ -1163,7 +1121,6 @@ export function insertParagraphAfterBlock(view: EditorView, targetPos?: number):
   return cursorPos;
 }
 
-/** Duplicates the targeted block immediately below it (preserving siblings when inside lists/quotes/toggles). */
 export function duplicateBlock(view: EditorView, targetPos: number): number | null {
   if (!view.editable) return null;
   const target = resolveBlockTarget(view.state, targetPos);
@@ -1195,17 +1152,11 @@ function restoreSelectionInMovedBlock(
         tr.setSelection(TextSelection.create(tr.doc, from, to));
         return;
       }
-    } catch {
-      // Fall back to nearest valid selection below.
-    }
+    } catch {}
   }
   tr.setSelection(Selection.near(tr.doc.resolve(Math.min(newPos + 1, tr.doc.content.size))));
 }
 
-/**
- * Swaps the targeted block with its previous or next sibling, restoring any relative TextSelection
- * that belonged to the moved block, and returns the block's new position.
- */
 export function moveBlock(
   view: EditorView,
   targetPos: number,
@@ -1241,13 +1192,6 @@ export function moveBlock(
   return newPos;
 }
 
-/**
- * Deletes the targeted block safely:
- * - For a nested child (`list_item` inside a multi-item list, `paragraph` inside a multi-block
- *   `blockquote`, or body block inside a `toggle`), removes only that child, keeping siblings intact.
- * - If deleting the last child of a list/blockquote, removes the enclosing container cleanly.
- * - If it is the document's only block, replaces it with a valid empty paragraph.
- */
 export function deleteBlock(view: EditorView, targetPos: number): boolean {
   if (!view.editable) return false;
   const target = resolveBlockTarget(view.state, targetPos);

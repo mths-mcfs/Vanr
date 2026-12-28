@@ -1,4 +1,3 @@
-// The wiki in Portuguese: the index, a page and its history, by what a person reads on screen.
 import { describe, expect, test } from "bun:test";
 import { screen, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../test/app.tsx";
@@ -16,12 +15,10 @@ describe("a wiki em português", () => {
     expect(Object.entries(ptBR).filter(([, text]) => text === "")).toEqual([]);
     expect(Object.keys(sectorsPtBR).sort()).toEqual(Object.keys(sectorsEn).sort());
     expect(Object.entries(sectorsPtBR).filter(([, text]) => text === "")).toEqual([]);
-    // S9: confirmações de mudança de tipo/setor de página oficial nunca prometem efeito imediato ("na hora").
     expect(ptBR["governance.confirm.kindBody"]).toContain("continua vigente");
     expect(ptBR["governance.confirm.kindBody"]).not.toContain("na hora");
     expect(ptBR["governance.confirm.scopeBody"]).toContain("continua vigente");
     expect(ptBR["governance.confirm.scopeBody"]).not.toContain("na hora");
-    // S13: confirmações de página arquivada nunca afirmam versão oficial vigente ou revisão.
     expect(ptBR["governance.confirm.archivedKindBody"]).toContain("ainda arquivada");
     expect(ptBR["governance.confirm.archivedKindBody"]).not.toContain("continua vigente");
     expect(ptBR["governance.confirm.archivedScopeBody"]).toContain("ainda arquivada");

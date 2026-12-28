@@ -1,10 +1,3 @@
-// The receipt of what an agent changed from one message (a post, a reminder, a memory, a page), with
-// undo and redo while the window is open. A post or an email waits in the send queue first: the
-// receipt counts the seconds down, and undoing then cancels it. The approval's group shows its rows
-// once the approved action ran; the conversation shows it as a compact group of its own under the
-// agent's answer. Who may undo follows the server's rule (queue.ts); the button disappears when the
-// window closes.
-
 import { useApiMutation } from "@vanr/client/react";
 import type { AgentAction, Message } from "@vanr/contract";
 import { Button, Group, Row } from "@vanr/ui";
@@ -14,7 +7,6 @@ import { useClock, useSecondsUntil } from "../../../platform/clock.tsx";
 import { type Directory, type Me, useOutcome } from "../shared.tsx";
 import { isOpen, mayUndo, offer, queueOf } from "./queue.ts";
 
-/** Re-renders when the next undo window closes, so its button goes away on time. */
 function useWindowTick(actions: readonly AgentAction[]): number {
   const clock = useClock();
   const [now, setNow] = useState(() => clock.now());
@@ -36,7 +28,6 @@ type ReceiptProps = {
   directory: Directory;
 };
 
-/** The receipt under the agent's answer in a conversation: a compact group of its own. */
 export function ActionReceipt(props: ReceiptProps) {
   return (
     <Group className="control-compact">
@@ -45,7 +36,6 @@ export function ActionReceipt(props: ReceiptProps) {
   );
 }
 
-/** The receipt's rows, for a group that already holds them (the approval's). */
 export function ReceiptRows({ workspaceId, message, me, directory }: ReceiptProps) {
   const t = useMessages("control");
   const outcome = useOutcome();

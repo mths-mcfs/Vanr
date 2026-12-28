@@ -1,7 +1,3 @@
-// My Work screen: open human tasks assigned to the signed-in user, grouped into Overdue,
-// Today, Upcoming and No date, with 1-click completion, inline due date & priority editing,
-// project badges, live fail-closed per-project write permissions, midnight/visibility date
-// rollover, and the shared TaskPeek side panel.
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import {
@@ -67,7 +63,7 @@ function msUntilNextLocalMidnight(now = new Date()): number {
   return Math.max(1_000, nextMidnight.getTime() - now.getTime());
 }
 
-/** S7: keeps local YYYY-MM-DD current across midnight rollovers and tab focus/visibility resume. */
+/** Keeps local YYYY-MM-DD current across midnight and tab visibility changes. */
 function useLocalToday(): string {
   const [today, setToday] = useState(() => localToday());
 
@@ -143,8 +139,7 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
     [projectsQuery.data],
   );
 
-  // S5: query membership for every distinct private project referenced by My Work tasks (D6-safe:
-  // never queries members on workspace/sector projects or for confirmed live admins).
+  // Query membership only for private projects referenced by tasks (never for confirmed live admins).
   const privateProjectIds = useMemo(() => {
     if (
       !sessionLive ||
@@ -175,7 +170,6 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
     })),
   });
 
-  // Map projectId -> live write access (fail-closed while pending, fetching, or errored).
   const privateWriteAccess = useMemo(() => {
     const map = new Map<string, boolean>();
     for (const [index, projectId] of privateProjectIds.entries()) {
@@ -211,8 +205,7 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
     [isAdminLive, privateWriteAccess, projectsById, projectsFresh, sessionLive],
   );
 
-  // S5: synchronous QueryClient-backed access check so async handlers never rely on a
-  // stale React render closure after awaiting status/project/column queries.
+  // Synchronous QueryClient-backed check so async handlers never use stale closures.
   const canEditIssueNow = useCallback(
     (issue: Issue, fetchedProject?: Project): boolean => {
       const sessionState = queryClient.getQueryState<Me | null>(sessionHandle.options.queryKey);
@@ -266,7 +259,7 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
     [client, queryClient, sessionHandle.options.queryKey, workspaceId],
   );
 
-  // S5: after a denied write (403/404), revalidate session, rows, and affected project permissions immediately.
+  // Revalidate session, rows, and affected project permissions after 403/404.
   const invalidateOnDenied = useCallback(
     (issue: Issue) => {
       void queryClient.invalidateQueries({ queryKey: sessionHandle.options.queryKey });
@@ -385,8 +378,7 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
           outcome.failed(new Error(t("myWork.noDoneStatus")), t("myWork.noDoneStatus"));
           return;
         }
-        // S5: re-verify live session, project visibility, and private membership directly from
-        // QueryClient state before firing the mutation (even before React re-renders).
+        // Re-verify live permissions from QueryClient before mutating.
         if (!canEditIssueNow(issue, fetchedProject)) {
           return;
         }
@@ -432,7 +424,7 @@ function MyWorkView({ workspaceId }: { workspaceId: string }) {
       </>
     );
   }
-  // S5: an error or access refusal on refresh always wins over stale cached rows.
+  // Refresh errors win over stale cached rows.
   if (myWork.isError) {
     return (
       <>

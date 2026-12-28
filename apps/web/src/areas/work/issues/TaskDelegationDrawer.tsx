@@ -1,7 +1,3 @@
-// Optional Delegation & AI drawer on a task: closed by default so human task views stay free of
-// technical AI noise (USD cap, tool/session logs, AI verification criteria, triage). Expanding
-// reveals sector delegation (`delegatedSectorId`) and agent/AI controls respecting D4 (no AI
-// agent delegation on private projects).
 import { useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueColumn, IssuePatch } from "@vanr/contract";
 import { Button, Callout, Chip, Group, Row, Select, SelectItem } from "@vanr/ui";
@@ -49,7 +45,6 @@ export function TaskDelegationDrawer({
 
   const delegatedSectorId = issue.delegatedSectorId ?? null;
 
-  // Fetch sectors when the drawer is open or when a delegated sector chip needs its name.
   const sectorsQuery = useApiQuery(
     "listSectors",
     { workspaceId, query: { archived: "1" } },

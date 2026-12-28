@@ -1,4 +1,3 @@
-// The Principal Agent's place, its views, the skills and the runners in Portuguese.
 import { expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { chooseOption, newServer, renderApp } from "../../../test/app.tsx";
@@ -75,11 +74,9 @@ test("o pareamento por código, em português", async () => {
 });
 
 test("o dinheiro do mês no formato do português", async () => {
-  // Spend only comes to whoever may view usage: an admin here.
   await renderApp({ path: `${BASE}/agents/agt_scout`, signedInAs: "usr_jonas", languages });
   const meter = await screen.findByRole("meter", { name: /^Orçamento de / });
   expect(meter.getAttribute("aria-valuetext")?.replace(/\s/g, " ")).toBe("US$ 5 de US$ 50");
-  // O orçamento é dos setores: a linha leva até eles.
   const row = meter.closest("a");
   expect(row?.textContent?.replace(/\s/g, " ")).toContain("de US$ 50");
   expect(row?.getAttribute("href")).toBe(`${BASE}/sectors`);

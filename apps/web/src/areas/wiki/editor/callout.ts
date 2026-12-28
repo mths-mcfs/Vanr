@@ -1,7 +1,4 @@
-// Styled callouts on top of standard Markdown blockquotes (`> [!info]`, `> [!tip]`, `> [!warning]`,
-// `> [!note]`). Detection is purely visual on the NodeView: the `wiki_raw("[!kind]")` atom stays
-// untouched in the ProseMirror document so opening a page emits zero Yjs updates and Markdown
-// round-trips identically. Ordinary blockquotes render as plain quotes.
+// Visual-only blockquote callouts; wiki_raw marker stays intact for zero Yjs writes.
 import type { MilkdownPlugin } from "@milkdown/kit/ctx";
 import { blockquoteSchema } from "@milkdown/kit/preset/commonmark";
 import type { Node as ProseMirrorNode } from "@milkdown/kit/prose/model";
@@ -25,7 +22,6 @@ export type CalloutText = {
 
 const CALLOUT_RAW = /^\[!(info|tip|warning|note)\]([+-]?)$/i;
 
-/** Parses a `wiki_raw` callout marker (case-insensitive), preserving any optional `+`/`-` fold suffix. */
 export function parseCalloutMarker(raw: string): { kind: CalloutKind; fold: string } | null {
   const match = CALLOUT_RAW.exec(raw.trim());
   if (match === null) return null;
@@ -33,7 +29,6 @@ export function parseCalloutMarker(raw: string): { kind: CalloutKind; fold: stri
   return { kind, fold: match[2] ?? "" };
 }
 
-/** Detects whether a `blockquote` node begins with a callout marker `wiki_raw` atom. */
 export function calloutOfBlockquote(
   node: ProseMirrorNode,
 ): { kind: CalloutKind; fold: string; rawOffset: number } | null {
@@ -229,7 +224,6 @@ class CalloutView implements NodeView {
 
 const calloutSyncKey = new PluginKey("wiki-callout-sync");
 
-/** Registers the styled callout NodeView on `blockquote` and keeps edit/read controls in sync. */
 export function callouts(text: () => CalloutText): MilkdownPlugin[] {
   const editableListeners = new Set<() => void>();
 

@@ -1,6 +1,5 @@
 import type { Catalog } from "../../i18n/format.ts";
 
-/** The shell's settings sections: General, Profile, Members and Storage. */
 export default {
   "action.save": "Save",
 

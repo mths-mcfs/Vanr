@@ -1,5 +1,3 @@
-// The sectors a debate routine can seat: an admin any live sector, anyone else only those they belong to (the
-// server answers 404 for any other). Read only when the editor offers a debate.
 import { useApiQuery } from "@vanr/client/react";
 import { can } from "@vanr/contract";
 import { useMemo } from "react";
@@ -8,9 +6,7 @@ import { useSectorRoles } from "../../wiki/page/Governance.tsx";
 
 export type SeatableSectors = {
   status: "loading" | "failed" | "ready";
-  /** The sectors this person may seat, by name. */
   list: readonly { id: string; name: string }[];
-  /** Any sector's name, archived ones too, or undefined while unknown. */
   name: (id: string) => string | undefined;
   retry: () => void;
 };

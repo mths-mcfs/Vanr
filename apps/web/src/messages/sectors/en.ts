@@ -1,6 +1,5 @@
 import type { Catalog } from "../../i18n/format.ts";
 
-/** Sectors: the hub, one sector's workspace and its tabs. */
 export default {
   "area.purpose": "The parts of the business, each with its people, budget, agents and connections.",
 

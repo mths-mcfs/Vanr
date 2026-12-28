@@ -1,6 +1,3 @@
-// The workspace's typed issue fields: their values as rows of the issue's details, each editor by its kind
-// (text, number and link are saved when the field is left; a checkbox is a switch), and the dialog that adds,
-// renames and changes the options of a field. Removing a field (and its values) is an admin's.
 import { useApiMutation } from "@vanr/client/react";
 import type { Issue, IssueField, IssueFieldKind, IssueFieldValue, IssuePatch } from "@vanr/contract";
 import { Button, Dialog, DialogContent, Field, Input, Row, Select, SelectItem, SwitchRow } from "@vanr/ui";
@@ -18,7 +15,6 @@ const FIELD_KINDS: readonly IssueFieldKind[] = [
   "url",
   "person",
 ];
-/** The server's limits (issue-fields). */
 const FIELD_NAME_MAX = 40;
 const FIELD_TEXT_MAX = 2000;
 const NONE = "__none";
@@ -65,7 +61,6 @@ function FieldValue({
   );
   switch (field.kind) {
     case "select":
-      // A retired option isn't offered, but the issue that has it still shows it.
       return choose(
         field.options
           .filter((option) => !option.retired || option.id === value)
@@ -105,7 +100,6 @@ function FieldValue({
   }
 }
 
-/** The workspace's typed fields as rows of the issue's details: a key and its value, edited in place. */
 export function IssueFields({
   issue,
   fields,
@@ -155,12 +149,7 @@ const labelsOf = (text: string) =>
     .map((label) => label.trim())
     .filter((label) => label !== "");
 
-/**
- * The options after an edit of their labels. An option that keeps its label keeps its id; a label typed over
- * another in the same place, whose old label is gone, is that option renamed and keeps its id too. Either
- * way the issues keep their value in it. Only a label that is new in every sense gets a new option.
- */
-/** The options still on the list (a retired one only stays on the issues that had it). */
+/** Preserves option ids for unchanged, renamed-in-place, or restored retired labels. */
 const listed = (field: IssueField) => field.options.filter((option) => !option.retired);
 
 function editedOptions(field: IssueField, labels: readonly string[]) {

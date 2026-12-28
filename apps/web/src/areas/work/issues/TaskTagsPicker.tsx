@@ -1,7 +1,3 @@
-// Structured work tags picker for a task: displays colored tag chips using SECTOR_TONES tokens,
-// quick filter, toggle tags on the task via serialized updateIssue({ labels }) mutations reading
-// live task state, inline creation with color selection, 20-label limit enforcement, strict scope
-// filtering (workspace tags vs current project tags), and tag deletion respecting D7.
 import { useQueryClient } from "@tanstack/react-query";
 import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { Issue, ProjectTone, WorkTag } from "@vanr/contract";
@@ -64,7 +60,7 @@ export function TaskTagsPicker({
   const [color, setColor] = useState<ProjectTone>("cobalt");
   const [actionError, setActionError] = useState<unknown>(null);
 
-  // S3: serialize label mutations on a single queue and verify the task/project didn't change mid-flight.
+  // Serialize label patches and abort if the task or project changed mid-flight.
   const patchQueueRef = useRef<Promise<void>>(Promise.resolve());
   const mountedRef = useRef(true);
   const latestScopeRef = useRef({ issueId: issue.id, projectId });
@@ -91,8 +87,7 @@ export function TaskTagsPicker({
   const createTag = useApiMutation("createWorkTag", { invalidates, onError });
   const deleteTag = useApiMutation("deleteWorkTag", { invalidates, onError });
 
-  // S2: strictly filter tags to workspace-global plus the task's own project before computing colors,
-  // options, duplicates, or delete actions. Projectless tasks never see project-scoped tags.
+  // Scope tags to workspace-global plus this task's project; projectless tasks see only global.
   const scopedTags = useMemo(
     () =>
       (tagsQuery.data ?? []).filter(
@@ -101,8 +96,7 @@ export function TaskTagsPicker({
     [projectId, tagsQuery.data],
   );
 
-  // S2: deduplicate global + project tag name collisions into one association option (since
-  // IssuePatch.labels is a string list) while preserving both scopes for explicit deletion.
+  // Deduplicate global and project tags sharing a name while keeping both scopes deletable.
   const groupedTags = useMemo(() => {
     const byKey = new Map<string, GroupedTag>();
     for (const tag of scopedTags) {
@@ -198,7 +192,7 @@ export function TaskTagsPicker({
   const toggleLabel = (name: string) => {
     if (!canEdit || busy) return;
     const lower = name.toLowerCase();
-    // S3: capture explicit add/remove intent at click time so concurrent remote edits never invert it.
+    // Capture add/remove intent at click time so concurrent edits never invert it.
     const intent: "add" | "remove" = appliedLower.has(lower) ? "remove" : "add";
     if (intent === "add" && atLimit) return;
     setActionError(null);

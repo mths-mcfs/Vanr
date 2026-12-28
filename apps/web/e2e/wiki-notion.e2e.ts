@@ -1,15 +1,8 @@
-// End-to-end journeys for the Notion-grade Wiki experience (#392):
-// 1. Instant full-screen creation, icon/cover/template, sidebar hierarchy, favorites, filter & breadcrumbs.
-// 2. Rich editor blocks (/callout, /code with Shiki, /toggle, /image upload, cold /base embed), BubbleMenu & BlockMenu.
-// 3. Knowledge graph (@ mentions, [[ quick subpage creation, LinkPreview & BacklinksFooter).
-// 4. Floating PageToc, live inline comment highlights on repeated words (#111), non-overlapping side panel (#348),
-//    PageStatusStrip provenance, and readable History diff + restore.
 import type { APIRequestContext, Locator, Page } from "@playwright/test";
 import type { SeededMember } from "./fixtures.ts";
 import { expect, type Text, test } from "./fixtures.ts";
 import { browserOf } from "./helpers.ts";
 
-/** Valid minimal 1×1 PNG for inline image upload tests. */
 const TINY_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
   "base64",
@@ -25,7 +18,6 @@ async function createPage(
   return ((await created.json()) as { slug: string }).slug;
 }
 
-/** Selects the `occurrence`-th (0-based) match of `word` inside `editor` as a DOM TextSelection. */
 async function selectOccurrence(editor: Locator, word: string, occurrence = 0) {
   await editor.evaluate(
     (element, [target, nth]) => {
@@ -49,7 +41,6 @@ async function selectOccurrence(editor: Locator, word: string, occurrence = 0) {
   );
 }
 
-/** Opens the lateral `+` button on `block`, creating a fresh empty paragraph after it with slash dismissed. */
 async function appendParagraphAfter(page: Page, t: Text, block: Locator) {
   await block.scrollIntoViewIfNeeded();
   const addButton = page.getByRole("button", { name: t("wiki", "block.add") });
@@ -58,7 +49,6 @@ async function appendParagraphAfter(page: Page, t: Text, block: Locator) {
     await expect(addButton).toBeVisible({ timeout: 500 });
     await addButton.click({ timeout: 500 });
   }).toPass();
-  // `+` opens the forced slash menu on the new paragraph; dismiss so callers can type explicit `/...` commands.
   const slashMenu = page.getByRole("listbox", { name: t("wiki", "slash.label") });
   if (await slashMenu.isVisible()) {
     await page.keyboard.press("Escape");
@@ -76,13 +66,11 @@ test("instant full-screen page creation, icon/cover/template, sidebar tree, favo
   test.setTimeout(60_000);
   const owner = await seedUser({ workspace: "Northstar Studio" });
   const api = await apiAs(owner);
-  // Seed an unrelated page so the sidebar quick filter proves non-matching entries disappear.
   await createPage(api, owner, { title: "Unrelated archive", body: "Historical notes." });
 
   await signIn(owner);
   await page.goto(`/workspace/${owner.workspace.id}/wiki`);
 
-  // Instant creation: opens directly in full-screen ?mode=edit with focused title input and no modal dialog.
   await page.getByRole("button", { name: t("wiki", "create.action") }).click();
   await expect(page).toHaveURL(/\/wiki\/[^/?]+\?mode=edit$/);
   await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -98,21 +86,18 @@ test("instant full-screen page creation, icon/cover/template, sidebar tree, favo
   const editor = page.getByRole("textbox", { name: t("wiki", "page.editor", { title: parentTitle }) });
   await expect(editor).toHaveAttribute("contenteditable", "true");
 
-  // Pick a page icon from the curated popover.
   await page.getByRole("button", { name: t("wiki", "icon.add") }).click();
   const iconPicker = page.getByRole("dialog", { name: t("wiki", "icon.picker") });
   await expect(iconPicker).toBeVisible();
   await iconPicker.getByRole("button", { name: "🚀" }).click();
   await expect(page.getByRole("button", { name: t("wiki", "icon.change") })).toContainText("🚀");
 
-  // Pick a preset cover banner.
   await page.getByRole("button", { name: t("wiki", "cover.add") }).click();
   const coverPicker = page.getByRole("dialog", { name: t("wiki", "cover.picker") });
   await expect(coverPicker).toBeVisible();
   await coverPicker.getByRole("button", { name: t("wiki", "cover.preset.ocean") }).click();
   await expect(page.getByTestId("wiki-page-cover")).toHaveAttribute("data-cover-preset", "ocean");
 
-  // Apply a built-in starter template on the empty body.
   const templates = page.getByRole("region", { name: t("wiki", "templates.heading") });
   await expect(templates).toBeVisible();
   await templates.getByRole("button", { name: t("wiki", "templates.starter.runbook") }).click();
@@ -125,12 +110,10 @@ test("instant full-screen page creation, icon/cover/template, sidebar tree, favo
   await expect(editor.getByRole("heading", { name: firstTemplateHeading })).toBeVisible();
   await expect(page.getByRole("status").filter({ hasText: t("wiki", "draft.unpublished") })).toBeVisible();
 
-  // Publish the template body.
   await page.getByRole("button", { name: t("wiki", "draft.publish") }).click();
   await expect(page.getByRole("status").filter({ hasText: t("wiki", "draft.unpublished") })).toHaveCount(0);
   await expect(page.getByRole("button", { name: t("wiki", "draft.publish") })).toHaveCount(0);
 
-  // Favorite the page and confirm it appears in WikiSidebar's Favorites section.
   await page.getByRole("button", { name: t("wiki", "page.favorite") }).click();
   await expect(page.getByRole("button", { name: t("wiki", "page.unfavorite") })).toHaveAttribute(
     "aria-pressed",
@@ -139,7 +122,6 @@ test("instant full-screen page creation, icon/cover/template, sidebar tree, favo
   const favoritesSection = page.getByRole("region", { name: t("wiki", "sidebar.favorites") });
   await expect(favoritesSection.getByRole("link", { name: parentTitle })).toBeVisible();
 
-  // Create a subpage from the sidebar's lateral `+` button.
   const pagesSection = page.getByRole("region", { name: t("wiki", "sidebar.pages") });
   const parentSidebarLink = pagesSection.getByRole("link", { name: parentTitle });
   await parentSidebarLink.hover();
@@ -156,7 +138,6 @@ test("instant full-screen page creation, icon/cover/template, sidebar tree, favo
   await expect(breadcrumbs).toContainText(subTitle);
   await expect(breadcrumbs.getByRole("link", { name: parentTitle })).toBeVisible();
 
-  // Inline quick filter narrows the sidebar tree and restores all items when cleared.
   const filterInput = page.getByRole("searchbox", { name: t("wiki", "sidebar.filter") });
   await filterInput.fill("Incident");
   await expect(pagesSection.getByRole("link", { name: subTitle })).toBeVisible();
@@ -164,7 +145,6 @@ test("instant full-screen page creation, icon/cover/template, sidebar tree, favo
   await page.getByRole("button", { name: t("wiki", "sidebar.clearFilter") }).click();
   await expect(pagesSection.getByRole("link", { name: "Unrelated archive" })).toBeVisible();
 
-  // Reload and confirm tree hierarchy, favorites, and clickable breadcrumb navigation all persist.
   await page.reload();
   await expect(breadcrumbs).toContainText(subTitle);
   await expect(breadcrumbs.getByRole("link", { name: parentTitle })).toBeVisible();
@@ -217,12 +197,10 @@ test("rich editor blocks (/callout, /code Shiki, /toggle, /image upload, cold /b
   await expect(editor).toHaveAttribute("contenteditable", "true");
   await editor.click();
 
-  // Plain paragraphs for BubbleMenu and BlockMenu verification.
   await page.keyboard.type("Alpha release notes.");
   await page.keyboard.press("Enter");
   await page.keyboard.type("Beta rollout plan.");
 
-  // BubbleMenu: select "release" and apply Bold + Highlight.
   await selectOccurrence(editor, "release", 0);
   const bubble = page.getByRole("toolbar", { name: t("wiki", "bubble.label") });
   await expect(bubble).toBeVisible();
@@ -231,7 +209,6 @@ test("rich editor blocks (/callout, /code Shiki, /toggle, /image upload, cold /b
   await expect(editor.locator("strong").filter({ hasText: "release" })).toBeVisible();
   await expect(editor.locator("mark").filter({ hasText: "release" })).toBeVisible();
 
-  // BlockMenu: hover "Beta rollout plan.", open the lateral drag handle menu, and duplicate it.
   const betaParagraph = editor.locator(":scope > p").filter({ hasText: /^Beta rollout plan\.$/ });
   await betaParagraph.click();
   const gripButton = page.getByRole("button", { name: t("wiki", "block.menu") });
@@ -247,7 +224,6 @@ test("rich editor blocks (/callout, /code Shiki, /toggle, /image upload, cold /b
 
   const slashMenu = page.getByRole("listbox", { name: t("wiki", "slash.label") });
 
-  // 1. /callout
   await appendParagraphAfter(page, t, betaParagraph.last());
   await page.keyboard.type("/callout");
   await slashMenu.getByRole("option", { name: t("wiki", "slash.callout"), exact: true }).click();
@@ -256,7 +232,6 @@ test("rich editor blocks (/callout, /code Shiki, /toggle, /image upload, cold /b
   await page.keyboard.type("Freeze deploys before release.");
   await expect(callout).toContainText("Freeze deploys before release.");
 
-  // 2. /code -> TypeScript + Shiki syntax highlight
   await appendParagraphAfter(page, t, callout);
   await page.keyboard.type("/code");
   await slashMenu.getByRole("option", { name: t("wiki", "slash.code"), exact: true }).click();
@@ -270,7 +245,6 @@ test("rich editor blocks (/callout, /code Shiki, /toggle, /image upload, cold /b
   });
   await expect(codeBlock.locator(".wiki-code__token").first()).toBeVisible();
 
-  // 3. /toggle -> expand & collapse
   await appendParagraphAfter(page, t, codeBlock);
   await page.keyboard.type("/toggle");
   await slashMenu.getByRole("option", { name: t("wiki", "slash.toggle"), exact: true }).click();
@@ -287,7 +261,6 @@ test("rich editor blocks (/callout, /code Shiki, /toggle, /image upload, cold /b
   await expect(toggle).toHaveAttribute("data-open", "true");
   await expect(toggle.getByText("Verify migrations first.")).toBeVisible();
 
-  // 4. /image -> inline PNG upload
   await appendParagraphAfter(page, t, toggle);
   await page.keyboard.type("/image");
   const [chooser] = await Promise.all([
@@ -305,7 +278,6 @@ test("rich editor blocks (/callout, /code Shiki, /toggle, /image upload, cold /b
     .poll(async () => uploadedImage.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0))
     .toBe(true);
 
-  // 5. /base -> choose Base and view in picker
   await appendParagraphAfter(page, t, editor.locator(":scope > p").last());
   await page.keyboard.type("/base");
   await slashMenu.getByRole("option", { name: t("wiki", "slash.base"), exact: true }).click();
@@ -329,7 +301,6 @@ test("rich editor blocks (/callout, /code Shiki, /toggle, /image upload, cold /b
       .getByRole("textbox", { name: t("files", "cell.label", { prop: "Name", row: "Verify builds" }) }),
   ).toHaveValue("Verify builds");
 
-  // Publish the page.
   await page.getByRole("button", { name: t("wiki", "draft.publish"), exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: t("wiki", "draft.unpublished") })).toHaveCount(0);
   await expect(page.getByRole("button", { name: t("wiki", "draft.publish"), exact: true })).toHaveCount(0);
@@ -345,12 +316,10 @@ test("rich editor blocks (/callout, /code Shiki, /toggle, /image upload, cold /b
   await expect(readEditor.locator("mark").filter({ hasText: "release" })).toBeVisible();
   await expect(readEditor.locator(":scope > p").filter({ hasText: /^Beta rollout plan\.$/ })).toHaveCount(2);
 
-  // Callout intact.
   await expect(readEditor.locator('blockquote.wiki-callout[data-callout="info"]')).toContainText(
     "Freeze deploys before release.",
   );
 
-  // Shiki TypeScript code block highlighted intact.
   const readCode = readEditor.locator('.wiki-code[data-lang="typescript"][data-highlighted="true"]');
   await expect(readCode).toBeVisible({ timeout: 15_000 });
   await expect(readCode.locator(".wiki-code__token").first()).toBeVisible();
@@ -367,14 +336,12 @@ test("rich editor blocks (/callout, /code Shiki, /toggle, /image upload, cold /b
   await expect(readToggle).toHaveAttribute("data-open", "true");
   await expect(readToggle.getByText("Verify migrations first.")).toBeVisible();
 
-  // Inline image intact and decoded.
   const readImg = readEditor.getByRole("img", { name: "status-badge.png" });
   await expect(readImg).toBeVisible();
   await expect
     .poll(async () => readImg.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0))
     .toBe(true);
 
-  // Embedded Base view cold-loaded with live interactive table rows intact.
   const readEmbed = readEditor.locator(".wiki-base-embed__card");
   await expect(readEmbed).toBeVisible({ timeout: 15_000 });
   await expect(readEmbed).toContainText("Launch Checklist");
@@ -412,7 +379,6 @@ test("knowledge graph: @ person mention chip, [[ quick subpage creation, LinkPre
   await page.keyboard.press("Control+End");
   await page.keyboard.press("Enter");
 
-  // Insert an @ person mention and confirm it resolves into a clickable chip without leaking raw @(vanr:...) syntax.
   await page.keyboard.type(`Reviewer: @${teammate.name}`);
   const mentionMenu = page.getByRole("listbox", { name: t("wiki", "mention.label") });
   await expect(mentionMenu).toBeVisible();
@@ -423,7 +389,6 @@ test("knowledge graph: @ person mention chip, [[ quick subpage creation, LinkPre
   await expect(mentionChip).toHaveAttribute("href", /^\//);
   await expect(editor).not.toContainText("@(vanr:");
 
-  // Create and link a subpage inline via [[ quick subpage creation.
   await page.keyboard.press("Enter");
   const subpageTitle = "Service checklist";
   await page.keyboard.type(`Next: [[${subpageTitle}`);
@@ -437,20 +402,17 @@ test("knowledge graph: @ person mention chip, [[ quick subpage creation, LinkPre
   await expect(wikiLink).toBeVisible();
   await expect(wikiLink).not.toHaveAttribute("data-missing", "true");
 
-  // Publish so the backlink is indexed on the target page.
   await page.getByRole("button", { name: t("wiki", "draft.publish") }).click();
   await expect(
     page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 2 }) }),
   ).toBeVisible();
 
-  // Hover the wiki_link and confirm LinkPreview card appears with title and parent breadcrumb.
   await wikiLink.hover();
   const preview = page.getByRole("tooltip", { name: t("wiki", "preview.label") });
   await expect(preview).toBeVisible();
   await expect(preview).toContainText(subpageTitle);
   await expect(preview).toContainText(hubTitle);
 
-  // Follow the link to the subpage and expand BacklinksFooter to confirm the inbound backlink.
   await wikiLink.click();
   await expect(page.getByRole("heading", { level: 1, name: subpageTitle })).toBeVisible();
   await expect(
@@ -497,7 +459,6 @@ test("floating PageToc, live inline comments on repeated word (#111), non-overla
   ].join("\n\n");
   const slug = await createPage(await apiAs(owner), owner, { title, body });
 
-  // Wide desktop viewport so floating PageToc is visible when the side drawer is closed.
   await page.setViewportSize({ width: 1440, height: 900 });
   await signIn(owner);
   await page.goto(`/workspace/${owner.workspace.id}/wiki/${slug}?mode=edit`);
@@ -507,7 +468,6 @@ test("floating PageToc, live inline comments on repeated word (#111), non-overla
   const editorA = page.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
   await expect(editorA).toHaveAttribute("contenteditable", "true");
 
-  // Open Tab B as a teammate in read mode (no ?mode=edit).
   const readerContext = await browserOf(browser, server, await apiAs(teammate), locale, {
     width: 1440,
     height: 900,
@@ -520,7 +480,6 @@ test("floating PageToc, live inline comments on repeated word (#111), non-overla
     ).toBeVisible();
     const editorB = pageB.getByRole("textbox", { name: t("wiki", "page.editor", { title }) });
 
-    // Floating PageToc navigation jumps to headings in the long document.
     const toc = page.getByRole("navigation", { name: t("wiki", "toc.label") });
     await expect(toc).toBeVisible();
     await toc.getByRole("button", { name: "Closing", exact: true }).click();
@@ -528,7 +487,6 @@ test("floating PageToc, live inline comments on repeated word (#111), non-overla
     await toc.getByRole("button", { name: "Maintenance", exact: true }).click();
     await expect(editorA.getByRole("heading", { name: "Maintenance" })).toBeInViewport();
 
-    // Create a comment anchored specifically to the 2nd occurrence of the repeated word "valve".
     await selectOccurrence(editorA, "valve", 1);
     await page.getByRole("button", { name: t("wiki", "comments.onSelection") }).click();
     const commentText = "Double check the shutdown valve seal.";
@@ -544,21 +502,18 @@ test("floating PageToc, live inline comments on repeated word (#111), non-overla
     await expect(secondParaA.locator(".wiki-comment-mark")).toHaveText("valve");
     await expect(firstParaA.locator(".wiki-comment-mark")).toHaveCount(0);
 
-    // Live sync in Tab B without reload (#111): highlight appears on the exact same 2nd occurrence.
     const secondParaB = editorB.locator("p").filter({ hasText: "Inspect the valve after shutdown." });
     const firstParaB = editorB.locator("p").filter({ hasText: "Inspect the valve before startup." });
     const markB = secondParaB.locator(".wiki-comment-mark");
     await expect(markB).toHaveText("valve", { timeout: 15_000 });
     await expect(firstParaB.locator(".wiki-comment-mark")).toHaveCount(0);
 
-    // Clicking the inline highlight in Tab B opens the Notes panel to that thread.
     await markB.scrollIntoViewIfNeeded();
     await markB.click();
     const notesPanelB = pageB.getByRole("dialog", { name: t("wiki", "about.notes") });
     await expect(notesPanelB).toBeVisible();
     await expect(notesPanelB.getByText(commentText)).toBeVisible();
 
-    // Edit in Tab A while the side panel stays open, confirming Publish remains unobstructed (#348).
     const closingLine = editorA.locator("p").filter({ hasText: /^Lock the control room\.$/ });
     await closingLine.scrollIntoViewIfNeeded();
     await closingLine.click();
@@ -581,7 +536,6 @@ test("floating PageToc, live inline comments on repeated word (#111), non-overla
       page.getByRole("status").filter({ hasText: t("wiki", "draft.published", { version: 2 }) }),
     ).toBeVisible();
 
-    // PageStatusStrip shows governance status and provenance authorship counts.
     const statusStrip = page.getByRole("toolbar", { name: t("wiki", "statusStrip.label") });
     await expect(statusStrip).toBeVisible();
     await expect(
@@ -595,13 +549,11 @@ test("floating PageToc, live inline comments on repeated word (#111), non-overla
     await expect(provenanceRegion.locator(".wiki-provenance__count--person")).toBeVisible();
     await expect(provenanceRegion.locator(".wiki-provenance__count--agent")).toBeVisible();
 
-    // History drawer: verify Human badge, readable +/- diff lines, and restoring version 1.
     await page.getByRole("button", { name: t("wiki", "page.actions") }).click();
     await page.getByRole("menuitem", { name: t("wiki", "page.history") }).click();
     const history = page.getByRole("dialog", { name: t("wiki", "history.title", { title }) });
     await expect(history).toBeVisible();
 
-    // Author kind badge (Human) and +/- line diff counters & signs.
     await expect(
       history
         .locator('.wiki-history__kind[data-kind="person"]')
@@ -617,7 +569,6 @@ test("floating PageToc, live inline comments on repeated word (#111), non-overla
     await expect(addLine.locator(".wiki-diff__sign")).toHaveText("+");
     await expect(addLine).toContainText("Lock the control room. Sign the log.");
 
-    // Select version 1 and restore it.
     await history
       .getByRole("list", { name: t("wiki", "history.versions") })
       .getByRole("button", { name: new RegExp(t("wiki", "history.version", { version: 1 })) })

@@ -1,8 +1,3 @@
-// The decisions that wait for the person, one group each, decided in place; or the ones already decided,
-// one row each. Which of the two is open, and the sector or kind it is narrowed to, live in the address
-// (`?status=closed`, `?sector=`, `?kind=`), so the shell's column and other screens link straight to them.
-// No count and no statistics: the rail's badge already says how many wait. A page holds 50 items and
-// "Load more" adds the next one after it.
 import { useApiQuery } from "@vanr/client/react";
 import type { DecisionItem, DecisionKind } from "@vanr/contract";
 import { Button, ErrorState, Group, GroupActions, Row, Screen, Skeleton } from "@vanr/ui";
@@ -80,11 +75,6 @@ function QueueView({ workspaceId, filter }: { workspaceId: string; filter: Filte
   );
 }
 
-/**
- * One page of the queue, and the pages after it. Each page reads from the cursor the page before it answers
- * now, not the one it answered when it was added: after a refetch (an item resolved, dismissed or queued)
- * the chain walks again from the first page, so no row shows twice and none is skipped.
- */
 function QueuePage({
   workspaceId,
   filter,
@@ -99,7 +89,6 @@ function QueuePage({
   cursor: string | null;
   sectors: Sectors;
   processes: Processes;
-  /** How many more pages to chain after this one; the last page offers "Load more". */
   left: number;
   onMore: () => void;
 }) {
@@ -178,7 +167,6 @@ function QueuePage({
   );
 }
 
-/** A decided item: what was asked, its sector, how it ended and when, leading to its page. */
 function DecidedRow({
   workspaceId,
   item,
@@ -207,7 +195,6 @@ function DecidedRow({
   );
 }
 
-/** One sentence, and the one way on: from an empty wait, to what was already decided. */
 function Empty({ workspaceId, view }: { workspaceId: string; view: View }) {
   const t = useMessages("decisions");
   return (

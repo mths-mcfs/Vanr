@@ -1,6 +1,3 @@
-// What the agents area shares: what the signed-in person may do with an agent, the limits the server
-// checks, the roles, and the small blocks every part of the agent's place draws (a titled group, its loading
-// and failed states, the toast a change leaves).
 import { type Agent, type AgentRole, can, type Role } from "@vanr/contract";
 import { Button, ErrorState, Group, GroupLabel, Skeleton, useToast } from "@vanr/ui";
 import type { ReactNode } from "react";
@@ -8,7 +5,6 @@ import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useSession } from "../../session/react.tsx";
 
-/** The server's own limits: the forms stop at them instead of sending what it would refuse. */
 export const NAME_MAX = 60;
 export const INSTRUCTIONS_MAX = 20_000;
 export const REASON_MAX = 500;
@@ -37,15 +33,10 @@ export const ROLES = [
 export type AgentRights = {
   role: Role;
   userId: string | undefined;
-  /** Creates, archives and changes everything of every agent (`manage_agents`). */
   manage: boolean;
-  /** Changes everything of this agent: whoever manages agents, unless it is archived. */
   editAll: boolean;
-  /** Changes what the owner also may (appearance, skills, harness): unless archived. */
   editLook: boolean;
-  /** Changes audience and channels: whoever manages agents, or the owner of a non-principal agent, unless archived. */
   editScope: boolean;
-  /** Sees the owner's tools (the lab's cases, the agent's skills), archived or not. */
   editor: boolean;
 };
 
@@ -70,10 +61,6 @@ export function useAgentRights(
   };
 }
 
-/**
- * A titled part of the agent's place: the quiet label above a raised group that holds a form or a list,
- * and an optional line that explains it at the top of the group.
- */
 export function Section({
   title,
   help,
@@ -101,7 +88,6 @@ export function Section({
   );
 }
 
-/** A part of a screen whose data is on its way. */
 export function PartLoading() {
   const common = useMessages("common");
   return (
@@ -128,7 +114,6 @@ export function PartError({ title, error, onRetry }: { title: string; error: unk
   );
 }
 
-/** Says a change went through, or why it did not, in a toast. */
 export function useOutcome() {
   const toast = useToast();
   const describe = useErrorMessage("agents");
@@ -138,7 +123,6 @@ export function useOutcome() {
   };
 }
 
-/** Snippets typed one per line, trimmed, without blanks or repeats. */
 export function lines(text: string): string[] {
   return [...new Set(text.split("\n").map((line) => line.trim()))].filter((line) => line !== "");
 }

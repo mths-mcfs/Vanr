@@ -1,5 +1,3 @@
-// The settings frame and the shell's General, Profile and Storage sections, against the fake server.
-// Ana owns Birchwood, Jonas is an admin there and Íris a member.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
@@ -7,7 +5,6 @@ import { FAKE_BUCKET_HOST } from "../../../dev/fake-server.ts";
 import { newServer, renderApp } from "../../../test/app.tsx";
 
 const at = (section: string) => `/workspace/workspace_birchwood/settings/${section}`;
-/** The links of the shell's context column, which lists the sections the person may open. */
 const columnLinks = async () =>
   within(await screen.findByRole("complementary", { name: "Workspace sidebar" })).getAllByRole("link");
 const sections = async () => (await columnLinks()).map((link) => link.textContent);
@@ -72,7 +69,6 @@ describe("general settings", () => {
     expect(screen.queryByRole("button", { name: /^Birchwood Labs Only admins/ }) === null).toBe(true);
     expect(screen.queryByRole("button", { name: /Time zone/ }) === null).toBe(true);
     expect(screen.queryByRole("switch", { name: /Approval reviewer/ })).toBeNull();
-    // The context opens to be read in full, with nothing to save.
     await app.user.click(screen.getByRole("button", { name: /Context for the agent/ }));
     const dialog = await screen.findByRole("dialog", { name: "What the agent knows about this workspace" });
     expect((within(dialog).getByLabelText("Context for the agent") as HTMLTextAreaElement).readOnly).toBe(
@@ -132,7 +128,6 @@ describe("general settings", () => {
     await app.user.click(await screen.findByRole("button", { name: /^Birchwood Labs You/ }));
     await app.user.type(await screen.findByLabelText("Name"), " Draft");
     await act(() => app.runtime.router.navigate({ to: "/workspace/workspace_nightshift/settings/general" }));
-    // Jonas owns Night Shift: its identity opens the name's editor, with nothing carried over.
     expect(await screen.findByRole("button", { name: /^Night Shift You own/ })).toBeDefined();
     expect(screen.queryByRole("dialog") === null).toBe(true);
   });

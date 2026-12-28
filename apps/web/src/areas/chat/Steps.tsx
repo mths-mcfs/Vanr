@@ -1,6 +1,3 @@
-// What the agent did before an answer: one quiet line with a check mark, never a card per tool call. Opened,
-// it shows the steps read from the run, the structured summaries of `query_base`, `code_run` and `search`
-// under them, and the way to the run panel for the whole of it.
 import { useApiQuery } from "@vanr/client/react";
 import { Button, Icon } from "@vanr/ui";
 import { Check, ChevronRight } from "lucide-react";
@@ -11,7 +8,6 @@ import { useMessages } from "../../i18n/react.tsx";
 import { useConversation } from "./context.tsx";
 import { ToolOutputCards } from "./ToolCards.tsx";
 
-/** Structured summary cards derived from the cached saved steps of a completed run. */
 function SavedToolCards({ workspaceId, runId }: { workspaceId: string; runId: string }) {
   const run = useApiQuery("getRun", { workspaceId, runId });
   const steps = useMemo(() => (run.data === undefined ? [] : stepsOf(run.data.steps)), [run.data]);
@@ -19,7 +15,6 @@ function SavedToolCards({ workspaceId, runId }: { workspaceId: string; runId: st
   return <ToolOutputCards steps={steps} />;
 }
 
-/** From a run's short preview to all of it, in the floating panel. */
 export function RunDetails({ runId }: { runId: string }) {
   const t = useMessages("chat");
   const { openRunPanel } = useFrameLayout();

@@ -1,14 +1,9 @@
-// The workspace's Principal Agent end to end, against the real server and its runtime with the fake model: its
-// place at `/settings/agent` and the sub-views its rows open, new instructions tested in the lab, one of its runs turned into a workspace skill,
-// and a new look.
 import type { APIRequestContext, Locator } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
 import { principalAgent } from "./helpers.ts";
 
-/** A text as a pattern that matches it literally. */
 const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** The workspace's #general. */
 async function generalOf(api: APIRequestContext, workspaceId: string) {
   const channels = await api.get(`/api/v1/workspaces/${workspaceId}/channels`);
   expect(channels.ok()).toBe(true);
@@ -29,18 +24,14 @@ test("an owner finds the Principal Agent in the workspace's settings, with no te
   const settings = `/workspace/${owner.workspace.id}/settings/agent`;
   await signIn(owner);
   await page.goto(settings);
-  // One place, no tabs: the agent opens with what it is, then rows into its model and its instructions.
   await expect(page.getByText(t("agents", "principal.sentence"))).toBeVisible();
-  // The frame keeps its own tab bar; the agent's place has none.
   await expect(page.getByRole("main").getByRole("tablist")).toHaveCount(0);
 
-  // The model is picked among the key's models: no harness on a runner to switch to.
   await page.getByRole("link", { name: new RegExp(`^${t("agents", "model.title")}`) }).click();
   await expect(page).toHaveURL(new RegExp(`${settings}\\?view=model$`));
   await expect(page.getByRole("combobox", { name: t("agents", "model.field") })).toBeVisible();
   await expect(page.getByRole("main").getByRole("radio")).toHaveCount(0);
 
-  // Its name and face are its own: nothing names another Principal Agent or archives this one.
   await page.goBack();
   await page.getByRole("link", { name: new RegExp(escaped(t("agents", "principal.sentence"))) }).click();
   await expect(page).toHaveURL(new RegExp(`${settings}\\?view=profile$`));
@@ -48,7 +39,6 @@ test("an owner finds the Principal Agent in the workspace's settings, with no te
   await expect(page.getByText(t("agents", "settings.handle", { handle: "principal" }))).toBeVisible();
   await expect(page.getByRole("button", { name: t("agents", "settings.save") })).toBeVisible();
 
-  // A member may not manage agents: the section says so instead of its content.
   await signIn(member);
   await page.goto(settings);
   await expect(page.getByText(t("shell", "settings.locked.title"))).toBeVisible();
@@ -75,7 +65,6 @@ test("an owner tests new instructions in the lab with the fake model", async ({
 
   await page.getByLabel(t("agents", "lab.candidate")).fill("Greet everyone warmly.");
   await page.getByRole("button", { name: t("agents", "lab.run") }).click();
-  // Followed until it ends: the fake model repeats the prompt, so both sides pass.
   await expect(page.getByText(t("agents", "lab.summary", { before: 1, after: 1, cases: 1 }))).toBeVisible({
     timeout: 20_000,
   });
@@ -101,7 +90,6 @@ test("an owner turns the Principal Agent's run into a skill and turns it on for 
     data: { body: `@${agent.handle} count the shelves`, clientId: `skill-${Date.now()}` },
   });
   expect(posted.ok()).toBe(true);
-  // The real runtime answers with the fake model; the run ends on its own.
   await expect
     .poll(
       async () => {
@@ -135,7 +123,6 @@ test("an owner turns the Principal Agent's run into a skill and turns it on for 
     .click();
   await expect(dialog).toHaveCount(0);
 
-  // The skills are a group of the agent's place.
   await page.goto(`/workspace/${workspaceId}/settings/agent`);
   await expect(
     page
@@ -157,7 +144,6 @@ test("an owner gives the Principal Agent a new look, and the same face shows in 
   const workspaceId = owner.workspace.id;
   const api = await apiAs(owner);
   const agent = await principalAgent(api, owner, { name: "Pier Scout" });
-  // Saved the way agents were before bodies existed: colour, eyes and adornment, in this key order.
   const old = await api.patch(`/api/v1/workspaces/${workspaceId}/agents/${agent.id}`, {
     data: { appearance: { adornment: "leaf", eyes: "sleepy", color: "moss" } },
   });
@@ -179,7 +165,6 @@ test("an owner gives the Principal Agent a new look, and the same face shows in 
     await expect(sigil).toHaveAttribute("data-eyes", eyes);
     await expect(sigil).toHaveAttribute("data-ink", ink);
   };
-  /** Every id on the page is unique, and each drawing's fills, clips and filters are its own. */
   const ownDefs = async () =>
     expect(
       await page.evaluate(() => {
@@ -194,7 +179,6 @@ test("an owner gives the Principal Agent a new look, and the same face shows in 
       }),
     ).toEqual({ faces: true, repeated: 0, strays: 0 });
 
-  // The look saved before shows as the options it is drawn as, with nothing waiting to save.
   await page.goto(settings);
   await picked([
     [t("agents", "appearance.color"), t("agents", "appearance.color.lima")],
@@ -210,15 +194,12 @@ test("an owner gives the Principal Agent a new look, and the same face shows in 
   await option(t("agents", "appearance.eyes"), t("agents", "appearance.eyes.bean")).click();
   await expect(unsaved).toBeVisible();
   await save.click();
-  // The hint clears only once the saved agent comes back with the same look.
   await expect(unsaved).toBeHidden();
 
-  // The look survives a reload, and the database's key order leaves nothing unsaved.
   await page.reload();
   await draws(preview, ["lavanda", "ghost", "bean", "dark"]);
   await expect(unsaved).toBeHidden();
 
-  // So does an edit of the ink alone.
   await option(t("agents", "appearance.ink"), t("agents", "appearance.ink.light")).click();
   await expect(unsaved).toBeVisible();
   await save.click();
@@ -233,7 +214,6 @@ test("an owner gives the Principal Agent a new look, and the same face shows in 
   const look: [string, string, string, string] = ["lavanda", "ghost", "bean", "light"];
   await draws(preview, look);
   await expect(unsaved).toBeHidden();
-  // The identity row of the agent's place draws the same face.
   await page.goto(`/workspace/${workspaceId}/settings/agent`);
   await draws(page.locator(".vr-identity .vr-sigil"), look);
   await ownDefs();
@@ -271,7 +251,6 @@ test("legacy agent routes redirect to the Principal Agent, whose handle stays fi
   await page.goto(`/workspace/${workspaceId}/settings/agent?view=profile`);
   const profileForm = page.getByRole("form", { name: t("agents", "settings.title") });
   await expect(profileForm.getByText(t("agents", "settings.handle", { handle: agent.handle }))).toBeVisible();
-  // Only the display name is editable; the handle has no input field.
   await expect(profileForm.getByRole("textbox")).toHaveCount(1);
   await expect(profileForm.getByRole("textbox")).not.toHaveValue(agent.handle);
   await expect(page.getByRole("button", { name: /archive|arquivar/i })).toHaveCount(0);

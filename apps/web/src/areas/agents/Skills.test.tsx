@@ -25,7 +25,6 @@ describe("the workspace's skills", () => {
     expect(names()).toEqual(["Release notes", "Invoice check"]);
     const [, invoices] = within(list()).getAllByRole("listitem");
     expect(invoices?.textContent).toContain("Match invoices against orders.");
-    // A member sees whether the agent has it, without changing it.
     const toggle = within(list()).getByRole("switch", { name: "Invoice check" });
     expect(toggle.getAttribute("aria-checked")).toBe("false");
     expect(toggle.hasAttribute("disabled")).toBe(true);
@@ -86,7 +85,6 @@ describe("the workspace's skills", () => {
     expect(await screen.findByRole("menuitem", { name: "Download SKILL.md" })).toBeDefined();
     expect(screen.queryByRole("menuitem", { name: "Import again" }) === null).toBe(true);
     await app.user.keyboard("{Escape}");
-    // Only whoever manages agents edits or deletes it.
     expect(screen.queryByRole("button", { name: "Edit" }) === null).toBe(true);
     expect(screen.queryByRole("button", { name: "Delete this skill" }) === null).toBe(true);
     await app.user.click(screen.getByRole("link", { name: "Back to skills" }));
@@ -158,7 +156,6 @@ describe("the workspace's skills", () => {
   });
 
   test("an editor opened in one workspace does not follow the person to another", async () => {
-    // Ana manages agents in Birchwood but is only a member of Night Shift.
     const app = await renderApp({ path: `${PATH}?edit=new`, signedInAs: "usr_ana" });
     await screen.findByRole("form", { name: "Write a skill" });
     await act(() => app.runtime.router.navigate({ to: "/workspace/workspace_nightshift/skills" }));

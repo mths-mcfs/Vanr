@@ -1,8 +1,3 @@
-// Project Kanban board view: columns per custom project status (in position order) synchronized with
-// ProjectShell state, @dnd-kit/react pointer drag + localized keyboard carry + accessible move menu,
-// manual reordering via updateIssue({ columnId, after }) restricted to status-only changes when an
-// explicit sort is active, column quick-add footers inheriting columnId, and fail-closed locking with
-// optimistic rollback and 403/404 permission invalidation.
 import "../../../styles/projects-board.css";
 import { Accessibility, Feedback, PointerActivationConstraints, PointerSensor } from "@dnd-kit/dom";
 import { DragDropProvider, type DragMoveEvent, useDroppable } from "@dnd-kit/react";
@@ -65,7 +60,6 @@ const ARROWS: Readonly<Record<string, BoardArrow>> = {
   ArrowRight: "right",
 };
 
-/** The places with one card put at an index of a column; unchanged if already there. */
 export function placeCard(places: BoardPlaces, id: string, column: number, index: number): BoardPlaces {
   if (places[column] === undefined) return places;
   const at = Math.min(Math.max(index, 0), places[column].filter((each) => each !== id).length);
@@ -76,7 +70,6 @@ export function placeCard(places: BoardPlaces, id: string, column: number, index
   });
 }
 
-/** The places after one keyboard arrow step: up/down within the column, left/right across columns. */
 export function stepCard(
   places: BoardPlaces,
   id: string,
@@ -265,7 +258,7 @@ export function ProjectBoardView({
     }
   }, [project.id]);
 
-  // S2: lock writes on listIssues error until a real successful fetch of the active variant completes.
+  // Lock writes on listIssues error until a successful fetch completes.
   useEffect(() => {
     if (issuesError !== null) {
       setSyncLockSeq((current) => current ?? issuesVariantSyncSeq);
@@ -292,7 +285,6 @@ export function ProjectBoardView({
   const across = effectiveCanEdit && statuses.length > 1;
   const allowWithin = effectiveCanEdit && within;
 
-  // Always reflect live edit/sync/project guards when queued moves wake up to dispatch.
   const mountedRef = useRef(true);
   const liveGuardRef = useRef({ effectiveCanEdit, projectId: project.id });
   liveGuardRef.current = { effectiveCanEdit, projectId: project.id };
@@ -369,7 +361,6 @@ export function ProjectBoardView({
     return map;
   }, [effectiveAllProjectIssues, effectiveIssues]);
 
-  // Load checklists for visible board tasks on cold cache, failing safe to [] on 403/404.
   const checklistQueries = useQueries({
     queries: effectiveIssues.map((issue) => ({
       queryKey: queryKey(client, "listIssueChecklists", { workspaceId, issueId: issue.id }),
@@ -447,7 +438,6 @@ export function ProjectBoardView({
   const [held, setHeld] = useState<string | null>(null);
   const [said, setSaid] = useState("");
 
-  // Drop active carry if editing locks or if the held card leaves the board.
   useEffect(() => {
     if (!effectiveCanEdit || (held !== null && !issuesById.has(held))) {
       setHeld(null);
@@ -618,7 +608,6 @@ export function ProjectBoardView({
       if (issue === undefined || targetStatus === undefined || (!crossed && !reordered)) return;
 
       if (!within) {
-        // Explicit sort is active: only update columnId, never send `after`.
         if (!crossed) return;
         sendMove(issue, targetStatus, { columnId: targetStatus.id }, issue.boardPosition);
         return;
@@ -650,7 +639,6 @@ export function ProjectBoardView({
       const optimisticPos = within
         ? positionBetween(undefined, firstIssue?.boardPosition)
         : issue.boardPosition;
-      // Menu status change moves across columns without sending `after` when sorted explicitly.
       const patch: IssuePatch = within
         ? { columnId: targetStatus.id, after: null }
         : { columnId: targetStatus.id };
@@ -692,8 +680,6 @@ export function ProjectBoardView({
     },
     [columnName, commitPlacement, effectiveCanEdit, saved, savedColumnById, statuses, t, within],
   );
-
-  // ---------- Keyboard carry ----------
 
   const gripRef = useRef<string | null>(null);
   const gripOf = (id: string) =>
@@ -792,8 +778,6 @@ export function ProjectBoardView({
     [],
   );
   const onLeaveHold = useCallback((id: string) => keyboardActions.current.leaveHold(id), []);
-
-  // ---------- Pointer drag (@dnd-kit/react) ----------
 
   const midpointCache = useRef<MidpointCache | null>(null);
   useLayoutEffect(() => {
@@ -1053,9 +1037,6 @@ export function ProjectBoardView({
   );
 }
 
-/**
- * Column quick-add footer inheriting columnId. Keeps open drafts mounted across transient revalidation locks.
- */
 function ColumnQuickAddFooter({
   statusId,
   statusLabel,

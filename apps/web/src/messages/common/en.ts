@@ -1,6 +1,5 @@
 import type { Catalog } from "../../i18n/format.ts";
 
-/** Words every screen uses. */
 export default {
   "action.retry": "Retry",
   "action.close": "Close",

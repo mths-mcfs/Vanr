@@ -1,7 +1,3 @@
-// Connecting calendars, for the person who opens it: a sub-view of the calendar with its own address. Google
-// Calendar both ways (only when the server has it set up), the other calendars whose busy times come in (never
-// their titles), and the address that shows this calendar in another app (shown once, when made). Each is a
-// group that opens with what it is, its state and, where it turns on and off, a switch.
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { OutsideCalendar, OutsideCalendarInput } from "@vanr/contract";
@@ -47,7 +43,6 @@ export function ConnectView({ workspaceId }: { workspaceId: string }) {
   );
 }
 
-/** The on/off at the end of a group's first row: a short state, named by what it turns on. */
 function OnOff({
   name,
   on,
@@ -77,7 +72,6 @@ function Feed({ workspaceId }: { workspaceId: string }) {
   const { locale } = useLocale();
   const outcome = useOutcome();
   const feed = useApiQuery("getCalendarFeed", { workspaceId });
-  // The address with its token exists only in the answer that made it.
   const [made, setMade] = useState<string | null>(null);
   const invalidates = () => [{ method: "getCalendarFeed" as const, args: { workspaceId } }];
   const create = useApiMutation("createCalendarFeed", {
@@ -103,7 +97,6 @@ function Feed({ workspaceId }: { workspaceId: string }) {
   };
   const data = feed.data;
   const on = data?.active === true;
-  // Since when it is on, once the answer says so; nothing is claimed while it loads or failed.
   const since = data?.active === true ? data.createdAt : null;
   const name = t("feed.title");
   return (
@@ -507,7 +500,6 @@ function Google({ workspaceId }: { workspaceId: string }) {
           </>
         )}
       </Group>
-      {/* Before connecting and while connected: what goes to Google, and that disconnecting takes it off. */}
       <p className="work-cal-connect__about">{t("google.body")}</p>
     </>
   );

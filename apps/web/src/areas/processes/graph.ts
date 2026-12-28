@@ -1,8 +1,3 @@
-// The spec as the flow canvas's graph and back. Each step is one card and each edge one arrow, labeled with its
-// branch (`when`). Going back, a card the spec knows keeps every field of its step (config, context, model,
-// caps) and takes the card's position as its `ui`; a card added from the palette becomes a new step of the
-// palette's kind. Each card also carries the step it was drawn from, so a card the canvas's Undo brings back
-// after it was removed comes back as that whole step. Nothing the canvas does not show is lost on the way.
 import {
   applyFlowEditToSpec,
   type FlowGraph,
@@ -15,10 +10,8 @@ import {
 } from "@vanr/engine/process-spec";
 import type { GraphCardNodeData, GraphEdgeInput, GraphNodeInput } from "../work/GraphCanvas.tsx";
 
-/** A card's data: what the canvas draws, plus the kind of a card the palette added. */
 export interface StepCardData extends GraphCardNodeData {
   stepKind?: StepKind;
-  /** The step the card was drawn from, and whether it was the entry then. */
   step?: ProcessStep;
   entry?: boolean;
 }
@@ -29,7 +22,6 @@ export interface ProcessGraph {
 }
 
 const isKind = (value: unknown): value is StepKind => STEP_KINDS.some((kind) => kind === value);
-/** The step a card was drawn from; the canvas hands its data back as it got it. */
 const drawnStep = (node: GraphNodeInput): ProcessStep | undefined => {
   const step = node.data.step;
   return typeof step === "object" && step !== null && "kind" in step && isKind(step.kind)
@@ -37,7 +29,6 @@ const drawnStep = (node: GraphNodeInput): ProcessStep | undefined => {
     : undefined;
 };
 
-/** Projects the spec onto the canvas. `card` draws one step; positions come from each step's `ui`. */
 export function specToGraph(
   spec: ProcessSpec,
   card: (step: ProcessStep, entry: boolean) => StepCardData,
@@ -58,10 +49,6 @@ export function specToGraph(
   };
 }
 
-/**
- * What a graph is made of for its entry: its cards and its arrows, in order, positions aside. Undo and Redo bring
- * back a graph of the same shape, so its entry can be looked up by it.
- */
 export function graphShape(nodes: readonly GraphNodeInput[], edges: readonly GraphEdgeInput[]): string {
   return JSON.stringify([
     nodes.map((node) => node.id),
@@ -69,14 +56,6 @@ export function graphShape(nodes: readonly GraphNodeInput[], edges: readonly Gra
   ]);
 }
 
-/**
- * Applies the canvas's graph to the spec. A card the spec does not know is the step it was drawn from (one the
- * canvas's Undo brought back) or, failing that, a new step `make` builds of the palette's kind; a card with
- * neither is dropped with its edges. The entry is `entry` when the graph had one before (Undo and Redo bring
- * back a graph the canvas already showed, palette cards included), else the step of a card brought back that was
- * the entry when it was drawn, else the spec's while that step exists. The result is the edited spec with what
- * still keeps it from being published.
- */
 export function graphToSpec(
   base: ProcessSpec,
   nodes: readonly GraphNodeInput[],

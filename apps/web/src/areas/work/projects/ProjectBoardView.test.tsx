@@ -8,7 +8,6 @@ const HOME = "/workspace/workspace_birchwood";
 const AT = "2026-11-14T10:00:00.000Z";
 
 function seedCatalogueBoard(server: FakeServer) {
-  // Give prj_catalogue a custom review status in addition to its default columns.
   const statuses = server.work.projectStatuses.filter((st) => st.projectId === "prj_catalogue");
   const doneStatus = statuses.find((st) => st.stage === "done");
   if (doneStatus !== undefined) doneStatus.position = 3;
@@ -54,7 +53,7 @@ function seedCatalogueBoard(server: FakeServer) {
   first.status = "todo";
   first.priority = "high";
   first.assignee = { type: "person", id: "usr_jonas" };
-  first.dueDate = "2026-11-11"; // overdue relative to TEST_NOW (2026-11-14)
+  first.dueDate = "2026-11-11";
   first.labels = ["print"];
   first.boardPosition = 1000;
   first.delegate = { type: "agent", id: "agt_scout" };
@@ -63,9 +62,9 @@ function seedCatalogueBoard(server: FakeServer) {
   second.projectId = "prj_catalogue";
   second.columnId = "col_prj_catalogue_todo";
   second.status = "todo";
-  second.priority = "medium"; // Normal
+  second.priority = "medium";
   second.assignee = { type: "person", id: "usr_ana" };
-  second.dueDate = "2026-11-20"; // upcoming
+  second.dueDate = "2026-11-20";
   second.labels = ["release"];
   second.boardPosition = 2000;
 
@@ -74,11 +73,10 @@ function seedCatalogueBoard(server: FakeServer) {
   third.status = "done";
   third.priority = "none";
   third.assignee = null;
-  third.dueDate = "2026-11-01"; // past date, but closed so NOT overdue
+  third.dueDate = "2026-11-01";
   third.labels = [];
   third.boardPosition = 1000;
 
-  // Make #1 blocked by #2 (open) and give #1 a subtask (#4, done) + another open subtask (#5)
   server.work.extras.blocks.push({
     blockedId: first.id,
     blockerId: second.id,
@@ -146,7 +144,6 @@ describe("ProjectBoardView", () => {
     const server = newServer();
     const { first } = seedCatalogueBoard(server);
 
-    // Seed checklists on the server only (cold client cache) to verify board fetches checklist progress.
     server.work.checklists.push({
       id: "cl_1",
       workspaceId: "workspace_birchwood",
@@ -184,7 +181,6 @@ describe("ProjectBoardView", () => {
     const app = await renderApp({ path: `${HOME}/projects/prj_catalogue`, signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 1, name: "Spring catalogue" });
 
-    // 1-click switch to Board tab
     await app.user.click(screen.getByRole("tab", { name: "Board" }));
     await screen.findByRole("region", { name: "Project board" });
     expect(app.address()).toBe(`${HOME}/projects/prj_catalogue?view=board`);
@@ -199,7 +195,6 @@ describe("ProjectBoardView", () => {
     expect(within(qaCol).getByText("Nothing here")).toBeDefined();
     expect(columnCards(doneCol)).toEqual(["Archive the old invoices", "Check ink stock"]);
 
-    // Verify human card #1: priority, overdue highlight, human assignee, colored tag, subtasks, cold-cache checklist, blocked, zero AI noise
     const card1 = screen.getByTestId("board-card-1");
     expect(within(card1).getByText("#1")).toBeDefined();
     expect(within(card1).getByText("High")).toBeDefined();
@@ -213,22 +208,18 @@ describe("ProjectBoardView", () => {
     expect(within(card1).getByText("1/2 sub-issues")).toBeDefined();
     expect(await within(card1).findByText("1/2 checklist items")).toBeDefined();
     expect(within(card1).getByText("Blocked")).toBeDefined();
-    // Zero technical AI/USD/tool-log controls on card
     expect(within(card1).queryByText(/Scout/) === null).toBe(true);
     expect(within(card1).queryByText(/12\.5|US\$/) === null).toBe(true);
 
-    // Card #2 has medium priority rendered as "Normal" and upcoming due date (not overdue)
     const card2 = screen.getByTestId("board-card-2");
     expect(within(card2).getByText("Normal")).toBeDefined();
     expect(card2.querySelector(".project-board-card__due")?.getAttribute("data-overdue")).toBeNull();
     expect(within(card2).getByText("release").getAttribute("data-tone")).toBe("cobalt");
 
-    // Card #3 has priority "none" (omitted) and past date on closed issue (NOT overdue)
     const card3 = screen.getByTestId("board-card-3");
     expect(within(card3).queryByRole("img", { name: /Priority:/ }) === null).toBe(true);
     expect(card3.querySelector(".project-board-card__due")?.getAttribute("data-overdue")).toBeNull();
 
-    // Clicking card title opens TaskPeek
     await app.user.click(within(card1).getByRole("button", { name: "Reprint the spring catalogue" }));
     const peek = await screen.findByRole("complementary", { name: "Issue open on the side" });
     expect(
@@ -273,7 +264,6 @@ describe("ProjectBoardView", () => {
     });
     await screen.findByRole("region", { name: "Project board" });
 
-    // 1. Reorder #1 below #2 within To do using keyboard carry
     const grab1 = screen.getByRole("button", { name: "Move #1" });
     await act(async () => grab1.focus());
     fireEvent.keyDown(grab1, { key: " " });
@@ -296,7 +286,6 @@ describe("ProjectBoardView", () => {
       ]),
     );
 
-    // 2. Escape cancels carry without sending an API request
     const callsBeforeEscape = server.calls.filter((call) => call.method === "updateIssue").length;
     fireEvent.keyDown(screen.getByRole("button", { name: "Move #1" }), { key: "Enter" });
     fireEvent.keyDown(screen.getByRole("button", { name: "Move #1" }), { key: "ArrowRight" });
@@ -304,7 +293,6 @@ describe("ProjectBoardView", () => {
     expect(screen.getByRole("status").textContent).toBe("#1 went back to To do.");
     expect(server.calls.filter((call) => call.method === "updateIssue").length).toBe(callsBeforeEscape);
 
-    // 3. Cross-column move via accessible menu fallback
     await app.user.click(screen.getByRole("button", { name: "Move options for #2" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "QA review" }));
 
@@ -330,24 +318,20 @@ describe("ProjectBoardView", () => {
     });
     await screen.findByRole("region", { name: "Project board" });
 
-    // Switch sort to Priority
     await pickSelectOption(app, screen.getByRole("combobox", { name: "Sort by" }), "Priority");
     expect(await screen.findByText("Sorted by Priority. Dragging changes status only.")).toBeDefined();
 
-    // Accessible menu must NOT offer Move up / Move down while sorted explicitly
     await app.user.click(screen.getByRole("button", { name: "Move options for #1" }));
     expect(screen.queryByRole("menuitem", { name: "Move up" }) === null).toBe(true);
     expect(screen.queryByRole("menuitem", { name: "Move down" }) === null).toBe(true);
     await app.user.keyboard("{Escape}");
 
-    // Keyboard ArrowDown inside column does nothing and sends no updateIssue call
     const grab1 = screen.getByRole("button", { name: "Move #1" });
     fireEvent.keyDown(grab1, { key: " " });
     fireEvent.keyDown(screen.getByRole("button", { name: "Move #1" }), { key: "ArrowDown" });
     fireEvent.keyDown(screen.getByRole("button", { name: "Move #1" }), { key: " " });
     expect(server.calls.filter((call) => call.method === "updateIssue")).toHaveLength(0);
 
-    // Keyboard ArrowRight across column changes status ONLY (no `after` in PATCH body)
     fireEvent.keyDown(screen.getByRole("button", { name: "Move #1" }), { key: " " });
     fireEvent.keyDown(screen.getByRole("button", { name: "Move #1" }), { key: "ArrowRight" });
     fireEvent.keyDown(screen.getByRole("button", { name: "Move #1" }), { key: " " });
@@ -416,7 +400,6 @@ describe("ProjectBoardView", () => {
   });
 
   test("fails closed for a private project viewer and during a 503 listIssues error with Retry", async () => {
-    // 1. Private project viewer: read-only board (no drag, no move menu, no quick-add)
     const viewerServer = newServer();
     viewerServer.work.projectMembers.push({
       workspaceId: "workspace_birchwood",
@@ -444,7 +427,6 @@ describe("ProjectBoardView", () => {
     expect(screen.queryByRole("button", { name: /Add task in/ }) === null).toBe(true);
     viewerApp.unmount();
 
-    // 2. Transient 503 on listIssues shows PartError with Retry and unlocks after Retry succeeds
     const errorServer = newServer();
     seedCatalogueBoard(errorServer);
     errorServer.force("listIssues", { kind: "error", status: 503, code: "unavailable" }, 4);
@@ -489,7 +471,6 @@ describe("ProjectBoardView", () => {
     const draftInput = screen.getByRole("textbox", { name: "Add task in To do" }) as HTMLInputElement;
     await app.user.type(draftInput, "Draft kept on 403");
 
-    // Demote Iris to viewer on the server before submitting quick-add -> POST /issues returns 403.
     const membership = server.work.projectMembers.find(
       (member) => member.projectId === "prj_roadmap" && member.userId === "usr_iris",
     );
@@ -517,7 +498,6 @@ describe("ProjectBoardView", () => {
       expect(server.calls.filter((c) => c.method === "getMe").length).toBeGreaterThan(callsBefore.getMe);
     });
 
-    // Board locks to read-only while keeping the open quick-add form mounted with the user's draft.
     await waitFor(() => expect(screen.queryByRole("button", { name: "Move #1" }) === null).toBe(true));
     expect((screen.getByRole("textbox", { name: "Add task in To do" }) as HTMLInputElement).value).toBe(
       "Draft kept on 403",
@@ -526,7 +506,6 @@ describe("ProjectBoardView", () => {
   });
 
   test("discards dependent queued moves when an earlier move fails and blocks queued dispatch after demotion", async () => {
-    // (a) First move A->B fails -> dependent queued reorder inside B must NOT dispatch against A.
     const server = newServer();
     const { first } = seedCatalogueBoard(server);
     const app = await renderApp({
@@ -539,16 +518,13 @@ describe("ProjectBoardView", () => {
     server.force("updateIssue", { kind: "error", status: 503, code: "unavailable" }, 1);
     const held = server.hold("updateIssue");
 
-    // Enqueue move 1: #1 from To do (A) -> In progress (B) via menu (moves to top of B)
     await app.user.click(screen.getByRole("button", { name: "Move options for #1" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "In progress" }));
     await waitFor(() => expect(server.calls.filter((c) => c.method === "updateIssue")).toHaveLength(1));
 
-    // Optimistically #1 is now in In progress above #5; enqueue move 2: Move down inside In progress
     await app.user.click(screen.getByRole("button", { name: "Move options for #1" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Move down" }));
 
-    // Release held move 1 (fails 503) -> move 2 must be discarded without dispatching a second PATCH.
     await act(async () => held.release());
     expect(await screen.findByText("#1 could not be moved, so it went back")).toBeDefined();
     await waitFor(() =>
@@ -562,7 +538,6 @@ describe("ProjectBoardView", () => {
     ).toHaveLength(1);
     app.unmount();
 
-    // (b) Demotion to viewer while move 1 is in flight prevents queued move 2 from dispatching.
     const privServer = newServer();
     privServer.work.projectMembers.push({
       workspaceId: "workspace_birchwood",
@@ -586,17 +561,13 @@ describe("ProjectBoardView", () => {
 
     const privHeld = privServer.hold("updateIssue");
 
-    // Enqueue move 1: To do -> In progress
     await privApp.user.click(screen.getByRole("button", { name: "Move options for #1" }));
     await privApp.user.click(await screen.findByRole("menuitem", { name: "In progress" }));
     await waitFor(() => expect(privServer.calls.filter((c) => c.method === "updateIssue")).toHaveLength(1));
 
-    // Enqueue move 2: In progress -> Done while move 1 is still held
     await privApp.user.click(screen.getByRole("button", { name: "Move options for #1" }));
     await privApp.user.click(await screen.findByRole("menuitem", { name: "Done" }));
 
-    // Start listProjectMembers revalidation (with Iris demoted to viewer) while move 1 is still held.
-    // Holding listProjectMembers flips effectiveCanEdit to false immediately before move 1 returns 200.
     const membersGate = privServer.hold("listProjectMembers");
     await act(async () => {
       void privApp.runtime.queryClient.invalidateQueries({
@@ -605,15 +576,12 @@ describe("ProjectBoardView", () => {
     });
     await waitFor(() => expect(screen.queryByRole("button", { name: "Move #1" }) === null).toBe(true));
 
-    // Release move 1 (succeeds 200 while editor) -> queued move 2 sees live effectiveCanEdit === false
-    // and must NOT dispatch.
     await act(async () => privHeld.release());
     await waitFor(() => {
       const updated = privServer.work.issues.find((issue) => issue.id === privIssue.id);
       expect(updated?.columnId).toBe("col_prj_roadmap_in_progress");
     });
 
-    // Complete demotion to viewer and release listProjectMembers -> board stays locked, only 1 PATCH ever sent.
     const membership = privServer.work.projectMembers.find(
       (member) => member.projectId === "prj_roadmap" && member.userId === "usr_iris",
     );
@@ -683,7 +651,6 @@ describe("ProjectBoardView", () => {
 
     const held = server.hold("updateIssue");
 
-    // Enqueue move 1 (#1 -> top of In progress) and queued move 2 (Move down).
     await app.user.click(screen.getByRole("button", { name: "Move options for #1" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "In progress" }));
     await waitFor(() => expect(server.calls.filter((c) => c.method === "updateIssue")).toHaveLength(1));
@@ -691,7 +658,6 @@ describe("ProjectBoardView", () => {
     await app.user.click(screen.getByRole("button", { name: "Move options for #1" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "Move down" }));
 
-    // Switch to List (unmounting Board), force 503 on listIssues revalidation, and wait for sync lock.
     await app.user.click(screen.getByRole("tab", { name: "List" }));
     await screen.findByRole("list", { name: "To do" });
     server.force("listIssues", { kind: "error", status: 503, code: "unavailable" }, 4);
@@ -702,7 +668,6 @@ describe("ProjectBoardView", () => {
     });
     await screen.findByText("The project's tasks could not be loaded");
 
-    // Release move 1 -> queued move 2 MUST NOT dispatch after Board unmount.
     await act(async () => held.release());
     await act(() => Bun.sleep(40));
     expect(
@@ -719,7 +684,6 @@ describe("ProjectBoardView", () => {
 describe("Global Board (/issues?view=board)", () => {
   test("displays project tasks with custom statuses grouped by stage and omits ColumnAgent buttons", async () => {
     const server = newServer();
-    // Add custom status in prj_catalogue with stage "reviewing" and link #1 to it
     server.work.projectStatuses.push({
       id: "col_prj_catalogue_qa",
       workspaceId: "workspace_birchwood",
@@ -738,10 +702,8 @@ describe("Global Board (/issues?view=board)", () => {
 
     const app = await renderApp({ path: `${HOME}/issues?view=board`, signedInAs: "usr_ana", server });
 
-    // Project task #1 with custom columnId must appear in the global "In review" stage column
     const reviewLane = await screen.findByRole("region", { name: /^In review/ });
     expect(within(reviewLane).getByRole("link", { name: "Reprint the spring catalogue" })).toBeDefined();
-    // Workspace-global issue #2 remains draggable; project-scoped #1 is non-draggable on global board but peekable
     expect(screen.getByRole("button", { name: "Move #2" })).toBeDefined();
     expect(screen.queryByRole("button", { name: "Move #1" }) === null).toBe(true);
 
@@ -751,7 +713,6 @@ describe("Global Board (/issues?view=board)", () => {
       await within(peek).findByRole("heading", { level: 2, name: "Reprint the spring catalogue" }),
     ).toBeDefined();
 
-    // ColumnAgent buttons are removed from global board headers
     expect(screen.queryByRole("button", { name: /^Agent for / }) === null).toBe(true);
   });
 });

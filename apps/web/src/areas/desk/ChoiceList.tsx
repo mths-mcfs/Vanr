@@ -10,10 +10,6 @@ export type Choice = {
   disabled?: boolean;
 };
 
-/**
- * The options of one setting as the rows of a group, opened from the setting's row: the chosen one carries a check,
- * and picking one (or going back) returns to the setting.
- */
 export function ChoiceList({
   label,
   note,
@@ -22,9 +18,7 @@ export function ChoiceList({
   onPick,
   onBack,
 }: {
-  /** What is being chosen: the group's label. */
   label: string;
-  /** One sentence under the group: what the choice changes. */
   note?: string;
   choices: readonly Choice[];
   value: string;

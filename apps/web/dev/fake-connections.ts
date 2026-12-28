@@ -1,8 +1,3 @@
-// The workspace's connections for the fake server: services from the catalog connected with a key or
-// a sign-in, the workspace's own MCP servers with the access each of their tools gets, and the GitHub
-// App's installations, the mail accounts and the customer databases. As on the server, reading is open to
-// members and every change needs `configure`. A key, a password or a sign-in never comes back in an answer.
-// Never part of the production build.
 import type * as T from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { FAKE_CATALOG } from "./fake-agent-access.ts";
@@ -13,9 +8,7 @@ import { quoted, tableName } from "./table-name.ts";
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
 type Shared = T.Connection & { workspaceId: string; pending?: boolean };
 type Host = FilesHost & {
-  /** The workspace's shared connections, kept with the agents' own accounts. */
   shared: () => Shared[];
-  /** The agents' own accounts, each with its agent and whether it was connected with a key. */
   ownAccounts: () => {
     connection: T.Connection;
     agent: { workspaceId: string; ownerUserId: string };
@@ -23,7 +16,6 @@ type Host = FilesHost & {
   }[];
   agents: () => FakeAgentRow[];
 };
-/** `serverUrl` is the full saved address; members read it as the server shows it (`shown`). */
 export type FakeMcpServer = Omit<T.CustomServer, "queryHidden"> & {
   workspaceId: string;
   needsKey: boolean;
@@ -31,7 +23,6 @@ export type FakeMcpServer = Omit<T.CustomServer, "queryHidden"> & {
   pending?: boolean;
 };
 
-/** As on the server: the query string and the sign-in part of an address stay write-only. */
 const shown = (url: string) => {
   if (!URL.canParse(url)) return { serverUrl: "", queryHidden: false };
   const address = new URL(url);
@@ -45,13 +36,11 @@ const shown = (url: string) => {
 export type FakeInstallation = T.GitHubAppInstallation & {
   workspaceId: string;
   repositories: { fullName: string; private: boolean }[];
-  /** GitHub refuses to uninstall the app: removing it here still unlinks it. */
   refusesUninstall?: boolean;
 };
 
 const reply = (status: number, body: unknown): FilesReply => ({ status, body });
 
-/** As the server's versions.ts: the value as saved stands for its version (keys sorted, so any order agrees). */
 const versionOf = (value: unknown): string =>
   JSON.stringify(value, (_key, each: unknown) =>
     each !== null && typeof each === "object" && !Array.isArray(each)
@@ -59,7 +48,6 @@ const versionOf = (value: unknown): string =>
       : each,
   );
 const stale = () => fail(409, "version.stale", "Someone else changed this since you read it");
-/** The answer to a write that expects `expected` where the version is `now` (null: nothing saved), or null. */
 const checkVersion = (expected: unknown, now: string | null): FilesReply | null =>
   expected !== now ? stale() : null;
 const mailboxView = (box: FakeMailbox): T.AgentMailbox => ({
@@ -71,11 +59,6 @@ const agentDatabaseView = (link: FakeAgentDatabase): T.AgentDatabase => ({
   version: versionOf({ level: link.level, policy: link.policy }),
 });
 
-/**
- * The parts of a dotted SQL name as the server's nameParts (sql-guard.ts) reads it, or null: a part is bare
- * (a letter or `_`, then letters, digits, `_` or `$`, folded to lower case) or quoted (`""` for a quote,
- * case kept), and none is empty or longer than the 63 bytes Postgres keeps; no NUL and no lone surrogate.
- */
 function nameParts(text: string): string[] | null {
   if (
     text.includes("\0") ||
@@ -114,11 +97,6 @@ function nameParts(text: string): string[] | null {
   }
 }
 
-/**
- * A table (`table` or `schema.table`) or a hidden column (`table.column` or `schema.table.column`) in the one
- * text the server keeps (databases.ts sqlName): up to 300 characters, trimmed, `public` when the schema is
- * left out, each part quoted only when SQL needs it. Null when the server refuses it.
- */
 function sqlKey(text: unknown, what: "table" | "column"): string | null {
   if (typeof text !== "string" || text.length > 300) return null;
   const parts = nameParts(text.trim());
@@ -133,7 +111,6 @@ const fail = (status: number, code: string, message: string) => reply(status, { 
 const text = (value: unknown) => (typeof value === "string" ? value : undefined);
 const ACCESS = new Set<T.ToolAccess>(["read", "write", "approval", "off"]);
 
-/** The tools a probe of an own server finds, by the address's path. */
 export const FAKE_SERVER_TOOLS: T.CustomServerTool[] = [
   {
     name: "find_invoice",
@@ -190,7 +167,6 @@ const MAIL_ACTIONS = new Set([
   "delete",
 ]);
 const DB_ACTIONS = new Set(["tables", "describe", "query"]);
-/** The built-in areas and whether each one has a "change" level, as the server lists them. */
 const BUILTIN_AREAS: [string, boolean][] = [
   ["context", true],
   ["drive", true],
@@ -209,30 +185,20 @@ const PROVIDERS = new Set<T.DatabaseProvider>(["neon", "other", "railway", "rds"
 
 export class FakeConnections {
   servers: FakeMcpServer[] = [];
-  /** The shared connections made with a key: no sign-in to widen, as on the server. */
   keyed = new Set<string>();
   mail: FakeMailAccount[] = [];
-  /** Each agent's raw scopes. */
   grants = new Map<string, T.ScopeGrant[]>();
-  /** Each agent's mailboxes, databases and GitHub repositories. */
   mailboxes = new Map<string, FakeMailbox[]>();
   agentDatabases = new Map<string, FakeAgentDatabase[]>();
   repositories = new Map<string, string[] | null>();
-  /** The tables a database lists, by connection id. */
   tables = new Map<string, T.DatabaseTable[]>();
   databases: FakeDatabase[] = [];
   installations: FakeInstallation[] = [];
-  /** Whether this server has a GitHub App set up. */
   githubInstallable = true;
-  /** Like an installation that allows plain-text connections (off in production). */
   plaintextAllowed = true;
-  /** Mail hosts that only speak plain text (no TLS on any port). */
   plainHosts = new Set<string>();
-  /** Hosts on a private network, which the installation refuses. */
   blockedHosts = new Set<string>();
-  /** The hosted mail provider fails to start a sign-in. */
   hostedMailDown = false;
-  /** Addresses that answer like a server that wants a key, or a sign-in. */
   keyServers = new Set<string>();
   oauthServers = new Set<string>();
 

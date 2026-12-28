@@ -1,6 +1,3 @@
-// Bounded pure-TypeScript client-side cross-Base BI analytics engine.
-// Runs joins, multi-condition filters, GROUP BY aggregations, sorting, and CSV/XLSX export strictly over
-// authorized rows loaded from workspace Bases, with explicit partial-result tracking when rows hit the cap.
 import type { ActorRef, BaseLinkedRow, BasePropDef, BaseRow } from "@vanr/contract";
 import { protectCell, toCsv } from "@vanr/engine/bases/csv";
 
@@ -28,11 +25,8 @@ export interface BiDataset {
   defs: readonly BasePropDef[];
   rows: readonly BaseRow[];
   linked: Readonly<Record<string, BaseLinkedRow>>;
-  /** Exact total matching rows reported by the server. */
   total: number;
-  /** Number of rows actually fetched into the browser (<= BI_ROW_CAP). */
   loaded: number;
-  /** True whenever more rows exist on the server than were loaded into the client. */
   truncated: boolean;
 }
 
@@ -86,9 +80,7 @@ export interface BiResult {
   columns: BiColumn[];
   rows: Record<string, BiValue>[];
   totalResultRows: number;
-  /** Non-empty whenever any input Base exceeded the client row cap. */
   partialSources: BiPartialSource[];
-  /** True whenever input data was capped at BI_ROW_CAP or join output hit BI_MAX_JOIN_OUTPUT. */
   truncated: boolean;
   joinTruncated: boolean;
 }
@@ -111,7 +103,6 @@ function columnTypeOf(def: BasePropDef): BiColumn["type"] {
   }
 }
 
-/** Lists all columns exposed for filtering, grouping, sorting, and display across 1 or 2 Bases. */
 export function columnsForDatasets(primary: BiDataset, secondary?: BiDataset | null): BiColumn[] {
   const prefix = secondary != null;
   const cols: BiColumn[] = primary.defs.map((def) => ({
@@ -137,7 +128,6 @@ function actorText(actor: ActorRef, names?: (a: ActorRef) => string): string {
   return names ? names(actor) : actor.id;
 }
 
-/** Extracts a normalized scalar value from a BaseRow property for client-side BI operations. */
 export function extractCellValue(
   def: BasePropDef,
   row: BaseRow,
@@ -279,11 +269,6 @@ function joinKeysForRow(
   return normalized !== null ? [normalized] : [];
 }
 
-/**
- * Picks a coordinated default `(leftKey, rightKey)` join pair across two datasets.
- * Keeps valid existing selections (matching the missing counterpart when only one side is valid) and prefers
- * relation links before matching column names.
- */
 export function pickDefaultJoinKeys(
   primary: Pick<BiDataset, "tableId" | "titlePropId" | "defs">,
   secondary: Pick<BiDataset, "tableId" | "titlePropId" | "defs">,
@@ -449,7 +434,6 @@ function aggLabelOf(agg: BiAggregation, allCols: readonly BiColumn[]): string {
   return `${agg.fn.toUpperCase()}(${col?.label ?? agg.column ?? ""})`;
 }
 
-/** Runs a bounded cross-Base join, filter, group-by aggregation, and sort completely in-browser. */
 export function runBiQuery(query: BiQuery): BiResult {
   const secondary = query.join?.dataset ?? null;
   const allCols = columnsForDatasets(query.primary, secondary);
@@ -567,7 +551,6 @@ export function runBiQuery(query: BiQuery): BiResult {
       : leftRows.map((entry) => entry.display);
   }
 
-  // Group by + aggregations
   const aggs = query.aggregations ?? [];
   const groupCol = query.groupBy ? (allCols.find((c) => c.key === query.groupBy) ?? null) : null;
   let resultCols: BiColumn[];
@@ -637,7 +620,6 @@ export function runBiQuery(query: BiQuery): BiResult {
     resultRows = filtered;
   }
 
-  // Sort
   if (query.sort?.column) {
     const sortCol = query.sort.column;
     const mult = query.sort.dir === "desc" ? -1 : 1;
@@ -656,15 +638,12 @@ export function runBiQuery(query: BiQuery): BiResult {
   };
 }
 
-// ---------- Export helpers (CSV + pure-TS minimal OOXML XLSX with zero extra web bundle deps) ----------
-
 function formatBiCell(value: BiValue | undefined): string {
   if (value === null || value === undefined) return "";
   if (typeof value === "boolean") return value ? "true" : "false";
   return String(value);
 }
 
-/** Formats a BI export filename, explicitly marking capped/partial results in the filename itself. */
 export function biExportFileName(stem: string, result: BiResult, ext: "csv" | "xlsx"): string {
   const safeStem = stem.trim() || "bi-query";
   if (!result.truncated) return `${safeStem}.${ext}`;
@@ -680,7 +659,6 @@ export function biExportFileName(stem: string, result: BiResult, ext: "csv" | "x
   return `${safeStem}-partial-cap-${BI_MAX_JOIN_OUTPUT}.${ext}`;
 }
 
-/** Exports a BI query result to RFC 4180 CSV with OWASP formula-injection protection. */
 export function biResultToCsv(result: BiResult): string {
   const header = result.columns.map((c) => c.label);
   const rows = result.rows.map((row) => result.columns.map((c) => formatBiCell(row[c.key])));
@@ -729,7 +707,6 @@ function crc32(bytes: Uint8Array): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-/** Builds an uncompressed (STORE) PKZIP archive from UTF-8 text entries. */
 function buildStoreZip(entries: readonly { name: string; content: string }[]): Uint8Array {
   const enc = new TextEncoder();
   const encoded = entries.map((e) => {
@@ -753,8 +730,8 @@ function buildStoreZip(entries: readonly { name: string; content: string }[]): U
     offsets.push(pos);
     view.setUint32(pos, 0x04034b50, true);
     view.setUint16(pos + 4, 20, true);
-    view.setUint16(pos + 6, 0x0800, true); // UTF-8 filename flag
-    view.setUint16(pos + 8, 0, true); // STORE
+    view.setUint16(pos + 6, 0x0800, true);
+    view.setUint16(pos + 8, 0, true);
     view.setUint16(pos + 10, 0, true);
     view.setUint16(pos + 12, 0, true);
     view.setUint32(pos + 14, e.crc, true);
@@ -801,7 +778,6 @@ function buildStoreZip(entries: readonly { name: string; content: string }[]): U
   return out;
 }
 
-/** Truncates `value` to at most `maxCodeUnits` UTF-16 code units without splitting surrogate pairs. */
 function truncateUtf16Safe(value: string, maxCodeUnits: number): string {
   if (value.length <= maxCodeUnits) return value;
   let out = "";
@@ -812,7 +788,6 @@ function truncateUtf16Safe(value: string, maxCodeUnits: number): string {
   return out;
 }
 
-/** Exports a BI query result to a standard OOXML `.xlsx` binary (formula-injection safe on string cells). */
 export function biResultToXlsx(result: BiResult, sheetName = "BI Query"): Uint8Array {
   const trimmedSheet = sheetName.replace(/[[\]:*?/\\]/g, " ").replace(/^[\s']+|[\s']+$/g, "");
   const cleanedSheet = truncateUtf16Safe(trimmedSheet, 31).replace(/^[\s']+|[\s']+$/g, "");

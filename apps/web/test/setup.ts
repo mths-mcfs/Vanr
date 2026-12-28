@@ -1,5 +1,3 @@
-// Loaded before every web test (bunfig.toml): gives the process a DOM before React and Radix are
-// imported, fetches the messages of every language once, and cleans the page between tests.
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 
 GlobalRegistrator.register({ url: "http://vanr.test/" });

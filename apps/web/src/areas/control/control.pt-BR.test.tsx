@@ -1,4 +1,3 @@
-// The control center in Portuguese. Assertions on Portuguese text live in a `*.pt-BR.test.tsx` file.
 import { expect, test } from "bun:test";
 import { screen, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../test/app.tsx";
@@ -30,7 +29,6 @@ test("the approvals page, in Portuguese", async () => {
   expect(await within(receipt).findByText("Cancelado por Ana Beatriz Souza. Nada saiu.")).toBeDefined();
   expect(await screen.findByRole("switch", { name: "Postar em #print-queue" })).toBeDefined();
   expect(screen.getByText("Permitido sem pedir, por 30 dias")).toBeDefined();
-  // The shell's column has a link with this name too, to the decisions already made.
   expect(within(screen.getByRole("main")).getByRole("link", { name: "Já decididas" })).toBeDefined();
   expect(document.title).toBe("Aprovações | Birchwood Labs | Vanr");
 });

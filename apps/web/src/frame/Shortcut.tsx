@@ -1,5 +1,3 @@
-// Keyboard shortcut badges: compact inline form for the top bar (`letter`) and structured `<kbd>`
-// chords/sequences (`hotkey`) for the shortcuts dialog.
 import { formatForDisplay, type Hotkey, isHotkeySequence } from "@tanstack/react-hotkeys";
 import { Fragment } from "react";
 

@@ -1,6 +1,3 @@
-// Bases as a person uses them: the list and a new base, the grid with cells edited in place, a property
-// added (with a relation and a rollup shown from another base), a board grouped by status, a row's
-// panel and page, and a change made elsewhere showing up without a reload.
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
@@ -381,7 +378,6 @@ describe("a base, past the happy path", () => {
     await screen.findByRole("table", { name: "Grid" });
     await app.user.click(screen.getByRole("button", { name: "Edit property Hours" }));
     const dialog = await screen.findByRole("dialog", { name: "Edit Hours" });
-    // Jonas gives Hours a currency format meanwhile, and the screen hears of it.
     const hours = tasks.table.defs.find((def) => def.id === "hours");
     if (hours) hours.numberFormat = "currency_usd";
     tasks.table = { ...tasks.table, schemaVersion: tasks.table.schemaVersion + 1 };
@@ -677,7 +673,6 @@ describe("row dirty state and exit guards", () => {
     const panel = await screen.findByRole("dialog", { name: "Row" });
     const body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
     await app.user.type(body, "Ana draft");
-    // Jonas saves a newer version on the server while Ana's draft is based on version 1.
     if (wash) {
       wash.body = "Jonas version";
       wash.version += 1;
@@ -700,7 +695,7 @@ describe("row dirty state and exit guards", () => {
     );
     expect(wash?.body).toBe("Jonas version");
     expect(body.value).toBe("Ana draft");
-    // S1: editing another property after 409 updates the server to v3, yet the draft keeps origin v1.
+    // Editing another property after 409 updates the server to v3, yet the draft keeps origin v1.
     await app.user.selectOptions(within(panel).getByRole("combobox", { name: "Status of Wash" }), "Doing");
     await waitFor(() => expect(wash?.version).toBe(3));
     await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
@@ -739,7 +734,6 @@ describe("row dirty state and exit guards", () => {
     expect(title.value).toBe("Wash soon");
     expect(wash?.props[tasks.table.titlePropId]).toBe("Wash");
 
-    // Closing still guards because the title is unsaved; Save and continue flushes it.
     await app.user.click(within(panel).getByRole("button", { name: "Close" }));
     const dialog = await screen.findByRole("dialog", { name: "Save your changes?" });
     await app.user.click(within(dialog).getByRole("button", { name: "Save and continue" }));
@@ -811,7 +805,6 @@ describe("row dirty state and exit guards", () => {
     const body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
     await app.user.type(body, "Draft note");
 
-    // 1. Close button -> Continue editing keeps URL, row, and text intact.
     await app.user.click(within(panel).getByRole("button", { name: "Close" }));
     let guard = await screen.findByRole("dialog", { name: "Save your changes?" });
     expect(within(guard).getByRole("button", { name: "Save and continue" })).toBeDefined();
@@ -824,7 +817,6 @@ describe("row dirty state and exit guards", () => {
     expect(app.address()).toBe(rowUrl);
     expect(body.value).toBe("Draft note");
 
-    // 2. Escape key -> Continue editing keeps URL, row, and text intact.
     body.focus();
     await app.user.keyboard("{Escape}");
     guard = await screen.findByRole("dialog", { name: "Save your changes?" });
@@ -835,7 +827,6 @@ describe("row dirty state and exit guards", () => {
     expect(app.address()).toBe(rowUrl);
     expect(body.value).toBe("Draft note");
 
-    // 3. Backdrop click (outside Drawer) -> Continue editing keeps URL, row, and text intact.
     const overlay = document.querySelector(".vr-dialog__overlay") as HTMLElement | null;
     expect(overlay).not.toBeNull();
     if (overlay) {
@@ -852,7 +843,6 @@ describe("row dirty state and exit guards", () => {
     expect(app.address()).toBe(rowUrl);
     expect(body.value).toBe("Draft note");
 
-    // 4. Switching ?row= with drawer open -> Continue editing stays on Wash; Discard switches to Dry.
     void app.runtime.router.navigate({
       to: `${W}/bases/${tasks.id}`,
       search: { view: tasks.views[0]?.id, row: dry?.id },
@@ -885,14 +875,12 @@ describe("row dirty state and exit guards", () => {
     const app = await renderApp({ path: pageUrl, signedInAs: "usr_ana", server });
     const body = (await screen.findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
 
-    // Clean state does not block beforeunload.
     const cleanUnload = new Event("beforeunload", { cancelable: true });
     window.dispatchEvent(cleanUnload);
     expect(cleanUnload.defaultPrevented).toBe(false);
 
     await app.user.type(body, "Full page draft");
 
-    // Dirty state blocks beforeunload.
     const dirtyUnload = new Event("beforeunload", { cancelable: true });
     window.dispatchEvent(dirtyUnload);
     expect(dirtyUnload.defaultPrevented).toBe(true);
@@ -917,7 +905,6 @@ describe("row dirty state and exit guards", () => {
     expect(app.address()).toBe(pageUrl);
     expect(body.value).toBe("Full page draft");
 
-    // Link back to base -> Save and continue aborts on failure, keeping draft and error visible.
     server.force("updateBaseRow", { kind: "error", status: 500, code: "internal" }, 1);
     await app.user.click(screen.getByRole("link", { name: /Back to Tasks/ }));
     guard = await screen.findByRole("dialog", { name: "Save your changes?" });
@@ -957,7 +944,6 @@ describe("row dirty state and exit guards", () => {
     expect(server.calls.filter((call) => call.method === "updateBaseRow")).toHaveLength(0);
     expect(wash?.props[tasks.table.titlePropId]).toBe("Wash");
 
-    // Enter still saves title; editing body then title and clicking Open as a page sends one atomic PATCH.
     await app.user.click(await screen.findByRole("button", { name: "Open Wash" }));
     panel = await screen.findByRole("dialog", { name: "Row" });
     title = (await within(panel).findByRole("textbox", { name: "Title" })) as HTMLInputElement;
@@ -987,7 +973,7 @@ describe("row dirty state and exit guards", () => {
     const body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
     await app.user.type(body, "Survive refetch");
 
-    // S3: transient getBase 500 during background refetch keeps drawer and draft mounted.
+    // Transient getBase 500 during background refetch keeps drawer and draft mounted.
     server.force("getBase", { kind: "error", status: 500, code: "internal" }, 1 + QUERY_RETRIES);
     await act(async () => {
       await app.runtime.queryClient.refetchQueries({
@@ -996,7 +982,7 @@ describe("row dirty state and exit guards", () => {
     });
     expect(body.value).toBe("Survive refetch");
 
-    // S4: updateBaseRow 500 + getBaseRow 500 keeps draft, shows alert, and Close still opens the dialog.
+    // updateBaseRow 500 + getBaseRow 500 keeps draft, shows alert, and Close still opens the dialog.
     server.force("updateBaseRow", { kind: "error", status: 500, code: "internal" }, 1);
     server.force("getBaseRow", { kind: "error", status: 500, code: "internal" }, 1 + QUERY_RETRIES);
     await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
@@ -1018,7 +1004,6 @@ describe("row dirty state and exit guards", () => {
     let panel = await screen.findByRole("dialog", { name: "Row" });
     let body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
 
-    // S8b: Continue editing cancels follow-up writes; typing C before A resolves leaves C unsaved and guarded.
     await app.user.type(body, "A");
     let held = server.hold("updateBaseRow");
     await app.user.click(within(panel).getByRole("link", { name: /Open as a page/ }));
@@ -1048,7 +1033,7 @@ describe("row dirty state and exit guards", () => {
     await waitFor(() => expect(app.address()).toBe(gridUrl));
     expect(wash?.body).toBe("AC");
 
-    // S5: Save and continue during in-flight Open as a page awaits A, sends D, and lands on the grid.
+    // Save and continue during in-flight Open as a page awaits A, sends D, and lands on the grid.
     await app.user.click(await screen.findByRole("button", { name: "Open Wash" }));
     panel = await screen.findByRole("dialog", { name: "Row" });
     body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
@@ -1071,7 +1056,6 @@ describe("row dirty state and exit guards", () => {
     const [wash, dry] = tasks.rows;
     const baseUrl = `${W}/bases/${tasks.id}?view=${tasks.views[0]?.id}`;
 
-    // S7a: Hours blur queued right before Open as a page (1 -> 2 -> 3).
     const app = await renderApp({ path: `${baseUrl}&row=${wash?.id}`, signedInAs: "usr_ana", server });
     let panel = await screen.findByRole("dialog", { name: "Row" });
     let body = (await within(panel).findByRole("textbox", { name: "Page text" })) as HTMLTextAreaElement;
@@ -1086,7 +1070,6 @@ describe("row dirty state and exit guards", () => {
     expect(wash?.props.hours).toBe(5);
     expect(wash?.body).toBe("Hours note");
 
-    // S7b + S7c on Dry: queued Doing + To do (1 -> 2 -> 3), then Title Enter + Save text (3 -> 4 -> 5).
     await app.user.click(screen.getByRole("link", { name: /Back to Tasks/ }));
     await app.user.click(await screen.findByRole("button", { name: "Open Dry" }));
     panel = await screen.findByRole("dialog", { name: "Row" });

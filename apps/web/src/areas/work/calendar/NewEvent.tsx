@@ -1,8 +1,3 @@
-// An event's form, new or to change, as a group: what it is and who sees it, then its title, when (a time span, or whole days), whether it repeats (every day,
-// every weekday, every week on its first day, or in the person's own words, in the browser's time zone), where,
-// and notes. A new one starts at the slot it was opened from, or at 10:00 on that day, for an hour; a time in the
-// person's words moves it there. In a series the person picks which part the change reaches, as for a deletion.
-// A change sends only what the person touched.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CalendarEvent, RecurrenceRule } from "@vanr/contract";
 import {
@@ -48,13 +43,11 @@ export const NOTES_MAX = 10_000;
 const PHRASE_MAX = 300;
 const PHRASE_PAUSE_MS = 400;
 
-/** "same" keeps the series' rule as it is; "phrase" reads the person's own words. */
 const REPEATS = ["same", "none", "daily", "weekdays", "weekly", "phrase"] as const;
 type Repeats = (typeof REPEATS)[number];
 const SCOPES = ["this", "following", "all"] as const;
 type Scope = (typeof SCOPES)[number];
 
-/** The series rule for a preset, repeating in the browser's time zone; none for a single event. */
 export function ruleFor(repeats: Repeats, start: Date, timezone: string): RecurrenceRule | null {
   switch (repeats) {
     case "daily":
@@ -68,7 +61,6 @@ export function ruleFor(repeats: Repeats, start: Date, timezone: string): Recurr
   }
 }
 
-/** Local midnight of an all-day event's first day and of the day after its last. */
 const wholeDays = (event: CalendarEvent) => ({
   first: event.startDate ?? dayKey(new Date(event.start)),
   last: event.endDate ?? event.startDate ?? dayKey(new Date(event.start)),
@@ -83,14 +75,10 @@ export function EventFormDialog({
   returnFocus,
 }: {
   workspaceId: string;
-  /** The day a new event opens on. */
   day?: Date;
-  /** The slot a new event opens at (an empty hour clicked). */
   at?: Date;
-  /** The occurrence to change; without it the form makes a new event. */
   event?: CalendarEvent;
   onClose: () => void;
-  /** Puts the focus back where the form was opened from. */
   returnFocus?: () => void;
 }) {
   const t = useMessages("work");
@@ -103,7 +91,6 @@ export function EventFormDialog({
   const ten = at ?? new Date(opened.getFullYear(), opened.getMonth(), opened.getDate(), 10);
   const days = event === undefined ? undefined : wholeDays(event);
   const series = event !== undefined && event.rule !== null && event.instanceStart !== null;
-  // What each text field started as: a change is a field whose input differs from it.
   const initial = {
     title: event?.title ?? "",
     location: event?.location ?? "",
@@ -150,7 +137,6 @@ export function EventFormDialog({
       : addDays(startOfDay(lastMidnight), 1)
     : fromLocalInput(end);
   const backwards = from !== undefined && to !== undefined && to <= from;
-  // A change to one occurrence of a series stays one occurrence: it doesn't repeat on its own.
   const repeatable = !(series && scope === "this");
   // The words count once the parser read these very words; until then the form waits.
   const understood =
@@ -169,12 +155,11 @@ export function EventFormDialog({
           ? null
           : ruleFor(repeats, from, timezone);
   const waiting = repeatable && repeats === "phrase" && understood === undefined;
-  // "Every Monday at 15:00": the event moves to that time, keeping its length, so what is saved and the dates shown
-  // below are the series' real times.
+  // Move event to phrase start time so saved value and previews reflect the real series time.
   const phraseTime = repeatable && repeats === "phrase" && !allDay ? understood?.times?.[0] : undefined;
-  // An event repeats at its own start time only: "at 9:00 and 15:00" would save one of them, so it isn't sent.
+  // Reject phrases with multiple times because a series keeps only one start time.
   const manyTimes = repeatable && repeats === "phrase" && !allDay && (understood?.times?.length ?? 0) > 1;
-  // That time doesn't exist on the first day (the clocks jump past it): the series would keep the hour after instead.
+  // Skip DST gap times that do not exist on the first day.
   const phraseAt =
     phraseTime === undefined ? undefined : fromLocalInput(`${start.slice(0, 10)}T${phraseTime}`);
   const skipped = phraseAt !== undefined && toLocalInput(phraseAt).slice(11) !== phraseTime;
@@ -234,7 +219,6 @@ export function EventFormDialog({
       );
       return;
     }
-    // Only what the person touched is sent: an untouched field leaves the event (or the series) as it is now.
     const touched = {
       ...(title !== initial.title && { title: text.title }),
       ...(location !== initial.location && { location: text.location }),
@@ -253,8 +237,6 @@ export function EventFormDialog({
           ...touched,
           ...(retimed && { start: from.toISOString(), end: to.toISOString(), allDay, timezone }),
           ...(rule !== undefined && repeats !== initialRepeats && { rule }),
-          // A single event changes only while it is still single and where this screen saw it; a series names its
-          // part.
           ...(series
             ? { scope, ...(event.instanceStart !== null && { instanceStart: event.instanceStart }) }
             : {

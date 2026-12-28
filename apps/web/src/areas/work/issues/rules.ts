@@ -1,9 +1,6 @@
-// The issue screens' rules without React: the keyboard's selection on the board, how an agent's session
-// reads, what a delegation limit keeps, and what accepting a triage sends.
 import type { DelegationLimit, Issue, IssuePatch, IssueSessionState, IssueTriage } from "@vanr/contract";
 import type { WorkStatus } from "@vanr/ui";
 
-/** The next issue the keyboard selects (j/k), stopping at the ends; with none, the end it moves from. */
 export function step(ids: readonly string[], current: string | null, by: 1 | -1): string | null {
   if (ids.length === 0) return null;
   const at = current === null ? -1 : ids.indexOf(current);
@@ -11,7 +8,6 @@ export function step(ids: readonly string[], current: string | null, by: 1 | -1)
   return ids[Math.min(Math.max(at + by, 0), ids.length - 1)] ?? null;
 }
 
-/** How a session's state reads as a badge. One gone quiet (stale) reads as paused, not as running. */
 export const SESSION_STATUS: Record<IssueSessionState, WorkStatus> = {
   pending: "running",
   active: "running",
@@ -22,15 +18,12 @@ export const SESSION_STATUS: Record<IssueSessionState, WorkStatus> = {
   stale: "paused",
 };
 
-/** A session still under way: "My sessions" shows it on top, and a card shows its badge. */
 export const sessionOpen = (state: IssueSessionState) =>
   state === "pending" || state === "active" || state === "awaiting_input" || state === "stale";
 
 export const DELEGATION_KEYS = ["objective", "scope", "actions", "constraints", "escalate"] as const;
-/** The server's `max(2000)` for each field. */
 export const DELEGATION_FIELD_MAX = 2000;
 
-/** A limit with nothing in it is `null` (the server keeps only the fields filled in). */
 export function cleanDelegation(limit: DelegationLimit): DelegationLimit | null {
   const kept: DelegationLimit = {};
   for (const key of DELEGATION_KEYS) {
@@ -42,7 +35,6 @@ export function cleanDelegation(limit: DelegationLimit): DelegationLimit | null 
 
 export type SuggestionKey = keyof IssueTriage["suggestion"];
 
-/** What of the suggestion to apply, as the PATCH takes it (labels add to the ones the issue has). */
 export function triagePatch(issue: Issue, picked: ReadonlySet<SuggestionKey>): IssuePatch {
   const suggestion = issue.triage?.suggestion ?? {};
   const patch: IssuePatch = { triage: "accepted" };
@@ -57,7 +49,6 @@ export function triagePatch(issue: Issue, picked: ReadonlySet<SuggestionKey>): I
   return patch;
 }
 
-/** The suggestion's parts that say something, in a fixed order. */
 export function suggestionKeys(triage: IssueTriage): SuggestionKey[] {
   const order: SuggestionKey[] = ["priority", "labels", "assignee", "delegate", "columnId"];
   return order.filter((key) => {

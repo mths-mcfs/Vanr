@@ -1,6 +1,3 @@
-// What a view shows: conditions joined by "all" or "any", quick filters, up to ten sorts, one group, and
-// which properties are visible. Every choice is saved in the view, so everyone who opens it sees the
-// same. Each opens from the base's "more" menu as a drawer of groups and rows.
 import type {
   BaseFilterCondition,
   BasePropDef,
@@ -34,7 +31,6 @@ import {
 
 export type Panel = "filter" | "sort" | "group" | "properties" | "chart" | "calendar" | "form";
 const ROW_PANELS: readonly Panel[] = ["filter", "sort", "group", "properties"];
-/** What each kind of view lets a person choose; the ones that show rows choose the same things. */
 export const panelsOf = (type: BaseViewType): readonly Panel[] =>
   type === "chart"
     ? ["filter", "chart", "properties"]
@@ -43,11 +39,9 @@ export const panelsOf = (type: BaseViewType): readonly Panel[] =>
       : type === "form"
         ? ["form", "properties"]
         : ROW_PANELS;
-/** The views whose rows show the visible properties. */
 const SHOWS_COLUMNS: ReadonlySet<BaseViewType> = new Set(["table", "board", "list", "gallery", "timeline"]);
 const CHART_KINDS: readonly Chart["kind"][] = ["column", "bar", "line", "donut", "number"];
 const CHART_AGGS: readonly Chart["agg"][] = ["count", "sum", "avg", "min", "max"];
-/** The operators that take several options as their value. */
 const MANY = new Set(["in", "not_in", "has_any", "has_all"]);
 const SORTS_MAX = 10;
 
@@ -65,7 +59,6 @@ export function ViewPanel({
   type: BaseViewType;
   config: BaseViewConfig;
   onChange: (config: BaseViewConfig) => void;
-  /** A property, or "new" for a new one. */
   onEditProperty: (def: BasePropDef | "new") => void;
   onClose: () => void;
 }) {
@@ -97,12 +90,10 @@ export function ViewPanel({
 
 type PanelProps = { table: BaseTable; config: BaseViewConfig; onChange: (config: BaseViewConfig) => void };
 
-/** A sentence on the sheet of the drawer, outside any group. */
 function Note({ children }: { children: ReactNode }) {
   return <p className="bases__note">{children}</p>;
 }
 
-/** A property row whose value is a choice: the row's title is the choice's label. */
 function SelectRow({
   label,
   value,
@@ -133,7 +124,6 @@ function SelectRow({
   );
 }
 
-/** The last row of a list group: adds one more. */
 function AddRow({ label, onClick }: { label: string; onClick: () => void }) {
   return (
     <Row
@@ -146,7 +136,6 @@ function AddRow({ label, onClick }: { label: string; onClick: () => void }) {
   );
 }
 
-/** A condition's value, by what the operator and the property need. */
 function ConditionValue({
   table,
   condition,
@@ -236,7 +225,6 @@ function ConditionValue({
   );
 }
 
-/** A number typed freely ("-", "4,") and saved once it is one, on leaving the field or on Enter. */
 function NumberValue({
   label,
   condition,
@@ -480,7 +468,6 @@ function GroupPanel({ table, config, onChange }: PanelProps) {
   );
 }
 
-/** The table's properties, each opening its settings, and which of them the view shows. */
 function PropertiesPanel({
   table,
   config,
@@ -522,7 +509,6 @@ function PropertiesPanel({
   );
 }
 
-/** One property of the table, or none. */
 function PropSelect({
   label,
   none,
@@ -531,7 +517,6 @@ function PropSelect({
   onChange,
 }: {
   label: string;
-  /** What choosing none is called; without it, one has to be chosen. */
   none?: string;
   defs: readonly BasePropDef[];
   value: BasePropDef | undefined;
@@ -662,7 +647,6 @@ type QuickChoice = { key: string; label: string; filter: QuickFilter };
 
 const quickKey = (filter: QuickFilter) => `${filter.prop}:${String(filter.value)}`;
 
-/** The one-tap conditions a table offers: on a choice, a person or a checkbox. */
 function useQuickChoices(table: BaseTable): QuickChoice[] {
   const t = useMessages("files");
   return table.defs.flatMap((def): QuickChoice[] => {
@@ -692,10 +676,6 @@ function useQuickChoices(table: BaseTable): QuickChoice[] {
   });
 }
 
-/**
- * Quick filters: one-tap conditions on a choice, a person or a checkbox, joined with "and" to the
- * view's filter. Each is a switch.
- */
 function QuickFilters({ table, config, onChange }: PanelProps) {
   const t = useMessages("files");
   const quick = config.quickFilters ?? [];
@@ -725,7 +705,6 @@ function QuickFilters({ table, config, onChange }: PanelProps) {
   );
 }
 
-/** What the view's filter holds, in words: its quick filters by name, then how many conditions. */
 export function useFilterSummary(table: BaseTable, config: BaseViewConfig): string[] {
   const t = useMessages("files");
   const choices = useQuickChoices(table);

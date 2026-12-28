@@ -1,6 +1,3 @@
-// The agent's instructions and their history. Only whoever manages agents changes them (the owner reads
-// them); each save is a new version with its author and reason, and going back to an old one writes a
-// new version with its text, so nothing in the history is lost.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentDetail, InstructionVersion } from "@vanr/contract";
 import { diffText } from "@vanr/engine/wiki/diff";

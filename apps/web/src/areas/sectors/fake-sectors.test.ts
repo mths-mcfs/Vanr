@@ -1,15 +1,3 @@
-// Sectors for the tests of this area, over the web's fake server: the sectors with their members, grants,
-// budget and coverage, and the processes, decisions, channels and wiki pages that belong to them. The
-// answers follow the server's rules (apps/server/src/sectors.ts): an admin runs every sector, a lead runs
-// theirs, only a member or an admin reads who is in it and what it was granted, only an admin sets a
-// budget, grants, archives or deletes, and a sector with history is never deleted. An archived sector takes
-// no change but losing a member or a grant (409 `sector.archived`), and the archived list holds every
-// sector, live ones too. Only a sector's members and admins see its processes and decisions; its coverage
-// also shows to whoever sees usage. A grant names a resource the server would find: a live runner, and a
-// runner folder as `<runnerId>:<path>`. A test file only so it never reaches the app's build.
-//
-// The fake server answers only what it was built for; this adds the operations it lacks by name, so its
-// `force`, `hold` and `calls` work on them as on any other.
 import type * as T from "@vanr/contract";
 import { can } from "@vanr/contract";
 import type { FilesReply } from "../../../dev/fake-files.ts";
@@ -195,7 +183,6 @@ export class FakeSectors {
       sectorId: "sec_support",
     }),
   ];
-  /** The processes' runs, newest first. Refund requests waits on a person's answer to the card question. */
   runs: T.ProcessRun[] = [
     run({
       id: "prun_refund",
@@ -222,7 +209,6 @@ export class FakeSectors {
     page({ slug: "refund-faq", title: "Refund FAQ", sectorId: "sec_support", docKind: "faq_external" }),
   ];
 
-  /** The bases the sector's pages hold; the fake bases are held by no page. */
   bases: T.BaseSummary[] = [
     {
       id: "base_stock",
@@ -243,7 +229,6 @@ export class FakeSectors {
     const own = operations as Record<string, Handler>;
     const wiki = own.listWikiPages;
     Object.assign(own, this.operations());
-    // The fake wiki's pages have no sector: this area's are added to them.
     own.listWikiPages = (params, session, raw) => {
       const answer = wiki?.(params, session, raw) ?? reply(200, { pages: [] });
       if (answer.status !== 200) return answer;
@@ -275,7 +260,6 @@ export class FakeSectors {
     return { admin, member: admin || mine !== undefined, manage: admin || mine?.role === "lead" };
   }
 
-  /** Whether the server would find the resource to grant: a live runner, and a folder it shares. */
   private grantable(kind: T.SectorGrantKind, id: string): boolean {
     if (kind !== "runner" && kind !== "runner_folder") return id !== "";
     const at = id.indexOf(":");
@@ -345,7 +329,6 @@ export class FakeSectors {
         const scope = this.scope(session);
         return "status" in scope ? scope : handler(scope, params);
       };
-    /** `live`: the write is refused once the sector is archived, as the server's own check. */
     const onSector = (
       need: keyof Access | null,
       handler: (scope: Scope, row: T.Sector, params: Record<string, unknown>) => FilesReply,
@@ -537,7 +520,6 @@ export class FakeSectors {
         Object.assign(row, { status: "active", pausedReason: null });
         return reply(200, { process: row });
       }, true),
-      // Newest first, as the server pages them; only the sector's members and admins read them.
       listProcessRuns: within((scope, params) => {
         const row = this.processes.find((each) => each.id === params.processId);
         if (row === undefined) return fail(404, "not_found", "Process not found");
@@ -546,8 +528,6 @@ export class FakeSectors {
         const runs = this.runs.filter((each) => each.processId === row.id).slice(0, limit);
         return reply(200, { runs, nextCursor: null });
       }),
-      // Newest raised first, a page at a time; the cursor is the last id of the page before.
-      // Mirrors decisions/service.ts:158: an outsider still sees action_approval items for their own agents.
       listDecisions: within((scope, params) => {
         const open = params.status === "open";
         const limit = Math.min(Math.max(Number(params.limit ?? 50) || 50, 1), 100);

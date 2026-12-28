@@ -11,7 +11,6 @@ const debateOf = (server: ReturnType<typeof newServer>, id: string) => {
   return row;
 };
 
-/** A seat at the table: its row, found by who sits there. */
 function seat(name: string): HTMLElement {
   const table = within(screen.getByRole("list", { name: "At the table" }));
   const found = table.getAllByRole("listitem").find((item) => item.textContent?.includes(name));
@@ -120,7 +119,6 @@ describe("a place at the table", () => {
     await screen.findByRole("list", { name: "At the table" });
     const letter = seat("Participant B");
     expect(letter.textContent).toContain("Devil's advocate");
-    // The seats named at the table carry no role: which one is B stays unknown.
     expect(seat("Scout").textContent).not.toContain("advocate");
     expect(seat("Ledger").textContent).not.toContain("advocate");
   });

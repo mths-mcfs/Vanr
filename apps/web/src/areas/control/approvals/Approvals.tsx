@@ -1,10 +1,3 @@
-// The approvals page: what the agent asked a person for, each request a group decided in place. A
-// request that was waiting while the page is open stays in the list once decided, by this person or
-// anyone else, so the decision and its receipt show where it was made. The decided ones open as a
-// sub-view (`?show=decided`, with a search over the request, its text and who asked), and the
-// "always allow" rules close the page as a group of switches. The approval events refetch the list
-// through the client's invalidation table; each group follows its conversation, so people who don't
-// decide see the decision land too.
 import { useApiQuery } from "@vanr/client/react";
 import { EmptyState, Group, Input, Row, Screen } from "@vanr/ui";
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
@@ -19,7 +12,6 @@ import { RulesGroup } from "./Rules.tsx";
 
 const Search = z.object({ show: z.enum(["pending", "decided"]).optional() });
 const NO_SEARCH: z.infer<typeof Search> = {};
-/** Above this many requests the waiting list gets the search field too. */
 const SEARCH_FROM = 6;
 
 const fold = (text: string) =>

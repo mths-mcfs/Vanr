@@ -1,6 +1,5 @@
 import type { Catalog } from "../../i18n/format.ts";
 
-/** The frame around every workspace screen, and the screens the shell itself fills. */
 export default {
   skip: "Skip to content",
   "sidebar.label": "Workspace sidebar",

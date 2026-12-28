@@ -1,24 +1,15 @@
-// The control center for the fake server: approvals with their trail, "always allow" rules, the gate's
-// numbers, proposals, and undo and redo of what agents changed. Who may decide, see and undo follows the
-// real server: the agent's owner decides its approvals (someone who manages agents when the owner left),
-// a private channel's approval shows only to its members and to whoever decides, and an action is undone
-// by whoever asked, the agent's owner or someone who manages agents. Approving runs the action at once:
-// a post waits in the send queue, as the real one does. Never part of the production build.
 import type * as T from "@vanr/contract";
 import { can } from "@vanr/contract";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
 
-/** What the control center needs from the fake server beyond the files' host. */
 export type ControlHost = FilesHost & {
   agentOwner: (agentId: string) => string | undefined;
   agentWorkspace: (agentId: string) => string | undefined;
   isMember: (workspaceId: string, userId: string) => boolean;
-  /** A channel's members and visibility, or undefined when it does not exist. */
   channel: (channelId: string) => { memberIds: string[]; visibility: string } | undefined;
   channelWorkspace: (channelId: string) => string | undefined;
-  /** The conversation's messages; answers with receipts are added here. */
   messages: () => T.Message[];
   emitTo: (workspaceId: string, event: { type: string } & Record<string, unknown>, channelId: string) => void;
 };
@@ -39,10 +30,8 @@ export class FakeControl {
   rules: StoredRule[] = [];
   proposals: StoredProposal[] = [];
   stats: T.ApprovalStatsRow[] = [];
-  /** Each agent's test cases, and the evaluations run with them (newest last). */
   testCases = new Map<string, T.AgentTestCase[]>();
   evals: T.AgentEval[] = [];
-  /** The agents' open and closed questions (the conversation's cards). */
   questions: { workspaceId: string; question: T.AgentQuestion }[] = [];
 
   constructor(private readonly host: ControlHost) {}
@@ -50,8 +39,6 @@ export class FakeControl {
   private at(ms: number): string {
     return new Date(this.host.now().getTime() + ms).toISOString();
   }
-
-  /* ---------- who may ---------- */
 
   private decides(scope: Scope, agentId: string): boolean {
     const owner = this.host.agentOwner(agentId);
@@ -98,8 +85,6 @@ export class FakeControl {
       manages(scope.role)
     );
   }
-
-  /* ---------- data ---------- */
 
   seed(): void {
     const workspaceId = "workspace_birchwood";
@@ -345,7 +330,6 @@ export class FakeControl {
     ];
   }
 
-  /** An agent's answer carrying the receipt of what its run changed. */
   private answer(channelId: string, agentId: string, runId: string, actions: T.AgentAction[]): T.Message {
     return {
       id: `msg_${runId}`,
@@ -368,7 +352,6 @@ export class FakeControl {
     };
   }
 
-  /** Approving runs the action: a post waits in the send queue, and the run's answer carries its receipt. */
   private carryOut(stored: Stored, requesterUserId: string): void {
     const approval = stored.approval;
     approval.appliedAt = this.at(0);
@@ -424,8 +407,6 @@ export class FakeControl {
     return this.host.channelWorkspace(channelId) === workspaceId;
   }
 
-  /* ---------- operations ---------- */
-
   operations(): Record<string, (params: Record<string, unknown>, session: string | undefined) => FilesReply> {
     const within =
       (handler: (scope: Scope, params: Record<string, unknown>) => FilesReply) =>
@@ -433,7 +414,6 @@ export class FakeControl {
         const scope = this.host.scope(params, session);
         return "status" in scope ? scope : handler(scope, params);
       };
-    /** An agent's own routes: an agent of another workspace answers 404, as the real server does. */
     const ownAgent = (handler: (scope: Scope, params: Record<string, unknown>) => FilesReply) =>
       within((scope, params) =>
         this.host.agentWorkspace(String(params.agentId)) === scope.workspaceId
@@ -748,7 +728,6 @@ export class FakeControl {
   }
 }
 
-/** The undo action behind an accepted proposal, as the undo routes answer it. */
 function actionOfProposal(proposal: StoredProposal["proposal"], at: string): T.AgentAction {
   return {
     id: proposal.actionId ?? "",

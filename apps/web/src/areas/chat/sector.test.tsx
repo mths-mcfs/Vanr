@@ -1,5 +1,3 @@
-// A channel that belongs to a sector: its sector beside the topic, a paused one saying what that means
-// here, and persisted sector-stopped notes rendering consistently without rewriting historical budget notes.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { Channel, Message, Sector } from "@vanr/contract";
@@ -29,10 +27,8 @@ function sector(id: string, name: string, status: Sector["status"]): Sector {
 
 const SECTORS = [sector("sec_sales", "Sales", "active"), sector("sec_ops", "Operations", "paused")];
 
-/** How many times the sectors were listed, across the tests' servers. */
 let sectorLists = 0;
 
-/** The fake server has no sectors yet: this one answers their list. */
 function withSectors(server: FakeServer) {
   const fetch = server.fetch.bind(server);
   server.fetch = (jar) => {
@@ -47,7 +43,6 @@ function withSectors(server: FakeServer) {
   return server;
 }
 
-/** An agent's note that it stopped because "its" monthly budget ran out. */
 const budgetNote: Message = {
   id: "msg_budget",
   body: "I stopped: this sector is paused or its monthly budget ran out.",
@@ -68,7 +63,6 @@ const budgetNote: Message = {
   usage: null,
 };
 
-/** A persisted note that a run stopped because its sector was paused or out of budget. */
 const sectorStoppedNote: Message = {
   ...budgetNote,
   id: "msg_sector_stopped",
@@ -76,7 +70,6 @@ const sectorStoppedNote: Message = {
   meta: { bodyTemplate: "run.sectorStopped", templateVars: { code: "budget_exhausted" } },
 };
 
-/** The channel as a server that sends its sector would: #general belongs to `sectorId`. */
 async function inSector(app: App, sectorId: string) {
   const client = app.runtime.queryClient;
   const query = client
@@ -135,7 +128,6 @@ describe("a channel's sector", () => {
     await waitFor(() => expect(app.server.calls.some((call) => call.method === "listChannels")).toBe(true));
     expect(screen.queryByRole("link", { name: /^Sector:/ }) === null).toBe(true);
     expect(sectorLists).toBe(before);
-    // Once the channel says it has one, its sector is asked for.
     await inSector(app, "sec_sales");
     await waitFor(() => expect(sectorLists).toBe(before + 1));
   });

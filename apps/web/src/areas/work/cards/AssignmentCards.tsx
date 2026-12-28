@@ -1,10 +1,3 @@
-// The cards an assignment puts in front of people: a decision to take, a review of a change, a result to
-// accept, a command waiting for leave to run, and the answer to a suggestion. While one waits it is a group:
-// its identity (what it is, and "waits for you" for who may answer), what it holds, and its actions. Once
-// answered, a decision or a command is one quiet line; a review or a result stays as the identity group of
-// what the agent made. Each card takes the workspace, the assignment and what the person may do on it (`act`:
-// the owner and whoever decides; `comment`: whoever may weigh in); the server decides, these only hide. The
-// chat mounts them under the messages that carry them.
 import { isApiError } from "@vanr/client";
 import { useApiMutation } from "@vanr/client/react";
 import type {
@@ -33,7 +26,6 @@ import { assignmentKeys, REVIEW_NOTE_MAX, useAssignmentRefresh } from "../assign
 import { useOutcome } from "../issues/shared.tsx";
 import { RichText, safeHref } from "../RichText.tsx";
 
-/** What the person may do on the assignment a card belongs to. */
 export type CardRights = { act: boolean; comment: boolean };
 type CardBase = { workspaceId: string; assignmentId: string; rights: CardRights };
 
@@ -50,7 +42,6 @@ function useCardMutation<M extends Parameters<typeof useApiMutation>[0]>(method:
   });
 }
 
-/** The card's own element: the same one whether it waits or was answered, named after what it is. */
 function Card({ label, children }: { label: string; children: ReactNode }) {
   return (
     <article aria-label={label} className="work-asg-card">
@@ -59,7 +50,6 @@ function Card({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-/** What was done, in one quiet line. */
 function QuietLine({ children }: { children: ReactNode }) {
   return (
     <div className="work-asg-card__line">
@@ -69,7 +59,6 @@ function QuietLine({ children }: { children: ReactNode }) {
   );
 }
 
-/** "waits for you" in the decision tone, for whoever may answer something still open. */
 function useWaits(): (waits: boolean) => { value?: string; valueTone?: RowValueTone } {
   const t = useMessages("work");
   return (waits) => (waits ? { value: t("asg.state.waits"), valueTone: "decision" } : {});
@@ -195,7 +184,6 @@ export function ReviewCard({ review, ...base }: CardBase & { review: AssignmentR
               </Field>
             </div>
             <GroupActions>
-              {/* Asking for changes says what to change: the server refuses it without a note. */}
               <Button
                 variant="quiet"
                 disabled={decide.isPending || note.trim() === ""}
@@ -380,7 +368,6 @@ export function CommandCard({ command, ...base }: CardBase & { command: Assignme
   );
 }
 
-/** The answer to a change an agent suggested in the conversation (the chat draws the suggestion itself). */
 export function SuggestionActions(props: CardBase & { suggestionId: string }) {
   // One per suggestion: an answer given to one never shows on another the chat mounts in its place.
   return (

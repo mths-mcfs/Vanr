@@ -1,5 +1,3 @@
-// The screens the shell itself fills inside a workspace: the start, the inbox and its preferences,
-// the settings frame and the contents of the shell's own settings sections.
 import type { AreaModule } from "../../app/areas.ts";
 import { HomeScreen } from "./Home.tsx";
 import { InboxScreen } from "./inbox/Inbox.tsx";

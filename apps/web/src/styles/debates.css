@@ -1,14 +1,4 @@
-/*
- * The debates area. Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this
- * file too).
- *
- * Both screens are built from the shared blocks (Screen, Group, Row, IdentityRow): this file only adds
- * what the blocks don't draw. A line of text that wraps inside a group, a field inside a group, the
- * positions table and the posts of the talk take the rows' rhythm: 18px in from the box's edge, a faint
- * hairline between them, no boxes of their own.
- */
 @layer vanr.app {
-  /* The list's bar: the search on the left, then "more" and the one primary action. */
   .debates-bar {
     display: flex;
     align-items: center;
@@ -38,7 +28,6 @@
     padding-inline-start: var(--vr-space-8);
   }
 
-  /* A quiet sentence on the sheet, under a group: a note, an empty search, a warning. */
   .debates__note {
     margin: var(--vr-space-3) 4px 0;
     font-size: var(--vr-text-md);
@@ -50,14 +39,12 @@
     color: var(--vr-danger-fg);
   }
 
-  /* An empty state is one sentence and one action, on the sheet, without a box. */
   .debates .vr-empty {
     padding: 0;
     border: 0;
     background: none;
   }
 
-  /* The way back from a sub-view. */
   .debate-back {
     display: inline-flex;
     align-items: center;
@@ -81,7 +68,6 @@
     margin-top: var(--vr-space-4);
   }
 
-  /* A line of a group whose text wraps: a goal, a summary, points, a proposal's text. */
   .debate-text {
     display: grid;
     gap: var(--vr-space-1);
@@ -136,23 +122,19 @@
     align-items: center;
   }
 
-  /* One answer of the blind read, marked once picked. */
   .debate-text[data-picked] .debate-text__label {
     color: var(--vr-fg);
     font-weight: var(--vr-weight-medium);
   }
 
-  /* A field inside a group: its label above, the raised field below, in the rows' rhythm. */
   .debate-field {
     padding: var(--vr-space-3) 1.125rem;
   }
 
-  /* A select in a row's value keeps to its content's width. */
   .vr-row__value > .vr-select {
     min-width: 12rem;
   }
 
-  /* A destination is a few lines of its group: the hairlines go between its own lines too. */
   .debate-destination > * {
     position: relative;
   }
@@ -167,7 +149,6 @@
     background-color: var(--vr-line);
   }
 
-  /* Starting a debate: the estimate on the left of the buttons, under the last group. */
   .debate-new__foot {
     display: flex;
     flex-wrap: wrap;
@@ -186,7 +167,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* The positions: a table that keeps its nature, set in the group's rows. */
   .debate-grid__scroll {
     overflow-x: auto;
   }
@@ -271,7 +251,6 @@
     color: var(--vr-fg-subtle);
   }
 
-  /* What was said: a post is a line of its round's group, face on the left. */
   .debate-post {
     display: grid;
     grid-template-columns: max-content minmax(0, 1fr);
@@ -371,7 +350,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* The graph keeps its nature and sits on the sheet: no frame, no fill, no dots. */
   .debate-graph .work-graph__frame {
     height: 36rem;
     border: 0;
@@ -389,8 +367,6 @@
     background-color: var(--vr-bg-raised);
     box-shadow: var(--vr-shadow-card);
   }
-
-  /* ---------- narrow screens ---------- */
 
   @media (max-width: 720px) {
     .debate-grid {
@@ -439,8 +415,7 @@
   }
 }
 
-/* Outside @layer vanr.app, as work.css's own override of the graph library is: the graph's canvas takes
-   the sheet's color instead of its sunken fill. */
+/* Outside @layer vanr.app to override the graph library's canvas fill. */
 .work-graph.debate-graph .react-flow {
   --xy-background-color: transparent;
   background-color: transparent;

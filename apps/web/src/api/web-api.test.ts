@@ -1,5 +1,3 @@
-// The client as the web builds it: where a 401 is noticed, and what the client's own checks look
-// like from a screen's side.
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";

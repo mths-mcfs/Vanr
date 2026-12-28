@@ -1,4 +1,3 @@
-// Bases in Portuguese: the list, a base's grid and a property's dialog, by what a person reads.
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";

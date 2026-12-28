@@ -1,4 +1,3 @@
-/* Scoped styles for interactive live terminal keyboard takeover. */
 @layer vanr.app {
   .terminal-takeover__bar {
     display: flex;
@@ -33,8 +32,6 @@
     outline: var(--vr-border) solid var(--vr-decision);
     outline-offset: -1px;
   }
-
-  /* ---------- narrow screens ---------- */
 
   @media (max-width: 40rem) {
     .terminal-takeover__bar {

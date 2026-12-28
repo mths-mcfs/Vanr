@@ -1,8 +1,3 @@
-// What each kind of step is set up with, as form fields. Every field writes straight into the step's config; an
-// optional field left empty is taken out of the config rather than kept empty. A step that asks a model (a task, a
-// policy check, a debate) may name its own model; left on the sector's, the sector's execution profile picks it.
-// A step runs on its sector, never on an agent: an `agentId` an older spec still carries is kept as it is and never
-// offered.
 import { useApiQuery } from "@vanr/client/react";
 import { SECTOR_WORKER_TOOLS, type SectorWorkerTool } from "@vanr/engine/process-spec";
 import { Checkbox, Field } from "@vanr/ui";
@@ -16,7 +11,6 @@ const FAN_OUT_MODES = ["map", "orchestrate"] as const;
 const FAN_OUT_ON_ITEM_ERROR = ["continue", "fail_fast"] as const;
 const DEFAULT_ITEMS_PATH = "$.input.items";
 
-/** The config with `key` set, or without it when the value is empty. */
 function withOptional<C extends object, K extends string, V>(config: C, key: K, value: V | undefined | "") {
   const { [key]: _drop, ...rest } = config as Record<string, unknown>;
   return (
@@ -26,10 +20,8 @@ function withOptional<C extends object, K extends string, V>(config: C, key: K, 
   ) as C;
 }
 
-/** The choice that leaves the model to the sector's execution profile. */
 const SECTOR_MODEL = "";
 
-/** The step with its model set, or without one; the rest of its model profile (effort, tokens) stays. */
 function withModel(step: ProcessStep, model: string): ProcessStep {
   const { model: _drop, ...profile } = step.model ?? {};
   const next = model === SECTOR_MODEL ? profile : { ...profile, model };
@@ -37,7 +29,6 @@ function withModel(step: ProcessStep, model: string): ProcessStep {
   return (Object.keys(next).length === 0 ? rest : { ...rest, model: next }) as ProcessStep;
 }
 
-/** The step's own model: the ones the workspace can run, and the one it names even when no longer offered. */
 function ModelField({ step, onChange }: { step: ProcessStep; onChange: (step: ProcessStep) => void }) {
   const t = useMessages("processes");
   const models = useApiQuery("listModels", {}).data?.models ?? [];

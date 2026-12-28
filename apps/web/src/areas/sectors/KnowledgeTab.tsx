@@ -1,6 +1,3 @@
-// The sector's knowledge: the wiki pages that belong to it, its policies first, each saying what it is and
-// whether agents act on it (official) or it still waits for review (draft); then the bases those pages hold,
-// with how many rows each has. Writing and promoting pages happens in the wiki.
 import { useApiQuery } from "@vanr/client/react";
 import { Group, Row } from "@vanr/ui";
 import { AppLink } from "../../app/navigation.tsx";

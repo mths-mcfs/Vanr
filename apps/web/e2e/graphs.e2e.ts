@@ -1,14 +1,7 @@
-// End-to-end journeys for PR-2F Visual Graph Views and JSON Canvas 1.0 (.canvas) Drive preview:
-// 1. Vault zip import -> open .canvas attachment in Drive preview -> preserved layout, accessible
-//    wiki link resolution, neutral unavailable placeholder for missing/inaccessible files (no leak),
-//    blocked javascript: URL, and computed WCAG contrast across light/dark + all 4 accents.
-// 2. Assignment (with pending human decision amber rail), Routine, and Debate List <-> Graph toggle,
-//    node inspection, and computed WCAG contrast across light/dark + all 4 accents with data-grain="off".
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures.ts";
 import { principalAgent } from "./helpers.ts";
 
-/** Builds a minimal valid store-only ZIP archive in memory (no compression, zero external deps). */
 function makeStoreZip(entries: { name: string; content: string }[]): Buffer {
   const crcTable = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
@@ -32,10 +25,10 @@ function makeStoreZip(entries: { name: string; content: string }[]): Buffer {
     const crc = crc32(dataBuf);
 
     const local = Buffer.alloc(30);
-    local.writeUInt32LE(0x04034b50, 0); // local file header
-    local.writeUInt16LE(20, 4); // version needed
-    local.writeUInt16LE(0, 6); // flags
-    local.writeUInt16LE(0, 8); // store
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(0, 8);
     local.writeUInt16LE(0, 10);
     local.writeUInt16LE(0, 12);
     local.writeUInt32LE(crc, 14);
@@ -46,7 +39,7 @@ function makeStoreZip(entries: { name: string; content: string }[]): Buffer {
     locals.push(local, nameBuf, dataBuf);
 
     const central = Buffer.alloc(46);
-    central.writeUInt32LE(0x02014b50, 0); // central dir header
+    central.writeUInt32LE(0x02014b50, 0);
     central.writeUInt16LE(20, 4);
     central.writeUInt16LE(20, 6);
     central.writeUInt16LE(0, 8);
@@ -260,8 +253,6 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     });
     await expect(canvasRegion).toBeVisible();
 
-    // Preserved coordinates: "Handbook" (x=400) sits to the right of "Architecture" (x=40),
-    // and "Unsafe link blocked" (y=210) sits below "Architecture" (y=60).
     const archCard = canvasRegion.locator(".work-graph__node").filter({ hasText: "Architecture" });
     const handbookCard = canvasRegion.locator(".work-graph__node").filter({ hasText: "Handbook" });
     const blockedCard = canvasRegion
@@ -306,7 +297,6 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     await page.keyboard.press("Escape");
     await expect(preview).toHaveCount(0);
 
-    // Re-open preview, inspect resolved file node, and navigate to the wiki page.
     await filesList.getByRole("button", { name: "architecture.canvas" }).click();
     await expect(preview).toBeVisible();
     await handbookCard.click();
@@ -331,7 +321,6 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     const general = channels.find((channel) => channel.isGeneral)?.id ?? "";
     const { id: agentId } = await principalAgent(api, owner, { channelIds: [general] });
 
-    // 1. Assignment with a pending human decision -> verify amber rail + contrast.
     const asgRes = await api.post(`${base}/assignments`, {
       data: {
         title: "Verify graph assignment",
@@ -352,7 +341,6 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     await panel.getByRole("button", { name: t("work", "asg.start") }).click();
     await expect(panel.getByText("Proceed with cutover?", { exact: true })).toBeVisible({ timeout: 60_000 });
 
-    // The map is a sub-view of the assignment, opened from its row and closed by its back button.
     await panel.getByRole("button", { name: t("work", "asg.view.map") }).click();
     const asgGraph = page.getByRole("region", { name: t("work", "asg.graph.label") });
     await expect(asgGraph).toBeVisible();
@@ -370,7 +358,6 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     await panel.getByRole("button", { name: "Verify graph assignment" }).click();
     await expect(panel.getByText("Proceed with cutover?", { exact: true })).toBeVisible();
 
-    // 2. Routine triggers -> agent -> target graph, opened from the routine.
     const rtnRes = await api.post(`${base}/routines`, {
       data: {
         name: "Daily graph digest",
@@ -384,7 +371,6 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     expect(rtnRes.ok()).toBe(true);
 
     await page.goto(`/workspace/${owner.workspace.id}/routines`);
-    // The routine opens on its own view; its graph is a sub-view of it.
     await page.getByRole("link", { name: "Daily graph digest" }).click();
     await page
       .getByRole("region", { name: "Daily graph digest" })
@@ -395,7 +381,6 @@ test.describe("visual graph views & JSON Canvas preview", () => {
     await expect(rtnGraph.locator(".work-graph__node")).toHaveCount(3);
     await expect(rtnGraph.locator('.work-graph__node[data-decision="true"]')).toHaveCount(0);
 
-    // 3. The debate's graph, a sub-view of its page.
     const debRes = await api.post(`${base}/debates`, {
       data: {
         title: "Use visual graphs?",

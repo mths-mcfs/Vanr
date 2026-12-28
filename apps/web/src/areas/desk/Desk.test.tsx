@@ -46,7 +46,6 @@ describe("Desk queue and conversation", () => {
     const app = await renderApp({ path: DESK, signedInAs: "usr_ana" });
     const queue = await screen.findByRole("region", { name: "Conversation queue" });
 
-    // Rafael's conversation was handed to a person: it waits first, apart from the rest.
     const waiting = await within(queue).findByRole("list", { name: "Waiting for a person" });
     expect(within(waiting).getByText("Rafael Nogueira")).toBeDefined();
     const open = within(queue).getByRole("list", { name: "Open" });
@@ -99,7 +98,6 @@ describe("Desk queue and conversation", () => {
     await waitFor(() => expect(updates().some((c) => c.params.autoReplyOverride === "inherit")).toBe(true));
     expect(await screen.findByRole("button", { name: "Take over" })).toBeDefined();
 
-    // The sector the conversation belongs to opens its details, linked to its page.
     await app.user.click(screen.getByRole("button", { name: "Details" }));
     const details = await screen.findByRole("dialog", { name: "Conversation details" });
     const sector = within(details).getByRole("link", {
@@ -108,7 +106,6 @@ describe("Desk queue and conversation", () => {
     expect(sector.getAttribute("href")).toBe(`/workspace/${WS}/sectors/sec_sales`);
     await app.user.keyboard("{Escape}");
 
-    // A bridge bound to no sector has no one to take over from.
     await app.user.click(screen.getByRole("link", { name: /Marina Costa/ }));
     await screen.findByText("Marina Costa", { selector: "h2" });
     expect(screen.queryByRole("button", { name: "Take over" }) === null).toBe(true);
@@ -139,7 +136,6 @@ describe("Desk queue and conversation", () => {
     expect(await within(timeline).findByText(/pedido #4812 de 500 catálogos/)).toBeDefined();
     expect(within(timeline).queryByRole("button", { name: "Load earlier messages" }) === null).toBe(true);
 
-    // Live inbound message arrives via realtime without wiping already-loaded earlier messages.
     await act(async () => {
       const sample = server.desk.messages[0];
       if (!sample) throw new Error("missing seeded desk message");
@@ -249,7 +245,6 @@ describe("Desk queue and conversation", () => {
       (screen.getByRole("textbox", { name: "Reply to customer" }) as HTMLTextAreaElement).value,
     ).toContain("Camila Ferreira");
 
-    // Delayed Suggest draft ignored after switching to another conversation.
     const held2 = app.server.hold("createDeskDraft");
     await app.user.click(screen.getByRole("button", { name: "Suggest draft" }));
     await waitFor(() =>
@@ -303,13 +298,11 @@ describe("Desk queue and conversation", () => {
     await within(timeline).findByText("Mensagem histórica 33");
     expect(within(timeline).getAllByRole("article")).toHaveLength(30);
 
-    // Load earlier brings full 33-message history into view.
     await app.user.click(within(timeline).getByRole("button", { name: "Load earlier messages" }));
     await within(timeline).findByText("Mensagem histórica 01");
     expect(within(timeline).getAllByRole("article")).toHaveLength(33);
     expect(within(timeline).queryByRole("button", { name: "Load earlier messages" }) === null).toBe(true);
 
-    // Send a new reply: count grows cleanly 33 -> 34 with zero dropped rows (including boundary msg 04).
     const box = screen.getByRole("textbox", { name: "Reply to customer" });
     await app.user.type(box, "Mensagem nova 34");
     await app.user.click(screen.getByRole("button", { name: "Send to customer" }));
@@ -318,7 +311,6 @@ describe("Desk queue and conversation", () => {
     expect(within(timeline).getByText("Mensagem histórica 01")).toBeDefined();
     expect(within(timeline).getByText("Mensagem histórica 04")).toBeDefined();
 
-    // Realtime inbound message: count grows cleanly 34 -> 35 with zero dropped rows.
     await act(async () => {
       const ts = new Date(baseMs + 36 * 60_000).toISOString();
       server.desk.messages.push({
@@ -362,7 +354,6 @@ describe("Desk queue and conversation", () => {
     );
     expect(within(timeline).queryByText("Older gateway timeout", { exact: false }) === null).toBe(true);
 
-    // Realtime conversation_updated reconciles older pending row (msg_hist_03) to delivered.
     const msg3Article = within(timeline).getByText("Mensagem histórica 03").closest("article") as HTMLElement;
     expect(within(msg3Article).getByText("Sending")).toBeDefined();
     await act(async () => {
@@ -376,10 +367,9 @@ describe("Desk queue and conversation", () => {
         bridgeId: "brg_wa_uazapi",
       });
     });
-    // A delivered message says no more than who and when.
     await waitFor(() => expect(within(msg3Article).queryByText(/^(Sending|Failed)$/) === null).toBe(true));
 
-    // Round 2 P2: failed row at the start of the latest page (msg_hist_06) evicted by an inbound message
+    // Failed row at the start of the latest page (msg_hist_06) evicted by an inbound message
     // while a separate retry emits desk.conversation_updated during the in-flight latest-page refresh.
     const m6 = server.desk.messages.find((m) => m.id === "msg_hist_06");
     if (!m6) throw new Error("missing msg_hist_06");
@@ -444,7 +434,6 @@ describe("Desk queue and conversation", () => {
     await waitFor(() =>
       expect(within(msg6Article).queryByRole("button", { name: "Retry" }) === null).toBe(true),
     );
-    // A delivered message says no more than who and when.
     await waitFor(() => expect(within(msg6Article).queryByText(/^(Sending|Failed)$/) === null).toBe(true));
   });
 
@@ -487,7 +476,6 @@ describe("Desk queue and conversation", () => {
     const msg4Article = within(timeline).getByText("Mensagem cursor 04").closest("article") as HTMLElement;
     expect(within(msg4Article).getByRole("button", { name: "Retry" })).toBeDefined();
 
-    // Evict msg_r3_04 from the latest 30 rows while settling it to sent, WITHOUT having clicked Load earlier.
     const heldRefresh = server.hold("listDeskMessages");
     await act(async () => {
       const ts = new Date(baseMs + 34 * 60_000).toISOString();
@@ -535,7 +523,6 @@ describe("Desk queue and conversation", () => {
     await waitFor(() =>
       expect(within(msg4Article).queryByRole("button", { name: "Retry" }) === null).toBe(true),
     );
-    // A delivered message says no more than who and when.
     await waitFor(() => expect(within(msg4Article).queryByText(/^(Sending|Failed)$/) === null).toBe(true));
 
     // Unseen history (01..03) must NOT have been injected ahead of the cursor (31 visible, not 34).
@@ -543,7 +530,6 @@ describe("Desk queue and conversation", () => {
     expect(within(timeline).queryByText("Mensagem cursor 01") === null).toBe(true);
     expect(within(timeline).queryByText("Mensagem cursor 03") === null).toBe(true);
 
-    // Clicking Load earlier now fetches 01..03 cleanly (31 -> 34) and exhausts the cursor.
     await app.user.click(within(timeline).getByRole("button", { name: "Load earlier messages" }));
     await within(timeline).findByText("Mensagem cursor 01");
     expect(within(timeline).getAllByRole("article")).toHaveLength(34);
@@ -558,7 +544,6 @@ describe("Desk queue and conversation", () => {
     await waitFor(() => expect(server.calls.some((c) => c.method === "listDeskMessages")).toBe(true));
     const timeline = await screen.findByRole("log", { name: "Conversation timeline" });
 
-    // Derive scrollHeight from rendered message count, matching real browser DOM layout growth.
     let scrollTop = 0;
     Object.defineProperty(timeline, "scrollHeight", {
       get: () => timeline.querySelectorAll("article").length * 250,
@@ -577,10 +562,8 @@ describe("Desk queue and conversation", () => {
       heldInitial.release();
     });
     await within(timeline).findByText(/Perfeito, muito obrigada/);
-    // Initial load jumps straight to the latest message at the bottom (3 * 250 = 750).
     expect(scrollTop).toBe(750);
 
-    // Operator scrolls to top and loads 3 earlier messages (+750px); scrollTop shifts by +750 to keep anchor.
     scrollTop = 20;
     await app.user.click(within(timeline).getByRole("button", { name: "Load earlier messages" }));
     await within(timeline).findByText(/Conferi o cronograma da gráfica/);
@@ -597,7 +580,6 @@ describe("Desk queue and conversation", () => {
       const drawer = await screen.findByRole("dialog", { name: "Conversation details" });
       expect(within(drawer).getByText("+55 11 98412-3310")).toBeDefined();
       expect(within(drawer).getByText("WhatsApp Comercial · Active")).toBeDefined();
-      // The name is the page's, and the bridge already says the platform.
       expect(within(drawer).queryByText("Platform") === null).toBe(true);
       expect(within(drawer).getByRole("combobox", { name: "Status" })).toBeDefined();
     } finally {
@@ -607,7 +589,6 @@ describe("Desk queue and conversation", () => {
 
   test("the bridge's sector writes the drafts: an unbound bridge says so, and only its members and admins ask", async () => {
     const server = boundServer();
-    // Marina's bridge answers for no sector: nobody writes its drafts.
     const app = await renderApp({ path: `${DESK}/conv_fb_1`, signedInAs: "usr_ana", server });
     await screen.findByText("Marina Costa", { selector: "h2" });
     expect(
@@ -616,7 +597,6 @@ describe("Desk queue and conversation", () => {
     expect(screen.getByRole("button", { name: "Suggest draft" }).hasAttribute("disabled")).toBe(true);
     app.unmount();
 
-    // Outside the sector, a member is told who asks instead of being refused.
     const outsider = await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_iris", server });
     await screen.findByText("Camila Ferreira", { selector: "h2" });
     expect(
@@ -627,7 +607,6 @@ describe("Desk queue and conversation", () => {
     expect(screen.getByRole("button", { name: "Suggest draft" }).hasAttribute("disabled")).toBe(true);
     outsider.unmount();
 
-    // A member of the sector drafts, and no agent is named.
     server.desk.sectorMembers.push({
       sectorId: "sec_sales",
       userId: "usr_iris",
@@ -642,7 +621,6 @@ describe("Desk queue and conversation", () => {
     const box = screen.getByRole("textbox", { name: "Reply to customer" }) as HTMLTextAreaElement;
     await waitFor(() => expect(box.value).toContain("Camila Ferreira"));
     expect(server.calls.filter((c) => c.method === "createDeskDraft").at(-1)?.params.agentId).toBeUndefined();
-    // There is no agent to assign a conversation to.
     expect(screen.queryByRole("combobox", { name: "Agent" }) === null).toBe(true);
   });
 
@@ -702,7 +680,6 @@ describe("Desk queue and conversation", () => {
 
 describe("Settings -> Bridges", () => {
   const absent = (el: HTMLElement | null) => expect(el === null).toBe(true);
-  /** The open bridge's group, opened from the list when the list shows. */
   const group = async (app: Awaited<ReturnType<typeof renderApp>>, label: string) => {
     const open = screen.queryByRole("group", { name: label });
     if (open !== null) return open;
@@ -717,7 +694,6 @@ describe("Settings -> Bridges", () => {
     expect(within(list).getByText("WhatsApp Comercial")).toBeDefined();
     expect(document.body.textContent?.toLowerCase()).not.toContain("chatwoot");
 
-    // Connect a WhatsApp Z-API bridge and inspect the one-time secrets.
     await app.user.click(screen.getByRole("button", { name: "Connect a bridge" }));
     let dialog = await screen.findByRole("dialog", { name: "Connect a bridge" });
     await app.user.click(within(dialog).getByRole("button", { name: /^WhatsApp/ }));
@@ -753,7 +729,6 @@ describe("Settings -> Bridges", () => {
     await app.user.click(on);
     expect(await within(row).findByText("Receives messages; no sector answers them yet")).toBeDefined();
 
-    // Answering on its own is one switch on the bridge.
     const auto = within(row).getByRole("switch", { name: "Answers on its own" });
     await app.user.click(auto);
     await waitFor(() => expect(auto.getAttribute("aria-checked")).toBe("true"));
@@ -945,11 +920,9 @@ describe("Settings -> Bridges", () => {
     expect(screen.getByText(/^whsec_brg_wa_uazapi_v/)).toBeDefined();
     await app.user.click(screen.getByRole("button", { name: "Done, hide secrets" }));
 
-    // Saving the connection keeps the bridge open; connecting another starts from the list.
     expect(await screen.findByRole("group", { name: "WhatsApp Comercial" })).toBeDefined();
     await app.user.click(screen.getByRole("link", { name: "All bridges" }));
 
-    // Create Z-API bridge with clientToken, clear it, and test destination switch requirement.
     await app.user.click(await screen.findByRole("button", { name: "Connect a bridge" }));
     await app.user.click(
       within(await screen.findByRole("dialog", { name: "Connect a bridge" })).getByRole("button", {
@@ -974,7 +947,6 @@ describe("Settings -> Bridges", () => {
     await app.user.type(instInput, "INST-B");
     await app.user.type(within(editZ).getByLabelText("API token"), "zapi-tok-2");
     const saveZ = within(editZ).getByRole("button", { name: "Save bridge" });
-    // Still disabled until Z-API clientToken is replaced or explicitly cleared.
     expect(saveZ.hasAttribute("disabled")).toBe(true);
     await app.user.click(within(editZ).getByRole("checkbox", { name: "Remove saved client token" }));
     expect(saveZ.hasAttribute("disabled")).toBe(false);
@@ -1018,7 +990,6 @@ describe("Settings -> Bridges", () => {
 
   test("blocks saving an email bridge whose linked IMAP mailbox is absent or inactive", async () => {
     const server = newServer();
-    // Seeded brg_email_imap points at mail_support, which is not an active IMAP account.
     server.connections.mail.push({
       id: "mail_support",
       workspaceId: WS,

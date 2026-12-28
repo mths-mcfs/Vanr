@@ -1,8 +1,3 @@
-// The sectors: one group with a row per sector (its tone and icon, its name, what it does, and "paused"
-// while its kill switch holds it), and the archived ones in a quiet group below. Creating a sector is the
-// screen's one action, for an admin: its form opens at `?new=1`, so it has an address and back closes it.
-//
-// The server's archived list holds every sector, live ones too: one call fills both groups.
 import { useApiQuery } from "@vanr/client/react";
 import { can, type Sector } from "@vanr/contract";
 import { Button, ErrorState, Group, Input, Row, Screen, StatusBadge, Tile } from "@vanr/ui";
@@ -16,7 +11,6 @@ import { useMe } from "./access.ts";
 import { NewSector } from "./NewSector.tsx";
 import { filterSectors, iconOf, isArchived, isPaused, NAME_MAX, toneOf } from "./shared.ts";
 
-/** From this many sectors on, a search narrows the list; below it the whole list fits in a glance. */
 const SEARCH_FROM = 8;
 
 const ScreenSearch = z.object({ new: z.literal("1").optional() });
@@ -125,7 +119,6 @@ function SectorList({ workspaceId, admin }: { workspaceId: string; admin: boolea
   );
 }
 
-/** A sector as one row: its tile, its name over what it does, and "paused" only while it is held. */
 function SectorRow({ workspaceId, sector }: { workspaceId: string; sector: Sector }) {
   const t = useMessages("sectors");
   // An archived sector sits under its own label: saying it again on the row adds nothing.
@@ -146,7 +139,6 @@ function SectorRow({ workspaceId, sector }: { workspaceId: string; sector: Secto
   );
 }
 
-/** A screen that could not load, still under its own heading. */
 export function PageError({
   heading,
   title,
@@ -172,7 +164,6 @@ export function PageError({
   );
 }
 
-/** Running, held by its kill switch, or archived: in words and with the matching mark. */
 export function SectorState({ sector }: { sector: Sector }) {
   const t = useMessages("sectors");
   if (isArchived(sector)) return <StatusBadge status="done" label={t("state.archived")} />;

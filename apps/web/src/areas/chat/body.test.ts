@@ -1,5 +1,3 @@
-// How a message's text is read: blocks, fence languages, GFM tables and task lists, inline marks,
-// links that open only when safe, mentions, and preserved #channel / [[wiki]] tokens.
 import { describe, expect, test } from "bun:test";
 import { render, within } from "@testing-library/react";
 import { createElement } from "react";
@@ -265,7 +263,6 @@ describe("a message's text", () => {
       },
       { kind: "text", text: ")!" },
     ]);
-    // Words containing "http"/"https" without a valid URL stay plain text.
     expect(inlineOf("hello http https http:// https://. plain")).toEqual([
       { kind: "text", text: "hello http https http:// https://. plain" },
     ]);
@@ -292,7 +289,6 @@ describe("a message's text", () => {
       },
       { kind: "text", text: ", `unclosed and \\*raw\\*" },
     ]);
-    // Nested link labels still parse inline marks and bare URLs recursively without corrupting outer state.
     expect(inlineOf("[**docs** @scout](https://vanr.test/out) then https://vanr.test/after.")).toEqual([
       {
         kind: "link",
@@ -340,17 +336,14 @@ describe("a message's text", () => {
     ].join("\n");
     const { container } = render(createElement(MessageBody, { text, mention }));
 
-    // Zero raw HTML elements injected.
     expect(container.querySelector("script")).toBeNull();
     expect(container.querySelector("img")).toBeNull();
 
-    // Only the safe link became an anchor; javascript: became plain text.
     const links = [...container.querySelectorAll("a")];
     expect(links).toHaveLength(1);
     expect(links[0]?.getAttribute("href")).toBe("https://vanr.test/ok");
     expect(container.textContent).toContain("evil");
 
-    // Table rendered as real semantic table with alignments and mentions/wiki/channel intact.
     const table = within(container).getByRole("table");
     expect(within(table).getByRole("columnheader", { name: "Owner" }).getAttribute("data-align")).toBe(
       "left",

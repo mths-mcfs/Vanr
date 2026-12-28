@@ -1,4 +1,3 @@
-// A database table as the server names it in an agent's settings, so a saved name and a listed one match.
 import type { DatabaseTable } from "@vanr/contract";
 
 // Postgres keywords that don't read as a bare name, as the server lists them (sql-guard.ts KEYWORDS).
@@ -168,7 +167,6 @@ const KEYWORDS = new Set([
   "xmlserialize",
   "xmltable",
 ]);
-/** A table as the server names it (sql-guard.ts relationText): each part quoted only when SQL needs it. */
 export const quoted = (name: string) =>
   /^[a-z_][a-z0-9_]*$/.test(name) && !KEYWORDS.has(name) ? name : `"${name.replace(/"/g, '""')}"`;
 export const tableName = (table: Pick<DatabaseTable, "schema" | "name">) =>

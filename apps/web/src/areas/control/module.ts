@@ -1,9 +1,3 @@
-// The control center: the approvals the agent asks for, with the "always allow" rules, and the
-// proposals it makes to its instructions and the workspace's memory. Each approval is also an item of
-// the decision queue (areas/decisions), where the shell sends whoever has one to answer; this list
-// stays for the decided ones and the rules, under the Decisions place. The cards the conversation
-// shows (a question, a missing connector permission, the receipt of what the agent changed) are in
-// cards.ts. The settings sections it fills are the workspace's connections.
 import "../../styles/control.css";
 import "../../styles/connections.css";
 import type { AreaModule } from "../../app/areas.ts";

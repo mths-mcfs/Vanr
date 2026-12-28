@@ -8,13 +8,11 @@ import { useMessages } from "../../i18n/react.tsx";
 import { useCompleteSignIn, useDraft, useSession, useSignOut } from "../../session/react.tsx";
 import { AccountForm, AccountPage, PrimaryAction, ServerProblem, useSubmit } from "./shared.tsx";
 
-/** The step is in the address, so the browser's back goes from the second question to the first. */
 const Search = z.object({ step: z.enum(["context"]).optional() });
 const NO_SEARCH: z.infer<typeof Search> = {};
 const STEPS = 2;
 const CONTEXT_HINT_ID = "onboarding-context-hint";
 
-/** The browser's time zone, for the workspace's schedule; UTC when the browser will not say. */
 function browserTimeZone(): string {
   try {
     return new Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";

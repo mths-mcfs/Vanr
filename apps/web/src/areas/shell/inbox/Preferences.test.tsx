@@ -1,4 +1,3 @@
-// The notification preferences and the inbox's own rules, against the fake server.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
@@ -108,7 +107,6 @@ describe("notification preferences", () => {
     );
     await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
     await screen.findByText("Preferences saved.");
-    // Straight after the save, before any refetch could land.
     await app.user.click(screen.getByRole("button", { name: "Turn on" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "For an hour" }));
     await waitFor(() => expect(saved(app.server)?.dndUntil).not.toBeNull());
@@ -119,7 +117,6 @@ describe("notification preferences", () => {
     const server = newServer();
     const app = await renderApp({ path: PATH, signedInAs: "usr_ana", server });
     await screen.findByRole("heading", { level: 2, name: "How you are reached" });
-    // Simulate another tab turning push off after this tab loaded.
     server.notificationSettings.set("workspace_birchwood/usr_ana", {
       ...DEFAULT_NOTIFICATION_SETTINGS,
       push: false,
@@ -140,17 +137,14 @@ describe("notification preferences", () => {
       workspaceId: "workspace_birchwood",
     });
     const v1 = initial.version;
-    // Tab A edits quiet hours on v1 (draft becomes dirty).
     await app.user.click(quietSwitch);
     expect(screen.getByRole("switch", { name: "Quiet hours every day" }).getAttribute("aria-checked")).toBe(
       "true",
     );
-    // Tab B mutes #print-queue, advancing the server to v2.
     server.notificationSettings.set("workspace_birchwood/usr_ana", {
       ...DEFAULT_NOTIFICATION_SETTINGS,
       channels: { ch_print: { push: false, email: false } },
     });
-    // Tab A enables DND, which returns v3 including Tab B's mute.
     await app.user.click(screen.getByRole("button", { name: "Turn on" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "For an hour" }));
     await waitFor(() => expect(saved(server)?.dndUntil).not.toBeNull());
@@ -166,7 +160,6 @@ describe("notification preferences", () => {
     expect(saveCall?.params.expectedVersion).not.toBe(afterDnd.version);
     expect(saved(server)?.channels).toEqual({ ch_print: { push: false, email: false } });
     expect(saved(server)?.quietHours.enabled).toBe(false);
-    // Reconciled draft shows the server's muted channel and resets quiet hours until the user edits again.
     await waitFor(() =>
       expect(
         within(screen.getByRole("list", { name: "Muted channels" })).getByText("#print-queue"),
@@ -176,7 +169,6 @@ describe("notification preferences", () => {
       "false",
     );
     expect(screen.getByRole("button", { name: "Save preferences" }).hasAttribute("disabled")).toBe(true);
-    // A fresh edit after reconciliation saves against v3 and preserves #print-queue.
     await app.user.click(screen.getByRole("switch", { name: "Quiet hours every day" }));
     await app.user.click(screen.getByRole("button", { name: "Save preferences" }));
     expect(await screen.findByText("Preferences saved.")).toBeDefined();
@@ -212,7 +204,6 @@ describe("notification preferences", () => {
     await app.user.click(await screen.findByRole("switch", { name: "Quiet hours every day" }));
     await app.user.click(screen.getByRole("switch", { name: "Quiet hours every day" }));
     expect(screen.queryByRole("button", { name: "Save preferences" }) === null).toBe(true);
-    // Another tab mutes #print-queue after the user reverted the edit.
     server.notificationSettings.set("workspace_birchwood/usr_ana", {
       ...DEFAULT_NOTIFICATION_SETTINGS,
       channels: { ch_print: { push: false, email: false } },
@@ -268,11 +259,9 @@ describe("notification preferences", () => {
     await app.user.click(screen.getByRole("button", { name: "Turn on" }));
     await app.user.click(await screen.findByRole("menuitem", { name: "For an hour" }));
     await waitFor(() => expect(saved(server)?.dndUntil).not.toBeNull());
-    // While dirty, the other tab's mute stays hidden.
     expect(
       within(screen.getByRole("list", { name: "Muted channels" })).queryByText("#print-queue") === null,
     ).toBe(true);
-    // Reverting quiet hours back to the base adopts the newer confirmed state immediately.
     await app.user.click(screen.getByRole("switch", { name: "Quiet hours every day" }));
     await waitFor(() =>
       expect(
@@ -607,13 +596,11 @@ describe("notification preferences", () => {
         expect(await screen.findByText("On for this device")).toBeDefined();
         expect(server.pushSubscriptions.size).toBe(1);
 
-        // Turning off the workspace switch is only a draft change and keeps the global subscription.
         await app.user.click(toggle);
         expect(toggle.getAttribute("aria-checked")).toBe("false");
         expect(server.pushSubscriptions.size).toBe(1);
         expect(pushMock.unsubscribes()).toBe(0);
 
-        // Explicitly disabling on this device calls DELETE and subscription.unsubscribe().
         await app.user.click(screen.getByRole("button", { name: "Disable on this device" }));
         await waitFor(() => expect(pushMock.unsubscribes()).toBe(1));
         expect(server.pushSubscriptions.size).toBe(0);
@@ -792,7 +779,6 @@ describe("where a notice leads", () => {
     });
     expect(destinationOf({ ...base, source: { channelId: "c", threadId: "t" } }, ws)?.route).toBe("thread");
     expect(destinationOf({ ...base, source: { channelId: "c" } }, ws)?.route).toBe("channel");
-    // An agent's proposal for someone who can't read the conversation its card is in: the calendar shows it.
     expect(destinationOf({ ...base, source: { calendarProposalId: "p" } }, ws)).toEqual({
       route: "calendar",
       params: { workspaceId: ws },
@@ -814,12 +800,10 @@ describe("where a notice leads", () => {
         ws,
       ),
     ).toEqual({ route: "principalThread", params: { workspaceId: ws, threadId: "msg_root" } });
-    // Without a conversation, an agent's request is taken up with the Principal Agent.
     expect(destinationOf({ ...base, actors: [{ type: "agent", id: "agt" }] }, ws)).toEqual({
       route: "principal",
       params: { workspaceId: ws },
     });
-    // A sector's own run has no actor, and no agent page to lead to.
     expect(destinationOf({ ...base, actors: [] }, ws)).toBeUndefined();
     expect(destinationOf(base, ws)).toBeUndefined();
   });
@@ -828,13 +812,12 @@ describe("where a notice leads", () => {
     const a = { ...base, id: "a" };
     const b = { ...base, id: "b" };
     expect(joinPages([a, b], [b, { ...base, id: "c" }]).map((n) => n.id)).toEqual(["a", "b", "c"]);
-    // Two older pages that both carry the same notice.
     const c = { ...base, id: "c" };
     expect(joinPages([a], [c], [c, b]).map((n) => n.id)).toEqual(["a", "c", "b"]);
   });
 
   test("days and the later options follow the local calendar", () => {
-    const now = new Date(2026, 10, 14, 12).getTime(); // a Saturday, noon local time
+    const now = new Date(2026, 10, 14, 12).getTime();
     expect(noticeDayOf(new Date(2026, 10, 14, 0, 30).toISOString(), now)).toEqual({ day: "today" });
     expect(noticeDayOf(new Date(2026, 10, 13, 23).toISOString(), now)).toEqual({ day: "yesterday" });
     expect(noticeDayOf(new Date(2026, 10, 12, 23).toISOString(), now)).toEqual({
@@ -863,10 +846,8 @@ describe("where a notice leads", () => {
     expect(hour?.at.getTime()).toBe(now + 3_600_000);
     expect(tomorrow?.at.getTime()).toBe(new Date(2026, 10, 15, 9).getTime());
     expect(monday?.at.getTime()).toBe(new Date(2026, 10, 16, 9).getTime());
-    // A day with 25 hours (clocks going back) still has its whole yesterday.
     const afterShift = new Date(2026, 10, 2, 12).getTime();
     expect(noticeDayOf(new Date(2026, 10, 1, 0, 30).toISOString(), afterShift)).toEqual({ day: "yesterday" });
-    // On a Monday, "Monday" is the next one.
     expect(laterOptions(new Date(2026, 10, 16, 8).getTime())[2]?.at.getTime()).toBe(
       new Date(2026, 10, 23, 9).getTime(),
     );

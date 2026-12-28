@@ -1,5 +1,3 @@
-// Tests for Excalidraw (.excalidraw) safe parser/sanitizer, lazy-loaded WhiteboardView,
-// self-hosted asset path, Vanr light/dark theme sync, Drive sync, and isolation from .canvas.
 import { describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -163,7 +161,6 @@ describe("Excalidraw JSON parser & security sanitizer", () => {
     expect(sanitizeWhiteboardUrl("data:text/html,<script>alert(1)</script>")).toBeNull();
     expect(sanitizeWhiteboardUrl("https://vanr.dev/path")).toBe("https://vanr.dev/path");
 
-    // Unsafe links on valid elements are stripped to null.
     const withJsLink = parseExcalidraw(
       JSON.stringify({
         type: "excalidraw",
@@ -176,7 +173,6 @@ describe("Excalidraw JSON parser & security sanitizer", () => {
     expect(withJsLink.ok).toBe(true);
     if (withJsLink.ok) expect(withJsLink.document.elements[0]?.link).toBeNull();
 
-    // iframe / embeddable element types are rejected outright.
     const withIframe = parseExcalidraw(
       JSON.stringify({
         type: "excalidraw",
@@ -186,7 +182,6 @@ describe("Excalidraw JSON parser & security sanitizer", () => {
     );
     expect(withIframe).toEqual({ ok: false, error: "invalid_schema" });
 
-    // SVG embedded files are rejected (XSS risk).
     const withSvg = parseExcalidraw(
       JSON.stringify({
         type: "excalidraw",
@@ -208,7 +203,6 @@ describe("Excalidraw JSON parser & security sanitizer", () => {
     const huge = `{"type":"excalidraw","version":2,"elements":[{"id":"t","type":"text","x":0,"y":0,"width":10,"height":10,"text":"${"x".repeat(EXCALIDRAW_MAX_BYTES)}"}]}`;
     expect(parseExcalidraw(huge)).toEqual({ ok: false, error: "too_large" });
 
-    // JSON Canvas 1.0 (.canvas) is cleanly rejected by the Excalidraw parser.
     const canvasDoc = JSON.stringify({
       nodes: [{ id: "n1", type: "text", text: "Hello", x: 0, y: 0, width: 100, height: 100 }],
       edges: [],
@@ -271,13 +265,11 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     expect(await screen.findByRole("region", { name: "Whiteboard: system.excalidraw" })).toBeDefined();
     expect(await screen.findByTestId("mock-excalidraw")).toBeDefined();
 
-    // Self-hosted asset path configured; external AI & iframes disabled.
     expect(window.EXCALIDRAW_ASSET_PATH).toBe("/assets/excalidraw/");
     expect(latestProps()?.aiEnabled).toBe(false);
     expect(latestProps()?.validateEmbeddable).toBe(false);
     expect(latestProps()?.viewModeEnabled).toBe(false);
 
-    // Edit the scene and save -> calls uploadFileVersion with updated valid .excalidraw payload.
     const saveBtn = screen.getByRole("button", { name: "Save whiteboard" });
     expect((saveBtn as HTMLButtonElement).disabled).toBe(true);
     await app.user.click(screen.getByRole("button", { name: "Draw rectangle" }));
@@ -538,7 +530,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     expect(elbow?.startIsSpecial).toBe(true);
     expect(elbow?.endIsSpecial).toBe(false);
 
-    // Serialize and re-parse -> fields survive complete round-trip!
     const serialized = serializeExcalidraw(parsed.document);
     expect(serialized.ok).toBe(true);
     if (!serialized.ok) return;
@@ -597,7 +588,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     await app.user.click(screen.getByRole("button", { name: "Draw rectangle" }));
     await waitFor(() => expect(screen.getByText("Unsaved changes")).toBeDefined());
 
-    // Another collaborator saves version 2 on the server while Ana has pending edits!
     const boardFile = server.files.files.find((f) => f.id === "fil_conflict_board");
     boardFile?.versions.push({
       version: 2,
@@ -619,13 +609,11 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
       },
     });
 
-    // Saving conditionally on parentVersion=1 hits 409 -> conflict banner appears and pending edits STAY!
     await app.user.click(screen.getByRole("button", { name: "Save whiteboard" }));
     expect(await screen.findByText("A newer whiteboard version was saved")).toBeDefined();
     expect(screen.getByText("Unsaved changes")).toBeDefined();
     expect(screen.getByTestId("mock-excalidraw").getAttribute("data-element-count")).toBe("1");
 
-    // Clicking "Save over version 2" sends parentVersion=2 and succeeds (version 3)!
     await app.user.click(screen.getByRole("button", { name: "Save over version 2" }));
     await waitFor(() => expect(boardFile?.versions.length).toBe(3));
     expect(screen.queryByText("A newer whiteboard version was saved") === null).toBe(true);
@@ -667,7 +655,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
       ],
     });
 
-    // In-memory co-editing room hub connecting two SocketLike peers.
     const peers: Array<{ user: { userId: string; name: string }; sock: SocketLike }> = [];
     const makeWhiteboardSocket = (user: { userId: string; name: string }) => (): SocketLike => {
       let state = 1;
@@ -733,7 +720,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     expect(boards).toHaveLength(2);
     await waitFor(() => expect(screen.getAllByText("2 people here").length).toBeGreaterThanOrEqual(1));
 
-    // Ana draws a rectangle -> Iris's whiteboard receives the live scene update!
     const drawButtons = screen.getAllByRole("button", { name: "Draw rectangle" });
     await appA.user.click(drawButtons[0] as HTMLElement);
     await waitFor(() => expect(boards[1]?.getAttribute("data-element-count")).toBe("1"));
@@ -820,7 +806,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     });
     const link = await screen.findByRole("link", { name: "arch.excalidraw" });
     await app.user.click(link);
-    // Opens WhiteboardDialog in-place without navigating to /files!
     const board = await screen.findByTestId("mock-excalidraw");
     expect(board.closest(".wiki-whiteboard__canvas")).not.toBeNull();
     expect(app.address()).toBe("/workspace/workspace_birchwood/wiki/system-map");
@@ -933,7 +918,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     };
     server.files.files.push(fileRecord);
 
-    // Custom socket lets us inject a disjoint remote drawing without overwriting local shapes!
     let clientSock: SocketLike | null = null;
     const makeSocket = (): SocketLike => {
       let state = 1;
@@ -968,7 +952,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     });
     const board = await screen.findByTestId("mock-excalidraw");
 
-    // 1. User draws locally (`rect_1`), then receives a disjoint remote element (`remote_diamond`) -> BOTH MUST remain!
     await app.user.click(screen.getByRole("button", { name: "Draw rectangle" }));
     await waitFor(() => expect(board.getAttribute("data-element-ids")).toContain("rect_1"));
 
@@ -1001,8 +984,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
       expect(ids).toEqual(["rect_1", "remote_diamond"]);
     });
 
-    // 2. Another editor commits v2 on the server -> Ana hits 409 conflict -> clicks "Reload latest" ->
-    // MUST apply freshly fetched `server_v2_shape` (NOT stale v1 empty scene!).
     fileRecord.versions.push({
       version: 2,
       createdAt: "2026-11-10T10:05:00Z",
@@ -1101,13 +1082,10 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     });
     const board = await screen.findByTestId("mock-excalidraw");
 
-    // 1. Peer A draws `rect_1`.
     await app.user.click(screen.getByRole("button", { name: "Draw rectangle" }));
     await waitFor(() => expect(board.getAttribute("data-element-ids")).toBe("rect_1"));
     expect(screen.getByText("Unsaved changes")).toBeDefined();
 
-    // 2. Hold HTTP `uploadFileVersion` open so the room's merged WS `saved` event arrives BEFORE
-    //    HTTP save resolves and Drive refetches `raw` (v2 containing ONLY `rect_1`)!
     const heldSave = server.hold("uploadFileVersion");
     const saveBtn = screen.getByRole("button", { name: "Save whiteboard" }) as HTMLButtonElement;
     expect(saveBtn.disabled).toBe(false);
@@ -1178,15 +1156,12 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
       expect(ids).toEqual(["peer_b_ellipse", "rect_1"]);
     });
 
-    // 3. Now release HTTP save AND wait for Drive's `getFile` refetch (`version: 2`, ONLY `rect_1`) to finish!
     heldSave.release();
     await waitFor(() => expect(fileRecord.versions).toHaveLength(2));
-    // Give React Query refetch + effects a full flush.
     await act(async () => {
       await Promise.resolve();
     });
 
-    // BOTH drawings MUST stay on canvas, "Unsaved changes" MUST remain visible, and Save MUST stay enabled!
     const idsAfterRefetch = (board.getAttribute("data-element-ids") ?? "").split(",").filter(Boolean).sort();
     expect(idsAfterRefetch).toEqual(["peer_b_ellipse", "rect_1"]);
     expect(screen.getByText("Unsaved changes")).toBeDefined();
@@ -1194,7 +1169,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
       false,
     );
 
-    // 4. Saving again persists BOTH `rect_1` AND `peer_b_ellipse` as v3 -> now cleanly clears "Unsaved changes".
     await app.user.click(screen.getByRole("button", { name: "Save whiteboard" }));
     await waitFor(() => expect(fileRecord.versions).toHaveLength(3));
     const v2 = fileRecord.versions.find((v) => v.version === 2);
@@ -1254,18 +1228,15 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     });
     const board = await screen.findByTestId("mock-excalidraw");
 
-    // 1. Draw rect_1 and start a held Drive save (v2 will persist rect_1).
     await app.user.click(screen.getByRole("button", { name: "Draw rectangle" }));
     await waitFor(() => expect(board.getAttribute("data-element-ids")).toBe("rect_1"));
 
     const heldSave = server.hold("uploadFileVersion");
     await app.user.click(screen.getByRole("button", { name: "Save whiteboard" }));
 
-    // 2. Delete rect_1 locally WHILE v2 save is still in flight!
     await app.user.click(screen.getByRole("button", { name: "Delete last element" }));
     await waitFor(() => expect(board.getAttribute("data-element-ids")).toBe(""));
 
-    // 3. Release v2 save and let Drive refetch v2 (which contains rect_1!).
     heldSave.release();
     await waitFor(() => expect(fileRecord.versions).toHaveLength(2));
     expect(fileRecord.versions.find((v) => v.version === 2)?.content.text).toContain("rect_1");
@@ -1273,14 +1244,12 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
       await Promise.resolve();
     });
 
-    // Deleted rect_1 MUST NOT reappear, and "Unsaved changes" + Save MUST remain active!
     expect(board.getAttribute("data-element-ids")).toBe("");
     expect(screen.getByText("Unsaved changes")).toBeDefined();
     expect((screen.getByRole("button", { name: "Save whiteboard" }) as HTMLButtonElement).disabled).toBe(
       false,
     );
 
-    // 4. Saving v3 persists the deletion (no rect_1) and clears "Unsaved changes" cleanly!
     await app.user.click(screen.getByRole("button", { name: "Save whiteboard" }));
     await waitFor(() => expect(fileRecord.versions).toHaveLength(3));
     expect(fileRecord.versions.find((v) => v.version === 3)?.content.text).not.toContain("rect_1");
@@ -1328,7 +1297,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     };
     server.files.files.push(fileRecord);
 
-    // Collab socket stays closed (disconnected) to verify Drive refetch alone advances syncedVersionRef!
     const closedSocket = (): SocketLike => ({
       readyState: 3,
       onopen: null,
@@ -1347,7 +1315,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     });
     const board = await screen.findByTestId("mock-excalidraw");
 
-    // Push a byte-identical v2 on the server and emit `file.updated` so Drive refetches v2 with identical `raw`.
     fileRecord.versions.push({
       version: 2,
       createdAt: "2026-11-10T10:02:00Z",
@@ -1376,7 +1343,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     });
     await waitFor(() => expect(screen.getByText(/v2/i)).toBeDefined());
 
-    // Now draw rect_1 and click Save -> MUST send parentVersion=2 and succeed with v3 (NO 409 conflict!).
     await app.user.click(screen.getByRole("button", { name: "Draw rectangle" }));
     await waitFor(() => expect(board.getAttribute("data-element-ids")).toBe("rect_1"));
     await app.user.click(screen.getByRole("button", { name: "Save whiteboard" }));
@@ -1458,7 +1424,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     });
     const board = await screen.findByTestId("mock-excalidraw");
 
-    // Draw locally, then receive WS `saved` where `persistedScene` is `null`!
     await app.user.click(screen.getByRole("button", { name: "Draw rectangle" }));
     await waitFor(() => expect(board.getAttribute("data-element-ids")).toBe("rect_1"));
 
@@ -1507,7 +1472,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
       const ids = (board.getAttribute("data-element-ids") ?? "").split(",").filter(Boolean).sort();
       expect(ids).toEqual(["live_peer_shape", "rect_1"]);
     });
-    // Baseline MUST NOT have been overwritten with liveOnlyScene -> Unsaved changes & Save stay active!
     expect(screen.getByText("Unsaved changes")).toBeDefined();
     expect((screen.getByRole("button", { name: "Save whiteboard" }) as HTMLButtonElement).disabled).toBe(
       false,
@@ -1659,7 +1623,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     const board = await screen.findByTestId("mock-excalidraw");
     expect(board.getAttribute("data-element-ids")).toBe("base_rect");
 
-    // 1. Edit offline: add rect_2 and delete base_rect (leaving a tombstone).
     let xReads = 0;
     const offlineElements = [
       {
@@ -1691,7 +1654,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     const readsAfterEdit = xReads;
     expect(readsAfterEdit).toBeGreaterThan(0);
 
-    // 2. 60 offline pan/zoom events with unchanged elements/files must skip re-serialization.
     await act(async () => {
       for (let i = 1; i <= 60; i += 1) {
         latestProps()?.onChange?.(
@@ -1704,7 +1666,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     expect(xReads).toBe(readsAfterEdit);
     expect(sentMessages).toHaveLength(0);
 
-    // 3. Collab reconnects -> pending offline edit + tombstone MUST be transmitted once.
     await act(async () => {
       sockState = 1;
       sockRef?.onopen?.({});
@@ -1723,7 +1684,6 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
       expect(byId.get("base_rect")?.isDeleted).toBe(true);
     }
 
-    // 4. Subsequent online pan/zoom does not re-send or re-serialize.
     await act(async () => {
       latestProps()?.onChange?.(offlineElements, { scrollX: 999, scrollY: 888, zoom: { value: 1.5 } }, {});
     });

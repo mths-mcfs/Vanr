@@ -1,6 +1,3 @@
-// Automatic collapsible Backlinks section rendered at the bottom of a wiki page.
-// Reuses the page's inboundLinks and summary cache immediately, enriches snippets from the shared
-// `getWikiPagePanel` query only when expanded, and stays hidden when the page has zero backlinks.
 import { useApiQuery } from "@vanr/client/react";
 import type { WikiPageSummary } from "@vanr/contract";
 import { Icon } from "@vanr/ui";
@@ -22,7 +19,6 @@ export function BacklinksFooter({ workspaceId, slug, inboundLinks, pages }: Back
   const listId = useId();
   const [expanded, setExpanded] = useState(false);
 
-  // Reset expansion state if reused across slugs without remounting.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset disclosure when switching pages.
   useEffect(() => setExpanded(false), [slug]);
 

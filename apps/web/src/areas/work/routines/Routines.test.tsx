@@ -12,13 +12,11 @@ const ROUTINES = "/workspace/workspace_birchwood/routines";
 type App = Awaited<ReturnType<typeof renderApp>>;
 const row = (name: string) => screen.getByRole("link", { name }).closest("li") as HTMLElement;
 
-/** Opens a routine from the list: its own view, on the same screen. */
 async function openRoutine(app: App, name: string) {
   await app.user.click(await screen.findByRole("link", { name }));
   return within(await screen.findByRole("region", { name }));
 }
 
-/** Opens the form of a new routine. */
 async function newRoutine(app: App) {
   await app.user.click(await screen.findByRole("button", { name: "New routine" }));
   return within(await screen.findByRole("form", { name: "New routine" }));
@@ -40,7 +38,6 @@ describe("the routines", () => {
     expect(none.getByRole("link", { name: "Invoice watcher" })).toBeDefined();
     expect(none.getByText("When its web address is called")).toBeDefined();
     expect(none.getByText("Hasn't run yet")).toBeDefined();
-    // The list names no agent: routines belong to sectors.
     expect(screen.queryByText("Tally") === null).toBe(true);
   });
 
@@ -50,7 +47,6 @@ describe("the routines", () => {
     expect(digest.getByRole("heading", { level: 1, name: "Morning digest" })).toBeDefined();
     expect(digest.getByText("Every day at 09:00. In a direct conversation with the agent.")).toBeDefined();
     expect(digest.getByRole("switch", { name: "On" })).toBeDefined();
-    // Its one trigger and where it answers are said once, in the sentence under its name.
     const schedule = within(digest.getByRole("group", { name: "Schedule and trigger" }));
     expect(schedule.getByText("Next run")).toBeDefined();
     expect(schedule.queryByText("Every day at 09:00") === null).toBe(true);
@@ -60,7 +56,6 @@ describe("the routines", () => {
     const runs = within(digest.getByRole("list", { name: "Recent runs" }));
     expect(runs.getByText("Three jobs printed, one waiting for paper.")).toBeDefined();
     expect(runs.getByText("Done")).toBeDefined();
-    // Its address keeps it: back goes to the list.
     expect(app.address()).toBe("/workspace/workspace_birchwood/routines?routine=rtn_digest");
     await app.user.click(digest.getByRole("link", { name: "Routines" }));
     expect(await screen.findByRole("button", { name: "New routine" })).toBeDefined();
@@ -118,7 +113,6 @@ describe("the routines", () => {
   test("a member sees a routine of a channel they read, but can't run, pause or delete it, nor see its cost", async () => {
     const app = await renderApp({ path: ROUTINES, signedInAs: "usr_iris" });
     await screen.findByRole("link", { name: "Invoice watcher" });
-    // Ana's routine answers in her own conversation with the agent: Íris doesn't see it.
     expect(screen.queryByRole("link", { name: "Morning digest" }) === null).toBe(true);
     expect(within(row("Invoice watcher")).queryByRole("switch") === null).toBe(true);
     expect(within(row("Invoice watcher")).getByText("Paused")).toBeDefined();
@@ -184,7 +178,6 @@ describe("the routines", () => {
     expect(await screen.findByText("Morning digest started")).toBeDefined();
     expect(sent().length).toBe(2);
     expect(sent()[1]?.params.key).toBe(sent()[0]?.params.key);
-    // The next intent is a new one.
     await app.user.click(runNow);
     await waitFor(() => expect(sent().length).toBe(3));
     expect(sent()[2]?.params.key === sent()[0]?.params.key).toBe(false);
@@ -210,12 +203,10 @@ describe("the routines", () => {
 
   test("a limit is digits with the language's own decimal mark", () => {
     const cost = { key: "maxCostUsd", min: 0.01, max: 100_000, step: "any" } as const;
-    // English writes a point; a comma is a thousands separator, so no amount at all.
     expect(readLimit("1.5", cost, ".")).toBe(1.5);
     expect(readLimit("1,5", cost, ".")).toBeUndefined();
     expect(readLimit("10,000", cost, ".")).toBeUndefined();
     expect(readLimit("1,000", cost, ".")).toBeUndefined();
-    // Portuguese writes a comma; a point there is the thousands separator.
     expect(readLimit("1,5", cost, ",")).toBe(1.5);
     expect(readLimit("1,50", cost, ",")).toBe(1.5);
     expect(readLimit("1.5", cost, ",")).toBeUndefined();
@@ -225,7 +216,6 @@ describe("the routines", () => {
       expect(readLimit("1e1", cost, mark)).toBeUndefined();
       expect(readLimit("1.000.5", cost, mark)).toBeUndefined();
     }
-    // A count is digits only.
     const steps = { key: "maxSteps", min: 1, max: 50, step: 1 } as const;
     expect(readLimit("12", steps, ".")).toBe(12);
     expect(readLimit("1,0", steps, ",")).toBeUndefined();
@@ -272,13 +262,11 @@ describe("the routines", () => {
       await app.user.type(field(name), value);
       expect((field(name) as HTMLInputElement).value).toBe(value);
     }
-    // Closing the row and opening it again keeps what was typed.
     await app.user.click(form.getByText("Limits"));
     expect(form.queryByRole("textbox", { name: cost }) === null).toBe(true);
     await app.user.click(form.getByText("Limits"));
     expect((field(cost) as HTMLInputElement).value).toBe("1.5");
     expect((field("Most minutes per run") as HTMLInputElement).value).toBe("45");
-    // A limit that can't be sent keeps the row open, so its reason stays in sight.
     await app.user.clear(field("Most steps per run"));
     await app.user.type(field("Most steps per run"), "0.25");
     expect(form.getByText("A number from 1 to 50.")).toBeDefined();
@@ -287,7 +275,6 @@ describe("the routines", () => {
     expect(form.getByText("A number from 1 to 50.")).toBeDefined();
     await app.user.clear(field("Most steps per run"));
     await app.user.type(field("Most steps per run"), "20");
-    // Sent with the row closed: the values are the ones typed.
     await app.user.click(form.getByText("Limits"));
     expect(form.queryByRole("textbox", { name: cost }) === null).toBe(true);
     await app.user.click(form.getByRole("button", { name: "Create routine" }));
@@ -317,7 +304,6 @@ describe("the routines", () => {
     await app.user.click(form.getByRole("button", { name: "Create routine" }));
     expect(await screen.findByText("Paper check created")).toBeDefined();
     expect(app.server.work.routines.find((routine) => routine.name === "Paper check")?.active).toBe(false);
-    // The new routine opens.
     expect(await screen.findByRole("region", { name: "Paper check" })).toBeDefined();
   });
 

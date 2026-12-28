@@ -1,6 +1,3 @@
-// The chat area against the fake server: the sidebar's conversations, who sees a private channel,
-// writing and retrying, mentions, an agent's run drawn live and stopped, a withdrawn post, and the
-// approval card in place.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { Message } from "@vanr/contract";
@@ -31,7 +28,6 @@ function message(fields: Partial<Message> & Pick<Message, "id" | "body">): Messa
   };
 }
 
-/** A private channel Ana and Jonas are in, and Íris is not. */
 function addBoard(server: FakeServer, unread = false) {
   server.state.channels.push({
     id: "ch_board",
@@ -64,12 +60,10 @@ describe("the conversations in the sidebar", () => {
     const board = within(sidebar).getByRole("link", { name: /board-room/ });
     expect(within(board).getByText("Private, members only")).toBeDefined();
     expect(within(board).getByText("1 unread message")).toBeDefined();
-    // The agents have no group here: the Principal Agent has a place of its own.
     expect(within(sidebar).queryByRole("button", { name: /with agents/ }) === null).toBe(true);
     expect(within(sidebar).queryByRole("link", { name: "Scout" }) === null).toBe(true);
     const jonas = within(sidebar).getByRole("link", { name: /Jonas Lind/ });
     expect(within(jonas).getByText("2 unread messages")).toBeDefined();
-    // Folding a group keeps its unread count on the heading.
     await act(async () =>
       within(sidebar)
         .getByRole("button", { name: /with people/ })
@@ -233,7 +227,6 @@ describe("a channel", () => {
     await app.user.click(await card.findByRole("button", { name: /^Pick |Add to calendar/ }));
     expect(await card.findByText(/^On the calendar: /)).toBeDefined();
     expect(server.work.proposals.find((p) => p.id === "prp_open")?.decidedBy).toBe("usr_jonas");
-    // The other proposal's card is in a conversation Jonas doesn't read: being an admin doesn't open it.
     expect(await within(log).findByText("The proposal could not be loaded")).toBeDefined();
     expect(within(log).queryByRole("article", { name: "Hidden booking" }) === null).toBe(true);
   });
@@ -442,7 +435,6 @@ describe("an agent at work", () => {
     await act(async () => {
       server.emit(WS, { type: "run.text_delta", ...base, seq: 0, text: "Checking the " });
       server.emit(WS, { type: "run.text_delta", ...base, seq: 1, text: "kiln log" });
-      // A repeated delta is dropped.
       server.emit(WS, { type: "run.text_delta", ...base, seq: 1, text: "kiln log" });
     });
     expect(within(run).getByText("Checking the kiln log")).toBeDefined();
@@ -679,7 +671,6 @@ describe("direct messages", () => {
     const app = await open("/dm/agent/agt_ledger");
     await screen.findByRole("textbox", { name: "Start a new thread" });
     expect(app.address()).toBe(`/workspace/${WS}/agent`);
-    // No direct message with that agent is opened on the way.
     expect(
       app.server.calls.some((call) => call.method === "createDm" && call.params.agentId === "agt_ledger"),
     ).toBe(false);

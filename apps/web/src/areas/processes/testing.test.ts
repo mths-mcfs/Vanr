@@ -1,9 +1,3 @@
-// For tests only: the process and sector endpoints, answered in memory in front of the web's fake server, with
-// a sector, processes in each state, versions and runs with their steps. Every call is recorded with its body.
-//
-//   const server = newServer();
-//   const fake = withProcesses(server);
-//   await renderApp({ path: "/workspace/workspace_birchwood/processes", signedInAs: "usr_ana", server });
 import type {
   Process,
   ProcessRun,
@@ -36,7 +30,6 @@ export const sector = (id: string, name: string, extra: Partial<Sector> = {}): S
   ...extra,
 });
 
-/** A spec with a task, a sign-off and a write, in that order. */
 export const invoiceSpec = (): ProcessSpec => ({
   version: 1,
   name: "Pay supplier invoices",
@@ -134,7 +127,6 @@ type Answer = { status: number; body: unknown };
 
 export class FakeProcesses {
   sectors: Sector[] = [sector("sec_finance", "Finance"), sector("sec_ops", "Operations")];
-  /** Tomas leads Finance and Iris is a plain member of it; the owner Ana manages every sector as an admin. */
   members: SectorMember[] = [
     { createdAt: AT, role: "lead", sectorId: "sec_finance", userId: "usr_tomas" },
     { createdAt: AT, role: "member", sectorId: "sec_finance", userId: "usr_iris" },
@@ -170,16 +162,13 @@ export class FakeProcesses {
   runs: ProcessRun[] = [];
   steps: ProcessRunStep[] = [];
   calls: Call[] = [];
-  /** Reads answered with a server error instead, while they are in it. */
   failing = new Set<string>();
-  /** What the drafter answers. */
   draft: (body: Record<string, unknown>) => unknown = (body) => ({
     spec: { ...invoiceSpec(), name: typeof body.name === "string" ? body.name : "Pay supplier invoices" },
     issues: [],
     summary: "Checks each invoice, asks finance, then marks it paid.",
     source: "rules",
   });
-  /** What a dry run answers. */
   simulation: (body: Record<string, unknown>) => unknown = (body) => {
     const answers = (body.answers ?? {}) as Record<string, string>;
     const answer = answers.approve ?? "approve";
@@ -230,7 +219,6 @@ export class FakeProcesses {
     };
   }
 
-  /** The calls made to one operation, oldest first. */
   callsOf(method: string) {
     return this.calls.filter((call) => call.method === method);
   }
@@ -264,7 +252,6 @@ export class FakeProcesses {
 
     if (verb === "GET" && path === "/sectors") {
       route("listSectors");
-      // Like the server, archived sectors only when asked for.
       return ok({
         sectors: this.sectors.filter((each) => query.archived === "1" || each.archivedAt === null),
       });
@@ -442,7 +429,6 @@ export class FakeProcesses {
   }
 }
 
-/** Puts the process endpoints in front of the fake server. */
 export function withProcesses(server: FakeServer): FakeProcesses {
   const fake = new FakeProcesses();
   const fetchOf = server.fetch.bind(server);

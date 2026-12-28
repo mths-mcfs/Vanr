@@ -1,6 +1,5 @@
 import type { Catalog } from "../../i18n/format.ts";
 
-/** Work: issues and their board, the issue page, the weekly calendar, the routines and the assignments. `area.purpose` is shown on the routes not built yet. */
 export default {
   "area.purpose": "Assignments, issues, routines and the calendar.",
 

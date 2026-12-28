@@ -287,7 +287,6 @@ describe("views and moves", () => {
       (entries ?? []).map((entry) => (entry.kind === "event" ? entry.event.title : entry.kind));
     expect(titles(whole)).toEqual(["Off"]);
     expect(titles(hours.get(14))).toEqual(["Late"]);
-    // An event from the night before sits at midnight.
     expect(titles(hours.get(0))).toEqual(["Overnight"]);
   });
 
@@ -303,7 +302,6 @@ describe("views and moves", () => {
       "2026-11-17",
     ]);
     expect(next({ freq: "weekly", weekdays: ["FR"] })).toEqual(["2026-11-13", "2026-11-20", "2026-11-27"]);
-    // "Every other Monday" counts weeks from the start's week, as the saved series will: not the 16th.
     expect(next({ freq: "weekly", interval: 2, weekdays: ["MO"] })).toEqual([
       "2026-11-23",
       "2026-12-07",

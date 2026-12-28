@@ -1,7 +1,3 @@
-// Discrete per-block Human vs Agent authorship gutter decorations for the wiki editor.
-// Aligns provenance blocks with ProseMirror's top-level nodes using block type + normalized content
-// fingerprints (LCS alignment) rather than fragile raw array indices, so setext headings or edits
-// never shift stamps onto neighboring blocks.
 import type { Node } from "@milkdown/kit/prose/model";
 import { Plugin, PluginKey } from "@milkdown/kit/prose/state";
 import { Decoration, DecorationSet } from "@milkdown/kit/prose/view";
@@ -39,8 +35,7 @@ interface NodeFingerprint {
   textHash: string;
 }
 
-// ProseMirror top-level nodes are immutable, so unchanged blocks keep object identity
-// across keystrokes. WeakMap holds no strong references to replaced nodes.
+// Immutable ProseMirror nodes keep identity across keystrokes; WeakMap avoids retaining old nodes.
 const nodeFingerprintCache = new WeakMap<Node, NodeFingerprint>();
 
 function fingerprintNode(child: Node): NodeFingerprint {
@@ -81,12 +76,7 @@ function anchorKey(block: Pick<DocBlockNode, "blockType" | "textHash">): string 
   return `${block.blockType}\0${block.textHash}`;
 }
 
-/**
- * Expands the untrimmed middle `[prefix..dEnd]` / `[prefix..pEnd]` rightward into the candidate
- * matching suffix whenever any key in the middle also appears in the suffix. The remaining suffix
- * `(boundary..n-1]` is guaranteed disjoint from the middle, preserving exact leftmost-match
- * tie-breaking of the original LCS backtrack on duplicate blocks.
- */
+/** Expands middle rightward until suffix keys are disjoint, preserving leftmost-match LCS tie-breaking. */
 function shrinkSafeSuffixBoundary(
   docBlocks: readonly Pick<DocBlockNode, "blockType" | "textHash">[],
   provBlocks: readonly WikiProvenanceBlock[],
@@ -122,10 +112,7 @@ function shrinkSafeSuffixBoundary(
   return boundary;
 }
 
-/**
- * Aligns ProseMirror top-level nodes against provenance blocks using Longest Common Subsequence
- * over `(blockType, textHash)`, then fills equal-length 1:1 gaps of matching block type.
- */
+/** Aligns top-level nodes to provenance blocks via LCS over (blockType, textHash) plus 1:1 gap fill. */
 export function alignProvenanceBlocks(
   docBlocks: readonly Pick<DocBlockNode, "blockType" | "textHash">[],
   provBlocks: readonly WikiProvenanceBlock[],
@@ -165,7 +152,6 @@ export function alignProvenanceBlocks(
   }
   if (prefix === n || prefix === m) return matched;
 
-  // Locate the maximal matching suffix after the prefix.
   let dEnd = n - 1;
   let pEnd = m - 1;
   while (dEnd >= prefix && pEnd >= prefix && sameAnchor(dEnd, pEnd)) {
@@ -176,8 +162,7 @@ export function alignProvenanceBlocks(
   const rawMidDoc = dEnd - prefix + 1;
   const rawMidProv = pEnd - prefix + 1;
 
-  // O(n) fast paths for single-block keystroke edits, inserts, and deletes.
-  // Single-block edit matches original LCS unless prov[prefix] equals the first suffix block.
+  // Single-block edit matches LCS unless prov[prefix] equals the first suffix block.
   if (rawMidDoc === 1 && rawMidProv === 1 && (dEnd === n - 1 || !sameAnchor(dEnd + 1, prefix))) {
     if (docBlocks[prefix]?.blockType === provBlocks[prefix]?.blockType) {
       matched[prefix] = provBlocks[prefix];
@@ -236,7 +221,6 @@ export function alignProvenanceBlocks(
   const pLen = pEnd - prefix + 1;
   if (dLen === 0 || pLen === 0) return matched;
 
-  // Standard LCS dynamic programming table on the untrimmed middle [prefix..dEnd] x [prefix..pEnd].
   const stride = pLen + 1;
   const dp = new Int32Array((dLen + 1) * stride);
   for (let i = dLen - 1; i >= 0; i--) {
@@ -272,8 +256,7 @@ export function alignProvenanceBlocks(
     }
   }
 
-  // Fill 1:1 gaps between matched anchors where block count and block types align cleanly
-  // (e.g., an inline-edited paragraph or slightly differently formatted markdown block).
+  // Fill 1:1 gaps between anchors where block counts and types match.
   const anchors: [number, number][] = [[prefix - 1, prefix - 1], ...pairs, [dEnd + 1, pEnd + 1]];
   for (let a = 0; a < anchors.length - 1; a++) {
     const start = anchors[a];
@@ -317,7 +300,6 @@ function buildDecorations(doc: Node, overlay: ProvenanceOverlay | null): Decorat
   return DecorationSet.create(doc, decorations);
 }
 
-/** Displays discrete Human vs Agent gutter markers on each aligned top-level block when toggled on. */
 export const provenanceBlocks = () =>
   $prose(
     () =>

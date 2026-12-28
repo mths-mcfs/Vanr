@@ -36,7 +36,6 @@ describe("create account", () => {
     expect(screen.getByText("Enter your name.")).toBeDefined();
     expect(screen.getByText("Enter your email.")).toBeDefined();
     expect(screen.getByText("Use at least 8 characters.")).toBeDefined();
-    // The error says the rule, so the hint steps aside instead of saying it twice.
     expect(screen.queryByText("8 characters or more.") === null).toBe(true);
     expect(signUps(app)).toEqual([]);
     await app.user.type(screen.getByLabelText("Password"), "7");

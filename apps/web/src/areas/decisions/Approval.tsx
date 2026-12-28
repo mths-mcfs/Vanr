@@ -1,7 +1,3 @@
-// An agent's approval request as an item: approve or refuse it in place, and on its page the exact effect it
-// would have and the run's evidence. The approval keeps deciding: approving sends the hash of the effect the
-// person saw, so a changed effect is refused (409) instead of running something they did not see. Only who
-// decides for the agent gets the buttons.
 import { useApiQuery } from "@vanr/client/react";
 import type { Approval, DecisionItem } from "@vanr/contract";
 import { Button, Field, Group, GroupActions, Row, Textarea } from "@vanr/ui";
@@ -12,7 +8,6 @@ import type { Decide } from "./decide.ts";
 import { RunEvidence, RunReceipt } from "./Evidence.tsx";
 import { isOpen, NOTE_MAX, resolveBody } from "./payload.ts";
 
-/** The approval behind an approval's item; nothing for any other kind. */
 export function useApproval(workspaceId: string, item: Pick<DecisionItem, "approvalId">) {
   const approvalId = item.approvalId ?? "";
   return useApiQuery("getApproval", { workspaceId, approvalId }, { enabled: approvalId !== "" });
@@ -20,7 +15,6 @@ export function useApproval(workspaceId: string, item: Pick<DecisionItem, "appro
 
 export type ApprovalQuery = ReturnType<typeof useApproval>;
 
-/** Why the agent's command asked, when a command policy did: `params.commandPolicy`. */
 type CommandPolicyAsk = { why: string[]; deletes: string[]; opaque: string[] };
 const commandPolicyOf = (params: Record<string, unknown>): CommandPolicyAsk | null => {
   const p = params.commandPolicy as Partial<CommandPolicyAsk> | undefined;
@@ -29,7 +23,6 @@ const commandPolicyOf = (params: Record<string, unknown>): CommandPolicyAsk | nu
     : null;
 };
 
-/** Why the request needs a person, in the approvals card's words: the command policy's reasons, or the gate's. */
 export function gateReasons(
   approval: Approval,
   lookup: (key: string, params?: Record<string, string>) => string | undefined,
@@ -47,14 +40,12 @@ export function gateReasons(
   return text === undefined ? [] : [text];
 }
 
-/** What approving is called: after what the tool does, when the tool is one people know by name. */
 function useApproveLabel(): (approval: Approval) => string {
   const t = useMessages("decisions");
   const lookup = useLookup("decisions");
   return (approval) => lookup(`act.approve.${approval.tool}`) ?? t("act.approve");
 }
 
-/** Approving or refusing, with the note when there is one. Only approving sends the hash of what runs. */
 const sendFor = (approval: Approval, decide: Decide, note: string) => (choice: "approve" | "reject") =>
   decide.resolve(
     resolveBody({
@@ -66,7 +57,6 @@ const sendFor = (approval: Approval, decide: Decide, note: string) => (choice: "
     }),
   );
 
-/** The buttons, refuse then approve. What cannot be undone is approved with the danger button. */
 function ApprovalButtons({ approval, decide, note }: { approval: Approval; decide: Decide; note: string }) {
   const t = useMessages("decisions");
   const approveLabel = useApproveLabel();
@@ -87,7 +77,6 @@ function ApprovalButtons({ approval, decide, note }: { approval: Approval; decid
   );
 }
 
-/** In the queue: the decision in place, or why the person can't take it. */
 export function ApprovalQuick({
   item,
   approval,
@@ -107,7 +96,6 @@ export function ApprovalQuick({
   return <ApprovalButtons approval={a} decide={decide} note="" />;
 }
 
-/** On the item's page: the effect, the run's evidence and receipt, and the decision with a note. */
 export function ApprovalPage({
   workspaceId,
   item,
@@ -147,7 +135,6 @@ export function ApprovalPage({
   );
 }
 
-/** Whether an approved action finished, is still running, or failed when it ran (A13): a line of the outcome. */
 export function ApprovalResult({ approval }: { approval: Approval }) {
   const control = useMessages("control");
   const failed = approval.result !== null && !approval.result.ok;
@@ -170,7 +157,6 @@ export function ApprovalResult({ approval }: { approval: Approval }) {
   );
 }
 
-/** The effect the person approves, exactly: what the agent asked for, where it goes, and the text that goes out. */
 function Effect({ approval }: { approval: Approval }) {
   const t = useMessages("decisions");
   const control = useMessages("control");
@@ -201,10 +187,6 @@ function Effect({ approval }: { approval: Approval }) {
   );
 }
 
-/**
- * Why the request needs a person, past the first reason the head already gives: the command policy's other
- * reasons, and the run's risk flags.
- */
 function WhyGate({ approval }: { approval: Approval }) {
   const control = useMessages("control");
   const lookup = useLookup("control");

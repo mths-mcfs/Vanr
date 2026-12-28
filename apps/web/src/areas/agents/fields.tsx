@@ -1,5 +1,3 @@
-// The parts of an agent that both the creation and the profile's settings edit: its look and who may
-// talk to it.
 import type { AgentAppearance, AgentAudience, Member } from "@vanr/contract";
 import {
   AgentSigil,
@@ -17,11 +15,6 @@ import { useLookup, useMessages } from "../../i18n/react.tsx";
 
 const PARTS = Object.keys(LOOK_PARTS) as LookPart[];
 
-/**
- * The look: a preview, "Shuffle", and one row per part whose every option shows this agent with that
- * option on. A part saved before these options existed shows as the option it is drawn as, and stays as it
- * was saved until that part is picked.
- */
 export function AppearanceFields({
   value,
   onChange,

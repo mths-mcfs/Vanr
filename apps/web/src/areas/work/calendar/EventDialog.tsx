@@ -1,7 +1,3 @@
-// One occurrence of an event, as a group: its title and when, then how it repeats, where, who it is for, who added
-// it and the notes, then the actions; its history (who changed what) is a second group. Whoever added it, its
-// participants and whoever sets the workspace up may change or delete it; in a series they pick this occurrence,
-// it and the ones after it, or every one. An agent's change is undone from the history.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CalendarEvent, CalendarEventChange } from "@vanr/contract";
 import { AgentSigil, Button, Group, GroupActions, IdentityRow, Radio, RadioGroup, Row, Tile } from "@vanr/ui";
@@ -18,7 +14,6 @@ import { EventFormDialog } from "./NewEvent.tsx";
 const SCOPES = ["this", "following", "all"] as const;
 type Scope = (typeof SCOPES)[number];
 
-/** A repeating rule in the reader's words. */
 export function useRuleWords(): RuleWords {
   const t = useMessages("work");
   return {

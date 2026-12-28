@@ -1,6 +1,3 @@
-// A routine's graph, a sub-view of its screen drawn straight on the sheet: models ONLY the actual contract flow
-// triggers -> agent -> target channel/destination, or triggers -> the process it starts (the server launches the
-// process straight from the fire, with no agent or instruction between), with zero invented multi-step chains.
 import { useApiQuery } from "@vanr/client/react";
 import type { Routine, RoutineTrigger } from "@vanr/contract";
 import { useMemo } from "react";
@@ -31,9 +28,7 @@ export interface RoutineGraphLabels {
   targetLabel: string;
   debateAgents?: string;
   debateRounds?: string;
-  /** The process a routine starts: its sector, whether it runs and the run's input, already worded. */
   processDetails?: GraphCardDetail[];
-  /** The label of a domain event's raw type. */
   eventTypeLabel?: string;
 }
 
@@ -60,7 +55,6 @@ function triggerDetails(trigger: RoutineTrigger, eventTypeLabel?: string): Graph
   return out;
 }
 
-/** Pure derivation of triggers -> agent -> target (or triggers -> process) from Routine contract fields only. */
 export function buildRoutineGraph(
   routine: Routine,
   labels: RoutineGraphLabels,
@@ -130,7 +124,6 @@ export function buildRoutineGraph(
   return { nodes, edges };
 }
 
-/** The agent's card: who runs the routine, with its instruction. */
 function pushAgent(nodes: GraphNodeInput[], routine: Routine, labels: RoutineGraphLabels, id: string) {
   const agentDetails: GraphCardDetail[] = [
     { label: labels.instructionLabel, value: routine.prompt },

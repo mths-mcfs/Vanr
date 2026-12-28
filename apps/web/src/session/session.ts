@@ -1,6 +1,3 @@
-// Who is signed in. The answer is the client's `getMe` (the person, or null when nobody is) and
-// lives in the query cache under that call's own key; screens read it with `useSession()`.
-
 import type { QueryClient } from "@tanstack/react-query";
 import { ApiError, type VanrClient } from "@vanr/client";
 import { queryKey } from "@vanr/client/react";
@@ -10,7 +7,6 @@ import { type KeyValueStore, readStored, STORAGE_KEYS, writeStored } from "../pl
 import { href } from "../routes.ts";
 import type { SessionGate } from "./gate.ts";
 
-/** How long the answer to "who am I" is reused before asking again. */
 export const SESSION_FRESH_MS = 30_000;
 
 type SessionOptions = {
@@ -24,11 +20,8 @@ export type Session = {
   readonly options: SessionOptions;
   /** The signed-in person, from the cache when recent; `fresh` always asks the server. */
   load: (fresh?: boolean) => Promise<Me | null>;
-  /** Forgets the person and everything cached for them. */
   forget: () => void;
-  /** Drops what was cached for whoever was here before; keeps the answer to "who am I". */
   dropCachedData: () => void;
-  /** The cached answer to "who am I" may be wrong: the next `load` asks the server. */
   expire: () => void;
 };
 
@@ -89,7 +82,6 @@ export function createSession(deps: {
   };
 }
 
-/** The workspace someone last had open, when it is still one of theirs. */
 export function lastWorkspaceId(store: KeyValueStore, me: Me): string | undefined {
   const stored = readStored(store, STORAGE_KEYS.lastWorkspace, z.string());
   return me.workspaces.some((workspace) => workspace.id === stored) ? stored : undefined;

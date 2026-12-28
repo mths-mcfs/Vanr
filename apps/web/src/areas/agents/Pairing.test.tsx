@@ -12,7 +12,6 @@ describe("connecting a machine by code", () => {
     expect(facts.textContent).toContain("linux x64");
     expect(screen.getByText("The code expires in 9 minutes.")).toBeDefined();
     const accept = screen.getByRole("button", { name: "Pair it" });
-    // Ana is in two workspaces: one has to be picked.
     expect(accept.hasAttribute("disabled")).toBe(true);
     await chooseOption(app, screen.getByRole("combobox", { name: "Workspace" }), "Birchwood Labs");
     await app.user.clear(screen.getByLabelText("Name"));

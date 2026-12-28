@@ -34,10 +34,6 @@ const REF_KEY: Partial<
 };
 type SecretBanner = { label: string; url: string; secret: string; verifyToken: string | null };
 
-/**
- * The sub-view open over the list, by address: `?bridge=<id>&view=<part>` opens one part of a bridge (or its
- * connection), `?connect=new` starts connecting a bridge and `?connect=<platform>` asks for that platform's details.
- */
 const Search = z.object({
   bridge: z.string().optional(),
   view: z.enum([...RUNTIME_PARTS, "connection"]).optional(),
@@ -93,7 +89,6 @@ function TextField({
   );
 }
 
-/** A sentence under a group. */
 function Note({ tone, children }: { tone?: "warn" | "bad"; children: ReactNode }) {
   return (
     <p className="bridges-note" data-tone={tone}>
@@ -120,7 +115,6 @@ function CopyRow({ label, value, onCopy }: { label: string; value: string; onCop
   );
 }
 
-/** The bridge's state in plain words, for the sentence under its name. */
 function stateKey(b: T.DeskBridge, sector: T.Sector | undefined) {
   if (!b.enabled) return "bridges.state.off" as const;
   if (!b.sectorId)
@@ -154,7 +148,6 @@ export function BridgesSection() {
   const deleteBridge = useApiMutation("deleteDeskBridge", { invalidates: inv });
   const open = (next: Search) => void go("settings", { workspaceId, section: "bridges" }, { search: next });
   const close = () => open({});
-  /** Back from a part of a bridge to the bridge itself. */
   const closePart = () => open(search.bridge !== undefined ? { bridge: search.bridge } : {});
   const failToast = (err: unknown) => {
     const key = bridgeFieldErrorKey(err);
@@ -608,10 +601,6 @@ function RotateMetaDialog({
   );
 }
 
-/**
- * Connecting a bridge, and its connection once connected. Connecting starts with the platform, one row each; the
- * platform's details follow. The connection of a bridge keeps its platform and provider.
- */
 function BridgeDialog({
   workspaceId,
   bridge,
@@ -623,7 +612,6 @@ function BridgeDialog({
 }: {
   workspaceId: string;
   bridge: T.DeskBridge | null;
-  /** The platform being connected; null while it is being chosen. */
   platform: T.DeskPlatform | null;
   onPlatform: (platform: T.DeskPlatform | null) => void;
   onClose: () => void;

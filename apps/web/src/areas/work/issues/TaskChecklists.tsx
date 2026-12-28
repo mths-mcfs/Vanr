@@ -1,8 +1,3 @@
-// Named human checklists on a task: multiple checklists with progress bar, inline rename/delete,
-// quick-add items on Enter, inline item title edit, per-item human assignee and due date,
-// drafts persisted per (issueId, checklistId, itemId) across task switches and remote updates,
-// unmount-safe draft cleanup on mutation success, and clear 403/error handling that keeps inline
-// editors open with the user's draft on failure.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueChecklist, IssueChecklistItem } from "@vanr/contract";
 import { Button, Callout, Checkbox, Group, Input, Meter, Row, Select, SelectItem } from "@vanr/ui";
@@ -84,10 +79,7 @@ function readOptionalDraft(drafts: DraftStore, key: string): string | undefined 
   }
 }
 
-/**
- * S6: removes a draft key on mutation success even if the component unmounted mid-flight,
- * and ONLY if the stored draft still matches what was submitted (preserving newer local edits).
- */
+/** Removes a draft key on success even after unmount, only if unchanged from submitted value. */
 function clearDraftIfMatches(drafts: DraftStore, key: string, matches: (current: string) => boolean) {
   const current = readOptionalDraft(drafts, key);
   if (current === undefined || !matches(current)) return;
@@ -95,11 +87,6 @@ function clearDraftIfMatches(drafts: DraftStore, key: string, matches: (current:
   notifyChecklistDrafts();
 }
 
-/**
- * Optional string draft stored in the user-scoped draft store so edits survive task switches
- * (A -> B -> A) and remote `issue.updated` refreshes. `undefined` means untouched (sync live
- * server values); any string (including `""`) represents an active local edit.
- */
 function useOptionalDraft(
   key: string,
 ): [draft: string | undefined, setDraft: (value: string) => void, clearDraft: () => void] {
@@ -173,7 +160,6 @@ export function TaskChecklists({
     };
   }, []);
 
-  // Track simultaneous in-flight item mutations per (checklistId, itemId) without cross-item blocking.
   const pendingCountsRef = useRef(new Map<string, number>());
   const [pendingItemKeys, setPendingItemKeys] = useState<ReadonlySet<string>>(() => new Set());
   const adjustPendingItem = useCallback((key: string, delta: 1 | -1) => {
@@ -202,8 +188,7 @@ export function TaskChecklists({
     outcome.failed(error);
   };
 
-  // S6: clean up drafts in hook-level onSuccess so mutations finishing after unmount (A -> B) still
-  // clear their own draft key when unchanged, and simultaneous multi-item saves clean up independently.
+  // Clean drafts in hook-level onSuccess so unmounted or concurrent saves clear their own key.
   const createList = useApiMutation("createIssueChecklist", {
     invalidates,
     onMutate: (args) => {
@@ -490,7 +475,6 @@ function ChecklistCard({
       clearTitleDraft();
       return;
     }
-    // S6: close the inline rename editor only after the mutation succeeds or the user cancels.
     onRename(trimmed);
   };
 
@@ -666,7 +650,7 @@ function ChecklistItemRow({
     itemDueDraftKey(issueId, checklistId, item.id),
   );
   const editing = titleDraft !== undefined && canEdit;
-  // S6: untouched dueDate syncs live from server; an active local edit is never overwritten by issue.updated.
+  // Untouched dueDate syncs from server; active local edits survive issue.updated.
   const dueValue = dueDraft !== undefined ? dueDraft : (item.dueDate ?? "");
 
   const saveTitle = () => {
@@ -676,7 +660,6 @@ function ChecklistItemRow({
       clearTitleDraft();
       return;
     }
-    // S6: close the inline item editor only after the mutation succeeds or the user cancels.
     onUpdate({ title: trimmed });
   };
 

@@ -19,7 +19,6 @@ async function openItem(
 type Fake = ReturnType<typeof decisionsServer>;
 type StoredApproval = Fake["server"]["control"]["approvals"][number]["approval"];
 
-/** Changes the approval behind `dec_approval` as the server holds it. */
 function editApproval(fake: Pick<Fake, "server">, change: (approval: StoredApproval) => StoredApproval) {
   const stored = fake.server.control.approvals.find((each) => each.approval.id === "apr_post");
   if (stored === undefined) throw new Error("no apr_post");
@@ -57,7 +56,6 @@ describe("an item's page, by kind", () => {
         })),
     });
     const effect = within(await screen.findByRole("group", { name: "What would happen" }));
-    // The first reason is the head's "why it stopped"; the risk flags follow in a group of their own.
     expect(
       await screen.findByText("The run read outside content and wants to send something outside."),
     ).toBeDefined();
@@ -74,7 +72,6 @@ describe("an item's page, by kind", () => {
     expect(
       effect.getByText("hartley.example/pickup").parentElement?.getAttribute("data-misleading") === null,
     ).toBe(true);
-    // What cannot be undone is approved with the danger button.
     expect((await screen.findByRole("button", { name: "Approve post" })).className).toContain(
       "vr-button--danger",
     );
@@ -165,7 +162,6 @@ describe("an item's page, by kind", () => {
     expect(screen.getByRole("link", { name: "Process" }).getAttribute("href")).toBe(
       `/workspace/${WORKSPACE}/processes/prc_rush/runs/prun_7`,
     );
-    // An empty process id names no run: the link falls back to the processes list (G5).
     cleanup();
     await openItem("dec_gap", {
       setup: ({ state }) => {
@@ -206,7 +202,6 @@ describe("an item's page, by kind", () => {
 
   test("a promotion conflict lists the pages it conflicts with", async () => {
     await openItem("dec_promote");
-    // One conflict: the head names it and says why. More would get a group listing them all.
     expect(screen.getByText("Old press rules")).toBeDefined();
     expect(screen.getByText("Says to oil the rollers daily")).toBeDefined();
     expect(screen.getByText("Version checked")).toBeDefined();
@@ -229,7 +224,6 @@ describe("an item's page, by kind", () => {
     const all = within(screen.getByRole("group", { name: "Conflicts found when promoting" }));
     expect(all.getByText("Ink suppliers")).toBeDefined();
     expect(all.getByText("Names a supplier that closed")).toBeDefined();
-    // No sector: no precedent to keep.
     expect(screen.getByRole("switch", { name: /Save a precedent/ }).getAttribute("data-disabled")).toBe("");
   });
 
@@ -277,7 +271,6 @@ describe("deciding", () => {
         "What would run is not what you saw. Reload and look at it again before you decide.",
       ),
     ).toBeDefined();
-    // Nothing was decided.
     expect(state.items.find((each) => each.id === "dec_approval")?.status).toBe("pending");
     const reads = app.server.calls.filter((call) => call.method === "getDecision").length;
     await app.user.click(within(callout).getByRole("button", { name: "Reload" }));
@@ -316,7 +309,6 @@ describe("deciding", () => {
     const { app, state } = fake;
     await app.user.click(await screen.findByRole("button", { name: "Approve post" }));
     const callout = await screen.findByRole("alert");
-    // The request was edited meanwhile: the server now holds the new hash.
     editApproval(fake, (approval) => ({ ...approval, payloadHash: "hash_post_2" }));
     const reads = app.server.calls.filter((call) => call.method === "getApproval").length;
     await app.user.click(within(callout).getByRole("button", { name: "Reload" }));
@@ -404,7 +396,6 @@ describe("who answers", () => {
     ).toBeDefined();
     expect(screen.queryByRole("button", { name: "Accept the synthesis" }) === null).toBe(true);
     cleanup();
-    // The same debate kept to the lead's own sector is theirs to answer.
     await openItem("dec_debate", {
       as: "usr_iris",
       setup: ({ state }) => {
@@ -471,7 +462,6 @@ describe("who answers", () => {
     const fake = decisionsServer();
     const held = fake.server.hold("getDecision");
     await renderApp({ path: page("dec_nope"), signedInAs: "usr_ana", server: fake.server });
-    // Loading and failed, the page keeps its heading.
     expect(await screen.findByRole("heading", { level: 1, name: "Decision" })).toBeDefined();
     held.release();
     expect(await screen.findByText("This decision does not exist, or you can't see it")).toBeDefined();
@@ -575,7 +565,6 @@ describe("who answers", () => {
 
     await renderApp({ path: page("dec_approval"), signedInAs: "usr_ana", server: fake.server });
     await waitFor(() => expect(injectedBeforeSubscribed).toBe(true));
-    // The follow-up read after `subscribed` fetches the receipt even with zero live events emitted.
     expect(await screen.findByText(/#receipt-proof/)).toBeDefined();
     expect(
       fake.server.calls.filter((call) => call.method === "listChannelMessages").length,

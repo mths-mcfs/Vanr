@@ -1,6 +1,3 @@
-// Channels end to end, against the real server: someone makes a public channel and another person
-// finds it and joins; someone makes a private one and adds a person, who finds it after a reload; a
-// message is pinned and unpinned; a person leaves a private channel and it is gone for them.
 import { expect, test } from "./fixtures.ts";
 
 test.describe("channels", () => {
@@ -138,7 +135,6 @@ test.describe("channels", () => {
     const mine = page.getByRole("dialog", { name: t("chat", "people.title", { channel: "ledger-room" }) });
     await mine.getByRole("button", { name: t("chat", "people.leave") }).click();
     await expect(page).toHaveURL(new RegExp(`/workspace/${owner.workspace.id}$`));
-    // The channels list in the Conversations place's column.
     await page.goto(`/workspace/${owner.workspace.id}/threads`);
     await expect(sidebar.getByRole("region", { name: t("shell", "channels.title") })).toBeVisible();
     await expect(sidebar.getByRole("link", { name: /ledger-room/ })).toHaveCount(0);

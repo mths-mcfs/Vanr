@@ -1,8 +1,3 @@
-// What a decision writes down with it, so the next case decides itself. Nothing ticked decides this case
-// once. "Save a precedent" keeps the rule in the sector's memory (or the process's); "Write it in the
-// wiki" creates a page or edits one, with the edit shown as a diff before sending. Whatever is switched
-// on goes in the same transaction as the decision: all of it is written, or none. One group: a switch row
-// for each, with its fields under it while it is on.
 import { useApiQuery } from "@vanr/client/react";
 import type { DecisionItem, WikiDocKind } from "@vanr/contract";
 import {
@@ -44,15 +39,11 @@ export type Capture = {
   target: Target;
   /** The new page's draft. It never takes text from a page picked to edit, which may be restricted. */
   fresh: WikiFields;
-  /** The page picked to edit, by slug. */
   picked: string | null;
-  /** The picked page as loaded (the diff's left side and the version the edit is made over); null until then. */
   page: LoadedPage | null;
-  /** Live sync state of the picked page: blocks editing and submission while refreshing, failed or replaced. */
   pageSync: PageSync;
   /** The edit of the loaded page. It never goes to a new page. */
   edit: WikiFields;
-  /** The page moved while the person was editing it: the edit is kept, compared with the newer version. */
   refreshed: boolean;
 };
 
@@ -79,13 +70,11 @@ export function newCapture(item: Pick<DecisionItem, "title">): Capture {
   };
 }
 
-/** The picked page, once it is loaded and synced: an edit is made over nothing else. */
 const editedPage = (capture: Capture): LoadedPage | null =>
   capture.page !== null && capture.page.slug === capture.picked && capture.pageSync === "ready"
     ? capture.page
     : null;
 
-/** The drafts to send: null for what is not ticked. */
 export function draftsOf(capture: Capture): { precedent: PrecedentDraft | null; wiki: WikiDraft | null } {
   const page = editedPage(capture);
   const wiki: WikiDraft | null = !capture.wikiOn
@@ -320,10 +309,6 @@ export function GapResolver({
   );
 }
 
-/**
- * The page to edit, from the pages the person reads. Its text loads into the editor once chosen, and again
- * when a reload brings a newer version of it. A page that fails to load leaves nothing to send.
- */
 function PagePicker({
   workspaceId,
   picked,

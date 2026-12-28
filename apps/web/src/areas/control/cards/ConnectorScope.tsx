@@ -1,8 +1,3 @@
-// "The agent needs more access": a connected service turned a call down for a missing permission,
-// and whoever may grant it does so from the conversation. For a workspace account that is whoever
-// configures connectors; for the agent's own account, its owner or someone who manages agents (the
-// server checks the same). Granting goes to the service's consent page and comes back here. The raw
-// permissions are listed for whoever wants to check them.
 import { useApiMutation } from "@vanr/client/react";
 import { can, type MessageMeta } from "@vanr/contract";
 import { Button, Group, GroupActions, IdentityRow, Row } from "@vanr/ui";

@@ -1,6 +1,3 @@
-// The model Vanr calls to answer for the agent. Whoever manages agents picks it among the models the
-// workspace's key runs. A harness on a runner (Claude Code, Codex) would bill the pairer's personal plan,
-// which the shared Principal Agent never uses (S3), so a pick always goes to the model harness.
 import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import { type AgentDetail, can } from "@vanr/contract";
 import { Field, Select, SelectItem } from "@vanr/ui";

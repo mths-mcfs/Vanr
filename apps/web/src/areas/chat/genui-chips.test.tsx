@@ -1,9 +1,3 @@
-// Interactive tests for PR-3A:
-// 1. Composer structured context chips (#channel, [[wiki page]]) with keyboard navigation, removal,
-//    loading/empty fallbacks, and clean body serialization preserving @mentions.
-// 2. Inline Generative UI approval cards (Approve/Reject -> API call & settled state, deduped against
-//    message cards) and structured tool-output cards (query_base, code_run, search) in LiveRuns & Steps.
-// 3. Realtime `message.posted` updating the rendered channel with zero redundant list refetches.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { Message } from "@vanr/contract";
@@ -86,14 +80,12 @@ describe("Composer structured context helpers", () => {
     const resolvedSlugs = parseWikiLinks(serialized).map((link) => resolveTarget(link.target, pages)?.slug);
     expect(resolvedSlugs).toEqual(["ops-checklist", "eng-checklist", "press-checklist"]);
 
-    // A single disambiguated chip still emits [[slug|Title]] even if ambiguous [[Checklist]] is typed.
     const singleDisambiguated: ContextChip[] = [
       { kind: "wiki", slug: "eng-checklist", title: "Checklist", folder: "Eng", disambiguate: true },
     ];
     expect(serializeBodyWithChips("See [[Checklist]]", singleDisambiguated)).toBe(
       "See [[Checklist]]\n\n[[eng-checklist|Checklist]]",
     );
-    // An unambiguous [[Eng/Checklist]] or [[eng-checklist|Checklist]] in the body is not duplicated.
     expect(serializeBodyWithChips("See [[Eng/Checklist]]", singleDisambiguated)).toBe(
       "See [[Eng/Checklist]]",
     );
@@ -175,7 +167,6 @@ describe("Composer structured context helpers", () => {
     expect(serializeBodyWithChips("Fenced:\n```\n[[press-checklist]]\n```", chip)).toBe(
       "Fenced:\n```\n[[press-checklist]]\n```\n\n[[Press checklist]]",
     );
-    // An actual active link still deduplicates cleanly.
     expect(serializeBodyWithChips("See [[Press checklist]]", chip)).toBe("See [[Press checklist]]");
   });
 
@@ -252,7 +243,6 @@ describe("Composer #channel and [[wiki]] pickers", () => {
     const app = await open("/channel/ch_general", "usr_ana", server);
     const field = (await screen.findByRole("textbox", { name: "Write in #general" })) as HTMLTextAreaElement;
 
-    // Trigger # channel picker and navigate with ArrowDown / Enter.
     await app.user.type(field, "Compare #");
     const channelList = await screen.findByRole("listbox", { name: "Channels to reference" });
     const channelOptions = within(channelList).getAllByRole("option");
@@ -263,14 +253,12 @@ describe("Composer #channel and [[wiki]] pickers", () => {
     expect(within(chipList).getByText("#print-queue")).toBeDefined();
     expect(field.value).toBe("Compare ");
 
-    // Trigger [[ wiki picker (escaped as [[[[ in user-event) and select with Tab.
     await app.user.type(field, "[[[[Press");
     const wikiList = await screen.findByRole("listbox", { name: "Wiki pages to reference" });
     expect(await within(wikiList).findByRole("option", { name: /Press checklist/ })).toBeDefined();
     await app.user.keyboard("{Tab}");
     expect(within(chipList).getByText("Press checklist")).toBeDefined();
 
-    // Remove #print-queue chip, then add #design via pointer click.
     await app.user.click(within(chipList).getByRole("button", { name: "Remove #print-queue" }));
     expect(within(chipList).queryByText("#print-queue") === null).toBe(true);
     await app.user.type(field, "#des");
@@ -278,7 +266,6 @@ describe("Composer #channel and [[wiki]] pickers", () => {
     await app.user.click(within(listAgain).getByRole("option", { name: /#design/ }));
     expect(within(chipList).getByText("#design")).toBeDefined();
 
-    // Existing @mention routing still detects Scout alongside context chips.
     await app.user.type(field, "@scout check this");
     expect(screen.getByText("Scout will answer")).toBeDefined();
 
@@ -397,7 +384,6 @@ describe("Composer #channel and [[wiki]] pickers", () => {
     const app = await open("/channel/ch_general", "usr_ana", server);
     const field = (await screen.findByRole("textbox", { name: "Write in #general" })) as HTMLTextAreaElement;
 
-    // Pick the Eng/Checklist duplicate-title page.
     await app.user.type(field, "[[[[Checklist");
     const wikiList = await screen.findByRole("listbox", { name: "Wiki pages to reference" });
     await app.user.click(await within(wikiList).findByRole("option", { name: /Checklist.*Eng/ }));
@@ -434,7 +420,6 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     const app = await open("/channel/ch_general", "usr_ana", server);
     const run = await screen.findByRole("region", { name: "Scout at work" });
 
-    // Transition live run to paused_for_approval -> inline ApprovalCard appears for apr_post.
     run1.status = "paused_for_approval";
     await act(async () => {
       server.emit(WS, {
@@ -452,7 +437,6 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     expect(await within(card).findByText("Approved")).toBeDefined();
     app.unmount();
 
-    // Reject path on a fresh server instance, plus deduplication when a message already renders apr_post.
     const server2 = newServer();
     const run2Active = server2.chat.startRun({
       workspaceId: WS,
@@ -482,7 +466,6 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     expect(await within(card2).findByText("Rejected")).toBeDefined();
     app2.unmount();
 
-    // Deduplication check: when a message carries meta.approvalId, LiveRuns does not render a second copy.
     const server3 = newServer();
     const run3Active = server3.chat.startRun({
       workspaceId: WS,
@@ -570,13 +553,11 @@ describe("Generative UI inline cards and realtime cache patching", () => {
       server.emit(WS, { type: "run.tool_call", ...base, toolUseId: "tu_sr", tool: null });
     });
 
-    // What the tools returned shows once the run's line is opened.
     await app.user.click(within(run).getByRole("button", { name: /^Scout/ }));
     const qbCard = await within(run).findByRole("article", { name: "Base query · Kilns" });
     expect(within(qbCard).getByRole("table")).toBeDefined();
     expect(within(qbCard).getByText("1200")).toBeDefined();
     expect(within(qbCard).getByText(/Truncated/)).toBeDefined();
-    // Raw output toggle expands the original text.
     await app.user.click(within(qbCard).getByRole("button", { name: "Raw output" }));
     expect(within(qbCard).getByText(/parentVersion/)).toBeDefined();
 
@@ -590,7 +571,6 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     );
     expect(within(searchCard).getByText("Clean the rollers.")).toBeDefined();
 
-    // Now test SavedSteps structured cards on a completed answer.
     server.chat.endRun("run_cards", [
       {
         seq: 1,
@@ -631,7 +611,6 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     const log = await screen.findByRole("log", { name: "Messages" });
     await within(log).findByText("Initial post");
 
-    // Let initial connection settle before counting.
     await waitFor(() =>
       expect(
         server.calls.filter((call) => call.method === "listChannelMessages").length,
@@ -658,7 +637,6 @@ describe("Generative UI inline cards and realtime cache patching", () => {
       replyCount: 100,
     });
     server.state.messages.push(root);
-    // Start with 100 replies (PAGE): reply #0 carries apr_post so it is initially loaded into useHistory.
     server.state.messages.push(
       message({
         id: "msg_trep_000",
@@ -691,13 +669,11 @@ describe("Generative UI inline cards and realtime cache patching", () => {
 
     await open("/channel/ch_general?thread=msg_troot", "usr_ana", server);
     const thread = await screen.findByRole("region", { name: "Thread" });
-    // Initially msg_trep_000 is rendered, so its message card owns apr_post and LiveRunApprovals deduplicates it.
     expect(await within(thread).findByText("Requested approval earlier")).toBeDefined();
     expect(await within(thread).findAllByRole("article", { name: "Post in #print-queue" })).toHaveLength(1);
     const liveRun = await within(thread).findByRole("region", { name: "Scout at work" });
     expect(within(liveRun).queryByRole("article", { name: "Post in #print-queue" }) === null).toBe(true);
 
-    // A 101st live reply pushes msg_trep_000 out of rendered `replies` while keeping it in useHistory's `messages`.
     const overflowReply = message({
       id: "msg_trep_100",
       threadId: "msg_troot",
@@ -710,7 +686,6 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     });
     expect(await within(thread).findByText("Reply 100 pushes oldest out")).toBeDefined();
     expect(within(thread).queryByText("Requested approval earlier") === null).toBe(true);
-    // LiveRunApprovals now surfaces apr_post since msg_trep_000 is no longer rendered.
     expect(await within(liveRun).findByRole("article", { name: "Post in #print-queue" })).toBeDefined();
   });
 
@@ -786,9 +761,7 @@ describe("Generative UI inline cards and realtime cache patching", () => {
       server.emit(WS, { type: "run.tool_call", ...base, toolUseId: "tu_lr", tool: null });
     });
 
-    // What the tools returned shows once the run's line is opened.
     await app.user.click(within(run).getByRole("button", { name: /^Scout/ }));
-    // Structured card: RawToggle opens 4,000-char preview first, then expands to full raw string.
     const bigCard = await within(run).findByRole("article", { name: "Base query · Big" });
     await app.user.click(within(bigCard).getByRole("button", { name: "Raw output" }));
     expect(within(bigCard).queryByText(/END_STRUCTURED/) === null).toBe(true);
@@ -797,7 +770,6 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     await app.user.click(within(bigCard).getByRole("button", { name: "Show less" }));
     expect(within(bigCard).queryByText(/END_STRUCTURED/) === null).toBe(true);
 
-    // RawToolCard: shows 4,000-char preview initially, then expands to full raw string.
     const rawCard = within(run).getByRole("article", { name: "Base query · Err" });
     expect(within(rawCard).queryByText(/END_PLAIN_RAW/) === null).toBe(true);
     await app.user.click(within(rawCard).getByRole("button", { name: "Show full raw output" }));
@@ -835,7 +807,6 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     const thread = await screen.findByRole("region", { name: "Thread" });
     const liveRun = await within(thread).findByRole("region", { name: "Scout at work" });
 
-    // Initially the reply renders apr_post and LiveRunApprovals deduplicates it.
     expect(await within(thread).findByText("Waiting on approval")).toBeDefined();
     expect(await within(thread).findAllByRole("article", { name: "Post in #print-queue" })).toHaveLength(1);
     expect(within(liveRun).queryByRole("article", { name: "Post in #print-queue" }) === null).toBe(true);
@@ -881,13 +852,10 @@ describe("Generative UI inline cards and realtime cache patching", () => {
     const app = await open("/channel/ch_general", "usr_ana", server);
     const liveRun = await screen.findByRole("region", { name: "Scout at work" });
 
-    // Initially the channel message renders apr_post and LiveRuns deduplicates it.
     expect(await screen.findByText("Channel approval message")).toBeDefined();
     expect(await screen.findAllByRole("article", { name: "Post in #print-queue" })).toHaveLength(1);
     expect(within(liveRun).queryByRole("article", { name: "Post in #print-queue" }) === null).toBe(true);
 
-    // Force channel history refresh to fail: History shows ScreenError (hiding MessageLog) while
-    // keeping LiveRuns rendered with EMPTY_APPROVAL_IDS so the Approve button stays actionable.
     server.force(
       "listChannelMessages",
       { kind: "error", status: 500, code: "internal" },

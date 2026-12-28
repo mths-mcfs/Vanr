@@ -1,5 +1,3 @@
-// Tests for JSON Canvas 1.0 (.canvas) parser, URL/path sanitization, color token mapping,
-// viewer-scoped file resolution, coordinate preservation, and Drive attachment preview wiring.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
@@ -51,7 +49,6 @@ const sampleResources = (): CanvasWorkspaceResources => {
   ];
   const attachments: WikiAttachment[] = [
     { path: "assets/diagram.png", fileId: "fil_allowed", contentType: "image/png" },
-    // Present in attachments table, but NOT in viewer's accessible listFiles!
     { path: "private/secret-roadmap.pdf", fileId: "fil_restricted", contentType: "application/pdf" },
   ];
   const files: DriveFile[] = [
@@ -165,9 +162,7 @@ describe("canvas-parse: schema, URL sanitization, colors, and paths", () => {
       fileId: "fil_allowed",
       title: "diagram.png",
     });
-    // Attachment exists in metadata, but viewer lacks access in listFiles -> unavailable!
     expect(resolveCanvasFileNode("private/secret-roadmap.pdf", res)).toEqual({ status: "unavailable" });
-    // Restricted or missing wiki note -> unavailable!
     expect(resolveCanvasFileNode("HR/Layoffs 2026.md", res)).toEqual({ status: "unavailable" });
   });
 
@@ -199,15 +194,12 @@ describe("canvas-parse: schema, URL sanitization, colors, and paths", () => {
 
   test("directory-qualified paths require a full-path match and unqualified basename fallback requires uniqueness", () => {
     const res = sampleResources();
-    // Different directory with same basename MUST NOT fall back to assets/diagram.png!
     expect(resolveCanvasFileNode("other-folder/diagram.png", res)).toEqual({ status: "unavailable" });
-    // Unqualified basename matches when unique.
     expect(resolveCanvasFileNode("diagram.png", res)).toEqual({
       status: "file",
       fileId: "fil_allowed",
       title: "diagram.png",
     });
-    // Ambiguous unqualified basename across two accessible attachments -> unavailable!
     const withDup: CanvasWorkspaceResources = {
       ...res,
       attachments: [
@@ -232,7 +224,6 @@ describe("canvas-parse: schema, URL sanitization, colors, and paths", () => {
       ],
     };
     expect(resolveCanvasFileNode("diagram.png", withDup)).toEqual({ status: "unavailable" });
-    // Full path still disambiguates cleanly!
     expect(resolveCanvasFileNode("archive/diagram.png", withDup)).toEqual({
       status: "file",
       fileId: "fil_dup",
@@ -277,15 +268,12 @@ describe("canvas-parse: schema, URL sanitization, colors, and paths", () => {
         },
       ],
     };
-    // Exact attachment `report.pdf` is inaccessible -> MUST return unavailable, never `public/report.pdf`!
     expect(resolveCanvasFileNode("report.pdf", res)).toEqual({ status: "unavailable" });
-    // Explicit path to the accessible file still works.
     expect(resolveCanvasFileNode("public/report.pdf", res)).toEqual({
       status: "file",
       fileId: "fil_public_nested",
       title: "report.pdf",
     });
-    // When no exact match exists, unique unqualified basename fallback still works.
     expect(resolveCanvasFileNode("only-nested.pdf", res)).toEqual({
       status: "file",
       fileId: "fil_only_nested",
@@ -649,8 +637,7 @@ describe("Drive attachment preview renders .canvas files with CanvasView", () =>
     });
 
     const region = await screen.findByRole("region", { name: "Canvas preview: att-error.canvas" });
-    // Wait until listWikiAttachments has actually errored (after retries) AND listFiles has succeeded
-    // with `field-notes.txt`, so the assertion genuinely proves the Drive title fallback was gated.
+    // Wait until listWikiAttachments errors and listFiles succeeds to prove Drive title fallback is gated.
     await waitFor(() => {
       const attQueries = app.runtime.queryClient
         .getQueryCache()

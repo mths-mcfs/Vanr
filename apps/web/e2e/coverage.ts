@@ -1,14 +1,8 @@
-// Which journey covers each of the product's 31 end-to-end journeys, by file and test title. A journey
-// that is only partly covered names what still has to cover the rest: a later box of #40 (P28 to P35),
-// or an issue. `coverage.test.ts` fails when a file or a title listed here does not exist.
-
-/** One test: its file in this folder, and its own title as written in `test("…")`. */
 export interface JourneyTest {
   readonly file: `${string}.e2e.ts`;
   readonly test: string;
 }
 
-/** What brings the rest of a journey: a later box of #40, or an issue of this repository. */
 export type Pending = "P28" | "P29" | "P30" | "P31" | "P32" | "P33" | "P34" | "P35" | `#${number}`;
 
 export type Coverage =
@@ -16,7 +10,6 @@ export type Coverage =
   | {
       readonly status: "partial";
       readonly by: readonly JourneyTest[];
-      /** What the tests listed do not check yet. */
       readonly missing: string;
       readonly rest: Pending;
     }
@@ -192,7 +185,7 @@ export const COVERAGE: readonly Journey[] = [
     journey: 14,
     name: "Live view of an agent's browser, and taking it over",
     // `runner-requests.ts` requires an agent-bound runner, while the Principal Agent has none and a
-    // sector's browser takeover endpoint/UI does not exist yet (tracked on #287).
+    // sector's browser takeover endpoint/UI does not exist yet.
     status: "pending",
     rest: "#287",
   },

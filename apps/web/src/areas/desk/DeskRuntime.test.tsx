@@ -1,7 +1,3 @@
-// The desk-runtime settings of a bridge (sector, intake process, persona, FAQ, grants, debounce, tools) and the
-// status chips of a conversation. The fake server has no sectors, processes, sector resources or conversation runtime
-// state, so these tests answer them here, keep the binding fields a bridge PATCH sends, and refuse one sent against an older
-// version of the bridge as the server does.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type * as T from "@vanr/contract";
@@ -79,8 +75,6 @@ const calendar = (
   ownerUserId,
   ownerName,
 });
-// What each sector answers from and reaches. The first FAQ page has a subheading named like the next page: it
-// stays in the first page's body, and the real page keeps its own.
 const RESOURCES: Record<string, Omit<T.DeskSectorResources, "sectorId">> = {
   sec_sales: {
     faq: {
@@ -100,7 +94,6 @@ const RESOURCES: Record<string, Omit<T.DeskSectorResources, "sectorId">> = {
     ],
     reachableBaseIds: ["base_catalog", "base_prices"],
   },
-  // Jonas isn't a member of Operações; Iris is.
   sec_ops: {
     faq: { compiledAt: AT, pages: [] },
     calendars: [calendar("cal_iris", "Agenda da Iris", "usr_iris", "Iris Prado")],
@@ -168,10 +161,6 @@ const BASE_DETAIL: Record<string, T.Base> = {
     views: [view("view_prices", "Tabela de preços", "base_prices", "tbl_prices")],
   },
 };
-/**
- * Answers the desk runtime's reads, and keeps what each bridge PATCH sends (also on the stored bridge), with the
- * version it was made against apart. `hold` keeps the next PATCH's answer until it is released.
- */
 function withDeskRuntime(server: FakeServer = newServer()) {
   const patches: { bridgeId: string; body: T.UpdateDeskBridgeInput }[] = [];
   const versions: (number | undefined)[] = [];
@@ -252,8 +241,6 @@ const PART = {
 } as const;
 const starts = (text: string) => new RegExp(`^${text.replace(/[()]/g, "\\$&")}`);
 
-/** The group of one bridge on the list. */
-/** The open bridge's group, opened from the list when the list shows. */
 async function bridgeGroup(app: App, label: string) {
   const open = screen.queryByRole("group", { name: label });
   if (open !== null) return open;
@@ -262,14 +249,12 @@ async function bridgeGroup(app: App, label: string) {
   return screen.findByRole("group", { name: label });
 }
 
-/** Opens one part of a bridge from its row, and returns its dialog. */
 async function openPart(app: App, label: string, part: keyof typeof PART) {
   const group = await bridgeGroup(app, label);
   await app.user.click(within(group).getByRole("link", { name: starts(PART[part]) }));
   return screen.findByRole("dialog", { name: PART[part] });
 }
 
-/** Picks an option of a setting row: the row's chevron opens the options, picking one goes back. */
 async function pick(app: App, dialog: HTMLElement, row: string, option: string) {
   await app.user.click(within(dialog).getByRole("button", { name: starts(row) }));
   await app.user.click(await within(dialog).findByRole("button", { name: starts(option) }));
@@ -310,11 +295,9 @@ describe("Settings -> Bridges: desk runtime", () => {
     await app.user.click(within(dialog).getByRole("button", { name: starts("Vendas") }));
     await waitFor(() => absent(within(dialog).queryByText(/Auto-reply stays paused/)));
 
-    // The compiled FAQ the sector's channel answers from.
     const faq = await within(dialog).findByRole("list", { name: "FAQ pages" });
     expect(within(dialog).getByText(/2 pages/)).toBeDefined();
     expect(within(faq).getByText("Prazos de entrega")).toBeDefined();
-    // A subheading named like the next page stays in its own page, and the real page shows its own body.
     expect(
       within(faq).getByText("Entregamos em 5 dias úteis. ## Formas de pagamento Só na retirada."),
     ).toBeDefined();
@@ -554,7 +537,6 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     const dialog = await openPart(app, "WhatsApp Comercial", "may");
     const opened = bridge(server, "brg_wa_uazapi").version;
 
-    // Another admin revokes the calendar and its tool while the dialog is open.
     Object.assign(bridge(server, "brg_wa_uazapi"), {
       deskConfig: { calendarAvailability: null, tools: [] },
       version: opened + 1,
@@ -597,7 +579,6 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     const dialog = await openPart(app, "WhatsApp Comercial", "may");
     const opened = bridge(server, "brg_wa_uazapi").version;
 
-    // Another admin adds view_internal on Catálogo while this admin adds column Preço.
     Object.assign(bridge(server, "brg_wa_uazapi"), {
       deskConfig: {
         bases: [
@@ -621,7 +602,6 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     expect(save.hasAttribute("disabled")).toBe(true);
     expect(patches).toEqual([]);
 
-    // Keeping the latest grant resolves the conflict without granting Preço inside Interno.
     await app.user.click(within(dialog).getByRole("button", { name: "Keep latest grant" }));
     await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
   });
@@ -639,7 +619,6 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     const opened = bridge(server, "brg_wa_uazapi").version;
     const columnsGroup = () => within(dialog).findByRole("group", { name: "Catálogo: columns it reads" });
 
-    // First conflict: other admin adds view_internal while this admin adds column Preço.
     Object.assign(bridge(server, "brg_wa_uazapi"), {
       deskConfig: {
         bases: [
@@ -657,7 +636,6 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     await app.user.click(await within(dialog).findByRole("button", { name: "Review the latest settings" }));
     expect(await within(dialog).findByText("Review concurrent Base grant changes")).toBeDefined();
 
-    // Second unrelated change arrives while the Base conflict is still unresolved.
     await act(async () => {
       Object.assign(bridge(server, "brg_wa_uazapi"), {
         deskConfig: {
@@ -681,7 +659,6 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     const save = within(dialog).getByRole("button", { name: "Save" });
     expect(save.hasAttribute("disabled")).toBe(true);
 
-    // Explicitly editing the conflicted Base clears the conflict and re-enables Save.
     await app.user.click(within(await columnsGroup()).getByRole("switch", { name: "Preço" }));
     await waitFor(() => absent(within(dialog).queryByText("Review concurrent Base grant changes")));
     await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
@@ -698,7 +675,6 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
     const dialog = await openPart(app, "WhatsApp Comercial", "may");
     const opened = bridge(server, "brg_wa_uazapi").version;
 
-    // Another admin adds cal_owner while this admin adds cal_team -> 11 calendars after review.
     Object.assign(bridge(server, "brg_wa_uazapi"), {
       deskConfig: { calendarAvailability: { calendarIds: [...nine, "cal_owner"] } },
       version: opened + 1,
@@ -859,7 +835,6 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
         "Not granted to Operações: the bridge won't read this Base until Operações owns it or is granted it.",
       ),
     ).toBeDefined();
-    // Jonas isn't in Operações: Iris's calendar is offered, and his own granted one can't be read there.
     expect(await within(dialog).findByRole("switch", { name: "Agenda da Iris" })).toBeDefined();
     expect(within(dialog).getByText("Iris Prado's calendar")).toBeDefined();
     expect(
@@ -875,7 +850,6 @@ describe("Settings -> Bridges: desk runtime, stale and unsafe states", () => {
       calendarIds: ["cal_team", "cal_iris"],
     });
 
-    // Bound to Vendas, both are within reach, and his calendar is one of the sector's.
     const group = await bridgeGroup(app, "WhatsApp Comercial");
     await waitFor(() =>
       expect(
@@ -971,7 +945,6 @@ describe("Desk conversation status", () => {
     expect(sectorLink.getAttribute("href")).toBe(`/workspace/${WS}/sectors/sec_sales`);
     await app.user.keyboard("{Escape}");
 
-    // Another conversation, on an unbound bridge: auto-reply paused, and Camila's handoff is not its own.
     await app.user.click(screen.getByRole("link", { name: /Studio Maré/ }));
     await screen.findByText("Studio Maré", { selector: "h2" });
     const other = await screen.findByRole("list", { name: "Conversation status" });
@@ -985,7 +958,6 @@ describe("Desk conversation status", () => {
     c.runtime = runtime({ sectorId: "sec_sales", sectorName: "Vendas" });
     await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana", server });
     await screen.findByText("Camila Ferreira", { selector: "h2" });
-    // A sector that answers as usual has nothing to say.
     expect(screen.queryByRole("list", { name: "Conversation status" }) === null).toBe(true);
 
     await act(async () => {
@@ -1085,7 +1057,6 @@ describe("desk runtime form", () => {
     } as T.DeskBridge;
     const mine: DeskRuntimeForm = { ...formOf(opened), debounceMs: 5000 };
     expect(rebaseForm(opened, live, mine)).toEqual({ ...formOf(live), debounceMs: 5000 });
-    // A sector this admin chose keeps the process they chose with it.
     const moved: DeskRuntimeForm = { ...formOf(opened), sectorId: "sec_ops", intakeProcessId: "prc_ops" };
     expect(rebaseForm(opened, live, moved)).toMatchObject({
       sectorId: "sec_ops",
@@ -1114,9 +1085,6 @@ describe("desk runtime form", () => {
   });
 
   test("a rebase applies only this admin's own additions and removals over the newer grants and tools", () => {
-    // Opened with two Bases, two calendars and two tools. Another admin then revoked the customers Base, cal_ana
-    // and catalog_search and added view v3 to prices; this admin, meanwhile, dropped v0 from prices and added
-    // another Base, calendar and tool (no unapproved view/column pair introduced).
     const opened = {
       ...base(),
       deskConfig: {
@@ -1159,7 +1127,6 @@ describe("desk runtime form", () => {
     // What Save then sends never names what the other admin revoked.
     const sent = JSON.stringify(patchOf(live, merged.form));
     for (const revoked of ["customers", "cal_ana", "catalog_search"]) expect(sent).not.toContain(revoked);
-    // This admin's own removal of a Base holds too, even when the other admin changed it meanwhile.
     expect(rebaseForm(opened, live, { ...was, bases: [] }).bases).toEqual([]);
   });
 
@@ -1183,7 +1150,6 @@ describe("desk runtime form", () => {
     };
     const result = rebaseFormWithConflicts(opened, live, mine);
     expect(result.baseConflicts).toEqual(["prices"]);
-    // Keeps the live grant instead of auto-granting column "price" inside newly added view "v3".
     expect(result.form.bases).toEqual([{ databaseId: "prices", viewIds: ["v1", "v3"], columns: ["name"] }]);
   });
 

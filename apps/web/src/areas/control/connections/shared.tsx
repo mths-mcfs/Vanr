@@ -1,9 +1,3 @@
-// What the connection sections of the settings share (connectors, data sources, access, usage): a
-// titled block, the neutral tile and the "can be connected" group the connection screens are built
-// with, loading and failed states, the latch that keeps an action from starting twice, the rule for
-// answers that say the thing is gone or no longer the person's to see, and the options every call that
-// carries a secret uses. The server decides every change; the role here only hides controls.
-
 import { useQueryClient } from "@tanstack/react-query";
 import type { MethodName } from "@vanr/client";
 import { isApiError, isStaleVersion } from "@vanr/client";
@@ -35,7 +29,6 @@ export const KEY_MIN = 8;
 export const KEY_MAX = 2000;
 export const ADDRESS_MAX = 500;
 
-/** A port as typed: a whole number from 1 to 65535, or null. */
 export function portOf(text: string): number | null {
   const typed = text.trim();
   if (!/^\d{1,5}$/.test(typed)) return null;
@@ -52,7 +45,6 @@ export function leaveFor(url: string): void {
   window.location.assign(url);
 }
 
-/** One part of a section, under its own heading. */
 export function Block({
   title,
   lead,
@@ -80,21 +72,11 @@ export function Block({
   );
 }
 
-/**
- * The mark of a connected thing: its icon on a neutral tile. Connections carry no sector, so they take
- * no sector tone.
- */
 export function MarkTile({ icon, size = "md" }: { icon: LucideIcon; size?: TileSize }) {
   return <Tile icon={icon} size={size} className="conn-tile" />;
 }
 
-/**
- * One kind of connection in a section: the groups of what is connected (or its loading or failed
- * state), the rows it adds to what can be connected, and its dialogs. A section lays the parts of
- * every kind out together, so what can be connected stays one group.
- */
 export type Part = {
-  /** Which kind it is, unique in its section. */
   kind: string;
   pending: boolean;
   groups: ReactNode;
@@ -102,10 +84,6 @@ export type Part = {
   overlays: ReactNode;
 };
 
-/**
- * What can be connected but is not yet: one group of rows, each ending in a quiet Connect. Its label
- * takes the focus when the group of something just disconnected is gone (see useReturnFocus).
- */
 export function Offers({ id, children }: { id: string; children: ReactNode }) {
   const t = useMessages("control");
   return (
@@ -118,7 +96,6 @@ export function Offers({ id, children }: { id: string; children: ReactNode }) {
   );
 }
 
-/** The parts of a section: what is connected, then what can be connected, then their dialogs. */
 export function Layout({ parts, offersId, before }: { parts: Part[]; offersId: string; before?: ReactNode }) {
   const offers = parts.flatMap((part) => part.offers);
   return (
@@ -181,12 +158,6 @@ export function useLatch(): (work: () => Promise<unknown>) => void {
   }, []);
 }
 
-/**
- * One change at a time, from the fresh read it starts with to its write. `busy` holds the whole way
- * (the controls disable on it), a second start meanwhile is dropped, and at the end the control the
- * person used gets the focus back: a browser drops the focus to the page from a control it disables.
- * `onFocusCapture` goes on the element that holds the controls. The work handles its own failures.
- */
 export function useOneChange() {
   const latch = useLatch();
   const [busy, setBusy] = useState(false);
@@ -293,7 +264,6 @@ export function useReturnFocus(fallbackId?: string) {
     if (target?.isConnected === true && !target.hasAttribute("disabled")) target.focus();
     else if (fallbackId !== undefined) document.getElementById(fallbackId)?.focus();
   }, [fallbackId]);
-  /** For a dialog's `onCloseAutoFocus`. */
   const onCloseAutoFocus = useCallback(
     (event: Event) => {
       event.preventDefault();

@@ -1,9 +1,3 @@
-// One item, on demand: the same head as in the queue (identity, evidence, why it stopped), then what the head
-// can only hint at as groups of their own (an approval's exact effect and the run's evidence, the sectors at
-// a debate, every page a promotion conflicts with), then the answer. An approval is approved or refused with
-// the hash of the effect shown; any other kind is answered with a note and, if the person wants, a precedent
-// or a wiki page written in the same transaction. A closed item reads only, with its outcome. A 409 says the
-// item moved since it was opened, with a way to reload it.
 import { isApiError } from "@vanr/client";
 import { useApiQuery } from "@vanr/client/react";
 import type { DecisionItem } from "@vanr/contract";
@@ -100,7 +94,6 @@ function ItemPage({ workspaceId, item }: { workspaceId: string; item: DecisionIt
   );
 }
 
-/** How a closed item ended: who, when, the answer and note, what was written with it, and how the action ran. */
 function Outcome({
   workspaceId,
   item,
@@ -108,7 +101,6 @@ function Outcome({
 }: {
   workspaceId: string;
   item: DecisionItem;
-  /** How an approved action ran. */
   result: ReactNode;
 }) {
   const t = useMessages("decisions");
@@ -148,7 +140,6 @@ function Outcome({
   );
 }
 
-/** A preset's or an approval's answer in words; anything else as the person wrote it. */
 function useChoiceText(): (item: DecisionItem, choice: string) => string {
   const lookup = useLookup("decisions");
   return (item, choice) =>

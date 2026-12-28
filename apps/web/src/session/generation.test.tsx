@@ -1,5 +1,3 @@
-// A session generation: what was asked for by one person is never answered to, or shown to, the
-// next. Signing out, a session that ends and another person signing in each end the generation.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor } from "@testing-library/react";
 import { isApiError } from "@vanr/client";
@@ -145,11 +143,9 @@ describe("two tabs of one browser", () => {
   test("signing out in one tab: the other goes to sign-in at its next call, and back to where it was", async () => {
     const app = await renderApp({ path: HOME, signedInAs: "usr_ana" });
     await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
-    // The home has loaded what it asks for: its composer to the Principal Agent is there.
     await screen.findByRole("textbox", { name: "Start a new thread" });
     await otherTab(app).runtime.api.auth.signOut();
     expect(app.jar.session).toBeUndefined();
-    // Nothing tells this tab until it asks the server for something.
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Birchwood Labs");
     await app.user.click(screen.getByRole("link", { name: "Knowledge" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
@@ -178,7 +174,6 @@ describe("two tabs of one browser", () => {
     expect(app.runtime.api.client).not.toBe(before);
     expect(app.runtime.drafts.read("note")).toBeUndefined();
     await screen.findByText("Signed in as jonas@birchwood.example.");
-    // The name is gone, so the second question gives way to the first, empty.
     expect(screen.getByLabelText<HTMLInputElement>("Workspace name").value).toBe("");
     expect(screen.queryByLabelText("What does this team do?") === null).toBe(true);
     await act(() => app.runtime.router.navigate({ to: HOME }));

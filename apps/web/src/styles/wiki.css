@@ -1,13 +1,4 @@
-/*
- * The wiki area: the index of pages, each page with its live editor, properties, side panel and history,
- * and the trash. Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this file).
- *
- * A quiet reading page: one column of text at a fixed measure in the middle of the sheet, the index and
- * the pages alike. What people and agents say about a page stands beside it, as cards raised off the sheet.
- */
 @layer vanr.app {
-  /* The measure, what stands beside it, and the page's own padding. The columns follow the sheet's
-     width, which changes with the list column, and not the window's. */
   .wiki {
     --_measure: 680px;
     --_beside: 16rem;
@@ -17,8 +8,6 @@
     margin-inline: auto;
   }
 
-  /* ---------- index ---------- */
-
   .wiki-page__head {
     display: flex;
     flex-wrap: wrap;
@@ -27,8 +16,6 @@
     gap: var(--vr-space-4);
   }
 
-  /* The bar above the groups: the search, the tag filter, the "more" menu and the new page. A
-     sub-view holds only the way back. */
   .wiki-index__bar {
     display: flex;
     align-items: center;
@@ -64,7 +51,6 @@
     margin-top: var(--vr-space-12);
   }
 
-  /* What sets a page apart: small quiet marks after the title, never a chip. */
   .wiki-index__marks {
     display: inline-flex;
     gap: 6px;
@@ -73,8 +59,6 @@
     color: var(--vr-fg-subtle);
   }
 
-  /* The tree: a step in is 2rem, the folder icon and its gap, so a page lines up under its folder's
-     name. The hairline above a row starts where its text does. */
   .vr-row.wiki-tree--d1 {
     padding-inline-start: 3.125rem;
   }
@@ -150,8 +134,6 @@
     gap: var(--vr-space-4);
   }
 
-  /* ---------- trash ---------- */
-
   .wiki-trash__folder {
     font-weight: var(--vr-weight-regular);
     color: var(--vr-fg-subtle);
@@ -162,10 +144,6 @@
     gap: var(--vr-space-1);
   }
 
-  /* ---------- page ---------- */
-
-  /* A page of the wiki is its document beside its inline side panel: the bar and reading column share
-     the main pane so the panel never lies over the page's actions or text. */
   .wiki-page {
     container-type: inline-size;
     position: relative;
@@ -221,7 +199,6 @@
     fill: currentColor;
   }
 
-  /* Page cover banner: theme-driven gradients or an inline Drive image. */
   .wiki-cover {
     position: relative;
     width: 100%;
@@ -403,7 +380,6 @@
     background-color: var(--vr-bg-hover);
   }
 
-  /* Starter and workspace templates shown below an empty page in edit mode. */
   .wiki-templates {
     display: flex;
     flex-direction: column;
@@ -453,7 +429,6 @@
     margin-inline-start: calc(var(--vr-space-2) * -1);
   }
 
-  /* Where the draft stands, as quiet text: only a conflict takes a color. */
   .wiki-page__status {
     color: var(--vr-fg-subtle);
   }
@@ -479,7 +454,6 @@
     margin-inline-start: auto;
   }
 
-  /* Proposals this person may decide wait for them: the one amber thing on the page. */
   .wiki-page__waiting.vr-button {
     color: var(--vr-decision);
     font-weight: var(--vr-weight-medium);
@@ -504,7 +478,6 @@
     padding-inline: 0;
   }
 
-  /* Automatic table of contents beside the reading column on wide viewports when the About drawer is closed. */
   .wiki-toc {
     position: sticky;
     top: var(--vr-space-6);
@@ -627,7 +600,6 @@
     min-width: 0;
   }
 
-  /* The page's own title, the document's first line. */
   .wiki-doc__title {
     margin: 0;
     width: 100%;
@@ -646,8 +618,6 @@
     outline: none;
   }
 
-  /* Discrete metadata strip under the document title: governance status, active/challenged watchers,
-     and authorship provenance toggle. Tokens only, wraps cleanly without overlapping the bar or panel. */
   .wiki-status-strip {
     display: flex;
     flex-direction: column;
@@ -728,7 +698,6 @@
     line-height: var(--vr-text-xl-lh);
   }
 
-  /* The selection's one tool, raised by the passage. */
   .wiki-selection {
     position: absolute;
     z-index: var(--vr-z-raised);
@@ -755,8 +724,6 @@
     margin: 0;
     color: var(--vr-fg-muted);
   }
-
-  /* ---------- the page's drawer ---------- */
 
   .wiki-about {
     container-type: inline-size;
@@ -817,7 +784,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* The drawer's views stack their blocks 16px apart, and a group's label keeps its own space. */
   .wiki-about__body {
     padding-top: var(--vr-space-2);
   }
@@ -964,8 +930,6 @@
     text-overflow: ellipsis;
   }
 
-  /* ---------- editor ---------- */
-
   .wiki-editor {
     position: relative;
   }
@@ -1107,7 +1071,6 @@
     margin-block-start: var(--vr-space-2);
   }
 
-  /* Styled callouts (`> [!info]`, `> [!tip]`, `> [!warning]`, `> [!note]`). */
   .wiki-prose blockquote.wiki-callout {
     display: flex;
     flex-direction: column;
@@ -1232,7 +1195,6 @@
     overflow-x: auto;
   }
 
-  /* Rich wiki code blocks: language picker/badge, copy button, and Shiki CSS-variable tokens. */
   .wiki-code {
     --wiki-shiki-foreground: var(--vr-fg);
     --wiki-shiki-background: var(--vr-bg-sunken);
@@ -1402,7 +1364,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* Interactive toggle (`<details><summary>...</summary>...</details>`). */
   .wiki-prose details.wiki-toggle {
     padding: var(--vr-space-2) var(--vr-space-3);
     border: var(--vr-border) solid var(--vr-line);
@@ -1467,7 +1428,6 @@
     display: none;
   }
 
-  /* The table scrolls in the text column, never under the notes beside it; its body lays the cells out. */
   .wiki-prose table:not(.wiki-base-embed__host *) {
     display: block;
     overflow-x: auto;
@@ -1508,7 +1468,6 @@
     border-end-end-radius: var(--vr-radius-2);
   }
 
-  /* A table's controls (editor/tables.ts): out of sight until the pointer calls them. */
   .milkdown-table-block {
     position: relative;
   }
@@ -1618,7 +1577,6 @@
     background: var(--vr-accent-wash);
   }
 
-  /* A diagram: its code folds away once drawn, and opens under its button. */
   .wiki-diagram__bar {
     display: flex;
     align-items: center;
@@ -1664,7 +1622,6 @@
     display: none;
   }
 
-  /* An embedded Base view: its JSON source folds away unless opened in edit mode. */
   .wiki-base-embed {
     display: flex;
     flex-direction: column;
@@ -1797,7 +1754,6 @@
     line-height: var(--vr-text-sm-lh);
   }
 
-  /* A change an agent proposes, by its passage: the amber rail says it waits on a person's decision. */
   .wiki-proposed__passage {
     border-inline-start: 3px solid var(--vr-decision);
     padding-inline-start: var(--vr-space-3);
@@ -2001,7 +1957,6 @@
     color: var(--vr-fg);
   }
 
-  /* Inline highlights for open anchored comments: subtle wash with an underline that intensifies when selected. */
   .wiki-comment-mark {
     background-color: var(--vr-warning-wash);
     border-bottom: 2px solid var(--vr-line-control);
@@ -2024,7 +1979,6 @@
     color: var(--vr-accent);
   }
 
-  /* Someone else's caret: a thin bar in their color with their name above it. */
   .wiki-cursor {
     position: relative;
     margin-inline: -1px;
@@ -2159,7 +2113,6 @@
     line-height: var(--vr-text-sm-lh);
   }
 
-  /* Hover/focus preview card for resolved [[wiki_link]] links. */
   .wiki-link-preview {
     position: absolute;
     z-index: var(--vr-z-tooltip);
@@ -2220,7 +2173,6 @@
     overflow: hidden;
   }
 
-  /* Automatic collapsible Backlinks section below the document body. */
   .wiki-backlinks {
     display: flex;
     flex-direction: column;
@@ -2315,7 +2267,6 @@
     overflow: hidden;
   }
 
-  /* Floating selection formatting toolbar (BubbleMenu). */
   .wiki-bubble {
     position: absolute;
     z-index: var(--vr-z-dropdown);
@@ -2460,7 +2411,6 @@
     line-height: var(--vr-text-xs-lh);
   }
 
-  /* Lateral block action menu (BlockMenu). */
   .wiki-block-menu {
     position: absolute;
     z-index: var(--vr-z-dropdown);
@@ -2551,9 +2501,6 @@
     background: var(--vr-danger-wash);
   }
 
-  /* ---------- properties ---------- */
-
-  /* A property's field takes the room the row leaves, on the right. */
   .wiki-props__row .vr-row__title {
     flex: 0 0 8.5rem;
   }
@@ -2584,7 +2531,6 @@
     list-style: none;
   }
 
-  /* A word of a list (a tag, another title) as quiet text, with its remove button beside it. */
   .wiki-props__chip {
     display: inline-flex;
     align-items: center;
@@ -2619,8 +2565,6 @@
     display: flex;
   }
 
-  /* ---------- where the page stands: scope, kind, status ---------- */
-
   .wiki-governance__status[data-status="official"] {
     color: var(--vr-success-fg);
     font-weight: var(--vr-weight-medium);
@@ -2632,8 +2576,6 @@
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
   }
-
-  /* ---------- the promotion's check ---------- */
 
   .wiki-promotion__lead,
   .wiki-promotion__summary {
@@ -2724,8 +2666,6 @@
     gap: var(--vr-space-2);
   }
 
-  /* ---------- premises watched against a Base ---------- */
-
   .wiki-watchers__list {
     display: flex;
     flex-direction: column;
@@ -2735,7 +2675,6 @@
     list-style: none;
   }
 
-  /* A watched premise is a group of its own: its name, its rule, when it was checked, its tools. */
   .wiki-watcher {
     display: flex;
     flex-direction: column;
@@ -2833,8 +2772,6 @@
     font-weight: var(--vr-weight-strong);
   }
 
-  /* ---------- history ---------- */
-
   .wiki-history {
     display: grid;
     grid-template-columns: minmax(11rem, 14rem) minmax(0, 1fr);
@@ -2853,7 +2790,6 @@
     }
   }
 
-  /* The versions are one group, a row each. */
   .wiki-history__versions {
     display: flex;
     flex-direction: column;
@@ -3131,8 +3067,6 @@
     text-decoration: line-through;
   }
 
-  /* ---------- access, comments and proposals ---------- */
-
   .wiki-access__people {
     display: flex;
     flex-direction: column;
@@ -3158,7 +3092,6 @@
     list-style: none;
   }
 
-  /* A thread or a proposal is a group of its own. */
   .wiki-notes__thread {
     display: flex;
     flex-direction: column;
@@ -3319,9 +3252,6 @@
     color: var(--vr-fg-subtle);
   }
 
-  /* ---------- provenance gutter ---------- */
-
-  /* Who wrote the text, as a quiet line over it: the marker before each count is the gutter's color. */
   .wiki-provenance__bar {
     display: flex;
     flex-wrap: wrap;
@@ -3378,8 +3308,6 @@
     background: var(--vr-info-wash);
     color: var(--vr-info-fg);
   }
-
-  /* ---------- Excalidraw whiteboard ---------- */
 
   .wiki-whiteboard {
     display: flex;
@@ -3478,8 +3406,6 @@
     line-height: var(--vr-text-sm-lh);
   }
 
-  /* ---------- Wiki Git sync ---------- */
-
   .vr-tile.wiki-git__tile {
     background-color: var(--vr-bg-sunken);
     color: var(--vr-fg-muted);
@@ -3492,7 +3418,6 @@
     padding: 1.125rem;
   }
 
-  /* The fields sit in the sheet's color, so they show on the raised group around them. */
   .wiki-git__form .vr-control {
     background-color: var(--vr-bg-canvas);
   }
@@ -3503,14 +3428,11 @@
     gap: var(--vr-space-3);
   }
 
-  /* A conflict's reason is a sentence: it wraps instead of being cut. */
   .wiki-git__conflict .vr-row__detail {
     flex: 2 1 0;
     padding-block: var(--vr-space-1);
     white-space: normal;
   }
-
-  /* ---------- Wiki sidebar tree ---------- */
 
   .wiki-side {
     display: flex;
@@ -3838,8 +3760,6 @@
     background-color: var(--vr-accent-wash);
     color: var(--vr-fg);
   }
-
-  /* ---------- narrow screens ---------- */
 
   @media (max-width: 720px) {
     .wiki-doc__title {

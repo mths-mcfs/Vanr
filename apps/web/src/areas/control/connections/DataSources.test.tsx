@@ -1,6 +1,3 @@
-// The Data sources section of the settings, against the fake server: Birchwood's mailboxes and
-// databases, each a group named after it, and what can be connected as one list of rows. Jonas is an
-// admin there, Íris a member.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { FakeDatabase, FakeMailAccount } from "../../../../dev/fake-connections.ts";
@@ -20,16 +17,12 @@ beforeEach(() => {
 afterEach(() => assign.mockRestore());
 
 const offers = () => screen.findByRole("list", { name: "Can be connected" });
-/** A connection's group; `hidden` finds it behind an open dialog, which hides the page from assistive tech. */
 const group = (name: string, hidden = false) => screen.findByRole("group", { name, hidden });
 const connectButton = async (name: string) =>
   within(await offers()).findByRole("button", { name: `Connect ${name}` });
-/** The row of Orders' rules, which opens its editor. */
 const editMailbox = async () =>
   within(await group("orders@birchwood.example")).getByRole("button", { name: /^What the agent may do/ });
-/** The row of what the agent may ask of Shop, which opens its editor. */
 const editDatabase = async () => within(await group("Shop")).getByRole("button", { name: /^The agent may/ });
-/** Nothing the app keeps (the address, the call cache, the browser's storage) holds this text. */
 const keptNowhere = (app: App, secret: string) => {
   const cached = JSON.stringify([
     app.runtime.queryClient
@@ -316,7 +309,6 @@ describe("mailboxes", () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
     await app.user.click(await editMailbox());
     const form = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
-    // Meanwhile someone else stops agents from sending, and the list reloads with the dialog open.
     const account = server.connections.mail[0];
     if (account === undefined) throw new Error("no mailbox");
     account.disabledActions = ["send"];
@@ -327,7 +319,6 @@ describe("mailboxes", () => {
     await app.user.click(within(form).getByRole("button", { name: "Save mailbox" }));
     expect(await screen.findByText("orders@birchwood.example is saved.")).toBeDefined();
     expect(server.connections.mail[0]?.disabledActions).toEqual(["send"]);
-    // A rule this person changes goes, and the other admin's stays.
     await app.user.click(await editMailbox());
     const again = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
     account.disabledActions = ["send", "forward"];
@@ -350,7 +341,6 @@ describe("mailboxes", () => {
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
     await app.user.click(await editMailbox());
     const form = await screen.findByRole("form", { name: "Edit orders@birchwood.example" });
-    // Someone else turns sending off; this dialog hasn't seen it.
     const account = server.connections.mail[0];
     if (account === undefined) throw new Error("no mailbox");
     account.disabledActions = ["send"];
@@ -389,7 +379,6 @@ describe("mailboxes", () => {
     expect((await within(form).findByRole("alert")).textContent).toContain(
       "Someone else saved a change here first.",
     );
-    // The pick is redone over the rules still on screen, and the reload lands after it.
     expect(send().textContent).toBe("Allowed");
     await chooseOption(app, send(), "A person approves first");
     reload.release();
@@ -477,7 +466,6 @@ describe("mailboxes", () => {
   test("a refusal from the mail server's network rule says what it is about", async () => {
     const server = newServer();
     server.connections.plaintextAllowed = false;
-    // A mail host that only speaks plain text, as the server finds out when it tries TLS.
     server.connections.plainHosts.add("imap.birchwood.example");
     server.connections.blockedHosts.add("imap.internal");
     const app = await renderApp({ path: PATH, signedInAs: "usr_jonas", server });
@@ -722,7 +710,6 @@ describe("databases", () => {
     const query = () => within(form).getByRole("checkbox", { name: "Run read-only queries" });
     const tables = () => within(form).getByRole("checkbox", { name: "List the tables" });
     await app.user.click(query());
-    // Meanwhile another admin turns queries on, then queries and listing off; the dialog reloads each time.
     shop.disabledActions = [];
     await act(async () => {
       await app.runtime.queryClient.refetchQueries();

@@ -1,9 +1,3 @@
-// The flow view of a spec, in one group: each step a card on the canvas, each edge an arrow labeled with its
-// branch. Dragging, adding a step from the palette, connecting two cards and removing one all go back to the
-// working copy through `graphToSpec`, which keeps every field the canvas does not show. The graph the canvas
-// emitted is handed back as it came while the spec is the one it made, so the canvas's own Undo and Redo keep
-// working, and a parallel stack of entry IDs follows GraphCanvas's edit/undo/redo events so Undo and Redo restore
-// the exact entry. A person who may not change the process sees the canvas without its editing.
 import { Group } from "@vanr/ui";
 import { useMemo, useRef, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
@@ -12,7 +6,6 @@ import { useStepMaker } from "./DocumentMode.tsx";
 import { graphToSpec, type ProcessGraph, type StepCardData, specToGraph } from "./graph.ts";
 import type { ProcessSpec, ProcessStep } from "./spec.ts";
 
-/** The canvas's palette, by the step kinds a person adds most; the document view offers every kind. */
 const PALETTE_KINDS = [
   "agent_task",
   "fan_out",
@@ -29,10 +22,8 @@ export function FlowMode({
   onOpenStep,
 }: {
   spec: ProcessSpec;
-  /** Shows the canvas without its editing. */
   readOnly: boolean;
   onChange: (spec: ProcessSpec) => void;
-  /** Opens a step on its own, to set it up. */
   onOpenStep: (id: string) => void;
 }) {
   const t = useMessages("processes");
@@ -40,7 +31,6 @@ export function FlowMode({
   const open = useRef(onOpenStep);
   open.current = onOpenStep;
   const [emitted, setEmitted] = useState<{ spec: ProcessSpec; graph: ProcessGraph } | null>(null);
-  /** Entry stack in lockstep with GraphCanvas's past/future history (`null` = explicitly unset entry). */
   const history = useRef<{
     spec: ProcessSpec;
     past: (string | null)[];

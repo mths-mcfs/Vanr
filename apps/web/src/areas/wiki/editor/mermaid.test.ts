@@ -1,5 +1,3 @@
-// What a diagram's text may not do, and how its block shows the drawing, the code and what went wrong.
-// The drawing itself needs a browser's layout: e2e/wiki.e2e.ts checks it.
 import { afterEach, describe, expect, test } from "bun:test";
 import { defaultValueCtx, Editor, editorViewCtx, rootCtx } from "@milkdown/kit/core";
 import { waitFor } from "@testing-library/react";
@@ -175,7 +173,6 @@ describe("the block of a diagram", () => {
     expect(root.querySelectorAll(".wiki-base-embed")).toHaveLength(1);
     expect(root.querySelectorAll(".wiki-diagram")).toHaveLength(0);
 
-    // Transition the first block from `ts` -> `mermaid` -> `python`: no orphan DOM remains.
     editor.action((ctx) => {
       const view = ctx.get(editorViewCtx);
       view.dispatch(view.state.tr.setNodeMarkup(0, undefined, { language: "mermaid" }));
@@ -281,7 +278,6 @@ describe("the block of a diagram", () => {
     );
     expect(refreshCount).toBeLessThanOrEqual(2);
 
-    // Deterministic check: removing blocks before deferred grammar resolves dispatches 0 refreshes.
     await close();
     close = undefined;
 
@@ -321,7 +317,6 @@ describe("the block of a diagram", () => {
         if (!tr.docChanged) removedRefreshCount += 1;
         origDispatch(tr);
       };
-      // Remove all 64 code blocks before the grammar resolves.
       const p = view.state.schema.nodes.paragraph?.create();
       if (p !== undefined) {
         view.dispatch(view.state.tr.replaceWith(0, view.state.doc.content.size, p));

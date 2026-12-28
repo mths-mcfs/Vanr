@@ -1,6 +1,3 @@
-// An agent's answer waiting as a private draft: only the person who asked sees it, in the channel or the
-// thread it answers. They post it as the agent's message (as written or edited) or discard it; until then
-// nobody else sees the answer or the run behind it. The list comes from the server and the draft events.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { ReplyDraft } from "@vanr/contract";
 import { AgentSigil, Button, Textarea } from "@vanr/ui";
@@ -77,7 +74,6 @@ function DraftCard({ draft }: { draft: ReplyDraft }) {
   );
 }
 
-/** The person's drafts for the channel's main conversation, or for one thread. */
 export function Drafts({ threadId }: { threadId: string | null }) {
   const t = useMessages("chat");
   const common = useMessages("common");

@@ -1,6 +1,3 @@
-// Who reads a page: the whole workspace, only some people and agents, or whoever reads a channel. Only
-// who created the page or an admin is offered this (the server's `accessEditable`). Whoever restricts
-// stays among the readers: the server always keeps them in.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { WikiAccessInput, WikiPage } from "@vanr/contract";
 import { Button, Callout, Checkbox, Radio, RadioGroup, Select, SelectItem } from "@vanr/ui";
@@ -24,15 +21,7 @@ export function AccessView({
   userId: string | undefined;
   onClose: () => void;
   onSaved: (page: WikiPage) => void;
-  /**
-   * Waits for the live draft's changes still on their way: restricting moves the page to a new address,
-   * which closes this live document. False when they did not all reach the server.
-   */
   beforeSave: () => Promise<boolean>;
-  /**
-   * Whether saving is under way, from the wait for the live draft until the answer: the page keeps its
-   * editor read only meanwhile, so no change is made on a live document about to close.
-   */
   onBusy: (busy: boolean) => void;
 }) {
   const t = useMessages("wiki");
@@ -41,8 +30,7 @@ export function AccessView({
   const members = useApiQuery("listMembers", { workspaceId });
   const agents = useApiQuery("listAgents", { workspaceId });
   const channels = useApiQuery("listChannels", { workspaceId });
-  // The channels list has this person's direct messages too: a page can't be given to one of those, so
-  // no channel is offered until they are known.
+  // Wait until DMs load because the channels list includes them and pages cannot target DMs.
   const dms = useApiQuery("getDms", { workspaceId });
   const direct = new Set((dms.data ?? []).map((dm) => dm.channelId));
   // Known only from an answer that is current: after a failed read the old list may miss a new one.
@@ -64,7 +52,6 @@ export function AccessView({
     onBusy(busy);
     return () => onBusy(false);
   }, [busy, onBusy]);
-  // An earlier refusal or wait says nothing about what is picked now.
   const fresh = () => {
     save.reset();
     setUnsent(false);
@@ -202,7 +189,6 @@ export function AccessView({
   );
 }
 
-/** Who reads a restricted page, in a line. */
 export function accessSummary(page: WikiPage, t: ReturnType<typeof useMessages<"wiki">>): string | null {
   const access = page.access;
   if (access === null) return page.restricted ? t("access.restricted") : null;

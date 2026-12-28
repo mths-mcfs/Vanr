@@ -22,7 +22,6 @@ import {
 const ForgotSearch = z.object({ email: z.string().optional() });
 const NO_FORGOT: z.infer<typeof ForgotSearch> = {};
 
-/** Asks for the email that gets the reset link. The answer is the same whether or not an account uses it. */
 export function ForgotPasswordScreen() {
   const t = useMessages("account");
   const auth = useAuth();

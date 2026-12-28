@@ -1,8 +1,3 @@
-// The drafter: a person says in plain words what the process does and the server drafts a spec from it. It is a
-// composer: the words, the language of the draft and the send button, with room for the caller's own controls.
-// Nothing is saved here; the draft, what it still lacks and the server's summary are shown, and the caller
-// decides whether to keep it. A draft belongs to the sector it was drafted for: its Bases and policy pages are
-// that sector's, so picking another sector puts it away.
 import { useApiMutation } from "@vanr/client/react";
 import { Button, Callout, Group, GroupActions, Row, Select, SelectItem, Textarea } from "@vanr/ui";
 import { ArrowUp } from "lucide-react";
@@ -13,7 +8,6 @@ import { IssueList, useSpecSummary } from "./shared.tsx";
 import { type ProcessSpec, type ProcessSpecIssue, readSpec } from "./spec.ts";
 
 export type Draft = {
-  /** The sector the draft was made for. */
   sectorId: string;
   spec: ProcessSpec;
   issues: ProcessSpecIssue[];
@@ -25,11 +19,6 @@ export const DESCRIPTION_MAX = 4000;
 const LANGUAGES = ["en", "pt"] as const;
 type Language = (typeof LANGUAGES)[number];
 
-/**
- * The composer and the draft it brings back. `sectorId` is the sector the draft may draw from; `controls` sit in
- * the composer's footer before the language (a sector picker); `onKeep` receives a draft the person chose, with
- * the words that made it.
- */
 export function Drafter({
   workspaceId,
   sectorId,

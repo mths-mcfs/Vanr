@@ -1,7 +1,3 @@
-// Lazy-loaded interactive Excalidraw whiteboard surface for `.excalidraw` workspace files & wiki
-// attachments. Self-hosts Excalidraw assets under `/assets/excalidraw/` (zero third-party CDN calls),
-// follows Vanr's sage/obsidian light & dark themes, supports live shared co-editing over authenticated
-// WebSocket rooms, validates scenes strictly on load and save, and preserves pending edits on 409 conflicts.
 import "@excalidraw/excalidraw/index.css";
 import "../../../styles/wiki.css";
 import { Excalidraw } from "@excalidraw/excalidraw";
@@ -21,7 +17,6 @@ import {
 import { EXCALIDRAW_ASSET_URL_PREFIX, installFirstPartyFontFaceGuard } from "./first-party-assets.ts";
 import { useWhiteboardCollab } from "./useWhiteboardCollab.ts";
 
-/** Self-hosted asset base path populated by Vite (`vite.config.ts`) and served by `@vanr/server`. */
 export const EXCALIDRAW_ASSET_PATH = `${(import.meta.env.BASE_URL ?? "/").replace(/\/+$/, "")}${EXCALIDRAW_ASSET_URL_PREFIX}`;
 
 declare global {
@@ -30,7 +25,6 @@ declare global {
   }
 }
 
-/** Configures Excalidraw to resolve its fonts and runtime assets strictly from self-hosted first-party files. */
 export function ensureSelfHostedExcalidrawAssets(): string {
   installFirstPartyFontFaceGuard();
   if (typeof window !== "undefined") {
@@ -70,7 +64,6 @@ type SignatureElement = {
   isDeleted?: boolean;
 };
 
-/** Canonical signature of visible (non-deleted) elements + files for committed vs live dirty comparison. */
 function visibleSceneSignature(
   elements: readonly SignatureElement[],
   files: Record<string, unknown>,
@@ -90,7 +83,6 @@ function visibleSceneSignature(
   return out;
 }
 
-/** Full signature including `isDeleted: true` tombstones for collab broadcasts and canvas reconciliation. */
 function fullSceneSignature(elements: readonly SignatureElement[], files: Record<string, unknown>): string {
   const fileKeys = Object.keys(files).sort();
   let out = `${fileKeys.length}:`;
@@ -158,8 +150,7 @@ export default function WhiteboardView({
   const lastProcessedJsonRef = useRef<string | null>(parsed.ok ? raw : null);
   const lastSentSig = useRef<string>(initialFullSig);
   const applyingRemoteRef = useRef(false);
-  // Tracks the exact Drive file version whose scene has actually been loaded or reconciled locally.
-  // Normal Save uses this version so a client never stamps a newer version onto an older unmerged scene.
+  // Exact Drive version whose scene is loaded locally; normal Save uses it to avoid clobbering.
   const syncedVersionRef = useRef<number | undefined>(fileVersion);
   const currentDocRef = useRef<SafeExcalidrawDocument | null>(parsed.ok ? parsed.document : null);
   const prevRawRef = useRef<string>(raw);
@@ -220,8 +211,7 @@ export default function WhiteboardView({
   const readLocalDocument = useCallback((): SafeExcalidrawDocument | null => {
     const api = apiRef.current;
     if (api) {
-      // Include `isDeleted: true` tombstones so reconciling a Drive refetch or peer scene
-      // never resurrects shapes the user deleted locally while a save was in flight.
+      // Include isDeleted tombstones so refetches never resurrect locally deleted shapes.
       const elements =
         typeof api.getSceneElementsIncludingDeleted === "function"
           ? api.getSceneElementsIncludingDeleted()
@@ -246,9 +236,7 @@ export default function WhiteboardView({
     return currentDocRef.current;
   }, []);
 
-  // Reconcile fresh persisted Drive snapshots when `raw`, `fileVersion`, `fileId`, or `editable` changes.
-  // Never clear `dirty` or overwrite unpersisted live canvas edits (or deletion tombstones) during a
-  // refetch: always compare visible live canvas elements against the latest committed persisted baseline.
+  // Reconcile Drive snapshots without clearing dirty or overwriting live edits.
   useEffect(() => {
     const switchedFile = prevFileIdRef.current !== fileId;
     const switchedEditable = prevEditableRef.current !== editable;
@@ -363,8 +351,7 @@ export default function WhiteboardView({
         if (remoteVersion > prevVer) syncedVersionRef.current = remoteVersion;
       }
 
-      // Only advance the committed persisted baseline when the server supplied a valid `persistedScene`.
-      // Falling back to the live room `scene` would mark unpersisted live-only drawings clean.
+      // Advance baseline only from persistedScene, never from live room state.
       if (mode === "saved" && persistedSig !== null) {
         if (
           remoteVersion === undefined ||
@@ -471,13 +458,11 @@ export default function WhiteboardView({
       }
       const savedVisibleSig = visibleSceneSignature(elements as readonly SignatureElement[], files);
       const savedFullSig = fullSceneSignature(elements as readonly SignatureElement[], files);
-      // Only explicit conflict-overwrite passes `explicitParentVersion`; normal Save uses the exact
-      // version whose scene this client actually loaded/reconciled, preventing silent clobbering!
+      // Only explicit conflict overwrite passes explicitParentVersion.
       const parentVersion = explicitParentVersion ?? syncedVersionRef.current ?? fileVersion;
       try {
         await onSave(serialized.json, parentVersion);
       } catch {
-        // Conflict or save error is surfaced by the caller; keep pending edits intact on screen.
         return;
       }
       const committedVersion = parentVersion !== undefined ? parentVersion + 1 : undefined;
@@ -542,7 +527,6 @@ export default function WhiteboardView({
         return;
       }
     }
-    // Fallback when caller refreshes `raw` asynchronously via props rather than returning it directly.
     reloadPendingRef.current = true;
     setDirty(false);
   }, [applyDocumentToCanvas, onReloadLatest]);

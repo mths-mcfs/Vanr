@@ -1,7 +1,3 @@
-// The top of a direct message with an agent, whichever address opened it: one group with its identity (its
-// face, its name, what it does, and the way to its latest run), then a quiet line of who looks after it,
-// what it runs on, what it remembers and what it reaches. Also the messages offered to begin with, picked
-// by what that agent can do.
 import { useApiQuery } from "@vanr/client/react";
 import type { AgentAccess } from "@vanr/contract";
 import { AgentSigil, Button, Group, IdentityRow, Tile } from "@vanr/ui";
@@ -10,17 +6,13 @@ import { useLocale, useLookup, useMessages } from "../../i18n/react.tsx";
 import { useConversation } from "./context.tsx";
 import { PAGE, useLiveRuns } from "./hooks.ts";
 
-/** The areas an agent reads that are told by name; the rest are counted. */
 const AREAS_NAMED = 3;
-/** How many messages are offered to begin with. */
 const STARTERS = 3;
 
-/** The areas of the workspace the agent reads: changing one includes reading it. */
 const areasRead = (access: AgentAccess) => [
   ...new Set(access.builtins.filter((each) => each.enabled).map((each) => each.scope.split(":")[0] ?? "")),
 ];
 
-/** The first sentence of the agent's instructions: what it is for, in its owner's words. */
 export function firstSentence(instructions: string): string {
   const [line = ""] = instructions.trim().split("\n");
   return /^.*?[.!?](?=\s|$)/.exec(line)?.[0] ?? line;
@@ -37,7 +29,6 @@ const useAccess = (workspaceId: string, agentId: string | undefined) =>
   useApiQuery("getAgentAccess", { workspaceId, agentId: agentId ?? "" }, { enabled: agentId !== undefined })
     .data;
 
-/** Messages to begin with in a direct message with an agent; none anywhere else. */
 export function useStarters(workspaceId: string, agentId: string | undefined): string[] {
   const t = useMessages("chat");
   const remembers = (useMemories(workspaceId, agentId)?.length ?? 0) > 0;

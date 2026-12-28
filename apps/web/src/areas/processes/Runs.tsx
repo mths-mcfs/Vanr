@@ -1,5 +1,3 @@
-// The runs of a process, a sub-view: one group of rows, newest first, a page at a time, narrowed to one state.
-// Each row opens the run's own page.
 import { useApiQuery } from "@vanr/client/react";
 import type { ProcessRun, ProcessRunStatus } from "@vanr/contract";
 import { Button, Group, GroupActions, GroupLabel, Row } from "@vanr/ui";

@@ -1,10 +1,3 @@
-// The premises of a page watched against a Base: a number read from its rows (counted, or summed, averaged, the
-// least or the most of a number column, optionally over the rows one condition keeps) and the condition it keeps
-// while the page holds ("fewer than 15 open orders"). The server checks them as the rows change; "Check now"
-// reads the number at once and says whether the premise holds or is challenged. Who made a watcher, an admin or
-// the lead of the watcher's own sector (a global page may watch a sector's Base) changes, pauses or deletes it.
-// Editing sends only what changed: a filter the form can't show stays exactly as saved, and a new condition
-// (which the server checks at once) is never sent by a rename.
 import type { KnowledgeWatcherCheck, WikiWatcherAssertion, WikiWatcherQuery } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type {
@@ -38,7 +31,6 @@ import { useGoverns } from "./Governance.tsx";
 export const AGGS = ["count", "sum", "avg", "min", "max"] as const satisfies readonly BaseChartAgg[];
 export const ASSERT_OPS = ["lt", "lte", "gt", "gte", "eq", "neq"] as const;
 type AssertOp = (typeof ASSERT_OPS)[number];
-/** The conditions the form writes, by the column's kind; any other filter is kept as it was saved. */
 const FILTER_OPS = {
   text: ["eq", "neq", "contains", "empty", "not_empty"],
   number: ["eq", "neq", "gt", "gte", "lt", "lte", "empty", "not_empty"],
@@ -46,16 +38,13 @@ const FILTER_OPS = {
 type FilterKind = keyof typeof FILTER_OPS;
 type FilterOp = (typeof FILTER_OPS)[FilterKind][number];
 const KNOWN_OPS: readonly FilterOp[] = [...new Set([...FILTER_OPS.text, ...FILTER_OPS.number])];
-/** Ops that compare with nothing. */
 const UNARY: readonly string[] = ["empty", "not_empty"];
 const NAME_MAX = 200;
-/** The selects' "nothing picked" value: never a column id. */
 const NONE = "none";
 
 const kindOf = (def: BasePropDef): FilterKind | undefined =>
   def.type === "number" ? "number" : def.type === "text" ? "text" : undefined;
 
-/** The watcher's query as the form reads it: what the server keeps is an open record. */
 function queryOf(watcher: KnowledgeWatcher): WikiWatcherQuery {
   const q = watcher.query;
   const agg = AGGS.find((each) => each === q.agg) ?? "count";
@@ -75,7 +64,6 @@ function assertionOf(watcher: KnowledgeWatcher): WikiWatcherAssertion {
   };
 }
 
-/** Equal whatever the order of their keys. */
 const sameJson = (a: unknown, b: unknown) => canonical(a) === canonical(b);
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -87,7 +75,6 @@ function canonical(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-/** A query as the form sends it: the column only for a number other than the count, the filter always. */
 const queryFor = (q: WikiWatcherQuery): WikiWatcherQuery => ({
   agg: q.agg,
   ...(q.tableId !== undefined && { tableId: q.tableId }),
@@ -95,11 +82,9 @@ const queryFor = (q: WikiWatcherQuery): WikiWatcherQuery => ({
   filter: q.filter ?? null,
 });
 
-/** A filter the form can show and change: one condition on a column. */
 const simpleCondition = (filter: BaseFilter | null | undefined): BaseFilterCondition | undefined =>
   filter != null && "prop" in filter ? filter : undefined;
 
-/** A number as typed, with a comma or a dot for decimals. */
 function readNumber(text: string): number | undefined {
   const clean = text.trim().replace(",", ".");
   if (clean === "" || !/^-?\d+(\.\d+)?$/.test(clean)) return undefined;
@@ -118,7 +103,6 @@ export function Watchers({
   page: WikiPage;
   role: Role;
   userId: string | undefined;
-  /** This person may write the page: they may add a watcher to it. */
   editable: boolean;
 }) {
   const t = useMessages("wiki");
@@ -129,7 +113,6 @@ export function Watchers({
   return (
     <section className="wiki-watchers" aria-label={t("watchers.title")}>
       {watchers.isError ? (
-        // A side section that fails to load says so in place, without interrupting the page it sits beside.
         <Callout
           tone="danger"
           title={t("watchers.failed")}
@@ -179,7 +162,6 @@ export function Watchers({
   );
 }
 
-/** What a watcher reads and keeps, in words: "Sum of Amount in Orders stays under 15". */
 function useRuleText(workspaceId: string, watcher: KnowledgeWatcher) {
   const t = useMessages("wiki");
   const { locale } = useLocale();
@@ -371,7 +353,6 @@ function WatcherDialog({
 }: {
   workspaceId: string;
   page: WikiPage;
-  /** The watcher to change; without it, a new one on this page. */
   watcher?: KnowledgeWatcher;
   onClose: () => void;
 }) {
@@ -386,7 +367,6 @@ function WatcherDialog({
   const [baseId, setBaseId] = useState(watcher?.databaseId ?? "");
   const [agg, setAgg] = useState<BaseChartAgg>(start?.agg ?? "count");
   const [prop, setProp] = useState(start?.prop ?? "");
-  // The saved filter goes back exactly as it is until the person changes the rows here.
   const [filterTouched, setFilterTouched] = useState(false);
   const [filterProp, setFilterProp] = useState(startCondition?.prop ?? "");
   const [filterOp, setFilterOp] = useState<string>(startCondition?.op ?? "eq");
@@ -413,8 +393,7 @@ function WatcherDialog({
   const ops: readonly FilterOp[] = filterKind === undefined ? [] : FILTER_OPS[filterKind];
   const unary = UNARY.includes(filterOp);
   const filterNumber = filterKind === "number" && !unary ? readNumber(filterValue) : undefined;
-  // The saved condition the form can show: one on a text or number column, with a condition it writes. Any other
-  // (several conditions, a Status column, a column gone) stays as saved until removed.
+  // Preserve saved filters the form cannot represent until the user changes them.
   const startDef = filterable.find((def) => def.id === startCondition?.prop);
   const startKind = startDef === undefined ? undefined : kindOf(startDef);
   const startShown =
@@ -437,7 +416,6 @@ function WatcherDialog({
       (unary || (filterKind === "number" ? filterNumber !== undefined : filterValue.trim() !== "")));
   const touchFilter = () => setFilterTouched(true);
   const value = readNumber(threshold);
-  // The Base's columns are what the form is checked against: nothing is saved before they are read.
   const ready =
     name.trim() !== "" &&
     base.isSuccess &&
@@ -463,7 +441,6 @@ function WatcherDialog({
       });
       return;
     }
-    // Only what changed: a new condition re-arms the watcher and is checked at once on the server.
     const body = {
       ...(name.trim() !== watcher.name && { name: name.trim() }),
       ...(start !== undefined && !sameJson(query, queryFor(start)) && { query }),

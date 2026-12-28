@@ -1,7 +1,3 @@
-// The workspace's processes, one group per sector: each row says when the process runs and how it last went, and
-// "waits for you" when a run stops on a decision. The ones in use or the archived ones, through one compact
-// control; a search once the list is long. A new process is made at `?new=1`, offered only to a person who
-// manages a sector.
 import { useApiQuery } from "@vanr/client/react";
 import type { Process, ProcessRun } from "@vanr/contract";
 import { Button, Group, Input, Row, type RowValueTone, Screen, Select, SelectItem } from "@vanr/ui";
@@ -18,15 +14,12 @@ import { type ProcessTrigger, readSpec } from "./spec.ts";
 
 const SHELVES = ["live", "archived"] as const;
 type Shelf = (typeof SHELVES)[number];
-/** The search shows from this many processes on the shelf: below it the whole list fits at a glance. */
 const SEARCH_FROM = 8;
-/** Runs read per process to find its last live one: a dry run says nothing about how the process goes. */
 const RECENT_RUNS = 5;
 
 const ScreenSearch = z.object({
   new: z.literal("1").optional(),
   archived: z.literal("1").optional(),
-  /** The sector a new process starts in. */
   sector: z.string().min(1).optional(),
 });
 const LIST: z.infer<typeof ScreenSearch> = {};
@@ -188,7 +181,6 @@ function ProcessList({
   );
 }
 
-/** The processes by sector, the sectors in the order the workspace lists them and any other after them. */
 function bySector(processes: readonly Process[], order: readonly string[]): [string, Process[]][] {
   const groups = new Map<string, Process[]>(order.map((sectorId) => [sectorId, []]));
   for (const process of processes) {
@@ -199,10 +191,6 @@ function bySector(processes: readonly Process[], order: readonly string[]): [str
   return [...groups].filter(([, each]) => each.length > 0);
 }
 
-/**
- * A process as one row: its name, when it runs, and how it stands. The list does not carry the published
- * triggers nor the runs, so each published process reads its version and its last runs.
- */
 function ProcessRow({ workspaceId, process }: { workspaceId: string; process: Process }) {
   const published = process.version;
   const version = useApiQuery(
@@ -240,11 +228,6 @@ function ProcessRow({ workspaceId, process }: { workspaceId: string; process: Pr
   );
 }
 
-/**
- * The middle of a row: what the value beside it does not already say. Why a paused process was held, when someone
- * gave a reason (a pause from the screens gives none); otherwise when it runs, from its published version, or from
- * its draft before the first publish.
- */
 function useWhenItRuns(process: Process, published: unknown): string {
   const t = useMessages("processes");
   if (process.status === "paused" && process.pausedReason !== null && process.pausedReason.trim() !== "")
@@ -255,7 +238,6 @@ function useWhenItRuns(process: Process, published: unknown): string {
   return (spec?.triggers ?? []).map(trigger).join(" · ");
 }
 
-/** How the process stands: a run waiting on a decision first, then held or unpublished, then its last run. */
 function useStanding(
   process: Process,
   runs: readonly ProcessRun[] | undefined,

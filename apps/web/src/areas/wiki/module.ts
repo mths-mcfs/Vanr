@@ -1,5 +1,3 @@
-// The wiki area: the index of the workspace's pages (tree, search, import, export and trash) and each
-// page, with its live editor, properties, links and versions.
 import "../../styles/wiki.css";
 import { lazy } from "react";
 import type { AreaModule } from "../../app/areas.ts";

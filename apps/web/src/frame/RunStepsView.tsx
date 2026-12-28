@@ -1,7 +1,3 @@
-// How an agent got to its answer: its plan, the notes it made and the tools it called, each tool with
-// what it was asked and what came back, failures marked. Live, the steps come from the run's events; once
-// it ended, from the steps the run saved. Everything comes in as props: a conversation and the floating
-// run panel draw a run the same way.
 import "../styles/terminal.css";
 import { useQuery } from "@tanstack/react-query";
 import { ApiError } from "@vanr/client";
@@ -81,7 +77,6 @@ function ToolStep({
             />
           )}
           {step.output !== null ? (
-            // With a terminal too: the result carries what the terminal doesn't (the exit code, an error).
             <section aria-label={step.isError ? t("step.error") : t("step.output")}>
               <pre>{preview(step.output)}</pre>
             </section>
@@ -143,7 +138,6 @@ const createLeaseId = () =>
     ? crypto.randomUUID()
     : `lease_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 
-/** The command's terminal, with optional interactive keyboard takeover while the step runs. */
 function CallTerminal({
   terminal,
   running = false,
@@ -167,25 +161,15 @@ function CallTerminal({
   const [endedNotice, setEndedNotice] = useState(false);
   const [inputErrorNotice, setInputErrorNotice] = useState(false);
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
-  /** Lease owned by THIS tab (distinct attemptId + leaseId prevents cross-attempt & multi-tab drift). */
   const activeLeaseRef = useRef<LeaseHandle | null>(null);
-  /** SSE stream lease kept open across normal-exit drain even after interactive keyboard control ends. */
   const streamLeaseRef = useRef<LeaseHandle | null>(null);
-  /** Attempt whose SSE stream finished with clean normal EOF (preserves drained liveOutput across polls). */
   const streamDrainedAttemptIdRef = useRef<string | null>(null);
-  /** Last seen (workspaceId, runId) scope so switching runs clears drained liveOutput cleanly. */
   const prevScopeRef = useRef<string>(`${workspaceId ?? ""}:${runId ?? ""}`);
-  /** Acquire attempt whose HTTP outcome is pending or uncertain (reconciled against polled status). */
   const pendingAcquireRef = useRef<PendingAcquire | null>(null);
-  /** True while a release was initiated locally so reconciliation doesn't flash an unexpected ended notice. */
   const pendingReleaseRef = useRef(false);
-  /** Monotonic generation incremented on every takeover/release/lease-loss so stale queued chunks drop. */
   const takeoverGenRef = useRef(0);
-  /** Monotonic generation incremented on input delivery failure or takeover reset to abort queued paste chunks. */
   const inputQueueGenRef = useRef(0);
-  /** Last seen attemptId so an attempt change clears stale input error alerts. */
   const lastAttemptIdRef = useRef<string | null>(null);
-  /** Last live-only SSE offset received per (attemptId, leaseId) to avoid duplicate replay across reconnects. */
   const liveOffsetRef = useRef<{ attemptId: string; leaseId: string; offset: number }>({
     attemptId: "",
     leaseId: "",
@@ -197,7 +181,6 @@ function CallTerminal({
   const busyRef = useRef(false);
   const clientRef = useRef(client);
   clientRef.current = client;
-  /** Serializes multi-chunk pastes so chunks > 4 KB reach the runner in strict FIFO order. */
   const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
   busyRef.current = busy;
   const takenOver = activeLease !== null;
@@ -350,8 +333,7 @@ function CallTerminal({
           setInputErrorNotice(false);
           return;
         }
-        // Keep pendingAcquireRef across negative polls while an uncertain acquire() may still be landing
-        // on the server; clear only if the attempt changed or the short reconciliation window expired.
+        // Keep pendingAcquireRef during uncertain acquire until attempt changes or window expires.
         if (
           data.attemptId !== pendingAcquire.attemptId ||
           (!busyRef.current && Date.now() - pendingAcquire.startedAt >= PENDING_ACQUIRE_TTL_MS)
@@ -379,9 +361,7 @@ function CallTerminal({
         }
         return;
       }
-      // Interactive control was already disabled (e.g. after 409 from resize/input), while the SSE stream
-      // stayed open awaiting server confirmation. If the PTY is still interactive and we no longer hold
-      // the lease (or attempt changed), stop draining immediately and clear liveOutput.
+      // Stop draining and clear liveOutput if the PTY is still interactive without our lease.
       const draining = streamLeaseRef.current;
       if (!draining) return;
       if (data.attemptId !== draining.attemptId) {
@@ -395,9 +375,7 @@ function CallTerminal({
     [canQuery, fallbackToReadOnly, disableInteractiveOnly],
   );
 
-  // Sync with polled server state: drop back to read-only if the PTY ended or lease expired,
-  // and reconcile uncertain acquire/release network errors against the server's (attemptId, leaseId).
-  // Never auto-enable keyboard input in a tab that did not initiate takeover locally.
+  // Reconcile state with polled server; never auto-enable keyboard input without local takeover.
   useEffect(() => {
     const scopeKey = `${workspaceId ?? ""}:${runId ?? ""}`;
     if (!workspaceId || !runId || prevScopeRef.current !== scopeKey) {
@@ -406,9 +384,7 @@ function CallTerminal({
       return;
     }
     if (!running) {
-      // Tool finished: disable keyboard input and abort any queued paste chunks immediately,
-      // while keeping an already-open SSE stream alive to finish normal-exit drain and preserving
-      // liveOutput that already drained cleanly to EOF.
+      // Stop keyboard input and queued paste chunks on finish while letting open SSE drain to EOF.
       disableInteractiveOnly(false);
       if (!streamLeaseRef.current && !streamDrainedAttemptIdRef.current) {
         fallbackToReadOnly(false, true);
@@ -419,8 +395,7 @@ function CallTerminal({
     reconcileStatus(status.data);
   }, [workspaceId, runId, running, status.data, fallbackToReadOnly, disableInteractiveOnly, reconcileStatus]);
 
-  // Safety drain timeout: if interactive control ended while an SSE stream stayed open for normal-exit
-  // drain and the server never closes it, abort and clean up after STREAM_DRAIN_TIMEOUT_MS.
+  // Abort lingering drain stream after STREAM_DRAIN_TIMEOUT_MS if server never closes it.
   useEffect(() => {
     if (!streamLease || (running && activeLease !== null)) return;
     const timer = setTimeout(() => {
@@ -439,7 +414,6 @@ function CallTerminal({
     return () => clearTimeout(timer);
   }, [takenOver, expiresAt, canQuery, status]);
 
-  // Release control cleanly on unmount only if this tab owns or initiated a lease.
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -535,7 +509,6 @@ function CallTerminal({
         fallbackToReadOnly(true);
         void status.refetch();
       } else {
-        // Uncertain network error: keep pendingAcquireRef and reconcile after busy clears.
         uncertain = true;
       }
     } finally {
@@ -554,9 +527,7 @@ function CallTerminal({
   const release = useCallback(async () => {
     const lease = activeLeaseRef.current ?? pendingAcquireRef.current;
     if (!workspaceId || !runId || !lease || busyRef.current) return;
-    // Immediately invalidate any queued/in-flight input chunks from this takeover session,
-    // without incrementing takeoverGenRef yet so an uncertain network error does not permanently
-    // kill the open SSE reader while the server still holds this tab's lease.
+    // Invalidate queued chunks without bumping takeoverGenRef so uncertain errors keep SSE open.
     inputQueueGenRef.current += 1;
     inputQueueRef.current = Promise.resolve();
     pendingReleaseRef.current = true;
@@ -577,7 +548,6 @@ function CallTerminal({
         fallbackToReadOnly(false, true);
         if (mountedRef.current) void status.refetch();
       } else {
-        // Uncertain network error: keep Release visible and reconcile against server status once busy clears.
         uncertain = true;
       }
     } finally {
@@ -632,9 +602,7 @@ function CallTerminal({
           }
         } catch (err) {
           if (!mountedRef.current) return;
-          // Auth revocation must fail closed immediately even if `running` already flipped false or
-          // `inputQueueGenRef` incremented on step finish, aborting any draining SSE stream and
-          // wiping liveOutput / drainedAttemptId for this lease.
+          // Auth revocation fails closed even after finish or clean drain, wiping liveOutput.
           if (isAuthRevokedError(err) && matchesCurrentOrDrainedLease(lease)) {
             fallbackToReadOnly(true);
             void status.refetch();
@@ -643,7 +611,6 @@ function CallTerminal({
           if (takeoverGenRef.current !== gen || inputQueueGenRef.current !== queueGen) {
             return;
           }
-          // Abort all remaining queued paste chunks so later chunks never land out of order after a failure.
           inputQueueGenRef.current += 1;
           inputQueueRef.current = Promise.resolve();
           if (err instanceof ApiError && (err.status === 409 || err.status === 410)) {
@@ -696,7 +663,6 @@ function CallTerminal({
         })
         .catch((err) => {
           if (!mountedRef.current) return;
-          // Auth revocation must fail closed immediately even after step finish or clean drain.
           if (isAuthRevokedError(err) && matchesCurrentOrDrainedLease(lease)) {
             fallbackToReadOnly(true);
             void status.refetch();
@@ -704,8 +670,7 @@ function CallTerminal({
           }
           if (takeoverGenRef.current !== gen) return;
           if (err instanceof ApiError && (err.status === 409 || err.status === 410)) {
-            // In post-finish normal-exit drain mode, ignore late 409/410 from an in-flight resize
-            // so the draining SSE reader keeps receiving final output until the server closes it.
+            // Ignore late 409/410 resize errors while draining final output to EOF.
             if (!runningRef.current) return;
             if (streamLeaseRef.current?.attemptId === lease.attemptId) {
               disableInteractiveOnly(true);
@@ -753,10 +718,7 @@ function CallTerminal({
   const finalizeCleanDrainRef = useRef(finalizeCleanDrain);
   finalizeCleanDrainRef.current = finalizeCleanDrain;
 
-  // Stream ephemeral post-input PTY output exclusively while this tab holds the active lease.
-  // Depends ONLY on stable primitives so parent rerenders, status polls, incoming chunks, and the
-  // tool-finished transition (`running` -> `false`) never abort an in-flight server drain before EOF;
-  // reconnects from the last received offset on transient EOF only while interactive control is still active.
+  // Depend only on stable primitives so polls/chunks/finish never abort an active EOF drain.
   useEffect(() => {
     if (!streamAttemptId || !streamLeaseId || !workspaceId || !runId) return;
     const abort = new AbortController();
@@ -856,8 +818,7 @@ function CallTerminal({
             finalizeCleanDrainRef.current(streamAttemptId);
             break;
           }
-          // Stream hit clean EOF while `running` is still true: confirm whether the lease is still active
-          // (transient disconnect -> reconnect), ended normally (preserve drained liveOutput), or revoked/lost.
+          // Confirm lease state on clean EOF while still running (reconnect vs normal end vs lost).
           const refreshed = await refetchStatusRef.current();
           if (!stillOwned()) break;
           const nextStatus = refreshed.data?.data;
@@ -885,9 +846,7 @@ function CallTerminal({
           if (receivedAnyFrame) reconnectAttempt = 0;
         } catch (err) {
           if (!stillOwned()) break;
-          // Any SSE open or body read error (including retryable network errors caused by server-side
-          // controller.error() on revocation) MUST fail closed locally BEFORE any retry or re-check:
-          // disable keyboard control and clear liveOutput immediately.
+          // Fail closed locally before retrying or re-checking on any SSE open/read error.
           const hadInteractiveControl = activeLeaseRef.current !== null;
           disableInteractiveOnlyRef.current(false);
           if (mountedRef.current) setLiveOutput(null);
@@ -903,8 +862,7 @@ function CallTerminal({
             break;
           }
 
-          // Retryable transport/stream error while running: require fresh server checkRunTerminal()
-          // confirmation of this exact (attemptId, leaseId) before restoring control or reconnecting.
+          // Require fresh checkRunTerminal() confirmation of (attemptId, leaseId) before reconnecting.
           let verified: RunTerminalStatus;
           try {
             verified = await clientRef.current.call(
@@ -1028,7 +986,6 @@ function CallTerminal({
   );
 }
 
-/** The agent's short plan: each step with where it stands, the current one marked. */
 export function RunPlan({ steps, label }: { steps: readonly RunPlanStep[]; label: string }) {
   const t = useMessages("chat");
   if (steps.length === 0) return null;
@@ -1050,7 +1007,6 @@ export function RunPlan({ steps, label }: { steps: readonly RunPlanStep[]; label
   );
 }
 
-/** The steps of a run, live or saved (`stepsOf`). */
 export function RunStepsView({
   steps,
   label,
@@ -1078,7 +1034,6 @@ export function RunStepsView({
   );
 }
 
-/** The saved steps of a run in the shape the live ones have. */
 export function stepsOf(saved: readonly RunStep[]): LiveStep[] {
   const out: LiveStep[] = [];
   for (const step of saved) {
@@ -1115,7 +1070,6 @@ export function stepsOf(saved: readonly RunStep[]): LiveStep[] {
   return out;
 }
 
-/** What an ended run did, read from the server, with its browser history when it browsed. */
 export function SavedRunSteps({ workspaceId, runId }: { workspaceId: string; runId: string }) {
   const t = useMessages("chat");
   const common = useMessages("common");

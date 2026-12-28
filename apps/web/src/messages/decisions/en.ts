@@ -1,6 +1,5 @@
 import type { Catalog } from "../../i18n/format.ts";
 
-/** Decisions: what waits on a person, decided in place, what was already decided, and one item's page. */
 export default {
   "area.purpose":
     "Everything that waits on a person, in one queue: approvals, missing rules, process questions and handoffs.",

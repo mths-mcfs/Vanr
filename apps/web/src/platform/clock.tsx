@@ -1,5 +1,3 @@
-// Time, injected. The web uses the client's Clock everywhere (deadlines, reconnection and the
-// countdowns on screen run on the same one), so tests move it by hand and never wait.
 import { type Clock, systemClock } from "@vanr/client";
 import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
 
@@ -15,10 +13,6 @@ export function useClock(): Clock {
   return useContext(ClockContext);
 }
 
-/**
- * Whole seconds left until `until` (a clock time in ms), ticking down once a second; 0 when it has
- * passed or is undefined.
- */
 export function useSecondsUntil(until: number | undefined): number {
   const clock = useClock();
   const left = () => (until === undefined ? 0 : Math.max(0, Math.ceil((until - clock.now()) / 1000)));

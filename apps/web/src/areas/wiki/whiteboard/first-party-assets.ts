@@ -1,17 +1,9 @@
-// First-party asset enforcement for Excalidraw 0.18.1:
-// 1. Build/dev Vite transform strips Excalidraw's hardcoded `https://esm.sh/...` ASSETS_FALLBACK_URL
-//    from ExcalidrawFontFace so a failed local font load NEVER falls back to a third-party CDN.
-// 2. Runtime FontFace guard (defense-in-depth) ensures only same-origin or data: font sources
-//    can ever be passed to `new FontFace(...)` even outside Vite.
+// Strips Excalidraw's hardcoded esm.sh font fallback and guards FontFace to same-origin/data URLs.
 
 import { PRODUCT } from "@vanr/product";
 
 export const EXCALIDRAW_ASSET_URL_PREFIX = "/assets/excalidraw/";
 
-/**
- * Finds the closing backtick index (inclusive) for a JS template literal starting at `openIdx`,
- * properly tracking nested `${...}` expressions (including nested template literals and strings).
- */
 function findTemplateLiteralEnd(code: string, openIdx: number): number {
   let i = openIdx + 1;
   while (i < code.length) {
@@ -84,10 +76,7 @@ function replaceTemplateLiteralsStartingWith(code: string, prefix: string, repla
   return out;
 }
 
-/**
- * Strips Excalidraw's third-party `https://esm.sh/...` fallback from ExcalidrawFontFace
- * (supporting both Excalidraw 0.18.1 minified prod chunks and unminified dev chunks).
- */
+/** Replaces Excalidraw's esm.sh fallback in prod and dev chunks. */
 export function stripExcalidrawExternalFallback(code: string): string {
   if (!code.includes("ASSETS_FALLBACK_URL") && !code.includes("esm.sh")) {
     return code;
@@ -95,19 +84,15 @@ export function stripExcalidrawExternalFallback(code: string): string {
   const localFallbackLiteral = JSON.stringify(EXCALIDRAW_ASSET_URL_PREFIX);
   let out = replaceTemplateLiteralsStartingWith(code, "https://esm.sh/", localFallbackLiteral);
 
-  // Also replace any single/double-quoted `https://esm.sh/...` literals.
   out = out.replace(/["']https:\/\/esm\.sh\/[^"']*["']/g, localFallbackLiteral);
 
-  // Prod minified pattern:
-  //   return r.push(new URL(n,jn.ASSETS_FALLBACK_URL)),r
-  // Only push local fallback when no EXCALIDRAW_ASSET_PATH URL was added, and normalize against origin.
+  // Prod minified: push local fallback only when EXCALIDRAW_ASSET_PATH was not added.
   out = out.replace(
     /return\s+(\w+)\.push\(new URL\((\w+),(\w+)\.ASSETS_FALLBACK_URL\)\),(\1)/g,
     "return $1.length===0&&$1.push(new URL($2,this.normalizeBaseUrl($3.ASSETS_FALLBACK_URL))),$1",
   );
 
-  // Dev unminified pattern:
-  //   urls.push(new URL(assetUrl, _ExcalidrawFontFace.ASSETS_FALLBACK_URL));
+  // Dev unminified ASSETS_FALLBACK_URL rewrite.
   out = out.replace(
     /(\w+)\.push\(new URL\((\w+),\s*(\w+)\.ASSETS_FALLBACK_URL\)\);/g,
     "if ($1.length === 0) { $1.push(new URL($2, this.normalizeBaseUrl($3.ASSETS_FALLBACK_URL))); }",
@@ -118,10 +103,6 @@ export function stripExcalidrawExternalFallback(code: string): string {
 
 const FONT_URL_TOKEN_RE = /url\(\s*(['"]?)([^)'"]+)\1\s*\)(?:\s*format\([^)]*\))?/gi;
 
-/**
- * Filters a CSS `@font-face` `src` string so only same-origin (`origin`) or `data:` font URLs remain.
- * Any third-party URL (such as `https://esm.sh/...`) is dropped before `FontFace` can request it.
- */
 export function filterFirstPartyFontSource(source: string, origin: string): string {
   if (!source.includes("url(")) return source;
   const cleanOrigin = origin && origin !== "null" ? origin : "";
@@ -141,9 +122,7 @@ export function filterFirstPartyFontSource(source: string, origin: string): stri
       } else if (!rawUrl.startsWith("//") && !/^[a-z][a-z0-9+.-]*:/i.test(rawUrl)) {
         kept.push(match[0]);
       }
-    } catch {
-      // Drop malformed URLs.
-    }
+    } catch {}
   }
   return kept.join(", ");
 }
@@ -160,7 +139,6 @@ function currentOrigin(): string {
   return fromWindow && fromWindow !== "null" ? fromWindow : "";
 }
 
-/** Installs an idempotent same-origin guard on `globalThis.FontFace` as runtime defense-in-depth. */
 export function installFirstPartyFontFaceGuard(): void {
   if (typeof globalThis === "undefined") return;
   const OriginalFontFace = globalThis.FontFace;

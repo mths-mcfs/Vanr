@@ -1,8 +1,3 @@
-// Every thread of the workspace this person can read, newest activity first, in groups by day. One
-// compact control picks which threads (all, at work, assignments, closed, archived) and narrows them to
-// what waits on the person or what they started; the choice lives in the address, so it can be shared
-// and the browser's back undoes it. A search finds a thread by its title or first message.
-// The list follows no channel live: it is read again when the screen comes back and once a minute.
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { queryKey, shouldRetry, useVanrClient } from "@vanr/client/react";
 import type { ThreadInfo } from "@vanr/contract";
@@ -33,16 +28,11 @@ import { useDirectory } from "../control/cards.ts";
 export const VIEWS = ["all", "working", "assignments", "closed", "archived"] as const;
 type View = (typeof VIEWS)[number];
 
-/** Threads per page, as the server sends them. */
 const PAGE = 30;
-/** The longest search the server takes. */
 export const SEARCH_MAX = 200;
-/** The search waits this long after the last key. */
 export const SEARCH_WAIT_MS = 250;
-/** The list is read again this often while it is open. */
 const REFRESH_MS = 60_000;
 
-/** Which threads, from the address: `?view=closed&needsMe=1&mine=1`. */
 const ListSearch = z.object({
   view: z.enum(VIEWS).optional(),
   needsMe: z.literal("1").optional(),
@@ -60,7 +50,6 @@ function useSettled(value: string, ms: number): string {
 
 const dayKey = (date: Date) => `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
 
-/** The threads in runs of the same day, in the order they came. */
 function byDay(threads: readonly ThreadInfo[]): { key: string; date: Date; threads: ThreadInfo[] }[] {
   const days: { key: string; date: Date; threads: ThreadInfo[] }[] = [];
   for (const thread of threads) {
@@ -73,7 +62,6 @@ function byDay(threads: readonly ThreadInfo[]): { key: string; date: Date; threa
   return days;
 }
 
-/** "Today", "Yesterday", or the date: "Monday, December 7", with the year when it isn't this one. */
 function useDayLabel(): (date: Date) => string {
   const t = useMessages("chat");
   const { locale } = useLocale();
@@ -137,7 +125,6 @@ function ThreadRow({ thread, view }: { thread: ThreadInfo; view: View }) {
   );
 }
 
-/** The one control over which threads show: a view, and two narrowings that go with all but one. */
 function Which({ search, onChange }: { search: ListSearch; onChange: (next: ListSearch) => void }) {
   const t = useMessages("chat");
   const view = search.view ?? "all";

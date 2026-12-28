@@ -1,13 +1,3 @@
-// A routine's editor, new or existing, as groups of fields in a view of the routines' screen: its name, the instruction (it answers through the workspace's Principal
-// Agent, or through the agent an older routine was made with; a sector's process runs with no agent),
-// what makes it run (up to 8 triggers: a schedule in plain words read back by the server with its next run, an
-// email in one of the agent's inboxes, a call to its web address, and any number of events, each with a filter:
-// an issue or a debate, or any domain event the workspace records, such as a Base's row or a process run),
-// where it answers, which process of a sector it starts (with the run's input mapped from what fired it) or which
-// of the person's sectors debate it (the Principal Agent sums the debate up), its
-// limits, how a failure is told and whether each write asks first. A new one is created off
-// unless the person turns it on here. An existing one is saved as a draft (what's published keeps running) or
-// published as its next version, over the version the screen opened.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type {
   ActorRef,
@@ -51,30 +41,19 @@ export const TRIGGERS_MAX = 8;
 const PHRASE_MAX = 300;
 const PHRASE_PAUSE_MS = 400;
 const FILTER_MAX = 200;
-/** The author select's "no filter" value: never a person or an agent (those read `person:` / `agent:`). */
 const ANYONE = "anyone";
-/** The author select's value for a filter saved with several authors: kept as it is until changed. */
 const SEVERAL = "several";
-/** The domain event select's "type it in" value: never an event type (those have a dot). */
 const CUSTOM = "custom";
 const EVENT_TYPE_MAX = 163;
-/** Sectors at a debate routine's table, and its rounds of challenge (the server's limits). */
 const DEBATE_SECTORS_MAX = 8;
 const DEBATE_ROUNDS = [1, 2, 3, 5, 10] as const;
 
-/** `domain`: an event trigger on a domain event (a Base's row, a process run, a challenged premise). */
 const KINDS = ["schedule", "event", "domain", "email", "webhook"] as const;
 type Kind = (typeof KINDS)[number];
-/** Kinds a routine has at most one of. */
 const SINGLE: readonly Kind[] = ["schedule", "email", "webhook"];
 const TARGETS = ["dm", "channel", "file", "process", "debate"] as const;
-/**
- * "kept": a target this form doesn't set up (a new thread, a debate between agents made before sectors sat at
- * debates), kept as it is until changed.
- */
 type TargetKind = (typeof TARGETS)[number] | "kept";
 
-/** The server's defaults, shown so the person sees what they change. */
 const DEFAULT_POLICY: RoutinePolicy = {
   missed: "once",
   missedWindowMin: 60,
@@ -105,14 +84,12 @@ const NUMBER_LABEL = {
   pauseAfterFailures: "recur.form.pauseAfter",
 } as const;
 
-/** One trigger as the form holds it; `saved` is the trigger it was opened with (kept when nothing replaces it). */
 type TriggerDraft = {
   id: number;
   kind: Kind;
   saved?: RoutineTrigger;
   phrase: string;
   event: string;
-  /** A domain event typed in, not one of the list. */
   custom: boolean;
   authors: string[];
   labels: string;
@@ -122,7 +99,6 @@ type TriggerDraft = {
   from: string;
 };
 
-/** The fields a kept draft carries when it changed them (E13), with the label the warning names them by. */
 const FIELDS = {
   name: "recur.form.name",
   prompt: "recur.form.instruction",
@@ -130,7 +106,6 @@ const FIELDS = {
   target: "recur.form.target",
   triggers: "recur.form.triggers",
 } as const;
-/** Each policy setting is a field of its own. */
 const POLICY_FIELDS = {
   ...NUMBER_LABEL,
   missed: "recur.form.missed",
@@ -179,26 +154,18 @@ const listOf = (text: string) =>
     .map((each) => each.trim())
     .filter((each) => each !== "");
 
-/**
- * What a trigger's filter can meet in a listed domain event, picked from the list or typed in by its name: their
- * payloads carry no labels or text, and a challenged premise has no actor. An issue's or debate's event, or any
- * other typed in, may carry any.
- */
 function filtersOf(row: Pick<TriggerDraft, "kind" | "event">) {
   const event = row.event.trim();
   if (row.kind !== "domain" || !(DOMAIN_EVENTS as readonly string[]).includes(event))
     return { authors: true, text: true };
   return { authors: event !== "knowledge.premise_challenged", text: false };
 }
-/** Moving to an event that can't meet a filter drops it: it would never let the routine run. */
 function unmetFilters(event: string): Partial<TriggerDraft> {
   const next = filtersOf({ kind: "domain", event });
   return { ...(!next.authors && { authors: [] }), ...(!next.text && { labels: "", match: "" }) };
 }
 
-/** One field of a process run's input and the path in what fired the routine it is read from. */
 type MappingRow = { id: number; field: string; path: string };
-/** A run input's field, and a path's steps (`event.subjectId`), as the server takes them. */
 const INPUT_FIELD = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const PATH_STEP = /^[A-Za-z0-9_-]{1,64}$/;
 const PATH_DEPTH = 12;
@@ -207,11 +174,9 @@ const validPath = (path: string) => {
   const steps = path.split(".");
   return steps.length <= PATH_DEPTH && steps.every((step) => PATH_STEP.test(step));
 };
-/** Nothing typed in a row: it doesn't count. */
 const blankRow = (row: MappingRow) => row.field.trim() === "" && row.path.trim() === "";
 const rowValid = (row: MappingRow) => INPUT_FIELD.test(row.field.trim()) && validPath(row.path.trim());
 
-/** The value once it stopped changing for `ms`: a phrase is read when the person pauses. */
 export function useSettled(value: string, ms: number): string {
   const [settled, setSettled] = useState(value);
   useEffect(() => {
@@ -232,11 +197,8 @@ export function RoutineEditor({
   workspaceId: string;
   actors: Actors;
   channels: Channel[];
-  /** The routine to edit; without it, a new one. */
   routine?: Routine;
-  /** Back to where the editor opened from: after a save, or to cancel. */
   onClose: () => void;
-  /** A new routine was made: open it. */
   onCreated?: (made: Routine) => void;
 }) {
   const t = useMessages("work");
@@ -246,12 +208,9 @@ export function RoutineEditor({
   const describe = useErrorMessage("work");
   const outcome = useOutcome();
   const triggerText = useTriggerText();
-  // An existing routine opens on its draft when it has one, otherwise on what's published.
   const start: RoutineContent | undefined = routine?.draft ?? routine;
   const startPolicy = start?.policy ?? DEFAULT_POLICY;
   const [name, setName] = useState(start?.name ?? "");
-  // A new routine names no agent: the server gives it the Principal Agent (or none, for a sector's process). An
-  // existing one keeps the agent it was made with.
   const agentId = start?.agentId ?? null;
   const agentList = useApiQuery("listAgents", { workspaceId });
   const principalId = agentList.data?.find((agent) => agent.isPrimary && agent.archivedAt === null)?.id;
@@ -294,8 +253,7 @@ export function RoutineEditor({
     targetKind === "process" || routine?.target.kind === "process",
   );
   const offered = useOfferedProcesses(workspaceId, processes, targetKind === "process");
-  // Saved and published over the version and draft the editor opened, even if the list reads newer ones meanwhile.
-  // A draft a publication overtook goes over the current version once the person keeps it as the form has it now.
+  // Optimistic concurrency against the opened baseVersion/draft.
   const [baseVersion] = useState(routine?.draft?.baseVersion ?? routine?.version);
   const [draftRevision] = useState(routine?.draft?.revision ?? null);
   const behind = routine !== undefined && draftRevision !== null && baseVersion !== routine.version;
@@ -312,7 +270,6 @@ export function RoutineEditor({
       : (channels.find((channel) => channel.isMember)?.id ?? ""),
   );
   const [policy, setPolicy] = useState<RoutinePolicy>(startPolicy);
-  // The limits stay as typed until the routine is sent: a half-typed "1." is not 1 yet.
   const [limitText, setLimitText] = useState<Record<NumberKey, string>>(() => ({
     maxCostUsd: formatLimit(startPolicy.maxCostUsd, mark),
     maxSteps: String(startPolicy.maxSteps),
@@ -325,14 +282,11 @@ export function RoutineEditor({
   ) as Record<NumberKey, number | undefined>;
   const limitsValid = NUMBERS.every((each) => limits[each.key] !== undefined);
   const [active, setActive] = useState(false);
-  // The limits are a row that opens, as most routines keep the defaults. What is typed lives above the row, so
-  // closing it loses nothing; a limit that can't be sent keeps it open.
+  // Keep limit drafts above the collapsible row so closing loses nothing.
   const [limitsOpen, setLimitsOpen] = useState(false);
-  // The inbox is read as the agent the routine answers through.
   const mailAgent = agentId ?? principalId ?? "";
   const timezone = browserTimezone();
 
-  // One schedule and one inbox at most: their reads belong to that row.
   const scheduleRow = rows.find((row) => row.kind === "schedule");
   const emailRow = rows.find((row) => row.kind === "email");
   const phrase = scheduleRow?.phrase.trim() ?? "";
@@ -388,8 +342,7 @@ export function RoutineEditor({
           ...(kept?.labels !== undefined && row.labels === kept.labels.join(", ") && { labels: kept.labels }),
           ...(kept?.match !== undefined && row.match === kept.match && { match: kept.match }),
         };
-        // A field the event can't meet is never sent anew: only one saved on this same event, left as it was,
-        // goes back as it is (shown, to be seen and cleared).
+        // Keep unsupported filter fields only when loaded on the same event and untouched.
         const meets = filtersOf(row);
         const asSaved = row.saved?.kind === "event" && row.saved.event === event ? kept : undefined;
         const filter = Object.fromEntries(
@@ -406,7 +359,6 @@ export function RoutineEditor({
         const kept = row.saved?.kind === "email" ? row.saved.filter : undefined;
         const filter = { ...kept, ...(senders.length > 0 ? { from: senders } : { from: undefined }) };
         const clean = Object.fromEntries(Object.entries(filter).filter(([, value]) => value !== undefined));
-        // A box picked for another agent doesn't count for this one.
         return !readable.some((box) => box.accountId === row.accountId) || row.folder.trim() === ""
           ? undefined
           : {
@@ -466,8 +418,7 @@ export function RoutineEditor({
           },
         };
 
-  // E13: what the form sends, against the draft's base and the newer version. The fields both changed are named
-  // before keeping, and one more such field asks to keep again.
+  // Compare against draft base and newer version to flag conflicting fields.
   const base = baseRead.data?.content;
   const sent = content();
   const differ = (a: unknown, b: unknown) => canonical(a) !== canonical(b);
@@ -500,16 +451,14 @@ export function RoutineEditor({
   const keeping = `${routine?.version}:${both.join()}`;
   const overtaken = behind && kept !== keeping;
   const editVersion = behind && !overtaken ? routine?.version : baseVersion;
-  // A draft kept over a newer version is rebased by the server: a target left as in the draft's base becomes the
-  // newer version's. The routine's sector follows the target that will run, not the one the form shows.
+  // Effective target follows server rebase when untouched.
   const effectiveTarget =
     behind && routine !== undefined && base != null && target !== undefined && !differ(target, base.target)
       ? routine.target
       : target;
   const started =
     effectiveTarget?.kind === "process" ? processes.process(effectiveTarget.processId) : undefined;
-  // The routine belongs to the sector of the process it starts: set with the routine, not with a draft. The
-  // server checks a draft's process against the routine's sector as it is, so a move is only published.
+  // Server validates draft process against current sector, so moves only publish.
   const moves = started !== undefined && started.sectorId !== (routine?.sectorId ?? null);
   const sector = moves ? { sectorId: started.sectorId } : {};
   const ready =
@@ -550,8 +499,7 @@ export function RoutineEditor({
       );
       return;
     }
-    // Published over the version this screen opened, clearing the draft it opened in the same request: another
-    // publication or draft save in between asks to reload.
+    // Optimistic concurrency on opened version and draft.
     publish.mutate(
       {
         workspaceId,
@@ -1036,7 +984,6 @@ function EventFields({
   const t = useMessages("work");
   const event = row.event.trim();
   const wrongType = row.custom && event !== "" && !EVENT_TYPE.test(event);
-  // A filter the event can't meet isn't offered; one saved before on this same event stays shown, to be seen and cleared.
   const meets = filtersOf(row);
   const saved = row.saved?.kind === "event" && row.saved.event === event ? row.saved.filter : undefined;
   const authors = meets.authors || (saved?.authors !== undefined && row.authors.length > 0);
@@ -1142,11 +1089,6 @@ function EventFields({
   );
 }
 
-/**
- * The process a routine starts, picked among the processes of the sectors this person leads (each with its
- * sector and whether it runs), and the run's input: each field read from a path in what fired the routine
- * (`event.subjectId`, the row of a Base's row event).
- */
 function ProcessFields({
   processes,
   offered,
@@ -1157,13 +1099,11 @@ function ProcessFields({
   moves,
 }: {
   processes: RoutineProcesses;
-  /** The processes this person may have a routine start; undefined while it is being read. */
   offered: Process[] | undefined;
   processId: string;
   onProcess: (id: string) => void;
   mapping: MappingRow[];
   onMapping: (rows: MappingRow[]) => void;
-  /** The process is another sector's than the routine's: publishing moves the routine there. */
   moves: boolean;
 }) {
   const t = useMessages("work");
@@ -1271,7 +1211,6 @@ function ProcessFields({
   );
 }
 
-/** `person:id` / `agent:id`, as the filter saves an author. */
 function actorOf(value: string): ActorRef {
   const [type, id = ""] = value.split(":");
   return { type: type === "agent" ? "agent" : "person", id };

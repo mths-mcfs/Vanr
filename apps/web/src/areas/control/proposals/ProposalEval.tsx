@@ -1,7 +1,3 @@
-// In the group of a pending change to an agent's instructions: run the agent's test cases with the
-// current and the proposed text and compare. It only informs the decision. While a run is going it is
-// read again every 1.5 s, as the cases finish one by one. When the cases can't be read, or the agent
-// has none, the block stays out of the way.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentEval, AgentEvalSide, Proposal } from "@vanr/contract";
 import { Button } from "@vanr/ui";

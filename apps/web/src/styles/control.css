@@ -1,16 +1,4 @@
-/*
- * The control center: approvals, proposals and the cards a conversation shows. Loaded with the area's
- * chunk. Tokens only, as in app.css (styles.test.ts reads this file).
- *
- * Every request, proposal and card is one group of the shared blocks: an identity row, key-value rows,
- * then the actions. What this file adds is what a row cannot hold: a key whose value runs over a line,
- * a passage of literal text (the exact effect sits in a well in the mono face, because it is the text
- * that will run), a quiet sentence, the folded trail, the receipt's rows, and the compact rhythm the
- * same groups take inside a conversation.
- */
 @layer vanr.app {
-  /* ---------- the pages ---------- */
-
   .control-list {
     margin: 0;
     padding: 0;
@@ -26,9 +14,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* ---------- the parts of a group ---------- */
-
-  /* A key whose value may run over a line: the value wraps and keeps to the right. */
   .control-fact .vr-row__title {
     flex: 1 0 8rem;
   }
@@ -105,7 +90,6 @@
     color: var(--vr-danger-fg);
   }
 
-  /* One quiet sentence as a line of the group. */
   .control-line {
     margin: 0;
     padding: 0.9375rem 1.125rem;
@@ -120,7 +104,6 @@
     color: var(--vr-decision);
   }
 
-  /* The trail, folded into a row whose chevron turns down when open. */
   .control-trail > summary {
     list-style: none;
   }
@@ -152,13 +135,10 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* The question's answers start where its text does. */
   .control-choices {
     justify-content: flex-start;
     padding-inline-start: 1.125rem;
   }
-
-  /* ---------- the receipt ---------- */
 
   .control-receipt__list {
     margin: 0;
@@ -197,8 +177,6 @@
     color: var(--vr-danger-fg);
   }
 
-  /* ---------- inside a conversation: the same groups, compact ---------- */
-
   :where(.control-compact, .control-item:not(.control-list *)) .vr-identity {
     gap: var(--vr-space-3);
     padding: var(--vr-space-3) 0.875rem var(--vr-space-3) 1.125rem;
@@ -220,8 +198,6 @@
   :where(.control-compact, .control-item:not(.control-list *)) .control-passage {
     padding-block: 0.6875rem 0.875rem;
   }
-
-  /* ---------- the decision's dialogs ---------- */
 
   .control-form {
     display: flex;
@@ -247,7 +223,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* The settings sections under connections/ lay out their buttons with this. */
   .approval__actions {
     display: flex;
     flex-wrap: wrap;
@@ -255,8 +230,6 @@
     justify-content: flex-end;
     gap: var(--vr-space-2);
   }
-
-  /* ---------- test cases ---------- */
 
   .eval {
     display: grid;
@@ -341,7 +314,6 @@
     justify-self: start;
   }
 
-  /* The groups of a page, 18px apart, as the shared blocks space them. */
   .control-list > li + li,
   .control-list + .vr-group,
   .vr-empty + .vr-group,

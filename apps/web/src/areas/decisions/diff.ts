@@ -1,10 +1,5 @@
-// A line diff between a wiki page's text and the text a decision would write over it, for the preview
-// shown before resolving. Longest common subsequence over lines; past a size where that grows too
-// slow, the whole text reads as replaced, which is still true.
-
 export type DiffLine = { kind: "add" | "del" | "same"; text: string };
 
-/** Lines times lines past which the table would be too big: the diff then replaces everything. */
 const MAX_CELLS = 4_000_000;
 
 const linesOf = (text: string): string[] => (text === "" ? [] : text.replace(/\r\n?/g, "\n").split("\n"));

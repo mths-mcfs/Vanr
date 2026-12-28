@@ -1,5 +1,3 @@
-// Cover picker popover for a wiki page: built-in theme presets and Drive image upload (passing channelId
-// for channel-scoped pages and warning explicitly before uploading on private pages).
 import { endpoints, isApiError } from "@vanr/client";
 import { useVanrClient } from "@vanr/client/react";
 import type { WikiAccess, WikiCover } from "@vanr/contract";

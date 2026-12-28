@@ -1,5 +1,3 @@
-// Every route declared in `src/routes.ts`, every settings section and every redirect opens without
-// page errors, console errors, HTTP 5xx answers, blank screens or reserved placeholders.
 import { createHmac } from "node:crypto";
 import type { APIRequestContext, BrowserContext, Page } from "@playwright/test";
 import { fillPath, REDIRECTS, ROUTES, type RouteId, SETTINGS_SECTIONS } from "../src/routes.ts";
@@ -87,7 +85,6 @@ async function checkRoute(
     if (options.expectedUrl !== undefined) {
       await expect(page, `redirect for ${path}`).toHaveURL(options.expectedUrl);
     }
-    // Wait for lazy chunks, route suspense fallbacks, and screen loading skeletons to clear.
     await expect(page.locator('[aria-busy="true"]'), `loading settled on ${path}`).toHaveCount(0, {
       timeout: 15_000,
     });

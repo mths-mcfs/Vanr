@@ -1,8 +1,3 @@
-// The customer's own Postgres databases, for the agent to read under the rules set on it: connected
-// by a connection string or by its fields. The connection is encrypted by default (`require`); checking
-// the server's certificate (`verify-full`) is a choice per connection, and no encryption at all only works
-// where this server allows it. Vanr checks the connection when it is saved, says whether the login could
-// change data (the agent still only reads) and suggests columns to hide. The password is never shown back.
 import { isApiError, isStaleVersion } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { DatabaseConnectInput, DatabaseConnection, DatabaseProvider } from "@vanr/contract";
@@ -57,7 +52,6 @@ export const TLS = ["require", "verify-full", "disable"] as const;
 type Tls = (typeof TLS)[number];
 export const DB_ACTIONS = ["tables", "describe", "query"] as const;
 type DbAction = (typeof DB_ACTIONS)[number];
-/** How many suggested columns a row names before it only counts the rest. */
 const SUGGESTED_SHOWN = 3;
 const READS = ["listDatabases"] as const;
 
@@ -244,10 +238,6 @@ export function useDatabases(workspaceId: string, offersId: string): Part {
   return { kind: "databases", pending: false, groups, offers, overlays };
 }
 
-/**
- * The text of a refusal from the database side: the network rule's "TLS only" is about an encrypted
- * Postgres connection here, not about an https:// address as for connectors.
- */
 function useDescribeDatabase() {
   const t = useMessages("control");
   const describe = useErrorMessage("control");
@@ -255,7 +245,6 @@ function useDescribeDatabase() {
     isApiError(error) && error.rawCode === "tls_required" ? t("db.tlsRefused") : describe(error);
 }
 
-/** The sslmode a connection string asks for, when it names one of the three. */
 export function sslmodeIn(text: string): Tls | undefined {
   const query = text.trim().split("?")[1];
   if (query === undefined) return undefined;

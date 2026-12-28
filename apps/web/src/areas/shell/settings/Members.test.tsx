@@ -1,4 +1,3 @@
-// Members and invitations. Ana owns Birchwood, Jonas is an admin there, Íris and Tomás are members.
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { chooseOption, newServer, renderApp } from "../../../../test/app.tsx";
@@ -13,12 +12,10 @@ const row = (name: string) =>
 const roleOf = (server: ReturnType<typeof newServer>, userId: string) =>
   server.state.members.find((m) => m.workspaceId === "workspace_birchwood" && m.userId === userId)?.role;
 type App = Awaited<ReturnType<typeof renderApp>>;
-/** Opens a person's dialog from their row. */
 const open = async (app: App, name: string) => {
   await app.user.click(await screen.findByRole("button", { name: new RegExp(`^${name} \\S+@`) }));
   return screen.findByRole("dialog", { name });
 };
-/** Opens the invitation form. */
 const inviting = async (app: App) => {
   await app.user.click(await screen.findByRole("button", { name: "Invite people" }));
   return screen.findByRole("form", { name: "Invite someone" });
@@ -49,7 +46,6 @@ describe("members", () => {
     expect(roleOf(app.server, "usr_tomas")).toBe("admin");
     await app.user.click(within(dialog).getByRole("button", { name: "Close" }));
     expect(row("Tomás Eriksen")?.textContent).toContain("Admin");
-    // An admin can't give the owner role.
     const iris = within(await open(app, "Íris Valença")).getByRole("combobox", {
       name: "Change Íris Valença's role",
     });

@@ -1,7 +1,3 @@
-// How a debate ended, as the page's first groups after the debate itself: the synthesis (decision, summary,
-// where the table agrees and what is still open, dissent, the majority before and after the challenges) with
-// the verdict and its acceptance, the issues already made, the steps it proposes, where the verdict goes,
-// and a row to the blind read (a sub-view) that checks whether the debate beat a single agent's first answer.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { DebateDetail, DebateIssueItem } from "@vanr/contract";
 import { Button, Group, GroupActions, Row, SwitchRow } from "@vanr/ui";
@@ -22,19 +18,16 @@ import {
   useOnce,
 } from "./shared.tsx";
 
-/** The server takes at most this many steps per request, with these lengths. */
 const ISSUES_PER_REQUEST = 30;
 const ISSUE_TITLE_MAX = 300;
 const ISSUE_OWNER_MAX = 100;
 const ISSUE_STEP_MAX = 500;
 
-/** Cuts text to a limit without leaving half an emoji or a trailing space, as the server keeps it. */
 export function fit(text: string, max: number): string {
   const cut = text.trim().slice(0, max);
   return (/[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut).trimEnd();
 }
 
-/** A step of the synthesis as the server takes it; its title matches the issue it becomes. */
 export function issueItem(step: { title: string; owner?: string; step?: string }): DebateIssueItem {
   const owner = step.owner?.trim() ?? "";
   const detail = step.step?.trim() ?? "";
@@ -230,7 +223,6 @@ function Steps({
   );
 }
 
-/** The verdict's line in the synthesis group: who accepted or reverted it, the veto, and what who steers can do. */
 function Verdict({ workspaceId, debate, directory, steers }: Props) {
   const t = useMessages("debates");
   const when = useRelativeTime();
@@ -281,7 +273,6 @@ function Verdict({ workspaceId, debate, directory, steers }: Props) {
   );
 }
 
-/** The blind read, a sub-view: the pair is drawn on the server the first time it is asked for. */
 export function BlindRead({ workspaceId, debateId }: { workspaceId: string; debateId: string }) {
   const t = useMessages("debates");
   return (

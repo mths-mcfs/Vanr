@@ -1,9 +1,3 @@
-// What each kind of item says about itself, as key-value rows under its identity: the evidence the person
-// needs and the reason it stopped. In the queue that is all, and the reason opens the item's page; on the
-// page, rows also lead to where it came from (the conversation, the process run, the debate, the desk
-// conversation), and what a row can only hint at gets a group of its own below: the sectors at a debate's
-// table, every page a promotion conflicts with. An approval's rows and evidence come from the approval itself
-// (Approval.tsx).
 import type { Approval, DecisionItem } from "@vanr/contract";
 import { Group, Row, Tile } from "@vanr/ui";
 import { Blocks } from "lucide-react";
@@ -14,7 +8,6 @@ import { gateReasons } from "./Approval.tsx";
 import type { KindView } from "./payload.ts";
 import { type Processes, type Sectors, sectorTone } from "./shared.tsx";
 
-/** The answers some kinds offer instead of free text. The value sent is the key. */
 export const PRESETS = {
   cross_sector_debate: ["accept_synthesis", "uphold_objection"],
   premise_challenged: ["update_page", "keep_page"],
@@ -22,7 +15,6 @@ export const PRESETS = {
   desk_handoff: ["taken"],
 } as const;
 
-/** A process step's gap or objection: the step goes on only on a yes, so the person approves or rejects. */
 const STEP_PRESETS = ["approve", "reject"] as const;
 
 type PresetKind = keyof typeof PRESETS;
@@ -36,15 +28,12 @@ export const presetsOf = (item: Pick<DecisionItem, "kind" | "subjectKind">): rea
       ? PRESETS[item.kind]
       : null;
 
-/** A preset's button, named after what it does. */
 export const presetAction = (preset: Preset) =>
   preset === "approve" ? "act.approve_step" : preset === "reject" ? "act.refuse" : (`act.${preset}` as const);
 
-/** Writing a rule down applies to every kind a person answers, except handing a conversation back. */
 export const capturesKnowledge = (kind: DecisionItem["kind"]) =>
   kind !== "action_approval" && kind !== "desk_handoff";
 
-/** One key and its value. The value is cut to one line in the queue; on the item's page it wraps. */
 function Fact({ title, value, link }: { title: string; value?: ReactNode; link?: ReactElement | undefined }) {
   const shown = value !== undefined && value !== null && value !== "";
   return (
@@ -58,7 +47,6 @@ function Fact({ title, value, link }: { title: string; value?: ReactNode; link?:
   );
 }
 
-/** The process run an item waits in; the processes list when the item does not name its process. */
 function processLink(workspaceId: string, item: DecisionItem): ReactElement | undefined {
   if (item.processRunId === null) return undefined;
   const processId = item.payload.processId;
@@ -81,9 +69,7 @@ export function KindFacts({
   item: DecisionItem;
   view: KindView;
   processes: Processes;
-  /** The approval behind an approval's item, once loaded. */
   approval: Approval | undefined;
-  /** On the item's own page the reason links nowhere; in the queue it opens the page with the full evidence. */
   onPage: boolean;
 }) {
   const t = useMessages("decisions");
@@ -207,7 +193,6 @@ export function KindFacts({
   }
 }
 
-/** On the item's page: what its rows only hint at. Kinds whose rows say it all add nothing. */
 export function KindEvidence({ view, sectors }: { view: KindView; sectors: Sectors }) {
   const t = useMessages("decisions");
   switch (view.kind) {

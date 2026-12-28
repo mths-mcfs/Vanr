@@ -1,10 +1,3 @@
-// The Usage section of the settings: the workspace's budget this month and what it has spent of it, what
-// the Principal Agent and each sector spent this month against their own budgets, where the spend went by
-// kind over a period the person picks, and the default monthly budget. The workspace's budget counts all
-// of its model spend except the search index's embeddings, which this server pays: the agent's runs and
-// the calls made for no agent (search answers, wiki checks, agent drafts), which stop once it is spent.
-// A sector spends from its own monthly cap. Only someone who may see usage opens this section; changing
-// the default needs `configure` too, and the server decides both.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import { can, type Sector, type UsageReport, type WorkspaceSettings } from "@vanr/contract";
 import {
@@ -34,9 +27,7 @@ import { PartError, PartLoading, useForgetReadOnLoss, useLatch } from "./shared.
 
 // The server's bounds for the default (routes/workspaces.ts, agentBudgetDefaultUsd).
 export const DEFAULT_BUDGET = { min: 0, max: 100_000, step: "any" } as const;
-/** The one kind the server pays itself: it shows, but the workspace's budget leaves it out. */
 const UNBUDGETED = "embedding";
-/** The kinds of spend the server reports, each with its own label; any other reads as "other". */
 const KINDS = [
   "model",
   "embedding",
@@ -53,13 +44,11 @@ const KINDS = [
   "debate",
   "other",
 ] as const;
-/** The periods the spend by kind can cover: this month, or the last days up to today. */
 const PERIODS = ["month", "days7", "days30", "days90"] as const;
 type Period = (typeof PERIODS)[number];
 const DAYS: Record<Exclude<Period, "month">, number> = { days7: 7, days30: 30, days90: 90 };
 const READS = ["getUsageReport", "getSettings"] as const;
 
-/** Dollars in the person's language; an amount above zero but under a cent is not shown as zero. */
 function useDollars() {
   const { locale } = useLocale();
   const t = useMessages("control");
@@ -79,7 +68,6 @@ const shareOf = (spent: number, budget: number, spentAll: boolean) => {
   return spentAll ? percent : Math.min(percent, 99);
 };
 
-/** A spend against its budget: the bar, then the figure and the budget it is out of. */
 function Spend({
   spent,
   budget,
@@ -91,7 +79,6 @@ function Spend({
   budget: number | null;
   label: string;
   exhausted?: boolean;
-  /** The quiet note after the figure, in place of "of {budget}". */
   note?: string;
 }) {
   const t = useMessages("control");
@@ -158,7 +145,6 @@ export function UsageSection() {
   );
 }
 
-/** The month: the workspace's budget, then what the Principal Agent and each sector spent of their own. */
 function Month({ workspaceId, report }: { workspaceId: string; report: UsageReport }) {
   const t = useMessages("control");
   const { locale } = useLocale();
@@ -258,7 +244,6 @@ function SectorSpend({ workspaceId, sector }: { workspaceId: string; sector: Sec
   );
 }
 
-/** The first day of a period, as the server reads `since`; this month asks for nothing. */
 function sinceOf(period: Period): string | undefined {
   if (period === "month") return undefined;
   const day = new Date();
@@ -266,7 +251,6 @@ function sinceOf(period: Period): string | undefined {
   return day.toISOString().slice(0, 10);
 }
 
-/** Where the spend went by kind, over a period: this month (the month's own report) or the last days. */
 function Kinds({ workspaceId, month }: { workspaceId: string; month: UsageReport | undefined }) {
   const t = useMessages("control");
   const dollars = useDollars();
@@ -334,7 +318,6 @@ function Kinds({ workspaceId, month }: { workspaceId: string; month: UsageReport
   );
 }
 
-/** The monthly budget the Principal Agent spends from when it has none of its own. Read by whoever sees usage; changed with `configure`. */
 function DefaultBudget({ workspaceId, settings }: { workspaceId: string; settings: WorkspaceSettings }) {
   const t = useMessages("control");
   const describe = useErrorMessage("control");

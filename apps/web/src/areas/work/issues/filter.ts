@@ -1,5 +1,3 @@
-// The issues' AND/OR filter, without React: what each rule looks at, how it is judged and what the screen
-// offers for each key. A saved view keeps this filter; the server only checks its shape.
 import type {
   Issue,
   IssueField,
@@ -10,22 +8,18 @@ import type {
   IssueFilterRule,
 } from "@vanr/contract";
 
-/** A blocker still open blocks; a finished one doesn't. */
 export const isBlocked = (issue: Issue) =>
   issue.blockedBy.some((blocker) => blocker.status !== "done" && blocker.status !== "canceled");
 
 export const EMPTY_FILTER: IssueFilter = { match: "all", rules: [] };
 
-/** The server's own limits (issue-fields): the builder stops at them. */
 export const FILTER_MAX_RULES = 30;
 
 export const isGroup = (rule: IssueFilterRule | IssueFilter): rule is IssueFilter => "match" in rule;
 
-/** The rules, groups counted in, for "Filter (3)". */
 export const ruleCount = (filter: IssueFilter): number =>
   filter.rules.reduce((count, rule) => count + (isGroup(rule) ? ruleCount(rule) : 1), 0);
 
-/** A key's values on the issue: a list where the key holds several (the labels). */
 function valuesOf(issue: Issue, key: IssueFilterKey): IssueFieldValue[] {
   switch (key) {
     case "status":
@@ -63,7 +57,6 @@ function compare(a: IssueFieldValue, b: IssueFieldValue): number | null {
   return null;
 }
 
-/** One rule against the issue. A key with several values (labels): `is` holds when any of them matches. */
 export function ruleMatches(issue: Issue, rule: IssueFilterRule): boolean {
   const have = valuesOf(issue, rule.key);
   const want = rule.value ?? null;
@@ -93,19 +86,16 @@ export function ruleMatches(issue: Issue, rule: IssueFilterRule): boolean {
   }
 }
 
-/** A group: `all` needs every rule, `any` one (so an empty `any` group holds for nothing). */
 function groupMatches(issue: Issue, group: IssueFilter): boolean {
   const holds = (rule: IssueFilterRule | IssueFilter) =>
     isGroup(rule) ? groupMatches(issue, rule) : ruleMatches(issue, rule);
   return group.match === "all" ? group.rules.every(holds) : group.rules.some(holds);
 }
 
-/** The whole filter: an empty one is no filter and lets everything through; otherwise its groups judge. */
 export function matches(issue: Issue, filter: IssueFilter): boolean {
   return filter.rules.length === 0 || groupMatches(issue, filter);
 }
 
-/** A rule still being filled in (no value yet) filters nothing: it is left out before judging and saving. */
 export function completeFilter(filter: IssueFilter): IssueFilter {
   return {
     match: filter.match,
@@ -120,7 +110,6 @@ export function completeFilter(filter: IssueFilter): IssueFilter {
   };
 }
 
-/** What the screen asks for as a key's value. */
 export type ValueKind =
   | "stage"
   | "column"
@@ -185,7 +174,6 @@ export function valueKindOf(key: IssueFilterKey, fields: readonly IssueField[]):
   }
 }
 
-/** The operations that make sense for each kind of value. */
 export function opsFor(kind: ValueKind): IssueFilterOp[] {
   switch (kind) {
     case "text":

@@ -1,10 +1,3 @@
-// A page's live document: one Y.Doc per open page, kept in sync by the server's Hocuspocus. The
-// server stamps who each person is in the presence, and says by a stateless message when the draft
-// was published, discarded or ran into a newer version.
-//
-// How the server ends a socket decides what happens next: an ended session sends the person to sign
-// in, a rejected update (4412, 4413) drops the local document and loads the page again, and a lost
-// right (4403) leaves the published text to read. Everything else reconnects on its own.
 import { HocuspocusProvider, HocuspocusProviderWebsocket } from "@hocuspocus/provider";
 import { useEffect, useRef, useState } from "react";
 import * as Y from "yjs";
@@ -29,37 +22,24 @@ export type LiveEvent =
   | { type: "draft_save_failed" }
   | { type: "annotations_changed"; action?: string; annotationId?: string }
   | { type: "synced" }
-  /** The server changed what this person may do on the page (a lock, a revoked read): read it again. */
   | { type: "rights" };
 
 export type Live = {
   doc: Y.Doc;
   provider: HocuspocusProvider;
-  /** Synchronous read-only flag updated immediately on 4409/4403/4422/4401/4412/4413/readonly sync. */
   isReadOnly?: () => boolean;
-  /** Synchronous access-revocation flag updated immediately on 4403/4401/auth failure. */
   isRevoked?: () => boolean;
-  /** Subscribes to synchronous read-only transitions before React flushes state updates. */
   onReadOnlyChange?: (listener: (readOnly: boolean) => void) => () => void;
 };
 
 export type LiveState = {
   live: Live | null;
   status: LiveStatus;
-  /** Changes made here that the server has not confirmed yet. */
   unsynced: number;
   peers: LivePeer[];
-  /**
-   * The document synced with the server at least once: from then on it stays the one on screen, also
-   * while the connection is away (edits wait in it and sync on reconnect).
-   */
+  /** True once the current Y.Doc synced with the server; keeps the editor and queued edits in place across disconnects. */
   ready: boolean;
-  /** The server opened the page to read only (a locked page, for someone who may not unlock it). */
   readOnly: boolean;
-  /**
-   * The document changed since it was opened or last published: here, or by someone else once it synced (their
-   * text shows in the editor before the server's draft flag is read again).
-   */
   touched: boolean;
   clearTouched: () => void;
 };
@@ -96,7 +76,6 @@ function peersOf(provider: HocuspocusProvider): LivePeer[] {
     if (clientId === me || typeof user !== "object" || user === null) continue;
     const { id, name, color, kind } = user as Record<string, unknown>;
     if (typeof id !== "string" || typeof name !== "string" || name === "") continue;
-    // One person in two tabs is one face.
     if (peers.some((peer) => peer.id === id)) continue;
     peers.push({
       clientId,
@@ -109,7 +88,6 @@ function peersOf(provider: HocuspocusProvider): LivePeer[] {
   return peers;
 }
 
-/** Opens the page's live document while `enabled`, and closes it when the page closes. */
 export function useLive(
   workspaceId: string,
   slug: string,
@@ -148,7 +126,6 @@ export function useLive(
       syncReadOnly = next;
       for (const listener of readOnlyListeners) listener(next);
     };
-    /** The server took the page away from this person: stop for good, never reconnect. */
     const deny = () => {
       stopped = true;
       syncRevoked = true;
@@ -157,7 +134,6 @@ export function useLive(
       socket.disconnect();
       handler.current({ type: "rights" });
     };
-    /** The client's editor schema is older than the server's: stop reconnecting and ask for a reload. */
     const outdated = () => {
       stopped = true;
       setSyncReadOnly(true);
@@ -223,8 +199,7 @@ export function useLive(
     provider.attach();
     // Being on the page is declared here; the server writes who it is over whatever is sent.
     provider.setAwarenessField("user", { present: true });
-    // A change of this person's, or one from the server after the first sync: someone else's text, an agent's,
-    // or a version merged in (a "published" or "discarded" notice that follows it says where that left the draft).
+    // Mark touched on local edits or post-sync remote updates.
     const onUpdate = (_update: Uint8Array, origin: unknown) => {
       if (origin !== provider || synced) setTouched(true);
     };
@@ -258,10 +233,7 @@ export function useLive(
   return { live, status, unsynced, peers, ready, readOnly, touched, clearTouched: () => setTouched(false) };
 }
 
-/**
- * Waits up to about three seconds for the changes still on their way, before a publish reads them.
- * False when some are still on their way: publishing then would leave them out.
- */
+/** Waits ~3s for unsynced updates; returns false if any remain. */
 export async function settle(live: Live | null): Promise<boolean> {
   for (let attempt = 0; attempt < 50 && live?.provider.hasUnsyncedChanges === true; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, 60));

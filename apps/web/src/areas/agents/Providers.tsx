@@ -1,6 +1,3 @@
-// Workspace AI providers and API credentials: list active and revoked keys across all 11 supported
-// providers (including custom OpenAI-compatible servers like Ollama and LM Studio), set the workspace's
-// primary credential, rotate keys or update custom model catalogs, and revoke or permanently remove entries.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import {
   CREDENTIAL_PROVIDERS,
@@ -154,7 +151,6 @@ function parseCustomModelDrafts(
   return { ok: true, models };
 }
 
-/** The settings section: workspace AI providers, credentials and primary selection. */
 export function ProvidersSection() {
   const t = useMessages("agents");
   const common = useMessages("common");

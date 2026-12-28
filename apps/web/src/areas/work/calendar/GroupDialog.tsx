@@ -1,6 +1,3 @@
-// The calendar's dialogs are made of a group: the dialog is the raised box, its first row says what it is about
-// (and holds the close button), then key-value rows, then the actions. A second group in the same dialog sits
-// under its quiet label.
 import { Button, Dialog, DialogClose, DialogContent, type DialogContentProps } from "@vanr/ui";
 import { X } from "lucide-react";
 import type { ReactNode } from "react";
@@ -13,7 +10,6 @@ export function GroupDialog({
   onCloseAutoFocus,
   children,
 }: {
-  /** Names the dialog; the identity row shows it. */
   title: string;
   onClose: () => void;
   size?: "md" | "lg";
@@ -35,7 +31,6 @@ export function GroupDialog({
   );
 }
 
-/** The close button at the end of a dialog's identity row. */
 export function CloseButton() {
   const common = useMessages("common");
   return (
@@ -45,7 +40,6 @@ export function CloseButton() {
   );
 }
 
-/** A row of a group that is a sentence or a control rather than a key and its value. */
 export function FreeRow({ tone, children }: { tone?: "muted" | "decision"; children: ReactNode }) {
   return (
     <div className="work-cal-free" data-tone={tone}>

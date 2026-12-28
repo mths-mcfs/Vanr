@@ -32,15 +32,12 @@ describe("the issues' filter", () => {
     expect(ruleMatches(i, { key: "field:delivery", op: "gt", value: "2026-11-30" })).toBe(true);
     expect(ruleMatches(i, { key: "field:urgent", op: "is", value: true })).toBe(true);
     expect(ruleMatches(i, { key: "field:phase", op: "is", value: "opt_b" })).toBe(true);
-    // No value: empty holds, "is" doesn't and "is not" does.
     const bare = issue({ assignee: null, fields: {}, dueDate: null });
     expect(ruleMatches(bare, { key: "assignee", op: "empty" })).toBe(true);
     expect(ruleMatches(bare, { key: "field:pts", op: "is", value: 5 })).toBe(false);
     expect(ruleMatches(bare, { key: "field:pts", op: "is_not", value: 5 })).toBe(true);
     expect(ruleMatches(bare, { key: "due", op: "lt", value: "2030-01-01" })).toBe(false);
-    // A kind that differs doesn't match by mistake ("5" text against the number 5).
     expect(ruleMatches(i, { key: "field:pts", op: "contains", value: "5" })).toBe(false);
-    // A blocker still open blocks; a finished one doesn't.
     const open = { id: "b", number: 2, status: "in_progress", title: "B" } as const;
     expect(ruleMatches(issue({ blockedBy: [open] }), { key: "blocked", op: "is", value: true })).toBe(true);
     expect(
