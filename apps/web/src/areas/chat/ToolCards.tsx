@@ -1,11 +1,12 @@
 import { Button, Icon } from "@vanr/ui";
-import { ChevronRight, Code2, Database, Search, Terminal, TriangleAlert } from "lucide-react";
+import { ChevronRight, Code2, Database, Puzzle, Search, Terminal, TriangleAlert } from "lucide-react";
 import { useId, useMemo, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import type { LiveStep } from "./live.ts";
 import {
   type CodeRunCardData,
   type ParsedToolCard,
+  type PluginStructuredCardData,
   type PreviewTable,
   parseToolCards,
   type QueryBaseCardData,
@@ -59,15 +60,16 @@ function DataTable({ table, label }: { table: PreviewTable; label: string }) {
   const t = useMessages("chat");
   if (table.columns.length === 0 || table.rows.length === 0) return null;
   const hiddenCols = table.totalColumns - table.columns.length;
+  const cols = keyEntries(table.columns, (column) => column);
   return (
     <>
       <div className="chat-table-wrap">
         <table className="chat-table" aria-label={label}>
           <thead>
             <tr>
-              {table.columns.map((column) => (
-                <th key={column} scope="col">
-                  {column}
+              {cols.map((col) => (
+                <th key={col.key} scope="col">
+                  {col.item}
                 </th>
               ))}
             </tr>
@@ -76,8 +78,8 @@ function DataTable({ table, label }: { table: PreviewTable; label: string }) {
             {table.rows.map((row, rowIndex) => (
               // biome-ignore lint/suspicious/noArrayIndexKey: preview snapshot rows never reorder.
               <tr key={rowIndex}>
-                {table.columns.map((column, colIndex) => (
-                  <td key={column}>{row[colIndex] ?? ""}</td>
+                {cols.map((col, colIndex) => (
+                  <td key={col.key}>{row[colIndex] ?? ""}</td>
                 ))}
               </tr>
             ))}
@@ -291,6 +293,95 @@ function RawToolCard({ card }: { card: RawToolCardData }) {
   );
 }
 
+function keyEntries<T>(items: readonly T[], baseOf: (item: T) => string): { key: string; item: T }[] {
+  const seen = new Map<string, number>();
+  return items.map((item) => {
+    const base = baseOf(item);
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    return { key: `${base}#${count}`, item };
+  });
+}
+
+function PluginStructuredCard({ card }: { card: PluginStructuredCardData }) {
+  const t = useMessages("chat");
+  const { card: spec } = card;
+  const label = card.detail ? `${spec.title} · ${card.detail}` : spec.title;
+  return (
+    <article
+      className="chat-tool-card chat-tool-card--plugin"
+      data-tool={card.tool}
+      data-tone={spec.tone ?? "neutral"}
+      aria-label={label}
+    >
+      <header className="chat-tool-card__head">
+        <Icon icon={Puzzle} size="sm" />
+        <span className="chat-tool-card__title">{spec.title}</span>
+        {spec.subtitle && <span className="chat-tool-card__facts">{spec.subtitle}</span>}
+        {card.truncated && <span className="chat-tool-card__facts">{t("toolCard.truncated")}</span>}
+      </header>
+      {spec.metrics && spec.metrics.length > 0 && (
+        <div className="chat-tool-card__metrics">
+          {keyEntries(spec.metrics, (m) => `${m.label}:${m.value}`).map(({ key, item: metric }) => (
+            <div key={key} className="chat-tool-card__metric" data-tone={metric.tone ?? "neutral"}>
+              <span className="chat-tool-card__metric-label">{metric.label}</span>
+              <span className="chat-tool-card__metric-value">{metric.value}</span>
+              {metric.delta && <span className="chat-tool-card__metric-delta">{metric.delta}</span>}
+            </div>
+          ))}
+        </div>
+      )}
+      {spec.fields && spec.fields.length > 0 && (
+        <dl className="chat-tool-card__fields">
+          {keyEntries(spec.fields, (f) => `${f.label}:${f.value}`).map(({ key, item: field }) => (
+            <div key={key} className="chat-tool-card__field">
+              <dt>{field.label}</dt>
+              <dd>{field.value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {card.table !== null && card.table.rows.length > 0 && (
+        <>
+          <DataTable table={card.table} label={spec.title} />
+          {card.table.parsedRowCount > card.table.rows.length && (
+            <p className="chat-tool-card__meta">
+              {t("toolCard.showingRows", {
+                shown: card.table.rows.length,
+                total: card.table.parsedRowCount,
+              })}
+            </p>
+          )}
+        </>
+      )}
+      {spec.callout && <p className="chat-tool-card__callout">{spec.callout}</p>}
+      {spec.links && spec.links.length > 0 && (
+        <ul className="chat-tool-card__links">
+          {keyEntries(spec.links, (l) => `${l.label}:${l.href}`).map(({ key, item: link }) => {
+            const internal = link.href.startsWith("/");
+            return (
+              <li key={key}>
+                <a
+                  href={link.href}
+                  className="chat-tool-card__hit-link"
+                  {...(!internal && { target: "_blank", rel: "noopener noreferrer nofollow" })}
+                >
+                  {link.label}
+                </a>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <RawToggle raw={card.raw} />
+    </article>
+  );
+}
+
+export function PluginCardView({ card }: { card: PluginStructuredCardData }) {
+  return <PluginStructuredCard card={card} />;
+}
+
 function ToolCard({ card }: { card: ParsedToolCard }) {
   switch (card.kind) {
     case "query_base":
@@ -299,6 +390,8 @@ function ToolCard({ card }: { card: ParsedToolCard }) {
       return <CodeRunCard card={card} />;
     case "search":
       return <SearchResultsCard card={card} />;
+    case "plugin_card":
+      return <PluginStructuredCard card={card} />;
     case "raw":
       return <RawToolCard card={card} />;
   }

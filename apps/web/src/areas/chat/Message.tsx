@@ -1,5 +1,6 @@
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import { can, type HandledStatus, type Message, type ReactionCount } from "@vanr/contract";
+import { parsePluginCard } from "@vanr/engine/plugin-card";
 import {
   AgentSigil,
   Avatar,
@@ -49,6 +50,8 @@ import { MessageBody } from "./body.tsx";
 import { useConversation } from "./context.tsx";
 import { ProcessDraftCard } from "./ProcessDraftCard.tsx";
 import { SavedSteps } from "./Steps.tsx";
+import { PluginCardView } from "./ToolCards.tsx";
+import { toPluginCardData } from "./tool-cards.ts";
 
 export const HELD_REASONS = ["not_in_channel", "audience", "personal_plan", "budget"] as const;
 
@@ -377,6 +380,20 @@ function Cards({ message }: { message: Message }) {
       {meta.processDraft !== undefined && (
         <ProcessDraftCard workspaceId={workspaceId} draft={meta.processDraft} />
       )}
+      {(() => {
+        const card = meta.plugin?.card !== undefined ? parsePluginCard(meta.plugin.card) : null;
+        if (card === null || meta.plugin === undefined) return null;
+        return (
+          <PluginCardView
+            card={toPluginCardData(card, {
+              key: `msg-plugin-${message.id}`,
+              tool: `plugin_${meta.plugin.slug}`,
+              detail: meta.plugin.name,
+              raw: JSON.stringify(card, null, 2),
+            })}
+          />
+        );
+      })()}
       {meta.calendarProposal !== undefined && (
         <ChatCalendarProposal workspaceId={workspaceId} proposalId={meta.calendarProposal.proposalId} />
       )}

@@ -82,7 +82,7 @@ export const SETTINGS_PLACE: Place = {
   id: "settings",
   icon: SlidersHorizontal,
   route: "settings",
-  inside: ["settings", "runner", "skills", "agent", "agentMemory", "notificationSettings"],
+  inside: ["settings", "runner", "skills", "agent", "agentMemory", "notificationSettings", "pluginView"],
 };
 
 const ALL_PLACES = [...PLACES, SETTINGS_PLACE];
@@ -125,6 +125,7 @@ export const SETTINGS_SECTION_PERMISSION: { readonly [S in SettingsSection]: Par
   providers: "manage_credentials",
   runners: "read",
   connectors: "configure",
+  plugins: "configure",
   "data-sources": "configure",
   bridges: "configure",
   access: "manage_agents",
@@ -142,6 +143,7 @@ const SETTINGS_ORDER: readonly SettingsSection[] = [
   "general",
   "members",
   "connectors",
+  "plugins",
   "usage",
   "runners",
   "storage",

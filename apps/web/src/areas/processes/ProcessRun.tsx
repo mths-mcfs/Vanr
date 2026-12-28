@@ -28,6 +28,8 @@ import { AppLink, useGo, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useClock } from "../../platform/clock.tsx";
+import { PluginCardView } from "../chat/ToolCards.tsx";
+import { parsePluginEnvelope, parsePluginServiceRef, toPluginCardData } from "../chat/tool-cards.ts";
 import { JsonView, runOpen, useDuration, useManagedSectors, useOutcome } from "./shared.tsx";
 import { type ProcessStep, readSpec, STEP_KINDS } from "./spec.ts";
 
@@ -235,7 +237,12 @@ function RunView({ workspaceId, processId, runId }: Ids) {
               />
             )}
             {opened.kind === "step" && openStep !== undefined && (
-              <StepRecord workspaceId={workspaceId} step={openStep} name={stepName(openStep, stepOf)} />
+              <StepRecord
+                workspaceId={workspaceId}
+                step={openStep}
+                spec={stepOf(openStep.stepId)}
+                name={stepName(openStep, stepOf)}
+              />
             )}
           </DrawerContent>
         )}
@@ -621,14 +628,28 @@ function FanOutBreakdowns({
 function StepRecord({
   workspaceId,
   step,
+  spec,
   name,
 }: {
   workspaceId: string;
   step: ProcessRunStep;
+  spec: ProcessStep | undefined;
   name: string;
 }) {
   const t = useMessages("processes");
   const fanOut = step.kind === "fan_out" ? parseFanOutOutput(step.output) : null;
+  const pluginEnvelope = (() => {
+    if (step.status !== "succeeded" || step.error !== null) return null;
+    if (step.kind !== "connector_action" || spec?.kind !== "connector_action") return null;
+    const expectedInstallationId = parsePluginServiceRef(spec.config.service);
+    if (expectedInstallationId === null) return null;
+    const envelope = parsePluginEnvelope(step.output);
+    if (envelope === null) return null;
+    if (envelope.installationId !== expectedInstallationId || envelope.tool !== spec.config.action) {
+      return null;
+    }
+    return envelope;
+  })();
   return (
     <>
       {step.error !== null && <p className="process-run__drawer-error">{step.error}</p>}
@@ -642,6 +663,16 @@ function StepRecord({
         </AppLink>
       )}
       {fanOut !== null && <FanOutDetails fanOut={fanOut} />}
+      {pluginEnvelope !== null && (
+        <PluginCardView
+          card={toPluginCardData(pluginEnvelope.card, {
+            key: `step-plugin-${step.id}`,
+            tool: `plugin_${pluginEnvelope.plugin}__${pluginEnvelope.tool}`,
+            detail: pluginEnvelope.plugin,
+            raw: JSON.stringify(pluginEnvelope.card, null, 2),
+          })}
+        />
+      )}
       {step.output !== null && (
         <JsonView value={stripInternal(step.output)} label={t("run.step.drawer", { step: name })} />
       )}

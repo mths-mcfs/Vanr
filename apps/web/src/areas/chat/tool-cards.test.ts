@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import type { LiveStep } from "./live.ts";
-import { parseCodeRunOutput, parseQueryBaseOutput, parseSearchOutput, parseToolCards } from "./tool-cards.ts";
+import {
+  parseCodeRunOutput,
+  parsePluginCardOutput,
+  parsePluginServiceRef,
+  parseQueryBaseOutput,
+  parseSearchOutput,
+  parseToolCards,
+} from "./tool-cards.ts";
 
 const meta = (isError = false, detail: string | null = null) => ({ key: "tu_1", detail, isError });
 
@@ -291,5 +298,190 @@ describe("parseToolCards", () => {
     ];
     const cards = parseToolCards(steps);
     expect(cards.map((c) => [c.key, c.kind])).toEqual([["t_done", "search"]]);
+  });
+
+  test("parses vanr.card.v1 plugin payloads via shared validator and requires plugin provenance", () => {
+    const payload = JSON.stringify({
+      $schema: "vanr.card.v1",
+      title: "Workspace Pulse",
+      subtitle: "2 keys stored",
+      tone: "success",
+      metrics: [{ label: "Events", value: "12", delta: "+3", tone: "info" }],
+      fields: [{ label: "Plugin", value: "workspace-pulse" }],
+      table: { columns: ["Event", "At"], rows: [["issue.created", "2026-12-28"]] },
+      links: [
+        { label: "Docs", href: "https://vanr.example/docs" },
+        { label: "Internal", href: "/workspace/w/settings/plugins" },
+      ],
+      callout: "All systems green.",
+    });
+    const parsed = parsePluginCardOutput(payload, {
+      key: "t_plugin",
+      tool: "plugin_workspace_pulse__pulse_summary",
+      detail: null,
+      isError: false,
+    });
+    expect(parsed).not.toBeNull();
+    if (parsed === null) return;
+    expect(parsed.kind).toBe("plugin_card");
+    expect(parsed.card.title).toBe("Workspace Pulse");
+    expect(parsed.card.metrics).toEqual([{ label: "Events", value: "12", delta: "+3", tone: "info" }]);
+    expect(parsed.card.links).toEqual([
+      { label: "Docs", href: "https://vanr.example/docs" },
+      { label: "Internal", href: "/workspace/w/settings/plugins" },
+    ]);
+    expect(parsed.table?.rows).toEqual([["issue.created", "2026-12-28"]]);
+
+    const sectorEnvelope = JSON.stringify({
+      plugin: "workspace-pulse",
+      installationId: "plg_1",
+      tool: "pulse_summary",
+      value: JSON.parse(payload),
+      card: JSON.parse(payload),
+    });
+
+    const cards = parseToolCards([
+      {
+        kind: "tool",
+        key: "t_plugin",
+        tool: "plugin_workspace_pulse__pulse_summary",
+        detail: null,
+        input: null,
+        output: payload,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+      {
+        kind: "tool",
+        key: "t_sector_plugin",
+        tool: "connector_read",
+        detail: "plugin:plg_1.pulse_summary",
+        input: null,
+        output: sectorEnvelope,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+      {
+        kind: "tool",
+        key: "t_saved_sector_plugin",
+        tool: "connector_read",
+        detail: null,
+        input: JSON.stringify({ service: "plugin:plg_1", action: "pulse_summary", input: {} }),
+        output: sectorEnvelope,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+      {
+        kind: "tool",
+        key: "t_mismatched_installation",
+        tool: "connector_read",
+        detail: "plugin:plg_other.pulse_summary",
+        input: null,
+        output: sectorEnvelope,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+      {
+        kind: "tool",
+        key: "t_mismatched_action",
+        tool: "connector_read",
+        detail: null,
+        input: JSON.stringify({ service: "plugin:plg_1", action: "other_tool", input: {} }),
+        output: sectorEnvelope,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+      {
+        kind: "tool",
+        key: "t_invalid_direct_name",
+        tool: "plugin_without_separator",
+        detail: null,
+        input: null,
+        output: payload,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+      {
+        kind: "tool",
+        key: "t_non_plugin_connector",
+        tool: "connector_read",
+        detail: "jira.list_issues",
+        input: null,
+        output: sectorEnvelope,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+      {
+        kind: "tool",
+        key: "t_non_plugin",
+        tool: "web_fetch",
+        detail: null,
+        input: null,
+        output: payload,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+    ]);
+    expect(cards.map((c) => [c.key, c.kind])).toEqual([
+      ["t_plugin", "plugin_card"],
+      ["t_sector_plugin", "plugin_card"],
+      ["t_saved_sector_plugin", "plugin_card"],
+    ]);
+    expect(parsePluginServiceRef("plugin:plg_1")).toBe("plg_1");
+    expect(parsePluginServiceRef("jira")).toBeNull();
+    expect(parsePluginServiceRef("plugin:bad/id")).toBeNull();
+  });
+
+  test("rejects unsafe links, embedded JSON prose, invalid schemas, and error plugin card payloads", () => {
+    const badSchemes = [
+      "javascript:alert(1)",
+      "//evil.example",
+      "mailto:security@example.com",
+      "/\\evil.example",
+    ];
+    for (const href of badSchemes) {
+      expect(
+        parsePluginCardOutput(
+          JSON.stringify({
+            $schema: "vanr.card.v1",
+            title: "Pulse",
+            links: [{ label: "Bad", href }],
+          }),
+          { key: "t_bad_link", tool: "plugin_x__y", detail: null, isError: false },
+        ),
+      ).toBeNull();
+    }
+    expect(
+      parsePluginCardOutput('Here is output: {"$schema":"vanr.card.v1","title":"Pulse"}', {
+        key: "t_prose",
+        tool: "plugin_x__y",
+        detail: null,
+        isError: false,
+      }),
+    ).toBeNull();
+    expect(
+      parsePluginCardOutput('{"$schema":"vanr.card.v1","title":"Pulse"}', {
+        key: "t_err",
+        tool: "plugin_x__y",
+        detail: null,
+        isError: true,
+      }),
+    ).toBeNull();
+    expect(
+      parsePluginCardOutput('{"$schema":"other","title":"Pulse"}', {
+        key: "t_other",
+        tool: "plugin_x__y",
+        detail: null,
+        isError: false,
+      }),
+    ).toBeNull();
   });
 });

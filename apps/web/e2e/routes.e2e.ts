@@ -321,6 +321,10 @@ test("every declared route, settings section, and redirect opens cleanly", async
   const { runners } = await json<{ runners: { id: string }[] }>(await api.get(`${base}/runners`), "runners");
   const runnerId = runners[0]?.id;
   if (runnerId === undefined) throw new Error("missing runner");
+  const installedPlugin = await json<{ id: string }>(
+    await api.post(`${base}/plugins`, { data: { catalogSlug: "workspace-pulse" } }),
+    "plugin",
+  );
 
   const invitation = await invite(owner, { email: `visitor-${Date.now()}@people.example`, role: "member" });
 
@@ -412,6 +416,7 @@ test("every declared route, settings section, and redirect opens cleanly", async
     debate: { workspaceId, debateId: debate.id },
     approvals: { workspaceId },
     proposals: { workspaceId },
+    pluginView: { workspaceId, pluginId: installedPlugin.id },
     sectors: { workspaceId },
     sector: { workspaceId, sectorId: sector.sector.id },
     processes: { workspaceId },
@@ -429,6 +434,13 @@ test("every declared route, settings section, and redirect opens cleanly", async
       continue;
     }
     await checkRoute(page, t, fillPath(ROUTES[id as RouteId].path, params));
+    if (id === "pluginView") {
+      const frame = page.frameLocator('iframe[title="Workspace Pulse"]');
+      await expect(frame.locator("#status")).toHaveText("Atualizado.", { timeout: 15_000 });
+      await frame.locator("#note-input").fill("E2E sandbox note");
+      await frame.locator('#note-form button[type="submit"]').click();
+      await expect(frame.locator("#notes-list")).toContainText("E2E sandbox note", { timeout: 15_000 });
+    }
   }
 
   for (const redirect of REDIRECTS) {
