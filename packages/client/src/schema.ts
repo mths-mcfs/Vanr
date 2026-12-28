@@ -210,9 +210,14 @@ export function object(shape: Shape, rest?: AnySchema): Schema<Record<string, un
       if (!isPlainObject(v)) return fail(path, "object");
       const out: Record<string, unknown> = {};
       for (const [k, s] of entries) {
+        const isOptional = "optional" in s && (s as OptionalSchema<unknown>).optional === true;
         const r = s.check(own(v, k), `${path}.${k}`);
         if (!r.ok) return r;
-        if (r.value !== undefined) put(out, k, r.value);
+        if (r.value === undefined) {
+          if (!isOptional) return fail(`${path}.${k}`, s.expected);
+        } else {
+          put(out, k, r.value);
+        }
       }
       if (rest) {
         for (const [k, item] of Object.entries(v)) {

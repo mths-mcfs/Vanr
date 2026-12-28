@@ -12,6 +12,7 @@ function hasControlChar(raw: string): boolean {
 }
 
 function isHttpUrl(raw: string): boolean {
+  if (hasControlChar(raw)) return false;
   try {
     const parsed = new URL(raw);
     return parsed.protocol === "https:" || parsed.protocol === "http:";
@@ -21,8 +22,9 @@ function isHttpUrl(raw: string): boolean {
 }
 
 export function isSafePluginCardHref(raw: string): boolean {
+  if (hasControlChar(raw)) return false;
   if (raw.startsWith("/")) {
-    return !raw.startsWith("//") && !raw.startsWith("/\\") && !hasControlChar(raw);
+    return !raw.startsWith("//") && !raw.startsWith("/\\");
   }
   return isHttpUrl(raw);
 }

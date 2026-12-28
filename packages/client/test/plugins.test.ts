@@ -449,6 +449,26 @@ describe("plugin schemas", () => {
       ok: false,
       issue: { path: "$", expected: "object" },
     });
+    expect(C.PluginKvPutInput.check({}, "$")).toEqual({
+      ok: false,
+      issue: { path: "$.value", expected: "any value" },
+    });
+    expect(C.PluginKvPutInput.check({ value: undefined }, "$")).toEqual({
+      ok: false,
+      issue: { path: "$.value", expected: "any value" },
+    });
+    expect(s.parse(C.PluginKvPutInput, { value: null })).toEqual({ value: null });
+    expect(C.PluginKvEntry.check({ key: "k", updatedAt: "2026-12-01T00:00:00.000Z" }, "$")).toEqual({
+      ok: false,
+      issue: { path: "$.value", expected: "any value" },
+    });
+    expect(
+      s.parse(C.PluginKvEntry, { key: "k", value: null, updatedAt: "2026-12-01T00:00:00.000Z" }),
+    ).toEqual({
+      key: "k",
+      value: null,
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
     expect(C.PluginToolInvokeInput.check({ tool: "forecast", args: [] }, "$")).toEqual({
       ok: false,
       issue: { path: "$.args", expected: "object" },
@@ -470,13 +490,27 @@ describe("plugin client response validation", () => {
     });
   });
 
-  test("callOptions.headers forwards per-call headers such as plugin UI session tokens", async () => {
-    const { client, calls } = clientAnswering(() => Response.json({ entries: [kvEntry] }));
-    await client.api.listPluginKv(
-      { workspaceId: "ws_1", pluginId: "plg_1" },
-      { headers: { "x-vanr-plugin-session": "uisess_test_token" } },
+  test("callOptions.headers forwards per-call headers case-insensitively and preserves transport content-type", async () => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    const client = createClient({
+      baseUrl: "http://vanr.test",
+      headers: () => ({
+        "X-Vanr-Plugin-Session": "uisess_default",
+        "Content-Type": "text/plain",
+      }),
+      fetch: async (url, init) => {
+        calls.push({ url, init });
+        return Response.json(invokeResult);
+      },
+    });
+    await client.api.invokePluginTool(
+      { workspaceId: "ws_1", pluginId: "plg_1", body: { tool: "forecast" } },
+      { headers: { "x-vanr-plugin-session": "uisess_override", "CONTENT-TYPE": "text/csv" } },
     );
-    expect(calls[0]?.init.headers).toMatchObject({ "x-vanr-plugin-session": "uisess_test_token" });
+    const sent = new Headers(calls[0]?.init.headers);
+    expect(sent.get("x-vanr-plugin-session")).toBe("uisess_override");
+    expect(sent.get("content-type")).toBe("application/json");
+    expect(calls[0]?.init.headers).toMatchObject({ "x-vanr-plugin-session": "uisess_override" });
   });
 
   test("an invalid tool card response fails at the nested card field", async () => {

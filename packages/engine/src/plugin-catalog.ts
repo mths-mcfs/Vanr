@@ -169,6 +169,7 @@ const WORKSPACE_PULSE_HTML = `<!doctype html>
       }
 
       window.addEventListener("message", (event) => {
+        if (event.source !== window.parent) return;
         const msg = event.data;
         if (!msg || msg.protocol !== PROTOCOL) return;
         if (msg.type === "bridge.init" && !bridgePort && event.ports && event.ports[0]) {
@@ -379,7 +380,7 @@ return {
 };
 `.trim();
 
-export const PLUGIN_CATALOG: readonly PluginCatalogEntry[] = [
+const RAW_PLUGIN_CATALOG: PluginCatalogEntry[] = [
   {
     slug: "workspace-pulse",
     name: "Workspace Pulse",
@@ -567,6 +568,19 @@ export const PLUGIN_CATALOG: readonly PluginCatalogEntry[] = [
   },
 ];
 
+function deepFreeze<T>(value: T): T {
+  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const entry of Object.values(value as Record<string, unknown>)) {
+      deepFreeze(entry);
+    }
+  }
+  return value;
+}
+
+export const PLUGIN_CATALOG: readonly PluginCatalogEntry[] = deepFreeze(RAW_PLUGIN_CATALOG);
+
 export function pluginCatalogEntry(slug: string): PluginCatalogEntry | null {
-  return PLUGIN_CATALOG.find((entry) => entry.slug === slug) ?? null;
+  const entry = PLUGIN_CATALOG.find((item) => item.slug === slug);
+  return entry ? structuredClone(entry) : null;
 }

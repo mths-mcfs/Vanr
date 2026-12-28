@@ -276,7 +276,7 @@ const pluginsSystem: MigrationDelta = {
       name: "provisioned_json",
       type: "jsonb",
       notNull: true,
-      default: "'{}'::jsonb",
+      default: `'{"skillIds": [], "connectionIds": []}'::jsonb`,
       collation: null,
     },
     {
@@ -2761,6 +2761,11 @@ describe("the migrations", () => {
             ('plg_1', 'w1', 'pulse', 'Pulse', '1.0.0', '{}'::jsonb, 'hash1'),
             ('plg_2', 'w2', 'pulse', 'Pulse W2', '1.0.0', '{}'::jsonb, 'hash2'),
             ('plg_old', 'w1', 'archived', 'Archived', '1.0.0', '{}'::jsonb, 'hash3');
+      `);
+      expect(
+        (await pg.query("select id, provisioned_json from plugin_installations where id = 'plg_1'")).rows,
+      ).toEqual([{ id: "plg_1", provisioned_json: { connectionIds: [], skillIds: [] } }]);
+      await pg.exec(`
         update plugin_installations set uninstalled_at = now() where id = 'plg_old';
         insert into plugin_installations (id, workspace_id, slug, name, version, manifest_json, manifest_hash)
           values ('plg_reinstalled', 'w1', 'archived', 'Archived v2', '2.0.0', '{}'::jsonb, 'hash4');

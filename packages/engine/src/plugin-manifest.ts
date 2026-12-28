@@ -9,7 +9,8 @@ import { skillProblems } from "./skill-md.ts";
 export { parsePluginCard };
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,47}$/;
-const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const VERSION_RE =
+  /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const IDENTIFIER_RE = /^[a-z][a-z0-9_-]{0,47}$/;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const EVENT_PATTERN_RE = /^(\*|[a-z][a-z0-9_]*(\.(\*|[a-z][a-z0-9_]*))*)$/;
@@ -17,13 +18,84 @@ const EVENT_PATTERN_RE = /^(\*|[a-z][a-z0-9_]*(\.(\*|[a-z][a-z0-9_]*))*)$/;
 const MAX_CODE_CHARS = 32_000;
 const MAX_HTML_CHARS = 128_000;
 const MAX_URL_CHARS = 2_048;
+const MAX_JSON_DEPTH = 12;
+const MAX_JSON_NODES = 512;
+const MAX_JSON_BYTES = 16_384;
+
+function hasControlChar(raw: string): boolean {
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
 
 function isHttpUrl(raw: string): boolean {
+  if (hasControlChar(raw)) return false;
   try {
     const parsed = new URL(raw);
     return parsed.protocol === "https:" || parsed.protocol === "http:";
   } catch {
     return false;
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function cloneBoundedJsonObject(
+  raw: Record<string, unknown>,
+): { ok: true; value: Record<string, unknown> } | { ok: false; reason: string } {
+  let nodes = 0;
+  const seen = new Set<object>();
+
+  const walk = (value: unknown, depth: number): unknown => {
+    nodes += 1;
+    if (nodes > MAX_JSON_NODES) throw new Error(`exceeds ${MAX_JSON_NODES} JSON nodes`);
+    if (depth > MAX_JSON_DEPTH) throw new Error(`exceeds max JSON depth ${MAX_JSON_DEPTH}`);
+    if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+    if (typeof value === "number") {
+      if (!Number.isFinite(value)) throw new Error("contains non-finite number");
+      return value;
+    }
+    if (Array.isArray(value)) {
+      if (seen.has(value)) throw new Error("contains circular reference");
+      seen.add(value);
+      const out = value.map((item) => walk(item, depth + 1));
+      seen.delete(value);
+      return out;
+    }
+    if (isPlainRecord(value)) {
+      if (seen.has(value)) throw new Error("contains circular reference");
+      seen.add(value);
+      const out: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(value)) {
+        Object.defineProperty(out, key, {
+          value: walk(entry, depth + 1),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      seen.delete(value);
+      return out;
+    }
+    throw new Error("contains unsupported non-JSON value");
+  };
+
+  try {
+    if (!isPlainRecord(raw)) return { ok: false, reason: "must be a plain JSON object" };
+    const cloned = walk(raw, 0) as Record<string, unknown>;
+    const serialized = JSON.stringify(cloned);
+    if (serialized.length > MAX_JSON_BYTES) {
+      return { ok: false, reason: `exceeds ${MAX_JSON_BYTES} bytes` };
+    }
+    return { ok: true, value: cloned };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -156,6 +228,7 @@ export function validatePluginManifest(
 
   const identifierGroups: readonly [string, readonly string[] | undefined][] = [
     ["connectors", data.connectors?.map((c) => c.id)],
+    ["skills", data.skills?.map((s) => s.name)],
     ["webhooks", data.webhooks?.map((w) => w.name)],
     ["tools", data.tools?.map((t) => t.name)],
     ["hooks", data.hooks?.map((h) => h.name)],
@@ -170,6 +243,15 @@ export function validatePluginManifest(
     }
   }
 
+  const normalizedTools = data.tools?.map((tool, i) => {
+    const cloned = cloneBoundedJsonObject(tool.inputSchema);
+    if (!cloned.ok) {
+      problems.push(`tools[${i}].inputSchema: not canonical JSON (${cloned.reason})`);
+      return tool;
+    }
+    return { ...tool, inputSchema: cloned.value };
+  });
+
   const normalizedTemplates = data.processTemplates?.map((tpl, i) => {
     const result = validateProcessSpec(tpl.spec);
     if (!result.ok) {
@@ -178,7 +260,7 @@ export function validatePluginManifest(
       }
       return tpl;
     }
-    return { ...tpl, spec: result.spec as Record<string, unknown> };
+    return { ...tpl, spec: structuredClone(result.spec) as Record<string, unknown> };
   });
 
   const permissions = new Set(data.permissions);
@@ -211,9 +293,11 @@ export function validatePluginManifest(
 
   if (problems.length > 0) return { ok: false, problems };
 
-  const manifest: PluginManifest = normalizedTemplates
-    ? { ...data, processTemplates: normalizedTemplates }
-    : data;
+  const manifest: PluginManifest = structuredClone({
+    ...data,
+    ...(normalizedTools ? { tools: normalizedTools } : {}),
+    ...(normalizedTemplates ? { processTemplates: normalizedTemplates } : {}),
+  });
 
   let hash: string;
   try {

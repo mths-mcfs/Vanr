@@ -45,9 +45,77 @@ describe("validatePluginManifest", () => {
         expect(result.hash).toMatch(/^[a-f0-9]{64}$/);
         expect(result.hash).toBe(pluginManifestHash(result.manifest));
       }
-      expect(pluginCatalogEntry(entry.slug)).toBe(entry);
+      const lookedUp = pluginCatalogEntry(entry.slug);
+      expect(lookedUp).toEqual(entry);
+      expect(lookedUp).not.toBe(entry);
     }
     expect(pluginCatalogEntry("does-not-exist")).toBeNull();
+    expect(Object.isFrozen(PLUGIN_CATALOG)).toBe(true);
+    expect(Object.isFrozen(PLUGIN_CATALOG[0]?.manifest)).toBe(true);
+    const pulseCopy = pluginCatalogEntry("workspace-pulse");
+    expect(pulseCopy).not.toBeNull();
+    if (pulseCopy) {
+      pulseCopy.manifest.name = "Mutated";
+      if (pulseCopy.manifest.tools?.[0]) {
+        pulseCopy.manifest.tools[0].inputSchema.extra = true;
+      }
+      expect(pluginCatalogEntry("workspace-pulse")?.manifest.name).toBe("Workspace Pulse");
+      expect(pluginCatalogEntry("workspace-pulse")?.manifest.tools?.[0]?.inputSchema).not.toHaveProperty(
+        "extra",
+      );
+      expect(pulseCopy.manifest.ui?.html).toContain("if (event.source !== window.parent) return;");
+    }
+  });
+
+  test("deep-copies nested inputSchema and rejects non-JSON or oversized schemas", () => {
+    const nested: Record<string, unknown> = { type: "object", properties: { limit: { type: "number" } } };
+    const validated = validatePluginManifest(
+      baseManifest({
+        tools: [
+          {
+            name: "read_data",
+            description: "Read",
+            access: "read",
+            inputSchema: nested,
+            code: "return 1;",
+          },
+        ],
+      }),
+    );
+    expect(validated.ok).toBe(true);
+    if (validated.ok) {
+      (nested.properties as Record<string, unknown>).limit = { type: "string" };
+      expect(pluginManifestHash(validated.manifest)).toBe(validated.hash);
+      const props = validated.manifest.tools?.[0]?.inputSchema.properties as
+        | Record<string, Record<string, unknown>>
+        | undefined;
+      expect(props?.limit?.type).toBe("number");
+    }
+
+    let deep: Record<string, unknown> = { leaf: true };
+    for (let i = 0; i < 15; i++) deep = { child: deep };
+    const tooDeep = validatePluginManifest(
+      baseManifest({
+        tools: [{ name: "deep", description: "Deep", access: "read", inputSchema: deep, code: "return 1;" }],
+      }),
+    );
+    expect(tooDeep.ok).toBe(false);
+    if (!tooDeep.ok) expect(tooDeep.problems.join(" | ")).toContain("max JSON depth");
+
+    const withUndefined = validatePluginManifest(
+      baseManifest({
+        tools: [
+          {
+            name: "undef",
+            description: "Undef",
+            access: "read",
+            inputSchema: { type: "object", extra: undefined },
+            code: "return 1;",
+          },
+        ],
+      }),
+    );
+    expect(withUndefined.ok).toBe(false);
   });
 
   test("computes a deterministic canonical hash independent of key order", () => {
@@ -79,6 +147,8 @@ describe("validatePluginManifest", () => {
       ["bad slug uppercase", baseManifest({ slug: "BadSlug" }), "slug"],
       ["bad slug single char", baseManifest({ slug: "a" }), "slug"],
       ["bad version", baseManifest({ version: "1.0" }), "version"],
+      ["leading zero version", baseManifest({ version: "01.02.03" }), "version"],
+      ["empty prerelease identifier", baseManifest({ version: "1.0.0-.." }), "version"],
       ["bad accent color", baseManifest({ accentColor: "blue" }), "accentColor"],
       ["unknown root property", { ...baseManifest(), extra: true }, "Unrecognized"],
       ["wrong manifest version", { ...baseManifest(), manifestVersion: 2 }, "manifestVersion"],
@@ -91,6 +161,34 @@ describe("validatePluginManifest", () => {
               label: "CRM",
               serverUrl: "javascript:alert(1)",
               auth: "none",
+            },
+          ],
+        }),
+        "http or https",
+      ],
+      [
+        "newline in connector url",
+        baseManifest({
+          connectors: [
+            {
+              id: "crm",
+              label: "CRM",
+              serverUrl: "https://example.com/\nfoo",
+              auth: "none",
+            },
+          ],
+        }),
+        "http or https",
+      ],
+      [
+        "newline in webhook url",
+        baseManifest({
+          permissions: ["events:subscribe"],
+          webhooks: [
+            {
+              name: "hook_nl",
+              url: "https://example.com/hook\r\nx",
+              events: ["issue.created"],
             },
           ],
         }),
@@ -250,6 +348,19 @@ describe("validatePluginManifest", () => {
     );
     expect(duplicateHooks.ok).toBe(false);
     if (!duplicateHooks.ok) expect(duplicateHooks.problems.join(" | ")).toContain("hooks");
+
+    const duplicateSkills = validatePluginManifest(
+      baseManifest({
+        skills: [
+          { name: "shared-guide", description: "Skill A", body: "Body A" },
+          { name: "shared-guide", description: "Skill B", body: "Body B" },
+        ],
+      }),
+    );
+    expect(duplicateSkills.ok).toBe(false);
+    if (!duplicateSkills.ok) expect(duplicateSkills.problems.join(" | ")).toContain("skills");
+
+    expect(validatePluginManifest(baseManifest({ version: "1.2.3-rc.1+build.42" })).ok).toBe(true);
   });
 
   test("enforces permission consistency, ui invariants, skills, and process specs", () => {
@@ -381,6 +492,13 @@ describe("parsePluginCard", () => {
         $schema: "vanr.card.v1",
         title: "Control char",
         links: [{ label: "Evil", href: "/settings\nplugins" }],
+      }),
+    ).toBeNull();
+    expect(
+      parsePluginCard({
+        $schema: "vanr.card.v1",
+        title: "Absolute control char",
+        links: [{ label: "Evil", href: "https://example.com/path\nnext" }],
       }),
     ).toBeNull();
     expect(

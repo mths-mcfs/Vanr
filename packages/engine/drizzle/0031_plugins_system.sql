@@ -9,7 +9,7 @@ CREATE TABLE "plugin_installations" (
 	"manifest_hash" text NOT NULL,
 	"granted_scopes" text[] DEFAULT '{}'::text[] NOT NULL,
 	"sealed_secrets" text,
-	"provisioned_json" jsonb DEFAULT '{}'::jsonb NOT NULL,
+	"provisioned_json" jsonb DEFAULT '{"connectionIds":[],"skillIds":[]}'::jsonb NOT NULL,
 	"installed_by" text,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,

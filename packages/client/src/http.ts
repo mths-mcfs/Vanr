@@ -203,6 +203,13 @@ async function readAll(stream: ReadableStream<Uint8Array>, type: string | null):
   return new Blob(parts, type ? { type } : {});
 }
 
+function mergeHeaders(target: Record<string, string>, source: Record<string, string> | undefined): void {
+  if (!source) return;
+  for (const [k, v] of Object.entries(source)) {
+    target[k.toLowerCase()] = v;
+  }
+}
+
 export function createTransport(options: TransportOptions = {}): Transport {
   const baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
   const doFetch: FetchLike = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
@@ -225,17 +232,16 @@ export function createTransport(options: TransportOptions = {}): Transport {
     const query = isQuery(args.query) ? args.query : undefined;
     const target = url(filled.fixed ? `${filled.path}?${filled.fixed}` : filled.path, query);
 
-    const headers: Record<string, string> = {
-      accept: "application/json",
-      ...options.headers?.(),
-      ...callOptions.headers,
-    };
+    const headers: Record<string, string> = { accept: "application/json" };
+    mergeHeaders(headers, options.headers?.());
+    mergeHeaders(headers, callOptions.headers);
     let body: RequestInit["body"];
     if (endpoint.send === "json") {
       endpoint.validateBody?.(args.body);
       headers["content-type"] = "application/json";
       body = JSON.stringify(args.body ?? {});
     } else if (endpoint.send === "form") {
+      delete headers["content-type"];
       body = formData(isQuery(args.body) ? args.body : {});
     } else if (endpoint.send === "bytes") {
       if (!(args.body instanceof Blob)) throw new TypeError("The body must be a Blob");

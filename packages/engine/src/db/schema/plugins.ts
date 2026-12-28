@@ -39,7 +39,7 @@ export const pluginInstallations = pgTable(
     provisionedJson: jsonb("provisioned_json")
       .$type<PluginProvisionedRefs>()
       .notNull()
-      .default(sql`'{}'::jsonb`),
+      .default(sql`'{"connectionIds":[],"skillIds":[]}'::jsonb`),
     installedBy: text("installed_by"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
