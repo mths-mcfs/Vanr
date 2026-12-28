@@ -282,9 +282,10 @@ export class FakePlugins {
           description: ui.description ?? null,
           slot: ui.slot,
           html: ui.html ?? null,
-          url: ui.url ?? null,
+          url: null,
           allowTools: [...(ui.allowTools ?? [])],
-          allowKv: ui.allowKv === true,
+          allowKv: ui.allowKv === true && found.installation.grantedScopes.includes("kv:read"),
+          allowKvWrite: ui.allowKv === true && found.installation.grantedScopes.includes("kv:write"),
           sessionToken: `uisess_${found.installation.id}`,
           expiresAt,
         };
@@ -322,6 +323,30 @@ export class FakePlugins {
           card,
           durationMs: 3,
         });
+      },
+
+      applyPluginProcessTemplate: (params, session, raw) => {
+        const scope = this.host.scope(params, session);
+        if ("status" in scope) return scope;
+        if (!can(scope.role, "configure")) return fail(403, "forbidden", "Admin required");
+        const found = this.find(scope.workspaceId, str(params.pluginId));
+        if (!found) return fail(404, "not_found", "Plugin not found");
+        const idx = Number(params.templateIndex);
+        const template = Number.isInteger(idx)
+          ? found.installation.manifest.processTemplates?.[idx]
+          : undefined;
+        if (!template) return fail(404, "not_found", "Process template not found");
+        const input = parseBody<T.PluginProcessTemplateApplyInput>(raw);
+        if (!input.sectorId || input.sectorId.trim() === "") {
+          return fail(400, "invalid_request", "sectorId is required");
+        }
+        const res: T.PluginProcessTemplateApplyResult = {
+          processId: `proc_plg_${this.seq++}`,
+          sectorId: input.sectorId,
+          name: input.name?.trim() || template.name,
+          version: 1,
+        };
+        return reply(201, res);
       },
     };
   }

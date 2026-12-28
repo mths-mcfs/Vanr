@@ -27,26 +27,41 @@ export function PluginHostScreen() {
   const [session, setSession] = useState<PluginUiSession | null>(null);
   const [sessionError, setSessionError] = useState<unknown>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [loadingSession, setLoadingSession] = useState(true);
   const iframeRef = useRef<HTMLIFrameElement>(null);
-
-  const openSession = useCallback(async () => {
-    setSessionError(null);
-    try {
-      const next = await createSession.mutateAsync({ workspaceId, pluginId });
-      setSession(next);
-    } catch (err) {
-      setSession(null);
-      setSessionError(err);
-    }
-  }, [createSession.mutateAsync, pluginId, workspaceId]);
+  const requestSeqRef = useRef(0);
+  const mutateSessionRef = useRef(createSession.mutateAsync);
+  mutateSessionRef.current = createSession.mutateAsync;
 
   useEffect(() => {
-    void openSession();
-  }, [openSession]);
+    const requestKey = `${workspaceId}:${pluginId}:${reloadNonce}`;
+    const seq = ++requestSeqRef.current;
+    let cancelled = false;
+    setSession(null);
+    setSessionError(null);
+    setLoadingSession(true);
+    void mutateSessionRef
+      .current({ workspaceId, pluginId })
+      .then((next) => {
+        if (cancelled || seq !== requestSeqRef.current || !requestKey) return;
+        setSession(next);
+      })
+      .catch((err) => {
+        if (cancelled || seq !== requestSeqRef.current) return;
+        setSession(null);
+        setSessionError(err);
+      })
+      .finally(() => {
+        if (cancelled || seq !== requestSeqRef.current) return;
+        setLoadingSession(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pluginId, reloadNonce, workspaceId]);
 
   const reload = () => {
     setReloadNonce((n) => n + 1);
-    void openSession();
   };
 
   const sendTheme = useCallback(() => {
@@ -85,6 +100,7 @@ export function PluginHostScreen() {
       }
       if (!req.id) return;
       const replyId = req.id;
+      const callOptions = { headers: { "x-vanr-plugin-session": session.sessionToken } };
       void dispatchBridgeRequest(session, req, {
         getContext: () => ({
           workspaceId,
@@ -92,30 +108,42 @@ export function PluginHostScreen() {
           pluginSlug: session.pluginSlug,
           pluginName: session.pluginName,
         }),
-        listKv: () => client.api.listPluginKv({ workspaceId, pluginId: session.installationId }),
+        listKv: () => client.api.listPluginKv({ workspaceId, pluginId: session.installationId }, callOptions),
         getKv: async (key) => {
-          const entries = await client.api.listPluginKv({ workspaceId, pluginId: session.installationId });
+          const entries = await client.api.listPluginKv(
+            { workspaceId, pluginId: session.installationId },
+            callOptions,
+          );
           return entries.find((entry) => entry.key === key)?.value ?? null;
         },
         setKv: (key, value) =>
-          client.api.putPluginKv({
-            workspaceId,
-            pluginId: session.installationId,
-            kvKey: key,
-            body: { value },
-          }),
+          client.api.putPluginKv(
+            {
+              workspaceId,
+              pluginId: session.installationId,
+              kvKey: key,
+              body: { value },
+            },
+            callOptions,
+          ),
         deleteKv: (key) =>
-          client.api.deletePluginKv({
-            workspaceId,
-            pluginId: session.installationId,
-            kvKey: key,
-          }),
+          client.api.deletePluginKv(
+            {
+              workspaceId,
+              pluginId: session.installationId,
+              kvKey: key,
+            },
+            callOptions,
+          ),
         invokeTool: (tool, args) =>
-          client.api.invokePluginTool({
-            workspaceId,
-            pluginId: session.installationId,
-            body: { tool, args },
-          }),
+          client.api.invokePluginTool(
+            {
+              workspaceId,
+              pluginId: session.installationId,
+              body: { tool, args },
+            },
+            callOptions,
+          ),
         toast: (title) => toast.push({ tone: "info", title }),
       })
         .then((result) => {
@@ -165,7 +193,7 @@ export function PluginHostScreen() {
 
       <p className="plugin-host__notice">{t("plugins.host.sandboxNotice")}</p>
 
-      {createSession.isPending && session === null ? (
+      {loadingSession && session === null ? (
         <div className="page__loading" aria-busy="true">
           <span className="vr-visually-hidden" role="status">
             {common("state.loading")}
@@ -178,7 +206,7 @@ export function PluginHostScreen() {
           description={describe(sessionError)}
           action={<Button onClick={reload}>{common("action.retry")}</Button>}
         />
-      ) : session === null ? (
+      ) : session === null || srcDoc === undefined ? (
         <Callout tone="info">{t("plugins.host.noUi")}</Callout>
       ) : (
         <div className="plugin-host__stage">
@@ -190,7 +218,6 @@ export function PluginHostScreen() {
             sandbox="allow-scripts"
             referrerPolicy="no-referrer"
             srcDoc={srcDoc}
-            src={srcDoc === undefined ? (session.url ?? undefined) : undefined}
             onLoad={sendTheme}
           />
         </div>

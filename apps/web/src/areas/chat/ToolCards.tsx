@@ -292,6 +292,16 @@ function RawToolCard({ card }: { card: RawToolCardData }) {
   );
 }
 
+function keyEntries<T>(items: readonly T[], baseOf: (item: T) => string): { key: string; item: T }[] {
+  const seen = new Map<string, number>();
+  return items.map((item) => {
+    const base = baseOf(item);
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    return { key: `${base}#${count}`, item };
+  });
+}
+
 function PluginStructuredCard({ card }: { card: PluginStructuredCardData }) {
   const t = useMessages("chat");
   const { card: spec } = card;
@@ -311,12 +321,8 @@ function PluginStructuredCard({ card }: { card: PluginStructuredCardData }) {
       </header>
       {spec.metrics && spec.metrics.length > 0 && (
         <div className="chat-tool-card__metrics">
-          {spec.metrics.map((metric) => (
-            <div
-              key={`${metric.label}-${metric.value}`}
-              className="chat-tool-card__metric"
-              data-tone={metric.tone ?? "neutral"}
-            >
+          {keyEntries(spec.metrics, (m) => `${m.label}:${m.value}`).map(({ key, item: metric }) => (
+            <div key={key} className="chat-tool-card__metric" data-tone={metric.tone ?? "neutral"}>
               <span className="chat-tool-card__metric-label">{metric.label}</span>
               <span className="chat-tool-card__metric-value">{metric.value}</span>
               {metric.delta && <span className="chat-tool-card__metric-delta">{metric.delta}</span>}
@@ -326,8 +332,8 @@ function PluginStructuredCard({ card }: { card: PluginStructuredCardData }) {
       )}
       {spec.fields && spec.fields.length > 0 && (
         <dl className="chat-tool-card__fields">
-          {spec.fields.map((field) => (
-            <div key={field.label} className="chat-tool-card__field">
+          {keyEntries(spec.fields, (f) => `${f.label}:${f.value}`).map(({ key, item: field }) => (
+            <div key={key} className="chat-tool-card__field">
               <dt>{field.label}</dt>
               <dd>{field.value}</dd>
             </div>
@@ -340,10 +346,10 @@ function PluginStructuredCard({ card }: { card: PluginStructuredCardData }) {
       {spec.callout && <p className="chat-tool-card__callout">{spec.callout}</p>}
       {spec.links && spec.links.length > 0 && (
         <ul className="chat-tool-card__links">
-          {spec.links.map((link) => {
+          {keyEntries(spec.links, (l) => `${l.label}:${l.href}`).map(({ key, item: link }) => {
             const internal = link.href.startsWith("/");
             return (
-              <li key={`${link.label}-${link.href}`}>
+              <li key={key}>
                 <a
                   href={link.href}
                   className="chat-tool-card__hit-link"

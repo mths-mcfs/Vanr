@@ -259,6 +259,23 @@
     font-size: var(--vr-text-sm);
   }
 
+  .plugin-scope-picks {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2);
+  }
+
+  .plugin-scope-pick {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    font-size: var(--vr-text-xs);
+    color: var(--vr-fg-muted);
+  }
+
   .plugin-manage {
     display: flex;
     flex-direction: column;

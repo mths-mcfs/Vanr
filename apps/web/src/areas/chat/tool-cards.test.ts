@@ -299,7 +299,7 @@ describe("parseToolCards", () => {
     expect(cards.map((c) => [c.key, c.kind])).toEqual([["t_done", "search"]]);
   });
 
-  test("parses vanr.card.v1 plugin payloads and strips unsafe links", () => {
+  test("parses vanr.card.v1 plugin payloads via shared validator and requires plugin provenance", () => {
     const payload = JSON.stringify({
       $schema: "vanr.card.v1",
       title: "Workspace Pulse",
@@ -310,8 +310,7 @@ describe("parseToolCards", () => {
       table: { columns: ["Event", "At"], rows: [["issue.created", "2026-12-28"]] },
       links: [
         { label: "Docs", href: "https://vanr.example/docs" },
-        { label: "Bad", href: "javascript:alert(1)" },
-        { label: "ProtoRel", href: "//evil.example" },
+        { label: "Internal", href: "/workspace/w/settings/plugins" },
       ],
       callout: "All systems green.",
     });
@@ -326,7 +325,10 @@ describe("parseToolCards", () => {
     expect(parsed.kind).toBe("plugin_card");
     expect(parsed.card.title).toBe("Workspace Pulse");
     expect(parsed.card.metrics).toEqual([{ label: "Events", value: "12", delta: "+3", tone: "info" }]);
-    expect(parsed.card.links).toEqual([{ label: "Docs", href: "https://vanr.example/docs" }]);
+    expect(parsed.card.links).toEqual([
+      { label: "Docs", href: "https://vanr.example/docs" },
+      { label: "Internal", href: "/workspace/w/settings/plugins" },
+    ]);
     expect(parsed.table?.rows).toEqual([["issue.created", "2026-12-28"]]);
 
     const cards = parseToolCards([
@@ -341,11 +343,48 @@ describe("parseToolCards", () => {
         running: false,
         terminal: null,
       },
+      {
+        kind: "tool",
+        key: "t_non_plugin",
+        tool: "web_fetch",
+        detail: null,
+        input: null,
+        output: payload,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
     ]);
     expect(cards.map((c) => [c.key, c.kind])).toEqual([["t_plugin", "plugin_card"]]);
   });
 
-  test("ignores invalid or error plugin card payloads", () => {
+  test("rejects unsafe links, embedded JSON prose, invalid schemas, and error plugin card payloads", () => {
+    const badSchemes = [
+      "javascript:alert(1)",
+      "//evil.example",
+      "mailto:security@example.com",
+      "/\\evil.example",
+    ];
+    for (const href of badSchemes) {
+      expect(
+        parsePluginCardOutput(
+          JSON.stringify({
+            $schema: "vanr.card.v1",
+            title: "Pulse",
+            links: [{ label: "Bad", href }],
+          }),
+          { key: "t_bad_link", tool: "plugin_x__y", detail: null, isError: false },
+        ),
+      ).toBeNull();
+    }
+    expect(
+      parsePluginCardOutput('Here is output: {"$schema":"vanr.card.v1","title":"Pulse"}', {
+        key: "t_prose",
+        tool: "plugin_x__y",
+        detail: null,
+        isError: false,
+      }),
+    ).toBeNull();
     expect(
       parsePluginCardOutput('{"$schema":"vanr.card.v1","title":"Pulse"}', {
         key: "t_err",

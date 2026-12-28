@@ -22,12 +22,12 @@ export type PluginBridgeRequest = {
   payload?: unknown;
 };
 
+const DOCTYPE_PREFIX_RE = /^\uFEFF?\s*(?:<!doctype\s[^>]*>\s*)?/i;
+
 export function injectPluginCsp(html: string): string {
   const meta = `<meta http-equiv="Content-Security-Policy" content="${PLUGIN_IFRAME_CSP}" />`;
-  if (/<head[\s>]/i.test(html)) {
-    return html.replace(/<head([^>]*)>/i, `<head$1>${meta}`);
-  }
-  return `<!doctype html><html><head>${meta}</head><body>${html}</body></html>`;
+  const rest = html.replace(DOCTYPE_PREFIX_RE, "");
+  return `<!doctype html><head>${meta}</head>${rest}`;
 }
 
 export function readThemeVars(root: Element = document.documentElement): Record<string, string> {
@@ -74,7 +74,12 @@ export async function dispatchBridgeRequest(
   session: PluginUiSession,
   request: PluginBridgeRequest,
   handlers: BridgeHandlers,
+  now: number = Date.now(),
 ): Promise<unknown> {
+  const expiresMs = Date.parse(session.expiresAt);
+  if (!Number.isFinite(expiresMs) || expiresMs <= now) {
+    throw new Error("Plugin UI session has expired. Reload the plugin screen.");
+  }
   const payload = asRecord(request.payload);
   switch (request.type) {
     case "context.get":
@@ -90,14 +95,18 @@ export async function dispatchBridgeRequest(
       return handlers.getKv(payload.key);
     }
     case "kv.set": {
-      if (!session.allowKv) throw new Error("Plugin UI is not permitted to write KV storage.");
+      if (!session.allowKv || !session.allowKvWrite) {
+        throw new Error("Plugin UI is not permitted to write KV storage.");
+      }
       if (typeof payload.key !== "string" || payload.key.trim() === "") {
         throw new Error("KV key is required.");
       }
       return handlers.setKv(payload.key, payload.value);
     }
     case "kv.delete": {
-      if (!session.allowKv) throw new Error("Plugin UI is not permitted to delete KV storage.");
+      if (!session.allowKv || !session.allowKvWrite) {
+        throw new Error("Plugin UI is not permitted to delete KV storage.");
+      }
       if (typeof payload.key !== "string" || payload.key.trim() === "") {
         throw new Error("KV key is required.");
       }
