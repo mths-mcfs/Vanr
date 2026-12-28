@@ -17,6 +17,7 @@ export type SectorGrantKind =
   | "data_source"
   | "database"
   | "mail_connection"
+  | "plugin"
   | "runner"
   | "runner_folder";
 

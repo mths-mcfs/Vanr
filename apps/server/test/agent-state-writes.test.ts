@@ -154,6 +154,18 @@ const WRITES: Record<string, How> = {
   "integrations/connectors.ts startCatalogOAuth: delete(connections)": {
     ends: "drops an unfinished account",
   },
+  "plugins/service.ts provisionConnectors: insert(connections)": {
+    books: "provisions a workspace-scoped plugin connector (no agent)",
+  },
+  "plugins/service.ts syncProvisionedConnections: update(connections)": {
+    books: "updates workspace-scoped plugin connector status and credentials (no agent)",
+  },
+  "plugins/service.ts uninstallPlugin: delete(agentGrants)": {
+    ends: "revokes agent grants for the uninstalled plugin's provisioned connections",
+  },
+  "plugins/service.ts uninstallPlugin: update(connections)": {
+    ends: "revokes the uninstalled plugin's workspace-scoped connections",
+  },
   "routes/agents.ts DELETE /credentials/:credentialId: update(agents)": {
     ends: "takes a revoked credential away",
   },

@@ -14,6 +14,7 @@ import { FakeControl } from "./fake-control.ts";
 import { FakeDebates } from "./fake-debates.ts";
 import { FakeDesk } from "./fake-desk.ts";
 import { FakeFiles } from "./fake-files.ts";
+import { FakePlugins } from "./fake-plugins.ts";
 import { FakeRunners } from "./fake-runners.ts";
 import { FakeWiki } from "./fake-wiki.ts";
 import { FakeWork } from "./fake-work.ts";
@@ -336,6 +337,7 @@ export class FakeServer {
   readonly chat: FakeChat;
   readonly agentAccess: FakeAgentAccess;
   readonly connections: FakeConnections;
+  readonly plugins: FakePlugins;
   usage: {
     workspaceId: string;
     agentId: string | null;
@@ -739,6 +741,7 @@ export class FakeServer {
       ...host,
       agents: (workspaceId) => this.agents.filter((candidate) => candidate.workspaceId === workspaceId),
     });
+    this.plugins = new FakePlugins(host);
     this.fileOperations = {
       ...this.chat.operations(),
       ...this.debates.operations(),
@@ -752,6 +755,7 @@ export class FakeServer {
       ...this.agentWork.operations(),
       ...this.agentAccess.operations(),
       ...this.connections.operations(),
+      ...this.plugins.operations(),
       ...this.runnerWork.operations(),
     };
     // A proposal's evaluation stays the control fake's; the lab's own run (a candidate text) is the agents'.
@@ -793,6 +797,7 @@ export class FakeServer {
     this.assignments.clear();
     this.debates.clear();
     this.desk.clear();
+    this.plugins.clear();
     if (name === "empty") return;
     const inDays = (days: number) => new Date(this.now().getTime() + days * DAY_MS);
     const people: [string, string, string][] = [

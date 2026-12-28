@@ -31,6 +31,7 @@ import { registerIssues } from "./routes/issues";
 import { registerMcp } from "./routes/mcp";
 import { registerMemories } from "./routes/memories";
 import { registerNotifications } from "./routes/notifications";
+import { registerPlugins } from "./routes/plugins";
 import { registerProcesses } from "./routes/processes";
 import { registerProjectExtras } from "./routes/project-extras";
 import { registerProjectLinks } from "./routes/project-links";
@@ -197,6 +198,7 @@ export function createApp(
   registerSectors(app);
   registerProcesses(app, { motor: () => deps.processes ?? null, completer: builderCompleter(() => deps) });
   registerDecisions(app, { wiki: wikiTxWriter(deps), memory: memoryTxWriter(deps) });
+  registerPlugins(app);
 
   app.all("/api/*", (c) =>
     c.json(

@@ -6,7 +6,7 @@ import {
   type MessageMeta,
   type SaveToolsInput,
 } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { newId, randomId } from "@vanr/engine/ids";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
 import { PRODUCT } from "@vanr/product";
@@ -36,7 +36,16 @@ import {
 } from "./oauth";
 import { outsideText } from "./outside-text";
 
-const { agentChannelAccess, agentGrants, agents, connections, oauthStates, messages, members } = schema;
+const {
+  agentChannelAccess,
+  agentGrants,
+  agents,
+  connections,
+  oauthStates,
+  messages,
+  members,
+  pluginInstallations,
+} = schema;
 type StoredTool = schema.StoredTool;
 type ToolAccessLevel = schema.ToolAccessLevel;
 type StateRow = typeof oauthStates.$inferSelect;
@@ -326,15 +335,19 @@ function mergeTools(
   fresh: readonly McpTool[],
   previous: readonly StoredTool[],
   custom: boolean,
+  defaultToolAccess?: ToolAccessLevel,
 ): StoredTool[] {
   const before = new Map(previous.map((t) => [t.name, t]));
   return fresh.map((t) => {
     const readOnly = t.annotations?.readOnlyHint === true;
     const sensitive = SENSITIVE_TOOL.test(t.name);
-    const proposed: ToolAccessLevel = readOnly && !sensitive ? "read" : "approval";
+    const fallbackAccess: ToolAccessLevel = defaultToolAccess ?? (readOnly ? "read" : "approval");
+    const proposed: ToolAccessLevel = sensitive ? "approval" : readOnly ? "read" : fallbackAccess;
     const old = before.get(t.name);
     const catalogAccess: ToolAccessLevel = sensitive ? "approval" : readOnly ? "read" : "write";
-    const access = old?.access ?? (custom ? proposed : catalogAccess);
+    const access =
+      old?.access ??
+      (defaultToolAccess ? (sensitive ? "approval" : defaultToolAccess) : custom ? proposed : catalogAccess);
     return {
       name: t.name,
       description: (t.description ?? t.annotations?.title ?? "").slice(0, 2000),
@@ -921,22 +934,85 @@ export async function startScopeStepUp(
 }
 
 export async function refreshCustom(deps: AppDeps, row: ConnectionRow): Promise<ConnectionRow> {
+  const pluginMeta = await pluginConnectorMeta(deps.db, row.workspaceId, row.id);
+  if (pluginMeta?.inactive || (pluginMeta?.requiresSecret && !row.secret)) {
+    throw new HttpError(
+      409,
+      "plugin.unavailable",
+      "The owning plugin is paused, uninstalled, missing credentials, or no longer defines this connector",
+    );
+  }
   const tools = await listToolsOf(deps, row);
   return saveDiscoveredTools(deps, row, tools);
 }
 
-async function saveDiscoveredTools(
+type ConnTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+async function pluginConnectorMeta(
+  db: Db | ConnTx,
+  workspaceId: string,
+  connectionId: string,
+  opts?: { lock?: "share" },
+): Promise<{ defaultToolAccess?: ToolAccessLevel; inactive: boolean; requiresSecret: boolean } | null> {
+  const query = db
+    .select({
+      status: pluginInstallations.status,
+      uninstalledAt: pluginInstallations.uninstalledAt,
+      manifestJson: pluginInstallations.manifestJson,
+      provisionedJson: pluginInstallations.provisionedJson,
+    })
+    .from(pluginInstallations)
+    .where(
+      and(
+        eq(pluginInstallations.workspaceId, workspaceId),
+        sql`${pluginInstallations.provisionedJson} -> 'connectionIds' @> ${JSON.stringify([connectionId])}::jsonb`,
+      ),
+    )
+    .limit(1);
+  const [inst] = await (opts?.lock === "share" ? query.for("share") : query);
+  if (!inst) return null;
+  const prov = inst.provisionedJson as {
+    connectionIds?: string[];
+    connectors?: { id: string; name: string; defaultToolAccess?: ToolAccessLevel }[];
+  };
+  const mapped = prov.connectors?.find((c) => c.id === connectionId);
+  const byIdx = (prov.connectionIds ?? []).indexOf(connectionId);
+  const def = mapped
+    ? (inst.manifestJson.connectors ?? []).find((c) => c.id === mapped.name)
+    : byIdx >= 0
+      ? inst.manifestJson.connectors?.[byIdx]
+      : undefined;
+  return {
+    defaultToolAccess: mapped?.defaultToolAccess ?? def?.defaultToolAccess,
+    inactive: inst.status !== "active" || inst.uninstalledAt !== null || !def,
+    requiresSecret: def?.auth === "api_key",
+  };
+}
+
+export async function saveDiscoveredTools(
   deps: AppDeps,
   row: ConnectionRow,
   tools: McpTool[],
 ): Promise<ConnectionRow> {
   return deps.db.transaction(async (tx) => {
+    const pluginMeta = await pluginConnectorMeta(tx, row.workspaceId, row.id, { lock: "share" });
     const [current] = await tx.select().from(connections).where(eq(connections.id, row.id)).for("update");
     if (!current || current.revokedAt) throw notFound("Connection not found");
+    if (pluginMeta?.inactive || (pluginMeta?.requiresSecret && !current.secret)) {
+      const [paused] = await tx
+        .update(connections)
+        .set({
+          status: "reauth_required",
+          updatedAt: deps.now(),
+        })
+        .where(eq(connections.id, row.id))
+        .returning();
+      return paused ?? current;
+    }
     const [updated] = await tx
       .update(connections)
       .set({
-        tools: mergeTools(tools, current.tools, current.custom),
+        tools: mergeTools(tools, current.tools, current.custom, pluginMeta?.defaultToolAccess),
         status: "active",
         updatedAt: deps.now(),
       })

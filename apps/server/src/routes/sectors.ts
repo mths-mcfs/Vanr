@@ -282,6 +282,7 @@ export function registerSectors(app: Hono<AppEnv>) {
             "mail_connection",
             "runner",
             "runner_folder",
+            "plugin",
           ]),
           resourceId: z.string().min(1).max(1024),
           mode: z.enum(["read", "use", "write"]).default("use"),

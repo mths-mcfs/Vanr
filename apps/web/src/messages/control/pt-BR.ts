@@ -632,6 +632,7 @@ export default {
   "grid.kind.mail_connection": "Caixa de e-mail",
   "grid.kind.runner": "Runner",
   "grid.kind.runner_folder": "Pasta de runner",
+  "grid.kind.plugin": "Plugin",
   "error.access.unknown_scope": "Esta permissão não existe neste servidor. Recarregue e tente de novo.",
   "error.access.unknown_connection": "Essa conexão não existe mais: alguém a removeu nesse meio-tempo.",
   "error.agent.archived": "Este agente está arquivado, então o acesso dele não muda.",

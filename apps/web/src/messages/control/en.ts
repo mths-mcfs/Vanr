@@ -629,6 +629,7 @@ export default {
   "grid.kind.mail_connection": "Mailbox",
   "grid.kind.runner": "Runner",
   "grid.kind.runner_folder": "Runner folder",
+  "grid.kind.plugin": "Plugin",
   "error.access.unknown_scope": "That permission is not one this server knows. Reload and try again.",
   "error.access.unknown_connection": "That connection is gone: someone removed it meanwhile.",
   "error.agent.archived": "This agent is archived, so its access can't change.",
