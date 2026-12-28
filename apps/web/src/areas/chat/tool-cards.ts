@@ -1,3 +1,10 @@
+import type {
+  PluginCard,
+  PluginCardField,
+  PluginCardLink,
+  PluginCardMetric,
+  PluginCardTone,
+} from "@vanr/contract";
 import { blocksOf, isSafeHref } from "./body.tsx";
 import type { LiveStep } from "./live.ts";
 
@@ -86,7 +93,23 @@ export interface RawToolCardData {
   raw: string;
 }
 
-export type ParsedToolCard = QueryBaseCardData | CodeRunCardData | SearchCardData | RawToolCardData;
+export interface PluginStructuredCardData {
+  kind: "plugin_card";
+  key: string;
+  tool: string;
+  detail: string | null;
+  card: PluginCard;
+  table: PreviewTable | null;
+  truncated: boolean;
+  raw: string;
+}
+
+export type ParsedToolCard =
+  | QueryBaseCardData
+  | CodeRunCardData
+  | SearchCardData
+  | PluginStructuredCardData
+  | RawToolCardData;
 
 const CUT_MARKER = /\r?\n?\[(?:…|\.{2,3})\s*(?:cut|truncated)\]\s*$/i;
 
@@ -603,15 +626,173 @@ export function parseSearchOutput(
   };
 }
 
+const CARD_TONES = new Set<PluginCardTone>(["neutral", "info", "success", "warning", "danger"]);
+
+function parseCardTone(value: unknown): PluginCardTone | undefined {
+  return typeof value === "string" && CARD_TONES.has(value as PluginCardTone)
+    ? (value as PluginCardTone)
+    : undefined;
+}
+
+function isSafePluginCardHref(raw: string): boolean {
+  if (raw.startsWith("/")) {
+    if (raw.startsWith("//") || raw.startsWith("/\\")) return false;
+    for (let i = 0; i < raw.length; i += 1) {
+      const code = raw.charCodeAt(i);
+      if (code <= 0x1f || code === 0x7f) return false;
+    }
+    return true;
+  }
+  return isSafeHref(raw);
+}
+
+function parseDeclarativeCard(value: unknown): PluginCard | null {
+  if (!isPlainObject(value) || value.$schema !== "vanr.card.v1") return null;
+  if (typeof value.title !== "string" || value.title.trim() === "" || value.title.length > 160) return null;
+
+  const card: PluginCard = { $schema: "vanr.card.v1", title: value.title.trim() };
+  if (typeof value.subtitle === "string" && value.subtitle.trim() !== "") {
+    card.subtitle = clampText(value.subtitle.trim(), 240);
+  }
+  const tone = parseCardTone(value.tone);
+  if (tone !== undefined) card.tone = tone;
+
+  if (Array.isArray(value.metrics)) {
+    const metrics: PluginCardMetric[] = [];
+    for (const item of value.metrics.slice(0, 8)) {
+      if (!isPlainObject(item)) continue;
+      if (typeof item.label !== "string" || typeof item.value !== "string") continue;
+      const label = item.label.trim();
+      const metricValue = item.value.trim();
+      if (!label || !metricValue) continue;
+      const metric: PluginCardMetric = {
+        label: clampText(label, 64),
+        value: clampText(metricValue, 64),
+      };
+      if (typeof item.delta === "string" && item.delta.trim() !== "") {
+        metric.delta = clampText(item.delta.trim(), 40);
+      }
+      const metricTone = parseCardTone(item.tone);
+      if (metricTone !== undefined) metric.tone = metricTone;
+      metrics.push(metric);
+    }
+    if (metrics.length > 0) card.metrics = metrics;
+  }
+
+  if (Array.isArray(value.fields)) {
+    const fields: PluginCardField[] = [];
+    for (const item of value.fields.slice(0, 16)) {
+      if (!isPlainObject(item)) continue;
+      if (typeof item.label !== "string" || typeof item.value !== "string") continue;
+      const label = item.label.trim();
+      const fieldValue = item.value.trim();
+      if (!label || !fieldValue) continue;
+      fields.push({ label: clampText(label, 80), value: clampText(fieldValue, 240) });
+    }
+    if (fields.length > 0) card.fields = fields;
+  }
+
+  if (isPlainObject(value.table) && Array.isArray(value.table.columns) && Array.isArray(value.table.rows)) {
+    const columns = value.table.columns
+      .filter((col): col is string => typeof col === "string" && col.trim() !== "")
+      .slice(0, 12)
+      .map((col) => clampText(col.trim(), 64));
+    if (columns.length > 0) {
+      const rows = value.table.rows
+        .filter((row): row is unknown[] => Array.isArray(row))
+        .slice(0, 50)
+        .map((row) => columns.map((_, idx) => formatCell(row[idx])));
+      card.table = { columns, rows };
+    }
+  }
+
+  if (Array.isArray(value.links)) {
+    const links: PluginCardLink[] = [];
+    for (const item of value.links.slice(0, 8)) {
+      if (!isPlainObject(item)) continue;
+      if (typeof item.label !== "string" || typeof item.href !== "string") continue;
+      const label = item.label.trim();
+      const href = item.href.trim();
+      if (!label || !isSafePluginCardHref(href)) continue;
+      links.push({ label: clampText(label, 80), href });
+    }
+    if (links.length > 0) card.links = links;
+  }
+
+  if (typeof value.callout === "string" && value.callout.trim() !== "") {
+    card.callout = clampText(value.callout.trim(), 400);
+  }
+
+  return card;
+}
+
+export function parsePluginCardOutput(
+  raw: string,
+  meta: { key: string; tool: string; detail: string | null; isError: boolean },
+): PluginStructuredCardData | null {
+  if (meta.isError) return null;
+  const { text, truncated } = stripCutMarker(raw);
+  const trimmed = text.trim();
+  if (!trimmed.includes('"vanr.card.v1"')) return null;
+
+  let candidate = trimmed;
+  if (!candidate.startsWith("{")) {
+    const start = candidate.indexOf("{");
+    const end = candidate.lastIndexOf("}");
+    if (start === -1 || end <= start) return null;
+    candidate = candidate.slice(start, end + 1);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate);
+  } catch {
+    return null;
+  }
+
+  const card = parseDeclarativeCard(parsed);
+  if (card === null) return null;
+
+  const table: PreviewTable | null = card.table
+    ? {
+        columns: card.table.columns.slice(0, MAX_TABLE_COLUMNS),
+        rows: card.table.rows.slice(0, MAX_TABLE_ROWS).map((row) => row.slice(0, MAX_TABLE_COLUMNS)),
+        totalColumns: card.table.columns.length,
+        parsedRowCount: card.table.rows.length,
+      }
+    : null;
+
+  return {
+    kind: "plugin_card",
+    key: meta.key,
+    tool: meta.tool,
+    detail: meta.detail,
+    card,
+    table,
+    truncated,
+    raw,
+  };
+}
+
 export function parseToolCards(steps: readonly LiveStep[]): ParsedToolCard[] {
   const out: ParsedToolCard[] = [];
   for (const step of steps) {
     if (step.kind !== "tool" || step.running || step.output === null) continue;
-    if (!STRUCTURED_CARD_TOOLS.has(step.tool)) continue;
     const meta = { key: step.key, detail: step.detail, isError: step.isError };
-    if (step.tool === "query_base") out.push(parseQueryBaseOutput(step.output, meta));
-    else if (step.tool === "code_run") out.push(parseCodeRunOutput(step.output, meta));
-    else if (step.tool === "search") out.push(parseSearchOutput(step.output, meta));
+    if (step.tool === "query_base") {
+      out.push(parseQueryBaseOutput(step.output, meta));
+      continue;
+    }
+    if (step.tool === "code_run") {
+      out.push(parseCodeRunOutput(step.output, meta));
+      continue;
+    }
+    if (step.tool === "search") {
+      out.push(parseSearchOutput(step.output, meta));
+      continue;
+    }
+    const pluginCard = parsePluginCardOutput(step.output, { ...meta, tool: step.tool });
+    if (pluginCard !== null) out.push(pluginCard);
   }
   return out;
 }

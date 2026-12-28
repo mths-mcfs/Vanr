@@ -1,11 +1,12 @@
 import { Button, Icon } from "@vanr/ui";
-import { ChevronRight, Code2, Database, Search, Terminal, TriangleAlert } from "lucide-react";
+import { ChevronRight, Code2, Database, Puzzle, Search, Terminal, TriangleAlert } from "lucide-react";
 import { useId, useMemo, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import type { LiveStep } from "./live.ts";
 import {
   type CodeRunCardData,
   type ParsedToolCard,
+  type PluginStructuredCardData,
   type PreviewTable,
   parseToolCards,
   type QueryBaseCardData,
@@ -291,6 +292,75 @@ function RawToolCard({ card }: { card: RawToolCardData }) {
   );
 }
 
+function PluginStructuredCard({ card }: { card: PluginStructuredCardData }) {
+  const t = useMessages("chat");
+  const { card: spec } = card;
+  const label = card.detail ? `${spec.title} · ${card.detail}` : spec.title;
+  return (
+    <article
+      className="chat-tool-card chat-tool-card--plugin"
+      data-tool={card.tool}
+      data-tone={spec.tone ?? "neutral"}
+      aria-label={label}
+    >
+      <header className="chat-tool-card__head">
+        <Icon icon={Puzzle} size="sm" />
+        <span className="chat-tool-card__title">{spec.title}</span>
+        {spec.subtitle && <span className="chat-tool-card__facts">{spec.subtitle}</span>}
+        {card.truncated && <span className="chat-tool-card__facts">{t("toolCard.truncated")}</span>}
+      </header>
+      {spec.metrics && spec.metrics.length > 0 && (
+        <div className="chat-tool-card__metrics">
+          {spec.metrics.map((metric) => (
+            <div
+              key={`${metric.label}-${metric.value}`}
+              className="chat-tool-card__metric"
+              data-tone={metric.tone ?? "neutral"}
+            >
+              <span className="chat-tool-card__metric-label">{metric.label}</span>
+              <span className="chat-tool-card__metric-value">{metric.value}</span>
+              {metric.delta && <span className="chat-tool-card__metric-delta">{metric.delta}</span>}
+            </div>
+          ))}
+        </div>
+      )}
+      {spec.fields && spec.fields.length > 0 && (
+        <dl className="chat-tool-card__fields">
+          {spec.fields.map((field) => (
+            <div key={field.label} className="chat-tool-card__field">
+              <dt>{field.label}</dt>
+              <dd>{field.value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {card.table !== null && card.table.rows.length > 0 && (
+        <DataTable table={card.table} label={spec.title} />
+      )}
+      {spec.callout && <p className="chat-tool-card__callout">{spec.callout}</p>}
+      {spec.links && spec.links.length > 0 && (
+        <ul className="chat-tool-card__links">
+          {spec.links.map((link) => {
+            const internal = link.href.startsWith("/");
+            return (
+              <li key={`${link.label}-${link.href}`}>
+                <a
+                  href={link.href}
+                  className="chat-tool-card__hit-link"
+                  {...(!internal && { target: "_blank", rel: "noopener noreferrer nofollow" })}
+                >
+                  {link.label}
+                </a>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <RawToggle raw={card.raw} />
+    </article>
+  );
+}
+
 function ToolCard({ card }: { card: ParsedToolCard }) {
   switch (card.kind) {
     case "query_base":
@@ -299,6 +369,8 @@ function ToolCard({ card }: { card: ParsedToolCard }) {
       return <CodeRunCard card={card} />;
     case "search":
       return <SearchResultsCard card={card} />;
+    case "plugin_card":
+      return <PluginStructuredCard card={card} />;
     case "raw":
       return <RawToolCard card={card} />;
   }

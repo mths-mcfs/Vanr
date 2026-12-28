@@ -1,0 +1,200 @@
+import { useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
+import type { PluginUiSession } from "@vanr/contract";
+import { Button, Callout, ErrorState, Icon, Screen, Skeleton, useToast } from "@vanr/ui";
+import { ArrowLeft, Puzzle, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
+import { useErrorMessage } from "../../../app/screens.tsx";
+import { useMessages } from "../../../i18n/react.tsx";
+import {
+  dispatchBridgeRequest,
+  injectPluginCsp,
+  PLUGIN_BRIDGE_PROTOCOL,
+  parseBridgeMessage,
+  readThemeVars,
+} from "./bridge.ts";
+
+export function PluginHostScreen() {
+  const { workspaceId, pluginId } = useRouteParams("pluginView");
+  const t = useMessages("control");
+  const common = useMessages("common");
+  const describe = useErrorMessage("control");
+  const client = useVanrClient();
+  const toast = useToast();
+
+  const pluginQuery = useApiQuery("getPlugin", { workspaceId, pluginId });
+  const createSession = useApiMutation("createPluginUiSession");
+  const [session, setSession] = useState<PluginUiSession | null>(null);
+  const [sessionError, setSessionError] = useState<unknown>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+
+  const openSession = useCallback(async () => {
+    setSessionError(null);
+    try {
+      const next = await createSession.mutateAsync({ workspaceId, pluginId });
+      setSession(next);
+    } catch (err) {
+      setSession(null);
+      setSessionError(err);
+    }
+  }, [createSession.mutateAsync, pluginId, workspaceId]);
+
+  useEffect(() => {
+    void openSession();
+  }, [openSession]);
+
+  const reload = () => {
+    setReloadNonce((n) => n + 1);
+    void openSession();
+  };
+
+  const sendTheme = useCallback(() => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    win.postMessage(
+      {
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "theme.sync",
+        payload: { vars: readThemeVars() },
+      },
+      "*",
+    );
+  }, []);
+
+  useEffect(() => {
+    if (session === null) return;
+    const observer = new MutationObserver(() => sendTheme());
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "style", "data-theme", "data-accent"],
+    });
+    return () => observer.disconnect();
+  }, [sendTheme, session]);
+
+  useEffect(() => {
+    if (session === null) return;
+    const onMessage = (event: MessageEvent) => {
+      const frameWindow = iframeRef.current?.contentWindow;
+      if (!frameWindow || event.source !== frameWindow) return;
+      const req = parseBridgeMessage(event.data);
+      if (req === null) return;
+      if (req.type === "bridge.ready") {
+        sendTheme();
+        return;
+      }
+      if (!req.id) return;
+      const replyId = req.id;
+      void dispatchBridgeRequest(session, req, {
+        getContext: () => ({
+          workspaceId,
+          pluginId: session.installationId,
+          pluginSlug: session.pluginSlug,
+          pluginName: session.pluginName,
+        }),
+        listKv: () => client.api.listPluginKv({ workspaceId, pluginId: session.installationId }),
+        getKv: async (key) => {
+          const entries = await client.api.listPluginKv({ workspaceId, pluginId: session.installationId });
+          return entries.find((entry) => entry.key === key)?.value ?? null;
+        },
+        setKv: (key, value) =>
+          client.api.putPluginKv({
+            workspaceId,
+            pluginId: session.installationId,
+            kvKey: key,
+            body: { value },
+          }),
+        deleteKv: (key) =>
+          client.api.deletePluginKv({
+            workspaceId,
+            pluginId: session.installationId,
+            kvKey: key,
+          }),
+        invokeTool: (tool, args) =>
+          client.api.invokePluginTool({
+            workspaceId,
+            pluginId: session.installationId,
+            body: { tool, args },
+          }),
+        toast: (title) => toast.push({ tone: "info", title }),
+      })
+        .then((result) => {
+          frameWindow.postMessage({ protocol: PLUGIN_BRIDGE_PROTOCOL, id: replyId, result }, "*");
+        })
+        .catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          frameWindow.postMessage({ protocol: PLUGIN_BRIDGE_PROTOCOL, id: replyId, error: message }, "*");
+        });
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [client, sendTheme, session, toast, workspaceId]);
+
+  const srcDoc = useMemo(() => (session?.html ? injectPluginCsp(session.html) : undefined), [session?.html]);
+
+  const title = session?.title ?? pluginQuery.data?.name ?? t("plugins.installedTitle");
+  const subtitle = session?.description ?? pluginQuery.data?.description ?? null;
+
+  return (
+    <Screen width="wide" className="plugin-host">
+      <header className="plugin-host__head">
+        <div className="plugin-host__title-wrap">
+          <AppLink
+            className="plugin-host__back"
+            route="settings"
+            params={{ workspaceId, section: "plugins" }}
+          >
+            <Icon icon={ArrowLeft} size="sm" />
+            {t("plugins.host.back")}
+          </AppLink>
+          <div className="plugin-host__identity">
+            <Icon icon={Puzzle} size="md" />
+            <div>
+              <h1 className="page__title">{title}</h1>
+              {subtitle && <p className="page__muted">{subtitle}</p>}
+            </div>
+          </div>
+        </div>
+        <div className="plugin-host__actions">
+          <Button size="sm" variant="quiet" loading={createSession.isPending} onClick={reload}>
+            <Icon icon={RefreshCw} size="sm" />
+            {t("plugins.host.reload")}
+          </Button>
+        </div>
+      </header>
+
+      <p className="plugin-host__notice">{t("plugins.host.sandboxNotice")}</p>
+
+      {createSession.isPending && session === null ? (
+        <div className="page__loading" aria-busy="true">
+          <span className="vr-visually-hidden" role="status">
+            {common("state.loading")}
+          </span>
+          <Skeleton shape="block" />
+        </div>
+      ) : sessionError !== null ? (
+        <ErrorState
+          title={t("plugins.host.failed")}
+          description={describe(sessionError)}
+          action={<Button onClick={reload}>{common("action.retry")}</Button>}
+        />
+      ) : session === null ? (
+        <Callout tone="info">{t("plugins.host.noUi")}</Callout>
+      ) : (
+        <div className="plugin-host__stage">
+          <iframe
+            key={`${session.installationId}-${reloadNonce}`}
+            ref={iframeRef}
+            className="plugin-host__frame"
+            title={session.title}
+            sandbox="allow-scripts"
+            referrerPolicy="no-referrer"
+            srcDoc={srcDoc}
+            src={srcDoc === undefined ? (session.url ?? undefined) : undefined}
+            onLoad={sendTheme}
+          />
+        </div>
+      )}
+    </Screen>
+  );
+}

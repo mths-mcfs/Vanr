@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import type { LiveStep } from "./live.ts";
-import { parseCodeRunOutput, parseQueryBaseOutput, parseSearchOutput, parseToolCards } from "./tool-cards.ts";
+import {
+  parseCodeRunOutput,
+  parsePluginCardOutput,
+  parseQueryBaseOutput,
+  parseSearchOutput,
+  parseToolCards,
+} from "./tool-cards.ts";
 
 const meta = (isError = false, detail: string | null = null) => ({ key: "tu_1", detail, isError });
 
@@ -291,5 +297,70 @@ describe("parseToolCards", () => {
     ];
     const cards = parseToolCards(steps);
     expect(cards.map((c) => [c.key, c.kind])).toEqual([["t_done", "search"]]);
+  });
+
+  test("parses vanr.card.v1 plugin payloads and strips unsafe links", () => {
+    const payload = JSON.stringify({
+      $schema: "vanr.card.v1",
+      title: "Workspace Pulse",
+      subtitle: "2 keys stored",
+      tone: "success",
+      metrics: [{ label: "Events", value: "12", delta: "+3", tone: "info" }],
+      fields: [{ label: "Plugin", value: "workspace-pulse" }],
+      table: { columns: ["Event", "At"], rows: [["issue.created", "2026-12-28"]] },
+      links: [
+        { label: "Docs", href: "https://vanr.example/docs" },
+        { label: "Bad", href: "javascript:alert(1)" },
+        { label: "ProtoRel", href: "//evil.example" },
+      ],
+      callout: "All systems green.",
+    });
+    const parsed = parsePluginCardOutput(payload, {
+      key: "t_plugin",
+      tool: "plugin_workspace_pulse__pulse_summary",
+      detail: null,
+      isError: false,
+    });
+    expect(parsed).not.toBeNull();
+    if (parsed === null) return;
+    expect(parsed.kind).toBe("plugin_card");
+    expect(parsed.card.title).toBe("Workspace Pulse");
+    expect(parsed.card.metrics).toEqual([{ label: "Events", value: "12", delta: "+3", tone: "info" }]);
+    expect(parsed.card.links).toEqual([{ label: "Docs", href: "https://vanr.example/docs" }]);
+    expect(parsed.table?.rows).toEqual([["issue.created", "2026-12-28"]]);
+
+    const cards = parseToolCards([
+      {
+        kind: "tool",
+        key: "t_plugin",
+        tool: "plugin_workspace_pulse__pulse_summary",
+        detail: null,
+        input: null,
+        output: payload,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+    ]);
+    expect(cards.map((c) => [c.key, c.kind])).toEqual([["t_plugin", "plugin_card"]]);
+  });
+
+  test("ignores invalid or error plugin card payloads", () => {
+    expect(
+      parsePluginCardOutput('{"$schema":"vanr.card.v1","title":"Pulse"}', {
+        key: "t_err",
+        tool: "plugin_x__y",
+        detail: null,
+        isError: true,
+      }),
+    ).toBeNull();
+    expect(
+      parsePluginCardOutput('{"$schema":"other","title":"Pulse"}', {
+        key: "t_other",
+        tool: "plugin_x__y",
+        detail: null,
+        isError: false,
+      }),
+    ).toBeNull();
   });
 });

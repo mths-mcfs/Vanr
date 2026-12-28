@@ -1,0 +1,694 @@
+import { useApiMutation, useApiQuery } from "@vanr/client/react";
+import type {
+  PluginCatalogEntry,
+  PluginInstallation,
+  PluginManifest,
+  PluginScope,
+  PluginToolInvokeResult,
+} from "@vanr/contract";
+import {
+  Button,
+  Callout,
+  ConfirmDialog,
+  Dialog,
+  DialogContent,
+  Field,
+  Group,
+  GroupActions,
+  Icon,
+  IdentityRow,
+  Input,
+  Menu,
+  MenuContent,
+  MenuItem,
+  MenuTrigger,
+  Row,
+  Select,
+  SelectItem,
+  Textarea,
+  useToast,
+} from "@vanr/ui";
+import { Activity, Ellipsis, ExternalLink, KeyRound, Play, Puzzle, Send, Users } from "lucide-react";
+import { type FormEvent, useMemo, useState } from "react";
+import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
+import { useErrorMessage } from "../../../app/screens.tsx";
+import { useMessages } from "../../../i18n/react.tsx";
+import { Block, MarkTile, PartError, PartLoading, SECRET, useLatch } from "../connections/shared.tsx";
+
+function iconFor(slug: string) {
+  if (slug === "workspace-pulse") return Activity;
+  if (slug === "crm-sync-pack") return Users;
+  if (slug === "telegram-desk-bridge") return Send;
+  return Puzzle;
+}
+
+export function PluginsSection() {
+  const { workspaceId } = useRouteParams("settings");
+  const t = useMessages("control");
+  const common = useMessages("common");
+  const describe = useErrorMessage("control");
+  const toast = useToast();
+  const latch = useLatch();
+
+  const installedQuery = useApiQuery("listPlugins", { workspaceId });
+  const catalogQuery = useApiQuery("getPluginCatalog", {});
+  const installMut = useApiMutation("installPlugin", {
+    invalidates: () => [{ method: "listPlugins", args: { workspaceId } }],
+  });
+  const updateMut = useApiMutation("updatePlugin", {
+    invalidates: () => [{ method: "listPlugins", args: { workspaceId } }],
+  });
+  const uninstallMut = useApiMutation("uninstallPlugin", {
+    invalidates: () => [{ method: "listPlugins", args: { workspaceId } }],
+  });
+
+  const [manualOpen, setManualOpen] = useState(false);
+  const [managingId, setManagingId] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<PluginInstallation | null>(null);
+  const [installingSlug, setInstallingSlug] = useState<string | null>(null);
+
+  const installed = installedQuery.data ?? [];
+  const installedSlugs = useMemo(() => new Set(installed.map((item) => item.slug)), [installed]);
+  const managing = useMemo(
+    () => (managingId ? (installed.find((item) => item.id === managingId) ?? null) : null),
+    [installed, managingId],
+  );
+
+  const installFromCatalog = (entry: PluginCatalogEntry) => {
+    latch(async () => {
+      setInstallingSlug(entry.slug);
+      try {
+        await installMut.mutateAsync({ workspaceId, body: { catalogSlug: entry.slug } });
+        toast.push({ tone: "success", title: t("plugins.installedToast", { name: entry.name }) });
+      } catch (err) {
+        toast.push({ tone: "danger", title: describe(err) });
+      } finally {
+        setInstallingSlug(null);
+      }
+    });
+  };
+
+  const toggleStatus = (plugin: PluginInstallation) => {
+    const nextStatus = plugin.status === "active" ? "paused" : "active";
+    latch(async () => {
+      try {
+        await updateMut.mutateAsync({
+          workspaceId,
+          pluginId: plugin.id,
+          body: { status: nextStatus },
+        });
+        toast.push({
+          tone: "success",
+          title:
+            nextStatus === "paused"
+              ? t("plugins.pausedToast", { name: plugin.name })
+              : t("plugins.resumedToast", { name: plugin.name }),
+        });
+      } catch (err) {
+        toast.push({ tone: "danger", title: describe(err) });
+      }
+    });
+  };
+
+  const confirmUninstall = () => {
+    if (removing === null) return;
+    const target = removing;
+    latch(async () => {
+      try {
+        await uninstallMut.mutateAsync({ workspaceId, pluginId: target.id });
+        setRemoving(null);
+        if (managingId === target.id) setManagingId(null);
+        toast.push({ tone: "success", title: t("plugins.uninstalledToast", { name: target.name }) });
+      } catch (err) {
+        toast.push({ tone: "danger", title: describe(err) });
+      }
+    });
+  };
+
+  return (
+    <>
+      <Block
+        title={t("plugins.installedTitle")}
+        lead={t("plugins.installedLead")}
+        action={
+          <Button size="sm" variant="primary" onClick={() => setManualOpen(true)}>
+            {t("plugins.installManual")}
+          </Button>
+        }
+      >
+        {installedQuery.isPending ? (
+          <PartLoading />
+        ) : installedQuery.isError ? (
+          <PartError
+            title={t("plugins.failed")}
+            error={installedQuery.error}
+            onRetry={() => void installedQuery.refetch()}
+          />
+        ) : installed.length === 0 ? (
+          <Group>
+            <Row title={t("plugins.installedEmpty")} />
+          </Group>
+        ) : (
+          <Group list>
+            {installed.map((plugin) => (
+              <IdentityRow
+                key={plugin.id}
+                tile={<MarkTile icon={iconFor(plugin.slug)} />}
+                name={`${plugin.name} · v${plugin.version}`}
+                description={`${t(`plugins.status.${plugin.status}`)} · ${t("plugins.summary", {
+                  tools: plugin.toolCount,
+                  hooks: plugin.hookCount,
+                  webhooks: plugin.webhookCount,
+                })}`}
+                trailing={
+                  <div className="plugin-row__actions">
+                    {plugin.hasUi && plugin.status === "active" && (
+                      <AppLink
+                        className="app-link plugin-row__open"
+                        route="pluginView"
+                        params={{ workspaceId, pluginId: plugin.id }}
+                      >
+                        <Icon icon={ExternalLink} size="sm" />
+                        {t("plugins.openApp")}
+                      </AppLink>
+                    )}
+                    <Button size="sm" variant="quiet" onClick={() => setManagingId(plugin.id)}>
+                      {t("plugins.manage")}
+                    </Button>
+                    <Menu>
+                      <MenuTrigger asChild>
+                        <Button
+                          size="sm"
+                          variant="quiet"
+                          icon={<Icon icon={Ellipsis} size="sm" />}
+                          aria-label={plugin.name}
+                        />
+                      </MenuTrigger>
+                      <MenuContent align="end">
+                        <MenuItem onSelect={() => toggleStatus(plugin)}>
+                          {plugin.status === "active" ? t("plugins.pause") : t("plugins.resume")}
+                        </MenuItem>
+                        <MenuItem tone="danger" onSelect={() => setRemoving(plugin)}>
+                          {t("plugins.uninstall")}
+                        </MenuItem>
+                      </MenuContent>
+                    </Menu>
+                  </div>
+                }
+              />
+            ))}
+          </Group>
+        )}
+      </Block>
+
+      <Block title={t("plugins.catalogTitle")} lead={t("plugins.catalogLead")}>
+        {catalogQuery.isPending ? (
+          <PartLoading />
+        ) : catalogQuery.isError ? (
+          <PartError
+            title={t("plugins.catalogFailed")}
+            error={catalogQuery.error}
+            onRetry={() => void catalogQuery.refetch()}
+          />
+        ) : (
+          <Group list>
+            {(catalogQuery.data ?? []).map((entry) => {
+              const alreadyInstalled = installedSlugs.has(entry.slug);
+              const tierText = entry.tiers
+                .map((tier) =>
+                  tier === 1 ? t("plugins.tier.1") : tier === 2 ? t("plugins.tier.2") : t("plugins.tier.3"),
+                )
+                .join(" · ");
+              return (
+                <IdentityRow
+                  key={entry.slug}
+                  tile={<MarkTile icon={iconFor(entry.slug)} />}
+                  name={`${entry.name} · v${entry.version}`}
+                  description={`${entry.description} (${tierText})`}
+                  trailing={
+                    alreadyInstalled ? (
+                      <span className="conn-hint">{t("plugins.installedBadge")}</span>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="quiet"
+                        loading={installingSlug === entry.slug}
+                        onClick={() => installFromCatalog(entry)}
+                      >
+                        {t("plugins.installAction")}
+                      </Button>
+                    )
+                  }
+                />
+              );
+            })}
+          </Group>
+        )}
+      </Block>
+
+      <InstallManifestDialog
+        open={manualOpen}
+        workspaceId={workspaceId}
+        onClose={() => setManualOpen(false)}
+      />
+
+      {managing !== null && (
+        <ManagePluginDialog workspaceId={workspaceId} plugin={managing} onClose={() => setManagingId(null)} />
+      )}
+
+      <ConfirmDialog
+        open={removing !== null}
+        onOpenChange={(open) => {
+          if (!open) setRemoving(null);
+        }}
+        title={removing ? t("plugins.uninstallTitle", { name: removing.name }) : ""}
+        description={t("plugins.uninstallBody")}
+        confirmLabel={t("plugins.uninstall")}
+        cancelLabel={common("action.cancel")}
+        tone="danger"
+        confirming={uninstallMut.isPending}
+        onConfirm={confirmUninstall}
+      />
+    </>
+  );
+}
+
+function InstallManifestDialog({
+  open,
+  workspaceId,
+  onClose,
+}: {
+  open: boolean;
+  workspaceId: string;
+  onClose: () => void;
+}) {
+  const t = useMessages("control");
+  const common = useMessages("common");
+  const describe = useErrorMessage("control");
+  const toast = useToast();
+  const installMut = useApiMutation("installPlugin", {
+    invalidates: () => [{ method: "listPlugins", args: { workspaceId } }],
+  });
+
+  const [raw, setRaw] = useState("");
+  const [errorText, setErrorText] = useState<string | null>(null);
+
+  const preview = useMemo((): { manifest: PluginManifest | null; parseError: boolean } => {
+    const trimmed = raw.trim();
+    if (trimmed === "") return { manifest: null, parseError: false };
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        return { manifest: null, parseError: true };
+      }
+      const candidate = parsed as Partial<PluginManifest>;
+      if (typeof candidate.slug !== "string" || typeof candidate.name !== "string") {
+        return { manifest: null, parseError: true };
+      }
+      return { manifest: candidate as PluginManifest, parseError: false };
+    } catch {
+      return { manifest: null, parseError: true };
+    }
+  }, [raw]);
+
+  const onSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (preview.manifest === null) {
+      setErrorText(t("plugins.dialog.invalidJson"));
+      return;
+    }
+    setErrorText(null);
+    try {
+      const created = await installMut.mutateAsync({
+        workspaceId,
+        body: { manifest: preview.manifest },
+      });
+      toast.push({ tone: "success", title: t("plugins.installedToast", { name: created.name }) });
+      setRaw("");
+      onClose();
+    } catch (err) {
+      setErrorText(describe(err));
+    }
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+    >
+      <DialogContent
+        title={t("plugins.dialog.title")}
+        description={t("plugins.dialog.lead")}
+        closeLabel={common("action.close")}
+      >
+        <form className="plugin-dialog-form" onSubmit={(event) => void onSubmit(event)}>
+          <Field
+            label={t("plugins.dialog.manifest")}
+            error={errorText ?? (preview.parseError ? t("plugins.dialog.invalidJson") : undefined)}
+            required
+          >
+            <Textarea
+              rows={9}
+              className="conn-mono"
+              value={raw}
+              placeholder='{"manifestVersion":1,"slug":"my-plugin","name":"My Plugin","version":"1.0.0","description":"...","permissions":[]}'
+              onChange={(event) => {
+                setRaw(event.target.value);
+                setErrorText(null);
+              }}
+            />
+          </Field>
+
+          {preview.manifest !== null && (
+            <div className="plugin-manifest-preview">
+              <p className="plugin-manifest-preview__name">
+                {preview.manifest.name} ({preview.manifest.slug})
+              </p>
+              {Array.isArray(preview.manifest.permissions) && preview.manifest.permissions.length > 0 && (
+                <ul className="plugin-scope-list">
+                  {preview.manifest.permissions.map((scope) => (
+                    <li key={scope}>{t(`plugins.scope.${scope as PluginScope}`)}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          <GroupActions>
+            <Button type="button" variant="quiet" onClick={onClose}>
+              {common("action.cancel")}
+            </Button>
+            <Button type="submit" variant="primary" loading={installMut.isPending}>
+              {t("plugins.dialog.submit")}
+            </Button>
+          </GroupActions>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function ManagePluginDialog({
+  workspaceId,
+  plugin,
+  onClose,
+}: {
+  workspaceId: string;
+  plugin: PluginInstallation;
+  onClose: () => void;
+}) {
+  const t = useMessages("control");
+  const common = useMessages("common");
+  const describe = useErrorMessage("control");
+  const toast = useToast();
+
+  const tokensQuery = useApiQuery("listPluginTokens", { workspaceId, pluginId: plugin.id });
+  const deliveriesQuery = useApiQuery("listPluginWebhookDeliveries", { workspaceId, pluginId: plugin.id });
+  const secretsMut = useApiMutation("setPluginSecrets", {
+    ...SECRET,
+    invalidates: () => [{ method: "listPlugins", args: { workspaceId } }],
+  });
+  const createTokenMut = useApiMutation("createPluginToken", {
+    ...SECRET,
+    invalidates: () => [{ method: "listPluginTokens", args: { workspaceId, pluginId: plugin.id } }],
+  });
+  const revokeTokenMut = useApiMutation("revokePluginToken", {
+    invalidates: () => [{ method: "listPluginTokens", args: { workspaceId, pluginId: plugin.id } }],
+  });
+  const invokeMut = useApiMutation("invokePluginTool");
+
+  const [secretKey, setSecretKey] = useState("");
+  const [secretVal, setSecretVal] = useState("");
+  const [tokenName, setTokenName] = useState("");
+  const [freshToken, setFreshToken] = useState<string | null>(null);
+  const [selectedTool, setSelectedTool] = useState(plugin.manifest.tools?.[0]?.name ?? "");
+  const [toolArgsRaw, setToolArgsRaw] = useState("{}");
+  const [toolResult, setToolResult] = useState<PluginToolInvokeResult | null>(null);
+  const [toolError, setToolError] = useState<string | null>(null);
+
+  const saveSecret = async (event: FormEvent) => {
+    event.preventDefault();
+    const key = secretKey.trim();
+    const val = secretVal.trim();
+    if (!key || !val) return;
+    try {
+      await secretsMut.mutateAsync({
+        workspaceId,
+        pluginId: plugin.id,
+        body: { secrets: { [key]: val } },
+      });
+      setSecretKey("");
+      setSecretVal("");
+      toast.push({ tone: "success", title: t("plugins.detail.secretSaved") });
+    } catch (err) {
+      toast.push({ tone: "danger", title: describe(err) });
+    }
+  };
+
+  const removeSecret = async (key: string) => {
+    try {
+      await secretsMut.mutateAsync({
+        workspaceId,
+        pluginId: plugin.id,
+        body: { secrets: { [key]: null } },
+      });
+      toast.push({ tone: "success", title: t("plugins.detail.secretRemoved") });
+    } catch (err) {
+      toast.push({ tone: "danger", title: describe(err) });
+    }
+  };
+
+  const onCreateToken = async (event: FormEvent) => {
+    event.preventDefault();
+    const name = tokenName.trim();
+    if (!name || plugin.grantedScopes.length === 0) return;
+    try {
+      const created = await createTokenMut.mutateAsync({
+        workspaceId,
+        pluginId: plugin.id,
+        body: { name, scopes: [...plugin.grantedScopes] },
+      });
+      setTokenName("");
+      setFreshToken(created.token);
+    } catch (err) {
+      toast.push({ tone: "danger", title: describe(err) });
+    }
+  };
+
+  const onRevokeToken = async (tokenId: string) => {
+    try {
+      await revokeTokenMut.mutateAsync({ workspaceId, pluginId: plugin.id, tokenId });
+      toast.push({ tone: "success", title: t("plugins.detail.tokenRevoked") });
+    } catch (err) {
+      toast.push({ tone: "danger", title: describe(err) });
+    }
+  };
+
+  const onInvokeTool = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!selectedTool) return;
+    let args: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = JSON.parse(toolArgsRaw.trim() || "{}");
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        setToolError(t("plugins.detail.testToolInvalidArgs"));
+        return;
+      }
+      args = parsed as Record<string, unknown>;
+    } catch {
+      setToolError(t("plugins.detail.testToolInvalidArgs"));
+      return;
+    }
+    setToolError(null);
+    try {
+      const res = await invokeMut.mutateAsync({
+        workspaceId,
+        pluginId: plugin.id,
+        body: { tool: selectedTool, args },
+      });
+      setToolResult(res);
+    } catch (err) {
+      setToolError(describe(err));
+    }
+  };
+
+  const tools = plugin.manifest.tools ?? [];
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+    >
+      <DialogContent
+        title={t("plugins.detail.title", { name: plugin.name })}
+        description={plugin.description}
+        closeLabel={common("action.close")}
+      >
+        <div className="plugin-manage">
+          <section className="plugin-manage__section">
+            <h4 className="plugin-manage__heading">{t("plugins.detail.scopes")}</h4>
+            {plugin.grantedScopes.length === 0 ? (
+              <p className="page__muted">{t("plugins.detail.noScopes")}</p>
+            ) : (
+              <ul className="plugin-scope-list">
+                {plugin.grantedScopes.map((scope) => (
+                  <li key={scope}>{t(`plugins.scope.${scope}`)}</li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="plugin-manage__section">
+            <h4 className="plugin-manage__heading">{t("plugins.detail.secretsTitle")}</h4>
+            <p className="page__muted">{t("plugins.detail.secretsLead")}</p>
+            {plugin.secretKeys.length > 0 && (
+              <Group list>
+                {plugin.secretKeys.map((key) => (
+                  <Row
+                    key={key}
+                    title={<span className="conn-mono">{key}</span>}
+                    trailing={
+                      <Button size="sm" variant="quiet" onClick={() => void removeSecret(key)}>
+                        {t("plugins.detail.secretRemove")}
+                      </Button>
+                    }
+                  />
+                ))}
+              </Group>
+            )}
+            <form className="wire-pair" onSubmit={(event) => void saveSecret(event)}>
+              <Field label={t("plugins.detail.secretKey")}>
+                <Input
+                  value={secretKey}
+                  placeholder="apiToken"
+                  onChange={(event) => setSecretKey(event.target.value)}
+                />
+              </Field>
+              <Field label={t("plugins.detail.secretValue")}>
+                <Input
+                  type="password"
+                  value={secretVal}
+                  onChange={(event) => setSecretVal(event.target.value)}
+                />
+              </Field>
+              <Button type="submit" size="sm" variant="quiet" loading={secretsMut.isPending}>
+                {t("plugins.detail.secretSave")}
+              </Button>
+            </form>
+          </section>
+
+          <section className="plugin-manage__section">
+            <h4 className="plugin-manage__heading">{t("plugins.detail.tokensTitle")}</h4>
+            <p className="page__muted">{t("plugins.detail.tokensLead")}</p>
+            {freshToken !== null && (
+              <Callout tone="info">
+                <div className="plugin-token-box">
+                  <span>{t("plugins.detail.tokenCreated")}</span>
+                  <code className="conn-mono">{freshToken}</code>
+                  <Button
+                    size="sm"
+                    variant="quiet"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(freshToken);
+                      toast.push({ tone: "success", title: t("plugins.detail.tokenCopied") });
+                    }}
+                  >
+                    {t("plugins.detail.tokenCopy")}
+                  </Button>
+                </div>
+              </Callout>
+            )}
+            {(tokensQuery.data ?? []).length === 0 ? (
+              <p className="page__muted">{t("plugins.detail.tokensEmpty")}</p>
+            ) : (
+              <Group list>
+                {(tokensQuery.data ?? []).map((tok) => (
+                  <Row
+                    key={tok.id}
+                    leading={<Icon icon={KeyRound} size="sm" />}
+                    title={tok.name}
+                    detail={`…${tok.hint}`}
+                    trailing={
+                      <Button size="sm" variant="quiet" onClick={() => void onRevokeToken(tok.id)}>
+                        {t("plugins.detail.tokenRevoke")}
+                      </Button>
+                    }
+                  />
+                ))}
+              </Group>
+            )}
+            {plugin.grantedScopes.length > 0 && (
+              <form className="plugin-inline-form" onSubmit={(event) => void onCreateToken(event)}>
+                <Input
+                  aria-label={t("plugins.detail.tokenName")}
+                  placeholder={t("plugins.detail.tokenName")}
+                  value={tokenName}
+                  onChange={(event) => setTokenName(event.target.value)}
+                />
+                <Button type="submit" size="sm" variant="quiet" loading={createTokenMut.isPending}>
+                  {t("plugins.detail.tokenCreate")}
+                </Button>
+              </form>
+            )}
+          </section>
+
+          {tools.length > 0 && (
+            <section className="plugin-manage__section">
+              <h4 className="plugin-manage__heading">{t("plugins.detail.testToolTitle")}</h4>
+              <form className="plugin-dialog-form" onSubmit={(event) => void onInvokeTool(event)}>
+                <Select value={selectedTool} onValueChange={setSelectedTool}>
+                  {tools.map((tool) => (
+                    <SelectItem key={tool.name} value={tool.name}>
+                      {tool.name} ({tool.access})
+                    </SelectItem>
+                  ))}
+                </Select>
+                <Field label={t("plugins.detail.testToolArgs")} error={toolError ?? undefined}>
+                  <Textarea
+                    rows={3}
+                    className="conn-mono"
+                    value={toolArgsRaw}
+                    onChange={(event) => {
+                      setToolArgsRaw(event.target.value);
+                      setToolError(null);
+                    }}
+                  />
+                </Field>
+                <Button type="submit" size="sm" variant="primary" loading={invokeMut.isPending}>
+                  <Icon icon={Play} size="sm" />
+                  {t("plugins.detail.testToolRun")}
+                </Button>
+              </form>
+              {toolResult !== null && (
+                <pre className="conn-command">{toolResult.content || JSON.stringify(toolResult)}</pre>
+              )}
+            </section>
+          )}
+
+          {plugin.webhookCount > 0 && (
+            <section className="plugin-manage__section">
+              <h4 className="plugin-manage__heading">{t("plugins.detail.deliveriesTitle")}</h4>
+              {(deliveriesQuery.data ?? []).length === 0 ? (
+                <p className="page__muted">{t("plugins.detail.deliveriesEmpty")}</p>
+              ) : (
+                <Group list>
+                  {(deliveriesQuery.data ?? []).slice(0, 8).map((item) => (
+                    <Row
+                      key={item.id}
+                      title={`${item.webhookName} · ${item.eventType}`}
+                      detail={item.error ?? (item.httpStatus ? `HTTP ${item.httpStatus}` : item.status)}
+                    />
+                  ))}
+                </Group>
+              )}
+            </section>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
