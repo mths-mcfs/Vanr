@@ -1,7 +1,3 @@
-// The three rules every agent route follows, checked from the routes themselves: an archived agent takes no writes,
-// a runner acts for a person only if they may use it, and a memory's origin names its channel only to whoever
-// reads it. The first test reads the router: a new family, a new write of a family that reaches agents, or a new
-// route that names an agent, fails it until it is classified here.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -19,7 +15,6 @@ import { call, seedAgent, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
 let server: RunningServer;
-/** Runners the fake hub reports online; their browser and job calls answer at once. */
 const online = new Set<string>();
 
 beforeAll(async () => {
@@ -45,7 +40,6 @@ async function team() {
   const carla = await memberOf(server, workspaceId, "Carla", email("carla"), "admin");
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
   const davi = await memberOf(server, workspaceId, "Davi", email("davi"));
-  // Beto owns Lia without managing agents: he edits her, but doesn't use Ana's runner.
   const lia = await seedAgent(server, workspaceId, beto, "lia", [general]);
   return { w: ws(workspaceId), workspaceId, general, ana, carla, beto, davi, lia };
 }
@@ -53,7 +47,6 @@ type Team = Awaited<ReturnType<typeof team>>;
 
 const archive = (t: Team) =>
   server.deps.db.update(schema.agents).set({ archivedAt: new Date() }).where(eq(schema.agents.id, t.lia.id));
-/** Archives Lia right as the next transaction opens: after the route's first read, before its locked write. */
 function archiveAtNextTransaction(t: Team) {
   const { db } = server.deps;
   const transaction = db.transaction.bind(db);
@@ -72,7 +65,6 @@ const code = (res: { status: number; body: { error?: { code?: string } } | null 
   res.body?.error?.code,
 ];
 
-/** A runner paired by `who`, online, with the browser on, lent to Lia. */
 async function lentRunner(t: Team, who: Person) {
   const start = await call(who, "POST", "/api/v1/runner-pairings", {
     name: `box-${seq}`,
@@ -125,14 +117,6 @@ const interventionStatus = async (id: string) =>
       .where(eq(schema.browserInterventions.id, id))
   )[0]?.status;
 
-// ---- the router's classification ----
-
-/**
- * Every workspace write sits in a family, its first path segment. The writes of an agent family can reach an agent's
- * state (its memory, skills, environment, identity, approvals, questions, runs or jobs), so each one is classified in
- * `BY_REFERENCE`. Every other family says here why it can't, and a write there that still names an agent
- * (`NAMES_AGENT`) is classified too. A new family fails the first test until it is placed.
- */
 const AGENT_FAMILIES = new Set([
   "agents",
   "connector-tasks",
@@ -201,19 +185,12 @@ const OTHER_FAMILIES: Record<string, string> = {
     "reusable project and task templates; applying creates human projects and tasks with no agent state",
 };
 
-/** A write outside the agent families that still names an agent or something an agent owns. */
 const NAMES_AGENT =
   /agent|memor|proposal|network-request|secret-request|browser-intervention|\/runs\/|feedback/;
 
-/** Reaches the agent only through its runs and jobs, which an archived agent doesn't start. */
 const RUNS = { checked: "agent-archive: stops a real live run, and the agent starts no run after it" };
 const NO_JOB = { checked: "agent-archive: an archived agent's assignment starts no job" };
 
-/**
- * Every classified write outside `/agents/:agentId` (those are all refused by the guard, except `OPEN`). Each says
- * how an archived agent is kept from it: `checked` names the test that proves the refusal, `ends` only ends, refuses
- * or takes away (open on purpose), `none` writes no agent (it creates one, or writes a person's own records).
- */
 const BY_REFERENCE: Record<string, { checked: string } | { ends: string } | { none: string }> = {
   "POST /browser-interventions/:interventionId/control": { checked: "A5" },
   "POST /memory-reviews/:memoryReviewId/approve": { checked: "A6" },
@@ -328,7 +305,6 @@ const BY_REFERENCE: Record<string, { checked: string } | { ends: string } | { no
   "POST /assignments/:assignmentId/transfer": { none: "who owns the assignment" },
 };
 
-/** The writes under `/agents/:agentId` an archived agent still takes: each only ends or takes something away. */
 const OPEN: Record<string, string> = {
   "DELETE /agents/:agentId": "archives it (again)",
   "POST /agents/:agentId/identity/revoke": "disconnects its accounts",
@@ -381,7 +357,6 @@ describe("the router's agent writes", () => {
       }
       expect(answered.sort()).toEqual(Object.keys(OPEN).sort());
       expect(refused.length).toBe(writes.filter(underAgent).length - Object.keys(OPEN).length);
-      // The target route decides by its body: lending a runner is refused, clearing it isn't.
       expect(
         code(await call(t.ana, "PUT", `${t.w}/agents/${t.lia.id}/environment/target`, { runnerId: "x" })),
       ).toEqual([409, "agent.archived"]);
@@ -438,8 +413,6 @@ describe("the writes an archived agent still takes", () => {
     SERVER_TEST_MS,
   );
 });
-
-// ---- A: the archived agent's writes that reach it by reference ----
 
 describe("an archived agent, reached by reference", () => {
   test(
@@ -583,7 +556,6 @@ describe("an archived agent, reached by reference", () => {
     async () => {
       const t = await team();
       const runner = await lentRunner(t, t.ana);
-      // The archive lands after the route's first read, right as the write's transaction opens.
       const { db } = server.deps;
       const transaction = db.transaction.bind(db);
       db.transaction = (async (fn: Parameters<typeof transaction>[0]) => {
@@ -672,15 +644,12 @@ describe("an archive that lands after the first read", () => {
   );
 });
 
-// ---- B: a runner acts for a person only if they may use it ----
-
 describe("a runner someone else paired", () => {
   test(
     "B1: ending an intervention on it (cancel, complete, fail) is refused to who can't use it",
     async () => {
       const t = await team();
       const runner = await lentRunner(t, t.ana);
-      // Beto edits Lia and the requests are addressed to him, but the runner is Ana's.
       const ids = await Promise.all(
         [1, 2, 3].map(() => intervention(t, runner, { targetUserId: t.beto.user.id })),
       );
@@ -689,7 +658,6 @@ describe("a runner someone else paired", () => {
         expect([action, res.status]).toEqual([action, 403]);
         expect(await interventionStatus(ids[i] as string)).toBe("pending");
       }
-      // Ana, who paired it, ends one.
       expect((await call(t.ana, "POST", `${t.w}/browser-interventions/${ids[0]}/cancel`, {})).status).toBe(
         200,
       );
@@ -729,7 +697,6 @@ describe("a runner someone else paired", () => {
       try {
         ana.send({ type: "live_view.subscribe", agentId: t.lia.id });
         await ana.event("live_view.status");
-        // Lia moves to Carla's runner while Ana's stream of the old one is still up.
         const carlaBox = await lentRunner(t, t.carla);
         carla.send({ type: "live_view.subscribe", agentId: t.lia.id });
         expect((await carla.event("live_view.unavailable")).event).toMatchObject({
@@ -804,8 +771,6 @@ describe("a runner someone else paired", () => {
   );
 });
 
-// ---- the agent's integrations ----
-
 describe("the agent's integrations", () => {
   test(
     "its mail list reads like its other integrations: open to any member, missing for another workspace",
@@ -824,8 +789,6 @@ describe("the agent's integrations", () => {
     SERVER_TEST_MS,
   );
 });
-
-// ---- C: a memory review's origin ----
 
 describe("a memory review's origin", () => {
   test(
@@ -869,13 +832,11 @@ describe("a memory review's origin", () => {
         const res = await who.browser.fetch(`${t.w}/memory-reviews?agentId=${t.lia.id}`);
         expect(res.headers.get("cache-control")).toBe("no-store");
         const text = await res.text();
-        // The channel's name never reaches whoever doesn't read it.
         if (who !== t.ana) expect(text.includes(`#payroll${seq}`)).toBe(false);
         const body = JSON.parse(text) as { reviews: { origin: { channel: string | null } }[] };
         return body.reviews.map((r) => r.origin.channel);
       };
       expect(await listed(t.ana)).toEqual([`#payroll${seq}`]);
-      // Beto owns Lia but isn't in #payroll: what its run there wants to remember isn't his to see or decide.
       expect(await listed(t.beto)).toEqual([]);
       const rejected = await call(t.beto, "POST", `${t.w}/memory-reviews/${review.id}/reject`, {});
       expect(rejected.status).toBe(404);
@@ -884,8 +845,6 @@ describe("a memory review's origin", () => {
     SERVER_TEST_MS,
   );
 });
-
-// ---- D: spend follows view_usage ----
 
 describe("spend outside the usage page", () => {
   test(
@@ -1034,7 +993,6 @@ describe("spend outside the usage page", () => {
         trigger: { kind: "webhook" },
         createdBy: t.carla.user.id,
       });
-      // One run in #general, and one from when the routine pointed at a private channel Carla isn't in.
       for (const [channelId, cost] of [
         [t.general, 1],
         [secret, 5],
@@ -1136,14 +1094,12 @@ describe("spend outside the usage page", () => {
           .where(eq(schema.assignments.id, row.id));
         for (const which of ["dollars", "minutes"] as const)
           await act(server.deps, row.id, { type: "warn", which });
-        // Both warnings fold into the assignment's one notice: its count says how many reached the owner.
         const [notice] = await server.deps.db
           .select({ count: schema.notifications.count, latest: schema.notifications.latest })
           .from(schema.notifications)
           .where(eq(schema.notifications.groupKey, `assignment:${row.id}:assignment_stopped`));
         return [notice?.count ?? 0, notice?.latest.text];
       };
-      // Beto lacks view_usage: he hears of the minutes cap, not of the dollars one.
       expect(await notices(t.beto)).toEqual([1, "80% of the minutes limit used"]);
       expect(await notices(t.carla)).toEqual([2, "80% of the minutes limit used"]);
     },
@@ -1169,7 +1125,6 @@ describe("spend outside the usage page", () => {
         const list = await call(who, "GET", `${t.w}/agents/${t.lia.id}/evals`);
         return [one.body.costUsd, list.body.evals[0]?.costUsd];
       };
-      // Beto owns Lia, so he reads her test runs, but not what they spent.
       expect(await cost(t.beto)).toEqual([null, null]);
       expect(await cost(t.carla)).toEqual([0.25, 0.25]);
     },
@@ -1236,7 +1191,6 @@ describe("spend outside the usage page", () => {
             .then(([row]) =>
               server.runtime["notifyBudget"](row as never, kind, kind === "warning" ? 8.5 : 12, 10),
             );
-        // The 80% notice alone tells how much went: it doesn't reach Beto.
         await notify(t.lia.id, "warning");
         expect(sent.filter((s) => s.userId === t.beto.user.id)).toEqual([]);
         await notify(t.lia.id);

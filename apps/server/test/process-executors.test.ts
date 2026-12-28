@@ -1,7 +1,3 @@
-// The server's process executors, through the real motor on PGlite: a wiki update needs its page and leaves it in
-// its sector, a new page goes into the run's sector even when an agent started it (S3, A3), a Base query reads only
-// the table's own columns (A7), and an agent task's data can't close its <data> block (A9). Every model call runs on
-// the sector itself (`completeForSector`): no agent is granted to any sector here, and no run row names one.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -65,7 +61,6 @@ beforeAll(async () => {
   };
 }, SERVER_TEST_MS);
 
-/** Answers the sector's review calls with `verdict` (each still a real call, so its run and ledger lines exist). */
 function fakeReviews(verdict: (prompt: string) => unknown) {
   const reviews: string[] = [];
   const complete = server.deps.runtime.completeForSector;
@@ -81,7 +76,6 @@ afterAll(() => server.stop(), SERVER_TEST_MS);
 
 const by = () => ({ type: "person" as const, id: ana.user.id });
 
-/** Runs a published one-step process of the sector to its end, as `startedBy`. */
 async function runStep(
   step: Record<string, unknown>,
   startedBy: { type: "person" | "agent"; id: string } = by(),
@@ -167,7 +161,6 @@ describe("wiki writes (S3, A3)", () => {
       officialVersion: 1,
       body: "Refunds within 30 days!",
     });
-    // S3: writeVersion materialized v1 before writing v2 so Business CI keeps reading the pinned official text.
     const active = await officialPolicies(server.deps.db)({ workspaceId, sectorIds: [], actor: by() });
     expect(active.find((p) => p.id === id)?.body).toBe("Refunds within 30 days.");
   });
@@ -189,7 +182,6 @@ describe("wiki writes (S3, A3)", () => {
 
 describe("a run the Principal Agent starts for its requester (S7)", () => {
   test("writes a precedent on the requester's authority: an admin's run does, a plain member's is refused", async () => {
-    // `trigger_sector_process` starts the run as the person who asked (status.ts), so its writes stand on them.
     const mia = await memberOf(server, workspaceId, "Mia", `mia${++n}@process-executors.test`);
     await server.deps.db
       .insert(schema.sectorMembers)
@@ -212,7 +204,6 @@ describe("a run the Principal Agent starts for its requester (S7)", () => {
 describe("query_base (A7)", () => {
   test("reads only the table's own columns, and refuses a view that filters by a rollup", async () => {
     const { db } = server.deps;
-    // The sector's own Base, with a rollup over another Base's rows (its value kept in `computed`).
     const own = newId("db");
     const tableId = newId("dbt");
     await db.insert(dbDatabases).values({ id: own, workspaceId, title: "Deals", sectorId, createdBy: by() });
@@ -288,7 +279,6 @@ describe("agent_task (A9)", () => {
             id: "t",
             title: "t",
             kind: "agent_task",
-            // An older spec's agent is ignored: the sector answers.
             config: { instructions: "Summarize", agentId: "agt_gone" },
           },
         ],
@@ -328,7 +318,6 @@ describe("cross-sector debate_check billing (C0-D4)", () => {
   test("consulting another active sector bills the calling sector and refuses paused sectors", async () => {
     const { db } = server.deps;
     const legalId = newId("sec");
-    // Legal has a tiny cap that cannot fund a model call, proving Sales (the caller) pays for every seat.
     await db.insert(sectors).values({
       id: legalId,
       workspaceId,
@@ -343,7 +332,6 @@ describe("cross-sector debate_check billing (C0-D4)", () => {
     const active = await runStep(step);
     const runId = active.run?.id;
     if (!runId) throw new Error("no run");
-    // Both seats ran through the real runtime and ledger, billed to Sales (Legal's $0.000001 cap was untouched).
     const billedRuns = await db.select().from(runs).where(eq(runs.processRunId, runId));
     expect(billedRuns.length).toBeGreaterThanOrEqual(2);
     expect(billedRuns.every((r) => r.sectorId === sectorId && r.agentId === null)).toBe(true);
@@ -357,7 +345,6 @@ describe("cross-sector debate_check billing (C0-D4)", () => {
       .where(and(eq(usageLines.sectorId, sectorId), eq(usageLines.source, "debate")));
     expect(salesLines.length).toBeGreaterThanOrEqual(2);
 
-    // Pausing Legal refuses the cross-sector consultation before calling Legal's model.
     await db.update(sectors).set({ status: "paused", pausedAt: new Date() }).where(eq(sectors.id, legalId));
     const beforeCount = prompts.length;
     const paused = await runStep(step);
@@ -378,7 +365,6 @@ describe("debate_check consulting a sector past its cap (R3)", () => {
       slug: `finance-${++n}`,
       budgetPerMonthUsd: 0.01,
     });
-    // $0.05 spent this month on a $0.01 cap.
     await db.insert(usageLines).values({
       id: newId("ul"),
       workspaceId,
@@ -487,7 +473,6 @@ describe("business_ci on the server's evaluator (S2)", () => {
       docStatus: "official",
       officialVersion: 1,
     });
-    // Only the reviewer's verdict is fake: it decides on what the prompt shows it.
     const { reviews, restore } = fakeReviews((prompt) => {
       const cited = [...prompt.matchAll(/wiki_[a-z0-9]+/g)].map((m) => m[0]);
       return prompt.includes("without a receipt")
@@ -543,7 +528,6 @@ describe("business_ci on the server's evaluator (S2)", () => {
         return runOf(id);
       };
 
-      // (a) The reviewer finds no policy for refunds abroad: the step waits on a gap.
       const id = await launch("Refund an order shipped abroad");
       expect((await settled(id, "waiting"))?.status).toBe("waiting");
       const [gap] = await db.select().from(decisionItems).where(eq(decisionItems.processRunId, id));
@@ -554,7 +538,6 @@ describe("business_ci on the server's evaluator (S2)", () => {
           throw new Error("no precedent here");
         },
       };
-      // The person approves and writes the missing rule as a text-only policy, as the queue's form does.
       const resolved = await resolveDecision(
         server.deps,
         { wiki: wikiTxWriter(server.deps), memory: noMemory },
@@ -583,19 +566,16 @@ describe("business_ci on the server's evaluator (S2)", () => {
       expect((await settled(id, "succeeded"))?.status).toBe("succeeded");
       expect(reviews.at(-1)).toContain("Refunds abroad need a manager.");
 
-      // (c) A named page that isn't an official policy is a gap before any model call.
       const before = reviews.length;
       const gone = await launch("Refund a gift card", [base, "wiki_gone"]);
       expect((await settled(gone, "waiting"))?.status).toBe("waiting");
       expect(reviews.length).toBe(before);
 
-      // (b) The reviewer blocks: the run fails closed, nothing is queued.
       const blocked = await launch("Refund an order without a receipt");
       expect(await settled(blocked, "failed")).toMatchObject({ errorCode: "business_ci.blocked" });
       expect(await db.select().from(decisionItems).where(eq(decisionItems.processRunId, blocked))).toEqual(
         [],
       );
-      // Every review ran on the sector, with no agent.
       const reviewRuns = await db.select().from(runs).where(eq(runs.processRunId, blocked));
       expect(reviewRuns.length).toBeGreaterThan(0);
       expect(reviewRuns.every((r) => r.agentId === null && r.sectorId === ops)).toBe(true);
@@ -688,11 +668,9 @@ describe("business_ci facts, restricted policies and missing pages (R1-R3)", () 
     };
     const blocked = { status: "failed", errorCode: "business_ci.blocked" };
     try {
-      // R1: the upstream step's amount overrides the run input's, as in the dry run.
       expect((await launch([capped], { amount: 1 }, { amount: 5000 })).run).toMatchObject(blocked);
       expect((await launch([capped], {}, { amount: 50 })).run?.status).toBe("succeeded");
 
-      // R3: a sibling's block wins over a missing page, with or without a gap edge, and no model is asked.
       const before = reviews.length;
       for (const gapEdge of [false, true]) {
         const r = await launch(
@@ -706,15 +684,12 @@ describe("business_ci facts, restricted policies and missing pages (R1-R3)", () 
       }
       expect(reviews.length).toBe(before);
 
-      // R2: a restricted policy the starter reads still leaves no trace in what the sector reads.
       const texted = await launch([secret], {});
       expect(texted.run?.status).toBe("waiting");
       expect(texted.items).toHaveLength(1);
       for (const seen of [texted.ci?.output, texted.items[0]?.summary])
         for (const word of ["91827", secret]) expect(JSON.stringify(seen)).not.toContain(word);
 
-      // A run nobody started (no person, no agent) still reviews on the sector, never blocked for want of an agent,
-      // and the restricted policy stays as hidden as for a person.
       const unattended = await launch([capped], {}, { amount: 50 }, false, null);
       expect(unattended.run?.status).toBe("succeeded");
       const nobodys = await launch([secret], {}, undefined, false, null);
@@ -736,7 +711,6 @@ describe("mutate_workspace issue and base_row", () => {
     kind: "mutate_workspace",
     config: { target: "base_row", operation: "create", input },
   });
-  /** A Base with one table (Name, Amount, and a relation to another Base), owned by `owner` (null: the workspace). */
   async function baseOf(owner: string | null) {
     const { db } = server.deps;
     const id = newId("db");
@@ -794,10 +768,6 @@ describe("mutate_workspace issue and base_row", () => {
     expect(event?.payload).toMatchObject({ processRunId: run?.id });
   });
 
-  /**
-   * An active routine of the sector on `event` that starts a one-step process, and how many times it fired so far
-   * (an agentless process routine is PR-6's, so each execution may end early: its row is what counts here).
-   */
   async function routineOn(event: string) {
     const { db } = server.deps;
     const target = newId("proc");
@@ -860,7 +830,6 @@ describe("mutate_workspace issue and base_row", () => {
       });
       expect(looped.run?.status).toBe("succeeded");
       expect(await settledAt(0)).toBe(0);
-      // A run a person started fires like the person; so does an issue a person opens.
       const manual = await runStep(issueStep({ title: "From a person's run" }));
       expect(manual.run?.status).toBe("succeeded");
       expect(await settledAt(1)).toBe(1);
@@ -892,7 +861,6 @@ describe("mutate_workspace issue and base_row", () => {
         );
       expect(event?.payload).toMatchObject({ processRunId: looped.run?.id });
       expect(await settledAt(0)).toBe(0);
-      // A run a person started fires like the person.
       const manual = await runStep(rowStep({ baseId: base.id, props: { Name: "Manual" } }));
       expect(manual.run?.status).toBe("succeeded");
       expect(await settledAt(1)).toBe(1);
@@ -948,7 +916,6 @@ describe("mutate_workspace issue and base_row", () => {
       expect(`${run?.errorCode} ${step?.error}`).toContain("process.base_not_writable");
       expect(await rowsOf(base.tableId)).toEqual([]);
     }
-    // A live `write` grant lets it in; a revoked one doesn't.
     await server.deps.db
       .update(sectorGrants)
       .set({ mode: "write" })
@@ -1071,7 +1038,6 @@ describe("a whole process on a sector with no agent (PR-4 live scenario)", () =>
       specHash: "0",
       author: by(),
     });
-    // The sector holds no agent: not one grant of any kind.
     expect(await db.select().from(sectorGrants).where(eq(sectorGrants.sectorId, crm))).toEqual([]);
     const { reviews, restore } = fakeReviews(() => ({
       outcome: "approved",
@@ -1106,7 +1072,6 @@ describe("a whole process on a sector with no agent (PR-4 live scenario)", () =>
       expect(issue).toMatchObject({ title: "Follow up the new deal", createdBy: by() });
       const [row] = await db.select().from(dbRows).where(eq(dbRows.tableId, tableId));
       expect(row?.props).toEqual({ p_name: "New deal" });
-      // Every model call of the run (the task and the reviews) ran on the sector with no agent.
       const modelRuns = await db.select().from(runs).where(eq(runs.processRunId, runId));
       expect(modelRuns.length).toBeGreaterThanOrEqual(2);
       expect(modelRuns.every((r) => r.agentId === null && r.sectorId === crm)).toBe(true);
@@ -1206,7 +1171,6 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
         { id: otherSec, workspaceId: wWs, name: "HR", slug: `hr-${++wn}` },
       ]);
 
-      // Public sector wiki page vs restricted wiki page (access != null).
       await db.insert(knowledgePages).values([
         {
           id: newId("pg"),
@@ -1230,7 +1194,6 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
         },
       ]);
 
-      // Granted Base vs non-granted Base owned by another sector.
       const grantedBase = newId("db");
       const grantedTable = newId("tbl");
       const forbiddenBase = newId("db");
@@ -1292,7 +1255,6 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
         },
       ]);
 
-      // Sector precedent & workspace skill.
       await db.insert(schema.memories).values({
         id: newId("mem"),
         workspaceId: wWs,
@@ -1397,7 +1359,6 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
       expect(seenToolResults.t_prec?.content).toContain("Always verify VIP orders twice");
       expect(seenToolResults.t_skill?.content).toContain("Check pricing guide before quoting.");
 
-      // Sector-scoped billing: zero agentId on runs & usage_lines, exact cost parity.
       const runRows = await db.select().from(runs).where(eq(runs.processRunId, launched.run.id));
       expect(runRows).toHaveLength(2);
       expect(runRows.every((r) => r.agentId === null && r.sectorId === sec)).toBe(true);
@@ -1414,7 +1375,6 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
       expect(run?.costUsd).toBeGreaterThan(0);
       expect(run?.costUsd).toBeCloseTo(lineSum, 9);
 
-      // S10: Interrupted running step with `_progress.inFlight: true` fails closed without re-billing.
       let replayProviderCalls = 0;
       handler = async function* () {
         replayProviderCalls++;
@@ -1555,9 +1515,8 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
         summary: "Batch summary: 5 ok, 1 failed",
       });
 
-      // S12: process_runs.cost_usd MUST equal the sum of ALL usage_lines (including the billed failure on i4).
       const runRows = await db.select().from(runs).where(eq(runs.processRunId, launched.run.id));
-      expect(runRows).toHaveLength(7); // 6 workers + 1 reducer
+      expect(runRows).toHaveLength(7);
       const lines = await db
         .select()
         .from(usageLines)
@@ -1572,7 +1531,6 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
       expect(totalUsageCost).toBeGreaterThan(0);
       expect(run?.costUsd).toBeCloseTo(totalUsageCost, 9);
 
-      // S11: 50 items of 1,400 chars + summary succeed without hitting 64 KiB output_too_large.
       const bigSummary = `Summary: ${"S".repeat(1500)}`;
       handler = async function* (req) {
         const prompt = req.messages[0]?.content[0];
@@ -1692,7 +1650,6 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
         slug: `orch-${++wn}`,
       });
 
-      // Part A: orchestrate 3 subtasks, pause mid-run while sub-1 is in flight, verify clean drain & resume.
       let plannerCalls = 0;
       const subCalls: Record<string, number> = {};
       let releaseSub1!: () => void;
@@ -1757,7 +1714,6 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
       if (!launchedOrch.ok) throw new Error(launchedOrch.reason);
 
       await waitSub1Entered;
-      // Pause the sector while sub-1 is in flight, then let sub-1 settle.
       await db.update(sectors).set({ status: "paused", pausedAt: new Date() }).where(eq(sectors.id, sec));
       releaseSub1();
       await wMotor.idle();
@@ -1768,7 +1724,6 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
       expect(subCalls["sub-2"]).toBeUndefined();
       expect(subCalls["sub-3"]).toBeUndefined();
 
-      // Resume sector: planner & sub-1 are NOT re-billed; sub-2 & sub-3 finish cleanly!
       await db.update(sectors).set({ status: "active", pausedAt: null }).where(eq(sectors.id, sec));
       await wMotor.resumeSectorPaused(wWs, sec);
       await wMotor.idle();
@@ -1778,7 +1733,6 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
       expect(plannerCalls).toBe(1);
       expect(subCalls).toEqual({ "sub-1": 1, "sub-2": 1, "sub-3": 1 });
 
-      // Part B: connector_read refuses K2/K3/ask/unknown/runner (S7) and propagates Flag A to downstream Effect Gate (S8).
       const crmConn = newId("con");
       const slackConn = newId("con");
       const dsId = newId("ds");
@@ -1877,7 +1831,6 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
           yield {
             type: "turn",
             content: [
-              // Refused: K2 write, approval/ask, K3 sensitive name, unknown, runner, mail send, confirm-gated mail search.
               {
                 type: "tool_use",
                 id: "r_write",
@@ -1920,7 +1873,6 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
                 name: "connector_read",
                 input: { service: `mail:${mailId}`, action: "search", input: {} },
               },
-              // Allowed: K0 data_source.tables with raw gate decision === "allow".
               {
                 type: "tool_use",
                 id: "r_ok",
@@ -1981,15 +1933,12 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
       if (!launchedFlag.ok) throw new Error(launchedFlag.reason);
       await wMotor.idle();
 
-      // Every non-K0 / ask / unknown / runner call was refused!
       for (const id of ["r_write", "r_ask", "r_k3", "r_unk", "r_run", "r_mail_send", "r_mail_ask"]) {
         expect(readResults[id]?.isError).toBe(true);
       }
-      // The K0 allow data_source.tables call succeeded!
       expect(readResults.r_ok?.isError).toBe(false);
       expect(readResults.r_ok?.content).toContain("public.orders");
 
-      // Persistent Flag A + Flag B from fan_out forced the downstream K2 slack.post (Flag C) to ask a person!
       const [flagRun] = await db.select().from(processRuns).where(eq(processRuns.id, launchedFlag.run.id));
       expect(flagRun?.status).toBe("waiting");
       const [decision] = await db
@@ -2020,7 +1969,6 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
         body: "SECRET_SKILL_BODY",
       });
 
-      // O1: pause sector during turn 1 (tool_use) of agent_task, resumeSectorPaused -> succeeds with full cost sum.
       let turnCalls = 0;
       handler = async function* () {
         turnCalls++;
@@ -2088,7 +2036,6 @@ describe("sector ephemeral workers and parallel fan_out (live PGlite, S6-S12)", 
       expect(done?.costUsd).toBeGreaterThan(0);
       expect(done?.costUsd).toBeCloseTo(lineSum, 9);
 
-      // D1: use_skill without step.config.skills configured refuses reading workspace skill (fail-closed).
       let skillErr: { content: string; isError: boolean } | undefined;
       let skillTurn = 0;
       handler = async function* (req) {

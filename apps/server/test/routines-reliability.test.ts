@@ -1,6 +1,3 @@
-// Reliable routines through routes/routines: starts paused, one execution per key, the signed webhook (the
-// `webhook-id` as the dedupe key, the secret out of every JSON, the body read with a cap before the signature is
-// checked), and "run now" and the webhook running the agent in a channel on the runtime.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { RoutineInput } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -165,7 +162,7 @@ describe("F4-3.3-P0-06: signed webhook, the webhook-id as the dedupe key, the se
     async () => {
       const { ana, base, r, path } = await hookTeam();
       const body = JSON.stringify({ order: 1 });
-      expect((await send(path, body, {})).status).toBe(401); // no secret yet
+      expect((await send(path, body, {})).status).toBe(401);
       const { secret } = (await call(ana, "POST", `${base}/${r.id}/webhook-secret`)).body;
       expect(secret.startsWith("whsec_")).toBe(true);
 
@@ -173,7 +170,6 @@ describe("F4-3.3-P0-06: signed webhook, the webhook-id as the dedupe key, the se
       expect([none.status, await codeOf(none)]).toEqual([401, "webhook.unsigned"]);
       const forged = await send(path, body, signed("whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "m1", body));
       expect([forged.status, await codeOf(forged)]).toEqual([401, "webhook.bad_signature"]);
-      // The body changed after it was signed.
       const tampered = await send(path, JSON.stringify({ order: 2 }), signed(secret, "m1", body));
       expect(tampered.status).toBe(401);
       const old = await send(path, body, signed(secret, "m1", body, Date.now() + skew - 10 * MIN));
@@ -190,7 +186,6 @@ describe("F4-3.3-P0-06: signed webhook, the webhook-id as the dedupe key, the se
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({ status: "ok", trigger: "webhook", dedupeKey: "webhook:m1" });
 
-      // A new secret: the old one stops working. Another message (another id) fires again.
       const { secret: next } = (await call(ana, "POST", `${base}/${r.id}/webhook-secret`)).body;
       expect((await send(path, body, signed(secret, "m2", body))).status).toBe(401);
       expect((await send(path, body, signed(next, "m2", body))).status).toBe(202);
@@ -210,7 +205,6 @@ describe("F4-3.3-P0-06: signed webhook, the webhook-id as the dedupe key, the se
       const text = "order=1";
       const plain = await raw(text, { "content-type": "text/plain", ...signed(secret, "t1", text) });
       expect(plain.status).toBe(202);
-      // fetch sends a string body as text/plain unless told otherwise; a Blob without a type sends none.
       const untyped = await fetch(`${server.url}${path}`, {
         method: "POST",
         headers: signed(secret, "t2", text),
@@ -234,7 +228,6 @@ describe("F4-3.3-P0-06: signed webhook, the webhook-id as the dedupe key, the se
         (
           await server.deps.db.select().from(schema.sessions).where(eq(schema.sessions.userId, ana.user.id))
         )[0];
-      // A session two days old: the next request that reads it renews it (the control below proves it).
       const aged = async () => {
         const at = new Date(Date.now() - 2 * 24 * HOUR);
         await server.deps.db
@@ -250,7 +243,6 @@ describe("F4-3.3-P0-06: signed webhook, the webhook-id as the dedupe key, the se
       expect(await sessionOf()).toEqual(before);
       await settle();
       expect(await runsOf(r.id)).toHaveLength(0);
-      // The control: the same cookie on an app route renews the aged session.
       expect((await ana.browser.fetch("/api/v1/me")).status).toBe(200);
       expect((await sessionOf())?.expiresAt.getTime()).toBeGreaterThan(before?.expiresAt.getTime() ?? 0);
     },
@@ -280,7 +272,6 @@ describe("F4-3.3-P0-06: signed webhook, the webhook-id as the dedupe key, the se
       expect(listed).toMatchObject({ webhookHasSecret: true });
       const [row] = await server.deps.db.select().from(schema.routines).where(eq(schema.routines.id, r.id));
       expect(row?.webhookSecret).not.toContain(secret.slice(6));
-      // Whoever doesn't edit the routine doesn't make a secret.
       const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
       expect((await call(beto, "POST", `${base}/${r.id}/webhook-secret`)).status).toBe(403);
     },
@@ -310,14 +301,12 @@ describe("F4-3.3-P0-06: signed webhook, the webhook-id as the dedupe key, the se
       const big = JSON.stringify({ blob: "a".repeat(MAX_WEBHOOK_BODY) });
       const declared = await send(path, big, signed(secret, "b1", big));
       expect([declared.status, await codeOf(declared)]).toEqual([413, "payload_too_large"]);
-      // At the cap exactly it passes (the constant is the limit, not one byte under it).
       const fits = JSON.stringify({ blob: "a".repeat(MAX_WEBHOOK_BODY - 11) });
       expect(new TextEncoder().encode(fits).byteLength).toBe(MAX_WEBHOOK_BODY);
       expect((await send(path, fits, signed(secret, "b2", fits))).status).toBe(202);
       await settle();
       expect((await runsOf(r.id)).map((x) => x.dedupeKey)).toEqual(["webhook:b2"]);
 
-      // A chunked body without content-length: it stops reading at the cap.
       let pulled = 0;
       const chunk = new Uint8Array(1 << 20).fill(97);
       const stream = new ReadableStream({
@@ -371,7 +360,6 @@ describe("a person's pause over the end of a series", () => {
       const at = new Date();
       const reg = await registerFire(server.deps, r.id, { trigger: "schedule", scheduledFor: at });
       if (reg.duplicate) throw new Error("duplicate");
-      // What the tick leaves after recording the last fire of a series.
       await server.deps.db
         .update(schema.routines)
         .set({ active: false, pausedReason: SERIES_ENDED, nextFireAt: null })

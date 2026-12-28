@@ -1,10 +1,4 @@
-// Changes of one calendar series at the same time on a real Postgres. Every write to a series locks the whole
-// family (the root and its parts) in id order before anything else: so a split and an edit of the whole family
-// run one after the other, and two edits of the whole family from different parts don't deadlock.
-//
-// The "forced" test runs in the CI mode VANR_TEST_DROP_LOCKS=1 (no locks) and the "ordered" test in
-// VANR_TEST_DROP_ORDERED_LOCKS=1 (the family's ordered lock left out, the per-row locks kept); in each mode CI
-// expects them to fail on their outcome (LOCK_OUTCOME_MISMATCH). These run only in the CI postgres job.
+// VANR_TEST_DROP_LOCKS=1 / VANR_TEST_DROP_ORDERED_LOCKS=1 fail forced tests in CI.
 import { describe, expect, test } from "bun:test";
 import type { CalendarEvent } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -21,7 +15,6 @@ import { seedWorkspace } from "./seed";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
 
-/** The lock of one event row (`lockedEvent`); the family's lock filters on the workspace first. */
 const EVENT_LOCK = 'where ("calendar_entries"."id" = $1 and';
 const FAMILY_LOCK = 'order by "calendar_entries"."id"';
 
@@ -46,7 +39,6 @@ async function withSeries(
       if (!res.ok) throw new Error(`${method} ${path}: ${res.status} ${await res.text()}`);
       return (await body(res)) as CalendarEvent;
     };
-    // Five days, split at the third: the root has the 15th and 16th, the part the 17th to the 19th.
     const root = await call("POST", "/calendar/events", {
       title: "Original",
       start: "2027-04-15T12:00:00Z",
@@ -72,7 +64,6 @@ const withDb = (deps: AppDeps, hooks: Parameters<typeof instrumented>[1]): AppDe
   db: instrumented(deps.db, hooks),
 });
 
-/** The event as the route reads it before its transaction. */
 async function visibleRow(server: RunningServer, id: string) {
   const [row] = await server.deps.db
     .select()
@@ -82,7 +73,6 @@ async function visibleRow(server: RunningServer, id: string) {
   return row;
 }
 
-/** The titles of the family's occurrences, in time order. */
 async function titles(server: RunningServer, workspaceId: string) {
   const rows = await server.deps.db
     .select()
@@ -96,7 +86,6 @@ async function titles(server: RunningServer, workspaceId: string) {
     .map((e) => e.title);
 }
 
-/** "ok", or the Postgres code a request would answer 500 for (40P01 for a deadlock). */
 const settled = (p: Promise<unknown>) =>
   p.then(
     () => "ok",
@@ -109,9 +98,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("calendar series at once on Postg
     await withSeries("cal_split", async ({ server, admin, me, root, part }) => {
       const rootRow = await visibleRow(server, root.id);
       const partRow = await visibleRow(server, part.id);
-      // A splits the part on the 18th and holds once it has the family's lock. With the lock B, an edit of
-      // every part, waits and then renames the new part too; without it, B renames the parts there are and the
-      // part A makes afterwards keeps A's title.
       const run = await forcedPair(
         admin,
         "calendar-split-all",
@@ -137,9 +123,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("calendar series at once on Postg
     await withSeries("cal_order", async ({ server, admin, me, root, part }) => {
       const rootRow = await visibleRow(server, root.id);
       const partRow = await visibleRow(server, part.id);
-      // A edits from the root, B from the part; A holds once it locked its own row. With the family's lock in
-      // id order B waits for all of it; without it, each holds its own row and then waits for the other's, and
-      // Postgres ends one of them with a deadlock (40P01, a 500 for the person).
       const run = await forcedPair(
         admin,
         "calendar-family-order",

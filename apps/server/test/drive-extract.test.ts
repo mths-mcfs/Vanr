@@ -1,6 +1,3 @@
-// The Drive's extraction without a server: text per page of PDF, Office, OpenDocument, EPUB and HTML, and the limits
-// against a hostile file (zip bomb, a zip with thousands of entries, a document that repeats itself, the Worker's
-// deadline).
 import { describe, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
@@ -175,8 +172,6 @@ describe("hostile file", () => {
   });
 
   test("a document hidden behind the central directory: Xberg only gets the parts that were measured", async () => {
-    // Read from the start, the zip is one stored file; its central directory points inside that file, at entries
-    // the limits never saw inflate.
     const inner = makeDocx([{ text: "Never measured" }]);
     const outer = zipSync({ "word/a.xml": inner }, { level: 0 });
     const start = 30 + "word/a.xml".length;
@@ -199,7 +194,6 @@ describe("hostile file", () => {
   });
 
   test("a small document that cites the same part thousands of times ends in an error, not in memory", async () => {
-    // 2 KB of zip, 5 GB of text: the repeated link isn't covered by Xberg's own limits.
     const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     const link = '<w:hyperlink r:id="rId1"><w:r><w:t>x</w:t></w:r></w:hyperlink>';
     const docx = makeZip({
@@ -242,7 +236,6 @@ describe("hostile file", () => {
 
   test("zip bomb with a size that lies in the header: the limit counts the uncompressed bytes", () => {
     const zip = zipSync({ "word/document.xml": strToU8("b".repeat(3 * 1024 * 1024)) }, { level: 9 });
-    // The uncompressed size in the local header (offset 22) and in the central directory becomes 10 bytes.
     const view = new DataView(zip.buffer);
     view.setUint32(22, 10, true);
     const cd = zip.length - 22 - 46 - "word/document.xml".length;
@@ -311,7 +304,6 @@ test("past the deadline, the process that was reading the document ends with the
       .stdout.toString()
       .split("\n")
       .filter(Boolean).length;
-  // 2 KB that keep Xberg busy for many seconds: the same chapter, thousands of times.
   const slow = makeEpub(["A".repeat(1_000_000)], Array(5000).fill(0));
   const reading = extractInWorker(slow, EPUB, 3000).catch((err: Error) => err.message);
   let seen = 0;
@@ -325,7 +317,6 @@ test("past the deadline, the process that was reading the document ends with the
   expect(running()).toBe(0);
 }, 15_000);
 
-// Limits of the origin that had no test of their own.
 describe("hostile file: limits without a test in the origin", () => {
   test("the zip's total cap: entries each under the per-entry limit stop at the total", () => {
     const zip = zipSync({ "a.xml": strToU8("a".repeat(600_000)), "b.xml": strToU8("b".repeat(600_000)) });
@@ -367,7 +358,6 @@ test("XLSX: the empty cells between distant values aren't written, and the value
 });
 
 test("XLSX: a wide sparse sheet costs about a character for each empty cell before a value", async () => {
-  // BFX is the column 1532.
   const far = [...Array(1531).fill(""), "YearEnd"];
   const read = async (rows: string[][]) =>
     (await extractPages(makeXlsx([{ name: "Wide", rows }]), XLSX))[0]?.markdown;
@@ -478,14 +468,11 @@ describe("native extractor stdout cap and child lifecycle", () => {
       return proc;
     }) as typeof Bun.spawn);
     try {
-      // Running-child timeout through full split-phase extractInWorker (200 ms) plus tight spawn-window
-      // timeout (5 ms) directly on Phase B.
       await expect(extractInWorker(slow.slice(), EPUB, 200)).rejects.toThrow("extraction timed out");
       await expect(
         extractPreparedZipDocument(prepared.stdin, EPUB, DEFAULT_LIMITS, prepared.slideOrder, 5),
       ).rejects.toThrow("extraction timed out");
       expect(pids.length).toBeGreaterThanOrEqual(2);
-      // Immediately after rejection, every spawned child is already dead AND reaped (no /proc/<pid> zombie).
       for (const pid of pids) {
         expect(existsSync(`/proc/${pid}`)).toBe(false);
       }
@@ -520,9 +507,7 @@ describe("native extractor stdout cap and child lifecycle", () => {
     try {
       const pages = await extractInWorker(docx.slice(), DOCX);
       expect(pages).toEqual([{ page: 1, markdown: "Split phase verification" }]);
-      // Phase A ran in the Worker, so the main thread performed zero zip inflation.
       expect(mainInflateCalls).toBe(0);
-      // Phase B ran under the main supervisor, so main-thread Bun.spawn observed the native child.
       expect(mainSpawnCalls).toBe(1);
     } finally {
       inflateSpy.mockRestore();
@@ -534,7 +519,6 @@ describe("native extractor stdout cap and child lifecycle", () => {
     const slides = Array.from({ length: 11 }, (_, i) => [`File ${i + 1}`]);
     const pptx = makePptx(slides, [11, 2, 10, 1]);
 
-    // Phase A returns only the clean archive and a bounded integer slideOrder array (no raw XML strings).
     const preparedPptx = prepareZipArchive(pptx, DEFAULT_LIMITS);
     expect(preparedPptx).not.toBeNull();
     expect(preparedPptx?.slideOrder).toEqual([11, 2, 10, 1]);
@@ -543,7 +527,6 @@ describe("native extractor stdout cap and child lifecycle", () => {
     const preparedDocx = prepareZipArchive(makeDocx([{ text: "No slides" }]), DEFAULT_LIMITS);
     expect(preparedDocx?.slideOrder).toBeNull();
 
-    // End-to-end Worker extraction reorders slides properly with zero main-thread inflation or XML matching.
     let mainInflateCalls = 0;
     let mainXmlMatchCalls = 0;
     const origPush = UnzipInflate.prototype.push;
@@ -593,11 +576,9 @@ describe("native extractor stdout cap and child lifecycle", () => {
       [relsPath]: strToU8(relsXml.replace("slide2.xml", "slide0.xml")),
     });
 
-    // parseSlideOrder rejects Infinity (overflow) and <= 0 slide numbers.
     expect(prepareZipArchive(overflowPptx, DEFAULT_LIMITS)?.slideOrder).toBeNull();
     expect(prepareZipArchive(zeroPptx, DEFAULT_LIMITS)?.slideOrder).toBeNull();
 
-    // Even if invalid/non-finite slideOrder is passed directly to Phase B, inSlideOrder falls back to native order.
     const preparedValid = prepareZipArchive(validPptx, DEFAULT_LIMITS);
     if (!preparedValid) throw new Error("expected prepared PPTX");
     for (const invalidOrder of [

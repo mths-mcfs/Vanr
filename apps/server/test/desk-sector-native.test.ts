@@ -1,7 +1,3 @@
-// The desk answers for its bridge's sector alone (#287 PR-5), through the real server's routes, bus and desk binding on
-// PGlite (only the model provider is scripted): a bridge with no agent replies to a customer on the sector's desk model
-// and bills the sector with no agent, a draft runs on the sector, and the bridge keeps answering only on the authority
-// of the admin who set it up (S6).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
@@ -169,8 +165,6 @@ describe("a stopped sector admits no turn", () => {
           .update(sectors)
           .set(stop === "paused" ? { status: "paused", pausedAt: new Date() } : { archivedAt: new Date() })
           .where(eq(sectors.id, world.sectorId));
-        // The turn never even looks up the sector's provider; the later fences (the reservation, the save) would
-        // also stop it, but only after the work.
         const lookups: string[] = [];
         const runtime = server.deps.runtime;
         const lookup = runtime.providerForSector.bind(runtime);

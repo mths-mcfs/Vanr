@@ -1,6 +1,3 @@
-// The databases integration on a real Postgres as the customer's database, through the server's own connector
-// (postgres.js, one connection per use): connect over the route, a read query through the tool, the guard and the
-// read-only transaction against a write, and the statement timeout. Only in the CI `postgres` job.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import postgres from "postgres";
 import { channelInWorkspace } from "../src/channels";
@@ -28,7 +25,6 @@ beforeAll(async () => {
   } finally {
     await admin.end({ timeout: 5 });
   }
-  // No `sql` option: the server's own connector to a real Postgres.
   server = await startTestServer({ env: { ALLOW_PRIVATE_NETWORKS: "true" } });
 }, SERVER_TEST_MS);
 afterAll(async () => {
@@ -107,7 +103,6 @@ describe(`a real Postgres as the customer's database (${TEST_POSTGRES_URL ? "pos
         ...target(),
       });
       const conn = created.body.connection;
-      // The catalog's own order follows the database's collation: compared as sets.
       expect([...conn.hiddenSuggestion].sort()).toEqual([
         'public."Customers"."Token"',
         "public.customers.ssn",
@@ -127,7 +122,6 @@ describe(`a real Postgres as the customer's database (${TEST_POSTGRES_URL ? "pos
       expect(await ask(lia, 'select "Token" from "Customers"')).toContain("is hidden");
       expect(await ask(lia, "select ssn from customers")).toContain("is hidden");
 
-      // Allowed only customers: "Customers" stays closed.
       await putSetting(ana, `${ws(workspaceId)}/agents/${lia.id}/databases/${conn.id}`, {
         level: "read",
         policy: { tables: ["customers"], maskedColumns: [] },
@@ -151,7 +145,6 @@ describe(`a real Postgres as the customer's database (${TEST_POSTGRES_URL ? "pos
         await expect(conn.readOnly(200, (s) => s.rows("select pg_sleep(2)", []))).rejects.toThrow(
           /statement timeout/,
         );
-        // Sent first in the session, past the text guard: the transaction is already sealed read only.
         await expect(
           conn.readOnly(5_000, async (s) => {
             await s.run("set transaction read write");

@@ -1,12 +1,3 @@
-// Wave 2E verification suite:
-// 1. Live WebSocket resumable stream tests (real server + real sockets): disconnect/reconnect mid-stream
-//    with two concurrent runs, strict replay-before-live ordering with zero duplicates, requester-only
-//    private draft isolation on replay, permission revocation denial before replay, and buffer eviction /
-//    cursor-ahead resync fallback wired into RealtimeClient + runs-store.
-// 2. Real Postgres DBOS durability tests (run when VANR_TEST_POSTGRES_URL is set, matching CI's postgres
-//    job): boot-order verification, debate & routine crash-after-side-effect recovery without duplicate
-//    paid calls or duplicate side effects, interrupted agent run recovery, and one-recovery-owner legacy
-//    cutover safety.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { EventType } from "@ag-ui/core";
 import { DBOS } from "@dbos-inc/dbos-sdk";
@@ -67,11 +58,6 @@ const {
   runs,
 } = schema;
 
-/**
- * The fake provider, except that the agent `@handle` fails as a Codex agent with no runner did before the Principal
- * always ran on the model (`runHarnessFor`): the same `HarnessError`, thrown on the model path, so the run ends
- * `harness.no_environment` with its notice exactly as before.
- */
 function noRunnerFor(
   inner: ReturnType<typeof fakeProvider>,
   handle: string,
@@ -123,7 +109,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       const sub1 = await sock1.next((f) => f.type === "subscribed" && f.channelId === ch);
       expect(sub1.seq).toBe(0);
 
-      // Start two concurrent runs interleaved while Ana is connected
       server.deps.hub.toChannel(ch, {
         type: "run.text_delta",
         runId: "run_A",
@@ -142,7 +127,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       sock1.close();
       await sock1.closed;
 
-      // While Ana is disconnected, both runs continue streaming
       server.deps.hub.toChannel(ch, {
         type: "run.text_delta",
         runId: "run_A",
@@ -165,14 +149,12 @@ describe("Wave 2E live WebSocket resumable stream", () => {
         seq: 2,
       });
 
-      // Ana reconnects with afterSeq: 2
       const sock2 = await TestSocket.open(ana.browser, workspaceId);
       sock2.send({ type: "subscribe", channelId: ch, afterSeq: 2 });
       const sub2 = await sock2.next((f) => f.type === "subscribed" && f.channelId === ch);
       expect(sub2).toMatchObject({ type: "subscribed", channelId: ch, seq: 5, replayed: 3 });
       expect(sub2.resync).toBeUndefined();
 
-      // Live event arrives right after reconnect
       server.deps.hub.toChannel(ch, {
         type: "run.text_delta",
         runId: "run_B",
@@ -190,7 +172,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
         [6, false, "run_B"],
       ]);
 
-      // Verify zero duplicates across disconnect + reconnect and complete reconstructed text for both runs
       const all = [...sock1.frames, ...sock2.frames].filter((f) => f.type === "event");
       const seqs = all.map((f) => f.seq);
       expect(seqs).toEqual([1, 2, 3, 4, 5, 6]);
@@ -214,7 +195,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
     async () => {
       const ch = await seedChannel(server, workspaceId, { name: "draft-iso", members: [ana, bob] });
 
-      // Emit a public run event + Ana's requester-only private draft + another public run event
       server.deps.hub.toChannel(ch, {
         type: "run.text_delta",
         runId: "run_pub",
@@ -245,7 +225,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
         messageId: "msg_1",
       });
 
-      // Bob reconnects and replays from afterSeq: 0
       const bobSock = await TestSocket.open(bob.browser, workspaceId);
       bobSock.send({ type: "subscribe", channelId: ch, afterSeq: 0 });
       const bobSub = await bobSock.next((f) => f.type === "subscribed" && f.channelId === ch);
@@ -255,7 +234,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       expect(JSON.stringify(bobSock.frames)).not.toContain("TOP_SECRET_ANA_DRAFT");
       expect(JSON.stringify(bobSock.frames)).not.toContain("run_draft");
 
-      // Ana reconnects and replays from afterSeq: 0 -> sees her own private draft AND public events
       const anaSock = await TestSocket.open(ana.browser, workspaceId);
       anaSock.send({ type: "subscribe", channelId: ch, afterSeq: 0 });
       const anaSub = await anaSock.next((f) => f.type === "subscribed" && f.channelId === ch);
@@ -264,7 +242,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
 
       expect(JSON.stringify(anaSock.frames)).toContain("TOP_SECRET_ANA_DRAFT");
 
-      // AG-UI replay enforces exact same audience boundary and Zod schema validity
       const bobAgUi = server.deps.hub.replayAgUi(ch, { workspaceId, userId: bob.user.id }, 0);
       const anaAgUi = server.deps.hub.replayAgUi(ch, { workspaceId, userId: ana.user.id }, 0);
       expect(JSON.stringify(bobAgUi.events)).not.toContain("TOP_SECRET_ANA_DRAFT");
@@ -297,12 +274,10 @@ describe("Wave 2E live WebSocket resumable stream", () => {
         seq: 0,
       });
 
-      // Revoke Bob's access to the private channel
       await server.deps.db
         .delete(channelMemberships)
         .where(and(eq(channelMemberships.channelId, priv), eq(channelMemberships.memberId, bob.user.id)));
 
-      // Emit sensitive event after revocation
       server.deps.hub.toChannel(priv, {
         type: "run.text_delta",
         runId: "r_priv",
@@ -311,7 +286,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
         seq: 1,
       });
 
-      // Bob attempts to subscribe with afterSeq: 0 -> MUST get forbidden and ZERO replayed events
       const bobSock = await TestSocket.open(bob.browser, workspaceId);
       bobSock.send({ type: "subscribe", channelId: priv, afterSeq: 0 });
       const errFrame = await bobSock.next((f) => f.type === "error" && f.channelId === priv);
@@ -330,7 +304,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
     "buffer eviction, cursor-ahead, and epoch-mismatch emit resync signals and trigger HTTP active-runs refetch",
     async () => {
       const ch = await seedChannel(server, workspaceId, { name: "eviction", members: [ana] });
-      // Overflow the default per-channel ring buffer
       const total = DEFAULT_CHANNEL_BUFFER_SIZE + 12;
       for (let i = 0; i < total; i++) {
         server.deps.hub.toChannel(ch, {
@@ -354,10 +327,8 @@ describe("Wave 2E live WebSocket resumable stream", () => {
         reason: "evicted",
       });
       await Bun.sleep(30);
-      // Zero gapped replay frames emitted when evicted
       expect(sock.frames.filter((f) => f.type === "event")).toEqual([]);
 
-      // Cursor ahead (simulating server restart without epoch)
       sock.send({
         type: "subscribe",
         channelId: ch,
@@ -376,7 +347,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
         reason: "cursor_ahead",
       });
 
-      // Stale epoch even when afterSeq < total (restarted server emitted more events than client's old cursor)
       sock.send({
         type: "subscribe",
         channelId: ch,
@@ -395,7 +365,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
         reason: "epoch_mismatch",
       });
 
-      // Verify RealtimeClient receives the real server's eviction resync signal, resets cursor, and refetches HTTP active-runs
       const clock = new ManualClock();
       const resyncEvents: Array<[string, string]> = [];
       const httpRefetches: Array<{ channelId: string; status: number; runs: unknown }> = [];
@@ -442,7 +411,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       await waitFor(async () => client.status === "open" && client.channelCursor(ch) === total);
       expect(client.channelStreamEpoch(ch)).toBe(server.deps.hub.streamEpoch);
 
-      // Disconnect client, overflow the ring buffer while disconnected, and reconnect -> real resync + HTTP refetch!
       for (const s of server.deps.hub.sockets()) {
         if (s.data.userId === ana.user.id && s.data.channels.has(ch)) s.close(4000, "simulated drop");
       }
@@ -506,14 +474,12 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       return { ws, sent };
     };
 
-    // Emit 4 small events on ch_a and 3 small events on ch_b.
     for (let i = 0; i < 4; i++) {
       budgetedHub.toChannel("ch_a", { type: "run.text_delta", runId: "r1", text: `a${i}`, seq: i });
     }
     for (let i = 0; i < 3; i++) {
       budgetedHub.toChannel("ch_b", { type: "run.text_delta", runId: "r2", text: `b${i}`, seq: i });
     }
-    // Emit 2 large events on ch_big that exceed maxBytes (1200) together.
     for (let i = 0; i < 2; i++) {
       budgetedHub.toChannel("ch_big", {
         type: "run.text_delta",
@@ -524,7 +490,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
     }
 
     const s1 = makeSocket("u1", "sess_1");
-    // 1. Fresh subscribe without afterSeq and up-to-date afterSeq === latestSeq consume zero replay budget.
     for (let i = 0; i < 10; i++) {
       expect(budgetedHub.subscribeWithReplay(s1.ws, "ch_a")).toMatchObject({ resync: false, replayed: 0 });
       expect(budgetedHub.subscribeWithReplay(s1.ws, "ch_a", 4, "gen_budget")).toMatchObject({
@@ -534,13 +499,11 @@ describe("Wave 2E live WebSocket resumable stream", () => {
     }
     s1.sent.length = 0;
 
-    // 2. First replay of 4 events fits maxEvents (5) and maxBytes (1200).
     const r1 = budgetedHub.subscribeWithReplay(s1.ws, "ch_a", 0, "gen_budget");
     expect(r1).toEqual({ epoch: "gen_budget", seq: 4, replayed: 4, resync: false });
     expect(s1.sent.filter((f) => f.type === "event")).toHaveLength(4);
     s1.sent.length = 0;
 
-    // 3. Replaying 3 events on ch_b would hit 4 + 3 = 7 > maxEvents (5): MUST abort with ZERO gapped frames!
     const r2 = budgetedHub.subscribeWithReplay(s1.ws, "ch_b", 0, "gen_budget");
     expect(r2).toEqual({
       epoch: "gen_budget",
@@ -554,13 +517,11 @@ describe("Wave 2E live WebSocket resumable stream", () => {
     ]);
     s1.sent.length = 0;
 
-    // 4. A 1-event replay still fits (4 + 1 = 5 <= maxEvents), consuming request #3.
     const r3 = budgetedHub.subscribeWithReplay(s1.ws, "ch_b", 2, "gen_budget");
     expect(r3).toEqual({ epoch: "gen_budget", seq: 3, replayed: 1, resync: false });
     expect(s1.sent.filter((f) => f.type === "event")).toHaveLength(1);
     s1.sent.length = 0;
 
-    // 5. Request #4 on same connection hits maxRequests (3) immediately without scanning/replaying!
     const r4 = budgetedHub.subscribeWithReplay(s1.ws, "ch_b", 2, "gen_budget");
     expect(r4).toEqual({
       epoch: "gen_budget",
@@ -571,8 +532,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
     });
     expect(s1.sent.filter((f) => f.type === "event")).toHaveLength(0);
 
-    // 6. Rapid reconnect on a NEW socket with the SAME sessionId shares per-session budget (used 5/8 events, 3/4 reqs):
-    //    Replaying 4 events on ch_a would hit 5 + 4 = 9 > maxSessionEvents (8) -> throttled with 0 frames!
     const s2 = makeSocket("u1", "sess_1");
     const r5 = budgetedHub.subscribeWithReplay(s2.ws, "ch_a", 0, "gen_budget");
     expect(r5).toEqual({
@@ -584,8 +543,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
     });
     expect(s2.sent.filter((f) => f.type === "event")).toHaveLength(0);
 
-    // 6b. Cross-workspace socket with the SAME authenticated sessionId MUST share the same per-session ledger
-    //     (not reset by switching workspaceId!). sess_1 already hit 4/4 session requests!
     const sCrossWs = makeSocket("u1", "sess_1", "w_other_workspace");
     const rCrossWs = budgetedHub.subscribeWithReplay(sCrossWs.ws, "ch_b", 2, "gen_budget");
     expect(rCrossWs).toEqual({
@@ -597,7 +554,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
     });
     expect(sCrossWs.sent.filter((f) => f.type === "event")).toHaveLength(0);
 
-    // 7. A different user/session is unaffected, and hits maxBytes (1200) on ch_big with ZERO gapped frames!
     const sOther = makeSocket("u2", "sess_2");
     const rBig = budgetedHub.subscribeWithReplay(sOther.ws, "ch_big", 0, "gen_budget");
     expect(rBig).toEqual({
@@ -609,14 +565,12 @@ describe("Wave 2E live WebSocket resumable stream", () => {
     });
     expect(sOther.sent.filter((f) => f.type === "event")).toHaveLength(0);
 
-    // 8. Advancing the sliding window past windowMs replenishes both connection and session budgets cleanly.
     clockMs += 5_001;
     s1.sent.length = 0;
     const rReplenished = budgetedHub.subscribeWithReplay(s1.ws, "ch_a", 0, "gen_budget");
     expect(rReplenished).toEqual({ epoch: "gen_budget", seq: 4, replayed: 4, resync: false });
     expect(s1.sent.filter((f) => f.type === "event")).toHaveLength(4);
 
-    // 9. dropSession cleans up session budget state cleanly.
     budgetedHub.dropSession("sess_1");
     const sAfterDrop = makeSocket("u1", "sess_1");
     expect(budgetedHub.subscribeWithReplay(sAfterDrop.ws, "ch_a", 0, "gen_budget")).toEqual({
@@ -626,7 +580,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       resync: false,
     });
 
-    // 10. Disconnected sessions expire and evict idle replay ledgers after windowMs (zero retained charges, even below 256 sessions).
     const idleHub = new Hub({
       streamEpoch: "gen_idle",
       replayBudget: { windowMs: 25, maxRequests: 5, maxEvents: 10, maxBytes: 4_096 },
@@ -653,7 +606,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
     expect(idleHub.sockets()).toHaveLength(0);
     const idleLedgers = (idleHub as unknown as { sessionBudgets: Map<string, unknown> }).sessionBudgets;
     expect(idleLedgers.size).toBe(1);
-    // Without ANY further traffic or sockets, the unref'd idle sweep timer evicts the expired ledger.
     await waitFor(async () => idleLedgers.size === 0);
     expect(idleLedgers.size).toBe(0);
   });
@@ -662,7 +614,7 @@ describe("Wave 2E live WebSocket resumable stream", () => {
     "live WS subscribe replay budget emits wire-valid resync signal and triggers RealtimeClient HTTP refetch",
     async () => {
       const ch = await seedChannel(server, workspaceId, { name: "budget-live", members: [ana] });
-      const count = Math.floor(DEFAULT_REPLAY_MAX_EVENTS / 2) - 80; // 420 events (< 500 buffer, 3x > 1000 per-conn budget)
+      const count = Math.floor(DEFAULT_REPLAY_MAX_EVENTS / 2) - 80;
       for (let i = 0; i < count; i++) {
         server.deps.hub.toChannel(ch, {
           type: "run.text_delta",
@@ -674,7 +626,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       }
       const sock = await TestSocket.open(ana.browser, workspaceId);
       const epoch = server.deps.hub.streamEpoch;
-      // Replay #1 (420 events) and #2 (420 events = 840 total) succeed.
       sock.send({ type: "subscribe", channelId: ch, afterSeq: 0, epoch });
       const sub1 = await sock.next((f) => f.type === "subscribed" && f.channelId === ch);
       expect(sub1).toMatchObject({ type: "subscribed", channelId: ch, seq: count, replayed: count });
@@ -687,11 +638,9 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       await waitFor(async () => sock.frames.filter((f) => f.type === "event").length >= count);
       sock.frames.length = 0;
 
-      // Replay #3 (840 + 420 > 1000) MUST trigger resync: true with ZERO replayed frames and wire-valid ack!
       sock.send({ type: "subscribe", channelId: ch, afterSeq: 0, epoch });
       const sub3 = await sock.next((f) => f.type === "subscribed" && f.channelId === ch);
       expect(sub3).toEqual({ type: "subscribed", channelId: ch, epoch, seq: count, resync: true });
-      // Deterministic FIFO fence: a follow-up up-to-date subscribe ack arrives only after all prior frames flush.
       sock.send({ type: "subscribe", channelId: ch, afterSeq: count, epoch });
       const fence = await sock.next((f) => f.type === "subscribed" && f.channelId === ch);
       expect(fence).toEqual({ type: "subscribed", channelId: ch, epoch, seq: count });
@@ -699,9 +648,6 @@ describe("Wave 2E live WebSocket resumable stream", () => {
       sock.close();
       await sock.closed;
 
-      // Second socket on the same session consumes 840 more events (1680 total out of 2000 session budget),
-      // then a real RealtimeClient reconnects needing 350 buffered events (still inside the 500-event ring buffer!):
-      // the server sends the wire-valid budget resync ack and RealtimeClient triggers HTTP active-runs refetch.
       const sock2 = await TestSocket.open(ana.browser, workspaceId);
       for (let k = 0; k < 2; k++) {
         sock2.send({ type: "subscribe", channelId: ch, afterSeq: 0, epoch });
@@ -755,7 +701,7 @@ describe("Wave 2E live WebSocket resumable stream", () => {
         if (s.data.userId === ana.user.id && s.data.channels.has(ch)) s.close(4000, "budget drop");
       }
       await waitFor(async () => client.status === "reconnecting");
-      const burst = 350; // < DEFAULT_CHANNEL_BUFFER_SIZE (500), so NOT evicted; 1680 + 350 > 2000 session budget!
+      const burst = 350;
       for (let i = 0; i < burst; i++) {
         server.deps.hub.toChannel(ch, {
           type: "run.text_delta",
@@ -818,9 +764,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           scope: "*",
         });
 
-        // 1. Forced post-commit `settlePost` failure on final reply: reply + `runs.status = 'done'` +
-        //    `runs.finalMessageId` commit atomically, ZERO failure notice posted, `cleanupInterruptedRuns`
-        //    leaves the run `done`, and recovery reuses the committed reply with ZERO extra LLM calls!
         const rtn = await insertRoutine(srv.deps, {
           workspaceId,
           active: true,
@@ -864,8 +807,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           }
           return origToChannel.apply(srv.deps.hub, args);
         };
-        // Also crash before finish()'s guarded top-level `db.update(runs)` can run, proving that
-        // `runs.status = 'done'` and `finalMessageId` committed inside postMessage's own transaction.
         srv.deps.db = new Proxy(origDb, {
           get(target, prop) {
             const value = Reflect.get(target, prop, target);
@@ -903,8 +844,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         expect(doneExec.messageId).toBeTruthy();
         const callsAfterFirst = modelCalls;
 
-        // Verify `runs.status = 'done'` and `runs.finalMessageId` match the exact committed reply,
-        // and NO bogus error notice message was inserted under that run!
         const [runRow] = await srv.deps.db
           .select()
           .from(runs)
@@ -918,9 +857,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         expect(runMsgs).toHaveLength(1);
         expect(runMsgs[0]?.id).toBe(doneExec.messageId ?? undefined);
 
-        // Simulate crash right after atomic commit (before routine_executions finished):
-        // boot `cleanupInterruptedRuns()` MUST NOT mark the `done` run interrupted, and re-running
-        // `startRoutineRun` MUST recover `ok` with ZERO extra LLM calls and ZERO duplicate replies!
         await srv.runtime.cleanupInterruptedRuns();
         const [runAfterCleanup] = await srv.deps.db
           .select()
@@ -960,9 +896,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
             .where(eq(messages.runId, doneExec.runId ?? "")),
         ).toHaveLength(1);
 
-        // 2. Dry-run (`test`) routine invoking `create_issue`: `runs.wouldDo` commits atomically with
-        //    `runs.status = 'done'` and `finalMessageId`, so crash recovery preserves BOTH `[create_issue, reply]`
-        //    in `routine_executions.wouldDo` with ZERO extra LLM calls!
         const dryRtn = await insertRoutine(srv.deps, {
           workspaceId,
           active: true,
@@ -1001,7 +934,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect.objectContaining({ tool: "reply", title: "Reply in #general", decision: "allow" }),
         ]);
         const callsAfterDry = modelCalls;
-        // Verify `runs.wouldDo` and `runs.finalMessageId` were persisted on the `runs` row itself!
         const [dryRunRow] = await srv.deps.db
           .select()
           .from(runs)
@@ -1012,8 +944,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect.objectContaining({ tool: "create_issue", decision: "allow" }),
         ]);
 
-        // Rewind `routine_executions` (clearing `wouldDo`, `messageId`, `runId`) to simulate crash right
-        // after `runs.status = 'done'` committed and BEFORE `routine_executions` finished.
         await srv.deps.db
           .update(routineExecutions)
           .set({
@@ -1040,14 +970,11 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect.objectContaining({ tool: "create_issue", decision: "allow" }),
           expect.objectContaining({ tool: "reply", title: "Reply in #general", decision: "allow" }),
         ]);
-        // Zero extra LLM calls on recovery and zero real issues created!
         expect(modelCalls).toBe(callsAfterDry);
         expect(
           await srv.deps.db.select().from(schema.issues).where(eq(schema.issues.workspaceId, workspaceId)),
         ).toHaveLength(0);
 
-        // 3. Step-limit terminal failure commits failure notice + `runs.status = 'failed', finalMessageId = null`
-        //    atomically; recovery preserves `step_limit` and NEVER misclassifies the failure notice as `ok`!
         const limitRtn = await insertRoutine(srv.deps, {
           workspaceId,
           active: true,
@@ -1163,7 +1090,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           memberId: agt.id,
         });
 
-        // Case A: Admission delay exhausts the absolute `deadlineAt` -> fails immediately with `time_limit` and ZERO model calls!
         const [chanRow] = await srv.deps.db
           .select()
           .from(schema.channels)
@@ -1189,7 +1115,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         srv.deps.ledger.spent = async (...args) => {
           if (!admissionHooked) {
             admissionHooked = true;
-            // Deterministically simulate 1.5s of queueing/admission delay inside `this.admit(...)`!
             nowMs += advanceDuringAdmissionMs;
           }
           return origSpent.apply(srv.deps.ledger, args);
@@ -1202,7 +1127,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
             limits: {
               scopes: [],
               maxTurns: 4,
-              timeoutMs: 60_000, // Full cap is 60s, but absolute deadline is only 1s from now!
+              timeoutMs: 60_000,
               deadlineAt: new Date(nowMs + 1_000),
             },
           });
@@ -1214,8 +1139,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           const [runA] = await srv.deps.db.select().from(runs).where(eq(runs.id, startedA.runId));
           expect(runA).toMatchObject({ status: "failed", errorCode: "time_limit" });
 
-          // Case B: Admission delay consumes 9,920ms of a 10,000ms deadline (with 60,000ms full timeoutMs) ->
-          // timer MUST be armed for ~80ms remaining, NOT 10s or 60s!
           const [trigB] = await srv.deps.db
             .insert(messages)
             .values({
@@ -1241,7 +1164,7 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
               scopes: [],
               maxTurns: 4,
               timeoutMs: 60_000,
-              deadlineAt: nowMs + 10_000, // epoch ms form also supported
+              deadlineAt: nowMs + 10_000,
             },
           });
           expect(startedB.ok).toBe(true);
@@ -1250,7 +1173,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           const elapsedWallMs = Date.now() - wallBefore;
           expect(admissionHooked).toBe(true);
           expect(modelCalls).toBe(1);
-          // Aborted near 80ms remaining rather than 10,000ms or 60,000ms!
           expect(elapsedWallMs).toBeLessThan(2_000);
           const [runB] = await srv.deps.db.select().from(runs).where(eq(runs.id, startedB.runId));
           expect(runB).toMatchObject({ status: "failed", errorCode: "time_limit" });
@@ -1318,8 +1240,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           .where(eq(schema.channels.id, general));
         if (!chanRow) throw new Error("missing channel");
 
-        // 1. Inject a lost commit acknowledgment: the DB commits the reply + `runs.status = 'done'`
-        //    transaction, then throws BEFORE returning to `postMessage` (so `onCommitted` never fires!).
         const rtn = await insertRoutine(srv.deps, {
           workspaceId,
           active: true,
@@ -1390,7 +1310,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           .where(eq(runs.id, exec.runId ?? ""));
         expect(runAfter?.status).toBe("done");
         expect(runAfter?.finalMessageId).toBe(exec.messageId);
-        // Conversation holds ONLY the 1 committed reply — ZERO bogus `run.failed` notice!
         const runMsgs = await srv.deps.db
           .select()
           .from(messages)
@@ -1398,8 +1317,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         expect(runMsgs).toHaveLength(1);
         expect(runMsgs[0]?.id).toBe(exec.messageId ?? undefined);
 
-        // 2. Standalone expired `deadlineAt` MUST NOT join an active uncapped run (returns `{ ok: false, code: "busy" }`),
-        //    and once the live run completes, a fresh standalone expired `deadlineAt` fails immediately with `time_limit`.
         const [trigLive] = await srv.deps.db
           .insert(messages)
           .values({
@@ -1509,7 +1426,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           failReceiptReads: number;
           isDraft: boolean;
         }) => {
-          // One agent per workspace: the scenario's bot is the Principal Agent while it runs.
           await reinstatePrincipal(srv.deps.db, opts.agent.id);
           const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
           const off = srv.deps.hub.onPublish((_target, ev) => {
@@ -1658,11 +1574,8 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           }
         };
 
-        // 1. Public reply + lost ACK + 1 failed receipt read (must still finish dispatch & emit run.completed: done)
         await runScenario({ agent: pubBot, clientId: "pub-fail-1", failReceiptReads: 1, isDraft: false });
-        // 2. Public reply + lost ACK + 2 failed receipt reads (must not emit failed or mark dispatch failed)
         await runScenario({ agent: pubBot, clientId: "pub-fail-2", failReceiptReads: 2, isDraft: false });
-        // 3. Private draft + lost ACK + 2 failed receipt reads (must not create a 2nd failure draft or mark failed)
         await runScenario({ agent: draftBot, clientId: "drf-fail-2", failReceiptReads: 2, isDraft: true });
       } finally {
         await srv.stop();
@@ -1833,7 +1746,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect(runMsgs).toHaveLength(1);
           expect(runMsgs[0]?.id).toBe(runRow?.finalMessageId ?? undefined);
 
-          // Must NEVER emit a false `failed` completion event or mark the dispatch `failed`!
           expect(completedEvents.filter((e) => e.runId === targetRunId)).toEqual([]);
           const [dispatch] = await origDb
             .select()
@@ -2184,17 +2096,14 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         };
 
         try {
-          // Part A: Live recovery via `tick()` after reads come back online.
           const partA = await triggerUnresolvedDelegation("R4 Tick Recovery");
           const [runA] = await origDb.select().from(runs).where(eq(runs.id, partA.runId));
           expect(runA?.status).toBe("done");
           expect(runA?.finalMessageId).toBeTruthy();
 
-          // While unresolved, neither `onRunEnd` nor `run.completed` may have fired with `"failed"`.
           expect(runEnds.filter((e) => e.runId === partA.runId)).toEqual([]);
           expect(completedEvents.filter((e) => e.runId === partA.runId)).toEqual([]);
 
-          // Reads recovered -> `tick()` settles the reply AND finishes dispatch, reaction, session, events, and `onRunEnd`.
           await srv.runtime.tick();
           await srv.deps.runtime.settle();
 
@@ -2244,18 +2153,15 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect(msgsA[0]?.effectsPending).toBe(false);
           expect(createdMessageIds).toContain(runA?.finalMessageId ?? "");
 
-          // A second tick must NOT duplicate `onRunEnd` or `run.completed`.
           await srv.runtime.tick();
           expect(runEnds.filter((e) => e.runId === partA.runId)).toHaveLength(1);
           expect(completedEvents.filter((e) => e.runId === partA.runId)).toHaveLength(1);
 
-          // Part B: Boot recovery via `cleanupInterruptedRuns()` (simulating server crash before `tick()`).
           const partB = await triggerUnresolvedDelegation("R4 Boot Cleanup Recovery");
           const [runB] = await origDb.select().from(runs).where(eq(runs.id, partB.runId));
           expect(runB?.status).toBe("done");
           expect(runEnds.filter((e) => e.runId === partB.runId)).toEqual([]);
 
-          // Also seed a truly interrupted active run so we verify boot recovery preserves its resendable `claimed` dispatch.
           const [interruptedTrigger] = await origDb
             .insert(messages)
             .values({
@@ -2396,7 +2302,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
                                     const prevDb = srv.deps.db;
                                     srv.deps.db = origDb;
                                     try {
-                                      // Simulate boot recovery finalizing the run right before `post()` / `saveDraft()`.
                                       await srv.runtime.cleanupInterruptedRuns();
                                     } finally {
                                       srv.deps.db = prevDb;
@@ -2435,7 +2340,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
             expect(runRow?.errorCode).toBe("interrupted");
             expect(runRow?.finalMessageId).toBeNull();
 
-            // Zero reply messages or drafts may have survived — the transaction MUST have rolled back!
             const savedMsgs = await origDb.select().from(messages).where(eq(messages.runId, runId));
             expect(savedMsgs).toHaveLength(0);
             if (isDraft) {
@@ -2447,7 +2351,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
               expect(draftEvents.filter((e) => e.draft?.runId === runId)).toEqual([]);
             }
 
-            // Events, listeners, and dispatch MUST reflect `failed / interrupted`, NEVER `done / answered`!
             expect(completedEvents.filter((e) => e.runId === runId)).toEqual([
               expect.objectContaining({
                 runId,
@@ -2559,7 +2462,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
       isDraft: boolean;
       clientId?: string;
     }) => {
-      // One agent per workspace: the scenario's bot is the Principal Agent while it runs.
       await reinstatePrincipal(srv.deps.db, opts.agent.id);
       const origDb = srv.deps.db;
       let issueId: string | null = null;
@@ -2746,11 +2648,9 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect(runRow?.status).toBe("done");
           expect(runRow?.finalMessageId).toBeTruthy();
 
-          // Cleanup did not finish yet: `onRunEnd` and `run.completed` MUST be deferred!
           expect(runEnds.filter((e) => e.runId === runId)).toEqual([]);
           expect(completedEvents.filter((e) => e.runId === runId)).toEqual([]);
 
-          // Healthy tick finishes dispatch, 👀 reaction, issue session, `run.completed`, and `onRunEnd` once!
           await srv.runtime.tick();
           await srv.deps.runtime.settle();
 
@@ -2792,7 +2692,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
             .where(eq(schema.issueSessions.issueId, issue.id));
           expect(sessionAfter?.state).toBe("complete");
 
-          // Second healthy tick emits nothing further.
           await srv.runtime.tick();
           expect(runEnds.filter((e) => e.runId === runId)).toHaveLength(1);
           expect(completedEvents.filter((e) => e.runId === runId)).toHaveLength(1);
@@ -2882,7 +2781,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect(dispatch?.state).toBe("handled");
           expect(dispatch?.status).toBe("failed");
 
-          // Second tick must not emit a duplicate `draft.created`, `run.completed`, or `onRunEnd`.
           await srv.runtime.tick();
           expect(draftEvents.filter((e) => e.draft?.runId === runId)).toHaveLength(1);
           expect(completedEvents.filter((e) => e.runId === runId)).toHaveLength(1);
@@ -2931,7 +2829,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         };
 
         try {
-          // Path A: Tick 1 fails reaction delete -> Tick 2 recovers 👀, dispatch, session, completion, and onRunEnd.
           const partA = await triggerLostAckAllReadsDown({
             issueTitle: "R5 Reaction Delete Retry Tick",
             agent: pubBot,
@@ -2944,7 +2841,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
             srv.deps.db = origDb;
           }
           expect(didFailA()).toBe(true);
-          // After Tick 1 failure, 👀 is still present, dispatch is still claimed, and terminal events stay deferred.
           const acksAfterFailA = await origDb
             .select()
             .from(schema.emojiReactions)
@@ -2969,7 +2865,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect(completedEvents.filter((e) => e.runId === partA.runId)).toEqual([]);
           expect(runEnds.filter((e) => e.runId === partA.runId)).toEqual([]);
 
-          // Healthy Tick 2 completes everything cleanly.
           await srv.runtime.tick();
           await srv.deps.runtime.settle();
           const acksAfterTick2A = await origDb
@@ -3004,8 +2899,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
             { runId: partA.runId, status: "done", errorCode: null },
           ]);
 
-          // Path B: Tick 1 fails reaction delete -> server crashes -> boot `cleanupInterruptedRuns()` removes 👀,
-          // reconciles dispatch to `handled/answered`, and completes the issue session.
           const partB = await triggerLostAckAllReadsDown({
             issueTitle: "R5 Reaction Delete Boot Cleanup",
             agent: pubBot,
@@ -3085,7 +2978,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           const finalMessageId = runRow?.finalMessageId ?? "";
           expect(finalMessageId).toBeTruthy();
 
-          // Fail ONLY `UPDATE messages SET effects_pending = false` during Tick 1 (after `message.posted`).
           let failedEffectsMark = false;
           srv.deps.db = new Proxy(origDb, {
             get(target, prop) {
@@ -3123,7 +3015,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect(completedEvents.filter((e) => e.runId === runId)).toEqual([]);
           expect(runEnds.filter((e) => e.runId === runId)).toEqual([]);
 
-          // Healthy Tick 2 clears `effectsPending = false` and finishes cleanup WITHOUT a 2nd `message.posted`!
           await srv.runtime.tick();
           await srv.deps.runtime.settle();
 
@@ -3283,8 +3174,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         });
 
         try {
-          // Part A (error handler): public `harness.no_environment` notice commits + lost ACK + failed
-          // receipt reads + rejected top-level `finish()` UPDATE runs -> defers `onRunEnd` and recovers on tick().
           const createA = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
             title: "R6 Error Handler Failed Finish Update",
           });
@@ -3398,7 +3287,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           const [noticeA] = await origDb.select().from(messages).where(eq(messages.runId, targetRunIdA));
           expect(noticeA?.id).toBeTruthy();
 
-          // Before recovery tick, `onRunEnd` and `run.completed` MUST be deferred (zero premature `errorCode: null`).
           expect(runEnds.filter((e) => e.runId === targetRunIdA)).toEqual([]);
           expect(completedEvents.filter((e) => e.runId === targetRunIdA)).toEqual([]);
 
@@ -3450,7 +3338,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
             .where(eq(schema.issueSessions.issueId, issueA.id));
           expect(sessionAAfter?.state).toBe("error");
 
-          // Part B (cancel handler): explicit stop before any output where ONLY `finish()` UPDATE runs throws.
           const createB = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
             title: "R6 Cancel Handler Failed Finish Update",
           });
@@ -3524,13 +3411,11 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
             srv.deps.db = origDb;
           }
 
-          // Run is still `running`, dispatch `claimed`, and neither `run.stopped` nor `onRunEnd` has fired yet.
           const [runBBefore] = await origDb.select().from(runs).where(eq(runs.id, runIdB));
           expect(runBBefore?.status).toBe("running");
           expect(stoppedEvents.filter((e) => e.runId === runIdB)).toEqual([]);
           expect(runEnds.filter((e) => e.runId === runIdB)).toEqual([]);
 
-          // Healthy tick persists `canceled`, removes 👀, handles dispatch, closes session, emits `run.stopped` & `onRunEnd` once.
           await srv.runtime.tick();
           await srv.deps.runtime.settle();
 
@@ -3568,7 +3453,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
             .where(eq(schema.issueSessions.issueId, issueB.id));
           expect(sessBAfter?.state).toBe("canceled");
 
-          // Second healthy tick emits nothing further.
           await srv.runtime.tick();
           expect(stoppedEvents.filter((e) => e.runId === runIdB)).toHaveLength(1);
           expect(runEnds.filter((e) => e.runId === runIdB)).toHaveLength(1);
@@ -3648,7 +3532,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           const trig1 = (await res1.json()) as { id: string };
           await t1Entered;
 
-          // Steer a second message during turn 1 so turn 1 saves its draft and loops into turn 2.
           const res2 = await ana.browser.json(
             `/api/v1/workspaces/${workspaceId}/channels/${general}/messages`,
             "POST",
@@ -3662,7 +3545,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           releaseTurn1();
           await t2Entered;
 
-          // Cancel during turn 2 before any output — ZERO DB faults!
           await srv.runtime.cancel(runRow.id, ana.user.id);
           await srv.deps.runtime.settle();
 
@@ -3759,7 +3641,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
                   const row = res as { authorKind?: string; authorId?: string; runId?: string | null };
                   if (failNoticeTx && !rolledBackNotice && row?.authorKind === "agent" && row?.runId) {
                     rolledBackNotice = true;
-                    // Throw INSIDE tx so PostgreSQL/PGlite rolls back the notice insert cleanly!
                     throw new Error("SIMULATED_R6_NOTICE_TX_ROLLBACK");
                   }
                   return res;
@@ -3798,12 +3679,10 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect(runAfter?.errorCode).toBe("harness.offline");
           expect(runAfter?.finalMessageId).toBeNull();
 
-          // Only turn 1's ordinary reply exists; the harness notice rolled back.
           const runMsgs = await origDb.select().from(messages).where(eq(messages.runId, runRow.id));
           expect(runMsgs).toHaveLength(1);
           expect(runMsgs[0]?.body).toBe("Turn 1 ordinary public reply");
 
-          // `run.completed.messageId` MUST be `null`, NEVER turn 1's ordinary reply ID!
           expect(completedEvents.filter((e) => e.runId === runRow.id)).toEqual([
             expect.objectContaining({
               runId: runRow.id,
@@ -4009,19 +3888,15 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           runId = sess.runId;
           triggerMessageId = sess.messageId;
 
-          // 1. Explicitly stop the run: first terminal UPDATE runs rejects, original `closeWaits()` pauses.
           await srv.runtime.cancel(runId, ana.user.id);
           await cwEntered;
 
-          // 2. Start `tick()` while original `closeWaits()` is still paused -> retry UPDATE runs enters and pauses.
           const tick1 = srv.runtime.tick();
           await rwEntered;
 
-          // 3. Let original `closeWaits()` and `ended()` finish while `tick1`'s retry write is STILL in flight!
           releaseCloseWaits();
           await srv.deps.runtime.settle();
 
-          // 4. Now reject `tick1`'s retry write and finish `tick1`.
           releaseRetryWrite();
           await tick1;
           expect(cancelUpdates).toBe(2);
@@ -4033,7 +3908,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         }
 
         try {
-          // Next healthy tick MUST preserve `canceled` (NOT overwrite with `failed/internal`)!
           await srv.runtime.tick();
           await srv.deps.runtime.settle();
 
@@ -4119,8 +3993,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           },
         });
 
-        // Step 1: Cause `execute()` to exit before `finish()` by failing `releaseSessions()` on steered message,
-        // so `ended()` enqueues the generic `failed/internal` fallback (`generic: true`).
         let failedRelease = false;
         let armedReleaseFail = false;
         srv.deps.db = new Proxy(origDb, {
@@ -4166,7 +4038,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           runId = sess.runId;
           triggerMessageId = sess.messageId;
 
-          // Steer a message into the DM so `deferUnheard(live)` is non-empty and `releaseSessions()` runs an update.
           const steerRes = await ana.browser.json(
             `/api/v1/workspaces/${workspaceId}/channels/${sess.channelId}/messages`,
             "POST",
@@ -4185,7 +4056,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
         }
 
         try {
-          // Step 2 (Tick 1): Reject `UPDATE runs` for the generic fallback -> MUST preserve `generic: true`.
           let rejectedGenericWrite = false;
           srv.deps.db = new Proxy(origDb, {
             get(target, prop) {
@@ -4222,9 +4092,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           }
           expect(rejectedGenericWrite).toBe(true);
 
-          // Step 3 (Tick 2): `retryUnresolvedFinishes()` reads `running`, then `runs` becomes `canceled` right
-          // before `finish()`'s guarded UPDATE runs (0 rows), `finish()` resolves `canceled`, and reaction delete
-          // fails so `finish()` requeues the resolved `canceled` fallback — which MUST upgrade the generic entry!
           let injectedConcurrentCancel = false;
           let failedReactionDelete = false;
           srv.deps.db = new Proxy(origDb, {
@@ -4292,7 +4159,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect(injectedConcurrentCancel).toBe(true);
           expect(failedReactionDelete).toBe(true);
 
-          // Verify the queued fallback upgraded from generic `failed/internal` to `canceled`!
           const queue = (
             srv.runtime as unknown as {
               unresolvedFinishes: Array<{
@@ -4306,7 +4172,6 @@ describe("DBOS durability hardening (atomic reply commit, wouldDo, absolute dead
           expect(entry?.fallback.committed).toBe(true);
           expect(entry?.fallback.generic).toBe(false);
 
-          // Step 4 (Tick 3): Healthy tick finishes cleanly as `canceled`.
           await srv.runtime.tick();
           await srv.deps.runtime.settle();
           expect(stoppedEvents.filter((e) => e.runId === runId)).toHaveLength(1);
@@ -4399,7 +4264,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         const agtA = await mkAgent("Alpha");
         const agtB = await mkAgent("Beta");
 
-        // 1. Run a real DBOS-backed debate to verify workflow registration & deterministic workflow ID
         const deb = await openDebate(server1.deps, {
           workspaceId,
           title: "DBOS crash recovery",
@@ -4419,8 +4283,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         `;
         expect(wfRow).toEqual({ workflow_uuid: wfId, status: "SUCCESS", application_version: "1" });
 
-        // 2. Now simulate a crash right AFTER Alpha's paid LLM call settled in `effect_keys`, before posts/synthesis committed,
-        //    AND insert a legacy pre-upgrade open debate with NO DBOS workflow row!
         const legacyDebateId = newId("deb");
         const at = new Date();
         await server1.deps.db.insert(debates).values({
@@ -4453,7 +4315,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           updatedAt: at,
         });
 
-        // Reset `deb` to pre-commit open state with Alpha's side-effect already settled in `effect_keys`
         await server1.deps.db.delete(debatePosts).where(eq(debatePosts.debateId, deb.id));
         await server1.deps.db
           .update(debates)
@@ -4486,7 +4347,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         await server1.stop();
         server1 = null;
 
-        // Rewind DBOS workflow row `deb:<id>` to PENDING (simulating abrupt crash mid-workflow before server #2 boots)
         await admin`
           delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid = ${wfId}
         `;
@@ -4496,7 +4356,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           where workflow_uuid = ${wfId}
         `;
 
-        // 3. Boot server #2 on the SAME Postgres database: DBOS launches BEFORE resumeDebates!
         const calls2: { agent: string; synth: boolean; goal: string }[] = [];
         server2 = await startTestServer({
           env: { DATABASE_URL: url },
@@ -4517,7 +4376,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           },
         });
 
-        // Wait until BOTH the DBOS-recovered debate (including DBOS status commit) and the legacy debate finish
         const s2 = server2;
         await waitFor(async () => {
           const [d1] = await s2.deps.db.select().from(debates).where(eq(debates.id, deb.id));
@@ -4529,13 +4387,11 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         });
         await server2.deps.runtime.settle();
 
-        // Alpha's paid turn for `deb` MUST NOT be called again (reused settled effect_keys!), Beta runs once, synthesis runs once
         const dbosCalls = calls2.filter((c) => c.goal === "dbos");
         expect(dbosCalls.filter((c) => !c.synth && c.agent === "Alpha")).toHaveLength(0);
         expect(dbosCalls.filter((c) => !c.synth && c.agent === "Beta")).toHaveLength(1);
         expect(dbosCalls.filter((c) => c.synth)).toHaveLength(1);
 
-        // Verify Alpha's cached post was persisted once (no duplicate posts!)
         const postsAfter = await server2.deps.db
           .select()
           .from(debatePosts)
@@ -4544,7 +4400,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         expect(alphaPosts).toHaveLength(1);
         expect(alphaPosts[0]?.body).toContain("CachedAlpha");
 
-        // Verify DBOS recovered the original `deb:<id>` workflow with ZERO fork/double-recovery
         const wfAfter = await admin<{ workflow_uuid: string; status: string }[]>`
           select workflow_uuid, status
           from ${admin(DURABLE_SCHEMA)}.workflow_status
@@ -4552,7 +4407,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         `;
         expect([...wfAfter]).toEqual([{ workflow_uuid: wfId, status: "SUCCESS" }]);
 
-        // Verify legacy pre-upgrade debate completed WITHOUT creating any DBOS workflow (zero forced cutover!)
         const legacyWfs = await admin<{ workflow_uuid: string }[]>`
           select workflow_uuid
           from ${admin(DURABLE_SCHEMA)}.workflow_status
@@ -4602,8 +4456,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           memberId: agt.id,
         });
 
-        // A. File routine: execute once so DBOS creates deterministic workflow `rtn:<id>`, then simulate
-        //    crash right AFTER `createFile` + `effect_keys` settled and BEFORE `routine_executions` finished.
         const [fileRoutine] = await server1.deps.db
           .insert(routines)
           .values({
@@ -4635,7 +4487,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         `;
         expect(fileWf).toEqual({ workflow_uuid: fileWfId, status: "SUCCESS" });
 
-        // Simulate crash state for file routine: file & effect_keys already committed, routine_executions still `running`!
         const startedAt = new Date(Date.now() - 5_000);
         const deadlineAt = new Date(Date.now() + 30 * 60_000);
         await server1.deps.db
@@ -4654,7 +4505,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           .set({ runningSince: startedAt, runningUntil: deadlineAt })
           .where(eq(routines.id, fileRoutine.id));
 
-        // B. Conversation routine: simulate crash mid-agent-run (trigger message posted, agent run left `running`)
         const [chanRoutine] = await server1.deps.db
           .insert(routines)
           .values({
@@ -4679,8 +4529,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         expect(doneChan.status).toBe("ok");
         const chanWfId = routineWorkflowId(regChan.run.id);
 
-        // Delete the reply message, mark the prior agent run as still `running` (simulating abrupt crash mid-run),
-        // and revert routine_executions to `running`!
         if (doneChan.runId) {
           await server1.deps.db.delete(messages).where(eq(messages.runId, doneChan.runId));
           await server1.deps.db
@@ -4697,7 +4545,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           .set({ runningSince: startedAt, runningUntil: deadlineAt })
           .where(eq(routines.id, chanRoutine.id));
 
-        // C. Legacy pre-upgrade expired `running` execution (NO DBOS workflow!)
         const [legacyRoutine] = await server1.deps.db
           .insert(routines)
           .values({
@@ -4729,8 +4576,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           .set({ runningSince: expiredStart, runningUntil: expiredDeadline })
           .where(eq(routines.id, legacyRoutine.id));
 
-        // Also seed an expired `running` execution WITH an active PENDING DBOS workflow to prove
-        // `drainQueues` / `recoverInterrupted` NEVER double-recovers a DBOS-owned execution!
         const [guardRoutine] = await server1.deps.db
           .insert(routines)
           .values({
@@ -4756,7 +4601,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         await server1.stop();
         server1 = null;
 
-        // Rewind `fileWfId` and `chanWfId` in DBOS to PENDING (simulating crash right before step 3 / during step 2)
         await admin`
           delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid in (${fileWfId}, ${chanWfId})
         `;
@@ -4766,7 +4610,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           where workflow_uuid in (${fileWfId}, ${chanWfId})
         `;
 
-        // Boot server #2 on SAME Postgres DB with a counter on model calls!
         let fileModelCalls = 0;
         let chanModelCalls = 0;
         server2 = await startTestServer({
@@ -4782,7 +4625,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           }),
         });
 
-        // Wait for DBOS to automatically recover BOTH `fileWfId` and `chanWfId` (including DBOS status commit)!
         const s2 = server2;
         await waitFor(async () => {
           const [fExec] = await s2.deps.db
@@ -4805,13 +4647,11 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         });
         await server2.deps.runtime.settle();
 
-        // 1. File routine recovered with ZERO extra LLM calls and ZERO duplicate files!
         expect(fileModelCalls).toBe(0);
         const workspaceFiles = await server2.deps.db
           .select()
           .from(files)
           .where(and(eq(files.workspaceId, workspaceId), eq(files.kind, "document")));
-        // Only the 2 files created during server1 (fileRoutine + guardRoutine); zero duplicate from recovery!
         expect(workspaceFiles.filter((f) => f.title.startsWith("File Report"))).toHaveLength(1);
         const [recoveredFileExec] = await server2.deps.db
           .select()
@@ -4819,21 +4659,17 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           .where(eq(routineExecutions.id, regFile.run.id));
         expect(recoveredFileExec?.summaryVars?.fileId).toBe(existingFileId);
 
-        // 2. Conversation routine recovered cleanly after interrupted agent run with ZERO duplicate trigger messages!
         expect(chanModelCalls).toBe(1);
         const triggerMsgs = await server2.deps.db
           .select()
           .from(messages)
           .where(eq(messages.clientId, `routine:${regChan.run.id}`));
         expect(triggerMsgs).toHaveLength(1);
-        // Prior interrupted run was failed by boot cleanup BEFORE DBOS launched
         if (doneChan.runId) {
           const [prior] = await server2.deps.db.select().from(runs).where(eq(runs.id, doneChan.runId));
           expect(prior).toMatchObject({ status: "failed", errorCode: "interrupted" });
         }
 
-        // 3. One recovery owner check: put guard execution into expired `running` with PENDING DBOS row,
-        //    run `drainQueues`: legacy row MUST become `interrupted`, DBOS-owned row MUST be skipped!
         await server2.deps.db
           .update(routineExecutions)
           .set({ status: "running", startedAt: expiredStart, deadlineAt: expiredDeadline, finishedAt: null })
@@ -4852,20 +4688,17 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           .from(routineExecutions)
           .where(eq(routineExecutions.id, legacyExecId));
         expect(legacyAfter).toMatchObject({ status: "failed", reason: "interrupted" });
-        // Legacy row NEVER forcibly migrated into DBOS!
         const legacyWfs = await admin<{ workflow_uuid: string }[]>`
           select workflow_uuid from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid like ${`${routineWorkflowId(legacyExecId)}%`}
         `;
         expect([...legacyWfs]).toEqual([]);
 
-        // DBOS-owned row was NOT touched by legacy sweeper!
         const [guardAfter] = await server2.deps.db
           .select()
           .from(routineExecutions)
           .where(eq(routineExecutions.id, regGuard.run.id));
         expect(guardAfter?.status).toBe("running");
 
-        // Restore guard workflow status so shutdown is clean
         await admin`
           update ${admin(DURABLE_SCHEMA)}.workflow_status
           set status = 'SUCCESS'
@@ -4921,8 +4754,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         });
         const s1 = dbosSrv;
 
-        // 1. Co-hosted local PGlite server MUST NOT overwrite or clear the active DBOS owner's depsGetter,
-        //    and bindDurableDeps rejects a second binding in the same process.
         expect(() => bindDurableDeps(() => s1.deps)).toThrow(/already bound/);
         localSrv = await startTestServer({ engine: "local" });
         expect(getDurableDeps()).toBe(s1.deps);
@@ -4956,8 +4787,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           memberId: agt.id,
         });
 
-        // 2. Debate parked in `human_turn` (`SUCCESS` workflow) whose only pending person loses private channel access:
-        //    `resumeDebates` runs `dropOutside` and advances the debate to `done` instead of stalling forever.
         const humanDeb = await openDebate(s1.deps, {
           workspaceId,
           channelId: priv,
@@ -4976,7 +4805,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         await s1.deps.runtime.settle();
         const [parked] = await s1.deps.db.select().from(debates).where(eq(debates.id, humanDeb.id));
         expect(parked?.phase).toBe("human_turn");
-        // Revoke Bob's access directly in DB without calling releaseSeats -> resumeDebates must catch it via dropOutside!
         await s1.deps.db
           .delete(channelMemberships)
           .where(and(eq(channelMemberships.channelId, priv), eq(channelMemberships.memberId, bob.user.id)));
@@ -4987,8 +4815,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         });
         await s1.deps.runtime.settle();
 
-        // 3. Debate routine opens debate inside `routine_execute` and launches `deb:<id>` from `routineWorkflowFn`
-        //    workflow body (NOT inside the step!), advancing the debate to `done`.
         const debRoutine = await insertRoutine(s1.deps, {
           workspaceId,
           active: true,
@@ -5036,8 +4862,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         `;
         expect(debChildWf).toEqual({ workflow_uuid: debateWorkflowId(openedDebId), status: "SUCCESS" });
 
-        // 4. Routine claimed at v1 (`target: file`), then edited to v2 (`target: channel`) before `routine_execute`:
-        //    `loadRunningContext` reloads claimed v1 from `routine_versions` so it still writes a file (NOT a channel message)!
         const versionedRtn = await insertRoutine(s1.deps, {
           workspaceId,
           active: true,
@@ -5067,7 +4891,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         if (regVer.duplicate) throw new Error("unexpected duplicate");
         const firstVer = await startRoutineRun(s1.deps, regVer.run);
         expect(firstVer.status).toBe("ok");
-        // Now edit routine to v2 pointing to `general` channel
         await saveRoutine(
           s1.deps,
           versionedRtn,
@@ -5096,8 +4919,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           },
           { type: "person", id: ana.user.id },
         );
-        // Simulate crash right after `routine_claim` committed version=1 (before `routine_execute` ran):
-        // delete the prior file & receipt, rewind routine_executions to `running` with `version: 1`, and rewind DBOS workflow to PENDING!
         const verWfId = routineWorkflowId(regVer.run.id);
         await s1.deps.db
           .delete(schema.effectKeys)
@@ -5124,7 +4945,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           .set({ runningSince: startedAt, runningUntil: deadlineAt })
           .where(eq(routines.id, versionedRtn.id));
 
-        // 5. Open round with 0 pending speakers while its DBOS workflow is still `PENDING` (crash between answerRound & scheduleAdvance)
         const zeroPendingDeb = await openDebate(s1.deps, {
           workspaceId,
           title: "Zero pending recovery",
@@ -5137,14 +4957,11 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         });
         await s1.deps.runtime.settle();
         const zeroWfId = debateWorkflowId(zeroPendingDeb.id);
-        // Rewind debate to open/human_turn with pendingSpeakers=[] and keep workflow PENDING with a cached step returning `false`
         await s1.deps.db
           .update(debates)
           .set({ status: "open", phase: "human_turn", pendingSpeakers: [], synthesis: null, endReason: null })
           .where(eq(debates.id, zeroPendingDeb.id));
 
-        // 6. Transactional file receipt: simulate post-commit `reindex` failure in `createFile` ->
-        //    the receipt committed inside `createFile.inTx` MUST remain `done` and retry reuses the file without calling the model again!
         const fileFailRtn = await insertRoutine(s1.deps, {
           workspaceId,
           active: true,
@@ -5190,7 +5007,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           return origComplete.apply(s1.deps.runtime, args);
         };
         try {
-          // First attempt commits the file + receipt in `createFile.inTx`, then throws during post-commit `publishFile`!
           const failedFirst = await startRoutineRun(s1.deps, regTxFile.run);
           expect(failedFirst.status).toBe("failed");
           expect(txModelCalls).toBe(1);
@@ -5199,7 +5015,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
             .from(schema.effectKeys)
             .where(eq(schema.effectKeys.key, `routine-file:${regTxFile.run.id}`));
           expect(receiptAfterPublishFail?.status).toBe("done");
-          // Retry attempt (same `retryOf = regTxFile.run.id`) MUST reuse the committed file with ZERO extra LLM calls!
           const [retryExec] = await s1.deps.db
             .select()
             .from(routineExecutions)
@@ -5218,8 +5033,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           s1.deps.runtime.complete = origComplete;
         }
 
-        // 7. `drainQueues` starvation check: 55 active DBOS-owned `running` executions with expired deadlines
-        //    MUST be excluded in SQL before `LIMIT 50` so a legacy (non-DBOS) expired `running` execution is still swept!
         const expiredStart = new Date(Date.now() - 4 * 60 * 60_000);
         const expiredDeadline = new Date(Date.now() - 2 * 60 * 60_000);
         const dbosDummyIds: string[] = [];
@@ -5266,13 +5079,11 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           .where(eq(routineExecutions.id, legacyStarveId));
         expect(legacyAfterDrain?.status).toBe("failed");
         expect(legacyAfterDrain?.summaryKey).toBe("routines.run.interrupted");
-        // Clean up the 55 synthetic DBOS rows before rebooting server #2 so DBOS doesn't try to recover fake IDs
         await admin`
           delete from ${admin(DURABLE_SCHEMA)}.workflow_status where workflow_uuid like 'rtn:rrun_dbos_busy_%'
         `;
         await s1.deps.db.delete(routineExecutions).where(eq(routineExecutions.routineId, fileFailRtn.id));
 
-        // 8. Lost/expired claim inside `createFile.inTx` rolls back the file row atomically (0 duplicate files)
         const lostClaimRtn = await insertRoutine(s1.deps, {
           workspaceId,
           active: true,
@@ -5307,7 +5118,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         const origCompleteLost = s1.deps.runtime.complete;
         s1.deps.runtime.complete = async (...args) => {
           const out = await origCompleteLost.apply(s1.deps.runtime, args);
-          // Simulate another attempt stealing the `effect_keys` claim before `createFile.inTx` runs
           const stolen = await s1.deps.db
             .update(schema.effectKeys)
             .set({ runId: "stolen.token" })
@@ -5330,7 +5140,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           s1.deps.runtime.complete = origCompleteLost;
         }
 
-        // 9. `overlap: "queue"` dispatches queued execution B immediately via a fresh DBOS fork (`:f1`) when A completes
         const queueRtn = await insertRoutine(s1.deps, {
           workspaceId,
           active: true,
@@ -5380,10 +5189,8 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         try {
           p1 = startRoutineRun(s1.deps, regQ1.run);
           await q1Started;
-          // Fire B while A is running -> B's base workflow `rtn:<B>` parks B as `queued` and finishes `SUCCESS`
           const parkedQ2 = await startRoutineRun(s1.deps, regQ2.run);
           expect(parkedQ2.status).toBe("queued");
-          // Now release A -> `stepCompleteRoutine` computes fork `:f1` for B and launches it IMMEDIATELY!
           releaseQ1();
           const doneQ1 = (await p1) as Awaited<ReturnType<typeof startRoutineRun>>;
           expect(doneQ1.status).toBe("ok");
@@ -5404,8 +5211,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           await p1?.catch(() => {});
         }
 
-        // 10. Workspace-visible manual debate concluding triggers a `debate.concluded` routine from
-        //     `debateWorkflowFn` body (outside `debate_step`) and runs its DBOS workflow to `ok`!
         const onConcludedRtn = await insertRoutine(s1.deps, {
           workspaceId,
           active: true,
@@ -5462,8 +5267,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         });
         await s1.deps.runtime.settle();
 
-        // 11. `advanceDurable` local fallback (`!canUseDurable(deps)`) checks `.more` on `step()` and stops
-        //     after 1 step on a `human_turn` debate (never spinning 500 times).
         const humanFallbackDeb = await openDebate(s1.deps, {
           workspaceId,
           title: "Fallback human turn",
@@ -5485,9 +5288,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         let fallbackQueries = 0;
         const origNow = s1.deps.now;
         const origSelect = s1.deps.db.select.bind(s1.deps.db);
-        // Keep `s1.deps.db` identity intact so `canUseDurable(fallbackDeps)` returns `true` on read 0
-        // inside `scheduleAdvance` (entering `advanceDurable`), then returns `false` on read 1 inside
-        // `advanceDurable` when `now` flips, genuinely exercising `advanceDurable`'s local fallback!
         const fallbackDeps = { ...s1.deps };
         Object.defineProperty(fallbackDeps, "now", {
           enumerable: true,
@@ -5505,8 +5305,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         } finally {
           s1.deps.db.select = origSelect;
         }
-        // Both `canUseDurable` checks ran (scheduleAdvance -> true, advanceDurable -> false), and
-        // `step()` reads debate + dropOutside once and returns `{ more: false }` -> far below 500 spins!
         expect(nowReads).toBeGreaterThanOrEqual(2);
         expect(fallbackQueries).toBeGreaterThanOrEqual(1);
         expect(fallbackQueries).toBeLessThan(10);
@@ -5517,10 +5315,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         expect(afterFallback?.status).toBe("open");
         expect(afterFallback?.phase).toBe("human_turn");
 
-        // 12. Crash recovery of transactional `debate.concluded` outbox (S11 + S5):
-        //     Interrupt right AFTER `synthesize`'s real DB transaction commits `status: "done"` AND inserts
-        //     the real `debate:concluded:<id>` marker (never inserting the marker manually!), then verify
-        //     `debateDeadlines` / server #2 drains the real marker once without re-synthesizing.
         const origToUserOutbox = s1.deps.hub.toUser;
         let outboxCrashArmed = false;
         let outboxDebIdForCrash = "";
@@ -5560,8 +5354,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           outboxCrashArmed = false;
           s1.deps.hub.toUser = origToUserOutbox;
         }
-        // Prove the real `synthesize` transaction committed `status: "done"` + the real pending outbox row
-        // BEFORE the crash, and NO routine execution was created yet!
         const outboxSynthPostsBefore = await s1.deps.db
           .select()
           .from(debatePosts)
@@ -5583,13 +5375,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           );
         expect(outboxExecsBefore).toHaveLength(0);
 
-        // 13. Routine conversation recovery edge cases (S2, S3, S4, S6):
-        //     - User cancellation (`status: "canceled", errorCode: null`) -> terminal `canceled` (no re-run)
-        //     - Terminal failure (`status: "failed", errorCode: "step_limit"`) -> terminal `step_limit` (no re-run)
-        //     - Interrupted failure (`status: "failed", errorCode: "interrupted"`) WITH a failure-notice message
-        //       (`"I couldn't finish this (step_limit)."`) -> MUST NOT treat notice as `ok`, MUST re-run!
-        //     - Shutdown interruption (`status: "canceled", errorCode: "interrupted"`) -> recovers & replies!
-        //     - Expired deadline (`deadlineAt < now`) on recovery -> fails `time_limit` without calling `runFor`!
         let convChanSeq = 0;
         const makeConvRoutine = async (name: string, retries = 0, prompt = "Reply in channel") => {
           const chId = await seedChannel(s1, workspaceId, {
@@ -5694,7 +5479,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         await s1.deps.db.delete(messages).where(eq(messages.runId, ucPriorRun.id));
         await s1.deps.db.delete(messages).where(eq(messages.runId, siPriorRun.id));
         await s1.deps.db.delete(messages).where(eq(messages.runId, tfPriorRun.id));
-        // Keep a failure-notice message on `ncPriorRun` to prove S3 does NOT turn it into `ok`!
         await s1.deps.db
           .update(messages)
           .set({ body: "I couldn't finish this (step_limit)." })
@@ -5740,7 +5524,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
             .where(eq(routines.id, rtnRow.id));
         }
 
-        // S4: Set `regDeadlineExp` to `running` with an ALREADY-EXPIRED `deadlineAt` -> recovery MUST fail `time_limit` without calling `runFor`!
         const pastDeadline = new Date(Date.now() - 5_000);
         await s1.deps.db
           .update(routineExecutions)
@@ -5762,9 +5545,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           : [];
         expect(dlRuns).toHaveLength(0);
 
-        // S6: Seed `regOldVer` as an expired `running` execution (past `STALE_GRACE_MS`) whose DBOS workflow
-        // is `PENDING` on an OLDER `application_version` ("v0-old") -> `drainQueues` on server #2 MUST cancel
-        // & fork `:f1` (closing with `time_limit`) instead of failing it `interrupted` as legacy!
         const oldVerStart = new Date(Date.now() - 4 * 60 * 60_000);
         const oldVerDeadline = new Date(Date.now() - STALE_GRACE_MS - 60_000);
         await s1.deps.db
@@ -5783,10 +5563,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           on conflict (workflow_uuid) do nothing
         `;
 
-        // D2: Start a live conversation routine gated inside the model provider stream until `dbosSrv.stop()`
-        // aborts it -> `runtime.stop()` MUST run BEFORE `DBOS.shutdown()` and `unbindDurable`, so shutdown
-        // completes cleanly without pool-ended errors, persists `runs.status = "canceled", errorCode = "interrupted"`,
-        // and schedules a retry that server #2 completes to `ok`!
         const d2Rtn = await makeConvRoutine("D2 Shutdown Routine", 1, d2GatePrompt);
         const regD2 = await registerFire(s1.deps, d2Rtn.id, { trigger: "webhook", key: "d2-shutdown-1" });
         if (regD2.duplicate) throw new Error("unexpected duplicate");
@@ -5799,7 +5575,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         const ncWfId = routineWorkflowId(regNoticeCrash.run.id);
         const d2Promise = startRoutineRun(s1.deps, regD2.run);
         await d2EnteredModel;
-        // Stop server #1 while `d2` is genuinely blocked in the model stream -> MUST complete cleanly!
         await dbosSrv.stop();
         dbosSrv = null;
         const d2Result = await d2Promise;
@@ -5816,13 +5591,11 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           where routine_id = ${d2Rtn.id} and status = 'queued'
         `;
         expect(d2QueuedAfterStop).toHaveLength(1);
-        // Make the queued retry for `d2` due immediately so server #2 executes it on boot/tick
         await admin`
           update routine_executions set not_before = now() - interval '1 second'
           where routine_id = ${d2Rtn.id} and status = 'queued'
         `;
 
-        // Rewind workflows to PENDING so server #2 recovers them all via DBOS:
         await admin`
           delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid in (${verWfId}, ${ucWfId}, ${siWfId}, ${tfWfId}, ${ncWfId})
         `;
@@ -5845,7 +5618,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           delete from ${admin(DURABLE_SCHEMA)}.operation_outputs where workflow_uuid = ${zeroWfId} and function_id > 0
         `;
 
-        // Boot server #2 on the SAME Postgres DB to verify recovery of both `verWfId` (v1 file) and `zeroWfId` (0 pending speakers)
         dbosSrv2 = await startTestServer({
           env: { DATABASE_URL: url },
           engine: "dbos",
@@ -5857,7 +5629,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         });
         const s2 = dbosSrv2;
 
-        // Trigger a periodic tick (`debateDeadlines` + `drainQueues`) on server #2 to also exercise S5 + S6!
         await debateDeadlines(s2.deps);
         await drainQueues(s2.deps);
 
@@ -5915,7 +5686,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         });
         await s2.deps.runtime.settle();
 
-        // Outbox drained cleanly without re-synthesizing `outboxDeb`!
         const outboxSynthPostsAfter = await s2.deps.db
           .select()
           .from(debatePosts)
@@ -5927,8 +5697,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           .where(eq(schema.effectKeys.key, `debate:concluded:${outboxDeb.id}`));
         expect(remainingOutbox).toBeUndefined();
 
-        // User-canceled & terminal-failed routines preserved terminal status with ZERO new agent runs;
-        // shutdown-interrupted & interrupted-with-notice routines recovered with a fresh run!
         const [ucExecAfter] = await s2.deps.db
           .select()
           .from(routineExecutions)
@@ -5953,8 +5721,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           await s2.deps.db.select().from(schema.runs).where(eq(schema.runs.sourceMessageId, ncTrigger.id)),
         ).toHaveLength(2);
 
-        // S6: Expired old-version DBOS workflow was canceled and forked onto `:f1`, which closed it
-        // cleanly as `time_limit` rather than `recoverInterrupted` failing it as legacy `interrupted`!
         const [oldVerExecAfter] = await s2.deps.db
           .select()
           .from(routineExecutions)
@@ -5970,7 +5736,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         expect(oldWfAfter?.status).toBe("CANCELLED");
         expect(forkedWfAfter?.status).toBe("SUCCESS");
 
-        // Claimed v1 routine wrote a FILE (v1 target), NOT a channel message (v2 target)!
         const [vExecAfter] = await s2.deps.db
           .select()
           .from(routineExecutions)
@@ -6013,8 +5778,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         const s = dbosSrv;
         const ana = await signedIn(s, "Ana", "ana@w2e-s5.test");
         const { workspaceId } = await seedWorkspace(s, ana, "W2E S5");
-        // One seat is enough: S5 is the durable recovery of a debate's workflow, not who sits at it. (The S4 half,
-        // a debate routine's deadline with two agents, left with the multi-agent cutover.)
         const agtA = await swapPrincipal(s.deps.db, {
           id: newId("agt"),
           workspaceId,
@@ -6028,9 +5791,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
         });
         if (!agtA) throw new Error("agent insert failed");
 
-        // S5a: Open debate WITHOUT a deadline whose real `PENDING` workflow rejects while an advance is queued,
-        // and stays in `ERROR` after `advanceDurable`'s bounded retry -> the VERY NEXT `debateDeadlines` sweep
-        // MUST fork & conclude it!
         const s5SweepDeb = await openDebate(s.deps, {
           workspaceId,
           title: "S5 Sweep No-Deadline Debate",
@@ -6158,8 +5918,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
             workflowID: sweepWfId,
           })(s5SweepDeb.id);
           await awaitGateEntry(sweepInPending, sweepHandle, "S5a sweep");
-          // Queue an advance while the real DBOS workflow is `PENDING` and wait until `advanceDurable`
-          // actually enters `getResult()` before releasing the fault.
           const sweepWaitEntered = waitForGetResult(sweepWfId, "S5a sweep");
           scheduleAdvance(s.deps, s5SweepDeb.id);
           scheduleAdvance(s.deps, s5SweepDeb.id);
@@ -6168,7 +5926,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           await sweepHandle.getResult().catch(() => {});
           await s.deps.runtime.settle();
 
-          // Debate has no deadline, remained open, and its latest workflow is in `ERROR`.
           const [sweepBefore] = await s.deps.db.select().from(debates).where(eq(debates.id, s5SweepDeb.id));
           expect(sweepBefore?.status).toBe("open");
           expect(sweepBefore?.deadline).toBeNull();
@@ -6180,7 +5937,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           `;
           expect(sweepWfsBefore.at(-1)?.status).toBe("ERROR");
 
-          // Clear fault and run ONE `debateDeadlines` sweep -> MUST fork & conclude `s5SweepDeb`!
           sweepFaultActive = false;
           await debateDeadlines(s.deps);
           await waitFor(async () => {
@@ -6197,8 +5953,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           expect(sweepWfsAfter.at(-1)?.status).toBe("SUCCESS");
           expect(sweepWfsAfter.length).toBeGreaterThan(sweepWfsBefore.length);
 
-          // S5b: Single rejection on a real `PENDING` workflow while an advance is queued ->
-          // `advanceDurable` rechecks `debateNeedsAction`, backs off once, forks `:f1`, and concludes it!
           const s5RetryDeb = await openDebate(s.deps, {
             workspaceId,
             title: "S5 Immediate Retry Debate",
@@ -6233,8 +5987,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           `;
           expect(retryF1?.status).toBe("SUCCESS");
 
-          // S5c: Paginated, cursor-rotating `debateDeadlines` sweep MUST NOT starve behind >=20 (or >100)
-          // older parked `human_turn` debates!
           const parkedAt = new Date(Date.now() - 60 * 60_000);
           const parkedIds = Array.from(
             { length: 105 },
@@ -6278,7 +6030,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
             on conflict (workflow_uuid) do nothing
           `;
 
-          // Debate #1 at keyset position 27 (behind 26 older parked `human_turn` debates) -> recovered on Tick 1!
           const midDeb = await openDebate(s.deps, {
             id: "deb_000_parked_025_err",
             workspaceId,
@@ -6291,7 +6042,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
             origin: { kind: "manual" },
             deferAdvance: true,
           });
-          // Debate #2 at keyset position 107 (past MAX_INSPECT_PER_TICK=100 parked debates) -> recovered on Tick 2 via cursor rotation!
           const lateDeb = await openDebate(s.deps, {
             id: "deb_zzz_s5_late_err",
             workspaceId,
@@ -6317,7 +6067,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
           await expect(lateFail.getResult()).rejects.toThrow(`simulated one-time DB error for ${lateDeb.id}`);
           oneShotFailDebateIds.clear();
 
-          // Tick 1: scans first MAX_INSPECT_PER_TICK (100) open debates -> recovers `midDeb` (past 26 older parked debates) while bounding work!
           const origListWorkflows = DBOS.listWorkflows;
           let activeTickIds: Set<string> | null = null;
           const tick1Inspected = new Set<string>();
@@ -6344,7 +6093,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("Wave 2E DBOS durability on real 
             const [lateAfterTick1] = await s.deps.db.select().from(debates).where(eq(debates.id, lateDeb.id));
             expect(lateAfterTick1?.status).toBe("open");
 
-            // Tick 2: rotates past cursor 100 -> reaches, forks, and concludes `lateDeb`!
             activeTickIds = tick2Inspected;
             await debateDeadlines(s.deps);
             activeTickIds = null;

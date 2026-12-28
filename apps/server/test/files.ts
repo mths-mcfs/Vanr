@@ -1,9 +1,6 @@
-// Test files made on the spot (a PDF with text per page, docx, pptx, xlsx, odt, epub, PNG), with no binary kept
-// in the repository.
 import { strToU8, zipSync } from "fflate";
 import sharp from "sharp";
 
-/** A minimal PDF with one line of text (ASCII) per page and a correct xref. */
 export function makePdf(pages: string[]): Uint8Array {
   const objs: string[] = [];
   const kids = pages.map((_, i) => `${3 + i * 2} 0 R`).join(" ");
@@ -51,7 +48,6 @@ export function makeDocx(paragraphs: { text: string; style?: string }[]): Uint8A
   });
 }
 
-/** `order` gives the slide file (1-based) at each position of the presentation. */
 export function makePptx(slides: string[][], order = slides.map((_, i) => i + 1)): Uint8Array {
   const files: Record<string, string> = {
     "[Content_Types].xml": "<Types/>",
@@ -70,7 +66,6 @@ export function makePptx(slides: string[][], order = slides.map((_, i) => i + 1)
 const columnName = (x: number): string =>
   (x < 26 ? "" : columnName(Math.floor(x / 26) - 1)) + String.fromCharCode(65 + (x % 26));
 
-/** One sheet per item; the text cells go in sharedStrings, and an empty text is no cell at all. */
 export function makeXlsx(sheets: { name: string; rows: (string | number)[][] }[]): Uint8Array {
   const main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
   const shared: string[] = [];
@@ -110,7 +105,6 @@ export function makeXlsx(sheets: { name: string; rows: (string | number)[][] }[]
   return makeZip(files);
 }
 
-/** An OpenDocument text: a heading and its paragraphs. */
 export function makeOdt(heading: string, paragraphs: string[]): Uint8Array {
   return makeZip({
     mimetype: "application/vnd.oasis.opendocument.text",
@@ -118,7 +112,6 @@ export function makeOdt(heading: string, paragraphs: string[]): Uint8Array {
   });
 }
 
-/** An EPUB with one file per chapter; `spine` gives the chapter (0-based) at each position of the reading order. */
 export function makeEpub(chapters: string[], spine = chapters.map((_, i) => i)): Uint8Array {
   return makeZip({
     mimetype: "application/epub+zip",

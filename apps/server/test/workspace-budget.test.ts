@@ -1,7 +1,3 @@
-// The calls no agent pays (a search answer, a wiki check, a new agent's draft) go on the workspace's month budget:
-// each one reserves before the model call and stops with 402 workspace.budget once the month's spend (every call
-// of the workspace, agents' included) reaches it. The usage report shows what they cost to whoever has view_usage.
-// The test server answers through the test model, which costs nothing; these calls take the paid path instead.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createClient } from "@vanr/client";
 import { schema } from "@vanr/engine/db";
@@ -19,7 +15,6 @@ import { memberOf, principalIn, seedWorkspace } from "./seed";
 import { wikiApi } from "./wiki-api";
 
 let server: RunningServer;
-/** The server's deps with a paid model: the calls go through the ledger as they do with a real key. */
 let paid: AppDeps;
 beforeAll(async () => {
   server = await startTestServer();
@@ -59,7 +54,6 @@ const unowned = (workspaceId: string) =>
     .where(and(eq(schema.usageLines.workspaceId, workspaceId), isNull(schema.usageLines.agentId)));
 
 const refused = { status: 402, code: "workspace.budget" };
-/** What the fake model answers for a draft (it replies with the text in [[reply:...]]). */
 const DRAFT = JSON.stringify({ name: "Sales", handle: "sales", instructions: "Help with sales.", why: "" });
 
 describe("the workspace's month budget", () => {
@@ -75,7 +69,6 @@ describe("the workspace's month budget", () => {
       expect(lines.map((l) => l.source).sort()).toEqual(["other", "search"]);
       expect(lines.every((l) => l.costMicros > 0)).toBe(true);
 
-      // Spent: an agent's run this month already took the whole budget (one agent of $1: the workspace's Principal).
       await server.deps.db
         .update(schema.workspaces)
         .set({ agentBudgetDefaultUsd: 1 })
@@ -96,7 +89,6 @@ describe("the workspace's month budget", () => {
       );
       await expect(askSources(paid, me, "where is the onboarding checklist?")).rejects.toMatchObject(refused);
       await expect(draftNewAgent(paid, me, "Another helper")).rejects.toMatchObject(refused);
-      // Nothing went out: no new line, no open reservation.
       expect((await unowned(workspaceId)).length).toBe(2);
       const open = await server.deps.db
         .select()
@@ -131,14 +123,11 @@ describe("the workspace's month budget", () => {
           },
           [],
         );
-      // $3 of embeddings each way (the new source, and an old row written as search with nobody behind it).
       await embed("embedding");
       await embed("search");
       expect(
         (await askSources(paid, me, "where is the onboarding checklist?")).blocks.length,
       ).toBeGreaterThan(0);
-      // A run whose cost is only on the run (no ledger row) counts: $1 fills the $1 budget. It is a turn of a debate
-      // still anonymous, which the per-agent numbers leave out and the month's total doesn't.
       const debateId = `deb_open${n}`;
       await server.deps.db.insert(schema.debates).values({
         id: debateId,
@@ -158,7 +147,6 @@ describe("the workspace's month budget", () => {
         createdAt: server.deps.now(),
       });
       await expect(askSources(paid, me, "where is the onboarding checklist?")).rejects.toMatchObject(refused);
-      // The overview reads the very same spend: the budget is used up.
       expect(
         (await call(ana, "GET", `${ws(workspaceId)}/overview`)).body.budgetSpentPct,
       ).toBeGreaterThanOrEqual(100);
@@ -192,7 +180,6 @@ describe("the workspace's month budget", () => {
       });
       const pct = async () => (await call(ana, "GET", `${ws(workspaceId)}/overview`)).body.budgetSpentPct;
       expect(await pct()).toBeCloseTo(50, 0);
-      // A run settled through the ledger: its rows count, its own cost doesn't count again.
       const runId = `run_led${n}`;
       await server.deps.db.insert(schema.runs).values({
         id: runId,
@@ -263,7 +250,6 @@ describe("the workspace's month budget", () => {
       const check = () => checkWorkspace(paid, workspaceId, { gapMs: 0, model: async () => provider });
       expect(await check()).toBe("ran");
       expect((await unowned(workspaceId)).filter((l) => l.source === "wiki")).toHaveLength(2);
-      // A page changed: its pairs are asked again, but the month is spent (no agent, a $0 default budget).
       await server.deps.db
         .update(schema.workspaces)
         .set({ agentBudgetDefaultUsd: 0 })
@@ -279,7 +265,6 @@ describe("the workspace's month budget", () => {
     "the usage report's budget is the cap's own: an anonymous debate counts, an old index row doesn't",
     async () => {
       const { ana, me, workspaceId } = await team(0.1);
-      // One agent on the default (the workspace's Principal, its only one): a $0.10 cap.
       const first = await principalIn(server, workspaceId);
       const runOf = (id: string, costUsd: number, debateId: string | null) =>
         server.deps.db.insert(schema.runs).values({
@@ -301,7 +286,6 @@ describe("the workspace's month budget", () => {
         createdBy: { type: "person", id: me.userId },
       });
       await runOf(`run_cap_anon${n}`, 0.05, debateId);
-      // $3 of an old embedding row, written as search with nobody behind it.
       await server.deps.ledger.record(
         {
           workspaceId,
@@ -317,7 +301,6 @@ describe("the workspace's month budget", () => {
       );
       const budget = async () => (await call(ana, "GET", `${ws(workspaceId)}/usage/report`)).body.budget;
       expect(await budget()).toEqual({ capUsd: 0.1, countedUsd: 0.05, exhausted: false });
-      // Five cents more reaches the cap to the micro: the report says so, and the next call is refused.
       await runOf(`run_cap_last${n}`, 0.05, null);
       const spent = await budget();
       expect([spent.countedUsd, spent.exhausted]).toEqual([0.1, true]);
@@ -334,7 +317,6 @@ describe("the workspace's month budget", () => {
       await server.deps.db
         .insert(schema.sectors)
         .values({ id: `sec_${n}`, workspaceId, name: "Ops", slug: "ops" });
-      // The run carries its cost and the ledger has the same call with no agent: the report reads it from the ledger.
       await server.deps.db.insert(schema.runs).values({
         id: `run_sector_${n}`,
         workspaceId,
@@ -365,7 +347,6 @@ describe("the workspace's month budget", () => {
       expect(ledgerUsd).toBeGreaterThan(0);
       expect(report.perKind.map((k: { kind: string }) => k.kind)).not.toContain("model");
       expect(report.spendUsd).toBeCloseTo(ledgerUsd, 9);
-      // The per-agent usage never names a null agent, and the client's decoder reads it.
       expect((await call(ana, "GET", `${ws(workspaceId)}/usage`)).body.usage).toEqual([]);
       const client = createClient({
         baseUrl: ana.browser.base,
@@ -406,7 +387,6 @@ describe("the workspace's month budget", () => {
       const prevMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 28, 23, 55, 0));
       const scope = { kind: "workspace" as const, id: workspaceId, limitUsd: 1, period: "month" as const };
 
-      // Legacy run in the prior month with costUsd = 0.6.
       const prevRunId = `run_prev_${n}`;
       await server.deps.db.insert(schema.runs).values({
         id: prevRunId,
@@ -419,8 +399,6 @@ describe("the workspace's month budget", () => {
       });
       expect(await server.deps.ledger.spent(scope, prevMonth)).toBeCloseTo(0.6, 6);
 
-      // Direct SQL usage_lines insert in the current month for that earlier run suppresses prior-month legacy cost
-      // and counts $0.60 toward the current month's workspace cap.
       await server.deps.db.insert(schema.usageLines).values({
         id: `use_direct_cross_${n}`,
         workspaceId,
@@ -436,7 +414,6 @@ describe("the workspace's month budget", () => {
       expect(await server.deps.ledger.spent(scope, now)).toBeCloseTo(0.6, 6);
       expect((await call(ana, "GET", `${ws(workspaceId)}/overview`)).body.budgetSpentPct).toBeCloseTo(60, 0);
 
-      // Another direct SQL insert of $0.40 exhausts the $1 budget and blocks askSources with 402.
       await server.deps.db.insert(schema.usageLines).values({
         id: `use_direct_fill_${n}`,
         workspaceId,

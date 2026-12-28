@@ -1,5 +1,3 @@
-// The desk runtime wired to bridges, on PGlite: binding validation, the shared scenarios (desk-runtime-scenarios.ts)
-// and the pure helpers. desk-runtime-postgres.test.ts runs the same scenarios on a real Postgres.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -19,7 +17,6 @@ import { deskWorld, registerDeskScenarios } from "./desk-runtime-scenarios";
 import { SERVER_TEST_MS, startTestServer } from "./harness";
 import { call } from "./route-calls";
 
-/** The bodies sent to the provider, in order. */
 const sent: string[] = [];
 const okFetch: typeof fetch = Object.assign(
   async (_url: string | URL | Request, init?: RequestInit) => {
@@ -65,7 +62,6 @@ describe("bridge binding validation", () => {
         .where(eq(schema.sectors.id, archived));
       await bad({ sectorId: archived }, "sectorId");
       await bad({ intakeProcessId: other.intakeId }, "intakeProcessId");
-      // A process of another sector of the same workspace is refused too.
       const second = await seedDeskSector(server, world.workspaceId, { name: "Support" });
       await bad({ sectorId: second }, "intakeProcessId");
       await bad({ outboundPersona: { name: "Ana\0" } }, "outboundPersona");
@@ -88,7 +84,6 @@ describe("bridge binding validation", () => {
         deskConfig: { debounceMs: 250, tools: ["save_lead_field"] },
         version: before + 1,
       });
-      // Unbinding lets go of the intake process; an intake process needs a sector.
       const unbound = await world.patch({ sectorId: null });
       expect([unbound.status, unbound.body.bridge.sectorId, unbound.body.bridge.intakeProcessId]).toEqual([
         200,
@@ -99,7 +94,6 @@ describe("bridge binding validation", () => {
       const rebound = await world.patch({ sectorId: world.sectorId, intakeProcessId: world.intakeId });
       expect([rebound.status, rebound.body.bridge.version]).toEqual([200, before + 3]);
 
-      // The create route checks the same way.
       const created = await call(world.admin, "POST", `${world.w}/desk/bridges`, {
         platform: "whatsapp",
         provider: "uazapi",
@@ -138,7 +132,6 @@ describe("pure helpers", () => {
     const req = { model: "claude-haiku-5-5", promptBytes: 10_000, maxTokens: 1000, at };
     expect(DESK_CACHE_WRITE_FACTOR).toBe(2);
     expect(deskStepEstimateUsd(req)).toBeCloseTo(estimateUsd(PRICES, { ...req, promptBytes: 20_000 }), 12);
-    // Never below the true 1 h price of the prompt (2x the input) plus the output.
     const price = PRICES.at("claude-haiku-5-5", at);
     if (!price) throw new Error("no price");
     const floor = (10_000 * price.cacheWrite1h + 1000 * price.output) / 1_000_000;

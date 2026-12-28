@@ -1,6 +1,3 @@
-// Where integrations may connect: one decision point (integrations/net.ts) for MCP, S3, IMAP and SMTP, the
-// connection to the IP it checked, every redirect checked again, TLS unless the operator allows plain text, and
-// replies with a byte cap and a deadline.
 import { afterEach, describe, expect, test } from "bun:test";
 import { createServer, type Server, type Socket } from "node:net";
 import { HttpError } from "../src/http";
@@ -16,7 +13,6 @@ import { startFakeS3 } from "./fake-s3";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { seedWorkspace } from "./seed";
 
-/** The code of the HttpError a call ends in, or the message of any other error. */
 const failureOf = async (run: Promise<unknown>) => {
   try {
     await run;
@@ -28,7 +24,6 @@ const failureOf = async (run: Promise<unknown>) => {
 
 const CLOSED: NetPolicy = { allowPrivate: false, allowPlaintext: false };
 const LOCAL: NetPolicy = { allowPrivate: true, allowPlaintext: true };
-/** A public name resolving to a public IP (no real DNS in the tests). */
 const PUBLIC_IP = "93.184.216.34";
 
 describe("the address after resolving the name", () => {
@@ -55,7 +50,6 @@ describe("the address after resolving the name", () => {
     const dns = async (host: string) => (host === "inside.test" ? [PUBLIC_IP, "10.1.2.3"] : [PUBLIC_IP]);
     expect(await failureOf(resolveHost("inside.test", false, "blocked_host", dns))).toBe("blocked_host");
     expect(await resolveHost("outside.test", false, "blocked_host", dns)).toBe(PUBLIC_IP);
-    // The installation allows the local network: nothing is resolved here.
     expect(await resolveHost("10.0.0.1", true)).toBe("10.0.0.1");
   });
 });
@@ -145,7 +139,6 @@ describe("guardedFetch", () => {
     stops.push(async () => {
       await source.stop(true);
     });
-    // 307 keeps the method and replays the body on both hops; only the headers change at the new origin.
     const res = await guardedFetch(fetch, true)(new URL("/start", source.url), {
       method: "POST",
       headers: sentHeaders,
@@ -277,7 +270,6 @@ describe("the server's integration network policy", () => {
       const sent: string[] = [];
       const server = await startTestServer({
         env: { ALLOW_PRIVATE_NETWORKS: "false", ALLOW_PLAINTEXT_INTEGRATIONS: "true" },
-        // The public address answers as the fake MCP server on loopback.
         fetchExternal: Object.assign(
           async (input: string | URL | Request, init?: RequestInit) => {
             sent.push(input instanceof Request ? input.url : String(input));
@@ -313,7 +305,6 @@ describe("the server's integration network policy", () => {
   );
 });
 
-/** A TCP server that counts connections and answers each with `onSocket`. */
 async function tcpServer(onSocket: (s: Socket) => void) {
   let connections = 0;
   const sockets: Socket[] = [];
@@ -336,7 +327,6 @@ async function tcpServer(onSocket: (s: Socket) => void) {
   };
 }
 
-/** An IMAP server that takes any login and leaves every later command to `answer`. */
 const imapServer = (answer: (s: Socket, tag: string, command: string) => void) =>
   tcpServer((s) => {
     s.write("* OK ready\r\n");
@@ -443,7 +433,6 @@ describe("IMAP and SMTP go through the same rule", () => {
     for (let call = 0; call < 3; call++) expect((await small.folders()).length).toBe(12);
     rows = 17;
     expect(await failureOf(small.folders())).toBe("The mail server sent a reply that is too large");
-    // The default, 32 MiB over 64 KiB replies. The connection is gone: the next call doesn't read either.
     const client = await open();
     rows = 1024;
     expect(await failureOf(client.folders())).toBe("The mail server sent a reply that is too large");
@@ -569,7 +558,6 @@ describe("S3", () => {
       );
     expect(await put(CLOSED, { endpoint: s3.endpoint.replace("http:", "https:") })).toBe("blocked_host");
     expect(await put({ ...LOCAL, allowPlaintext: false })).toBe("invalid_url");
-    // Virtual-hosted style: the endpoint already carries the bucket in its host, and that name resolves on its own.
     const dns = async (host: string) => (host.startsWith("evil.") ? ["169.254.169.254"] : [PUBLIC_IP]);
     expect(
       await put(

@@ -1,7 +1,3 @@
-// A bucket that fails, operation by operation and moment by moment (the fake S3's `override` answers in its
-// place): a HEAD that works and a GET rejected, a body that breaks in the middle, 403, 500, 301. Every route
-// that touches a stored file answers a typed error (never 500 `internal`, never "not found" for a 403),.
-// The extraction queue's side of an outage is in extract-outage.test.ts.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
@@ -33,7 +29,6 @@ let n = 0;
 const W = (workspaceId: string) => `/api/v1/workspaces/${workspaceId}`;
 const failure = async (res: Response) => (await body(res)).error;
 
-/** A workspace whose files go to the fake bucket under its own prefix. */
 async function team() {
   const ana = await signedIn(server, "Ana", `ana${++n}@storage-outage.test`);
   const { workspaceId } = await seedWorkspace(server, ana, "Outage");
@@ -64,20 +59,17 @@ async function uploaded(who: Person, workspaceId: string, data: Bun.BlobPart, na
 }
 
 const xml = (code: string) => `<Error><Code>${code}</Code></Error>`;
-/** How the bucket fails, each one only on the object reads (GET), HEAD still answering. */
 const getFails: Record<string, () => Response> = {
   "403": () => new Response(xml("AccessDenied"), { status: 403 }),
   "500": () => new Response(xml("InternalError"), { status: 500 }),
   "301": () => new Response(xml("PermanentRedirect"), { status: 301 }),
 };
-/** A GET that sends the headers and some pieces, then breaks (after the server already got the first ones). */
 const breaksMidBody = (size: number) => () => {
   let sent = 0;
   return new Response(
     new ReadableStream({
       async pull(c) {
         if (sent >= 4) {
-          // Let the pieces already sent reach the reader before the connection breaks.
           await new Promise((r) => setTimeout(r, 50));
           c.error(new Error("bucket connection dropped"));
           return;
@@ -112,7 +104,6 @@ describe("a bucket that fails, route by route", () => {
         });
         expect([status, ranged.status]).toEqual([status, 503]);
       }
-      // HEAD rejected too: the same answer.
       failing((req) => req.method === "HEAD", getFails["403"] as () => Response);
       const head = await ana.browser.fetch(`${W(workspaceId)}/files/${file.id}/blob`);
       expect([head.status, (await failure(head)).code]).toEqual([503, "storage.unavailable"]);
@@ -237,7 +228,6 @@ describe("a bucket that fails, route by route", () => {
       expect((await ana.browser.json(`${W(workspaceId)}/files/${file.id}`, "DELETE")).status).toBe(204);
       skew = 31 * 86_400_000;
       await expect(purgeTrash(server.deps)).rejects.toMatchObject({ code: "storage.unavailable" });
-      // The row stays until the bytes are gone: nothing points to a deleted object, nothing is left behind.
       expect(
         await server.deps.db.select().from(schema.files).where(eq(schema.files.id, file.id)),
       ).toHaveLength(1);

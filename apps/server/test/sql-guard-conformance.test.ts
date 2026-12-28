@@ -1,9 +1,3 @@
-// The guard's lexer against Postgres itself (PGlite) as the oracle, on texts drawn from templates over the tricky
-// parts of the lexical structure: comments and their line ends, string constants with every prefix and their
-// continuation across a newline, dollar quotes, quoted identifiers, odd whitespace, each one trying to hide a
-// second command. Property: a text the guard accepts runs as at most one command and changes nothing, under both
-// standard_conforming_strings settings. The seed is fixed, so a failure always reproduces; a wider run of the same
-// grammar lives outside the repo.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { memoryPostgres } from "@vanr/engine/sqlconn";
 import { guardStatement } from "../src/integrations/sql-guard";
@@ -49,7 +43,6 @@ const AROUND = ["", "x", "0", "1e", "1.", "a", "$"];
 const IDENTIFIERS = ['"a;b"', '"a""b"', 'U&"d\\0061t"', '"--"'];
 
 type Pick = <T>(list: readonly T[]) => T;
-/** Families of texts, each a template over one tricky part of the lexical structure. */
 const FAMILIES: ((p: Pick) => string)[] = [
   (p) => `select 1 ${p(COMMENTS)}--x${p(ENDINGS)}${SMUGGLED}select\n2`,
   (p) =>
@@ -98,7 +91,7 @@ test("an accepted text is one command that changes nothing, whatever standard_co
       try {
         commands = (await pg.exec(outcome.statement)).length;
       } catch {
-        continue; // Postgres rejects the text: nothing of it ran.
+        continue;
       }
       const rows = (await pg.query<{ n: number }>("select count(*)::int as n from control")).rows[0]?.n;
       if (commands > 1 || rows !== 1) contradicted.push({ sql, mode, commands, rows });

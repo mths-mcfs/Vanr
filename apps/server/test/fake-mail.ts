@@ -1,12 +1,9 @@
-// Fake IMAP and SMTP servers, but real ones: local TCP, no TLS, in-memory mailbox. The email
-// tests point the account at them (host 127.0.0.1, a port the system picked).
 import { createServer, type Server, type Socket } from "node:net";
 
 export interface FakeMessage {
   uid: number;
   flags: string[];
   raw: string;
-  /** How `raw` goes on the wire: `latin1` keeps the bytes of a message in another charset. */
   encoding: BufferEncoding;
   date: Date;
 }
@@ -19,11 +16,9 @@ export interface FakeMailServer {
   password: string;
   folders: Map<string, { special: string | null; messages: FakeMessage[]; nextUid: number }>;
   sent: { from: string; to: string[]; raw: string }[];
-  /** Every line the client sent to each server, literals and message data left out. */
   imapLines: string[];
   smtpLines: string[];
   deliver(folder: string, raw: string, date?: Date, encoding?: BufferEncoding): number;
-  /** Failures a test switches on and off: IMAP LIST answers NO; SMTP takes the data and drops the line unanswered. */
   faults: { listFails: boolean; dropAfterData: boolean };
   stop(): void;
 }
@@ -38,7 +33,6 @@ const listen = (server: Server) =>
 
 const unquote = (s: string) => (s.startsWith('"') ? s.slice(1, -1).replace(/\\(.)/g, "$1") : s);
 
-/** Tokens of an IMAP line: atoms, "strings" and (lists) as text. */
 function tokens(line: string): string[] {
   const out: string[] = [];
   let i = 0;
@@ -116,9 +110,7 @@ export async function startFakeMail(
     namespace?: string;
     refuse?: string;
     startTls?: boolean;
-    /** Announces these instead of what the other options add up to. */
     capabilities?: string;
-    /** Stops supporting UIDPLUS once a message is copied. */
     losesUidPlus?: boolean;
   } = {},
 ): Promise<FakeMailServer> {
@@ -147,7 +139,6 @@ export async function startFakeMail(
     let buffer = Buffer.alloc(0);
     let authed = false;
     let selected: string | null = null;
-    /** The command being read and the size of the literal it waits for; a literal joins the line as `\0n\0`. */
     let line = "";
     let literal: number | null = null;
     let literals: string[] = [];

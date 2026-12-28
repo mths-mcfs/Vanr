@@ -1,8 +1,3 @@
-// The Drive over HTTP: who may read and write each file (workspace scope, private channel, DM, another
-// workspace's id in the path), the chunked resumable upload, Range downloads, the real type from the bytes,
-// the extraction queue (text per page, thumbnail), the trash and the search over the content. Every attack
-// is reproduced: HTML disguised as PNG, another person's upload session, a part out of place, a hash that
-// doesn't match, a raw body outside the part route (CSRF).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -31,7 +26,6 @@ const email = (who: string) => `${who}${++n}@drive-routes.test`;
 const { fileVersions, uploadSessions, files } = schema;
 const W = (workspaceId: string) => `/api/v1/workspaces/${workspaceId}`;
 
-/** Ana (owner), Beto (member) and a private #board channel with only Ana. */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Files");
@@ -54,7 +48,6 @@ const drain = async () => {
   while ((await extractPending(server.deps, { batch: 10 })) > 0);
 };
 
-/** Sends a file in one multipart form. */
 function upload(
   who: Person,
   workspaceId: string,
@@ -82,7 +75,6 @@ const part = (who: Person, workspaceId: string, id: string, offset: number, byte
     body: new Blob([bytes]),
   });
 
-/** The whole chunked upload: start, the parts in order and complete. */
 async function resumable(who: Person, workspaceId: string, bytes: Uint8Array, meta: Record<string, unknown>) {
   const start = await who.browser.json(`${W(workspaceId)}/files/uploads`, "POST", {
     size: bytes.length,
@@ -97,7 +89,6 @@ async function resumable(who: Person, workspaceId: string, bytes: Uint8Array, me
   return who.browser.json(`${W(workspaceId)}/files/uploads/${s.id}/complete`, "POST");
 }
 
-/** The error of a failed response (`{ error: { code, message, params } }`). */
 const failure = async (res: Response) => (await body(res)).error;
 
 const blobUrl = (workspaceId: string, fileId: string, q = "") => `${W(workspaceId)}/files/${fileId}/blob${q}`;
@@ -155,7 +146,6 @@ describe("access: workspace scope and visibility", () => {
     });
     const list = await body(await ana.browser.fetch(`${W(other.workspaceId)}/files`));
     expect(list.files).toEqual([]);
-    // The trash too: deleted in its own workspace, the other one doesn't list nor restore it.
     expect((await ana.browser.json(`${W(workspaceId)}/files/${file.id}`, "DELETE")).status).toBe(204);
     expect((await body(await ana.browser.fetch(`${W(other.workspaceId)}/files/trash`))).files).toEqual([]);
     expect((await ana.browser.json(`${W(other.workspaceId)}/files/${file.id}/restore`, "POST")).status).toBe(
@@ -182,7 +172,6 @@ describe("access: workspace scope and visibility", () => {
       expect((await caio.browser.fetch(`${W(workspaceId)}/files/${inDm.id}${path}`)).status).toBe(404);
     }
     expect((await caio.browser.json(`${W(workspaceId)}/files/${inDm.id}`, "DELETE")).status).toBe(404);
-    // Filtering by the channel doesn't open it either.
     const byChannel = await body(await beto.browser.fetch(`${W(workspaceId)}/files?channelId=${board}`));
     expect(byChannel.files).toEqual([]);
   });
@@ -203,7 +192,6 @@ describe("access: workspace scope and visibility", () => {
     });
     expect(start.status).toBe(404);
     expect((await body(await beto.browser.fetch(`${W(workspaceId)}/files`))).files).toEqual([]);
-    // A public channel Beto hasn't joined (he is in #general already, like everyone who joins).
     const lounge = await seedChannel(server, workspaceId, { name: "lounge", members: [ana] });
     const membersOf = async () =>
       (
@@ -221,7 +209,6 @@ describe("access: workspace scope and visibility", () => {
   test("a thread needs its channel, and a thread of another channel is not found", async () => {
     const { workspaceId, general, ana } = await team();
     const other = await seedChannel(server, workspaceId, { name: "other", members: [ana] });
-    // A thread's id is its root message's.
     const threadId = "msg_thread_root";
     await server.deps.db.insert(schema.messages).values({
       id: threadId,
@@ -302,10 +289,8 @@ describe("chunked upload", () => {
         fileId: null,
       });
       expect((await part(ana, workspaceId, start.id, 0, bytes.subarray(0, PART_SIZE))).status).toBe(200);
-      // The browser lost the answer and asks where the server is.
       const status = await body(await ana.browser.fetch(`${W(workspaceId)}/files/uploads/${start.id}`));
       expect(status.offset).toBe(PART_SIZE);
-      // Repeating the part already received is rejected with the right offset (it doesn't count twice).
       const repeat = await part(ana, workspaceId, start.id, 0, bytes.subarray(0, PART_SIZE));
       expect(await failure(repeat)).toMatchObject({
         code: "upload.offset_mismatch",
@@ -322,7 +307,6 @@ describe("chunked upload", () => {
         await (await ana.browser.fetch(blobUrl(workspaceId, done.id))).arrayBuffer(),
       );
       expect(sha(got)).toBe(sha(bytes));
-      // Completing again returns the same file (the browser may repeat after a drop), without a second one.
       const again = await body(
         await ana.browser.json(`${W(workspaceId)}/files/uploads/${start.id}/complete`, "POST"),
       );
@@ -357,7 +341,6 @@ describe("chunked upload", () => {
     });
     expect(stale.status).toBe(409);
     expect((await failure(stale)).code).toBe("file.version_conflict");
-    // A document can't get a file version.
     const doc = await body(
       await ana.browser.json(`${W(workspaceId)}/files`, "POST", {
         title: "Doc",
@@ -377,7 +360,6 @@ describe("chunked upload", () => {
     const s = await body(
       await ana.browser.json(`${W(workspaceId)}/files/uploads`, "POST", { fileName: "x.bin", size: 10 }),
     );
-    // Beto doesn't see, send a part, complete nor cancel Ana's session.
     const base = `${W(workspaceId)}/files/uploads/${s.id}`;
     const denied = [
       await beto.browser.fetch(base),
@@ -386,24 +368,19 @@ describe("chunked upload", () => {
       await beto.browser.json(base, "DELETE"),
     ];
     expect(denied.map((r) => r.status)).toEqual([404, 404, 404, 404]);
-    // Nor does Ana herself through another workspace's path.
     const other = await seedWorkspace(server, ana, "Other");
     expect((await ana.browser.fetch(`${W(other.workspaceId)}/files/uploads/${s.id}`)).status).toBe(404);
     expect((await part(ana, other.workspaceId, s.id, 0, "0123456789")).status).toBe(404);
-    // A part skipping bytes: 409 with the right offset.
     const skip = await part(ana, workspaceId, s.id, 5, "56789");
     expect(skip.status).toBe(409);
     expect(await failure(skip)).toMatchObject({ code: "upload.offset_mismatch", params: { offset: 0 } });
-    // A part past the declared size.
     const big = await part(ana, workspaceId, s.id, 0, "0123456789AB");
     expect(big.status).toBe(413);
     expect((await failure(big)).code).toBe("upload.part_too_large");
     expect((await body(await ana.browser.fetch(base))).offset).toBe(0);
-    // Completing before everything arrived.
     expect((await failure(await ana.browser.json(`${base}/complete`, "POST"))).code).toBe(
       "upload.incomplete",
     );
-    // A declared hash other than what arrived: rejected and dropped.
     const h = await body(
       await ana.browser.json(`${W(workspaceId)}/files/uploads`, "POST", {
         fileName: "h.bin",
@@ -416,7 +393,6 @@ describe("chunked upload", () => {
     expect(mismatch.status).toBe(422);
     expect((await failure(mismatch)).code).toBe("upload.checksum_mismatch");
     expect((await ana.browser.fetch(`${W(workspaceId)}/files/uploads/${h.id}`)).status).toBe(404);
-    // Larger than 1 GB, and a destination the person can't write.
     const huge = await ana.browser.json(`${W(workspaceId)}/files/uploads`, "POST", {
       fileName: "g",
       size: 2 ** 30 + 1,
@@ -429,7 +405,6 @@ describe("chunked upload", () => {
       channelId: board,
     });
     expect(closed.status).toBeGreaterThanOrEqual(403);
-    // Cancelling deletes the session.
     expect((await ana.browser.json(base, "DELETE")).status).toBe(204);
     expect((await ana.browser.fetch(base)).status).toBe(404);
   });
@@ -490,7 +465,6 @@ describe("chunked upload", () => {
       expect(await expireUploads(server.deps)).toBeGreaterThanOrEqual(1);
       const rows = await server.deps.db.select().from(uploadSessions).where(eq(uploadSessions.id, s.id));
       expect(rows).toEqual([]);
-      // No file was created and nothing went to the store.
       expect(await server.deps.db.select().from(files).where(eq(files.workspaceId, workspaceId))).toEqual([]);
       expect((await server.deps.blobs.keys()).some((k) => k.startsWith(`files/${workspaceId}/`))).toBe(false);
     } finally {
@@ -539,7 +513,6 @@ describe("download and the real type", () => {
     const full = await ana.browser.fetch(url);
     expect(full.headers.get("accept-ranges")).toBe("bytes");
     expect(full.headers.get("content-length")).toBe("10");
-    // The download link points at the blob route of the same workspace.
     const link = await body(await ana.browser.fetch(`${W(workspaceId)}/files/${file.id}/download`));
     expect(link.url).toBe(`${W(workspaceId)}/files/${file.id}/blob?version=1&format=download`);
     const attachment = await ana.browser.fetch(link.url);
@@ -564,7 +537,6 @@ describe("download and the real type", () => {
     expect(res.headers.get("content-type")).toBe("text/html");
     expect(res.headers.get("content-security-policy")).toContain("sandbox");
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
-    // The same through the chunked upload.
     const evil2 = await body(
       await resumable(ana, workspaceId, new TextEncoder().encode("<svg onload='alert(1)'/>"), {
         fileName: "logo.png",
@@ -579,7 +551,6 @@ describe("download and the real type", () => {
     const ok = await ana.browser.fetch(blobUrl(workspaceId, png.id));
     expect(ok.headers.get("content-type")).toBe("image/png");
     expect(ok.headers.get("content-security-policy")).toBeNull();
-    // An old version without a recorded type: it is detected on the spot from the bytes.
     await server.deps.db
       .update(fileVersions)
       .set({ detectedType: null })
@@ -645,13 +616,11 @@ describe("documents, versions and the trash", () => {
       [2, "edit"],
       [1, null],
     ]);
-    // A document has no file to download.
     expect(
       await failure(await ana.browser.fetch(`${W(workspaceId)}/files/${doc.id}/download`)),
     ).toMatchObject({
       code: "file.not_a_file",
     });
-    // Extra fields are rejected (the body is strict).
     const extra = await ana.browser.json(`${W(workspaceId)}/files`, "POST", {
       title: "X",
       content: { kind: "document", markdown: "x" },
@@ -834,7 +803,6 @@ describe("extraction, preview and search in the content", () => {
       const rows = [["Item"], ...Array(rowsBetween).fill([]), [...Array(column).fill(""), "YearEnd"]];
       return uploaded(ana, workspaceId, makeXlsx([{ name: "Sparse", rows }]), "sparse.xlsx");
     };
-    // Z500 and BFX2.
     const sheets = [await sparse(498, 25), await sparse(0, 1531)];
     await drain();
     for (const sheet of sheets)
@@ -874,7 +842,6 @@ describe("extraction, preview and search in the content", () => {
     ).toMatchObject({
       extract: "failed",
     });
-    // No preview without a converter: 404.
     expect((await ana.browser.fetch(blobUrl(workspaceId, img.id, "?variant=preview"))).status).toBe(404);
   });
 
@@ -882,7 +849,6 @@ describe("extraction, preview and search in the content", () => {
     const { workspaceId, ana } = await team();
     const file = await uploaded(ana, workspaceId, makePdf(["Stalled in the middle"]), "t.pdf");
     const where = eq(fileVersions.fileId, file.id);
-    // The server went down with the version claimed 11 min ago.
     await server.deps.db
       .update(fileVersions)
       .set({
@@ -904,13 +870,11 @@ describe("extraction, preview and search in the content", () => {
     expect(v).toMatchObject({ extractStatus: "failed", extractError: "gave up after repeated failures" });
   });
 
-  // Limits of the origin that had no test of their own.
   test("a file over the extraction limit (100 MB) is not read: it fails with the reason", async () => {
     const { workspaceId, ana } = await team();
     const file = await uploaded(ana, workspaceId, makePdf(["small"]), "small.pdf");
     const [v] = await server.deps.db.select().from(fileVersions).where(eq(fileVersions.fileId, file.id));
     if (!v?.blobKey) throw new Error("no blob");
-    // The stored bytes grow past the limit after the upload (a version written by another path).
     await server.deps.blobs.put(v.blobKey, new Uint8Array(100 * 1024 * 1024 + 1), "application/pdf");
     await drain();
     const [after] = await server.deps.db.select().from(fileVersions).where(eq(fileVersions.fileId, file.id));
@@ -969,7 +933,6 @@ describe("audio", () => {
         },
       });
       const heard = await startTestServer({
-        // The operator's own address: it works without opening the integrations to plain text or private networks.
         env: {
           WHISPER_URL: whisper.url.href,
           ALLOW_PLAINTEXT_INTEGRATIONS: "false",
@@ -1023,11 +986,7 @@ describe("audio", () => {
         });
         expect(asked.length).toBe(calls);
 
-        // A stalled Whisper server hits the explicit timeout error, distinct from HTTP or payload failures.
-        answer = () =>
-          new Promise<Response>(() => {
-            // Never resolves; aborted by whisperTimeoutMs.
-          });
+        answer = () => new Promise<Response>(() => {});
         const slow = await uploaded(ana, workspaceId, wav(), "slow.wav");
         await extractPending(heard.deps, { whisperTimeoutMs: 50 });
         expect(await content(slow.id)).toMatchObject({
@@ -1059,14 +1018,12 @@ describe("audio", () => {
         return origOpen(...args);
       };
       try {
-        // Claim skips trashed files completely.
         expect(await extractPending(server.deps)).toBe(0);
         expect(opened).toBe(0);
       } finally {
         server.deps.blobs.open = origOpen;
       }
 
-      // Once restored, the pending version is claimed and extracted cleanly.
       const restoreRes = await ana.browser.json(`${W(workspaceId)}/files/${doc.id}/restore`, "POST");
       expect(restoreRes.status).toBe(200);
       expect(await extractPending(server.deps)).toBe(1);

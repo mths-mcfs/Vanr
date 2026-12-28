@@ -1,8 +1,3 @@
-// The search's vector leg as the boot turns it on: `ensureVector` runs before the app takes requests when an
-// embedder is configured. On a real Postgres with pgvector (the CI `postgres` job) the vector column exists
-// right after the boot, the tick embeds only what may go to an outside service (workspace and public channel
-// chunks) and the ledger records it as `search`. On PGlite there is no pgvector: the server boots and the
-// search stays lexical and by name.
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq, sql } from "drizzle-orm";

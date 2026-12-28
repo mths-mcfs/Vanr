@@ -1,6 +1,3 @@
-// Who lets people into an assignment, and what creating one does to the creator's channels, over HTTP on the real
-// server (PGlite). Only who manages the assignment (its owner, or an admin with `configure`) lists, answers and
-// counts the join requests; a refused creation leaves the person outside the channel.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
@@ -22,7 +19,6 @@ afterAll(async () => {
   await server?.stop();
 }, SERVER_TEST_MS);
 
-/** Ana owns an assignment in #general; Beto asks to join; Caio decides; Dora is an admin; Eva only reads. */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Team");
@@ -73,7 +69,6 @@ describe("join requests", () => {
       expect([await list(t.ana), await list(t.dora), await list(t.caio), await list(t.eva)]).toEqual([
         200, 200, 403, 403,
       ]);
-      // The admin who only reads it lists the request, and accepts it, by one rule.
       const listed = await call(t.dora, "GET", `${t.path}/join-requests`);
       expect(listed.body.requests.map((r: { userId: string }) => r.userId)).toEqual([t.beto.user.id]);
       expect(
@@ -99,7 +94,6 @@ describe("join requests", () => {
           .blockedOnYou;
       expect(await blocked(t.ana)).toBe(1);
       expect(await blocked(t.caio)).toBe(0);
-      // Dora, an admin who only reads it, lets people in: the request waits on her, in the list and in her threads.
       expect(await blocked(t.dora)).toBe(1);
       expect(await blocked(t.eva)).toBe(0);
       const threadId = (await call(t.ana, "GET", t.path)).body.threadId;
@@ -109,7 +103,6 @@ describe("join requests", () => {
         );
       expect(await needed(t.dora)).toContain(threadId);
       expect(await needed(t.eva)).not.toContain(threadId);
-      // Caio becomes an admin: he decides and may let people in, so the request now waits on him too.
       await server.deps.db
         .update(schema.members)
         .set({ role: "admin" })
@@ -133,7 +126,6 @@ describe("creating an assignment", () => {
       });
       expect([refused.status, refused.body.error.code]).toEqual([409, "assignment.agent_not_in_channel"]);
       expect(await isMember(bare, t.beto)).toBe(false);
-      // A refusal later in the checks (a runner of another workspace) leaves them outside too.
       const ops = await seedChannel(server, t.workspaceId, { name: `ops${n}`, members: [t.ana] });
       await server.deps.db
         .insert(schema.channelMemberships)
@@ -146,7 +138,6 @@ describe("creating an assignment", () => {
       });
       expect(badRunner.status).toBe(404);
       expect(await isMember(ops, t.beto)).toBe(false);
-      // With every check passed, creating it joins them.
       const made = await call(t.beto, "POST", `${ws(t.workspaceId)}/assignments`, {
         agentId: t.agentId,
         channelId: ops,

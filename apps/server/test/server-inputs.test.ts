@@ -1,6 +1,3 @@
-// What the server rejects at its edges: a revoked credential, the values of a failed query in the log, a JSON
-// body too large or of another type, a reservation that would lower the spending, a server URL that would
-// break the install script, and password guessing past the auth rate limits.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type Db, openDb } from "@vanr/engine/db";
 import { createSealer } from "@vanr/engine/seal";
@@ -47,11 +44,9 @@ describe("model credentials", () => {
              ('cred_live', 'w1', 'Live', 'anthropic', ${sealer.seal("sk-ant-live")}, 'sk-…ive', null)
     `);
     const find = lookup();
-    // Pointed at by the agent, and as the workspace's primary credential.
     expect(await find({ workspaceId: "w1", credentialId: "cred_old" })).toEqual({ error: "no_credential" });
     await db.execute(sql`update workspaces set primary_credential_id = 'cred_old' where id = 'w1'`);
     expect(await find({ workspaceId: "w1", credentialId: null })).toEqual({ error: "no_credential" });
-    // A live credential answers; with no credential pointed at, the platform key still does.
     expect(await find({ workspaceId: "w1", credentialId: "cred_live" })).not.toHaveProperty("error");
     await db.execute(sql`update workspaces set primary_credential_id = null where id = 'w1'`);
     expect(await find({ workspaceId: "w1", credentialId: null })).not.toHaveProperty("error");
@@ -111,7 +106,6 @@ describe("readJson", () => {
     const stream = new ReadableStream<Uint8Array>({
       pull(c) {
         pulled += 64 * 1024;
-        // A body without a length that never ends: the read stops a little past the limit.
         if (pulled > 64 * JSON_BODY_LIMIT) c.close();
         else c.enqueue(new Uint8Array(64 * 1024).fill(32));
       },
@@ -133,13 +127,11 @@ describe("readJson", () => {
     routes.onError((err, c) =>
       err instanceof HttpError ? c.json(errorBody(err.code, err.message), err.status) : c.json({}, 500),
     );
-    // Text left in Hono's cache by anything else: the route still reads the real body, under the 1 MiB cap.
     routes.use("/plain", async (c, next) => {
       c.req.bodyCache.text = JSON.stringify({ a: "from the cache" });
       await next();
     });
     routes.post("/plain", async (c) => c.json(await readJson(c, z.object({ a: z.string() }))));
-    // The wiki's way: the middleware reads the body and hands it over; the route's cap still applies.
     routes.use("/handed", async (c, next) => {
       handOverBody(c.req.raw, await c.req.raw.text());
       await next();
@@ -202,7 +194,6 @@ describe("usage ledger input", () => {
       await expect(l.settle(r.reservation, call(tokens, `r${n}`))).rejects.toThrow(RangeError);
     await expect(l.record(call(-1, "rx"), [scope])).rejects.toThrow(RangeError);
     expect(await l.spent(scope, at)).toBe(0);
-    // The reservation is still open and settles normally.
     expect((await l.settle(r.reservation, call(1000, "ok"))).costUsd).toBeGreaterThanOrEqual(0);
   });
 });
@@ -297,7 +288,6 @@ describe("PowerShell install script", () => {
     expect(ps).toContain("[System.IO.File]::WriteAllLines");
     expect(ps).toContain("[System.Text.UTF8Encoding]::new($false)");
     expect(ps).toContain("run vanr-runner inside WSL2 (Linux)");
-    // Every scheduled-task construction call must sit inside the try block that falls back to Startup.
     const serviceAt = ps.indexOf('if (-not $NoService) {\n  $TaskName = "VanrRunner-$env:USERNAME"');
     const tryAt = ps.indexOf("  try {\n", serviceAt);
     const catchAt = ps.indexOf("  } catch {", tryAt);
@@ -314,7 +304,6 @@ describe("PowerShell install script", () => {
       expect(at).toBeGreaterThan(tryAt);
       expect(at).toBeLessThan(catchAt);
     }
-    // Both launch paths use -EncodedCommand so %VAR% and typographic/non-ASCII paths never break execution.
     expect(ps).toContain(
       "$LauncherB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Launcher))",
     );
@@ -430,7 +419,6 @@ describe("auth rate limits", () => {
 
     const max = AUTH_RATE_LIMITS.rules["/sign-in/*"].max;
 
-    // Untrusted peer spoofing X-Forwarded-For and X-Real-IP shares its own socket IP bucket.
     const untrustedApp = appFor({ TRUSTED_PROXIES: "10.0.0.1" });
     const untrustedStatuses: number[] = [];
     for (let i = 0; i < max + 1; i++) {
@@ -444,7 +432,6 @@ describe("auth rate limits", () => {
       untrustedStatuses.push(res.status);
     }
     expect(untrustedStatuses).toEqual([...Array(max).fill(401), 429]);
-    // A different real peer still gets its own bucket.
     expect(
       (
         await postAuth(
@@ -457,7 +444,6 @@ describe("auth rate limits", () => {
       ).status,
     ).toBe(401);
 
-    // Trusted proxy: rightmost untrusted hop wins, spoofing leftmost hop does not bypass rate limit.
     const trustedApp = appFor({ TRUSTED_PROXIES: "10.0.0.1" });
     const trustedStatuses: number[] = [];
     for (let i = 0; i < max + 1; i++) {
@@ -483,7 +469,6 @@ describe("auth rate limits", () => {
       ).status,
     ).toBe(401);
 
-    // Trusted proxy without X-Forwarded-For ignores X-Real-IP and rate-limits on the proxy peer IP.
     const xRealIpApp = appFor({ TRUSTED_PROXIES: "10.0.0.1" });
     const xRealIpStatuses: number[] = [];
     for (let i = 0; i < max + 1; i++) {
@@ -498,7 +483,6 @@ describe("auth rate limits", () => {
     }
     expect(xRealIpStatuses).toEqual([...Array(max).fill(401), 429]);
 
-    // Trusted proxy forwarding a non-IP value is stripped fail-closed into the shared fallback bucket.
     const badHopApp = appFor({ TRUSTED_PROXIES: "10.0.0.1" });
     const resetMax = AUTH_RATE_LIMITS.rules["/reset-password"].max;
     const badHopStatuses: number[] = [];
@@ -515,7 +499,6 @@ describe("auth rate limits", () => {
     expect(badHopStatuses.slice(0, resetMax).every((s) => s !== 429)).toBe(true);
     expect(badHopStatuses.at(-1)).toBe(429);
 
-    // Unavailable peer socket address strips both headers fail-closed.
     const noPeerApp = appFor({});
     const noPeerStatuses: number[] = [];
     for (let i = 0; i < max + 1; i++) {
@@ -530,7 +513,6 @@ describe("auth rate limits", () => {
     }
     expect(noPeerStatuses).toEqual([...Array(max).fill(401), 429]);
 
-    // Closed sign-up routes through signupGate with the same sanitized headers.
     const closedApp = appFor({ SIGNUP_OPEN: "false" });
     const signUpMax = AUTH_RATE_LIMITS.rules["/sign-up/*"].max;
     const signUpStatuses: number[] = [];

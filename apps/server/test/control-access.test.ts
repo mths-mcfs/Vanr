@@ -1,6 +1,3 @@
-// What the control center's routes let through: an edit-and-approve the gate would deny is refused, and the counts
-// and numbers about approvals leave out conversations the viewer can't read. The edit runs through a live run (the
-// engine's fake model calling the mail tools against the local IMAP/SMTP fake); the counts read rows seeded here.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -27,7 +24,6 @@ const { approvals, gateDecisions, members, proposals } = schema;
 let n = 0;
 const email = (who: string) => `${who}${++n}@control-access.test`;
 
-/** Ana owns the workspace; Beto owns Lia; #secret is private to Beto; Carla is a member. */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
@@ -42,7 +38,6 @@ async function team() {
   return { workspaceId, w: ws(workspaceId), general, secret, ana, beto, carla, lia };
 }
 
-/** A pending approval of Lia's in a channel, as the runtime writes it. */
 async function pendingIn(workspaceId: string, agentId: string, channelId: string, requesterUserId: string) {
   const [row] = await server.deps.db
     .insert(approvals)
@@ -96,13 +91,11 @@ describe("visibility filter before LIMIT (#54)", () => {
         })),
       );
 
-      // Carla and Ana cannot read #secret; filtering in SQL before LIMIT(300) preserves the older #general row.
       for (const viewer of [carla, ana]) {
         const res = await call(viewer, "GET", `${w}/approvals`);
         expect(res.status).toBe(200);
         expect((res.body.approvals as { id: string }[]).map((a) => a.id)).toEqual([oldGeneral.id]);
       }
-      // Beto owns Lia and reads #secret, so he receives the 300 newest rows.
       const betoRes = await call(beto, "GET", `${w}/approvals`);
       expect(betoRes.status).toBe(200);
       expect(betoRes.body.approvals as { id: string }[]).toHaveLength(300);
@@ -160,7 +153,6 @@ describe("visibility filter before LIMIT (#54)", () => {
     async () => {
       const wsA = await team();
       const wsB = await team();
-      // Move Beto into workspace B as owner of an agent in workspace B, and point a workspace A approval at wsB.lia.id.
       const { id: crossApv } = await pendingIn(wsA.workspaceId, wsB.lia.id, wsA.secret, wsA.ana.user.id);
       const carlaApvs = await call(wsA.carla, "GET", `${wsA.w}/approvals`);
       expect(carlaApvs.status).toBe(200);
@@ -175,7 +167,6 @@ describe("visibility filter before LIMIT (#54)", () => {
       expect(betoRes.status).toBe(200);
       expect((betoRes.body.approvals as { id: string }[]).some((a) => a.id === crossApv)).toBe(false);
 
-      // Rejected proposal in #secret with a stray revertible proposal_applied action (same or other workspace) stays hidden from non-readers.
       const rejProp = newId("prp");
       const crossAccProp = newId("prp");
       await server.deps.db.insert(proposals).values([
@@ -245,10 +236,7 @@ describe("counts that leave out conversations the viewer can't read", () => {
         (await call(who, "GET", `${w}/agents/${lia.id}`)).body.queuedApprovals;
       expect(await queued(beto)).toBe(2);
       expect(await queued(carla)).toBe(1);
-      // Managing agents is not reading #secret.
       expect(await queued(ana)).toBe(1);
-      // Once Beto leaves, his requests stay his to decide (the Principal Agent's are decided by whoever asked): Ana
-      // still counts only what she reads.
       await server.deps.db
         .delete(members)
         .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, beto.user.id)));
@@ -285,7 +273,6 @@ describe("counts that leave out conversations the viewer can't read", () => {
             }[]
           ).map((row) => [row.effect, row.calls]),
         );
-      // Ana sees usage but doesn't read #secret: its call stays out; a call outside any conversation counts.
       expect(await byEffect()).toEqual({ K1: 1, K2: 1 });
       expect(
         (await call(beto, "POST", `${w}/channels/${secret}/members`, { userId: ana.user.id })).status,

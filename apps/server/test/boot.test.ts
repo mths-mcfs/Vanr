@@ -1,8 +1,3 @@
-// A boot that fails at a step undoes what came up before it, and the error thrown is the step's own. Each
-// test breaks one step through `steps` (the instance lock, the database, the VAPID keys read after the
-// listener) or for real (the port), and checks the undo on the resource itself: the lock released, the
-// database closed, the port free, the runner connections closed. The lock on a real Postgres is in
-// production.test.ts.
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -25,7 +20,6 @@ async function tempDir(): Promise<string> {
   return d;
 }
 
-/** A port that was free a moment ago. */
 function freePort(): number {
   const probe = Bun.serve({ port: 0, fetch: () => new Response("probe") });
   const port = probe.port;
@@ -34,24 +28,18 @@ function freePort(): number {
   return port;
 }
 
-/** Nothing listens on the port: a new listener takes it. */
 function expectPortFree(port: number) {
   const again = Bun.serve({ port, fetch: () => new Response("again") });
   expect(again.port).toBe(port);
   again.stop(true);
 }
 
-/** A database the boot can no longer use: queries on a closed PGlite reject. */
 async function expectClosed(opened: OpenDb | null) {
   if (!opened) throw new Error("the database was never opened");
   const query = async () => opened.db.execute(sql`select 1`);
   await expect(query()).rejects.toThrow("Failed query");
 }
 
-/**
- * The boot's outside steps, recorded: a double of the lock's connection (the lock is taken only with a
- * Postgres URL, so the config gets one) and the real database opened on PGlite in memory.
- */
 function recorded() {
   const seen = { lockHeld: false, lockReleased: false, opened: null as OpenDb | null };
   const steps: Partial<BootSteps> = {
@@ -259,7 +247,6 @@ describe("stop", () => {
       const { seen, steps, env } = recorded();
       const port = freePort();
       const server = await startTestServer({ env: { ...env, PORT: String(port) }, steps });
-      // A runner connected to the server's hub, through a socket server of its own.
       const sockets = Bun.serve<RunnerSocketData>({
         port: 0,
         fetch: (req, srv) =>

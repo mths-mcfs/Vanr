@@ -1,5 +1,3 @@
-// Typed fields of the issues (each value checked against its kind) and saved views with an AND/OR filter (its
-// shape checked, personal or the workspace's), and who may remove each.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Issue, IssueActivity, IssueField, IssueFilter, IssueView } from "@vanr/contract";
 import type { RunningServer } from "../src/server";
@@ -110,8 +108,6 @@ describe("typed fields", () => {
         a.kind === "event" && a.event === "field" ? [a.textVars?.name] : [],
       );
       expect(events.sort()).toEqual(["Delivery", "Link", "Points", "Reviewer", "Urgent"]);
-      // A value of the wrong kind, a date that doesn't exist, an option from outside, a link that isn't http, a
-      // person from outside.
       const outsider = await signedIn(server, "Ivo", email("ivo"));
       for (const [name, value] of [
         ["Client", ""],
@@ -129,7 +125,6 @@ describe("typed fields", () => {
       expect((await failed(api(ana).update(issue.id, { fields: { ifld_x: "a" } }))).code).toBe(
         "issue.field_unknown",
       );
-      // Another workspace's field doesn't count here.
       const other = await team();
       const [foreign] = await other.api(other.ana).addField({ name: "X", kind: "text" });
       expect((await failed(api(ana).update(issue.id, { fields: { [foreign?.id ?? ""]: "a" } }))).code).toBe(
@@ -166,7 +161,6 @@ describe("typed fields", () => {
         { id: b?.id ?? "", label: "B", retired: true },
       ]);
       expect((await api(ana).get(one.number)).fields).toEqual({ [phase.id]: a?.id ?? "" });
-      // Retired, not erased: the issue keeps it (one in a channel the editor doesn't read too), none takes it anew.
       expect((await api(ana).get(two.number)).fields).toEqual({ [phase.id]: b?.id ?? "" });
       expect((await failed(api(ana).update(one.id, { fields: { [phase.id]: b?.id } }))).status).toBe(400);
       const theirs = await seedChannel(server, workspaceId, {
@@ -179,12 +173,10 @@ describe("typed fields", () => {
         channelId: theirs,
         fields: { [phase.id]: a?.id ?? "" },
       });
-      // The kind doesn't change.
       expect((await failed(api(ana).updateField(phase.id, { kind: "text" }))).status).toBe(400);
       expect((await failed(api(beto).deleteField(phase.id))).status).toBe(403);
       expect((await ok<{ fields: IssueField[] }>(api(ana).deleteField(phase.id))).fields).toEqual([]);
       expect((await api(ana).get(one.number)).fields).toEqual({});
-      // The admin doesn't read Beto's channel: that issue isn't theirs to change.
       expect((await api(beto).get(hidden.number)).fields).toEqual({ [phase.id]: a?.id ?? "" });
     },
     SERVER_TEST_MS,
@@ -197,7 +189,6 @@ describe("typed fields", () => {
       const [phase] = await api(ana).addField({ name: "Phase", kind: "select", options: [{ label: "A" }] });
       if (!phase) throw new Error("no field");
       const a = phase.options[0]?.id ?? "";
-      // The second edit read the field before the first one wrote: its transaction starts after the first commits.
       const db = server.deps.db as unknown as { transaction: (...args: unknown[]) => Promise<unknown> };
       const original = db.transaction.bind(db);
       db.transaction = async (...args: unknown[]) => {
@@ -235,7 +226,6 @@ describe("typed fields", () => {
         { id: a, label: "A" },
         { id: b, label: "B" },
       ]);
-      // An entry with its own id doesn't take the retired label: the entry without one brings it back.
       await ok(api(ana).updateField(kind.id, { options: [{ id: a, label: "B" }] }));
       const twin = await ok<{ fields: IssueField[] }>(
         api(ana).updateField(kind.id, { options: [{ id: a, label: "B" }, { label: "B" }] }),
@@ -248,7 +238,6 @@ describe("typed fields", () => {
       const added = await api(ana).addField({ name: "Wide", kind: "select", options: fifty("a") });
       const wideId = added.find((f) => f.name === "Wide")?.id ?? "";
       for (const tag of ["b", "c", "d", "e"]) await ok(api(ana).updateField(wideId, { options: fifty(tag) }));
-      // 200 retired: one more swap is refused, and the message points at retyping a removed label.
       const full = await api(ana).updateField(wideId, { options: fifty("f") });
       expect(full.status).toBe(400);
       expect(full.json?.error?.message).toContain("label again");
@@ -304,7 +293,6 @@ describe("saved views", () => {
       expect(mine).toMatchObject({ shared: false, filter: bugsOrBeto, createdBy: beto.user.id });
       expect((await api(beto).views()).map((v) => v.name).sort()).toEqual(["My bugs", "Team"]);
       expect((await api(ana).views()).map((v) => v.name)).toEqual(["Team"]);
-      // Someone else's personal view doesn't exist for Ana; the shared one she sees, but doesn't edit.
       expect((await failed(api(ana).updateView(mine.id, { name: "x" }))).status).toBe(404);
       expect((await failed(api(ana).deleteView(mine.id))).status).toBe(404);
       expect((await failed(api(ana).updateView(shared.id, { name: "x" }))).status).toBe(403);
@@ -312,10 +300,8 @@ describe("saved views", () => {
         api(beto).updateView(mine.id, { name: "Bugs", filter: { match: "all", rules: [] } }),
       );
       expect(renamed).toMatchObject({ name: "Bugs", filter: { match: "all", rules: [] } });
-      // Ana is the owner: she takes the shared one down.
       expect((await api(ana).deleteView(shared.id)).status).toBe(204);
       expect((await api(beto).views()).map((v) => v.name)).toEqual(["Bugs"]);
-      // Another workspace doesn't see them.
       const other = await team();
       expect(await other.api(other.ana).views()).toEqual([]);
     },
@@ -342,7 +328,6 @@ describe("saved views", () => {
         { match: "xor", rules: [] },
       ])
         expect((await failed(api(ana).addView({ name: "V", filter }))).status).toBe(400);
-      // Nested 5,000 levels deep: refused by its shape (400), not by running out of stack while walking down.
       const nested = `${'{"match":"all","rules":['.repeat(5000)}${"]}".repeat(5000)}`;
       const res = await ana.browser.fetch(`/api/v1/workspaces/${workspaceId}/issue-views`, {
         method: "POST",

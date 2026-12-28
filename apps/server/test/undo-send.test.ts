@@ -1,7 +1,3 @@
-// The undo window of an agent's post and email, undone through the control center's route. The tools that queue
-// (runtime/tools, mail-tools) come with S6: here the send is queued with `queueSend` the way those tools do, with
-// the runtime's `wakeAt` only (as outbox.test.ts does), and the runtime's tick is `deliverDue`. The clock is
-// injected: the deadline passes when the test moves it, never by waiting. The IMAP/SMTP server is the local fake.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -37,13 +33,11 @@ afterAll(async () => {
 const { outbox, reversibleActions, integrationUsage, messages } = schema;
 let n = 0;
 const email = (who: string) => `${who}${++n}@undo.test`;
-/** The deadline passes and the runtime's sweep delivers what is due. */
 const later = async () => {
   clock = new Date(clock.getTime() + WINDOW_MS + 1000);
   await deliverDue(server.deps);
 };
 
-/** The runtime as S6 brings it, for `wakeAt` only. */
 const withWakeAt = (): AppDeps => ({ ...server.deps, runtime: { ...server.deps.runtime, wakeAt: () => {} } });
 
 async function team() {
@@ -70,7 +64,6 @@ async function team() {
     body: "On it.",
     clientId: null,
   });
-  /** Beto asked: the action is recorded on the agent's answer, as runtime/tools records it. */
   const ctx: OutboxRun = {
     deps: withWakeAt(),
     workspaceId,
@@ -144,7 +137,6 @@ describe("a post with an undo window", () => {
         payload: { channelId: t.sales, text: "Open on Saturday", clientId: newId("c") },
         title: "#sales",
       });
-      // Before the deadline the sweep delivers nothing.
       await deliverDue(server.deps);
       expect(await bodiesIn(t.sales)).not.toContain("Open on Saturday");
       await later();
@@ -153,7 +145,6 @@ describe("a post with an undo window", () => {
         .from(messages)
         .where(eq(messages.body, "Open on Saturday"));
       expect(posted).toMatchObject({ authorKind: "agent", channelId: t.sales });
-      // The receipt now points at the message: undoing is retracting.
       const action = await t.actionFor(row.id);
       expect(action.target).toMatchObject({ type: "message", id: posted?.id, title: "#sales" });
       expect((await t.beto.browser.json(t.url(`/actions/${action.id}/undo`), "POST")).status).toBe(200);
@@ -191,7 +182,6 @@ describe("an email with an undo window", () => {
       level: "read_write",
       policy: { recipientAllowlist: ["@client.test"], autoSend: true, sendsPerDay: 5 },
     });
-    /** Queues an email as mail_send does: the day's quota is reserved first. */
     const queueMail = async () => {
       const usageId = await reserveUsage(server.deps, {
         workspaceId: t.workspaceId,
@@ -230,7 +220,6 @@ describe("an email with an undo window", () => {
       mail.sent.length = 0;
       const row = await t.queueMail();
       const action = await t.actionFor(row.id);
-      // It can only be undone until it goes out.
       expect(action.revertibleUntil).toEqual(row.sendAt);
       expect(await t.reserved()).toBe(1);
       expect((await t.beto.browser.json(t.url(`/actions/${action.id}/undo`), "POST")).status).toBe(200);

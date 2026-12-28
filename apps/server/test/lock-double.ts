@@ -1,26 +1,17 @@
-// A double of the database for the lock tests on Postgres (concurrency-postgres.test.ts): it instruments each
-// transaction (records its pg_backend_pid(), runs a hook before or after its first select or update, so a test
-// can hold one transaction at the point where the lock matters) and, with VANR_TEST_DROP_LOCKS=1, leaves the
-// locks out (no pg_advisory_xact_lock, no FOR UPDATE), so CI can see the tests fail without them.
+// Holds a transaction at a lock point; VANR_TEST_DROP_LOCKS=1 drops locks for CI.
 import { type Db, schema } from "@vanr/engine/db";
 import { sql } from "drizzle-orm";
 import type postgres from "postgres";
 
-/** The mutant mode of the forced tests: the double leaves the locks out. */
+// Mutant mode: leaves locks out.
 export const DROP_LOCKS = process.env.VANR_TEST_DROP_LOCKS === "1";
-/**
- * The ordering mutant: only the locks taken in a set order (a `select ... order by ... for update`, like the
- * calendar family's) are left out, so the writes fall back to locking rows in whatever order they reach them.
- */
+// Ordering mutant: drops ordered FOR UPDATE locks (e.g. calendar family).
 export const DROP_ORDERED_LOCKS = process.env.VANR_TEST_DROP_ORDERED_LOCKS === "1";
 const ordered = (q: Any): boolean => / order by /.test(q?.toSQL?.().sql ?? "");
 
 export interface Hooks {
-  /** Runs once after a query of `kind` resolves, optionally matching its SQL (the hold point). */
   after?: { kind: "select" | "update"; match?: string; run: () => Promise<void> };
-  /** Runs before the first query of `kind` is sent (the second transaction says it is about to read). */
   before?: { kind: "select"; run: () => void };
-  /** Also instrument the savepoints (nested transactions) opened inside, such as joinWorkspace's under a route's. */
   nested?: boolean;
   pids: Set<number>;
 }
@@ -28,7 +19,6 @@ export interface Hooks {
 // biome-ignore lint/suspicious/noExplicitAny: the double wraps drizzle's builders, whatever their type
 type Any = any;
 
-/** A query builder whose await runs the hooks; in DROP_LOCKS mode `.for("update")` is left out. */
 export function wrapQuery(q: Any, done: (query: Any) => Promise<void>): Any {
   return new Proxy(q, {
     get(target, prop) {
@@ -53,11 +43,9 @@ export function wrapQuery(q: Any, done: (query: Any) => Promise<void>): Any {
   });
 }
 
-/** The literal text of a drizzle `sql` template (its string chunks), without the parameters. */
 export const sqlText = (q: Any): string =>
   (q?.queryChunks ?? []).map((c: Any) => (Array.isArray(c?.value) ? c.value.join("") : "")).join("");
 
-/** The database as one notify or one request sees it, with its transaction instrumented. */
 export function instrumented(db: Db, hooks: Hooks): Db {
   return new Proxy(db, {
     get(target, prop) {
@@ -94,7 +82,6 @@ export function instrumented(db: Db, hooks: Hooks): Db {
                     value.call(t, (s: Any) => nested(wrap(s)));
                 if (p === "execute" && DROP_LOCKS)
                   return (q: Any) =>
-                    // The invitee's advisory lock is the only execute of the invitation routes.
                     sqlText(q).includes("pg_advisory_xact_lock") ? Promise.resolve([]) : value.call(t, q);
                 if (p === "select" || p === "update")
                   return (...args: unknown[]) => tap(p)(value.apply(t, args));
@@ -107,7 +94,6 @@ export function instrumented(db: Db, hooks: Hooks): Db {
   });
 }
 
-/** A gate the first transaction waits on. */
 export function gate() {
   let open!: () => void;
   const opened = new Promise<void>((r) => {
@@ -116,11 +102,7 @@ export function gate() {
   return { open, opened };
 }
 
-/**
- * The state of the two backends when B didn't get to wait: pg_stat_activity (state, wait_event_type,
- * wait_event, the query) and pg_locks (every lock of either backend, and every lock someone waits for; a row
- * lock wait is a ShareLock on the other transaction's `transactionid`, whose `database` is null).
- */
+// Dumps pg_stat_activity and pg_locks when B fails to wait on A.
 export async function diagnose(admin: postgres.Sql, label: string, a: number[], b: number[]) {
   const pids = [...a, ...b];
   const activity = await admin`
@@ -140,23 +122,12 @@ export async function diagnose(admin: postgres.Sql, label: string, a: number[], 
 
 export const WAIT_MS = 5_000;
 
-/**
- * Forces the interleaving. A runs until the end of its first matching `kind` query (where it holds the lock)
- * and holds there; then B starts. B either passes its own matching query (no lock to wait for) or its
- * backend waits on a lock, seen in pg_stat_activity as `wait_event_type = 'Lock'` (the same for the advisory
- * lock and for a row lock). Then A goes on. Past WAIT_MS it fails with LOCK_WAIT_TIMEOUT and the state of both
- * backends. A is always released and both are always awaited, so nothing is left running on the pool.
- */
+// Holds A at kind query until B waits (pg_stat_activity Lock) or passes.
 export async function forcedPair<T>(
   admin: postgres.Sql,
   label: string,
   kind: "select" | "update",
   start: (side: "A" | "B", hooks: Hooks) => Promise<T>,
-  /**
-   * `match`: the SQL text the hold query must contain. `bKind`: the first query of B that counts as "passed"
-   * (B can be another operation than A); default `kind`. `bMatch`: the SQL text that query must contain;
-   * default `match`.
-   */
   {
     match,
     bKind = kind,
@@ -201,7 +172,6 @@ export async function forcedPair<T>(
       },
     });
     running.push(b);
-    // Observed now so an early failure of B isn't unhandled; it is still thrown by Promise.all below.
     b.catch(() => undefined);
     const deadline = Date.now() + WAIT_MS;
     for (;;) {
@@ -224,7 +194,6 @@ export async function forcedPair<T>(
   }
 }
 
-/** The outcome the lock is for; a different one fails with a marker the CI step looks for. */
 export function outcome(label: string, got: unknown, want: unknown) {
   if (JSON.stringify(got) !== JSON.stringify(want))
     throw new Error(
@@ -232,11 +201,7 @@ export function outcome(label: string, got: unknown, want: unknown) {
     );
 }
 
-/**
- * The database, where `after` runs once each transaction that writes a run's row has committed: the point right
- * after the row exists and before the run is on the air. Holding inside that transaction would hold the whole
- * in-memory database.
- */
+// Runs `after` once the run-insert transaction commits; holding inside it would block PGlite's single-transaction queue and stall the releasing request.
 export function afterRunRow(db: Db, after: () => Promise<void>): Db {
   return new Proxy(db, {
     get(target, prop) {
@@ -263,10 +228,6 @@ export function afterRunRow(db: Db, after: () => Promise<void>): Db {
   });
 }
 
-/**
- * The database whose first transaction runs as is and whose later ones run on `then`: a post's search entry,
- * which reads the same row first, comes before the transaction a test holds.
- */
 export function afterFirstTransaction(db: Db, then: Db): Db {
   let first = true;
   return new Proxy(db, {

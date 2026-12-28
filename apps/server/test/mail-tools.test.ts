@@ -1,5 +1,3 @@
-// Email end to end: an IMAP/SMTP account on a real fake server (local TCP) and the account and mailbox routes. The
-// agent's own mailbox tools left with the Principal Agent's mail (S8, #287): a sector's process sends mail now.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -39,7 +37,6 @@ const clear = () => {
   mail.sent.length = 0;
 };
 
-/** The runtime with a silent wake-up (the test delivers with `deliverDue`). */
 const withWakeAt = (): AppDeps => ({ ...server.deps, runtime: { ...server.deps.runtime, wakeAt: () => {} } });
 
 async function team() {
@@ -60,17 +57,12 @@ async function team() {
       smtpHost: mail.host,
       smtpPort: mail.smtpPort,
     });
-  /**
-   * A run of Lia in `where` (#general by default). The receipt of a queued send goes on an agent message, as
-   * runtime/tools records it; `decide` answers the approvals.
-   */
   const runOf = async (
     opts: {
       decide?: (req: ApprovalRequest) => ApprovalOutcome["decision"] | Promise<ApprovalOutcome["decision"]>;
       deps?: AppDeps;
       where?: ChannelRow;
       agent?: AgentRow;
-      /** Runs after the gate decided and before the tool runs (the gate's telemetry hook). */
       betweenPlanAndRun?: () => void;
     } = {},
   ) => {
@@ -233,10 +225,8 @@ describe("whose mailbox and which channel", () => {
         level: "read_write",
         policy: { recipientAllowlist: ["@client.test"], autoSend: true, sendsPerDay: 5 },
       });
-      // Another agent of the same workspace has no mailbox.
       const kai = await seedAgent(server, t.workspaceId, t.ana, `kai${n}`, [t.general]);
       expect((await t.runOf({ agent: kai })).tools).toEqual([]);
-      // Another workspace's agent with a link written by hand to this account: nothing.
       const other = await team();
       await server.deps.db.insert(schema.agentMailboxes).values({
         agentId: other.lia.id,
@@ -322,7 +312,6 @@ describe("Composio mailboxes", () => {
         policy: { recipientAllowlist: ["@partner.test"], sendsPerDay: 5 },
       });
       expect(saved.status).toBe(200);
-      // The fixture's first agent becomes non-Principal when another exists; only then does it own a mailbox.
       await seedAgent(server, t.workspaceId, t.ana, `kai${n}`, []);
       const tools = names((await t.runOf()).tools);
       expect(tools).toEqual(

@@ -1,14 +1,4 @@
-// A routine's fire and an edit of the routine at the same time on a real Postgres, and an event filter's expression
-// cut by its time cap. The fire reads the routine's definition under the routine's row lock (FOR NO KEY UPDATE) in
-// the transaction that claims it: an edit or a pause that commits while the fire starts is seen by the fire, never
-// run over with the definition from before.
-//
-// The "forced" test doesn't count on the scheduler: the database double of lock-double.ts holds the edit's
-// transaction right after its UPDATE (its row lock is held then) until the fire is seen waiting on that lock or
-// done. With VANR_TEST_DROP_LOCKS=1 the same double leaves the FOR NO KEY UPDATE out, so the fire reads the routine
-// as it was before the pause and runs: the CI postgres job runs that mode too and expects this test to fail on its
-// outcome (LOCK_OUTCOME_MISMATCH), which proves it catches a missing lock.
-// These run only in the CI postgres job.
+// VANR_TEST_DROP_LOCKS=1 drops FOR NO KEY UPDATE; CI expects LOCK_OUTCOME_MISMATCH.
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
@@ -45,7 +35,6 @@ const withDb = (deps: AppDeps, hooks: Parameters<typeof instrumented>[1]): AppDe
   db: instrumented(deps.db, hooks),
 });
 
-/** A routine that opens a debate (no runtime needed), on, fired by webhook, created through the route. */
 async function webhookRoutine(server: RunningServer, prefix: string) {
   const host = prefix.replaceAll("_", "-");
   const ana = await signedIn(server, "Ana", `ana@${host}.test`);
@@ -101,7 +90,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("routine fires and edits at once 
         "update",
         (side, hooks) => {
           const deps = withDb(server.deps, hooks);
-          // A: the pause, held after its UPDATE. B: the fire that was recorded before it.
           return side === "A"
             ? deps.db
                 .transaction(async (tx) => {
@@ -135,8 +123,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("an event filter's expression on 
   test("attack: an expression that got past the check stops at the time cap, and the database keeps answering", async () => {
     await withServer("rtn_match", async (server) => {
       const { db } = server.deps;
-      // A nested lookaround (refused on save): without the cap, 300 letters took 79 s in this engine. The
-      // `statement_timeout` cuts it, and the count of cuts goes up by one (the proof is the cut, not the clock).
       const match = "(?=a*(?=a*(?=a*(?=a*b))))";
       const cut = eventMatchStats.timeouts;
       expect(await eventMatches(db, { match }, { author: null, labels: [], text: "a".repeat(3990) })).toBe(

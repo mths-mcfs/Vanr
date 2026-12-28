@@ -1,8 +1,3 @@
-// Ported from the origin's control tests: approvals and questions asked by a live run of the agent (the engine's
-// fake model calling the tool), over raw HTTP and the real-time socket. The request and its card, who decides, the
-// hash of the effect the person saw, the effect carried out with its trail and receipt; a rejection becomes the
-// tool's error and the agent goes on; no decision in 24 h expires; stopping the run cancels; the boot closes what a
-// dead run left waiting; a question answered from its card wakes the run.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
@@ -31,7 +26,6 @@ let n = 0;
 const email = (who: string) => `${who}${++n}@control-runs.test`;
 const ev = (f: RealtimeFrame) => f.event as RealtimeFrame;
 
-/** Ana owns the workspace and Lia; Beto and Caio are members; #sales is public. */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
@@ -65,7 +59,6 @@ describe("approvals asked by a run", () => {
       await betoWs.subscribe(general);
       expect((await post(ana, general, postToSales(lia.handle), "a1")).status).toBe(201);
 
-      // The channel gets the card (not decidable); Ana, the owner, gets her own version through the user scope.
       const inChannel = ev(await betoWs.event("approval.requested")).approval as Record<string, unknown>;
       expect(inChannel).toMatchObject({ tool: "post_message", status: "pending", decidable: false });
       const forAna = ev(await anaWs.event("approval.requested")).approval as Record<string, unknown>;
@@ -75,7 +68,6 @@ describe("approvals asked by a run", () => {
         false,
       );
 
-      // The run waits for the approval; the card is in the conversation.
       await waitFor(async () => {
         const { runs } = (await call(ana, "GET", `${w}/channels/${general}/active-runs`)).body;
         return runs[0]?.status === "paused_for_approval";
@@ -83,7 +75,6 @@ describe("approvals asked by a run", () => {
       const card = (await messagesIn(beto, general)).find((m) => m.meta.approvalId === id);
       expect(card?.author).toEqual({ type: "agent", id: lia.id });
 
-      // The card shows the exact effect: the whole text, the class and why it asks.
       const payloadHash = String(forAna.payloadHash);
       expect(forAna).toMatchObject({
         effect: "K2",
@@ -95,7 +86,6 @@ describe("approvals asked by a run", () => {
       });
       expect(payloadHash).toMatch(/^[0-9a-f]{64}$/);
 
-      // Beto sees it but doesn't decide; approving needs the hash of the version seen.
       expect((await call(beto, "POST", `${w}/approvals/${id}/approve`, { payloadHash })).status).toBe(403);
       expect((await call(ana, "POST", `${w}/approvals/${id}/approve`, {})).body.error.code).toBe(
         "approval.changed",
@@ -111,7 +101,6 @@ describe("approvals asked by a run", () => {
         "approval.already_resolved",
       );
 
-      // The message went out in #sales as Lia, and the final answer carries the action's receipt.
       const posted = (await messagesIn(ana, sales)).find((m) => m.body === "The part arrived");
       expect(posted?.author).toEqual({ type: "agent", id: lia.id });
       const done = (await call(ana, "GET", `${w}/approvals/${id}`)).body;
@@ -218,7 +207,6 @@ describe("approvals asked by a run", () => {
 });
 
 describe("a card that can't be posted", () => {
-  /** Runs `body` with the database refusing to insert a run's card (its client id has `:card:`). */
   async function cardsFail<T>(body: () => Promise<T>): Promise<T> {
     const { deps } = server;
     const real = deps.db;
@@ -248,7 +236,6 @@ describe("a card that can't be posted", () => {
       deps.db = real;
     }
   }
-  // The runtime's waits, read for the leak (private, so by name).
   const waits = () => ({
     approvals: server.runtime["approvalWaiters"].size,
     revisers: server.runtime["approvalRevisers"].size,
@@ -303,7 +290,6 @@ describe("questions asked by a run", () => {
       const card = (await messagesIn(beto, general)).find((m) => m.meta.question?.id === question.id);
       expect(card?.meta.question?.text).toBe("Which color?");
 
-      // Only whoever was asked answers: Caio reads the channel, but the question is Beto's.
       const answer = (who: Person, input: unknown) =>
         call(who, "POST", `${w}/questions/${question.id}/answer`, input);
       expect((await answer(caio, { choice: "Blue" })).status).toBe(403);
@@ -311,10 +297,8 @@ describe("questions asked by a run", () => {
       const answered = (await answer(beto, { choice: "Blue" })).body;
       expect(answered).toMatchObject({ status: "answered", answer: "Blue", responderUserId: beto.user.id });
       await settle(server);
-      // The run woke with the answer and ended its turn with it.
       const last = (await messagesIn(beto, general)).at(-1);
       expect([last?.author.id, last?.body]).toEqual([lia.id, "Asked, and the answer was: Blue."]);
-      // The card's meta was written again with the answer (whoever reloads sees it answered).
       const after = (await messagesIn(beto, general)).find((m) => m.id === card?.id);
       expect(after?.meta.question).toMatchObject({ status: "answered", answer: "Blue" });
       expect((await answer(beto, { text: "Green" })).body.error.code).toBe("question.closed");

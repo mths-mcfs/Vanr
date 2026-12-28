@@ -1,9 +1,3 @@
-// Messages and threads at the same time on a real Postgres, where the server's pool runs requests on several
-// connections. Each guard here is one statement, not a lock: the unique index on (channel, author, clientId)
-// keeps one message per resend, `reply_count + 1` counts every reply, and a thread's state action is one
-// conditional UPDATE (the second click re-reads the row after the first one's commit and finds nothing to
-// change). PGlite runs one statement at a time, so only this file shows them under real concurrency.
-// These run only in the CI postgres job.
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
@@ -69,9 +63,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("messages and threads at once on 
         expect((await act("reopen")).status).toBe(200);
         const asked = Array.from({ length: N }, (_, i) => (i % 2 ? "archive" : "close"));
         const mixed = await Promise.all(asked.map(act));
-        // Counted by the action asked: the body is read after the write and may show the other one's state.
         const won = asked.filter((_, i) => mixed[i]?.status === 200);
-        // close then archive is a valid order; once an archive went through nothing closes the thread again.
         expect(won.filter((s) => s === "archive").length).toBeLessThanOrEqual(1);
         expect(won.filter((s) => s === "close").length).toBeLessThanOrEqual(1);
         const [state] = await server.deps.db

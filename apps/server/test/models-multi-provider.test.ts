@@ -1,7 +1,3 @@
-// OpenAI, Google and OpenRouter credentials on the real server, through the real client, with a local server in place
-// of each provider's API: what a workspace registers and picks, what an agent's turn costs to the micro and what its
-// cap refuses, and that the product's own calls stay on the workspace's key. The installation has its own Anthropic
-// and OpenAI keys all along: no call may use them.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { type Api, ApiError, createClient } from "@vanr/client";
 import type { CredentialProvider, HarnessKind } from "@vanr/contract";
@@ -20,16 +16,13 @@ const { agents, credentials, members, messages, runners, runs, usageLines, usage
 interface Sent {
   path: string;
   key: string | null;
-  /** Google's own key header: a Google call must send its key here, not as `authorization`. */
   googleKey: string | null;
   // biome-ignore lint/suspicious/noExplicitAny: the API's request body, checked by the assertions
   body: any;
 }
 const sent: Sent[] = [];
-/** What the API answers next; with nothing scripted, a short text. */
 let script: unknown[][] = [];
 
-// 100 tokens in, 1000 read from the cache, 100 written to it, 50 out.
 const usage = {
   input_tokens: 1200,
   input_tokens_details: { cached_tokens: 1000, cache_write_tokens: 100 },
@@ -57,10 +50,8 @@ const says = (text: string) => [
   },
   ended,
 ];
-/** Failed, and billed all the same. */
 const cut = { status: "incomplete", incomplete_details: { reason: "content_filter" } };
 const filtered = [{ type: "response.incomplete", response: { ...ended.response, ...cut } }];
-/** An OpenRouter answer on a host at half the list price. */
 const routed = (finish: string) => [
   { id: "gen", choices: [{ index: 0, delta: { content: "Ok." }, finish_reason: finish }] },
   {
@@ -69,7 +60,6 @@ const routed = (finish: string) => [
     usage: { prompt_tokens: 1000, completion_tokens: 100, is_byok: false, cost: 0.0013 },
   },
 ];
-/** A Gemini answer: 1000 tokens in, 100 out. */
 const gemini = [
   {
     candidates: [{ content: { role: "model", parts: [{ text: "Ok." }] }, finishReason: "STOP" }],
@@ -145,7 +135,6 @@ const clientOf = (who: Person): Api =>
 type NativeCredentialProvider = Exclude<CredentialProvider, "custom">;
 
 let n = 0;
-/** The model an agent of each native provider's key starts on. */
 const KEY_DEFAULT: Record<NativeCredentialProvider, string> = {
   anthropic: "claude-haiku-5-5",
   openai: "gpt-6-luna",
@@ -175,10 +164,6 @@ async function team() {
     const [run] = await server.deps.db.select().from(runs).where(eq(runs.sourceMessageId, message.id));
     return run;
   };
-  /**
-   * The workspace's one agent, its Principal Agent (@principal), set up as a new agent's form would: its model, or
-   * the key's own default model, or Claude's, and in #general.
-   */
   const support = async (name: string, more: { model?: string; credentialId?: string }) => {
     const { id: agentId } = await client.getPrincipalAgent({ workspaceId });
     const provider = more.credentialId
@@ -198,7 +183,6 @@ async function team() {
   return { ana, client, workspaceId, general, key, post, support };
 }
 
-/** Runs `work` once, when the next edit opens its transaction, and `after` as soon as it commits. */
 function beforeWrite(work: () => Promise<unknown>, after?: () => Promise<unknown>) {
   const { db } = server.deps;
   const open = db.transaction;
@@ -240,17 +224,14 @@ describe("credentials and models", () => {
         const { id: agentId } = await client.getPrincipalAgent({ workspaceId });
         const update = (body: { model?: string; credentialId?: string | null }) =>
           client.updateAgent({ workspaceId, agentId, body });
-        // The key alone, with the Principal Agent still on Claude: refused.
         expect(await refusal(update({ credentialId: credential.id }))).toEqual([400, "model"]);
         expect((await update({ credentialId: credential.id, model: fallback })).model).toBe(fallback);
         expect((await update({ model })).model).toBe(model);
-        // Another provider's model: refused on the edit and when only the key changes.
         const claude = "claude-haiku-5-5";
         expect(await refusal(update({ model: claude }))).toEqual([400, "model"]);
         expect(await refusal(update({ credentialId: null }))).toEqual([400, "model"]);
         expect((await update({ credentialId: null, model: claude })).model).toBe(claude);
       }
-      // A Google turn runs on the workspace's Google key, against the local Gemini API.
       await support("gem", { model: "gemini-4-neon", credentialId: keys.get("google") });
       sent.length = 0;
       script = [gemini];
@@ -295,7 +276,6 @@ test(
     expect(await offered(bia)).toEqual(plain);
     expect(await offered(bakery.ana)).toEqual(["anthropic", "openai", "gpt-6-luna"]);
 
-    // A member here and an admin there: only the second workspace's key counts, for the list and for the default.
     await joinWorkspace(db, {
       workspaceId: cafe.workspaceId,
       userId: bia.user.id,
@@ -329,7 +309,6 @@ test(
     const { config } = server.deps;
     const installed = config.model;
     try {
-      // The installation's own key answers now, then no key at all, then the test model of a dev installation.
       expect(await offered()).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]);
       config.model = { provider: "workspace_only" };
       expect(await offered()).toEqual([]);
@@ -365,7 +344,6 @@ test(
     });
     await db.update(agents).set({ environmentId: environment }).where(eq(agents.id, agentId));
     const bia = await memberOf(server, workspaceId, "Bia", `bia${n}@providers.test`);
-    /** The model the runtime resolves, then what a plain member reads in the agent and in the list. */
     const after = async (body: { harness: HarnessKind; model?: string; agreeToPlanTerms?: boolean }) => {
       const { resolvedModel } = await client.setAgentRuntime({ workspaceId, agentId, body });
       const { harness } = await clientOf(bia).getAgent({ workspaceId, agentId });
@@ -384,7 +362,6 @@ test(
       onOpus: reads("claude_code", "opus", "Opus"),
       direct: reads("model", "gpt-6.2-sol", "GPT-6.2 Sol"),
     });
-    // The runner's choice stays saved, and no longer says anything about who answers.
     const [row] = await db.select().from(agents).where(eq(agents.id, agentId));
     expect(row?.harnessModel).toBe("opus");
   },
@@ -418,13 +395,11 @@ describe("an agent on an OpenAI key", () => {
         ["Bearer sk-workspace-openai", "gpt-6.2-sol"],
         ["Bearer sk-workspace-openai", "gpt-6.2-sol"],
       ]);
-      // Every tool goes whole: this API has no search for the deferred ones, and no computer toolset.
       const body = JSON.stringify(sent[0]?.body);
       expect(body).toContain('"name":"react"');
       expect(body).toContain('"name":"use_skill"');
       expect(body).not.toMatch(/"name":"memory"|memory_20250818|defer_loading/);
 
-      // 100 at 2 + 1000 at 0.10 + 100 at 2.50 + 50 at 10, per million: 1050 micros a call.
       const lines = await db.select().from(usageLines).where(eq(usageLines.agentId, agent.id));
       expect(lines.map((l) => [l.model, l.costMicros, l.keySource, l.priceVersion])).toEqual([
         ["gpt-6.2-sol", 1050, "workspace", `gpt-6.2-sol@${PRICE_LIST}`],
@@ -432,7 +407,6 @@ describe("an agent on an OpenAI key", () => {
       ]);
       expect(run?.costUsd).toBeCloseTo(0.0021, 10);
 
-      // The reservation is the same price's worst case: the whole output at 10 (0.16) and the prompt at 2.50.
       const [held] = await db
         .select()
         .from(usageReservations)
@@ -443,11 +417,8 @@ describe("an agent on an OpenAI key", () => {
       const cap = (budgetPerMonthUsd: number) =>
         client.updateAgent({ workspaceId, agentId: agent.id, body: { budgetPerMonthUsd } });
       sent.length = 0;
-      // Room for the answer alone, not for the prompt: the run starts and its reservation is refused. At Haiku's
-      // price (0.008 for the same output) it would go out.
       await cap(0.0021 + 0.161);
       expect((await post("@principal again?"))?.errorCode).toBe("budget_exhausted");
-      // Not even the answer fits: no run starts.
       await cap(0.0021 + 0.159);
       expect(await post("@principal and now?")).toBeUndefined();
       expect(sent).toEqual([]);
@@ -536,7 +507,6 @@ test(
     const { id: agentId } = await support("sol", { credentialId: (await key("openai")).id });
     const { deps } = server;
     const { testModelFor } = deps;
-    // The other edit lands between the first one's check and its write.
     deps.testModelFor = async (id) => {
       deps.testModelFor = testModelFor;
       await client.updateAgent({ workspaceId, agentId, body: { model: "gemini-4-neon", credentialId } });
@@ -579,14 +549,12 @@ test(
           instructions: "New.",
         },
       });
-    // Archived right before the write: the instructions are refused, and so is the rest.
     const archive = (archivedAt: Date | null) =>
       db.update(agents).set({ archivedAt }).where(eq(agents.id, agentId));
     beforeWrite(() => archive(new Date()));
     expect((await refusal(edit()))[0]).toBe(409);
     expect(await saved()).toEqual(before);
     await archive(null);
-    // One transaction has all of it: nothing is written before it opens, nor left for after it commits.
     const seen: unknown[] = [];
     const look = async () => seen.push(await saved());
     beforeWrite(look, look);
@@ -610,7 +578,6 @@ test(
       const { id: agentId } = await support(handle, {});
       const edit = (body: typeof model | typeof advisor) =>
         client.updateAgent({ workspaceId, agentId, body });
-      // `first` lands right before the late edit's write, after its checks.
       beforeWrite(() => edit(first));
       expect((await refusal(edit(late)))[0]).toBe(409);
       const [row] = await db.select().from(agents).where(eq(agents.id, agentId));
@@ -625,14 +592,11 @@ describe("the product's own calls", () => {
     "on an OpenAI primary key they run its fast model, never the installation's Anthropic key",
     async () => {
       const { ana, client, workspaceId, general, key, post, support } = await team();
-      // From before the workspace moved to OpenAI: it stays on Claude, and these calls don't depend on it.
       const agent = await support("lia", { model: (await client.listModels()).defaultModel });
       expect(agent.model).toBe("claude-haiku-5-5");
       await client.updateSettings({ workspaceId, body: { primaryCredentialId: (await key("openai")).id } });
-      // A new agent's form would take the list's default: the workspace's OpenAI model now.
       expect((await client.listModels()).defaultModel).toBe("gpt-6-luna");
       const { db } = server.deps;
-      /** The models asked while `work` ran, and the sources it left in the ledger. */
       const during = async (work: () => Promise<unknown>) => {
         sent.length = 0;
         await db.delete(usageLines).where(eq(usageLines.workspaceId, workspaceId));
@@ -644,7 +608,6 @@ describe("the product's own calls", () => {
         return sent.map((s, i) => [s.body.model, lines[i]?.source]);
       };
 
-      // Triage: the agent answers without a mention, and this message is not for it.
       await db
         .update(schema.channelMemberships)
         .set({ replyMode: "auto" })
@@ -686,7 +649,6 @@ describe("the product's own calls", () => {
         }),
       ).toEqual([["gpt-6-luna", "search"]]);
 
-      // A new agent's draft, on a model its key can run.
       expect(
         await during(async () => {
           const draft = { name: "Eva", handle: "eva", instructions: "Help.", model: "claude-opus-5-5" };
@@ -697,7 +659,6 @@ describe("the product's own calls", () => {
         }),
       ).toEqual([["gpt-6-luna", "other"]]);
 
-      // An agent's.
       expect(
         await during(async () => {
           script = [filtered, says('{"instructions":"Help.","model":"gpt-6.2-sol"}')];
@@ -788,7 +749,6 @@ describe("the product's own calls", () => {
         script = [answer('{"instructions":"Help.","model":"gpt-6-luna"}')];
         const body = { description: "helps" };
         const { draft } = await client.createAgentBuilder({ workspaceId, agentId: agent.id, body });
-        // The drafted model is one the agent's own key runs: saving it works.
         expect(draft.model).toBe("gpt-6-luna");
         await client.updateAgent({ workspaceId, agentId: agent.id, body: { model: draft.model } });
       };
@@ -796,7 +756,6 @@ describe("the product's own calls", () => {
         { id: "g", choices: [{ index: 0, delta: { content }, finish_reason: "stop" }] },
         routed("stop")[1],
       ];
-      // No primary key yet: the agent's, never the installation's.
       expect(await during(() => triage(says("SKIP")))).toEqual([own]);
       expect(await during(() => build(says))).toEqual([own]);
       const primaryCredentialId = (await key("openrouter")).id;
@@ -983,7 +942,6 @@ describe("native API providers (xAI, DeepSeek, Mistral, Kimi, Inception, Muse)",
         expect(agent.model).toBe(c.model);
       }
 
-      // A workspace with Mistral as its primary credential runs product utility calls on mistral-small-latest.
       const mistralCred = (await client.listCredentials({ workspaceId })).find(
         (c) => c.provider === "mistral",
       );

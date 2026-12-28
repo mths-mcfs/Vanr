@@ -29,7 +29,6 @@ describe("configuration", () => {
   );
 });
 
-/** The minimum production needs to start. */
 const PROD = {
   NODE_ENV: "production",
   BETTER_AUTH_SECRET: "x".repeat(32),
@@ -43,7 +42,6 @@ const without = (key: keyof typeof PROD) =>
 describe("production fails closed", () => {
   test("public URL: required and https (the session cookie is Secure only on https)", () => {
     expect(() => loadConfig(without("PUBLIC_URL"))).toThrow("PUBLIC_URL is required");
-    // The Railway domain no longer stands in for it in production.
     expect(() =>
       loadConfig({ ...without("PUBLIC_URL"), RAILWAY_PUBLIC_DOMAIN: "app.up.railway.app" }),
     ).toThrow("PUBLIC_URL is required");
@@ -68,7 +66,6 @@ describe("production fails closed", () => {
       provider: "anthropic",
       apiKey: "sk-ant-1",
     });
-    // Outside production nothing changes: without a key, the fake one.
     expect(loadConfig({}).model).toMatchObject({ provider: "fake", forced: false });
     expect(loadConfig({ MODEL_PROVIDER: "fake" }).model).toMatchObject({ provider: "fake", forced: true });
   });
@@ -112,7 +109,6 @@ describe("production fails closed", () => {
       "https://a.com",
       "https://b.com",
     ]);
-    // Outside production, Vite in dev is still accepted by default.
     expect(loadConfig({}).trustedOrigins).toEqual(["http://localhost:5173"]);
     expect(loadConfig({ TRUSTED_ORIGINS: "http://localhost:4410" }).trustedOrigins).toEqual([
       "http://localhost:4410",

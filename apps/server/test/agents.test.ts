@@ -1,9 +1,3 @@
-// The agent routes (routes/agents.ts): the registry (create, the @ shared with people, edit, who may change what,
-// archive), the agent's channels, its harness and the models, the sealed credentials, importing instructions from
-// GitHub, the advisor pair, the appearance checked against the contract's lists, and the access boundary: a member
-// of another workspace finds no agent by id, and a run of a channel the person doesn't read stays hidden.
-// The run scenarios of the origin's file (a mention runs the agent, stop, budget...) wait for the runtime (P16) and
-// the chat routes; see the ledger.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   type Agent,
@@ -24,7 +18,6 @@ import { wrapQuery } from "./lock-double";
 import { call, principalAgent, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel } from "./seed";
 
-// A fake GitHub: only the URLs the tests use answer.
 const GITHUB: Record<string, string> = {
   "https://raw.githubusercontent.com/acme/agents/HEAD/AGENTS.md": "# Rules\nAnswer briefly.",
 };
@@ -48,7 +41,6 @@ afterAll(() => server.stop(), SERVER_TEST_MS);
 let n = 0;
 const email = (who: string) => `${who}${++n}@agents.test`;
 
-/** The body of a call that must succeed with `status`. */
 async function ok<T>(pending: ReturnType<typeof call>, status = 200): Promise<T> {
   const res = await pending;
   if (res.status !== status)
@@ -56,7 +48,6 @@ async function ok<T>(pending: ReturnType<typeof call>, status = 200): Promise<T>
   return res.body;
 }
 
-/** A workspace with Ana (owner), Beto (member) and the agent Lia in #general. */
 async function team(opts: { budget?: number } = {}) {
   const ana = await signedIn(server, "Ana", email("ana"));
   const created = await ok<{ workspace: { id: string }; defaultChannelId: string }>(
@@ -75,7 +66,6 @@ async function team(opts: { budget?: number } = {}) {
   return { workspaceId, general, ana, beto, lia };
 }
 
-/** The database for one request: `between` runs once, right before the request's first UPDATE of the agents table. */
 function beforeAgentUpdate(db: Db, between: () => Promise<unknown>): Db {
   let armed = true;
   return new Proxy(db, {
@@ -92,7 +82,6 @@ function beforeAgentUpdate(db: Db, between: () => Promise<unknown>): Db {
   });
 }
 
-/** A query builder (and every builder it chains to) that runs `first` before it is sent. */
 // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle's builders, whatever their type
 function wrapBefore(q: any, first: () => Promise<unknown>): any {
   return new Proxy(q, {
@@ -110,11 +99,6 @@ function wrapBefore(q: any, first: () => Promise<unknown>): any {
   });
 }
 
-/**
- * The database for one save: the first transaction runs `between` right after its read of the agent's links (a
- * select over channel_memberships) resolves, before anything else. PGlite runs one transaction at a time, so the
- * other person's write goes through the same transaction, at the point it would have committed.
- */
 function afterLinksRead(db: Db, between: (tx: Db) => Promise<unknown>): Db {
   let armed = true;
   return new Proxy(db, {
@@ -161,7 +145,6 @@ describe("agent registry", () => {
         busy: false,
         archivedAt: null,
       });
-      // The workspace has its Principal Agent, so it takes no other; a bad body is still a 400 first.
       const create = (who: Person, body: Record<string, unknown>) =>
         call(who, "POST", `${ws(workspaceId)}/agents`, body);
       const second = await create(ana, { name: "X", handle: "xavier", role: "custom" });
@@ -174,7 +157,6 @@ describe("agent registry", () => {
 
       const list = await ok<{ agents: Agent[] }>(call(beto, "GET", `${ws(workspaceId)}/agents`));
       expect(list.agents.map((a) => a.handle)).toEqual(["principal"]);
-      // Spend and budget follow GET /usage: a member without view_usage gets nulls.
       expect(await ok<AgentDetail>(call(beto, "GET", agentPath(workspaceId, lia.id)))).toMatchObject({
         budgetPerMonthUsd: null,
         inheritedBudgetUsd: null,
@@ -211,13 +193,10 @@ describe("agent registry", () => {
       expect((await ok<AgentDetail>(call(ana, "GET", agentPath(workspaceId, lia.id)))).budgetInherited).toBe(
         false,
       );
-      // Beto is in the audience; the conversation open to him shows in his `reachable`.
       expect(
         (await ok<{ agents: Agent[] }>(call(beto, "GET", `${ws(workspaceId)}/agents`))).agents[0]?.reachable,
       ).toBe(true);
 
-      // An owner without the admin role: the appearance yes; the Principal Agent's audience, name, model and
-      // budget no.
       await ok(update(ana, { ownerUserId: beto.user.id }));
       const look = { color: "teal", eyes: "sleepy", adornment: "none" };
       expect(await ok<Agent>(update(beto, { appearance: look }))).toMatchObject({ appearance: look });
@@ -262,7 +241,6 @@ describe("agent registry", () => {
         call(ana, "GET", `${agentPath(workspaceId, lia.id)}/channels`),
       );
       expect(listed.channels).toHaveLength(2);
-      // The list is replaced whole: a channel left out leaves.
       const only = await ok<{ channels: AgentChannel[] }>(
         call(ana, "PUT", `${agentPath(workspaceId, lia.id)}/channels`, {
           channels: [{ channelId: general, replyMode: "auto" }],
@@ -303,7 +281,6 @@ describe("agent registry", () => {
         visibility: "private",
         members: [ana, beto],
       });
-      // Beto owns Lia without the role: not even a private channel he is in, nor a removal.
       for (const channels of [
         [
           { channelId: general, replyMode: "mention" },
@@ -315,7 +292,6 @@ describe("agent registry", () => {
         expect([denied.status, denied.body.error.code]).toEqual([403, "forbidden"]);
       }
       expect(await ids()).toEqual([general]);
-      // An admin adds any channel of the workspace, #board included.
       await ok(
         put(carla, [
           { channelId: general, replyMode: "mention" },
@@ -345,7 +321,6 @@ describe("agent registry", () => {
           ],
         }),
       );
-      // Ana removes Lia from #support right after Carla's save read the links, before it writes.
       const db = server.deps.db;
       server.deps.db = afterLinksRead(db, (tx) =>
         tx
@@ -413,7 +388,6 @@ describe("agent registry", () => {
           .sort(),
       });
       expect(await seen(beto)).toEqual({ list: [general], detail: [general] });
-      // Whoever manages agents sees every link.
       expect(await seen(ana)).toEqual({ list: [general, board].sort(), detail: [general, board].sort() });
     },
     SERVER_TEST_MS,
@@ -433,7 +407,6 @@ describe("agent registry", () => {
         (await call(beto, "PUT", runtime, { harness: "claude_code", agreeToPlanTerms: true })).status,
       ).toBe(403);
       expect(await model()).toBe("claude-haiku-5-5");
-      // The fallback, and the model it already has, stay open to him.
       await ok(call(beto, "PUT", runtime, { harness: "model", model: "claude-haiku-5-5", fallback: false }));
       expect(
         (
@@ -451,7 +424,6 @@ describe("agent registry", () => {
     "switching to another executor without a model leaves the previous executor's model behind",
     async () => {
       const { workspaceId, ana, lia } = await team();
-      // Ana paired a runner with Claude Code and Codex, both logged in on her plan.
       const runnerId = newId("run");
       await server.deps.db.insert(schema.runners).values({
         id: runnerId,
@@ -518,7 +490,6 @@ describe("agent registry", () => {
           (r) => r.runId,
         );
       expect(await inbox()).toEqual([runId]);
-      // Beto leaves #support: his old run there no longer shows, as in GET /runs.
       await server.deps.db
         .delete(schema.channelMemberships)
         .where(
@@ -561,7 +532,6 @@ describe("agent registry", () => {
     async () => {
       const { workspaceId, ana, beto, lia } = await team();
       await ok(call(ana, "PATCH", agentPath(workspaceId, lia.id), { ownerUserId: beto.user.id }));
-      // The admin's switch lands after Beto's save read the agent and before it writes.
       const db = server.deps.db;
       server.deps.db = beforeAgentUpdate(db, () =>
         db
@@ -664,7 +634,6 @@ describe("agent registry", () => {
       expect((await ok<AgentDetail>(call(ana, "GET", agentPath(workspaceId, lia.id)))).credentialId).toBe(
         cred.id,
       );
-      // With the key the agent uses Anthropic; with MODEL_PROVIDER=fake (dev and E2E) it never goes out.
       const [liaRow] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia.id));
       if (!liaRow) throw new Error("agent row missing");
       const env = { DATA_DIR: "memory", PORT: "0", WEB_DIST: "/nonexistent" };
@@ -672,7 +641,6 @@ describe("agent registry", () => {
         createProviderLookup({ ...server.deps, config: loadConfig({ ...env, ...extra }) }, {});
       expect(await lookup({})(liaRow)).toMatchObject({ kind: "anthropic" });
       expect(await lookup({ MODEL_PROVIDER: "fake" })(liaRow)).toMatchObject({ kind: "fake" });
-      // The screen says "test model" by the same rule.
       const answersWithTest = async (extra: Record<string, string>, agent = liaRow, forceFake = false) =>
         (
           await testModelCheck(
@@ -691,13 +659,10 @@ describe("agent registry", () => {
           { ...liaRow, credentialId: null },
         ),
       ).toBe(false);
-      // Whoever thinks on the environment doesn't go through the provider.
       expect(await answersWithTest({}, { ...liaRow, credentialId: null, harnessKind: "claude_code" })).toBe(
         false,
       );
-      // The test server forces the fake provider: the API says so.
       expect((await ok<AgentDetail>(call(ana, "GET", agentPath(workspaceId, lia.id)))).testModel).toBe(true);
-      // The workspace's primary key only takes a credential of its own, still valid.
       const settings = `${ws(workspaceId)}/settings`;
       expect((await call(ana, "PATCH", settings, { primaryCredentialId: "nope" })).status).toBe(400);
       await ok(call(ana, "PATCH", settings, { primaryCredentialId: cred.id }));
@@ -738,7 +703,6 @@ describe("agent registry", () => {
           (await ok<{ credentials: { revokedAt: string | null }[] }>(call(ana, "GET", creds))).credentials[0]
             ?.revokedAt,
         ).not.toBeNull();
-        // Whoever used the credential goes back to the primary one, and the workspace is left without one.
         expect(
           (await ok<AgentDetail>(call(ana, "GET", agentPath(workspaceId, lia.id)))).credentialId,
         ).toBeNull();
@@ -754,7 +718,6 @@ describe("agent registry", () => {
         expect(
           (await ok<{ credentials: { id: string }[] }>(call(ana, "GET", creds))).credentials.map((c) => c.id),
         ).toEqual([customCred.id]);
-        // A payer that still names the purged key stops; it never falls back to the platform's key.
         expect(await lookup({ ANTHROPIC_API_KEY: "sk-ant-platform" })(liaRow)).toEqual({
           error: "no_credential",
         });
@@ -794,7 +757,6 @@ describe("agent registry", () => {
         { maxEntries: 2 },
       );
 
-      // Hit reuses cached entry; explicit evict forces decrypt on next lookup.
       expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
       expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
       expect(opens).toBe(1);
@@ -802,7 +764,6 @@ describe("agent registry", () => {
       expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
       expect(opens).toBe(2);
 
-      // Revocation drops cached entry so re-activating the same secret decrypts again.
       const [c1Row] = await server.deps.db
         .select()
         .from(schema.credentials)
@@ -819,14 +780,12 @@ describe("agent registry", () => {
       expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
       expect(opens).toBe(3);
 
-      // Rotation replaces entry when fingerprint changes.
       await server.deps.db
         .update(schema.credentials)
         .set({ secret: server.deps.sealer.seal("sk-ant-api03-key-one-rotated") })
         .where(eq(schema.credentials.id, c1.id));
       expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
       expect(opens).toBe(4);
-      // Restore original secret to verify LRU eviction cleanly.
       await server.deps.db
         .update(schema.credentials)
         .set({ secret: c1Row?.secret ?? "" })
@@ -834,7 +793,6 @@ describe("agent registry", () => {
       expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
       expect(opens).toBe(5);
 
-      // LRU cap = 2: load c2 -> [c1, c2]; hit c1 -> [c2, c1]; load c3 -> evicts c2 -> [c1, c3].
       await lookup({ ...liaRow, credentialId: c2.id });
       expect(opens).toBe(6);
       await lookup({ ...liaRow, credentialId: c1.id });
@@ -846,7 +804,6 @@ describe("agent registry", () => {
       await lookup({ ...liaRow, credentialId: c2.id });
       expect(opens).toBe(8);
 
-      // Purged credential evicts cached entry.
       await server.deps.db.delete(schema.credentials).where(eq(schema.credentials.id, c2.id));
       expect(await lookup({ ...liaRow, credentialId: c2.id })).toEqual({ error: "no_credential" });
     },
@@ -911,7 +868,6 @@ describe("agent registry", () => {
         {},
       );
 
-      // Start DB read before evict(), pause after reading row, then evict while in flight.
       const inFlight = lookup({ ...liaRow, credentialId: c1.id });
       await readStarted;
       lookup.evict(c1.id);
@@ -919,10 +875,8 @@ describe("agent registry", () => {
       expect(await inFlight).toMatchObject({ kind: "anthropic" });
       expect(opens).toBe(1);
 
-      // Stale read must not have re-inserted c1 into the cache.
       expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
       expect(opens).toBe(2);
-      // Fresh read at the current generation caches normally.
       expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
       expect(opens).toBe(2);
     },
@@ -996,11 +950,9 @@ describe("agent registry", () => {
         {},
       );
 
-      // Start a lookup while the credential is revoked and hold it after reading the revoked row.
       const staleRevoked = lookup({ ...liaRow, credentialId: c1.id });
       await readStarted;
 
-      // Rotate/reactivate the credential, evict, and populate the cache with the fresh provider.
       await server.deps.db
         .update(schema.credentials)
         .set({ revokedAt: null })
@@ -1009,7 +961,6 @@ describe("agent registry", () => {
       expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
       expect(opens).toBe(1);
 
-      // Now let the stale revoked lookup finish: it must return no_credential WITHOUT evicting the fresh entry.
       releaseRead();
       expect(await staleRevoked).toEqual({ error: "no_credential" });
       expect(await lookup({ ...liaRow, credentialId: c1.id })).toMatchObject({ kind: "anthropic" });
@@ -1060,8 +1011,6 @@ describe("advisor", () => {
       await ok(update({ advisor: { model: "claude-opus-5-5", maxUses: 3 } }));
       const opus = await ok<Agent>(update({ model: "claude-opus-5-5" }));
       expect(opus.advisor).toBeNull();
-      // In Vanr's catalog only Haiku takes an advisor (Opus): Sonnet with Opus is rejected too, and Haiku with
-      // Opus holds again.
       expect(
         (await update({ model: "claude-sonnet-5-5", advisor: { model: "claude-opus-5-5", maxUses: 1 } }))
           .status,
@@ -1094,7 +1043,6 @@ describe("appearance", () => {
         const res = await patch(bad);
         expect([res.status, res.body.error.code]).toEqual([400, "invalid_request"]);
       }
-      // None of the rejected ones was saved.
       expect((await ok<Agent>(call(ana, "GET", agentPath(workspaceId, lia.id)))).appearance).toEqual(base);
       const full: AgentAppearance = { ...base, body: "cloud", mouth: "grin", extra: "scarf" };
       expect((await ok<Agent>(patch(full))).appearance).toEqual(full);
@@ -1180,10 +1128,8 @@ describe("access", () => {
       ];
       for (const [method, path, payload] of probes) {
         const res = await call(eva, method, path, payload);
-        // The route is there (the app's fallback answers route_not_found): the 404 is the access rule's.
         expect([method, path, res.status, res.body.error.code]).toEqual([method, path, 404, "not_found"]);
       }
-      // Through her own workspace, the agent's id is not found either.
       const mine = agentPath(theirs.workspace.id, lia.id);
       for (const [method, path, payload] of [
         ["GET", mine],
@@ -1193,10 +1139,8 @@ describe("access", () => {
         ["POST", `${mine}/builder`, { description: "x" }],
       ] as [string, string, unknown?][]) {
         const res = await call(eva, method, path, payload);
-        // The route is there (the app's fallback answers route_not_found): the 404 is the access rule's.
         expect([method, path, res.status, res.body.error.code]).toEqual([method, path, 404, "not_found"]);
       }
-      // Nothing changed.
       const after = await ok<Agent>(call(ana, "GET", here));
       expect([after.name, after.archivedAt]).toEqual(["Lia", null]);
     },
@@ -1234,13 +1178,11 @@ describe("access", () => {
       expect((await call(beto, "GET", `${runs}/${hidden}`)).status).toBe(404);
       expect((await call(beto, "POST", `${runs}/${hidden}/cancel`)).status).toBe(404);
       expect((await ok<{ run: { id: string } }>(call(beto, "GET", `${runs}/${open}`))).run.id).toBe(open);
-      // Without the runtime no run is live: stopping one answers that it already ended.
       const stop = await call(ana, "POST", `${runs}/${open}/cancel`);
       expect([stop.status, stop.body.error.code]).toEqual([409, "run.already_ended"]);
       expect(
         (await ok<{ runs: unknown[] }>(call(beto, "GET", `${ws(workspaceId)}/active-runs`))).runs,
       ).toEqual([]);
-      // The usage report is for whoever may see spending.
       expect((await call(beto, "GET", `${ws(workspaceId)}/usage`)).status).toBe(403);
       expect((await call(ana, "GET", `${ws(workspaceId)}/usage`)).status).toBe(200);
     },

@@ -1,6 +1,3 @@
-// The functions a data-source query may call: only known built-ins that compute on what they receive. A function
-// of the customer's own reads any table without the plan showing it; xpath and xmltable parse what they are given.
-// The cases are generated: each rejected call in each place a query can hold one, plus the allowed families.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { memoryPostgres } from "@vanr/engine/sqlconn";
 import { checkPlan, type GuardFailure, guardStatement } from "../src/integrations/sql-guard";
@@ -21,7 +18,6 @@ afterAll(() => pg.close());
 
 const policy = { tables: ["customers", "orders"], maskedColumns: ["customers.ssn"] };
 
-/** The guard's verdict on a query: null when it may run, else the failure (statement or plan). */
 async function verdict(sql: string): Promise<GuardFailure | null> {
   const g = guardStatement(sql);
   if ("failure" in g) return g.failure;
@@ -29,7 +25,6 @@ async function verdict(sql: string): Promise<GuardFailure | null> {
   return checkPlan(res.rows[0]?.["QUERY PLAN"], policy);
 }
 
-/** Places a query can hold a call, with `$` where the call goes. */
 const PLACES = [
   "select $ from customers",
   "select name from customers where $ is not null",
@@ -46,14 +41,12 @@ const PLACES = [
   "select string_agg($, ',') from customers",
 ];
 
-/** Calls the guard rejects, with the name the failure carries. */
 const REJECTED: [call: string, name: string][] = [
   ["leak_fn()", "leak_fn"],
   ['"Leak"(name)', '"Leak"'],
   ["public.leak_fn()", "public.leak_fn"],
   ["extra.lower(name)", "extra.lower"],
   ["pg_catalog.lower(name)", "pg_catalog.lower"],
-  // With a column argument: on constants alone, Postgres computes an immutable call while planning.
   ["xpath('/a', name::xml)::text", "xpath"],
   ["xmlparse(document name)::text", "xmlparse"],
   ["to_regclass('customers')::text", "to_regclass"],
@@ -67,7 +60,6 @@ describe("calls outside the list are rejected wherever they sit", () => {
       test(`${call} in ${place}`, async () => {
         const failure = await verdict(place.replace("$", call));
         expect(failure).toMatchObject({ reason: "function" });
-        // The plan may print the name already resolved: the qualified forms show either way.
         expect([name, name.split(".").pop()]).toContain((failure as { name: string }).name);
       });
     }

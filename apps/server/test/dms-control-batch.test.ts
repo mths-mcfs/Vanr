@@ -1,5 +1,3 @@
-// Batched GET /dms (including self-DM, person DMs, and agent DMs) and batched channel ACL checks
-// in visibleApprovals (GET /approvals, GET /approvals/:id) and visibleProposals (GET /proposals).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -66,7 +64,6 @@ describe("GET /dms batching", () => {
         appearance: { color: "blue", eyes: "dot", adornment: "none" },
       });
 
-      // Open self-DM, DM with Beto, DM with Lia, plus 20 more person DMs to prove O(1) SQL.
       const w = ws(workspaceId);
       const selfDm = (await ok(ana, "POST", `${w}/dms`, { userId: ana.user.id })).channelId as string;
       const betoDm = (await ok(ana, "POST", `${w}/dms`, { userId: beto.user.id })).channelId as string;
@@ -74,7 +71,6 @@ describe("GET /dms batching", () => {
 
       await ok(beto, "POST", `${w}/channels/${betoDm}/messages`, { body: "hey", clientId: "dm-b1" });
 
-      // Warm up auth session and record baseline channel/agent SQL count with 3 DMs (self, person, agent).
       const dmSql = /"channel_memberships"|"agents"/;
       await ok(ana, "GET", `${w}/dms`);
       const baseline = await countSql(() => ok(ana, "GET", `${w}/dms`), dmSql);
@@ -121,7 +117,6 @@ describe("GET /dms batching", () => {
         with: { type: "agent", id: liaId, name: "Lia" },
         unread: 0,
       });
-      // Adding 20 more DMs executes the exact same 4 channel_memberships/agents queries as 3 DMs (O(1) batching).
       expect(queries).toBe(baseline.queries);
       expect(queries).toBe(4);
     },
@@ -152,7 +147,6 @@ describe("visibleApprovals and visibleProposals batching", () => {
         appearance: { color: "blue", eyes: "dot", adornment: "none" },
       });
 
-      // Sectors for channel-less approvals.
       const mySectorId = newId("sec");
       const otherSectorId = newId("sec");
       await db.insert(schema.sectors).values([
@@ -166,7 +160,6 @@ describe("visibleApprovals and visibleProposals batching", () => {
         role: "member",
       });
 
-      // Create 20 channels: 10 public, 5 private with Carla, 5 private without Carla.
       const readableChannels: string[] = [general];
       const hiddenChannels: string[] = [];
       for (let i = 0; i < 10; i++) {
@@ -227,7 +220,6 @@ describe("visibleApprovals and visibleProposals batching", () => {
         hiddenApprovalIds.add(id);
         approvalInserts.push({ ...approvalBase, id, channelId: chId });
       }
-      // Channel-less approvals: no sector (visible), Carla's sector (visible), other sector (hidden from Carla, visible to Ana).
       const noSectorId = newId("apv");
       const mySectorApvId = newId("apv");
       const otherSectorApvId = newId("apv");
@@ -241,7 +233,6 @@ describe("visibleApprovals and visibleProposals batching", () => {
       );
       await db.insert(schema.approvals).values(approvalInserts);
 
-      // Proposals across readable and hidden channels.
       const expectedCarlaProposalIds = new Set<string>();
       const proposalInserts: (typeof schema.proposals.$inferInsert)[] = [];
       for (const chId of readableChannels) {
@@ -277,20 +268,17 @@ describe("visibleApprovals and visibleProposals batching", () => {
       }
       await db.insert(schema.proposals).values(proposalInserts);
 
-      // Carla fetches GET /approvals: sees readable channels + no-sector + own-sector only, in constant SQL.
       const channelAclSql = /"channels"/;
       const carlaApv = await countSql(() => ok(carla, "GET", `${w}/approvals`), channelAclSql);
       const gotApvIds = new Set((carlaApv.result.approvals as { id: string }[]).map((a) => a.id));
       expect(gotApvIds).toEqual(expectedCarlaApprovalIds);
       expect(carlaApv.queries).toBeLessThanOrEqual(2);
 
-      // Hidden approval returns 404 on GET /approvals/:id for Carla, 200 for Ana (owner).
       const firstHiddenId = [...hiddenApprovalIds][0] ?? "";
       expect(firstHiddenId).not.toBe("");
       expect((await call(carla, "GET", `${w}/approvals/${firstHiddenId}`)).status).toBe(404);
       expect((await call(ana, "GET", `${w}/approvals/${otherSectorApvId}`)).status).toBe(200);
 
-      // Carla fetches GET /proposals: sees only readable-channel proposals, in constant SQL.
       const carlaPrp = await countSql(() => ok(carla, "GET", `${w}/proposals`), channelAclSql);
       const gotPrpIds = new Set((carlaPrp.result.proposals as { id: string }[]).map((p) => p.id));
       expect(gotPrpIds).toEqual(expectedCarlaProposalIds);

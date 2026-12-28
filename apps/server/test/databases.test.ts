@@ -1,7 +1,3 @@
-// Databases end to end: the "customer database" is an in-memory Postgres (PGlite); connecting, the tables, the
-// per-agent policy go through the real routes, and the db_* tools run through runtime/tools' gate in a run built
-// by hand (integration-run.ts) until the runtime comes. Every agent query is the guarded run (sql-identity): the guard
-// rejects a write, the network rule rejects an internal host, and the password never comes back.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { memoryPostgres } from "@vanr/engine/sqlconn";
@@ -37,7 +33,6 @@ beforeAll(async () => {
     env: { ALLOW_PRIVATE_NETWORKS: "true" },
     sql: pgliteGuardedConnector(pg),
   });
-  // Two PGlite instances start here (the server's and the outside database).
 }, 120_000);
 afterAll(async () => {
   await server.stop();
@@ -54,7 +49,6 @@ async function team() {
   const lia = await seedAgent(server, workspaceId, ana, `lia${n}`, [general]);
   const channel = await channelInWorkspace(server.deps.db, workspaceId, general);
   if (!channel) throw new Error("no channel");
-  /** What the tool returned to the model, in a fresh run of Lia in #general. */
   const ask = async (tool: string, input: unknown) =>
     (await toolRun(server.deps, lia, channel).run(DATABASE_TOOLS, tool, input)).content;
   const url = (path: string) => `${ws(workspaceId)}${path}`;
@@ -70,7 +64,6 @@ const connectInput = {
   sslmode: "disable" as const,
 };
 
-/** The installation's network switches for the length of `fn` (the server reads them on every connection). */
 async function withNetRule(
   rule: { allowPrivateNetworks: boolean; allowPlaintext: boolean },
   fn: () => Promise<void>,
@@ -85,7 +78,6 @@ async function withNetRule(
   }
 }
 
-/** The outside database for the length of `fn`. */
 async function withConnector(sql: GuardedConnector, fn: () => Promise<void>) {
   const before = server.deps.sql;
   server.deps.sql = sql;
@@ -200,7 +192,6 @@ describe("databases", () => {
         level: "read",
         policy: { tables: ["customers", "PUBLIC.Orders", '"Suppliers"'], queriesPerDay: 4 },
       });
-      // A name SQL would not read as one table or column is refused, not stored as something else.
       for (const policy of [
         { tables: ['"customers'] },
         { tables: ["my-table"] },
@@ -209,7 +200,6 @@ describe("databases", () => {
         { tables: ["public."] },
         { maskedColumns: ["ssn"] },
         { maskedColumns: ['customers."ssn'] },
-        // No Postgres name holds a NUL or a lone surrogate: refused here, never a failed write.
         { tables: ['"sample\u0000name"'] },
         { tables: ['"sample\ud800name"'] },
         { maskedColumns: ['customers."ss\u0000n"'] },
@@ -219,7 +209,6 @@ describe("databases", () => {
           (await putSetting(ana, url(`/agents/${lia.id}/databases/${conn.id}`), { level: "read", policy }))
             .status,
         ).toBe(400);
-      // Read as SQL reads them: unquoted names fold, a quoted one keeps its capital.
       expect(link.body.policy).toEqual({
         tables: ["public.customers", "public.orders", 'public."Suppliers"'],
         maskedColumns: ["public.customers.ssn"],
@@ -240,7 +229,6 @@ describe("databases", () => {
       const described = await ask("db_describe_table", { database: "Store", table: "customers" });
       expect(described).toContain("name");
       expect(described).not.toContain("ssn");
-      // A mask stored as `table.column` (no write path stores one) still hides the column in the description.
       const stored = { ...link.body.policy, maskedColumns: ["customers.ssn"] };
       await server.deps.db
         .update(schema.agentDatabases)
@@ -251,7 +239,6 @@ describe("databases", () => {
         .update(schema.agentDatabases)
         .set({ policy: link.body.policy })
         .where(eq(schema.agentDatabases.agentId, lia.id));
-      // A table with a capital letter in its name is named as in SQL, quoted.
       expect(await ask("db_describe_table", { database: "Store", table: '"Suppliers"' })).toContain(
         "company",
       );
@@ -279,8 +266,6 @@ describe("databases", () => {
       );
       expect((await pg.query("select count(*)::int as n from customers")).rows).toEqual([{ n: 2 }]);
 
-      // 4 a day: the ones the plan rejected count (they went to the database); the ones the text alone rejected
-      // (the delete, the two statements) never got there.
       expect(await ask("db_query", { database: "Store", sql: "select name from customers" })).toContain(
         "2 row(s)",
       );
@@ -466,7 +451,6 @@ describe("the guard and the network rule on a connected database", () => {
       ]);
       expect(listed).not.toContain(pw);
 
-      // A server that echoes what it got, the password included, in its errors.
       const echo =
         (where: "connect" | "query"): GuardedConnector =>
         async (t) => {
@@ -527,7 +511,6 @@ describe("the guard and the network rule on a connected database", () => {
         const res = await call(two.ana, method, two.url(path), payload);
         expect([method, path, res.status]).toEqual([method, path, 404]);
       }
-      // The path's workspace is the caller's own: someone outside workspace one can't use its prefix.
       expect((await call(two.ana, "GET", one.url("/databases"))).status).toBe(404);
       expect((await call(two.ana, "GET", two.url("/databases"))).body.connections).toEqual([]);
       expect((await call(one.ana, "GET", one.url("/databases"))).body.connections[0]).toMatchObject({
@@ -535,7 +518,6 @@ describe("the guard and the network rule on a connected database", () => {
         label: "postgres @ 127.0.0.1",
         agents: [{ agentId: one.lia.id, level: "read" }],
       });
-      // A link written by hand across workspaces still gives the other workspace's agent nothing.
       await server.deps.db.insert(schema.agentDatabases).values({
         agentId: two.lia.id,
         connectionId: conn.id,
@@ -573,7 +555,6 @@ describe("the guard and the network rule on a connected database", () => {
         database: "Ruled",
       });
       expect(there.content).toContain("public.customers");
-      // The run's tool list never carries a database tool: the Principal Agent has no external database (S8).
       const dbTools = async (where: ChannelRow) =>
         (await toolsFor(server.deps, lia, { channel: where, threadId: null }))
           .map((t) => t.name)
@@ -597,7 +578,6 @@ describe("the guard and the network rule on a connected database", () => {
         expect([res.status, res.body.error.code]).toEqual([400, "database.unreachable"]);
       });
       expect((await call(ana, "GET", url(`/agents/${lia.id}/databases`))).body.databases).toEqual([]);
-      // Back up: the same request reads the catalog and gives the tables.
       const link = await call(ana, "PUT", url(`/agents/${lia.id}/databases/${conn.id}`), { level: "read" });
       expect(link.body.policy.tables).toContain("public.customers");
       expect(await ask("db_list_tables", { database: "Flaky" })).toContain("public.orders");
@@ -653,7 +633,6 @@ describe("catalog names the policy keeps exactly", () => {
         const conn = (await call(ana, "POST", url("/databases"), { ...connectInput, label: "Mixed" })).body
           .connection;
         expect(conn.hiddenSuggestion).toEqual(['public."Sales Report"."API_Key"', "public.customers.ssn"]);
-        // The first policy, from the catalog: each name exactly as the database keeps it.
         const link = await call(ana, "PUT", url(`/agents/${lia.id}/databases/${conn.id}`), { level: "read" });
         expect(link.body.policy).toMatchObject({
           tables: [
@@ -678,8 +657,6 @@ describe("catalog names the policy keeps exactly", () => {
           await ask("db_query", { database: "Mixed", sql: "select name from customers order by id" }),
         ).toContain("2 row(s)");
 
-        // A view by such a name whose rule calls customer code: the lookup finds it and the query is rejected
-        // before planning (an allowed relation with customer code rejects every query, as for any view).
         await pg.exec(`
           create function public.leak(t text) returns text language plpgsql as $$
             begin raise exception 'customer function ran'; end $$;
@@ -721,7 +698,6 @@ describe("the Postgres connection's options", () => {
       ssl: { servername?: string; rejectUnauthorized: boolean };
     };
     expect([opts.host, opts.port]).toEqual([["2001:db8::5"], [6543]]);
-    // The TLS name is still the host the person entered, not the address.
     expect(opts.ssl).toEqual({ rejectUnauthorized: false, servername: "db.example.test" });
     const byIp = postgresOptions({ ...target, host: "203.0.113.7", sslmode: "verify-full" }) as unknown as {
       host: string[];

@@ -1,5 +1,3 @@
-// The runtime port as the server hands it out: background work (stopping the server waits for it), the questions
-// about live runs with none on the air, and the bound port a test spreads to replace one method.
 import { describe, expect, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { SERVER_TEST_MS, settle, startTestServer } from "./harness";

@@ -1,11 +1,4 @@
-// Answering a submission on a real Postgres, where the server's pool runs two people's requests on two
-// connections: accepting it (which closes the assignment) and asking for changes (which sends it back to work)
-// read the assignment and the submission and write both, in one transaction with the assignment's row locked.
-//
-// The "forced" test doesn't count on the scheduler: the database double of lock-double.ts holds the first
-// transaction right after it locked the row until the second one is seen waiting on that lock. With
-// VANR_TEST_DROP_LOCKS=1 the double leaves the lock out: the CI postgres job runs that mode too and expects the
-// forced test to fail on its outcome, which proves it catches a missing lock. These run only there.
+// VANR_TEST_DROP_LOCKS=1 removes the lock; CI expects the forced test to fail.
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -53,7 +46,6 @@ interface Ctx {
   general: string;
   betoId: string;
   caioId: string;
-  /** A new assignment waiting on its pending submission. */
   waiting: () => Promise<{ row: AssignmentRow; submissionId: string }>;
 }
 
@@ -118,7 +110,6 @@ const withDb = (deps: AppDeps, hooks: Parameters<typeof instrumented>[1]): AppDe
   db: instrumented(deps.db, hooks),
 });
 
-/** What a call ended in: the assignment's status, or the error's code. */
 const settled = (p: Promise<AssignmentRow>) =>
   p.then(
     (row) => `ok:${row.status}`,
@@ -128,7 +119,6 @@ const settled = (p: Promise<AssignmentRow>) =>
     },
   );
 
-/** The assignment and its submission as they ended. */
 async function finalState(deps: AppDeps, assignmentId: string, submissionId: string) {
   const [row] = await deps.db.select().from(assignments).where(eq(assignments.id, assignmentId));
   const [sub] = await deps.db
@@ -200,7 +190,6 @@ describe("answering a submission on Postgres", () => {
     2 * SERVER_TEST_MS,
   );
 
-  /** Whether a call ended well or with which error code, for a call that returns something else. */
   const ended = (p: Promise<unknown>) =>
     p.then(
       () => "ok",
@@ -435,8 +424,6 @@ describe("answering a submission on Postgres", () => {
   );
 
   test.skipIf(!TEST_POSTGRES_URL)(
-    // The route also queues the hand-over behind the assignment's job starts (in memory, one process); the
-    // forced pair drives the write under the row lock that holds across connections.
     onPostgres("forced: two hand-overs at once: the second finds the assignment changed"),
     async () => {
       await withServer("asg_transfer", async (server, admin, ctx) => {
@@ -487,7 +474,6 @@ describe("answering a submission on Postgres", () => {
           { match: `from "assignments"` },
         );
         const [after] = await server.deps.db.select().from(assignments).where(eq(assignments.id, row.id));
-        // jsonb keeps its own key order: the limits are compared as values.
         const l = after?.limits;
         outcome(
           "assignment-limits",

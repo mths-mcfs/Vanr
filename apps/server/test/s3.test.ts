@@ -4,9 +4,7 @@ import { startFakeS3 } from "./fake-s3";
 
 const s3 = startFakeS3();
 afterAll(() => s3.stop());
-/** The fake S3 listens on localhost over http: the installation allows both. */
 const LOCAL = { allowPrivate: true, allowPlaintext: true };
-/** A cloud installation: no internal network, TLS only. */
 const CLOSED = { allowPrivate: false, allowPlaintext: false };
 const cfg = (extra: Partial<S3Settings> = {}): S3Settings => ({
   endpoint: s3.endpoint,
@@ -57,7 +55,6 @@ test("connection test goes through the four steps and stops at the first that fa
   expect(wrongBucket.steps[0]?.ok).toBe(false);
 });
 
-// Independent AWS vectors: https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sig-v4-header-based-auth.html
 test("matches AWS SigV4 vectors for Range, payload escaping and sorted queries", async () => {
   const signatures: string[] = [];
   const capture = Object.assign(
@@ -257,7 +254,6 @@ test("a ranged read redirected to another origin keeps its range and is signed a
 });
 
 test("over plain http only when the installation allows it", async () => {
-  // The fake S3 is http on localhost: the local network allowed, plain text not.
   const tlsOnly = s3Blobs(cfg(), { allowPrivate: true, allowPlaintext: false });
   await expect(
     tlsOnly.put("workspaces/o1/b.txt", new TextEncoder().encode("hi"), "text/plain"),

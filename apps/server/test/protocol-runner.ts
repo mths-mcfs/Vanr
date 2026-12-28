@@ -1,6 +1,3 @@
-// A runner that speaks the protocol by hand, for the tests that need what the real runner (apps/runner) can't be
-// told to do: claim a browser, send a malformed frame, stream live view frames. Every frame the server sends it is
-// checked against the protocol's schema (`serverFrame`), so a frame the server builds wrong fails the test.
 import {
   BROWSER_FILL_EXPECT_FEATURE,
   BROWSER_GUARD_FEATURE,
@@ -16,21 +13,15 @@ type Answer = { ok: true; data: unknown } | { ok: false; error: { code: string; 
 
 export interface ProtocolRunner {
   readonly runnerId: string;
-  /** Every frame the server sent, already checked against `serverFrame`. */
   readonly frames: ServerFrame[];
-  /** What the server sent that doesn't match the protocol (the tests expect it empty). */
   readonly invalid: unknown[];
-  /** The next frame (already received or to come) that matches. */
   next(match: (f: ServerFrame) => boolean, timeoutMs?: number): Promise<ServerFrame>;
-  /** The next request the server made for this op. */
   request(op: string, timeoutMs?: number): Promise<Request>;
-  /** Sends anything: a frame or raw text. */
   send(frame: unknown): void;
   readonly closed: Promise<{ code: number; reason: string }>;
   close(): Promise<void>;
 }
 
-/** The single-use session for the `hello` and the new credential (protocol 2). */
 export async function mintSession(server: string, credential: string) {
   const res = await fetch(`${server}/api/v1/runners/session`, {
     method: "POST",
@@ -40,18 +31,12 @@ export async function mintSession(server: string, credential: string) {
   return { status: res.status, body: (await res.json()) as { session: string; credential: string } };
 }
 
-/**
- * Connects with a session and says `hello`. `answer` replies to the server's requests (by default every op
- * succeeds with `{}`, `secret.store` with `{ stored: true }`). Resolves on `welcome`.
- */
 export async function connectProtocolRunner(
   server: string,
   session: string,
   opts: {
     browser?: boolean;
-    /** More features to announce (the browser guard comes with `browser`). */
     features?: string[];
-    /** Announce only BROWSER_GUARD_FEATURE (without BROWSER_FILL_EXPECT_FEATURE) to simulate an older runner. */
     legacyBrowser?: boolean;
     answer?: (req: Request) => Answer | Promise<Answer>;
   } = {},

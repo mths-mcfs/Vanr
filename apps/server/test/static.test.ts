@@ -10,7 +10,6 @@ function build() {
   mkdirSync(join(dist, "assets"), { recursive: true });
   writeFileSync(join(dist, "index.html"), "<html>app</html>");
   writeFileSync(join(dist, "assets", "app.js"), "console.log(1)");
-  // A sibling folder with the same name prefix: it must not leak through the build server.
   mkdirSync(join(base, "dist-x"));
   writeFileSync(join(base, "dist-x", "secret.txt"), "secret");
   return createStatic(dist);

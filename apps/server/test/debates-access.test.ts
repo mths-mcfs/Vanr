@@ -1,6 +1,3 @@
-// Who seats which agent at a debate, who reads a private channel's debate, what a stalled turn tells while the
-// debate is anonymous, and the estimate's amount, on the real server (PGlite). Rui's model call fails with a message
-// that names him; Gate's turns wait for the test; Syn fails only the synthesis.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { fakeProvider } from "@vanr/engine/models/fake";
@@ -21,7 +18,6 @@ const position = (answer: string) =>
   `I argue for ${answer}.\n${JSON.stringify({ answer, confidence: 0.6, reason: "", evidence: [] })}`;
 
 let server: RunningServer;
-/** Gate's turns wait here until the test lets them go. */
 let gate: Promise<void> = Promise.resolve();
 beforeAll(async () => {
   const scripted = textProvider(async (req) => {
@@ -63,7 +59,6 @@ describe("a debate in a private channel", () => {
         visibility: "private",
         members: [ana, beto],
       });
-      // Calling someone who can't read the channel to the table is refused.
       const outsider = await call(ana, "POST", base, {
         title: "Outsider",
         goal: "g",
@@ -99,7 +94,6 @@ describe("a debate in a private channel", () => {
       expect(
         (await call(ana, "PUT", `${base}/${id}/participants`, { peopleToAdd: [caio.user.id] })).status,
       ).toBe(400);
-      // Beto leaves the channel while the round waits on the agent.
       await server.deps.db
         .delete(schema.channelMemberships)
         .where(
@@ -124,7 +118,6 @@ describe("a debate in a private channel", () => {
       }
       expect(sent.some((e) => e.userId === ana.user.id && e.type === "debate.turn_requested")).toBe(true);
       expect(sent.filter((e) => e.userId === beto.user.id)).toEqual([]);
-      // The detail, the list, posting and commenting all answer as if the debate weren't there.
       expect((await call(beto, "GET", `${base}/${id}`)).status).toBe(404);
       expect((await call(beto, "GET", base)).body.debates.map((d: { id: string }) => d.id)).not.toContain(id);
       expect((await call(beto, "POST", `${base}/${id}/posts`, { body: "Still here?" })).status).toBe(404);
@@ -168,14 +161,12 @@ describe("a seat someone can no longer read", () => {
       const phase = async (id: string) => (await call(ana, "GET", `${base}/${id}`)).body;
       await waitFor(async () => (await phase(inBoard)).phase === "human_turn");
       await waitFor(async () => (await phase(anywhere)).phase === "human_turn");
-      // Beto leaves the private channel; Caio leaves the workspace. Neither round waits on them anymore.
       const w = ws(workspaceId);
       expect(
         (await call(beto, "DELETE", `${w}/channels/${board}/members/people/${beto.user.id}`)).status,
       ).toBe(204);
       expect((await call(caio, "DELETE", `${w}/members/${caio.user.id}`)).status).toBe(204);
       await waitFor(async () => (await phase(anywhere)).status === "done");
-      // The next round seats everyone again, but waits only on who still reads it: Ana alone.
       await waitFor(
         async () => (await phase(inBoard)).round === 1 && (await phase(inBoard)).phase === "human_turn",
       );
@@ -218,7 +209,6 @@ describe("a leave retried after its seats weren't let go", () => {
       );
       const seen = async () => (await call(ana, "GET", `${base}/${id}`)).body;
       await waitFor(async () => (await seen()).phase === "human_turn");
-      // The leave was written but its seats weren't let go (the process fell in between).
       await server.deps.db
         .delete(schema.channelMemberships)
         .where(
@@ -266,7 +256,6 @@ describe("a leave retried after its seats weren't let go", () => {
       );
       const seen = async () => (await call(ana, "GET", `${base}/${id}`)).body;
       await waitFor(async () => (await seen()).phase === "human_turn");
-      // Beto's leave was written but its seats weren't let go; he repeats it himself.
       await server.deps.db
         .delete(schema.channelMemberships)
         .where(
@@ -325,7 +314,6 @@ describe("someone removed from the workspace", () => {
       const { workspaceId, base, ana } = await team();
       const caio = await memberOf(server, workspaceId, "Caio", email("caio"));
       const lia = await seedAgent(server, workspaceId, ana, `lia${n}`);
-      // Caio asks for it (its requester, told of the conclusion); Ana holds a seat, so it waits on her.
       const made = await call(caio, "POST", base, {
         title: "Asked",
         goal: "g",
@@ -345,7 +333,6 @@ describe("someone removed from the workspace", () => {
         201,
       );
       await waitFor(async () => (await seen()).status === "done");
-      // "done" is written before the conclusion's notices: the debate's background work ends after the last one.
       await server.deps.runtime.settle();
       const notices = await server.deps.db
         .select()
@@ -392,7 +379,6 @@ describe("someone removed from the workspace", () => {
       expect(
         after.map((f) => (f.event as { type: string }).type).filter((t) => t.startsWith("debate.")),
       ).toEqual([]);
-      // Round 1 seats the table again and calls who still reads it: Ana, never Caio.
       await waitFor(async () => (await seen()).round === 1 && (await seen()).phase === "human_turn");
       expect((await seen()).waitingUserIds).toEqual([ana.user.id]);
       const turns = await server.deps.db

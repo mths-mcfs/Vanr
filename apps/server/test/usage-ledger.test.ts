@@ -1,5 +1,3 @@
-// The usage ledger on Postgres: the same contract as the in-memory reference, on PGlite and on a real
-// Postgres (the CI `postgres` job).
 import { describe, expect, test } from "bun:test";
 import { type Db, openDb, schema } from "@vanr/engine/db";
 import type { BudgetScope, ModelCall } from "@vanr/engine/usage";
@@ -8,7 +6,6 @@ import { and, eq, sql } from "drizzle-orm";
 import { postgresLedger, sectorMonth, workspaceSpent } from "../src/usage-ledger";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 
-/** One database per implementation; every contract test starts with an empty ledger and workspaces `o1`, `o2`. */
 function fresh(open: () => Promise<Db>) {
   let db: Promise<Db> | null = null;
   return async () => {
@@ -101,7 +98,6 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
         { scope: "workspace:o1", spent: 750_000 },
       ]);
 
-      // Enabling a cap later immediately sees the earlier uncapped spend.
       await d
         .update(schema.sectors)
         .set({ budgetPerMonthUsd: 1 })
@@ -133,7 +129,6 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
       });
       const secScope: BudgetScope = { kind: "sector", id: "sec_direct", limitUsd: 1, period: "month" };
 
-      // Legacy run with cost_usd and no usage_lines.
       await d.insert(schema.runs).values({
         id: "run_legacy_direct",
         workspaceId: "o1",
@@ -145,7 +140,6 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
       });
       expect(await workspaceSpent(d, wsScope, oct)).toBe(400_000);
 
-      // Direct SQL inserts into usage_lines: billable chat, embedding, user-less search, user-attributed search.
       await d.insert(schema.usageLines).values([
         {
           id: "ul_direct_chat",
@@ -193,10 +187,8 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
         },
       ]);
 
-      // Workspace counts legacy run ($0.40) + direct chat ($0.30) + user search ($0.15) = $0.85, excluding embeddings and user-less search.
       expect(await workspaceSpent(d, wsScope, oct)).toBe(850_000);
       expect(await ledger.spent(wsScope, oct)).toBeCloseTo(0.85, 6);
-      // Sector counts all lines with sector_id ($0.30 + $0.50 = $0.80).
       expect(await ledger.spent(secScope, oct)).toBeCloseTo(0.8, 6);
       expect(await sectorMonth(d, "sec_direct", oct)).toEqual({ spent: 800_000, reserved: 0 });
     });
@@ -226,7 +218,6 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
       expect(await ledger.spent(wsScope, sep)).toBeCloseTo(1.0, 6);
       expect(await ledger.spent(wsScope, oct)).toBe(0);
 
-      // 1) Cross-month suppression via record(..., []).
       await ledger.record(makeCall(0.6, { runId: "run_cross_rec", at: oct }), []);
       const [recRun] = await d
         .select({ ledgered: schema.runs.ledgered })
@@ -236,7 +227,6 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
       expect(await ledger.spent(wsScope, sep)).toBeCloseTo(0.4, 6);
       expect(await ledger.spent(wsScope, oct)).toBeCloseTo(0.6, 6);
 
-      // 2) Cross-month suppression via direct SQL insert into usage_lines.
       await d.insert(schema.usageLines).values({
         id: "ul_cross_sql",
         workspaceId: "o1",
@@ -251,7 +241,6 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
       expect(await ledger.spent(wsScope, sep)).toBe(0);
       expect(await ledger.spent(wsScope, oct)).toBeCloseTo(1.0, 6);
 
-      // Deleting the direct usage_line restores legacy run accounting and decrements October counter.
       await d.delete(schema.usageLines).where(eq(schema.usageLines.id, "ul_cross_sql"));
       expect(await ledger.spent(wsScope, sep)).toBeCloseTo(0.4, 6);
       expect(await ledger.spent(wsScope, oct)).toBeCloseTo(0.6, 6);
@@ -298,7 +287,6 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
       expect(await ledger.spent(wsScope, sep)).toBe(0);
       expect(await ledger.spent(wsScope, oct)).toBeCloseTo(0.6, 6);
 
-      // Deleting that single October line restores September's $0.60 legacy cost.
       await d.delete(schema.usageLines).where(eq(schema.usageLines.id, "ul_cte_oct"));
       const sepCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 1, period: "month" };
       const blocked = await ledger.reserve({
@@ -379,13 +367,11 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
           at: oct,
         },
       ]);
-      // Even if no counter row existed beforehand, deleting the negative row must insert +500_000.
       await d.delete(schema.budgetCounters).where(eq(schema.budgetCounters.workspaceId, "o1"));
       await d.delete(schema.usageLines).where(eq(schema.usageLines.id, "ul_s5_neg"));
       expect(await ledger.spent(wsScope, oct)).toBeCloseTo(0.5, 6);
       expect(await ledger.spent(secScope, oct)).toBeCloseTo(0.5, 6);
 
-      // Deleting the remaining positive row leaves 0; a standalone negative adjustment stays negative (matching main).
       await d.delete(schema.usageLines).where(eq(schema.usageLines.id, "ul_s5_pos"));
       expect(await ledger.spent(wsScope, oct)).toBe(0);
       await d.insert(schema.usageLines).values({
@@ -488,7 +474,6 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
       const sectorScope: BudgetScope = { kind: "sector", id: "sec_conc", limitUsd: 50, period: "month" };
       const workspaceScope: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 50, period: "month" };
 
-      // Capture exact FOR UPDATE lock acquisition order on budget_counters when scopes arrive in reverse order.
       const lockedScopes: string[] = [];
       const watchBuilder = (obj: object): object =>
         new Proxy(obj, {
@@ -539,7 +524,6 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
         at: oct,
       });
       expect(res.ok).toBe(true);
-      // Every distinct counter acquired during reserve is locked in strictly ascending alphabetical key order.
       const reserveOrder = lockedScopes.filter((s, i) => lockedScopes.indexOf(s) === i);
       expect(reserveOrder).toEqual(["agent:ag1", "channel:ch1", "sector:sec_conc", "workspace:o1"]);
 
@@ -548,7 +532,6 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
       const settleOrder = lockedScopes.filter((s, i) => lockedScopes.indexOf(s) === i);
       expect(settleOrder).toEqual(["agent:ag1", "channel:ch1", "sector:sec_conc", "workspace:o1"]);
 
-      // Concurrent multi-key record and reserve/settle calls in opposite caller orders never deadlock and match.
       const ops = [
         ledger.record(makeCall(0.5, { sectorId: "sec_conc" }), [workspaceScope, sectorScope, agentScope]),
         ledger.record(makeCall(0.5, { sectorId: "sec_conc" }), [agentScope, channelScope]),
@@ -566,7 +549,6 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
       ];
       await Promise.all(ops);
 
-      // Total: initial $1 settle + 4 x $0.5 = $3.00 in workspace and sector; $2.50 in agent; $2.00 in channel.
       expect(await ledger.spent(workspaceScope, oct)).toBeCloseTo(3.0, 6);
       expect(await ledger.spent(sectorScope, oct)).toBeCloseTo(3.0, 6);
       expect(await ledger.spent(agentScope, oct)).toBeCloseTo(2.5, 6);
@@ -578,7 +560,6 @@ function counterInvariants(name: string, open: () => Promise<Db>) {
           and(eq(schema.budgetCounters.scope, "workspace:o1"), eq(schema.budgetCounters.period, "2026-10")),
         );
       expect(wsCounter?.spent).toBe(3_000_000);
-      // Steady-state writes via record()/settle() bypass usage_counter_deltas completely.
       const deltas = await d.select({ id: schema.usageCounterDeltas.id }).from(schema.usageCounterDeltas);
       expect(deltas).toHaveLength(0);
     });
@@ -705,7 +686,6 @@ if (TEST_POSTGRES_URL) {
         const secA: BudgetScope = { kind: "sector", id: "sec_a", limitUsd: 100, period: "month" };
         const wsCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 100, period: "month" };
 
-        // Interleave reserve+settle (locks sector:sec_a then workspace:o1) with multi-row direct insert (null sector first, sec_a second).
         await Promise.all(
           Array.from({ length: 12 }, (_, i) =>
             i % 2 === 0
@@ -754,7 +734,6 @@ if (TEST_POSTGRES_URL) {
           ),
         );
 
-        // Opposite-sector updates running concurrently must lock sector:sec_a before sector:sec_b and never deadlock.
         await db.insert(schema.usageLines).values([
           {
             id: "ul_swap_a",
@@ -787,7 +766,6 @@ if (TEST_POSTGRES_URL) {
             .set({ sectorId: "sec_a" })
             .where(eq(schema.usageLines.id, "ul_swap_b")),
         ]);
-        // 6 settles ($0.60) + 6 direct sec_a ($0.60) + swapped ul_swap_b ($0.30) = $1.50 in sec_a; ul_swap_a ($0.20) in sec_b.
         expect(await sectorMonth(db, "sec_a", oct)).toEqual({ spent: 1_500_000, reserved: 0 });
         expect(await sectorMonth(db, "sec_b", oct)).toEqual({ spent: 200_000, reserved: 0 });
       } finally {
@@ -917,7 +895,6 @@ if (TEST_POSTGRES_URL) {
           ),
         );
 
-        // 5 settles ($0.50) + 5 upserted sector inserts ($1.00) = $1.50 in sec_u1.
         expect(await sectorMonth(db, "sec_u1", oct)).toEqual({ spent: 1_500_000, reserved: 0 });
         const [wsRow] = await db
           .select({ sum: sql<string>`sum(${schema.usageLines.costMicros})` })
@@ -1038,7 +1015,6 @@ if (TEST_POSTGRES_URL) {
               const code =
                 (err as { code?: string; cause?: { code?: string } })?.code ??
                 (err as { cause?: { code?: string } })?.cause?.code;
-              // Either committed before workspace deletion or rejected by FK 23503 (never 40P01 deadlock!).
               expect(code).toBe("23503");
             });
           await Promise.all([del, ins]);
@@ -1084,7 +1060,6 @@ if (TEST_POSTGRES_URL) {
           })),
         ]);
 
-        // Each pair runs T1 (updates A/Sept + inserts B/Oct) and T2 (updates B/Sept + inserts A/Oct) concurrently.
         await Promise.all(
           Array.from({ length: pairs }, (_, i) =>
             Promise.all([
@@ -1108,7 +1083,6 @@ if (TEST_POSTGRES_URL) {
 
         const wsA: BudgetScope = { kind: "workspace", id: "ws_a", limitUsd: 100, period: "month" };
         const wsB: BudgetScope = { kind: "workspace", id: "ws_b", limitUsd: 100, period: "month" };
-        // A/Sept: 12 * $0.25 = $3.00; A/Oct: 12 * $0.50 = $6.00; B/Sept: 12 * $0.35 = $4.20; B/Oct: 12 * $0.40 = $4.80.
         expect(await ledger.spent(wsA, sep)).toBeCloseTo(3.0, 6);
         expect(await ledger.spent(wsA, oct)).toBeCloseTo(6.0, 6);
         expect(await ledger.spent(wsB, sep)).toBeCloseTo(4.2, 6);
@@ -1180,7 +1154,6 @@ if (TEST_POSTGRES_URL) {
         await Promise.all([t1, t2]);
 
         const wsCap: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 10, period: "month" };
-        // R in September ($0.70 legacy) is suppressed by the linked October usage_line ($0.70).
         expect(await ledger.spent(wsCap, sep)).toBe(0);
         expect(await ledger.spent(wsCap, oct)).toBeCloseTo(0.7, 6);
       } finally {
@@ -1193,7 +1166,6 @@ if (TEST_POSTGRES_URL) {
       try {
         const { db } = opened;
         const ledger = postgresLedger(db, CONTRACT_PRICES);
-        // Seed an existing monthly workspace counter row so record(..., []) would otherwise lock it before workspaces FK check.
         await ledger.record(
           {
             workspaceId: "o1",
@@ -1404,7 +1376,6 @@ if (TEST_POSTGRES_URL) {
         const wsB: BudgetScope = { kind: "workspace", id: "ws_b", limitUsd: 10, period: "month" };
         expect(await ledger.spent(wsA, oct)).toBeCloseTo(0.6, 6);
 
-        // Move the run's sole usage_line to workspace B, then delete and recreate workspace B.
         await db
           .update(schema.usageLines)
           .set({ workspaceId: "ws_b" })
@@ -1428,7 +1399,6 @@ if (TEST_POSTGRES_URL) {
         const { db } = opened;
         const ledger = postgresLedger(db, CONTRACT_PRICES);
 
-        // Part 1: 2 concurrent $0.60 reserves under a $1.00 cap waiting on delete+recreate of workspace o1.
         {
           let markLocked!: () => void;
           let releaseTx!: () => void;
@@ -1468,7 +1438,6 @@ if (TEST_POSTGRES_URL) {
           expect(openRows.reduce((s, r) => s + r.est, 0)).toBe(600_000);
         }
 
-        // Part 2: record() with a channel scope waiting on delete+recreate of workspace o1 initializes channel counter before writeLines (400000, never 800000).
         {
           let markLocked!: () => void;
           let releaseTx!: () => void;
@@ -1535,7 +1504,6 @@ if (TEST_POSTGRES_URL) {
         const { db } = opened;
         const ledger = postgresLedger(db, CONTRACT_PRICES);
 
-        // reserve() waiting on DELETE FROM workspaces returns 23503 cleanly.
         {
           await db.insert(schema.workspaces).values({ id: "ws_del_res", name: "Del Res" });
           const wsCap: BudgetScope = { kind: "workspace", id: "ws_del_res", limitUsd: 10, period: "month" };
@@ -1588,7 +1556,6 @@ if (TEST_POSTGRES_URL) {
           expect(resCode).toBe("23503");
         }
 
-        // settle() waiting on DELETE FROM workspaces is a clean no-op (reservation cascaded away, never 40P01).
         {
           await db.insert(schema.workspaces).values({ id: "ws_del_set", name: "Del Settle" });
           const wsCap: BudgetScope = { kind: "workspace", id: "ws_del_set", limitUsd: 10, period: "month" };

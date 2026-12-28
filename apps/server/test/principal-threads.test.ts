@@ -1,7 +1,3 @@
-// Threads with the workspace's Principal Agent (`/agents/principal/threads`): starting one posts its first message in the
-// person's DM with the agent, the thread lists at once (before the agent wrote in it) and the agent answers inside it.
-// The list holds only the person's own DM threads: one where the Principal Agent answered in a channel, or someone
-// else's thread with it, never shows. A resend with the same clientId answers the same thread.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
@@ -55,7 +51,6 @@ describe("threads with the Principal Agent", () => {
       expect(res.status).toBe(201);
       const thread = await body(res);
       expect(thread).toMatchObject({ title: "Paused sectors" });
-      // Listed before the agent wrote anything in it.
       const listed = await mine.list();
       expect(listed.map((t) => t.id)).toEqual([thread.id]);
       const dm = await channelInWorkspace(server.deps.db, workspaceId, thread.channelId);
@@ -69,7 +64,6 @@ describe("threads with the Principal Agent", () => {
       expect(replies.length).toBeGreaterThan(0);
       for (const r of replies) expect(r.threadId).toBe(thread.id);
 
-      // The same clientId: the same thread, nothing new posted.
       const again = await mine.start("Which sectors are paused?", "first");
       expect(again.status).toBe(200);
       expect((await body(again)).id).toBe(thread.id);
@@ -82,7 +76,6 @@ describe("threads with the Principal Agent", () => {
     "attack: a channel thread the agent answered in and another person's thread with it never list",
     async () => {
       const { ana, beto, workspaceId, general, principal } = await team();
-      // The Principal Agent answers inside a #general thread Ana is in.
       const channel = await channelInWorkspace(server.deps.db, workspaceId, general);
       if (!channel) throw new Error("no #general");
       const { message: root } = await postMessage(server.deps, {
@@ -107,7 +100,6 @@ describe("threads with the Principal Agent", () => {
         clientId: null,
         threadId: root.id,
       });
-      // Beto starts his own thread with it.
       const betos = await threadsOf(beto, workspaceId).start("My own question");
       expect(betos.status).toBe(201);
       await server.deps.runtime.settle();

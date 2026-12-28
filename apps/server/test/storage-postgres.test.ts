@@ -1,10 +1,4 @@
-// The destination change against a Drive write on a real Postgres, from two connections (the CI `postgres`
-// job). The write is held inside its own transaction, right after it read the storage row shared; the change
-// runs on a second connection and must wait for that lock, then count the new row and be rejected.
-//
-// VANR_TEST_STORAGE_UNLOCKED=1 swaps the locked read for one without the lock (a double of `storageLock.row`):
-// then the change doesn't wait, is accepted, and the file it leaves behind answers 404. The CI runs it that
-// way too and expects this test to FAIL, which proves the test depends on the locks.
+// VANR_TEST_STORAGE_UNLOCKED=1 removes storage row lock; CI expects failure.
 import { describe, expect, test } from "bun:test";
 import { openDb, schema } from "@vanr/engine/db";
 import { eq, sql } from "drizzle-orm";
@@ -73,7 +67,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("storage destination race on Post
         body: form,
       });
       await holding;
-      // The change on the second connection.
       const changing = saveStorage({ ...server.deps, db: second.db }, workspaceId, {
         kind: "s3",
         s3: dest("new"),
@@ -81,7 +74,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("storage destination race on Post
         () => "accepted",
         (err: { code?: string }) => err.code ?? "error",
       );
-      // Release the write once the change either waits for a lock or already ended.
       const waitingForLock = async () => {
         for (;;) {
           const rows = await server.deps.db.execute(

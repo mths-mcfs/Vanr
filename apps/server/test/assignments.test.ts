@@ -1,10 +1,3 @@
-// The assignment routes over HTTP: an assignment on a runner from creation to done with its proofs read back, who
-// may see and do what (another workspace's member and a reader outside the private channel get 404, a reader
-// can't act, only the owner or an admin manages), the person's plan edits, the answers (commands, decisions,
-// reviews, submissions, suggestions, join requests), the wiki copy of a private channel's assignment, two
-// people at once on the same transition, and telling, pausing and closing on the real agent runtime.
-// The server runs on `agentRuntime` (a scripted runtime as the engine sees it) with a verifier that
-// passes everything; the runner is a fake one speaking the protocol, paired through its owner's browser.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -58,13 +51,11 @@ interface Team {
   workspaceId: string;
   general: string;
   agentId: string;
-  /** Ana's assignment in #general (agent executor, proposed). */
   assignmentId: string;
   threadId: string;
   path: string;
 }
 
-/** Ana (owner), Beto and Caio (members), Dora (admin); Lia in #general; Ana's proposed assignment. */
 async function team(): Promise<Team> {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Team");
@@ -92,14 +83,12 @@ async function team(): Promise<Team> {
   };
 }
 
-/** Someone with a workspace of their own, outside the team's. */
 async function outsider() {
   const zed = await signedIn(server, "Zed", email("zed"));
   const { workspaceId } = await seedWorkspace(server, zed, "Elsewhere");
   return { zed, workspaceId };
 }
 
-/** The fake runner can run Claude Code on its pairer's subscription (the hello of the fake says nothing of it). */
 async function claudeRunner(
   owner: Person,
   workspaceId: string,
@@ -117,7 +106,6 @@ async function claudeRunner(
   return runner;
 }
 
-/** The runner ends a job and the server acknowledges it (the end was processed). */
 async function endJob(
   runner: ProtocolRunner,
   jobId: string,
@@ -201,7 +189,6 @@ describe("an assignment on a runner, over HTTP", () => {
         await idle();
         expect(await status(created.body.id)).toBe("wrapping_up");
 
-        // A comment while nothing runs goes to the runner as a resumed job.
         const comment = await call(ana, "POST", `${path}/messages`, { text: "Also bump the version" });
         expect(comment.body).toMatchObject({ delivered: true });
         const commentJob = comment.body.jobId as string;
@@ -235,7 +222,6 @@ describe("an assignment on a runner, over HTTP", () => {
         expect(events).toContain("started");
         expect(events.at(-1)).toBe("closed");
 
-        // Another workspace's member: through their workspace the id is unknown, through Ana's the workspace is.
         const { zed, workspaceId: theirs } = await outsider();
         const viaTheirs = await call(zed, "GET", `${ws(theirs)}/assignments/${created.body.id}`);
         expect([viaTheirs.status, code(viaTheirs)]).toEqual([404, "assignment.not_found"]);
@@ -287,7 +273,6 @@ describe("an assignment on a runner, over HTTP", () => {
         const [barred] = (await call(ana, "GET", `${path}/commands`)).body.commands;
         expect(barred).toMatchObject({ command: "npm test --watch=false", jobId: first, state: "pending" });
 
-        // Only a command this job was denied, and still waiting, can be allowed: nothing else becomes a rule.
         const notAsked = await call(ana, "POST", `${path}/commands/retry`, {
           jobId: first,
           commands: ["rm -rf /"],
@@ -349,7 +334,6 @@ describe("an assignment on a runner, over HTTP", () => {
         });
         const id = created.body.id as string;
         const path = `${ws(workspaceId)}/assignments/${id}`;
-        // Active without a plan item to work on: the engine waits, the messages are what opens a job.
         await server.deps.db.update(assignments).set({ status: "active" }).where(eq(assignments.id, id));
         const sent = await Promise.all(
           [1, 2, 3].map((i) => call(ana, "POST", `${path}/messages`, { text: `part ${i}` })),
@@ -442,7 +426,6 @@ describe("who sees and does what", () => {
       const { zed, workspaceId: theirs } = await outsider();
       for (const [method, tail, payload] of routes) {
         const cross = await call(zed, method, `${ws(theirs)}/assignments/${t.assignmentId}${tail}`, payload);
-        // Another workspace's id answers exactly as an id that doesn't exist: existence doesn't leak.
         const missing = await call(zed, method, `${ws(theirs)}/assignments/asg_doesnotexist${tail}`, payload);
         expect([method, tail, missing.status, code(missing)]).toEqual([
           method,
@@ -479,7 +462,6 @@ describe("who sees and does what", () => {
       expect(hiddenThread.status).toBe(404);
       const jobs = await call(t.caio, "GET", `${ws(t.workspaceId)}/threads/${hidden.body.threadId}/jobs`);
       expect(jobs.status).toBe(404);
-      // The list doesn't show them either.
       const list = await call(t.caio, "GET", `${ws(t.workspaceId)}/assignments`);
       expect(list.body.assignments.map((a: { id: string }) => a.id)).toEqual([t.assignmentId]);
     },
@@ -515,14 +497,12 @@ describe("who sees and does what", () => {
       ).toEqual([[t.beto.user.id, "b"]]);
       const choose = await call(t.beto, "POST", `${t.path}/decisions/${decision}/choose`, { option: "b" });
       expect(choose.status).toBe(403);
-      // A participant doesn't manage: limits, runner, executor and people stay the owner's (or an admin's).
       expect((await call(t.beto, "PATCH", t.path, { limits: { dollars: 1 } })).status).toBe(403);
       expect(
         (await call(t.beto, "PATCH", `${t.path}/participants/${t.caio.user.id}`, { role: "decide" })).status,
       ).toBe(403);
       const admin = await call(t.dora, "PATCH", t.path, { limits: { dollars: 2, steps: 7.9 } });
       expect([admin.status, admin.body.limits]).toEqual([200, { dollars: 2, minutes: 480, steps: 7 }]);
-      // Who decides acts; leaving is always allowed.
       await call(t.ana, "PATCH", `${t.path}/participants/${t.beto.user.id}`, { role: "decide" });
       expect(
         (await call(t.beto, "POST", `${t.path}/decisions/${decision}/choose`, { option: "b" })).body.status,
@@ -584,7 +564,6 @@ describe("who sees and does what", () => {
       const base = `${ws(t.workspaceId)}/assignments`;
       const runner = await claudeRunner(t.ana, t.workspaceId);
       try {
-        // Agent inherits Ana's runner; only owners permitted to use that runner inherit it.
         await server.deps.db
           .update(schema.agents)
           .set({ environmentId: runner.runnerId })
@@ -599,7 +578,6 @@ describe("who sees and does what", () => {
           .insert(schema.channelMemberships)
           .values({ channelId: priv, memberType: "agent", memberId: t.agentId });
 
-        // a1 (t.assignmentId in #general): owned by Ana, Beto decides, Caio requests join, pending items + spend + jobs.
         await call(t.ana, "PATCH", `${t.path}/participants/${t.beto.user.id}`, { role: "decide" });
         await call(t.caio, "POST", `${t.path}/join-requests`);
         await server.deps.db.insert(assignmentDecisions).values([
@@ -715,7 +693,6 @@ describe("who sees and does what", () => {
             .values({ assignmentId: t.assignmentId, userId: t.ana.user.id, seq: ev.seq });
         }
 
-        // a2 (private): owned by Ana, Beto decides, then Beto leaves private channel -> Beto must lose access.
         const a2 = (
           await call(t.ana, "POST", base, {
             agentId: t.agentId,
@@ -725,7 +702,6 @@ describe("who sees and does what", () => {
         ).body;
         await call(t.ana, "PATCH", `${base}/${a2.id}/participants/${t.beto.user.id}`, { role: "decide" });
 
-        // a3 (private): owned by Beto, explicit runner not set -> does NOT inherit Ana's runner; survives channel leave.
         const a3 = (
           await call(t.beto, "POST", base, {
             agentId: t.agentId,
@@ -734,7 +710,6 @@ describe("who sees and does what", () => {
           })
         ).body;
 
-        // a4 (#general): paused at ceiling ONLY -> waitingFor is true ONLY for owner (Ana), not decide (Beto) or admin (Dora).
         const a4 = (
           await call(t.ana, "POST", base, {
             agentId: t.agentId,
@@ -748,7 +723,6 @@ describe("who sees and does what", () => {
           .set({ status: "paused", ceiling: "usd" })
           .where(eq(assignments.id, a4.id));
 
-        // a5 (#general): closed assignment.
         const a5 = (
           await call(t.ana, "POST", base, {
             agentId: t.agentId,
@@ -761,7 +735,6 @@ describe("who sees and does what", () => {
           .set({ status: "done", outcome: "done", closedAt: new Date() })
           .where(eq(assignments.id, a5.id));
 
-        // Beto leaves priv: loses a2 (participant), keeps a3 (owner passes before channel check).
         await server.deps.db
           .delete(schema.channelMemberships)
           .where(
@@ -786,7 +759,6 @@ describe("who sees and does what", () => {
         const betoList = (await call(t.beto, "GET", `${base}?limit=50`)).body;
         const caioList = (await call(t.caio, "GET", `${base}?limit=50`)).body;
 
-        // Visibility: Beto lost a2 on leaving priv, but kept a3 because owner passes before channel read.
         const idsOf = (body: { assignments: { id: string }[] }) => body.assignments.map((a) => a.id);
         expect(idsOf(betoList)).not.toContain(a2.id);
         expect(idsOf(betoList)).toContain(a3.id);
@@ -794,14 +766,12 @@ describe("who sees and does what", () => {
         expect(idsOf(doraList)).not.toContain(a3.id);
         expect(idsOf(anaList)).toContain(a2.id);
 
-        // Runner inheritance: Ana's a1 inherits Ana's runner; Beto's a3 cannot inherit Ana's runner.
         const betoA3 = betoList.assignments.find((a: { id: string }) => a.id === a3.id);
         expect(betoA3.role).toBe("owner");
         expect(betoA3.runner).toBeNull();
         const anaA1 = anaList.assignments.find((a: { id: string }) => a.id === t.assignmentId);
         expect(anaA1.runner?.id).toBe(runner.runnerId);
 
-        // Permissions: view_usage (dollars/jobTokens) and configure (joinRequests).
         const betoA1 = betoList.assignments.find((a: { id: string }) => a.id === t.assignmentId);
         const doraA1 = doraList.assignments.find((a: { id: string }) => a.id === t.assignmentId);
         const caioA1 = caioList.assignments.find((a: { id: string }) => a.id === t.assignmentId);
@@ -815,17 +785,14 @@ describe("who sees and does what", () => {
         expect(caioA1.pendingJoin).toBe(true);
         expect(anaA1.pendingQuestion).toBe("Which deploy target?");
 
-        // Paused ceiling waits ONLY on owner (Ana), not on decide participant (Beto) or admin (Dora).
         const anaBlocked = (await call(t.ana, "GET", `${base}?status=blocked_on_you`)).body;
         const betoBlocked = (await call(t.beto, "GET", `${base}?status=blocked_on_you`)).body;
         const doraBlocked = (await call(t.dora, "GET", `${base}?status=blocked_on_you`)).body;
         expect(idsOf(anaBlocked)).toContain(a4.id);
         expect(idsOf(betoBlocked)).not.toContain(a4.id);
         expect(idsOf(doraBlocked)).not.toContain(a4.id);
-        // Admin Dora still waits on a1 because of Caio's pending join request.
         expect(idsOf(doraBlocked)).toEqual([t.assignmentId]);
 
-        // Counts are computed on visible set BEFORE text/status/limit, AFTER channelId filter.
         const filtered = (await call(t.ana, "GET", `${base}?status=closed&q=closed&limit=1`)).body;
         expect(idsOf(filtered)).toEqual([a5.id]);
         expect(filtered.counts).toEqual(anaList.counts);
@@ -889,7 +856,6 @@ describe("who sees and does what", () => {
         expect([runner404.status, code(runner404)]).toEqual([404, "runner.not_found"]);
         const setRunner = await call(t.ana, "PUT", `${t.path}/runner`, { runnerId: runner.runnerId });
         expect([setRunner.status, code(setRunner)]).toEqual([404, "runner.not_found"]);
-        // The same answers for ids that don't exist anywhere.
         const noRunner = await call(t.ana, "PUT", `${t.path}/runner`, { runnerId: "rn_doesnotexist" });
         expect([noRunner.status, code(noRunner)]).toEqual([setRunner.status, code(setRunner)]);
         const noRunnerCreate = await call(t.ana, "POST", base, {
@@ -927,7 +893,6 @@ describe("who sees and does what", () => {
           goal: "x",
         });
         expect(channel404.status).toBe(404);
-        // Nothing was created by the rejected calls.
         expect((await call(t.ana, "GET", base)).body.assignments).toHaveLength(1);
 
         const bare = await seedChannel(server, t.workspaceId, { name: `bare${n}`, members: [t.ana] });
@@ -971,7 +936,6 @@ describe("who sees and does what", () => {
           (await call(t.ana, "PUT", `${t.path}/runner`, { runnerId: runner.runnerId, checkoutPath: "/repo" }))
             .body.checkoutPath,
         ).toBe("/repo");
-        // Without the folder it keeps the one it had; "" clears it.
         expect(
           (await call(t.ana, "PUT", `${t.path}/runner`, { runnerId: runner.runnerId })).body.checkoutPath,
         ).toBe("/repo");
@@ -1003,7 +967,6 @@ describe("who sees and does what", () => {
           participants: [{ userId: t.ana.user.id, name: "Ana", role: "decide" }],
         });
         expect((await call(t.ana, "GET", t.path)).body.actionable).toBe(true);
-        // Beto owns it on a lent runner he can't use himself: he can't lend it on.
         const lendsOn = await call(t.beto, "POST", `${t.path}/transfer`, {
           userId: t.caio.user.id,
           lendRunner: true,
@@ -1040,7 +1003,6 @@ describe("the person's answers", () => {
         ["p1", null, "person"],
         ["p2", null, "person"],
       ]);
-      // Only the verifier approves: `passes` isn't an input field.
       const approve = await call(t.ana, "PUT", `${t.path}/plan`, {
         parentVersion: 1,
         items: [{ id: "p1", title: "x", passes: true }],
@@ -1048,7 +1010,6 @@ describe("the person's answers", () => {
       expect(approve.status).toBe(400);
       const stale = await call(t.ana, "PUT", `${t.path}/plan`, { parentVersion: 0, items: [] });
       expect([stale.status, code(stale)]).toEqual([409, "assignment.plan_changed"]);
-      // A reader edits nothing.
       expect((await call(t.caio, "PUT", `${t.path}/plan`, { parentVersion: 1, items: [] })).status).toBe(403);
 
       await server.deps.db
@@ -1183,7 +1144,6 @@ describe("the person's answers", () => {
       );
       expect(reviewed.map((r) => r.status).sort()).toEqual([200, 409]);
 
-      // Caio reads the channel: he asks to join, Ana sees it and accepts him as a commenter.
       const asked = await call(t.caio, "POST", `${t.path}/join-requests`);
       expect([asked.status, asked.body.status]).toEqual([201, "pending"]);
       expect((await call(t.ana, "GET", t.path)).body.pending.joinRequests).toBe(1);
@@ -1328,7 +1288,6 @@ describe("the person's answers", () => {
       const betoList = await call(t.beto, "GET", pages);
       expect(JSON.stringify(betoList.body)).toContain("Rotate the keys");
 
-      // A public channel's copy is the workspace's, as before.
       await call(t.ana, "POST", `${t.path}/start`);
       await call(t.ana, "POST", `${t.path}/close`, { outcome: "done", copyToWiki: true });
       const [pub] = await server.deps.db.select().from(assignments).where(eq(assignments.id, t.assignmentId));
@@ -1431,8 +1390,6 @@ describe("two people at once on the same list", () => {
         call(t.ana, "POST", `${t.path}/transfer`, { userId: t.beto.user.id }),
         call(t.ana, "POST", `${t.path}/transfer`, { userId: t.caio.user.id }),
       ]);
-      // On PGlite the second may read the first's result (both valid, in order) or find it changed (409); the
-      // forced interleave on Postgres pins the second case. Either way the people end coherent.
       for (const r of handOvers)
         if (r.status !== 200) expect([r.status, code(r)]).toEqual([409, "assignment.changed"]);
       const winner = (await call(t.ana, "GET", t.path)).body.ownerId;
@@ -1468,7 +1425,6 @@ describe("what the review of #79 found", () => {
           { reason: "tool_off" },
         ]);
         expect(await status(t.assignmentId)).toBe("proposed");
-        // Picking a runner that can't run the executor is rejected the same way.
         const pick = await call(t.ana, "PUT", `${t.path}/runner`, { runnerId: runner.runnerId });
         expect([pick.status, code(pick)]).toEqual([409, "assignment.executor_unavailable"]);
       } finally {
@@ -1529,7 +1485,6 @@ describe("what the review of #79 found", () => {
       await call(t.ana, "PATCH", `${t.path}/participants/${t.caio.user.id}`, { role: "comment" });
       expect(await waiting()).toBe(0);
 
-      // A title the wiki rejects ("[" breaks a link): the copy fails, the assignment is closed all the same.
       await server.deps.db
         .update(assignments)
         .set({ title: "Fix [x]" })
@@ -1541,7 +1496,6 @@ describe("what the review of #79 found", () => {
         (e: { kind: string }) => e.kind,
       );
       expect(events.at(-1)).toBe("closed");
-      // The copy really failed: no page is linked to the assignment.
       const [row] = await server.deps.db.select().from(assignments).where(eq(assignments.id, t.assignmentId));
       expect(row?.wikiPageId).toBeNull();
     },
@@ -1577,7 +1531,6 @@ describe("what the Opus check of d16b9d2 found", () => {
           200,
         );
 
-        // A private channel's assignment and its job: Caio doesn't read the channel.
         const priv = await seedChannel(server, t.workspaceId, {
           name: `jobs${n}`,
           visibility: "private",
@@ -1714,7 +1667,6 @@ describe("the transitions on their own", () => {
         finishAssignment(server.deps, me, row, { outcome: "done", wiki: false, submissionId: sub }),
       ).rejects.toMatchObject({ status: 409, code: "assignment.submission_closed" });
       expect(await status(t.assignmentId)).toBe("wrapping_up");
-      // Who manages is decided on the locked row: someone who isn't the owner (any more) can't change it.
       const beto = {
         workspaceId: t.workspaceId,
         userId: t.beto.user.id,
@@ -1772,7 +1724,6 @@ describe("on the real agent runtime", () => {
       expect((await call(ana, "POST", `${path}/start`)).body.status).toBe("active");
       await bare.deps.assignmentEngine.idle();
       await bare.deps.runtime.settle();
-      // A person's message in the thread is a turn of the agent: its run answers it.
       const told = await call(ana, "POST", `${path}/messages`, { text: "hello" });
       expect(told.status).toBe(200);
       await bare.deps.runtime.settle();
@@ -1797,7 +1748,6 @@ describe("on the real agent runtime", () => {
       expect((await call(ana, "POST", `${path}/pause`)).status).toBe(200);
       await bare.deps.assignmentEngine.idle();
       await bare.deps.runtime.settle();
-      // Paused, the agent has no run on the air in the thread.
       expect(bare.deps.runtime.activeRun(agentId, general, created.body.threadId ?? null)).toBeNull();
       const closed = await call(ana, "POST", `${path}/close`, { outcome: "canceled" });
       expect(closed.status).toBe(200);

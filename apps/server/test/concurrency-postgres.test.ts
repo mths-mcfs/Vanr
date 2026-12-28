@@ -1,14 +1,4 @@
-// Invitations, notices and a private channel's last leave at the same time on a real Postgres. The server's pool
-// runs transactions on several connections, so what keeps one pending invitation per email is the invitee's lock
-// (pg_advisory_xact_lock), what keeps the actors and the latest message of a notice is the group's row lock (FOR
-// UPDATE), and what keeps an archived channel empty is the channel's row lock, taken by the add and the leave.
-//
-// The "forced" tests don't count on the scheduler: a double of the database, injected only here, holds the
-// first transaction at the point where the lock matters until the second one is seen waiting on that lock (in
-// pg_locks) or done; each transaction records its pg_backend_pid(), so two real connections took part.
-// With VANR_TEST_DROP_LOCKS=1 the same double leaves the lock out (no advisory lock, no FOR UPDATE): the CI
-// postgres job runs that mode too and expects these tests to fail, which proves they catch a missing lock.
-// These run only in the CI postgres job.
+// VANR_TEST_DROP_LOCKS=1 drops advisory/row locks; CI expects forced tests to fail.
 import { describe, expect, test } from "bun:test";
 import type { Message } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -33,7 +23,6 @@ import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
 const N = 20;
 
-/** The hub as a test sees it: each channel event about `messageId`, in order, goes into `seen`. */
 function watchedHub(hub: AppDeps["hub"], messageId: string, seen: string[]): AppDeps["hub"] {
   return new Proxy(hub, {
     get(target, prop) {
@@ -50,7 +39,6 @@ function watchedHub(hub: AppDeps["hub"], messageId: string, seen: string[]): App
   });
 }
 
-/** Ana's workspace with Beto in it, its first channel, and Ana's post there. */
 async function posted(server: RunningServer, prefix: string, body: (betoHandle: string) => string) {
   const ana = await signedIn(server, "Ana", `ana@${prefix}.test`);
   const beto = await signedIn(server, "Beto", `beto@${prefix}.test`);
@@ -170,8 +158,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           tokens.push((await body(res)).url.split("/invite/")[1]);
         }
         const errors: (string | null)[] = [];
-        // Both accepts at once, each on its own connection: joining locks the workspace's row, so the second
-        // reads the handles after the first committed and takes the next one.
         const results = await Promise.all(
           people.map((user, i) => {
             const app = new Hono<AppEnv>();
@@ -252,7 +238,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           const token = (await body(res)).url.split("/invite/")[1];
           const errors: (string | null)[] = [];
           let renamed = false;
-          // Bia takes "sam" on another connection right after the accept read the handles, before its insert.
           const db = instrumented(server.deps.db, {
             pids: new Set(),
             nested: true,
@@ -321,8 +306,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ email: "pia@forced.test", role }),
           });
-        // A holds right after revoking the pending ones, before inserting its own. With the lock B waits on
-        // it; without it, B revokes nothing (A's isn't in yet) and both insert.
         const run = await forcedPair(admin, "invite", "update", (side, hooks) =>
           post(
             { ...server.deps, db: instrumented(server.deps.db, hooks) },
@@ -374,10 +357,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(
             source: {},
             latest: { text },
           });
-        // The group's row exists: both notices take the read-merge-write path.
         await from(server.deps, beto.user.id, "first");
-        // A holds right after reading the group's row (FOR UPDATE). With the lock B waits for A's row; without
-        // it, B reads the row as it was before A and one of the two writes loses the other's actor.
         const run = await forcedPair(admin, "notice", "select", (side, hooks) =>
           from(
             { ...server.deps, db: instrumented(server.deps.db, hooks) },
@@ -385,8 +365,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
             side === "A" ? "from ana" : "from caio",
           ),
         );
-        // Each side runs the notice's transaction and then its deliveries' own (notify-delivery.ts): the first
-        // one, which takes the group's row lock, ran on a connection of its own on each side.
         expect(run.aPids.length).toBeGreaterThanOrEqual(1);
         expect(run.bPids.length).toBeGreaterThanOrEqual(1);
         expect(run.aPids[0]).not.toBe(run.bPids[0]);
@@ -401,7 +379,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
             ),
           );
         expect(rest).toEqual([]);
-        // Serially: first, then Ana's, then Caio's (who waited for Ana).
         outcome(
           "notice",
           { count: row?.count, actors: row?.actors.map((x) => x.id), latest: row?.latest.text },
@@ -413,16 +390,12 @@ describe.skipIf(!TEST_POSTGRES_URL)(
     test("forced: a delete waits while a post goes out, so the post's text never follows the delete", async () => {
       await withServer("pst", async (server, admin) => {
         const { row, channel, me } = await posted(server, "pst", () => "the code is SECRET-PG");
-        // Its effects left pending, as after a first request that fell midway: a resume sends it.
         await server.deps.db
           .update(schema.messages)
           .set({ effectsPending: true })
           .where(eq(schema.messages.id, row.id));
         const seen: string[] = [];
         const hub = watchedHub(server.deps.hub, row.id, seen);
-        // A, the resume, holds right after reading the post it is about to send (FOR SHARE). With the lock the
-        // delete waits until the post went out; without it the delete and its event come first, and the post
-        // then sends the text it read.
         await forcedPair(
           admin,
           "deleted-post",
@@ -433,6 +406,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(
                   {
                     ...server.deps,
                     hub,
+                    // Bypass the initial search-index transaction so the barrier intercepts the later post transaction's message read.
                     db: afterFirstTransaction(server.deps.db, instrumented(server.deps.db, hooks)),
                   },
                   { ...row, effectsPending: true },
@@ -443,7 +417,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
                   me,
                   row,
                 ).then(async () => {
-                  // B counts as passed only once the delete and its event are out.
                   await hooks.after?.run();
                   return "deleted";
                 }),
@@ -460,12 +433,9 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           "dnt",
           (handle) => `@${handle} the code is SECRET-PG`,
         );
-        // The post's own notice is gone: the notice written below is the only one.
         await server.deps.db
           .delete(schema.notifications)
           .where(eq(schema.notifications.userId, beto.user.id));
-        // A, the notice, holds right after reading its message (FOR SHARE). With the lock the delete waits and
-        // then scrubs the written notice; without it the delete finds no notice, and A writes the text after it.
         await forcedPair(
           admin,
           "deleted-notice",
@@ -524,9 +494,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
         await server.deps.db
           .insert(schema.channelMemberships)
           .values({ channelId, memberType: "person", memberId: ana.user.id });
-        // A, Ana leaving, holds right after locking the channel. With the lock, B (Ana adding Caio, read as a member
-        // before her leave) waits on it and then finds the channel archived; without it, B adds Caio to a channel
-        // that A then leaves and, seeing him in, doesn't archive.
         const run = await forcedPair(
           admin,
           "channel",
@@ -548,7 +515,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(
                   (err: unknown) => (err instanceof HttpError ? err.code : String(err)),
                 );
           },
-          // The lock's own select (what both sides read first); in the mutant mode it runs without FOR UPDATE.
+          // Mutant mode runs this select without FOR UPDATE.
           { match: '"visibility"' },
         );
         expect(run.aPids[0]).not.toBe(run.bPids[0]);

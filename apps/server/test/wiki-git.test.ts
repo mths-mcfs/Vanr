@@ -1,12 +1,3 @@
-// Manual, ACL-bound, SSRF-guarded Wiki Git Sync tests (D5-3):
-// - Real local HTTP Git Smart Protocol round-trip (push markdown+frontmatter -> external commit -> pull ->
-//   3-way clean merge -> 3-way conflict preservation)
-// - ACL enforcement (private & channel-restricted pages excluded from push & protected from pull overwrite)
-// - Admin-only authorization (`configure`)
-// - SSRF rejection (private, loopback, link-local/metadata, CGNAT, ULA, DNS rebinding, redirects, plaintext, user:pass@)
-// - Path traversal, dotfile, backslash, and symlink rejection
-// - Encrypted token storage + redaction in responses, errors, and connector listings
-// - Size/file caps & concurrent sync lock
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -68,7 +59,6 @@ interface LocalGitRemote {
   close(): Promise<void>;
 }
 
-/** Real local HTTP Git Smart Protocol server backed by `git http-backend` for round-trip tests. */
 async function startLocalGitRemote(branch = "main"): Promise<LocalGitRemote> {
   const root = await mkdtemp(join(tmpdir(), "vanr-wiki-git-"));
   const bareDir = join(root, "wiki.git");
@@ -118,7 +108,6 @@ async function startLocalGitRemote(branch = "main"): Promise<LocalGitRemote> {
       const rawOut = new Uint8Array(await new Response(proc.stdout).arrayBuffer());
       await proc.exited;
 
-      // Split CGI headers from response body (`\r\n\r\n` or `\n\n`).
       let sep = -1;
       let sepLen = 4;
       for (let i = 0; i < rawOut.length - 3; i++) {
@@ -195,14 +184,10 @@ async function startLocalGitRemote(branch = "main"): Promise<LocalGitRemote> {
     },
     async commitSymlink(relPath, target) {
       refreshWork();
-      // Remove any existing file or directory at relPath so a symlink can replace it cleanly.
       try {
         runGit(workDir, ["rm", "-rf", "--cached", relPath]);
-      } catch {
-        // ignore if not tracked
-      }
+      } catch {}
       const blobOid = runGit(workDir, ["hash-object", "-w", "--stdin"], {}).trim();
-      // Create a real git symlink entry directly in the index (mode 120000).
       const proc = Bun.spawnSync(["git", "hash-object", "-w", "--stdin"], {
         cwd: workDir,
         stdin: new TextEncoder().encode(target),
@@ -292,7 +277,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
           handle: "ana",
         };
 
-        // Define typed wiki properties so frontmatter round-trip is verified.
         await ana.api.wiki.setWikiProps(
           workspaceId,
           [
@@ -311,7 +295,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
           0,
         );
 
-        // 1. Workspace-wide page (MUST sync).
         const guide = await ana.api.wiki.createWikiPage(workspaceId, {
           title: "Runbook",
           folder: "Ops",
@@ -321,7 +304,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
           body: "# Intro\n\nStep one.\n\n## Deploy\n\nRun deploy.\n",
         });
 
-        // 2. Private page (MUST NEVER export to Git).
         const priv = await ana.api.wiki.createWikiPage(workspaceId, {
           title: "Executive Salaries",
           body: "Top secret salary table.\n",
@@ -332,7 +314,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
           agentIds: [],
         });
 
-        // 3. Channel-restricted page (MUST NEVER export to Git).
         const privChan = await seedChannel(server, workspaceId, {
           name: "board",
           visibility: "private",
@@ -347,7 +328,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
           channelId: privChan,
         });
 
-        // Configure Git remote via DI test policy (loopback HTTP allowed ONLY via explicit test DI).
         const savedCfg = await saveWikiGitConfig(
           server.deps,
           adminMember,
@@ -365,7 +345,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
         expect(savedCfg.tokenPreview).toBe("…lder");
         expect(JSON.stringify(savedCfg)).not.toContain(token);
 
-        // Verify token is stored encrypted in DB and hidden from GET /connectors.
         const [connRow] = await server.deps.db
           .select()
           .from(schema.connections)
@@ -377,7 +356,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
         expect(connectorsRes.status).toBe(200);
         expect(connectorsRes.body.connections).toEqual([]);
 
-        // Step A: Push workspace wiki -> bare Git repo.
         const pushRes = await syncWikiGit(
           server.deps,
           adminMember,
@@ -399,8 +377,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
         expect(exportedMd).toContain("Step one.");
         expect(exportedMd).not.toContain("Executive Salaries");
 
-        // Step B: External Git commit edits Ops/Runbook.md, adds a new page, adds a symlink,
-        // AND adds a file colliding with the private page title!
         await remote.commitFile(
           "Ops/Runbook.md",
           exportedMd.replace("Run deploy.", "Run deploy with canary check."),
@@ -419,7 +395,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
         await remote.commitSymlink("Ops/evil-link.md", "/etc/passwd");
         await remote.commitFile(".hidden-secret.md", "Should be skipped.\n");
 
-        // Pull into Vanr.
         const pullRes = await syncWikiGit(
           server.deps,
           adminMember,
@@ -428,7 +403,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
         );
         expect(pullRes.summary.created).toBe(1);
         expect(pullRes.summary.updated).toBe(1);
-        // Restricted collision reported without leaking private content, and symlink reported as unsupported!
         expect(pullRes.summary.conflicts).toHaveLength(2);
         const restrictedHit = pullRes.summary.conflicts.find((c) => c.path === "Executive Salaries.md");
         expect(restrictedHit).toMatchObject({
@@ -444,7 +418,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
           kind: "path_unsupported",
         });
 
-        // Verify pulled pages & frontmatter properties.
         const updatedGuide = await ana.api.wiki.getWikiPage(workspaceId, guide.slug);
         expect(updatedGuide.body).toContain("Run deploy with canary check.");
         expect(updatedGuide.props.prop_owner).toBe("Ana");
@@ -456,11 +429,9 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
         expect(onboarding).toBeDefined();
         expect(onboarding?.folder).toBe("Guides");
         expect(onboarding?.tags).toContain("team");
-        // Symlink and dotfile were NEVER imported!
         expect(allPagesNow.some((p) => p.title.includes("evil-link") || p.title.includes("hidden"))).toBe(
           false,
         );
-        // Private page remained 100% intact and restricted!
         const privEntry = (await ana.api.wiki.listWikiPages(workspaceId)).find(
           (p) => p.title === "Executive Salaries",
         );
@@ -469,7 +440,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
         expect(stillPrivate.body).toBe("Top secret salary table.\n");
         expect(stillPrivate.restricted).toBe(true);
 
-        // Step C: Clean 3-way merge (local edits Intro, remote edits Deploy).
         await ana.api.wiki.replaceWikiPage(workspaceId, guide.slug, {
           parentVersion: updatedGuide.version,
           body: updatedGuide.body.replace("Step one.", "Step one (verified locally)."),
@@ -494,7 +464,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
         expect(mergedRemote).toContain("Step one (verified locally).");
         expect(mergedRemote).toContain("Run deploy with canary + smoke test.");
 
-        // Step D: Real 3-way CONFLICT (both local and remote edit the SAME line).
         await ana.api.wiki.replaceWikiPage(workspaceId, guide.slug, {
           parentVersion: mergedLocal.version,
           body: mergedLocal.body.replace("Step one (verified locally).", "Step one: LOCAL VERSION."),
@@ -515,7 +484,6 @@ describe("Wiki Git Sync round-trip, ACLs, frontmatter, and 3-way conflict handli
         expect(contentConflict?.kind).toBe("content");
         expect(contentConflict?.localContent).toContain("Step one: LOCAL VERSION.");
         expect(contentConflict?.remoteContent).toContain("Step one: REMOTE VERSION.");
-        // Neither local nor remote was silently clobbered!
         expect((await ana.api.wiki.getWikiPage(workspaceId, guide.slug)).body).toContain(
           "Step one: LOCAL VERSION.",
         );
@@ -567,7 +535,6 @@ describe("Wiki Git Sync security guards (production defaults)", () => {
   });
 
   test("SSRF-guarded HttpClient blocks DNS rebinding, redirects to private IPs, strips Authorization cross-origin, and enforces byte caps", async () => {
-    // 1. DNS resolving to internal IP is blocked before fetch is ever called.
     let called = 0;
     const rebindClient = createGuardedGitHttpClient({
       fetchFn: (async () => {
@@ -585,7 +552,6 @@ describe("Wiki Git Sync security guards (production defaults)", () => {
     ).rejects.toMatchObject({ status: 400, code: "blocked_host" });
     expect(called).toBe(0);
 
-    // 2. Redirect to private IP is blocked.
     const redirectBlocked = createGuardedGitHttpClient({
       fetchFn: (async () =>
         new Response(null, {
@@ -602,7 +568,6 @@ describe("Wiki Git Sync security guards (production defaults)", () => {
       redirectBlocked.request({ url: "https://public.example/repo.git", method: "GET" }),
     ).rejects.toMatchObject({ status: 400, code: "blocked_host" });
 
-    // 3. Cross-origin redirect strips Authorization header.
     const seenAuth: (string | null)[] = [];
     const crossOriginClient = createGuardedGitHttpClient({
       fetchFn: (async (url: string | URL | Request, init?: RequestInit) => {
@@ -629,7 +594,6 @@ describe("Wiki Git Sync security guards (production defaults)", () => {
     });
     expect(seenAuth).toEqual(["Basic dGVzdDpzZWNyZXQ=", null]);
 
-    // 4. Response exceeding maxBytes is rejected with 413 wiki.git.too_large.
     const cappedClient = createGuardedGitHttpClient({
       fetchFn: (async () => new Response(new Uint8Array(4096))) as unknown as typeof fetch,
       policy: {
@@ -693,7 +657,6 @@ describe("Wiki Git Sync security guards (production defaults)", () => {
           { netPolicy: LOOPBACK_TEST_POLICY },
         );
 
-        // Oversized blob rejected with 413.
         await remote.commitFile("Big.md", "A".repeat(2048));
         await expect(
           syncWikiGit(
@@ -704,7 +667,6 @@ describe("Wiki Git Sync security guards (production defaults)", () => {
           ),
         ).rejects.toMatchObject({ status: 413, code: "wiki.git.blob_too_large" });
 
-        // Remote error echoing token is redacted before returning AND before persisting lastError.
         const leakyClient = {
           async request() {
             throw new Error(
@@ -730,7 +692,6 @@ describe("Wiki Git Sync security guards (production defaults)", () => {
         expect(cfgAfterErr.body.lastError).not.toContain(token);
         expect(JSON.stringify(cfgAfterErr.body)).not.toContain(token);
 
-        // Concurrent sync is serialized and rejects overlapping run with 409 wiki.git.sync_in_progress.
         let releaseFirst!: () => void;
         const holdFirst = new Promise<void>((resolve) => {
           releaseFirst = resolve;
@@ -803,7 +764,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
           { netPolicy: LOOPBACK_TEST_POLICY },
         );
 
-        // First pull: conflicting title with different filename MUST conflict (0 updates), new guide created.
         const first = await syncWikiGit(server.deps, adminMember, { direction: "both" }, loopbackOverrides());
         expect(first.summary.status).toBe("conflict");
         expect(first.summary.updated).toBe(0);
@@ -820,7 +780,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
         );
         expect(remote.listHeadFiles()).toEqual(["custom-guide-slug.md", "ops-custom-name.md"]);
 
-        // Second no-op sync MUST keep `custom-guide-slug.md` intact on remote (no delete + rename!).
         const second = await syncWikiGit(
           server.deps,
           adminMember,
@@ -858,7 +817,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
           { netPolicy: LOOPBACK_TEST_POLICY },
         );
 
-        // Initial push establishes tracked manifest & lastCommitSha.
         const pushed = await syncWikiGit(
           server.deps,
           adminMember,
@@ -868,7 +826,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
         expect(pushed.summary.status).toBe("ok");
         expect(pushed.summary.pushed).toBe(1);
 
-        // Case A: Replace tracked Alpha.md with a symlink AND add case-colliding Docs/Note.md + docs/note.md.
         await remote.commitSymlink("Alpha.md", "/etc/passwd");
         await remote.commitFile("Docs/Note.md", "# Upper\n");
         await remote.commitFile("docs/note.md", "# Lower\n");
@@ -890,10 +847,8 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
             (c) => c.path.toLowerCase() === "docs/note.md" && c.kind === "path_unsupported",
           ),
         ).toBe(true);
-        // Alpha page MUST still exist and NOT be trashed!
         expect((await ana.api.wiki.getWikiPage(workspaceId, page.slug)).body).toBe("Alpha body.\n");
 
-        // Case B: Delete the tracked remote branch entirely -> next pull MUST return branch_missing conflict, NOT trash!
         remote.deleteBranch("main");
         const missingBranchRes = await syncWikiGit(
           server.deps,
@@ -905,7 +860,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
         expect(missingBranchRes.summary.deleted).toBe(0);
         expect(missingBranchRes.summary.conflicts).toHaveLength(1);
         expect(missingBranchRes.summary.conflicts[0]?.kind).toBe("branch_missing");
-        // Synced page MUST still be intact!
         expect((await ana.api.wiki.getWikiPage(workspaceId, page.slug)).body).toBe("Alpha body.\n");
       } finally {
         await remote.close();
@@ -942,7 +896,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
           { netPolicy: LOOPBACK_TEST_POLICY },
         );
 
-        // Restrict MidPushSecret AND edit MidPushEdited right before push commits!
         const pushRes = await syncWikiGit(
           server.deps,
           adminMember,
@@ -967,7 +920,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
         expect(remote.readHeadFile("MidPushSecret.md")).toBeNull();
         expect(remote.readHeadFile("MidPushEdited.md")).toBeNull();
 
-        // Point-of-trash ACL & version recheck: delete PublicNote on remote, but restrict it right before trash!
         await remote.deleteFile("PublicNote.md");
         const trashGuardRes = await syncWikiGit(
           server.deps,
@@ -989,8 +941,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
         );
         expect(liveRestricted?.restricted).toBe(true);
 
-        // GET conflict preview redaction: create a content conflict on a public page, verify preview exists,
-        // then restrict the page -> GET /wiki/git MUST omit localContent & slug!
         const previewPage = await ana.api.wiki.createWikiPage(workspaceId, {
           title: "LeakCheck",
           body: "Sensitive draft preview text.\n",
@@ -1035,7 +985,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
         const { workspaceId, ana } = await team();
         const adminMember = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
 
-        // 4a. Whole-operation deadline does NOT reset per HTTP request.
         let fakeNow = 1_000_000;
         const clientWithDeadline = createGuardedGitHttpClient({
           fetchFn: (async () => {
@@ -1047,12 +996,11 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
           deadlineMs: fakeNow + 1_000,
         });
         await clientWithDeadline.request({ url: "http://127.0.0.1/a", method: "GET" });
-        fakeNow += 500; // Past whole-operation deadline (1100ms > 1000ms)
+        fakeNow += 500;
         await expect(
           clientWithDeadline.request({ url: "http://127.0.0.1/b", method: "GET" }),
         ).rejects.toMatchObject({ status: 504, code: "wiki.git.timeout" });
 
-        // 4b. Config edit mid-sync fences stale sync finalization (never clobbers admin's new config).
         await saveWikiGitConfig(
           server.deps,
           adminMember,
@@ -1079,8 +1027,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
         const afterEdit = await getWikiGitConfig(server.deps, workspaceId);
         expect(afterEdit.baseDir).toBe("docs");
 
-        // 4d. Lease expiry + second worker takeover: worker 1 MUST fail with lease_lost
-        // AND MUST NOT overwrite or release worker 2's active lease!
         await expect(
           syncWikiGit(
             server.deps,
@@ -1115,7 +1061,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
           )
           .limit(1);
         expect(leaseAfterTakeover?.owner).toBe("lease:worker-2-owner");
-        // Release worker 2's simulated lease before testing 4c deletion.
         await server.deps.db
           .update(schema.connections)
           .set({ accountDisplayName: null, vettedAt: null })
@@ -1126,7 +1071,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
             ),
           );
 
-        // 4c. Config deletion mid-sync is NEVER resurrected by completion or error persistence!
         await expect(
           syncWikiGit(
             server.deps,
@@ -1176,7 +1120,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
       return Buffer.concat(parts);
     };
 
-    // 1. Compressed bomb claiming declaredSize = 10 bytes while inflating to 100 KB -> rejected at zlib boundary!
     const bombPack = buildPack([{ type: 3, data: Buffer.alloc(100_000, 65), declaredSize: 10 }]);
     await expect(
       inspectAndBoundPackPayload(
@@ -1193,7 +1136,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
       ),
     ).rejects.toMatchObject({ status: 413, code: "wiki.git.blob_too_large" });
 
-    // 2. Pack claiming 100 objects with maxObjects = 10 -> rejected BEFORE inflating any object!
     const manyHead = new Uint8Array(32);
     manyHead.set(Buffer.from("PACK"), 0);
     const manyDv = new DataView(manyHead.buffer);
@@ -1214,7 +1156,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
       ),
     ).rejects.toMatchObject({ status: 413, code: "wiki.git.too_many_objects" });
 
-    // 3. Aggregate decoded budget rejects multiple small blobs exceeding maxDecodedBytes.
     const multiPack = buildPack([
       { type: 3, data: Buffer.alloc(400, 66) },
       { type: 3, data: Buffer.alloc(400, 67) },
@@ -1246,7 +1187,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
         const { workspaceId, ana } = await team();
         const adminMember = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
 
-        // Reject query strings in remote URL.
         await expect(
           saveWikiGitConfig(
             server.deps,
@@ -1256,7 +1196,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
           ),
         ).rejects.toMatchObject({ status: 400, code: "invalid_url" });
 
-        // Save remote with PAT.
         await saveWikiGitConfig(
           server.deps,
           adminMember,
@@ -1264,7 +1203,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
           { netPolicy: LOOPBACK_TEST_POLICY },
         );
 
-        // Changing remote URL WITHOUT supplying a new token MUST reject (never transfer PAT to new remote!).
         await expect(
           saveWikiGitConfig(
             server.deps,
@@ -1274,7 +1212,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
           ),
         ).rejects.toMatchObject({ status: 400, code: "wiki.git.credential_required" });
 
-        // Define typed checkbox property and create a page with local props.
         await ana.api.wiki.setWikiProps(
           workspaceId,
           [{ id: "prop_checked", name: "Checked", type: "checkbox" }],
@@ -1286,7 +1223,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
           body: "Local body.\n",
         });
 
-        // Initial push so PropsCheck.md is tracked.
         const initPush = await syncWikiGit(
           server.deps,
           adminMember,
@@ -1295,8 +1231,6 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
         );
         expect(initPush.summary.pushed).toBe(1);
 
-        // Finding 9b: Remote commits an invalid typed property value AND echoes the token in body ->
-        // MUST report frontmatter_error conflict, retain local prop_checked=true, AND redact secretToken!
         await remote.commitFile(
           "PropsCheck.md",
           `---\ntitle: PropsCheck\nChecked: "not-a-boolean"\n---\nLeaked ${secretToken} in remote note.\n`,
@@ -1313,12 +1247,10 @@ describe("Wiki Git Sync Round 1 review hardening (Findings 1-6 and 9b)", () => {
         expect(fmConflict?.kind).toBe("frontmatter_error");
         expect(JSON.stringify(badFmSync)).not.toContain(secretToken);
 
-        // Local page and its typed property MUST be preserved untouched!
         const preserved = await ana.api.wiki.getWikiPage(workspaceId, page.slug);
         expect(preserved.props.prop_checked).toBe(true);
         expect(preserved.body).toBe("Local body.\n");
 
-        // GET /wiki/git also never leaks the token in conflict previews.
         const cfgResp = await getWikiGitConfig(server.deps, workspaceId, {
           workspaceId,
           userId: ana.user.id,
@@ -1353,12 +1285,10 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
           body: "Critical production steps.\n",
         });
 
-        // Initial push tracks `Ops/Runbook.md`.
         const push = await syncWikiGit(server.deps, adminMember, { direction: "both" }, loopbackOverrides());
         expect(push.summary.pushed).toBe(1);
         expect(remote.readHeadFile("Ops/Runbook.md")).toContain("Critical production steps.");
 
-        // Remote replaces the entire `Ops` directory with a symlink `120000` -> tracked descendant MUST NOT be trashed!
         await remote.commitSymlink("Ops", "/etc");
         const afterSymlink = await syncWikiGit(
           server.deps,
@@ -1374,7 +1304,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
           ),
         ).toBe(true);
 
-        // Descendant page is STILL live and untouched in Vanr!
         const stillLive = await ana.api.wiki.getWikiPage(workspaceId, guide.slug);
         expect(stillLive.body).toContain("Critical production steps.");
       } finally {
@@ -1421,7 +1350,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
     const buildDeltaCopyPayload = (srcSize: number, copies: number): Uint8Array => {
       const targetSize = srcSize * copies;
       const bytes: number[] = [...encodeVarint(srcSize), ...encodeVarint(targetSize)];
-      // Copy full base (`srcSize` bytes from offset 0) `copies` times using copy opcode 0x80 | 0x10 | 0x20.
       for (let c = 0; c < copies; c++) {
         bytes.push(0x80 | 0x10 | 0x20, srcSize & 0xff, (srcSize >> 8) & 0xff);
       }
@@ -1460,9 +1388,8 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
       return Buffer.concat(parts);
     };
 
-    // 1. OFS_DELTA expansion bomb: tiny 256-byte base + tiny 200-byte delta reconstructing 25,600 bytes (> 1024 cap)!
     const baseData = Buffer.alloc(256, 65);
-    const bombDelta = buildDeltaCopyPayload(256, 100); // targetSize = 25,600 bytes
+    const bombDelta = buildDeltaCopyPayload(256, 100);
     const deltaBombPack = buildOfsPack([
       { kind: "blob", data: baseData },
       { kind: "ofs_delta", baseIdx: 0, delta: bombDelta },
@@ -1482,7 +1409,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
       ),
     ).rejects.toMatchObject({ status: 413 });
 
-    // 2. Deep OFS_DELTA chain (depth 12 > maxDeltaDepth 8) -> rejected BEFORE isomorphic-git!
     const chainEntries: Array<
       { kind: "blob"; data: Uint8Array } | { kind: "ofs_delta"; baseIdx: number; delta: Uint8Array }
     > = [{ kind: "blob", data: Buffer.from("hello world!") }];
@@ -1506,13 +1432,11 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
       ),
     ).rejects.toMatchObject({ status: 413, code: "wiki.git.too_large" });
 
-    // 3. Malformed / truncated pkt-line side-band framing -> fails closed with 502 wiki.git.invalid_pack!
     const malformed = new TextEncoder().encode("ZZZZgarbage");
     expect(() => extractPackBytes(malformed, 100_000, { strict: true })).toThrow(/pkt-line/);
     const truncated = new TextEncoder().encode("0020\x01PACK");
     expect(() => extractPackBytes(truncated, 100_000, { strict: true })).toThrow(/pkt-line/);
 
-    // 4. Valid small OFS_DELTA pack passes and returns the exact same single buffer (`verifiedBody === input`).
     const validPack = buildOfsPack([
       { kind: "blob", data: Buffer.from("hello world!") },
       { kind: "ofs_delta", baseIdx: 0, delta: buildDeltaCopyPayload(12, 2) },
@@ -1530,7 +1454,7 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
       () => new Date(),
     );
     expect(ok?.objectCount).toBe(2);
-    expect(ok?.reconstructedBytes).toBe(36); // 12 + 24
+    expect(ok?.reconstructedBytes).toBe(36);
     expect(ok?.verifiedBody).toBe(validPack);
   });
 
@@ -1558,7 +1482,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
           body: "Should never reach remote if restricted right before upload.\n",
         });
 
-        // Restrict the page AFTER commit creation (`writeRef`) and IMMEDIATELY BEFORE `git.push`!
         const res = await syncWikiGit(
           server.deps,
           adminMember,
@@ -1577,7 +1500,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
         expect(res.summary.conflicts.some((c) => c.kind === "restricted_collision")).toBe(true);
         expect(remote.readHeadFile("LateRestrict.md")).toBeNull();
 
-        // Create a workspace-wide content conflict, then restrict the page and verify BOTH PUT config & GET filter it!
         const conflicted = await ana.api.wiki.createWikiPage(workspaceId, {
           title: "FilterMe",
           body: "Local sensitive content before restriction.\n",
@@ -1593,7 +1515,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
           conflictSync.summary.conflicts.some((c) => c.path === "FilterMe.md" && c.localContent !== null),
         ).toBe(true);
 
-        // Restrict `FilterMe` now -> PUT config update MUST return filtered lastSync (slug & localContent stripped)!
         await server.deps.db
           .update(schema.knowledgePages)
           .set({ access: { kind: "channel", channelId: privChan } })
@@ -1629,7 +1550,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
           { netPolicy: LOOPBACK_TEST_POLICY },
         );
 
-        // Part A: Folder move removes Old/Movable.md and writes New/Movable.md with zero duplicate!
         const movable = await ana.api.wiki.createWikiPage(workspaceId, {
           title: "Movable",
           folder: "Old",
@@ -1656,7 +1576,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
         expect(remote.readHeadFile("Old/Movable.md")).toBeNull();
         expect(remote.readHeadFile("New/Movable.md")).toContain("Moving across folders cleanly.");
 
-        // Part B: Local `Alpha.md` vs remote `alpha.md` (different title) MUST conflict instead of writing both!
         await remote.commitFile("alpha.md", "---\ntitle: Remote Different Title\n---\nRemote body.\n");
         await ana.api.wiki.createWikiPage(workspaceId, {
           title: "Alpha",
@@ -1690,7 +1609,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
         const { workspaceId, ana } = await team();
         const adminMember = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
 
-        // P2 #8a: Slow DNS resolver on a hostname exceeding timeoutMs aborts with 504 BEFORE acquiring sync lock!
         await saveWikiGitConfig(
           server.deps,
           adminMember,
@@ -1718,7 +1636,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
           ),
         ).rejects.toMatchObject({ status: 504, code: "wiki.git.timeout" });
 
-        // Reconfigure to local loopback remote for parts 8b & 9.
         await saveWikiGitConfig(
           server.deps,
           adminMember,
@@ -1726,7 +1643,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
           { netPolicy: LOOPBACK_TEST_POLICY },
         );
 
-        // P2 #8b: In-tx write lease fence rolls back Wiki page creation when lease is lost inside writeTx!
         await remote.commitFile("ShouldRollback.md", "Never committed if lease is lost in-tx.\n");
         await expect(
           syncWikiGit(
@@ -1748,11 +1664,9 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
             }),
           ),
         ).rejects.toMatchObject({ status: 409, code: "wiki.git.lease_lost" });
-        // Rolled back cleanly: `ShouldRollback` does NOT exist in workspace!
         const allPages = await ana.api.wiki.listWikiPages(workspaceId);
         expect(allPages.some((p) => p.title === "ShouldRollback")).toBe(false);
 
-        // P2 #9: Preview redaction keeps >300-char multi-line previews while scrubbing secrets, AND redacts conflict slug!
         const secret = "super-secret-pat-xyz-98765";
         const longText = `${"line of markdown content\n".repeat(25)}leaked=${secret}\n${"trailing line\n".repeat(15)}`;
         const scrubbedPreview = redactGitPreview(longText, [secret], 4096);
@@ -1761,7 +1675,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
         expect(scrubbedPreview).not.toContain(secret);
         expect(scrubbedPreview).toContain("[redacted]");
 
-        // Slug containing secret is also redacted in sync conflict summary!
         await server.deps.db
           .update(schema.connections)
           .set({ accountDisplayName: null, vettedAt: null })
@@ -1862,7 +1775,7 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
         0x80 | 0x10,
         srcSize & 0xff,
         0x01,
-        0x21, // "!"
+        0x21,
       ]);
     type EntrySpec =
       | { kind: "blob"; data: Uint8Array }
@@ -1906,11 +1819,9 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
       return Buffer.concat([Buffer.from(lenHex, "ascii"), payload]);
     };
 
-    // 1. Valid REF_DELTA-of-OFS_DELTA and REF_DELTA-of-REF_DELTA chain (depth 3):
-    //    blob(12) -> OFS_DELTA(24) -> REF_DELTA(48) -> REF_DELTA(49).
     const base = Buffer.from("hello world!");
-    const ofsTarget = Buffer.concat([base, base]); // 24 bytes
-    const ref1Target = Buffer.concat([ofsTarget, ofsTarget]); // 48 bytes
+    const ofsTarget = Buffer.concat([base, base]);
+    const ref1Target = Buffer.concat([ofsTarget, ofsTarget]);
     const chainedPack = buildPack([
       { kind: "blob", data: base },
       { kind: "ofs_delta", baseIdx: 0, delta: deltaDouble(12) },
@@ -1932,7 +1843,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
     expect(chainedOk?.objectCount).toBe(4);
     expect(chainedOk?.reconstructedBytes).toBe(12 + 24 + 48 + 49);
 
-    // 2. Forward-referenced REF_DELTA (delta appears BEFORE its base blob) resolves via fixpoint pass!
     const forwardPack = buildPack([
       { kind: "ref_delta", baseOid: hashBlobOid(base), delta: deltaDouble(12) },
       { kind: "blob", data: base },
@@ -1952,7 +1862,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
     expect(forwardOk?.objectCount).toBe(2);
     expect(forwardOk?.reconstructedBytes).toBe(12 + 24);
 
-    // 3. REF_DELTA referencing an unknown OID outside the pack still fails closed (502 wiki.git.invalid_pack).
     const unknownRefPack = buildPack([
       { kind: "blob", data: base },
       { kind: "ref_delta", baseOid: new Uint8Array(20).fill(0xab), delta: deltaDouble(12) },
@@ -1972,8 +1881,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
       ),
     ).rejects.toMatchObject({ status: 502, code: "wiki.git.invalid_pack" });
 
-    // 4. Valid side-band response WITH terminal `0000` flush succeeds; missing `0000` flush fails closed;
-    //    channel-3 fatal error fails closed with `wiki.git.remote_error`; trailing packet after `0000` fails closed.
     const nakPkt = pktLine(Buffer.from("NAK\n"));
     const progPkt = pktLine(Buffer.concat([Buffer.from([0x02]), Buffer.from("Counting objects\n")]));
     const dataPkt = pktLine(Buffer.concat([Buffer.from([0x01]), chainedPack]));
@@ -1992,8 +1899,6 @@ describe("Wiki Git Sync Round 2 review hardening (P1 #2, #5, #6 and P2 #7, #8, #
     const trailingAfterFlush = Buffer.concat([nakPkt, dataPkt, flushPkt, progPkt]);
     expect(() => extractPackBytes(trailingAfterFlush, 100_000, { strict: true })).toThrow(/trailing packets/);
 
-    // Round 4 P2 #2: trailing control packets (0001 delim, 0000 flush, 0002 response-end) AFTER
-    // terminal flush (`0000`) or response-end (`0002`) MUST fail closed with 502!
     const delimPkt = Buffer.from("0001", "ascii");
     const responseEndPkt = Buffer.from("0002", "ascii");
     const validPrePackDelim = Buffer.concat([nakPkt, delimPkt, dataPkt, responseEndPkt]);

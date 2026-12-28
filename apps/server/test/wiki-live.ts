@@ -1,5 +1,3 @@
-// The live wiki's test client: the Hocuspocus provider over the real /api/v1/wiki/collab socket, with the
-// session cookie of a signed-in `Browser`, and the waits the live tests share.
 import { HocuspocusProvider, HocuspocusProviderWebsocket } from "@hocuspocus/provider";
 import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";
 import * as Y from "yjs";
@@ -8,7 +6,6 @@ import { COLLAB_PATH } from "../src/wiki-collab";
 import { wikiMarkdown, YFRAGMENT } from "../src/wiki-md";
 import type { Browser } from "./harness";
 
-/** Waits for a condition the server or the socket makes true (each check is a fresh read); the bound is generous for a loaded CI host. */
 export async function until(cond: () => boolean | Promise<boolean>, ms = 20_000): Promise<void> {
   const end = Date.now() + ms;
   while (!(await cond())) {
@@ -17,7 +14,6 @@ export async function until(cond: () => boolean | Promise<boolean>, ms = 20_000)
   }
 }
 
-/** The session's queued work is done and no page of this server is held in memory. */
 export const unloaded = (srv: RunningServer) =>
   until(async () => {
     await srv.deps.wikiLive.settled();
@@ -28,9 +24,7 @@ export interface Client {
   doc: Y.Doc;
   provider: HocuspocusProvider;
   stateless: Record<string, unknown>[];
-  /** SyncStatus answers of the server: `false` is an update it rejected (a read-only connection). */
   syncStatus: boolean[];
-  /** Close codes of the socket, in order (the server's 44xx say why it dropped the connection). */
   closeCodes: number[];
   synced: Promise<void>;
   md(base?: string): Promise<string>;
@@ -38,7 +32,6 @@ export interface Client {
   close(): void;
 }
 
-/** Reads a lib0 varUint at `at`; returns the value and the next position. */
 function varUint(bytes: Uint8Array, at: number): [number, number] {
   let num = 0;
   let mult = 1;
@@ -50,7 +43,6 @@ function varUint(bytes: Uint8Array, at: number): [number, number] {
   }
 }
 
-/** The SyncStatus of a server message (type 8: document name, type, then a varInt 1 or 0), or null. */
 function syncStatusOf(data: ArrayBuffer | Uint8Array): boolean | null {
   const bytes = new Uint8Array(data);
   const [nameLength, afterLength] = varUint(bytes, 0);
@@ -128,8 +120,6 @@ export function connect(
   };
 }
 
-// ---- A bare socket speaking the wire format, to send what the provider never would.
-
 const enc = new TextEncoder();
 export function varUintBytes(n: number): number[] {
   const out: number[] = [];
@@ -152,9 +142,7 @@ export interface Raw {
   ws: WebSocket;
   received: Uint8Array[];
   closed: Promise<number>;
-  /** Waits for the server's answer to an authentication: true when authenticated. */
   authenticated(doc: string): Promise<boolean>;
-  /** Waits for a SyncStatus on `doc` (the answer to an update). */
   synced(doc: string): Promise<boolean>;
 }
 
@@ -204,10 +192,6 @@ export function paragraphUpdate(text: string): Uint8Array {
   return Y.encodeStateAsUpdate(doc);
 }
 
-/**
- * Holds the server's next database transaction until `release`: `before` it starts, or `after` its callback
- * ran (still open, before the commit), or `committed` (after the commit, before the caller goes on).
- */
 export function holdNextTransaction(srv: RunningServer, when: "before" | "after" | "committed") {
   const { db } = srv.deps;
   const original = db.transaction.bind(db);

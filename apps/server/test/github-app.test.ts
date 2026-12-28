@@ -1,6 +1,3 @@
-// The GitHub App installation, called as the connector routes will call it (they come with a later slice).
-// GitHub is a local fake that checks the app's JWT with the app's public key, turns a user's `code` into a user
-// token and lists the installations accessible to that user; nothing goes out to the network.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createVerify, generateKeyPairSync } from "node:crypto";
 import { schema } from "@vanr/engine/db";
@@ -16,11 +13,9 @@ const STATE_TTL_MS = 30 * 60_000;
 const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const API = "https://api.github.test";
 
-/** Installations visible to each user, including a read-only collaborator. */
 const USERS: Record<string, number[]> = { "user-ana": [101], "user-bob": [101, 202], "user-eve": [909] };
 const CLIENT = { id: "Iv1.vanr", secret: "app-client-secret" };
 
-/** The fake GitHub API: every request must carry a JWT of the app, the installation token or a user token. */
 function fakeGitHub() {
   const seen: { method: string; path: string; jwt: "valid" | "invalid" | "token" | "user" }[] = [];
   const installs = new Map([
@@ -70,7 +65,6 @@ function fakeGitHub() {
       },
     ],
   ]);
-  /** A code works once and belongs to one user. */
   const codes = new Map([
     ["code-ana", "user-ana"],
     ["code-ana-2", "user-ana"],
@@ -91,7 +85,6 @@ function fakeGitHub() {
     const claims = JSON.parse(Buffer.from(body, "base64url").toString());
     return ok && claims.iss === "4242" && claims.exp - claims.iat <= 600 ? "valid" : "invalid";
   };
-  /** Requests that reached another origin after a redirect (the exchange must never send its body there). */
   const elsewhere: string[] = [];
   const fn = async (input: string | URL | Request, init: RequestInit = {}) => {
     const url = new URL(String(input));
@@ -122,7 +115,6 @@ function fakeGitHub() {
       const install = installs.get(m[1]);
       if (!install) return new Response("not found", { status: 404 });
       if (m[2]) return Response.json({ token: "inst-token" }, { status: 201 });
-      // GitHub refuses to uninstall 707.
       if (method === "DELETE") return new Response(null, { status: m[1] === "707" ? 500 : 204 });
       return Response.json(install);
     }
@@ -205,7 +197,6 @@ describe("GitHub App installation", () => {
         accountUsername: "acme",
         repoScope: "selected",
       });
-      // The same callback again: the state is spent.
       const calls = github.seen.length;
       expect(await install(ana, state)).toBe("/?github_app=error");
       expect(github.seen.length).toBe(calls);
@@ -270,7 +261,6 @@ describe("GitHub App installation", () => {
         expect([code, back]).toEqual([code, "/back?github_app=unverified"]);
       }
       expect(await rowsOf("909")).toEqual([]);
-      // Never even read with the app's JWT: nothing about the victim's installation reached the workspace.
       expect(appCalls()).toBe(0);
       expect((await repositoriesOf(server.deps, ana.workspaceId)).accounts.map((a) => a.login)).toEqual([
         "acme",
@@ -322,7 +312,6 @@ describe("GitHub App installation", () => {
       );
       const remove = (id: string) =>
         call(anaPerson, "DELETE", `${ws(ana.workspaceId)}/github-app/installations/${id}`);
-      // 808 uninstalls, 707 GitHub refuses, 606 GitHub no longer knows (it is gone there already).
       const answers = [];
       for (const id of ids) {
         const res = await remove(id);

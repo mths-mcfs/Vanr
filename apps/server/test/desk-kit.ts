@@ -1,16 +1,3 @@
-// A scripted model for the desk runtime and a sector to bind bridges to. The model reads directives from the
-// batch's `<customer_messages>` block only, so text in the system prefix, the history or a tool result never
-// steers it:
-//   [[reply:TEXT]]                  answers TEXT (the last one wins)
-//   [[handoff:REASON:SUMMARY]]      calls handoff_human (REASON one of HANDOFF_REASONS)
-//   [[gap:QUESTION]]                calls handoff_human with knowledge_gap
-//   [[process:SUMMARY]]             calls trigger_sector_process on the intake process, with `fields` {"plan":"pro"}
-//   [[lead:FIELD=VALUE]]            calls save_lead_field
-//   [[catalog:QUERY]]               calls catalog_search; the next call answers `Lookup: <result>`
-//   [[calendar:FROM:TO]]            calls calendar_check the same way
-//   [[call:NAME]]                   calls a tool by name with an empty input (an unknown tool must be refused)
-//   [[hold:TAG]]                    waits until `release(TAG)` before answering, even past an abort
-// Without a directive it answers "Thanks!".
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import type { ModelContent, ModelEvent, ModelProvider, ModelRequest, Usage } from "@vanr/engine/models/types";
@@ -22,9 +9,7 @@ const DIRECTIVE = /\[\[(reply|handoff|gap|process|lead|catalog|calendar|call|hol
 export interface ScriptedDesk {
   port: DeskModelPort;
   provider: ModelProvider;
-  /** Every request the model got, in order. */
   requests: ModelRequest[];
-  /** Resolves when a call reached `[[hold:TAG]]`. */
   held(tag: string): Promise<void>;
   release(tag: string): void;
 }
@@ -80,7 +65,6 @@ export function scriptedDesk(
         if (d.kind === "hold") {
           const g = gate(d.arg);
           g.reached();
-          // Deaf to the abort on purpose: the turn finishes, so only the fences can stop what it produced.
           await g.openP;
         }
       const reply = directives.filter((d) => d.kind === "reply").at(-1)?.arg ?? null;
@@ -134,7 +118,6 @@ export function scriptedDesk(
   };
 }
 
-/** A sector of the workspace, active and uncapped unless told otherwise. */
 export async function seedDeskSector(
   server: RunningServer,
   workspaceId: string,

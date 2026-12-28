@@ -259,7 +259,6 @@ describe("runner protocol ACP contract and backwards compatibility", () => {
       expect(parsedFull.data.features).toContain(ACP_HARNESS_FEATURE);
     }
 
-    // Legacy protocol 2 runner: only 2 executors, only 4 tool booleans, no features field.
     const legacyHello = {
       type: "hello",
       session: `rst_${"b".repeat(24)}`,
@@ -397,7 +396,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
       const principal = await principalIn(server, workspaceId);
       const runtimePath = `/api/v1/workspaces/${workspaceId}/agents/${principal.id}/runtime`;
 
-      // Without any runner: only legacy options appear, and explicit ACP switch reports no_environment.
       const noRunnerGet = await api(ana.browser, "GET", runtimePath);
       expect(noRunnerGet.status).toBe(200);
       expect((noRunnerGet.body.options as { kind: string }[]).map((o) => o.kind)).toEqual([
@@ -467,7 +465,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
           expect(denied.body.error.params.reason).toBe("runner_old");
         }
 
-        // Once an ACP-capable runner connects, GET /runtime exposes all ACP options for it while keeping the legacy runner filtered.
         const acpRunner = await connectFakeRunner(ana.browser, workspaceId, {
           name: "ACP Ready",
           executors: [...HARNESS_EXECUTORS],
@@ -533,7 +530,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
         expect(executorProblem(runnerRow, "claude_code", hasFeature)).toBeNull();
         expect(executorProblem(runnerRow, "antigravity", hasFeature)).toBe("runner_old");
         expect(executorProblem(runnerRow, "acp", hasFeature)).toBe("runner_old");
-        // Without a feature checker callback (or offline), ACP executors consistently report runner_old.
         expect(executorProblem(runnerRow, "antigravity")).toBe("runner_old");
         expect(executorProblem(runnerRow, "acp")).toBe("runner_old");
 
@@ -603,7 +599,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
           .set({ environmentId: acpRunner.runnerId })
           .where(eq(schema.agents.id, principal.id));
 
-        // GET /runners returns all 9 executors and the reported CLI login/config states.
         const listed = await api(ana.browser, "GET", `/api/v1/workspaces/${workspaceId}/runners`);
         expect(listed.status).toBe(200);
         const runnerDto = (listed.body.runners as Runner[]).find((r) => r.id === acpRunner.runnerId);
@@ -620,7 +615,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
         if (!runnerRow) throw new Error("missing runner row");
         const hasFeature = (f: string) => server.deps.runners.has(acpRunner.runnerId, f);
 
-        // Subscription executors: antigravity requires "subscription" and rejects api_key, configured, none.
         expect(executorProblem(runnerRow, "antigravity", hasFeature)).toBeNull();
         for (const badLogin of ["api_key", "configured", "none", "unknown"] as const) {
           const mutated = {
@@ -630,7 +624,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
           expect(executorProblem(mutated, "antigravity", hasFeature)).toBe("not_logged_in");
         }
 
-        // Configured executors: acp and hermes accept "configured" and reject none, api_key, unknown, subscription.
         for (const configuredExec of ["acp", "hermes"] as const) {
           expect(EXECUTOR_SPECS[configuredExec].acceptedLogins).toEqual(["configured"]);
           expect(executorProblem(runnerRow, configuredExec, hasFeature)).toBeNull();
@@ -643,7 +636,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
           }
         }
 
-        // PUT /runtime accepts antigravity and acp on the ready runner.
         const toAntigravity = await api(
           ana.browser,
           "PUT",
@@ -662,7 +654,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
         expect(toAcp.status).toBe(200);
         expect(toAcp.body.harness).toBe("acp");
 
-        // PUT /runtime accepts a valid custom model ID and rejects flag injection on ACP harnesses.
         const customModelOk = await api(
           ana.browser,
           "PUT",
@@ -680,7 +671,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
         );
         expect(injectedModel.status).toBe(400);
 
-        // Principal Agent (isPrimary: true) stays locked to model even when its row has an ACP harness!
         const [savedPrincipal] = await server.deps.db
           .select()
           .from(schema.agents)
@@ -693,7 +683,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
           await runHarnessFor(server.deps, { ...savedPrincipal, harnessKind: "antigravity" }, ana.user.id),
         ).toEqual({ kind: "model" });
 
-        // Custom remote harness model falls back to its ID as modelLabel instead of null.
         const toCodexCustom = await api(
           ana.browser,
           "PUT",
@@ -733,7 +722,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
           modelLabel: null,
         });
 
-        // Non-primary agent routes to remoteProvider with executor: "antigravity" and "acp".
         for (const executor of ["antigravity", "acp"] as const) {
           const picked = await runHarnessFor(
             server.deps,
@@ -786,7 +774,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
           ]);
         }
 
-        // POST /runners/:runnerId/access/reduce supports disableTool: "acp" and "antigravity".
         let currentAccess: RunnerAccess = { folders: [], tools: { ...ALL_TOOLS_ON } };
         for (const tool of ["acp", "antigravity"] as const) {
           const reducePromise = api(
@@ -827,7 +814,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
       const { workspaceId, general } = await seedWorkspace(server, ana, "AssignmentsAcp");
       const principal = await principalIn(server, workspaceId);
 
-      // Direct executorsOf check: antigravity listed before codex, both tools enabled -> only codex survives.
       expect(
         executorsOf({
           executors: ["antigravity", "acp", "codex"],
@@ -883,7 +869,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
           .where(eq(schema.assignments.id, assignment.id));
         if (!activeRow) throw new Error("missing assignment");
 
-        // GET /assignments/:id reports only ["agent", "codex"] — never "antigravity".
         const viewed = await api(
           ana.browser,
           "GET",
@@ -892,7 +877,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
         expect(viewed.status).toBe(200);
         expect(viewed.body.runner.executors).toEqual(["agent", "codex"]);
 
-        // runAgentJob sends job.start with executor: "codex" (never "antigravity").
         const jobPromise = runAgentJob(
           {
             deps: server.deps,
@@ -914,7 +898,6 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
         const summary = await jobPromise;
         expect(summary).toContain("Started job");
 
-        // A runner with only ACP executors cannot start an agent job.
         const acpOnlyRunner = await connectFakeRunner(ana.browser, workspaceId, {
           name: "ACP Only Runner",
           executors: ["antigravity", "acp"],

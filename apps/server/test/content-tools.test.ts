@@ -1,8 +1,3 @@
-// The agent's content tools (runtime/content-tools.ts) on a real database: Drive, wiki, issues, calendar,
-// routines and debates, their undo through the route, and what the agent and the person who asked may read
-// (a private channel's file, a restricted wiki page, a page that takes only proposals, a private debate). Each
-// write reads back through its own route; the routines and debates routes come with a later module, so those
-// read back from their rows.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { CalendarRange, FileDetail, Issue, IssueActivity, IssueSession } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -24,14 +19,12 @@ afterAll(() => server.stop(), SERVER_TEST_MS);
 let n = 0;
 const email = (who: string) => `${who}${++n}@content-tools.test`;
 
-/** A person's call to a route; a rejected one throws with its status. */
 async function api<T>(who: Person, workspaceId: string, method: string, path: string, data?: unknown) {
   const res = await who.browser.json(`/api/v1/workspaces/${workspaceId}${path}`, method, data);
   if (!res.ok) throw new Error(`${method} ${path}: ${res.status} ${await res.text()}`);
   return (await body(res)) as T;
 }
 
-/** Ana (owner), Beto (member) and Lia in #general; `call` is Lia's run asked by Beto, `as` by someone else. */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
@@ -87,7 +80,6 @@ describe("content tools", () => {
         content: { kind: "document", markdown: "# Plan v2" },
       });
       expect(updated.content).toContain("version 2");
-      // an old parentVersion: the model gets the conflict as a tool error
       const stale = await call("update_drive_file", {
         fileId: id,
         parentVersion: 1,
@@ -106,7 +98,6 @@ describe("content tools", () => {
         markdown: "# Plan v2",
       });
 
-      // the creation can't be undone once another version was saved
       expect((await undo(beto, ws, created)).code).toBe("action.changed_since");
     },
     SERVER_TEST_MS,
@@ -126,7 +117,6 @@ describe("content tools", () => {
       expect((await undo(beto, ws, act, "redo")).status).toBe(200);
       expect((await wikiApi(beto.browser).listFiles(ws)).map((a) => a.title)).toEqual(["Draft"]);
 
-      // Ana keeps a file in a private channel without Lia: Lia neither reads nor lists it
       const secret = await seedChannel(server, ws, { name: "board", visibility: "private", members: [ana] });
       const hidden = await api<FileDetail>(ana, ws, "POST", "/files", {
         title: "Salaries",
@@ -138,7 +128,6 @@ describe("content tools", () => {
       expect(read.content).toContain("not found");
       expect((await call("list_drive_files", { q: "Sal" })).content).toContain("No files found");
       expect((await call("share_drive_file", { fileId: hidden.id })).isError).toBe(true);
-      // Lia joins the channel, Beto doesn't: asked by Beto she still doesn't read it; asked by Ana she does
       await server.deps.db
         .insert(schema.channelMemberships)
         .values({ channelId: secret, memberType: "agent", memberId: lia.id });
@@ -158,7 +147,6 @@ describe("content tools", () => {
       await call("add_wiki_page", { title: "Rules", body: "Start: 9am.\nLunch: 12pm.\nEnd: 6pm." });
       const pageBody = async () => (await wiki.beto.getWikiPage(ws, "rules")).body;
 
-      // swaps a unique passage
       const ok = await call("update_wiki_page", {
         slug: "rules",
         parent_version: 1,
@@ -168,7 +156,6 @@ describe("content tools", () => {
       expect(ok.content).toContain("Saved version 2");
       expect(await pageBody()).toBe("Start: 9am.\nLunch: 1pm.\nEnd: 6pm.");
 
-      // a repeated or missing passage: rejected, nothing changes
       const amb = await call("update_wiki_page", {
         slug: "rules",
         parent_version: 2,
@@ -185,12 +172,10 @@ describe("content tools", () => {
       expect(miss.content).toContain("not found");
       expect(await pageBody()).toBe("Start: 9am.\nLunch: 1pm.\nEnd: 6pm.");
 
-      // a person saves over it while the agent worked with version 2
       await wiki.ana.replaceWikiPage(ws, "rules", {
         body: "Start: 8am.\nLunch: 1pm.\nEnd: 6pm.",
         parentVersion: 2,
       });
-      // replacing the whole body from the old version would erase Ana's change: rejected
       const clobber = await call("update_wiki_page", {
         slug: "rules",
         parent_version: 2,
@@ -200,7 +185,6 @@ describe("content tools", () => {
       expect(clobber.isError).toBe(true);
       expect(clobber.content).toContain("changed since version 2");
       expect(await pageBody()).toContain("Start: 8am.");
-      // the swap by passage still lands in the right place, with a warning; Ana's change stays
       const late = await call("update_wiki_page", {
         slug: "rules",
         parent_version: 2,
@@ -211,7 +195,6 @@ describe("content tools", () => {
       expect(late.content).toContain("[[Holidays]] does not match any page");
       expect(await pageBody()).toBe("Start: 8am.\nLunch: 1pm.\nEnd: 5pm. See [[Holidays]].");
 
-      // without parent_version, the agent doesn't even get to save
       const noBase = await call("update_wiki_page", {
         slug: "rules",
         edits: [{ old_str: "8am", new_str: "7am" }],
@@ -274,10 +257,8 @@ describe("content tools", () => {
       await call("link_to_wiki", { from: "onboarding", to: "holidays" });
       expect((await wiki.beto.getWikiPage(ws, "onboarding")).body).toContain("[[Holidays]]");
 
-      // undoing the append after the link: the page changed since
       expect((await undo(beto, ws, appended)).code).toBe("action.changed_since");
 
-      // a locked page: the agent doesn't touch it
       await wiki.ana.lockWikiPage(ws, "holidays", true);
       const locked = await call("update_wiki_page", {
         slug: "holidays",
@@ -288,7 +269,6 @@ describe("content tools", () => {
       expect(locked.isError).toBe(true);
       expect(locked.content).toContain("locked");
 
-      // the creation can't be undone once the page was edited
       expect((await undo(beto, ws, created)).code).toBe("action.changed_since");
     },
     SERVER_TEST_MS,
@@ -321,7 +301,6 @@ describe("content tools", () => {
       const forAna = await as(ana);
       const forBeto = await as(beto);
       const routine = await as(null);
-      // Ana reads it, but Lia is not on the list: Lia doesn't read it, not even for Ana
       let out = await forAna.call("open_wiki_page", { slug });
       expect(out.isError).toBe(true);
       expect(out.content).not.toContain("Secret plan");
@@ -329,11 +308,9 @@ describe("content tools", () => {
       await wiki.ana.setWikiPageAccess(ws, slug, { kind: "private", userIds: [], agentIds: [lia.id] });
       out = await forAna.call("open_wiki_page", { slug });
       expect(out.content).toContain("Secret plan");
-      // Beto asks the same Lia: he doesn't read it, so she doesn't read it for him either
       out = await forBeto.call("open_wiki_page", { slug });
       expect(out.isError).toBe(true);
       expect(out.content).not.toContain("Secret plan");
-      // nor change it, propose on it or link to it for him
       const open = await wiki.ana.createWikiPage(ws, { title: "Open", body: "Everyone." });
       const writes = [
         ["update_wiki_page", { slug, parent_version: 2, mode: "append", text: "x" }],
@@ -372,7 +349,6 @@ describe("content tools", () => {
       expect((await call("open_wiki_page", { slug: page.slug })).content).toContain(
         "This page takes changes only as proposals",
       );
-      // a passage that doesn't exist rejects the whole proposal
       const bad = await call("propose_wiki_edit", {
         slug: page.slug,
         parent_version: 1,
@@ -458,7 +434,6 @@ describe("content tools", () => {
       });
       const created = await action("issue_opened");
       const issue = await api<Issue>(beto, ws, "GET", "/issues/seq/1");
-      // The session runs in #general, which Ana reads too: only Beto, who asked, sees what the agent did.
       const [session] = await server.deps.db
         .select({ runId: schema.issueSessions.runId })
         .from(schema.issueSessions)
@@ -476,7 +451,6 @@ describe("content tools", () => {
           await api<{ sessions: IssueSession[] }>(who, ws, "GET", `/issues/${issue.id}/sessions`)
         ).sessions.map((s) => s.activities === null);
       expect([await activitiesOf(beto), await activitiesOf(ana)]).toEqual([[false], [true]]);
-      // The agent made it for the person who asked: they own it, the agent works it as its delegate.
       expect(issue).toMatchObject({
         status: "todo",
         assignee: { type: "person", id: beto.user.id },
@@ -492,7 +466,6 @@ describe("content tools", () => {
         priority: "high",
       });
       expect((await call("update_issue", { number: 1, status: "done" })).isError).toBe(true);
-      // a PR link only with http(s): javascript: would become an href on the issue's screen
       expect((await call("update_issue", { number: 1, pullRequest: "javascript:alert(1)" })).isError).toBe(
         true,
       );
@@ -522,7 +495,6 @@ describe("content tools", () => {
       expect((await undo(beto, ws, created, "redo")).status).toBe(200);
       expect((await api<Issue>(beto, ws, "GET", "/issues/seq/1")).status).toBe("todo");
 
-      // Beto left Lia's audience during the run: nothing is delegated on his behalf.
       await server.deps.db
         .update(schema.agents)
         .set({ visibilityMode: "owner" })
@@ -541,7 +513,6 @@ describe("content tools", () => {
       const { db } = server.deps;
       const withLia = async (channelId: string) =>
         db.insert(schema.channelMemberships).values({ channelId, memberType: "agent", memberId: lia.id });
-      // Neither reads #vault; only Lia reads #lia-only; only Beto reads #beto-only; both read #shared.
       const vault = await seedChannel(server, ws, { name: "vault", visibility: "private", members: [ana] });
       const liaOnly = await seedChannel(server, ws, {
         name: "lia-only",
@@ -584,7 +555,6 @@ describe("content tools", () => {
       }
       for (const i of seen)
         expect((await call("list_issues", { number: i.number })).content).toContain(i.title);
-      // Nothing of the hidden ones changed.
       const after = await db.select().from(schema.issues).where(eq(schema.issues.workspaceId, ws));
       for (const i of hidden) expect(after.find((r) => r.id === i.id)?.title).toBe(i.title);
       const comments = await db.select().from(schema.issueTimeline);
@@ -592,10 +562,8 @@ describe("content tools", () => {
         false,
       );
 
-      // With Ana asking, the Lia-only channel's issue shows: Ana reads it too.
       const { call: forAna } = await as(ana);
       expect((await forAna("list_issues", { number: hidden[1]?.number ?? 0 })).content).toContain("Lia only");
-      // Without a person (a routine), the agent alone: its own channels' issues, never one it isn't in.
       const { call: alone } = await as(null);
       expect((await alone("list_issues", { number: hidden[1]?.number ?? 0 })).content).toContain("Lia only");
       expect((await alone("list_issues", { number: hidden[2]?.number ?? 0 })).content).toBe(
@@ -622,7 +590,6 @@ describe("content tools", () => {
       expect((await undo(beto, ws, act, "redo")).status).toBe(200);
       expect((await routines())[0]?.active).toBe(true);
       expect((await call("schedule_routine", { prompt: "x", schedule: "whenever" })).isError).toBe(true);
-      // pausing and resuming by the tool; a routine of another agent is not found
       expect((await call("update_routine", { routineId: String(routine?.id), active: false })).isError).toBe(
         false,
       );
@@ -630,13 +597,11 @@ describe("content tools", () => {
       expect((await call("update_routine", { routineId: "rtn_other", active: true })).content).toContain(
         "not found",
       );
-      // without a person there's no calendar and no routine "on behalf of"
       const routineRun = await as(null);
       expect(
         (await routineRun.call("schedule_routine", { prompt: "x", schedule: "every day at 9am" })).isError,
       ).toBe(true);
 
-      // Ana is busy tomorrow from 9am to 6pm UTC; the common free time doesn't fall on that day
       const day = new Date(server.deps.now().getTime() + 86_400_000);
       const at = (h: number) =>
         new Date(Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), h)).toISOString();
@@ -658,11 +623,9 @@ describe("content tools", () => {
         );
       expect((await range(beto)).proposals.map((p) => p.title)).toEqual(["Sync"]);
       expect((await range(ana)).proposals).toHaveLength(1);
-      // the events the person asking sees in the calendar, and only those
       const events = (await range(beto)).events.map((e) => e.title);
       const listed = (await call("list_events", { from: at(0), to: at(23) })).content;
       for (const title of events) expect(listed).toContain(title);
-      // A whole day two days on, from its start (the time of day of the run must not put `from` past `to`).
       const after = new Date(day.getTime() + 2 * 86_400_000).toISOString().replace(/T.*/, "");
       expect(
         (await call("list_events", { from: `${after}T00:00:00.000Z`, to: `${after}T23:00:00.000Z` })).content,
@@ -716,7 +679,6 @@ describe("content tools", () => {
         agentIds: [lia.id],
       });
       await call("add_wiki_page", { title: "Notes", body: "Start." });
-      // asked by Beto, who can't read it: the warning is the same as for a title that doesn't exist
       const warned = await call("update_wiki_page", {
         slug: "notes",
         parent_version: 1,
@@ -725,7 +687,6 @@ describe("content tools", () => {
       });
       expect(warned.content).toContain("[[Layoffs]] does not match any page");
       expect(warned.content).toContain("[[Nothing here]] does not match any page");
-      // asked by Ana, who reads it: no warning for it, but its title can't go onto a page everyone reads
       const forAna = await as(ana);
       const seen = await forAna.call("update_wiki_page", {
         slug: "notes",
@@ -739,7 +700,6 @@ describe("content tools", () => {
       expect(link.isError).toBe(true);
       expect(link.content).toContain("Not everyone who reads");
       expect((await wiki.ana.getWikiPage(ws, "plain")).body).toBe("Open to all.");
-      // the other way round is fine: everyone who reads the restricted page reads the open one
       expect((await forAna.call("link_to_wiki", { from: slug, to: "plain" })).content).toBe(
         'Linked "Layoffs" to "Plain".',
       );
@@ -764,12 +724,10 @@ describe("content tools", () => {
         content: { kind: "document", markdown: "minutes" },
         channelId: board,
       });
-      // Lia and Beto both see it, but #general is everyone's
       const out = await call("share_drive_file", { fileId: file.id });
       expect(out.isError).toBe(true);
       expect(out.content).toContain("belongs to another channel");
       expect(cards).toEqual([]);
-      // a workspace file is shared
       const open = await api<FileDetail>(ana, ws, "POST", "/files", {
         title: "Handbook",
         content: { kind: "document", markdown: "rules" },
@@ -804,8 +762,6 @@ describe("content tools", () => {
       expect(change).toMatchObject({ isError: true, content: `Routine ${id} not found` });
       const [row] = await server.deps.db.select().from(schema.routines).where(eq(schema.routines.id, id));
       expect(row?.active).toBe(true);
-      // from #general, everyone's channel, nobody acts on it: not Ana, its creator and the workspace's owner,
-      // and not a run with no person (a routine's own run, whose requester is the routine's creator)
       for (const asker of [ana, null]) {
         const run = await as(asker);
         expect((await run.call("list_routines", {})).content).toBe("You have no routines.");
@@ -813,7 +769,6 @@ describe("content tools", () => {
       }
       const [still] = await server.deps.db.select().from(schema.routines).where(eq(schema.routines.id, id));
       expect(still?.active).toBe(true);
-      // in its own channel it shows, with Ana or with no person
       await server.deps.db
         .insert(schema.channelMemberships)
         .values({ channelId: board, memberType: "agent", memberId: lia.id });
@@ -821,7 +776,6 @@ describe("content tools", () => {
         const run = await toolRun(server, { workspaceId: ws, agent: lia, channelId: board, asker });
         expect((await run.call("list_routines", {})).content).toContain("Payroll digest");
       }
-      // a routine of a public channel is everyone's to know about
       const pub = await seedChannel(server, ws, { name: "news", members: [ana] });
       await server.deps.db.insert(schema.routines).values({
         id: newId("rtn"),
@@ -853,7 +807,6 @@ describe("content tools", () => {
       expect(page.slug).toBeTruthy();
       const body = (await wiki.ana.getWikiPage(ws, page.slug)).body;
       expect(body.length).toBe(500_000);
-      // one change grows by 2 and another shrinks by 4: together they fit, the first alone doesn't
       const out = await call("propose_wiki_edit", {
         slug: page.slug,
         parent_version: 1,
@@ -873,7 +826,6 @@ describe("content tools", () => {
     async () => {
       const { workspaceId: ws, wiki, ana, lia, general, call } = await team();
       const { db } = server.deps;
-      // the page is 499,997 characters when the agent reads it; another save takes it to 500,000 first
       const page = await wiki.ana.createWikiPage(ws, {
         title: "Almost full",
         body: `${"x".repeat(499_994)}END`,
@@ -893,7 +845,6 @@ describe("content tools", () => {
       expect(proposal.content).toContain("would pass 500000 characters");
       expect((await wiki.ana.listWikiPageAnnotations(ws, page.slug)).proposals).toEqual([]);
 
-      // a routine of #general moves to a private channel between the visibility check and the write
       const board = await seedChannel(server, ws, { name: "board", visibility: "private", members: [ana] });
       const id = newId("rtn");
       await db.insert(schema.routines).values({
@@ -952,7 +903,6 @@ describe("content tools", () => {
         { agentId: lia.id, workspaceId: ws, connectionId: "", scope: "deny:update_drive_file" },
       ]);
 
-      // Creating a new binary artifact succeeds under drive:write even when update_drive_file is denied.
       const created = await call("generate_drive_artifact", {
         title: "Policy Report",
         spec: { format: "pdf", title: "Policy Report", blocks: [{ type: "paragraph", text: "v1" }] },
@@ -963,7 +913,6 @@ describe("content tools", () => {
       const file = files.find((f) => f.title === "Policy Report");
       expect(file).toBeDefined();
 
-      // Updating / saving a new version of that existing file is blocked by deny:update_drive_file.
       const updated = await call("generate_drive_artifact", {
         title: "Policy Report v2",
         fileId: String(file?.id),
@@ -973,7 +922,6 @@ describe("content tools", () => {
       expect(updated.isError).toBe(true);
       expect(updated.content).toContain("permission to update");
 
-      // Version remains 1.
       const detail = await api<FileDetail>(beto, ws, "GET", `/files/${file?.id}`);
       expect(detail.version).toBe(1);
     },

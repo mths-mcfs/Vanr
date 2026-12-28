@@ -1,19 +1,11 @@
-// Fake S3, but a real one: local HTTP in path style (/bucket/key), with PUT, GET, HEAD,
-// DELETE, multipart and paginated ListObjectsV2. Signature vectors live in s3.test.ts.
 export interface FakeS3 {
   endpoint: string;
   bucket: string;
   objects: Map<string, { bytes: Uint8Array; type: string }>;
-  /** Makes the step fail with 403 (tests the connection test report). */
   failOn: Set<"PUT" | "GET" | "LIST" | "DELETE">;
   unsigned: number;
   pending: number;
   aborted: number;
-  /**
-   * Answers a request instead of the bucket when it returns a response (any status, a body that breaks in
-   * the middle, a promise that never settles for a deadline); null lets the bucket answer. `list` is true for
-   * ListObjectsV2.
-   */
   override:
     | ((req: {
         method: string;
@@ -35,8 +27,6 @@ export function startFakeS3(bucket = "workshop", pageSize = 1000): FakeS3 {
   let aborted = 0;
   const server = Bun.serve({
     port: 0,
-    // No idle timeout: a request the test holds open stays open until the client closes it (or the stop),
-    // so a test can see whether the server closed its connection to the bucket.
     idleTimeout: 0,
     async fetch(req) {
       const url = new URL(req.url);
@@ -126,7 +116,6 @@ export function startFakeS3(bucket = "workshop", pageSize = 1000): FakeS3 {
           etag: '"x"',
           "last-modified": new Date().toUTCString(),
         };
-        // A GET with `Range: bytes=a-b` answers that slice, as S3 does (the client reads ranges this way).
         const range =
           req.method === "GET" ? /^bytes=(\d+)-(\d*)$/.exec(req.headers.get("range") ?? "") : null;
         if (range) {

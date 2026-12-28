@@ -1,4 +1,3 @@
-// Regression tests for batched sessionsOfIssue activities and pre-indexed toIssues lookups.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -77,7 +76,6 @@ describe("issue-sessions and toIssues batching", () => {
         .returning();
       if (!issue) throw new Error("issue insert returned nothing");
 
-      // 1. Readable run with steps
       const readableRunId = newId("run");
       await db.insert(schema.runs).values({
         id: readableRunId,
@@ -105,7 +103,6 @@ describe("issue-sessions and toIssues batching", () => {
         },
       ]);
 
-      // 2. Readable run with zero events
       const emptyRunId = newId("run");
       await db.insert(schema.runs).values({
         id: emptyRunId,
@@ -117,7 +114,6 @@ describe("issue-sessions and toIssues batching", () => {
         createdAt: now,
       });
 
-      // 3. Unreadable run (sourceChannelId is a private channel Ana cannot read)
       const unreadableRunId = newId("run");
       await db.insert(schema.runs).values({
         id: unreadableRunId,
@@ -218,7 +214,6 @@ describe("issue-sessions and toIssues batching", () => {
         },
       ]);
 
-      // Add 14 more sessions so any per-session N+1 would exceed the O(1) SQL bound.
       for (let i = 0; i < 14; i++) {
         await db.insert(schema.issueSessions).values({
           id: newId("ises"),
@@ -243,17 +238,11 @@ describe("issue-sessions and toIssues batching", () => {
       expect(sqlCount).toBeLessThanOrEqual(6);
 
       const byId = new Map(sessions.map((s) => [s.id, s]));
-      // Requester + readable channel + runId === null -> []
       expect(byId.get(sPendingReadable)?.activities).toEqual([]);
-      // Requester + unreadable channel + runId === null -> null
       expect(byId.get(sPendingUnreadableChan)?.activities).toBeNull();
-      // Requester + readable channel + non-null unreadable runId -> null
       expect(byId.get(sUnreadableRun)?.activities).toBeNull();
-      // Requester + readable channel + readable run with 0 steps -> []
       expect(byId.get(sReadableEmptyRun)?.activities).toEqual([]);
-      // Requester + readable channel + readable run with steps -> non-empty array
       expect(byId.get(sReadableWithSteps)?.activities?.length).toBeGreaterThan(0);
-      // Non-requester -> null
       expect(byId.get(sOtherRequester)?.activities).toBeNull();
     },
     SERVER_TEST_MS,

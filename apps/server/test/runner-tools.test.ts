@@ -1,7 +1,3 @@
-// The agent using the runner lent to it, end to end with the real runner (a sandbox that only reports on): commands and files,
-// the workspace's command timeout, and a secret request delivered sealed from the card. The agent's runtime
-// (the model loop) comes with a later module, so each tool call goes through `runTool` with the tools the runtime
-// would pick for the agent (`environmentToolsFor`), as the person who asked; the people's side goes over HTTP.
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,13 +38,11 @@ async function api(who: Person, method: string, path: string, payload?: unknown)
   return { status: res.status, body: res.status === 204 ? null : await body(res) };
 }
 
-/** Ana owns the workspace and pairs a real runner; Caio (an admin) asks Lia, Ana's agent lent that runner, for tools. */
 async function setup() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
   const ws = `/api/v1/workspaces/${workspaceId}`;
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
-  // Whoever asks the agent for runner tools must be able to use the runner too: an admin of the workspace.
   const caio = await memberOf(server, workspaceId, "Caio", email("caio"), "admin");
   const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
   const home = mkdtempSync(join(tmpdir(), "runner-"));
@@ -81,7 +75,6 @@ async function setup() {
   });
   expect(lent.status).toBe(200);
 
-  /** Caio asks Lia for one tool, with the tools the runtime would give her now. */
   const ask = async (tool: string, input: unknown, over: Partial<ToolContext> = {}) => {
     const [agent] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia.id));
     if (!agent) throw new Error("agent gone");
@@ -145,13 +138,11 @@ describe("the agent's runner", () => {
       expect((await t.ask("environment_stop", {})).result).toBe("Your runner is stopped.");
       expect((await t.ask("execute_code", { command: "echo x" })).result).toContain("environment_start");
       expect((await t.ask("environment_start", {})).result).toBe("Your runner is ready.");
-      // A paired runner keeps its rule after a person's stop: a run without a person starts it again.
       expect((await api(t.ana, "POST", `${t.ws}/agents/${t.lia.id}/environment/stop`)).status).toBe(200);
       expect((await t.ask("environment_start", {}, { personId: null, trigger: null })).result).toBe(
         "Your runner is ready.",
       );
 
-      // A workspace that requires approval for commands: the call waits for the person's decision.
       const asked: ApprovalRequest[] = [];
       expect((await api(t.ana, "PUT", `${t.ws}/sandbox-settings`, { requireApproval: true })).status).toBe(
         200,
@@ -164,7 +155,6 @@ describe("the agent's runner", () => {
       expect(asked[0]?.preview.title).toBe("Run a command in your environment");
       expect(approved.result).toContain("approved");
 
-      // Without a runner, the tools leave the agent. The notice goes out in the shape of every `environment.updated`.
       const sent = spyOn(server.deps.hub, "toWorkspace");
       expect(
         (await api(t.ana, "PUT", `${t.ws}/agents/${t.lia.id}/environment/target`, { runnerId: null })).status,
@@ -207,7 +197,6 @@ describe("the agent's runner", () => {
     async () => {
       const t = await setup();
       const asked: ApprovalRequest[] = [];
-      // Approval required for commands: a computation that reaches nothing is not one.
       expect((await api(t.ana, "PUT", `${t.ws}/sandbox-settings`, { requireApproval: true })).status).toBe(
         200,
       );
@@ -271,7 +260,6 @@ describe("the agent's runner", () => {
       const data = { runnerId: t.config.runnerId };
       const socket = { data, send: (s: string) => legacy.push(s), close() {} };
       const has = hub.has.bind(hub);
-      // The change comes right after the check, as it can while the call reads the workspace's limits.
       const check = spyOn(hub, "has").mockImplementation((id, feature) => {
         const able = has(id, feature);
         if (change.startsWith("the agent")) hub.cancelPending(id, t.lia.id);
@@ -318,7 +306,6 @@ describe("the agent's runner", () => {
       expect(delivered.body.status).toBe("delivered");
       expect((await deliver(t.caio, id, box)).body.error.code).toBe("secret.closed");
 
-      // An expired request: its own code, so the screen doesn't say someone answered.
       const late = (
         await t.ask("request_secret", { name: "OTHER_TOKEN", purpose: "For the other shop" })
       ).cards
@@ -353,7 +340,6 @@ describe("the agent's runner", () => {
       const evaluated = await t.ask("code_eval", { code: `console.log("${value}"); "${value}"` });
       expect(evaluated.result).toBe("result: [secret:API_TOKEN]\nconsole:\n[secret:API_TOKEN]\n");
 
-      // Declining another request; a file as the target. A lowercase name fails at the boundary.
       const second = (
         await t.ask("request_secret", { name: "SSH_KEY", purpose: "Deploy", file: ".ssh/id" })
       ).cards

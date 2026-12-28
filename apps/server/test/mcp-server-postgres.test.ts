@@ -1,4 +1,3 @@
-// Real PostgreSQL regression test for /api/mcp (the lastUsedAt throttle UPDATE must bind cleanly on Postgres).
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
@@ -52,7 +51,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("MCP route on real Postgres"), ()
         expect(afterInit?.lastUsedAt).toBeInstanceOf(Date);
         const firstUsedAt = afterInit?.lastUsedAt as Date;
 
-        // Within the 60s throttle window, the route still returns 200 and leaves lastUsedAt unchanged.
         const list1 = await rpc(2, "tools/list");
         expect(list1.status).toBe(200);
         const [withinWindow] = await server.deps.db
@@ -61,7 +59,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("MCP route on real Postgres"), ()
           .where(eq(schema.mcpTokens.id, id));
         expect(withinWindow?.lastUsedAt?.getTime()).toBe(firstUsedAt.getTime());
 
-        // Move lastUsedAt older than 60s so the column-encoded < comparison fires on real Postgres.
         const stale = new Date(firstUsedAt.getTime() - 120_000);
         await server.deps.db
           .update(schema.mcpTokens)

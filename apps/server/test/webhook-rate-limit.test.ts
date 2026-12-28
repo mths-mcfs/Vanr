@@ -1,4 +1,3 @@
-// Routine webhook rate limiting (#60): per hook id and per verified client IP on 401 failures.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   WEBHOOK_AUTH_FAIL_LIMIT,
@@ -99,9 +98,7 @@ describe("routine webhook rate limits (#60)", () => {
       expect(body.error.code).toBe("rate_limited");
       expect(body.error.params.retryAfterSeconds).toBeGreaterThanOrEqual(1);
       expect(Number(blocked.headers.get("retry-after"))).toBe(body.error.params.retryAfterSeconds);
-      // Another hook id still works.
       expect((await sendSigned(server, hookB.path, hookB.secret, "ok-b", "198.51.100.10")).status).toBe(202);
-      // After the window passes, hookA accepts again.
       skewMs += WEBHOOK_HOOK_LIMIT.windowMs + 1000;
       expect((await sendSigned(server, hookA.path, hookA.secret, "after-win", "198.51.100.10")).status).toBe(
         202,
@@ -128,12 +125,9 @@ describe("routine webhook rate limits (#60)", () => {
       expect((await sendSigned(server, hook.path, hook.secret, "blocked-signed", attackerIp)).status).toBe(
         429,
       );
-      // A legitimately signed delivery to hook B from the same NAT IP still succeeds.
       expect((await sendSigned(server, hookB.path, hookB.secret, "nat-ok-b", attackerIp)).status).toBe(202);
-      // A different verified client IP behind the trusted proxy still succeeds on hook A.
       expect((await sendSigned(server, hook.path, hook.secret, "good-1", goodIp)).status).toBe(202);
 
-      // Untrusted peer spoofing different X-Forwarded-For values shares one peer bucket and still hits 429.
       const untrustedHook = await createHook(untrustedServer, "untrusted");
       for (let i = 0; i < WEBHOOK_AUTH_FAIL_LIMIT.max; i++) {
         expect((await sendBad(untrustedServer, untrustedHook.path, `192.0.2.${i + 1}`)).status).toBe(401);

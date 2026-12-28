@@ -1,7 +1,3 @@
-// A desk turn pays with its sector's credential, on the real provider lookup (#287 PR-5, R2): a local server stands in
-// for OpenAI's API, and the installation holds its own Anthropic key all along. A sector whose execution profile names
-// a credential it was granted answers on that key; once the grant is revoked, the turn fails closed and no key, the
-// workspace's nor the installation's, is used in its place. A named model the key can't run is never sent to it.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -83,10 +79,6 @@ beforeEach(() => {
   sent.length = 0;
 });
 
-/**
- * A desk world whose workspace's primary key and its sector's own key are both OpenAI keys, the sector's granted to
- * it and named by its execution profile. Unpinned, the sector names no key and holds no grant: the workspace's answers.
- */
 async function world(profile: Record<string, string> = {}, opts: { pinned?: boolean } = {}) {
   const pinned = opts.pinned ?? true;
   const w = await deskWorld(server, scriptedDesk());
@@ -120,7 +112,6 @@ async function world(profile: Record<string, string> = {}, opts: { pinned?: bool
     await w.post(text);
     await settle(server);
   };
-  /** An operator's draft on a conversation the customer opened, and the calls only the draft made. */
   const draft = async () => {
     await w.joinSector(w.member);
     const res = await w.post("Hello");
@@ -205,7 +196,6 @@ describe("a desk turn pays with its sector's credential", () => {
           })
         ).status,
       ).toBe(200);
-      // The sector's lookup refuses the pairing itself, so no provider ever gets a model it doesn't run.
       const runtime = server.deps.runtime;
       const lookup = runtime.providerForSector.bind(runtime);
       const answers: unknown[] = [];

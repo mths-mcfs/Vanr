@@ -1,7 +1,3 @@
-// In a draft-first run the answer is the requester's private draft, so a runner tool that writes a request and
-// posts its card in the channel is refused before it writes anything: a secret request, a person's turn in the
-// browser, and the network requests a blocked command would open. A memory change is refused too: the channel
-// hears of it.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";
@@ -55,7 +51,6 @@ afterAll(async () => {
 let n = 0;
 const email = (who: string) => `${who}${++n}@draft-tools.test`;
 
-/** The proxy blocks this host on every command. */
 const blocking: Answerer = (req, runner) =>
   req.op === "exec"
     ? {
@@ -72,7 +67,6 @@ const blocking: Answerer = (req, runner) =>
       }
     : doing(req, runner);
 
-/** Ana pairs a fake runner with the browser on and lends it to Lia; Caio (an admin) asks Lia in #general. */
 async function setup() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
@@ -92,7 +86,6 @@ async function setup() {
   return { ana, caio, lia, ask, workspaceId, general, fake };
 }
 
-/** A digest of every table's rows (inserts, updates and deletes all change it), by table. */
 async function tableDigests(): Promise<Record<string, string>> {
   const db = server.deps.db;
   const tables = (await db.execute(
@@ -137,16 +130,13 @@ describe("runner tools in a private draft", () => {
       ).toEqual([]);
 
       const blocked = await t.ask("execute_code", { command: "curl https://evil.example" }, draft);
-      // A command can reach the network: in a draft it doesn't run at all.
       expect(blocked.result).toBe(DRAFT_REFUSAL);
       expect(
         await server.deps.db.select().from(networkRequests).where(eq(networkRequests.agentId, t.lia.id)),
       ).toEqual([]);
-      // Caio's draft stays off Ana's computer: the code alone would carry what he wrote.
       expect((await t.ask("code_eval", { code: "'Carla leaves'" }, draft)).result).toBe(DRAFT_REFUSAL);
       expect([...secret.cards, ...turn.cards, ...blocked.cards]).toEqual([]);
 
-      // Outside a draft the same blocked command opens a request with its card.
       const open = await t.ask("execute_code", { command: "curl https://evil.example" });
       expect(open.cards).toHaveLength(1);
     },
@@ -162,7 +152,6 @@ describe("runner tools in a private draft", () => {
       const sales = await seedChannel(server, workspaceId, { name: "sales", members: [ana, caio] });
       const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general, sales] });
       const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: caio });
-      // One memory saved outside a draft, for the edit and the forget to aim at.
       const saved = await run.call("remember", { text: "Kiln B runs hot" });
       const id = /mem_[a-z0-9]+/.exec(saved.content)?.[0];
       expect(id).toBeTruthy();
@@ -184,7 +173,6 @@ describe("runner tools in a private draft", () => {
           expect.stringContaining("private draft"),
         ]);
       }
-      // With all three risks in the run (the rule of two), the call would go to the reviewer: a draft asks none.
       let reviewed = 0;
       const risk = new RiskTracker();
       risk.raise({ flag: "A", source: "email from x@outside.test" });
@@ -200,7 +188,6 @@ describe("runner tools in a private draft", () => {
             reviewed++;
             return null;
           },
-          // As the runtime answers in a draft: rejected, no card.
           requestApproval: async () => ({
             id: "",
             decision: "rejected",
@@ -210,7 +197,6 @@ describe("runner tools in a private draft", () => {
         },
       );
       expect([reacted.isError, reviewed]).toEqual([true, 0]);
-      // A post to another channel that a standing rule lets through without asking is still refused.
       const ruled = await run.call(
         "post_message",
         { channel: "sales", text: "Client X gets 40% off" },
@@ -241,7 +227,6 @@ describe("runner tools in a private draft", () => {
         channelId: t.general,
         asker: t.caio,
       });
-      // An issue made outside a draft, for the comment to aim at.
       const made = await run.call("create_issue", { title: "Pump leaks" });
       expect(made.isError).toBe(false);
       const draft = { draftFor: t.caio.user.id };
@@ -317,7 +302,6 @@ describe("runner tools in a private draft", () => {
         if (out.result !== DRAFT_REFUSAL) allowed.push(tool.name);
       }
       expect(allowed).toEqual([]);
-      // Nothing reached the runner's browser: no page for the live view to show, and no tab left for the next run.
       const sent = t.fake.runner.frames.filter(
         (f) => f.type === "request" && String((f as { op?: string }).op).startsWith("browser."),
       );
@@ -342,9 +326,7 @@ describe("runner tools in a private draft", () => {
         ...runner,
       ];
       const names = new Set(all.map((tool) => tool.name));
-      // The runner's browser tools are there: the walk sees every source.
       expect(names.has("browser_click")).toBe(true);
-      // Every listed name is a real read (a typo, or a writing tool listed, would hide the gap).
       expect(
         [...DRAFT_ALLOWED].filter((name) => !all.some((t) => t.name === name && allowedInDraft(t))),
       ).toEqual([]);
@@ -354,11 +336,9 @@ describe("runner tools in a private draft", () => {
         channelId: t.general,
         asker: t.caio,
       });
-      // A page to read, made outside the draft.
       const page = await run.call("add_wiki_page", { title: "Layoff procedure", body: "Carla's exit" });
       const slug = /layoff-procedure[a-z0-9-]*/.exec(page.content)?.[0];
       expect(slug).toBeTruthy();
-      // The agent's environment is running, so a runner read would mark it used.
       await server.deps.db
         .insert(agentEnvironments)
         .values({ agentId: t.lia.id, workspaceId: t.workspaceId, status: "running" });
@@ -366,7 +346,6 @@ describe("runner tools in a private draft", () => {
       const writesAllowed: string[] = [];
       const notRefused: string[] = [];
       const mailbox = "shop@draft-tools.test";
-      // A valid input for every allowed tool, so each one gets past its input check and runs its body.
       const inputs: Record<string, unknown> = {
         search: { query: "Carla", limit: 5 },
         code_run: { code: "return 1;" },
@@ -399,13 +378,9 @@ describe("runner tools in a private draft", () => {
         list_files: { path: "/work" },
       };
       expect([...DRAFT_ALLOWED].filter((name) => !(name in inputs))).toEqual([]);
-      // The allowed tools, run in the draft, change no row anywhere. A first pass outside the draft does the
-      // workspace's one-time setup (a read can make the default board), so only the draft's writes would count.
       const outside = run.ctx({});
       for (const tool of all.filter((tool) => allowedInDraft(tool)))
         await runTool(outside, [tool], tool.name, inputs[tool.name] ?? {}).catch(() => null);
-      // Let setup's domain_events (like `add_wiki_page`'s `wiki.page_updated`) finish delivering before the
-      // snapshot so the background bus poll doesn't flip `domain_events` mid-check.
       const drainUntil = Date.now() + 5_000;
       while (Date.now() < drainUntil) {
         const [pending] = await server.deps.db
@@ -421,7 +396,6 @@ describe("runner tools in a private draft", () => {
       for (const tool of all) {
         if (allowedInDraft(tool)) {
           if (tool.effect !== "K0") writesAllowed.push(tool.name);
-          // The fake runner's answers don't fit every read: a read that fails still must not write.
           const out = await runTool(ctx, [tool], tool.name, inputs[tool.name] ?? {}).catch(() => null);
           if (out?.content.startsWith("Invalid input")) invalid.push(tool.name);
           continue;

@@ -1,9 +1,3 @@
-// Changing the bucket while a Drive file is being saved into it. The bytes reach the bucket, the test holds
-// the save before its row is recorded and changes the destination, in both orders:
-//   change first: the change finds no row yet and is accepted; the save then sees another destination, undoes
-//     itself (the object leaves the old bucket, no row) and answers storage.destination_changed;
-//   save first: the row is recorded, the change counts it and is rejected.
-// Without the check at the row, the first order leaves a file whose download answers 404 (the visible defect).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
@@ -49,7 +43,6 @@ function send(who: Person, workspaceId: string, text: string) {
   return who.browser.fetch(`${W(workspaceId)}/files/files`, { method: "POST", body: form });
 }
 
-/** Holds the next Drive write right after its bytes reached the store, before its row is recorded. */
 function holdAfterPut() {
   const blobs = server.deps.blobs;
   const put = blobs.put.bind(blobs);
@@ -91,7 +84,6 @@ describe("a destination change racing a Drive write", () => {
     expect(await fileRows(workspaceId)).toEqual([]);
     expect(inBucket("old-a", workspaceId)).toEqual([]);
     expect(inBucket("new-a", workspaceId)).toEqual([]);
-    // Sending it again lands in the new destination and downloads.
     const again = await body(await send(ana, workspaceId, "raced"));
     expect(inBucket("new-a", workspaceId)).toHaveLength(1);
     expect(await (await ana.browser.fetch(`${W(workspaceId)}/files/${again.id}/blob`)).text()).toBe("raced");
@@ -144,7 +136,6 @@ describe("a destination change racing a Drive write", () => {
 });
 
 describe("stale storage writes (#93)", () => {
-  /** Proxy in front of fake S3 that pauses the first PUT probe until released. */
   function slowProbeProxy() {
     let entered!: () => void;
     let release!: () => void;

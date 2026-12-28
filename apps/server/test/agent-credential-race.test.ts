@@ -1,9 +1,3 @@
-// A key revoked while an agent is being saved on it. The save checks the key and the model inside the transaction that
-// writes the agent, after holding the workspace's keys, and the revocation holds the same row: whichever comes first,
-// no agent ends up on a revoked key, nor on a model whose provider just lost the workspace's last key.
-// The test forces each order on the real server. Revoked first: the revocation runs right before the save's
-// transaction opens, after everything the save checked before it (the old window). Saved first: the revocation is
-// asked while the save's transaction is open, and lands after it commits.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type Api, ApiError, createClient } from "@vanr/client";
 import type { CredentialProvider } from "@vanr/contract";
@@ -17,7 +11,6 @@ const { agents, credentials } = schema;
 
 let server: RunningServer;
 beforeAll(async () => {
-  // The installation's Anthropic key answers when a workspace has none: an OpenAI model is then refused.
   server = await startTestServer({ realModels: true, env: { ANTHROPIC_API_KEY: "sk-ant-installation" } });
 }, SERVER_TEST_MS);
 afterAll(() => server?.stop(), SERVER_TEST_MS);
@@ -41,7 +34,6 @@ async function team() {
     return id;
   };
   const revoke = (credentialId: string) => client.deleteCredential({ workspaceId, credentialId });
-  /** The workspace's one agent, its Principal Agent, set on `more` (Claude's model and no key unless given). */
   const create = async (name: string, more: { model?: string; credentialId?: string } = {}) => {
     const { id: agentId } = await client.getPrincipalAgent({ workspaceId });
     const body = { name, model: more.model ?? "claude-haiku-5-5", credentialId: more.credentialId ?? null };
@@ -50,10 +42,6 @@ async function team() {
   return { client, workspaceId, key, primary, revoke, create };
 }
 
-/**
- * Runs `work` once, as the next transaction opens: after all the request checked before it. Returns whether it ran,
- * so a write that opens no transaction fails the test instead of passing it unforced.
- */
 function revokedFirst(work: () => Promise<unknown>) {
   const { db } = server.deps;
   const open = db.transaction;
@@ -67,10 +55,6 @@ function revokedFirst(work: () => Promise<unknown>) {
   return ran;
 }
 
-/**
- * Starts `work` inside the next transaction, before its first statement, without waiting for it: it lands once that
- * transaction commits (PGlite runs one at a time, as the held keys make Postgres do). `landed` settles after it.
- */
 function savedFirst(work: () => Promise<unknown>) {
   const { db } = server.deps;
   const open = db.transaction;
@@ -81,6 +65,7 @@ function savedFirst(work: () => Promise<unknown>) {
     return (await open.call(
       db,
       async (tx) => {
+        // Start without awaiting: PGlite serializes work behind this open transaction so it lands right after commit.
         landed = work();
         return body(tx);
       },
@@ -162,7 +147,6 @@ describe("a key revoked right before the agent's write", () => {
 });
 
 describe("back to the model, and an installation with no key of its own", () => {
-  /** The agent on Claude Code, its model for the API left saved, as a switch to a runner leaves it. */
   const onRunner = (agentId: string) =>
     server.deps.db.update(agents).set({ harnessKind: "claude_code" }).where(eq(agents.id, agentId));
   const toModel = (client: Api, workspaceId: string, agentId: string) =>
@@ -177,7 +161,6 @@ describe("back to the model, and an installation with no key of its own", () => 
       await onRunner(agentId);
       expect((await toModel(client, workspaceId, agentId)).resolvedModel).toBe("gpt-6-luna");
 
-      // The OpenAI key goes right before the switch writes: the installation's Anthropic key answers now.
       await onRunner(agentId);
       const ran = revokedFirst(() => revoke(id));
       const back = await toModel(client, workspaceId, agentId);
@@ -196,7 +179,6 @@ describe("back to the model, and an installation with no key of its own", () => 
       config.model = { provider: "workspace_only" };
       try {
         const { client, workspaceId, primary, revoke, create } = await team();
-        // Nothing answers yet: the Principal Agent is on the model it always starts on.
         expect((await client.getPrincipalAgent({ workspaceId })).model).toBe("claude-haiku-5-5");
         const id = await primary("openai");
         const { id: agentId } = await create("lia", { model: "gpt-6-luna" });
@@ -225,10 +207,6 @@ describe("back to the model, and an installation with no key of its own", () => 
 });
 
 describe("the test model of a development installation", () => {
-  /**
-   * Development: the test model answers whoever no live key pays for. Lia, on Codex with `gpt-6-luna` saved for the
-   * API, pays with the primary OpenAI key, revoked after the test model was checked and before the keys are held.
-   */
   async function lia(body: { harness: "model"; model?: string }) {
     const { config } = server.deps;
     const installed = config.model;
@@ -281,7 +259,6 @@ describe("a key revoked while the agent's write is open", () => {
       expect(cred?.revokedAt).not.toBeNull();
       expect((await agentRow(agent.id))?.credentialId).toBeNull();
 
-      // The same on an edit that moves an existing agent to a key.
       const other = await key("openai");
       const { id: agentId } = await create("lia");
       const later = savedFirst(() => revoke(other.id));

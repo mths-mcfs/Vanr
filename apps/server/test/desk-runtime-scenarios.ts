@@ -1,6 +1,3 @@
-// Desk runtime scenarios, registered by desk-runtime.test.ts (PGlite) and desk-runtime-postgres.test.ts (a real
-// Postgres): debounce across webhook bursts, the generation fence, the save's database fence, idempotent flushes,
-// the unbound and paused-sector rules, the scoped Base and calendar projections, the domain events and the budget.
 import { describe, expect, test } from "bun:test";
 import type { SectorBudgetPort } from "@vanr/contract";
 import { batchIdempotencyKey, DeskToolset } from "@vanr/desk-runtime";
@@ -39,7 +36,6 @@ const PHONE = "5511900000001";
 let seq = 0;
 
 interface WorldOptions {
-  /** Null leaves the bridge unbound. */
   bound?: boolean;
   debounceMs?: number;
   tools?: string[];
@@ -47,7 +43,6 @@ interface WorldOptions {
   deskConfig?: Record<string, unknown>;
 }
 
-/** A workspace with a sector, an agent and an auto-replying UAZAPI bridge bound to the sector, with no agent on it. */
 export async function deskWorld(server: RunningServer, model: ScriptedDesk, opts: WorldOptions = {}) {
   const n = ++seq;
   const tag = `w${n}x${Date.now().toString(36)}`;
@@ -125,7 +120,6 @@ export async function deskWorld(server: RunningServer, model: ScriptedDesk, opts
         .from(schema.externalBridges)
         .where(eq(schema.externalBridges.id, bridgeId))
     )[0];
-  /** Seats a person in the bridge's sector (a plain member is outside it until then). */
   const joinSector = (who: { user: { id: string } }) =>
     server.deps.db.insert(schema.sectorMembers).values({ workspaceId, sectorId, userId: who.user.id });
   return {
@@ -149,7 +143,6 @@ export async function deskWorld(server: RunningServer, model: ScriptedDesk, opts
 }
 type World = Awaited<ReturnType<typeof deskWorld>>;
 
-/** A conversation with inbound messages written straight to the database, so no turn is queued. */
 export async function rawConversation(server: RunningServer, world: World, bodies: string[]) {
   const b = await world.bridgeRow();
   if (!b) throw new Error("no bridge");
@@ -197,7 +190,6 @@ export async function rawConversation(server: RunningServer, world: World, bodie
 
 const signal = () => new AbortController().signal;
 
-/** A reply saved by the desk and not yet dispatched: what a restart or a retry finds pending. */
 export async function pendingReply(server: RunningServer, world: World, text: string) {
   const raw = await rawConversation(server, world, ["Hi"]);
   const saved = await saveDeskOutcome(server.deps, {
@@ -215,7 +207,6 @@ export const messageRow = async (server: RunningServer, id: string) =>
   (await server.deps.db.select().from(msgs).where(eq(msgs.id, id)))[0];
 
 const KILLS = ["pause", "archive", "delete"] as const;
-/** The sector's kill switch, or its delete: the bridge is left unbound (`ON DELETE SET NULL`). */
 async function killSector(server: RunningServer, sectorId: string, kill: (typeof KILLS)[number]) {
   const db = server.deps.db;
   if (kill === "pause")
@@ -245,7 +236,7 @@ export function registerDeskScenarios(
         ]);
         expect(posted.map((p) => p.status)).toEqual([202, 202, 202]);
         await settle(server);
-        expect(world.asked()).toHaveLength(2); // one turn: the lead-field call, then the reply
+        expect(world.asked()).toHaveLength(2);
         const out = await world.outbound();
         expect(out.map((m) => m.body)).toEqual(["One answer for all three"]);
         const cid = posted[0]?.body.conversationId as string;
@@ -291,7 +282,6 @@ export function registerDeskScenarios(
           fields: { plan: "pro" },
         });
         expect(await world.events("desk.lead_captured")).toHaveLength(1);
-        // Both generations reached the model; only the second one's output exists.
         expect(world.asked()).toHaveLength(2);
       },
       SERVER_TEST_MS,
@@ -434,7 +424,6 @@ export function registerDeskScenarios(
           (await call(world.member, "POST", `${conv}/messages/${sent.body.message.id}/retry`)).status,
         ).toBe(200);
         await world.joinSector(world.member);
-        // No sector, no one to draft for it: the operator is told to bind one first.
         const unbound = await call(world.member, "POST", `${conv}/draft`, {
           instruction: "[[reply:Draft text]]",
         });
@@ -516,7 +505,6 @@ export function registerDeskScenarios(
         await settle(server);
         expect(world.asked()).toHaveLength(before);
 
-        // An operator touching the conversation before the reply left takes it back.
         const late = await pendingReply(server, world, "Late closing reply");
         const lateKey = late.rows.map((r) => r.id);
         await server.deps.db.insert(domainEvents).values({
@@ -605,7 +593,6 @@ export function registerDeskScenarios(
           const handoffs = await world.events("desk.handoff_requested");
           expect(handoffs.map((e) => e.payload.reason)).toEqual(["budget"]);
           expect((await world.outbound()).map((m) => m.body)).toEqual(["Paid answer"]);
-          // Out of budget, the conversation only waits: the desk answers again once the budget renews.
           const [conv] = await server.deps.db
             .select()
             .from(convs)
@@ -665,7 +652,6 @@ export function registerDeskScenarios(
           .from(schema.dbViews)
           .where(and(eq(schema.dbViews.databaseId, base.id), eq(schema.dbViews.name, "")));
 
-        // The route refuses grants that are not the workspace's or the Base's own.
         const other = await deskWorld(server, model);
         const foreign = await createDatabase(server.deps, {
           workspaceId: other.workspaceId,
@@ -697,7 +683,6 @@ export function registerDeskScenarios(
         };
         const search = () => deskCatalogSearch(server.deps, snap, { query: "Pizza", limit: 10 }, signal());
 
-        // A workspace Base the sector was not granted stays closed.
         expect(await search()).toEqual([]);
         const grantId = newId("sgr");
         await server.deps.db.insert(schema.sectorGrants).values({
@@ -712,34 +697,29 @@ export function registerDeskScenarios(
         expect(rows).toEqual([{ Name: "Pizza Margherita", Price: 30 }]);
         expect(JSON.stringify(rows)).not.toMatch(/Hidden|COST|public/);
 
-        // Through a turn, the model sees the same projection and nothing else.
         await world.post("[[catalog:Pizza]]");
         await settle(server);
         const [reply] = await world.outbound();
         expect(reply?.body).toContain("Pizza Margherita");
         expect(reply?.body).not.toMatch(/Pizza Hidden|COST|Secret cost/);
 
-        // Revoking the sector's grant closes it at once.
         await server.deps.db
           .update(schema.sectorGrants)
           .set({ revokedAt: new Date() })
           .where(eq(schema.sectorGrants.id, grantId));
         expect(await search()).toEqual([]);
-        // A Base the sector owns needs no grant; a view not granted never widens what shows.
         await server.deps.db
           .update(schema.dbDatabases)
           .set({ sectorId: world.sectorId })
           .where(eq(schema.dbDatabases.id, base.id));
         expect((await search()).map((r) => r.Name)).toEqual(["Pizza Margherita"]);
         expect(allView?.id).not.toBe(publicView);
-        // Another tenant's Base slipped into the saved config is skipped.
         await server.deps.db
           .update(schema.externalBridges)
           .set({ deskConfig: { tools: ["catalog_search"], bases: [{ ...grant, databaseId: foreign.id }] } })
           .where(eq(schema.externalBridges.id, b.id));
         expect(await search()).toEqual([]);
 
-        // A bridge changed under the turn: the lookup is refused, and the model only sees a generic error.
         await world.patch({ deskConfig: { tools: ["catalog_search"], bases: [grant] } });
         await expect(search()).rejects.toThrow();
         const tools = new DeskToolset({
@@ -815,7 +795,6 @@ export function registerDeskScenarios(
           participants: [{ type: "person", id: owner }],
           createdBy: { type: "person", id: owner },
         });
-        // A company-wide event (no one named) and the owner's Google busy time count as busy too.
         await server.deps.db.insert(schema.calendarEntries).values({
           id: newId("cev"),
           workspaceId: world.workspaceId,
@@ -903,7 +882,6 @@ export function registerDeskScenarios(
         expect(reply?.body).toContain(iso(at(10)));
         expect(reply?.body).not.toMatch(/Board|merger|Confidential|Room/);
 
-        // Past days are never free, and today starts now.
         const past = await deskCalendarCheck(
           server.deps,
           snap,
@@ -918,7 +896,6 @@ export function registerDeskScenarios(
           signal(),
         );
         for (const s of today) expect(Date.parse(s.start)).toBeGreaterThanOrEqual(Date.now() - 60_000);
-        // An outside calendar not read in full shows no free time at all.
         await server.deps.db
           .update(schema.outsideCalendars)
           .set({ readAt: null })
@@ -930,7 +907,6 @@ export function registerDeskScenarios(
           .where(eq(schema.outsideCalendars.id, cal));
         expect(await check()).toHaveLength(5);
 
-        // Busy time in the owner's other (ungranted) outside calendar still blocks availability (A5).
         const personal = newId("ocal");
         await server.deps.db.insert(schema.outsideCalendars).values({
           id: personal,
@@ -958,14 +934,12 @@ export function registerDeskScenarios(
           { start: iso(at(18)), end: iso(at(24)) },
         ]);
 
-        // The owner leaving the sector takes the calendar out at once.
         await server.deps.db
           .delete(schema.sectorMembers)
           .where(
             and(eq(schema.sectorMembers.sectorId, world.sectorId), eq(schema.sectorMembers.userId, owner)),
           );
         expect(await check()).toEqual([]);
-        // So does a paused sector, mid-flight.
         await server.deps.db.update(sectors).set({ status: "paused" }).where(eq(sectors.id, world.sectorId));
         await expect(check()).rejects.toThrow();
       },
@@ -988,7 +962,6 @@ export function registerDeskScenarios(
           expect([row?.deliveryStatus, row?.deliveryError]).toEqual(["revoked", killReason(kill)]);
           expect(sent.some((b) => b.includes(`Recovered ${world.tag}`))).toBe(false);
 
-          // The sector stops while the first try waits out a 429.
           const retry = await deskWorld(server, model);
           const backoff = await pendingReply(server, retry, `Backoff ${retry.tag}`);
           const tries: string[] = [];
@@ -1068,7 +1041,6 @@ export function registerDeskScenarios(
             },
           });
 
-        // Nothing to search by, or a column that reads other Bases: refused.
         expect((await grant(["p_price"])).status).toBe(400);
         await setType({
           id: "p_cost",
@@ -1092,11 +1064,9 @@ export function registerDeskScenarios(
         };
         const search = (query: string) =>
           deskCatalogSearch(server.deps, snap, { query, limit: 10 }, signal());
-        // The title is not granted: asking for it finds nothing.
         expect(await search("Secret Recipe")).toEqual([]);
         expect(await search("Pizza")).toEqual([]);
         expect((await search("COST-9")).map((r) => r.Price)).toEqual([30]);
-        // A granted column turned into a formula after the grant is dropped from the projection and the match.
         await setType({
           id: "p_cost",
           name: "Secret cost",
