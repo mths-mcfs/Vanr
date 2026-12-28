@@ -28,7 +28,6 @@ async function team() {
   return { workspaceId, general, ana, beto, lia };
 }
 
-/** Posts a signed webhook message to a webhook path. */
 async function deliver(path: string, secret: string, id: string, body: string, at = Date.now() + skew) {
   const ts = Math.floor(at / 1000);
   return fetch(`${server.url}${path}`, {
@@ -65,7 +64,6 @@ describe("routines", () => {
         lastRun: null,
       });
       expect(new Date(routine.nextFireAt ?? 0).getTime()).toBeGreaterThan(Date.now());
-      // Beto sees it (he reads the channel), but doesn't edit it.
       expect(((await call(beto, "GET", base)).body.routines as { id: string }[]).map((r) => r.id)).toEqual([
         routine.id,
       ]);
@@ -76,7 +74,6 @@ describe("routines", () => {
       skew += HOUR + 60_000;
       await server.runtime.tick();
       await settle();
-      // A routine has nobody waiting: the screen doesn't open the agent's browser in the chat.
       expect((await socket.event("run.status_changed")).event.initiatedBy).toBeNull();
       socket.close();
       const msgs = (await call(ana, "GET", `${ws(workspaceId)}/channels/${general}/messages`)).body
@@ -102,7 +99,6 @@ describe("routines", () => {
       expect(after?.lastRun?.status).toBe("ok");
       expect(new Date(after?.nextFireAt ?? 0).getTime()).toBeGreaterThan(Date.now() + skew);
 
-      // Pausing takes the next time away; edit the request and run it now.
       expect(
         (await call(ana, "PATCH", `${base}/${routine.id}`, { active: false })).body.nextFireAt,
       ).toBeNull();
@@ -175,7 +171,6 @@ describe("routines", () => {
       const { workspaceId, ana, lia } = await team();
       const base = `${ws(workspaceId)}/routines`;
       const sales = await seedChannel(server, workspaceId, { name: "sales", members: [ana] });
-      // Lia isn't in #sales.
       const notIn = await call(ana, "POST", base, {
         agentId: lia.id,
         prompt: "x",
@@ -191,7 +186,6 @@ describe("routines", () => {
       });
       expect(past.body.error.code).toBe("rule.past");
 
-      // "Once", writing a document: the tick runs it and the file is the agent's.
       const doc = (
         await call(ana, "POST", base, {
           active: true,
@@ -213,11 +207,9 @@ describe("routines", () => {
         .where(eq(schema.files.id, String(docRun?.summaryVars?.fileId)));
       expect(file?.title.startsWith("Report · ")).toBe(true);
       expect([file?.kind, file?.createdBy]).toEqual(["document", { type: "agent", id: lia.id }]);
-      // "Once" turns itself off.
       const listed0 = (await call(ana, "GET", base)).body.routines as { id: string; active: boolean }[];
       expect(listed0.find((r) => r.id === doc.id)?.active).toBe(false);
 
-      // A webhook routine that talks in the DM: the payload goes with the request the agent answers.
       const hook = (
         await call(ana, "POST", base, {
           active: true,
@@ -245,7 +237,6 @@ describe("routines", () => {
       expect(ask?.body).toBe('Tell me about the order\n\n---\nWebhook payload:\n{"order":42}');
       expect(ask?.channelId).toBe(hookRun?.channelId ?? "");
 
-      // A webhook routine that opens a debate: the payload goes into the debate's goal.
       const debateHook = (
         await call(ana, "POST", base, {
           active: true,
@@ -296,7 +287,6 @@ describe("routines", () => {
         })
       ).body;
       expect(r.nextFireAt).toBeNull();
-      // The issue route fires this event when a person creates an issue; here, the same call.
       await fireRoutineEvent(server.deps, {
         workspaceId,
         event: "issue.created",
@@ -348,7 +338,6 @@ describe("routines: who may call each route", () => {
       ];
       const anonymous: Person = { browser: new Browser(server.url), user: { id: "", name: "", email: "" } };
       for (const [method, path, payload] of routes) {
-        // Not a member of this workspace: 404, the same as a workspace that doesn't exist.
         expect([method, path, (await call(outsider, method, path, payload)).status]).toEqual([
           method,
           path,
@@ -360,17 +349,14 @@ describe("routines: who may call each route", () => {
           401,
         ]);
       }
-      // The same routine through the outsider's own workspace: it isn't there.
       expect((await call(outsider, "GET", `${ws(other.workspaceId)}/routines/${mine.id}/runs`)).status).toBe(
         404,
       );
-      // A member who didn't create it changes nothing; reading is allowed (they read the target channel).
       for (const [method, path, payload] of routes.filter(
         ([m, p]) => ["PATCH", "DELETE"].includes(m) || /\/(run|webhook-secret)$/.test(p),
       ))
         expect([method, path, (await call(beto, method, path, payload)).status]).toEqual([method, path, 403]);
       expect((await call(beto, "GET", `${base}/${mine.id}/runs`)).status).toBe(200);
-      // A routine whose channel the member doesn't read doesn't exist for them.
       const board = await seedChannel(server, workspaceId, {
         name: "board",
         visibility: "private",
@@ -391,7 +377,6 @@ describe("routines: who may call each route", () => {
       expect(
         ((await call(beto, "GET", base)).body.routines as { id: string }[]).map((r) => r.id),
       ).not.toContain(hidden.id);
-      // An admin changes anyone's routine.
       const admin = await memberOf(server, workspaceId, "Adm", email("adm"), "admin");
       expect((await call(admin, "PATCH", `${base}/${mine.id}`, { name: "By admin" })).body.name).toBe(
         "By admin",

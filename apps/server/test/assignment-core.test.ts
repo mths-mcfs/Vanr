@@ -41,7 +41,6 @@ afterAll(() => server.stop(), SERVER_TEST_MS);
 let n = 0;
 const email = (who: string) => `${who}${++n}@assignment-core.test`;
 
-/** Ana owns the workspace and the assignment; Beto decides in it; Caio is a member; Dora is an admin. */
 async function team(opts: { visibility?: "public" | "private" } = {}) {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId } = await seedWorkspace(server, ana, "Team");
@@ -588,8 +587,6 @@ describe("the verifier's entry", () => {
           { id: "s2", passes: false, reason: "No evidence: no summary, job result or proof." },
         ],
       });
-      // With evidence the verifier is a clean-context call of the agent through the runtime (the test model
-      // passes every deliverable without [[reject]]).
       const checked = await modelVerifier(server.deps, t.row, [item("s1", "done it")]);
       expect(checked).toMatchObject({ ok: true, verdicts: [{ id: "s1", passes: true }] });
       if (!checked.ok || !checked.runId) throw new Error("no verifier run");

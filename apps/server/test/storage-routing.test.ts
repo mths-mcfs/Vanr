@@ -86,7 +86,6 @@ describe("routed storage", () => {
         secretPreview: "…-key",
       },
     });
-    // The form again without the keys: the saved ones are used.
     expect(
       (
         await testStorage(server.deps, workspaceId, {
@@ -121,7 +120,6 @@ describe("routed storage", () => {
       [...s3.objects.keys()].some((k) => k.startsWith(`vanr/files/${workspaceId}/${before.id}/1-`)),
     ).toBe(true);
 
-    // Back to the server's storage: what was written in the bucket stays readable.
     expect((await saveStorage(server.deps, workspaceId, { kind: "builtin" })).kind).toBe("builtin");
     expect(await read(ana, workspaceId, after.id)).toBe("after");
     await expect(startMigration(server.deps, server.deps.localBlobs, workspaceId)).rejects.toMatchObject({
@@ -154,7 +152,6 @@ describe("routed storage", () => {
         .set({ transfer: stuck })
         .where(eq(schema.workspaceStorage.workspaceId, id));
     await setStuck(workspaceId);
-    // Another workspace got stuck and then went back to the server's storage.
     const other = await team();
     await saveStorage(server.deps, other.workspaceId, { kind: "s3", s3: input("boot") });
     await saveStorage(server.deps, other.workspaceId, { kind: "builtin" });
@@ -197,10 +194,8 @@ describe("changing the destination never makes a file unreadable", () => {
         params: { files: 1, bucket: "workshop", prefix: "first" },
       });
     }
-    // The saved destination is untouched and the file still downloads.
     expect((await storageRow(server.deps.db, workspaceId))?.s3).toMatchObject({ prefix: "first" });
     expect(await read(ana, workspaceId, remote.id)).toBe("remote");
-    // The same destination with other keys (and the prefix written another way) is a credential change.
     const rotated = await saveStorage(server.deps, workspaceId, {
       kind: "s3",
       s3: { ...input("/first/"), accessKeyId: "AKIAROTATED", secretAccessKey: "rotated-secret" },
@@ -216,7 +211,6 @@ describe("changing the destination never makes a file unreadable", () => {
     const moved = await saveStorage(server.deps, empty.workspaceId, { kind: "s3", s3: input("unused-b") });
     expect(moved.s3).toMatchObject({ prefix: "unused-b" });
 
-    // An object in the bucket that no row points to (left by someone else) doesn't hold the destination.
     const { workspaceId } = await team();
     await saveStorage(server.deps, workspaceId, { kind: "s3", s3: input("orphaned") });
     s3.objects.set(`orphaned/files/${workspaceId}/file_gone/1-x`, {
@@ -243,7 +237,6 @@ describe("a bucket that fails", () => {
       const fromBucket = await ana.browser.fetch(`${W(workspaceId)}/files/${remote.id}/blob`);
       expect(fromBucket.status).toBe(503);
       expect((await body(fromBucket)).error.code).toBe("storage.unavailable");
-      // What the database holds doesn't need the bucket.
       expect((await ana.browser.fetch(`${W(workspaceId)}/files/${remote.id}`)).status).toBe(200);
       expect(
         (await body(await ana.browser.fetch(`${W(workspaceId)}/files/${remote.id}/text`))).pages,
@@ -253,7 +246,6 @@ describe("a bucket that fails", () => {
       s3.failOn.clear();
     }
     expect(await read(ana, workspaceId, remote.id)).toBe("remote");
-    // Back on the server's storage with the saved bucket down: the disk still answers first.
     await saveStorage(server.deps, workspaceId, { kind: "builtin" });
     s3.failOn.add("GET");
     try {
@@ -308,7 +300,6 @@ describe("a bucket that fails", () => {
       expect(done.status).toBe(503);
       expect((await body(done)).error.code).toBe("storage.unavailable");
       expect(await countFiles()).toBe(0);
-      // The session went back to open: completing works once the bucket is back.
       s3.failOn.clear();
       const again = await ana.browser.json(`${W(workspaceId)}/files/uploads/${s.id}/complete`, "POST");
       expect(again.status).toBe(200);
@@ -332,13 +323,11 @@ describe("a bucket that fails", () => {
       s3.failOn.clear();
     }
     const [stuck] = await server.deps.db.select().from(schema.fileVersions).where(where);
-    // The outage gives the attempt back and waits (1 min first) instead of failing the file.
     expect(stuck).toMatchObject({
       extractStatus: "working",
       extractError: expect.stringMatching(/^storage unavailable since \S+; wait 1$/),
       extractAttempts: 0,
     });
-    // Stale after 10 min, the queue claims it again.
     await server.deps.db
       .update(schema.fileVersions)
       .set({ extractClaimedAt: new Date(Date.now() - 11 * 60_000) })

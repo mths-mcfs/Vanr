@@ -1,4 +1,4 @@
-// Concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): caps and deadlock-free lock ordering, with interleavings forced by held transactions; VANR_TEST_BASES_LOCKS swaps the database lock for a double and CI expects the forced tests to fail.
+// VANR_TEST_BASES_LOCKS swaps baseLocks.databases; CI expects forced tests to fail.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { BaseRow } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -89,8 +89,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases on Postgres"), () => {
   test(
     "a linked base created while its source is deleted isn't left without a view",
     async () => {
-      // The linked base's transaction already has its view and commits with the
-      // delete waiting; the sweep of the orphans has to see the linked base that came in the middle
       const { workspaceId, ana } = await owner("PG4");
       const src = await ana.api.create(workspaceId, { title: "Source" });
       const table = src.tables[0];
@@ -131,7 +129,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases on Postgres"), () => {
       });
       await ready;
       const removed = ana.api.remove(workspaceId, src.id);
-      // the delete is in: it waits on the lock the holder's view keeps on the source
       await waitForLockWait(pg);
       release();
       await holder;
@@ -299,12 +296,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases on Postgres"), () => {
   );
 });
 
-/**
- * VANR_TEST_BASES_LOCKS swaps the lock of the one order (`baseLocks.databases`) for a double, so the forced
- * interleavings below are shown to depend on it; CI runs them that way too and expects them to FAIL:
- * - `own`: each write locks only its own database; the deletes then deadlock and one side answers `base.busy`.
- * - `none`: no database lock at all; the view writes then pass the cap, take the last view or share a place.
- */
+// VANR_TEST_BASES_LOCKS: own deadlocks (base.busy); none breaks view caps/order.
 const LOCKS = process.env.VANR_TEST_BASES_LOCKS;
 
 describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases forced interleavings on Postgres"), () => {
@@ -316,7 +308,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases forced interleavings on Po
     pg = await startTestServer({ env: { DATABASE_URL: await testDatabaseUrl("baselocks") } });
     if (LOCKS === "own" || LOCKS === "none")
       baseLocks.databases = async (tx, ids) => {
-        // the existence the write reads, without the locks it no longer takes
         const found = LOCKS === "own" ? await original(tx, ids.slice(0, 1)) : new Set<string>();
         for (const id of ids) {
           const [row] = await tx
@@ -352,11 +343,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases forced interleavings on Po
   const viewRow = async (id: string) =>
     one(await pg.deps.db.select().from(dbViews).where(eq(dbViews.id, id)), "view");
 
-  /**
-   * Holds the first transaction that reaches `point` (after its locks), runs `second`, waits until a backend
-   * is blocked by the held one's pid (pg_blocking_pids) or `second` already ended, then lets the first go.
-   * Returns how each side ended: "done", or the error's code.
-   */
   async function interleave(point: LockPoint, first: () => Promise<unknown>, second: () => Promise<unknown>) {
     let reached!: (pid: number) => void;
     let release!: () => void;
@@ -400,7 +386,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases forced interleavings on Po
     }
   }
 
-  /** A source base A and a linked base L whose only view shows A's source. */
   async function sourceAndLinked(api: ReturnType<typeof basesApi>, workspaceId: string) {
     const a = await api.create(workspaceId, { title: "Source" });
     const source = a.tables[0];
@@ -428,7 +413,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases forced interleavings on Po
         () => updateView(pg.deps, lRow, vRow, sRow, { afterId: null }),
       );
       expect([ends.first, ends.second]).not.toContain("base.busy");
-      // the source's delete took the view and the linked base left bare; the move then finds no view
       expect(ends).toEqual({ first: "done", second: "not_found" });
       const left = await pg.deps.db
         .select({ id: schema.dbDatabases.id })
@@ -522,7 +506,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases forced interleavings on Po
         viewRow(b.id),
         viewRow(c.id),
       ]);
-      // both to right after the first tab: without the lock both read [first, x] around them and take one key
       const ends = await interleave(
         "view:moving",
         () => updateView(pg.deps, bRow2, cRow, tRow2, { afterId: first.id }),
@@ -537,7 +520,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases forced interleavings on Po
   );
 });
 
-/** Waits until a backend of the server's database waits on a lock (the signal, not a timer). */
 async function waitForLockWait(server: RunningServer) {
   for (let i = 0; i < 400; i++) {
     const rows = await server.deps.db.execute(

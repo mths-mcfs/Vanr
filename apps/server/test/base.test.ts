@@ -257,10 +257,6 @@ describe("closed sign-up", () => {
   );
 });
 
-/**
- * Holds the first `n` reads until all arrived, forcing overlapping sign-ups or waitlist joins.
- * Later reads pass through. A timeout fails the test instead of accepting an unforced schedule.
- */
 function holdReads(
   server: RunningServer,
   n: number,

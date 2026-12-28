@@ -1,4 +1,4 @@
-// The runtime's admission and durable effects, with interleavings forced by barriers (no sleeps). In CI, drop-admission.ts removes the admission and the forced tests must fail (LOCK_OUTCOME_MISMATCH).
+// Barrier-forced interleavings; CI drop-admission.ts expects LOCK_OUTCOME_MISMATCH.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -23,7 +23,6 @@ const { runs, messages, messageDispatches, reminders } = schema;
 const textOf = (req: ModelRequest) =>
   req.messages.flatMap((m) => m.content.flatMap((c) => (c.type === "text" ? [c.text] : []))).join("\n");
 
-/** The fake model, with every request's text kept and a call held on a marker until the test opens it. */
 function heldModel() {
   const fake = fakeProvider();
   const seen: string[] = [];
@@ -46,7 +45,6 @@ function heldModel() {
       })();
     },
   };
-  /** Holds the next call whose text has `marker`: `entered` resolves once it is held; `fail` is thrown on open. */
   const hold = (marker: string, fail?: Error) => {
     const entered = gate();
     const release = gate();
@@ -56,7 +54,6 @@ function heldModel() {
   return { provider, seen, hold };
 }
 
-/** Watches the server's channel events: `on` sees each one before it goes out. */
 function watchHub(server: RunningServer) {
   const hub = server.deps.hub;
   const real = hub.toChannel.bind(hub);
@@ -69,7 +66,6 @@ function watchHub(server: RunningServer) {
     listeners.add(listener);
     return () => listeners.delete(listener);
   };
-  /** Resolves on the first event that matches. */
   const next = (match: (event: Record<string, unknown>) => boolean) =>
     new Promise<Record<string, unknown>>((resolve) => {
       const off = on((e) => {
@@ -85,7 +81,6 @@ function watchHub(server: RunningServer) {
 // biome-ignore lint/suspicious/noExplicitAny: the doubles wrap drizzle's builders, whatever their type
 type Any = any;
 
-/** The server's database with `insert(table)` (or `update(table)`) through `wrap` until `restore`. */
 function onWrite(
   server: RunningServer,
   kind: "insert" | "update",
@@ -133,13 +128,11 @@ async function dmTeam(server: RunningServer) {
 const dispatchesOf = (server: RunningServer, ids: string[]) =>
   server.deps.db.select().from(messageDispatches).where(inArray(messageDispatches.messageId, ids));
 
-/** The admission's write: it ties an issue session to the run (a phase sync also writes a reason). */
 const admits = (row: Any, runId: string) => row.runId === runId && !("reason" in row);
 
 const sessionsOf = (server: RunningServer, issueId: string) =>
   server.deps.db.select().from(schema.issueSessions).where(eq(schema.issueSessions.issueId, issueId));
 
-/** Delegates the issue to the agent and runs `meanwhile` once its request is saved and linked, before routing. */
 async function delegateHeld(
   server: RunningServer,
   who: Person,
@@ -170,7 +163,6 @@ async function delegateHeld(
   return delegating;
 }
 
-/** `q` with its `returning()` run through `around` (the write itself happens inside). */
 const aroundReturning = (q: Any, around: (run: () => Promise<unknown>) => Promise<unknown>) =>
   new Proxy(q, {
     get(target, prop) {
@@ -188,7 +180,6 @@ const aroundReturning = (q: Any, around: (run: () => Promise<unknown>) => Promis
 describe("one conversation, one admission", () => {
   const model = heldModel();
   let server: RunningServer;
-  /** The next routing fails right after it routed: the post answers 201 and stays unsettled. */
   let routedThenFails = false;
   beforeAll(async () => {
     server = await startTestServer({
@@ -211,8 +202,6 @@ describe("one conversation, one admission", () => {
     async () => {
       const { lia, dm, say } = await dmTeam(server);
       const hub = watchHub(server);
-      // A holds right after its run row is written (its transaction committed), before its run is on the air; B
-      // is let go up to its admission (its `message.routed` goes out right before it), and only then A goes on.
       const held = gate();
       const release = gate();
       let routed = 0;
@@ -261,8 +250,6 @@ describe("one conversation, one admission", () => {
       await thinking.entered;
       const [run] = await server.deps.db.select().from(runs).where(eq(runs.sourceMessageId, r.body.id));
       if (!run) throw new Error("no run");
-      // M1's steer holds right after it wrote its claim on the run; the run ends meanwhile (its answer posted,
-      // `run.idle`), and only then M1 goes on. M2 comes while M1 holds.
       const held = gate();
       const release = gate();
       const restore = onWrite(server, "insert", messageDispatches, (q, row) =>
@@ -273,8 +260,6 @@ describe("one conversation, one admission", () => {
             })
           : q,
       );
-      // The run's end, called once its last write is done: M1 goes on only after the end began (it takes the run
-      // out and starts the next one), whether the end waits for M1 or not.
       const runtime = server.runtime;
       const end = runtime["ended"].bind(runtime);
       const endBegan = gate();
@@ -288,7 +273,6 @@ describe("one conversation, one admission", () => {
       try {
         m1 = say("second-of-three");
         await held.opened;
-        // M2's routing goes out right before its admission: the run ends only once M2 is there.
         const m2Routed = hub.next((e) => e.type === "message.routed");
         m2 = say("third-of-three");
         await m2Routed;
@@ -336,7 +320,6 @@ describe("one conversation, one admission", () => {
       });
       const [trigger] = await server.deps.db.select().from(messages).where(eq(messages.id, message.id));
       if (!trigger) throw new Error("no trigger");
-      // One turn, spent on a tool: the message that comes during it is never heard by this run.
       const thinking = model.hold("last-turn check");
       const started = await server.deps.runtime.runFor({
         agent: lia,
@@ -466,7 +449,6 @@ describe("one conversation, one admission", () => {
       const thinking = model.hold("ends-while-put-off");
       await say("ends-while-put-off, please");
       await thinking.entered;
-      // The run holds in its end; the next post is put off to the next run, and its settle fails after routing.
       const ending = gate();
       const release = gate();
       const restore = onWrite(server, "update", runs, (q, row) =>
@@ -498,7 +480,6 @@ describe("one conversation, one admission", () => {
     },
     SERVER_TEST_MS,
   );
-  // The admission's write waits while the run's last turn ends with no inbox: after it commits, before, or it fails.
   test.each(["after", "before", "fails"] as const)(
     "an issue request admitted while the run closes (held %s the write) is worked by the next run or ends",
     async (when) => {
@@ -566,7 +547,6 @@ describe("one conversation, one admission", () => {
       const [dispatch] = await dispatchesOf(server, [session?.messageId ?? ""]);
       if (when === "fails") {
         expect([session?.state, dispatch?.state]).toEqual(["error", "handled"]);
-        // The failed write admitted nothing: a later run in the DM doesn't read the request either.
         const said = await say("an ordinary DM after the failed admission");
         await waitFor(async () => (await dispatchesOf(server, [said.body.id]))[0]?.state === "handled");
         await settle(server);
@@ -639,7 +619,6 @@ describe("one conversation, one admission", () => {
           const issue = (await call(ana, "POST", path, { title })).body;
           const cols = (await call(ana, "GET", `${ws(workspaceId)}/issue-columns`)).body.columns as Any[];
           const closing = cols.find((c) => c.stage === stage);
-          // The edit replaces a delegate whose session already ran; the ask delegates the first time.
           let asked = lia;
           if (via === "edit") {
             await call(ana, "POST", `${path}/${issue.id}/ask-agent`, { agentId: lia.id });
@@ -647,7 +626,6 @@ describe("one conversation, one admission", () => {
             asked = await seedAgent(server, workspaceId, ana, `rex${n}`, [general]);
           }
           const before = (await call(ana, "GET", `${path}/seq/${issue.number}`)).body;
-          // Held right before the edit's transaction, after the route read the issue open.
           const reached = gate();
           const release = gate();
           let held = false;
@@ -716,7 +694,6 @@ describe("one conversation, one admission", () => {
       const { ana, workspaceId, lia } = await dmTeam(server);
       const issue = (await call(ana, "POST", `${ws(workspaceId)}/issues`, { title: "archived meanwhile" }))
         .body;
-      // The Principal Agent isn't archived by route: archived in place, then closed as the archive closes it.
       const archive = async () => {
         await server.deps.db
           .update(schema.agents)
@@ -824,7 +801,6 @@ describe("the server stopping", () => {
         const thinking = model.hold("before-the-stop");
         await say("before-the-stop, please");
         await thinking.entered;
-        // The run holds in its end (it is ending: its last turn is past), and a message comes for the next run.
         const ending = gate();
         const restore = onWrite(server, "update", runs, (q, row) =>
           row.status === "done"
@@ -839,7 +815,6 @@ describe("the server stopping", () => {
         restore();
         const waiting = await say("waits-for-the-next-run");
         expect(waiting.status).toBe(201);
-        // The stop begins right when the next run's row and claim are written, before it is on the air.
         let stopping: Promise<void> | null = null;
         const began = gate();
         hub.on((e) => {
@@ -857,7 +832,6 @@ describe("the server stopping", () => {
           .where(eq(runs.sourceMessageId, waiting.body.id));
         expect(next?.status ?? "none").not.toBe("running");
         expect(next?.status ?? "none").not.toBe("done");
-        // What no next run took isn't left claimed by nobody: it is handled as failed with the run that ended.
         const [d] = await dispatchesOf(server, [waiting.body.id]);
         expect([d?.state, d?.status]).toEqual(["handled", "failed"]);
       } finally {
@@ -875,7 +849,6 @@ describe("durable effects", () => {
   let ana: Person;
   let workspaceId = "";
   let general = "";
-  /** The next routing fails: before it routes, or right after it opened the run. */
   let routingDown: "before" | "after" | null = null;
   beforeAll(async () => {
     server = await startTestServer({
@@ -967,7 +940,6 @@ describe("durable effects", () => {
         };
         return inner;
       };
-      // The first send falls right after its search write, at its `message.posted`.
       const hub = watchHub(server);
       const events: string[] = [];
       let failed = false;
@@ -1055,7 +1027,6 @@ describe("durable effects", () => {
     SERVER_TEST_MS,
   );
 
-  /** The runs a post opened, and the agent's replies in that conversation. */
   const answersTo = async (messageId: string, channelId: string, agentId: string) => ({
     runs: (await server.deps.db.select().from(runs).where(eq(runs.sourceMessageId, messageId))).length,
     replies: (
@@ -1133,7 +1104,6 @@ describe("durable effects", () => {
         .from(messages)
         .where(eq(messages.clientId, "answered-fell"));
       if (!row) throw new Error("no post");
-      // The run answered it, went on, and the boot found it fallen.
       await server.deps.db
         .update(runs)
         .set({ status: "failed", errorCode: "interrupted" })

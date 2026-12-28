@@ -71,12 +71,10 @@ const never = () => new Promise<Response>(() => {});
 describe("a bucket that is gone", () => {
   test("an object's 404 is checked against the bucket: gone, the read is unavailable; back, the file is ready", async () => {
     const { workspaceId, ana } = await team();
-    // The image's thumbnail first, while the bucket is there.
     const img = await uploaded(ana, workspaceId, await makePng(200, 100), "photo.png");
     while ((await extractPending(server.deps, { batch: 50 })) > 0);
     expect(await versionOf(img.id)).toMatchObject({ extractStatus: "ready" });
     const big = await uploaded(ana, workspaceId, "z".repeat(2 * 1024 * 1024 + 1), "big.txt");
-    // Now the whole bucket answers NoSuchBucket, the object reads (HEAD, GET) and the bucket-level call alike.
     s3.override = (req) => (req.method === "PUT" ? null : noBucket());
     const blob = await ana.browser.fetch(`${W(workspaceId)}/files/${big.id}/blob`);
     expect([blob.status, (await failure(blob)).code]).toEqual([503, "storage.unavailable"]);
@@ -84,7 +82,6 @@ describe("a bucket that is gone", () => {
     expect([thumb.status, (await failure(thumb)).code]).toEqual([503, "storage.unavailable"]);
     await extractPending(server.deps, { batch: 50 });
     expect(await versionOf(big.id)).toMatchObject({ extractStatus: "working", extractAttempts: 0 });
-    // The bucket comes back; after the wait, the next pass reads the file.
     s3.override = null;
     skew = 2 * 60_000;
     await extractPending(server.deps, { batch: 50 });
@@ -138,7 +135,6 @@ describe("deadlines and rejected connections", () => {
       const res = await call();
       expect([what, res.status, (await failure(res)).code]).toEqual([what, 503, "storage.unavailable"]);
     }
-    // DELETE and the bucket-level listing (the check behind an object's 404).
     s3.override = (req) => (req.method === "DELETE" ? never() : null);
     await expect(server.deps.blobs.delete(`files/${workspaceId}/x/1-x`)).rejects.toMatchObject({
       code: "storage.unavailable",
@@ -226,7 +222,6 @@ describe("healthy downloads", () => {
     const bucketSawClose = new Promise<void>((r) => {
       closed = r;
     });
-    // A slow bucket: 8 pieces, then nothing more until the reader goes away.
     let served = 0;
     s3.override = (req) =>
       req.method === "GET" && !req.list
@@ -249,13 +244,11 @@ describe("healthy downloads", () => {
     const reader = res.body?.getReader();
     await reader?.read();
     leave.abort();
-    // The fake sees its response stream cancelled: the connection to the bucket was closed.
     await bucketSawClose;
     expect(served).toBeLessThanOrEqual(8);
   });
 });
 
-/** A PUT the fake holds until the test releases it; the object only exists once released. */
 function holdPuts(on: (key: string) => boolean) {
   const held: { key: string; release: () => void }[] = [];
   s3.override = (req) =>
@@ -286,7 +279,6 @@ describe("a write that ends after its deadline", () => {
     expect(held).toHaveLength(1);
     s3.override = null;
     for (const h of held) h.release();
-    // The undo is background work: settling it (what the server's stop waits for) is enough, no sleep.
     await server.deps.runtime.settle();
     expect(objectsOf(prefix)).toEqual([]);
     const rows = await server.deps.db
@@ -361,7 +353,6 @@ describe("the bucket check behind an object's 404", () => {
     }
     expect(statuses).toEqual(Array(10).fill(404));
     expect(lists).toBe(1);
-    // Past the kept time (injected clock) the bucket is asked again.
     skew = BUCKET_CHECK_MS + 1000;
     await (await ana.browser.fetch(`${W(workspaceId)}/files/${file.id}/blob`)).arrayBuffer();
     expect(lists).toBe(2);
@@ -382,12 +373,10 @@ describe("the bucket check behind an object's 404", () => {
       const res = await blob();
       expect([code, res.status, (await failure(res)).code]).toEqual([code, 503, "storage.unavailable"]);
     }
-    // The bucket is back: within the kept time the answer may still be the old one, never past it.
     s3.override = null;
     skew += BUCKET_CHECK_MS + 1000;
     const back = await blob();
     expect([back.status, await back.text()]).toEqual([200, "here"]);
-    // And a clock that went back doesn't keep an old answer either.
     s3.override = (req) => (req.method === "HEAD" ? new Response(null, { status: 404 }) : null);
     for (const key of objectsOf(prefix)) s3.objects.delete(key);
     skew -= 10 * BUCKET_CHECK_MS;

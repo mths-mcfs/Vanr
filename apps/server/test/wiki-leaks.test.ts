@@ -33,10 +33,6 @@ async function team() {
 }
 const rowOf = (workspaceId: string, slug: string) => pageBySlug(db(), { workspaceId, system: true }, slug);
 
-/**
- * Holds the next transaction of the server's database before it begins: `begun` resolves when it is asked
- * for. A request that answers without one (`settled` first) used no transaction at all.
- */
 function holdNextTransaction() {
   const conn = db();
   const original = conn.transaction.bind(conn);
@@ -57,7 +53,6 @@ function holdNextTransaction() {
   return { begun, release, restore: () => (conn.transaction = original) };
 }
 
-/** A value for a mismatch's message: a key only one side has shows as missing. */
 const shown = (v: unknown) => (v === undefined ? "(missing)" : JSON.stringify(v).slice(0, 160));
 
 const status = (p: Promise<unknown>) =>
@@ -103,7 +98,6 @@ describe("a request across the restriction", () => {
       ];
       const outcomes: string[] = [];
       for (const [what, call] of calls) {
-        // Beto created it: only the restriction can stop him.
         const page = await beto.api.wiki.createWikiPage(workspaceId, {
           title: `Race ${what}`,
           body: "public",
@@ -122,7 +116,6 @@ describe("a request across the restriction", () => {
           const pending = status(call(page.slug, { proposal: proposal.id, comment: comment.id }));
           const first = await Promise.race([hold.begun.then(() => "held"), pending.then(() => "answered")]);
           expect({ what, first }).toEqual({ what, first: "held" });
-          // Meanwhile an admin restricts it and writes a secret.
           await db()
             .update(schema.knowledgePages)
             .set({ access: { kind: "private", principals: [`user:${ana.user.id}`] }, body: "SECRET AFTER" })
@@ -130,7 +123,6 @@ describe("a request across the restriction", () => {
           hold.release();
           outcomes.push(`${what} ${await pending}`);
         } finally {
-          // A transaction still paused (the fixture failed first) is let go: releasing twice changes nothing.
           hold.release();
           hold.restore();
         }
@@ -144,7 +136,6 @@ describe("a request across the restriction", () => {
           .from(schema.pageAnnotations)
           .where(eq(schema.pageAnnotations.id, comment.id));
         expect({ what, comment: kept?.status }).toEqual({ what, comment: "open" });
-        // Beto's write never landed on the page he lost.
         expect({
           what,
           body: after.body,
@@ -152,7 +143,6 @@ describe("a request across the restriction", () => {
           folder: after.folder,
           gone: !!after.deletedAt,
           agentEdits: after.agentEdits,
-          // Only the proposal and Beto's comment from before: no new comment, the proposal still pending.
           annotations: annotations.map((a) => a.status).sort(),
         }).toEqual({
           what,
@@ -182,7 +172,6 @@ describe("a request across the restriction", () => {
         await a.synced;
         await a.edit(() => "Original.\n\nAna's unsaved draft.\n");
         await until(() => !a.provider.hasUnsyncedChanges);
-        // The route read the page before the restriction; the discard runs after it.
         const row = await rowOf(workspaceId, page.slug);
         await db()
           .update(schema.knowledgePages)
@@ -242,7 +231,6 @@ describe("a restricted page's title stays inside its audience", () => {
       });
       const innerSet = await ana.api.wiki.setWikiPageAccess(workspaceId, inner.slug, onlyMe);
       const renamed = await ana.api.wiki.renameWikiPage(workspaceId, slug, "Confidential acquisition 2030");
-      // Only the page whose readers all read the secret one (Ana's own list) gets the new title.
       expect(renamed.relinked?.rewritten.map((p) => p.slug)).toEqual([innerSet.slug]);
       const bodies = async () => ({
         pub: (await rowOf(workspaceId, pub.slug)).body,
@@ -261,7 +249,6 @@ describe("a restricted page's title stays inside its audience", () => {
         inner: "[[Confidential acquisition 2030]]",
       });
       expect(renamed.altTitles).toContain("Old salary table");
-      // Beto sees the public page's link as a page that doesn't exist; Ana and Caio, as the renamed page.
       const target = async (who: typeof ana) =>
         (await who.api.wiki.getWikiPagePanel(workspaceId, pub.slug)).outgoing.map((o) => [
           o.state,
@@ -270,7 +257,6 @@ describe("a restricted page's title stays inside its audience", () => {
       expect(await target(beto)).toEqual([["missing", null]]);
       expect(await target(ana)).toEqual([["ok", "Confidential acquisition 2030"]]);
       expect(await target(caio)).toEqual([["ok", "Confidential acquisition 2030"]]);
-      // Nothing Beto reads carries the new title: bodies, versions, the change log, the index, the search.
       const leaks: string[] = [];
       for (const p of await beto.api.wiki.listWikiPages(workspaceId)) {
         const full = await beto.api.wiki.getWikiPage(workspaceId, p.slug);
@@ -313,7 +299,6 @@ describe("a restricted page's title stays inside its audience", () => {
       );
     expect(await states(beto)).toEqual(["missing", "missing"]);
     expect(await states(ana)).toEqual([slug, slug]);
-    // Beto renames his own page linked from nowhere he can't read; his rename never writes Ana's page either.
     const back = await ana.api.wiki.createWikiPage(workspaceId, { title: "Ana back", body: "[[Linker]]" });
     await ana.api.wiki.setWikiPageAccess(workspaceId, back.slug, onlyMe);
     await beto.api.wiki.renameWikiPage(workspaceId, linker.slug, "Linker two");
@@ -325,7 +310,6 @@ describe("a restricted page's title stays inside its audience", () => {
   });
 });
 
-/** A small pseudo-random generator, so a failing case can be replayed by its seed. */
 function rng(seed: number) {
   let s = seed;
   return () => {
@@ -336,7 +320,6 @@ function rng(seed: number) {
   };
 }
 
-/** Every key whose value differs from one workspace to another for the same content. */
 const VOLATILE = new Set(["at", "updatedAt", "createdAt", "id", "last", "ranAt", "editedAt"]);
 function normalize(v: unknown, ws: string): unknown {
   if (typeof v === "string") return v.split(ws).join("<ws>");
@@ -406,7 +389,6 @@ describe("a page the reader can't read changes nothing they see", () => {
           out.checks = await w.getWikiChecks(workspaceId);
           for (const q of POOL) out[`search ${q}`] = await w.getWikiSearch(workspaceId, q);
           out.trash = await w.getWikiTrash(workspaceId);
-          // A page Beto creates now with each title: the same address either way.
           for (const t of POOL)
             out[`create ${t}`] = (await w.createWikiPage(workspaceId, { title: t, body: "b" })).slug;
           out.missing = (await apiError(w.getWikiPage(workspaceId, "oracle-xyzxyzxy"))).status;
@@ -470,7 +452,6 @@ describe("mentions and the search with an answer", () => {
     };
     expect(await as(beto)).toEqual([]);
     expect((await as(ana)).some((h) => (h.text ?? "").includes("quokkacorp"))).toBe(true);
-    // The answer is built from those same results: Beto's has no source and no text of the page.
     const res = await beto.browser.json(`/api/v1/workspaces/${workspaceId}/search/ask`, "POST", {
       q: "quokkacorp",
     });
@@ -523,7 +504,6 @@ describe("the base's limits on this layer's paths", () => {
       await db().select().from(schema.pageAnnotations).where(eq(schema.pageAnnotations.pageId, row.id)),
     ).toEqual([]);
     expect(row.access).toBeNull();
-    // The domain function the agent tool will call checks it too.
     expect(
       createProposal(server.deps, {
         page: row,
@@ -544,13 +524,11 @@ describe("the base's limits on this layer's paths", () => {
     });
     await ana.api.wiki.setWikiPageAccess(workspaceId, hidden.slug, onlyMe);
     const zip = zipSync({ "HR/Payroll.md": strToU8("someone's note"), "Readme.md": strToU8("hi") });
-    // Beto doesn't read the restricted page: his note goes in, as for a title nobody used.
     const asBeto = await beto.api.wiki.importWikiVault(workspaceId, {
       file: new Blob([zip]),
       fileName: "v.zip",
     });
     expect([asBeto.created, asBeto.skipped]).toEqual([2, 0]);
-    // Ana reads it: her note with the same title and folder is skipped (and so is Beto's, now there).
     const asAna = await ana.api.wiki.importWikiVault(workspaceId, {
       file: new Blob([zip]),
       fileName: "v.zip",

@@ -19,7 +19,6 @@ import { type Person, seedWorkspace } from "./seed";
 const { decisionItems, integrationUsage, processes, processRuns, processRunSteps, processVersions } = schema;
 const { dataSources, mailConnections, sectorGrants, sectors } = schema;
 
-/** The recipient the fake SMTP refuses at RCPT: the send fails before anything went out. */
 const REFUSED = "ghost@partner.test";
 
 let pg: Awaited<ReturnType<typeof memoryPostgres>>;
@@ -118,7 +117,6 @@ async function grant(
 
 const by = () => ({ type: "person" as const, id: ana.user.id });
 
-/** Runs a published process of the sector, one step after the other, until it ends or waits for a person. */
 async function runSteps(sectorId: string, steps: Record<string, unknown>[]) {
   const { db } = server.deps;
   const processId = newId("proc");
@@ -162,7 +160,6 @@ async function readRun(runId: string, ids?: string[]) {
   return { run, steps: byStep, runId };
 }
 
-/** A person approves the run's open decision; the run goes on. */
 async function approve(runId: string) {
   const { db } = server.deps;
   const [decision] = await db.select().from(decisionItems).where(eq(decisionItems.processRunId, runId));
@@ -213,7 +210,6 @@ describe("per-sector usage", () => {
     expect(rowsA).toHaveLength(2);
     expect(rowsA.every((r) => r.agentId === null && r.sectorId === a)).toBe(true);
 
-    // Giving one back frees one slot for A only; an uncapped record still counts against the next reserve.
     const first = onA.find(Boolean);
     if (!first) throw new Error("no reservation");
     await releaseUsage(server.deps, first);
@@ -251,13 +247,11 @@ describe("data_source:<id> in a process (G9)", () => {
       expect(used).toHaveLength(1);
       expect(used[0]).toMatchObject({ agentId: null, sectorId: a, resourceId: sourceId });
 
-      // Sector B holds no grant: refused, nothing counted.
       const denied = await runSteps(b, [query("select name from items")]);
       expect(denied.run?.status).toBe("failed");
       expect(denied.steps[0]?.error).toContain("holds no grant of this data source");
       expect(await usageOf(b, "db_query")).toHaveLength(0);
 
-      // Granted its own quota, B reads although A's day is spent.
       await grant(b, "data_source", sourceId, dbPolicy());
       const own = await runSteps(b, [query("select name from items where id = 1")]);
       expect(own.run?.status).toBe("succeeded");
@@ -277,7 +271,6 @@ describe("data_source:<id> in a process (G9)", () => {
       const outside = await runSteps(sector, [query("select x from secrets")]);
       expect(outside.steps[0]?.error).toContain("public.secrets is not in");
       expect((await pg.query("select count(*)::int as n from items")).rows).toEqual([{ n: 2 }]);
-      // A name that is none of a data source's actions is K3 and refused once a person approves it.
       const drop = await runSteps(sector, [
         {
           kind: "connector_action",
@@ -314,7 +307,6 @@ describe("data_source:<id> in a process (G9)", () => {
     const bad = await runSteps(broken, [query("select name from items")]);
     expect(bad.steps[0]?.error).toContain("has no valid limits");
 
-    // A grant row naming another workspace's source reads nothing.
     const other = await signedIn(server, "Olga", "olga@sector-mail-sql.test");
     const { workspaceId: otherWs } = await seedWorkspace(server, other, "Other");
     const theirs = await call(other, "POST", `${ws(otherWs)}/databases`, {
@@ -477,7 +469,6 @@ describe("the effect policy of a sector resource", () => {
   });
 });
 
-/** The open decision of a waiting run, as the approver reads it. */
 async function decisionOf(runId: string) {
   const [decision] = await server.deps.db
     .select()
@@ -486,7 +477,6 @@ async function decisionOf(runId: string) {
   return decision;
 }
 
-/** Sets account switches for the length of `fn`, then puts them back. */
 async function withSwitches<T>(
   table: typeof mailConnections | typeof dataSources,
   id: string,
@@ -504,7 +494,6 @@ async function withSwitches<T>(
   }
 }
 
-/** Turns a fake-server failure on for the length of `fn`. */
 async function withFault<T>(fault: keyof FakeMailServer["faults"], fn: () => Promise<T>): Promise<T> {
   mail.faults[fault] = true;
   try {
@@ -711,7 +700,6 @@ describe("mail:<id>: reply, recipients, quota and the server's failures", () => 
 });
 
 describe("mail:<id>.send after outside content (flag A)", () => {
-  /** A run that reads the data source first (K0, flag A), then sends. */
   async function readThenSend(policy: Record<string, unknown>, mail: { to: string[]; cc?: string[] }) {
     const sector = await newSector("Tainted");
     await grant(sector, "data_source", sourceId, dbPolicy({ queriesPerDay: 5 }));

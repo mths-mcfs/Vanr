@@ -1,4 +1,4 @@
-// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds the first transaction at the lock point while the second waits; VANR_TEST_DROP_LOCKS=1 removes the locks and CI expects the forced tests to fail.
+// VANR_TEST_DROP_LOCKS=1 removes the locks; CI expects forced tests to fail.
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -26,7 +26,6 @@ interface Ctx {
   workspaceId: string;
   general: string;
   agentId: string;
-  /** Carla asked the agent: she may undo its actions. */
   carla: WorkspaceMember;
   betoId: string;
 }
@@ -111,7 +110,6 @@ async function agentPost(server: RunningServer, ctx: Ctx, text: string) {
   return message;
 }
 
-/** The undo's result as a label: ok, or the error code it answered. */
 const undoing = (deps: AppDeps, me: WorkspaceMember, row: ActionRow) =>
   applyUndo(deps, me, row, "undo").then(
     () => "ok",
@@ -121,7 +119,6 @@ const undoing = (deps: AppDeps, me: WorkspaceMember, row: ActionRow) =>
     },
   );
 
-/** A post queued until `sendAt`, with the receipt that undoes it (it still points at the queued item). */
 async function queuedPost(server: RunningServer, ctx: Ctx, text: string, sendAt: Date) {
   const id = newId("out");
   await server.deps.db.insert(outbox).values({
@@ -137,12 +134,6 @@ async function queuedPost(server: RunningServer, ctx: Ctx, text: string, sendAt:
   return { id, text, action };
 }
 
-/**
- * How an undo that raced the send of its post ended: the undo's answer, the queued item, whether each copy of the
- * post shows retracted, and whether the action is marked undone. An "ok" leaves nothing showing: canceled before
- * it went out, or retracted once the receipt points at the message. Between the send and that move the undo
- * answers too late, and the post stays.
- */
 const SEND_UNDO_ENDS: Record<string, unknown[]> = {
   canceled: ["ok", "canceled", [], true],
   retracted: ["ok", "sent", [true], true],
@@ -168,7 +159,6 @@ async function undoAgainstSend(
   return Object.entries(SEND_UNDO_ENDS).find(([, want]) => Bun.deepEquals(want, end))?.[0];
 }
 
-/** An issue the agent renamed, with the receipt that undoes it. */
 async function renamed(server: RunningServer, ctx: Ctx, i: number) {
   const agent = { type: "agent" as const, id: ctx.agentId };
   const issue = await createIssue(server.deps, {
@@ -223,7 +213,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("undo at the same time on Postgre
       const sendAt = new Date(Date.now() + 60_000);
       const items = [];
       for (let i = 0; i < N; i++) items.push(await queuedPost(server, ctx, `post ${i}`, sendAt));
-      // The sweep sees the deadline passed; the undos are still inside their window.
       const sweep = { ...server.deps, now: () => sendAt };
       const [results] = await Promise.all([
         Promise.all(items.map((it) => undoing(server.deps, ctx.carla, it.action))),
@@ -238,8 +227,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("undo at the same time on Postgre
     await withServer("undo_after_send", async (server, _admin, ctx) => {
       const sendAt = new Date(Date.now() + 60_000);
       const item = await queuedPost(server, ctx, "Too late to cancel", sendAt);
-      // The whole pass runs before the undo locks the action, as when the undo waits for a pool connection: the
-      // post goes out and the receipt points at the message, so the undo retracts it instead of canceling.
       expect(await deliverDue({ ...server.deps, now: () => sendAt })).toBe(1);
       const result = await undoing(server.deps, ctx.carla, item.action);
       expect(await undoAgainstSend(server, item, result)).toBe("retracted");
@@ -250,8 +237,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("undo at the same time on Postgre
     await withServer("undo_twice", async (server, admin, ctx) => {
       const posted = await agentPost(server, ctx, "Retract me");
       const action = await seedAction(server, ctx, "message_posted", { type: "message", id: posted.id });
-      // A holds right after locking the action. With the lock B waits and then sees it undone; without it, B reads
-      // it still open and retracts the message a second time.
       const run = await forcedPair(admin, "undo-twice", "select", (side, hooks) =>
         undoing(withDb(server.deps, hooks), ctx.carla, action).then((r) => `${side}:${r}`),
       );
@@ -264,9 +249,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("undo at the same time on Postgre
     await withServer("undo_vs_edit", async (server, admin, ctx) => {
       const { issue, action } = await renamed(server, ctx, 0);
       const person = { type: "person" as const, id: ctx.betoId };
-      // A is the person's edit, held right after locking the issue. With the lock the undo waits, then sees the
-      // person's title and declines; without it, the undo compares with the agent's title, writes the old one and
-      // reports success while the person's edit lands over it.
       const run = await forcedPair(
         admin,
         "undo-vs-edit",
@@ -289,9 +271,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("undo at the same time on Postgre
     await withServer("undo_vs_send", async (server, admin, ctx) => {
       const sendAt = new Date(Date.now() + 60_000);
       const { id, action } = await queuedPost(server, ctx, "Flash sale", sendAt);
-      // A is the undo, held right after locking the queued item (its `select "id" ... for update`, not the access check's read of the payload). With the
-      // lock the sweep's claim waits, then finds it canceled; without it, the sweep claims and posts it, and the
-      // undo that got there first finds it gone out.
       const run = await forcedPair(
         admin,
         "undo-vs-send",

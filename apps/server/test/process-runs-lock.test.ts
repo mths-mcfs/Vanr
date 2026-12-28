@@ -1,4 +1,4 @@
-// Forced process locks on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds the locked process row while the second waits; VANR_TEST_DROP_LOCKS=1 removes the locks and CI expects each forced test to fail (LOCK_OUTCOME_MISMATCH).
+// VANR_TEST_DROP_LOCKS=1 removes locks; CI expects LOCK_OUTCOME_MISMATCH.
 import { describe, expect, test } from "bun:test";
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import type { ProcessLaunchInput, SectorBudgetPort } from "@vanr/contract";
@@ -59,7 +59,6 @@ interface World {
   sector: string;
 }
 
-/** A workspace, an owner and a sector on `db`. */
 async function seed(db: Db, tag: string): Promise<World> {
   const user = { id: `u_${tag}`, name: "Ana" };
   await db
@@ -69,7 +68,6 @@ async function seed(db: Db, tag: string): Promise<World> {
   const { workspaceId: ws } = await createWorkspace(db, { name: "Ops", context: "", user });
   const sector = newId("sec");
   await db.insert(schema.sectors).values({ id: sector, workspaceId: ws, name: "Finance", slug: "finance" });
-  // The sector may reach Slack: these tests are about durability, not the allowlist.
   const conn = newId("conn");
   await db
     .insert(schema.connections)
@@ -84,7 +82,6 @@ async function seed(db: Db, tag: string): Promise<World> {
   return { db, ws, sector, me: { workspaceId: ws, userId: user.id, role: "owner", handle: "ana" } };
 }
 
-/** A process of the world's sector with `spec` published (or only drafted). */
 async function processWith(w: World, spec: Record<string, unknown>, publish = true) {
   const id = newId("prc");
   const full = { version: 1, name: "P", triggers: [{ kind: "manual" }], ...spec };
@@ -157,7 +154,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("process locks on Postgres"), () 
         .from(processVersions)
         .where(eq(processVersions.processId, pid));
       const got = { results: [run.a, run.b], versions: versions.map((v) => v.n) };
-      // Without the lock both read the same draft and publish it: two versions of one edit.
       const want = { results: ["A:1", "B:409"], versions: [1] };
       outcome("process-publish", got, want);
       expect(got).toEqual(want);
@@ -195,7 +191,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("process locks on Postgres"), () 
         .from(processRuns)
         .where(eq(processRuns.processId, pid));
       const got = { results: [run.a, run.b], runs: runs.length };
-      // Without the lock the launch reads the process still active and inserts a run under the pause.
       const want = { results: ["A:paused", "B:process_paused"], runs: 0 };
       outcome("process-launch-pause", got, want);
       expect(got).toEqual(want);
@@ -230,7 +225,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("process locks on Postgres"), () 
       );
       const left = await w.db.select({ id: processes.id }).from(processes).where(eq(processes.id, pid));
       const got = { results: [run.a, run.b], process: left.length };
-      // Without the lock the launch commits a run first and the delete answers 409 has_history.
       const want = { results: ["A:deleted", "B:not_found"], process: 0 };
       outcome("process-delete-launch", got, want);
       expect(got).toEqual(want);
@@ -274,10 +268,6 @@ async function until(check: () => Promise<boolean>, ms = POLL_MS) {
   }
 }
 
-/**
- * The server on `url` with DBOS and its own process motor, on these executors: the server binds it before DBOS
- * launches, so the launch resumes pending `proc:` workflows at once.
- */
 async function durableServer(
   url: string,
   opts: Omit<ProcessMotorOptions, "budget">,
@@ -347,7 +337,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
       const id = okId(await d.motor.launch(launchInput(w, quick)));
       await until(async () => (await runOf(w.db, id)).status === "succeeded");
       expect((await runOf(w.db, id)).output).toEqual({ steps: { a: { n: 1 }, b: { n: 2 }, c: { n: 3 } } });
-      // The six still wait, each on its own `proc:` workflow, and one wakes when its event comes.
       const statuses = await Promise.all(waiting.map((r) => DBOS.getWorkflowStatus(`proc:${r}`)));
       expect(statuses.map((s) => s?.status)).toEqual(Array(6).fill("PENDING"));
       await d.motor.wake(waiting[0] as string, "event", { eventType: "issue.created", payload: {} });
@@ -399,7 +388,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
       });
       id = okId(await d.motor.launch(launchInput(w, pid)));
       await until(async () => (await runOf(w.db, id)).status === "waiting");
-      // A new version is published while the run waits.
       await w.db
         .update(processes)
         .set({
@@ -421,7 +409,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
     } finally {
       await stopDurable(d);
     }
-    // A new server on the same database: DBOS resumes `proc:<id>` where it stopped.
     d = await durableServer(url, { executors: { mutate } });
     w = { ...w, db: d.server.deps.db };
     try {
@@ -447,7 +434,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
   test("an outside call cut by a crash is not sent again when DBOS replays the step", async () => {
     const url = await testDatabaseUrl("prl_effect");
     let sent = 0;
-    // The first server's connector sends, then the process dies before the step records it.
     const dying: ProcessExecutors["connector"] = {
       async execute() {
         sent++;
@@ -504,7 +490,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
     const agentTask: ProcessExecutors["agentTask"] = {
       async run(ctx) {
         const id = `run_${ctx.idempotencyKey.replaceAll(":", "_")}`;
-        // The `unlinked` step's agent run claims another process run.
         const processRunId = ctx.stepId === "unlinked" ? other : ctx.runId;
         await d.server.deps.db
           .insert(schema.runs)
@@ -552,7 +537,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
           { from: "ask", to: "done", when: "yes" },
         ],
       });
-      // Through the relay: the decision service writes the wake intent, the relay sends it to the workflow.
       const id = okId(await d.motor.launch(launchInput(w, pid)));
       await until(async () => (await runOf(w.db, id)).wait?.kind === "decision");
       const steps = await w.db.select().from(processRunSteps).where(eq(processRunSteps.runId, id));
@@ -564,7 +548,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
         .from(decisionItems)
         .where(eq(decisionItems.id, ask?.decisionItemId ?? ""));
       expect(item).toMatchObject({ processRunId: id, sectorId: w.sector });
-      // The composite FKs refuse a step pointing at another run's agent run or decision.
       other = okId(await d.motor.launch(launchInput(w, pid)));
       await until(async () => (await runOf(w.db, other)).wait?.kind === "decision");
       const err = await w.db
@@ -616,8 +599,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
       await decisionWakeRelay(d.motor.wakeTarget()).handle(toBusEvent(wake));
       await until(async () => (await runOf(w.db, id)).status === "succeeded");
 
-      // Through a fork: the second run's decision resolves with no wake at all, and its workflow is canceled and
-      // forked (a version change); the fork reads the committed decision when it starts.
       const [otherAsk] = await w.db
         .select()
         .from(processRunSteps)
@@ -631,7 +612,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
       await until(async () => (await runOf(w.db, other)).status === "succeeded");
       expect((await runOf(w.db, other)).workflowId).toBe(`proc:${other}:f1`);
 
-      // An agent run that claims another process run is never linked: the step fails instead.
       const bad = await processWith(w, {
         entry: "unlinked",
         steps: [{ id: "unlinked", title: "U", kind: "agent_task", config: { instructions: "x" } }],
@@ -693,7 +673,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
       });
       const id = okId(await d.motor.launch(launchInput(w, pid)));
       await until(async () => (await runOf(w.db, id)).status === "waiting");
-      // A crash between the fork and the row's update: DBOS has `:f1`, the row still says `proc:<id>`.
       await DBOS.cancelWorkflow(`proc:${id}`);
       const version = durableVersion();
       await DBOS.forkWorkflow(`proc:${id}`, 0, {
@@ -708,7 +687,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
       expect((await runOf(w.db, id)).workflowId).toBe(`proc:${id}:f1`);
       await d.motor.wake(id, "event", { eventType: "issue.created", payload: {} });
       await until(async () => (await runOf(w.db, id)).status === "succeeded");
-      // A run that ended is never forked again.
       await d.motor.sweep();
       expect(await DBOS.getWorkflowStatus(`proc:${id}:f2`)).toBeNull();
     } finally {
@@ -732,7 +710,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
         peak = Math.max(peak, active);
         if (!checkedCrossExecutor && secondOpened && run5Id) {
           checkedCrossExecutor = true;
-          // Simulate a second DBOS executor process with its own Postgres pool and zero shared SectorSlots.
           const secondDeps = { db: secondOpened.db, now: () => new Date() } as unknown as AppDeps;
           const secondCfg = {
             budget,
@@ -772,7 +749,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
       });
 
       secondOpened = await openDb({ kind: "postgres", url });
-      // Insert a 5th run row directly (not started on d.motor) for the second independent executor to admit.
       run5Id = newId("prun");
       await secondOpened.db.insert(processRuns).values({
         id: run5Id,
@@ -805,7 +781,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the DBOS process motor on Postgr
         .where(eq(processRunSteps.runId, run5Id));
       expect(run5Pending?.status).toBe("pending");
 
-      // Once DBOS finishes its runs, the second independent executor admits and completes cleanly.
       const secondDeps = { db: secondOpened.db, now: () => new Date() } as unknown as AppDeps;
       const secondCfg = {
         budget,

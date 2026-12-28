@@ -19,9 +19,7 @@ let skew = 0;
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 let server: RunningServer;
-/** Every request the model got: what each run reads of its conversation. */
 const seen: ModelRequest[] = [];
-/** A connector whose `archive_item` asks a question before it acts (MRTR). */
 const stock = startFakeMcp({ modern: true });
 beforeAll(async () => {
   const fake = fakeProvider();
@@ -50,7 +48,6 @@ const tick = async () => {
   await server.runtime.tick();
   await settle();
 };
-/** CPU time of this process (PGlite runs in it): the machine's load doesn't inflate it. */
 const cpuMs = () => {
   const u = process.cpuUsage();
   return (u.user + u.system) / 1000;
@@ -66,7 +63,6 @@ async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Routines P1");
   const lia = await seedAgent(server, workspaceId, ana, "lia", [general]);
-  // Every built-in tool, as the agents route grants a new agent.
   await server.deps.db
     .insert(schema.agentGrants)
     .values({ agentId: lia.id, workspaceId, connectionId: "", scope: "*" });
@@ -148,10 +144,8 @@ describe("a test run and the draft against the published version", () => {
         expect.objectContaining({ tool: "reply", title: "Reply in #general" }),
       ]);
       expect(await issuesOf(workspaceId)).toHaveLength(0);
-      // The request and the reply stayed in the creator's DM; #general saw nothing.
       expect(await agentMessages(general)).toHaveLength(0);
       expect(run?.channelId).toBe(await dmOf(workspaceId, ana.user.id, lia.id));
-      // The example goes in marked as outside content, as a webhook's body would.
       expect(run?.payload).toMatchObject({ untrusted: expect.stringContaining("test sample") });
       ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
       await settle();
@@ -186,7 +180,6 @@ describe("a test run and the draft against the published version", () => {
       expect(published).toMatchObject({ prompt: `v2 ${issueTool("Two")}`, version: 2, draft: null });
       const again = await call(ana, "POST", `${routine(r.id)}/publish`);
       expect([again.status, again.body.error?.code]).toEqual([400, "routine.no_draft"]);
-      // Discarding the draft doesn't touch the published one.
       const v3 = ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "v3" })).draft;
       const discarded = ok(await call(ana, "DELETE", `${routine(r.id)}/draft?revision=${v3.revision}`));
       expect(discarded).toMatchObject({ version: 2, draft: null });
@@ -225,7 +218,6 @@ describe("a test run and the draft against the published version", () => {
       await settle();
       ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
       await settle();
-      // Bob reads #general, so he sees the published routine and the real run.
       const seen = await listed(bob, r.id);
       expect(seen).toMatchObject({
         prompt: "Public summary",
@@ -235,7 +227,6 @@ describe("a test run and the draft against the published version", () => {
       const runs = ok(await call(bob, "GET", `${routine(r.id)}/runs`)).runs as { trigger: string }[];
       expect(runs.map((x) => x.trigger)).toEqual(["manual"]);
       expect(JSON.stringify(runs)).not.toContain("SECRET");
-      // Bob can't change it, so he can't test it or read its draft through an edit either.
       expect((await call(bob, "POST", `${routine(r.id)}/test`, {})).status).toBe(403);
       expect((await call(bob, "PUT", `${routine(r.id)}/draft`, { prompt: "x" })).status).toBe(403);
       expect((await listed(ana, r.id))?.draft?.prompt).toBe("ANA-SECRET");
@@ -275,9 +266,9 @@ describe("the event filter and the edit", () => {
         },
         active: true,
       });
-      ok(await newIssue(ana, { title: "Improvement", labels: ["bug"] }), 201); // without the expression
-      ok(await newIssue(ana, { title: "Login broke", labels: ["idea"] }), 201); // without the label
-      ok(await newIssue(bob, { title: "Screen broke", labels: ["bug"] }), 201); // another author
+      ok(await newIssue(ana, { title: "Improvement", labels: ["bug"] }), 201);
+      ok(await newIssue(ana, { title: "Login broke", labels: ["idea"] }), 201);
+      ok(await newIssue(bob, { title: "Screen broke", labels: ["bug"] }), 201);
       await settle();
       expect(await runsOf(r.id)).toHaveLength(0);
       ok(await newIssue(ana, { title: "Payment broke", labels: ["bug"] }), 201);
@@ -299,7 +290,6 @@ describe("the event filter and the edit", () => {
         visibility: "private",
         members: [ana],
       });
-      // Bob's routine answers in his DM with the agent, and its filter matches the issue exactly.
       const bobs = ok(
         await call(bob, "POST", base, {
           agentId: lia.id,
@@ -313,7 +303,6 @@ describe("the event filter and the edit", () => {
       ok(await newIssue(ana, { title: "The merger plan", channelId: secret }), 201);
       await settle();
       expect(await runsOf(bobs.id)).toHaveLength(0);
-      // The same issue in a public channel reaches him.
       ok(await newIssue(ana, { title: "The merger party" }), 201);
       await settle();
       expect(await runsOf(bobs.id)).toHaveLength(1);
@@ -369,10 +358,8 @@ describe("the event filter and the edit", () => {
       };
       expect(await bad("(abc")).toBe("routine.pattern_invalid");
       expect(await bad("(a)\\1")).toBe("routine.pattern_backref");
-      // A nested lookaround cost n⁴ in Postgres.
       for (const p of ["(?=a*(?=a*(?=a*(?=a*b))))", "x(?!y)", "(?<=a)b", "(?<!a)b"])
         expect(await bad(p)).toBe("routine.pattern_lookaround");
-      // An unknown field in the filter doesn't vanish quietly.
       const unknown = await call(ana, "POST", base, {
         agentId: lia.id,
         prompt: "x",
@@ -397,8 +384,6 @@ describe("the event filter and the edit", () => {
       ok(await newIssue(ana, { title: "x", description: `${"a".repeat(3900)}!` }), 201);
       await settle();
       expect(await runsOf(r.id)).toHaveLength(0);
-      // In JavaScript, `^(a+)+$` against 3,900 "a" and a "!" doesn't end; in Postgres (PGlite, here in the process)
-      // it is linear.
       expect(cpuMs() - started).toBeLessThan(5000);
     },
     SERVER_TEST_MS,
@@ -490,7 +475,6 @@ describe("publishing with the same triggers", () => {
         await tick();
       }
       expect(await runsOf(r.id)).toHaveLength(3);
-      // Sending the same ended schedule again to turn it on doesn't restart the count; a new one does.
       const same = await call(ana, "PATCH", routine(r.id), { triggers: [trigger], active: true });
       expect([same.status, same.body.error?.code]).toEqual([400, "rule.ended"]);
       const fresh = ok(
@@ -530,7 +514,6 @@ describe("publishing with the same triggers", () => {
         prompt: "o1",
         version: 4,
       });
-      // A new time that already passed is still refused.
       const past = { ...once, at: new Date(Date.now() + skew - MIN).toISOString() };
       const res = await call(ana, "PATCH", routine(r.id), { triggers: [past] });
       expect(res.body.error?.code).toBe("rule.past");
@@ -627,7 +610,6 @@ describe("versions and replay", () => {
       const { ana, routine, create } = await team();
       const r = await create({ trigger: { kind: "webhook" }, prompt: "first" });
       ok(await call(ana, "PATCH", routine(r.id), { prompt: "second" }));
-      // Turning it on and off isn't a new version.
       ok(await call(ana, "PATCH", routine(r.id), { active: true }));
       ok(await call(ana, "PATCH", routine(r.id), { active: false }));
       let versions = ok(await call(ana, "GET", `${routine(r.id)}/versions`)).versions as {
@@ -641,7 +623,6 @@ describe("versions and replay", () => {
         [1, "first"],
       ]);
       expect(versions[0]?.author).toEqual({ type: "person", id: ana.user.id });
-      // One version at any age, as the list shows it.
       expect(ok(await call(ana, "GET", `${routine(r.id)}/versions/1`))).toMatchObject({
         n: 1,
         content: { prompt: "first" },
@@ -744,7 +725,6 @@ describe("the failure alert", () => {
         ["routine.failed", 1],
         ["routine.paused", 3],
       ]);
-      // The agent's message in the DM doesn't wake the agent itself.
       const runs = ok(await call(ana, "GET", `${routine(r.id)}/runs`)).runs as { status: string }[];
       expect(runs.filter((x) => x.status === "failed")).toHaveLength(3);
     },
@@ -789,7 +769,6 @@ describe("approval during the run (review mode)", () => {
       ok(await call(ana, "POST", `${routine(r.id)}/run`, {}));
       const pending = await pendingApprovals(ana, w);
       expect(pending.map((a) => a.tool)).toEqual(["create_issue"]);
-      // A request of review mode doesn't offer "always allow".
       expect(pending[0]?.rememberLabel ?? null).toBeNull();
       expect(await issuesOf(workspaceId)).toHaveLength(0);
       const [approval] = pending;
@@ -828,7 +807,6 @@ describe("approval during the run (review mode)", () => {
           policy: { review: true },
         }),
       ).toBe("routine.review_target");
-      // Turning the mode on later, through the rules only, is refused too.
       const doc = await create({ trigger: { kind: "webhook" }, target: { kind: "file" } });
       expect((await call(ana, "PATCH", routine(doc.id), { policy: { review: true } })).body.error?.code).toBe(
         "routine.review_target",
@@ -884,7 +862,6 @@ describe("review round 1", () => {
       ok(await call(ana, "PATCH", routine(r.id), { name: "New name", version: 1 }));
       const res = await call(ana, "POST", `${routine(r.id)}/publish`);
       expect([res.status, res.body.error?.code]).toEqual([409, "routine.changed"]);
-      // The web publishes a reopened draft with its base version: refused the same way.
       const patch = await call(ana, "PATCH", routine(r.id), { prompt: "Draft prompt", version: 1 });
       expect(patch.status).toBe(409);
       expect(await listed(ana, r.id)).toMatchObject({
@@ -901,7 +878,6 @@ describe("review round 1", () => {
     async () => {
       const { ana, routine, create, listed } = await team();
       const r = await create({ trigger: { kind: "webhook" }, name: "Name", prompt: "Prompt" });
-      // The first save is held right after it reads the routine; the second one saves meanwhile.
       const { db } = server.deps;
       const select = db.select.bind(db);
       let release = () => {};
@@ -970,7 +946,6 @@ describe("review round 1", () => {
       ok(await newIssue(ana, { title: "After the time" }), 201);
       await settle();
       expect((await runsOf(r.id)).map((x) => x.trigger).sort()).toEqual(["event", "once"]);
-      // E12: paused after its time, it turns on with no next time; with only the time, it's refused.
       ok(await call(ana, "PATCH", routine(r.id), { active: false }));
       expect(ok(await call(ana, "PATCH", routine(r.id), { active: true }))).toMatchObject({
         active: true,
@@ -1090,7 +1065,6 @@ describe("review round 1", () => {
             content: unknown;
           }[]
         ).map((v) => [v.n, v.content === null]);
-      // Bob only reads #general: numbers, authors and dates. Carla edits but doesn't read Ana's DM.
       expect(await versions(bob)).toEqual([
         [2, true],
         [1, true],
@@ -1103,7 +1077,6 @@ describe("review round 1", () => {
         [2, false],
         [1, false],
       ]);
-      // Read alone, version 1 hides its content from the same people.
       const first = async (who: Person) =>
         ok(await call(who, "GET", `${routine(r.id)}/versions/1`)).content === null;
       expect([await first(bob), await first(carla), await first(ana)]).toEqual([true, true, false]);
@@ -1148,7 +1121,6 @@ describe("review round 2", () => {
       expect([stale.status, stale.body.error?.code]).toEqual([409, "routine.changed"]);
       const first = ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "First", version: 2 }));
       ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "Saved meanwhile" }));
-      // The editor opened the first draft: publishing it doesn't drop the one saved since.
       const publish = await call(ana, "PATCH", routine(r.id), {
         prompt: "First",
         version: 2,
@@ -1196,7 +1168,6 @@ describe("review round 2", () => {
       expect(await refused("POST", "/publish")).toEqual([409, "routine.draft_hidden"]);
       expect(await refused("DELETE", "/draft")).toEqual([409, "routine.draft_hidden"]);
       expect(await refused("POST", "/versions/1/restore?version=2")).toEqual([404, "not_found"]);
-      // A test with no choice runs what's published, in Carla's DM.
       ok(await call(carla, "POST", `${routine(r.id)}/test`, {}));
       await settle();
       const dm = await dmOf(workspaceId, carla.user.id, lia.id);
@@ -1264,7 +1235,6 @@ describe("review round 3", () => {
           target: { kind: "channel", channelId: general },
         }),
       );
-      // Carla's Discard is held right after it reads the routine; Ana saves a draft only Ana reads meanwhile.
       const { db } = server.deps;
       const select = db.select.bind(db);
       let release = () => {};
@@ -1289,7 +1259,6 @@ describe("review round 3", () => {
       const res = await discard;
       expect([res.status, res.body.error?.code]).toEqual([409, "routine.draft_hidden"]);
       expect((await listed(ana, r.id))?.draft?.prompt).toBe("ANA-PRIVATE");
-      // The draft's own author discarding what they opened before a newer save: the newer one stays.
       const second = (await listed(ana, r.id))?.draft?.revision;
       ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "Newest", draftRevision: second }));
       const stale = await call(ana, "DELETE", `${routine(r.id)}/draft?revision=${second}`);
@@ -1315,7 +1284,6 @@ describe("review round 3", () => {
       ).draft;
       const v2 = { name: "Carla's name", prompt: "Carla's prompt", policy: { alert: "off" }, version: 1 };
       ok(await call(carla, "PATCH", routine(r.id), v2));
-      // The screen still holds the draft's every field: what it didn't change stays as Carla published it.
       const form = { name: "Old name", prompt: "Ana's prompt", policy: { alert: "dm", retries: 5 } };
       const stale = await call(ana, "PUT", `${routine(r.id)}/draft`, {
         ...form,
@@ -1326,7 +1294,6 @@ describe("review round 3", () => {
       const keep = { ...form, version: 2, draftRevision: opened.revision };
       const kept = ok(await call(ana, "PUT", `${routine(r.id)}/draft`, keep)).draft;
       expect(kept).toMatchObject({ baseVersion: 2, name: "Carla's name", prompt: "Ana's prompt" });
-      // Each policy setting on its own: the draft's retries, Carla's alerts off.
       expect([kept.policy.retries, kept.policy.alert]).toEqual([5, "off"]);
       ok(await call(ana, "POST", `${routine(r.id)}/publish?revision=${kept.revision}`));
       expect(await listed(ana, r.id)).toMatchObject({
@@ -1334,7 +1301,6 @@ describe("review round 3", () => {
         name: "Carla's name",
         prompt: "Ana's prompt",
       });
-      // Publishing straight from the kept screen (the web's PATCH) merges the same way.
       const again = ok(
         await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "Ana again", version: 3 }),
       ).draft;
@@ -1388,7 +1354,6 @@ describe("review round 3", () => {
       const res = await rename;
       expect([res.status, JSON.stringify(res.body).includes("PRIVATE-AFTER-MOVE")]).toEqual([404, false]);
       expect((await listed(ana, r.id))?.name).not.toBe("Admin rename");
-      // Discard and publish without the revision they opened, and restore without the version, are refused.
       const d = ok(await call(ana, "PUT", `${routine(r.id)}/draft`, { prompt: "Saved" })).draft;
       for (const path of ["/draft", "/publish", "/versions/1/restore"]) {
         const method = path === "/draft" ? "DELETE" : "POST";
@@ -1396,7 +1361,6 @@ describe("review round 3", () => {
         expect([path, refused.status, refused.body.error?.code]).toEqual([path, 409, "routine.changed"]);
       }
       expect((await listed(ana, r.id))?.draft?.revision).toBe(d.revision);
-      // A restore confirmed over version 2 after version 3 was published is refused.
       ok(await call(ana, "PATCH", routine(r.id), { prompt: "v3", version: 2 }));
       const restore = await call(ana, "POST", `${routine(r.id)}/versions/1/restore?version=2`);
       expect([restore.status, restore.body.error?.code]).toEqual([409, "routine.changed"]);
@@ -1410,14 +1374,11 @@ describe("review round 3", () => {
       const { workspaceId, w, ana, general, routine, create, listed } = await team();
       const bob = await memberOf(server, workspaceId, "Bob", email("bob"));
       const r = await create({ trigger: { kind: "webhook" } });
-      // Mia takes over as the workspace's agent: Lia, the routine's, is archived.
       const mia = await seedAgent(server, workspaceId, ana, "mia", [general]);
-      // No DM with the archived agent: the test fails, and Bob's card shows nothing of it.
       ok(await call(ana, "POST", `${routine(r.id)}/test`, {}));
       await settle();
       expect((await runsOf(r.id)).map((x) => [x.status, x.channelId])).toEqual([["failed", null]]);
       expect((await listed(bob, r.id))?.lastRun).toBeNull();
-      // A file draft on another agent: the run is in Ana's DM with that agent, not in the workspace's runs.
       ok(
         await call(ana, "PUT", `${routine(r.id)}/draft`, {
           name: "PRIVATE-DRAFT-NAME",
@@ -1493,7 +1454,6 @@ describe("review round 3", () => {
       const { routine, create, ana } = await team();
       const at = new Date(Date.now() + skew + 2 * MIN).toISOString();
       const r = await create({
-        // The webhook keeps the routine on once the one-off time has fired (E11).
         triggers: [{ kind: "once", at, timezone: "UTC" }, { kind: "webhook" }],
         target: { kind: "dm" },
         active: true,
@@ -1544,7 +1504,6 @@ describe("review round 3", () => {
       const dm = await dmOf(workspaceId, ana.user.id, lia.id);
       const feed = ok(await call(ana, "GET", `${w}/channels/${dm}/messages`)).messages as { body: string }[];
       expect(feed.some((m) => m.body.includes("Draft-only"))).toBe(false);
-      // What a reviewer of the real run reads as the person's words in the DM.
       const [request] = (
         await server.deps.db.select().from(schema.messages).where(eq(schema.messages.channelId, dm))
       ).filter((m) => m.body === "Published request");

@@ -3,10 +3,6 @@ import { join } from "node:path";
 import { DrizzleQueryError } from "drizzle-orm";
 import { log } from "../src/logger";
 
-/**
- * The level is read once, when the first test file of the process loads the logger. So each test here runs again in
- * a process of its own, with the level it needs, whatever the shell asks for and whoever loaded the logger before.
- */
 const test = (name: string, run: () => void | Promise<void>) =>
   bunTest(name, async () => {
     if (process.env.VANR_LOGGER_TEST) return run();
@@ -21,7 +17,6 @@ const test = (name: string, run: () => void | Promise<void>) =>
     expect(err).toContain(" 1 pass");
   });
 
-/** What one call writes to stderr: the line as it goes out and what it says. */
 function logged(run: () => void) {
   const lines: string[] = [];
   const write = process.stderr.write;
@@ -112,7 +107,6 @@ describe("log", () => {
       expect(raw, name).not.toContain("hunter2");
       expect(line.headers[name]).toBe(R);
     }
-    // Whether there is one is not a secret.
     expect(logged(() => log.info("x", { hasToken: true, token: null })).line).toMatchObject({
       hasToken: true,
       token: null,
@@ -169,7 +163,6 @@ describe("log", () => {
     expect(line.wrapped.cause.message).toBe(message);
     expect(line.text).toBe(`Error: ${message}`);
 
-    // The message changed after the stack was taken: the stack still has the values, so it goes.
     const edited = new DrizzleQueryError(query, ["hunter2"]);
     expect(edited.stack).toContain("hunter2");
     edited.message = "gone";
@@ -190,7 +183,6 @@ describe("log", () => {
     expect(stack).toContain("logger.test.ts");
     expect(shown).toEqual({ name: "Error", message: `Bearer ${R} refused`, ...known });
     expect(line.err.errors).toEqual([line.err.cause]);
-    // A cause that isn't an error, and a field that isn't what its name says.
     const odd = Object.assign(new Error("x", { cause: { url: device } }), { code: [device], status: device });
     expect(logged(() => log.error("odd", { err: odd })).raw).not.toContain("secret-device");
   });
@@ -259,7 +251,6 @@ describe("log", () => {
   });
 
   test("a web of objects (a socket, a response) is cut, not walked to the end, and an error goes without it", () => {
-    // Each one points to all the others: the paths through them are more than anyone could walk.
     const web: Record<string, unknown>[] = Array.from({ length: 30 }, (_, i) => ({ i }));
     for (const a of web) for (const [i, b] of web.entries()) a[`to${i}`] = b;
     const err = Object.assign(new Error("socket closed", { cause: new Error("ECONNRESET") }), {

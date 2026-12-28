@@ -31,7 +31,6 @@ const TARGETS = [
   { name: "Postgres", postgres: true },
 ] as const;
 
-/** What the tool ran with: a write Business CI judges by its `amount`. */
 const given: number[] = [];
 const discount = define({
   name: "give_discount",
@@ -68,7 +67,6 @@ for (const target of TARGETS) {
     let carla: Person;
     let workspaceId: string;
     let n = 0;
-    /** The reviewer's scripted answer; null: the workspace's real (fake) model answers. */
     let reviewer: ((input: CompleteInput) => string) | null = null;
     const reviewed: CompleteInput[] = [];
 
@@ -90,7 +88,6 @@ for (const target of TARGETS) {
 
     afterAll(() => server?.stop(), SERVER_TEST_MS);
 
-    /** A sector with Carla as a member, a channel of it (private: only Ana), and an agent in that channel. */
     async function sectorWorld(opts: { private?: boolean; cap?: number } = {}) {
       const { db } = server.deps;
       const sectorId = newId("sec");
@@ -153,7 +150,6 @@ for (const target of TARGETS) {
         .select()
         .from(decisionItems)
         .where(and(eq(decisionItems.sectorId, sectorId), eq(decisionItems.kind, "knowledge_gap")));
-    /** Fails the call loudly if the gate asks a person. */
     const noAsk = {
       async requestApproval(): Promise<never> {
         throw new Error("asked a person");
@@ -231,7 +227,6 @@ for (const target of TARGETS) {
         expect(over.content).toContain("The discount is above the cap");
         expect(given).toEqual([40]);
 
-        // An unrelated tool's policy reusing `discount_cap` with a different query must not discard this one.
         const otherDbId = newId("db");
         const otherTableId = newId("dbt");
         await db.insert(dbDatabases).values({ id: otherDbId, workspaceId, title: "MailCaps", createdBy: by });
@@ -268,8 +263,6 @@ for (const target of TARGETS) {
         expect((await w.run.call("give_discount", { amount: 40, customer: "ACME" }, noAsk)).isError).toBe(
           false,
         );
-        // Even an applicable sector policy reusing the same query name with a looser Base cannot weaken a
-        // global policy's deterministic block into a gap or approval.
         await policy(w.sectorId, {
           policySpec: {
             version: 1,
@@ -481,7 +474,6 @@ for (const target of TARGETS) {
       SERVER_TEST_MS,
     );
 
-    /** Ana mentions the agent in the sector's channel; the run's row and its ledger lines once it ends. */
     async function mention(w: Awaited<ReturnType<typeof sectorWorld>>, body: string) {
       const posted = await call(ana, "POST", `${ws(workspaceId)}/channels/${w.channelId}/messages`, {
         body: `@${w.agent.handle} ${body}`,
@@ -540,7 +532,6 @@ for (const target of TARGETS) {
         expect(lines.length).toBeGreaterThan(0);
         expect(lines.every((l) => l.sectorId === w.sectorId)).toBe(true);
 
-        // A text policy: the reviewer is the workspace's own model, and its call is the sector's spend too.
         await policy(w.sectorId, { body: "Discounts need a reason." });
         reviewer = null;
         await w.run.call(

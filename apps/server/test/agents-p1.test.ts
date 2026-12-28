@@ -11,7 +11,6 @@ import { type Called, call, principalAgent, ws } from "./route-calls";
 import { memberOf } from "./seed";
 
 let server: RunningServer;
-/** The runtime's answer for one call: by the instructions in the system prompt, as a scripted model. */
 let answer: (input: CompleteInput) => string = () => "Hi.";
 const asked: CompleteInput[] = [];
 
@@ -45,7 +44,6 @@ async function ok<T>(pending: Promise<Called>, status = 200): Promise<T> {
   return res.body;
 }
 
-/** Ana (the workspace's owner, Lia's owner) and Beto (member). */
 async function team(on = server) {
   const ana = await signedIn(on, "Ana", email("ana"));
   const created = await ok<{ workspace: { id: string }; defaultChannelId: string }>(
@@ -64,7 +62,6 @@ async function team(on = server) {
 
 const lab = (workspaceId: string, agentId: string) => `${ws(workspaceId)}/agents/${agentId}`;
 
-/** A pending proposal to change Lia's instructions, as the agent's propose tool writes it. */
 async function proposal(t: Awaited<ReturnType<typeof team>>, instructions: string) {
   const id = newId("prp");
   await server.deps.db.insert(schema.proposals).values({
@@ -81,7 +78,6 @@ async function proposal(t: Awaited<ReturnType<typeof team>>, instructions: strin
   return { id };
 }
 
-/** In the test cases the answer depends on the side's instructions: with the deadline, the agent says it. */
 const evalAnswer = (input: CompleteInput) =>
   input.system.includes("Always mention the deadline") ? "The deadline is 3 days." : "I can't say.";
 
@@ -122,7 +118,6 @@ describe("test cases before and after the proposal", () => {
       expect(done.results[1]?.after.failed).toEqual(["exclude:deadline"]);
       expect(done.summary).toEqual({ cases: 2, beforePass: 1, afterPass: 1, regressions: 1 });
       expect(done.costUsd).toBeGreaterThan(0);
-      // Each side of each case is a run of the agent.
       const runs = await ok<{ runs: { what: string }[] }>(
         call(ana, "GET", `${ws(workspaceId)}/runs?agentId=${lia.id}`),
       );
@@ -132,7 +127,6 @@ describe("test cases before and after the proposal", () => {
           (e) => e.id,
         ),
       ).toEqual([started.id]);
-      // Advisory only: the proposal can still be accepted.
       expect(
         (await ok<{ status: string }>(call(ana, "POST", `${ws(workspaceId)}/proposals/${p.id}/accept`)))
           .status,
@@ -140,7 +134,6 @@ describe("test cases before and after the proposal", () => {
       const decided = await call(ana, "POST", evals, { proposalId: p.id });
       expect(decided.body.error.code).toBe("agent_eval.decided");
 
-      // The editor's text runs too; without cases, it doesn't.
       expect((await call(ana, "DELETE", `${cases}/${hi.id}`)).status).toBe(204);
       expect((await call(ana, "DELETE", `${cases}/${deadline.id}`)).status).toBe(204);
       const empty = await call(ana, "POST", evals, { instructions: "x" });
@@ -181,7 +174,6 @@ describe("test cases before and after the proposal", () => {
           input: `case ${i}`,
         })),
       );
-      // 49 cases; three requests at once for the last place: only one gets in.
       const tries = await Promise.all(
         [1, 2, 3].map((i) => call(ana, "POST", cases, { input: `extra ${i}` })),
       );
@@ -201,11 +193,9 @@ describe("test cases before and after the proposal", () => {
       expect((await call(beto, "GET", `${liaLab}/test-cases`)).status).toBe(403);
       expect((await call(beto, "POST", `${liaLab}/test-cases`, { input: "x" })).status).toBe(403);
       expect((await call(beto, "POST", `${liaLab}/evals`, { instructions: "x" })).status).toBe(403);
-      // Beto owns the agent without the role: he adds a test case, but runs no text of his own.
       await ok(call(ana, "PATCH", `${ws(workspaceId)}/agents/${lia.id}`, { ownerUserId: beto.user.id }));
       await ok(call(beto, "POST", `${liaLab}/test-cases`, { input: "hi" }), 201);
       expect((await call(beto, "POST", `${liaLab}/evals`, { instructions: "x" })).status).toBe(403);
-      // Another workspace sees nothing, and its Principal Agent's path doesn't reach Lia's test case.
       const eva = await signedIn(server, "Eva", email("eva"));
       expect((await call(eva, "GET", `${liaLab}/test-cases`)).status).toBe(404);
       const liaCase = await ok<AgentTestCase>(
@@ -221,7 +211,6 @@ describe("test cases before and after the proposal", () => {
   );
 });
 
-/** A memory of the agent, as a run's remember writes it. */
 const remember = (workspaceId: string, agentId: string, text: string) =>
   createMemory(
     server.deps.db,
@@ -252,7 +241,6 @@ describe("memory consolidation for review", () => {
       await settle(server);
       expect((await call(beto, "GET", consolidations)).status).toBe(403);
       expect((await call(beto, "POST", `${consolidations}/${mine.id}/apply`)).status).toBe(403);
-      // Another workspace's admin doesn't reach it either.
       const eva = await signedIn(server, "Eva", email("eva"));
       expect((await call(eva, "POST", `${consolidations}/${mine.id}/apply`)).status).toBe(404);
       expect((await call(eva, "POST", `${consolidations}/${mine.id}/discard`)).status).toBe(404);

@@ -35,13 +35,11 @@ import { Browser, body, SERVER_TEST_MS, settle, signedIn, startTestServer } from
 import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
-/** Rows straight into the domain (the import's path), without the CSV. */
 const addRows = async (deps: AppDeps, table: TableRow, rows: { props: Props }[], actor: ActorRef) =>
   (await importRows(deps, table, { defs: null, rows: () => rows.map((r) => r.props), actor })).created;
 
 let server: RunningServer;
 let clock = Date.parse("2026-10-22T12:00:00Z");
-/** What the search index keeps of the row: its chunks as they are in the database. */
 const indexed = (rowId: string) =>
   server.deps.db
     .select()
@@ -67,14 +65,12 @@ async function team() {
   return { workspaceId, general, ana, beto };
 }
 
-/** A Drive file created through its route. */
 async function createFile(who: Person, workspaceId: string, input: Record<string, unknown>) {
   const res = await who.browser.json(`${W(workspaceId)}/files`, "POST", input);
   if (!res.ok) throw new Error(`file failed: ${res.status} ${await res.text()}`);
   return body(res);
 }
 
-/** A wiki page row, as the wiki route writes it. */
 async function seedPage(workspaceId: string, who: Person, title: string, opts: { trashed?: boolean } = {}) {
   const slug = `${title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${++n}`;
   await server.deps.db.insert(schema.knowledgePages).values({
@@ -89,7 +85,6 @@ async function seedPage(workspaceId: string, who: Person, title: string, opts: {
   return { slug, title };
 }
 
-/** Everything the hub published to the workspace from now on, taken in order by type. */
 function workspaceEvents(workspaceId: string) {
   const seen: Record<string, unknown>[] = [];
   const off = server.deps.hub.onPublish((target, event) => {
@@ -116,7 +111,6 @@ describe("bases: API", () => {
       expect(table.id.startsWith("dbt_")).toBe(true);
       expect(table.id).not.toBe(base.id);
       expect(table.schemaVersion).toBe(2);
-      // the formula is kept with the reference by id and the inferred type
       const f = table.defs.find((d) => d.id === "p_f");
       expect(f?.formula).toEqual({ expression: 'prop("p_num") * 2', resultType: "number" });
       expect((await beto.api.list(workspaceId)).bases.map((b) => b.title)).toEqual(["Projects"]);
@@ -152,7 +146,6 @@ describe("bases: API", () => {
         computed: { p_f: 10 },
         editedBy: { type: "person", id: ana.user.id },
       });
-      // Beto is still on version 1: 409 with the current row, nothing is overwritten
       const stale = await apiError(
         beto.api.updateRow(workspaceId, base.id, row.id, { props: { p_num: 7 }, parentVersion: 1 }),
       );
@@ -160,7 +153,6 @@ describe("bases: API", () => {
       expect(stale.code).toBe("base.row_conflict");
       expect((await ana.api.getRow(workspaceId, base.id, row.id)).props.p_num).toBe(5);
 
-      // a schema read before another save conflicts too
       const schemaStale = await apiError(
         beto.api.saveSchema(workspaceId, base.id, table.id, { defs: table.defs, parentVersion: 1 }),
       );
@@ -193,7 +185,6 @@ describe("bases: API", () => {
         { p_ct: "2026-01-01" },
         { unknown: 1 },
         { p_url: "javascript:alert(1)" },
-        // a person and a file of another workspace: the id exists, but not in this workspace
         { p_who: [{ type: "person", id: other.ana.user.id }] },
         { p_file: [outsiderFile.id] },
       ]) {
@@ -258,10 +249,8 @@ describe("bases: API", () => {
           (r) => r.props[t],
         ),
       ).toEqual(["a", "d"]);
-      // the request's fields replace what is saved
       const all = await ana.api.query(workspaceId, base.id, table.id, { viewId: list.id, filter: null });
       expect(all.total).toBe(4);
-      // a gallery and an unknown property
       await ana.api.updateView(workspaceId, base.id, list.id, {
         type: "gallery",
         name: "Gallery",
@@ -340,7 +329,6 @@ describe("bases: API", () => {
       expect(
         (await apiError(ana.api.create(workspaceId, { title: "x", pageSlug: foreignPage.slug }))).status,
       ).toBe(404);
-      // A page in the trash gets no new base.
       const trashed = await seedPage(workspaceId, ana, "Old draft", { trashed: true });
       expect(
         (await apiError(ana.api.create(workspaceId, { title: "x", pageSlug: trashed.slug }))).status,
@@ -356,11 +344,9 @@ describe("bases: API", () => {
       expect(viaLink.total).toBe(1);
       const rowId = String(viaLink.rows[0]?.id);
       expect((await beto.api.getRow(workspaceId, linked.id, rowId)).props.p_num).toBe(1);
-      // a database without a view of the source sees neither the source nor the row
       const unrelated = await beto.api.create(workspaceId, { title: "Other" });
       expect((await apiError(beto.api.query(workspaceId, unrelated.id, table.id))).status).toBe(404);
       expect((await apiError(beto.api.getRow(workspaceId, unrelated.id, rowId))).status).toBe(404);
-      // a second linked view, by createView, in a database that already exists
       const v = await beto.api.createView(workspaceId, unrelated.id, {
         tableId: table.id,
         name: "Source",
@@ -390,7 +376,6 @@ describe("bases: API", () => {
       await ana.api.remove(workspaceId, base.id);
       expect(await indexed(row.id)).toEqual([]);
       expect((await apiError(beto.api.get(workspaceId, base.id))).status).toBe(404);
-      // an admin who didn't create it may delete it
       const kept = await beto.api.create(workspaceId, { title: "Beto's" });
       const caio = withApi(await memberOf(server, workspaceId, "Caio", email("caio"), "admin"));
       expect((await caio.api.get(workspaceId, kept.id)).deletable).toBe(true);
@@ -443,10 +428,8 @@ describe("bases: isolation between workspaces (IDOR)", () => {
       const view = (await theirs.ana.api.get(theirs.workspaceId, base.id)).views[0];
       const api = mine.ana.api;
       const o = mine.workspaceId;
-      // with their workspace in the URL: not even a member (the workspace doesn't even show)
       expect((await apiError(api.get(theirs.workspaceId, base.id))).status).toBe(404);
       expect((await apiError(api.list(theirs.workspaceId))).status).toBe(404);
-      // with my own workspace in the URL and their ids
       const attempts: (() => Promise<unknown>)[] = [
         () => api.get(o, base.id),
         () => api.update(o, base.id, { title: "x" }),
@@ -465,7 +448,6 @@ describe("bases: isolation between workspaces (IDOR)", () => {
         () => api.create(o, { title: "Linked", linkedTableId: table.id }),
       ];
       for (const call of attempts) expect((await apiError(call())).status).toBe(404);
-      // a database of mine, their source: the view is rejected; their row through my database too
       const own = await api.create(o, { title: "Mine" });
       const ownTable = own.tables[0];
       if (!ownTable) throw new Error("no table");
@@ -476,7 +458,6 @@ describe("bases: isolation between workspaces (IDOR)", () => {
       expect((await apiError(api.getRow(o, own.id, row.id))).status).toBe(404);
       expect((await apiError(api.updateRow(o, own.id, row.id, { props: {} }))).status).toBe(404);
       expect((await apiError(api.deleteRow(o, own.id, row.id))).status).toBe(404);
-      // their view's id through my database
       expect((await apiError(api.updateView(o, own.id, String(view?.id), { name: "x" }))).status).toBe(404);
       expect(
         (await apiError(api.exportCsv(o, own.id, ownTable.id, { viewId: String(view?.id) }))).status,
@@ -484,13 +465,11 @@ describe("bases: isolation between workspaces (IDOR)", () => {
       expect((await apiError(api.query(o, own.id, ownTable.id, { viewId: String(view?.id) }))).status).toBe(
         404,
       );
-      // their file into a base of mine
       const theirFile = await createFile(theirs.ana, theirs.workspaceId, {
         title: "Stock",
         content: { kind: "table", columns: ["Item"], rows: [["Bolt"]] },
       });
       expect((await apiError(api.fromFile(o, theirFile.id))).status).toBe(404);
-      // nothing changed on their side
       expect((await theirs.ana.api.getRow(theirs.workspaceId, base.id, row.id)).version).toBe(1);
     },
     SERVER_TEST_MS,
@@ -508,7 +487,6 @@ describe("bases: isolation between workspaces (IDOR)", () => {
       const bRow = await ana.api.createRow(workspaceId, b.id, bTable.id, {
         props: { [bTable.titlePropId]: "b" },
       });
-      // A's source and row through B, and B's row and view through A
       expect((await apiError(ana.api.query(workspaceId, b.id, a.table.id))).status).toBe(404);
       expect((await apiError(ana.api.getRow(workspaceId, a.base.id, bRow.id))).status).toBe(404);
       expect(
@@ -518,7 +496,6 @@ describe("bases: isolation between workspaces (IDOR)", () => {
       expect(
         (await apiError(ana.api.query(workspaceId, a.base.id, a.table.id, { viewId: bView.id }))).status,
       ).toBe(404);
-      // A's property ids in B's body: unknown in B's schema
       expect(
         (await apiError(ana.api.createRow(workspaceId, b.id, bTable.id, { props: { p_num: 1 } }))).code,
       ).toBe("base.invalid_props");
@@ -548,7 +525,6 @@ describe("bases: isolation between workspaces (IDOR)", () => {
           )
         ).code,
       ).toBe("base.bad_sort");
-      // a neighbor row of A to place B's row
       const aRow = await ana.api.createRow(workspaceId, a.base.id, a.table.id, {
         props: { [a.table.titlePropId]: "a" },
       });
@@ -574,7 +550,6 @@ describe("bases: isolation between workspaces (IDOR)", () => {
         title: "Stock",
         content: { kind: "table", columns: ["Item"], rows: [["Bolt"]] },
       });
-      // every route of the bases, with real ids of this workspace
       const every = (api: BasesApi): (() => Promise<unknown>)[] => [
         () => api.list(workspaceId),
         () => api.create(workspaceId, { title: "x" }),
@@ -881,7 +856,6 @@ describe("bases: SQL query = oracle", () => {
       ];
       const word = () =>
         Array.from({ length: 1 + Math.floor(rnd() * 3) }, () => pick(nasty)).join(pick(["", " ", "x"]));
-      // names made of the same characters: the server addresses properties by id, never by the name
       const names = new Set<string>();
       while (names.size < 6) names.add(`${word()} ${names.size}`.trim());
       const [nText, nNum, nSel, nMulti, nDate, nBox] = [...names];
@@ -941,7 +915,6 @@ describe("bases: SQL query = oracle", () => {
               ["eq", 7],
             ];
           case "g_sel":
-            // only the property's own option ids: any other id is rejected at the edge (checked below)
             return [
               ["eq", pick(options).id],
               ["in", [pick(options).id, pick(options).id]],
@@ -991,7 +964,6 @@ describe("bases: SQL query = oracle", () => {
             throw new Error(`SQL ≠ memory for ${JSON.stringify(filter)}: ${got.length} vs ${want.length}`);
           checked += got.length;
         }
-        // the search by title with the same characters, against the folded LIKE in memory
         const q = pick(nasty);
         const found = await ana.api.query(workspaceId, base.id, saved.id, { search: q, limit: 500 });
         const needle = foldCase(q.trim());
@@ -1000,7 +972,6 @@ describe("bases: SQL query = oracle", () => {
         );
       }
       expect(checked).toBeGreaterThan(50);
-      // an option id that isn't one of the property's, made of those characters, never reaches the SQL
       for (const [prop, op, v] of [
         ["g_sel", "eq", word()],
         ["g_sel", "in", [pick(options).id, word()]],
@@ -1011,7 +982,6 @@ describe("bases: SQL query = oracle", () => {
         );
         expect([err.status, err.code]).toEqual([400, "base.bad_filter"]);
       }
-      // a property id that isn't in the schema, made of those characters, never reaches the SQL
       for (const prop of ["g_num'; drop table db_rows; --", "$1", 'a"b', "\\"]) {
         const err = await apiError(
           ana.api.query(workspaceId, base.id, saved.id, { filter: { prop, op: "eq", value: 1 } }),
@@ -1051,7 +1021,6 @@ describe("bases: formulas and recalculation", () => {
         .rows;
       expect(rows.map((r) => r.computed.p_f)).toEqual([5, { err: "division_by_zero" }]);
       expect(rows[0]?.version).toBe(a.version);
-      // a formula with a syntax or type error: the schema saves, the source says the error
       const broken = await ana.api.saveSchema(workspaceId, base.id, table.id, {
         defs: defs.map((d) =>
           d.id === "p_f" ? { ...d, formula: { expression: 'prop("Amount") + "x" * 2' } } : d,
@@ -1079,7 +1048,6 @@ describe("bases: formulas and recalculation", () => {
         Array.from({ length: 1200 }, (_, i) => ({ props: { [fresh.titlePropId]: `r${i}`, p_num: i } })),
         { type: "person", id: ana.user.id },
       );
-      // the crash: the version went up (the schema changed) and only half of the rows were recalculated
       const changed = fresh.defs.map((d) =>
         d.id === "p_f" ? { ...d, formula: { expression: 'prop("p_num") * 3' } } : d,
       );
@@ -1115,8 +1083,6 @@ describe("bases: formulas and recalculation", () => {
   test(
     "editing a row the recalculation didn't reach yet takes its other values to the new type",
     async () => {
-      // The edit saved the new calc_version with the old text in a number
-      // column, and the recalculation skipped the row for good
       const { workspaceId, ana } = await team();
       const base = await ana.api.create(workspaceId, { title: "Types" });
       const table = base.tables[0];
@@ -1128,7 +1094,6 @@ describe("bases: formulas and recalculation", () => {
       const row = await ana.api.createRow(workspaceId, base.id, table.id, {
         props: { [table.titlePropId]: "a", p_v: "42" },
       });
-      // V becomes a number and the background recalculation didn't reach this row yet
       await server.deps.db
         .update(schema.dbTables)
         .set({
@@ -1219,19 +1184,17 @@ describe("bases: formulas and recalculation", () => {
         const ana = withApi(await signedIn(first, "Ana", email("ana")));
         const { workspaceId } = await seedWorkspace(first, ana, "Disk");
         const { table } = await baseWithTypes(ana.api, workspaceId);
-        const rows = 1100; // three batches of up to 500
+        const rows = 1100;
         await first.deps.db.execute(sql`
           insert into db_rows (id, workspace_id, table_id, position, props, computed, calc_version, created_by, edited_by)
           select 'dbr_disk' || lpad(g::text, 5, '0'), ${workspaceId}, ${table.id}, 'a' || lpad(g::text, 6, '0'),
                  jsonb_build_object('p_num', g), jsonb_build_object('p_f', g * 2), ${table.recalc.version},
                  '{"type":"person","id":"x"}'::jsonb, '{"type":"person","id":"x"}'::jsonb
             from generate_series(1, ${rows}) g`);
-        // the stop starts as soon as the first batch is committed: it halts before the second
         let stopping: Promise<void> | null = null;
         first.deps.hub.onPublish((_, event) => {
           if (event.type === "base.recalc" && event.done === false) stopping ??= first.stop();
         });
-        // the formula changes and the recalculation runs in the background (as for a big table, or at a start)
         await first.deps.db
           .update(schema.dbTables)
           .set({
@@ -1246,8 +1209,6 @@ describe("bases: formulas and recalculation", () => {
         expect(stopping).not.toBeNull();
         await stopping;
 
-        // what the first run finished before the stop, read from the files it left: one whole batch, each row
-        // at the new version. Those rows get a mark, to see whether the next start does them again.
         const { dbRows, dbTables } = schema;
         const disk = await openDb({ kind: "pglite", dataDir: join(dir, "db") });
         const [t] = await disk.db.select().from(dbTables).where(eq(dbTables.id, table.id));
@@ -1263,7 +1224,6 @@ describe("bases: formulas and recalculation", () => {
         );
         await disk.close();
 
-        // the next start resumes on its own, before it takes requests
         const second = await startTestServer({ env });
         try {
           await settle(second);
@@ -1272,8 +1232,6 @@ describe("bases: formulas and recalculation", () => {
           const after = await second.deps.db.select().from(dbRows).where(eq(dbRows.tableId, table.id));
           expect(after).toHaveLength(rows);
           const doneIds = new Set(done.map((r) => r.id));
-          // nothing lost: every other row has the new formula's value; nothing repeated: the batch the first
-          // run committed was not recalculated again (its mark is still there), and no row's version moved
           expect(after.filter((r) => doneIds.has(r.id)).every((r) => r.computed.p_f === "kept")).toBe(true);
           expect(
             after
@@ -1329,7 +1287,6 @@ describe("bases: CSV and Drive", () => {
       expect(out.fileName).toBe("From CSV.csv");
       const lines = out.csv.trim().split(/\r?\n/);
       expect(lines[0]).toBe("Task,Hours,Due date,Done,Phase,New column");
-      // a cell that starts with =, +, @ or - becomes text (no CSV injection)
       expect(out.csv).toContain(`"'=HYPERLINK(""http://x"")"`);
       expect(out.csv).toContain("'+cmd");
       expect(out.csv).toContain("'@SUM(1)");
@@ -1361,7 +1318,6 @@ describe("bases: CSV and Drive", () => {
         ana.api.importCsv(workspaceId, base.id, table.id, { csv: "x".repeat(10_000_001) }),
       );
       expect(tooBig.status).toBe(400);
-      // A CSV body past the default JSON limit still reaches the CSV rule; past the CSV body limit, the reader stops it.
       const pastBody = await apiError(
         ana.api.importCsv(workspaceId, base.id, table.id, { csv: "x".repeat(CSV_BODY_LIMIT) }),
       );
@@ -1436,7 +1392,6 @@ describe("bases: CSV and Drive", () => {
         ["Qty", "number"],
       ]);
       expect((await beto.api.query(workspaceId, base.id, table.id)).total).toBe(2);
-      // again, and two at the same time: always the same database
       const again = await Promise.all([
         beto.api.fromFile(workspaceId, file.id),
         ana.api.fromFile(workspaceId, file.id),
@@ -1455,7 +1410,6 @@ describe("bases: CSV and Drive", () => {
         content: { kind: "table", columns: ["Name", "Salary"], rows: [["Ana", "1"]] },
       });
       expect((await apiError(ana.api.fromFile(workspaceId, hidden.id))).status).toBe(403);
-      // whoever doesn't see the file doesn't even learn it exists
       expect((await apiError(beto.api.fromFile(workspaceId, hidden.id))).status).toBe(404);
       const doc = await createFile(ana, workspaceId, {
         title: "Doc",
@@ -1474,7 +1428,6 @@ describe("bases: search", () => {
       const { workspaceId, ana, beto } = await team();
       const other = await team();
       const { base, table } = await baseWithTypes(ana.api, workspaceId, "Suppliers");
-      // Exclude unused status groups so their JSON key order cannot trigger an unrelated recalculation.
       const searchable = await ana.api.saveSchema(workspaceId, base.id, table.id, {
         parentVersion: table.schemaVersion,
         defs: table.defs.filter((d) => d.id !== "p_status"),
@@ -1574,8 +1527,8 @@ describe("bases: adversarial review (each reproduced attack becomes a test)", ()
       const { workspaceId, ana } = await team();
       const { base, table } = await baseWithTypes(ana.api, workspaceId);
       const bad = [
-        { prop: "p_who", op: "has", value: ["x"] }, // became invalid SQL (500)
-        { prop: "p_sel", op: "eq", value: ["o_a"] }, // the SQL said yes, the oracle said no
+        { prop: "p_who", op: "has", value: ["x"] },
+        { prop: "p_sel", op: "eq", value: ["o_a"] },
         { prop: "p_sel", op: "neq", value: ["o_a"] },
       ] as Filter[];
       for (const filter of bad) {
@@ -1674,7 +1627,6 @@ describe("bases: adversarial review (each reproduced attack becomes a test)", ()
         .where(eq(schema.dbTables.databaseId, base.id));
       if (!table) throw new Error("no table");
       const actor = { type: "person" as const, id: ana.user.id };
-      // the domain trusts props already validated; a NUL in batch 3 brings the insert down in the database
       const rows = Array.from({ length: 1500 }, (_, i) => ({
         props: { [table.titlePropId]: i === 1200 ? "x\u0000y" : `n${i}` },
       }));
@@ -1884,7 +1836,6 @@ describe("bases: adversarial review (each reproduced attack becomes a test)", ()
       const after = (await ana.api.get(workspaceId, base.id)).tables[0];
       expect(after?.defs.map((d) => d.name)).toEqual(table.defs.map((d) => d.name));
       expect(after?.schemaVersion).toBe(table.schemaVersion);
-      // one row left under the cap and five creations at once: exactly one goes in
       const results = await Promise.allSettled(
         Array.from({ length: 5 }, (_, i) =>
           ana.api.createRow(workspaceId, base.id, table.id, { props: { [table.titlePropId]: `c${i}` } }),
@@ -1906,7 +1857,6 @@ describe("bases: adversarial review (each reproduced attack becomes a test)", ()
       const table = base.tables[0];
       if (!table) throw new Error("no table");
       const t = table.titlePropId;
-      // 2,100 rows: 2,000 in 20 groups of 100 plus 100 more, so each cap is passed by what is there
       await server.deps.db.execute(sql`
       insert into db_rows (id, workspace_id, table_id, position, props, computed, created_by, edited_by)
       select 'dbr_grp' || g, ${workspaceId}, ${table.id}, 'a' || lpad(g::text, 6, '0'),
@@ -1925,7 +1875,6 @@ describe("bases: adversarial review (each reproduced attack becomes a test)", ()
       const grouped = await ana.api.query(workspaceId, base.id, table.id, { groupBy: { prop: t } });
       expect(grouped.groups?.length).toBe(21);
       expect(grouped.groups?.[0]).toEqual({ key: null, count: 150 });
-      // the empty group first: 100 of its 150 rows, then 100 of each group until the 2,000 rows of the answer
       expect(grouped.rows.filter((r) => r.props[t] === undefined)).toHaveLength(100);
       expect(grouped.rows).toHaveLength(2_000);
     },
@@ -1967,11 +1916,6 @@ describe("bases: adversarial review (each reproduced attack becomes a test)", ()
   );
 });
 
-/**
- * The server's dependencies with the database's reads of `db_views` held until `parties` of them arrived (the
- * SQL and its results are the real ones; only their arrival waits). A writer that counts the views outside a
- * lock then reads the same count as every other writer: the race made deterministic.
- */
 function heldViews(deps: AppDeps, parties: number): AppDeps {
   let arrived = 0;
   let release = () => {};
@@ -2009,7 +1953,6 @@ function heldViews(deps: AppDeps, parties: number): AppDeps {
   return { ...deps, db };
 }
 
-/** The server's dependencies with each transaction held at its start until `release` (the check before it ran). */
 function heldTransaction(deps: AppDeps) {
   let waiting = 0;
   let release = () => {};
@@ -2031,7 +1974,6 @@ function heldTransaction(deps: AppDeps) {
   return {
     deps: { ...deps, db },
     release: () => release(),
-    /** Resolves once `n` transactions wait at the gate. */
     async entered(n: number) {
       while (waiting < n) await new Promise((r) => setImmediate(r));
     },
@@ -2039,7 +1981,6 @@ function heldTransaction(deps: AppDeps) {
 }
 
 describe("bases: caps and checks at the same time", () => {
-  /** Extra views written as the view route writes them, to start next to the cap without 49 requests. */
   async function addViews(workspaceId: string, databaseId: string, tableId: string, n: number) {
     const at = new Date(clock);
     await server.deps.db.insert(schema.dbViews).values(
@@ -2082,7 +2023,6 @@ describe("bases: caps and checks at the same time", () => {
         code: "base.last_view",
       });
       expect((await ana.api.get(workspaceId, base.id)).views).toHaveLength(1);
-      // five views, five deletes at once: four go, one stays
       await addViews(workspaceId, base.id, table.id, 4);
       const views = (await ana.api.get(workspaceId, base.id)).views;
       expect(views).toHaveLength(5);
@@ -2114,7 +2054,6 @@ describe("bases: caps and checks at the same time", () => {
           code: "base.too_many_views",
         });
       expect((await ana.api.get(workspaceId, base.id)).views).toHaveLength(50);
-      // a linked view into another database counts in that database
       const other = await ana.api.create(workspaceId, { title: "Other" });
       expect(
         (
@@ -2142,7 +2081,6 @@ describe("bases: caps and checks at the same time", () => {
       const made = [];
       for (const name of ["b", "c", "d", "e"])
         made.push(await ana.api.createView(workspaceId, base.id, { tableId: table.id, name, type: "table" }));
-      // three tabs moved right after the first one, at the same time
       await Promise.all(
         made
           .slice(1)
@@ -2174,7 +2112,6 @@ describe("bases: caps and checks at the same time", () => {
         if (!row) throw new Error("no base");
         return row;
       };
-      // two deletes of the last two views
       const two = await ana.api.create(workspaceId, { title: "Held deletes" });
       const twoTable = two.tables[0];
       if (!twoTable) throw new Error("no table");
@@ -2187,7 +2124,6 @@ describe("bases: caps and checks at the same time", () => {
       expect(await server.deps.db.select().from(dbViews).where(eq(dbViews.databaseId, two.id))).toHaveLength(
         1,
       );
-      // four creations from 49
       const cap = await ana.api.create(workspaceId, { title: "Held creations" });
       const capTable = cap.tables[0];
       if (!capTable) throw new Error("no table");
@@ -2232,7 +2168,6 @@ describe("bases: caps and checks at the same time", () => {
         .where(eq(schema.dbViews.databaseId, base.id));
       if (!baseRow || !tableRow || !viewRow) throw new Error("no rows");
       const filter = { prop: "gone", op: "eq", value: "x" };
-      // each write is held at the start of its transaction (after the check outside it) while the field goes
       const held = heldTransaction(server.deps);
       const creating = createView(held.deps, baseRow, tableRow, {
         name: "stale",
@@ -2283,7 +2218,6 @@ describe("bases: caps and checks at the same time", () => {
         ana.api.importCsv(workspaceId, base.id, table.id, { csv: "Name,Fresh\nx,1\n" }),
         beto.api.importCsv(workspaceId, base.id, table.id, { csv: "Name,Fresh\ny,2\n" }),
       ]);
-      // the second either read the first's column (and adds none) or lost the schema race (409, nothing in)
       const done = imports.filter((r) => r.status === "fulfilled");
       expect(done.length).toBeGreaterThanOrEqual(1);
       for (const r of imports.filter((x) => x.status === "rejected"))
@@ -2389,11 +2323,9 @@ describe("bases: automatic properties", () => {
           `first!,${first.createdAt},Ana,${edited.editedAt},Beto`,
           `second,${second.createdAt},Beto,${second.editedAt},Beto`,
         ]);
-        // the search reads the same columns
         const [chunk] = await indexed(first.id);
         expect(chunk?.text).toContain("Author: Ana");
         expect(chunk?.text).toContain("Editor: Beto");
-        // filter and order by them
         const by = (filter: unknown, sorts?: { prop: string; dir: "asc" | "desc" }[]) =>
           ana.api.query(workspaceId, base.id, table.id, { filter, ...(sorts ? { sorts } : {}) });
         const names = (p: { rows: { props: Record<string, unknown> }[] }) => p.rows.map((r) => r.props[t]);
@@ -2406,7 +2338,6 @@ describe("bases: automatic properties", () => {
         expect(
           names(await by({ prop: "a_ct", op: "on_or_after", value: first.createdAt.slice(0, 10) })),
         ).toHaveLength(2);
-        // and back: a new base from the export keeps the values as text and dates
         const back = await ana.api.createFromCsv(workspaceId, { title: "Back", csv: out.csv });
         const backTable = back.tables[0];
         if (!backTable) throw new Error("no table");
@@ -2447,7 +2378,6 @@ describe("bases: automatic properties", () => {
 });
 
 describe("bases: writes at the same time", () => {
-  /** Rows whose computed formula doesn't match their values now (`Double` = `Amount` * 2). */
   const staleCells = async (tableId: string) =>
     (await server.deps.db.select().from(schema.dbRows).where(eq(schema.dbRows.tableId, tableId))).filter(
       (r) => r.computed.p_f !== (typeof r.props.p_num === "number" ? r.props.p_num * 2 : null),
@@ -2471,7 +2401,6 @@ describe("bases: writes at the same time", () => {
       expect(now.version).toBe(2);
       expect([10, 20]).toContain(Number(now.props.p_num));
       expect(now.computed.p_f).toBe(Number(now.props.p_num) * 2);
-      // without a version, ten edits at once of different cells all land and the formula follows the last one
       await Promise.all(
         Array.from({ length: 10 }, (_, i) =>
           (i % 2 ? ana : beto).api.updateRow(workspaceId, base.id, row.id, {
@@ -2529,7 +2458,6 @@ describe("bases: writes at the same time", () => {
       const row = await ana.api.createRow(workspaceId, base.id, table.id, {
         props: { p_num: 2, p_sel: "o_a" },
       });
-      // rename Amount (the formula refers to it by id) and delete Stage, while Beto writes both
       const next = table.defs
         .filter((d) => d.id !== "p_sel")
         .map((d) => (d.id === "p_num" ? { ...d, name: "Total" } : d));
@@ -2541,7 +2469,6 @@ describe("bases: writes at the same time", () => {
         beto.api.updateRow(workspaceId, base.id, row.id, { props: { p_num: 7, p_sel: "o_b" } }),
       ]);
       expect(schemaSave.status).toBe("fulfilled");
-      // the edit either came first (and Stage went with the column) or found Stage gone (and nothing changed)
       const now = await ana.api.getRow(workspaceId, base.id, row.id);
       if (edit.status === "fulfilled") expect(now.props.p_num).toBe(7);
       else {
@@ -2557,7 +2484,6 @@ describe("bases: writes at the same time", () => {
       expect(
         (await ana.api.get(workspaceId, base.id)).tables[0]?.defs.find((d) => d.id === "p_num")?.name,
       ).toBe("Total");
-      // the deleted property can't be written any more, and a query on it is rejected
       expect(
         (await apiError(beto.api.updateRow(workspaceId, base.id, row.id, { props: { p_sel: "o_a" } }))).code,
       ).toBe("base.invalid_props");
@@ -2585,7 +2511,6 @@ describe("bases: writes at the same time", () => {
         made.push(await ana.api.createRow(workspaceId, base.id, table.id, { props: { [t]: name } }));
       const [a, , , , e, f] = made;
       if (!a || !e || !f) throw new Error("no rows");
-      // three moves to the same place at once: right after `a`
       await Promise.all([
         ana.api.updateRow(workspaceId, base.id, f.id, { afterId: a.id }),
         beto.api.updateRow(workspaceId, base.id, e.id, { afterId: a.id }),
@@ -2623,7 +2548,6 @@ describe("bases: writes at the same time", () => {
       expect(all.map((r) => r.props.p_num)).toEqual([3, 4, 5]);
       expect(all.map((r) => r.computed.p_f)).toEqual([6, 8, 10]);
       expect(await staleCells(table.id)).toEqual([]);
-      // an import against a schema someone changed meanwhile: 409 and nothing goes in
       const [t] = await server.deps.db.select().from(schema.dbTables).where(eq(schema.dbTables.id, table.id));
       if (!t) throw new Error("no table");
       await ana.api.saveSchema(workspaceId, base.id, table.id, {
@@ -2645,7 +2569,6 @@ describe("bases: writes at the same time", () => {
 });
 
 describe("bases: a write that starts over, and a deadlock answered as busy", () => {
-  /** A source base with a row, as the delete below finds it. */
   async function sourceBase() {
     const { workspaceId, ana } = await team();
     const { base, table } = await baseWithTypes(ana.api, workspaceId, "Source");
@@ -2660,10 +2583,6 @@ describe("bases: a write that starts over, and a deadlock answered as busy", () 
     return { workspaceId, ana, base, table, row, databaseRow };
   }
 
-  /**
-   * The server's dependencies with `before` run right before each transaction opens (after the write found the
-   * databases it reaches, before it locks them); counts the transactions.
-   */
   function beforeEachTransaction(deps: AppDeps, before: () => Promise<void>) {
     const seen = { transactions: 0 };
     const db = new Proxy(deps.db, {
@@ -2681,7 +2600,6 @@ describe("bases: a write that starts over, and a deadlock answered as busy", () 
     return { deps: { ...deps, db }, seen };
   }
 
-  /** A linked base created by someone else in the gap: the set the delete found has grown. */
   const linkTo = (workspaceId: string, tableId: string, actor: ActorRef, title: string) =>
     createDatabase(server.deps, { workspaceId, title, linkedTableId: tableId, actor });
 
@@ -2703,10 +2621,8 @@ describe("bases: a write that starts over, and a deadlock answered as busy", () 
       const socket = workspaceEvents(workspaceId);
       try {
         await deleteDatabase(held.deps, databaseRow);
-        // Two delete attempts before the commit event; propagation can open more transactions afterward.
         expect(deleteAttempts).toBe(2);
         expect(late).not.toBeNull();
-        // the late linked base showed only the deleted source: it went with it, in the same delete
         const left = await server.deps.db
           .select({ id: schema.dbDatabases.id })
           .from(schema.dbDatabases)
@@ -2741,7 +2657,6 @@ describe("bases: a write that starts over, and a deadlock answered as busy", () 
         expect(err).toBeInstanceOf(HttpError);
         expect(err).toMatchObject({ status: 409, code: "base.busy", params: { retryable: true } });
         expect(held.seen.transactions).toBe(3);
-        // the delete wrote nothing: the source, its row and its view are there, and so is every late base
         const after = await ana.api.get(workspaceId, base.id);
         expect(after.views).toHaveLength(1);
         expect((await ana.api.getRow(workspaceId, base.id, row.id)).props[table.titlePropId]).toBe("kept");
@@ -2762,7 +2677,6 @@ describe("bases: a write that starts over, and a deadlock answered as busy", () 
       try {
         for (const code of ["40P01", "40001", "23503"]) {
           const { workspaceId, ana, base, row, table, databaseRow } = await sourceBase();
-          // thrown inside the delete's transaction, after the base's row was deleted in it
           baseLocks.pause = async (point) => {
             if (point === "base:deleted") throw Object.assign(new Error(`injected ${code}`), { code });
           };
@@ -2779,7 +2693,6 @@ describe("bases: a write that starts over, and a deadlock answered as busy", () 
               expect(err).toBeInstanceOf(HttpError);
               expect(err).toMatchObject({ status: 409, code: "base.busy", params: { retryable: true } });
             }
-            // undone: the base, its view and its row are still there, and nothing was published
             baseLocks.pause = original;
             expect((await ana.api.get(workspaceId, base.id)).views).toHaveLength(1);
             expect((await ana.api.getRow(workspaceId, base.id, row.id)).props[table.titlePropId]).toBe(
@@ -2799,9 +2712,6 @@ describe("bases: a write that starts over, and a deadlock answered as busy", () 
 });
 
 describe("bases: undo and redo of an agent's write", () => {
-  // The agent's tool that writes rows and records the action (runtime/base-tools) and the undo route
-  // The agent's tool that writes rows and records the action (runtime/base-tools) and the undo route
-  // (routes/control); here the action is the row the tool writes, and the undo is called as the control registry calls it.
   async function withAction() {
     const t = await team();
     const agentId = newId("agt");
@@ -2846,7 +2756,6 @@ describe("bases: undo and redo of an agent's write", () => {
       const row = await ana.api.createRow(workspaceId, base.id, table.id, {
         props: { [t]: "Milk", p_num: 1 },
       });
-      // what the agent did: created "Bread" and edited "Milk"
       const bread = await ana.api.createRow(workspaceId, base.id, table.id, { props: { [t]: "Bread" } });
       const edited = await ana.api.updateRow(workspaceId, base.id, row.id, {
         props: { p_num: 3, p_ok: true },
@@ -2874,7 +2783,6 @@ describe("bases: undo and redo of an agent's write", () => {
       const after = (await beto.api.query(workspaceId, base.id, table.id)).rows;
       expect(after.map((r) => r.props[t])).toEqual(["Milk", "Bread"]);
       expect(after[0]?.props).toMatchObject({ p_num: 3, p_ok: true });
-      // and again: undo after a redo
       await undoer.undo(server.deps, await action(), beto.user.id);
       expect((await beto.api.query(workspaceId, base.id, table.id)).rows.map((r) => r.props[t])).toEqual([
         "Milk",
@@ -2909,7 +2817,6 @@ describe("bases: undo and redo of an agent's write", () => {
           { id: b.id, before: b.props, after: b2.props, version: b2.version },
         ],
       });
-      // someone takes out the option B had before the agent: B can't go back
       const fresh = (await ana.api.get(workspaceId, base.id)).tables[0];
       if (!fresh) throw new Error("no table");
       await ana.api.saveSchema(workspaceId, base.id, table.id, {
@@ -2930,7 +2837,6 @@ describe("bases: undo and redo of an agent's write", () => {
         expect([err.status, err.code]).toEqual([409, "action.changed_since"]);
         expect(await snapshot()).toEqual(before);
       }
-      // an edit after the agent: the version the agent left is gone, the undo rejects it
       await beto.api.updateRow(workspaceId, base.id, a.id, { props: { p_num: 9 } });
       const only = await record({
         tableId: table.id,
@@ -3126,7 +3032,6 @@ describe("bases: review regressions", () => {
           defs: defs(3),
         });
         await ready.promise;
-        // Above the inline limit, this response proves the second request scheduled its work.
         const second = await ana.api.saveSchema(workspaceId, base.id, table.id, {
           parentVersion: table.schemaVersion + 1,
           defs: defs(4),

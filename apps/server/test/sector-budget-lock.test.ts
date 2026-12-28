@@ -1,4 +1,4 @@
-// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds the locked sector counter/reservation while the second waits; VANR_TEST_DROP_LOCKS=1 removes the locks and CI expects each forced test to fail (LOCK_OUTCOME_MISMATCH).
+// VANR_TEST_DROP_LOCKS=1 removes locks; CI expects LOCK_OUTCOME_MISMATCH.
 import { describe, expect, test } from "bun:test";
 import { type Db, openDb, schema } from "@vanr/engine/db";
 import type { BudgetScope, ModelCall } from "@vanr/engine/usage";
@@ -17,7 +17,6 @@ const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipp
 const at = new Date("2026-12-07T12:00:00Z");
 const WS = "ws_sector_lock";
 
-/** A database of its own with one workspace and one sector capped at `limitUsd`. */
 async function withSector(
   prefix: string,
   limitUsd: number,
@@ -55,7 +54,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("sector budget on Postgres"), () 
   test("20 reservations of $1 at once under a $10 cap: 10 pass, and the counter matches the ledger", async () => {
     await withSector("sbl_par", 10, async (db, scope) => {
       const ledger = postgresLedger(db, CONTRACT_PRICES);
-      // The counter is born inside the race: the first reservations create it together.
       const results = await Promise.all(
         Array.from({ length: 20 }, () =>
           ledger.reserve({ workspaceId: WS, scopes: [scope], estimateUsd: 1, at }),
@@ -88,7 +86,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("sector budget on Postgres"), () 
 
   test("forced: a second sector reservation waits on the counter's lock, so $6 + $6 under $10 passes once", async () => {
     await withSector("sbl_forced", 10, async (db, scope, admin) => {
-      // The month's counter exists already: the lock to wait on is its row.
       await db.insert(schema.budgetCounters).values({
         scope: `sector:${scope.id}`,
         period: "2026-12",
@@ -106,7 +103,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("sector budget on Postgres"), () 
             estimateUsd: 6,
             at,
           }),
-        // A holds right after reading the open reservations, with the counter locked and nothing reserved yet.
         { match: "usage_reservation_scopes" },
       );
       outcome("sector-budget", [run.a.ok, run.b.ok], [true, false]);
@@ -122,7 +118,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("sector budget on Postgres"), () 
     await withSector("sbl_toggle", 10, async (db, scope) => {
       const ledger = postgresLedger(db, CONTRACT_PRICES);
       await ledger.record(usd(4, scope.id), [scope]);
-      // With the cap off the caller passes no sector scope; the line still carries the sector.
       await ledger.record(usd(5, scope.id), []);
       const status = await sectorBudget(db).status({ workspaceId: WS, sectorId: scope.id, at });
       expect(status).toMatchObject({ spentUsd: 9, remainingUsd: 1 });
@@ -151,7 +146,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("sector budget on Postgres"), () 
             (err) => (err instanceof HttpError ? err.code : String(pgCode(err) ?? err)),
           );
         },
-        // A holds with the sector's row share-locked; B has passed once it reads the open reservations.
         { match: 'from "sectors"', bMatch: "usage_reservation_scopes" },
       );
       outcome("sector-delete", [run.a, run.b], ["reserved", "sector.in_use"]);
@@ -164,7 +158,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("sector budget on Postgres"), () 
     await withSector("sbl_live", 10, async (db, scope) => {
       const ledger = postgresLedger(db, CONTRACT_PRICES);
       const where = eq(schema.sectors.id, scope.id);
-      // The caller still holds the old $10 scope.
       await db.update(schema.sectors).set({ budgetPerMonthUsd: 1 }).where(where);
       expect(await ledger.reserve({ workspaceId: WS, scopes: [scope], estimateUsd: 6, at })).toMatchObject({
         ok: false,
@@ -204,7 +197,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("sector budget on Postgres"), () 
             workspaceId: WS,
             scopes: [scope],
             estimateUsd: 10,
-            // Different months, so different counter rows: only the sector's row lock orders them.
             at: new Date(side === "A" ? "2026-12-31T23:59:59Z" : "2027-01-01T00:00:01Z"),
           }),
         { match: "usage_reservation_scopes" },

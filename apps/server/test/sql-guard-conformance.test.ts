@@ -43,7 +43,6 @@ const AROUND = ["", "x", "0", "1e", "1.", "a", "$"];
 const IDENTIFIERS = ['"a;b"', '"a""b"', 'U&"d\\0061t"', '"--"'];
 
 type Pick = <T>(list: readonly T[]) => T;
-/** Families of texts, each a template over one tricky part of the lexical structure. */
 const FAMILIES: ((p: Pick) => string)[] = [
   (p) => `select 1 ${p(COMMENTS)}--x${p(ENDINGS)}${SMUGGLED}select\n2`,
   (p) =>
@@ -92,7 +91,7 @@ test("an accepted text is one command that changes nothing, whatever standard_co
       try {
         commands = (await pg.exec(outcome.statement)).length;
       } catch {
-        continue; // Postgres rejects the text: nothing of it ran.
+        continue;
       }
       const rows = (await pg.query<{ n: number }>("select count(*)::int as n from control")).rows[0]?.n;
       if (commands > 1 || rows !== 1) contradicted.push({ sql, mode, commands, rows });

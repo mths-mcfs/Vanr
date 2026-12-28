@@ -10,14 +10,11 @@ import { type Person, principalIn, seedWorkspace } from "./seed";
 
 const { approvals, messages, processes, runEvents, runs, sectors } = schema;
 
-/** Every coordinator tool, by suite: dropping a suite from `coordinatorTools` drops its names here. */
 const COORDINATOR_TOOLS = [
-  // status
   "list_sectors_status",
   "list_sector_processes",
   "trigger_sector_process",
   "inspect_knowledge_coverage",
-  // sectors
   "create_sector",
   "update_sector",
   "pause_sector",
@@ -25,28 +22,24 @@ const COORDINATOR_TOOLS = [
   "list_sector_grants",
   "manage_sector_grant",
   "summarize_sector_activity",
-  // processes
   "get_process",
   "create_process_draft",
   "update_process_draft",
   "simulate_process",
   "publish_process",
   "inspect_process_run",
-  // knowledge
   "create_base",
   "add_base_column",
   "create_base_view",
   "promote_wiki_page",
   "list_knowledge_watchers",
   "create_knowledge_watcher",
-  // decisions and the Desk
   "list_decisions",
   "get_decision",
   "list_desk_bridges",
   "configure_desk_bridge",
 ];
 
-// The usual fake provider, keeping each request (a copy of the history: the runtime keeps changing it).
 const requests: ModelRequest[] = [];
 const fake = fakeProvider();
 const recording: ModelProvider = {
@@ -65,14 +58,12 @@ afterAll(() => server?.stop(), SERVER_TEST_MS);
 
 let people = 0;
 
-/** Ana owns the workspace and talks to its Principal Agent, its one agent. */
 async function team() {
   const ana = await signedIn(server, "Ana", `ana${++people}@principal-wiring.test`);
   const { workspaceId, general } = await seedWorkspace(server, ana, "Bakery");
   const principal = await principalIn(server, workspaceId);
   const ws = `/api/v1/workspaces/${workspaceId}`;
   let n = 0;
-  /** Ana starts a thread with the Principal Agent; the thread's id. */
   const start = async (text: string, who: Person = ana) => {
     const res = await who.browser.json(`${ws}/agents/principal/threads`, "POST", {
       body: text,
@@ -81,7 +72,6 @@ async function team() {
     expect(res.status).toBe(201);
     return (await body(res)).id as string;
   };
-  /** What a tool answered in the run the thread's first message started. */
   const resultOf = async (threadId: string, tool: string) => {
     const [run] = await server.deps.db.select().from(runs).where(eq(runs.sourceMessageId, threadId));
     if (!run) throw new Error("no run");
@@ -115,7 +105,6 @@ describe("the Principal Agent's control plane", () => {
       const req = principals[0];
       if (!req) throw new Error("no request");
       const names = req.tools.map((t) => t.name);
-      // Two tools with one name would make the API refuse the whole request.
       expect(new Set(names).size).toBe(names.length);
       for (const name of COORDINATOR_TOOLS) expect(names).toContain(name);
       for (const t of req.tools.filter((t) => !t.builtin)) {
@@ -123,7 +112,6 @@ describe("the Principal Agent's control plane", () => {
         for (const union of ["oneOf", "anyOf", "allOf"])
           expect(t.inputSchema, t.name).not.toHaveProperty(union);
       }
-      // Its definitions are heavy enough to defer, but never the control plane's core.
       const loaded = req.tools.filter((t) => !t.deferLoading).map((t) => t.name);
       for (const name of PRINCIPAL_CORE) expect(loaded).toContain(name);
       expect(req.tools.find((t) => t.name === "create_sector")?.deferLoading).toBe(true);
@@ -141,7 +129,6 @@ describe("the Principal Agent's control plane", () => {
     async () => {
       const { workspaceId, ana, ws, principal, start, resultOf } = await team();
 
-      // 1. A sector: the card asks Ana, offers no "always allow", and the sector exists only once she approves.
       const created = await start('[[tool:create_sector {"name":"Billing","slug":"billing"}]]');
       let asked: typeof approvals.$inferSelect | undefined;
       await waitFor(async () => {
@@ -178,7 +165,6 @@ describe("the Principal Agent's control plane", () => {
       expect(billing?.name).toBe("Billing");
       if (!billing) throw new Error("no sector");
 
-      // 2. A process draft: saved unpublished, with its card in the thread that asked.
       const drafting = await start(
         '[[tool:create_process_draft {"sector":"billing","name":"Overdue invoices","request":"When an invoice is overdue, ask a person to approve a reminder to the customer"}]]',
       );
@@ -204,7 +190,6 @@ describe("the Principal Agent's control plane", () => {
       expect(cards).toHaveLength(1);
       expect(cards[0]?.meta).toMatchObject({ processDraft: { processId: row?.id, sectorId: billing.id } });
 
-      // 3. Its dry run writes nothing.
       const simulating = await start(
         '[[tool:simulate_process {"sector":"billing","process":"Overdue invoices","draft":true}]]',
       );
@@ -213,7 +198,6 @@ describe("the Principal Agent's control plane", () => {
       expect(sim.isError, sim.content).toBe(false);
       expect(sim.content).toContain('Dry run of "Overdue invoices" (the draft)');
 
-      // 4. The status and the activity name the new sector.
       const status = await start("[[tool:list_sectors_status {}]] [[tool:summarize_sector_activity {}]]");
       await settle(server);
       const listed = await resultOf(status, "list_sectors_status");

@@ -38,7 +38,6 @@ import { memberOf, type Person, seedWorkspace } from "./seed";
 import { apiError, wikiApi } from "./wiki-api";
 import { until } from "./wiki-live";
 
-/** The real search index (Postgres), with the permission in the WHERE. */
 const search = { search: (viewer: Viewer, q: string) => server.deps.search.search(viewer, q) };
 let skew = 0;
 const DAY = 86_400_000;
@@ -145,7 +144,6 @@ describe("links and rename (P0-05)", () => {
     await ana.api.wiki.lockWikiPage(workspaceId, locked.slug, true);
     const self = await ana.api.wiki.getWikiPage(workspaceId, "database");
 
-    // Beto (member) renames: the locked page isn't his to rewrite.
     const renamed = await beto.api.wiki.renameWikiPage(workspaceId, self.slug, "Postgres");
     expect(renamed).toMatchObject({ slug: "database", title: "Postgres", altTitles: ["Database"] });
     expect(renamed.relinked).toEqual({
@@ -157,7 +155,6 @@ describe("links and rename (P0-05)", () => {
       "Looks after the [[Postgres|database]], the [[Architecture/Postgres#Indexes]] and the ![[Postgres]].\n\n`[[Database]]` stays.",
     );
     expect(bruno.history[0]).toMatchObject({ author: { type: "person", id: beto.user.id } });
-    // The locked page's links still reach the page through the alternate title, with its folder too.
     const panel = await ana.api.wiki.getWikiPagePanel(workspaceId, locked.slug);
     expect(panel.outgoing.map((o) => [o.target, o.state, o.page?.title])).toEqual([
       ["Database", "ok", "Postgres"],
@@ -210,7 +207,6 @@ describe("rename with repeated names (P0-05)", () => {
     expect((await ana.api.wiki.getWikiPage(workspaceId, source.slug)).body).toBe("[[Foo]] and [[b/Bar]]\n");
     expect(await to(source.slug)).toEqual([`Foo->${root.slug}`, `b/Bar->${inFolder.slug}`]);
 
-    // "Baz" is already another page's slug: the link goes through the folder.
     const baz = await ana.api.wiki.createWikiPage(workspaceId, { title: "Baz", body: "the other one" });
     const x = await ana.api.wiki.createWikiPage(workspaceId, { title: "Qux", folder: "x", body: "x" });
     const fx = await ana.api.wiki.createWikiPage(workspaceId, {
@@ -224,13 +220,11 @@ describe("rename with repeated names (P0-05)", () => {
     expect(await to(fx.slug)).toEqual([`x/Baz->${x.slug}`, `x/Baz->${x.slug}`]);
     expect((await ana.api.wiki.getWikiPagePanel(workspaceId, baz.slug)).inboundLinks).toEqual([]);
 
-    // Title and folder/title already lead to another page: the link goes by the slug, with the title as label.
     const other = await ana.api.wiki.createWikiPage(workspaceId, {
       title: "Zed",
       folder: "y",
       body: "other",
     });
-    // (on a folder tie the smaller slug wins: "zed" before "zz")
     const y = await ana.api.wiki.createWikiPage(workspaceId, { title: "Zz", folder: "y", body: "y" });
     const fy = await ana.api.wiki.createWikiPage(workspaceId, { title: "Fy", body: "[[Zz]]\n" });
     await ana.api.wiki.renameWikiPage(workspaceId, y.slug, "Zed");
@@ -261,7 +255,6 @@ describe("rename with repeated names (P0-05)", () => {
     await ana.api.wiki.renameWikiPage(workspaceId, fresh.slug, "New target");
     expect((await ana.api.wiki.getWikiPage(workspaceId, source.slug)).body).toBe("see [[New target]]\n");
 
-    // Two with the same title: the root one wins; once it goes to the trash, the link moves to the folder's.
     const root = await ana.api.wiki.createWikiPage(workspaceId, { title: "Meeting", body: "root" });
     const folder = await ana.api.wiki.createWikiPage(workspaceId, {
       title: "Meeting",
@@ -430,7 +423,6 @@ describe("properties (P0-07)", () => {
       props: { prop_due: null },
     });
     expect(v3.props).toEqual({ prop_status: "opt_b" });
-    // The alternate title resolves a link.
     const linker = await ana.api.wiki.createWikiPage(workspaceId, { title: "L", body: "[[Document]]" });
     expect((await ana.api.wiki.getWikiPagePanel(workspaceId, linker.slug)).outgoing[0]?.state).toBe("ok");
   });
@@ -460,7 +452,6 @@ describe("diff, authorship, restore and trash (P0-09)", () => {
       version: 2,
       author: { type: "agent", id: "agt_x", actingFor: ana.user.id },
     });
-    // Without a line break at the end, the last line also counts as changed.
     expect(d.stats).toEqual({ added: 3, removed: 2 });
     expect(d.props).toEqual([{ propId: "prop_n", name: "Score", before: "1", after: "2" }]);
     const changed = d.lines.filter((l) => l.kind !== "same" && l.kind !== "gap");
@@ -506,7 +497,6 @@ describe("diff, authorship, restore and trash (P0-09)", () => {
     const viewer = { workspaceId, userId: ana.user.id };
     expect((await search.search(viewer, "xyzzy")).map((h) => h.title)).toEqual(["Kitchen secret"]);
 
-    // Beto didn't create it: he doesn't delete it (attack: deleting someone else's page).
     expect((await apiError(beto.api.wiki.deleteWikiPage(workspaceId, target.slug))).status).toBe(403);
     await ana.api.wiki.deleteWikiPage(workspaceId, target.slug);
     expect((await apiError(ana.api.wiki.getWikiPage(workspaceId, target.slug))).status).toBe(404);
@@ -516,7 +506,6 @@ describe("diff, authorship, restore and trash (P0-09)", () => {
     expect((await ana.api.wiki.getWikiPagePanel(workspaceId, source.slug)).outgoing[0]?.state).toBe(
       "trashed",
     );
-    // Writing to the page in the trash doesn't pass.
     expect(
       (
         await apiError(
@@ -567,9 +556,6 @@ describe("diff, authorship, restore and trash (P0-09)", () => {
         parentVersion: 1,
       });
       await hold.begun;
-      // The held index write keeps its transaction open: on PGlite (one transaction at a time) the trash
-      // waits for it at the database, so it is released at once; whichever order the two land in, the end
-      // state is the same. On Postgres the order is the page row's share lock in reindex.
       const trash = ana.api.wiki.deleteWikiPage(workspaceId, p.slug);
       hold.release();
       await Promise.all([save, trash]);
@@ -632,7 +618,6 @@ describe("zip vault (P0-10)", () => {
       [byName.duration_days?.id ?? ""]: 10,
       [byName.remote?.id ?? ""]: true,
     });
-    // The links between the notes resolve (folder/title, alternate title and block).
     const panel = await ana.api.wiki.getWikiPagePanel(workspaceId, start?.slug ?? "");
     expect(panel.outgoing.map((o) => o.state)).toEqual(["ok", "ok", "ok", "ok", "ok"]);
     const wikiPanel = await ana.api.wiki.getWikiPagePanel(
@@ -649,7 +634,6 @@ describe("zip vault (P0-10)", () => {
       ["attachments/contract.pdf", "application/pdf"],
       ["attachments/diagram.png", "image/png"],
     ]);
-    // Importing again skips what already exists, notes and attachments: the Drive gets no repeated file.
     const files = (await ana.api.wiki.listFiles(workspaceId)).length;
     const again = await ana.api.wiki.importWikiVault(workspaceId, {
       file: new Blob([zip]),
@@ -671,7 +655,6 @@ describe("zip vault (P0-10)", () => {
     expect(startMd.startsWith("---\naliases:\n  - Home\n  - Front page\ntags:\n")).toBe(true);
     expect(startMd).toContain("status: active\ntitle: Start\n---\n# Welcome to the team handbook");
 
-    // Reimporting the export in another workspace gives the same pages, bodies and properties.
     const other = await team();
     const re = await other.ana.api.wiki.importWikiVault(other.workspaceId, {
       file: new Blob([zipSync(exported)]),
@@ -801,7 +784,6 @@ describe("zip vault (P0-10)", () => {
       expect(r).toMatchObject({ created: 1, failed: [{ path: "bomb.md", error: "wiki.import.too_large" }] });
       expect(performance.now() - t0).toBeLessThan(10_000);
 
-      // A lying header: original size 10 in the local record and in the central directory.
       const lying = zipSync({ "lie.md": zeros }, { level: 9 });
       const view = new DataView(lying.buffer, lying.byteOffset, lying.byteLength);
       for (let i = 0; i < lying.byteLength - 4; i++) {
@@ -975,7 +957,6 @@ describe("guards without a test in the origin", () => {
     expect(await ana.api.wiki.listWikiPages(workspaceId)).toHaveLength(1);
     const lock = await apiError(beto.api.wiki.lockWikiPage(workspaceId, page.slug, true));
     expect([lock.status, lock.code]).toEqual([403, "forbidden"]);
-    // A locked page: a member neither edits, moves, renames, publishes nor deletes it; an admin does.
     await ana.api.wiki.lockWikiPage(workspaceId, page.slug, true);
     const denied = await Promise.all([
       apiError(beto.api.wiki.replaceWikiPage(workspaceId, page.slug, { body: "y", parentVersion: 1 })),
@@ -1008,7 +989,6 @@ describe("guards without a test in the origin", () => {
     expect(now.version).toBe(2);
     expect(now.history.map((h) => h.version)).toEqual([2, 1]);
 
-    // The properties' first save, five at once: one creates them, the others see the conflict.
     const defs: WikiPropDef[] = [{ id: "prop_n", name: "N", type: "number" }];
     const saves = await Promise.allSettled(who.map((p) => p.api.wiki.setWikiProps(workspaceId, defs, 0)));
     expect(saves.filter((r) => r.status === "fulfilled")).toHaveLength(1);
@@ -1052,9 +1032,7 @@ describe("guards without a test in the origin", () => {
       Object.assign(VAULT_LIMITS, saved);
     }
 
-    // A folder 120 levels deep is cut to the folder's 200 characters; the note is still created.
     const deep = `${Array.from({ length: 120 }, (_, i) => `d${i}`).join("/")}/Deep.md`;
-    // A zip inside the zip is an attachment like any other file: it isn't unpacked.
     const inner = zipSync({ "evil.md": strToU8("# inside the inner zip") });
     const links = "[[../../etc/passwd]] [[/abs]] [[C:/win]] ![[../outside.png]]";
     const r2 = await ana.api.wiki.importWikiVault(workspaceId, {
@@ -1075,7 +1053,6 @@ describe("guards without a test in the origin", () => {
         ["imported/inner.zip", "application/octet-stream"],
       ],
     );
-    // Links that climb out of the vault are just names: nothing outside the workspace's pages answers them.
     const panel = await ana.api.wiki.getWikiPagePanel(
       workspaceId,
       tree.find((p) => p.title === "Links")?.slug ?? "",
@@ -1084,7 +1061,6 @@ describe("guards without a test in the origin", () => {
   });
 });
 
-/** Holds the server's next database transaction before it starts, until `release`. */
 function holdNextTransaction(srv: RunningServer) {
   const { db } = srv.deps;
   const original = db.transaction.bind(db);
@@ -1107,7 +1083,6 @@ function holdNextTransaction(srv: RunningServer) {
 
 const PNG = new Uint8Array(Buffer.from(VAULT_ATTACHMENTS[0]?.base64 ?? "", "base64"));
 
-/** Holds the first attachment's write once its bytes are stored, before its transaction begins. */
 function holdAttachmentWrite(srv: RunningServer) {
   const { blobs } = srv.deps;
   const put = blobs.put.bind(blobs);
@@ -1134,7 +1109,6 @@ async function removeMember(srv: RunningServer, workspaceId: string, userId: str
     .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, userId)));
 }
 
-/** The workspace's Drive files, their versions and the wiki's attachment mappings. */
 async function storedAttachments(srv: RunningServer, workspaceId: string) {
   const { db } = srv.deps;
   const fileRows = await db
@@ -1412,7 +1386,6 @@ describe("limits at the border", () => {
 describe("a write decides on the page it reads locked in its own transaction", () => {
   test("every member write that read the page before a lock and commits after it is rejected with wiki.page_locked", async () => {
     const { workspaceId, ana, beto } = await team();
-    // A live draft row, so publishing and discarding have something to write.
     const withDraft = async (title: string) => {
       const p = await beto.api.wiki.createWikiPage(workspaceId, { title, body: "Original.\n" });
       const row = await server.deps.db.query.knowledgePages.findFirst({
@@ -1572,12 +1545,10 @@ const FOR_UPDATE = process.env.VANR_TEST_WIKI_FOR_UPDATE === "1";
 
 type RowRead = typeof pageLock.row;
 type Tx = Parameters<RowRead>[0];
-/** The page read with no row lock at all (a double of `pageLock.row`). */
 const unlockedRead: RowRead = async (tx: Tx, id: string) => {
   const [row] = await tx.select().from(schema.knowledgePages).where(eq(schema.knowledgePages.id, id));
   return row ?? null;
 };
-/** The page read with the old FOR UPDATE, which conflicts with the key share a new link row takes. */
 const forUpdateRead: RowRead = async (tx: Tx, id: string) => {
   const [row] = await tx
     .select()
@@ -1587,7 +1558,6 @@ const forUpdateRead: RowRead = async (tx: Tx, id: string) => {
   return row ?? null;
 };
 
-/** A row read whose first call holds its transaction, right after the read, until `release`. */
 function holdFirstRead(read: RowRead) {
   let reached!: () => void;
   let release!: () => void;
@@ -1610,7 +1580,6 @@ function holdFirstRead(read: RowRead) {
   return { row, reached: reachedP, release };
 }
 
-/** Resolves once a session of this database waits for a lock; fails with `why` past a short deadline. */
 async function waitingForLock(pg: RunningServer, why: string) {
   const deadline = Date.now() + 15_000;
   for (;;) {
@@ -1641,7 +1610,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki saves on Postgres"), () => 
         expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
         const now = await ana.api.wiki.getWikiPage(workspaceId, page.slug);
         expect(now.history.map((h) => h.version)).toEqual([2, 1]);
-        // The trash and a save that land together: the page leaves the search either way.
         await Promise.allSettled([
           ana.api.wiki.replaceWikiPage(workspaceId, page.slug, { body: "plugh", parentVersion: 2 }),
           ana.api.wiki.deleteWikiPage(workspaceId, page.slug),
@@ -1661,7 +1629,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki saves on Postgres"), () => 
       const ana = withApi(await signedIn(pg, "Ana", email("ana")));
       const { workspaceId } = await seedWorkspace(pg, ana, "Postgres lock");
       const beto = withApi(await memberOf(pg, workspaceId, "Beto", email("beto")));
-      // VANR_TEST_WIKI_UNLOCKED=1: the same read without the row lock (the CI runs it and expects a failure).
+      // VANR_TEST_WIKI_UNLOCKED=1 drops row lock (CI expects failure).
       const read: typeof locked = UNLOCKED ? unlockedRead : locked;
       const writes: [string, (slug: string) => Promise<unknown>][] = [
         [
@@ -1675,7 +1643,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki saves on Postgres"), () => 
       const outcomes: string[] = [];
       const states: unknown[][] = [];
       for (const [what, write] of writes) {
-        // Beto created it: the lock alone decides whether he may write it.
         const page = await beto.api.wiki.createWikiPage(workspaceId, {
           title: `Lock race ${what}`,
           body: "Original",
@@ -1688,10 +1655,8 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki saves on Postgres"), () => 
           () => 200,
           (e: { status?: number }) => e.status ?? 0,
         );
-        // Release the lock once the write waits for the page's row lock (or already ended without one).
         await Promise.race([writing, waitingForLock(pg, "the write never waited for the page's lock")]);
         hold.release();
-        // The lock answers with the page as Ana reads it now: 404 when the unlocked run let the trash in.
         await locking.catch((e: { status?: number }) => {
           if (e.status !== 404) throw e;
         });
@@ -1699,7 +1664,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki saves on Postgres"), () => 
         const now = await ana.api.wiki.getWikiPage(workspaceId, page.slug).catch(() => null);
         states.push([what, now?.locked, now?.body, now?.folder]);
       }
-      // Each write read the page after the lock committed: rejected (unlocked, it read it before and wrote).
       expect(outcomes).toEqual(["save 403", "move 403", "trash 403"]);
       expect(states).toEqual(writes.map(([what]) => [what, true, "Original", ""]));
     } finally {
@@ -1717,7 +1681,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki saves on Postgres"), () => 
       const { workspaceId } = await seedWorkspace(pg, ana, "Postgres deadlock");
       const a = await ana.api.wiki.createWikiPage(workspaceId, { title: "Alpha", body: "a" });
       const b = await ana.api.wiki.createWikiPage(workspaceId, { title: "Beta", body: "b" });
-      // VANR_TEST_WIKI_FOR_UPDATE=1: the old FOR UPDATE row lock (the CI runs it and expects the deadlock).
+      // VANR_TEST_WIKI_FOR_UPDATE=1 uses old FOR UPDATE (CI expects deadlock).
       const read: typeof lock = FOR_UPDATE ? forUpdateRead : lock;
       const hold = holdFirstRead(read);
       pageLock.row = hold.row;
@@ -1726,7 +1690,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki saves on Postgres"), () => 
           () => "200",
           (e: { status?: number; code?: string }) => `${e.status} ${e.code}`,
         );
-      // Alpha's save locks Alpha and holds; Beta's save locks Beta and links to Alpha meanwhile.
       const savingA = outcome(
         ana.api.wiki.replaceWikiPage(workspaceId, a.slug, { body: "see [[Beta]]", parentVersion: 1 }),
       );
@@ -1756,7 +1719,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki attachments on Postgres"), 
       const ana = withApi(await signedIn(pg, "Ana", email("ana")));
       const { workspaceId } = await seedWorkspace(pg, ana, "Postgres attachments");
       const beto = withApi(await memberOf(pg, workspaceId, "Beto", email("beto")));
-      // VANR_TEST_WIKI_MEMBER_UNLOCKED=1: the membership read without its lock (the CI expects a failure).
+      // VANR_TEST_WIKI_MEMBER_UNLOCKED=1 drops membership lock (CI expects failure).
       const read: typeof locked = MEMBER_UNLOCKED
         ? async (tx, ws, userId) => {
             const [m] = await tx
@@ -1766,7 +1729,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki attachments on Postgres"), 
             return m?.role ?? null;
           }
         : locked;
-      // The attachment's transaction is held right after it read the membership.
       let reached!: () => void;
       let release!: () => void;
       const reachedP = new Promise<void>((r) => {
@@ -1791,7 +1753,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki attachments on Postgres"), 
       });
       await reachedP;
       const removing = removeMember(pg, workspaceId, beto.user.id);
-      // With the lock the removal waits for the attachment's transaction; without it, it ends at once.
       const first = await Promise.race([
         removing.then(() => "the removal ended before the attachment"),
         waitingForLock(pg, "the removal neither ended nor waited").then(
@@ -1818,8 +1779,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki hierarchy moves on Postgres
       const ana = withApi(await signedIn(pg, "Ana", email("ana")));
       const { workspaceId } = await seedWorkspace(pg, ana, "Postgres Move");
 
-      // 1. Deterministic interleaving: hold A -> B after acquiring the workspace advisory lock and row lock,
-      // verify B -> A waits on the advisory lock, then release and verify B -> A fails with wiki.move.cycle.
+      // Hold A -> B after advisory + row locks so B -> A waits and fails wiki.move.cycle.
       const a = await ana.api.wiki.createWikiPage(workspaceId, { title: "Lock A", body: "a" });
       const b = await ana.api.wiki.createWikiPage(workspaceId, { title: "Lock B", body: "b" });
       const hold = holdFirstRead(originalRow);
@@ -1844,7 +1804,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki hierarchy moves on Postgres
       expect(byId.get(a.id as string)).toBe(b.id as string);
       expect(byId.get(b.id as string)).toBeNull();
 
-      // 2. Parallel Promise.all bursts (2-way A <-> B and 3-way X -> Y -> Z -> X): never closes a cycle.
       for (let i = 0; i < 6; i++) {
         const p1 = await ana.api.wiki.createWikiPage(workspaceId, { title: `Race ${i} A`, body: "1" });
         const p2 = await ana.api.wiki.createWikiPage(workspaceId, { title: `Race ${i} B`, body: "2" });
@@ -1890,8 +1849,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki hierarchy moves on Postgres
         }
       }
 
-      // 3. Interleave apply-template(A, B) with move(B, { parentId: A.id }) where A.id < B.id:
-      // ascending ID lock order prevents deadlocks and both commit cleanly.
       const p1 = await ana.api.wiki.createWikiPage(workspaceId, { title: "Order P1", body: "" });
       const p2 = await ana.api.wiki.createWikiPage(workspaceId, { title: "Order P2", body: "" });
       const [low, highInit] = (p1.id as string) < (p2.id as string) ? [p1, p2] : [p2, p1];
@@ -1922,8 +1879,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki hierarchy moves on Postgres
       expect((await ana.api.wiki.getWikiPage(workspaceId, low.slug)).body).toBe("Template body");
       pageLock.row = originalRow;
 
-      // 4. Cross-workspace parentId never locks the foreign row: editing a page in workspace B
-      // completes immediately while a move in workspace A targeting it (with foreign.id < local.id) is paused.
       const otherWs = (await seedWorkspace(pg, ana, "Postgres Move Foreign")).workspaceId;
       const inWs1 = await ana.api.wiki.createWikiPage(workspaceId, { title: "Cross A", body: "a" });
       const inWs2 = await ana.api.wiki.createWikiPage(otherWs, { title: "Cross B", body: "b" });
@@ -1947,8 +1902,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki hierarchy moves on Postgres
       expect(await badMove).toBe(404);
       pageLock.row = originalRow;
 
-      // 5. Interleave importVault with expired trashed attachment purge: files -> wiki_attachments
-      // lock order completes with 0 deadlocks in both forced interleaving and parallel purgeTrash.
       const past = new Date(pg.deps.now().getTime() - 1000);
       const seedExpired = async (fileName: string) => {
         const created = (
@@ -2033,7 +1986,6 @@ describe("links that resolve through folders and alternate titles, and the renam
     const target = await a.createWikiPage(workspaceId, { title: "Before", body: "main" });
     const linker = await a.createWikiPage(workspaceId, { title: "Linker", body: "[[Before]]" });
     const original = pageLock.row;
-    // The linking page gets a new slug and title once the rename locks it.
     pageLock.row = async (tx, id) => {
       const row = await original(tx, id);
       if (row?.slug !== linker.slug) return row;
@@ -2066,7 +2018,6 @@ describe("links that resolve through folders and alternate titles, and the renam
     });
     const original = pageLock.row;
     let reads = 0;
-    // The second lock of the renamed page is the alias save: it is refused as a newer version.
     pageLock.row = async (tx, id) => {
       const row = await original(tx, id);
       if (row?.slug === target.slug && ++reads === 2)
@@ -2165,7 +2116,6 @@ describe("links that resolve through folders and alternate titles, and the renam
     });
     const search = (who: Person, q: string) =>
       server.deps.search.search({ workspaceId, userId: who.user.id }, q);
-    // The link's text is in the message's index (a term only the link has, past the page Beto doesn't read).
     expect((await search(beto, "Restricted")).map((h) => h.source)).toEqual([
       { kind: "message", id: message.id },
     ]);
@@ -2194,7 +2144,6 @@ describe("links that resolve through folders and alternate titles, and the renam
 
   test("a link full of slashes saves without growing the candidate query", async () => {
     const { workspaceId, a } = await pair();
-    // 20,000 "/" in one target: only the ends that can be a title are looked for.
     const body = `[[${"a/".repeat(20_000)}Name]]`;
     const started = performance.now();
     const page = await a.createWikiPage(workspaceId, { title: "Slashes", body });
@@ -2341,7 +2290,6 @@ describe("wiki read-path projections and batching (W3A-12)", () => {
         await ana.api.wiki.createWikiPage(workspaceId, { title: c.title, body: c.body });
       }
 
-      // Track snapshot transactions: prefix read + fallback full-body read MUST share one snapshot.
       const origSnapshot = wikiRead.snapshot;
       let snapshots = 0;
       wikiRead.snapshot = ((db, fn) => {
@@ -2367,7 +2315,6 @@ describe("wiki read-path projections and batching (W3A-12)", () => {
       expect(redacted).not.toContain("iss_private_99");
       expect(byTitle.get("Opaque mention split across prefix boundary")).toBe("visible after mention");
 
-      // Deterministic fuzz across boundary-crossing tokens.
       const tokens = [
         "```",
         "``",
@@ -2449,7 +2396,6 @@ describe("wiki read-path projections and batching (W3A-12)", () => {
       const { workspaceId, ana, beto } = await team();
       const now = new Date();
 
-      // Two sectors: Beto is lead of secLead, member of secMember.
       const secLead = "sec_trash_lead";
       const secMember = "sec_trash_member";
       await server.deps.db.insert(schema.sectors).values([
@@ -2557,7 +2503,6 @@ describe("wiki read-path projections and batching (W3A-12)", () => {
           sectorId: secMember,
         },
       ];
-      // Add 24 extra trashed pages so N=32 proves O(1) SQL count.
       for (let i = 0; i < 24; i++) {
         fixtures.push({
           id: `wiki_tr_extra_${i}`,
@@ -2623,7 +2568,6 @@ describe("wiki read-path projections and batching (W3A-12)", () => {
       expect(anaTrash).toHaveLength(fixtures.length);
       expect(betoTrash).toHaveLength(fixtures.length);
 
-      // O(1) SQL regardless of N=32 trashed pages (includes auth/member middleware queries).
       expect(anaQueries).toBeGreaterThanOrEqual(1);
       expect(anaQueries).toBeLessThanOrEqual(8);
       expect(betoQueries).toBeGreaterThanOrEqual(3);
@@ -2688,31 +2632,26 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
     expect(child.parentId).toBe(parent.id);
     expect(child.sortOrder).toBe(10);
 
-    // Changing only folder leaves parentId and sortOrder intact.
     const folderOnly = await ana.api.wiki.moveWikiPage(workspaceId, child.slug, { folder: "Guides" });
     expect(folderOnly.folder).toBe("Guides");
     expect(folderOnly.parentId).toBe(parent.id);
     expect(folderOnly.sortOrder).toBe(10);
 
-    // Reordering sortOrder leaves folder and parentId intact.
     const reordered = await ana.api.wiki.moveWikiPage(workspaceId, child.slug, { sortOrder: 2.5 });
     expect(reordered.folder).toBe("Guides");
     expect(reordered.parentId).toBe(parent.id);
     expect(reordered.sortOrder).toBe(2.5);
 
-    // Explicitly passing sortOrder: null clears sort_order without touching folder or parentId.
     const clearedOrder = await ana.api.wiki.moveWikiPage(workspaceId, child.slug, { sortOrder: null });
     expect(clearedOrder.folder).toBe("Guides");
     expect(clearedOrder.parentId).toBe(parent.id);
     expect(clearedOrder.sortOrder).toBeNull();
 
-    // Explicitly passing parentId: null moves the page to root while preserving folder.
     const toRoot = await ana.api.wiki.moveWikiPage(workspaceId, child.slug, { parentId: null });
     expect(toRoot.folder).toBe("Guides");
     expect(toRoot.parentId).toBeNull();
     expect(toRoot.sortOrder).toBeNull();
 
-    // Moving under another parent with sortOrder: 0 works and preserves folder.
     const nested = await ana.api.wiki.moveWikiPage(workspaceId, child.slug, {
       parentId: root.id,
       sortOrder: 0,
@@ -2721,7 +2660,6 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
     expect(nested.parentId).toBe(root.id);
     expect(nested.sortOrder).toBe(0);
 
-    // Empty body is rejected with 400; non-finite sortOrder is rejected by movePage.
     const emptyErr = await apiError(ana.api.wiki.moveWikiPage(workspaceId, child.slug, {}));
     expect(emptyErr.status).toBe(400);
     const childRow = await pageBySlug(server.deps.db, { workspaceId, userId: ana.user.id }, child.slug);
@@ -2737,7 +2675,6 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
       expect((thrown as HttpError).code).toBe("wiki.move.sort_order");
     }
 
-    // Lock guard still blocks non-admin hierarchy moves and allows admin moves.
     await ana.api.wiki.lockWikiPage(workspaceId, child.slug, true);
     const lockErr = await apiError(
       beto.api.wiki.moveWikiPage(workspaceId, child.slug, { parentId: null, sortOrder: 1 }),
@@ -2756,7 +2693,6 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
     const b = await ana.api.wiki.createWikiPage(workspaceId, { title: "Beta", body: "b", parentId: a.id });
     const c = await ana.api.wiki.createWikiPage(workspaceId, { title: "Gamma", body: "c", parentId: b.id });
 
-    // Self-cycle and indirect cycle rejected with 400 wiki.move.cycle.
     const selfErr = await apiError(ana.api.wiki.moveWikiPage(workspaceId, a.slug, { parentId: a.id }));
     expect(selfErr.status).toBe(400);
     expect(selfErr.code).toBe("wiki.move.cycle");
@@ -2764,8 +2700,6 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
     expect(indirectErr.status).toBe(400);
     expect(indirectErr.code).toBe("wiki.move.cycle");
 
-    // Indirect cycle through a RESTRICTED ancestor: Beto cannot read SecretMid, yet moving A under PublicLeaf
-    // must fail with 400 wiki.move.cycle without leaking SecretMid's title or slug.
     const secretMid = await ana.api.wiki.createWikiPage(workspaceId, {
       title: "SecretMidTitle",
       body: "top secret",
@@ -2783,13 +2717,11 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
     });
     expect((await beto.api.wiki.getWikiPage(workspaceId, publicLeaf.slug)).parentId).toBeNull();
 
-    // Direct move to restricted parent (even though it is a descendant of A) MUST return 404, not 400.
     const hiddenParentErr = await apiError(
       beto.api.wiki.moveWikiPage(workspaceId, a.slug, { parentId: secretMidRestricted.id }),
     );
     expect(hiddenParentErr.status).toBe(404);
 
-    // Indirect move through hidden ancestor returns 400 wiki.move.cycle with no title/slug leak.
     const hiddenCycleErr = await apiError(
       beto.api.wiki.moveWikiPage(workspaceId, a.slug, { parentId: publicLeaf.id }),
     );
@@ -2798,8 +2730,6 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
     expect(hiddenCycleErr.message).not.toContain("SecretMidTitle");
     expect(hiddenCycleErr.message).not.toContain(secretMidRestricted.slug);
 
-    // Indirect cycle through a TRASHED ancestor: direct trashed parent returns 404; moving A under ActiveLeaf
-    // whose DB parent is TrashedMid fails with 400 wiki.move.cycle without leaking TrashedMid's title or slug.
     const trashedMid = await ana.api.wiki.createWikiPage(workspaceId, {
       title: "TrashedMidTitle",
       body: "trash me",
@@ -2832,7 +2762,6 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
     );
     expect(foreignErr.status).toBe(404);
 
-    // Person + agent intersection: agent acting for Ana cannot set parent to a page only Ana can read.
     const aRow = await pageBySlug(server.deps.db, { workspaceId, userId: ana.user.id }, a.slug);
     let intersectionErr: unknown;
     try {
@@ -2852,7 +2781,6 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
   test("GET /wiki/attachments and GET /wiki/export filter private channel files and trashed files per reader (F5)", async () => {
     const { workspaceId, ana, beto } = await team();
 
-    // Create a private channel that only Ana belongs to (Beto is not a member).
     const chRes = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/channels`, "POST", {
       name: "exec-attachments",
       visibility: "private",
@@ -2890,7 +2818,6 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
       })
     ).row;
 
-    // Link all three files in wiki_attachments, then soft-delete trashedFile.
     const now = server.deps.now();
     await server.deps.db.insert(schema.wikiAttachments).values([
       {
@@ -2920,13 +2847,11 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
       .set({ deletedAt: now })
       .where(eq(schema.files.id, trashedFile.id));
 
-    // GET /wiki/attachments: Ana sees open + secret (not trashed); Beto sees ONLY open.
     const anaAttachments = await ana.api.wiki.listWikiAttachments(workspaceId);
     expect(anaAttachments.map((a) => a.path)).toEqual(["assets/open.txt", "assets/secret.txt"]);
     const betoAttachments = await beto.api.wiki.listWikiAttachments(workspaceId);
     expect(betoAttachments.map((a) => a.path)).toEqual(["assets/open.txt"]);
 
-    // GET /wiki/export (.zip): Ana gets open + secret (not trashed); Beto gets ONLY open (no secret name or bytes).
     const anaZipBytes = new Uint8Array(await (await ana.api.wiki.exportWiki(workspaceId)).arrayBuffer());
     const anaFiles = unzipSync(anaZipBytes);
     expect(Object.keys(anaFiles).sort()).toEqual(["wiki/assets/open.txt", "wiki/assets/secret.txt"]);
@@ -2943,7 +2868,6 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
     expect(betoAllText).not.toContain("SECRET-CHANNEL-ATTACHMENT-PAYLOAD");
     expect(betoAllText).not.toContain("TRASHED-ATTACHMENT-PAYLOAD");
 
-    // Person + agent intersection: Ana is in privChannel, agent ag_outside is not -> secret.txt hidden from both.
     const intersectViewer = { workspaceId, userId: ana.user.id, agentId: "ag_outside" };
     expect((await attachmentsOf(server.deps, intersectViewer)).map((a) => a.path)).toEqual([
       "assets/open.txt",
@@ -2953,8 +2877,6 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
     );
     expect(Object.keys(intersectZip)).toEqual(["wiki/assets/open.txt"]);
 
-    // Re-importing a vault with a path occupied by a private-channel attachment preserves the active
-    // wiki_attachments fileId and creates no duplicate Drive file.
     const driveFilesBefore = await server.deps.db
       .select({ id: schema.files.id })
       .from(schema.files)
@@ -2981,8 +2903,6 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
       .where(eq(schema.files.workspaceId, workspaceId));
     expect(driveFilesAfter).toHaveLength(driveFilesBefore.length);
 
-    // Streaming revocation guard: if secretFile is trashed after exportVault opens and before stream is read,
-    // its bytes are never included in the zip.
     const lazyStream = await exportVault(server.deps, { workspaceId, userId: ana.user.id });
     await server.deps.db
       .update(schema.files)
@@ -2993,7 +2913,6 @@ describe("wiki hierarchy move and attachment ACL (#392 PR 2b)", () => {
   });
 });
 
-// The text scans that replaced expressions which backtracked: the old code is the oracle on small texts.
 const TOKENS = ["```", "~~~", "\n", "\n\n", "# h\n", "[[", "]]", "![[", "]", "|", "#", "%%", "`", "a b", " "];
 function randomTexts(count: number, seed = 5): string[] {
   let s = seed;

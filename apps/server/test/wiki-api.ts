@@ -1,4 +1,3 @@
-// One function per wiki route over the real HTTP of a signed-in Browser, with the response types of @vanr/contract.
 import type {
   File,
   WikiAccessInput,
@@ -22,7 +21,6 @@ import type {
 } from "@vanr/contract";
 import type { Browser } from "./harness";
 
-/** A route's error (`{ error: { code, message, params } }`) with its status. */
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -34,7 +32,6 @@ export class ApiError extends Error {
   }
 }
 
-/** The error of a call that must fail; a call that succeeds fails the test. */
 export async function apiError(p: Promise<unknown>): Promise<ApiError> {
   try {
     await p;
@@ -52,9 +49,7 @@ async function ok<T>(res: Promise<Response>): Promise<T> {
   let err: { code?: string; message?: string; params?: Record<string, unknown> } = {};
   try {
     err = JSON.parse(raw).error ?? {};
-  } catch {
-    // not JSON: the status says it
-  }
+  } catch {}
   throw new ApiError(r.status, err.code ?? `http_${r.status}`, err.message ?? raw, err.params);
 }
 
@@ -181,7 +176,6 @@ export function wikiApi(b: Browser) {
     },
     getWikiChecks: (ws: string) => json<WikiCheckReport>(`${W(ws)}/checks`, "GET"),
     createWikiCheck: (ws: string) => json<WikiCheckReport>(`${W(ws)}/checks`, "POST"),
-    /** The Drive's file list (where the vault's attachments go). */
     listFiles: async (ws: string) =>
       (await ok<{ files: File[] }>(b.fetch(`/api/v1/workspaces/${encodeURIComponent(ws)}/files`))).files,
   };

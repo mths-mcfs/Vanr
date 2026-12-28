@@ -26,7 +26,6 @@ const fake = (opts: Parameters<typeof startFakeMcp>[0]) => {
 };
 const scoped = fake({ toolScopes: { create_item: "items:write" }, scopesSupported: ["items:read"] });
 
-/** The catalog's Linear answers from the fake with scopes, which speaks of itself by its own origin. */
 const LINEAR = "https://mcp.linear.app";
 const toLinear = (s: string) => s.replaceAll(scoped.origin, LINEAR);
 const toFake = (s: string) => s.replaceAll(LINEAR, scoped.origin);
@@ -87,7 +86,6 @@ async function team() {
 }
 type Team = Awaited<ReturnType<typeof team>>;
 
-/** The OAuth return as the browser would make it, passing on the `iss` the authorization server put. */
 async function callback(
   who: Person,
   f: FakeMcp,
@@ -138,7 +136,6 @@ describe("iss on the authorization's return (RFC 9207)", () => {
       const f = fake({ iss: "wrong" });
       const started = await customOAuth(t, f);
       expect(await callback(t.ana, f, started.consentUrl)).toContain("connector_error=issuer");
-      // The code never reached the token endpoint.
       expect(f.tokenRequests).toEqual([]);
       expect(await servers(t)).toEqual([]);
     },
@@ -182,7 +179,6 @@ describe("iss on the authorization's return (RFC 9207)", () => {
       expect(await callback(t.ana, f, started.consentUrl)).toContain("connected=custom%3A");
       const secret = await storedSecret(started.serverId);
       expect(secret.tokens).toMatchObject({ issuer: f.issuer, resource: f.url });
-      // The 2026-07-28 dynamic registration: `application_type` is required.
       expect(f.registrations.at(-1)).toMatchObject({ application_type: "web" });
     },
     SERVER_TEST_MS,
@@ -459,7 +455,6 @@ describe("an own server's address with a key in its query (RFC 8707 resource)", 
       expect(started.status).toBe("oauth");
       expect(new URL(started.consentUrl).searchParams.get("resource")).toBe(f.url);
       expect(await callback(t.ana, f, started.consentUrl)).toContain("connected=");
-      // The service asked for more scope (as requestScope records it); another admin grants it.
       await server.deps.db
         .update(connections)
         .set({

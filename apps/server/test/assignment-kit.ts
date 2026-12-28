@@ -1,4 +1,3 @@
-// Fixtures for the assignment engine tests: a scripted agent runtime, a passing verifier, a seeded agent and a fake runner paired through its owner's browser.
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
@@ -11,13 +10,7 @@ import { swapPrincipal } from "./principal";
 import { connectProtocolRunner, mintSession, type ProtocolRunner } from "./protocol-runner";
 import type { Person } from "./seed";
 
-/**
- * A scripted agent runtime as the engine sees it: no run is on the air until `runFor` starts one,
- * which stays live until the test ends it with `finish` (that tells every `onRunEnd` listener, as the runtime
- * does after saving the run's status).
- */
 export function agentRuntime() {
-  /** `onTurn` runs inside `runFor`, after the run is live and before it answers (a test's interleaving). */
   const hooks: { onTurn?: (runId: string) => Promise<void> } = {};
   const listeners: ((end: RunEnd) => void)[] = [];
   const live = new Map<string, Omit<RunEnd, "runId" | "status" | "errorCode">>();
@@ -61,7 +54,6 @@ export function agentRuntime() {
   return { wrap, turns, finish, hooks };
 }
 
-/** A verifier that passes every item and keeps what it was asked. */
 export function passing() {
   const seen: string[][] = [];
   const verifier: Verifier = async (_deps, _row, items) => {
@@ -75,7 +67,6 @@ export function passing() {
   return { verifier, seen };
 }
 
-/** The workspace's agent (its Principal Agent), in its #general, on the runner (or none). */
 export async function seedAgent(db: Db, workspaceId: string, owner: Person, runnerId: string | null) {
   const id = newId("agt");
   await swapPrincipal(db, {
@@ -99,7 +90,6 @@ export async function seedAgent(db: Db, workspaceId: string, owner: Person, runn
   return id;
 }
 
-/** Pairs a fake runner through the owner's browser; it answers `job.start` with its start time. */
 export async function pairRunner(
   server: RunningServer,
   owner: Person,

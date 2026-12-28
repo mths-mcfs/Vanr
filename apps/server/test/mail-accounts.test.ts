@@ -21,10 +21,8 @@ import { seedWorkspace } from "./seed";
 const STATE_TTL_MS = 30 * 60_000;
 let clock = new Date("2026-11-14T12:00:00Z");
 
-/** The fake Composio: each connected account answers a redirect link. */
 function fakeComposio() {
   const started: { authConfig: string; callback: string; apiKey: string | null; accountId: string }[] = [];
-  /** Answers once with a body that isn't JSON and repeats the key it got. */
   const mode = { echo: false, status: "ACTIVE", address: "", profileStatus: 200 };
   const fn = async (input: string | URL | Request, init: RequestInit = {}) => {
     const url = new URL(String(input));
@@ -121,7 +119,6 @@ describe("IMAP accounts", () => {
       expect(await server.deps.db.select().from(schema.mailConnections)).toEqual([]);
       const row = await connectImap(server.deps, me, imapInput(mail.password));
       expect(row).toMatchObject({ status: "active", via: "imap", workspaceId: me.workspaceId });
-      // The password rests sealed.
       expect(row.secret).not.toContain(mail.password);
       expect((await foldersOf(server.deps, row)).map((f) => f.role)).toContain("inbox");
       await expect(connectImap(server.deps, me, imapInput(mail.password))).rejects.toMatchObject({
@@ -143,7 +140,6 @@ describe("IMAP accounts", () => {
         "Subject: hi\r\n\r\nhi",
       );
       expect(mail.sent.at(-1)?.to).toEqual(["pat@example.test"]);
-      // A wrong kept password fails at the IMAP login, before SMTP: nothing went out.
       const err = await transmitMail(
         server.deps,
         { ...row, secret: await withWrongPassword(row.secret) },
@@ -157,7 +153,6 @@ describe("IMAP accounts", () => {
   );
 });
 
-/** The same account's secret with a wrong password, sealed as the module seals it. */
 async function withWrongPassword(sealed: string | null): Promise<string | null> {
   const sealer = createSealer(server.deps.config.authSecret, "mail");
   if (!sealed) return null;
@@ -283,7 +278,6 @@ describe("hosted (Composio) accounts", () => {
   );
 });
 
-/** What the server writes to its log (stderr) while `run` runs. */
 async function logged(run: () => Promise<unknown>): Promise<string> {
   const lines: string[] = [];
   const write = process.stderr.write.bind(process.stderr);
@@ -364,7 +358,6 @@ describe("outside text in errors and logs", () => {
   );
 });
 
-/** The same server under another network rule (the installation's two switches). */
 const under = (allowPrivateNetworks: boolean, allowPlaintext: boolean) => ({
   ...server.deps,
   config: {
@@ -398,7 +391,6 @@ describe("the network rule on mail accounts", () => {
           password: "tls-test-password",
         }).catch((e: unknown) => e);
         expect(err).toMatchObject({ code: "mail.unreachable" });
-        // 0x16: the first byte of a TLS handshake record (the ClientHello).
         expect(first).toEqual([0x16]);
       } finally {
         await new Promise<void>((r) => listener.close(() => r()));
@@ -412,7 +404,6 @@ describe("the network rule on mail accounts", () => {
     async () => {
       const row = await connectImap(server.deps, me, imapInput(mail.password, "rule@mail.test"));
       await expect(foldersOf(under(false, true), row)).rejects.toMatchObject({ code: "mail.blocked_host" });
-      // The account was kept without TLS (loopback, plain text allowed then); plain text is off now.
       await expect(foldersOf(under(true, false), row)).rejects.toMatchObject({
         code: "mail.tls_required",
         message: "This installation only connects to servers over TLS",

@@ -22,7 +22,6 @@ test(
     const sector = await call(ana, "POST", `${w}/sectors`, { name: "Support" });
     expect(sector.status).toBe(201);
     const sectorId: string = sector.body.sector.id;
-    // Named after another sector on purpose: the link is the column, not the name.
     const owned = await seedChannel(server, workspaceId, { name: "urgent-questions", members: [ana] });
     await server.deps.db.update(schema.channels).set({ sectorId }).where(eq(schema.channels.id, owned));
     const loose = await seedChannel(server, workspaceId, { name: "support-queue", members: [ana] });

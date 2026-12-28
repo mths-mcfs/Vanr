@@ -1,4 +1,4 @@
-// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): VANR_TEST_WIKI_ANNOTATIONS_UNLOCKED=1 swaps the row locks for unlocked reads and CI expects the decision test to fail.
+// VANR_TEST_WIKI_ANNOTATIONS_UNLOCKED=1 removes row locks; CI expects failure.
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -14,7 +14,6 @@ import { memberOf, type Person, seedWorkspace } from "./seed";
 import { wikiApi } from "./wiki-api";
 
 const UNLOCKED = process.env.VANR_TEST_WIKI_ANNOTATIONS_UNLOCKED === "1";
-/** The reads without their snapshot: each statement sees the latest commit (the CI expects the leak back). */
 const NO_SNAPSHOT = process.env.VANR_TEST_WIKI_NO_SNAPSHOT === "1";
 
 let n = 0;
@@ -23,18 +22,15 @@ const withApi = (p: Person) => ({ ...p, api: { wiki: wikiApi(p.browser) } });
 
 type PageRead = typeof pageLock.row;
 type AnnotationRead = typeof annotationLock.row;
-/** The page read with no row lock (a double of `pageLock.row`). */
 const unlockedPage: PageRead = async (tx, id) => {
   const [row] = await tx.select().from(schema.knowledgePages).where(eq(schema.knowledgePages.id, id));
   return row ?? null;
 };
-/** The annotation read with no row lock (a double of `annotationLock.row`). */
 const unlockedAnnotation: AnnotationRead = async (tx, id) => {
   const [row] = await tx.select().from(schema.pageAnnotations).where(eq(schema.pageAnnotations.id, id));
   return row ?? null;
 };
 
-/** A read whose first call holds its transaction, right after the read, until `release`. */
 function holdFirst<A extends unknown[], R>(read: (...args: A) => Promise<R>) {
   let reached!: () => void;
   let release!: () => void;
@@ -57,7 +53,6 @@ function holdFirst<A extends unknown[], R>(read: (...args: A) => Promise<R>) {
   return { read: wrapped, reached: reachedP, release };
 }
 
-/** Resolves once a session of this database waits for a lock; fails with `why` past a short deadline. */
 async function waitingForLock(pg: RunningServer, why: string) {
   const deadline = Date.now() + 15_000;
   for (;;) {
@@ -98,7 +93,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki annotations on Postgres"), 
         edits: [{ oldStr: "Value: 1.", newStr: "Value: 1. Value: 1." }],
         note: "",
       });
-      // VANR_TEST_WIKI_ANNOTATIONS_UNLOCKED=1: both reads without their row lock (the CI expects a failure).
+      // VANR_TEST_WIKI_ANNOTATIONS_UNLOCKED=1 drops both row locks (CI expects failure).
       if (UNLOCKED) pageLock.row = unlockedPage;
       const hold = holdFirst(UNLOCKED ? unlockedAnnotation : ann0);
       free = hold.release;
@@ -108,7 +103,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki annotations on Postgres"), 
       const first = outcome(decide());
       await hold.reached;
       const second = outcome(decide());
-      // The second waits for the page's lock the first holds (or, unlocked, ends without waiting).
       await Promise.race([second, waitingForLock(pg, "the second decision neither ended nor waited")]);
       hold.release();
       const results = [await first, await second];
@@ -116,7 +110,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki annotations on Postgres"), 
       const final = await ana.api.wiki.getWikiPage(workspaceId, created.slug);
       expect([final.body, final.version]).toEqual(["Value: 1. Value: 1.\n", 2]);
     } finally {
-      // A paused read is let go before the server stops, also when the test failed before releasing it.
       free();
       pageLock.row = page0;
       annotationLock.row = ann0;
@@ -230,8 +223,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki annotations on Postgres"), 
 });
 
 describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki reads across a restriction on Postgres"), () => {
-  // A read held right after its access check, while the page is restricted away from the reader and
-  // written: the answer is the content of before (or 404), never what came after.
   const paths: [string, (w: ReturnType<typeof wikiApi>, ws: string, slug: string) => Promise<unknown>][] = [
     ["page", (w, ws, slug) => w.getWikiPage(ws, slug)],
     ["version", (w, ws, slug) => w.getWikiPageDiff(ws, slug, { from: 1, to: 2 })],
@@ -271,7 +262,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki reads across a restriction 
           (e: { status?: number; message?: string }) => `${e.status} ${e.message ?? ""}`,
         );
         await checked;
-        // Restricted away from Beto, then written: a new version with a note, a link and a comment.
         await pg.deps.db
           .update(schema.knowledgePages)
           .set({ access: { kind: "private", principals: [`user:${ana.user.id}`] } })
@@ -297,7 +287,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("wiki reads across a restriction 
             leaked: "no",
           },
         );
-        // Only what was there before or a 404: an error that hides the read isn't a pass.
         expect(text.slice(0, 4)).toMatch(/^(200|404) $/);
       } finally {
         free();

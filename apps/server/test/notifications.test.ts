@@ -140,7 +140,6 @@ describe("notifications bulk reclassify", () => {
           latest: { text: `ops ${i}`, emojis: ["+1"] },
         });
       }
-      // Snoozed notice whose tab changes: must publish notification.hidden, not notification.shown.
       inserts.push({
         id: snoozedToFyiId,
         workspaceId,
@@ -158,7 +157,6 @@ describe("notifications bulk reclassify", () => {
         source: { channelId: defaultChannelId, messageId: "m_snoozed", label: "#general" },
         latest: { text: "snoozed" },
       });
-      // Unchanged notice: already action_needed with ruleId: null and no matching rule.
       inserts.push({
         id: unchangedId,
         workspaceId,
@@ -175,7 +173,6 @@ describe("notifications bulk reclassify", () => {
         source: { channelId: chUnchanged, messageId: "m_unchanged", label: "#quiet" },
         latest: { text: "unchanged" },
       });
-      // Open waiting request in #general: stays action_needed (rule_fyi cannot downgrade waiting).
       inserts.push({
         id: waitingId,
         workspaceId,
@@ -192,7 +189,6 @@ describe("notifications bulk reclassify", () => {
         source: { channelId: defaultChannelId, approvalId: "apv_1" },
         latest: { title: "Approve" },
       });
-      // Done notice in #general: excluded from reclassify entirely.
       inserts.push({
         id: doneId,
         workspaceId,
@@ -233,9 +229,7 @@ describe("notifications bulk reclassify", () => {
         reclassify(server.deps, workspaceId, ana.user.id, settings),
       );
 
-      // 30 visible toFyi + 1 snoozed toFyi + 20 toActionRule = 51 changed rows.
       expect(changedCount).toBe(51);
-      // 1 SELECT + 1 SELECT FOR SHARE + 1 guarded bulk UPDATE + 1 countsFor = 4 SQL.
       expect(queries).toBe(4);
 
       const shown = published.filter((p) => p.event.type === "notification.shown");
@@ -263,14 +257,12 @@ describe("notifications bulk reclassify", () => {
       expect(shownMap.has(waitingId)).toBe(false);
       expect(shownMap.has(doneId)).toBe(false);
 
-      // Done row stayed untouched in DB.
       const [doneRow] = await db
         .select()
         .from(schema.notifications)
         .where(eq(schema.notifications.id, doneId));
       expect(doneRow).toMatchObject({ tab: "action_needed", ruleId: null });
 
-      // Re-running reclassify with identical settings updates 0 rows and emits 0 SSE events.
       published.length = 0;
       const second = await countSql(() => reclassify(server.deps, workspaceId, ana.user.id, settings));
       expect(second.result).toBe(0);
@@ -299,7 +291,6 @@ describe("notifications bulk reclassify", () => {
       const db = server.deps.db;
       const routineKey = `routine:rtn_${newId("r")}`;
 
-      // Seed [mention, routine_report, mention] all initially in action_needed (no rule).
       const m1Id = newId("ntf");
       const routineId = newId("ntf");
       const m2Id = newId("ntf");
@@ -360,7 +351,6 @@ describe("notifications bulk reclassify", () => {
         },
       ]);
 
-      // New settings put mentions and routine_report into FYI, while routine_alert stays in action_needed.
       const nextSettings: NotificationSettings = {
         ...DEFAULT_SETTINGS,
         rules: [
@@ -371,8 +361,6 @@ describe("notifications bulk reclassify", () => {
       };
       await saveSettings(db, workspaceId, ana.user.id, nextSettings, clock);
 
-      // Intercept right after reclassify()'s initial SELECT and before its batched UPDATE to inject a
-      // concurrent notify() upgrading routine_report -> routine_alert on the exact same frozen clock.
       const client = (db as unknown as { $client: { query: (...args: unknown[]) => Promise<unknown> } })
         .$client;
       const orig = client.query.bind(client);
@@ -405,7 +393,6 @@ describe("notifications bulk reclassify", () => {
       }
 
       expect(injected).toBe(true);
-      // Only the two mentions should be updated by reclassify(); the upgraded routine_alert must be skipped.
       expect(changedCount).toBe(2);
 
       const [routineAfter] = await db
@@ -423,7 +410,6 @@ describe("notifications bulk reclassify", () => {
       expect(m1After).toMatchObject({ tab: "fyi", ruleId: "rule_mention" });
       expect(m2After).toMatchObject({ tab: "fyi", ruleId: "rule_mention" });
 
-      // Ensure routine_alert was NEVER published with stale fyi/rule_report classification.
       const routineEvents = published
         .filter((p) => p.event.type === "notification.shown")
         .map((p) => p.event.notification as AppNotification)
@@ -491,7 +477,6 @@ describe("notifications bulk reclassify", () => {
         reclassify(server.deps, workspaceId, ana.user.id, settings),
       );
       expect(result).toBe(500);
-      // 1 SELECT + 1 SELECT FOR SHARE + 1 chunked bulk UPDATE + 1 countsFor = 4 SQL (O(1) for 500 rows).
       expect(queries).toBe(4);
     },
     SERVER_TEST_MS,
@@ -632,7 +617,6 @@ describe("notifications bulk reclassify", () => {
         ...DEFAULT_SETTINGS,
         rules: [{ id: "rule_b", kind: "mention", tab: "fyi" }],
       };
-      // A is saved first; A's reclassify writes action_needed/rule_a before B saves and finishes its UPDATE.
       await saveSettings(db, workspaceId, ana.user.id, settingsA, clock);
 
       const client = (db as unknown as { $client: { query: (...args: unknown[]) => Promise<unknown> } })
@@ -645,7 +629,6 @@ describe("notifications bulk reclassify", () => {
         if (!injected && sqlText.startsWith("select ") && sqlText.includes('from "notifications"')) {
           injected = true;
           client.query = orig;
-          // A's reclassify lands first and writes action_needed/rule_a onto all 3 mentions, then B is saved.
           expect(await reclassify(server.deps, workspaceId, ana.user.id, settingsA)).toBe(3);
           await saveSettings(db, workspaceId, ana.user.id, settingsB, clock);
         }
@@ -720,12 +703,9 @@ describe("notifications bulk reclassify", () => {
         ...DEFAULT_SETTINGS,
         rules: [{ id: "rule_b", kind: "mention", tab: "fyi" }],
       };
-      // Persisted settings end at B (A saved, then B saved).
       await saveSettings(db, workspaceId, ana.user.id, settingsA, clock);
       await saveSettings(db, workspaceId, ana.user.id, settingsB, clock);
 
-      // Intercept right after A's initial SELECT (before A's UPDATE) and run B's full reclassify()
-      // first so B moves all 3 mentions to fyi/rule_b before A executes its UPDATE.
       const client = (db as unknown as { $client: { query: (...args: unknown[]) => Promise<unknown> } })
         .$client;
       const orig = client.query.bind(client);
@@ -738,7 +718,6 @@ describe("notifications bulk reclassify", () => {
           injected = true;
           client.query = orig;
           expect(await reclassify(server.deps, workspaceId, ana.user.id, settingsB)).toBe(3);
-          // Snapshot events published after B finished (i.e. anything A publishes).
           published.length = 0;
         }
         return res;
@@ -763,7 +742,6 @@ describe("notifications bulk reclassify", () => {
       const counts = await countsFor(db, workspaceId, ana.user.id, clock);
       expect(counts).toMatchObject({ actionNeeded: 0, badge: 0, fyi: 3 });
 
-      // Stale A must NOT publish action_needed/rule_a events after B already settled fyi/rule_b.
       const staleEvents = publishedAfterB
         .filter((p) => p.event.type === "notification.shown")
         .map((p) => p.event.notification as AppNotification)
@@ -826,8 +804,6 @@ describe("notifications bulk reclassify", () => {
       };
       await saveSettings(db, workspaceId, ana.user.id, settingsA, clock);
 
-      // Pause A right before chunk 2 starts (after chunk 1 has committed and published), let B
-      // save and reclassify all 1,001 mentions to fyi/rule_b, then resume A.
       const client = (
         db as unknown as {
           $client: {
@@ -953,7 +929,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
           })),
         ]);
 
-        // Hold FOR UPDATE on the reaction row in an external transaction.
         held = await locker.reserve();
         await held`begin`;
         await held`select id from notifications where id = ${reactionId} for update`;
@@ -970,17 +945,14 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
 
         const v0 =
           (await ana.browser.json(settingsPath, "GET")).headers.get("etag")?.replaceAll('"', "") ?? "";
-        // Start PUT A: saves A, acquires FOR SHARE on notification_settings, then blocks on reactionId.
         const putA = ana.browser.json(settingsPath, "PUT", { ...settingsA, expectedVersion: v0 });
         await waitForLockWait(locker, '%update "notifications"%');
         const v1 =
           (await ana.browser.json(settingsPath, "GET")).headers.get("etag")?.replaceAll('"', "") ?? "";
 
-        // Start PUT B: blocks on A's FOR SHARE lock on notification_settings instead of racing ahead.
         const putB = ana.browser.json(settingsPath, "PUT", { ...settingsB, expectedVersion: v1 });
         await waitForLockWait(locker, "%notification_settings%");
 
-        // Release the reaction row lock; A commits first, then B saves and reclassifies cleanly to B.
         await held`rollback`;
         held.release();
         held = null;
@@ -1045,7 +1017,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
           role: "member",
         });
 
-        // 1,001 mentions in action_needed; only #1 and #1,001 are unread.
         const total = 1_001;
         const ids = Array.from({ length: total }, () => newId("ntf"));
         const readTs = new Date("2026-12-01T11:00:00Z");
@@ -1117,7 +1088,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
           throw new Error(`Timed out waiting for ${pattern} to block`);
         };
 
-        // Lock #1 (chunk 1), #2 (chunk 1 gate), and #1,001 (chunk 2) on separate connections before PUT starts.
         const l1 = await lockRow(firstId);
         held1 = l1.conn;
         const lMid = await lockRow(secondId);
@@ -1133,12 +1103,10 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
 
         const v0 =
           (await ana.browser.json(settingsPath, "GET")).headers.get("etag")?.replaceAll('"', "") ?? "";
-        // Start PUT: SELECT reads #1..#1,000 into chunk 1 and #1,001 into chunk 2, then chunk 1 blocks on #1.
         const putPromise = ana.browser.json(settingsPath, "PUT", { ...settingsFyi, expectedVersion: v0 });
         await waitBlockedBy(l1.pid, '%update "notifications"%');
 
-        // Move #1 after #1,001 in heap scan order (same effect as /save after SELECT) and release #1;
-        // chunk 1 advances and blocks on heldMid (#2) before chunk 2 starts.
+        // Move #1 past #1,001 in heap scan order so read-all hits #1,001 first.
         await held1`
           update notifications
           set saved_at = now(), updated_at = now() + interval '1 second'
@@ -1149,7 +1117,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
         held1 = null;
         await waitBlockedBy(lMid.pid, '%update "notifications"%');
 
-        // Start read-all BEFORE chunk 2 starts: it hits #1,001 first and blocks directly on held2.
         const readAllPromise = ana.browser.json(
           `/api/v1/workspaces/${workspaceId}/notifications/read-all`,
           "POST",
@@ -1157,14 +1124,11 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("notifications reclassify lock-wa
         );
         await waitBlockedBy(l2.pid, "%read_at%");
 
-        // Release #2 so chunk 1 commits (releasing #1) and chunk 2 queues behind read-all on #1,001.
         await heldMid`rollback`;
         heldMid.release();
         heldMid = null;
         await waitBlockedBy(null, '%update "notifications"%');
 
-        // Release #1,001: read-all acquires #1,001 then #1 (already released by chunk 1) and commits,
-        // then chunk 2 updates #1,001 with zero 40P01 deadlock.
         await held2`rollback`;
         held2.release();
         held2 = null;

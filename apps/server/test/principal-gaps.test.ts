@@ -100,7 +100,6 @@ describe("the Principal Agent's review gaps", () => {
       expect(outsider.out.content).toContain(`No channel #vault${n}`);
       expect(outsider.asked()).toBe(0);
       expect((await post(w.ana)).out.isError).toBe(false);
-      // Carla is in the channel when she asks and out of it before it runs.
       await server.deps.db
         .insert(channelMemberships)
         .values({ channelId: vault, memberType: "person", memberId: w.carla.user.id });

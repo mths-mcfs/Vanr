@@ -49,7 +49,6 @@ describe("the Principal Agent's approval once its requester left", () => {
       const approval = asked.approval as { id: string; payloadHash: string; decidable: boolean };
       expect(approval.decidable).toBe(true);
 
-      // Carla approves; she is removed between her decision and the run picking it up.
       const runtime = server.deps.runtime;
       const resolve = runtime.resolveApproval.bind(runtime);
       let removal: Promise<unknown> = Promise.resolve();

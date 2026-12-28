@@ -1,4 +1,4 @@
-// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds the first step after reading the work row; VANR_TEST_DROP_LOCKS=1 leaves the lock out and CI expects LOCK_OUTCOME_MISMATCH(work-claim).
+// VANR_TEST_DROP_LOCKS=1 omits the lock; CI expects LOCK_OUTCOME_MISMATCH(work-claim).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
@@ -96,7 +96,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the assignment engine on Postgre
         },
       });
       await runner.next((f) => f.type === "job.ack" && f.jobId === jobId, 15_000);
-      // The workflow moves on through its own steps: the submission is where it waits for a person.
       const deadline = Date.now() + 30_000;
       let after = row;
       while (Date.now() < deadline) {
@@ -117,7 +116,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the assignment engine on Postgre
       expect(submission?.status).toBe("pending");
       expect(starts.get(jobId)).toBe(1);
     },
-    // Room for the three waits inside (30 s, 15 s and 30 s) and the setup.
     3 * SERVER_TEST_MS,
   );
 
@@ -143,7 +141,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the assignment engine on Postgre
         commandPolicy: "always",
         plan: ["Walls"],
       });
-      // Active straight in the database, with nothing waking it: no workflow runs it; the test runs the two steps by hand.
       await server.deps.db
         .update(assignments)
         .set({ status: "active", startedAt: server.deps.now() })
@@ -198,8 +195,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the assignment engine on Postgre
         .update(assignmentPlanItems)
         .set({ status: "done", summary: "wrote them" })
         .where(and(eq(assignmentPlanItems.assignmentId, row.id), eq(assignmentPlanItems.id, "p1")));
-      // The first call waits for the other step: until that one also calls (no lock) or ends (it found the claim
-      // held), so without the lock both steps are past the claim before either writes a verdict.
       let calls = 0;
       let other!: () => void;
       const otherMoved = new Promise<void>((r) => {

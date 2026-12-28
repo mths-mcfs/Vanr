@@ -29,7 +29,6 @@ import type { RunningServer } from "../src/server";
 import { type Browser, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
 import { swapPrincipal } from "./principal";
 
-// Runners end to end: pairing by code, WebSocket connection and server requests; workspaces come from members.createWorkspace and agents are database rows.
 let server: RunningServer;
 const clients: RunnerClient[] = [];
 beforeAll(async () => {
@@ -43,7 +42,6 @@ afterAll(async () => {
 let n = 0;
 const email = (who: string) => `${who}${++n}@runners.test`;
 
-/** A request through the browser: the status and the JSON body (the shape is what each test checks). */
 async function api(b: Browser, method: string, path: string, payload?: unknown) {
   const res = await b.json(path, method, payload);
   const text = await res.text();
@@ -52,7 +50,6 @@ async function api(b: Browser, method: string, path: string, payload?: unknown) 
   return { status: res.status, body };
 }
 
-/** Polls until `ok` holds: what it waits on is the runner process reacting, not the clock. */
 async function until<T>(read: () => T | Promise<T>, ok: (v: T) => boolean, ms = 10_000): Promise<T> {
   const end = Date.now() + ms;
   for (;;) {
@@ -63,7 +60,6 @@ async function until<T>(read: () => T | Promise<T>, ok: (v: T) => boolean, ms = 
   }
 }
 
-/** Ana owns the workspace; Beto is a member; Lia is an agent whose owner is Ana. */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId } = await createWorkspace(server.deps.db, {
@@ -89,7 +85,6 @@ async function team() {
 
 type Team = Awaited<ReturnType<typeof team>>;
 
-/** Pairs a new runner folder (or the same one, to reconnect) confirming through Ana's browser. */
 async function pairRunner(t: Team, home: string, name = "Notebook") {
   // biome-ignore lint/suspicious/noExplicitAny: the pairing page's body, checked by the tests
   let confirmed: Promise<any> = Promise.resolve();
@@ -134,8 +129,6 @@ async function connect(home: string) {
   });
   clients.push(client);
   client.start();
-  // Settled with the server: after the welcome of the real hello (the first one stays neutral until the
-  // runner knows its secrets).
   await client.ready();
   return client;
 }
@@ -199,7 +192,6 @@ describe("runners", () => {
         });
       try {
         await ready.promise;
-        // Tool, folder and audience grants arrive through the real runner's config poller.
         const extra = { path: join(home, "extra"), agents: [] };
         const granted = {
           ...config.access,
@@ -213,7 +205,6 @@ describe("runners", () => {
           await socket.event("runner.access");
           expect(finished).toBe(false);
         }
-        // Commands and this agent's folder access remain allowed; narrowing the audience cancels old work.
         const current = readConfig(home);
         if (!current) throw new Error("config missing");
         writeConfig(home, { ...current, access: { ...granted, folders: [folder, extra] } });
@@ -241,7 +232,6 @@ describe("runners", () => {
       expect(config.token).toStartWith("rrt_");
       expect(config.workspaceId).toBe(t.workspaceId);
 
-      // The database keeps only the token's hash and the secrets key sealed.
       const [row] = await server.deps.db
         .select()
         .from(schema.runners)
@@ -269,7 +259,6 @@ describe("runners", () => {
           .body,
       ).toEqual({ id: config.runnerId, name: "Ana's laptop" });
 
-      // Lending it to the agent: the runner learns which agents use it.
       const target = `${t.ws}/agents/${t.lia.id}/environment/target`;
       expect((await api(t.beto.browser, "PUT", target, { runnerId: config.runnerId })).status).toBe(403);
       expect((await api(t.ana.browser, "PUT", target, { runnerId: config.runnerId })).body).toEqual({
@@ -311,7 +300,6 @@ describe("runners", () => {
         "outside_work_dir",
       );
 
-      // Reducing access from the app: the runner's config decides, and it changes there.
       const reduced = await api(t.ana.browser, "POST", `${t.ws}/runners/${config.runnerId}/access/reduce`, {
         disableTool: "commands",
       });
@@ -323,7 +311,6 @@ describe("runners", () => {
       );
       expect((await runnersOf(t))[0]?.shellAllowed).toBe(false);
 
-      // Paused from the CLI (`pause` writes the config): the runner tells and the app shows the runner paused.
       const cfg = readConfig(home);
       if (!cfg) throw new Error("config missing");
       writeConfig(home, { ...cfg, paused: true });
@@ -337,7 +324,6 @@ describe("runners", () => {
         (paused) => paused === false,
       );
 
-      // Offline: it shows in the outages with the agent that depends on it.
       expect((await api(t.ana.browser, "GET", `${t.ws}/runners/outages`)).body.outages).toEqual([]);
       await runner.stop();
       await until(
@@ -352,7 +338,6 @@ describe("runners", () => {
         "runner.offline",
       );
 
-      // Removed: the runner is rejected on the next connection and the agent is left without a runner.
       const again = await connect(home);
       expect((await api(t.ana.browser, "DELETE", `${t.ws}/runners/${config.runnerId}`)).status).toBe(204);
       expect(await again.exited).toBe("revoked");
@@ -373,7 +358,6 @@ describe("runners", () => {
       const home = mkdtempSync(join(tmpdir(), "runner-"));
       const first = await pairRunner(t, home);
 
-      // A denied request: the runner gets access_denied.
       let denied: Promise<unknown> = Promise.resolve();
       const rejected = pair({
         server: server.url,
@@ -388,8 +372,6 @@ describe("runners", () => {
       });
       await expect(rejected).rejects.toMatchObject({ code: "access_denied" });
 
-      // Who doesn't manage the runner (Beto neither paired it nor configures) doesn't see "Reconnect": confirming
-      // as him would create another runner. Ana, who paired it, sees it.
       // biome-ignore lint/suspicious/noExplicitAny: the pairing page's body, checked below
       let betoSaw: Promise<any> = Promise.resolve();
       const byBeto = pair({
@@ -457,12 +439,10 @@ describe("runners", () => {
         );
       };
 
-      // A box sealed for another name doesn't open (the browser binds the value to the request).
       expect((await callError(deliver("sr_wrong", "API_TOKEN", "env", "OTHER"))).code).toBe("bad_request");
       expect(await deliver("sr_env", "API_TOKEN", "env")).toEqual({ stored: true });
       expect(await deliver("sr_file", "KEY", "file:.cred/key.txt")).toEqual({ stored: true });
 
-      // No file of the runner has the value in the clear (nor the key that opens the store).
       for (const file of filesUnder(home)) expect(readFileSync(file, "utf8")).not.toContain(value);
       const storeKey = await server.deps.db
         .select({ k: schema.runners.storeKey })
@@ -489,7 +469,6 @@ describe("runners", () => {
         ],
       });
 
-      // Restarted, the runner gets the key from the server again and the secret still holds.
       await runner.stop();
       runner = await connect(home);
       const after = await call<ExecResult>(
@@ -511,9 +490,6 @@ describe("runners", () => {
       const t = await team();
       const home = mkdtempSync(join(tmpdir(), "runner-"));
       const { config } = await pairRunner(t, home);
-      // A runner from before the proxy and the rule-before-load says it has a browser, but doesn't send the
-      // feature. Protocol 2: the hello carries a single-use session taken with the runner's credential, and each
-      // session swaps the credential (the old one, reused, revokes the runner).
       let credential = config.token;
       const helloWith = async (features: string[]) => {
         const minted = await fetch(`${server.url}/api/v1/runners/session`, {
@@ -599,7 +575,6 @@ describe("runners", () => {
     expect(ps1).toContain("$Server = '");
     expect(ps1).toContain("'pair', '--server', $Server");
 
-    // Asynchronous: the script downloads from this same process (spawnSync would hang the test server).
     const run = async (text: string, home: string) => {
       const proc = Bun.spawn(["sh", "-s", "--", "--no-pair", "--no-service"], {
         stdin: new TextEncoder().encode(text),
@@ -625,7 +600,6 @@ describe("runners", () => {
     });
     expect(await new Response(version.stdout).text()).toMatch(/\d+\.\d+\.\d+/);
 
-    // A proxy on the way flips a byte of the bundle: the script rejects it and installs nothing.
     const tampered = Bun.serve({
       port: 0,
       fetch: () => {

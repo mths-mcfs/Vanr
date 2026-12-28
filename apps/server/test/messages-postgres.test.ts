@@ -63,9 +63,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("messages and threads at once on 
         expect((await act("reopen")).status).toBe(200);
         const asked = Array.from({ length: N }, (_, i) => (i % 2 ? "archive" : "close"));
         const mixed = await Promise.all(asked.map(act));
-        // Counted by the action asked: the body is read after the write and may show the other one's state.
         const won = asked.filter((_, i) => mixed[i]?.status === 200);
-        // close then archive is a valid order; once an archive went through nothing closes the thread again.
         expect(won.filter((s) => s === "archive").length).toBeLessThanOrEqual(1);
         expect(won.filter((s) => s === "close").length).toBeLessThanOrEqual(1);
         const [state] = await server.deps.db

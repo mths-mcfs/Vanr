@@ -9,7 +9,6 @@ import { notifyForMessage, notifyReaction } from "../src/notify-sources";
 import type { RunningServer } from "../src/server";
 import { startTestServer } from "./harness";
 
-// Many HTTP calls per test against a real server: a loaded host needs more than the default 5 s.
 setDefaultTimeout(30_000);
 
 let server: RunningServer;
@@ -113,11 +112,9 @@ describe("notices of a new message", () => {
     const dm = await channel("dm", "private", [ana.id, beto.id]);
     const first = await post(dm, { type: "person", id: ana.id }, "first");
     await post(dm, { type: "person", id: ana.id }, "second");
-    // The first post's effects run again (a retry): the notice already counted it.
     await notifyForMessage(server.deps, { row: first, channel: dm, author: { type: "person", id: ana.id } });
     const [row] = await noticesOf(workspaceId, beto.id);
     expect(row).toMatchObject({ count: 2, latest: { text: "second" } });
-    // What it counted stays on the server.
     expect(row && "counted" in toNotification(row).source).toBe(false);
   });
 
@@ -159,7 +156,6 @@ describe("notices of a new message", () => {
       { threadId: root.id, userId: dora.id, following: false },
       { threadId: root.id, userId: ana.id, following: true },
     ]);
-    // Caio left the private channel after following.
     await db
       .delete(schema.channelMemberships)
       .where(
@@ -181,7 +177,6 @@ describe("notices of a new message", () => {
       count: 1,
       source: { threadId: root.id },
     });
-    // An agent's reply notifies the author of the root too (only a person never hears of their own message).
     expect((await noticesOf(workspaceId, ana.id)).map((r) => r.count)).toEqual([2]);
     expect(await noticesOf(workspaceId, caio.id)).toEqual([]);
     expect(await noticesOf(workspaceId, dora.id)).toEqual([]);
@@ -223,7 +218,6 @@ describe("notices of a reaction", () => {
     };
     await react(beto, "🎉");
     await react(caio, "👍");
-    // The author's own reaction tells nobody and doesn't count.
     await react(ana, "👀");
     let [row] = await noticesOf(workspaceId, ana.id);
     expect(row).toMatchObject({

@@ -9,7 +9,6 @@ describe("createSlidingWindowLimiter", () => {
     expect(limiter.check("a", 3_000)).toEqual({ ok: false, retryAfterSeconds: 7 });
     expect(limiter.take("a", 3_000)).toEqual({ ok: false, retryAfterSeconds: 7 });
     expect(limiter.take("b", 3_000)).toEqual({ ok: true });
-    // Window rolls off the first hit at t=10_000.
     expect(limiter.check("a", 10_000)).toEqual({ ok: true });
     expect(limiter.take("a", 10_000)).toEqual({ ok: true });
     expect(limiter.take("a", 10_500)).toEqual({ ok: false, retryAfterSeconds: 2 });

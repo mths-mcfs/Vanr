@@ -15,9 +15,7 @@ const RAW = "https://raw.githubusercontent.com";
 const API = "https://api.github.com";
 const APP_API = "https://api.github.test";
 
-/** What the fake GitHub answers: a body, or a stream of chunks (to see where a read stops). */
 const files = new Map<string, string | { chunks: number; size: number }>();
-/** Folders only an installation token reads, by URL prefix, with the token that opens them. */
 const privateRepos = new Map<string, string>();
 const seen: { url: string; auth: string | null }[] = [];
 let pulled = 0;
@@ -175,7 +173,6 @@ describe("skills", () => {
         call(ana, workspaceId, "PATCH", `/skills/${tone.id}`, { body: "Be kind and brief." }),
       );
       expect(v2.version).toBe(2);
-      // Only the body raises the version; the same body again doesn't.
       const same = await ok<SkillDetail>(
         call(ana, workspaceId, "PATCH", `/skills/${tone.id}`, {
           body: "Be kind and brief.",
@@ -295,12 +292,10 @@ describe("who may call", () => {
       }
       expect((await ok<SkillDetail>(call(ana, workspaceId, "GET", `/skills/${skill.id}`))).body).toBe("x");
       expect(await skillsOf(ana, workspaceId)).toEqual(["Ours"]);
-      // An admin manages agents: Dani edits.
       expect(
         (await ok<SkillDetail>(call(dani, workspaceId, "PATCH", `/skills/${skill.id}`, { body: "y" })))
           .version,
       ).toBe(2);
-      // A skill of another workspace is the same 404 as one that doesn't exist.
       const { workspaceId: theirs } = await seedWorkspace(server, stranger, "Theirs");
       const foreign = await ok<SkillDetail>(
         call(stranger, theirs, "POST", "/skills", { name: "Foreign", description: "Foreign", body: "x" }),
@@ -343,7 +338,6 @@ describe("a run's draft saved as a skill", () => {
         sourceRunId,
         ...extra,
       });
-      // Dani manages agents but doesn't read the private channel: the run is the same 404 as a missing one.
       expect(
         (await call(dani, workspaceId, "POST", "/skills", draft(hidden, { shareFromPrivate: true }))).status,
       ).toBe(404);
@@ -355,7 +349,6 @@ describe("a run's draft saved as a skill", () => {
         201,
       );
       expect(first.sourceRunId).toBe(hidden);
-      // Saved again (another name, a retry): the skill it already made comes back.
       const again = await ok<SkillDetail>(
         call(
           ana,
@@ -410,7 +403,6 @@ describe("a run's draft saved as a skill", () => {
       const draft = await draftSkillFromRun(server.deps, me, run);
       expect(draft).toMatchObject({ runId: run, testModel: true, fromPrivate: false });
       expect(draft.body).toContain("`search`");
-      // The draft was a call of the run's agent through the runtime.
       const [asked] = await server.deps.db
         .select()
         .from(schema.runs)
@@ -441,7 +433,6 @@ describe("a run's draft saved as a skill", () => {
         status: 409,
         code: "skill_draft.run_not_done",
       });
-      // A finished run gets past that check (this one has no steps, so it stops at the next).
       const done = await seedRun(workspaceId, ana, general);
       await expect(draftSkillFromRun(deps, me, done)).rejects.toMatchObject({ code: "skill_draft.empty" });
       expect(asked).toBe(0);
@@ -462,7 +453,6 @@ describe("the GitHub import", () => {
       privateRepos.set(`${RAW}/secretco/`, "inst-token-777");
       privateRepos.set(`${API}/repos/secretco/`, "inst-token-777");
       const url = "https://github.com/secretco/skills/tree/main/notes";
-      // Another workspace has the installation on that account: ours reads as public and gets nothing.
       await server.deps.db
         .insert(schema.githubInstallations)
         .values({ id: "777", workspaceId: theirs, accountUsername: "SecretCo", repoScope: "all" });
@@ -470,7 +460,6 @@ describe("the GitHub import", () => {
       const rejected = await call(ana, workspaceId, "POST", "/skills/import", { url });
       expect([rejected.status, rejected.json.error.code]).toEqual([404, "skill.not_found"]);
       expect(seen.every((s) => s.auth === null)).toBe(true);
-      // Ours installs it too (a second installation of the same account, for this workspace): read with its token.
       await server.deps.db
         .insert(schema.githubInstallations)
         .values({ id: "778", workspaceId, accountUsername: "secretco", repoScope: "all" });
@@ -496,19 +485,16 @@ describe("the GitHub import", () => {
         call(ana, workspaceId, "POST", "/skills/import", {
           url: `https://github.com/acme/limits/tree/main/${folder}`,
         });
-      // A SKILL.md streamed past the limit: rejected, and the read stopped right after the limit.
       const chunk = 10_000;
       files.set(`${RAW}/acme/limits/main/huge/SKILL.md`, { chunks: 1000, size: chunk });
       pulled = 0;
       const huge = await importOf("huge");
       expect([huge.status, huge.json.error.code]).toEqual([400, "skill.too_large"]);
       expect(pulled).toBeLessThanOrEqual(Math.ceil(MAX_FILE / chunk) + 2);
-      // Exactly MAX_FILE bytes still pass.
       const atLimit = SKILL("edge", "Edge", "x".repeat(MAX_FILE - SKILL("edge", "Edge", "").length));
       expect(Buffer.byteLength(atLimit)).toBe(MAX_FILE);
       files.set(`${RAW}/acme/limits/main/edge/SKILL.md`, atLimit);
       expect((await importOf("edge")).status).toBe(201);
-      // A file next to it bigger than the limit, by the listing or by what it sends.
       const listing = (folder: string, entries: { name: string; size: number }[]) =>
         files.set(
           `${API}/repos/acme/limits/contents/${folder}?ref=main`,
@@ -517,7 +503,6 @@ describe("the GitHub import", () => {
       files.set(`${RAW}/acme/limits/main/big/SKILL.md`, SKILL("big", "Big"));
       listing("big", [{ name: "data.md", size: MAX_FILE + 1 }]);
       expect((await importOf("big")).json.error.code).toBe("skill.too_large");
-      // A file that is not text and would be skipped still rejects the folder past the limit.
       files.set(`${RAW}/acme/limits/main/picture/SKILL.md`, SKILL("picture", "Picture"));
       listing("picture", [{ name: "diagram.png", size: MAX_FILE + 1 }]);
       expect((await importOf("picture")).json.error.code).toBe("skill.too_large");
@@ -525,7 +510,6 @@ describe("the GitHub import", () => {
       listing("liar", [{ name: "data.md", size: 10 }]);
       files.set(`${RAW}/acme/limits/main/liar/data.md`, "y".repeat(MAX_FILE + 1));
       expect((await importOf("liar")).json.error.code).toBe("skill.too_large");
-      // MAX_FILES files pass; one more is rejected.
       files.set(`${RAW}/acme/limits/main/many/SKILL.md`, SKILL("many", "Many"));
       files.set(`${RAW}/acme/limits/main/full/SKILL.md`, SKILL("full", "Full"));
       const names = (count: number) =>

@@ -27,7 +27,6 @@ import {
 } from "./wiki-live";
 
 let server: RunningServer;
-/** The injected clock's offset: moving it past RIGHT_TTL_MS makes the next message read the right again. */
 let skew = 0;
 beforeAll(async () => {
   server = await startTestServer({ wikiDebounceMs: 50, now: () => new Date(Date.now() + skew) });
@@ -79,7 +78,6 @@ describe("a connection doesn't outlive the right that opened it", () => {
     const a = connect(server, ana.browser, workspaceId, docName(workspaceId, page.slug));
     const b = connect(server, beto.browser, workspaceId, docName(workspaceId, page.slug));
     await Promise.all([a.synced, b.synced]);
-    // Both sides idle (the handshake's last messages handled): what reaches Beto next is only the server's.
     await until(() => !a.provider.hasUnsyncedChanges && !b.provider.hasUnsyncedChanges);
     await server.deps.wikiLive.settled();
     await removeMember(server, workspaceId, beto.user.id);
@@ -108,7 +106,6 @@ describe("a connection doesn't outlive the right that opened it", () => {
     await a.synced;
     await until(() => !a.provider.hasUnsyncedChanges);
     await server.deps.wikiLive.settled();
-    // A counter over the right's reads: every one starts by reading the session row.
     const { db } = server.deps;
     const select = db.select.bind(db);
     let reads = 0;
@@ -298,7 +295,6 @@ describe("a connection doesn't outlive the right that opened it", () => {
     expect((await beto.browser.json("/api/auth/sign-out", "POST")).status).toBe(200);
     await until(() => b.closeCodes.length > 0);
     expect(b.closeCodes[0]).toBe(4401);
-    // At once: well inside the window after which a stale right would be read again anyway.
     expect(server.deps.now().getTime() - t0).toBeLessThan(RIGHT_TTL_MS);
     b.close();
   });
@@ -310,8 +306,6 @@ describe("a connection doesn't outlive the right that opened it", () => {
     const b = connect(server, beto.browser, workspaceId, docName(workspaceId, page.slug));
     await Promise.all([a.synced, b.synced]);
     await until(() => !a.provider.hasUnsyncedChanges && !b.provider.hasUnsyncedChanges);
-    // Beto's session now ends in 2 s; a forced check (the members routes' call) reads it and stores that
-    // expiry with a fresh right, so the clock, not the window, is what has to close the connection.
     await server.deps.db
       .update(schema.sessions)
       .set({ expiresAt: new Date(Date.now() + 2000) })
@@ -385,7 +379,6 @@ describe("the shared draft keeps what was accepted while each editor had the rig
     test(
       `B ${what} with unsaved edits of A and B: both stay, what B sends after is dropped, A goes on and the draft is saved and published`,
       async () => {
-        // No autosave on the way: every edit below is only in memory until the session ends.
         const slow = await startTestServer({ wikiDebounceMs: 600_000 });
         try {
           const ana = withApi(await signedIn(slow, "Ana", email("ana")));
@@ -491,12 +484,9 @@ describe("the live draft's limits", () => {
       await Promise.all([a.synced, b.synced]);
       await a.edit(() => "x".repeat(MAX_BODY + 1));
       await until(() => a.syncStatus.includes(false));
-      // The sender's document diverged: its connection closes (it must reload), and only positive answers
-      // the server gave before the rejection exist.
       await until(() => a.closeCodes.length > 0);
       expect(a.closeCodes[0]).toBe(4413);
       expect(a.syncStatus.at(-1)).toBe(false);
-      // Then another editor's small edit goes through, and arrives alone.
       await b.edit((md) => md.replace("Short.", "Short, still."));
       await until(
         async () =>
@@ -538,7 +528,6 @@ describe("the live draft's limits", () => {
       const a = connect(server, ana.browser, workspaceId, name);
       const b = connect(server, beto.browser, workspaceId, name);
       await Promise.all([a.synced, b.synced]);
-      // An attribute the markdown doesn't keep: a big message, a tiny page.
       const para = new Y.XmlElement("paragraph");
       para.setAttribute("junk", "y".repeat(MAX_UPDATE + 1024));
       para.insert(0, [new Y.XmlText("tiny")]);
@@ -602,7 +591,6 @@ describe("what a client shouldn't send", () => {
     const { workspaceId, ana } = await team();
     const page = await ana.api.wiki.createWikiPage(workspaceId, { title: "Pending", body: BODY });
     const name = docName(workspaceId, page.slug);
-    // Two edits of one client; only the second goes to the server, so it can't be applied.
     const local = new Y.Doc();
     const para = new Y.XmlElement("paragraph");
     para.insert(0, [new Y.XmlText("first")]);
@@ -646,7 +634,6 @@ describe("what a client shouldn't send", () => {
     expect(await raw.authenticated(name)).toBe(true);
     const before = (await storedDraft(server, workspaceId, page.slug))?.text;
     raw.ws.send(new Uint8Array([...varString(name), 99, 1, 2, 3]));
-    // The next update is answered: the unknown message was handled (dropped) before it.
     raw.ws.send(updateMessage(name, paragraphUpdate("NEXT")));
     expect(await raw.synced(name)).toBe(true);
     await until(
@@ -679,7 +666,6 @@ describe("what a client shouldn't send", () => {
     raw.ws.send(updateMessage(name, paragraphUpdate(`EARLY ${"e".repeat(MAX_BODY)}`)));
     raw.ws.send(authMessage(name));
     expect(await raw.authenticated(name)).toBe(true);
-    // An update after the authentication is answered: everything sent before it was handled.
     raw.ws.send(updateMessage(name, paragraphUpdate("LATER")));
     expect(await raw.synced(name)).toBe(true);
     await server.deps.wikiLive.settled();
@@ -739,7 +725,6 @@ describe("an operation changes the shared document only after its transaction au
     await a.edit((md) => md.replace("One.", "One, accepted in the draft."));
     await until(() => !a.provider.hasUnsyncedChanges);
     await until(async () => (await storedDraft(server, workspaceId, page.slug))?.dirty === true);
-    // The member's discard passes the route's check; the lock lands before its transaction.
     const { db } = server.deps;
     const original = db.transaction.bind(db);
     let begun!: () => void;
@@ -758,9 +743,6 @@ describe("an operation changes the shared document only after its transaction au
     }) as typeof original;
     let err: ApiError;
     try {
-      // Both requests are awaited together and the gate opens whatever the lock answers: a lock request
-      // that fails ends the test with its own error instead of leaving the discard parked on the gate,
-      // where it holds the page's queue and makes the file's server.stop() wait out its hook timeout.
       [err] = await Promise.all([
         apiError(beto.api.wiki.deleteWikiPageDraft(workspaceId, page.slug)),
         started.then(() => ana.api.wiki.lockWikiPage(workspaceId, page.slug, true)).finally(release),
@@ -838,8 +820,6 @@ describe("stopping the server", () => {
         const stopping = srv.stop().then(() => {
           returned = true;
         });
-        // The stop can't end while the read is held: given time to (a bounded wait for something that must
-        // not happen), it is still running, and the listener and the database are still up.
         await until(() => returned, 2000).catch(() => undefined);
         expect(returned).toBe(false);
         release();
@@ -923,7 +903,6 @@ describe("stopping the server", () => {
         const page = await ana.api.wiki.createWikiPage(workspaceId, { title: "Publishing stop", body: BODY });
         const a = connect(first, ana.browser, workspaceId, docName(workspaceId, page.slug));
         await a.synced;
-        // The quiet publish's index write is held: the stop starts while the publish is in progress.
         await holdNextIndexWrite(first, async (hold) => {
           await a.edit((md) => md.replace("One.", "One, published while stopping."));
           await hold.begun;
@@ -966,7 +945,6 @@ describe("the draft's writer must still be allowed when the save commits", () =>
     });
     expect(saved.version).toBe(2);
     await ana.api.wiki.lockWikiPage(workspaceId, page.slug, true);
-    // An agent never passes a lock, whatever its caller allows.
     const locked = await pageBySlug(server.deps.db, { workspaceId, system: true }, page.slug);
     const err = await savePage(server.deps, {
       row: locked,

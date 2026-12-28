@@ -58,21 +58,16 @@ describe("a second command hidden in one string", () => {
     "select 1; delete from orders",
     "select 1 -- x\n; delete from orders",
     "select 1 /* x */; delete from orders",
-    // Block comments nest in Postgres: the comment ends at the second `*/`, and `'` after the first is code.
     "select 1 /* /* */ ' */ ; delete from orders; -- '",
-    // In an E'' string the backslash escapes the quote: the string ends before the `;`.
     "select E'\\''; delete from orders; --'",
     "select e'\\\\'; delete from orders; --'",
-    // A `$` inside an identifier is part of the name: `foo$$` does not open a dollar quote.
     "select 1 as foo$$; delete from orders; select 1 as bar$$",
     "select 1 as a$x$; delete from orders; select $x$ $x$",
-    // A `--` comment also ends at a carriage return.
     "select 1--\r;delete from orders;select\n 2",
   ])("%p is rejected as more than one statement", (sql) => {
     expect(failureOf(sql)).toEqual({ reason: "multiple_statements" });
   });
 
-  // Postgres itself is the oracle: its simple query protocol returns one result per statement it ran.
   test("the guard splits statements exactly where Postgres does", async () => {
     for (const sql of [
       "select 1 /* /* */ ' */ ; select 2; -- '",
@@ -90,7 +85,7 @@ describe("a second command hidden in one string", () => {
       try {
         statements = (await pg.exec(sql)).length;
       } catch {
-        continue; // Postgres rejects the text: nothing ran, nothing to compare.
+        continue;
       }
       expect({ sql, single: "statement" in guardStatement(sql) }).toEqual({ sql, single: statements === 1 });
     }

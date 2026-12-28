@@ -13,7 +13,6 @@ import { isEvent, SERVER_TEST_MS, settle, signedIn, startTestServer, TestSocket,
 import { call, seedAgent, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
-/** Every request the model got: what the agent reads of the conversation. */
 const seen: ModelRequest[] = [];
 let server: RunningServer;
 beforeAll(async () => {
@@ -34,7 +33,6 @@ afterAll(() => server.stop(), SERVER_TEST_MS);
 let seq = 0;
 const email = (name: string) => `${name}${++seq}@chat-access.test`;
 
-/** Ana (owner) and Beto in a private channel, Carla outside it, and a public channel only Ana joined. */
 async function team() {
   const owner = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, owner, `Studio ${seq}`);
@@ -64,7 +62,6 @@ async function handleOf(who: Person) {
   return row.handle;
 }
 
-/** The agent's post as an undoable action asked by `requester`, as the post tool records it. */
 async function postedAction(workspaceId: string, agentId: string, messageId: string, requester: Person) {
   const id = newId("act");
   await server.deps.db.insert(schema.reversibleActions).values({
@@ -81,7 +78,6 @@ async function postedAction(workspaceId: string, agentId: string, messageId: str
   return id;
 }
 
-/** The message as the socket's `message.posted` for it carried it. */
 async function postedOf(socket: TestSocket, id: string): Promise<Record<string, unknown>> {
   const frame = await socket.next(
     (f) => isEvent(f, "message.posted") && (f.event.message as { id: string }).id === id,
@@ -89,7 +85,6 @@ async function postedOf(socket: TestSocket, id: string): Promise<Record<string, 
   return (frame.event as { message: Record<string, unknown> }).message;
 }
 
-/** A run that streams slowly in the channel, once it is live. */
 async function liveRun(who: Person, w: string, channelId: string, handle: string) {
   const trigger = await call(who, "POST", `${w}/channels/${channelId}/messages`, {
     body: `@${handle} [[slow:1500]] work on it`,
@@ -115,7 +110,6 @@ describe("chat access", () => {
       const secret = `CONFIDENTIAL${seq}X`;
       const agent = { type: "agent" as const, id: bot.id };
 
-      // The agent's reply in a person's thread, and a top post of its own that mentions Carla and carries cards.
       const root = await call(owner, "POST", `${w}/channels/${general}/messages`, {
         body: "Where are we?",
         clientId: newId("c"),
@@ -139,7 +133,6 @@ describe("chat access", () => {
           files: [{ id: "file_payroll", version: 1, title: "Payroll.xlsx", deleted: false }],
         },
       });
-      // The agent saved a memory from it: the message shows its chip.
       const memory = await createMemory(
         server.deps.db,
         new Date(),
@@ -162,7 +155,6 @@ describe("chat access", () => {
         (m: { id: string }) => m.id === top.id,
       ).memories;
       expect(chips).toEqual([{ id: memory.id, agentId: bot.id, text: `${secret} remembered` }]);
-      // Beto quotes it and answers it in a thread; a routine run took it as its answer.
       const quote = await call(insider, "POST", `${w}/channels/${general}/messages`, {
         body: "quoting",
         clientId: newId("c"),
@@ -208,11 +200,9 @@ describe("chat access", () => {
           const action = await postedAction(workspaceId, bot.id, message.id, insider);
           expect((await call(insider, "POST", `${w}/actions/${action}/undo`)).status).toBe(200);
         }
-        // Live: the post itself, the quote that copied its text, and the notice.
         const posted = await postedOf(socket, top.id);
         expect(posted).toMatchObject({ id: top.id, body: "", author: agent });
         expect(posted).toMatchObject({ meta: { retracted: { actorUserId: insider.user.id } } });
-        // It opened a thread: the thread's own event tells the open thread lists to read its opening text again.
         expect((await socket.event("thread.info_changed")).event).toMatchObject({ threadId: top.id });
         const quoted = await postedOf(socket, quote.body.id);
         expect(quoted).toMatchObject({ meta: { replyTo: { messageId: top.id, excerpt: "" } } });
@@ -226,7 +216,6 @@ describe("chat access", () => {
         socket.close();
       }
 
-      // Read again over HTTP, by anyone: the history, the thread, the thread lists, a new quote, the notices.
       const read: unknown[] = [];
       for (const who of [outsider, insider, owner]) {
         const list = await call(who, "GET", `${w}/channels/${general}/messages`);
@@ -269,7 +258,6 @@ describe("chat access", () => {
       expect(execution?.summary).toBeNull();
       expect(JSON.stringify(read)).not.toContain(secret);
 
-      // The agent itself doesn't read it again in the conversation's history.
       seen.length = 0;
       await call(owner, "POST", `${w}/channels/${general}/messages`, {
         body: `@${bot.handle} what did you say?`,
@@ -297,7 +285,6 @@ describe("chat access", () => {
       try {
         for (const s of [socket, otherTab]) expect((await s.subscribe(priv)).type).toBe("subscribed");
         expect((await socket.subscribe(second)).type).toBe("subscribed");
-        // Removed by an admin: both tabs hear it, and nothing more of it reaches them.
         expect(
           (await call(owner, "DELETE", `${w}/channels/${priv}/members/people/${insider.user.id}`)).status,
         ).toBe(204);
@@ -308,14 +295,12 @@ describe("chat access", () => {
         for (const s of [socket, otherTab])
           expect(s.frames.filter((f) => f.type === "event" && f.channelId === priv)).toEqual([]);
 
-        // Leaving on one's own says the same.
         await call(owner, "POST", `${w}/channels/${second}/members`, { userId: insider.user.id });
         expect(
           (await call(insider, "DELETE", `${w}/channels/${second}/members/people/${insider.user.id}`)).status,
         ).toBe(204);
         await socket.next((f) => f.type === "unsubscribed" && f.channelId === second, 2000);
 
-        // Out of the workspace: every channel the socket followed is announced before it closes.
         expect((await socket.subscribe(second)).type).toBe("error");
         const general = (await call(insider, "GET", `${w}/channels`)).body.channels.find(
           (c: { isGeneral: boolean }) => c.isGeneral,
@@ -339,7 +324,6 @@ describe("chat access", () => {
     async () => {
       const { workspaceId, w, general, owner, insider, outsider } = await team();
       const member = await memberOf(server, workspaceId, "Dani", email("dani"));
-      // Beto (a member) owns the agent; Carla starts the run; Dani is neither.
       const bot = await seedAgent(server, workspaceId, insider, `bot${seq}`, [general]);
       const status = async (runId: string) =>
         (await call(owner, "GET", `${w}/runs/${runId}`)).body.run?.status;
@@ -358,7 +342,6 @@ describe("chat access", () => {
       await waitFor(async () => server.deps.runtime.liveRun(first) === null);
       expect(await status(first)).toBe("canceled");
 
-      // The agent's owner and whoever manages agents stop it too.
       for (const who of [insider, owner]) {
         const runId = await liveRun(outsider, w, general, bot.handle);
         await stop(who);
@@ -366,8 +349,6 @@ describe("chat access", () => {
         expect(await status(runId)).toBe("canceled");
       }
 
-      // A run whose memory is pinned to Carla puts others' messages off to the next run, but not a stop
-      // from whoever may stop it.
       const pinned = await liveRun(outsider, w, general, bot.handle);
       const live = (
         server.runtime as unknown as { live: Map<string, { person: { pinned: boolean } }> }
@@ -378,7 +359,6 @@ describe("chat access", () => {
       await waitFor(async () => server.deps.runtime.liveRun(pinned) === null);
       expect(await status(pinned)).toBe("canceled");
 
-      // A routine posts in its creator's name, but the run isn't the creator's: neither the button nor "stop".
       const channel = await channelOf(workspaceId, general);
       const { message } = await postMessage(server.deps, {
         workspaceId,
@@ -418,14 +398,11 @@ describe("chat access", () => {
       const reactions = `${w}/messages/${post.body.id}/reactions`;
       const thumbs = `${reactions}?reaction=${encodeURIComponent("👍")}`;
       expect((await call(insider, "POST", reactions, { reaction: "👍" })).status).toBe(403);
-      // Taking back has nothing of theirs to take: it changes nothing.
       expect((await call(insider, "DELETE", thumbs)).body).toEqual({ reactions: [] });
-      // Reading them stays open to whoever reads the channel.
       expect((await call(insider, "GET", reactions)).status).toBe(200);
       expect((await call(insider, "POST", `${w}/channels/${pub}/join`)).status).toBe(204);
       expect((await call(insider, "POST", reactions, { reaction: "👍" })).status).toBe(200);
       expect((await call(insider, "DELETE", thumbs)).status).toBe(200);
-      // Whoever left the channel can still take back their own reaction, and can't add one.
       expect((await call(insider, "POST", reactions, { reaction: "👍" })).status).toBe(200);
       const left = await call(insider, "DELETE", `${w}/channels/${pub}/members/people/${insider.user.id}`);
       expect(left.status).toBe(204);
@@ -474,7 +451,6 @@ describe("chat access", () => {
           spentUsd: 12,
         });
         expect(to(insider)).toMatchObject({ channelId: priv, channelName: name, spentUsd: null });
-        // An admin outside the private channel hears that one ran out, with the amounts, but not which by name.
         expect(to(admin)).toMatchObject({ channelId: priv, channelName: null, spentUsd: 12 });
         expect(JSON.stringify(to(admin))).not.toContain(name);
       } finally {
@@ -507,12 +483,10 @@ describe("chat access", () => {
       });
       expect(patched.status).toBe(200);
       expect(patched.body.lastRun).not.toBeNull();
-      // Ana, who reads the private channel, still has the run with its reply.
       const mine = await call(owner, "GET", `${base}/${routine.id}/runs`);
       expect(mine.body.runs).toHaveLength(1);
       expect(mine.body.runs[0]).toMatchObject({ channelId: priv });
       expect(typeof mine.body.runs[0].summary).toBe("string");
-      // Carla reads #general, so she sees the routine now, but not the run that answered in the private channel.
       const theirs = await call(outsider, "GET", `${base}/${routine.id}/runs`);
       expect(theirs.status).toBe(200);
       expect(theirs.body.runs).toEqual([]);
@@ -539,7 +513,6 @@ describe("chat access", () => {
           trigger: { kind: "webhook" },
         })
       ).body;
-      // The agent is gone: the run fails before it posts anything anywhere.
       await server.deps.db
         .update(schema.agents)
         .set({ archivedAt: new Date() })

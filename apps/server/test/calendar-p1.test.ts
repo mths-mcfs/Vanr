@@ -10,7 +10,6 @@ import { seedAgent, toolRun } from "./tool-run";
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
-// Monday 2026-11-02, 10:00 UTC, moving with the real clock; `jumpTo` moves the clock forward.
 const BASE = Date.parse("2026-11-02T10:00:00Z");
 const realStart = Date.now();
 let skew = 0;
@@ -34,7 +33,6 @@ const ok = (res: Called, status = 200) => {
   return res.body;
 };
 
-/** Ana (owner), Beto and Carla (members); Lia in #general. */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Agenda");
@@ -58,7 +56,6 @@ const slot = (day: number, hour: number) => ({
   end: new Date(BASE + day * DAY + (hour + 1) * HOUR).toISOString(),
 });
 
-/** Lia, asked by Ana in `channelId`, proposes "Sync" with three times and Beto; the proposal's id and card. */
 async function propose(t: Team, channelId = t.general) {
   const [a, b, c] = [slot(1, 2), slot(2, 4), slot(3, 6)];
   const run = await toolRun(server, { workspaceId: t.workspaceId, agent: t.lia, channelId, asker: t.ana });
@@ -94,7 +91,6 @@ describe("a proposal with up to three times, picked in the conversation", () => 
       const card = messages.find((m) => m.meta.calendarProposal?.proposalId === p.id);
       expect(card?.id).toBe(p.messageId ?? "");
       expect(card?.author).toEqual({ type: "agent", id: t.lia.id });
-      // Carla reads the conversation: she sees the proposal, but isn't a participant and doesn't pick.
       expect(ok(await proposal(t, t.carla, p.id))).toMatchObject({
         status: "pending",
         options: p.options,
@@ -112,7 +108,6 @@ describe("a proposal with up to three times, picked in the conversation", () => 
         decidedBy: t.beto.user.id,
         eventId: event.id,
       });
-      // Decided: picking again or dismissing is a 409 and nothing changes.
       expect((await confirm(t, t.ana, p.id, 0)).status).toBe(409);
       expect((await call(t.ana, "POST", `${t.w}/calendar/proposals/${p.id}/dismiss`)).status).toBe(409);
       expect(ok(await proposal(t, t.carla, p.id))).toMatchObject({ status: "confirmed", chosen: 1 });
@@ -170,10 +165,8 @@ describe("a proposal with up to three times, picked in the conversation", () => 
         .from(schema.calendarProposals)
         .where(eq(schema.calendarProposals.title, "Board only"));
       const id = row?.id ?? "";
-      // Only Ana takes part, in the private channel: Carla (outside it) doesn't see it even by id.
       expect((await proposal(t, t.carla, id)).status).toBe(404);
       expect((await confirm(t, t.carla, id, 0)).status).toBe(404);
-      // An admin who isn't in the channel: configuring the workspace doesn't open it.
       await server.deps.db
         .update(schema.members)
         .set({ role: "admin" })
@@ -182,7 +175,6 @@ describe("a proposal with up to three times, picked in the conversation", () => 
         );
       expect((await proposal(t, t.carla, id)).status).toBe(404);
       expect((await confirm(t, t.carla, id, 0)).status).toBe(404);
-      // In the channel she reads it; once she leaves, she no longer does.
       await server.deps.db
         .insert(schema.channelMemberships)
         .values({ channelId: secret, memberType: "person", memberId: t.carla.user.id });
@@ -203,7 +195,6 @@ describe("a proposal with up to three times, picked in the conversation", () => 
   );
 });
 
-// Every day at 10:00 in São Paulo (13:00 UTC).
 const daily = {
   kind: "schedule" as const,
   rule: { freq: "daily" as const, times: ["10:00"], timezone: "America/Sao_Paulo" },
@@ -264,7 +255,6 @@ describe("the estimated cost of each future run and “skip this one”", () => 
         tomorrow,
         "2026-11-04T13:00:00.000Z",
       ]);
-      // The routine's own estimate: a file has a ceiling; a channel conversation only what was measured (nothing yet).
       const docSlot = slots.find((x) => x.routineId === doc.id);
       expect(docSlot?.estimate).toEqual(
         ok(await call(t.ana, "GET", `${t.w}/routines/${doc.id}/estimate`)) as RoutineEstimate,
@@ -274,18 +264,15 @@ describe("the estimated cost of each future run and “skip this one”", () => 
         canSkip: true,
         estimate: { upToUsd: null, recent: null },
       });
-      // Beto sees the #general routine but didn't make it: he sees the cost and doesn't skip.
       expect((await runsIn(t, t.beto, 3)).find((x) => x.routineId === r.id)?.canSkip).toBe(false);
       expect((await skip(t, t.beto, r.id, today, true)).status).toBe(403);
 
-      // A time the routine doesn't have, or one already past, doesn't count.
       expect((await skip(t, t.ana, r.id, "2026-11-02T14:00:00.000Z", true)).body.error.code).toBe(
         "routine.skip_not_run",
       );
       expect((await skip(t, t.ana, r.id, "2026-11-01T13:00:00.000Z", true)).body.error.code).toBe(
         "routine.skip_past",
       );
-      // Skipping twice is the same skip.
       expect(ok(await skip(t, t.ana, r.id, today, true))).toEqual({ at: today, skipped: true });
       expect(ok(await skip(t, t.ana, r.id, today, true))).toEqual({ at: today, skipped: true });
       ok(await skip(t, t.ana, r.id, tomorrow, true));
@@ -293,7 +280,6 @@ describe("the estimated cost of each future run and “skip this one”", () => 
       expect(
         (await runsIn(t, t.ana, 3)).filter((x) => x.routineId === r.id).map((x) => x.skipped ?? false),
       ).toEqual([true, false, false]);
-      // Before its time the skip is neither the last run nor in the history.
       expect(ok(await call(t.ana, "GET", `${t.w}/routines/${r.id}/runs`)).runs).toEqual([]);
       const listed = ok(await call(t.ana, "GET", `${t.w}/routines`)).routines as {
         id: string;
@@ -301,7 +287,6 @@ describe("the estimated cost of each future run and “skip this one”", () => 
       }[];
       expect(listed.find((x) => x.id === r.id)?.lastRun).toBeNull();
 
-      // Its time comes: the scheduler passes the skipped time without running it; the file routine runs.
       jumpTo("2026-11-02T13:00:30Z");
       await tick();
       expect((await executionsOf(r.id)).map((x) => [x.status, x.reason, x.runId])).toEqual([
@@ -315,12 +300,10 @@ describe("the estimated cost of each future run and “skip this one”", () => 
         summaryVars: { name: "Ana" },
       });
       expect((await skip(t, t.ana, r.id, today, false)).body.error.code).toBe("routine.skip_past");
-      // The next day (the skip was undone) it runs as usual.
       jumpTo("2026-11-03T13:00:30Z");
       await tick();
       expect((await executionsOf(r.id)).map((x) => x.status)).toEqual(["skipped", "ok"]);
 
-      // A run that would open Ana's direct conversation with the agent doesn't open it just to be skipped.
       const note = await routine(t, "Note", { kind: "dm" });
       const dms = async () =>
         (await server.deps.db.select().from(schema.channels).where(eq(schema.channels.kind, "dm"))).length;
@@ -349,7 +332,6 @@ describe("the estimated cost of each future run and “skip this one”", () => 
       expect((await skip(t, t.beto, r.id, today, true)).status).toBe(404);
       expect((await runsIn(t, t.beto, 2)).some((x) => x.routineId === r.id)).toBe(false);
 
-      // The time already has a recorded run (the fire came first): skipping doesn't replace it.
       await server.deps.db.insert(schema.routineExecutions).values({
         id: `rrun_${++n}`,
         routineId: r.id,
@@ -369,7 +351,6 @@ describe("the estimated cost of each future run and “skip this one”", () => 
         }),
       );
       expect((await executionsOf(r.id)).map((x) => x.status)).toEqual(["pending"]);
-      // The new series doesn't inherit the skip: the old time no longer exists.
       expect((await skip(t, t.ana, r.id, tomorrow, true)).body.error.code).toBe("routine.skip_not_run");
     },
     SERVER_TEST_MS,
@@ -412,8 +393,6 @@ describe("the estimated cost of each future run and “skip this one”", () => 
       const t = await team();
       const r = await routine(t, "Digest", { kind: "channel", channelId: t.general });
       const tomorrow = "2026-11-03T13:00:00.000Z";
-      // The edit runs at the last moment before the skip writes: as it starts its transaction, or (with no
-      // transaction) just before the insert of the skip.
       const real = server.deps.db;
       let edited = false;
       const editFirst = async () => {

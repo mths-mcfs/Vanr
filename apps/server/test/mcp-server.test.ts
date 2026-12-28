@@ -14,11 +14,6 @@ import { swapPrincipal } from "./principal";
 import { type Called, call, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 
-// The product's MCP server for outside agents: a personal token, read-only, and the outside agent sees what the
-// token's owner sees. The attacks: no token, another person's or workspace's token, revoked, expired, of someone
-// who left the workspace; a private channel through search and fetch; a restricted wiki page and an issue of a
-// private channel by id; and whoever leaves the private channel stops reading at once.
-
 let server: RunningServer;
 beforeAll(async () => {
   server = await startTestServer();
@@ -182,7 +177,6 @@ describe("the product's MCP server", () => {
     const seenByCaio = await text(caio, "search", { query: "budget" });
     expect(seenByCaio).toContain("quarterly");
     expect(seenByCaio).not.toContain("layoffs");
-    // With the id in hand (leaked some other way), fetch denies too, with the same answer as "doesn't exist".
     const denied = await tool(caio, "fetch", { kind: "message", id: secret });
     expect(denied).toMatchObject({ isError: true, content: [{ text: NOT_VISIBLE }] });
     expect((await tool(caio, "fetch", { kind: "message", id: "msg_nope" })).content[0]?.text).toBe(
@@ -193,7 +187,6 @@ describe("the product's MCP server", () => {
     expect(await text(beto, "list_channels", {})).toContain("#board (private)");
     expect(await text(caio, "fetch", { kind: "wiki", id: "budget-handbook" })).toContain("How to ask");
 
-    // Beto leaves the private channel: his token stops reading at once.
     await ok(call(t.ana, "DELETE", `${t.w}/channels/${t.board}/members/people/${t.beto.user.id}`), 204);
     expect(await text(beto, "search", { query: "layoffs" })).not.toContain("layoffs");
     expect((await tool(beto, "fetch", { kind: "message", id: secret })).content[0]?.text).toBe(NOT_VISIBLE);
@@ -205,7 +198,6 @@ describe("the product's MCP server", () => {
       call(t.ana, "POST", `${t.w}/wiki/pages`, { title: "Salary table", body: "SECRET salaries" }),
       201,
     );
-    // Through the route, as the screen does: the search index learns the new audience, and the slug gets a new end.
     const restricted = await ok(
       call(t.ana, "PUT", `${t.w}/wiki/pages/${page.slug}/access`, {
         access: { kind: "private", userIds: [t.ana.user.id], agentIds: [] },
@@ -260,7 +252,6 @@ describe("the product's MCP server", () => {
     const listing = await t.beto.browser.json(`${t.w}/mcp-tokens`, "GET");
     expect(listing.headers.get("cache-control")).toBe("private, no-store");
 
-    // Another person neither sees nor revokes Beto's token.
     expect(await ok(call(t.caio, "GET", `${t.w}/mcp-tokens`))).toEqual([]);
     expect((await call(t.caio, "DELETE", `${t.w}/mcp-tokens/${created.id}`)).status).toBe(404);
     expect((await rpc(created.token, "tools/list")).status).toBe(200);
@@ -284,7 +275,6 @@ describe("the product's MCP server", () => {
     const [membership] = await server.deps.db.select().from(schema.members).where(isBeto);
     await ok(call(t.ana, "DELETE", `${t.w}/members/${t.beto.user.id}`), 204);
     expect((await rpc(left.token, "tools/list")).status).toBe(401);
-    // Back in the workspace, the old token stays dead.
     if (membership) await server.deps.db.insert(schema.members).values(membership);
     expect((await rpc(left.token, "tools/list")).status).toBe(401);
   });
@@ -297,7 +287,6 @@ describe("the product's MCP server", () => {
     );
     const [row] = await server.deps.db.select().from(schema.members).where(isBeto);
     if (!row) throw new Error("seed missing");
-    // What the request read before the removal committed.
     const stale = { workspaceId: t.workspaceId, userId: t.beto.user.id, role: row.role, handle: row.handle };
     await removeMember(server.deps.db, {
       workspaceId: t.workspaceId,
@@ -323,8 +312,6 @@ describe("the product's MCP server", () => {
   test("a token's creation locks the workspace's row before the member's, in a removal's order (no deadlock)", async () => {
     const t = await team();
     const locks: string[] = [];
-    // The same database, with the statements written down: PGlite has one connection, so the two transactions
-    // can't be run against each other here; the order they take their locks in is what keeps them apart.
     const db = drizzle({
       client: (server.deps.db as unknown as { $client: never }).$client,
       schema,
@@ -362,7 +349,6 @@ describe("the product's MCP server", () => {
     );
     const token = (await newToken(a.ana, a.w, "a")).token;
     expect(await text(token, "search", { query: "zebra" })).toBe("No results.");
-    // Search finds only what fetch opens.
     expect((await tool(token, "search", { query: "zebra", kinds: ["file"] })).isError).toBe(true);
 
     for (let i = 1; i <= MCP_TOKENS_MAX; i++) await newToken(a.caio, a.w, `t${i}`);
@@ -377,7 +363,6 @@ describe("the product's MCP server", () => {
     );
     expect(huge.status).toBe(413);
     expect((await tool(token, "search", { query: "a" })).isError).toBe(true);
-    // Preserve base's accepted numeric JSON-RPC request IDs (unsafe integers and fractional numbers).
     for (const numId of [9007199254740992, 1.5]) {
       const res = await post(token, JSON.stringify({ jsonrpc: "2.0", id: numId, method: "ping" }));
       expect(res.status).toBe(200);
@@ -427,7 +412,6 @@ describe("the product's MCP server", () => {
     const betoToken = (await newToken(a.beto, a.w, "beto-res")).token;
     const caioToken = (await newToken(a.caio, a.w, "caio-res")).token;
 
-    // resources/list is viewer-scoped: Ana sees all 4 in workspace A, Beto sees 3 (not Exec comp), Caio sees 2.
     const anaUris = ((await rpc(anaCreated.token, "resources/list")).body.result.resources ?? []).map(
       (r) => r.uri,
     );
@@ -443,7 +427,6 @@ describe("the product's MCP server", () => {
     expect(caioUris).not.toContain(`vanr://wiki/${secretPage.slug}`);
     expect(caioUris).not.toContain(`vanr://issues/${boardIssue.number}`);
 
-    // Allowed reads return Markdown over 200 application/json.
     const wikiRead = await rpc(anaCreated.token, "resources/read", {
       uri: `vanr://wiki/${secretPage.slug}`,
     });
@@ -459,7 +442,6 @@ describe("the product's MCP server", () => {
     });
     expect(issueRead.body.result.contents?.[0]?.text).toContain("SECRET board merger");
 
-    // Denied reads return the exact same -32002 error as missing resources (no existence leak).
     const deniedWiki = await rpc(caioToken, "resources/read", { uri: `vanr://wiki/${secretPage.slug}` });
     const missingWiki = await rpc(caioToken, "resources/read", { uri: "vanr://wiki/does-not-exist" });
     expect(deniedWiki.body.error.code).toBe(-32002);
@@ -472,7 +454,6 @@ describe("the product's MCP server", () => {
     expect(deniedIssue.body.error.code).toBe(-32002);
     expect(deniedIssue.body.error).toEqual(missingIssue.body.error);
 
-    // Cross-workspace reads fail identically.
     const crossWsWiki = await rpc(anaCreated.token, "resources/read", {
       uri: `vanr://wiki/${otherWsPage.slug}`,
     });
@@ -482,7 +463,6 @@ describe("the product's MCP server", () => {
     });
     expect(crossWsIssue.body.result.contents?.[0]?.text).not.toContain("OTHER WS ISSUE");
 
-    // Out-of-scope resource URI schemes are refused (zero permission widening).
     expect((await rpc(anaCreated.token, "resources/read", { uri: "vanr://bases/1" })).body.error.code).toBe(
       -32602,
     );
@@ -490,13 +470,11 @@ describe("the product's MCP server", () => {
       (await rpc(anaCreated.token, "resources/read", { uri: "file:///etc/passwd" })).body.error.code,
     ).toBe(-32602);
 
-    // Losing private channel membership immediately revokes resource access.
     await ok(call(a.ana, "DELETE", `${a.w}/channels/${a.board}/members/people/${a.beto.user.id}`), 204);
     expect(
       (await rpc(betoToken, "resources/read", { uri: `vanr://issues/${boardIssue.number}` })).body.error.code,
     ).toBe(-32002);
 
-    // Revoking the token immediately returns 401 on resources endpoints.
     await ok(call(a.ana, "DELETE", `${a.w}/mcp-tokens/${anaCreated.id}`), 204);
     expect((await rpc(anaCreated.token, "resources/list")).status).toBe(401);
     expect(
@@ -519,16 +497,13 @@ describe("the product's MCP server", () => {
       201,
     );
 
-    // Validation: empty array and unknown scope rejected with 400.
     expect((await call(t.ana, "POST", `${t.w}/mcp-tokens`, { name: "empty", scopes: [] })).status).toBe(400);
     expect(
       (await call(t.ana, "POST", `${t.w}/mcp-tokens`, { name: "bad", scopes: ["chat", "admin"] })).status,
     ).toBe(400);
 
-    // Default scopes when omitted.
     const def = await newToken(t.ana, t.w, "default");
     expect(def.scopes).toEqual([...DEFAULT_MCP_SCOPES]);
-    // Out-of-order duplicates are deduplicated and normalized to canonical MCP_SCOPES order.
     const custom = await newToken(t.ana, t.w, "custom", ["calendar", "chat", "calendar"]);
     expect(custom.scopes).toEqual(["chat", "calendar"]);
     const listed = (await ok(call(t.ana, "GET", `${t.w}/mcp-tokens`))) as {
@@ -537,7 +512,6 @@ describe("the product's MCP server", () => {
     }[];
     expect(listed.find((x) => x.id === custom.id)?.scopes).toEqual(["chat", "calendar"]);
 
-    // Default token is denied on all opt-in scopes (tools and resources).
     for (const deniedTool of [
       "list_bases",
       "query_base",
@@ -556,7 +530,6 @@ describe("the product's MCP server", () => {
       expect((await rpc(def.token, "resources/read", { uri })).body.error.code).toBe(-32602);
     }
 
-    // Narrow calendar-only token cannot list or call chat/wiki/issues tools or resources.
     const calOnly = await newToken(t.ana, t.w, "cal-only", ["calendar"]);
     const calInit = (await rpc(calOnly.token, "initialize", { protocolVersion: "2025-11-25" })).body.result;
     expect(calInit.instructions).toContain("calendar");
@@ -580,7 +553,6 @@ describe("the product's MCP server", () => {
       (await rpc(calOnly.token, "resources/read", { uri: `vanr://issues/${issue.number}` })).body.error.code,
     ).toBe(-32602);
 
-    // Chat-only token intersects search kinds and denies wiki/issue fetch without leaking.
     const chatOnly = await newToken(t.ana, t.w, "chat-only", ["chat"]);
     const chatSearchAll = await text(chatOnly.token, "search", {
       query: "scopecheck",
@@ -659,7 +631,6 @@ describe("the product's MCP server", () => {
         content: { kind: "document", markdown: "OTHER WS DRIVE SECRET" },
       }),
     );
-    // Binary PNG upload (must return metadata notice, never raw binary bytes).
     const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
     const binForm = new FormData();
     binForm.append("file", new File([pngBytes], "logo.png", { type: "image/png" }));
@@ -667,7 +638,6 @@ describe("the product's MCP server", () => {
     const binUploadRes = await a.ana.browser.fetch(`${a.w}/files/files`, { method: "POST", body: binForm });
     expect(binUploadRes.status).toBe(200);
     const binFile = (await binUploadRes.json()) as { id: string };
-    // Uploaded UTF-8 text file (must return text preview).
     const txtForm = new FormData();
     txtForm.append("file", new File(["hello from uploaded readme"], "readme.txt", { type: "text/plain" }));
     txtForm.append("title", "Uploaded Readme");
@@ -792,7 +762,6 @@ describe("the product's MCP server", () => {
     const betoFull = await newToken(a.beto, a.w, "beto-full", [...MCP_SCOPES]);
     const caioFull = await newToken(a.caio, a.w, "caio-full", [...MCP_SCOPES]);
 
-    // All tools in full scope are strictly read-only.
     const allTools = (await rpc(anaFull.token, "tools/list")).body.result.tools;
     expect(allTools.map((x) => x.name)).toEqual([
       "search",
@@ -815,7 +784,7 @@ describe("the product's MCP server", () => {
     expect(anaBases).not.toContain("Other WS Base");
     const caioBases = await text(caioFull.token, "list_bases", {});
     expect(caioBases).toContain("Roadmap");
-    expect(caioBases).not.toContain("Private Base Host"); // restricted wiki page link hidden from Caio!
+    expect(caioBases).not.toContain("Private Base Host");
     expect(await text(caioFull.token, "query_base", { baseId: baseA.id })).toContain("Launch Q4");
     expect(await tool(caioFull.token, "query_base", { baseId: baseB.id })).toMatchObject({
       isError: true,
@@ -850,7 +819,6 @@ describe("the product's MCP server", () => {
       isError: true,
       content: [{ text: NOT_VISIBLE }],
     });
-    // Binary file returns metadata notice, not raw bytes; text upload returns UTF-8 preview.
     const binRead = await text(anaFull.token, "read_file", { fileId: binFile.id });
     expect(binRead).toContain("Company Logo");
     expect(binRead).toContain("image/png");
@@ -878,7 +846,7 @@ describe("the product's MCP server", () => {
     expect(caioMems).toContain("Public agent tip");
     expect(caioMems).not.toContain("ANA PERSONAL SECRET PREFERENCE");
     expect(caioMems).not.toContain("SECRET BOARD LESSON");
-    expect(caioMems).not.toContain('"originChannel": "board"'); // private channel origin redacted!
+    expect(caioMems).not.toContain('"originChannel": "board"');
 
     expect(await tool(caioFull.token, "read_memory", { memoryId: anaPersonalMem.id })).toMatchObject({
       isError: true,
@@ -931,7 +899,6 @@ describe("the product's MCP server", () => {
       isError: true,
       content: [{ text: NOT_VISIBLE }],
     });
-    // Bounded date window (max 90 days) enforced.
     const tooFar = new Date(now.getTime() + 100 * 86_400_000).toISOString();
     expect((await tool(anaFull.token, "list_calendar_events", { from: fromIso, to: tooFar })).isError).toBe(
       true,
@@ -1023,7 +990,6 @@ describe("the product's MCP server", () => {
     const t = await team();
     const now = server.deps.now();
     const day = 86_400_000;
-    // Series that started 120 days ago and ended after 5 daily occurrences (~115 days ago).
     const endedStart = new Date(now.getTime() - 120 * day);
     const endedEnd = new Date(endedStart.getTime() + 3_600_000);
     const endedSeries = await ok(
@@ -1035,7 +1001,6 @@ describe("the product's MCP server", () => {
       }),
       201,
     );
-    // Series that started 60 days ago with no end: still active inside [now - 30d, now + 90d].
     const activeSeriesStart = new Date(now.getTime() - 60 * day);
     const activeSeriesEnd = new Date(activeSeriesStart.getTime() + 3_600_000);
     const activeSeries = await ok(
@@ -1088,7 +1053,6 @@ describe("the product's MCP server", () => {
     expect(wikiResources).toHaveLength(200);
     expect(wikiResources[0]?.uri).toBe("vanr://wiki/bulk-page-001");
     expect(wikiResources[199]?.uri).toBe("vanr://wiki/bulk-page-200");
-    // Direct read remains unbounded past the 200-item listing cap.
     const read205 = await rpc(token, "resources/read", { uri: "vanr://wiki/bulk-page-205" });
     expect(read205.status).toBe(200);
     expect(read205.body.result.contents?.[0]?.text).toContain("Body for page 205");
@@ -1112,7 +1076,6 @@ describe("the product's MCP server", () => {
 
     const token = (await newToken(t.ana, t.w, "mega-cols", ["bases"])).token;
 
-    // (a) 0 rows: stays valid JSON <= MAX_TEXT with columnsTruncated & totalColumns.
     const emptyRaw = await text(token, "query_base", { baseId: base.id });
     expect(emptyRaw.length).toBeLessThanOrEqual(20_000);
     const emptyParsed = JSON.parse(emptyRaw) as {
@@ -1136,7 +1099,6 @@ describe("the product's MCP server", () => {
     expect(emptyResText).toContain("Total columns: 200");
     expect(emptyResText).toContain("## Rows");
 
-    // (b) 1+ rows: stays valid JSON <= MAX_TEXT, includes rows, and cursor pagination recovers every row.
     const rowTitles = ["Alpha item", "Beta item", "Gamma item"];
     for (const title of rowTitles) {
       await ok(

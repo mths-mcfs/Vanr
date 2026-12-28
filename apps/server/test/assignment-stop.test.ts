@@ -21,14 +21,12 @@ afterAll(() => server.stop(), SERVER_TEST_MS);
 let n = 0;
 const email = (who: string) => `${who}${++n}@assignment-stop.test`;
 
-/** An active assignment of Beto's that Dora decides on, with Lia's (Ana's agent) turn running in its thread. */
 async function runningAssignment() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana);
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
   const dora = await memberOf(server, workspaceId, "Dora", email("dora"));
   const carla = await memberOf(server, workspaceId, "Carla", email("carla"));
-  // Neither Beto nor Dora manages agents.
   const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
   const row = await createAssignment(server.deps, {
     workspaceId,
@@ -49,7 +47,6 @@ async function runningAssignment() {
   await server.deps.db
     .insert(assignmentParticipants)
     .values({ assignmentId: row.id, userId: dora.user.id, role: "decide" });
-  // Beto's turn runs in the assignment's thread: he is the run's initiator.
   const channel = await channelRow(server, general);
   const { message } = await postMessage(server.deps, {
     workspaceId,
@@ -66,7 +63,6 @@ async function runningAssignment() {
   return { beto, dora, carla, started, at: `${ws(workspaceId)}/assignments/${row.id}` };
 }
 
-/** The stops asked of the runtime while `work` runs, as [run, in whose name]. */
 async function stopsDuring(work: () => Promise<void>): Promise<[string, string | null][]> {
   const { runtime } = server.deps;
   const cancel = runtime.cancel;
@@ -93,7 +89,6 @@ describe("pausing, stopping or closing an assignment", () => {
       `a decider who may not stop the run still uses ${action}; the engine ends the run, in nobody's name`,
       async () => {
         const { dora, carla, started, at } = await runningAssignment();
-        // Carla only reads the channel: she can't act on it, and the run goes on.
         expect((await call(carla, "POST", `${at}/${action}`, body)).status).toBe(403);
         expect(server.deps.runtime.liveRun(started.runId) !== null).toBe(true);
         const stops = await stopsDuring(async () => {

@@ -12,7 +12,6 @@ const { knowledgePages, processes, processRuns, processRunSteps, processVersions
 
 // biome-ignore lint/suspicious/noExplicitAny: the API's request body, checked by the assertions
 const sent: { key: string | null; body: any }[] = [];
-/** What the API answers next; with nothing scripted, a short text. */
 let script: string[] = [];
 
 const usage = { input_tokens: 100, output_tokens: 20, total_tokens: 120 };
@@ -113,7 +112,6 @@ async function policyIn(sectorId: string, body: string) {
   return id;
 }
 
-/** Runs a one-step process of `sectorId` to its end. */
 async function runStep(sectorId: string, step: Record<string, unknown>) {
   const { db } = server.deps;
   const processId = newId("proc");
@@ -179,7 +177,6 @@ describe("no model on the step or the sector, on an OpenAI workspace", () => {
       expect(`${debate.run?.errorCode} ${debate.step?.error}`).not.toContain("unsupported_provider");
       expect(JSON.stringify(debate.step?.output ?? {})).not.toContain("unsupported_provider");
 
-      // Every call reached OpenAI on the workspace's key, on its fast model: none was refused for a Claude name.
       expect(sent.length).toBeGreaterThanOrEqual(4);
       expect(sent.every((s) => s.body.model === "gpt-6-luna")).toBe(true);
       expect(sent.every((s) => s.key === "Bearer sk-workspace-openai")).toBe(true);
@@ -207,7 +204,6 @@ describe("explicit OpenAI models on the step", () => {
         errorCode: "business_ci.blocked",
       });
       expect(sent.map((s) => s.body.model)).toEqual(["gpt-6-luna", "gpt-6.1-terra"]);
-      // The same model again is the cached verdict: no third call.
       expect((await check("gpt-6-luna")).run?.status).toBe("succeeded");
       expect(sent).toHaveLength(2);
     },

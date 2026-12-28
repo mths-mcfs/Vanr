@@ -32,7 +32,6 @@ afterAll(() => server.stop(), SERVER_TEST_MS);
 let n = 0;
 const email = (who: string) => `${who}${++n}@memories.test`;
 
-/** Ana owns the workspace; Beto and Caio are plain members; Lia is the workspace's agent, Ana's. */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Memories");
@@ -55,7 +54,6 @@ async function team() {
   return { workspaceId, general, ana, beto, caio, lia };
 }
 
-/** Hands the agent to Beto: he owns it without the admin role. */
 const handToBeto = (t: Team) =>
   server.deps.db
     .update(schema.agents)
@@ -81,7 +79,6 @@ const ok = async <T>(p: ReturnType<typeof call>, status = 200): Promise<T> => {
   return res.json;
 };
 
-/** A note in the agent's store, as `remember` writes it. */
 async function noteOf(t: Team, agentId: string, text = "The client pays on the 10th") {
   const at = clock;
   return createMemory(
@@ -101,7 +98,6 @@ const countMemories = async (workspaceId: string) =>
   (await server.deps.db.select().from(schema.memories).where(eq(schema.memories.workspaceId, workspaceId)))
     .length;
 
-/** Whether the person is in the channel (writing in a public channel joins it). */
 const inChannel = async (channelId: string, who: Person) =>
   (
     await server.deps.db
@@ -168,13 +164,11 @@ describe("who may call", () => {
     async () => {
       const t = await team();
       const liaNote = await noteOf(t, t.lia, "Lia's note");
-      // Caio reads the store.
       const listed = await ok<{ memories: Memory[] }>(
         call(t.caio, t.workspaceId, "GET", `/agents/${t.lia}/memories`),
       );
       expect(listed.memories.map((m) => m.id)).toEqual([liaNote.id]);
       expect((await call(t.caio, t.workspaceId, "GET", `/memories/${liaNote.id}/versions`)).status).toBe(200);
-      // Caio doesn't edit, revert or restore, nor Beto while he doesn't own Lia; Ana (owner) edits.
       expect(
         (await call(t.caio, t.workspaceId, "PATCH", `/memories/${liaNote.id}`, { pinned: true })).status,
       ).toBe(403);
@@ -188,13 +182,11 @@ describe("who may call", () => {
       expect(
         (await call(t.ana, t.workspaceId, "PATCH", `/memories/${liaNote.id}`, { pinned: true })).status,
       ).toBe(200);
-      // Once Beto owns Lia he edits, without the admin role.
       await handToBeto(t);
       const edited = await ok<Memory>(
         call(t.beto, t.workspaceId, "PATCH", `/memories/${liaNote.id}`, { text: "Lia v2" }),
       );
       expect(edited).toMatchObject({ text: "Lia v2", editorUserId: t.beto.user.id, verified: true });
-      // Revert brings back the text before the person's edit, as a new version.
       const reverted = await ok<Memory>(
         call(t.beto, t.workspaceId, "POST", `/memories/${liaNote.id}/revert`),
       );
@@ -248,7 +240,6 @@ describe("size limits, rejected before anything is written", () => {
       expect(patched).toMatchObject({ text, sha256: contentSha256(text) });
       const stored = await ok<{ memories: Memory[] }>(call(t.ana, t.workspaceId, "GET", "/memories/mine"));
       expect(stored.memories.find((m) => m.id === file.id)?.text).toBe(text);
-      // One person's store is never kept by a browser or proxy cache.
       const mine = await t.ana.browser.fetch(`/api/v1/workspaces/${t.workspaceId}/memories/mine`);
       expect(mine.headers.get("cache-control")).toBe("no-store");
       const note = await noteOf(t, t.lia);
@@ -273,7 +264,6 @@ describe("size limits, rejected before anything is written", () => {
       const file = (text: string) =>
         call(t.ana, t.workspaceId, "POST", "/memories", { scope: "person", path: `f${++n}.md`, text });
       expect((await file("x".repeat(MEMORY_ITEM_MAX_BYTES + 1))).status).toBe(400);
-      // Within the characters but over the bytes: the store's own check.
       expect((await file("é".repeat(MEMORY_ITEM_MAX_BYTES / 2 + 1))).status).toBe(413);
       expect(await countMemories(t.workspaceId)).toBe(before);
       expect((await file("x".repeat(MEMORY_ITEM_MAX_BYTES))).status).toBe(201);
@@ -346,7 +336,6 @@ describe("the review queue", () => {
       expect(
         (await call(t.ana, t.workspaceId, "POST", `/memory-reviews/${review.id}/approve`)).json.error.code,
       ).toBe("memory_review.decided");
-      // Once Beto owns Lia he decides hers.
       await handToBeto(t);
       const next = await reviewOf(t, t.lia);
       const approved = await ok<MemoryReview>(
@@ -430,7 +419,6 @@ describe("feedback on an answer", () => {
       const secretLesson = lessons.find((m) => m.text === "Say 30 days");
       const openLesson = lessons.find((m) => m.text === "Be brief");
       expect([secretLesson?.channelId, openLesson?.channelId]).toEqual([secret, null]);
-      // Shown: Ana reads the channel and sees both; Beto doesn't, so only the open one, and the other is a 404.
       const texts = async (who: Person) =>
         (
           await ok<{ memories: Memory[] }>(call(who, t.workspaceId, "GET", `/agents/${t.lia}/memories`))
@@ -442,7 +430,6 @@ describe("feedback on an answer", () => {
       const versions = (who: Person) =>
         call(who, t.workspaceId, "GET", `/memories/${secretLesson?.id}/versions`);
       expect([(await versions(t.beto)).status, (await versions(t.ana)).status]).toEqual([404, 200]);
-      // Used: the agent's prompt in #general leaves it out; in the private channel it is there.
       const prompt = (channelId: string) =>
         memoryPrompt(server.deps.db, clock, {
           workspaceId: t.workspaceId,
@@ -453,7 +440,6 @@ describe("feedback on an answer", () => {
       expect(await prompt(t.general)).not.toContain("Say 30 days");
       expect(await prompt(t.general)).toContain("Be brief");
       expect(await prompt(secret)).toContain("Say 30 days");
-      // Nor does the memory tool's store reach it from another channel.
       const store = (seenFrom: string) =>
         ({ scope: "agent", workspaceId: t.workspaceId, agentId: t.lia, seenFrom }) as const;
       const listed = async (seenFrom: string) =>
@@ -463,7 +449,6 @@ describe("feedback on an answer", () => {
     SERVER_TEST_MS,
   );
 
-  /** A run of Lia's in a private channel only Ana reads, with Lia in it; its feedback lesson is confined there. */
   async function confinedLesson(t: Team) {
     const secret = await seedChannel(server, t.workspaceId, {
       name: `vault${n}`,
@@ -492,7 +477,6 @@ describe("feedback on an answer", () => {
       model: "claude-haiku-5-5",
       channelId: secret,
     });
-    /** What `remember` queues from that run after it read outside content, replacing the lesson. */
     const queue = () =>
       queueMemoryReview(server.deps, {
         workspaceId: t.workspaceId,
@@ -556,7 +540,6 @@ describe("feedback on an answer", () => {
         (
           await ok<{ reviews: MemoryReview[] }>(call(who, t.workspaceId, "GET", "/memory-reviews"))
         ).reviews.map((r) => r.id);
-      // Dora manages agents but isn't in the channel: the review isn't hers to see, its text included.
       expect(await listed(dora)).toEqual([]);
       expect((await call(dora, t.workspaceId, "POST", `/memory-reviews/${review.id}/approve`)).status).toBe(
         404,
@@ -571,8 +554,6 @@ describe("feedback on an answer", () => {
     async (failure) => {
       const t = await team();
       const reply = await answer(t, t.general);
-      // The insert fails on the message itself; the thread update after it, on the thread's state (the root's
-      // reply count goes in with the reply, so it fails with the insert).
       const condition = failure === "insert" ? sql`NEW.thread_id IS NOT NULL` : sql`TRUE`;
       const table = sql.raw(failure === "insert" ? "messages" : "threads");
       await server.deps.db.execute(sql`CREATE FUNCTION fail_feedback() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -900,7 +881,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       const t5 = new Date("2026-08-01T14:00:00Z");
       const origin = (at: Date) => ({ by: null, name: null, channel: null, at: at.toISOString() });
 
-      // memA created at t1, updated later at t5 (so its CURRENT updatedAt is strictly newest: t5 > t4).
       const memA = await createMemory(
         server.deps.db,
         t1,
@@ -914,7 +894,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
         },
         { author: { type: "person", id: t.ana.user.id } },
       );
-      // memB created at t2, then manually archived at t4 (closing validUntil at t4 under lock).
       const memB = await createMemory(
         server.deps.db,
         t2,
@@ -945,16 +924,13 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
 
       const base = and(eq(schema.memories.agentId, t.lia), eq(schema.memories.scope, "agent"));
       if (!base) throw new Error("missing base");
-      // At asOf=t3 & recordedAt=t3: memB was NOT archived yet, and its historical updatedAt (t2) > memA's (t1)!
       const histAll = await memoriesAt(server.deps.db, base, { asOf: t3, recordedAt: t3 });
       expect(histAll.map((m) => [m.id, m.text, m.archived])).toEqual([
         [memB.id, "Fact B active at t2", false],
         [memA.id, "Fact A v1", false],
       ]);
-      // Limit=1 applies AFTER historical ordering, returning memB (not memA whose current updatedAt is strictly newer t5).
       const histLimited = await memoriesAt(server.deps.db, base, { asOf: t3, recordedAt: t3, limit: 1 });
       expect(histLimited.map((m) => m.id)).toEqual([memB.id]);
-      // At asOf=t5 (after memB was archived at t4): memB's closed validUntil excludes it.
       const afterArchive = await memoriesAt(server.deps.db, base, { asOf: t5 });
       expect(afterArchive.map((m) => m.id)).toEqual([memA.id]);
     },
@@ -985,7 +961,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
         },
         { author: { type: "person", id: t.ana.user.id } },
       );
-      // Simulate `memory delete`, which sets both archived=true and validUntil=deletedAt.
       await changeMemory(
         server.deps.db,
         deletedAt,
@@ -994,7 +969,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
         { op: "archive", author: { type: "person", id: t.ana.user.id } },
       );
 
-      // 1. Version restore clears validUntil so the note becomes active again.
       const versions = await ok<{ versions: { id: string; seq: number }[] }>(
         call(t.ana, t.workspaceId, "GET", `/memories/${note.id}/versions`),
       );
@@ -1012,7 +986,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       );
       expect(activeList.memories.some((m) => m.id === note.id)).toBe(true);
 
-      // 2. PATCH { archived: false, validFrom: future } on a deleted note clears past validUntil BEFORE window check!
       await changeMemory(
         server.deps.db,
         deletedAt,
@@ -1030,14 +1003,12 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       expect(afterPatchFuture.archived).toBe(false);
       expect(afterPatchFuture.validFrom).toBe(futureStart);
       expect(afterPatchFuture.validUntil).toBeNull();
-      // Restore back to original validFrom for the inverted-window check.
       await ok<Memory>(
         call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, {
           validFrom: createdAt.toISOString(),
         }),
       );
 
-      // 3. Inverted window rejected inside changeMemory with exact 400 + params.field === "validUntil".
       let windowErr: unknown = null;
       try {
         await changeMemory(
@@ -1056,7 +1027,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
         expect(windowErr.params).toEqual({ field: "validUntil" });
       }
 
-      // 4. Superseded note cannot be restored via PATCH { archived: false } or version restore.
       const replacement = await createMemory(
         server.deps.db,
         restoredAt,
@@ -1128,7 +1098,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       );
       expect(optedIn.reviews.some((r) => r.id === wsReview.id && r.scope === "workspace")).toBe(true);
 
-      // Non-admin member still cannot see workspace reviews even with includeWorkspace=1.
       const memberOptedIn = await ok<{ reviews: MemoryReview[] }>(
         call(t.beto, t.workspaceId, "GET", "/memory-reviews?includeWorkspace=1"),
       );
@@ -1148,7 +1117,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       clock = now;
       const origin = { by: null, name: null, channel: null, at: earlier.toISOString() };
 
-      // Insert an expired non-archived note plus MEMORY_STORE_MAX_ITEMS active items in the agent's store.
       const expired = await createMemory(
         server.deps.db,
         earlier,
@@ -1179,7 +1147,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
         await server.deps.db.insert(schema.memories).values(batch);
       }
 
-      // Clearing validUntil or pushing it into the future reactivates the expired note -> 409 memory.store_full!
       const clearRes = await call(t.ana, t.workspaceId, "PATCH", `/memories/${expired.id}`, {
         validUntil: null,
       });
@@ -1190,7 +1157,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       });
       expect([extendRes.status, extendRes.json.error.code]).toEqual([409, "memory.store_full"]);
 
-      // Freeing 1 slot allows reactivation to succeed.
       await ok(call(t.ana, t.workspaceId, "PATCH", `/memories/${firstActiveId}`, { archived: true }));
       const reactivated = await ok<Memory>(
         call(t.ana, t.workspaceId, "PATCH", `/memories/${expired.id}`, { validUntil: null }),
@@ -1228,7 +1194,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
         { author: { type: "person", id: t.ana.user.id } },
       );
 
-      // Before retroactive edit: on Jan 3, asking (asOf=Jan 3, recordedAt=Jan 3) returns the note.
       const beforeEdit = await ok<{ memories: Memory[] }>(
         call(
           t.ana,
@@ -1239,7 +1204,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       );
       expect(beforeEdit.memories.map((m) => [m.id, m.validUntil])).toEqual([[note.id, null]]);
 
-      // On Jan 4, a validity-only PATCH sets validUntil = Jan 2 (no text/path/archived change).
       clock = jan4;
       const patched = await ok<Memory>(
         call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, {
@@ -1249,7 +1213,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       );
       expect(patched.validUntil).toBe(jan2.toISOString());
 
-      // Validity-only edit recorded an immutable version carrying the updated validUntil.
       const versions = await ok<{
         versions: Array<{ seq: number; validFrom?: string | null; validUntil?: string | null }>;
       }>(call(t.ana, t.workspaceId, "GET", `/memories/${note.id}/versions`));
@@ -1258,7 +1221,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
         [2, jan1.toISOString(), jan2.toISOString()],
       ]);
 
-      // Re-running (asOf=Jan 3, recordedAt=Jan 3) MUST STILL return the note as it was known on Jan 3!
       const replayJan3 = await ok<{ memories: Memory[] }>(
         call(
           t.ana,
@@ -1271,7 +1233,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
         [note.id, jan1.toISOString(), null],
       ]);
 
-      // Asking (asOf=Jan 3, recordedAt=Jan 4) reflects the retroactive expiry -> omitted!
       const jan3AsOfJan4 = await ok<{ memories: Memory[] }>(
         call(
           t.ana,
@@ -1282,7 +1243,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       );
       expect(jan3AsOfJan4.memories.some((m) => m.id === note.id)).toBe(false);
 
-      // Asking (asOf=Jan 1 12:00, recordedAt=Jan 4) still includes it with validUntil = Jan 2.
       const jan1AsOfJan4 = await ok<{ memories: Memory[] }>(
         call(
           t.ana,
@@ -1293,8 +1253,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       );
       expect(jan1AsOfJan4.memories.map((m) => [m.id, m.validUntil])).toEqual([[note.id, jan2.toISOString()]]);
 
-      // On Jan 6, a validity-only edit moves validFrom forward to Jan 5 (clearing validUntil):
-      // (asOf=Jan 1 12:00, recordedAt=Jan 4) STILL returns it, while recordedAt=Jan 6 omits it.
       clock = jan6;
       await ok<Memory>(
         call(t.ana, t.workspaceId, "PATCH", `/memories/${note.id}`, {
@@ -1336,7 +1294,6 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       const jan4 = new Date("2026-01-04T00:00:00.000Z");
       const jan5 = new Date("2026-01-05T00:00:00.000Z");
 
-      // 1. Bitemporal-aware create with validUntil = Jan 2 (version 1 gets non-null validFrom = Jan 1, validUntil = Jan 2).
       const bounded = await createMemory(
         server.deps.db,
         jan1,
@@ -1345,15 +1302,13 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
           agentId: t.lia,
           scope: "agent",
           text: "Holiday shipping cutoff is Jan 2.",
-          validFrom: null, // omitted explicit validFrom still records createdAt on version 1!
+          validFrom: null,
           validUntil: jan2,
           origin: { by: null, name: null, channel: null, at: jan1.toISOString() },
         },
         { author: { type: "person", id: t.ana.user.id } },
       );
 
-      // 2. Simulate a legacy rolling-upgrade writer updating text on Jan 3: it omits valid_from & valid_until
-      //    when inserting seq=2 into memory_versions (leaving both NULL) while memories.valid_until stays Jan 2.
       const legacyText = "Holiday shipping cutoff is Jan 2 (edited by legacy binary).";
       await server.deps.db
         .update(schema.memories)
@@ -1380,25 +1335,19 @@ describe("bitemporal history, restore, and rolling-upgrade reviews", () => {
       const base = and(eq(schema.memories.id, bounded.id), eq(schema.memories.scope, "agent"));
       if (!base) throw new Error("missing base");
 
-      // At asOf = Jan 3 (> Jan 2) and recordedAt = Jan 3 (after legacy edit): expiry Jan 2 MUST still hold -> excluded!
       expect(await memoriesAt(server.deps.db, base, { asOf: jan3, recordedAt: jan3 })).toEqual([]);
 
-      // At asOf = Jan 1 12:00 (< Jan 2) and recordedAt = Jan 3: returns the updated legacy text WITH validUntil = Jan 2!
       const jan1Noon = new Date("2026-01-01T12:00:00.000Z");
       const beforeExpiry = await memoriesAt(server.deps.db, base, { asOf: jan1Noon, recordedAt: jan3 });
       expect(beforeExpiry.map((m) => [m.id, m.text, m.validUntil?.toISOString()])).toEqual([
         [bounded.id, legacyText, jan2.toISOString()],
       ]);
 
-      // 3. Explicit bitemporal-aware clear on Jan 4 (PATCH { validUntil: null }) writes seq=3 with
-      //    validFrom != null and validUntil = null -> NOW unbounded at asOf = Jan 3, recordedAt = Jan 4!
       clock = jan4;
       await ok<Memory>(call(t.ana, t.workspaceId, "PATCH", `/memories/${bounded.id}`, { validUntil: null }));
       const afterExplicitClear = await memoriesAt(server.deps.db, base, { asOf: jan3, recordedAt: jan4 });
       expect(afterExplicitClear.map((m) => [m.id, m.validUntil])).toEqual([[bounded.id, null]]);
-      // Historical replay at recordedAt = Jan 3 STILL excludes it at asOf = Jan 3!
       expect(await memoriesAt(server.deps.db, base, { asOf: jan3, recordedAt: jan3 })).toEqual([]);
-      // And after a further legacy edit at Jan 5, it stays unbounded (inherits seq=3's explicit clear)!
       const legacyText2 = "Holiday shipping cutoff cleared (legacy edit 2).";
       await server.deps.db
         .update(schema.memories)

@@ -20,13 +20,9 @@ const position = (answer: string) =>
   `I say ${answer}.\n${JSON.stringify({ answer, confidence: 0.7, reason: "", evidence: [] })}`;
 
 let server: RunningServer;
-/** Runs inside Lia's first debate call, before the model answers. */
 let duringLia: (() => Promise<void>) | null = null;
-/** Runs inside Lia's synthesis call (she leads: the first agent). */
 let duringLiaSynth: (() => Promise<void>) | null = null;
-/** How many of Lia's next synthesis calls fail at the provider. */
 let failLiaSynth = 0;
-/** What every agent answers in its turn (by default, its own name). */
 const everyoneSays: string | null = null;
 beforeAll(async () => {
   const scripted = textProvider(async (req) => {

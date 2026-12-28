@@ -12,7 +12,6 @@ beforeAll(async () => {
 });
 afterAll(() => mail.stop());
 
-/** The fake servers listen on localhost without TLS: the installation allows both. */
 const LOCAL = { allowPrivate: true, allowPlaintext: true };
 
 const imapOpts = () => ({
@@ -152,7 +151,6 @@ test("MIME: an HTML comment ends at -->, so a <br> or a stylesheet inside it sta
   expect(await html("<p>Seen</p><!-- never closed <p>hidden</p>")).toBe("Seen");
 });
 
-/** Runs `fn` on a server and a client of its own. */
 async function withFake<T>(
   options: Parameters<typeof startFakeMail>[0],
   fn: (server: FakeMailServer, client: ImapClient) => Promise<T>,
@@ -175,7 +173,6 @@ test("IMAP LIST keeps every special-use role: a folder that is both Sent and Tra
     server.folders.set("Trash", folder("\\Trash"));
     server.folders.set("[Gmail]", folder("\\Noselect"));
     server.folders.set("INBOX", folder());
-    // Named like a trash in a language ImapFlow knows, but the server didn't say it is one.
     server.folders.set("Lixeira", folder());
     expect(await client.folders()).toEqual([
       { name: "Combined", special: "sent", roles: ["sent", "trash"] },
@@ -193,11 +190,9 @@ test("IMAP: a folder name goes to the server as it was written, and only in the 
     server.deliver(wire, "Subject: one\n\nx");
     expect((await client.folders()).map((f) => f.name)).toContain(wire);
     expect((await client.open(wire, false)).exists).toBe(1);
-    // With the namespace's prefix this would be INBOX/Trash: a delete nobody approved.
     await client.move(1, "Trash");
     expect(server.folders.get("Trash")?.messages.length).toBe(1);
     expect(server.folders.get("INBOX/Trash")?.messages.length).toBe(0);
-    // `&AFQ-rash` decodes to "Trash" and would pass a check that compares names.
     await expect(client.move(1, "&AFQ-rash")).rejects.toBeInstanceOf(ImapError);
   }));
 
@@ -287,7 +282,6 @@ test.each(["imap", "tls", "starttls"] as const)(
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const { port } = server.address() as { port: number };
-    // The name points at the internal network from the second lookup on (DNS rebinding).
     const answers = [["93.184.216.34"], ["127.0.0.1"]];
     const resolve = async () => answers.shift() ?? [];
     const policy = { allowPrivate: false, allowPlaintext: false, resolve };
@@ -299,7 +293,6 @@ test.each(["imap", "tls", "starttls"] as const)(
       ...args: unknown[]
     ) {
       const [to] = args.flat() as [{ host?: string; socket?: Socket }];
-      // With a `socket`, TLS starts over the connection that is already open.
       if (!to.socket) {
         dialed.push(to.host);
         to.host = "127.0.0.1";
@@ -319,16 +312,15 @@ test.each(["imap", "tls", "starttls"] as const)(
   },
 );
 
-/** Extracts the DNS hostname from TLS ClientHello SNI extension (type 0x0000), or null if absent. */
 function parseClientHelloSni(record: Buffer): string | null {
   if (record.length < 43 || record[0] !== 0x16 || record[5] !== 0x01) return null;
-  let offset = 5 + 4 + 2 + 32; // record(5) + handshake(4) + legacy_version(2) + random(32)
+  let offset = 5 + 4 + 2 + 32;
   if (offset + 1 > record.length) return null;
-  offset += 1 + (record[offset] ?? 0); // session_id
+  offset += 1 + (record[offset] ?? 0);
   if (offset + 2 > record.length) return null;
-  offset += 2 + record.readUInt16BE(offset); // cipher_suites
+  offset += 2 + record.readUInt16BE(offset);
   if (offset + 1 > record.length) return null;
-  offset += 1 + (record[offset] ?? 0); // compression_methods
+  offset += 1 + (record[offset] ?? 0);
   if (offset + 2 > record.length) return null;
   const extsEnd = offset + 2 + record.readUInt16BE(offset);
   offset += 2;
@@ -629,7 +621,6 @@ test("IMAP: a move never expunges the folder, even when the server stops announc
 
 test.each([
   ["IMAP4rev2", {}, ["UID MOVE 1 Archive"]],
-  // Both versions: the session is in rev1 until an ENABLE, and MOVE is refused there.
   [
     "IMAP4rev1 IMAP4rev2 ENABLE UIDPLUS",
     { move: false, uidPlus: true },
@@ -694,7 +685,6 @@ test("addresses: one per mailbox, never from a display name or comment, a quoted
   ]);
   expect(addresses('Ana <"ana"@client.test>')).toEqual(['"ana"@client.test']);
   expect(addresses("undisclosed-recipients:;")).toEqual([]);
-  // The sender's address is read before the encoded words are decoded.
   const encoded = `=?UTF-8?B?${Buffer.from("ana@ok.test, <ana@ok.test>").toString("base64")}?=`;
   const mail = await parseMail(
     `From: ${encoded} <eve@bad.test>\r\nTo: Ana <"ana"@client.test>\r\nSubject: x\r\n\r\nbody`,

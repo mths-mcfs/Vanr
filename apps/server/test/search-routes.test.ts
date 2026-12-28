@@ -19,7 +19,6 @@ const email = (who: string) => `${who}${++n}@search-routes.test`;
 const W = (workspaceId: string) => `/api/v1/workspaces/${workspaceId}`;
 const failure = async (res: Response) => (await body(res)).error;
 
-/** Ana (owner), Beto and Caio (members); #sales is private with Ana and Beto. */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Search");
@@ -73,7 +72,6 @@ describe("search: the permission in the WHERE (attacks)", () => {
 
   test("the filter before the cut: hidden chunks past the cut don't take the slot of the only visible one", async () => {
     const { workspaceId, general, sales, beto, caio } = await team();
-    // limit=5 asks the index for 15 candidates: 40 hidden chunks would fill them all if the filter came after.
     for (let i = 0; i < 40; i++) await message(workspaceId, sales, beto, `hidden zebra note ${i}`);
     await message(workspaceId, general, beto, "visible zebra note");
     const hits = await search(caio, workspaceId, "zebra", "&limit=5");
@@ -150,7 +148,6 @@ describe("search: every kind the index accepts", () => {
       createdBy: { type: "person", id: ana.user.id },
     });
     await reindex(server.deps, { kind: "issue", id: issueId });
-    // The id each screen uses: the wiki's slug and the issue's number.
     expect(await ids(caio, workspaceId, "espresso")).toEqual(["issue:7", "wiki:onboarding-guide"]);
     await server.deps.db
       .update(schema.knowledgePages)
@@ -257,7 +254,6 @@ describe("search: every kind the index accepts", () => {
     await backfillSearch(server.deps);
     expect(await ids(ana, workspaceId, "saffron")).toEqual([`wiki:${slug}`]);
 
-    // A failed reindex after an edit leaves stale chunks; the next backfill refreshes them.
     await server.deps.db
       .update(schema.knowledgePages)
       .set({ body: "Turmeric refreshed marker for the wiki.", updatedAt: new Date("2026-02-01T00:00:00Z") })
@@ -266,7 +262,6 @@ describe("search: every kind the index accepts", () => {
     expect(await ids(ana, workspaceId, "turmeric")).toEqual([`wiki:${slug}`]);
     expect(await ids(ana, workspaceId, "saffron")).toEqual([]);
 
-    // Pages in the trash never come back, even when stale chunks remain from before the trash write.
     const trashedSlug = `trashed-wiki-${pageId}`;
     const trashedId = newId("kp");
     await server.deps.db.insert(schema.knowledgePages).values({
@@ -404,7 +399,6 @@ describe("search: every kind the index accepts", () => {
     await reindex(server.deps, { kind: "file", id: fileId });
     expect(await ids(ana, workspaceId, "cobalt")).toEqual([`file:${fileId}`]);
 
-    // Mimic drive-extract.ts updating file_versions.pages without modifying files.updated_at or version.
     await server.deps.db
       .update(schema.fileVersions)
       .set({ pages: [{ page: 1, markdown: "fresh extracted saffron phrase" }] })
@@ -459,11 +453,9 @@ describe("search: every kind the index accepts", () => {
     const initial = await chunkState();
     expect(initial.map((r) => r.embedState)).toEqual(["pending"]);
 
-    // First backfill syncs any earlier tests' files (indexed with embedder off) to cloud mode without touching fileId.
     await backfillSearch(cloudDeps, 2);
     expect(await chunkState()).toEqual(initial);
 
-    // Subsequent unchanged pass skips reindexing completely across pages (same chunk ids, zero upsert calls).
     const upsertSpy = spyOn(cloudSearch, "withDb");
     try {
       await backfillSearch(cloudDeps, 2);
@@ -473,7 +465,6 @@ describe("search: every kind the index accepts", () => {
       upsertSpy.mockRestore();
     }
 
-    // Channel flips public -> private directly in DB: cloud backfill clears embed_state to none.
     await server.deps.db
       .update(schema.channels)
       .set({ visibility: "private" })
@@ -481,7 +472,6 @@ describe("search: every kind the index accepts", () => {
     await backfillSearch(cloudDeps, 2);
     expect((await chunkState()).map((r) => r.embedState)).toEqual(["none"]);
 
-    // Under local embedding mode, private-channel files remain eligible (pending).
     const localSearch = createSearchIndex({
       ...server.deps,
       config: {
@@ -495,7 +485,6 @@ describe("search: every kind the index accepts", () => {
     await backfillSearch({ db: server.deps.db, search: localSearch }, 2);
     expect((await chunkState()).map((r) => r.embedState)).toEqual(["pending"]);
 
-    // Flipping back to public under cloud mode re-queues embed_state to pending.
     await backfillSearch(cloudDeps, 2);
     expect((await chunkState()).map((r) => r.embedState)).toEqual(["none"]);
     await server.deps.db
@@ -545,7 +534,6 @@ describe("Cmd+K palette", () => {
   test("redacts opaque @(vanr:<kind>:<id>) wiki mentions before chunking for global search and Cmd+K (A3)", async () => {
     const { workspaceId, ana } = await team();
     const id = newId("pag");
-    // Include one mention in the first sentence and one spanning across the 1500-char chunk boundary.
     const filler = `${"alpha ".repeat(248)}boundary `;
     const pageBody = `Revisar @(vanr:issue:iss_7) hoje.\n\n${filler}@(vanr:person:usr_secret_boundary) fim.`;
     await server.deps.db.insert(schema.knowledgePages).values({
@@ -565,7 +553,6 @@ describe("Cmd+K palette", () => {
     expect(hits[0]?.snippet).not.toContain("@(vanr:");
     expect(hits[0]?.snippet).not.toContain("iss_7");
 
-    // Raw mention IDs must not match search queries, including mentions near chunk boundaries.
     expect(await search(ana, workspaceId, "iss_7")).toEqual([]);
     expect(await search(ana, workspaceId, "usr_secret_boundary")).toEqual([]);
 
@@ -595,9 +582,7 @@ describe("ask mode", () => {
     const capped = await ask();
     expect(capped.status).toBe(429);
     expect(await failure(capped)).toMatchObject({ code: "search.ask_limit", params: { max: ASK_LIMIT.max } });
-    // The test model answered: nothing goes into the ledger.
     expect(await server.deps.db.select().from(schema.usageLines)).toHaveLength(ledgerBefore.length);
-    // The body is validated before anything else.
     expect((await ana.browser.json(`${W(workspaceId)}/search/ask`, "POST", { q: "x" })).status).toBe(400);
   });
 });

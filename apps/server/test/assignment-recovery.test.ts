@@ -1,4 +1,4 @@
-// The assignment engine on the real runtime across crashes and restarts. The fence test is forced: VANR_TEST_DROP_LOCKS=1 removes the fence and CI expects it to fail on its outcome.
+// VANR_TEST_DROP_LOCKS=1 removes the fence; CI expects the forced fence test to fail.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -45,7 +45,6 @@ beforeAll(async () => {
 }, SERVER_TEST_MS);
 afterAll(() => server.stop(), SERVER_TEST_MS);
 
-/** An agent assignment with this plan, active straight in the database: no loop runs it. */
 async function active(title: string, plan: string[]) {
   const agentId = await seedAgent(server.deps.db, workspaceId, ana, null);
   const proposed = await createAssignment(server.deps, {
@@ -76,7 +75,6 @@ const reload = async (id: string): Promise<AssignmentRow> => {
   if (!row) throw new Error("gone");
   return row;
 };
-/** Done with it: closed, so a run that ends later doesn't start its loop. */
 const close = async (id: string) => {
   await server.deps.db.update(assignments).set({ status: "canceled" }).where(eq(assignments.id, id));
   await server.deps.runtime.settle();
@@ -167,7 +165,6 @@ describe("a submission's card, in order", () => {
       await server.deps.db
         .insert(assignmentSubmissions)
         .values({ id, assignmentId: row.id, note: "Ready", checklist: [], createdAt: ago(3 * MIN) });
-      // The crash: moved and the card posted, the owner not told and the card not marked.
       const moved = await moveAssignment(
         server.deps,
         row,
@@ -200,7 +197,6 @@ describe("a submission's card, in order", () => {
       ]);
       await close(row.id);
 
-      // A submission that lands after a pause posts its card but leaves the assignment paused.
       const { row: other } = await active("Wrap paused", ["Write"]);
       await server.deps.db.update(assignments).set({ status: "paused" }).where(eq(assignments.id, other.id));
       await createSubmission(server.deps, await reload(other.id), {
@@ -236,14 +232,11 @@ describe("a stop that didn't finish", () => {
       if (!trigger) throw new Error("no message");
       const started = await server.deps.runtime.runFor({ agent, channel, trigger });
       if (!started.ok) throw new Error(started.code);
-      // The status moved; the cancel that should have followed never ran.
       await server.deps.db.update(assignments).set({ status: "paused" }).where(eq(assignments.id, row.id));
       expect((await snapshotOf(server.deps, await reload(row.id))).stray).toBe(true);
       expect(await stepNext(server.deps, row.id)).toEqual({ type: "halt" });
-      // Resumed between the decision and the act: the halt stops nothing of the resumed assignment.
       await server.deps.db.update(assignments).set({ status: "active" }).where(eq(assignments.id, row.id));
       await act(server.deps, row.id, { type: "halt" });
-      // A cancel takes the run off the air a moment later; the run's text is still streaming well past this.
       await Bun.sleep(100);
       expect(server.deps.runtime.liveRun(started.runId)).not.toBeNull();
       await server.deps.db.update(assignments).set({ status: "paused" }).where(eq(assignments.id, row.id));
@@ -303,7 +296,6 @@ describe("the reviewer of an assignment's run", () => {
         .set({ approvalReviewer: true })
         .where(eq(schema.workspaces.id, workspaceId));
       try {
-        // What Ana asked in the thread: the reviewer reads it.
         const { message } = await postMessage(server.deps, {
           workspaceId,
           channel,
@@ -315,8 +307,6 @@ describe("the reviewer of an assignment's run", () => {
         const [asked] = await server.deps.db.select().from(messages).where(eq(messages.id, message.id));
         if (!asked) throw new Error("no message");
 
-        // The caps a run's calls reserve against (its turns, its reviewer, its delegations): with the
-        // assignment's dollars at 0, a turn in its thread stops before the model.
         await server.deps.db
           .update(assignments)
           .set({ limits: { ...row.limits, dollars: 0 } })
@@ -347,10 +337,8 @@ describe("the reviewer of an assignment's run", () => {
             .select()
             .from(schema.usageLines)
             .where(and(eq(schema.usageLines.agentId, agentId), eq(schema.usageLines.source, "review")));
-        // No room left on the assignment: no verdict, and the model isn't called.
         expect(await review({ ...caps.scope, limitUsd: 0 })).toBeNull();
         expect(await reviewLines()).toEqual([]);
-        // With room: the call goes, and its line is the assignment's.
         await review(caps.scope);
         expect((await reviewLines()).map((l) => l.assignmentId)).toEqual([row.id]);
       } finally {
@@ -414,7 +402,6 @@ describe("a job whose end nobody processed", () => {
       await act(server.deps, row.id, { type: "settle", jobId: lost.id });
       const [after] = await server.deps.db.select().from(runnerJobs).where(eq(runnerJobs.id, lost.id));
       expect([after?.status, after?.settledAt instanceof Date]).toEqual(["canceled", true]);
-      // A job still within the grace is the one being sent now: left alone.
       const sending = job(row, agentId, { status: "queued" });
       await server.deps.db.insert(runnerJobs).values(sending);
       expect((await snapshotOf(server.deps, await reload(row.id))).busy).toBe(true);
@@ -452,7 +439,6 @@ describe("two attempts of one item", () => {
     async () => {
       const { row } = await active("Fence", ["[[slow:600]] Long job"]);
       const real = server.deps.runtime;
-      // The mutant: the double takes the fence out of every call.
       const port: RuntimePort = DROP_LOCKS
         ? {
             ...real,
@@ -461,7 +447,6 @@ describe("two attempts of one item", () => {
           }
         : real;
       const later: AppDeps = { ...server.deps, runtime: port };
-      // Attempt 1 is about to send its turn when attempt 2 (the next attempt, after a reap) sends its own.
       const early: AppDeps = {
         ...server.deps,
         runtime: {
@@ -539,7 +524,6 @@ describe("two attempts of one item", () => {
           fence: { key, token: 1 },
         }),
       ).toEqual({ ok: false, code: "fenced" });
-      // Token 3 goes into the live run: from then on token 2's fenced stop doesn't touch it, token 3's does.
       const third = await server.deps.runtime.runFor({
         agent,
         channel,
@@ -551,8 +535,6 @@ describe("two attempts of one item", () => {
       expect(server.deps.runtime.liveRun(first.runId)).not.toBeNull();
       expect(server.deps.runtime.cancel(first.runId, null, { key, token: 3 })).toBe(true);
       await first.done;
-      // Two attempts in the same tick: the older one is past the first check when the newer one comes in, and
-      // the check after the await turns it away before it reaches a run.
       const [four, five] = [await say("four"), await say("five")];
       const [older, newer] = await Promise.all([
         server.deps.runtime.runFor({ agent, channel, trigger: four, fence: { key, token: 4 } }),
@@ -563,7 +545,6 @@ describe("two attempts of one item", () => {
         server.deps.runtime.cancel(newer.runId, null);
         await newer.done;
       }
-      // A message of another channel is never run here: its thread would pick another channel's tools.
       const side = await channelInWorkspace(
         server.deps.db,
         workspaceId,
@@ -600,9 +581,6 @@ describe("two attempts of one item", () => {
       };
       const key = `${row.id}:p1`;
       const [older, newer] = [await say("[[slow:300]] one"), await say("[[slow:300]] two")];
-      // The forced interleave: attempt 2 goes right after attempt 1's run row is written, before attempt 1's
-      // run is on the air. It waits for attempt 1's admission to the conversation, then finds a run it doesn't
-      // join (attempt 1 stopped it, stale) and opens its own.
       let second: ReturnType<RuntimePort["runFor"]> | null = null;
       const { deps } = server;
       const real = deps.db;
@@ -634,7 +612,6 @@ describe("two attempts of one item", () => {
       const { deps } = server;
       const real = deps.db;
       let fired = false;
-      // While the attempt's run row is written: the assignment closes and its loop's last decision drops the fences.
       deps.db = afterRunRow(real, async () => {
         if (fired) return;
         fired = true;
@@ -730,14 +707,12 @@ describe("two attempts of one item", () => {
       await turn("p1");
       await turn("p2");
       expect(fences()).toEqual([`${row.id}:p1`, `${row.id}:p2`]);
-      // p1 is done: its next attempt sends nothing and its fence goes.
       await server.deps.db
         .update(assignmentPlanItems)
         .set({ status: "done" })
         .where(and(eq(assignmentPlanItems.assignmentId, row.id), eq(assignmentPlanItems.id, "p1")));
       await act(server.deps, row.id, { type: "work", itemId: "p1", n: 2 });
       expect(fences()).toEqual([`${row.id}:p2`]);
-      // The assignment ends (its loop, woken by the runs' ends, stops what it started): the rest go.
       await close(row.id);
       expect(await stepNext(server.deps, row.id)).toEqual({ type: "end" });
       expect(fences()).toEqual([]);
@@ -769,7 +744,6 @@ describe("two attempts of one item", () => {
         if (!m) throw new Error("no message");
         return m;
       };
-      // Beto's run reads his own notes: it is pinned to him, and a message from Ana waits for the next run.
       const his = await server.deps.runtime.runFor({
         agent,
         channel,
@@ -798,7 +772,6 @@ describe("two attempts of one item", () => {
       expect(server.deps.runtime.liveRun(his.runId)).toBeNull();
       const [run] = await server.deps.db.select().from(runs).where(eq(runs.id, turn.runId));
       expect(run?.sourceMessageId).toBe(trigger.id);
-      // And its fenced stop reaches it.
       expect(server.deps.runtime.cancel(turn.runId, null, { key: `${row.id}:p1`, token: 1 })).toBe(true);
       await turn.done;
       await close(row.id);
@@ -813,7 +786,6 @@ describe("what the next turn hears", () => {
     async () => {
       const { row, agentId } = await active("News", ["Fix the bug"]);
       const t0 = ago(20 * MIN);
-      // Turn 1 started at t0 and ended 10 min later; the job the agent started in it ended halfway.
       await server.deps.db.insert(assignmentWork).values({
         id: workIdOf(row.id, "p1", 1),
         assignmentId: row.id,
@@ -826,7 +798,6 @@ describe("what the next turn hears", () => {
         startedAt: t0,
         endedAt: new Date(t0.getTime() + 10 * MIN),
       });
-      // Attempt 2 was refused before it went out (it never got a run): it isn't a turn the agent heard.
       await server.deps.db.insert(assignmentWork).values({
         id: workIdOf(row.id, "p1", 2),
         assignmentId: row.id,
@@ -879,7 +850,6 @@ describe("a crash in the middle of a validation", () => {
         runId: null,
         verdicts: items.map((i) => ({ id: i.item.id, passes: false, reason: "Missing the install step" })),
       });
-      // The database falls on the verdict's write.
       const db = new Proxy(server.deps.db, {
         get(target, prop) {
           const value = Reflect.get(target, prop, target);
@@ -909,7 +879,6 @@ describe("a crash in the middle of a validation", () => {
         ["p1", "work", "done", 0, null],
         [items[1]?.id ?? "", "fix", "todo", 0, null],
       ]);
-      // No round was spent: the next step works on the fix.
       expect(decide(await snapshotOf(server.deps, await reload(row.id)), new Date())).toMatchObject({
         type: "work",
         itemId: items[1]?.id,
@@ -946,7 +915,6 @@ describe("the local engine stopping", () => {
           .update(assignments)
           .set({ status: "active", startedAt: own.deps.now() })
           .where(eq(assignments.id, proposed.id));
-        // The loop's first read of the assignment (its decision) waits for the test.
         let release!: () => void;
         const held = new Promise<void>((r) => {
           release = r;
@@ -993,7 +961,6 @@ describe("the local engine stopping", () => {
 });
 
 describe("two steps on one validation", () => {
-  /** A barrier: `wait` resolves once `open` was called (or at once, if it already was). */
   const barrier = () => {
     let open!: () => void;
     const opened = new Promise<void>((r) => {
@@ -1027,10 +994,8 @@ describe("two steps on one validation", () => {
     async () => {
       const { row } = await active("Twice", ["Docs"]);
       await doneItems(row, ["p1"]);
-      // The first call waits until the other step is done (it found the round held).
       const other = barrier();
       let calls = 0;
-      // Only the first call waits: a second one (a regression) returns at once and fails the assertion below.
       const counting: Verifier = async (_deps, _row, items) => {
         calls++;
         if (calls === 1) await other.wait();
@@ -1066,16 +1031,12 @@ describe("two steps on one validation", () => {
       const step = { type: "validate" as const, itemIds: ["p1", "p2"], round: 1 };
       await act({ ...server.deps, assignmentVerifier: unparsed }, row.id, step);
       expect(calls).toBe(1);
-      // A second step decided for round 1 before that: it finds the round spent and calls nothing.
       expect(await act({ ...server.deps, assignmentVerifier: unparsed }, row.id, step)).toBeNull();
       expect(calls).toBe(1);
 
-      // Round 2 is held while its call is out; meanwhile p1's checks already moved on (a partial write) and a
-      // step decides round 3 for both: it waits for the claim instead of calling.
       const out = barrier();
       const slow: Verifier = async (_deps, _row, items) => {
         calls++;
-        // Only round 2's call waits; a round-3 call returns at once.
         if (calls === 2) await out.wait();
         return verdicts(items, false);
       };
@@ -1132,7 +1093,6 @@ describe("two steps on one validation", () => {
         calls++;
         return verdicts(items, true);
       };
-      // The round's input reads the assignment's jobs after the claim: the pause lands right there.
       let paused = false;
       const db = new Proxy(server.deps.db, {
         get(target, prop) {
@@ -1168,8 +1128,6 @@ describe("two steps on one validation", () => {
       const later = barrier();
       let calls = 0;
       let next: Promise<number | null> | null = null;
-      // The first step's call outlives the lease; a second step takes the claim and is still calling when the
-      // first one ends.
       const verifier: Verifier = async (_deps, _row, items) => {
         calls++;
         if (calls === 1) {
@@ -1187,7 +1145,6 @@ describe("two steps on one validation", () => {
       const deps = { ...server.deps, assignmentVerifier: verifier };
       try {
         await act(deps, row.id, { type: "validate", itemIds: ["p1"], round: 1 });
-        // The first step is done: it lost the round, so it wrote nothing, and the second one's claim is still there.
         const claim = await claimOf(row.id);
         expect(claim?.status).toBe("pending");
         expect((await planOf(server.deps, row.id)).find((i) => i.id === "p1")?.checks).toBe(0);
@@ -1196,7 +1153,6 @@ describe("two steps on one validation", () => {
       }
       await next;
       expect(await claimOf(row.id)).toBeUndefined();
-      // The round is the second step's.
       expect((await planOf(server.deps, row.id)).find((i) => i.id === "p1")?.checks).toBe(1);
       await close(row.id);
     },
@@ -1212,8 +1168,6 @@ describe("two steps on one validation", () => {
       const real = base.db;
       let judged = false;
       let edited = false;
-      // The forced interleave: the verifier failed the item, the step read the plan again (still done, same
-      // epoch), and the owner's edit lands right before the plan write takes its lock.
       const db = new Proxy(real, {
         get(target, prop) {
           const value = Reflect.get(target, prop, target);
@@ -1297,7 +1251,6 @@ describe("removing an item", () => {
       const w = await writePlan(server.deps, row.id, {
         author: { type: "person", id: ana.user.id },
         mode: "person",
-        // The person keeps a fix in the list but takes out the item it fixes: the fix goes with it.
         items: [
           { id: "p2", title: "Code" },
           { id: "p1-fix2", title: "Docs", criteria: "add usage" },
@@ -1325,7 +1278,6 @@ describe("telling the executor after a person's answer", () => {
         (await server.deps.db.select().from(messages).where(eq(messages.threadId, row.threadId))).filter(
           (m) => m.authorKind === "person" && m.body.endsWith("go ahead"),
         );
-      // The route read it active; a pause landed before the tell.
       await moveAssignment(server.deps, row, ["active"], { status: "paused" }, "status");
       expect(
         await tellIfPossible(server.deps, row.id, ana.user.id, "go ahead", (r) => r.status === "active"),

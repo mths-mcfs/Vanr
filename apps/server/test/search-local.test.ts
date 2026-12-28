@@ -20,7 +20,6 @@ afterAll(() => {
   for (const s of serversToClose) s.stop(true);
 });
 
-/** Deterministic local OpenAI-compatible `/v1/embeddings` mock on strict loopback (`127.0.0.1`). */
 function startMockLocalEmbedServer(opts: { dims?: number; salt?: string } = {}) {
   const dims = opts.dims ?? 384;
   const salt = opts.salt ?? "";
@@ -53,7 +52,6 @@ function startMockLocalEmbedServer(opts: { dims?: number; salt?: string } = {}) 
   return { url: `http://127.0.0.1:${srv.port}`, seenInputs };
 }
 
-/** Deterministic local `/v1/rerank` mock on strict loopback that prefers documents containing `boostWord`. */
 function startMockLocalRerankServer(boostWord: string) {
   let calls = 0;
   const srv = Bun.serve({
@@ -77,7 +75,6 @@ function startMockLocalRerankServer(boostWord: string) {
   return { url: `http://127.0.0.1:${srv.port}`, calls: () => calls };
 }
 
-/** Loopback server that tries to bounce POST traffic off loopback to an external host. */
 function startRedirectingLoopbackServer(targetUrl: string) {
   const srv = Bun.serve({
     hostname: "127.0.0.1",
@@ -197,7 +194,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
 
       await savePage({ slug: "page-alpha", title: "Guide Alpha", body: "Shared term: zephyr deployment." });
       await savePage({ slug: "page-beta", title: "Guide Beta", body: "Shared term: zephyr deployment." });
-      // One readable edge so the viewer's graph is non-empty even before restricted links are added.
       await savePage({
         slug: "page-note",
         title: "Reference Note",
@@ -218,7 +214,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       expect(caioBetaBefore).toBeDefined();
       expect(caioAlphaBefore as number).toBeGreaterThan(caioBetaBefore as number);
 
-      // Add 6 restricted pages (readable ONLY by Ana) that all link to Guide Beta.
       for (let i = 0; i < 6; i++) {
         await savePage({
           slug: `secret-ref-${i}`,
@@ -228,22 +223,18 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
         });
       }
 
-      // Caio cannot read any secret-ref-* page: BOTH page-alpha and page-beta scores MUST have ZERO delta!
       const caioAfter = await searchScores(caio);
       expect(caioAfter.get("page-beta")).toBe(caioBetaBefore);
       expect(caioAfter.get("page-alpha")).toBe(caioAlphaBefore);
 
-      // Ana CAN read all 6 secret-ref-* pages: Guide Beta now outranks Guide Alpha for Ana!
       const anaAfter = await searchScores(ana);
       expect(anaAfter.get("page-beta") as number).toBeGreaterThan(anaAfter.get("page-alpha") as number);
 
-      // Bounded SQL loading in viewerWikiEdges respects maxEdges while excluding restricted sources/targets.
       const caioEdges = await viewerWikiEdges(server.deps.db, { workspaceId, userId: caio.user.id }, 2);
       expect(caioEdges).toHaveLength(1);
       const anaBounded = await viewerWikiEdges(server.deps.db, { workspaceId, userId: ana.user.id }, 2);
       expect(anaBounded).toHaveLength(2);
 
-      // Unreadable target links ahead in source_id order MUST NOT consume scan budget and hide eligible edges.
       const secretTargetId = await savePage({
         slug: "aaa-secret-target",
         title: "AAA Secret Target",
@@ -264,7 +255,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
         body: "Readable source.",
       });
       expect(aSourceId < zNoteId).toBe(true);
-      // Insert 120 links from a readable source (explicitly ordered before zNoteId) to the unreadable target.
       await server.deps.db.insert(schema.pageLinks).values(
         Array.from({ length: 120 }, (_, ordinal) => ({
           sourceId: aSourceId,
@@ -279,8 +269,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       expect(caioFiltered).toContainEqual({ from: zNoteId, to: zHubId });
       expect(caioFiltered.some((e) => e.to === secretTargetId)).toBe(false);
 
-      // Shadow re-resolution: soft-deleted readable target never hijacks edge, and duplicate shadow links
-      // never consume unique maxEdges slots before deduplication.
       const deletedTargetId = await savePage({
         slug: "shadow-deleted",
         title: "Shadow Shared",
@@ -315,13 +303,11 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
           targetSlug: "shadow-unique-d",
         },
       ]);
-      // Caio has 2 direct edges (page-note -> page-alpha, zNote -> zHub) + 2 unique shadow edges (aSource -> C, D).
       const caioShadow = await viewerWikiEdges(server.deps.db, { workspaceId, userId: caio.user.id }, 4);
       expect(caioShadow).toContainEqual({ from: aSourceId, to: liveShadowCId });
       expect(caioShadow).toContainEqual({ from: aSourceId, to: liveShadowDId });
       expect(caioShadow.some((e) => e.to === deletedTargetId)).toBe(false);
 
-      // Shadow SQL pre-filter strips `.md` and matches folder-qualified titles/aliases.
       const anaOnly = { kind: "private" as const, principals: [`user:${ana.user.id}`] };
       const secDep = await savePage({ slug: "sec-dep", title: "Ops/Deploy", body: "x", access: anaOnly });
       const secRel = await savePage({ slug: "sec-rel", title: "Ops/Release", body: "x", access: anaOnly });
@@ -347,7 +333,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       expect(s11.get("ops-dep") as number).toBeGreaterThan(s11.get("ops-base") as number);
       expect(s11.get("ops-rel") as number).toBeGreaterThan(s11.get("ops-base") as number);
 
-      // Whitespace: non-ASCII/tab JS trim whitespace before `.md`/`.MD` on folder title and nested folder alias.
       const secWsDep = await savePage({ slug: "sec-ws-dep", title: "Ops/Run", body: "x", access: anaOnly });
       const secWsRel = await savePage({
         slug: "sec-ws-rel",
@@ -377,7 +362,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       expect(s11Ws.get("ops-ws-dep") as number).toBeGreaterThan(s11Ws.get("ops-ws-base") as number);
       expect(s11Ws.get("ops-ws-rel") as number).toBeGreaterThan(s11Ws.get("ops-ws-base") as number);
 
-      // Live wiki reindexing uses balanced fence-aware chunking and heading breadcrumbs on continuations.
       const longWikiBody = [
         "# Deploy Guide",
         "",
@@ -442,7 +426,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       expect(searchData.hits[0]?.sourceId).toBe(secondId);
       expect(searchData.hits[1]?.sourceId).toBe(firstId);
 
-      // Palette uses mode: "typing" and MUST NOT call the reranker.
       const callsAfterSearch = reranker.calls();
       const paletteRes = await ana.browser.fetch(`${W(workspaceId)}/search/palette?q=quasar`);
       expect(paletteRes.status).toBe(200);
@@ -496,7 +479,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       const ana = await signedIn(server, "Ana", "ana@backfill-loop.test");
       const { workspaceId, general } = await seedWorkspace(server, ana, "BackfillLoop");
 
-      // 1. Deleted and whitespace-only empty messages (never indexed).
       await server.deps.db.insert(schema.messages).values([
         ...Array.from({ length: 20 }, () => ({
           id: newId("msg"),
@@ -520,7 +502,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
         })),
       ]);
 
-      // 2. Previously indexed messages that later become deleted or retracted with stale search_chunks left behind.
       const staleDeletedId = newId("msg");
       const staleRetractedId = newId("msg");
       await server.deps.db.insert(schema.messages).values([
@@ -545,7 +526,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       ]);
       await reindex(server.deps, { kind: "message", id: staleDeletedId });
       await reindex(server.deps, { kind: "message", id: staleRetractedId });
-      // Mark them deleted / retracted directly in DB without calling unindex.
       await server.deps.db
         .update(schema.messages)
         .set({ body: "", deletedAt: new Date("2026-02-01T00:00:00Z"), deletedBy: ana.user.id })
@@ -555,7 +535,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
         .set({ meta: { retracted: { by: "admin", at: "2026-02-01T00:00:00Z" } } })
         .where(eq(schema.messages.id, staleRetractedId));
 
-      // 3. Unindexed live messages (including a file-only message) and unindexed db_rows for cold backfill.
       const fileOnlyId = newId("msg");
       const liveIds = Array.from({ length: 5 }, () => newId("msg"));
       await server.deps.db.insert(schema.messages).values([
@@ -609,11 +588,9 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
         })),
       );
 
-      // First pass indexes the 6 live messages + 4 base rows and cleans the 2 stale deleted/retracted messages.
       const firstCount = await backfillSearch(server.deps);
       expect(firstCount).toBe(12);
 
-      // Steady-state second tick must do zero work (no infinite loop on the 20 deleted + 10 empty messages).
       expect(await backfillSearch(server.deps)).toBe(0);
 
       const viewer = { workspaceId, userId: ana.user.id };
@@ -629,7 +606,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
         rowIds[3]!,
       ]);
 
-      // reindexRows deduplicates and handles opposing orderings cleanly.
       await reindexRows(server.deps, [rowIds[0]!, rowIds[1]!, rowIds[0]!]);
       await reindexRows(server.deps, [rowIds[1]!, rowIds[0]!]);
       expect((await server.deps.search.search(viewer, "albatrossrow")).map((h) => h.source.id)).toEqual([
@@ -647,8 +623,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       const { workspaceId } = await seedWorkspace(server, ana, "FreshACL");
       const caio = await memberOf(server, workspaceId, "Caio", "caio@fresh-acl.test");
 
-      // Intercept the boundary right after createPages' write transaction commits and before reindexMany runs:
-      // simulate a concurrent edit restricting page 0 to Ana-only and trashing page 1.
       const origTx = server.deps.db.transaction.bind(server.deps.db);
       let txCount = 0;
       let restrictedId = "";
@@ -700,16 +674,13 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       const anaViewer = { workspaceId, userId: ana.user.id };
       const caioViewer = { workspaceId, userId: caio.user.id };
 
-      // Page 0 was restricted before indexing: Ana finds it, Caio MUST NOT (no stale workspace ACL restored).
       expect(
         (await server.deps.search.search(anaViewer, "acl_race_token_private")).map((h) => h.source.id),
       ).toEqual([restrictedId]);
       expect(await server.deps.search.search(caioViewer, "acl_race_token_private")).toEqual([]);
 
-      // Page 1 was trashed before indexing: neither viewer finds it.
       expect(await server.deps.search.search(anaViewer, "acl_race_token_trashed")).toEqual([]);
 
-      // Page 2 stayed open: both viewers find it.
       expect(
         (await server.deps.search.search(caioViewer, "acl_race_token_public")).map((h) => h.source.id),
       ).toEqual([pages[2]!.id]);
@@ -764,7 +735,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       });
 
       await server.deps.db.insert(schema.pageLinks).values([
-        // Direct readable edge
         {
           sourceId: selfSource,
           ordinal: 1,
@@ -773,7 +743,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
           targetText: "Direct Target",
           targetSlug: "direct-target",
         },
-        // Link to private page with no readable shadow -> hidden for Caio, visible for Ana
         {
           sourceId: selfSource,
           ordinal: 2,
@@ -782,7 +751,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
           targetText: "Private Only",
           targetSlug: "priv-only",
         },
-        // Link from selfSource to private page sharing ONLY selfSource's own name -> must NOT create a self-edge
         {
           sourceId: selfSource,
           ordinal: 3,
@@ -791,7 +759,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
           targetText: "Self Name",
           targetSlug: "self-name",
         },
-        // Link from sharedSource to private page whose name matches BOTH sharedSource and sharedPeer -> resolves to sharedPeer
         {
           sourceId: sharedSource,
           ordinal: 1,
@@ -800,7 +767,6 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
           targetText: "Shared Title",
           targetSlug: "shared-title",
         },
-        // Link to private page matching folder-qualified alias with `.md` suffix -> resolves to aliasTarget
         {
           sourceId: selfSource,
           ordinal: 4,
@@ -817,14 +783,12 @@ describe("viewer-scoped page_links graph ranking and local reranking", () => {
       expect(caioEdges).toContainEqual({ from: selfSource, to: pubDirect });
       expect(caioEdges).toContainEqual({ from: sharedSource, to: sharedPeer });
       expect(caioEdges).toContainEqual({ from: selfSource, to: aliasTarget });
-      // No self-edges and zero private target IDs leaked to Caio.
       expect(caioEdges.some((e) => e.from === e.to)).toBe(false);
       for (const secretId of [privUnmatched, privSelfNamed, privShared, privAlias]) {
         expect(caioEdges.some((e) => e.from === secretId || e.to === secretId)).toBe(false);
       }
       expect(caioEdges).toHaveLength(3);
 
-      // Ana reads every private page directly, so her links point to the private targets directly.
       expect(anaEdges).toContainEqual({ from: selfSource, to: pubDirect });
       expect(anaEdges).toContainEqual({ from: selfSource, to: privUnmatched });
       expect(anaEdges).toContainEqual({ from: selfSource, to: privSelfNamed });
@@ -858,7 +822,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
       return fetch(url, init);
     }) as typeof fetch;
 
-    // 1. Boot in Voyage cloud mode.
     const s1 = await startTestServer({
       env: { DATABASE_URL: dbUrl, SEARCH_EMBEDDER: "voyage", VOYAGE_API_KEY: "v-test-key" },
       fetchExternal: voyageFetch,
@@ -910,7 +873,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
       pubMsgId = await insertMsg(generalId, "publico observabilidade aberta", true);
       privMsgId = await insertMsg(privateChannelId, "executivo observabilidade sigilosa canary-boost", true);
       dmMsgId = await insertMsg(dmChannelId, "direta observabilidade privada", true);
-      // Historical chat message never indexed in search_chunks yet:
       unindexedHistoryMsgId = await insertMsg(
         privateChannelId,
         "historico antigo observabilidade fechada",
@@ -918,14 +880,12 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
       );
 
       expect(await searchTick(s1.deps)).toBe(1);
-      // Voyage MUST have received ONLY the public message, never private/DM!
       expect(voyageCalls.flat().some((t) => t.includes("sigilosa") || t.includes("privada"))).toBe(false);
       expect(voyageCalls.flat().some((t) => t.includes("aberta"))).toBe(true);
     } finally {
       await s1.stop();
     }
 
-    // 2. Restart on the SAME Postgres database in local loopback mode (384-dim projected to 1024 + local reranker).
     const s2 = await startTestServer({
       env: {
         DATABASE_URL: dbUrl,
@@ -939,7 +899,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
       fileServicesMs: 600_000,
     });
     try {
-      // Boot ran backfillSearch: existing unindexed chat history was indexed AND all chunks reconciled!
       const embedded = await searchTick(s2.deps);
       expect(embedded).toBe(4);
 
@@ -955,7 +914,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
         });
       }
 
-      // Usage ledger recorded local embedding with costUsd = 0 (no missing-price crash).
       const ledgerLines = await s2.deps.db
         .select()
         .from(schema.usageLines)
@@ -965,12 +923,10 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
       expect(Number(localLine?.costMicros)).toBe(0);
       expect(localLine?.keySource).toBe("plan");
 
-      // Local semantic search finds private, DM and backfilled historical chat for Ana, and hides them from Caio.
       const anaBrowser = new Browser(s2.url);
       expect((await anaBrowser.signIn(anaEmail)).ok).toBe(true);
       const caioBrowser = new Browser(s2.url);
       expect((await caioBrowser.signIn(caioEmail)).ok).toBe(true);
-      // Misspelled/non-lexical query hits via pgvector local embeddings; reranker boosts canary-boost to #1!
       const anaHits = (
         await body(await anaBrowser.fetch(`${W(workspaceId)}/search?q=observabilidad%20sigilos`))
       ).hits as { sourceId: string }[];
@@ -984,7 +940,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
       ).hits as { sourceId: string }[];
       expect(caioHits.map((h) => h.sourceId)).toEqual([pubMsgId]);
 
-      // Queue one more private message while in local mode, WITHOUT embedding it before shutting down!
       const pendingPrivateId = newId("msg");
       await s2.deps.db.insert(schema.messages).values({
         id: pendingPrivateId,
@@ -1004,7 +959,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
       await s2.stop();
     }
 
-    // 3. Switch BACK to Voyage cloud mode: private/DM chunks MUST NEVER be sent to Voyage!
     voyageCalls.length = 0;
     const s3 = await startTestServer({
       env: { DATABASE_URL: dbUrl, SEARCH_EMBEDDER: "voyage", VOYAGE_API_KEY: "v-test-key" },
@@ -1012,7 +966,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
       fileServicesMs: 600_000,
     });
     try {
-      // Also force one private chunk back to 'pending' to directly exercise dequeue privacy rejection.
       await s3.deps.db.execute(
         sql`update search_chunks set embed_state = 'pending' where source_id = ${dmMsgId}`,
       );
@@ -1024,7 +977,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
         expect(sentToVoyage.some((t) => t.includes(secret))).toBe(false);
       }
 
-      // Backfill + reconcile leaves all private/DM rows at embed_state = 'none' with null vector/model.
       await backfillSearch(s3.deps);
       const finalRows = (await s3.deps.db.execute(
         sql`select source_id, embed_state, embedding_model, (embedding is not null) as has_vec from search_chunks where source_kind = 'message' order by source_id`,
@@ -1092,7 +1044,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
     try {
       const ana = await signedIn(s1, "Ana", "ana@s258.test");
       const { workspaceId, general } = await seedWorkspace(s1, ana, "TeiAndFallback");
-      // Insert 48 messages and run one searchTick (batch=64) -> localEmbedder splits into 32 + 16!
       for (let i = 0; i < 48; i++) {
         const id = newId("msg");
         await s1.deps.db.insert(schema.messages).values({
@@ -1109,7 +1060,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
       expect(await searchTick(s1.deps)).toBe(48);
       expect(teiBatchSizes).toEqual([32, 16]);
 
-      // When local embedder returns 503, /search still answers HTTP 200 with lexical hits.
       failEmbed503 = true;
       const res = await ana.browser.fetch(`${W(workspaceId)}/search?q=albatross`);
       expect(res.status).toBe(200);
@@ -1119,7 +1069,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
       await s1.stop();
     }
 
-    // Atomic SQL publicChannelSql guard under Voyage when channel flips private mid-flight.
     const voyageUrl = await testDatabaseUrl("local_s2_cloud");
     let flipChannelId = "";
     const voyageFake = fakeEmbedder({ model: "voyage-4" });
@@ -1168,7 +1117,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("local private search on real Pos
         meta: {},
       });
       await reindex(s2.deps, { kind: "message", id: msgId });
-      // Channel flips to private mid-flight inside Voyage fetch -> write-back refuses vector and clears to 'none'!
       expect(await searchTick(s2.deps)).toBe(0);
       const [row] = (await s2.deps.db.execute(
         sql`select embed_state, embedding_model, (embedding is not null) as has_vec from search_chunks where source_id = ${msgId}`,

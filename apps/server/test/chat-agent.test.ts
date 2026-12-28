@@ -26,7 +26,6 @@ afterAll(() => server?.stop(), SERVER_TEST_MS);
 let n = 0;
 const email = (who: string) => `${who}${++n}@chat-agent.test`;
 
-/** A workspace with Ana (owner) and Beto (member), and the agent Lia in #general. */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Team");
@@ -46,7 +45,6 @@ describe("a conversation with an agent", () => {
       const { body: root } = await post(ana, w, general, "a plan", "own-1");
       const outsider = await signedIn(server, "Zed", email("zed"));
       const other = await seedWorkspace(server, outsider, "Other");
-      // Ids of the first workspace under the outsider's own workspace path, and the outsider under the first one.
       const ow = ws(other.workspaceId);
       const missingIds = (text: string) => text.replace(/(ch|msg|agt)_[a-z0-9]+/g, "$1_missing");
       const asMissing = async (path: string, method = "GET", payload?: unknown) => {
@@ -71,10 +69,8 @@ describe("a conversation with an agent", () => {
       await asMissing(`${ow}/messages/${root.id}/reactions`, "POST", { reaction: "x" });
       await asMissing(`${ow}/threads/${root.id}/follow`, "PUT");
       await asMissing(`${ow}/dms`, "POST", { agentId: lia.id });
-      // The first workspace's path itself: the outsider isn't a member.
       const notMember = await call(outsider, "GET", `${w}/channels/${general}/messages`);
       expect(notMember.status).toBe(404);
-      // Nothing was written in the first workspace.
       const rows = await server.deps.db
         .select({ id: schema.messages.id })
         .from(schema.messages)
@@ -106,7 +102,6 @@ describe("a conversation with an agent", () => {
       await same("DELETE", (id) => `${w}/messages/${id}/reactions?reaction=x`);
       expect(await same("PUT", (id) => `${w}/threads/${id}/follow`)).toBe("Thread not found");
       await same("DELETE", (id) => `${w}/threads/${id}/follow`);
-      // A pin of that message from a channel Beto reads is the same 404 too.
       await same("POST", (id) => `${w}/channels/${general}/pinned-messages/${id}`);
     },
     SERVER_TEST_MS,
@@ -139,7 +134,6 @@ describe("a conversation with an agent", () => {
             throw new Error("the first post ended without reaching the runtime");
           }),
         ]);
-        // The resend waits for the first send, still routing: it is let go once the resend looked its post up.
         const looked = gate();
         const real = server.deps.db;
         server.deps.db = new Proxy(real, {
@@ -167,7 +161,6 @@ describe("a conversation with an agent", () => {
       const done = await first;
       expect([done.status, second.status]).toEqual([201, 200]);
       expect(second.body.id).toBe(done.body.id);
-      // N more resends at once: still the one message, routed once.
       const burst = await Promise.all(
         Array.from({ length: 6 }, () => post(ana, w, general, `@${lia.handle} once`, "dup-1")),
       );
@@ -239,7 +232,6 @@ describe("live runs show only where the person may see the run", () => {
           (await call(who, "GET", path)).body.runs.map((r: { runId: string }) => r.runId).sort();
         expect(await runsOf(beto, `${w}/active-runs`)).toEqual([open]);
         expect(await runsOf(beto, `${w}/channels/${general}/active-runs`)).toEqual([open]);
-        // Ana reads the board, but the debate hasn't revealed who spoke yet.
         expect(await runsOf(ana, `${w}/active-runs`)).toEqual([open, secret, delegated].sort());
         expect(await runsOf(ana, `${w}/channels/${general}/active-runs`)).toEqual([open, delegated].sort());
         expect(anonymous).toBeString();
@@ -251,7 +243,6 @@ describe("live runs show only where the person may see the run", () => {
   );
 });
 
-/** The agents whose run answered this message. */
 async function answeredBy(on: RunningServer, messageId: string) {
   const rows = await on.deps.db
     .select({ agentId: schema.runs.agentId })
@@ -261,7 +252,6 @@ async function answeredBy(on: RunningServer, messageId: string) {
 }
 
 describe("who answers a post", () => {
-  /** Ana and Beto, Lia (who answers on mention only) in #general, and a #people channel without agents. */
   async function bareTeam() {
     const ana = await signedIn(server, "Ana", email("ana"));
     const { workspaceId, general } = await seedWorkspace(server, ana, "Bare");
@@ -271,7 +261,6 @@ describe("who answers a post", () => {
     const w = ws(workspaceId);
     const send = (who: Person, channelId: string, body: string, extra: Record<string, unknown> = {}) =>
       call(who, "POST", `${w}/channels/${channelId}/messages`, { body, clientId: `c${++n}`, ...extra });
-    /** Posts, waits for the runs, and says which agents answered it. */
     const answered = async (
       who: Person,
       channelId: string,
@@ -285,7 +274,6 @@ describe("who answers a post", () => {
     };
     return { workspaceId, w, general, people, ana, beto, lia, send, answered };
   }
-  /** The notices the runtime sent the author about this message (an agent that won't answer, and why). */
   const notices: { target: string; messageId: unknown; reason: unknown }[] = [];
   beforeAll(() => {
     server.deps.hub.onPublish((target, event) => {
@@ -299,16 +287,13 @@ describe("who answers a post", () => {
     "a mention, auto answer, a DM or a thread the agent spoke in reach it; a mention it can't take tells the author why",
     async () => {
       const { workspaceId, w, general, people, ana, beto, lia, answered } = await bareTeam();
-      // Lia answers on mention only: a plain post in her channel reaches nobody, a mention of her reaches her.
       expect((await answered(ana, general, "Quick update for the team")).by).toEqual([]);
       expect((await answered(ana, general, `@${lia.handle} are you there?`)).by).toEqual([lia.id]);
-      // A mention where she isn't reaches no agent, and the author hears why.
       const outside = await answered(ana, people, `@${lia.handle} see this`);
       expect(outside.by).toEqual([]);
       expect(noticeOf(outside.id)).toEqual([
         { target: `user:${workspaceId}:${ana.user.id}`, messageId: outside.id, reason: "not_in_channel" },
       ]);
-      // Someone she doesn't talk to: no run, and the notice says so.
       await server.deps.db
         .update(schema.agents)
         .set({ visibilityMode: "owner" })
@@ -323,7 +308,6 @@ describe("who answers a post", () => {
         .set({ visibilityMode: "everyone" })
         .where(eq(schema.agents.id, lia.id));
 
-      // A thread she already spoke in: a reply there reaches her, a reply in another thread doesn't.
       const spoke = (await answered(ana, general, "Plan for Monday")).id;
       const quiet = (await answered(ana, general, "Plan for Tuesday")).id;
       const channel = await channelInWorkspace(server.deps.db, workspaceId, general);
@@ -339,14 +323,12 @@ describe("who answers a post", () => {
       expect((await answered(beto, general, "and the budget?", { threadId: spoke })).by).toEqual([lia.id]);
       expect((await answered(beto, general, "and the room?", { threadId: quiet })).by).toEqual([]);
 
-      // Auto answer: every post in the channel reaches her, as one who joined on her own.
       await server.deps.db
         .update(schema.channelMemberships)
         .set({ replyMode: "auto" })
         .where(eq(schema.channelMemberships.memberId, lia.id));
       const anyone = await answered(ana, general, "Anyone?");
       expect(anyone.by).toEqual([lia.id]);
-      // Her reply to that post (by the post's run), not just her latest message.
       const [run] = await server.deps.db
         .select({ id: schema.runs.id })
         .from(schema.runs)
@@ -357,11 +339,9 @@ describe("who answers a post", () => {
         .where(and(eq(schema.messages.runId, run?.id ?? ""), eq(schema.messages.authorId, lia.id)));
       expect(joined?.meta.joined).toBe(true);
 
-      // Her DM: every message there reaches her.
       const dm = (await call(ana, "POST", `${w}/dms`, { agentId: lia.id })).body.channelId as string;
       expect((await answered(ana, dm, "hello")).by).toEqual([lia.id]);
 
-      // Archived, she answers nobody.
       await server.deps.db
         .update(schema.agents)
         .set({ archivedAt: new Date() })
@@ -393,8 +373,6 @@ describe("who answers a post", () => {
       expect([again.status, again.body.id]).toEqual([200, accepted.body.id]);
       await settle(server);
       expect(await answeredBy(server, accepted.body.id)).toEqual([]);
-      // A first request that failed after the post was written (before its join and routing) left Beto outside
-      // and the post unsettled: the resend has him join, and routes it then.
       await server.deps.db
         .delete(schema.channelMemberships)
         .where(eq(schema.channelMemberships.memberId, beto.user.id));
@@ -418,7 +396,6 @@ describe("who answers a post", () => {
       expect(bad.status).toBe(404);
       const { members } = (await call(ana, "GET", `${w}/channels/${other}/members`)).body;
       expect(members.map((m: { id: string }) => m.id)).toEqual([ana.user.id]);
-      // The history isn't kept by a cache.
       const page = await ana.browser.fetch(`${w}/channels/${other}/messages`);
       expect(page.headers.get("cache-control")).toBe("private, no-store");
     },

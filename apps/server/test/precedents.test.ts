@@ -43,11 +43,6 @@ const writer = () => memoryTxWriter({ now: () => clock });
 let n = 0;
 const email = (who: string) => `${who}${++n}@precedents.test`;
 
-/**
- * Ana owns the workspace and Ada is an admin of it; Leo leads Sales, Mia is a plain member of it, Olga is in the
- * workspace but not in Sales. Sales has the processes Quote and Renewal; Support has Triage. Bot is granted write on
- * Sales, Lurker only use. `s` is the server (the Postgres block passes its own).
- */
 async function team(s: RunningServer = server) {
   const { db } = s.deps;
   const ana = await signedIn(s, "Ana", email("ana"));
@@ -126,7 +121,6 @@ const call = async (who: Person, workspaceId: string, method: string, path: stri
   return { status: res.status, json: res.status === 204 ? null : await body(res) };
 };
 
-/** Writes a precedent in its own committed transaction (Leo by default). */
 async function write(t: Team, input: Partial<PrecedentWrite> & { text: string }) {
   const w = writer();
   const out = await t.server.deps.db.transaction((tx) =>
@@ -144,7 +138,6 @@ async function write(t: Team, input: Partial<PrecedentWrite> & { text: string })
   return out.value.memoryId;
 }
 
-/** The HttpError a write fails with. */
 async function failure(p: Promise<unknown>): Promise<HttpError> {
   try {
     await p;
@@ -177,14 +170,12 @@ describe("stores", () => {
     expect((await rowOf(inQuote)).scope).toBe("process");
     expect((await rowOf(inSector)).scope).toBe("sector");
 
-    // The writer: a clean 409, never a 500.
     const again = await failure(write(t, { processId: t.quote, path: "pricing/discount.md", text: "20%" }));
     expect(again.status).toBe(409);
     expect(again.code).toBe("memory.exists");
     const sectorAgain = await failure(write(t, { path: "pricing/discount.md", text: "20%" }));
     expect(sectorAgain.status).toBe(409);
 
-    // The route answers the same.
     const res = await call(t.leo, t.workspaceId, "POST", `/memories/sectors/${t.sales}`, {
       processId: t.renewal,
       path: "pricing/discount.md",
@@ -193,7 +184,6 @@ describe("stores", () => {
     expect(res.status).toBe(409);
     expect(res.json.error.code).toBe("memory.exists");
 
-    // A process of another sector keeps its own store too.
     const w = writer();
     const triage = await server.deps.db.transaction((tx) =>
       w.writePrecedent(tx, {
@@ -290,7 +280,6 @@ describe("search", () => {
         text: "Other workspace discounts",
       }),
     );
-    // The virtual stores hold the same words and never answer.
     const origin = { by: null, name: null, channel: null, at: clock.toISOString() };
     await createMemory(
       server.deps.db,
@@ -326,7 +315,6 @@ describe("search", () => {
     });
     expect(forSector.map((p) => p.id)).toEqual([sectorWide]);
 
-    // A process of another sector, or the sector asked from another workspace: nothing at all.
     expect(
       await port.find({
         workspaceId: t.workspaceId,
@@ -353,7 +341,6 @@ describe("search", () => {
     const first = await write(t, { path: "refunds.md", text: "Refunds within 30 days" });
     const t1 = tick(60_000);
     const t2 = new Date(t0.getTime() + 3_600_000);
-    // Written now, in force from t2: until then the first one still holds.
     const second = await write(t, {
       path: "refunds.md",
       text: "Refunds within 14 days",
@@ -381,13 +368,11 @@ describe("search", () => {
     expect(later).not.toContain(first);
     expect(await find(new Date(t0.getTime() - 1))).toEqual([]);
 
-    // memoriesAt reads the same windows over the sector's store.
     const base = storeWhere(
       precedentStore({ workspaceId: t.workspaceId, sectorId: t.sales, processId: null }),
     );
     expect((await memoriesAt(server.deps.db, base, { asOf: t1 })).map((r) => r.id)).toEqual([first]);
     expect((await memoriesAt(server.deps.db, base, { asOf: t2 })).map((r) => r.id)).toEqual([second]);
-    // Recorded time: at t0 nobody knew of the successor yet.
     const known = await memoriesAt(server.deps.db, base, { asOf: t2, recordedAt: t0 });
     expect(known.map((r) => r.id)).toEqual([first]);
   });
@@ -512,7 +497,6 @@ describe("writer in the caller's transaction", () => {
       write(t, { processId: t.quote, text: "Quote 2", supersedes: inSector }),
     );
     expect(fromProcess.status).toBe(404);
-    // A memory of a virtual store is not a precedent to supersede.
     const origin = { by: null, name: null, channel: null, at: clock.toISOString() };
     const ws = await createMemory(
       server.deps.db,
@@ -530,7 +514,6 @@ describe("writer in the caller's transaction", () => {
     const twice = await failure(write(t, { processId: t.quote, text: "Quote rule v3", supersedes: inQuote }));
     expect(twice.status).toBe(409);
     expect(twice.code).toBe("memory.changed");
-    // A successor that would start before the item it supersedes.
     const early = await failure(
       write(t, {
         processId: t.quote,
@@ -573,18 +556,15 @@ describe("who writes", () => {
     expect(row).toMatchObject({ verified: false, source: "precedent", kind: "lesson" });
     expect(row.origin?.by).toEqual({ type: "agent", id: t.bot });
 
-    // Nobody asked (a routine, a run with no person): refused, whatever the agent is.
     const nobody = await failure(write(t, { ...asked(null), text: "for nobody" }));
     expect(nobody.status).toBe(403);
     expect(nobody.code).toBe("memory.precedent_writer");
     expect((await failure(write(t, { actor: { type: "agent", id: t.bot }, text: "unset" }))).status).toBe(
       403,
     );
-    // A member who reads the sector, someone outside it, and the lead in a sector they don't lead write nothing.
     for (const who of [t.mia, t.olga])
       expect((await failure(write(t, { ...asked(who), text: "not theirs" }))).status).toBe(403);
     expect((await failure(write(t, { ...asked(t.leo), sectorId: t.support, text: "x" }))).status).toBe(403);
-    // An archived agent, and another workspace's agent, write nothing either.
     const archived = await failure(
       write(t, { actor: { type: "agent", id: t.ghost }, requesterUserId: t.leo.user.id, text: "archived" }),
     );
@@ -612,7 +592,6 @@ describe("an agent superseding a precedent", () => {
       requesterUserId: requester.user.id,
     });
     const old = await write(t, { processId: t.quote, path: "rule.md", text: "Rule v1" });
-    // A member who only reads the sector and someone outside it supersede nothing, and the old item stays in force.
     for (const who of [t.mia, t.olga]) {
       const err = await failure(
         write(t, { ...asked(who), processId: t.quote, text: "Rule v2", supersedes: old }),
@@ -620,7 +599,6 @@ describe("an agent superseding a precedent", () => {
       expect([err.status, err.code]).toEqual([403, "memory.precedent_writer"]);
     }
     expect((await rowOf(old)).supersededBy).toBeNull();
-    // The lead's request supersedes it; the requester is the writer, not an approver of the versions.
     const next = await write(t, { ...asked(t.leo), processId: t.quote, text: "Rule v2", supersedes: old });
     expect((await rowOf(old)).supersededBy).toBe(next);
     const versions = [...(await versionsOf(old)), ...(await versionsOf(next))];
@@ -658,7 +636,6 @@ describe("routes", () => {
       path: null,
     });
 
-    // Olga is not in Sales: nothing exists for her.
     for (const [method, path, data] of [
       ["GET", `/memories/sectors/${t.sales}`],
       ["GET", `/memories/sectors/${t.sales}?processId=${t.quote}`],
@@ -673,7 +650,6 @@ describe("routes", () => {
       expect(`${method} ${path} ${res.status}`).toBe(`${method} ${path} 404`);
     }
 
-    // Mia reads, and may not change anything.
     const list = await call(t.mia, t.workspaceId, "GET", `/memories/sectors/${t.sales}?processId=${t.quote}`);
     expect(list.status).toBe(200);
     expect(list.json.memories.map((m: Memory) => m.id)).toEqual([made.id]);
@@ -690,12 +666,10 @@ describe("routes", () => {
       const res = await call(t.mia, t.workspaceId, method, path, data);
       expect(`${method} ${path} ${res.status}`).toBe(`${method} ${path} 403`);
     }
-    // A process of another sector answers 404, even to a member of the sector.
     expect(
       (await call(t.mia, t.workspaceId, "GET", `/memories/sectors/${t.sales}?processId=${t.triage}`)).status,
     ).toBe(404);
 
-    // Leo edits, archives and restores; each one is a version.
     const edited = await call(t.leo, t.workspaceId, "PATCH", `/memories/${made.id}`, {
       text: "Floor price is 120",
       expectedSha256: contentSha256("Floor price is 100"),
@@ -759,7 +733,6 @@ describe("routes", () => {
       expect(res.status).toBe(200);
       expect(res.json.memories.map((m: Memory) => m.id)).not.toContain(id);
     }
-    // The table can't say which sector a review is for: such a row stays hidden and undecidable, even to admins.
     const reviewId = newId("mrv");
     await server.deps.db.insert(schema.memoryReviews).values({
       id: reviewId,
@@ -803,7 +776,6 @@ describe("one precedent per path at any instant", () => {
     const a = await write(t, { path: "reuse.md", text: "A rule" });
     const handoff = new Date(tick().getTime() + HOUR);
     const b = await write(t, { path: "different.md", text: "B rule", supersedes: a, validFrom: handoff });
-    // From now: A is still in force at reuse.md until the handoff.
     const now = await failure(write(t, { path: "reuse.md", text: "C rule" }));
     expect(now.status).toBe(409);
     expect(now.code).toBe("memory.exists");
@@ -814,13 +786,11 @@ describe("one precedent per path at any instant", () => {
     expect(route.status).toBe(409);
     expect(route.json.error.code).toBe("memory.exists");
     expect((await findAt(t, clock)).map((p) => p.id)).toEqual([a]);
-    // At the exact half-open boundary the path is free: [start, handoff) then [handoff, ∞).
     const c = await write(t, { path: "reuse.md", text: "C rule", validFrom: handoff });
     expect((await findAt(t, new Date(handoff.getTime() - 1))).map((p) => p.id)).toEqual([a]);
     expect((await findAt(t, handoff)).map((p) => p.path).sort()).toEqual(["different.md", "reuse.md"]);
     expect((await findAt(t, handoff)).map((p) => p.id).sort()).toEqual([b, c].sort());
 
-    // A rename or a window moved into the time another precedent holds the path: the same 409.
     const d = await write(t, { path: "other.md", text: "D rule" });
     const renamed = await call(t.leo, t.workspaceId, "PATCH", `/memories/${d}`, { path: "reuse.md" });
     expect(renamed.status).toBe(409);
@@ -836,7 +806,6 @@ describe("one precedent per path at any instant", () => {
     expect((await findAt(t, new Date(at.getTime() - 1))).map((p) => p.id)).toEqual([x]);
     expect((await findAt(t, at)).map((p) => p.id)).toEqual([y]);
 
-    // Archived before it started: an empty window, and the path is free for that very time.
     const start = new Date(clock.getTime() + 2 * HOUR);
     const e = await write(t, { path: "gone.md", text: "E", validFrom: start });
     const archived = await call(t.leo, t.workspaceId, "PATCH", `/memories/${e}`, { archived: true });
@@ -876,7 +845,6 @@ describe("a superseded or archived precedent keeps its window", () => {
       {},
     );
     expect(restored.status).toBe(409);
-    // Below the route: the same refusal against the locked row.
     const direct = await failure(
       changeMemory(
         server.deps.db,
@@ -891,7 +859,6 @@ describe("a superseded or archived precedent keeps its window", () => {
     expect(after.validUntil?.getTime()).toBe(before.validUntil?.getTime());
     expect(after.archived).toBe(true);
     expect((await findAt(t, at)).map((p) => p.id)).toEqual([b]);
-    // A pin is not a change of what was recorded.
     expect((await call(t.leo, t.workspaceId, "PATCH", `/memories/${a}`, { pinned: true })).status).toBe(200);
   });
 
@@ -915,7 +882,6 @@ describe("a superseded or archived precedent keeps its window", () => {
     expect(both.status).toBe(409);
     expect(both.json.error.code).toBe("memory.archived");
     expect((await rowOf(h)).archived).toBe(false);
-    // Below the route, an archive and a window in one change: refused against the locked row.
     const direct = await failure(
       changeMemory(
         server.deps.db,
@@ -927,7 +893,6 @@ describe("a superseded or archived precedent keeps its window", () => {
     );
     expect(direct.code).toBe("memory.archived");
     expect((await findAt(t, clock)).map((p) => p.id)).toEqual([h]);
-    // Restored first, its window may change again.
     expect((await call(t.leo, t.workspaceId, "PATCH", `/memories/${g}`, { archived: false })).status).toBe(
       200,
     );
@@ -949,7 +914,6 @@ describe("the writer is read again under the lock", () => {
     const edit = (author: Author) =>
       changeMemory(db, clock, p, { text: "Net 15" }, { op: "update", author, reason: "" });
 
-    // The route's check passed earlier; the write itself reads the lead again.
     await db
       .update(schema.sectorMembers)
       .set({ role: "member" })
@@ -1080,7 +1044,6 @@ describe("POST takes the process from the query", () => {
   });
 });
 
-/** Composed, decomposed and full Unicode case-folded forms (including `ẞ`/`ß`/`SS`, Greek iota-subscript/dialytika, overlapping `xsss`/`xsß`, Cyrillic `ᲀ`/`в`, and `İ`): the search treats each group as one. */
 async function unicodeSearch(t: Team) {
   const composed = await write(t, { text: "AÇÃO imediata" });
   const decomposed = await write(t, { text: "AÇÃO tardia" });
@@ -1158,8 +1121,6 @@ describe("search folds Unicode", () => {
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
 
-// The same writes on a real Postgres, where requests on several connections interleave (PGlite runs one transaction
-// at a time), in a database with the `C` locale (where `lower('AÇÃO')` is `aÇÃo`).
 describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("precedents on Postgres"), () => {
   let pg: RunningServer;
   let url = "";
@@ -1172,14 +1133,12 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("precedents on Postgres"), () => 
   }, 2 * SERVER_TEST_MS);
   afterAll(() => pg?.stop(), SERVER_TEST_MS);
 
-  /** How many backends of the test database wait on a lock now. */
   const lockWaiters = async () => {
     const rows = await pg.deps.db.execute(
       sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`,
     );
     return Array.isArray(rows) ? rows.length : 0;
   };
-  /** Waits for `n` backends waiting on a lock (the signal, not a timer). */
   async function waitForLockWaiters(n: number) {
     for (let i = 0; i < 400; i++) {
       if ((await lockWaiters()) >= n) return;
@@ -1235,7 +1194,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("precedents on Postgres"), () => 
       const p = await write(t, { path: "held.md", text: "Held" });
       const holder = postgres(url, { max: 1, onnotice: () => {} });
       try {
-        // The route's check passes, then the write waits for the sector row; the demotion commits meanwhile.
         let pending: Promise<{ status: number; json: { error?: { code: string } } }> | undefined;
         await holder.begin(async (tx) => {
           await tx`select id from sectors where id = ${t.sales} for update`;
@@ -1248,7 +1206,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("precedents on Postgres"), () => 
         expect(refused?.json.error?.code).toBe("memory.precedent_writer");
         expect((await rowOf(p, pg)).text).toBe("Held");
 
-        // Leo leads again. Now the write holds the writer's rows when it waits for the store, so the demotion waits.
         await pg.deps.db
           .update(schema.sectorMembers)
           .set({ role: "lead" })
@@ -1263,7 +1220,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("precedents on Postgres"), () => 
             text: "Written before the demotion",
           });
           await waitForLockWaiters(1);
-          // A query builder runs only once awaited or executed: start it now, without waiting for it.
           demotion = demote(t).execute();
           await waitForLockWaiters(2);
         });
@@ -1291,8 +1247,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("precedents on Postgres"), () => 
       const p = await write(t, { path: "member-race.md", text: "Initial" });
       const holder = postgres(url, { max: 1, onnotice: () => {} });
       try {
-        // Ordered race 1: Ada's PATCH passes requirePrecedentWriter and waits on the store lock while Ana
-        // demotes Ada via the real PATCH /members/:memberId route. No 40P01 deadlock.
         let writeReq: Promise<{ status: number }> | undefined;
         let demoteReq: Promise<{ status: number }> | undefined;
         await holder.begin(async (tx) => {
@@ -1309,7 +1263,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("precedents on Postgres"), () => 
         });
         expect(afterDemote.status).toBe(404);
 
-        // Ordered race 2: Leo's POST create waits on the store lock while Ana removes Leo via DELETE /members/:memberId.
         let createReq: Promise<{ status: number }> | undefined;
         let removeReq: Promise<{ status: number }> | undefined;
         await holder.begin(async (tx) => {
@@ -1324,7 +1277,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("precedents on Postgres"), () => 
         expect((await createReq)?.status).toBe(201);
         expect((await removeReq)?.status).toBe(204);
 
-        // Contended loop: 4 concurrent PATCHes by a second admin while Ana demotes them via PATCH /members/:memberId.
         const ada2 = await memberOf(pg, t.workspaceId, "Ada2", email("ada2"), "admin");
         const results = await Promise.all([
           ...Array.from({ length: 4 }, (_, i) =>

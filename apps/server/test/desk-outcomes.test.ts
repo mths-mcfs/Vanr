@@ -50,7 +50,6 @@ afterAll(async () => {
 
 type World = Awaited<ReturnType<typeof deskWorld>>;
 
-/** Publishes the world's intake process: one step that waits an hour, so the run stays live. */
 async function publishIntake(world: World) {
   const { db } = server.deps;
   await db.insert(processVersions).values({
@@ -150,13 +149,11 @@ describe("desk outcomes", () => {
         handoffDecisionId: item?.id,
         processRun: null,
       });
-      // A member outside the sector learns why the bridge stopped, never the sector's queue.
       expect((await conversation(world, world.member, cid)).runtime).toMatchObject({
         sectorName: "Sales",
         handoffDecisionId: null,
       });
 
-      // Redelivered, the event queues nothing more, open or resolved.
       const sub = deskOutcomes(server.deps, recorder);
       await sub.handle(event);
       expect(await handoffs(world, cid)).toHaveLength(1);
@@ -168,7 +165,6 @@ describe("desk outcomes", () => {
       expect(await handoffs(world, cid)).toHaveLength(1);
       expect((await conversation(world, world.admin, cid)).runtime.handoffDecisionId).toBeNull();
 
-      // An event the runtime didn't write (another source, or an actor) does nothing.
       await sub.handle({ ...event, id: newId("dev"), source: "routine" });
       await sub.handle({ ...event, id: newId("dev"), actor: { type: "person", id: world.admin.user.id } });
       expect(await handoffs(world, cid)).toHaveLength(1);
@@ -205,11 +201,8 @@ describe("desk outcomes", () => {
           (d: { id: string }) => d.id,
         );
       expect(await listed(world.admin)).toContain(item?.id);
-      // A member outside the sector doesn't see the sector's queue.
       expect(await listed(world.member)).not.toContain(item?.id);
 
-      // Redelivered, the event queues nothing more, open or resolved; another gap event in the same conversation is
-      // another question, with its own item even while the first is open.
       const sub = deskOutcomes(server.deps, recorder);
       await sub.handle(event);
       expect(await gaps(world, cid)).toHaveLength(1);
@@ -221,7 +214,6 @@ describe("desk outcomes", () => {
         .where(eq(decisionItems.id, item?.id ?? ""));
       await sub.handle(event);
       expect(await gaps(world, cid)).toHaveLength(2);
-      // An event the runtime didn't write does nothing.
       await sub.handle({ ...event, id: newId("dev"), source: "routine" });
       expect(await gaps(world, cid)).toHaveLength(2);
     },
@@ -263,7 +255,6 @@ describe("desk outcomes", () => {
       });
       expect((await conversation(world, world.member, cid)).runtime.processRun).toBeNull();
 
-      // The motor's dedupe key holds a redelivery to one run.
       const sub = deskOutcomes(server.deps, recorder);
       launches.length = 0;
       await sub.handle(event);
@@ -271,7 +262,6 @@ describe("desk outcomes", () => {
         ["desk", `desk:${event.id}`, event.id, true],
       ]);
 
-      // Unbound since, the bridge starts nothing more, and the conversation still shows its run and why it stopped.
       expect((await world.patch({ sectorId: null })).status).toBe(200);
       launches.length = 0;
       await sub.handle(event);
@@ -367,7 +357,6 @@ describe("desk outcomes", () => {
         role: "owner",
         handle: "ana",
       } as const;
-      // Both admins read `version`. One revokes catalog_search; the other, past any route check, re-sends it.
       await updateDeskBridge(server.deps, me, world.bridgeId, {
         deskConfig: { debounceMs: 0, tools: ["save_lead_field"] },
         expectedVersion: version,
@@ -382,7 +371,6 @@ describe("desk outcomes", () => {
       ]);
       expect((await world.bridgeRow())?.deskConfig.tools).toEqual(["save_lead_field"]);
 
-      // Sent at once against the same read, exactly one lands.
       const at = (await world.bridgeRow())?.version ?? 0;
       const both = await Promise.all([
         world.patch({ deskConfig: { debounceMs: 0, tools: [] }, expectedVersion: at }),
@@ -511,7 +499,6 @@ describe("desk outcomes", () => {
         revokedAt,
       });
       await db.insert(sectorGrants).values([grant(granted.id, null), grant(revoked.id, new Date())]);
-      // Delivery has a `## Returns` subheading of its own, before the real Returns page.
       const faq = (slug: string, title: string, body: string, sectorId: string | null) => ({
         id: newId("wiki"),
         workspaceId: ws,
@@ -539,7 +526,6 @@ describe("desk outcomes", () => {
       ]);
       expect(res.body.reachableBaseIds).toEqual([owned.id, granted.id].sort());
 
-      // The admin is outside the sector, and may still grant the teammate's calendar.
       const saved = await world.patch({
         deskConfig: { calendarAvailability: { calendarIds: [teammate.id] } },
       });

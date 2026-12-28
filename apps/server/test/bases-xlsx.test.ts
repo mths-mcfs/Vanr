@@ -40,10 +40,6 @@ async function makeWorkbookBytes(rows: ExcelJS.CellValue[][], sheetName = "Sheet
   return new Uint8Array(buf instanceof ArrayBuffer ? buf : (buf as Uint8Array));
 }
 
-/**
- * Builds a valid ZIP whose final entry uses general-purpose bit 3 (0x0008) with a 12-byte unsigned
- * or 16-byte signed data descriptor and DEFLATE compression, matching streaming ZIP producers.
- */
 function makeZipWithDataDescriptorOnLastEntry(
   entries: [string, Uint8Array][],
   signedDescriptor: boolean,
@@ -65,7 +61,7 @@ function makeZipWithDataDescriptorOnLastEntry(
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true);
     lv.setUint16(6, flags, true);
-    lv.setUint16(8, 8, true); // DEFLATE
+    lv.setUint16(8, 8, true);
     lv.setUint32(14, isLast ? 0 : crc, true);
     lv.setUint32(18, isLast ? 0 : compressed.byteLength, true);
     lv.setUint32(22, isLast ? 0 : raw.byteLength, true);
@@ -128,12 +124,6 @@ function makeZipWithDataDescriptorOnLastEntry(
   return out;
 }
 
-/**
- * Builds a ZIP whose Central Directory entry for `xl/worksheets/sheet1.xml` points to a smuggled local
- * entry embedded inside `customXml/payload.bin` (a real EOCD/CD-vs-local-header divergence exploit:
- * raw JSZip reads `smuggledSheetXml`, whereas fflate's streaming local-header reader only sees the
- * benign `xl/worksheets/sheet1.xml` and opaque `customXml/payload.bin`).
- */
 function makeCdSmugglingZip(
   benignZipEntries: Record<string, Uint8Array>,
   smuggledSheetXml: Uint8Array,
@@ -144,7 +134,6 @@ function makeCdSmugglingZip(
     smuggledSingle.byteOffset,
     smuggledSingle.byteLength,
   );
-  // Extract just the Local File Header + file data of the smuggled entry (before its Central Directory).
   let smuggledCdPos = -1;
   for (let i = smuggledSingle.byteLength - 22; i >= 0; i--) {
     if (smuggledView.getUint32(i, true) === 0x06054b50) {
@@ -168,7 +157,6 @@ function makeCdSmugglingZip(
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
   const dec = new TextDecoder();
 
-  // Locate EOCD and Central Directory
   let eocdPos = -1;
   for (let i = out.byteLength - 22; i >= 0; i--) {
     if (view.getUint32(i, true) === 0x06054b50) {
@@ -180,7 +168,6 @@ function makeCdSmugglingZip(
   const cdOffset = view.getUint32(eocdPos + 16, true);
   const cdSize = view.getUint32(eocdPos + 12, true);
 
-  // Find payload.bin's data start offset and repoint sheet1.xml's Central Directory record at it.
   let payloadDataOffset = -1;
   let sheetCdPos = -1;
   let pos = cdOffset;
@@ -201,7 +188,6 @@ function makeCdSmugglingZip(
   }
   if (payloadDataOffset === -1 || sheetCdPos === -1) throw new Error("failed to locate CD entries");
 
-  // Patch sheet1.xml's CD record to point to the smuggled local header inside customXml/payload.bin
   view.setUint32(sheetCdPos + 16, smuggledCrc, true);
   view.setUint32(sheetCdPos + 20, smuggledSize, true);
   view.setUint32(sheetCdPos + 24, smuggledSize, true);
@@ -209,7 +195,6 @@ function makeCdSmugglingZip(
   return out;
 }
 
-/** Shifts Central Directory and EOCD offsets of `tailZip` so `headZip + tailZip` forms a ZIP polyglot. */
 function makePolyglotZip(headZip: Uint8Array, tailZip: Uint8Array): Uint8Array {
   const shift = headZip.byteLength;
   const shifted = new Uint8Array(tailZip);
@@ -303,7 +288,6 @@ describe("bases XLSX export and import", () => {
         },
       });
 
-      // 1. Direct binary GET /export.xlsx download route
       const getRes = await ana.browser.fetch(
         `/api/v1/workspaces/${ws}/bases/${base.id}/tables/${table.id}/export.xlsx`,
       );
@@ -336,7 +320,6 @@ describe("bases XLSX export and import", () => {
       expect(sheet.getRow(2).getCell(6).value).toBe("00123");
       expect(sheet.getRow(2).getCell(6).type).toBe(ExcelJS.ValueType.String);
 
-      // 2. Round-trip over real binary HTTP POST /bases/import.xlsx with XLSX_MIME (zero base64 JSON)
       const createRes = await ana.browser.fetch(
         `/api/v1/workspaces/${ws}/bases/import.xlsx?title=${encodeURIComponent("Imported Copy")}`,
         {
@@ -362,7 +345,6 @@ describe("bases XLSX export and import", () => {
       expect(impTable.defs.find((d) => d.name === "Due")?.withTime).toBeUndefined();
       expect(impTable.defs.find((d) => d.name === "Scheduled")?.type).toBe("date");
       expect(impTable.defs.find((d) => d.name === "Scheduled")?.withTime).toBe(true);
-      // Native Excel string cells MUST stay text (never coerced to number or checkbox)
       expect(impTable.defs.find((d) => d.name === "Postal")?.type).toBe("text");
       expect(impTable.defs.find((d) => d.name === "FlagText")?.type).toBe("text");
 
@@ -380,16 +362,13 @@ describe("bases XLSX export and import", () => {
         { start: "2026-08-15" },
         { start: "2026-09-01" },
       ]);
-      // Midnight datetime instant preserves its full timestamp on round-trip
       expect(queried.rows.map((r) => r.props[atId])).toEqual([
         { start: "2026-05-01T00:00:00.000Z" },
         { start: "2026-05-02T14:30:00.000Z" },
       ]);
-      // Leading-zero text postal codes preserve exact strings
       expect(queried.rows.map((r) => r.props[zipId])).toEqual(["00123", "00456"]);
       expect(queried.rows.map((r) => r.props[flagId])).toEqual(["true", "false"]);
 
-      // 3. End-to-end @vanr/client binary transport (exportBaseTableXlsx, importBaseXlsx, importBaseTableXlsx)
       const client = createClient({
         baseUrl: server.url,
         fetch: (url, init) => {
@@ -429,7 +408,6 @@ describe("bases XLSX export and import", () => {
       const stageDef = appendJson.table.defs.find((d) => d.id === "p_stage");
       expect(stageDef?.options?.map((o) => o.name)).toContain("Closed Won");
 
-      // 4. Non-binary Content-Type on binary upload routes is rejected with 415 (CSRF guard intact)
       const badMimeRes = await ana.browser.fetch(
         `/api/v1/workspaces/${ws}/bases/${base.id}/tables/${table.id}/import.xlsx`,
         {
@@ -450,7 +428,6 @@ describe("bases XLSX export and import", () => {
       );
       expect(formMimeRes.status).toBe(415);
 
-      // 5. Reserved Excel worksheet name "History" exports cleanly (200, never 500) and reimports
       const historyBase = await api.create(ws, { title: "History" });
       const historyTable = historyBase.tables[0];
       if (!historyTable) throw new Error("missing History table");
@@ -473,7 +450,6 @@ describe("bases XLSX export and import", () => {
       const parsedHistory = await parseXlsxBuffer(historyBytes);
       expect(parsedHistory).toEqual([["Name"], ["First event"]]);
 
-      // 6. Existing CSV export still works identically
       const csvOut = await api.exportCsv(ws, base.id, table.id);
       expect(csvOut.fileName).toBe("Relatório Vendas.csv");
       expect(csvOut.csv).toContain("Enterprise Deal");
@@ -503,18 +479,15 @@ describe("bases XLSX export and import", () => {
         return { status: res.status, body: (await body(res)) as { error?: { code?: string } } };
       };
 
-      // Plain text disguised as .xlsx
       const notZip = await postImport(new TextEncoder().encode("hello world not a zip"));
       expect(notZip.status).toBe(400);
       expect(notZip.body.error?.code).toBe("base.xlsx_invalid");
 
-      // Valid ZIP missing xl/worksheets/
       const plainZip = zipSync({ "readme.txt": new TextEncoder().encode("hi") });
       const missingSheet = await postImport(plainZip);
       expect(missingSheet.status).toBe(400);
       expect(missingSheet.body.error?.code).toBe("base.xlsx_invalid");
 
-      // Zip bomb: ~6 KB compressed -> 6 MB zeros (>100x compression ratio)
       const bomb = zipSync(
         {
           "[Content_Types].xml": new TextEncoder().encode("<Types/>"),
@@ -526,7 +499,6 @@ describe("bases XLSX export and import", () => {
       expect(bombRes.status).toBe(400);
       expect(bombRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Path traversal inside ZIP
       const traversal = zipSync({
         "[Content_Types].xml": new TextEncoder().encode("<Types/>"),
         "../evil.xml": new TextEncoder().encode("<x/>"),
@@ -536,7 +508,6 @@ describe("bases XLSX export and import", () => {
       expect(travRes.status).toBe(400);
       expect(travRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // XXE / DOCTYPE declaration inside worksheet XML
       const xxe = zipSync({
         "[Content_Types].xml": new TextEncoder().encode("<Types/>"),
         "xl/worksheets/sheet1.xml": new TextEncoder().encode(
@@ -547,7 +518,6 @@ describe("bases XLSX export and import", () => {
       expect(xxeRes.status).toBe(400);
       expect(xxeRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Forged originalSize=1 zip bomb: chunked Unzip aborts as soon as inflated bytes cross the cap.
       const rawBomb = zipSync(
         {
           "[Content_Types].xml": new TextEncoder().encode("<Types/>"),
@@ -609,7 +579,6 @@ describe("bases XLSX export and import", () => {
           { level: 0 },
         );
 
-      // Concatenated ZIP polyglot is rejected due to duplicate entries.
       const goodPolyglotHead = makeSheetZip("", {}, "SafeRow");
       const evilPolyglotTail = makeSheetZip(
         '<mergeCells count="1"><mergeCell ref="A1:XFD1048576"/></mergeCells>',
@@ -621,8 +590,6 @@ describe("bases XLSX export and import", () => {
       expect(polyglotRes.status).toBe(400);
       expect(polyglotRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Central-Directory offset smuggling (inconsistent CD vs Local File Headers)
-      // MUST be rejected outright BEFORE rebuilding the canonical STORE ZIP.
       const benignEntries: Record<string, Uint8Array> = {
         "[Content_Types].xml": enc.encode(
           '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
@@ -644,7 +611,6 @@ describe("bases XLSX export and import", () => {
         '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>EvilRow</t></is></c></row></sheetData></worksheet>',
       );
       const cdSmuggled = makeCdSmugglingZip(benignEntries, smuggledSheet);
-      // Prove raw ExcelJS (without our CD validation) WOULD have been tricked into reading "EvilRow"
       const rawWb = new ExcelJS.Workbook();
       await rawWb.xlsx.load(
         cdSmuggled.buffer.slice(
@@ -653,7 +619,6 @@ describe("bases XLSX export and import", () => {
         ) as ArrayBuffer,
       );
       expect(rawWb.worksheets[0]?.getRow(2).getCell(1).value).toBe("EvilRow");
-      // Our guarded parser strictly rejects inconsistent Central Directory references before rebuilding
       await expect(parseXlsxBuffer(cdSmuggled)).rejects.toMatchObject({
         status: 400,
         code: "base.xlsx_unsafe",
@@ -662,8 +627,6 @@ describe("bases XLSX export and import", () => {
       expect(smuggledRes.status).toBe(400);
       expect(smuggledRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Non-canonical ZIP entry names (./, //, leading /, /./, \) are strictly rejected
-      // before duplicate detection, worksheet classification, XML scanning, or STORE ZIP rebuilding.
       for (const badPath of [
         "./xl/worksheets/sheet1.xml",
         "xl//worksheets/sheet1.xml",
@@ -680,11 +643,8 @@ describe("bases XLSX export and import", () => {
         expect(nonCanonicalRes.body.error?.code).toBe("base.xlsx_unsafe");
       }
 
-      // Worksheet structural limits (<row>, <c>, col bounds) are enforced across ALL
-      // worksheets during streaming preflight BEFORE ExcelJS materializes the workbook.
-      // Variant A: compact multi-sheet cell bomb (> 500,000 cells on Sheet 2, under 40 MB and < 100x ratio)
       const fiftyCells = "<c/>".repeat(50);
-      const manyRowsXml = `<row>${fiftyCells}</row>`.repeat(10_001); // 500,050 cells, ~2.1 MB uncompressed
+      const manyRowsXml = `<row>${fiftyCells}</row>`.repeat(10_001);
       const incompressiblePad = new Uint8Array(35_000);
       for (let i = 0; i < incompressiblePad.length; i++) {
         incompressiblePad[i] = (i * 73 + ((i * i) % 251)) & 0xff;
@@ -703,7 +663,6 @@ describe("bases XLSX export and import", () => {
       expect(cellBombRes.status).toBe(400);
       expect(cellBombRes.body.error?.code).toBe("base.xlsx_too_many_cells");
 
-      // Variant B: hidden Sheet 2 exceeds column cap (GS1 = col 201 > XLSX_LIMITS.maxCols 200) while Sheet 1 has only 1 col
       const sheet2ColBomb = zipSync(
         {
           ...benignEntries,
@@ -717,7 +676,6 @@ describe("bases XLSX export and import", () => {
       expect(colBombRes.status).toBe(400);
       expect(colBombRes.body.error?.code).toBe("base.xlsx_too_many_columns");
 
-      // Variant C: hidden Sheet 2 sparse row beyond maxRows + 1 (row 60,000) rejected before ExcelJS allocates it
       const sheet2RowBomb = zipSync(
         {
           ...benignEntries,
@@ -731,7 +689,6 @@ describe("bases XLSX export and import", () => {
       expect(rowBombRes.status).toBe(400);
       expect(rowBombRes.body.error?.code).toBe("base.xlsx_too_many_rows");
 
-      // Variant D: worksheet targeted via workbook.xml.rels outside xl/worksheets/ is also structurally capped
       const relTargetColBomb = zipSync({
         "[Content_Types].xml": benignEntries["[Content_Types].xml"] as Uint8Array,
         "xl/_rels/workbook.xml.rels": enc.encode(
@@ -745,7 +702,6 @@ describe("bases XLSX export and import", () => {
       expect(relColRes.status).toBe(400);
       expect(relColRes.body.error?.code).toBe("base.xlsx_too_many_columns");
 
-      // Validate BOTH <col min> and <col max> + workbook-wide expanded column budget
       for (const badColsXml of [
         '<cols><col min="100000" max="100000" width="10"/></cols>',
         '<cols><col min="100000" width="10"/></cols>',
@@ -766,7 +722,6 @@ describe("bases XLSX export and import", () => {
         expect(badColRes.body.error?.code).toBe("base.xlsx_unsafe");
       }
 
-      // Excessive expanded <col> definitions across sheets (3 * 16,384 = 49,152 > 32,768) rejected pre-load
       const wideColsSheet = enc.encode(
         '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="16384" width="10"/></cols><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c></row></sheetData></worksheet>',
       );
@@ -783,8 +738,6 @@ describe("bases XLSX export and import", () => {
       expect(expandedColsRes.status).toBe(400);
       expect(expandedColsRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Narrow high-index <col min="16384" max="16384"/> across 3 sheets still triggers
-      // 3 * 16,384 = 49,152 gap-filled column allocations in ExcelJS and must be rejected pre-load.
       const narrowHighColSheet = enc.encode(
         '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="16384" max="16384" width="10"/></cols><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c></row></sheetData></worksheet>',
       );
@@ -801,8 +754,6 @@ describe("bases XLSX export and import", () => {
       expect(gapFillColsRes.status).toBe(400);
       expect(gapFillColsRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // O(N) segment trie rejects file collisions with implicit parent
-      // directories in EITHER order as well as overlong (> 512 bytes) and overly deep (> 32 segments) paths.
       for (const collidingEntries of [
         [
           ...Object.entries(benignEntries),
@@ -837,8 +788,6 @@ describe("bases XLSX export and import", () => {
         expect(collidingRes.body.error?.code).toBe("base.xlsx_unsafe");
       }
 
-      // Valid 2-row workbooks whose final ZIP entry uses a 12-byte unsigned OR
-      // 16-byte signed data descriptor both inflate directly from validated CD/LFH slices and import cleanly.
       const twoRowSheet = enc.encode(
         '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1" t="inlineStr"><is><t>Note</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Row1</t></is></c><c r="B2" t="inlineStr"><is><t>First</t></is></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>Row2</t></is></c><c r="B3" t="inlineStr"><is><t>Second</t></is></c></row></sheetData></worksheet>',
       );
@@ -860,7 +809,6 @@ describe("bases XLSX export and import", () => {
         expect(ddRes.status).toBe(200);
       }
 
-      // Oversized/spoofed <mergeCell> payloads rejected before ExcelJS xlsx.load runs
       for (const badMerge of [
         '<mergeCells count="1"><mergeCell ref="A1:XFD1048576"/></mergeCells>',
         '<mergeCells count="1"><mergeCell data-ref="A1:A1" ref="A1:XFD1048576"/></mergeCells>',
@@ -874,7 +822,6 @@ describe("bases XLSX export and import", () => {
         expect(mergeBombRes.body.error?.code).toBe("base.xlsx_unsafe");
       }
 
-      // Non-anchored worksheet XML entry carrying an oversized mergeCell is rejected
       const nonAnchoredMergeBomb = makeSheetZip("", {
         "foo/xl/worksheets/sheet2.xml": enc.encode(
           '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><mergeCells count="1"><mergeCell ref="A1:XFD1048576"/></mergeCells></worksheet>',
@@ -884,7 +831,6 @@ describe("bases XLSX export and import", () => {
       expect(nonAnchoredRes.status).toBe(400);
       expect(nonAnchoredRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Worksheet referenced through workbook.xml.rels outside xl/worksheets/ is still mergeCell-validated
       const relTargetMergeBomb = zipSync({
         "[Content_Types].xml": enc.encode(
           '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>',
@@ -900,7 +846,6 @@ describe("bases XLSX export and import", () => {
       expect(relTargetRes.status).toBe(400);
       expect(relTargetRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // Unrelated customXml part containing non-worksheet <mergeCell> imports cleanly
       const customXmlValid = makeSheetZip("", {
         "customXml/item1.xml": enc.encode(
           '<?xml version="1.0" encoding="UTF-8"?><root xmlns:app="urn:example"><app:mergeCell/><mergeCell ref="A1:XFD1048576"/></root>',
@@ -909,7 +854,6 @@ describe("bases XLSX export and import", () => {
       const customXmlRes = await postImport(customXmlValid);
       expect(customXmlRes.status).toBe(200);
 
-      // Exceeding the <mergeCell> count cap (> 256 small disjoint merges) is rejected
       const manyMerges = Array.from(
         { length: 257 },
         (_, idx) => `<mergeCell ref="A${idx + 2}:B${idx + 2}"/>`,
@@ -920,7 +864,6 @@ describe("bases XLSX export and import", () => {
       expect(manyMergesRes.status).toBe(400);
       expect(manyMergesRes.body.error?.code).toBe("base.xlsx_unsafe");
 
-      // XML comment opener "<!--" split right at chunk boundary before ">" + oversized mergeCell
       const fullComment = '<!--><mergeCell ref="A1:XFD1048576"/> -->';
       const wholeScan = scanMergeCellRefs(fullComment, { tail: "", mode: "normal" }, true);
       expect(wholeScan.invalid).toBe(false);
@@ -933,14 +876,12 @@ describe("bases XLSX export and import", () => {
       expect(splitPart2.invalid).toBe(false);
       expect(splitPart2.refs).toEqual([]);
 
-      // Also verify split after "<!---" followed by ">" does not falsely close the comment
       const threeDash1 = scanMergeCellRefs("<!---", { tail: "", mode: "normal" }, false);
       expect(threeDash1.state.tail).toBe("-");
       const threeDash2 = scanMergeCellRefs('><mergeCell ref="A1:XFD1048576"/> -->', threeDash1.state, true);
       expect(threeDash2.invalid).toBe(false);
       expect(threeDash2.refs).toEqual([]);
 
-      // Full streaming XLSX import with "<!--" ending at the exact 4096-byte ZIP push chunk boundary
       const commentSnippet = '<!--><mergeCell ref="A1:XFD1048576"/> -->';
       const probeZip = makeSheetZip(commentSnippet);
       const probeIdx = Buffer.from(probeZip).indexOf(Buffer.from("<!--"));
@@ -952,7 +893,6 @@ describe("bases XLSX export and import", () => {
       const boundaryCommentRes = await postImport(boundaryCommentZip);
       expect(boundaryCommentRes.status).toBe(200);
 
-      // Small valid merged cell ranges import cleanly
       const extraAttrValid = makeSheetZip(
         '<mergeCells count="1"><mergeCell data-ref="ignored" ref="A2:B2"/></mergeCells>',
       );
@@ -978,7 +918,6 @@ describe("bases XLSX export and import", () => {
       const { workspaceId: ws } = await seedWorkspace(server, ana, "Ragged XLSX Lab");
       const api = basesApi(ana.browser);
 
-      // Row 1 only defines A1="Name" (B1 empty), while row 2 has A2="Venda" and B2=1250.
       const wb = new ExcelJS.Workbook();
       const wsSheet = wb.addWorksheet("Ragged");
       wsSheet.getCell("A1").value = "Name";
@@ -1091,8 +1030,6 @@ describe("bases XLSX export and import", () => {
         defs: [...table.defs, { id: "col2_prop", name: "Column 2", type: "text" }],
       });
 
-      // A1=" Column 2 ", A2="Original", B1 missing, B2="Substituto"
-      // Must NOT synthesize "Column 2" for B and overwrite A's "Original" value.
       const wb = new ExcelJS.Workbook();
       const wsSheet = wb.addWorksheet("Trimmed");
       wsSheet.getCell("A1").value = " Column 2 ";
@@ -1126,7 +1063,6 @@ describe("bases XLSX export and import", () => {
       expect(queried.rows[0]?.props.col2_prop).toBe("Original");
       expect(queried.rows[0]?.props[extraCol?.id ?? ""]).toBe("Substituto");
 
-      // Explicit duplicate headers mapping to the same existing property must be rejected with 400.
       const dupWb = new ExcelJS.Workbook();
       const dupSheet = dupWb.addWorksheet("Dup");
       dupSheet.addRow(["Name", " Column 2 ", "Column 2"]);
@@ -1165,7 +1101,6 @@ describe("bases XLSX export and import", () => {
         .where(eq(schema.dbTables.id, tableMeta.id));
       if (!tableRow) throw new Error("missing table row");
 
-      // Seed 520 rows (> 500 page size) so both exportCsv and exportXlsx span 2 paginated queryRows calls.
       const actor = { type: "person" as const, id: ana.user.id };
       await importRows(server.deps, tableRow, {
         defs: null,
@@ -1207,15 +1142,11 @@ describe("bases XLSX export and import", () => {
       expect(parsedXlsx).toHaveLength(521);
       expect(new Set(parsedXlsx.slice(1).map((r) => r[0])).size).toBe(520);
 
-      // Exactly one REPEATABLE READ READ ONLY snapshot transaction per export.
       expect(txConfigs).toEqual([
         { isolationLevel: "repeatable read", accessMode: "read only" },
         { isolationLevel: "repeatable read", accessMode: "read only" },
       ]);
 
-      // Schema + view config are loaded INSIDE the REPEATABLE READ READ ONLY
-      // transaction snapshot, so passing a stale pre-deletion table/view snapshot never emits headers
-      // for a deleted column with blank values.
       const schemaBase = await api.create(ws, { title: "Snapshot Schema Base" });
       const schemaTblMeta = schemaBase.tables[0];
       const schemaViewMeta = schemaBase.views[0];
@@ -1233,7 +1164,6 @@ describe("bases XLSX export and import", () => {
         props: { [withCols.titlePropId]: "Item 1", keep_col: "Stay", obsolete_col: "Gone" },
       });
 
-      // Capture pre-deletion table & view rows (still containing "Obsolete")
       const [staleTableRow] = await server.deps.db
         .select()
         .from(schema.dbTables)
@@ -1244,7 +1174,6 @@ describe("bases XLSX export and import", () => {
         .where(eq(schema.dbViews.id, schemaViewMeta.id));
       if (!staleTableRow || !staleViewRow) throw new Error("missing stale rows");
 
-      // Delete "Obsolete" column before the export's REPEATABLE READ transaction opens
       await api.saveSchema(ws, schemaBase.id, withCols.id, {
         parentVersion: withCols.schemaVersion,
         defs: withCols.defs.filter((d) => d.id !== "obsolete_col"),
@@ -1265,14 +1194,12 @@ describe("bases XLSX export and import", () => {
   test(
     "truncates filenames by code points, parses quoted semicolons in numFmt, preserves case-sensitive text columns, and sanitizes edge-apostrophe sheet names",
     async () => {
-      // Quick Win 4: code-point-safe filename truncation never splits astral surrogate pairs
       const astralTitle = `${"a".repeat(79)}𠀀extra`;
       const stem = exportBaseName(astralTitle);
       expect(stem).toBe(`${"a".repeat(79)}𠀀`);
       expect(Array.from(stem)).toHaveLength(80);
       expect(() => encodeURIComponent(`${stem}.xlsx`)).not.toThrow();
 
-      // Quick Win 5: quoted semicolons and escapes in numFmt keep time tokens intact
       expect(numFmtHasTime('"Dia; "yyyy-mm-dd hh:mm:ss')).toBe(true);
       expect(numFmtHasTime('"Dia; "yyyy-mm-dd')).toBe(false);
       expect(numFmtHasTime("yyyy\\;mm-dd hh:mm")).toBe(true);
@@ -1280,8 +1207,6 @@ describe("bases XLSX export and import", () => {
       expect(numFmtHasTime('"hours; "yyyy-mm-dd')).toBe(false);
       expect(numFmtHasTime("yyyy-mm-dd\\\\;hh:mm:ss")).toBe(false);
 
-      // Single-pass edge whitespace + apostrophe stripping and
-      // whole-code-point UTF-16 truncation within 31 code units (never splitting surrogate pairs)
       expect(safeExcelSheetName("' 'Resumo' '")).toBe("Resumo");
       expect(safeExcelSheetName("O'Brien")).toBe("O'Brien");
       expect(safeExcelSheetName("' 'History' '")).toBe("History (1)");
@@ -1292,9 +1217,7 @@ describe("bases XLSX export and import", () => {
       expect(safeAstral30).toBe("a".repeat(30));
       expect(safeAstral30.length).toBeLessThanOrEqual(31);
       expect(safeAstral30.includes("\uFFFD")).toBe(false);
-      // 29 ASCII + 2 UTF-16 code units = exact 31 code units fits intact
       expect(safeExcelSheetName(`${"a".repeat(29)}𠀀`)).toBe(`${"a".repeat(29)}𠀀`);
-      // Round-trip 30 ASCII + astral sheet name through ExcelJS without producing \uFFFD
       const astralWb = new ExcelJS.Workbook();
       astralWb.addWorksheet(safeAstral30).addRow(["Name"]);
       const astralRoundTrip = new ExcelJS.Workbook();
@@ -1306,7 +1229,6 @@ describe("bases XLSX export and import", () => {
       const { workspaceId: ws } = await seedWorkspace(server, ana, "Quick Wins Lab");
       const api = basesApi(ana.browser);
 
-      // End-to-end HTTP export with 79 ASCII chars + astral ideograph succeeds (no URIError in Content-Disposition)
       const astralBase = await api.create(ws, { title: astralTitle });
       const astralTbl = astralBase.tables[0];
       if (!astralTbl) throw new Error("missing astral table");
@@ -1316,9 +1238,6 @@ describe("bases XLSX export and import", () => {
       expect(dlRes.status).toBe(200);
       expect(dlRes.headers.get("content-disposition")).toContain("filename*=UTF-8''");
 
-      // Quick Win 5 + Quick Win 6 end-to-end XLSX import:
-      // - midnight Date with `"Dia; "yyyy-mm-dd hh:mm:ss` keeps `withTime: true`
-      // - repeated strings differing only by case ("SKU-A" vs "sku-a") stay "text" (not "select")
       const wb = new ExcelJS.Workbook();
       const sheet = wb.addWorksheet("Cases");
       sheet.addRow(["Name", "Timestamp", "Code"]);
@@ -1420,12 +1339,10 @@ test(
       { row: 5, column: "Amount", reason: "invalid" },
     ]);
 
-    // A blank row before the failing row keeps the real Excel row number in skippedCells.
     const blankWb = new ExcelJS.Workbook();
     const blankSheet = blankWb.addWorksheet("BlankRow");
     blankSheet.getCell("A1").value = "Name";
     blankSheet.getCell("B1").value = "Amount";
-    // row 2 is intentionally left empty
     blankSheet.getCell("A3").value = "Bad";
     blankSheet.getCell("B3").value = "nope";
     const blankBytes = new Uint8Array((await blankWb.xlsx.writeBuffer()) as ArrayBuffer);

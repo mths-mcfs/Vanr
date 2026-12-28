@@ -22,11 +22,9 @@ import { openDebate } from "../src/debates";
 export interface BenchmarkItem {
   id: string;
   question: string;
-  /** The right answer (compared after normalizing). */
   answer: string;
 }
 
-/** Arithmetic with an answer key (Du et al.'s set: a·b + c − d·e), reproducible by the seed. */
 export function arithmeticItems(n: number, seed = "debate-benchmark"): BenchmarkItem[] {
   const rng = seededRng(seed);
   const int = (lo: number, hi: number) => lo + Math.floor(rng() * (hi - lo + 1));
@@ -40,7 +38,6 @@ export function arithmeticItems(n: number, seed = "debate-benchmark"): Benchmark
   });
 }
 
-/** A sum with + − × and integers, with multiplication's precedence (no eval). */
 function arithmetic(expr: string): number {
   let total = 0;
   for (const m of expr.replace(/\s+/g, "").matchAll(/([+-]?)(\d+(?:\*\d+)*)/g)) {
@@ -63,7 +60,6 @@ const textEvents = (text: string, req: ModelRequest): AsyncIterable<ModelEvent> 
   },
 });
 
-/** A provider that answers with the text the function returns (tests and simulation). */
 export function textProvider(reply: (req: ModelRequest) => string | Promise<string>): ModelProvider {
   return {
     kind: "fake",
@@ -82,19 +78,11 @@ const lastText = (req: ModelRequest) =>
     ?.content.flatMap((c) => (c.type === "text" ? [c.text] : []))
     .join("") ?? "";
 
-/**
- * A simulated panel: each agent gets the sum right with probability `accuracy` (a fixed draw per agent and item) and
- * misses by a small offset; in a challenge round, with probability `conformity`, it adopts the most common answer
- * among the others' (Wynn et al.: the isolated agent gives in). It isn't an LLM: it proves the benchmark measures,
- * and shows what the owner's rule decides in each scenario.
- */
 export function simulatedPanel(opts: { accuracy: number; conformity: number; seed?: string }): ModelProvider {
   const seed = opts.seed ?? "panel";
   return textProvider((req) => {
     const prompt = lastText(req);
     const goal = /<goal>\n([\s\S]*?)\n<\/goal>/.exec(req.system)?.[1] ?? "";
-    // The seed comes from the agent's name (the pseudonym changes with each debate): the same simulated agent misses
-    // the same items in every scenario, and the scenarios stay paired with each other.
     const me = /^You are (.+?) \(@/.exec(req.system)?.[1] ?? "?";
     if (prompt.startsWith("Write the synthesis"))
       return JSON.stringify({ summary: "simulated", decision: "" });
@@ -145,14 +133,12 @@ export interface ItemResult {
   debate: boolean;
   calibrated: boolean | null;
   tokens: { single: number; vote: number; debate: number; calibrated: number };
-  /** Rounds the debate played (round 0 included). */
   roundsPlayed: number;
 }
 
 export interface BenchmarkReport {
   n: number;
   accuracy: { single: number; vote: number; debate: number; calibrated: number | null };
-  /** Mean tokens per item (input + output). The debate spends more: the comparison is not at equal cost. */
   meanTokens: { single: number; vote: number; debate: number; calibrated: number | null };
   debateVsVote: PairedComparison;
   debateVsSingle: PairedComparison;
@@ -172,7 +158,6 @@ type BenchmarkInput = {
   roundLimit?: number;
 };
 
-/** Runs the items on a server already up (agents created), one debate per item, `parallel` at a time. */
 export async function runAccuracyBenchmark(
   deps: AppDeps,
   input: {
@@ -180,7 +165,6 @@ export async function runAccuracyBenchmark(
     initiatedBy: string;
     agentIds: string[];
     items: readonly BenchmarkItem[];
-    /** The debate's challenge rounds (default 1). */
     roundLimit?: number;
     parallel?: number;
     calibrationItems?: number;
@@ -223,7 +207,6 @@ async function runDebate(
     createdBy: { type: "person", id: input.initiatedBy },
     requesterUserId: input.initiatedBy,
     origin: { kind: "manual" },
-    // No cap per debate: the benchmark measures accuracy, not the brake.
     spendCapPercent: 100,
     style: opts.style,
     ...(opts.calibration ? { calibration: opts.calibration } : {}),

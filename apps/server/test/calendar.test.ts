@@ -11,8 +11,6 @@ import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 
 let server: RunningServer;
-// The calendar shows only what is still ahead (a routine's runs, a time to confirm): the clock stays before the
-// November 2026 dates the tests use.
 const NOW = new Date("2026-11-01T00:00:00Z");
 beforeAll(async () => {
   server = await startTestServer({ now: () => NOW });
@@ -115,7 +113,6 @@ describe("calendar", () => {
         expect((await ws.event("calendar_event.saved")).event).toMatchObject({ eventId: e.id });
         const forBeto = await range(beto, workspaceId, "2026-11-01", "2026-11-08");
         expect(forBeto.events.map((x) => x.title)).toEqual(["Meeting with the supplier"]);
-        // Caio isn't a participant: he doesn't see it.
         expect((await range(caio, workspaceId, "2026-11-01", "2026-11-08")).events).toEqual([]);
         expect(
           (await call(caio, workspaceId, "PATCH", `/calendar/events/${e.id}`, { title: "x" })).status,
@@ -141,7 +138,6 @@ describe("calendar", () => {
           allDay: true,
           timezone: "America/Sao_Paulo",
         });
-        // Without participants the whole workspace sees it. The end is inclusive.
         expect(allDay).toMatchObject({ startDate: "2026-11-15", endDate: "2026-11-16" });
         expect((await range(caio, workspaceId, "2026-11-14", "2026-11-20")).events.map((x) => x.id)).toEqual([
           allDay.id,
@@ -185,7 +181,6 @@ describe("calendar", () => {
         recurrence: "daily",
       });
 
-      // Only Wednesday's changes its time.
       const wed = await update(ana, workspaceId, daily.id, {
         start: "2026-11-04T14:00:00Z",
         title: "Daily (afternoon)",
@@ -213,7 +208,6 @@ describe("calendar", () => {
       });
       expect(saturday.status).toBe(404);
 
-      // From Friday on it takes 30 minutes.
       const fri = await update(ana, workspaceId, daily.id, {
         end: "2026-11-06T12:30:00Z",
         scope: "following",
@@ -233,11 +227,9 @@ describe("calendar", () => {
         ["11-10T12", 30],
       ]);
 
-      // Delete only Tuesday's; then the whole old series.
       await remove(ana, workspaceId, daily.id, { scope: "this", instanceStart: "2026-11-03T12:00:00Z" });
       week = await range(ana, workspaceId, "2026-11-02T00:00:00Z", "2026-11-06T00:00:00Z");
       expect(week.events.map((x) => x.start.slice(5, 10))).toEqual(["11-02", "11-04", "11-05"]);
-      // "This and the following" on the continuation; then "all" takes the whole family (exceptions and continuation).
       await remove(ana, workspaceId, fri.id, { scope: "following", instanceStart: "2026-11-10T12:00:00Z" });
       week = await range(ana, workspaceId, "2026-11-02T00:00:00Z", "2026-11-20T00:00:00Z");
       expect(week.events.map((x) => x.start.slice(5, 10))).toEqual([
@@ -265,7 +257,6 @@ describe("calendar", () => {
         timezone: "America/Sao_Paulo",
         rule: { freq: "weekly", weekdays: ["MO"], timezone: "America/Sao_Paulo" },
       });
-      // On the third Monday, an hour later and half an hour longer, for every occurrence.
       await update(ana, workspaceId, weekly.id, {
         start: "2026-11-16T14:00:00Z",
         end: "2026-11-16T15:30:00Z",
@@ -306,13 +297,11 @@ describe("calendar", () => {
           x.start.slice(8, 10),
         );
 
-      // "All" asked on a part (not on the original) deletes the whole series.
       const a = await make();
       const partA = await split(a.id, "05");
       await remove(ana, workspaceId, partA.id, { scope: "all" });
       expect(await days()).toEqual([]);
 
-      // "This and the following" at the start of a part also deletes the parts after it.
       const b = await make();
       const partB1 = await split(b.id, "04");
       await split(partB1.id, "06");
@@ -323,7 +312,6 @@ describe("calendar", () => {
       expect(await days()).toEqual(["02", "03"]);
       await remove(ana, workspaceId, b.id, { scope: "all" });
 
-      // An occurrence edited on its own has no rule: deleting it takes only it, not the series.
       const c = await make();
       const moved = await update(ana, workspaceId, c.id, {
         start: "2026-11-03T15:00:00Z",
@@ -335,8 +323,6 @@ describe("calendar", () => {
       expect(await days()).toEqual(["02", "04", "05", "06", "07", "08"]);
       await remove(ana, workspaceId, c.id, { scope: "all" });
 
-      // An occurrence edited on its own inside a part: "this and the following" on the part and "all" through the
-      // root take it too (it points to the root, not to the part).
       const d = await make();
       const partD = await split(d.id, "05");
       await update(ana, workspaceId, partD.id, {
@@ -377,7 +363,6 @@ describe("calendar", () => {
           rule: { freq: "daily", interval: 1, timezone: "UTC", ...(count ? { count } : {}) },
         });
 
-      // Three days, split at the second: still three, the continuation never runs on.
       const three = await daily("Three days", 3);
       const rest = await update(ana, workspaceId, three.id, {
         scope: "following",
@@ -392,7 +377,6 @@ describe("calendar", () => {
       ]);
       await remove(ana, workspaceId, three.id, { scope: "all" });
 
-      // An occurrence taken out before the split still counts: four days, the second out, split at the third.
       const four = await daily("Four days", 4);
       await remove(ana, workspaceId, four.id, { scope: "this", instanceStart: "2026-11-16T10:00:00Z" });
       await update(ana, workspaceId, four.id, {
@@ -407,8 +391,6 @@ describe("calendar", () => {
       ]);
       await remove(ana, workspaceId, four.id, { scope: "all" });
 
-      // Split, an occurrence moved on its own, then "all" from the continuation: every part takes the new title
-      // and keeps its own times.
       const open = await daily("Stand-up");
       const part = await update(ana, workspaceId, open.id, {
         scope: "following",
@@ -467,8 +449,6 @@ describe("calendar", () => {
       ]);
       await remove(ana, workspaceId, five.id, { scope: "all" });
 
-      // A part moved before the original: "this and the following" from its first occurrence is every
-      // occurrence after it in time, the original's too, for an edit and for a delete.
       const late = await create(ana, workspaceId, {
         title: "Original",
         start: "2027-04-08T12:00:00Z",
@@ -498,8 +478,6 @@ describe("calendar", () => {
       await remove(ana, workspaceId, early.id, { scope: "following", instanceStart: "2027-04-05T12:00:00Z" });
       expect(await listed("2027-04-05T00:00:00Z", "2027-04-14T00:00:00Z")).toEqual([]);
 
-      // An hourly series split at 11:00 and turned daily: the continuation runs at 11:00, its own start (the
-      // series' 09:00 belongs to the hourly rule, not to the new one).
       const hourly = await create(ana, workspaceId, {
         title: "Hourly",
         start: "2027-03-13T09:00:00Z",
@@ -525,8 +503,6 @@ describe("calendar", () => {
       ]);
       await remove(ana, workspaceId, hourly.id, { scope: "all" });
 
-      // 02:30 in New York: on 2027-03-14 that time doesn't exist and the occurrence moves to 03:00 EDT.
-      // Splitting there keeps 02:30 for the days after. The rule's own `times` from a client are ignored.
       const tz = "America/New_York";
       const dst = await create(ana, workspaceId, {
         title: "Early",
@@ -552,11 +528,9 @@ describe("calendar", () => {
         title: "Early, later",
       });
       expect(await starts()).toEqual(before);
-      // The client sends the part's rule back as it read it with another title: the kept local time stays.
       expect(part.rule?.times).toEqual(["02:30"]);
       await update(ana, workspaceId, part.id, { scope: "all", title: "Early, again", rule: part.rule });
       expect(await starts()).toEqual(before);
-      // So does a changed rule (here an end date), on the part and on a new continuation from it.
       const until = { ...part.rule, until: "2027-03-20T00:00:00Z" };
       await update(ana, workspaceId, part.id, { scope: "all", rule: until });
       expect(await starts()).toEqual(before);
@@ -566,11 +540,9 @@ describe("calendar", () => {
         title: "Early, last",
         rule: until,
       });
-      // The rule sent is the person's (its count runs from the 15th); its days stay at 02:30 local.
       const later = (await starts()).slice(2);
       expect(later[0]).toBe("2027-03-15T06:30:00.000Z");
       expect(later.every((at) => at.endsWith("T06:30:00.000Z"))).toBe(true);
-      // A new start for the part gives it its own time again; the continuation made from it keeps its own.
       await update(ana, workspaceId, part.id, { scope: "all", start: "2027-03-14T13:00:00Z" });
       expect(await starts()).toEqual([
         "2027-03-13T07:30:00.000Z",
@@ -631,7 +603,6 @@ describe("calendar", () => {
         createdBy: ana.user.id,
         createdAt: new Date("2026-11-01T00:00:00Z"),
       });
-      // A routine whose saved trigger can't be read doesn't break the range.
       await server.deps.db.insert(schema.routines).values({
         id: newId("rtn"),
         workspaceId,
@@ -656,7 +627,6 @@ describe("calendar", () => {
         call(ana, workspaceId, "POST", "/issues", { title: "Deliver the proposal", dueDate: "2026-11-20" }),
         201,
       );
-      // A closed issue's due date doesn't show.
       const cols = await ok<{ columns: { id: string; stage: string }[] }>(
         call(ana, workspaceId, "GET", "/issue-columns"),
       );
@@ -728,7 +698,6 @@ describe("time zones and limits", () => {
     async () => {
       const { workspaceId, ana } = await team();
       const tz = "America/New_York";
-      // 1 November 2026 lasts 25 hours in New York: the day ends at 05:00Z, not 04:00Z.
       const days = () =>
         create(ana, workspaceId, {
           title: "Day",
@@ -754,7 +723,6 @@ describe("time zones and limits", () => {
       });
       expect([rest.start, rest.end]).toEqual(["2026-11-01T04:00:00.000Z", "2026-11-02T05:00:00.000Z"]);
       await remove(ana, workspaceId, two.id, { scope: "all" });
-      // A single all-day event moved onto that day by its start only.
       const single = await create(ana, workspaceId, {
         title: "One",
         allDay: true,
@@ -764,7 +732,6 @@ describe("time zones and limits", () => {
       });
       const moved = await update(ana, workspaceId, single.id, { start: "2026-11-01T04:00:00Z" });
       expect(moved.end).toBe("2026-11-02T05:00:00.000Z");
-      // A whole-day series moved from an occurrence across that day: it moves by local days, at midnight.
       const daily = await create(ana, workspaceId, {
         title: "Shifted",
         allDay: true,
@@ -779,7 +746,6 @@ describe("time zones and limits", () => {
         start: "2026-11-02T05:00:00Z",
       });
       expect([shifted.start, shifted.end]).toEqual(["2026-11-01T04:00:00.000Z", "2026-11-02T05:00:00.000Z"]);
-      // The same move into another zone: the 23-hour spring-forward day in New York is still one day in Bogota.
       const spring = await create(ana, workspaceId, {
         title: "Spring",
         allDay: true,
@@ -796,7 +762,6 @@ describe("time zones and limits", () => {
       });
       expect([bogota.start, bogota.end]).toEqual(["2026-03-09T05:00:00.000Z", "2026-03-10T05:00:00.000Z"]);
 
-      // A daily 09:00 in New York moved to UTC without a rule: it is 13:00Z every day, also after 1 November.
       const ny = await create(ana, workspaceId, {
         title: "NY",
         timezone: tz,
@@ -844,7 +809,6 @@ describe("time zones and limits", () => {
       const got: CalendarRange = await body(res);
       expect(got.proposals.map((p) => p.title).sort()).toEqual(["Crossing in", "Inside"]);
 
-      // An all-day event from 10:00 to 11:00 the same day would end at midnight, before it starts.
       const sameDay = await call(ana, workspaceId, "POST", "/calendar/events", {
         title: "Off",
         allDay: true,
@@ -882,7 +846,6 @@ describe("time zones and limits", () => {
         rule: { freq: "daily", timezone: "America/New_York" },
       });
       const r = await range(ana, workspaceId, "2026-10-30T00:00:00Z", "2026-11-03T00:00:00Z");
-      // EDT (UTC-4) until Sunday 1 November 2026, EST (UTC-5) from then on.
       expect(r.events.map((e) => e.start)).toEqual([
         "2026-10-30T13:00:00.000Z",
         "2026-10-31T13:00:00.000Z",
@@ -976,11 +939,9 @@ describe("who may call", () => {
         expect([path, (await call(anonymous, workspaceId, method, path, data)).status]).toEqual([path, 401]);
         expect([path, (await call(stranger, workspaceId, method, path, data)).status]).toEqual([path, 404]);
       }
-      // Planning has no participants: Caio (a member) sees it but neither edits nor deletes it.
       const edit = await call(caio, workspaceId, "PATCH", `/calendar/events/${e.id}`, { title: "Mine" });
       expect([edit.status, edit.json.error.code]).toEqual([403, "forbidden"]);
       expect((await call(caio, workspaceId, "DELETE", `/calendar/events/${e.id}`)).status).toBe(403);
-      // A participant other than Beto (Caio) can't answer Beto's proposal; the owner (an admin) can.
       expect((await call(caio, workspaceId, "POST", `/calendar/proposals/${prop}/dismiss`)).status).toBe(404);
       expect(
         (
@@ -1046,7 +1007,6 @@ describe("who may call", () => {
       });
       const db = server.deps.db;
       const real = db.transaction.bind(db);
-      // Beto drops Ana after her request read the event and before its write takes the lock.
       const droppedBeforeTheLock = () => {
         db.transaction = (async (...args: Parameters<typeof real>) => {
           db.transaction = real;
@@ -1142,7 +1102,6 @@ describe("who may call", () => {
       expect((await call(caio, workspaceId, "DELETE", `/calendar/events/${part.id}?scope=all`)).status).toBe(
         403,
       );
-      // A later part made by Ana without Caio: "following" from Caio's part would delete it too.
       await update(ana, workspaceId, part.id, {
         scope: "following",
         instanceStart: "2026-11-19T10:00:00Z",
@@ -1176,7 +1135,6 @@ describe("at the same time", () => {
       participants: [{ type: "person", id: beto.user.id }],
     });
     await update(ana, workspaceId, event.id, { start: "2026-11-14T14:00:00Z", end: "2026-11-14T15:00:00Z" });
-    // Someone else stretches it: the start is the same, the end isn't.
     await update(beto, workspaceId, event.id, { end: "2026-11-14T16:00:00Z" });
     const back = { start: "2026-11-12T14:00:00Z", end: "2026-11-12T15:00:00Z" };
     const stale = await call(ana, workspaceId, "PATCH", `/calendar/events/${event.id}`, {
@@ -1206,7 +1164,6 @@ describe("at the same time", () => {
       end: "2026-11-10T15:00:00Z",
       participants: [{ type: "person", id: beto.user.id }],
     });
-    // Beto opened it as a single event; Ana makes it repeat every Tuesday, with the same times.
     await update(ana, workspaceId, event.id, { rule: { freq: "weekly", weekdays: ["TU"], timezone: "UTC" } });
     const drag = await call(beto, workspaceId, "PATCH", `/calendar/events/${event.id}`, {
       start: "2026-11-10T16:00:00Z",

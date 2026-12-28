@@ -88,9 +88,7 @@ function openBoardSocket(browser: Browser | null, workspaceId: string, fileId: s
     if (typeof ev.data === "string") {
       try {
         inbox.push(JSON.parse(ev.data) as Record<string, unknown>);
-      } catch {
-        // ignore
-      }
+      } catch {}
       notify();
     }
   });
@@ -132,13 +130,11 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
       const fileId = String(created.body.id);
       expect(created.body.version).toBe(1);
 
-      // Ana saves v2 conditionally on parentVersion = 1 -> succeeds.
       const v2Json = makeBoardJson([{ id: "r2", type: "ellipse", x: 10, y: 10, width: 60, height: 60 }]);
       const savedV2 = await uploadBoardVersion(ana, workspaceId, fileId, "arch.excalidraw", v2Json, 1);
       expect(savedV2.status).toBe(200);
       expect(savedV2.body.version).toBe(2);
 
-      // Beto tries to save stale parentVersion = 1 -> 409 file.version_conflict with currentVersion = 2!
       const staleJson = makeBoardJson([{ id: "r3", type: "diamond", x: 20, y: 20, width: 40, height: 40 }]);
       const conflictRes = await uploadBoardVersion(
         beto,
@@ -156,7 +152,6 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
         (conflictRes.body.error as { params?: { currentVersion?: number } }).params?.currentVersion,
       ).toBe(2);
 
-      // Retrying with parentVersion = 2 succeeds cleanly (version 3).
       const retryRes = await uploadBoardVersion(beto, workspaceId, fileId, "arch.excalidraw", staleJson, 2);
       expect(retryRes.status).toBe(200);
       expect(retryRes.body.version).toBe(3);
@@ -172,11 +167,9 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
       const pubBoard = await uploadBoard(ana, workspaceId, "team.excalidraw", v1Json);
       const fileId = String(pubBoard.body.id);
 
-      // Unauthenticated socket is rejected before opening.
       const unauth = openBoardSocket(null, workspaceId, fileId);
       expect(await unauth.opened).toBe(false);
 
-      // Private channel whiteboard rejects non-member Beto on upgrade.
       const privChan = await seedChannel(server, workspaceId, {
         name: "secret-boards",
         visibility: "private",
@@ -186,7 +179,6 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
       const denied = openBoardSocket(beto.browser, workspaceId, String(privBoard.body.id));
       expect(await denied.opened).toBe(false);
 
-      // Authorized co-editors Ana & Beto join the shared room.
       const sockAna = openBoardSocket(ana.browser, workspaceId, fileId);
       const sockBeto = openBoardSocket(beto.browser, workspaceId, fileId);
       try {
@@ -196,7 +188,6 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
         await sockAna.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
         await sockBeto.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
 
-        // Ana broadcasts a live scene update -> Beto receives it immediately!
         const liveScene = makeBoardJson([
           { id: "live_rect", type: "rectangle", x: 12, y: 24, width: 100, height: 60 },
         ]);
@@ -207,12 +198,10 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
           ),
         );
 
-        // Ana persists v2 via conditional multipart save -> Beto receives `{ type: "saved", version: 2 }`.
         const savedV2 = await uploadBoardVersion(ana, workspaceId, fileId, "team.excalidraw", liveScene, 1);
         expect(savedV2.status).toBe(200);
         await sockBeto.waitFor((msgs) => msgs.some((m) => m.type === "saved" && m.version === 2));
 
-        // Trashing the file immediately disconnects live whiteboard sockets with 4403.
         const delRes = await ana.browser.fetch(`/api/v1/workspaces/${workspaceId}/files/${fileId}`, {
           method: "DELETE",
         });
@@ -246,12 +235,10 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
         await sockAna.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
         await sockBeto.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
 
-        // Invalid XSS element (`iframe`) MUST be rejected by server schema validation (not broadcast!).
         const badScene = makeBoardJson([{ id: "evil", type: "iframe", x: 0, y: 0, width: 100, height: 100 }]);
         sockAna.ws.send(JSON.stringify({ type: "scene", scene: badScene }));
         await sockAna.waitFor((msgs) => msgs.some((m) => m.type === "error" && m.code === "invalid_schema"));
 
-        // Peer 1 draws rect_ana; Peer 2 concurrently draws ellipse_beto (starting from empty scene without rect_ana!).
         const anaScene = makeBoardJson([
           {
             id: "rect_ana",
@@ -279,7 +266,6 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
         sockAna.ws.send(JSON.stringify({ type: "scene", scene: anaScene }));
         sockBeto.ws.send(JSON.stringify({ type: "scene", scene: betoScene }));
 
-        // Both Ana and Beto converge to the reconciled scene containing BOTH shapes!
         const hasBoth = (msgs: Record<string, unknown>[]) =>
           msgs.some(
             (m) =>
@@ -291,7 +277,6 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
         await sockAna.waitFor(hasBoth);
         await sockBeto.waitFor(hasBoth);
 
-        // Peer 3 joins after both concurrent edits and immediately receives BOTH drawings in `welcome`!
         sockCarol = openBoardSocket(carol.browser, workspaceId, fileId);
         expect(await sockCarol.opened).toBe(true);
         await sockCarol.waitFor((msgs) =>
@@ -334,7 +319,6 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
         await sockAna.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
         await sockBeto.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
 
-        // Immediately remove Beto from the private channel (< 100ms after connect — well inside old 5s TTL!).
         await server.deps.db
           .delete(schema.channelMemberships)
           .where(
@@ -345,7 +329,6 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
             ),
           );
 
-        // Ana sends a secret drawing -> server MUST recheck Beto's live ACL, send ZERO secret bytes, and close Beto (4403)!
         const secretScene = makeBoardJson([
           { id: "top_secret_shape", type: "rectangle", x: 1, y: 2, width: 30, height: 30, version: 1 },
         ]);
@@ -354,7 +337,6 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
         expect(sockBeto.closedCode()).toBe(4403);
         expect(JSON.stringify(sockBeto.inbox)).not.toContain("top_secret_shape");
 
-        // Rate limit enforcement: rapid flood past 60 msgs / 10s returns `rate_limited` and closes with 4429.
         const pingPayload = JSON.stringify({ type: "ping" });
         for (let i = 0; i < 65; i++) {
           sockAna.ws.send(pingPayload);
@@ -388,7 +370,6 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
         await sockAna.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
         await sockBeto.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
 
-        // Ana draws rect_ana and Beto draws ellipse_beto live in the room.
         const anaOnlyScene = makeBoardJson([
           {
             id: "rect_ana",
@@ -425,7 +406,6 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
           ),
         );
 
-        // Ana saves an in-flight snapshot that ONLY contains rect_ana (pre-Beto snapshot!).
         const saved = await uploadBoardVersion(
           ana,
           workspaceId,
@@ -436,8 +416,6 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
         );
         expect(saved.status).toBe(200);
 
-        // The `saved` broadcast MUST preserve BOTH rect_ana AND ellipse_beto in live `scene`,
-        // while exposing the actual persisted snapshot in `persistedScene`!
         await sockBeto.waitFor((msgs) =>
           msgs.some(
             (m) =>
@@ -452,7 +430,6 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
           ),
         );
 
-        // A latecomer joining after Ana's save MUST STILL receive Beto's live drawing in `welcome`!
         sockCarol = openBoardSocket(carol.browser, workspaceId, fileId);
         expect(await sockCarol.opened).toBe(true);
         await sockCarol.waitFor((msgs) =>
@@ -489,18 +466,14 @@ describe("whiteboard conditional versioning & live co-editing rooms", () => {
           await s.waitFor((msgs) => msgs.some((m) => m.type === "welcome"));
         }
 
-        // First 5 sockets send 48 pings each (= 240 room messages, exhausting the room bucket
-        // while keeping every individual socket well under the 60/socket cap).
         const pingPayload = JSON.stringify({ type: "ping" });
         for (let i = 0; i < 5; i++) {
           for (let n = 0; n < 48; n++) {
             sockets[i]?.ws.send(pingPayload);
           }
         }
-        // Wait briefly so all 240 pings are processed before socket #6 floods past the room cap.
         await Bun.sleep(100);
 
-        // Socket #6 sends 5 pings (well under its own 60/socket limit, but hitting room-only limit > 3 times!).
         const offender = sockets[5]!;
         for (let n = 0; n < 5; n++) {
           offender.ws.send(pingPayload);

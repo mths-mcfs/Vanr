@@ -45,7 +45,6 @@ afterAll(async () => {
 let n = 0;
 const email = (who: string) => `${who}${++n}@assignment-tools.test`;
 
-/** Ana owns the workspace, Beto is a member; Lia is Ana's agent in #general, lent a fake runner. */
 async function team(answer?: Answerer, browser = false) {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Assignments");
@@ -58,7 +57,6 @@ async function team(answer?: Answerer, browser = false) {
 }
 type Team = Awaited<ReturnType<typeof team>>;
 
-/** An active assignment of Lia's in #general, owned by Ana. */
 async function assignmentOf(
   t: Team,
   opts: { commandPolicy?: "always" | "when_safe" | "never"; runnerId?: string | null } = {},
@@ -84,7 +82,6 @@ async function assignmentOf(
   return active;
 }
 
-/** Lia's run in the assignment's thread (or outside it), asked by `asker`, with the tools the runtime would give. */
 async function run(t: Team, threadId: string | null, asker: Person | null = t.ana, channelId = t.general) {
   const [agent] = await server.deps.db.select().from(agents).where(eq(agents.id, t.lia.id));
   if (!agent) throw new Error("agent gone");
@@ -111,7 +108,6 @@ const pendingCommand = async (assignmentId: string) => {
   return id;
 };
 
-/** Wakes the gate's wait on a command (the route's decision), once the wait is registered. */
 const decide = async (commandId: string, value: "allowed" | "denied") => {
   await server.deps.db
     .update(assignmentCommands)
@@ -167,7 +163,6 @@ describe("assignment tools", () => {
         ],
       });
       expect(plan.content).toBe("Plan v1: 0/2 done, 0 passed the verifier.");
-      // Only the verifier marks an item passed: a `passes` the agent sends is dropped.
       const again = await r.call("update_plan", {
         items: [
           { id: "p1", title: "Find the flaky test", criteria: "Named in the notes", passes: true },
@@ -187,7 +182,6 @@ describe("assignment tools", () => {
         "no item nope",
       );
 
-      // Five reports at once: one statement each appends to the notes as they are now, so none is lost.
       await Promise.all([1, 2, 3, 4, 5].map((i) => r.call("report", { text: `finding ${i}` })));
       const [noted] = await server.deps.db.select().from(assignments).where(eq(assignments.id, row.id));
       expect(noted?.findings.map((f) => f.text).sort()).toEqual([1, 2, 3, 4, 5].map((i) => `finding ${i}`));
@@ -211,7 +205,6 @@ describe("assignment tools", () => {
         (await r.call("ask_decision", { question: "q", options: ["a", "b"], recommendation: "c" })).isError,
       ).toBe(true);
 
-      // A file from a channel the assignment doesn't share is not attached to its review.
       const secret = await seedChannel(server, t.workspaceId, {
         name: "board",
         visibility: "private",
@@ -288,7 +281,6 @@ describe("assignment tools", () => {
       const t = await team();
       const row = await assignmentOf(t);
       const r = await run(t, row.threadId);
-      // The same agent's run in another workspace, aimed at this thread.
       const eve = await signedIn(server, "Eve", email("eve"));
       const foreign = await seedWorkspace(server, eve, "Other");
       const misplaced = await r.call("report", { text: "x" }, { workspaceId: foreign.workspaceId });
@@ -319,7 +311,6 @@ describe("assignment tools", () => {
         items: [{ id: "p1", title: "Migrate the database", criteria: "Migration applied" }],
       });
       const r = await run(t, row.threadId);
-      // The attack: the agent drops the item, swaps its criterion and submits.
       await r.call("update_plan", {
         items: [{ id: "p1", title: "Other", criteria: "nothing", status: "dropped" }],
       });
@@ -335,7 +326,6 @@ describe("assignment tools", () => {
         .where(eq(schema.assignmentSubmissions.assignmentId, row.id));
       expect(none).toEqual([]);
 
-      // A plan dropped whole: complete_assignment doesn't submit (before, nothing open was enough).
       const empty = await assignmentOf(t);
       await writePlan(server.deps, empty.id, {
         author: person,
@@ -403,7 +393,6 @@ describe("assignment tools", () => {
       const row = await assignmentOf(t);
       const r = await run(t, row.threadId);
       const base = r.ctx();
-      // The message is written and published, then something after it (a notice) fails.
       const late = {
         postCard: async (body: string, meta: Parameters<typeof base.postCard>[1]) => {
           await base.postCard(body, meta);
@@ -482,11 +471,9 @@ describe("commands on the agent's runner", () => {
       const foreign = await seedWorkspace(server, eve, "Other");
       const theirs = await pairFake(server, eve, foreign.workspaceId, { open });
 
-      // As if the runtime had kept the runner tools of an earlier read: the call itself says no.
       const [lent] = await server.deps.db.select().from(agents).where(eq(agents.id, t.lia.id));
       const kept = await environmentToolsFor({ deps: server.deps, agent: lent as typeof t.lia });
       expect(kept.map((x) => x.name)).toContain("execute_code");
-      // The agent's runner points at the other workspace's runner.
       await server.deps.db
         .update(agents)
         .set({ environmentId: theirs.runnerId })
@@ -508,8 +495,6 @@ describe("commands on the agent's runner", () => {
         expect(out.isError).toBe(true);
       }
 
-      // The assignment's runner is the other workspace's (creating one like that fails, so the row is
-      // written as an older one could be): the job doesn't start there.
       await server.deps.db
         .update(agents)
         .set({ environmentId: t.fake.runnerId })
@@ -544,7 +529,6 @@ describe("commands on the agent's runner", () => {
       const eve = await signedIn(server, "Eve", email("eve"));
       const foreign = await seedWorkspace(server, eve, "Other");
       const theirs = await pairFake(server, eve, foreign.workspaceId, { open });
-      // No runner chosen for the assignment: it uses the agent's, which now points at the other workspace's.
       const row = await assignmentOf(t, { runnerId: null });
       await server.deps.db
         .update(agents)
@@ -578,7 +562,6 @@ describe("commands on the agent's runner", () => {
         "execute_code",
         { command: "deploy.sh" },
         {
-          // While the approval waits, a person lends Lia the other runner; then the approval comes.
           requestApproval: async (req) => {
             await server.deps.db
               .update(agents)
@@ -626,7 +609,6 @@ describe("commands on the agent's runner", () => {
         },
         settleApproval: async () => {},
       };
-      // Beto is a member: he didn't pair the runner and doesn't manage agents.
       const beto = await run(t, null, t.beto);
       const calls: [string, unknown][] = [
         ["execute_code", { command: "cat ~/.ssh/id_rsa" }],
@@ -647,7 +629,6 @@ describe("commands on the agent's runner", () => {
       expect(asked).toEqual([]);
       expect(sent()).toBe(before);
 
-      // Ana paired it; Caio is an admin (manages agents); a routine has no person: all three reach it.
       const caio = await memberOf(server, t.workspaceId, "Caio", email("caio"), "admin");
       for (const who of [t.ana, caio, null]) {
         const out = await (await run(t, null, who)).call("execute_code", { command: "echo ok" }, ask);
@@ -673,7 +654,6 @@ describe("commands on the agent's runner", () => {
         expect(out.content).toContain("was removed");
       }
       expect(requests(t.fake.runner, "exec")).toEqual([]);
-      // The assignment's own runner, revoked: no job starts on it.
       const row = await assignmentOf(t, { runnerId: t.fake.runnerId });
       const job = await (await run(t, row.threadId)).call("start_job", { title: "Fix", prompt: "Fix it" });
       expect(job.content).toContain("no runner");
@@ -706,7 +686,6 @@ describe("commands on the agent's runner", () => {
       expect(big.isError).toBe(true);
       expect(big.content.length).toBeLessThanOrEqual(TOOL_OUTPUT_MAX);
       expect(big.content).toContain("[… cut 988000 chars]");
-      // The stderr's start survives a huge stdout, and the runner's own cut is said.
       expect(big.content).toContain("stderr:\neeee");
       expect(big.content).toContain("(output truncated on the runner)");
 
@@ -717,7 +696,6 @@ describe("commands on the agent's runner", () => {
         })
         .where(eq(runners.id, t.fake.runnerId));
       const before = requests(t.fake.runner, "exec").length;
-      // Even with the workspace asking for every command, nobody is asked to approve one the runner won't run.
       await server.deps.db
         .insert(schema.sandboxPolicies)
         .values({ workspaceId: t.workspaceId, requireApproval: true });
@@ -750,7 +728,6 @@ describe("commands on the agent's runner", () => {
     "the approval gates stay: the workspace's rule and the assignment's command policy decide before the runner",
     async () => {
       const t = await team();
-      // The workspace asks for every command: rejected, nothing reaches the runner.
       await server.deps.db
         .insert(schema.sandboxPolicies)
         .values({ workspaceId: t.workspaceId, requireApproval: true });
@@ -774,11 +751,8 @@ describe("commands on the agent's runner", () => {
         .set({ requireApproval: false })
         .where(eq(schema.sandboxPolicies.workspaceId, t.workspaceId));
 
-      // An assignment that asks for every command: a denial runs nothing; an approval runs it once.
       const row = await assignmentOf(t, { commandPolicy: "always" });
       const a = await run(t, row.threadId);
-      // A force push deletes history: the agent's policy sends it to a person first (K3), so the assignment's
-      // own gate is shown with a plain push.
       const denied = a.call("execute_code", { command: "git push origin main" });
       await decide(await pendingCommand(row.id), "denied");
       expect((await denied).content).toContain("A person denied this command");
@@ -818,7 +792,6 @@ describe("commands on the agent's runner", () => {
       expect(failed?.status).toBe("failed");
       expect(back.frames.some((f) => f.type === "request" && f.op === "job.start")).toBe(true);
 
-      // Nothing holds the assignment: it is still active, with no command waiting and no job running.
       const [still] = await server.deps.db.select().from(assignments).where(eq(assignments.id, row.id));
       expect(still?.status).toBe("active");
       expect(await runningJobsOf(server.deps.db, row.id)).toEqual([]);
@@ -830,7 +803,6 @@ describe("commands on the agent's runner", () => {
       ).toEqual([]);
       vanish = false;
       await t.fake.connect();
-      // The new hello reports the test runner's sandbox as off again.
       await recordSandboxOn(server, t.fake.runnerId);
       expect((await r.call("execute_code", { command: "bun test" })).content).toContain("ran: bun test");
       expect((await r.call("start_job", { title: "Fix", prompt: "Fix the clock test" })).content).toContain(
@@ -915,7 +887,6 @@ describe("commands on the agent's runner", () => {
     async () => {
       const t = await team(undefined, true);
       const r = await run(t, null);
-      // Another run's request commits right before this call's transaction opens: after any read outside it.
       const deps = racing(server, () =>
         server.deps.db.insert(schema.browserInterventions).values({
           id: "bi_concurrent",
@@ -953,7 +924,6 @@ describe("commands on the agent's runner", () => {
         .where(eq(schema.browserInterventions.agentId, t.lia.id));
       expect(canceled?.status).toBe("canceled");
 
-      // The next request isn't held by the one without a card; once the person finishes, the page text counts as A.
       const risk = new RiskTracker();
       const asking = r.call("browser_ask_person", { kind: "captcha", instructions: "Solve it" }, { risk });
       let id = "";
@@ -1035,7 +1005,6 @@ describe("commands on the agent's runner", () => {
         ).ctx();
       };
 
-      // Caio is an admin when the status is planned and a member when it runs.
       const status = await toolOf("environment_status");
       const asCaio = await ctxOf(caio);
       const statusPlan = await status.plan(asCaio, {});
@@ -1047,7 +1016,6 @@ describe("commands on the agent's runner", () => {
         "may not use your runner",
       );
 
-      // A command planned on one runner, with the agent lent another before it runs.
       const other = await pairFake(server, t.ana, t.workspaceId, { open });
       const exec = await toolOf("execute_code");
       const asAna = await ctxOf(t.ana);
@@ -1063,7 +1031,6 @@ describe("commands on the agent's runner", () => {
       expect(requests(other.runner, "exec")).toEqual([]);
       expect(requests(t.fake.runner, "exec")).toEqual([]);
 
-      // The assignment has no runner of its own and the agent's, still connected, was revoked.
       await server.deps.db
         .update(agents)
         .set({ environmentId: t.fake.runnerId })
@@ -1085,7 +1052,6 @@ describe("commands on the agent's runner", () => {
     "start_job doesn't use the personal plan of whoever paired the runner on someone else's assignment",
     async () => {
       const t = await team();
-      // Beto owns the assignment; the runner (with its Claude Code plan) was paired by Ana.
       const row = await createAssignment(server.deps, {
         workspaceId: t.workspaceId,
         agentId: t.lia.id,
@@ -1114,7 +1080,6 @@ describe("commands on the agent's runner", () => {
     "environment_status answers from the runner it checked, even if the agent is lent another right after the check",
     async () => {
       const t = await team();
-      // Beto may use Lia's runner (he paired it); the other one, Ana's, he may not.
       await server.deps.db
         .update(runners)
         .set({ pairedByUserId: t.beto.user.id, workDir: "/fixture/beto-folder" })
@@ -1124,8 +1089,6 @@ describe("commands on the agent's runner", () => {
         .update(runners)
         .set({ workDir: "/fixture/private-folder" })
         .where(eq(runners.id, other.runnerId));
-      // The run's access check (the second one: the plan has its own) reads the members; right after it, Lia is
-      // lent the other runner.
       let checks = 0;
       const swapAfterRunCheck = async () => {
         if (++checks !== 2) return;
@@ -1212,7 +1175,6 @@ describe("commands on the agent's runner", () => {
         await expect(tool.run(ctx, input, { payload: planned.payload })).rejects.toThrow(
           "changed since this call was planned",
         );
-        // With no plan at all (an empty input, no payload) it doesn't reach the runner either.
         await expect(tool.run(ctx, {})).rejects.toThrow("not planned for a runner");
       }
       for (const runner of [t.fake.runner, other.runner])
@@ -1235,7 +1197,6 @@ describe("commands on the agent's runner", () => {
         {
           requestApproval: async (req) => {
             asked++;
-            // While the person decides, Lia is lent the other runner; the element looks the same there.
             await server.deps.db
               .update(agents)
               .set({ environmentId: other.runnerId })
@@ -1282,13 +1243,11 @@ describe("commands on the agent's runner", () => {
         const out = await r.call("browser_press", { key });
         expect(out.isError).toBe(false);
       }
-      // Each one asked the runner what it hits, and sent the element's fingerprint with the key.
       expect(requests(t.fake.runner, "browser.inspect")).toHaveLength(2);
       expect(requests(t.fake.runner, "browser.act").map((f) => [f.args.key, f.args.expect])).toEqual([
         ["Control+Enter", "fp"],
         ["Shift+Space", "fp"],
       ]);
-      // Tab doesn't act like a click: no check.
       await r.call("browser_press", { key: "Tab" });
       expect(requests(t.fake.runner, "browser.inspect")).toHaveLength(2);
     },

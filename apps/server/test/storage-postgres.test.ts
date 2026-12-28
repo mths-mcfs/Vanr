@@ -1,4 +1,4 @@
-// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): the write holds the storage row shared while the destination change waits. VANR_TEST_STORAGE_UNLOCKED=1 removes the lock and CI expects the test to fail.
+// VANR_TEST_STORAGE_UNLOCKED=1 removes storage row lock; CI expects failure.
 import { describe, expect, test } from "bun:test";
 import { openDb, schema } from "@vanr/engine/db";
 import { eq, sql } from "drizzle-orm";
@@ -67,7 +67,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("storage destination race on Post
         body: form,
       });
       await holding;
-      // The change on the second connection.
       const changing = saveStorage({ ...server.deps, db: second.db }, workspaceId, {
         kind: "s3",
         s3: dest("new"),
@@ -75,7 +74,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("storage destination race on Post
         () => "accepted",
         (err: { code?: string }) => err.code ?? "error",
       );
-      // Release the write once the change either waits for a lock or already ended.
       const waitingForLock = async () => {
         for (;;) {
           const rows = await server.deps.db.execute(

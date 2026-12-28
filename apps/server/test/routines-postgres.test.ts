@@ -1,4 +1,4 @@
-// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds the edit's UPDATE while the fire waits; VANR_TEST_DROP_LOCKS=1 removes FOR NO KEY UPDATE and CI expects the forced test to fail (LOCK_OUTCOME_MISMATCH).
+// VANR_TEST_DROP_LOCKS=1 drops FOR NO KEY UPDATE; CI expects LOCK_OUTCOME_MISMATCH.
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
@@ -35,7 +35,6 @@ const withDb = (deps: AppDeps, hooks: Parameters<typeof instrumented>[1]): AppDe
   db: instrumented(deps.db, hooks),
 });
 
-/** A routine that opens a debate (no runtime needed), on, fired by webhook, created through the route. */
 async function webhookRoutine(server: RunningServer, prefix: string) {
   const host = prefix.replaceAll("_", "-");
   const ana = await signedIn(server, "Ana", `ana@${host}.test`);
@@ -91,7 +90,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("routine fires and edits at once 
         "update",
         (side, hooks) => {
           const deps = withDb(server.deps, hooks);
-          // A: the pause, held after its UPDATE. B: the fire that was recorded before it.
           return side === "A"
             ? deps.db
                 .transaction(async (tx) => {
@@ -125,8 +123,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("an event filter's expression on 
   test("attack: an expression that got past the check stops at the time cap, and the database keeps answering", async () => {
     await withServer("rtn_match", async (server) => {
       const { db } = server.deps;
-      // A nested lookaround (refused on save): without the cap, 300 letters took 79 s in this engine. The
-      // `statement_timeout` cuts it, and the count of cuts goes up by one (the proof is the cut, not the clock).
       const match = "(?=a*(?=a*(?=a*(?=a*b))))";
       const cut = eventMatchStats.timeouts;
       expect(await eventMatches(db, { match }, { author: null, labels: [], text: "a".repeat(3990) })).toBe(

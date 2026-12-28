@@ -98,7 +98,6 @@ describe("protocol strings", () => {
         await expect(imap.search({ text: bad })).rejects.toBeInstanceOf(ImapError);
         await expect(ImapClient.open({ ...opts, password: bad })).rejects.toBeInstanceOf(ImapError);
       }
-      // Only the commands a connection and a folder open with: none carries the value, none is the injected one.
       const sent = mail.imapLines.slice(before);
       expect(sent.filter((l) => !/^\w+ (CAPABILITY|LIST)\b/.test(l) || /DELETE|A99/.test(l))).toEqual([]);
       await imap.append("Sent", "Subject: hi\r\n\r\nx");
@@ -133,7 +132,6 @@ describe("protocol strings", () => {
         { from: "a@b.com\r\nRCPT TO:<evil@attacker.com>", to: ["x@y.com"] },
         { from: "a@b.com", to: ["x@y.com\u0000"] },
         { from: "a@b.com>", to: ["x@y.com"] },
-        // Each of these made Nodemailer deliver to somebody else than the text a person approved.
         { from: "a@b.com", to: ["ok@x.test,evil@y.test"] },
         { from: "a@b.com", to: ["ok@x.test;evil@y.test"] },
         { from: "a@b.com", to: ["ok@x.test <evil@y.test>"] },

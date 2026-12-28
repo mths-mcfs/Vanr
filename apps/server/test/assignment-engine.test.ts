@@ -71,7 +71,6 @@ describe("decide (pure)", () => {
       reason: "paused",
       until: at.toISOString(),
     });
-    // The grace ran out while the snapshot was read: the wait still wakes then, not hours later.
     const past = new Date(now.getTime() - 1000);
     expect(decide({ ...working, announceAt: past }, now)).toMatchObject({ until: past.toISOString() });
   });
@@ -93,7 +92,6 @@ describe("decide (pure)", () => {
       type: "ceiling",
       which: "dollars",
     });
-    // The row names the dollar cap `usd` (the contract's kind); the action names the limit it stops at.
     expect(decide({ ...base, ceiling: "usd" }, now)).toEqual({ type: "ceiling", which: "dollars" });
     const warned = { ...base, usage: { dollars: 0, minutes: 0, steps: 25 }, items: [item("p1")] };
     expect(decide(warned, now)).toEqual({ type: "warn", which: "steps" });
@@ -141,7 +139,6 @@ describe("decide (pure)", () => {
       item("b", { milestone: "m2" }),
       item("c", { milestone: "m1" }),
     ];
-    // Milestone m1 comes first (the order of its first item), even with c after b.
     expect(decide({ ...base, items, lastN: { c: 2 } }, now)).toEqual({ type: "work", itemId: "c", n: 3 });
     const judged = [
       item("a", { status: "done", passes: false, checks: 1 }),
@@ -163,7 +160,6 @@ describe("decide (pure)", () => {
     expect(decide({ ...base, items: [item("a", { status: "done", passes: true })] }, now)).toEqual({
       type: "submit",
     });
-    // Only a fix left (the person removed what it fixes): nothing to submit, so it waits instead of looping.
     expect(
       decide(
         { ...base, items: [item("a-fix1", { status: "done", kind: "fix", fixes: "a", passes: true })] },
@@ -215,7 +211,6 @@ describe("on the real agent runtime", () => {
         .where(eq(assignmentWork.assignmentId, row.id));
       expect(work.length).toBeGreaterThan(0);
       const [first] = work;
-      // The turn went out as a message of the assignment's thread and the agent's run on it ended.
       const turns = await server.deps.db.select().from(schema.runs).where(eq(schema.runs.agentId, agentId));
       expect(turns.length).toBeGreaterThan(0);
       expect(turns.every((r) => r.status === "done")).toBe(true);
@@ -233,7 +228,6 @@ describe("the engine on its loop", () => {
   let general = "";
   const runtime = agentRuntime();
   const verify = passing();
-  /** Every `job.start` the runner got, by job id; `hold` keeps the next one unanswered until released. */
   const starts = new Map<string, number>();
   beforeAll(async () => {
     server = await startTestServer({ runtime: runtime.wrap, assignmentVerifier: verify.verifier });
@@ -246,7 +240,6 @@ describe("the engine on its loop", () => {
     await server?.stop();
   }, SERVER_TEST_MS);
 
-  /** An assignment on the runner (Claude Code) with the given plan, started as the start route does. */
   async function onRunner(title: string, plan: string[]) {
     const agentId = await seedAgent(server.deps.db, workspaceId, ana, runner.runnerId);
     const proposed = await createAssignment(server.deps, {
@@ -290,7 +283,6 @@ describe("the engine on its loop", () => {
     (await server.deps.db.select().from(assignmentEvents).where(eq(assignmentEvents.assignmentId, id)))
       .sort((a, b) => a.seq - b.seq)
       .map((e) => (e.itemId ? `${e.kind}:${e.itemId}` : e.kind));
-  /** The runner ends the job the engine sent for this item (attempt `n`) and the server processes its end. */
   async function jobDone(row: AssignmentRow, itemId: string, n = 1) {
     const jobId = jobIdOf(workIdOf(row.id, itemId, n));
     runner.send({
@@ -323,7 +315,6 @@ describe("the engine on its loop", () => {
     "an assignment on the runner goes through its states to done: one item at a time, the verifier, the submission",
     async () => {
       const proposed = await onRunner("Ship the site", ["Build", "Deploy"]);
-      // Proposed: the engine only waits.
       server.deps.assignmentEngine.wake(proposed.id);
       await server.deps.assignmentEngine.idle();
       expect((await reload(proposed.id)).waitReason).toBe("proposed");
@@ -339,7 +330,6 @@ describe("the engine on its loop", () => {
 
       const waiting = await reload(row.id);
       expect([waiting.status, waiting.waitReason]).toEqual(["wrapping_up", "submission"]);
-      // No milestone: each item is its own group, judged before the next one starts.
       expect(verify.seen).toEqual([["p1"], ["p2"]]);
       const [submission] = await server.deps.db
         .select()
@@ -348,7 +338,6 @@ describe("the engine on its loop", () => {
       expect(submission?.status).toBe("pending");
       expect(submission?.checklist.map((c) => c.text)).toEqual(["Build is done", "Deploy is done"]);
 
-      // The person accepts the submission (what the accept route does) and the loop ends.
       const done = await moveAssignment(
         server.deps,
         waiting,
@@ -370,7 +359,6 @@ describe("the engine on its loop", () => {
         "validation_passed:p2",
         "delivered",
       ]);
-      // Each item went out once, as one job, with its proofs.
       const work = await server.deps.db
         .select()
         .from(assignmentWork)
@@ -390,9 +378,7 @@ describe("the engine on its loop", () => {
     async () => {
       const original = server.deps.assignmentEngine;
       const proposed = await onRunner("Fix the build", ["Fix"]);
-      // The first process: its database dies at the step's last write (the job's id on the work row).
       const dying = crashAt(server.deps.db, (values) => "refId" in values);
-      // Its listener of the runs' end goes with it, as in a process that died.
       const gone = { ...server.deps.runtime, onRunEnd: () => {} };
       const first = createEngine(() => ({ ...server.deps, db: dying.db, runtime: gone }), "local", {
         url: null,
@@ -412,18 +398,15 @@ describe("the engine on its loop", () => {
           .from(assignmentWork)
           .where(eq(assignmentWork.id, workIdOf(row.id, "p1", 1)));
         expect([w?.status, w?.refId]).toEqual(["running", null]);
-        // On Postgres DBOS replays the step that didn't finish, with the action it recorded: it sends nothing.
         const jobId = jobIdOf(workIdOf(row.id, "p1", 1));
         expect(await act(server.deps, row.id, { type: "work", itemId: "p1", n: 1 })).toBeNull();
         expect(starts.get(jobId)).toBe(1);
 
-        // The server comes back: a new engine on the same database picks the open assignment up.
         const second = createEngine(() => server.deps, "local", { url: null, version: "1", poolSize: 2 });
         engines.push(second);
         server.deps.assignmentEngine = second;
         await second.start();
         await second.idle();
-        // The job on the air is the step's: the engine waits for it instead of sending another.
         expect((await reload(row.id)).waitReason).toBe("working");
         await jobDone(row, "p1");
         await second.idle();
@@ -472,7 +455,6 @@ describe("the engine on its loop", () => {
           { id: "p2", title: "Two", criteria: "two" },
         ],
       });
-      // Active straight in the database, with nothing waking it: no loop runs it; the test calls the step by hand.
       await server.deps.db
         .update(assignments)
         .set({ status: "active", startedAt: server.deps.now() })
@@ -482,8 +464,6 @@ describe("the engine on its loop", () => {
       await act(server.deps, row.id, { type: "work", itemId: "p1", n: 1 });
       expect(runtime.turns.length).toBe(turnsBefore + 1);
       const run = runtime.turns.at(-1)?.runId ?? "";
-      // The run's end wakes the assignment's loop: a timer far off keeps it waiting, so only the steps called
-      // here send anything.
       await server.deps.db
         .update(assignments)
         .set({ wakeAt: new Date(Date.now() + 3600_000) })
@@ -501,7 +481,6 @@ describe("the engine on its loop", () => {
         await server.deps.db.select().from(messages).where(eq(messages.threadId, row.threadId))
       ).filter((x) => x.meta.assignmentTurn);
       expect(turns).toHaveLength(1);
-      // The person takes p2 out; the step that had already decided to work on it sends nothing.
       await writePlan(server.deps, row.id, {
         author: { type: "person", id: ana.user.id },
         mode: "person",
@@ -562,7 +541,6 @@ describe("the engine on its loop", () => {
     "a job's end processed again after a crash records the item, the proofs and the cost, once",
     async () => {
       const row = await onRunner("Runner", ["A", "B"]);
-      // The runner as executor; the assignment stays proposed (the engine doesn't step in).
       const mk = async (id: string, itemId: string, denied: string[] = []) => {
         const now = new Date();
         const [job] = await server.deps.db
@@ -606,7 +584,6 @@ describe("the engine on its loop", () => {
         ).length;
       const itemOf = async (id: string) => (await planOf(server.deps, row.id)).find((i) => i.id === id);
 
-      // Crash: the first pass recorded the end's event and died before the rest.
       const crashed = await mk(`aj_crash_${row.id}`, "p1");
       await server.deps.db.insert(assignmentEvents).values({
         assignmentId: row.id,
@@ -617,7 +594,6 @@ describe("the engine on its loop", () => {
         data: {},
         at: new Date(),
       });
-      // What the engine does in `reap`, twice (the second changes nothing).
       for (let i = 0; i < 2; i++) {
         await jobEnded(server.deps, crashed);
         await settleJob(server.deps, crashed);
@@ -634,7 +610,6 @@ describe("the engine on its loop", () => {
       const [settled] = await server.deps.db.select().from(runnerJobs).where(eq(runnerJobs.id, crashed.id));
       expect(settled?.settledAt).not.toBeNull();
 
-      // A crash after the blocked command's card: the second pass makes neither another card nor another cost.
       const blocked = await mk(`aj_blocked_${row.id}`, "p2", ["rm -rf build"]);
       await server.deps.db.insert(schema.assignmentCommands).values({
         id: `acmd_${row.id}`,
@@ -657,7 +632,6 @@ describe("the engine on its loop", () => {
     SERVER_TEST_MS,
   );
 
-  /** An agent assignment with one item, paused straight in the database: the loop only waits. */
   async function heldAgentAssignment(title: string) {
     const agentId = await seedAgent(server.deps.db, workspaceId, ana, null);
     const row = await createAssignment(server.deps, {
@@ -703,7 +677,6 @@ describe("the engine on its loop", () => {
     async () => {
       const row = await heldAgentAssignment("Reaped");
       const id = workIdOf(row.id, "p1", 1);
-      // Another loop reaps the attempt while this step is inside runFor.
       runtime.hooks.onTurn = async () => {
         await act(server.deps, row.id, { type: "reap", workId: id });
       };
@@ -727,7 +700,6 @@ describe("the engine on its loop", () => {
       const row = await heldAgentAssignment("Shared run");
       const id = workIdOf(row.id, "p1", 1);
       const next = workIdOf(row.id, "p1", 2);
-      // The turn went into a run attempt 2 holds, and attempt 1 was reaped meanwhile.
       runtime.hooks.onTurn = async (runId) => {
         await act(server.deps, row.id, { type: "reap", workId: id });
         await server.deps.db.insert(assignmentWork).values({
@@ -761,7 +733,6 @@ describe("the engine on its loop", () => {
         .update(assignments)
         .set({ status: "active", dueAt: new Date(Date.now() + 3600_000) })
         .where(eq(assignments.id, row.id));
-      // The decision saw the steps cap hit (0 of 0); the owner raised it to 30 before the step.
       await server.deps.db
         .update(assignments)
         .set({ limits: { dollars: 5, minutes: 480, steps: 30 } })
@@ -787,7 +758,6 @@ describe("the engine on its loop", () => {
           and(eq(schema.assignmentPlanItems.assignmentId, row.id), eq(schema.assignmentPlanItems.id, "p1")),
         );
       const editing: Verifier = async (_deps, _row, items) => {
-        // The person rewrote the criterion while the verifier read the old one.
         await server.deps.db
           .update(schema.assignmentPlanItems)
           .set({ epoch: 1, criteria: "Build and test" })
@@ -846,7 +816,6 @@ describe("the engine on its loop", () => {
     },
     SERVER_TEST_MS,
   );
-  /** On the runner and active straight in the database, with nothing waking it: the test runs the steps. */
   async function idleOnRunner(title: string, plan: string[]) {
     const row = await onRunner(title, plan);
     await server.deps.db
@@ -889,7 +858,6 @@ describe("the engine on its loop", () => {
       });
       await jobEnded(server.deps, job);
       expect((await itemOf(row, "p1"))?.status).toBe("dropped");
-      // Nor does its history say the job did it.
       const events = await server.deps.db
         .select({ kind: schema.assignmentEvents.kind })
         .from(schema.assignmentEvents)
@@ -907,7 +875,6 @@ describe("the engine on its loop", () => {
       const row = await idleOnRunner("Done meanwhile", ["Build"]);
       const action = await stepNext(server.deps, row.id);
       expect(action).toEqual({ type: "work", itemId: "p1", n: 1 });
-      // The item is done right after the claim (on the claim's item_started event), before the last check.
       let fired = false;
       const db = new Proxy(server.deps.db, {
         get(target, prop) {
@@ -955,7 +922,6 @@ describe("the engine on its loop", () => {
       const otherId = newId("aj");
       const hub = server.deps.runners;
       let reaped = false;
-      // Another loop reaps the attempt while this one writes the assignment files to the runner.
       const slow: AppDeps = {
         ...server.deps,
         runners: Object.assign(Object.create(hub), {
@@ -963,7 +929,6 @@ describe("the engine on its loop", () => {
             if (!reaped && args[1] === "write") {
               reaped = true;
               await act(server.deps, row.id, { type: "reap", workId });
-              // Another job of the assignment, on another runner: the cleanup is only this attempt's job.
               await server.deps.db.insert(runnerJobs).values({
                 id: otherId,
                 workspaceId,
@@ -1004,8 +969,6 @@ describe("the engine on its loop", () => {
     async () => {
       const row = await idleOnRunner("Edited meanwhile", ["Build"]);
       const hub = server.deps.runners;
-      // Between the claim and the refusal: the owner edits the item (new epoch, turns cleared) and the new epoch's
-      // own attempt already counted its turn.
       let edited = false;
       const db = new Proxy(server.deps.db, {
         get(target, prop) {
@@ -1057,7 +1020,6 @@ describe("the engine on its loop", () => {
       };
       for (let n = 1; n <= 5; n++) await act(offline, row.id, { type: "work", itemId: "p1", n });
       expect((await itemOf(row, "p1"))?.turns).toBe(0);
-      // The item isn't stuck: with the runner back, the next attempt goes.
       expect(await stepNext(server.deps, row.id)).toMatchObject({ type: "work", itemId: "p1" });
       await server.deps.db.update(assignments).set({ status: "canceled" }).where(eq(assignments.id, row.id));
     },
@@ -1065,10 +1027,6 @@ describe("the engine on its loop", () => {
   );
 });
 
-/**
- * The database of a process that dies at one write: the update whose values match `at` throws, and every query
- * after it throws too (nothing of that process reaches the database any more). `crashed` resolves when it died.
- */
 function crashAt(db: Db, at: (values: Record<string, unknown>) => boolean) {
   let dead = false;
   let died!: () => void;

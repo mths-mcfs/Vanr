@@ -56,7 +56,6 @@ describe("co-editing, presence and draft (P0-03, P0-04)", () => {
     await a.edit((md) => md.replace("One.", "One, edited live."));
     await until(async () => (await b.md()).includes("One, edited live."));
 
-    // Attack: Ana tries to show up as an agent (or as another person) in the presence.
     a.provider.setAwarenessField("user", { id: "agt_fake", name: "Fake Agent", kind: "agent" });
     await until(() =>
       [...(b.provider.awareness?.getStates().values() ?? [])].some((s) => s.user?.id === ana.user.id),
@@ -69,7 +68,6 @@ describe("co-editing, presence and draft (P0-03, P0-04)", () => {
       [...(b.provider.awareness?.getStates().values() ?? [])].some((s) => s.user?.kind === "agent"),
     ).toBe(false);
 
-    // Draft: the published version is still 1; the draft is dirty and saved (autosave).
     await until(async () => (await docRow(page.slug, workspaceId))?.dirty === true);
     const draft = await beto.api.wiki.getWikiPage(workspaceId, page.slug);
     expect(draft).toMatchObject({ version: 1, body: BODY, draft: { parentVersion: 1, dirty: true } });
@@ -92,7 +90,6 @@ describe("co-editing, presence and draft (P0-03, P0-04)", () => {
       author: { type: "person", id: beto.user.id },
     });
     await until(() => a.stateless.some((s) => s.type === "published" && s.version === 2));
-    // Publishing without a change creates no version.
     expect((await ana.api.wiki.publishWikiPageDraft(workspaceId, page.slug)).version).toBe(2);
     a.close();
     b.close();
@@ -129,7 +126,6 @@ describe("co-editing, presence and draft (P0-03, P0-04)", () => {
     await a.edit((md) => md.replace("One.", "One (draft)."));
     await until(async () => (await docRow(page.slug, workspaceId))?.dirty === true);
 
-    // Beto saves through the API (another tab, no session) in another paragraph, over version 1.
     await beto.api.wiki.replaceWikiPage(workspaceId, page.slug, {
       body: BODY.replace("Three.", "Three (API)."),
       parentVersion: 1,
@@ -140,7 +136,6 @@ describe("co-editing, presence and draft (P0-03, P0-04)", () => {
     const merged = await ana.api.wiki.publishWikiPageDraft(workspaceId, page.slug);
     expect(merged).toMatchObject({ version: 3, body: "# Plan\n\nOne (draft).\n\nTwo.\n\nThree (API).\n" });
 
-    // Now both change the same paragraph: a conflict, the draft stays as it is.
     await a.edit((md) => md.replace("Two.", "Two (draft)."));
     await until(async () => (await docRow(page.slug, workspaceId))?.dirty === true);
     await beto.api.wiki.replaceWikiPage(workspaceId, page.slug, {
@@ -157,7 +152,6 @@ describe("co-editing, presence and draft (P0-03, P0-04)", () => {
       body: "# Plan\n\nOne (draft).\n\nTwo (draft).\n\nThree (API).\n",
     });
 
-    // Discarding brings the document back to the published version.
     await a.edit((md) => md.replace("One (draft).", "Junk."));
     await until(async () => (await docRow(page.slug, workspaceId))?.dirty === true);
     await ana.api.wiki.deleteWikiPageDraft(workspaceId, page.slug);
@@ -174,7 +168,6 @@ describe("co-editing, presence and draft (P0-03, P0-04)", () => {
     await a.synced;
     await a.edit((md) => md.replace("Two.", "Two (draft)."));
     await until(async () => (await docRow(page.slug, workspaceId))?.dirty === true);
-    // A new version in the same paragraph: the end of the session doesn't publish over it (conflict).
     await beto.api.wiki.replaceWikiPage(workspaceId, page.slug, {
       body: BODY.replace("Two.", "Two (API)."),
       parentVersion: 1,
@@ -187,7 +180,6 @@ describe("co-editing, presence and draft (P0-03, P0-04)", () => {
     await b.synced;
     expect(await b.md()).toContain("Two (draft).");
     expect((await docRow(page.slug, workspaceId))?.parentVersion).toBe(1);
-    // Without a conflict, the new version that arrives with the session closed goes into the saved draft.
     b.close();
     await unloaded(server);
     await ana.api.wiki.deleteWikiPageDraft(workspaceId, page.slug);
@@ -223,7 +215,6 @@ describe("co-editing, presence and draft (P0-03, P0-04)", () => {
       (s) => s.user?.kind === "agent",
     );
     expect(agent?.user).toMatchObject({ id: "agt_writer", color: "#2f6fed", kind: "agent" });
-    // The cursor points to the block the agent changed.
     const rel = Y.createRelativePositionFromJSON(agent?.cursor?.anchor);
     const abs = Y.createAbsolutePositionFromRelativePosition(rel, a.doc);
     const block = abs?.type as Y.XmlElement | undefined;
@@ -261,10 +252,6 @@ describe("publishing while someone types (P0-03)", () => {
   test(
     "what someone types while the version is saved stays in the draft and goes into the next version",
     async () => {
-      // The search holds the end of the save: it is the window in which the person keeps typing.
-      // A clock that moves a millisecond per read: the typing person's right, read at the connection, stays
-      // within RIGHT_TTL_MS however slow the host is, so their update is applied while the save is held (a
-      // fresh read would wait for the held transaction on PGlite).
       let tick = Date.now();
       const slow = await startTestServer({ wikiDebounceMs: 50, now: () => new Date(tick++) });
       try {
@@ -285,8 +272,6 @@ describe("publishing while someone types (P0-03)", () => {
           const published = ana.api.wiki.publishWikiPageDraft(workspaceId, page.slug);
           await hold.begun;
           await a.edit((md) => `${md.trimEnd()}\n\nThree, typed during the publish.\n`);
-          // The update waits in the page's queue, which the publish holds through its save: it is applied
-          // (and acknowledged) right after the version, on top of it, never inside it.
           expect(a.provider.hasUnsyncedChanges).toBe(true);
           hold.release();
           return published;
@@ -297,7 +282,6 @@ describe("publishing while someone types (P0-03)", () => {
           async () => (await ana.api.wiki.getWikiPage(workspaceId, page.slug)).draft?.dirty === true,
         );
 
-        // A version from outside merges with the draft instead of erasing what was typed.
         await ana.api.wiki.replaceWikiPage(workspaceId, page.slug, {
           body: "One edited.\n\nTwo (API).\n",
           parentVersion: 2,
@@ -331,7 +315,6 @@ describe("attacks on the collaboration socket", () => {
     expect(
       (await fetch(url, { headers: { origin: server.url, cookie: cookie(stranger.browser) } })).status,
     ).toBe(404);
-    // All good, but without asking for a WebSocket.
     expect((await fetch(url, { headers: { origin: server.url, cookie: cookie(ana.browser) } })).status).toBe(
       426,
     );
@@ -344,7 +327,6 @@ describe("attacks on the collaboration socket", () => {
       title: "Secret",
       body: "password",
     });
-    // Two opens the socket in its own workspace and asks for the other one's document.
     const cross = connect(server, two.ana.browser, two.workspaceId, `wiki/${one.workspaceId}/${secret.slug}`);
     await expect(cross.synced).rejects.toThrow(/auth/);
     expect(cross.doc.getXmlFragment(YFRAGMENT).length).toBe(0);
@@ -385,14 +367,12 @@ describe("attacks on the collaboration socket", () => {
     const member = connect(server, beto.browser, workspaceId, name);
     await Promise.all([admin.synced, member.synced]);
     await member.edit((md) => md.replace("One.", "INTRUSION."));
-    // The server answers the rejected update with SyncStatus false (it applied nothing).
     await until(() => member.syncStatus.includes(false));
     await server.deps.wikiLive.settled();
     expect(await admin.md()).not.toContain("INTRUSION");
     expect((await docRow(page.slug, workspaceId))?.dirty).toBe(false);
     expect((await apiError(beto.api.wiki.publishWikiPageDraft(workspaceId, page.slug))).status).toBe(403);
     expect((await apiError(beto.api.wiki.deleteWikiPageDraft(workspaceId, page.slug))).status).toBe(403);
-    // Unlocking drops the connections; on reconnecting, the check applies again.
     admin.close();
     member.close();
   });
@@ -428,7 +408,6 @@ describe("attacks on the collaboration socket", () => {
     });
     await until(() => closed);
     member.close();
-    // Restricting changed the slug: neither the old address nor the new one opens for Beto.
     const moved = `wiki/${workspaceId}/${set.slug}`;
     for (const doc of [name, moved]) {
       const again = connect(server, beto.browser, workspaceId, doc);
@@ -440,7 +419,6 @@ describe("attacks on the collaboration socket", () => {
     await owner.synced;
     expect(await owner.md()).toContain("One.");
     owner.close();
-    // Already restricted, the slug stays: taking Beto off the list drops his open connection by the access.
     await ana.api.wiki.setWikiPageAccess(workspaceId, set.slug, {
       kind: "private",
       userIds: [beto.user.id],
@@ -477,7 +455,6 @@ describe("attacks on the collaboration socket", () => {
     const para = new Y.XmlElement("paragraph");
     para.insert(0, [new Y.XmlText(huge)]);
     b.doc.getXmlFragment(YFRAGMENT).push([para]);
-    // The server closes the sender's connection instead of applying the update.
     await until(() => dropped);
     await server.deps.wikiLive.settled();
     expect((await a.md()).length).toBeLessThan(1000);
@@ -501,7 +478,6 @@ describe("the live session without a test in the origin", () => {
     await until(() => !b.provider.hasUnsyncedChanges);
     b.close();
     await unloaded(server);
-    // The last one out published on the way out: nothing was held back in memory.
     const now = await ana.api.wiki.getWikiPage(workspaceId, page.slug);
     expect(now).toMatchObject({ version: 2, draft: { dirty: false } });
     expect(now.body).toContain("One, last one out.");
@@ -549,7 +525,6 @@ describe("the live session without a test in the origin", () => {
     expect(trashed?.slug).toBe(page.slug);
     const back = await ana.api.wiki.restoreWikiTrash(workspaceId, page.slug);
     expect(back).toMatchObject({ version: 1, body: BODY });
-    // The draft is still saved: whoever reopens the page finds the text that wasn't published.
     const c = connect(server, ana.browser, workspaceId, name);
     await c.synced;
     expect(await c.md()).toContain("One, never published.");
@@ -561,7 +536,6 @@ describe("the live session without a test in the origin", () => {
     async () => {
       const dir = await mkdtemp(join(tmpdir(), "vanr-wiki-"));
       try {
-        // No autosave before the stop: the edit lives only in the server's memory.
         const first = await startTestServer({ env: { DATA_DIR: dir }, wikiDebounceMs: 600_000 });
         const ana = withApi(await signedIn(first, "Ana", email("ana")));
         const { workspaceId } = await seedWorkspace(first, ana, "Shutdown");
@@ -630,7 +604,6 @@ describe("the live session without a test in the origin", () => {
     expect(memberCloseCodes[0]).toBe(4409);
     b.close();
 
-    // Admin opens the promoted policy, appends a review note, and publishes: member's "90%" must never appear.
     const a = connect(server, ana.browser, workspaceId, name);
     await a.synced;
     await until(async () => (await a.md()).includes("10%"));
@@ -662,13 +635,10 @@ describe("the live session without a test in the origin", () => {
     });
     const name = `wiki/${workspaceId}/${page.slug}`;
 
-    // Up-to-date v2 client opens the rich document cleanly with zero Yjs writes.
     const current = connect(server, ana.browser, workspaceId, name);
     await current.synced;
     expect(await current.md(richBody)).toBe(richBody);
 
-    // Explicit outdated schemaVersion=1 gets 4414; legacy v1 tabs omitting schemaVersion get 4403
-    // (a terminal code the v1 web client already stops retrying on without looping).
     for (const [version, expectedCode] of [
       [1, 4414],
       [null, 4403],
@@ -679,13 +649,11 @@ describe("the live session without a test in the origin", () => {
       expect(outdated.doc.getXmlFragment(YFRAGMENT).length).toBe(0);
       outdated.close();
 
-      // Raw socket also closes with the expected code without delivering any Hocuspocus message.
       const raw = await rawSocket(server, beto.browser, workspaceId, version);
       expect(await raw.closed).toBe(expectedCode);
       expect(raw.received).toEqual([]);
     }
 
-    // The v2 document on the server remains completely intact and clean.
     expect(await current.md(richBody)).toBe(richBody);
     expect((await docRow(page.slug, workspaceId))?.dirty).toBe(false);
     current.close();
@@ -706,7 +674,6 @@ describe("the live session without a test in the origin", () => {
       "",
     ].join("\n");
 
-    // Helper building a v1-style Y.Doc (wiki_raw for `==...==`, raw HTML `<details>`, plain text mention).
     const buildV1State = (extraParagraph?: string) => {
       const ydoc = new Y.Doc();
       const frag = ydoc.getXmlFragment(YFRAGMENT);
@@ -743,7 +710,6 @@ describe("the live session without a test in the origin", () => {
       return b64;
     };
 
-    // 1. Clean v1 saved state (`dirty: false`): upgrades to v2 nodes once with 0 edits attributed to Ana.
     const cleanPage = await ana.api.wiki.createWikiPage(workspaceId, { title: "Legacy clean", body });
     const cleanRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, cleanPage.slug);
     await server.deps.db.insert(schema.wikiPageDocs).values({
@@ -768,7 +734,6 @@ describe("the live session without a test in the origin", () => {
     c1.close();
     await unloaded(server);
 
-    // Reopening the already-upgraded state keeps the exact persisted bytes without re-seeding.
     const stateAfterFirst = (await docRow(cleanPage.slug, workspaceId))?.state;
     const c2 = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${cleanPage.slug}`);
     await c2.synced;
@@ -777,7 +742,6 @@ describe("the live session without a test in the origin", () => {
     c2.close();
     await unloaded(server);
 
-    // 2. Dirty v1 draft (`dirty: true`, authored by Beto): preserves draft text and Beto's attribution.
     const dirtyPage = await ana.api.wiki.createWikiPage(workspaceId, { title: "Legacy dirty", body });
     const dirtyRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, dirtyPage.slug);
     const betoActor = { type: "person" as const, id: beto.user.id };
@@ -812,8 +776,6 @@ describe("the live session without a test in the origin", () => {
     const { workspaceId, ana, beto } = await team();
     const md = await wikiMarkdown();
 
-    // (a) v2 draft with real mention, escaped mention, and escaped mention in code span:
-    // reconnecting a tab with its local Y.Doc history must NOT duplicate content or strip backslashes.
     const v2Body = [
       "Mentions: @(vanr:issue:iss_7) e \\@(vanr:issue:iss_7)",
       "",
@@ -832,7 +794,6 @@ describe("the live session without a test in the origin", () => {
     tab1.close();
     await unloaded(server);
 
-    // Reconnect tab1 with the SAME local Y.Doc history and join a second tab concurrently.
     const tab1Re = connect(server, ana.browser, workspaceId, v2Name, { doc: tab1Doc });
     const tab2 = connect(server, beto.browser, workspaceId, v2Name);
     await Promise.all([tab1Re.synced, tab2.synced]);
@@ -842,7 +803,6 @@ describe("the live session without a test in the origin", () => {
     expect(await tab1Re.md(v2Body)).toBe(expectedV2Draft);
     expect(await tab2.md(v2Body)).toBe(expectedV2Draft);
 
-    // Client attempting to tamper with server-owned wiki_meta must be rejected (4413).
     tab2.doc.getMap(YMETA).set("schemaVersion", 1);
     await until(() => tab2.closeCodes.includes(4413));
     tab2.close();
@@ -852,7 +812,6 @@ describe("the live session without a test in the origin", () => {
     tab1Re.close();
     await unloaded(server);
 
-    // Helper building a legacy v1 state (no wiki_meta) where `==x=42==` was stored as plain text.
     const buildV1EqState = () => {
       const ydoc = new Y.Doc();
       const frag = ydoc.getXmlFragment(YFRAGMENT);
@@ -871,7 +830,6 @@ describe("the live session without a test in the origin", () => {
 
     const eqBody = "Value ==x=42== and `==x=42==`.\n\nTrailing.\n";
 
-    // (b) Clean v1 state with `==x=42==`: rebuilds cleanly from baseBody as real highlight with 0 reader edits.
     const cleanEq = await ana.api.wiki.createWikiPage(workspaceId, { title: "V1 clean eq", body: eqBody });
     const cleanEqRow = await pageBySlug(server.deps.db, { workspaceId, system: true }, cleanEq.slug);
     await server.deps.db.insert(schema.wikiPageDocs).values({
@@ -892,9 +850,6 @@ describe("the live session without a test in the origin", () => {
     eqCleanClient.close();
     await unloaded(server);
 
-    // (c) Dirty v1 draft (`dirty: true`) with plain-text `==x=42==` and `@(vanr:...)`: loads preserving
-    // the escaped draft text and edits without error, stamps schemaVersion=2, reconnects without
-    // re-converting, and publishes normally via publishWikiPageDraft.
     const dirtyBase = "Status ==x=42== for @(vanr:person:usr_1) today.\n\nTrailing.\n";
     const dirtyV1Doc = new Y.Doc();
     const dp1 = new Y.XmlElement("paragraph");
@@ -933,7 +888,6 @@ describe("the live session without a test in the origin", () => {
     eqDirtyClient.close();
     await unloaded(server);
 
-    // Reconnecting after unload keeps the exact upgraded bytes without re-converting and publishes normally.
     const stateAfterDirtyUpgrade = (await docRow(dirtyEq.slug, workspaceId))?.state;
     const eqDirtyReconnect = connect(server, beto.browser, workspaceId, dirtyEqName);
     await eqDirtyReconnect.synced;
@@ -949,7 +903,6 @@ describe("the live session without a test in the origin", () => {
   test("rejects same-value wiki_meta rewrites and deletes while preserving authorship (A6)", async () => {
     const { workspaceId, ana, beto } = await team();
 
-    // Same-value `schemaVersion = 2` rewrite and deletion both get SyncStatus false + 4413, keeping Ana sole author.
     const metaPage = await ana.api.wiki.createWikiPage(workspaceId, { title: "Meta lock", body: "Start.\n" });
     const metaName = `wiki/${workspaceId}/${metaPage.slug}`;
     const a = connect(server, ana.browser, workspaceId, metaName);
@@ -998,8 +951,7 @@ describe("the live session without a test in the origin", () => {
     const padTextOf = (doc: Y.Doc) =>
       (doc.getXmlFragment(YFRAGMENT).get(1) as Y.XmlElement).get(0) as Y.XmlText;
 
-    // 1. Dirty v1 draft at 500,000 chars whose 2 v2 escapes expand it to 500,002 chars (> MAX_BODY).
-    const overflowPadLen = MAX_BODY - header.length - 3; // header + "\n\n" + pad + "\n" = 500,000
+    const overflowPadLen = MAX_BODY - header.length - 3;
     const overflowV1State = buildNearLimitV1State(overflowPadLen);
     const overflowPage = await ana.api.wiki.createWikiPage(workspaceId, {
       title: "S13 overflow",
@@ -1017,19 +969,16 @@ describe("the live session without a test in the origin", () => {
     });
     const overflowName = `wiki/${workspaceId}/${overflowPage.slug}`;
 
-    // Opens cleanly without `auth: too_large`, keeping the original v1 bytes in DB while > MAX_BODY.
     const first = connect(server, ana.browser, workspaceId, overflowName);
     await first.synced;
     expect(readSchemaVersion(first.doc)).toBe(2);
     expect((await first.md()).length).toBe(MAX_BODY + 2);
     expect((await docRow(overflowPage.slug, workspaceId))?.state).toBe(overflowV1State);
 
-    // Publishing before shortening still fails with 400 wiki.too_large and leaves DB intact.
     const tooLargeErr = await apiError(ana.api.wiki.publishWikiPageDraft(workspaceId, overflowPage.slug));
     expect(tooLargeErr).toMatchObject({ status: 400, code: "wiki.too_large" });
     expect((await docRow(overflowPage.slug, workspaceId))?.state).toBe(overflowV1State);
 
-    // Leaving without shortening does not overwrite DB or break reconnect.
     first.close();
     await unloaded(server);
     expect((await docRow(overflowPage.slug, workspaceId))?.state).toBe(overflowV1State);
@@ -1037,7 +986,6 @@ describe("the live session without a test in the origin", () => {
     const editor = connect(server, ana.browser, workspaceId, overflowName);
     await editor.synced;
 
-    // Growing (> prevLen), same-length editing (= prevLen), and wiki_meta writes are all rejected (4413).
     const grow = connect(server, beto.browser, workspaceId, overflowName);
     await grow.synced;
     padTextOf(grow.doc).insert(padTextOf(grow.doc).length, "b");
@@ -1063,7 +1011,6 @@ describe("the live session without a test in the origin", () => {
     expect(metaTamper.syncStatus).toContain(false);
     metaTamper.close();
 
-    // Step 1: shorten 500,002 -> 500,001 (accepted, session stays open, DB keeps v1 bytes while > MAX_BODY).
     const acksBeforeStep1 = editor.syncStatus.length;
     padTextOf(editor.doc).delete(padTextOf(editor.doc).length - 1, 1);
     await until(() => editor.syncStatus.length > acksBeforeStep1);
@@ -1078,7 +1025,6 @@ describe("the live session without a test in the origin", () => {
       code: "wiki.too_large",
     });
 
-    // Step 2: shorten 500,001 -> 500,000 (accepted, persists v2 bytes in DB, and publishes cleanly).
     const acksBeforeStep2 = editor.syncStatus.length;
     padTextOf(editor.doc).delete(padTextOf(editor.doc).length - 1, 1);
     await until(() => editor.syncStatus.length > acksBeforeStep2);
@@ -1090,7 +1036,6 @@ describe("the live session without a test in the origin", () => {
     expect(readSchemaVersion(checkDoc)).toBe(2);
     checkDoc.destroy();
 
-    // Once back within MAX_BODY, growing back past MAX_BODY is rejected again with 4413.
     const growAfter = connect(server, beto.browser, workspaceId, overflowName);
     await growAfter.synced;
     padTextOf(growAfter.doc).insert(padTextOf(growAfter.doc).length, "c");
@@ -1103,8 +1048,7 @@ describe("the live session without a test in the origin", () => {
     editor.close();
     await unloaded(server);
 
-    // 2. Dirty v1 draft at 499,998 chars whose 2 v2 escapes land at exactly 500,000 chars persists and publishes directly.
-    const exactPadLen = MAX_BODY - header.length - 5; // 499,998 -> 500,000 after 2 escapes
+    const exactPadLen = MAX_BODY - header.length - 5;
     const exactV1State = buildNearLimitV1State(exactPadLen);
     const exactPage = await ana.api.wiki.createWikiPage(workspaceId, {
       title: "S13 exact limit",
@@ -1155,7 +1099,6 @@ describe("live annotation notifications (#111)", () => {
 
     const annEvents = (client: typeof b) => client.stateless.filter((e) => e.type === "annotations_changed");
 
-    // 1. Proposal create & decide (reject = no body change, then accept = body change).
     const row = await pageBySlug(server.deps.db, { workspaceId, system: true }, page.slug);
     const { row: prop1 } = await createProposal(server.deps, {
       page: row,
@@ -1174,7 +1117,6 @@ describe("live annotation notifications (#111)", () => {
       annEvents(b).some((e) => e.action === "proposal_decided" && e.annotationId === prop1.id),
     );
 
-    // Rollback / failed mutations must emit zero annotations_changed events.
     const countBeforeFailures = annEvents(b).length;
     await apiError(
       ana.api.wiki.decideWikiAnnotation(workspaceId, prop1.id, [{ hunkId: "h1", accept: true }]),
@@ -1197,7 +1139,6 @@ describe("live annotation notifications (#111)", () => {
     await Bun.sleep(100);
     expect(annEvents(b).length).toBe(countBeforeFailures);
 
-    // Accept a second proposal (body changes -> both published and annotations_changed).
     const { row: prop2 } = await createProposal(server.deps, {
       page: row,
       author: { type: "agent", id: "agt_reviewer" },
@@ -1213,7 +1154,6 @@ describe("live annotation notifications (#111)", () => {
       annEvents(b).some((e) => e.action === "proposal_decided" && e.annotationId === prop2.id),
     );
 
-    // 2. Lock the page so Beto reconnects strictly read-only, then test all comment mutations.
     await ana.api.wiki.lockWikiPage(workspaceId, page.slug, true);
     await until(() => b.closeCodes.includes(4409));
     b.close();
@@ -1244,7 +1184,6 @@ describe("live annotation notifications (#111)", () => {
       annEvents(ro).some((e) => e.action === "comment_deleted" && e.annotationId === comment.id),
     );
 
-    // 3. ACL / room isolation: Caio on another page receives nothing, and cannot join a restricted page.
     expect(annEvents(outsider)).toEqual([]);
     const secret = await ana.api.wiki.createWikiPage(workspaceId, { title: "Private", body: "Only Ana." });
     const restricted = await ana.api.wiki.setWikiPageAccess(workspaceId, secret.slug, {
@@ -1344,7 +1283,6 @@ describe("live annotation notifications (#111)", () => {
     await until(() => b1.closeCodes.includes(4403));
     b1.close();
 
-    // Retry path (404 after membership row was already removed) still calls wikiLive.recheckUser.
     const rechecked: string[] = [];
     const origRecheckUser = server.deps.wikiLive.recheckUser;
     server.deps.wikiLive.recheckUser = async (wsId, uid) => {
@@ -1390,8 +1328,6 @@ describe("live annotation notifications (#111)", () => {
     const b = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${scoped.slug}`);
     await b.synced;
 
-    // Simulate another request removing Beto after readableChannel() passes and before
-    // removeChannelMember() runs its transaction, so removeChannelMember() returns false.
     const origTransaction = server.deps.db.transaction.bind(server.deps.db);
     let injectedRace = false;
     server.deps.db.transaction = (async (...args: Parameters<typeof origTransaction>) => {
@@ -1418,7 +1354,6 @@ describe("live annotation notifications (#111)", () => {
       );
       expect(injectedRace).toBe(true);
       expect(removed.status).toBe(404);
-      // Must close well before RIGHT_TTL_MS (5_000 ms), proving recheckUser ran even when removed === false.
       await until(() => b.closeCodes.includes(4403), 2_000);
 
       await b.edit((md) => md.replace("Original", "INTRUSION"));
@@ -1454,14 +1389,12 @@ describe("live annotation notifications (#111)", () => {
       parentVersion: page.version,
     });
     expect(promoted.status).toBe(200);
-    // Governor edits the official policy: tip enters review (draft + officialVersion = 2).
     const inReview = await ana.api.wiki.replaceWikiPage(workspaceId, page.slug, {
       body: "# Plan\n\nRevised in review.\n",
       parentVersion: 2,
     });
     expect(inReview).toMatchObject({ docStatus: "draft", version: 3, officialVersion: 2 });
 
-    // Even if the draft tip's docKind changes to doc, the pinned official revision is still a policy.
     const kindChanged = await ana.browser.json(`${W}/pages/${page.slug}/meta`, "PATCH", {
       parentVersion: 3,
       docKind: "doc",
@@ -1484,7 +1417,6 @@ describe("live annotation notifications (#111)", () => {
     expect((await apiError(beto.api.wiki.publishWikiPageDraft(workspaceId, page.slug))).status).toBe(403);
     expect((await apiError(beto.api.wiki.deleteWikiPageDraft(workspaceId, page.slug))).status).toBe(403);
 
-    // Explicit demote clears officialVersion and triggers recheckPage on open connections.
     let closed = false;
     member.provider.on("close", () => {
       closed = true;
@@ -1498,7 +1430,6 @@ describe("live annotation notifications (#111)", () => {
     await until(() => closed);
     member.close();
 
-    // After demotion, a plain member can edit and publish live again.
     const memberAfter = connect(server, beto.browser, workspaceId, name);
     await memberAfter.synced;
     await memberAfter.edit((md) => md.replace("Revised", "Member edit"));

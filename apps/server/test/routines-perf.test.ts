@@ -37,7 +37,6 @@ const ok = (res: Called, status = 200) => {
 const ROUTINE_SQL_TABLES =
   /\b(routines|routine_executions|channels|channel_memberships|sector_members|agents|sectors|mail_connections|runs)\b/;
 
-/** Counts SQL statements touching routine/ACL/estimate tables on the underlying PGlite client. */
 async function countQueries<T>(fn: () => Promise<T>): Promise<{ result: T; queries: number }> {
   // biome-ignore lint/suspicious/noExplicitAny: PGlite test instrumentation
   const client = (server.deps.db as any).$client;
@@ -166,48 +165,38 @@ describe("routines & calendar performance + ACL parity", () => {
       };
 
       const rows = [
-        // 1. Private channel routine (admin/owner NOT in channel -> hidden; creator & outsider -> visible)
         await insertRow("private-ch", {
           target: { kind: "channel", channelId: privateCh },
         }),
-        // 2. Creator exception: creator is NOT in creatorLeftCh, still sees routine & draft
         await insertRow("creator-left-ch", {
           target: { kind: "channel", channelId: creatorLeftCh },
           draft: makeDraft({ kind: "channel", channelId: creatorLeftCh }, "creator-left"),
         }),
-        // 3. Public routine with draft targeting private channel admin/owner CANNOT read
         await insertRow("public-with-private-draft", {
           target: { kind: "channel", channelId: general },
           draft: makeDraft({ kind: "channel", channelId: privateCh }, "private-draft"),
         }),
-        // 4. DM & conversation routines (creator-only, hidden from admin & owner)
         await insertRow("dm-routine", { target: { kind: "dm" } }),
         await insertRow("conv-routine", { target: { kind: "conversation" } }),
-        // 5. Public routine with DM draft (admin can edit routine but cannot read creator's DM draft)
         await insertRow("public-with-dm-draft", {
           target: { kind: "channel", channelId: general },
           draft: makeDraft({ kind: "dm" }, "dm-draft"),
         }),
-        // 6. File & debate routines (workspace-visible)
         await insertRow("file-routine", { target: { kind: "file" } }),
         await insertRow("debate-routine", {
           target: { kind: "debate", agentIds: [agent.id], roundLimit: 1 },
         }),
-        // 7. Process routine in sectorLeadId (visible to creator/lead, sectorMember, admin/owner; hidden from outsider)
         await insertRow("process-lead", {
           target: { kind: "process", processId: procLeadId, inputMapping: {} },
           sectorId: sectorLeadId,
           agentId: null,
           draft: makeDraft({ kind: "process", processId: procLeadId, inputMapping: {} }, "proc-lead"),
         }),
-        // 8. Process routine in sectorRemovedId (creator removed from sector -> creator CANNOT see it!)
         await insertRow("process-removed", {
           target: { kind: "process", processId: procRemovedId, inputMapping: {} },
           sectorId: sectorRemovedId,
           agentId: null,
         }),
-        // 9. Non-process sector routine where creator was demoted to member:
-        //    creator still sees routine, but editsRoutine is false -> draft hidden & canSkip false
         await insertRow("sector-demoted-channel", {
           target: { kind: "channel", channelId: general },
           sectorId: sectorDemotedId,
@@ -280,7 +269,6 @@ describe("routines & calendar performance + ACL parity", () => {
         ok(await call(outsider, "GET", `${ws(workspaceId)}/routines`)) as { routines: Routine[] }
       ).routines;
 
-      // Admin cannot see private-ch, dm, conversation; sees public-with-private-draft without its draft
       expect(adminList.some((r) => r.id === byName("private-ch").id)).toBe(false);
       expect(adminList.some((r) => r.id === byName("dm-routine").id)).toBe(false);
       expect(adminList.some((r) => r.id === byName("conv-routine").id)).toBe(false);
@@ -288,14 +276,11 @@ describe("routines & calendar performance + ACL parity", () => {
       expect(adminList.find((r) => r.id === byName("public-with-dm-draft").id)?.draft).toBeNull();
       expect(adminList.some((r) => r.id === byName("process-lead").id)).toBe(true);
 
-      // Creator sees creator-left-ch + draft, sees sector-demoted-channel WITHOUT draft, does NOT see process-removed
       expect(creatorList.find((r) => r.id === byName("creator-left-ch").id)?.draft).not.toBeNull();
       expect(creatorList.find((r) => r.id === byName("sector-demoted-channel").id)?.draft).toBeNull();
       expect(creatorList.some((r) => r.id === byName("process-removed").id)).toBe(false);
 
-      // Outsider reads privateCh, sees public-with-private-draft, but cannot edit -> draft is null
       expect(outsiderList.find((r) => r.id === byName("public-with-private-draft").id)?.draft).toBeNull();
-      // Direct toRoutines call without preloaded access preserves draft ACL
       const [directAdmin] = await toRoutines(
         server.deps,
         { workspaceId, userId: admin.user.id, role: "admin", handle: "admin" },
@@ -355,7 +340,6 @@ describe("routines & calendar performance + ACL parity", () => {
         },
       ]);
 
-      // 1. Insert 14 older readable runs for `routineId`
       const readableRunIds: string[] = [];
       for (let i = 1; i <= 14; i++) {
         const runId = newId("run");
@@ -383,11 +367,6 @@ describe("routines & calendar performance + ACL parity", () => {
         });
       }
 
-      // 2. Insert NEWER rows that MUST be filtered BEFORE ROW_NUMBER():
-      //    - 10 future runs (excluded from history)
-      //    - 10 channel-less test runs (excluded from history)
-      //    - 15 unreadable private-channel runs with costs (excluded for Bob from both history and costs)
-      //    - 15 run_id IS NULL rows (excluded from recentRoutineCosts)
       for (let i = 1; i <= 10; i++) {
         await db.insert(schema.routineExecutions).values({
           id: `rex_future_${String(i).padStart(2, "0")}`,
@@ -445,25 +424,21 @@ describe("routines & calendar performance + ACL parity", () => {
         });
       }
 
-      // Bob must still see ALL 10 readable costs (newest to oldest: 14 down to 5)
       const bobCosts =
         (await recentRoutineCosts(db, [routineId], { workspaceId, userId: bob.user.id })).get(routineId) ??
         [];
       expect(bobCosts).toEqual([14, 13, 12, 11, 10, 9, 8, 7, 6, 5]);
 
-      // Bob's GET /routines history must exclude future, channel-less test, and private runs BEFORE ROW_NUMBER()
       const bobRoutines = (
         ok(await call(bob, "GET", `${ws(workspaceId)}/routines`)) as { routines: Routine[] }
       ).routines;
       const bobView = bobRoutines.find((r) => r.id === routineId);
       expect(bobView).toBeDefined();
       expect(bobView?.recentFires).toHaveLength(14);
-      // None of the private "failed" runs or future "skipped" runs leak into Bob's top 14
       expect(bobView?.recentFires.every((f) => f.status === "silent" || f.status === "ok")).toBe(true);
       expect(bobView?.recentFires.every((f) => new Date(f.at) <= NOW)).toBe(true);
       expect(bobView?.lastRun).toEqual(bobView?.recentFires[0] ?? null);
 
-      // 3. Identical `at` timestamp tie-breaker: insert 20 runs with the exact same `at`
       const sameAt = new Date(NOW.getTime() - 5_000);
       const statuses = ["ok", "failed", "silent", "skipped"] as const;
       const statusFor = (i: number) => (i === 20 ? "failed" : (statuses[i % statuses.length] ?? "ok"));
@@ -483,7 +458,6 @@ describe("routines & calendar performance + ACL parity", () => {
           id: `rex_tie_${String(i).padStart(2, "0")}`,
           routineId: tieRoutineId,
           at: sameAt,
-          // Distinct status for the highest index (20 = "failed", 19 = "silent", ...)
           status: statusFor(i),
           trigger: "schedule",
           channelId: general,
@@ -496,7 +470,6 @@ describe("routines & calendar performance + ACL parity", () => {
         (await recentRoutineCosts(db, [tieRoutineId], { workspaceId, userId: bob.user.id })).get(
           tieRoutineId,
         ) ?? [];
-      // Must pick top 10 by id DESC: rex_tie_20 (200) down to rex_tie_11 (110)
       expect(tieCosts).toEqual([200, 190, 180, 170, 160, 150, 140, 130, 120, 110]);
 
       const tieRoutines = (
@@ -617,11 +590,9 @@ describe("routines & calendar performance + ACL parity", () => {
       const from = new Date("2026-11-10T00:00:00Z");
       const to = new Date("2026-11-12T00:00:00Z");
 
-      // Warm up auth/session lookups before counting SQL queries
       ok(await call(small.bob, "GET", `${ws(small.workspaceId)}/routines`));
       ok(await call(large.bob, "GET", `${ws(large.workspaceId)}/routines`));
 
-      // 1. GET /routines (non-creator member with channel + sector ACL + drafts)
       const qListSmall = await countQueries(() =>
         call(small.bob, "GET", `${ws(small.workspaceId)}/routines`),
       );
@@ -631,10 +602,8 @@ describe("routines & calendar performance + ACL parity", () => {
       expect(ok(qListSmall.result).routines).toHaveLength(4);
       expect(ok(qListLarge.result).routines).toHaveLength(30);
       expect(qListLarge.queries).toBe(qListSmall.queries);
-      // routines + readable channels + sector_members + recentFires + visiblyRunning
       expect(qListLarge.queries).toBeLessThanOrEqual(6);
 
-      // 2. routineSlots (owner with seesSpend + file + debate + channel + sector routines)
       const qCalSmall = await countQueries(() =>
         routineSlots(
           server.deps,
@@ -654,7 +623,6 @@ describe("routines & calendar performance + ACL parity", () => {
       expect(qCalLarge.queries).toBe(qCalSmall.queries);
       expect(qCalLarge.queries).toBeLessThanOrEqual(8);
 
-      // 3. recentRoutineCosts is strictly 1 SQL query regardless of routine count
       const qCostSmall = await countQueries(() =>
         recentRoutineCosts(server.deps.db, small.routineIds, {
           workspaceId: small.workspaceId,

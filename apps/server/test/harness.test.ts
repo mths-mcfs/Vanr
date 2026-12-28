@@ -16,7 +16,6 @@ beforeAll(async () => {
 }, SERVER_TEST_MS);
 afterAll(() => server.stop(), SERVER_TEST_MS);
 
-/** The response's status, or `"parked"` when it hasn't come within 2 s: a write left held never answers. */
 async function statusWithin(res: Promise<Response>): Promise<number | "parked"> {
   return Promise.race([res.then((r) => r.status), Bun.sleep(2_000).then(() => "parked" as const)]);
 }

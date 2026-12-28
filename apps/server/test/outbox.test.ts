@@ -50,13 +50,11 @@ const {
 } = schema;
 let n = 0;
 const email = (who: string) => `${who}${++n}@outbox.test`;
-// Every test starts with nothing due: what a test left queued goes out (or fails) here.
 afterEach(async () => {
   later();
   while ((await deliverDue(server.deps)) > 0) {}
 });
 
-/** The deadline passes. */
 const later = () => {
   clock = new Date(clock.getTime() + WINDOW_MS + 1000);
 };
@@ -76,7 +74,6 @@ async function team() {
     appearance: { color: "blue", eyes: "dot", adornment: "none" },
   });
   const sales = await seedChannel(server, workspaceId, { name: `sales${n}`, members: [ana, beto] });
-  // The agent's answer in #general, where the receipt of its actions shows.
   const channel = await channelInWorkspace(server.deps.db, workspaceId, general);
   if (!channel) throw new Error("no channel");
   const { message: reply } = await postMessage(server.deps, {
@@ -86,7 +83,6 @@ async function team() {
     body: "On it.",
     clientId: null,
   });
-  /** The run's context, as runtime/tools builds it: the action is recorded on the agent's answer. */
   const ctx = (deps: AppDeps = server.deps): OutboxRun => ({
     deps,
     workspaceId,
@@ -110,7 +106,6 @@ async function team() {
 }
 type Team = Awaited<ReturnType<typeof team>>;
 
-/** The runtime with `wakeAt` watched: it says when the send asked to be woken. */
 function withWakeAt(wakes: Date[]): AppDeps {
   return { ...server.deps, runtime: { ...server.deps.runtime, wakeAt: (at: Date) => wakes.push(at) } };
 }
@@ -146,7 +141,6 @@ describe("queueing", () => {
       });
       expect(row.status).toBe("pending");
       expect(await actionOf(row.id)).toBeTruthy();
-      // The tests' timer is off: the runtime's sweep delivers it once the window passed, and only once.
       await server.runtime.tick();
       expect((await rowOf(row.id))?.status).toBe("pending");
       clock = new Date(clock.getTime() + WINDOW_MS + 1000);
@@ -176,7 +170,6 @@ describe("queueing", () => {
         kind: "message_posted",
         target: { type: "outbox", id: row.id, title: "#sales" },
         params: { outboxId: row.id, sendAt: sendAt.toISOString() },
-        // A post can still be retracted once out: the usual window, not the send's.
         revertibleUntil: null,
       });
       expect(await bodiesIn(t.sales)).not.toContain("Flash sale");
@@ -312,7 +305,6 @@ describe("a post with an undo window", () => {
     async () => {
       const t = await team();
       const row = await queuePost(t, "Open on Saturday");
-      // Before the deadline a pass delivers nothing.
       expect(await deliverDue(server.deps)).toBe(0);
       expect(await bodiesIn(t.sales)).not.toContain("Open on Saturday");
       later();
@@ -324,7 +316,6 @@ describe("a post with an undo window", () => {
       expect(posted).toMatchObject({ authorKind: "agent", authorId: t.agentId });
       expect(await rowOf(row.id)).toMatchObject({ status: "sent", sentAt: clock, error: null });
       expect((await actionOf(row.id))?.target).toEqual({ type: "message", id: posted.id, title: "#sales" });
-      // Another pass doesn't send it again.
       expect(await deliverDue(server.deps)).toBe(0);
       expect((await bodiesIn(t.sales)).filter((b) => b === "Open on Saturday")).toHaveLength(1);
     },
@@ -336,7 +327,6 @@ describe("a post with an undo window", () => {
     async () => {
       const t = await team();
       const row = await queuePost(t, "Promo");
-      // An item of another workspace isn't canceled by its id.
       const other = await team();
       expect(cancelQueued(server.deps, other.workspaceId, row.id, other.ana.user.id)).rejects.toMatchObject({
         status: 409,
@@ -348,9 +338,7 @@ describe("a post with an undo window", () => {
       expect(await deliverDue(server.deps)).toBe(0);
       expect(await bodiesIn(t.sales)).not.toContain("Promo");
       expect(await rowOf(row.id)).toMatchObject({ status: "canceled", canceledByUserId: t.beto.user.id });
-      // Undoing again answers what it is: canceled.
       expect(await cancelQueued(server.deps, t.workspaceId, row.id, t.beto.user.id)).toBeUndefined();
-      // Too late is a 409: it went out.
       const sent = await queuePost(t, "Out already");
       later();
       await deliverDue(server.deps);
@@ -375,7 +363,6 @@ describe("a post with an undo window", () => {
         .insert(channelMemberships)
         .values({ channelId: secret, memberType: "agent", memberId: t.agentId });
       const row = await queuePost(t, "leaked", secret);
-      // Within the window the owner takes the agent out of the private channel.
       await server.deps.db
         .delete(channelMemberships)
         .where(and(eq(channelMemberships.channelId, secret), eq(channelMemberships.memberId, t.agentId)));
@@ -410,7 +397,6 @@ describe("a post with an undo window", () => {
       later();
       await deliverDue(server.deps);
       expect(await rowOf(archived.id)).toMatchObject({ status: "failed", error: "The channel is gone" });
-      // Deleting the channel took the agent's answer and its receipt with it; the row still fails.
       expect(await rowOf(gone.id)).toMatchObject({ status: "failed", error: "The channel is gone" });
     },
     SERVER_TEST_MS,
@@ -456,8 +442,7 @@ describe("a post with an undo window", () => {
       const posted = (await bodiesIn(t.sales)).filter((b) => b === "cancel or send").length;
       expect({ status, canceled, posted }).toEqual(
         status === "canceled"
-          ? // Every undo answers canceled; only one of them made it so.
-            { status, canceled: 4, posted: 0 }
+          ? { status, canceled: 4, posted: 0 }
           : { status: "sent", canceled: 0, posted: 1 },
       );
     },
@@ -470,7 +455,6 @@ describe("a post with an undo window", () => {
       const t = await team();
       const row = await queuePost(t, "not yet");
       later();
-      // The pass reads the due list; before it claims, the item's deadline moves past the clock.
       const db = afterDueRead(server.deps, () =>
         server.deps.db
           .update(outbox)
@@ -521,7 +505,6 @@ describe("an email with an undo window", () => {
       level: "read_write",
       policy: { recipientAllowlist: ["@client.test"], autoSend: true, sendsPerDay: 5 },
     });
-    /** Queues an email as mail_send does: the day's quota is reserved first. */
     const queueMail = async (deps: AppDeps = withWakeAt([])) => {
       const usageId = await reserveUsage(server.deps, {
         workspaceId: t.workspaceId,
@@ -634,7 +617,6 @@ describe("an email with an undo window", () => {
       const first = await t.queueMail();
       const second = await t.queueMail();
       expect(await t.reserved()).toBe(2);
-      // The password was changed on the mail server: the login is rejected and nothing goes out.
       const sealer = createSealer(server.deps.config.authSecret, "mail");
       const sealed = t.account.secret;
       if (!sealed) throw new Error("no secret");
@@ -668,7 +650,6 @@ describe("an email with an undo window", () => {
       await cancelQueued(server.deps, t.workspaceId, row.id, t.beto.user.id);
       expect(await rowOf(row.id)).toMatchObject({ status: "canceled", canceledByUserId: t.beto.user.id });
       expect(await t.reserved()).toBe(0);
-      // Canceling again answers the same and gives nothing back twice (another reservation stays).
       const other = await t.queueMail();
       await cancelQueued(server.deps, t.workspaceId, row.id, t.ana.user.id);
       expect(await rowOf(row.id)).toMatchObject({ status: "canceled", canceledByUserId: t.beto.user.id });
@@ -803,7 +784,6 @@ describe("an email with an undo window", () => {
           title: "joao@client.test",
         });
       };
-      // B7: uncertain delivery keeps status "sending", retains quota, marks receipt uncertain, never retries.
       const uncertain = await queue("th-uncertain");
       later();
       expect(await deliverDue(composioDeps)).toBe(0);
@@ -819,7 +799,6 @@ describe("an email with an undo window", () => {
       expect(await deliverDue(composioDeps)).toBe(0);
       expect(sentBodies).toHaveLength(0);
 
-      // SF5: queued reply forwards threadId to Gmail POST /messages/send.
       const reply = await queue("th-reply-42");
       later();
       expect(await deliverDue(composioDeps)).toBe(1);
@@ -858,7 +837,6 @@ describe("stopping the server", () => {
         sendAt: clock,
       });
       const hold = holdSentWrite(own.deps);
-      // The runtime's tick tracks the pass the same way.
       own.deps.runtime.track(deliverDue({ ...own.deps, db: hold.db }), "outbox");
       await hold.begun;
       let stopped = false;
@@ -878,7 +856,6 @@ describe("stopping the server", () => {
 // biome-ignore lint/suspicious/noExplicitAny: the doubles wrap drizzle's builders, whatever their type
 type Any = any;
 
-/** The database where saving `sent` on the outbox waits for `release`; `begun` says it is waiting. */
 function holdSentWrite(deps: AppDeps) {
   let started!: () => void;
   let release!: () => void;
@@ -919,7 +896,6 @@ function holdSentWrite(deps: AppDeps) {
   return { db, begun, release, wrote: () => done };
 }
 
-/** The database whose transactions fail to give a quota reservation back (the delete of integration_usage). */
 function failingQuotaDelete(deps: AppDeps): AppDeps["db"] {
   return new Proxy(deps.db, {
     get(target, prop) {
@@ -942,10 +918,6 @@ function failingQuotaDelete(deps: AppDeps): AppDeps["db"] {
   });
 }
 
-/**
- * Module-test double: projects `agentMailboxes` rows as `isPrimary: false` without relaxing the Principal Agent
- * rule or the DB's `agents_principal_chk` constraint, so `deliverMail` reaches `transmitComposioMail` against real SQL tables.
- */
 function asNonPrincipalMailbox(deps: AppDeps): AppDeps["db"] {
   return new Proxy(deps.db, {
     get(target, prop) {
@@ -971,7 +943,6 @@ function asNonPrincipalMailbox(deps: AppDeps): AppDeps["db"] {
   });
 }
 
-/** The database where `run` happens right after a pass read the due list, before it claims anything. */
 function afterDueRead(deps: AppDeps, run: () => Promise<unknown>): AppDeps["db"] {
   let done = false;
   return new Proxy(deps.db, {

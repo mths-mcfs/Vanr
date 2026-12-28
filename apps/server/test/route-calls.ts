@@ -1,4 +1,3 @@
-// Raw HTTP calls and route-test fixtures. seedAgent creates the workspace's Principal Agent with only its columns and channel memberships; tests that need createdBy, instructions or grants set them themselves.
 import type { Agent } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -13,17 +12,12 @@ export interface Called {
   body: any;
 }
 
-/** A JSON request as the person's browser (session cookie and origin); the body parsed when there is one. */
 export async function call(who: Person, method: string, path: string, payload?: unknown): Promise<Called> {
   const res = await who.browser.json(path, method, payload);
   const text = await res.text();
   return { status: res.status, body: text ? JSON.parse(text) : null };
 }
 
-/**
- * PUT an agent's setting on a mailbox (`…/agents/:id/mail/:accountId`) or a database (`…/databases/:id`) over
- * the one saved now: its version is read first, as the web does.
- */
 export async function putSetting(who: Person, path: string, payload: object): Promise<Called> {
   const at = /^(.*\/agents\/[^/]+\/(mail|databases))\/([^/]+)$/.exec(path);
   if (!at?.[1]) throw new Error(`not a setting path: ${path}`);
@@ -34,7 +28,6 @@ export async function putSetting(who: Person, path: string, payload: object): Pr
   return call(who, "PUT", path, { ...payload, version: saved?.version ?? null });
 }
 
-/** PATCH a mailbox's (`…/mail/accounts/:id`) or a database's (`…/databases/:id`) rules with their version read first. */
 export async function patchRules(who: Person, path: string, payload: object): Promise<Called> {
   const at = /^(.*\/(mail\/accounts|databases))\/([^/]+)$/.exec(path);
   if (!at?.[1]) throw new Error(`not a rules path: ${path}`);
@@ -45,16 +38,13 @@ export async function patchRules(who: Person, path: string, payload: object): Pr
   return call(who, "PATCH", path, { ...payload, rulesVersion });
 }
 
-/** PUT an agent's whole list of scopes (`…/agents/:id/scopes`) over the version read first. */
 export async function putScopes(who: Person, path: string, scopes: unknown): Promise<Called> {
   const { version } = (await call(who, "GET", path)).body ?? {};
   return call(who, "PUT", path, { scopes, version });
 }
 
-/** The workspace's path prefix. */
 export const ws = (workspaceId: string) => `/api/v1/workspaces/${workspaceId}`;
 
-/** An agent of the workspace, owned by `owner`, in the channels given (as a member the agent answers in). */
 export async function seedAgent(
   server: RunningServer,
   workspaceId: string,
@@ -77,7 +67,6 @@ export async function seedAgent(
   return row;
 }
 
-/** Puts a person or an agent in a channel. */
 export async function addToChannel(
   server: RunningServer,
   channelId: string,
@@ -89,10 +78,6 @@ export async function addToChannel(
     .onConflictDoNothing();
 }
 
-/**
- * The workspace's Principal Agent set up through the agent routes, as an admin does it: renamed, with its
- * instructions, budget and channels. A workspace has no other agent (`POST /agents` answers 409).
- */
 export async function principalAgent(
   who: Person,
   workspaceId: string,

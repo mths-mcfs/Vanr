@@ -92,7 +92,6 @@ describe("premise_challenged decision subscriber", () => {
     expect(queued.payload.watcherId).toBe(made.body.id);
     expect(typeof queued.payload.eventId).toBe("string");
 
-    // Redelivering while pending does not create a second item.
     const [ev] = await server.deps.db
       .select()
       .from(schema.domainEvents)
@@ -121,7 +120,6 @@ describe("premise_challenged decision subscriber", () => {
     const subscriber = premiseChallengedDecisions(server.deps);
     if (ev) await subscriber.handle(toBusEvent(ev));
 
-    // Resolve the decision and redeliver again: still one row total.
     const resolved = await call(
       ana,
       "POST",
@@ -187,7 +185,6 @@ describe("premise_challenged decision subscriber", () => {
       occurredAt: new Date().toISOString(),
     };
 
-    // Hold delivery B after all pre-transaction lookups, right before entering the lock-protected transaction.
     const arrivedAtTx = deferred<void>();
     const releaseSecond = deferred<void>();
     const heldDb = new Proxy(server.deps.db, {
@@ -207,7 +204,6 @@ describe("premise_challenged decision subscriber", () => {
     const slowDelivery = premiseChallengedDecisions({ ...server.deps, db: heldDb }).handle(raceEvent);
     await arrivedAtTx.promise;
 
-    // While delivery B is suspended mid-flight, delivery A queues the item and Ana resolves it.
     await premiseChallengedDecisions(server.deps).handle(raceEvent);
     const open = await call(ana, "GET", `/api/v1/workspaces/${workspaceId}/decisions?status=open`);
     const item = open.body.decisions.find((d: { title: string }) => d.title === "Race margin");
@@ -220,7 +216,6 @@ describe("premise_challenged decision subscriber", () => {
     );
     expect(resolved.status).toBe(200);
 
-    // Release delivery B: the advisory lock + all-status lookup inside the tx must keep the item closed.
     releaseSecond.resolve();
     await slowDelivery;
 
@@ -243,7 +238,6 @@ describe("premise_challenged decision subscriber", () => {
     const { workspaceId } = await seedWorkspace(server, ana, "Acl");
     const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
 
-    // 1. Watcher on a private page: Beto cannot see the queued decision.
     const privatePage = await wikiApi(ana.browser).createWikiPage(workspaceId, {
       title: "Private pricing",
       body: "Secret floor 30%.",
@@ -280,8 +274,6 @@ describe("premise_challenged decision subscriber", () => {
       "Secret margin",
     );
 
-    // 2. Base hosted on a restricted Wiki page + watcher pointing to a workspace-visible premise page:
-    // Beto reads the premise page, NOT the host page, so Decisions must hide the item from both list and get.
     const restrictedHost = await wikiApi(ana.browser).createWikiPage(workspaceId, {
       title: "Restricted payroll host",
       body: "Only Ana reads this Base host.",
@@ -346,7 +338,6 @@ describe("premise_challenged decision subscriber", () => {
     );
     expect(betoDirectHost.status).toBe(404);
 
-    // 3. Standalone Base watcher (pageId: null, no host page): visible to workspace members.
     const openBase = await setupMarginBase(ana, workspaceId);
     const openWatcher = await call(ana, "POST", `/api/v1/workspaces/${workspaceId}/wiki/watchers`, {
       name: "Open margin",
@@ -375,7 +366,6 @@ describe("premise_challenged decision subscriber", () => {
     const { workspaceId } = await seedWorkspace(server, ana, "Deleted");
     const subscriber = premiseChallengedDecisions(server.deps);
 
-    // 1. Target page trashed before delivery.
     const trashedPage = await wikiApi(ana.browser).createWikiPage(workspaceId, {
       title: "Temp rule",
       body: "Floor 30%.",
@@ -413,7 +403,6 @@ describe("premise_challenged decision subscriber", () => {
       occurredAt: new Date().toISOString(),
     });
 
-    // 2. Separate watcher on a live page deleted with 204 before delivery.
     const livePage = await wikiApi(ana.browser).createWikiPage(workspaceId, {
       title: "Live rule",
       body: "Floor 30%.",
@@ -449,7 +438,6 @@ describe("premise_challenged decision subscriber", () => {
       occurredAt: new Date().toISOString(),
     });
 
-    // 3. Base host page trashed before delivery while the watcher's own premise page stays live.
     const trashedHost = await wikiApi(ana.browser).createWikiPage(workspaceId, {
       title: "Trashed host",
       body: "Host for a Base.",

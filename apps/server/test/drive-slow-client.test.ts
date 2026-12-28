@@ -69,7 +69,6 @@ describe("a slow client", () => {
     const reader = res.body?.getReader();
     if (!reader) throw new Error("no body");
     let total = (await reader.read()).value?.byteLength ?? 0;
-    // The client goes quiet for longer than the default limit (and than the bucket's piece deadline).
     await new Promise((r) => setTimeout(r, 9000));
     for (;;) {
       const next = await reader.read();

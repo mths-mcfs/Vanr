@@ -22,13 +22,11 @@ beforeAll(async () => {
   });
 }, SERVER_TEST_MS);
 afterAll(() => server.stop(), SERVER_TEST_MS);
-// Each test reads its own mailbox.
 beforeEach(async () => {
   mail = await startFakeMail();
 });
 afterEach(async () => {
   mail.stop();
-  // The routines of a test read a mailbox that is gone now: the next test's checks leave them out.
   await server.deps.db.update(schema.routines).set({ active: false });
 });
 
@@ -52,7 +50,6 @@ async function team() {
   const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
   const lia = await seedAgent(server, workspaceId, ana, "lia", [general]);
   const me: WorkspaceMember = { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" };
-  // The integration routes connect the account and give the agent its mailbox; here, the same calls.
   const connect = () =>
     connectImap(server.deps, me, {
       preset: "other",
@@ -68,7 +65,6 @@ async function team() {
   return { workspaceId, general, ana, lia, connect, debateTarget };
 }
 
-/** One check, past the minute between checks, and the fires it queued. */
 async function poll() {
   skewMs += 61_000;
   await pollEmailRoutines(server.deps);
@@ -100,7 +96,6 @@ describe("routine by email", () => {
       await poll();
       mail.deliver("INBOX", incoming("joao@client.test", "Order 80", "Four nuts"));
       skewMs += 61_000;
-      // The check lists the routines first; the archive commits right after, before its mailbox is read.
       const check = pollEmailRoutines(server.deps);
       await server.deps.db
         .update(schema.agents)
@@ -147,7 +142,6 @@ describe("routine by email without loss", () => {
     async () => {
       const { workspaceId, ana, lia, connect, debateTarget } = await team();
       const account = await connect();
-      // Mark provider as gmail so a trusted auth profile exists once senderAllowlist turns on.
       await server.deps.db
         .update(schema.mailConnections)
         .set({ preset: "gmail" })
@@ -173,7 +167,6 @@ describe("routine by email without loss", () => {
       });
       const routine = { id: routineId };
       mail.deliver("INBOX", incoming("baseline@acme.test", "Baseline", "Before allowlist"));
-      // Simulate senderAllowlist turning on after the message passed the outer poll filter, before fireRoutine tx.
       let flipAllowlist = false;
       let sawTxCheck = false;
       // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle query builder for deterministic tx interleaving test
@@ -222,11 +215,9 @@ describe("routine by email without loss", () => {
           },
         });
       const wrappedDeps = { ...server.deps, db: wrapDb(server.deps.db, false) };
-      // First poll baselines the folder cursor while allowlist is off.
       skewMs += 61_000;
       await pollEmailRoutines(wrappedDeps);
       await server.deps.runtime.settle();
-      // Now deliver an unsigned message and flip senderAllowlist inside fireRoutine's transaction.
       mail.deliver("INBOX", incoming("boss@acme.test", "Order 81", "No auth header"));
       flipAllowlist = true;
       skewMs += 61_000;

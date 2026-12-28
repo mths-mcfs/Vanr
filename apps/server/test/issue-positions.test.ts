@@ -24,8 +24,6 @@ test("2,000 issues dropped on the same spot get positions that all differ, in th
   await createIssue(server.deps, { workspaceId: ws, title: "Right", columnId: done, author: by });
   const left = await createIssue(server.deps, { workspaceId: ws, title: "Left", columnId: done, author: by });
   const n = 2000;
-  // The cards waiting in "todo" are rows straight in the database: what is under test is where each one lands,
-  // every time right under "Left".
   const waiting = Array.from({ length: n }, (_, i) => ({
     id: newId("iss"),
     workspaceId: ws,

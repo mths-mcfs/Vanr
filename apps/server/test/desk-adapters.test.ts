@@ -66,7 +66,6 @@ async function team() {
   const agent = await seedAgent(server, workspaceId, admin, `lia${n}`, [general]);
   const w = ws(workspaceId);
   const me: WorkspaceMember = { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" };
-  // Auto-reply runs only on a bridge bound to a sector; no debounce, so `settle` sees the reply at once.
   const bound = { sectorId: await seedDeskSector(server, workspaceId), deskConfig: { debounceMs: 0 } };
   const mk = (body: Record<string, unknown>) => call(admin, "POST", `${w}/desk/bridges`, body);
   const mkMail = (mailConnectionId?: string, extra?: Record<string, unknown>) =>
@@ -308,7 +307,6 @@ describe("Instagram & Facebook Messenger direct adapters", () => {
         const noSec = await t.mk(baseIn);
         expect([noSec.status, noSec.body.error?.params?.field]).toEqual([400, "webhookSecret"]);
 
-        // Omitting baseUrl selects the coherent Meta API host (graph.instagram.com vs graph.facebook.com).
         const cr = await t.mk({
           ...baseIn,
           webhookSecret: whSec,
@@ -354,7 +352,6 @@ describe("Instagram & Facebook Messenger direct adapters", () => {
         expect((await post(hook, sample, { "x-hub-signature-256": "sha256=deadbeef" })).status).toBe(401);
         expect((await postSig(`${hook}/${whSec}`, whSec, sample)).status).toBe(401);
 
-        // Echo, delivery, read, and reaction events MUST be ignored (zero conversations, zero loops).
         calls.length = 0;
         for (const item of [
           ev("acct-100", "user-42", { message: { mid: "m-echo", is_echo: true, text: "bot" } }),
@@ -368,7 +365,6 @@ describe("Instagram & Facebook Messenger direct adapters", () => {
         await settle(server);
         expect([await convRows(bid), calls]).toEqual([[], []]);
 
-        // Strict destination admission: missing/wrong object (400), missing/wrong entry.id & recipient.id (403).
         for (const bad of [wrap("acct-100", [msg("m-no")], null), wrap("acct-100", [msg("m-wo")], wrongObj)])
           expect((await postSig(hook, whSec, bad)).status).toBe(400);
         for (const bad of [
@@ -383,7 +379,6 @@ describe("Instagram & Facebook Messenger direct adapters", () => {
           ]);
         }
 
-        // Valid inbound message -> stable ig:/fb: key, auto-reply, idempotent retry.
         const inBody = wrap("acct-100", [msg("m1", "[[reply:Hi!]]")]);
         const inRes = await postSig(hook, whSec, inBody);
         const { conversationId: cid1 } = (await inRes.json()) as { conversationId: string };
@@ -396,7 +391,6 @@ describe("Instagram & Facebook Messenger direct adapters", () => {
         const dup = await (await postSig(hook, whSec, inBody)).json();
         expect(dup).toMatchObject({ ok: true, duplicate: true, conversationId: cid1 });
 
-        // Attachment-only message falls back to summary and strips unsafe URLs.
         const atts = [
           { type: "image", payload: { url: "https://cdn.example/p.jpg", title: "Receipt" } },
           { type: "file", payload: { url: "javascript:alert(1)", title: "Bad" } },
@@ -410,7 +404,6 @@ describe("Instagram & Facebook Messenger direct adapters", () => {
         expect(attMsg?.body).toBe("[image: Receipt] [file: Bad]");
         expect(attMsg?.attachments.map((a) => a.url)).toEqual(["https://cdn.example/p.jpg", undefined]);
 
-        // Outbound Graph API send hits the provider's default host and payload shape.
         calls.length = 0;
         expect((await t.send(cid1, "outbound", "Manual reply")).status).toBe(201);
         await settle(server);
@@ -420,7 +413,6 @@ describe("Instagram & Facebook Messenger direct adapters", () => {
         expect(sent).toMatchObject({ recipient: { id: "user-42" }, message: { text: "Manual reply" } });
         expect(sent.messaging_type).toBe(msgType ? "RESPONSE" : undefined);
 
-        // Destination switch rejects apiToken reuse AND missing/reused Meta webhookSecret; bumps epoch with replacement.
         for (const [patch, field] of [
           [{ accountRef: "acct-200", apiToken: tok1, webhookSecret: whSec2 }, "apiToken"],
           [{ accountRef: "acct-200", apiToken: tok2 }, "webhookSecret"],
@@ -436,7 +428,6 @@ describe("Instagram & Facebook Messenger direct adapters", () => {
         const okNew = await chal(sw.body.verifyToken, "ok");
         expect([okNew.status, await okNew.text()]).toEqual([200, "ok"]);
 
-        // Empty-body rotate-secret rotates verifyToken only and preserves Meta's App Secret (whSec2).
         const rot = await call(t.admin, "POST", `${t.w}/desk/bridges/${bid}/rotate-secret`, {});
         expect([rot.status, rot.body.webhookSecret]).toEqual([200, ""]);
         expect(rot.body.verifyToken !== sw.body.verifyToken).toBe(true);
@@ -545,7 +536,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         status: 200,
       });
 
-      // First poll baselines existing mail without backfilling.
       deliver(mail, "old@client.test", "Old", "Skip");
       expect([await pollMail(), (await convRows(bid)).length]).toEqual([0, 0]);
       expect((await brRow(bid))?.mailCursorJson).toMatchObject({
@@ -554,7 +544,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         lastUid: 1,
       });
 
-      // Ignore self-sent, Auto-Submitted, Precedence: bulk, bounce, spoofed From; ingest 1 genuine email.
       deliver(mail, mail.user, "Self", "loop");
       deliver(mail, "ooo@client.test", "OOO", "away", { extra: ["Auto-Submitted: auto-replied"] });
       deliver(mail, "news@list.test", "News", "promo", { extra: ["Precedence: bulk"] });
@@ -576,7 +565,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         unreadCount: 1,
       });
 
-      // Cursor rollback + re-poll is strictly idempotent (zero duplicates).
       const saved = (await brRow(bid))?.mailCursorJson as Record<string, unknown>;
       await server.deps.db
         .update(schema.externalBridges)
@@ -622,9 +610,8 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         r?.deliveryStatus,
         r?.deliveryAttempts,
       ];
-      await pollMail(); // baselines empty INBOX at lastUid = 0
+      await pollMail();
 
-      // Incomplete IMAP fetch: advertises UIDs 1 & 2, returns only UID 2 -> MUST NOT skip UID 1!
       deliver(mail1, "Joao <joao@client.test>", "Order 99", "[[reply:Shipped today!]]", {
         id: "<c99a@c.test>",
       });
@@ -632,7 +619,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       fetchMode = "dropFirst";
       expect([await pollMail(), await lastUid(), (await convRows(bid)).length]).toEqual([0, 0, 0]);
 
-      // Next poll fetches both UIDs cleanly with zero duplicates; allowlisted joao triggers opt-in auto-reply.
       fetchMode = "ok";
       expect([await pollMail(), await lastUid(), await pollMail()]).toEqual([2, 2, 0]);
       await settle(server);
@@ -652,7 +638,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       expect(auto1.messageId).toMatch(/^<vanr\.ems_.+@workshop\.test>$/);
       expect(mail1.sent[0]?.raw).toMatch(/^Auto-Submitted:\s*auto-replied$/im);
 
-      // Genuinely expunged UID 3 between SEARCH and FETCH advances cleanly to UID 4.
       deliver(mail1, "exp@client.test", "Expunged", "Gone", { id: "<u3@c.test>" });
       deliver(mail1, "keep@client.test", "Survived", "Kept", { id: "<u4@c.test>" });
       fetchMode = "expungeFirst";
@@ -660,7 +645,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       expect((await convRows(bid)).map((c) => c.subject)).toContain("Survived");
       fetchMode = "ok";
 
-      // Internal note stays excluded from email auto-reply prompt.
       await t.send(conv1.id, "internal_note", "INTERNAL_VIP_SECRET");
       const asked = model.requests.length;
       deliver(mail1, "joao@client.test", "Re: Order 99", "[[reply:Checking!]]", {
@@ -673,7 +657,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       expect(prompts[0]).not.toContain("INTERNAL_VIP_SECRET");
       const auto2 = await parseMail(mail1.sent[1]?.raw ?? "");
 
-      // Manual reply preserves Re:, In-Reply-To, References, omits Auto-Submitted, and persists outbound Message-ID.
       await t.patchBr(bid, { autoReplyEnabled: false });
       const manRow = await t.sendRow(conv1.id, "Tracking BR123.");
       const parsedMan = await parseMail(mail1.sent[2]?.raw ?? "");
@@ -682,7 +665,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       expect(parsedMan.references).toContain("<c99a@c.test>");
       expect(mail1.sent[2]?.raw).not.toMatch(/^Auto-Submitted:/im);
 
-      // In-Reply-To (with 30+ earlier References), normalized-subject & aligned DKIM subdomain thread into conv1; cross-sender isolated.
       const beforeConvs = (await convRows(bid)).length;
       const longRefs = Array.from({ length: 30 }, (_, i) => `<hist-${i + 1}@c.test>`).join(" ");
       deliver(mail1, "joao@client.test", "Different subject", "Got tracking!", {
@@ -700,7 +682,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       expect(bodies).toEqual(expect.arrayContaining(["Got tracking!", "By subject!", "Aligned sub!"]));
       expect(bodies).not.toContain("Inject");
 
-      // Unauthenticated/forged Authentication-Results MUST NOT thread into conv1 and MUST NOT trigger auto-reply!
       await t.patchBr(bid, { autoReplyEnabled: true });
       const sentBeforeSpoof = mail1.sent.length;
       const badAuths: (boolean | string)[] = [
@@ -725,14 +706,12 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       expect((await t.msgsOf(conv1.id)).some((m) => m.body.includes("Spoof"))).toBe(false);
       await t.patchBr(bid, { autoReplyEnabled: false });
 
-      // sentOutOf(err): post-SMTP IMAP LIST fails -> marked sent, NEVER retried!
       failList = true;
       const b0 = mail1.sent.length;
       const postRow = await t.sendRow(conv1.id, "Post-accept IMAP fail");
       failList = false;
       expect([mail1.sent.length - b0, ...st(postRow)]).toEqual([1, "sent", 1]);
 
-      // Lost SMTP ack after DATA -> ambiguous, 0 automatic retries, operator retry 409, 1 email queued total.
       smtpMode = "dropAck";
       const b1 = mail1.sent.length;
       const ambRow = await t.sendRow(conv1.id, "Lost ack reply");
@@ -741,7 +720,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       expect([r409.status, r409.body.error?.code]).toEqual([409, "desk.retry_not_allowed"]);
       expect(mail1.sent.length - b1).toBe(1);
 
-      // Pre-accept 451 -> 3 attempts (0 queued), succeeds on retry; permanent 550 -> 1 attempt (0 queued).
       smtpMode = "temp451";
       const b2 = mail1.sent.length;
       const tmpRow = await t.sendRow(conv1.id, "Temp 451 reply");
@@ -757,7 +735,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       smtpMode = "ok";
       expect([mail1.sent.length - b3, ...st(permRow)]).toEqual([0, "failed", 1]);
 
-      // mailConnectionId switch bumps destination_epoch, resets mail_cursor_json, isolates conversations.
       const mail2 = await startMail();
       const acct2 = await connectMail(t.me, mail2, "support2@workshop.test");
       const sw = await t.patchBr(bid, { mailConnectionId: acct2.id });
@@ -772,7 +749,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       if (!ep2Conv) throw new Error("expected epoch 2 conversation");
       expect(ep2Conv.id).not.toBe(conv1.id);
 
-      // Deleting mail_connections (ON DELETE SET NULL) revokes pending outbound cleanly & blocks new sends.
       const bNow = await brRow(bid);
       const [pendingId, oldTs] = [newId("ems"), new Date(Date.now() - 120_000)];
       await server.deps.db.insert(schema.externalMessages).values({
@@ -813,7 +789,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       const mail = await startMail();
       const acct = await connectMail(t.me, mail);
 
-      // Invalid accountRef hostnames (including RFC 1035 >63-octet labels) rejected with 400; 63-octet label succeeds.
       const label63 = `${"a".repeat(63)}.test`;
       const label64 = `${"a".repeat(64)}.test`;
       for (const bad of [
@@ -831,8 +806,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       const ok63 = await t.mkMail(acct.id, { accountRef: label63, enabled: false });
       expect([ok63.status, ok63.body.bridge.accountRef]).toEqual([201, label63]);
 
-      // 1. Custom IMAP (preset: "other") WITHOUT accountRef MUST fail closed:
-      // even with a top-level Authentication-Results, it neither joins an existing conversation nor auto-replies.
       const crUnconf = await t.mkMail(acct.id, {
         autoReplyEnabled: true,
         allowlist: ["joao@client.test"],
@@ -840,7 +813,7 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       });
       expect(crUnconf.status).toBe(201);
       const bid: string = crUnconf.body.bridge.id;
-      await pollMail(); // baseline at UID 0
+      await pollMail();
 
       deliver(mail, "joao@client.test", "Order 77", "[[reply:First unconf]]", {
         id: "<o77-1@c.test>",
@@ -858,8 +831,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       expect(unconfConvs.every((c) => c.externalKey.startsWith("email-unauth:"))).toBe(true);
       expect(mail.sent).toHaveLength(0);
 
-      // 2. PATCH accountRef rejects invalid & 64-octet labels, accepts 63-octet label, and binds trusted authserv-id
-      // (trimmed + lowercased) WITHOUT bumping destinationEpoch or resetting cursor!
       for (const bad of ["bad host", label64]) {
         const badPatch = await t.patchBr(bid, { accountRef: bad });
         expect([badPatch.status, badPatch.body.error?.params?.field]).toEqual([400, "accountRef"]);
@@ -879,7 +850,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       ]);
       expect((await brRow(bid))?.mailCursorJson).toEqual(cursorBefore);
 
-      // Seed an authenticated root conversation from allowlisted sender using trusted authserv-id (with version).
       deliver(mail, "joao@client.test", "Order 88", "[[reply:Root ok!]]", {
         id: "<o88-root@c.test>",
         auth: "Authentication-Results: MX.TEST 1; dmarc=pass header.from=client.test",
@@ -892,9 +862,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       expect(mail.sent).toHaveLength(1);
       const rootAutoId = (await parseMail(mail.sent[0]?.raw ?? "")).messageId;
 
-      // 3. RFC 8601 quoted authserv-id, empty/quoted/unquoted reason, malformed foreign header ignored,
-      // explicit v1 method, and verified loopback / no-from local Received hops MUST all authenticate,
-      // thread into the SAME conversation, and trigger opt-in auto-replies!
       const validCases = [
         {
           label: "quoted-authserv-id",
@@ -1070,15 +1037,11 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       expect(validIngested).toBe(validCases.length);
       await settle(server);
       expect((await convRows(bid)).length).toBe(convsBeforeValid);
-      // The burst lands in one conversation, whose debounce lane coalesces it: at least one auto-reply, never more
-      // than one per message.
       expect(mail.sent.length).toBeGreaterThan(sentBeforeValid);
       expect(mail.sent.length).toBeLessThanOrEqual(sentBeforeValid + validCases.length);
       const rootBodies = (await t.msgsOf(rootConv.id)).map((m) => m.body);
       for (const c of validCases) expect(rootBodies).toContain(`[[reply:OK ${c.label}]]`);
 
-      // 4. Untrusted authserv-id, unknown RFC 8601 versions, malformed trusted header/reason, trusted dmarc=fail,
-      // unverified/malformed Received hops & spoofed EHLO MUST all fail closed (separate email-unauth:*, 0 auto-replies)!
       const rejectedCases = [
         "Authentication-Results: untrusted.relay; dmarc=pass header.from=client.test",
         "Authentication-Results: mx.test 2; dmarc=pass header.from=client.test",
@@ -1221,7 +1184,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       return isSenderAuthenticated(parseRawHeaders(`${rawHdrs}\r\n\r\n`), from, trust);
     };
 
-    // Unconfigured "other" and unverified presets fail closed without explicit accountRef.
     for (const preset of ["other", "icloud", "yahoo", "zoho"] as const) {
       expect(resolveMailAuthTrust({ accountRef: null }, { preset })).toBeNull();
       expect(
@@ -1243,7 +1205,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
     expect(
       check("zoho", "Authentication-Results: mx.zoho.com; dmarc=pass header.from=customer.example"),
     ).toBe(false);
-    // Explicit accountRef still works on any preset.
     expect(
       check(
         "icloud",
@@ -1252,7 +1213,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       ),
     ).toBe(true);
 
-    // Gmail: real-world Delivered-To + address-only IPv6 hop + single mx.google.com border ingress hop -> authenticates!
     expect(
       check(
         "gmail",
@@ -1280,7 +1240,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         ].join("\r\n"),
       ),
     ).toBe(true);
-    // Gmail rejects forged Authentication-Results below a SECOND external Received hop, unverified non-border hops, and foreign/sub authserv-id.
     expect(
       check(
         "gmail",
@@ -1309,7 +1268,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       check("gmail", "Authentication-Results: sub.mx.google.com; dmarc=pass header.from=customer.example"),
     ).toBe(false);
 
-    // Fastmail: documented Cyrus LMTPA local delivery trace with RFC 1918 10.x peer -> authenticates!
     expect(
       check(
         "fastmail",
@@ -1322,7 +1280,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         ].join("\r\n"),
       ),
     ).toBe(true);
-    // Fastmail: full 4-hop Cyrus -> LMTPProxy -> Postfix -> Authentication Milter chain with split A-R headers -> authenticates!
     const fastmailFull4Hop = [
       "Received: from compute4.internal (compute4.nyi.internal [10.202.2.44])",
       "  by sloti2d1t19 (Cyrus 3.1.6-731-g19d3b16-fmstable-20190627v1) with LMTPA;",
@@ -1348,7 +1305,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       "  Thu, 28 May 2026 05:02:34 +0000",
     ].join("\r\n");
     expect(check("fastmail", fastmailFull4Hop)).toBe(true);
-    // Fastmail: observed variant with slotsi*, short MX `from phl-mx-04`, and omitted `with` on LMTPProxy & Authentication Milter.
     expect(
       check(
         "fastmail",
@@ -1364,8 +1320,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         ].join("\r\n"),
       ),
     ).toBe(true);
-    // Fastmail rejects public IP anywhere in the 4-hop chain, forged results after the next hop post-milter (including internal-only mail),
-    // mismatched milter authserv-id, non-loopback milter hops, non-LMTP Cyrus slots, and foreign authserv-id.
     expect(
       check(
         "fastmail",
@@ -1448,7 +1402,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       check("fastmail", "Authentication-Results: evil.example; dmarc=pass header.from=customer.example"),
     ).toBe(false);
 
-    // Outlook / EOP: omitted authserv-id + dmarc action=none + compauth -> authenticates!
     expect(
       check(
         "outlook",
@@ -1460,7 +1413,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         ].join("\r\n"),
       ),
     ).toBe(true);
-    // Outlook: exact published Exchange Online 3-hop IPv6 + outlook.office365.com delivery trace -> authenticates!
     const outlookPublishedTrace = [
       "Received: from AM7PR03MB6165.eurprd03.prod.outlook.com (::1) by AS4PR03MB8554.eurprd03.prod.outlook.com with HTTPS; Thu, 28 May 2026 05:02:38 +0000",
       "Received: from BN1PR14CA0025.namprd14.prod.outlook.com (2603:10b6:408:e3::30) by AM7PR03MB6165.eurprd03.prod.outlook.com (2603:10a6:20b:141::24) with Microsoft SMTP Server (version=TLS1_2, cipher=TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384) id 15.21.71.12; Thu, 28 May 2026 05:02:37 +0000",
@@ -1472,7 +1424,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
     expect(check("outlook", outlookPublishedTrace, null, "outlook.office365.com", "leo@dj-leo.no")).toBe(
       true,
     );
-    // Outlook: EU Exchange Online IPv6 prefix (2a01:111:f400::/38) and bare outlook.office365.com pass; out-of-range prefixes fail!
     expect(
       check(
         "outlook",
@@ -1493,7 +1444,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         ),
       ).toBe(false);
     }
-    // Outlook: stops at external ingress Received hop so forged EOP header below it is NEVER trusted!
     expect(
       check(
         "outlook",
@@ -1508,7 +1458,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         "leo@dj-leo.no",
       ),
     ).toBe(false);
-    // Outlook: explicit *.protection.outlook.com below verified internal Exchange Online hop -> authenticates!
     expect(
       check(
         "outlook",
@@ -1518,8 +1467,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         ].join("\r\n"),
       ),
     ).toBe(true);
-    // Outlook: rejects dmarc=fail, unverified/external Received hops, non-Exchange outlook.com hosts, and foreign authserv-id;
-    // ignores malformed foreign headers (including malformed foreign preamble!) above EOP result.
     expect(
       check(
         "outlook",
@@ -1584,7 +1531,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
       ),
     ).toBe(true);
 
-    // RFC 5322 §3.3 & §4.3 real calendar date, year-form & weekday validation in Received trace dates.
     for (const validDate of [
       "Thu, 28 May 2026 05:02:38 +0000",
       "28 May 2026 05:02:38 +0000",
@@ -1738,7 +1684,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
         const bid: string = cr.body.bridge.id;
         await pollMail();
 
-        // First authenticated message + follow-up reply MUST thread into one conversation and trigger 2 auto-replies.
         deliver(mail, tc.sender, `Order ${tc.preset}`, `[[reply:Hello ${tc.preset}!]]`, {
           id: `<root-${tc.preset}@c.test>`,
           auth: tc.validAuth,
@@ -1764,7 +1709,6 @@ describe("Email (email_imap) direct IMAP/SMTP adapter", () => {
           expect.arrayContaining([`[[reply:Hello ${tc.preset}!]]`, `[[reply:Followup ${tc.preset}!]]`]),
         );
 
-        // Spoofed/external peer MUST land in a separate email-unauth:* conversation with zero auto-reply.
         deliver(mail, tc.sender, `Re: Order ${tc.preset}`, `[[reply:Spoof ${tc.preset}!]]`, {
           id: `<spoof-${tc.preset}@c.test>`,
           inReplyTo: autoReplyId,

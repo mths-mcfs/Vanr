@@ -63,7 +63,6 @@ async function writeState(pageId: string, doc: Y.Doc) {
     .where(eq(schema.wikiPageDocs.pageId, pageId));
 }
 
-/** Text in a shared type of its own, outside the editor's fragment (the page's text never shows it). */
 function junkUpdate(size: number): Uint8Array {
   const doc = new Y.Doc();
   doc.getText("junk").insert(0, "x".repeat(size));
@@ -73,7 +72,6 @@ function junkUpdate(size: number): Uint8Array {
 const statusesOf = (received: Uint8Array[], name: string) =>
   received.filter((m) => startsWith(m, [...varString(name), 8])).map((m) => m[varString(name).length + 1]);
 
-/** Opens a socket and says whether the upgrade went through (false: rejected before it opened). */
 function opens(browser: Browser, workspaceId: string): Promise<{ opened: boolean; ws: WebSocket }> {
   const cookie = [...browser.cookies].map(([k, v]) => `${k}=${v}`).join("; ");
   const ws = new WebSocket(
@@ -88,7 +86,6 @@ function opens(browser: Browser, workspaceId: string): Promise<{ opened: boolean
   });
 }
 
-/** Lowers one of the live limits for the length of `fn`. */
 async function withLimit<K extends keyof typeof LIVE_LIMITS>(key: K, value: number, fn: () => Promise<void>) {
   const before = LIVE_LIMITS[key];
   LIVE_LIMITS[key] = value;
@@ -149,7 +146,6 @@ describe("the live document's limits", () => {
         try {
           if (legacy === "foreign content") doc.getText("junk").insert(0, "legacy data");
           else {
-            // Each client adds one letter, leaving a history much larger than the draft's text.
             for (let i = 0; i < 300; i++) {
               const other = new Y.Doc();
               try {
@@ -240,7 +236,6 @@ describe("the live document's limits", () => {
     expect(await raw.synced(name)).toBe(true);
     await server.deps.wikiLive.settled();
     const before = await storedState(workspaceId, page.slug);
-    // Room for a short paragraph, not for a long one: the text stays far under MAX_BODY.
     await withLimit("stateBytes", (before?.bytes.byteLength ?? 0) + 200, async () => {
       raw.ws.send(updateMessage(name, paragraphUpdate("y".repeat(5_000))));
       expect(await raw.closed).toBe(4413);
@@ -264,7 +259,6 @@ describe("the live document's limits", () => {
     await unloaded(server);
     const saved = await storedState(workspaceId, page.slug);
     if (!saved) throw new Error("no saved draft");
-    // Saved before the limits: megabytes in a type the page's text doesn't count.
     saved.doc.getText("junk").insert(0, "x".repeat(3_000_000));
     await writeState(saved.pageId, saved.doc);
 
@@ -295,7 +289,6 @@ describe("the live document's limits", () => {
     await unloaded(server);
     const saved = await storedState(workspaceId, page.slug);
     if (!saved) throw new Error("no saved draft");
-    // A paragraph typed one letter per client: every letter is its own item, a long history for its text.
     const para = new Y.XmlElement("paragraph");
     const text = new Y.XmlText();
     para.insert(0, [text]);
@@ -333,7 +326,6 @@ describe("the live document's limits", () => {
 describe("one abusive client", () => {
   test("a live draft over a page of unmatched backticks publishes at once; the server keeps answering", async () => {
     const { workspaceId, ana } = await team();
-    // The editor escapes a backtick it is given; a page saved over the API keeps the raw run in the draft.
     const ticks = "`".repeat(MAX_BODY - 100);
     const page = await ana.api.wiki.createWikiPage(workspaceId, {
       title: "Live ticks",
@@ -401,7 +393,6 @@ describe("one abusive client", () => {
     raw.ws.send(authMessage(name));
     expect(await raw.authenticated(name)).toBe(true);
     await withLimit("inMessages", 8, async () => {
-      // A publish holds the page's queue: the flood's first update waits in it, the rest in the buffer.
       const hold = holdNextTransaction(server, "before");
       const publishing = ana.api.wiki.publishWikiPageDraft(workspaceId, page.slug);
       await hold.started;

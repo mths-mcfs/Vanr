@@ -114,7 +114,6 @@ describe("wiki mentions search & ACL resolution", () => {
     const outsider = await signedIn(server, "Forasteiro", email("outsider"));
     await seedWorkspace(server, outsider, "Foreign Workspace");
 
-    // Remove `removed` from workspace so they must never show up in person search.
     await db()
       .delete(members)
       .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, removed.user.id)));
@@ -223,7 +222,6 @@ describe("wiki mentions search & ACL resolution", () => {
     });
     await db().update(issues).set({ archivedAt: server.deps.now() }).where(eq(issues.id, archivedIssue.id));
 
-    // 1. Cross-kind search returns active items and excludes trashed/archived/removed/foreign items.
     const allRes = await searchMentions(beto, workspaceId, { limit: 50 });
     expect(allRes.status).toBe(200);
     const ids = new Set(allRes.data.items.map((i) => `${i.kind}:${i.id}`));
@@ -242,7 +240,6 @@ describe("wiki mentions search & ACL resolution", () => {
     expect(ids.has(`sector:${archivedSector.id}`)).toBe(false);
     expect(ids.has(`issue:${archivedIssue.id}`)).toBe(false);
 
-    // 2. Kind filter works strictly for each kind.
     const issueByNum = await searchMentions(beto, workspaceId, {
       kind: "issue",
       q: `#${activeIssue.number}`,
@@ -270,13 +267,11 @@ describe("wiki mentions search & ACL resolution", () => {
       },
     ]);
 
-    // 3. Invalid `kind` is strictly rejected with 400.
     const badKind = await searchMentions(beto, workspaceId, { kind: "channel" });
     expect(badKind.status).toBe(400);
     const emptyKind = await searchMentions(beto, workspaceId, { kind: "" });
     expect(emptyKind.status).toBe(400);
 
-    // 4. Special ILIKE characters (`%`, `_`, `\`) are escaped literally.
     const pctRes = await searchMentions(beto, workspaceId, { kind: "page", q: "100%" });
     expect(pctRes.status).toBe(200);
     expect(pctRes.data.items.map((i) => i.id)).toEqual([pctPage.id]);
@@ -289,7 +284,6 @@ describe("wiki mentions search & ACL resolution", () => {
     expect(slashRes.status).toBe(200);
     expect(slashRes.data.items.map((i) => i.id)).toEqual([slashPage.id]);
 
-    // 5. Limit clamping: small limit respected, > 50 clamped to 50, default is 20.
     await createPages(
       server.deps,
       workspaceId,
@@ -331,7 +325,6 @@ describe("wiki mentions search & ACL resolution", () => {
     const beto = await memberOf(server, workspaceId, "Beto Convidado", email("beto-acl"));
     const carol = await memberOf(server, workspaceId, "Carol SemAcesso", email("carol-acl"));
 
-    // Second workspace for cross-workspace isolation tests.
     const davi = await signedIn(server, "Davi Outro", email("davi-acl"));
     const { workspaceId: otherWsId } = await seedWorkspace(server, davi, "Outro Workspace");
     const foreignIssue = await createIssue(server.deps, {
@@ -349,21 +342,18 @@ describe("wiki mentions search & ACL resolution", () => {
       at: server.deps.now(),
     });
 
-    // Private channel shared by Ana + Beto (Carol is NOT a member).
     const secretChannelId = await seedChannel(server, workspaceId, {
       name: "confidencial-m-a",
       visibility: "private",
       members: [ana, beto],
     });
 
-    // 1. File-backed Base in the private channel + row.
     const fileBacked = await seedFileBackedBase(workspaceId, ana, {
       title: "Base Confidencial M&A",
       channelId: secretChannelId,
       rowTitle: "Alvo Projeto Orion",
     });
 
-    // 2. Inline Base inside a wiki page restricted to the private channel + row.
     const secretHostPage = await createPage(server.deps, {
       workspaceId,
       title: "Dossie Privado",
@@ -377,7 +367,6 @@ describe("wiki mentions search & ACL resolution", () => {
       rowTitle: "Clausula Secreta 42",
     });
 
-    // 3. Restricted private project shared by Ana + Beto (Carol is NOT a member) + issue.
     const { project: secretProject } = await createProject(
       server.deps,
       { workspaceId, userId: ana.user.id, role: "owner", handle: "ana" },
@@ -420,15 +409,12 @@ describe("wiki mentions search & ACL resolution", () => {
       { kind: "base" as const, id: pageBacked.base.id },
       { kind: "row" as const, id: pageBacked.row.id },
       { kind: "issue" as const, id: secretIssue.id },
-      // Duplicate ref to verify deduplication.
       { kind: "issue" as const, id: secretIssue.id },
-      // Foreign-workspace and non-existent refs.
       { kind: "issue" as const, id: foreignIssue.id },
       { kind: "person" as const, id: davi.user.id },
       { kind: "row" as const, id: "dbr_missing" },
     ];
 
-    // 5. Authorized reader (`beto`) sees all 6 kinds in workspaceId, and `accessible: false` for foreign/missing.
     const betoRes = await resolveMentions(beto, workspaceId, { refs });
     expect(betoRes.status).toBe(200);
     expect(betoRes.data.mentions).toHaveLength(11);
@@ -525,7 +511,6 @@ describe("wiki mentions search & ACL resolution", () => {
       href: null,
     });
 
-    // 6. Third reader (`carol`) without access to the private channel or private project sees zero metadata.
     const carolRes = await resolveMentions(carol, workspaceId, { refs });
     expect(carolRes.status).toBe(200);
     const carolByKey = new Map(carolRes.data.mentions.map((m) => [`${m.kind}:${m.id}`, m]));
@@ -558,7 +543,6 @@ describe("wiki mentions search & ACL resolution", () => {
       expect(carolSerialized).not.toContain(secretText);
     }
 
-    // Carol's GET /wiki/mentions also excludes all restricted items.
     const carolSearch = await searchMentions(carol, workspaceId, { limit: 50 });
     const carolSearchSerialized = JSON.stringify(carolSearch.data);
     for (const secretText of [
@@ -572,7 +556,6 @@ describe("wiki mentions search & ACL resolution", () => {
       expect(carolSearchSerialized).not.toContain(secretText);
     }
 
-    // 7. Agent visibility: restricting principal agent to owner hides it from Beto and Carol.
     await db()
       .update(agents)
       .set({ visibilityMode: "owner", audienceUserIds: [] })
@@ -593,7 +576,6 @@ describe("wiki mentions search & ACL resolution", () => {
       href: null,
     });
 
-    // 8. Immediate revocation: remove Beto from private channel and private project.
     await db()
       .delete(channelMemberships)
       .where(
@@ -637,7 +619,6 @@ describe("wiki mentions search & ACL resolution", () => {
     expect(revokedSearchText).not.toContain("Clausula Secreta 42");
     expect(revokedSearchText).not.toContain("Demissao Confidencial");
 
-    // 9. Trashing a base's backing source file hides the base and its rows even for the owner.
     await db()
       .update(schema.files)
       .set({ deletedAt: server.deps.now() })
@@ -681,7 +662,6 @@ describe("wiki mentions search & ACL resolution", () => {
     });
     await db().update(issues).set({ projectId: secretProject.id }).where(eq(issues.id, secretIssue.id));
 
-    // Restricted wiki page (must not appear in Carol's export at all).
     await createPage(server.deps, {
       workspaceId,
       title: "PAGINA_RESTRITA_555",
@@ -694,7 +674,6 @@ describe("wiki mentions search & ACL resolution", () => {
     const rowMention = formatWikiMention({ kind: "row", id: secretBase.row.id });
     const issueMention = formatWikiMention({ kind: "issue", id: secretIssue.id });
 
-    // Public page referencing restricted entities with opaque mentions.
     await createPage(server.deps, {
       workspaceId,
       title: "Resumo Publico",
@@ -718,12 +697,10 @@ describe("wiki mentions search & ACL resolution", () => {
       expect(publicEntry).toBeDefined();
       const publicText = decoder.decode(publicEntry?.bytes);
 
-      // Opaque mentions stay untouched in exported Markdown.
       expect(publicText).toContain(baseMention);
       expect(publicText).toContain(rowMention);
       expect(publicText).toContain(issueMention);
 
-      // No restricted entity title is interpolated anywhere in the archive.
       const allPathsAndContents = entries.map((e) => `${e.path}\n${decoder.decode(e.bytes)}`).join("\n---\n");
       expect(allPathsAndContents).not.toContain("TITULO_BASE_SIGILOSA_999");
       expect(allPathsAndContents).not.toContain("LINHA_SIGILOSA_888");
@@ -808,7 +785,6 @@ describe("wiki mentions search & ACL resolution", () => {
     const ana = await signedIn(server, "Ana Rank", email("ana-s2"));
     const { workspaceId } = await seedWorkspace(server, ana, "Mentions S2");
 
-    // (a) 1 older exact page "Delta" + 52 newer substring pages "Acme Delta NN".
     const exactDelta = await createPage(server.deps, {
       workspaceId,
       title: "Delta",
@@ -844,7 +820,6 @@ describe("wiki mentions search & ACL resolution", () => {
     expect(deltaSingle.data.items[0]?.id).toBe(exactDelta.id);
     expect(deltaSingle.data.items[0]?.label).toBe("Delta");
 
-    // (b) 101 issues (1..101) where 1 is oldest and 101 is newest.
     const firstIssue = await createIssue(server.deps, {
       workspaceId,
       title: "Primeira tarefa",

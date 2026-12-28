@@ -1,4 +1,3 @@
-// Fake cloud machine: each machine is a temp folder where commands really run (folder in place of /home/user), pausing when idle by the test's clock as E2B does.
 import {
   appendFileSync,
   existsSync,
@@ -27,7 +26,6 @@ import {
   type ScreenResult,
 } from "../src/runners/cloud-provider";
 
-/** A PNG of one color, `width`×`height` (header, compressed rows, end). */
 export function solidPng(width: number, height: number): Uint8Array {
   const chunk = (type: string, data: Buffer) => {
     const len = Buffer.alloc(4);
@@ -60,7 +58,6 @@ const screenshotData = () => {
   return shot;
 };
 
-/** What the fake screen saw: the mouse's position, clicks, typed text and keys. */
 export interface FakeScreen {
   cursor: [number, number];
   clicks: string[];
@@ -79,15 +76,10 @@ interface Vm {
 
 export class FakeCloud implements ComputerProvider {
   readonly name = "fake";
-  /** Tests turn it off to see a provider without a screen. */
   hasScreen = true;
-  /** Keys that fail on the fake xdotool (for the test of the batch that stops at the first failure). */
   readonly badKeys = new Set<string>();
-  /** Calls the provider refuses for now (a provider outage). */
   readonly refusing = new Set<"pause" | "kill" | "network">();
-  /** While set, creating a machine waits for it (a slow start, to race a stop against). */
   creating: Promise<void> | null = null;
-  /** How many creates are waiting on `creating`. */
   waitingToCreate = 0;
   readonly vms = new Map<string, Vm>();
   readonly log: string[] = [];
@@ -95,7 +87,6 @@ export class FakeCloud implements ComputerProvider {
 
   constructor(private readonly now: () => number = Date.now) {}
 
-  /** E2B pauses on its own when the time runs out. */
   private tick(vm: Vm) {
     if (vm.state === "running" && this.now() >= vm.pauseAt) vm.state = "paused";
   }
@@ -108,14 +99,12 @@ export class FakeCloud implements ComputerProvider {
     return vm;
   }
 
-  /** The machine's state now, with the idle pause applied. */
   stateOf(id: string) {
     const vm = this.vms.get(id);
     if (vm) this.tick(vm);
     return vm?.state;
   }
 
-  /** The machine's path on the test's disk. */
   local(id: string, path: string) {
     return join(this.vm(id).dir, cloudPath(path).slice(CLOUD_HOME.length));
   }
@@ -171,7 +160,6 @@ export class FakeCloud implements ComputerProvider {
     this.log.push(`kill ${id}`);
   }
 
-  /** E2B losing the machine (it expired for good): the server has to create another. */
   lose(id: string) {
     const vm = this.vms.get(id);
     if (vm) vm.state = "gone";

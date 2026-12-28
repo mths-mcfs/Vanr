@@ -1,4 +1,4 @@
-// Real Postgres propagation (needs VANR_TEST_POSTGRES_URL): crossing link/rollup writes skip a held row instead of deadlocking. VANR_TEST_BASES_LINKS removes each propagation lock in turn and CI expects exactly one forced test to fail per mode.
+// VANR_TEST_BASES_LINKS drops each propagation lock; CI expects one failure per mode.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { BasePropDef } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -22,9 +22,9 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases relations on Postgres"), (
   const originalRows = linkLocks.lockRows;
   beforeAll(async () => {
     pg = await startTestServer({ env: { DATABASE_URL: await testDatabaseUrl("baselinks") } });
-    // the double: says the source is taken without locking it, so the marking locks the rows first
+    // Mutant "late": skip source lock so marking locks rows first.
     if (LINKS === "late") linkLocks.claimSource = async () => true;
-    // the other double: the dependent rows taken with a plain FOR UPDATE, which waits for a held one
+    // Mutant "wait": plain FOR UPDATE waits instead of skipping held rows.
     if (LINKS === "wait")
       linkLocks.lockRows = (tx, where) =>
         tx.select({ id: schema.dbRows.id }).from(schema.dbRows).where(where).for("update");
@@ -49,7 +49,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases relations on Postgres"), (
     return { id: b.id, tableId: t.id, titleId: t.titlePropId };
   }
 
-  /** Tasks with hours, and projects that sum them. */
   async function projectsAndTasks(api: BasesApi, ws: string) {
     const tasks = await base(api, ws, "Tasks", [{ id: "hours", name: "Hours", type: "number" }]);
     const projects = await base(api, ws, "Projects", [
@@ -65,15 +64,12 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases relations on Postgres"), (
   }
 
   const notices = () => pg.deps.db.select().from(schema.dbCalcDirty);
-  /** The rows of a raw statement (postgres.js answers an array). */
   const rowsOf = (result: unknown): unknown[] => (Array.isArray(result) ? result : []);
-  /** The backend pid in the answer of `select pg_backend_pid() as pid`. */
   const pidIn = (rows: unknown[]) =>
     z
       .array(z.object({ pid: z.coerce.number() }))
       .min(1)
       .parse([...rows])[0]?.pid ?? 0;
-  /** Resolves when some backend waits for a lock `pid` holds. */
   async function blockedBy(pid: number, signal: { stop: boolean }) {
     while (!signal.stop) {
       const rows = await pg.deps.db.execute(
@@ -110,7 +106,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases relations on Postgres"), (
         await held;
       });
       const pid = await holding;
-      // the task's write isn't stuck on the project's lock: it answers before anyone waits for the holder
       const signal = { stop: false };
       const write = api.updateRow(ws, tasks.id, t1.id, { props: { hours: 5 } }).then(() => false);
       const blocked = await Promise.race([write, blockedBy(pid, signal)]);
@@ -271,7 +266,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases relations on Postgres"), (
         ),
       );
       for (const r of as) await api.updateRow(ws, a.id, r.id, { props: { toB: bs.map((x) => x.id) } });
-      // 30 writes at once, each side over the rows the other one rolls up
       const writes = Array.from({ length: 30 }, (_, i) =>
         i % 2
           ? api.updateRow(ws, a.id, String(as[i % 3]?.id), { props: { x: 100 + i } })
@@ -303,7 +297,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases relations on Postgres"), (
       const p = await api.createRow(ws, projects.id, projects.tableId, {
         props: { [projects.titleId]: "Home", rel: [t1.id] },
       });
-      // a write of the projects in the middle of its transaction: the source shared (as a row edit takes it)
       let reached!: (pid: number) => void;
       const holding = new Promise<number>((r) => {
         reached = r;
@@ -321,7 +314,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases relations on Postgres"), (
             .for("share");
           reached(pidIn(rowsOf(await tx.execute(sql`select pg_backend_pid() as pid`))));
           await gate;
-          // and then the row it edits: free, unless the propagation took it before waiting for the source
           await tx.select().from(schema.dbRows).where(eq(schema.dbRows.id, p.id)).for("update");
         })
         .then(
@@ -336,7 +328,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases relations on Postgres"), (
       release();
       const holderEnd = await holder;
       await write;
-      // the propagation never waited for the held source, and the holder's row lock went through
       expect(blocked).toBe(false);
       expect(holderEnd).toBe("done");
       await settle(pg);

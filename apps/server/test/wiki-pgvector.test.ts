@@ -1,4 +1,3 @@
-// Official wiki vector search on Postgres with pgvector (needs VANR_TEST_POSTGRES_URL): deterministic stand-in embeddings, plus concurrent promotion and watcher checks.
 import { describe, expect, test } from "bun:test";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
 import { EMBED_DIMS } from "@vanr/engine/embeddings";
@@ -22,7 +21,6 @@ const CONCEPTS: string[][] = [
   ["water", "ficus", "plants", "monday"],
 ];
 
-/** A unit vector with one axis per concept (other words share a faint axis each, by a hash). */
 function conceptVector(text: string): number[] {
   const v = new Array<number>(EMBED_DIMS).fill(0);
   for (const w of text.toLowerCase().match(/[a-z]+/g) ?? []) {
@@ -39,12 +37,9 @@ function conceptVector(text: string): number[] {
   return v.map((x) => x / norm);
 }
 
-/** While true, the embedder answers 503 (configured and down). */
 let embedderDown = false;
-/** The URL of every embedding request, in order. */
 const embedCalls: string[] = [];
 
-/** The local embedding endpoint (OpenAI's shape) answered in process; anything else has no network. */
 const embeddings: typeof fetch = Object.assign(
   async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
@@ -63,7 +58,6 @@ const embeddings: typeof fetch = Object.assign(
 let n = 0;
 const email = (who: string) => `${who}${++n}@wiki-pgvector.test`;
 
-/** A server on its own database; `cloud`: Voyage (answered by the same stand-in) instead of the local embedder. */
 async function boot(opts: { cloud?: boolean } = {}) {
   const url = await testDatabaseUrl("wikivec");
   const server = await startTestServer({
@@ -87,7 +81,6 @@ async function boot(opts: { cloud?: boolean } = {}) {
       .update(schema.knowledgePages)
       .set({ docStatus: "official", officialVersion: sql`${schema.knowledgePages.version}` })
       .where(and(eq(schema.knowledgePages.workspaceId, workspaceId), eq(schema.knowledgePages.slug, slug)));
-  /** Restricts the page to its creator; restricting gives it a new slug, returned. */
   const hide = async (slug: string) => {
     const r = await call(ana, "PUT", `${W}/pages/${slug}/access`, {
       access: { kind: "private", userIds: [], agentIds: [] },
@@ -95,7 +88,6 @@ async function boot(opts: { cloud?: boolean } = {}) {
     expect(r.status).toBe(200);
     return r.body.slug as string;
   };
-  /** Scopes the page to a channel; scoping gives it a new slug, returned. */
   const inChannel = async (slug: string, channelId: string) => {
     const r = await call(ana, "PUT", `${W}/pages/${slug}/access`, {
       access: { kind: "channel", channelId },
@@ -106,7 +98,6 @@ async function boot(opts: { cloud?: boolean } = {}) {
   return { server, ana, workspaceId, general, W, make, official, hide, inChannel };
 }
 
-/** The embed states of a page's chunks. */
 async function embedStates(
   server: Awaited<ReturnType<typeof boot>>["server"],
   viewer: { workspaceId: string; userId: string },
@@ -140,7 +131,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
           .where(
             and(eq(schema.knowledgePages.workspaceId, workspaceId), eq(schema.knowledgePages.slug, slug)),
           );
-      // 45 drafts with the draft's own words never push the official page out: only official pages are searched.
       for (let i = 0; i < 45; i++)
         await page(`Refund deadline copy ${i}`, "Refunds accepted within 7 days of purchase only.");
       while ((await server.deps.search.embedPending()) > 0);
@@ -148,7 +138,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
       const row = await pageBySlug(server.deps.db, { workspaceId, system: true }, draft);
       const viewer = { workspaceId, userId: ana.user.id };
 
-      // Not one word in common: the lexical leg alone doesn't bring the neighbor.
       const lexical = await server.deps.search.search(
         viewer,
         "refund deadline refunds accepted within days purchase only",
@@ -173,7 +162,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
       ]);
       expect(report.brokenLinks).toEqual([]);
 
-      // Through the route: blocked, then promoted over it with the exception recorded.
       const blocked = await call(ana, "POST", `${W}/pages/${draft}/promote`, { parentVersion: 1 });
       expect(blocked.body.outcome).toBe("conflicts");
       const forced = await call(ana, "POST", `${W}/pages/${draft}/promote`, {
@@ -205,8 +193,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
           await make(`Right ${i}`, `[[Left ${i}]] [[Missing right ${i}]]`),
         ]);
       const override = { parentVersion: 1, resolution: "override", reason: "known" };
-      // Promotions of one workspace commit one at a time; one that saw other official pages is told to check
-      // again (409 `wiki.official.changed`), and retries.
       const promote = async (slug: string) => {
         for (let i = 0; ; i++) {
           const r = await call(ana, "POST", `${W}/pages/${slug}/promote`, override);
@@ -217,14 +203,12 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
         pairs.flatMap(([l, r]) => [
           promote(l),
           promote(r),
-          // A save of each page's neighbor races the promotion: it may win (409 stale) but never deadlocks.
           call(ana, "PUT", `${W}/pages/${l}`, { body: `[[Right]] edited`, parentVersion: 1 }),
         ]),
       );
       const statuses = results.map((r) => r.status);
       expect(statuses.filter((s) => s >= 500)).toEqual([]);
       expect(results.filter((r) => r.body?.error?.code === "wiki.busy")).toEqual([]);
-      // Every right page (never edited) is official.
       for (const [, r] of pairs)
         expect((await pageBySlug(server.deps.db, { workspaceId, system: true }, r)).docStatus).toBe(
           "official",
@@ -352,7 +336,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
         (await call(ana, "POST", `${W}/pages`, { title, body })).body.slug as string;
       const a = await make("Returns A", "Returns close after 10 days. `[[reply:A and B disagree]]`");
       const b = await make("Returns B", "Returns close after 20 days.");
-      // Both checks finish (no official page yet) before either commits.
       let arrived = 0;
       let release!: () => void;
       const both = new Promise<void>((r) => {
@@ -420,7 +403,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
       const W = `/api/v1/workspaces/${workspaceId}/wiki`;
       const make = async (title: string, body: string) =>
         (await call(ana, "POST", `${W}/pages`, { title, body })).body.slug as string;
-      // Not one word in common: only the vector leg, or the comparison of a page not yet embedded, pairs them.
       const a = await make(
         "Refund deadline",
         "Refunds accepted within 7 days of purchase only. `[[reply:Conflicting periods]]`",
@@ -472,7 +454,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
       );
       await official(neighbor);
       while ((await server.deps.search.embedPending()) > 0);
-      // Five official pages still in the embedding queue: compared after the search's own neighbor.
       for (let i = 0; i < 5; i++)
         await official(await make(`Office plants ${i}`, "Water the ficus every monday."));
       const draft = await make("Refund deadline", "Refunds accepted within 7 days of purchase only.");
@@ -487,7 +468,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
         blocked.body.report.modelChecked,
         blocked.body.report.uncheckedNeighbors,
       ]).toEqual([true, false, 0]);
-      // A sixth one past the cap is unsearched: the review is incomplete.
       await official(await make("Office plants 5", "Water the ficus every monday."));
       const again = await call(ana, "POST", P, { parentVersion: 1 });
       expect([again.body.outcome, again.body.report.contradictions.length]).toEqual(["conflicts", 1]);
@@ -545,7 +525,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
         checkWikiPromotion(server.deps, await pageBySlug(server.deps.db, viewer, draft), viewer, {
           model: () => server.deps.runtime.providerForWorkspace(workspaceId),
         });
-      // No other official page: nothing left unsearched.
       embedCalls.length = 0;
       const alone = await check();
       expect([embedCalls.length, alone.testModel, alone.modelChecked, alone.uncheckedNeighbors]).toEqual([
@@ -554,7 +533,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
         false,
         0,
       ]);
-      // An official page without a word in common: only the vector leg, skipped here, could have found it.
       const policy = await make(
         "Money-back guarantee",
         "Customers get reimbursed for returned orders during two fortnight windows.",
@@ -591,7 +569,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
         visibility: "private",
         members: [ana],
       });
-      // Private-channel official page is never embedded by cloud and never blocks unrelated promotions.
       const secretPolicy = await inChannel(
         await make("Secret board memo", "Salaries close each fifth business morning."),
         secretCh,
@@ -599,7 +576,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
       await official(secretPolicy);
       expect(await embedStates(server, viewer, secretPolicy)).toEqual(["none"]);
 
-      // Public-channel official page IS embedded by cloud: queued -> compared directly.
       const pubPolicy = await inChannel(
         await make(
           "Money-back guarantee",
@@ -620,7 +596,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
         queuedRes.body.report.contradictions.length,
       ]).toEqual(["conflicts", true, false, 0, 1]);
 
-      // Embed the public-channel official page, then simulate embedder 503 -> unsearched = 1, not 0.
       while ((await server.deps.search.embedPending()) > 0);
       embedderDown = true;
       const downRes = await call(ana, "POST", `${W}/pages/${wsDraft}/promote`, { parentVersion: 1 });
@@ -631,7 +606,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
         downRes.body.report.uncheckedNeighbors,
       ]).toEqual(["conflicts", false, 1]);
 
-      // Private draft against embedded public-channel official -> 0 cloud calls, 1 unchecked.
       const privDraft = await hide(
         await make("Private refunds", "Refunds accepted within 7 days of purchase only."),
       );
@@ -647,7 +621,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
         privRes.body.report.uncheckedNeighbors,
       ]).toEqual([0, "conflicts", false, 1]);
 
-      // Private-channel draft -> 0 cloud calls, 1 unchecked.
       const secretDraft = await inChannel(
         await make("Secret refunds", "Refunds accepted within 7 days of purchase only."),
         secretCh,
@@ -664,7 +637,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
         secretRes.body.report.uncheckedNeighbors,
       ]).toEqual([0, "conflicts", false, 1]);
 
-      // Public-channel draft -> vector search runs and finds the unlinked contradiction directly.
       const pubDraft = await inChannel(
         await make("Channel refunds", "Refunds accepted within 7 days of purchase only."),
         general,
@@ -693,7 +665,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
       const shortPriv = await hide(await make("退款", "禁止。"));
       const privVer = (await pageBySlug(server.deps.db, viewer, shortPriv)).version;
 
-      // With no official pages, the empty-query draft has nothing to miss.
       embedCalls.length = 0;
       const alone = await checkWikiPromotion(
         server.deps,
@@ -708,7 +679,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
         0,
       ]);
 
-      // With an embedded public official policy, both private and public short drafts are blocked until override.
       const policy = await make(
         "Money-back guarantee",
         "Customers get reimbursed for returned orders during two fortnight windows.",
@@ -802,7 +772,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("official wiki on Postgres with p
       );
       await official(neighbor);
       while ((await server.deps.search.embedPending()) > 0);
-      // Rewrite the tip to unrelated words so its search_chunks vector moves to another concept completely.
       const edit = await call(ana, "PUT", `${W}/pages/${neighbor}`, {
         body: "Water the ficus every monday.",
         parentVersion: 1,

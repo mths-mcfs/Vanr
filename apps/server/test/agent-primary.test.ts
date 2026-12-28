@@ -26,7 +26,6 @@ function api(server: RunningServer, who: Person, workspaceId: string) {
     channels: (id: string) => who.browser.json(`${base}/${id}/channels`, "PUT", { channels: [] }),
     get: (id: string) => who.browser.json(`${base}/${id}`, "GET"),
     principal: () => who.browser.json(`${base}/principal`, "GET"),
-    /** The workspace's active agents, flagged or not. */
     active: async () =>
       server.deps.db
         .select({ id: agents.id, isPrimary: agents.isPrimary })
@@ -35,7 +34,6 @@ function api(server: RunningServer, who: Person, workspaceId: string) {
   };
 }
 
-/** Leaves the workspace with no active agent, as only a database from before 0021 could have it. */
 async function noAgent(server: RunningServer, workspaceId: string) {
   await server.deps.db
     .update(agents)
@@ -75,11 +73,9 @@ describe("the Principal Agent", () => {
       const principal = await principalIn(server, workspaceId);
       expect(principal).toMatchObject({ name: PRINCIPAL_NAME, ownerUserId: ana.user.id, archivedAt: null });
       expect(await as(ana).active()).toEqual([{ id: principal.id, isPrimary: true }]);
-      // Every member reads it by its own route.
       const shown = await as(beto).principal();
       expect(shown.status).toBe(200);
       expect(await body(shown)).toMatchObject({ id: principal.id, isPrimary: true });
-      // Idempotent, also at once.
       const again = await Promise.all(
         [1, 2, 3].map(() => ensurePrincipal(server.deps.db, workspaceId, ana.user.id)),
       );
@@ -103,7 +99,6 @@ describe("the Principal Agent", () => {
         .from(agents)
         .where(eq(agents.workspaceId, workspaceId));
       expect(rows).toEqual([{ id: principal.id }]);
-      // The role is never handed over: neither create nor edit takes `isPrimary` any more.
       expect((await a.create("max", { isPrimary: true })).status).toBe(400);
       expect((await a.patch(principal.id, { isPrimary: false })).status).toBe(400);
       expect(await a.active()).toEqual([{ id: principal.id, isPrimary: true }]);
@@ -163,7 +158,6 @@ describe("the Principal Agent", () => {
         code: "23514",
         constraint: "agents_principal_chk",
       });
-      // An archived agent is the only row without the flag.
       await server.deps.db.insert(agents).values({ ...row("gone", false), archivedAt: new Date() });
     },
     SERVER_TEST_MS,
@@ -175,7 +169,6 @@ describe("the Principal Agent", () => {
       const { ana, workspaceId, as } = await team();
       const a = as(ana);
       const principal = await principalIn(server, workspaceId);
-      // Refused inside the archive's transaction: nothing after it runs (no run is cancelled).
       const broken = {
         ...server.deps,
         runtime: {
@@ -193,7 +186,6 @@ describe("the Principal Agent", () => {
       expect(refused.status).toBe(409);
       expect((await body(refused)).error.code).toBe("agent.principal");
       expect(await a.active()).toEqual([{ id: principal.id, isPrimary: true }]);
-      // An archived agent that still holds a flag from before 0021 gives it up when archived again.
       const stale = newId("agt");
       await server.deps.db.insert(agents).values({
         id: stale,
@@ -229,7 +221,6 @@ describe("the Principal Agent", () => {
       );
       expect((await as(beto).channels(principal.id)).status).toBe(403);
       expect((await as(beto).patch(principal.id, { appearance: avatar })).status).toBe(200);
-      // An admin still sets it up.
       expect((await as(ana).patch(principal.id, { audience: everyone })).status).toBe(200);
       expect((await as(ana).channels(principal.id)).status).toBe(200);
     },
@@ -280,7 +271,6 @@ describe("the Principal Agent's harness", () => {
         const onPlan = { ...principal, harnessKind: "claude_code" as const, harnessModel: "opus" };
         expect(await runHarnessFor(server.deps, onPlan, ana.user.id)).toEqual({ kind: "model" });
         expect(await runHarnessFor(server.deps, onPlan, null)).toEqual({ kind: "model" });
-        // The same row without the flag would look for a runner it doesn't have.
         expect((await runHarnessFor(server.deps, { ...onPlan, isPrimary: false }, ana.user.id)).kind).toBe(
           "unavailable",
         );

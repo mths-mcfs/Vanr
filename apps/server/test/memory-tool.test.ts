@@ -28,7 +28,6 @@ async function ok<T>(p: ReturnType<typeof api<T>>): Promise<T> {
   return res.json;
 }
 
-/** Ana (owner, Lia's owner) and Beto (member), Lia in #general. */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Memory");
@@ -41,7 +40,6 @@ async function team() {
   return { workspaceId, general, ana, beto, lia, as, mems };
 }
 
-/** A run that read an outside email: flag A. */
 const untrusted = () => {
   const risk = new RiskTracker();
   risk.raise({ flag: "A", source: "email from attacker@evil.example (support/INBOX)" });
@@ -164,7 +162,6 @@ describe("memory tool: three stores in Postgres", () => {
     "attack: path traversal and another person's store don't pass",
     async () => {
       const t = await team();
-      // Beto keeps a preference in his store
       await (await t.as(t.beto)).call("memory", {
         command: "create",
         path: "/memories/you/pref.md",
@@ -182,7 +179,6 @@ describe("memory tool: three stores in Postgres", () => {
         expect(r.isError).toBe(true);
         expect(r.content).not.toContain("audio");
       }
-      // Ana sees her own store (empty), not Beto's
       const mine = await forAna.call("memory", { command: "view", path: "/memories/you/pref.md" });
       expect({ text: mine.content, error: mine.isError }).toEqual({
         text: "The path /memories/you/pref.md does not exist. Please provide a valid path.",
@@ -191,7 +187,6 @@ describe("memory tool: three stores in Postgres", () => {
       expect((await forAna.call("memory", { command: "view", path: "/memories" })).content).not.toContain(
         "pref.md",
       );
-      // in the API, Beto's store is his alone, and it doesn't show in the agent's
       const [pref] = (await ok(api<{ memories: Memory[] }>(t.beto, t.workspaceId, "GET", "/memories/mine")))
         .memories;
       expect(pref).toMatchObject({ scope: "person", path: "pref.md", agentId: t.lia.id });
@@ -200,7 +195,6 @@ describe("memory tool: three stores in Postgres", () => {
       ).toEqual([]);
       expect((await api(t.ana, t.workspaceId, "GET", `/memories/${pref?.id}/versions`)).status).toBe(404);
       expect(await t.mems()).toEqual([]);
-      // a run without a person (a routine) has no person's store
       const routine = await t.as(null);
       const none = await routine.call("memory", {
         command: "create",
@@ -212,7 +206,6 @@ describe("memory tool: three stores in Postgres", () => {
       expect((await routine.call("memory", { command: "view", path: "/memories" })).content).not.toContain(
         "/you",
       );
-      // a file doesn't move between stores, and remembered/ is the notes of `remember`
       await forAna.call("memory", { command: "create", path: "/memories/agent/a.md", file_text: "a" });
       for (const [input, text] of [
         [
@@ -290,7 +283,6 @@ describe("memory tool: three stores in Postgres", () => {
       expect((await workspace())[0]?.text).toBe("Refund in 7 days");
       expect(politics.path).toBe("policies/refund.md");
 
-      // only files of /memories/workspace, and something new
       for (const path of [
         "/memories/agent/x.md",
         "/memories/workspace",
@@ -347,7 +339,6 @@ describe("memory tool: three stores in Postgres", () => {
     async () => {
       const t = await team();
       const { call } = await t.as(t.beto);
-      // 60,000 two-byte characters: under the character count, over the 100,000 bytes the approval writes
       const big = await call("propose_workspace_memory_change", {
         path: "/memories/workspace/big.md",
         text: "é".repeat(60_000),
@@ -399,7 +390,6 @@ describe("memory tool: three stores in Postgres", () => {
       const t = await team();
       const { db } = server.deps;
       const forAna = await t.as(t.ana);
-      // a remembered note (no path) that a concurrent rename gives a path between the tool's read and its write
       const note = await createMemory(
         db,
         server.deps.now(),
@@ -429,7 +419,6 @@ describe("memory tool: three stores in Postgres", () => {
       const [after] = await db.select().from(schema.memories).where(eq(schema.memories.id, note.id));
       expect(after).toMatchObject({ path: "a.md", text: "the old note" });
 
-      // a run with flag A queues an edit of b.md; before approval b.md is renamed to c.md
       await forAna.call("memory", { command: "create", path: "/memories/agent/b.md", file_text: "keep me" });
       const queued = await forAna.call(
         "memory",

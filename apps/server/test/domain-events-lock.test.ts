@@ -1,4 +1,4 @@
-// Forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds the FOR UPDATE SKIP LOCKED claim while a second bus reads; VANR_TEST_DROP_LOCKS=1 removes FOR UPDATE and CI expects each forced test to fail (LOCK_OUTCOME_MISMATCH).
+// VANR_TEST_DROP_LOCKS=1 drops FOR UPDATE; CI expects LOCK_OUTCOME_MISMATCH.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { DomainEventInput } from "@vanr/contract";
 import { type Db, insertDomainEvent, type OpenDb, openDb, schema } from "@vanr/engine/db";
@@ -52,10 +52,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the domain event outbox on Postg
       .set({ availableAt: sql`now() - interval '1 second'` })
       .where(eq(domainEvents.id, id));
 
-  /**
-   * One subscriber shared by every bus, counting each delivery of each event and the most deliveries running at
-   * once. `ms` keeps each delivery running a while, so two buses that both claimed a row overlap in it.
-   */
   function counter(ms = 0) {
     const count = new Map<string, number>();
     let running = 0;
@@ -180,7 +176,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the domain event outbox on Postg
       const staleTick = stale.tick();
       try {
         await held.opened;
-        // The stale worker's handler outlives its lease; the fresh worker takes both rows and delivers them.
         await due(first);
         await due(second);
         const fresh = new DomainEventBus(db, { workerId: "fresh", batch: 2 });
@@ -207,7 +202,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the domain event outbox on Postg
       const keys = new Set<string>();
       const sent: unknown[] = [];
       const dbos: WakeTarget = {
-        // DBOS 5.3 keeps one message per destination and idempotency key.
         async send(workflowId, message, _topic, key) {
           if (keys.has(`${workflowId} ${key}`)) return;
           keys.add(`${workflowId} ${key}`);
@@ -221,7 +215,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the domain event outbox on Postg
         payload: { runId: "run_1", decisionId: "dec_1" },
         dedupeKey: "decision:dec_1",
       });
-      // The first worker's connection dies right after the send.
       let dead = false;
       const dying = new Proxy(db, {
         get(t, p) {
@@ -244,7 +237,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the domain event outbox on Postg
 
       const second = new DomainEventBus(db, { workerId: "second" });
       second.subscribe(decisionWakeRelay(dbos));
-      // Still under the first worker's lease.
       expect(await second.tick()).toBe(0);
       await due(id);
       expect(await second.tick()).toBe(1);

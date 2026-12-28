@@ -41,10 +41,6 @@ async function seedAgent(workspaceId: string, owner: Person, handle: string) {
   return id;
 }
 
-/**
- * Holds the next UPDATE of `threads` until `release` (outside any transaction, so PGlite keeps serving the other
- * requests); `begun` resolves when it is about to run.
- */
 function holdNextThreadUpdate(): { begun: Promise<void>; release: () => void } {
   const db = server.deps.db;
   const update = db.update.bind(db);
@@ -64,7 +60,6 @@ function holdNextThreadUpdate(): { begun: Promise<void>; release: () => void } {
     builder.set = ((values: Parameters<typeof set>[0]) => {
       const query = set(values);
       const where = query.where.bind(query);
-      // The awaited promise adopts the query once released, and the query runs then.
       query.where = ((condition: Parameters<typeof where>[0]) => {
         started();
         return until.then(() => where(condition));
@@ -128,7 +123,6 @@ describe("posting", () => {
     "@handles become mentions of the workspace's agents and members, never of the author or of an archived agent",
     async () => {
       const { workspaceId, general, ana, beto } = await team();
-      // Old was the workspace's agent before Lia took over: archived.
       await seedAgent(workspaceId, ana, `old${n}`);
       const lia = await seedAgent(workspaceId, ana, `lia${n}`);
       const [handles] = await server.deps.db
@@ -238,7 +232,6 @@ describe("posting", () => {
     async () => {
       const { workspaceId, general, ana, beto } = await team();
       const root = await post(workspaceId, general, person(ana), "the root");
-      // The first reply is written and counted, then held at its update of the thread's state.
       const held = holdNextThreadUpdate();
       const first = post(workspaceId, general, person(ana), "first reply", { threadId: root.message.id });
       await held.begun;

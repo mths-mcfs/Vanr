@@ -45,14 +45,11 @@ afterAll(async () => {
 let n = 0;
 const email = (who: string) => `${who}${++n}@agent-archive.test`;
 
-/** Ana owns the workspace and manages agents; Beto owns Lia (and Max, who stays active). */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana);
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
   const lia = await seedAgent(server, workspaceId, beto, { name: "Lia", channels: [general] });
-  // The Principal Agent can't be archived through the routes (409 `agent.principal`); an archived row is one
-  // migration 0021 left, archived in place.
   const archive = () =>
     server.deps.db
       .update(agents)
@@ -93,7 +90,6 @@ async function pendingApproval(t: Team, agentId = t.lia.id) {
 const statusOf = async (table: typeof approvals | typeof questions, id: string) =>
   (await server.deps.db.select({ status: table.status }).from(table).where(eq(table.id, id)))[0]?.status;
 
-/** The runtime pretends a run of the agent waits on every approval, and records what it is told. */
 function waitingRuntime(liveAgentId: string) {
   const rt = server.deps.runtime;
   const saved = {
@@ -140,7 +136,6 @@ describe("archiving", () => {
       const t = await team();
       const remembered = await pendingApproval(t);
       const plain = await pendingApproval(t);
-      // Archived another way than the route (an agent archived before archiving closed its approvals).
       await t.archive();
       const rt = waitingRuntime(t.lia.id);
       try {
@@ -155,7 +150,6 @@ describe("archiving", () => {
           expect([res.status, res.body?.error?.code]).toEqual([409, "agent.archived"]);
           expect(await statusOf(approvals, row.id)).toBe("pending");
         }
-        // Edit and approve too: the run validates the edit, then the decision is refused under the agent's lock.
         const edited = await pendingApproval(t);
         server.deps.runtime.reviseApproval = async () => ({
           input: { body: "Edited" },
@@ -179,7 +173,6 @@ describe("archiving", () => {
         .from(approvalRules)
         .where(eq(approvalRules.agentId, t.lia.id));
       expect(rules).toEqual([]);
-      // Rejecting only ends the wait: it stays open.
       const reject = await call(t.beto, "POST", `${t.w}/approvals/${plain.id}/reject`, {});
       expect(reject.status).toBe(409);
       expect(reject.body?.error?.code).toBe("approval.gone");
@@ -219,7 +212,6 @@ describe("archiving", () => {
   );
 });
 
-/** What the agent did after `at`: the runs it started, how they ended, and what it said. */
 async function afterArchive(agentId: string, at: Date) {
   const { db } = server.deps;
   const late = await db
@@ -247,7 +239,6 @@ async function settleAgent(workspaceId: string, agentId: string) {
 }
 
 describe("a run cut short", () => {
-  /** Lia mid-reply: a long answer streams a word at a time. */
   async function midStream(t: Team, limits?: { timeoutMs: number }) {
     const channel = await channelRow(server, t.general);
     const { message } = await postMessage(server.deps, {
@@ -281,7 +272,6 @@ describe("a run cut short", () => {
       const socket = await TestSocket.open(t.beto.browser, t.workspaceId);
       await socket.subscribe(t.general);
       const started = await midStream(t);
-      // Stopped once Lia has written something: the Principal Agent's first turn takes a while to set up.
       await socket.event("run.text_delta", 8000);
       await Bun.sleep(300);
       socket.close();
@@ -324,7 +314,6 @@ describe("a run cut short", () => {
     async () => {
       const t = await team();
       const started = await midStream(t, { timeoutMs: 600 });
-      // Archived without the route's cancel: the time cap ends the run, and finds the agent archived.
       await Bun.sleep(200);
       await t.archive();
       await started.done;
@@ -358,7 +347,6 @@ describe("a run that starts after the archive", () => {
       const rt = server.runtime as unknown as { budgetCheck: (...args: unknown[]) => Promise<unknown> };
       const saved = rt.budgetCheck;
       let hit = false;
-      // The archive lands between the routing (the agent still active) and the run's start.
       rt.budgetCheck = async (...args: unknown[]) => {
         if (!hit) {
           hit = true;
@@ -416,14 +404,12 @@ describe("a run that starts after the archive", () => {
       const rt = server.deps.runtime;
       const complete = rt.complete;
       try {
-        // While the model writes: the answer comes back after the archive.
         rt.complete = async (input) => {
           const out = await complete.call(rt, input);
           await t.archive();
           return out;
         };
         expect(await fire()).toMatchObject({ status: "failed", reason: "agent_gone" });
-        // Before: the model isn't called at all.
         rt.complete = complete;
         let called = false;
         const real = (server.runtime as unknown as { reserveCall: (...a: unknown[]) => Promise<unknown> })
@@ -479,7 +465,6 @@ describe("what reaches an archived agent another way", () => {
 });
 
 describe("an archived agent's jobs", () => {
-  /** An active assignment of Lia's on a fake runner Ana paired, with the given executor. */
   async function assignmentOn(t: Team, executor: "agent" | "claude_code") {
     const fake = await pairFake(server, t.ana, t.workspaceId, { open });
     await server.deps.db.update(agents).set({ environmentId: fake.runnerId }).where(eq(agents.id, t.lia.id));
@@ -518,7 +503,6 @@ describe("an archived agent's jobs", () => {
       const i = tools.findIndex((x) => x.name === "start_job");
       const real = tools[i];
       if (!real) throw new Error("no start_job");
-      // runTool's check passed; the archive commits and finishes its cancels before the tool's body runs.
       tools[i] = {
         ...real,
         async run(ctx, input, planned) {
@@ -597,7 +581,6 @@ describe("an archived agent's tools", () => {
       expect([out.isError, out.content]).toEqual([true, "Not done: this agent was archived."]);
       const written = await server.deps.db.select().from(memories).where(eq(memories.agentId, t.lia.id));
       expect(written).toEqual([]);
-      // The store refuses every writer, not only the tool: the person's lesson and an undo go through here too.
       await expect(
         createMemory(
           server.deps.db,
@@ -639,7 +622,6 @@ describe("an archived agent's tools", () => {
         .from(agentEnvironments)
         .where(eq(agentEnvironments.agentId, t.lia.id));
       expect(env?.status).toBe("stopped");
-      // Once archived every tool refuses, stopping too: a person stops it over HTTP, which stays open.
       expect((await run.call("environment_stop", {})).isError).toBe(true);
     },
     SERVER_TEST_MS,

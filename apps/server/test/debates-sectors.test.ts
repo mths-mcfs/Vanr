@@ -22,9 +22,7 @@ const position = (answer: string) =>
   `I argue for ${answer}.\n${JSON.stringify({ answer, confidence: 0.6, reason: "", evidence: [] })}`;
 
 let server: RunningServer;
-/** Each sector turn's system prompt, by the sector's name. */
 const prompts = new Map<string, string[]>();
-/** Runs inside a sector's call, before it answers (a test archives something there). */
 let duringSector: ((name: string) => Promise<void>) | null = null;
 beforeAll(async () => {
   const scripted = textProvider(async (req) => {
@@ -76,7 +74,6 @@ async function seedPolicy(
   });
 }
 
-/** Ana owns the workspace; Beto is a member of Sales only. */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId } = await seedWorkspace(server, ana, "Sector debates");
@@ -152,15 +149,12 @@ describe("a cross-sector debate", () => {
       expect(synthesis?.author).toEqual({ type: "agent", id: principal.id });
       expect(done.synthesis?.structured.decision).toBe("Yes");
 
-      // Each turn ran on its sector, with no agent.
       const sectorRuns = await server.deps.db
         .select({ sectorId: runs.sectorId })
         .from(runs)
         .where(and(inArray(runs.sectorId, [s.sales, s.finance]), isNull(runs.agentId)));
       expect(sectorRuns.map((r) => r.sectorId).sort()).toEqual([s.sales, s.finance].sort());
 
-      // Sales argued from its own official policy open to the workspace: never a restricted one, a draft, or
-      // another sector's.
       const sales = (prompts.get(`Sales${tag}`) ?? []).join("\n");
       expect(sales).toContain("Discounts go up to 10 percent.");
       expect(sales).not.toContain("RESTRICTED-PRICING");
@@ -176,7 +170,6 @@ describe("a cross-sector debate", () => {
       const { workspaceId, base, ana, sectors: s } = await team();
       const opened = await call(ana, "POST", base, debateBody([s.sales, s.finance], { rounds: 1 }));
       expect(opened.status).toBe(201);
-      // Freeze it after round 0 is posted: the posts stay masked while it is open.
       await waitFor(async () => {
         const [row] = await server.deps.db.select().from(debates).where(eq(debates.id, opened.body.id));
         return row?.round === 1 || row?.status === "done";
@@ -242,7 +235,6 @@ describe("a sector turn's run", () => {
         expect(run.debateId).toBe(opened.body.id);
         expect(run.sourceChannelId).toBe(board);
       }
-      // Beto is in Sales but not in the board: no run of the debate reaches him, by the list or by its id.
       const listed = await call(beto, "GET", `${ws(workspaceId)}/runs?limit=200`);
       expect(listed.status).toBe(200);
       const seen = new Set(listed.body.runs.map((r: { id: string }) => r.id));
@@ -252,7 +244,6 @@ describe("a sector turn's run", () => {
       }
       expect((await call(ana, "GET", `${ws(workspaceId)}/runs/${sectorRuns[0]?.id}`)).status).toBe(200);
 
-      // The debates' mean cost counts what the sectors spent.
       await server.deps.db
         .update(runs)
         .set({ costUsd: 0.5 })
@@ -289,7 +280,6 @@ describe("archiving a seated sector", () => {
             p.author?.type === "sector" && p.author.id === s.finance,
         );
         expect(byFinance).toEqual([]);
-        // Archived, it was never asked again: the next round's turn left before calling.
         expect(prompts.get(`Finance${tag}`)).toHaveLength(1);
         expect(done.posts.some((p: { kind: string }) => p.kind === "synthesis")).toBe(true);
       } finally {
@@ -327,7 +317,6 @@ describe("archiving a seated sector", () => {
       const opened = await call(ana, "POST", base, debateBody([s.sales, s.finance], { rounds: 1 }));
       expect(opened.status).toBe(201);
       await finished(ana, base, opened.body.id);
-      // A round that still waits on Sales, archived after its turn's own checks.
       const pending = { type: "sector" as const, id: s.sales };
       await server.deps.db
         .update(debates)
@@ -433,7 +422,6 @@ describe("the letters of a sector table", () => {
 
       const joined = await call(ana, "PUT", `${base}/${id}/participants`, { agentsToAdd: [principal.id] });
       expect(joined.status).toBe(200);
-      // Each published sector post keeps the letter it was shown with, written on the post itself.
       const frozen = await letters();
       expect(Object.keys(frozen).length).toBe(shown.length);
       for (const [postId, letter] of Object.entries(frozen)) expect(letter).toBe(before[postId]);
@@ -442,8 +430,6 @@ describe("the letters of a sector table", () => {
       );
       for (const p of after) expect(p.pseudonym).toBe(before[p.id]);
 
-      // Finance holds the devil's role: while the debate is blind no agent leaves the table.
-      // (Joining moved the round on: hold it open again.)
       await server.deps.db
         .update(debates)
         .set({ status: "open", phase: "debating", pendingSpeakers: [{ type: "person", id: "x" }] })
@@ -487,16 +473,13 @@ describe("seating a sector", () => {
       const { base, ana, beto, sectors: s } = await team();
       const open = (who: Person, sectorIds: string[], extra: Record<string, unknown> = {}) =>
         call(who, "POST", base, debateBody(sectorIds, extra));
-      // A sector Beto isn't in, another workspace's, an archived one and one that doesn't exist look the same.
       for (const id of [s.hidden, s.foreign, s.archived, "sec_missing"])
         expect((await open(beto, [s.sales, id])).status).toBe(404);
-      // Repeating a foreign sector, or giving it a bad role, still answers 404 first.
       expect((await open(beto, [s.hidden, s.hidden])).status).toBe(404);
       const badRole = await open(beto, [s.hidden], {
         roles: [{ speaker: { type: "sector", id: s.hidden }, role: "checker" }],
       });
       expect(badRole.status).toBe(404);
-      // Nor through `speakers`.
       const viaSpeakers = await open(beto, [s.sales], {
         speakers: [
           { type: "sector", id: s.sales },
@@ -504,7 +487,6 @@ describe("seating a sector", () => {
         ],
       });
       expect(viaSpeakers.status).toBe(404);
-      // On his own sector the body's rules answer.
       const twice = await open(beto, [s.sales, s.sales]);
       expect([twice.status, twice.body.error?.code]).toEqual([400, "debate.sector_repeated"]);
       const checker = await open(beto, [s.sales], {
@@ -513,14 +495,11 @@ describe("seating a sector", () => {
       expect([checker.status, checker.body.error?.code]).toEqual([400, "debate.checker_agent"]);
       const none = await call(beto, "POST", base, { title: "t", goal: "g", agentIds: [] });
       expect([none.status, none.body.error?.code]).toEqual([400, "debate.no_seats"]);
-      // The estimate doesn't price a sector he can't seat either.
       const foreignEstimate = await call(beto, "GET", `${base}/estimate?sectorIds=${s.hidden}&rounds=1`);
       expect(foreignEstimate.status).toBe(404);
       const estimate = await call(beto, "GET", `${base}/estimate?sectorIds=${s.sales}&rounds=1`);
       expect(estimate.status).toBe(200);
-      // Two turns of Sales and the Principal Agent's synthesis.
       expect(estimate.body.calls).toBe(3);
-      // An admin reads every sector of the workspace.
       expect((await open(ana, [s.hidden, s.finance])).status).toBe(201);
       await server.deps.runtime.settle();
     },
@@ -561,7 +540,6 @@ describe("a debate routine that seats sectors", () => {
       expect((await call(beto, "POST", base, input([s.hidden, s.hidden]))).status).toBe(404);
       const twice = await call(beto, "POST", base, input([s.sales, s.sales]));
       expect([twice.status, twice.body.error?.code]).toEqual([400, "routine.sector_repeated"]);
-      // Agents and sectors at once, or neither, is not a debate routine.
       const both = await call(beto, "POST", base, {
         ...input([s.sales]),
         target: { kind: "debate", agentIds: ["agt_x"], sectorIds: [s.sales], roundLimit: 1 },
@@ -608,7 +586,6 @@ describe("a debate routine that seats sectors", () => {
       await server.deps.db
         .delete(sectorMembers)
         .where(and(eq(sectorMembers.sectorId, s.sales), eq(sectorMembers.userId, beto.user.id)));
-      // Only an admin still sees it to run it.
       expect((await call(ana, "POST", `${base}/${made.body.id}/run`, {})).body.running).toBe(true);
       await waitFor(async () => {
         const history = await call(ana, "GET", `${base}/${made.body.id}/runs`);

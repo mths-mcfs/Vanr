@@ -27,7 +27,6 @@ afterAll(async () => {
 let n = 0;
 const W = (workspaceId: string) => `/api/v1/workspaces/${workspaceId}`;
 
-/** A workspace whose files go to the fake bucket under its own prefix. */
 async function team() {
   const ana = await signedIn(server, "Ana", `ana${++n}@storage-outage.test`);
   const { workspaceId } = await seedWorkspace(server, ana, "Outage");
@@ -58,20 +57,17 @@ async function uploaded(who: Person, workspaceId: string, data: Bun.BlobPart, na
 }
 
 const xml = (code: string) => `<Error><Code>${code}</Code></Error>`;
-/** How the bucket fails, each one only on the object reads (GET), HEAD still answering. */
 const getFails: Record<string, () => Response> = {
   "403": () => new Response(xml("AccessDenied"), { status: 403 }),
   "500": () => new Response(xml("InternalError"), { status: 500 }),
   "301": () => new Response(xml("PermanentRedirect"), { status: 301 }),
 };
-/** A GET that sends the headers and some pieces, then breaks (after the server already got the first ones). */
 const breaksMidBody = (size: number) => () => {
   let sent = 0;
   return new Response(
     new ReadableStream({
       async pull(c) {
         if (sent >= 4) {
-          // Let the pieces already sent reach the reader before the connection breaks.
           await new Promise((r) => setTimeout(r, 50));
           c.error(new Error("bucket connection dropped"));
           return;
@@ -116,7 +112,6 @@ describe("the extraction queue during an outage", () => {
       const v = await versionOf(big.id);
       expect(v).toMatchObject({ extractStatus: "working", extractAttempts: 0 });
       expect(v.extractError).toMatch(/^storage unavailable since \S+; wait \d$/);
-      // Not claimed again right away.
       expect(
         (await extractPending(server.deps, { batch: 50 }).then(() => versionOf(big.id))).extractAttempts,
       ).toBe(0);
@@ -146,7 +141,6 @@ describe("the extraction queue during an outage", () => {
         const v = await versionOf(big.id);
         expect(v.extractAttempts).toBe(0);
         if (v.extractStatus === "failed") break;
-        // The claim is due again at claimedAt + 10 min: the wait is what is past "now".
         const due = (v.extractClaimedAt?.getTime() ?? 0) + 10 * 60_000;
         waits.push(Math.round((due - at) / 60_000));
         skew += due - at + 1000;
@@ -154,14 +148,12 @@ describe("the extraction queue during an outage", () => {
       expect(waits.slice(0, 8)).toEqual([1, 2, 4, 8, 16, 32, 60, 60]);
       expect(Math.max(...waits)).toBe(60);
       const total = waits.reduce((a, b) => a + b, 0);
-      // Marked only once 24 h have gone by (the waits are the time elapsed), not before.
       expect(total).toBeGreaterThanOrEqual(24 * 60);
       expect(total).toBeLessThanOrEqual(24 * 60 + 60);
       expect(await versionOf(big.id)).toMatchObject({
         extractStatus: "failed",
         extractError: STORAGE_GAVE_UP,
       });
-      // Still down an hour later: it stays marked, without spending attempts.
       skew += STORAGE_BACKOFF.recheckMs + 1000;
       await extractPending(server.deps, { batch: 50 });
       expect(await versionOf(big.id)).toMatchObject({
@@ -171,7 +163,6 @@ describe("the extraction queue during an outage", () => {
     } finally {
       s3.override = null;
     }
-    // Before the hour, nothing; after it, the bucket is back and the file is read.
     await extractPending(server.deps, { batch: 50 });
     expect((await versionOf(big.id)).extractStatus).toBe("failed");
     skew += STORAGE_BACKOFF.recheckMs + 1000;
@@ -190,7 +181,6 @@ describe("the extraction queue during an outage", () => {
   });
 });
 
-/** The version's row as it is now. */
 async function rowOf(fileId: string) {
   const [v] = await server.deps.db
     .select()
@@ -202,7 +192,6 @@ async function rowOf(fileId: string) {
 
 describe("the 24 h are time gone by, by the injected clock", () => {
   const sinceOf = (reason: string | null) => Date.parse(/since (\S+);/.exec(reason ?? "")?.[1] ?? "");
-  /** Moves the clock to `at` and makes the version due again (its wait is not what is under test here). */
   const at = async (fileId: string, when: number) => {
     skew = when - Date.now();
     await server.deps.db
@@ -259,7 +248,6 @@ describe("the 24 h are time gone by, by the injected clock", () => {
 });
 
 describe("two passes on one version after its claim went stale", () => {
-  /** Holds each thumbnail write of this file right after its bytes are stored, until the test releases it. */
   function holdThumbnails(fileId: string) {
     const blobs = server.deps.blobs;
     const put = blobs.put.bind(blobs);
@@ -288,7 +276,6 @@ describe("two passes on one version after its claim went stale", () => {
       try {
         const first = extractPending(server.deps, { batch: 50 });
         await hold.next(1);
-        // The first claim goes stale; a second pass takes the version.
         skew += 11 * 60_000;
         const second = extractPending(server.deps, { batch: 50 });
         await hold.next(2);
@@ -303,7 +290,6 @@ describe("two passes on one version after its claim went stale", () => {
         } else {
           a.release();
           await first;
-          // The first pass lost its claim: nothing recorded, only its own thumbnail removed.
           expect(await rowOf(img.id)).toMatchObject({ extractStatus: "working", thumbKey: null });
           b.release();
           await second;

@@ -20,7 +20,6 @@ const email = (who: string) => `${who}${++n}@base-tools.test`;
 type Member = Person & { api: BasesApi };
 const withApi = (p: Person): Member => ({ ...p, api: basesApi(p.browser) });
 
-/** Ana (owner), Beto (member) and Lia in #general; Beto asks Lia. */
 async function withAgent(scopes?: string[]) {
   const ana = withApi(await signedIn(server, "Ana", email("ana")));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
@@ -73,7 +72,6 @@ describe("bases: the agent's tools", () => {
         { values: { Name: "Order 2", Amount: 7, Stage: "Beta", Status: "Done", Due: "2026-11-01" } },
         { id: first.id, parentVersion: 1, values: { Amount: 11 } },
       ];
-      // one wrong row leaves the whole batch out
       const wrong = await call("upsert_base_rows", {
         base: base.id,
         rows: [...good, { values: { Stage: "Gamma" } }],
@@ -98,7 +96,6 @@ describe("bases: the agent's tools", () => {
       expect(q.content).toContain('"Name":"Order 2"');
       expect(q.content).toContain('"Double":"14"');
 
-      // someone saves after the agent read: the agent gets the current values, nothing is overwritten
       await beto.api.updateRow(workspaceId, base.id, first.id, { props: { p_num: 99 }, parentVersion: 2 });
       const stale = await call("upsert_base_rows", {
         base: base.id,
@@ -109,11 +106,9 @@ describe("bases: the agent's tools", () => {
       expect(stale.content).toContain('"Amount":"99"');
       expect((await ana.api.getRow(workspaceId, base.id, first.id)).props.p_num).toBe(99);
 
-      // undoing the agent's write: the edited row changed since → conflict
       const actionId = await action("base_rows_upserted");
       expect((await undo(beto, workspaceId, actionId)).code).toBe("action.changed_since");
       await beto.api.updateRow(workspaceId, base.id, first.id, { props: { p_num: 11 }, parentVersion: 3 });
-      // a version other than the one the agent left: still rejected
       expect((await undo(beto, workspaceId, actionId)).code).toBe("action.changed_since");
     },
     SERVER_TEST_MS,
@@ -152,7 +147,6 @@ describe("bases: the agent's tools", () => {
       const after = (await beto.api.query(workspaceId, base.id, table.id)).rows;
       expect(after.map((r) => r.props[t])).toEqual(["Milk", "Bread"]);
       expect(after[0]?.props).toMatchObject({ p_num: 3, p_ok: true });
-      // and again: undo after redo
       expect((await undo(beto, workspaceId, actionId)).status).toBe(200);
       expect((await beto.api.query(workspaceId, base.id, table.id)).rows.map((r) => r.props[t])).toEqual([
         "Milk",
@@ -179,7 +173,6 @@ describe("bases: the agent's tools", () => {
         ],
       });
       const actionId = await action("base_rows_upserted");
-      // someone removes the option B had before the agent: B can't go back
       const fresh = (await ana.api.get(workspaceId, base.id)).tables[0];
       if (!fresh) throw new Error("no table");
       await ana.api.saveSchema(workspaceId, base.id, table.id, {
@@ -268,7 +261,6 @@ describe("bases: the agent's tools", () => {
       const q = await call("query_base", { base: projects.id });
       expect(q.content).toContain(`"Tasks":"Wash [${t1.id}], Dry [${t2.id}]"`);
       expect(q.content).toContain('"Hours":"5"');
-      // a row id that is not of the linked source: rejected with the reason
       const bad = await call("upsert_base_rows", {
         base: projects.id,
         rows: [{ values: { Name: "Wrong", Tasks: ["dbr_none"] } }],
@@ -328,7 +320,6 @@ describe("bases: the agent's tools", () => {
         ).length;
       const titles = async () =>
         (await ana.api.query(workspaceId, base.id, table.id)).rows.map((r) => r.props[t]).sort();
-      // an object where text goes is a tool error, not a throw, and the valid row before it stays out
       const objectValue = await call("upsert_base_rows", {
         base: base.id,
         rows: [{ values: { Name: "valid" } }, { values: { Name: { toString: null } } }],
@@ -340,7 +331,6 @@ describe("bases: the agent's tools", () => {
         filter: { prop: { toString: null }, op: "eq" },
       });
       expect(badFilter).toMatchObject({ isError: true, content: "Invalid filter: prop is a property name" });
-      // a conflict on the second row, after the first was created inside the transaction: both roll back
       await ana.api.updateRow(workspaceId, base.id, first.id, { props: { p_num: 2 }, parentVersion: 1 });
       const midway = await call("upsert_base_rows", {
         base: base.id,
@@ -355,7 +345,6 @@ describe("bases: the agent's tools", () => {
       expect(await titles()).toEqual(["Kept"]);
       expect((await ana.api.getRow(workspaceId, base.id, first.id)).props.p_num).toBe(2);
       expect(await receipts()).toBe(0);
-      // a batch that saves writes its receipt with it
       expect(
         (await call("upsert_base_rows", { base: base.id, rows: [{ values: { Name: "New" } }] })).isError,
       ).toBe(false);

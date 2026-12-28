@@ -214,7 +214,6 @@ describe("custom OpenAI-compatible provider", () => {
       await client.updateSettings({ workspaceId, body: { primaryCredentialId: cred.id } });
       const agent = await configurePrincipal({ model: "qwen2.5-coder", credentialId: cred.id });
 
-      // Harness view exposes the custom credential's models and defaults to its first model.
       const runtimeView = await client.getAgentRuntime({ workspaceId, agentId: agent.id });
       const modelOption = runtimeView.options.find((o) => o.kind === "model");
       expect(modelOption?.defaultModel).toBe("llama3.2");
@@ -223,7 +222,6 @@ describe("custom OpenAI-compatible provider", () => {
         { value: "qwen2.5-coder", label: "Qwen 2.5 Coder" },
       ]);
 
-      // Switch to llama3.2 via PUT /runtime (verifies custom model validation on runtime route).
       const switched = await client.setAgentRuntime({
         workspaceId,
         agentId: agent.id,
@@ -231,7 +229,6 @@ describe("custom OpenAI-compatible provider", () => {
       });
       expect(switched.resolvedModel).toBe("llama3.2");
 
-      // Execute a turn with a tool call against the local Ollama mock without any API key.
       responders = [
         () => sse(completionsCall("call_react_1", "react", { emoji: "🔥" }, 1_000, 100)),
         () => sse(completionsText("All set locally.", 1_200, 50)),
@@ -248,8 +245,6 @@ describe("custom OpenAI-compatible provider", () => {
       const reactions = await db.select().from(emojiReactions).where(eq(emojiReactions.actorId, agent.id));
       expect(reactions.map((r) => r.reaction)).toEqual(["🔥"]);
 
-      // Every HTTP request went to /v1/chat/completions with NO Authorization header, max_tokens >= 512,
-      // and a tool payload trimmed to fit the 8,192-token context window.
       expect(sent).toHaveLength(2);
       for (const req of sent) {
         expect(req.path).toBe("/v1/chat/completions");
@@ -260,7 +255,6 @@ describe("custom OpenAI-compatible provider", () => {
         expect(JSON.stringify(req.body.tools ?? []).length).toBeLessThan(20_000);
       }
 
-      // Ledger recorded token usage with costUsd = 0 and priceVersion = "llama3.2@custom".
       const lines = await db
         .select()
         .from(usageLines)
@@ -273,7 +267,6 @@ describe("custom OpenAI-compatible provider", () => {
         ["llama3.2", 1_200, 50, 0, "llama3.2@custom"],
       ]);
 
-      // Context window from the custom spec (8192) is exposed on the resolved provider and applied by computeHistoryBudget.
       const resolved = await selfhostServer.deps.runtime.providerForWorkspace(workspaceId);
       if ("error" in resolved) throw new Error(`unexpected lookup error: ${resolved.error}`);
       expect(resolved.contextWindowOf?.("llama3.2")).toBe(8192);
@@ -292,12 +285,9 @@ describe("custom OpenAI-compatible provider", () => {
         tools: [],
         tokenCounter: () => 0,
       });
-      // floor(8192 * 0.85) - 1024 = 5939 vs floor(128000 * 0.85) - 1024 = 107776.
       expect(customBudget).toBe(5939);
       expect(defaultBudget).toBe(107_776);
 
-      // Utility calls (recap + triage) run on the credential's FIRST custom model ("llama3.2"), even when
-      // the agent itself chats on the second model ("qwen2.5-coder").
       await client.updateAgent({ workspaceId, agentId: agent.id, body: { model: "qwen2.5-coder" } });
       sent.length = 0;
       responders = [() => sse(completionsText("- Local check completed [1]", 400, 40))];
@@ -307,7 +297,6 @@ describe("custom OpenAI-compatible provider", () => {
       expect(sent[0]?.authorization).toBeNull();
       expect(sent[0]?.body.model).toBe("llama3.2");
 
-      // Triage utility call also uses "llama3.2" with no Authorization header and $0 settlement.
       await db
         .update(channelMemberships)
         .set({ replyMode: "auto" })
@@ -327,7 +316,6 @@ describe("custom OpenAI-compatible provider", () => {
         ["llama3.2", 0, "llama3.2@custom"],
       ]);
 
-      // Rotating the custom credential to add an API key sends Bearer auth immediately (cache invalidated).
       const rotated = await client.rotateCredential({
         workspaceId,
         credentialId: cred.id,
@@ -349,7 +337,6 @@ describe("custom OpenAI-compatible provider", () => {
       const { db } = selfhostServer.deps;
       const baseUrl = `${ollamaApi.url.origin}/v1`;
 
-      // Deliberately reuse native catalog ID "gpt-6-luna" on TWO custom credentials with distinct rates.
       const credA = await client.createCredential({
         workspaceId,
         body: {
@@ -375,7 +362,6 @@ describe("custom OpenAI-compatible provider", () => {
         },
       });
 
-      // Turn 1 on Cred A ($1 input / $2 output per 1M): 100_000 in + 50_000 out = $0.10 + $0.10 = $0.20 (200_000 micros).
       const agentA = await configurePrincipal({
         model: "gpt-6-luna",
         credentialId: credA.id,
@@ -401,7 +387,6 @@ describe("custom OpenAI-compatible provider", () => {
         .orderBy(desc(usageReservations.at))
         .limit(1);
 
-      // Turn 2 on Cred B ($5 input / $10 output per 1M): same 100_000 in + 50_000 out = $0.50 + $0.50 = $1.00 (1_000_000 micros).
       await configurePrincipal({
         model: "gpt-6-luna",
         credentialId: credB.id,
@@ -427,15 +412,10 @@ describe("custom OpenAI-compatible provider", () => {
         .orderBy(desc(usageReservations.at))
         .limit(1);
 
-      // Cred B's rates are exactly 5x Cred A's, so Cred B's reservation estimate must be ~5x Cred A's
-      // (and strictly above Cred B's output floor 16_000 * $10 / 1M = $0.16 = 160_000 micros).
       expect(resA?.estimateMicros).toBeGreaterThan(32_000);
       expect(resB?.estimateMicros).toBeGreaterThan(160_000);
       expect((resB?.estimateMicros ?? 0) / (resA?.estimateMicros ?? 1)).toBeGreaterThan(4.5);
 
-      // Budget enforcement proves pre-flight & reservation use Cred B's $10/M output rate ($0.16 floor),
-      // whereas Cred A's $2/M output rate ($0.032 floor) fits in the exact same remaining budget ($0.10).
-      // Total spent so far is $1.20 ($0.20 + $1.00). Setting cap to $1.30 leaves $0.10 room.
       await client.updateAgent({
         workspaceId,
         agentId: agentA.id,
@@ -445,7 +425,6 @@ describe("custom OpenAI-compatible provider", () => {
       expect(await post("@principal blocked on cred B")).toBeUndefined();
       expect(sent).toHaveLength(0);
 
-      // Switching back to Cred A with the same $1.30 cap fits because Cred A's estimate is well under $0.10.
       await configurePrincipal({
         model: "gpt-6-luna",
         credentialId: credA.id,
@@ -467,7 +446,6 @@ describe("custom OpenAI-compatible provider", () => {
       const cloud = await setupWorkspace(cloudServer, "Cloud");
       const validModels = [{ id: "llama3.2" }];
 
-      // Cloud metadata endpoints are ALWAYS blocked, even in selfhost mode.
       for (const blockedUrl of [
         "http://169.254.169.254/latest/meta-data",
         "http://169.254.170.2/v2/credentials",
@@ -486,7 +464,6 @@ describe("custom OpenAI-compatible provider", () => {
         expect([err.status, err.rawCode]).toEqual([400, "blocked_host"]);
       }
 
-      // Loopback and private IPs are blocked in EDITION=cloud (allowPrivateNetworks: false).
       for (const privateUrl of [
         `${ollamaApi.url.origin}/v1`,
         "http://127.0.0.1:11434/v1",
@@ -503,7 +480,6 @@ describe("custom OpenAI-compatible provider", () => {
         expect([err.status, err.rawCode]).toEqual([400, "blocked_host"]);
       }
 
-      // Embedded credentials, query strings, fragments, and non-http(s) schemes are rejected.
       for (const badUrl of [
         "https://user:pass@example.com/v1",
         "http://127.0.0.1:11434/v1?key=secret",
@@ -519,7 +495,6 @@ describe("custom OpenAI-compatible provider", () => {
         expect([err.status, err.rawCode]).toEqual([400, "invalid_url"]);
       }
 
-      // Empty or missing API key is rejected for native providers (e.g. openai), and baseUrl/customModels are refused.
       for (const body of [
         { label: "OpenAI empty", provider: "openai" as const, apiKey: "" },
         { label: "OpenAI missing", provider: "openai" as const },
@@ -543,7 +518,6 @@ describe("custom OpenAI-compatible provider", () => {
         expect(err.status).toBe(400);
       }
 
-      // Missing baseUrl, empty customModels, or duplicate model IDs are rejected on custom.
       for (const body of [
         { label: "No URL", provider: "custom" as const, customModels: validModels },
         { label: "No models", provider: "custom" as const, baseUrl: `${ollamaApi.url.origin}/v1` },
@@ -566,7 +540,6 @@ describe("custom OpenAI-compatible provider", () => {
         expect(err.status).toBe(400);
       }
 
-      // Runtime SSRF redirect guard: a custom endpoint redirecting to 169.254.169.254 is blocked before following.
       const cred = await selfhost.client.createCredential({
         workspaceId: selfhost.workspaceId,
         body: {
@@ -588,7 +561,6 @@ describe("custom OpenAI-compatible provider", () => {
       expect(run?.status).toBe("failed");
       expect(run?.errorCode).toBe("bad_request");
 
-      // Runtime cloud guard: even if a DB row holds a private IP, EDITION=cloud refuses it before any HTTP call.
       await cloudServer.deps.db.insert(credentials).values({
         id: "cred_cloud_private",
         workspaceId: cloud.workspaceId,
@@ -606,7 +578,6 @@ describe("custom OpenAI-compatible provider", () => {
       expect(cloudRun?.errorCode).toBe("bad_request");
       expect(sent).toHaveLength(0);
 
-      // localhost is pinned to validated IPs (never left unpinned), preserving Host and falling back across validated IPs.
       const tried: { url: string; host: string | null }[] = [];
       const ipv4Only = Bun.serve({
         hostname: "127.0.0.1",
@@ -670,7 +641,6 @@ describe("custom OpenAI-compatible provider", () => {
         },
       });
 
-      // Workspace-scoped list returns wsA's custom models and never wsB's.
       const listA = await wsA.client.listModels({ query: { workspaceId: wsA.workspaceId } });
       expect(listA.models.find((m) => m.id === "model-alpha")).toEqual({
         id: "model-alpha",
@@ -683,14 +653,12 @@ describe("custom OpenAI-compatible provider", () => {
       });
       expect(listA.models.some((m) => m.id === "model-beta")).toBe(false);
 
-      // Credential-scoped list returns only that credential's custom models and sets defaultModel to its first model.
       const byCredA = await wsA.client.listModels({
         query: { workspaceId: wsA.workspaceId, credentialId: credA.id },
       });
       expect(byCredA.defaultModel).toBe("model-alpha");
       expect(byCredA.models.map((m) => m.id)).toEqual(["model-alpha"]);
 
-      // Cross-workspace access is rejected: wsA's owner cannot query wsB or wsB's credentialId.
       const foreignWs = await expectApiError(
         wsA.client.listModels({ query: { workspaceId: wsB.workspaceId } }),
       );
@@ -701,7 +669,6 @@ describe("custom OpenAI-compatible provider", () => {
       );
       expect(foreignCred.status).toBe(404);
 
-      // Plain member in wsA does not see custom credentials' models and cannot probe credentialId.
       const plainMember = await memberOf(selfhostServer, wsA.workspaceId, "Bia", `bia-${++seq}@custom.test`);
       const memberList = await clientOf(plainMember).listModels({ query: { workspaceId: wsA.workspaceId } });
       expect(memberList.models.some((m) => m.provider === "custom")).toBe(false);
@@ -712,7 +679,6 @@ describe("custom OpenAI-compatible provider", () => {
       );
       expect(memberProbe.status).toBe(403);
 
-      // Primary custom credential wins ID collisions in workspace list, and legacy list omits custom defaultModel.
       const addCustom = (
         label: string,
         customModels: { id: string; label?: string; inputPricePerMillion?: number }[],
@@ -740,7 +706,6 @@ describe("custom OpenAI-compatible provider", () => {
         "",
       ]);
 
-      // Sector execution profile accepts custom models on its granted custom credential and rejects unknown or native ones.
       const sector = await wsA.client.createSector({
         workspaceId: wsA.workspaceId,
         body: { name: "Inference" },
@@ -771,7 +736,6 @@ describe("custom OpenAI-compatible provider", () => {
         expect(err.status).toBe(400);
       }
 
-      // Custom credential rejects explicit advisor, clears prior advisor on switch, and ignores stale DB advisor at runtime.
       const credHaiku = await addCustom("Custom Haiku", [
         { id: "claude-haiku-5-5", inputPricePerMillion: 1 },
       ]);

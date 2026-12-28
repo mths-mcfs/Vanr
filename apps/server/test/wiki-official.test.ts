@@ -65,7 +65,6 @@ const events = (workspaceId: string, type: string) =>
 
 const rowOf = (workspaceId: string, slug: string) => pageBySlug(db(), { workspaceId, system: true }, slug);
 
-/** A promotion, again while the official pages changed under it (the retryable 409). */
 async function promoteRetrying(who: Person, path: string, payload: object) {
   for (let i = 0; ; i++) {
     const r = await call(who, "POST", path, payload);
@@ -73,7 +72,6 @@ async function promoteRetrying(who: Person, path: string, payload: object) {
   }
 }
 
-/** Makes a page official without the check (the fixture of a page that already went through it). */
 async function official(workspaceId: string, slug: string) {
   const row = await rowOf(workspaceId, slug);
   await db()
@@ -99,7 +97,6 @@ describe("document fields", () => {
     expect(list.find((p) => p.slug === made.body.slug)).toMatchObject({ docKind: "policy", sectorId: sales });
     expect((await rowOf(workspaceId, made.body.slug)).policySpec).toEqual({ discountMaxPct: 15 });
 
-    // Caio isn't in Sales: neither a new page nor a move puts a page there.
     const outsider = await call(caio, "POST", `${W(workspaceId)}/pages`, { title: "Plant", sectorId: sales });
     expect([outsider.status, outsider.body.error.code]).toEqual([403, "wiki.sector.member"]);
     const ghost = await call(caio, "POST", `${W(workspaceId)}/pages`, {
@@ -113,7 +110,6 @@ describe("document fields", () => {
       sectorId: sales,
     });
     expect(move.status).toBe(403);
-    // Official only through the promotion.
     const sneak = await call(caio, "PATCH", `${W(workspaceId)}/pages/${mine.body.slug}/meta`, {
       parentVersion: 1,
       docStatus: "official",
@@ -194,7 +190,6 @@ describe("promotion", () => {
     );
     expect(promotions.map((e) => e.sectorId).sort()).toEqual([null, ops].sort());
 
-    // An official page's fields are the governor's: Caio can't archive it, Beto can.
     const archive = { parentVersion: 2, docStatus: "archived" };
     expect(
       (await call(caio, "PATCH", `${W(workspaceId)}/pages/${local.body.slug}/meta`, archive)).status,
@@ -206,13 +201,11 @@ describe("promotion", () => {
   test("conflicts block until the owner overrides with a reason, proposes, or cancels; private pages never show", async () => {
     const { workspaceId, ana, beto } = await team();
     const wiki = wikiApi(ana.browser);
-    // An official refund rule, unlinked from the draft, that the fake model is told contradicts it.
     await wiki.createWikiPage(workspaceId, {
       title: "Refund rule",
       body: "Refunds are accepted within 30 days of purchase. [[reply:Refund rule says 30 days; the draft says 7 days]]",
     });
     await official(workspaceId, "refund-rule");
-    // An official page Ana reads but Beto doesn't, with the same words.
     const hidden = await wiki.createWikiPage(workspaceId, {
       title: "Board refunds",
       body: "Refunds within days of purchase, board only. [[reply:Board says otherwise]]",
@@ -237,7 +230,6 @@ describe("promotion", () => {
     expect(blocked.body.report.modelChecked).toBe(false);
     expect((await rowOf(workspaceId, draft.slug)).docStatus).toBe("draft");
 
-    // Beto (an admin now, to promote) still never sees the page he doesn't read.
     await db()
       .update(schema.members)
       .set({ role: "admin" })
@@ -256,7 +248,6 @@ describe("promotion", () => {
     const noReason = await call(ana, "POST", `${P}/promote`, { parentVersion: 1, resolution: "override" });
     expect([noReason.status, noReason.body.error.code]).toEqual([400, "wiki.official.reason"]);
 
-    // Proposals go only to the pages in conflict, and the draft stays a draft.
     const elsewhere = await call(ana, "POST", `${P}/promote`, {
       parentVersion: 1,
       resolution: "propose",
@@ -336,7 +327,6 @@ describe("promotion", () => {
         resolution: { choice: string; note: string | null } | null;
       }[];
 
-    // The report answers as before, and the conflict now waits in Decisions with its realtime signal.
     const blocked = await call(ana, "POST", `${P}/promote`, { parentVersion: 1 });
     expect(blocked.status).toBe(200);
     expect(blocked.body.outcome).toBe("conflicts");
@@ -350,15 +340,12 @@ describe("promotion", () => {
       1,
     );
 
-    // The same version checked again is the same item, and no new signal.
     expect((await call(ana, "POST", `${P}/promote`, { parentVersion: 1 })).body.outcome).toBe("conflicts");
     expect((await conflictItems(ana)).map((d) => d.id)).toEqual([item?.id ?? ""]);
     expect(published.filter((e) => e.type === "decision.updated" && e.decisionId === item?.id).length).toBe(
       1,
     );
 
-    // Beto, an admin who doesn't read the board's page, sees the item without it; Caio reads neither conflict
-    // page's secret either.
     await db()
       .update(schema.members)
       .set({ role: "admin" })
@@ -368,7 +355,6 @@ describe("promotion", () => {
     expect(JSON.stringify(asBeto.body)).not.toContain("Board");
     expect(JSON.stringify(await conflictItems(caio))).not.toContain("Board");
 
-    // Override: the page goes official and its waiting conflict closes with the reason, signalled again.
     const forced = await call(ana, "POST", `${P}/promote`, {
       parentVersion: 1,
       resolution: "override",
@@ -417,10 +403,6 @@ describe("promotion", () => {
     expect((await call(ana, "GET", D)).body.decisions).toEqual([]);
   });
 
-  /**
-   * Runs `during` while the first promotion check of `workspaceId` waits for its model: whatever lands there
-   * lands between the check and the conflict it queues.
-   */
   async function whileChecking<T>(workspaceId: string, slow: () => Promise<T>, during: () => Promise<void>) {
     const runtime = server.deps.runtime as unknown as Record<string, unknown>;
     const original = runtime.providerForWorkspace as (ws: string) => Promise<unknown>;
@@ -494,7 +476,6 @@ describe("promotion", () => {
         expect(forced.body.outcome).toBe("promoted");
       },
     );
-    // The late check still answers its report, and queues nothing over the page that went official.
     expect(slow.body.outcome).toBe("conflicts");
     expect(await pending()).toEqual([]);
   });
@@ -512,7 +493,6 @@ describe("promotion", () => {
     );
     expect(slow.body.outcome).toBe("conflicts");
     expect(await pending()).toEqual([]);
-    // Checked again at its new version and sector, it queues in that sector.
     const again = await call(ana, "POST", `${P}/promote`, { parentVersion: 2 });
     expect(again.body.outcome).toBe("conflicts");
     expect((await pending()).map((d) => d.sectorId)).toEqual([finance]);
@@ -521,7 +501,6 @@ describe("promotion", () => {
   test("two owners override blocked promotions of pages that link each other at the same time: both commit", async () => {
     const { workspaceId, ana, beto } = await team();
     const ops = await sector(workspaceId, "Ops", [{ who: beto, role: "lead" }]);
-    // Each links the other and a page that doesn't exist: both are blocked, both need the override.
     const a = await wikiApi(ana.browser).createWikiPage(workspaceId, {
       title: "Window A",
       body: "Returns close after 10 days. [[Window B]] [[Gone A]]",
@@ -531,8 +510,6 @@ describe("promotion", () => {
       sectorId: ops,
       body: "Returns close after 20 days. [[Window A]] [[Gone B]]",
     });
-    // Promotions of a workspace commit one at a time: the second sees the first's official page and is told to
-    // check again (409, retryable), never a deadlock nor a 500.
     const override = { parentVersion: 1, resolution: "override", reason: "known gap" };
     const [ra, rb] = await Promise.all([
       promoteRetrying(ana, `${W(workspaceId)}/pages/${a.slug}/promote`, override),
@@ -588,7 +565,6 @@ describe("the writer inside a caller's transaction", () => {
       .where(eq(schema.knowledgePages.id, write.value.pageId));
     expect(row).toMatchObject({ docKind: "policy", docStatus: "official", version: 1 });
 
-    // The same checks as the wiki: a member can't archive an official page, a stale version is refused.
     await expect(
       db().transaction((tx) =>
         writer.writePage(tx, {
@@ -729,7 +705,6 @@ describe("knowledge watchers", () => {
       assertion: { op: "gte", value: 30 },
     });
 
-    // It holds again, then breaks again: one more event.
     await api.updateRow(workspaceId, base.id, rows[1]?.id ?? "", { props: { p_margin: 31 } });
     const back = await call(ana, "POST", `${W(workspaceId)}/watchers/${made.body.id}/check`, {});
     expect(back.body).toMatchObject({ holds: true, fired: false });
@@ -740,7 +715,6 @@ describe("knowledge watchers", () => {
       `knowledge.premise_challenged:${made.body.id}:1`,
       `knowledge.premise_challenged:${made.body.id}:2`,
     ]);
-    // Paused, it doesn't check.
     await call(ana, "PATCH", `${W(workspaceId)}/watchers/${made.body.id}`, { status: "paused" });
     expect((await checkWatchersForDatabase(server.deps, workspaceId, base.id)).length).toBe(0);
   });
@@ -777,15 +751,12 @@ describe("knowledge watchers", () => {
       (await call(beto, "POST", `${W(workspaceId)}/watchers/${onSecret.body.id}/check`, {})).status,
     ).toBe(404);
 
-    // A sector's watcher: Caio isn't in Sales; Beto is.
     expect((await watch(caio, { sectorId: sales })).status).toBe(403);
     const mine = await watch(beto, { sectorId: sales });
     expect(mine.status).toBe(201);
-    // Only who created it, an admin or the lead changes it.
     expect((await call(caio, "DELETE", `${W(workspaceId)}/watchers/${mine.body.id}`)).status).toBe(403);
     expect((await call(ana, "DELETE", `${W(workspaceId)}/watchers/${mine.body.id}`)).status).toBe(204);
 
-    // A database of another workspace is 404; a sector page must match the database's sector.
     const other = await signedIn(server, "Zed", email("zed"));
     const { workspaceId: otherWs } = await seedWorkspace(server, other, "Other");
     const foreign = await marginBase(other, otherWs);
@@ -800,7 +771,6 @@ describe("knowledge watchers", () => {
 });
 
 describe("review round 2", () => {
-  /** Runs `body` with some of the server's deps swapped, and puts them back. */
   async function swapped<T>(
     patch: Partial<typeof server.deps.runtime> & object,
     test: boolean,
@@ -942,7 +912,6 @@ describe("review round 2", () => {
     await Promise.all([c1.synced, c2.synced]);
     const annEvents = (c: typeof c1) => c.stateless.filter((e) => e.type === "annotations_changed");
 
-    // First batch fails on the second target -> transaction rolls back -> 0 emissions on both rooms.
     const failed = await call(ana, "POST", `${W(workspaceId)}/pages/${draft.slug}/promote`, {
       parentVersion: 1,
       resolution: "propose",
@@ -956,7 +925,6 @@ describe("review round 2", () => {
     expect(annEvents(c1)).toEqual([]);
     expect(annEvents(c2)).toEqual([]);
 
-    // Valid multi-target batch commits -> each target room receives its proposal_created event.
     const ok = await call(ana, "POST", `${W(workspaceId)}/pages/${draft.slug}/promote`, {
       parentVersion: 1,
       resolution: "propose",
@@ -1004,9 +972,7 @@ describe("review round 2", () => {
       sectorId: sales,
       policySpec: { discountMaxPct: 10 },
     });
-    // Caio isn't in Sales: he can't take the page out of it.
     expect((await call(caio, "PATCH", `${P}/meta`, { parentVersion: 1, sectorId: null })).status).toBe(403);
-    // Beto raises the limit and turns it into a customer FAQ after Ana read version 1.
     const swap = await call(beto, "PATCH", `${P}/meta`, {
       parentVersion: 1,
       docKind: "faq_external",
@@ -1015,7 +981,6 @@ describe("review round 2", () => {
     expect(swap.body.version).toBe(2);
     const stale = await call(ana, "POST", `${P}/promote`, { parentVersion: 1 });
     expect([stale.status, stale.body.error.code]).toEqual([409, "wiki.stale_draft"]);
-    // A doc-only patch on a stale version, and tags with a bad sector: nothing is written.
     const old = await call(beto, "PATCH", `${P}/meta`, { parentVersion: 1, docKind: "doc" });
     expect([old.status, old.body.error.code]).toEqual([409, "wiki.stale_draft"]);
     const half = await call(beto, "PATCH", `${P}/meta`, {
@@ -1095,14 +1060,11 @@ describe("review round 2", () => {
         });
         return out.value.pageId;
       });
-    // Nobody asked (a routine, a run nobody started): no page goes into the sector.
     await expect(write("For nobody", null)).rejects.toMatchObject({ status: 403, code: "wiki.requester" });
-    // Ana is an admin, outside the sector but over it; Caio is in it; Beto leads it.
     expect(await write("For Caio", caio)).toStartWith("wiki_");
     expect(await write("For Ana", ana)).toStartWith("wiki_");
     const outsider = await memberOf(server, workspaceId, "Dora", email("dora"));
     await expect(write("For Dora", outsider)).rejects.toMatchObject({ status: 403 });
-    // Official takes the sector's governor: its lead or an admin, never a member.
     await expect(write("Rule for Caio", caio, { docStatus: "official" })).rejects.toMatchObject({
       status: 403,
     });
@@ -1135,12 +1097,10 @@ describe("review round 2", () => {
         });
         return out.value;
       });
-    // Someone signed in but not a member of the workspace makes no workspace policy draft.
     const stranger = await signedIn(server, "Uri", email("uri"));
     await expect(
       write(stranger, { title: "Stranger policy", docKind: "policy", policySpec: { rule: "x" } }),
     ).rejects.toMatchObject({ status: 403 });
-    // A member outside Sales turns no Sales draft into a policy, though the sector stays the same.
     const draft = await write(beto, { title: "Sales notes", sectorId: sales });
     const outsider = await memberOf(server, workspaceId, "Dora", email("dora"));
     await expect(
@@ -1233,7 +1193,6 @@ describe("review round 2", () => {
       });
       expect(again.body.fireCount).toBe(1);
     }
-    // An omitted filter and `filter: null` are the same query.
     for (const query of [{ agg: "count", filter: null }, { agg: "count" }, { agg: "count", filter: null }]) {
       const same = await call(ana, "PATCH", `${W(workspaceId)}/watchers/${made.body.id}`, { query });
       expect(same.body.fireCount).toBe(1);
@@ -1294,7 +1253,6 @@ describe("review round 2", () => {
     const { workspaceId, ana, beto } = await team();
     const page = await wikiApi(beto.browser).createWikiPage(workspaceId, { title: "Race meta", body: "x" });
     const read = pageLock.row;
-    // Just before the patch locks the row, an admin restricts the page and saves a newer version.
     pageLock.row = async (tx, id) => {
       pageLock.row = read;
       await tx
@@ -1363,7 +1321,6 @@ describe("the text of an official policy", () => {
       sectorId: sales,
     });
     const P = `${W(workspaceId)}/pages/${made.body.slug}`;
-    // A draft policy is anyone's to edit.
     const draftEdit = await call(caio, "PUT", P, { body: "No discount above 12%.", parentVersion: 1 });
     expect(draftEdit.status).toBe(200);
     await official(workspaceId, made.body.slug);
@@ -1403,7 +1360,6 @@ describe("the text of an official policy", () => {
     expect([refused.status, refused.body.error.code]).toEqual([403, "wiki.official.governor"]);
     expect((await rowOf(workspaceId, made.body.slug)).body).toBe("No discount above 12%.");
 
-    // The sector's lead accepts the proposal; the lead and an admin edit the page.
     expect((await decide(beto)).status).toBe(200);
     expect((await rowOf(workspaceId, made.body.slug)).body).toBe("No discount above 50%.");
     const lead = await call(beto, "PUT", P, {
@@ -1422,8 +1378,6 @@ describe("the text of an official policy", () => {
       "draft",
       2,
     ]);
-    // Even after the first edit puts the tip in review (`draft` with pinned official v2), a non-governor still
-    // cannot edit, change access or delete the policy.
     const secondMember = await call(caio, "PUT", P, {
       body: "No discount above 99%.",
       parentVersion: after.version,
@@ -1459,7 +1413,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       page: { docStatus: "official", version: 2, officialVersion: 2 },
     });
 
-    // Edit body (v3): tip becomes draft in review, officialVersion stays pinned at v2.
     const edited = await call(ana, "PUT", P, { body: "Deliveries within 120 hours.", parentVersion: 2 });
     expect(edited.status).toBe(200);
     expect(edited.body).toMatchObject({
@@ -1469,7 +1422,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       body: "Deliveries within 120 hours.",
     });
 
-    // Change docKind/sectorId/policySpec on the in-review tip (v4): pinned official v2 stays policy/sales/{maxHours:48}.
     const metaChanged = await call(ana, "PATCH", `${P}/meta`, {
       parentVersion: 3,
       docKind: "doc",
@@ -1485,7 +1437,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       sectorId: ops,
     });
 
-    // Business CI evaluator reads the pinned official v2 revision, not the in-review v4 tip.
     const salesPolicies = await officialPolicies(db())({
       workspaceId,
       sectorIds: [sales],
@@ -1497,7 +1448,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       body: "Deliveries within 48 hours.",
       spec: { maxHours: 48 },
     });
-    // Ops sees nothing because pinned v2 belongs to Sales.
     const opsPolicies = await officialPolicies(db())({
       workspaceId,
       sectorIds: [ops],
@@ -1505,11 +1455,9 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
     });
     expect(opsPolicies).toHaveLength(0);
 
-    // Non-governor is still blocked from editing even though tip docKind changed to "doc", because pinned v2 is a policy.
     const sneakEdit = await call(beto, "PUT", P, { body: "Sneak edit", parentVersion: 4 });
     expect([sneakEdit.status, sneakEdit.body.error.code]).toEqual([403, "wiki.official.governor"]);
 
-    // Restoring v2 creates v5 in draft/review without restoring the official stamp.
     const restored = await call(ana, "POST", `${P}/versions/2/restore`, { parentVersion: 4 });
     expect(restored.status).toBe(200);
     expect(restored.body).toMatchObject({
@@ -1519,7 +1467,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       body: "Deliveries within 48 hours.",
     });
 
-    // Explicit demote (`docStatus: "draft"`) on an in-review page requires governor, bumps version and clears officialVersion.
     const betoDemote = await call(beto, "PATCH", `${P}/meta`, { parentVersion: 5, docStatus: "draft" });
     expect([betoDemote.status, betoDemote.body.error.code]).toEqual([403, "wiki.official.governor"]);
     const demoted = await call(ana, "PATCH", `${P}/meta`, { parentVersion: 5, docStatus: "draft" });
@@ -1537,7 +1484,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       }),
     ).toHaveLength(0);
 
-    // External FAQ compiles pinned official v2 even when a member edits v3 freely.
     const faq = await call(ana, "POST", `${W(workspaceId)}/pages`, {
       title: "Shipping FAQ",
       body: "Ships in 48 hours.",
@@ -1569,7 +1515,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       reason: "Test directive link inside fixture body",
     });
     expect(prom.body.outcome).toBe("promoted");
-    // Member edits the tip to completely unrelated words ("oficina"): search_chunks no longer has "horas".
     const edit = await call(beto, "PUT", `${W(workspaceId)}/pages/${slaSlug}`, {
       body: "Texto completamente diferente sobre oficina.",
       parentVersion: 2,
@@ -1594,7 +1539,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       },
     ]);
 
-    // Add 5 more diverged official pages (total 6 diverged > PROMOTION_NEIGHBORS=5): excess counts as uncheckedNeighbors.
     for (let i = 0; i < 5; i++) {
       const p = await call(ana, "POST", `${W(workspaceId)}/pages`, {
         title: `Diverged ${i}`,
@@ -1634,13 +1578,11 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
     expect(check.body.brokenLinks).toEqual([{ target: "Missing target", state: "missing" }]);
     const expectBody = { reportHash: check.body.reportHash };
 
-    // Editing only a neighbor's draft leaves its pinned official version intact: officialSnapshot stays unchanged!
     await call(beto, "PUT", `${W(workspaceId)}/pages/${nSlug}`, {
       body: "Draft edit on neighbor.",
       parentVersion: 2,
     });
 
-    // Overriding with expect still succeeds when only the neighbor's draft changed.
     const okOverride = await call(ana, "POST", `${W(workspaceId)}/pages/${dSlug}/promote`, {
       parentVersion: 1,
       resolution: "override",
@@ -1653,7 +1595,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       exception: true,
       page: { docStatus: "official", version: 2, officialVersion: 2 },
     });
-    // Promotion metadata persists on page_revisions and returns in page history.
     const fetched = await call(ana, "GET", `${W(workspaceId)}/pages/${dSlug}`);
     expect(fetched.body.history[0]).toMatchObject({
       version: 2,
@@ -1668,7 +1609,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       },
     });
 
-    // Historical fallback: clearing promotion_meta on the revision recovers reason/counts from wiki.promotion_overridden with testModel: null.
     const row = await rowOf(workspaceId, dSlug);
     await db()
       .update(schema.pageRevisions)
@@ -1684,14 +1624,12 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       testModel: null,
     });
 
-    // Stale expect rejected when a new official page lands after preview.
     const second = await call(ana, "POST", `${W(workspaceId)}/pages`, {
       title: "Second draft",
       body: "See [[Broken link]].",
     });
     const sSlug = second.body.slug as string;
     const sCheck = await call(ana, "POST", `${W(workspaceId)}/pages/${sSlug}/promotion/check`, {});
-    // Promote the neighbor's v3 -> officialSnapshot changes!
     await call(ana, "POST", `${W(workspaceId)}/pages/${nSlug}/promote`, { parentVersion: 3 });
     const staleOverride = await call(ana, "POST", `${W(workspaceId)}/pages/${sSlug}/promote`, {
       parentVersion: 1,
@@ -1757,7 +1695,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
     ).toBe(200);
     const faqRow = await rowOf(workspaceId, faqSlug);
 
-    // Direct wikiTxWriter with explicit docStatus: "official" on an already-official page rejects non-governor.
     const writer = wikiTxWriter(server.deps);
     await expect(
       db().transaction((tx) =>
@@ -1773,7 +1710,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       ),
     ).rejects.toMatchObject({ status: 403, code: "wiki.official.governor" });
 
-    // Sector lead resolving a sector decision with reject or approve on a global FAQ writes a draft and keeps v2 official.
     const d1 = (
       await enqueueDecision(
         db(),
@@ -1806,7 +1742,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       ["48 horas"],
     );
 
-    // Re-promote to v4, then sector lead resolves with approve on global FAQ -> still draft, v4 pinned.
     await call(ana, "POST", `${W(workspaceId)}/pages/${faqSlug}/promote`, {
       parentVersion: 3,
       resolution: "override",
@@ -1846,7 +1781,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       ["48 horas"],
     );
 
-    // Owner resolving with reject on a clean official FAQ also does not promote.
     await call(ana, "POST", `${W(workspaceId)}/pages/${faqSlug}/promote`, { parentVersion: 7 });
     const d3 = (
       await enqueueDecision(
@@ -1912,7 +1846,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       ["48h"],
     );
 
-    // If the pinned revision row is deleted from a diverged page, official readers fail closed (never leak v3 draft).
     await db()
       .delete(schema.pageRevisions)
       .where(and(eq(schema.pageRevisions.pageId, id), eq(schema.pageRevisions.version, 2)));
@@ -1956,7 +1889,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
         page: { slug: n1.body.slug, version: 2 },
         summary: "Prazo 48h vs 120h",
       });
-      // S5a: same officialSnapshot and slug, different contradiction summary -> 409 wiki.official.changed.
       replyText = "Limite 10% vs 90%";
       const changedSummary = await call(ana, "POST", `${W(workspaceId)}/pages/${cand.body.slug}/promote`, {
         parentVersion: 1,
@@ -1966,7 +1898,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       });
       expect([changedSummary.status, changedSummary.body.error.code]).toEqual([409, "wiki.official.changed"]);
 
-      // S5b: check ran with real model (NONE -> modelChecked=true), then provider falls back to testModel=true -> 409.
       replyText = "NONE";
       const realClean = await call(
         ana,
@@ -1987,7 +1918,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       runtime.providerForWorkspace = savedProvider;
     }
 
-    // S6a: broken link target > 400 chars and > 500 distinct broken links override cleanly with reportHash.
     for (const [title, body] of [
       ["Longo", `[[${"X".repeat(401)}]]`],
       ["Muitos", Array.from({ length: 501 }, (_, i) => `[[Falta${i}]]`).join(" ")],
@@ -2003,7 +1933,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       expect([ov.status, ov.body.outcome]).toEqual([200, "promoted"]);
     }
 
-    // S6b: 5 tip-official neighbors + 1 diverged official neighbor -> 6 proposals accepted (200 proposed).
     const slugs: string[] = [];
     for (let i = 0; i < 6; i++) {
       const p = await call(ana, "POST", `${W(workspaceId)}/pages`, {
@@ -2013,7 +1942,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       await official(workspaceId, p.body.slug as string);
       slugs.push(p.body.slug as string);
     }
-    // Diverge the 6th page so searchTop brings 5 tip-official and diverged brings the 6th.
     await call(beto, "PUT", `${W(workspaceId)}/pages/${slugs[5]}`, {
       parentVersion: 1,
       body: "Texto divergente valor antigo 5.",
@@ -2050,7 +1978,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       body: "Prazo entrega 72 horas.",
     });
 
-    // Trigger a concurrent edit on `Entrega` right after the lexical search finishes (when `vectorOn` runs).
     const search = server.deps.search as unknown as { vectorOn: () => Promise<boolean> };
     const origVectorOn = search.vectorOn.bind(search);
     let flipped = false;
@@ -2224,7 +2151,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
           });
           slugs.push(slug);
         }
-        // Pin deterministic updated_at order: 0..4 lexical (newest), 5..9 direct pending, 10 edited mid-search, 11 unchecked.
         for (let i = 0; i < slugs.length; i++) {
           await idb.execute(
             sql`update knowledge_pages set updated_at = now() - (${i} || ' minutes')::interval where slug = ${slugs[i]}`,
@@ -2395,7 +2321,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       reason: "seed",
     });
     expect(promoted.body.outcome).toBe("promoted");
-    // v3 diverged tip with editable text; official stays pinned at v2.
     const v3 = await call(beto, "PUT", `${W(workspaceId)}/pages/${slug}`, {
       parentVersion: 2,
       body: "Novo prazo em análise.",
@@ -2411,14 +2336,12 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       page: { slug, version: 2, currentVersion: 3 },
     });
 
-    // Member edits target to v4 keeping "Novo prazo" in a different context.
     const v4 = await call(beto, "PUT", `${W(workspaceId)}/pages/${slug}`, {
       parentVersion: 3,
       body: "Novo prazo só para reembolso.",
     });
     expect(v4.body).toMatchObject({ version: 4, officialVersion: 2 });
 
-    // Stale targetVersion: 3 is rejected with 409 and writes 0 proposals.
     const stale = await call(ana, "POST", `${W(workspaceId)}/pages/${cand.body.slug}/promote`, {
       parentVersion: 1,
       resolution: "propose",
@@ -2440,7 +2363,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       .where(eq(schema.pageAnnotations.pageId, targetRow.id));
     expect(beforeAnns).toEqual([]);
 
-    // Re-check reports currentVersion: 4 and accepts targetVersion: 4.
     const chk2 = await call(ana, "POST", `${W(workspaceId)}/pages/${cand.body.slug}/promotion/check`, {});
     expect(chk2.body.contradictions[0]).toMatchObject({
       page: { slug, version: 2, currentVersion: 4 },
@@ -2466,7 +2388,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
     expect(afterAnns).toHaveLength(1);
     expect(afterAnns[0]?.parentVersion).toBe(4);
 
-    // Advancing the neighbor's unpromoted draft to v5 never blocks a normal override on the same reportHash.
     await call(beto, "PUT", `${W(workspaceId)}/pages/${slug}`, {
       parentVersion: 4,
       body: "Rascunho v5",
@@ -2491,9 +2412,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       { who: caio, role: "lead" },
     ]);
 
-    // 1. Atomic mixed PATCH: Beto leads Sales, NOT the page's original sector (null / Ops).
-    // Sending { sectorId: sales, agentEdits: "propose" } on Ana's draft must fail 403 atomically
-    // before applying sectorId so neither sectorId nor agentEdits nor version changes.
     const adminDraft = await call(ana, "POST", `${W(workspaceId)}/pages`, {
       title: "Admin draft",
       body: "Initial",
@@ -2511,7 +2429,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
     const afterMixed = await rowOf(workspaceId, adminDraft.body.slug);
     expect([afterMixed.sectorId, afterMixed.agentEdits, afterMixed.version]).toEqual([null, "direct", 1]);
 
-    // Same atomic mixed PATCH when moving from Ops (where Beto is a plain member) to Sales (where Beto is lead).
     const opsDraft = await call(ana, "POST", `${W(workspaceId)}/pages`, {
       title: "Ops draft",
       body: "Ops",
@@ -2533,25 +2450,21 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       1,
     ]);
 
-    // Sector governor (Caio leads Ops) CAN change agentEdits on Ops draft created by Ana.
     const caioSet = await call(caio, "PATCH", `${POps}/meta`, { parentVersion: 1, agentEdits: "propose" });
     expect([caioSet.status, caioSet.body.agentEdits]).toEqual([200, "propose"]);
 
-    // 2. Creator's own plain draft vs official vs in-review (draft with officialVersion !== null) vs archived.
     const mine = await call(beto, "POST", `${W(workspaceId)}/pages`, {
       title: "Beto handbook",
       body: "v1",
       sectorId: ops,
     });
     const PMine = `${W(workspaceId)}/pages/${mine.body.slug}`;
-    // Plain draft: creator (Beto), sector lead (Caio), and admin (Ana) all have agentEditsEditable = true.
     expect((await call(beto, "GET", PMine)).body.agentEditsEditable).toBe(true);
     expect((await call(caio, "GET", PMine)).body.agentEditsEditable).toBe(true);
     expect((await call(ana, "GET", PMine)).body.agentEditsEditable).toBe(true);
     const betoOwn = await call(beto, "PATCH", `${PMine}/meta`, { parentVersion: 1, agentEdits: "propose" });
     expect([betoOwn.status, betoOwn.body.agentEdits]).toEqual([200, "propose"]);
 
-    // Promote to official: creator Beto (plain member of Ops) loses agentEditsEditable; sector lead Caio & admin Ana keep it.
     const promo = await call(caio, "POST", `${PMine}/promote`, { parentVersion: 1 });
     expect(promo.status).toBe(200);
     expect((await call(beto, "GET", PMine)).body.agentEditsEditable).toBe(false);
@@ -2563,7 +2476,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
     });
     expect([betoOnOfficial.status, betoOnOfficial.body.error.code]).toEqual([403, "wiki.official.governor"]);
 
-    // Edit official page so tip becomes draft with officialVersion = 2 (in review / diverged).
     const diverged = await call(beto, "PUT", PMine, { parentVersion: 2, body: "v3 in review" });
     expect([diverged.status, diverged.body.docStatus, diverged.body.officialVersion]).toEqual([
       200,
@@ -2577,8 +2489,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
     });
     expect([betoInReview.status, betoInReview.body.error.code]).toEqual([403, "wiki.official.governor"]);
 
-    // Move diverged tip to Sales (by admin Ana): pinned official sector is Ops, tip sector is Sales.
-    // Neither Beto (leads only Sales) nor Caio (leads only Ops) governs both sectors; only Ana does.
     const moved = await call(ana, "PATCH", `${PMine}/meta`, { parentVersion: 3, sectorId: sales });
     expect([moved.status, moved.body.version, moved.body.officialVersion]).toEqual([200, 4, 2]);
     expect((await call(beto, "GET", PMine)).body.agentEditsEditable).toBe(false);
@@ -2591,7 +2501,6 @@ describe("official version pinning, diverged Wiki CI, expect and history promoti
       (await call(caio, "PATCH", `${PMine}/meta`, { parentVersion: 4, agentEdits: "direct" })).status,
     ).toBe(403);
 
-    // Archive the page: still governed; creator Beto cannot change agentEdits on archived page unless governor.
     const archived = await call(ana, "PATCH", `${PMine}/meta`, {
       parentVersion: 4,
       docStatus: "archived",

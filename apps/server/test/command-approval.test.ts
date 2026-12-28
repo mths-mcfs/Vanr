@@ -36,7 +36,6 @@ async function api(who: Person, method: string, path: string, payload?: unknown)
   return { status: res.status, body: res.status === 204 ? null : await body(res) };
 }
 
-/** A sandbox that says "on" and runs the command as it came: what matters here is the state the runner reports. */
 const sandboxOn = (): CommandSandbox => ({
   status: () => ({ state: "on", engine: "bubblewrap", reason: null }),
   wrap: async (input) => ({ command: input.command, blocked: () => [], release: () => {} }),
@@ -45,7 +44,6 @@ const sandboxOn = (): CommandSandbox => ({
 
 type Rule = { kind: "command" | "path"; prefix: string; action: "allow" | "ask" | "deny" };
 
-/** Ana owns the workspace and pairs a runner with the given sandbox; Beto is a member; Lia is Ana's agent on it. */
 async function setup(sandbox: CommandSandbox) {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
@@ -79,7 +77,6 @@ async function setup(sandbox: CommandSandbox) {
   mkdirSync(root, { recursive: true });
 
   const asked: ApprovalRequest[] = [];
-  /** Ana asks Lia for one tool; a person `decision`s what the gate asks (by default, refuses). */
   const ask = async (tool: string, input: unknown, decision: ApprovalOutcome["decision"] = "rejected") => {
     const [agent] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, lia.id));
     if (!agent) throw new Error("agent gone");
@@ -121,7 +118,6 @@ describe("the agent's command approval", () => {
         updatedBy: null,
       });
       expect((await api(t.beto, "PUT", path, { mode: "manual", rules: [] })).status).toBe(403);
-      // Skip isn't offered: the API refuses it, and a row that still holds it reads and runs as Auto.
       expect((await api(t.ana, "PUT", path, { mode: "skip", rules: [] })).status).toBe(400);
       await server.deps.db
         .insert(schema.agentCommandPolicies)
@@ -134,8 +130,6 @@ describe("the agent's command approval", () => {
       await t.ask("execute_code", { command: "rm -f data.txt" });
       expect(t.asked.map((r) => r.effect)).toEqual(["K3"]);
       t.asked.length = 0;
-      // The same command twice (its spacing doesn't count) stays once; an allow and a deny for the same start both
-      // stay (deny wins); a path's spaces are part of its name.
       const saved = await t.policy("manual", [
         { kind: "command", prefix: "npm test", action: "allow" },
         { kind: "command", prefix: "npm  test", action: "allow" },
@@ -168,7 +162,6 @@ describe("the agent's command approval", () => {
           })
         ).status,
       ).toBe(400);
-      // A workspace that requires approval shows on the screen and puts the agent in manual.
       expect((await api(t.ana, "PUT", `${t.ws}/sandbox-settings`, { requireApproval: true })).status).toBe(
         200,
       );
@@ -213,7 +206,6 @@ describe("the agent's command approval", () => {
       expect(req?.card.params?.commandPolicy).toEqual({ why: ["delete"], deletes: ["rm"], opaque: [] });
       expect(existsSync(join(t.root, "data.txt"))).toBe(true);
 
-      // Other ways to delete also become K3.
       for (const command of ["ls | xargs rm -f", "git clean -fdx", "find . -name '*.txt' -delete"]) {
         await t.ask("execute_code", { command });
         expect({ command, effect: t.asked.at(-1)?.effect }).toEqual({ command, effect: "K3" });

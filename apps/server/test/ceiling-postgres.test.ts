@@ -17,7 +17,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("a cap with an atomic reservation
   }, 4 * SERVER_TEST_MS);
   afterAll(() => server?.stop(), SERVER_TEST_MS);
 
-  /** The worst case one call reserves, and what it really cost, from one turn of the agent. */
   async function measure(
     workspaceId: string,
     general: string,
@@ -51,11 +50,9 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("a cap with an atomic reservation
       const first = await measure(workspaceId, general, ana, ivo.handle);
       expect(first.estimate).toBeGreaterThan(0.005);
       expect(first.spent).toBeLessThan(first.estimate / 10);
-      // Two worst-case reservations fit, three don't.
       const limit = first.spent + first.estimate * 2.5;
       await server.deps.db.update(agents).set({ budgetPerMonthUsd: limit }).where(eq(agents.id, ivo.id));
 
-      // Six conversations (threads) at once, each with the slow model holding its reservation.
       const roots = await Promise.all(
         Array.from({ length: 6 }, (_, i) =>
           call(ana, "POST", first.path, { body: `request ${i}`, clientId: `r${i}` }),
@@ -80,10 +77,8 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("a cap with an atomic reservation
       const stopped = all.filter((r) => r.status === "failed" && r.errorCode === "budget_exhausted");
       expect(all.filter((r) => r.status === "done")).toHaveLength(2);
       expect(stopped).toHaveLength(4);
-      // Who stopped didn't call the model: no line in the ledger.
       for (const r of stopped)
         expect(await server.deps.db.select().from(usageLines).where(eq(usageLines.runId, r.id))).toEqual([]);
-      // The recorded spend (the month's counter) is the sum of the lines and doesn't pass the cap.
       const lines = await server.deps.db
         .select()
         .from(usageLines)
@@ -106,7 +101,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("a cap with an atomic reservation
   test(
     "6 conversations at once in the same channel: the channel's cap holds, the spend doesn't pass it",
     async () => {
-      // One workspace keeps one active agent: the six runs at once are its own, one per thread, under the channel's cap.
       const ana = await signedIn(server, "Ana", "ana@channel-cap.test");
       const { workspaceId, general } = await seedWorkspace(server, ana, "Channel");
       const lead = await seedAgent(server, workspaceId, ana, "ag0", [general]);

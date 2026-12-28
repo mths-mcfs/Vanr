@@ -1,4 +1,3 @@
-// Interleavings of one chunked upload: the test drives each request body stream so the server pulls the next piece only after handling the last (no timers). The stored file and hash must equal the accepted parts.
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq, sql } from "drizzle-orm";
@@ -14,9 +13,6 @@ let ana: Person;
 let base: string;
 beforeAll(async () => {
   server = await startTestServer();
-  // The same routes and dependencies as the running server, called in this process: the request body
-  // reaches the handler as the very stream the test controls. This app only serves the upload routes; the
-  // sign-up above went through the running server, so its first-user place here is never used.
   app = createApp(server.deps, {
     firstUser: new FirstUserPlace(() => server.deps.now().getTime()),
     signupQueue: SIGNUP_QUEUE_LIMITS,
@@ -37,7 +33,6 @@ const call = async (path: string, init: RequestInit & { duplex?: "half" }): Prom
 const json = (path: string, method: string, data: unknown = {}) =>
   call(path, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(data) });
 
-/** A part whose body the test releases piece by piece. */
 class DrivenPart {
   private controller!: ReadableStreamDefaultController<Uint8Array>;
   private wanted: (() => void) | null = null;
@@ -70,7 +65,6 @@ class DrivenPart {
     return concat(this.pieces);
   }
 
-  /** Waits until the server asks for more of this body or answers. */
   private settle(): Promise<void> {
     const asked = new Promise<void>((resolve) => {
       this.wanted = resolve;
@@ -97,7 +91,6 @@ class DrivenPart {
     return this.status !== null;
   }
 
-  /** The next step of this request: a piece, the end of the body or the drop. */
   async step(): Promise<void> {
     const resume = this.resume;
     this.resume = null;
@@ -121,7 +114,6 @@ const concat = (parts: Uint8Array[]) => {
 };
 const sha = (b: Uint8Array) => new Bun.CryptoHasher("sha256").update(b).digest("hex");
 
-/** A small deterministic generator (mulberry32), so a failing case can be replayed by its seed. */
 function rng(seed: number) {
   let a = seed;
   return (n: number) => {
@@ -139,7 +131,6 @@ async function runCase(seed: number) {
   const count = 2 + pick(3);
   const parts: DrivenPart[] = [];
   for (let i = 0; i < count; i++) {
-    // Mostly offset 0 (the race on the first part), sometimes another offset inside the file.
     const offset = pick(3) === 0 ? pick(size) : 0;
     const length = 1 + pick(size - offset);
     const data = new Uint8Array(length).map(() => 65 + i * 3 + pick(3));
@@ -163,7 +154,6 @@ async function runCase(seed: number) {
     } else await p.step();
   }
   const accepted = parts.filter((p) => p.status === 200).sort((a, b) => a.offset - b.offset);
-  // The accepted parts are contiguous from 0: each one started where the one before ended.
   let end = 0;
   for (const p of accepted) {
     expect([seed, p.offset]).toEqual([seed, end]);
@@ -171,7 +161,6 @@ async function runCase(seed: number) {
   }
   const status = await body(await call(`/${session.id}`, { method: "GET" }));
   expect([seed, status.offset]).toEqual([seed, end]);
-  // The rest of the file in one last part, then complete.
   const rest = new Uint8Array(size - end).fill(122);
   if (rest.length) {
     const res = await call(`/${session.id}?offset=${end}`, {
@@ -207,7 +196,6 @@ describe("concurrent parts of one upload", () => {
       accepted += r.accepted;
       rejected += r.rejected;
     }
-    // The cases reach both outcomes many times (not only the easy, sequential one).
     expect(rejected).toBeGreaterThan(CASES / 2);
     expect(accepted).toBeGreaterThan(CASES / 2);
     console.log(`interleavings: ${CASES} cases, ${accepted} parts accepted, ${rejected} rejected or dropped`);

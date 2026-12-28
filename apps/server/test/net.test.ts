@@ -5,9 +5,6 @@ import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { seedWorkspace } from "./seed";
 
-// The integrations' network on the cloud edition: nothing of the internal network, not even when the remote
-// server points at it later (OAuth metadata, client registration, redirect).
-
 type Seen = {
   method: string;
   url: string;
@@ -52,7 +49,6 @@ describe("guardedFetch", () => {
       headers: { authorization: "Bearer secret" },
     });
     expect(await res.text()).toBe("ok");
-    // No request went out to the internal network; the token stayed with the origin that received it.
     expect(seen.map((s) => [s.url, s.auth] as const)).toEqual([
       ["https://93.184.216.34/goes-inside", null],
       ["https://93.184.216.34/goes-outside", "Bearer secret"],
@@ -70,7 +66,6 @@ describe("guardedFetch", () => {
 });
 
 describe("SSRF attacks (cloud edition)", () => {
-  /** A fake DNS: each name answers the list of its turn (the last one repeats). */
   function dns(answers: Record<string, string[][]>) {
     const calls: string[] = [];
     const resolve: Resolver = async (host) => {
@@ -110,7 +105,6 @@ describe("SSRF attacks (cloud edition)", () => {
       "https://internal.example/",
       "https://half.example/",
       "https://v6.example/",
-      // URL normalizes ::ffff:127.0.0.1 to ::ffff:7f00:1, which the old rule let through.
       "https://[::ffff:127.0.0.1]/",
       "https://[::ffff:a9fe:a9fe]/latest",
       "https://[64:ff9b::a9fe:a9fe]/",
@@ -130,7 +124,6 @@ describe("SSRF attacks (cloud edition)", () => {
         new Response(null, { status: 302, headers: { location: "https://rebind.example/end" } }),
       "https://93.184.216.35/end": () => new Response("ok"),
     });
-    // First answer public, second internal: whoever resolves again on connecting lands on the internal network.
     const { resolve, calls } = dns({
       "mcp.example": [["93.184.216.34"], ["127.0.0.1"]],
       "rebind.example": [["93.184.216.35"], ["169.254.169.254"]],
@@ -209,7 +202,6 @@ describe("SSRF attacks (cloud edition)", () => {
   });
 });
 
-// The connector route calls this function; here it runs with a real workspace and member.
 describe("an MCP connector on the cloud edition", () => {
   const { fetch: external, seen } = fakeFetch({
     "https://93.184.216.34/mcp": () =>
@@ -244,7 +236,6 @@ describe("an MCP connector on the cloud edition", () => {
         serverUrl: "https://93.184.216.34/mcp",
         nextPath: "/",
       });
-      // No OAuth possible (the internal addresses were rejected): the connector asks for a key.
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({ status: "key_missing" });
       expect(seen.length).toBeGreaterThan(0);

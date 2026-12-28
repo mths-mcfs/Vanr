@@ -36,7 +36,6 @@ for (const target of TARGETS) {
         const now = await deskWorld(server, model, { debounceMs: 0 });
         const later = await deskWorld(server, model, { debounceMs: 60_000 });
 
-        // Holds the save's transaction: the turn is past its fence there.
         const { db } = server.deps;
         const transaction = db.transaction.bind(db);
         const failures: unknown[] = [];

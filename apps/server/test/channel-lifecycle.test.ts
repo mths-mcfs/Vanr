@@ -46,13 +46,10 @@ describe("adding an agent to a channel", () => {
         (await call(beto, "GET", `${w}/channels/${room}/members`)).body.members
           .filter((m: { type: string }) => m.type === "agent")
           .map((m: { id: string }) => m.id);
-      // Beto neither edits nor talks to Ana's owner-only agent: refused, as PUT /agents/:id/channels refuses him.
       expect((await add(beto, lia.id)).status).toBe(403);
       expect(await agents()).toEqual([]);
-      // Who manages agents edits it: the admin brings the owner-only agent.
       expect((await add(dora, lia.id)).status).toBe(204);
       expect(await agents()).toEqual([lia.id]);
-      // In its audience Beto talks to it, so he may bring it in too.
       expect((await call(dora, "DELETE", `${w}/channels/${room}/members/agents/${lia.id}`)).status).toBe(204);
       expect(await agents()).toEqual([]);
       await audience(lia.id, "people", [beto.user.id]);
@@ -83,7 +80,6 @@ describe("adding to an archived channel", () => {
     const { w, beto, caio } = await team();
     const id = (await call(beto, "POST", `${w}/channels`, { name: `raced-${n}`, visibility: "private" })).body
       .id;
-    // The state a lost race would leave: the channel archived while the adder's row was still read as a member.
     await server.deps.db
       .update(schema.channels)
       .set({ archivedAt: new Date() })
@@ -118,22 +114,18 @@ describe("a private channel nobody is left in", () => {
         204,
       );
       expect(await archivedAt()).not.toBeNull();
-      // Its name is free: a new channel takes it.
       const again = await call(caio, "POST", `${w}/channels`, { name, visibility: "public" });
       expect(again.status).toBe(201);
-      // Only the owner lists the archived channels; an admin and a member get 403.
       expect((await call(dora, "GET", `${w}/archived-channels`)).status).toBe(403);
       expect((await call(beto, "GET", `${w}/archived-channels`)).status).toBe(403);
       const listed = await call(ana, "GET", `${w}/archived-channels`);
       expect(listed.status).toBe(200);
       expect(listed.body.channels.map((c: { id: string }) => c.id)).toEqual([id]);
-      // Restoring while another channel holds the name: refused with the code, nothing renamed.
       expect((await call(dora, "POST", `${w}/archived-channels/${id}/restore`)).status).toBe(403);
       const clash = await call(ana, "POST", `${w}/archived-channels/${id}/restore`);
       expect(clash.status).toBe(409);
       expect(clash.body.error.code).toBe("channel.name_taken");
       expect(await archivedAt()).not.toBeNull();
-      // Once the other one is renamed, the owner brings it back and is its member.
       expect(
         (await call(caio, "PATCH", `${w}/channels/${again.body.id}`, { name: `other-${n}` })).status,
       ).toBe(200);
@@ -159,7 +151,6 @@ describe("a private channel nobody is left in", () => {
         await call(beto, "POST", `${w}/channels`, { name: `shared-${n}`, visibility: "private" })
       ).body.id;
       await call(beto, "POST", `${w}/channels/${shared}/members`, { userId: caio.user.id });
-      // An agent left behind doesn't keep the channel alive: no person could read it.
       await seedAgent(server, workspaceId, beto, `lia${n}`, [alone]);
       expect((await call(beto, "DELETE", `${w}/members/${beto.user.id}`)).status).toBe(204);
       const rows = await server.deps.db

@@ -48,7 +48,6 @@ for (const target of TARGETS) {
     }, SERVER_TEST_MS * 2);
 
     afterAll(async () => {
-      // The last test stops it; a failure before that still frees the database and DBOS.
       if (server?.deps.processes?.live) await server.stop();
     }, SERVER_TEST_MS);
 
@@ -67,7 +66,6 @@ for (const target of TARGETS) {
         await server.deps.db
           .insert(sectorMembers)
           .values({ workspaceId, sectorId, userId: insider.user.id, role: "member" });
-        // Sector directory changes go to the workspace (C0-D2).
         expect(eventsFor("sector.updated", "sectorId", sectorId).map((p) => p.target)).toContain(
           `workspace:${workspaceId}`,
         );
@@ -95,7 +93,6 @@ for (const target of TARGETS) {
           return row?.status === "delivered";
         });
         expect(sent("knowledge.premise_challenged", "watcherId", "watcher_wiring")).toBe(true);
-        // Sector-owned watcher signals reach only workspace admins and sector members, never outsiders (C0-D2).
         const watcherRecipients = eventsFor("knowledge.premise_challenged", "watcherId", "watcher_wiring");
         expect(watcherRecipients.map((p) => p.target).sort()).toEqual(
           [`user:${workspaceId}:${owner.user.id}`, `user:${workspaceId}:${insider.user.id}`].sort(),
@@ -135,7 +132,6 @@ for (const target of TARGETS) {
               .where(and(eq(knowledgePages.workspaceId, workspaceId), eq(knowledgePages.title, "Discounts")))
           ).length;
 
-        // The precedent is refused after the page was written in the same transaction: neither stays.
         const refused = await resolve("../outside.md");
         expect(refused.status).toBe(400);
         expect(await pagesTitled()).toBe(0);
@@ -240,7 +236,6 @@ for (const target of TARGETS) {
         expect((await owner.browser.json(api(`/processes/${processId}/publish`), "POST", {})).status).toBe(
           201,
         );
-        // On PGlite's one connection, a budget read outside the launch's transaction never answered.
         for (let i = 0; i < 2; i++) {
           const launched = await owner.browser.json(api(`/processes/${processId}/runs`), "POST", {
             input: {},
@@ -340,7 +335,6 @@ for (const target of TARGETS) {
             .where(eq(decisionItems.id, item.id));
           expect(decRow?.status).toBe("dismissed");
 
-          // The DomainEventBus subscriber intentionally lets lookup errors surface so the bus retries delivery.
           await expect(
             browserSignals(server.deps).handle({
               id: "evt_s10",

@@ -1,9 +1,7 @@
-// Keep-alive transport: a sign-up after the test server's idle timeout must reconnect instead of resetting.
 import { expect, test } from "bun:test";
 import { connect } from "node:net";
 import { Browser, SERVER_TEST_MS, startTestServer } from "./harness";
 
-/** Opens a keep-alive socket, checks the health response, and resolves when the server sweeps it. */
 function keepAliveUntilSwept(base: string): Promise<void> {
   const url = new URL(base);
   return new Promise((resolve, reject) => {
@@ -43,7 +41,6 @@ test(
       const health = await first.fetch("/api/v1/health");
       expect(health.status).toBe(200);
       await health.text();
-      // Wait for the real uSockets idle sweep to close an idle keep-alive socket before the next request.
       await keepAliveUntilSwept(server.url);
       const second = new Browser(server.url);
       const signUp = await second.signUp("Ana", "ana@idle-keepalive.test");

@@ -15,7 +15,6 @@ const { approvals, sectors, sectorMembers } = schema;
 
 let server: RunningServer;
 beforeAll(async () => {
-  // Every approval has a run waiting on it.
   server = await startTestServer({
     runtime: (port) => ({ ...port, awaitsApproval: () => true, resolveApproval: () => true }),
   });
@@ -25,10 +24,6 @@ afterAll(() => server?.stop(), SERVER_TEST_MS);
 let n = 0;
 const email = (who: string) => `${who}${++n}@principal-approvals.test`;
 
-/**
- * Ana owns the workspace and its Principal Agent; Beto (admin) and Carla (member) ask it things in their own DMs;
- * Dora belongs to the Kitchen sector, Carla to none.
- */
 async function world() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId } = await seedWorkspace(server, ana, "Bakery");
@@ -44,7 +39,6 @@ async function world() {
     .insert(sectorMembers)
     .values({ workspaceId, sectorId: kitchen, userId: dora.user.id, role: "member" });
 
-  /** A pending approval, with its item in the decision queue. */
   async function ask(opts: {
     agentId?: string;
     requester: Person | null;
@@ -104,22 +98,18 @@ describe("the Principal Agent's approvals", () => {
     async () => {
       const w = await world();
       const { approval, item } = await w.ask({ requester: w.carla });
-      // Carla's card names her as the one it waits on, and only she may decide it.
       const mine = (await w.as(w.carla).approvals()).find((a) => a.id === approval.id);
       expect(mine).toMatchObject({ decidable: true, ownerUserId: w.carla.user.id });
       const owners = (await w.as(w.ana).approvals()).find((a) => a.id === approval.id);
       expect(owners?.decidable ?? false).toBe(false);
-      // Owning the agent shows nothing of a DM she doesn't read: the queue leaves Carla's item out for her.
       expect((await w.as(w.ana).decisions()).some((d) => d.id === item.id)).toBe(false);
       expect((await w.as(w.carla).decisions()).some((d) => d.id === item.id)).toBe(true);
 
       expect((await w.as(w.ana).approve(approval.id)).status).toBe(403);
       expect((await w.as(w.beto).approve(approval.id)).status).toBe(403);
-      // In the queue, an item of a DM she doesn't read is not even there for her.
       expect([403, 404]).toContain((await w.as(w.ana).resolve(item.id)).status);
       expect((await w.as(w.carla).approve(approval.id)).status).toBe(200);
 
-      // Beto (an admin who doesn't own the agent) decides his own, through the queue.
       const betos = await w.ask({ requester: w.beto });
       expect([403, 404]).toContain((await w.as(w.carla).resolve(betos.item.id)).status);
       expect((await w.as(w.beto).resolve(betos.item.id)).status).toBe(200);
@@ -140,7 +130,6 @@ describe("the Principal Agent's approvals", () => {
       });
       expect((await w.as(w.ana).approve(approval.id)).status).toBe(403);
       expect([403, 404]).toContain((await w.as(w.beto).resolve(item.id)).status);
-      // Nobody asked: nobody decides.
       const orphan = await w.ask({ requester: null });
       expect((await w.as(w.ana).approve(orphan.approval.id)).status).toBe(403);
     },
@@ -156,7 +145,6 @@ describe("the Principal Agent's approvals", () => {
       expect(remembered.status).toBe(400);
       expect((await body(remembered)).error.code).toBe("approval.not_rememberable");
 
-      // A rule left on the agent from before it took the role (written here as one) never matches.
       const at = new Date();
       const rule = {
         workspaceId: w.workspaceId,
@@ -196,7 +184,6 @@ describe("an approval asked outside any conversation", () => {
       expect(await sees(w.carla)).toEqual({ card: false, queue: false });
       expect(await sees(w.dora)).toEqual({ card: true, queue: true });
       expect(await sees(w.beto)).toEqual({ card: true, queue: true });
-      // One with neither a channel nor a sector stays the workspace's.
       const loose = await w.ask({ agentId: lia.id, requester: null, channel: null, sectorId: null });
       expect((await w.as(w.carla).approvals()).some((a) => a.id === loose.approval.id)).toBe(true);
       expect((await w.as(w.carla).decisions()).some((d) => d.id === loose.item.id)).toBe(true);

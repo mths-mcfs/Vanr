@@ -1,4 +1,3 @@
-// A workspace has one agent, its Principal Agent (migration 0021). Helpers archive any active agent first so the new row becomes principal.
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, isNull, ne } from "drizzle-orm";
 import type { AgentRow } from "../src/agents";
@@ -7,10 +6,6 @@ const { agents } = schema;
 
 export type AgentValues = Omit<typeof agents.$inferInsert, "isPrimary">;
 
-/**
- * Makes `values` the workspace's one agent, its Principal Agent, and returns its row. An archived row (`archivedAt`
- * set) is only inserted: it never was the Principal, and the active one stays.
- */
 export async function swapPrincipal(db: Db, values: AgentValues): Promise<AgentRow> {
   if (values.archivedAt) {
     const [row] = await db.insert(agents).values(values).returning();
@@ -31,7 +26,6 @@ export async function swapPrincipal(db: Db, values: AgentValues): Promise<AgentR
   });
 }
 
-/** Makes an agent that a later `swapPrincipal` archived the workspace's Principal Agent again. */
 export async function reinstatePrincipal(db: Db, agentId: string): Promise<void> {
   await db.transaction(async (tx) => {
     const [row] = await tx.select().from(agents).where(eq(agents.id, agentId));

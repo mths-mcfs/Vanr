@@ -115,7 +115,6 @@ describe("issues", () => {
         dueDate: "2026-11-01",
         criteria: [{ done: false }, { done: false }],
       });
-      // Beto was made the assignee: a notice.
       await settle(server);
       const [assigned] = await notices(beto, workspaceId);
       expect(assigned).toMatchObject({ kind: "issue_ownership", source: { issueSeq: 1 } });
@@ -137,7 +136,6 @@ describe("issues", () => {
         }),
       );
       expect(moved).toMatchObject({ status: "in_progress", title: "Switch the parts supplier" });
-      // Ana opened it: she gets the change of stage.
       await settle(server);
       const status = (await notices(ana, workspaceId)).find((x) => x.kind === "issue_progress");
       expect(status?.latest).toMatchObject({ previousStatus: "todo", newStatus: "in_progress" });
@@ -204,7 +202,6 @@ describe("issues", () => {
         const frame = await ws.event("issue_column.list_updated");
         expect((frame.event.columns as unknown[]).length).toBe(6);
         const blocked = added[2]?.id ?? "";
-        // A column can't go "after" one of another stage.
         const wrongStage = await call(ana, workspaceId, "POST", "/issue-columns", {
           name: "X",
           stage: "done",
@@ -214,7 +211,6 @@ describe("issues", () => {
         const reordered = await ok<{ columns: IssueColumn[] }>(
           call(ana, workspaceId, "PATCH", `/issue-columns/${blocked}`, { index: 0, name: "Stuck" }),
         );
-        // It only moves inside its stage: first of in_progress, not before todo.
         expect(reordered.columns.map((c) => c.name || c.stage)).toEqual([
           "todo",
           "Stuck",
@@ -268,7 +264,6 @@ describe("issues", () => {
         .from(schema.issues)
         .where(eq(schema.issues.columnId, done));
       rows.sort((a, b) => a.p - b.p);
-      // Each creation lands on top of its column, so D2 is above D1 and S2 above S1.
       expect(rows.map((r) => r.title)).toEqual(["D2", "D1", "S2", "S1"]);
       expect(new Set(rows.map((r) => r.p)).size).toBe(4);
     },
@@ -318,7 +313,6 @@ describe("issues", () => {
         call(ana, workspaceId, "GET", `/issues/${issue.id}/activity`),
       );
       expect(activity.filter((a) => a.event === "criterion_done")).toHaveLength(4);
-      // Checking one already checked again changes nothing.
       await ok(
         call(ana, workspaceId, "PUT", `/issues/${issue.id}/criteria/${issue.criteria[0]?.id}`, {
           done: true,
@@ -435,7 +429,6 @@ describe("who may call", () => {
         "01",
         "1e3",
         "99999999999",
-        // Ten digits pass the shape but are above the integer the number is stored in.
         "9999999999",
         "2147483648",
       ]) {
@@ -520,7 +513,6 @@ describe("comment attachments", () => {
       const other = await signedIn(server, "Olga", email("olga"));
       const { workspaceId: theirs } = await seedWorkspace(server, other, "Theirs");
       const foreign = await file(theirs, other, "Foreign");
-      // A file of a private channel Beto isn't in.
       const room = await seedChannel(server, workspaceId, {
         name: "board-room",
         visibility: "private",
@@ -577,7 +569,6 @@ describe("asking an agent", () => {
     if (!dm) throw new Error("no DM");
     return dm.id;
   };
-  /** Waits until the agent has a run on the air. */
   const running = async (workspaceId: string, who: Person, agentId: string) => {
     await waitFor(async () => {
       const { runs } = await ok<{ runs: { agentId: string; status: string }[] }>(
@@ -618,7 +609,6 @@ describe("asking an agent", () => {
         sessionId: started.session?.id,
       });
       expect([msgs.at(-1)?.authorKind, msgs.at(-1)?.authorId]).toEqual(["agent", lia]);
-      // The run that served the request ended: the issue leaves "working" and keeps which run it was.
       const done = await issueOf(ana, workspaceId, issue.number);
       expect(done.work).toMatchObject({ state: "idle", reason: null });
       expect(done.work?.runId).toMatch(/^run_/);
@@ -667,7 +657,6 @@ describe("asking an agent", () => {
         .update(schema.issues)
         .set({ assignee: { type: "agent", id: lia }, delegate: null })
         .where(eq(schema.issues.id, issue.id));
-      // The same agent asked for again: it had no session, so one starts.
       const asked = await ok<Issue>(
         call(ana, workspaceId, "PATCH", `/issues/${issue.id}`, { delegate: { type: "agent", id: lia } }),
       );
@@ -697,7 +686,6 @@ describe("asking an agent", () => {
       expect(refused.status).toBe(409);
       const { issues: all } = await ok<{ issues: Issue[] }>(call(ana, workspaceId, "GET", "/issues"));
       expect(all.some((i) => i.title === "Born done")).toBe(false);
-      // Without an agent, a closed column is fine.
       await ok<Issue>(call(ana, workspaceId, "POST", "/issues", { title: "Born done", columnId: done }), 201);
     },
     SERVER_TEST_MS,
@@ -716,7 +704,6 @@ describe("asking an agent", () => {
         call(ana, workspaceId, "POST", "/issues", { title: "Write the FAQ" }),
         201,
       );
-      // The answer already says it: the routing blocked the work before the route answered.
       expect(
         await ok<Issue>(call(ana, workspaceId, "POST", `/issues/${issue.id}/ask-agent`, { agentId: lia })),
       ).toMatchObject({ work: { state: "blocked", reason: "budget" } });
@@ -738,7 +725,6 @@ describe("asking an agent", () => {
       const ask = (id: string, agentId: string) =>
         ok<Issue>(call(ana, workspaceId, "POST", `/issues/${id}/ask-agent`, { agentId }));
 
-      // A new message mid-run: the request was already answered and the issue leaves "working".
       const a = await ok<Issue>(
         call(ana, workspaceId, "POST", "/issues", { title: "[[slow:400]] Write the FAQ" }),
         201,
@@ -756,7 +742,6 @@ describe("asking an agent", () => {
       await settle(server);
       expect(await workOf(a.number)).toMatchObject({ state: "idle", reason: null });
 
-      // The server comes back with the run in the middle: the issue is blocked, not working forever.
       const c = await ok<Issue>(
         call(ana, workspaceId, "POST", "/issues", { title: "[[slow:500]] Plan the week" }),
         201,
@@ -779,7 +764,6 @@ describe("asking an agent", () => {
         call(ana, workspaceId, "POST", "/issues", { title: "Count the stock" }),
         201,
       );
-      // The request and the run the server fell in the middle of: in the database, with no worker behind it.
       const channel = await channelInWorkspace(server.deps.db, workspaceId, general);
       if (!channel) throw new Error("no channel");
       const { message } = await postMessage(server.deps, {
@@ -816,7 +800,6 @@ describe("asking an agent", () => {
         messageId: message.id,
         runId,
       });
-      // The server comes back with the run in the middle, and the first boot falls on the session's write.
       const real = server.deps.db;
       server.deps.db = new Proxy(real, {
         get(target, prop) {
@@ -917,7 +900,6 @@ describe("asking an agent", () => {
         const asked = await body(
           await ana.browser.json(path(`/issues/${issue.id}/ask-agent`), "POST", { agentId: lia }),
         );
-        // The answer and the stored session both say it: blocked, no run.
         expect(asked.work).toMatchObject({ state: "blocked", reason: "interrupted", runId: null });
         const [row] = await own.deps.db
           .select()
@@ -982,7 +964,6 @@ describe("asking an agent", () => {
       });
       expect(refused.status).toBe(403);
       expect((await ok<{ issues: Issue[] }>(call(beto, workspaceId, "GET", "/issues"))).issues).toEqual([]);
-      // Whoever talks to the agent creates it and the agent starts at once.
       const created = await ok<Issue>(
         call(ana, workspaceId, "POST", "/issues", { title: "FAQ", delegate: { type: "agent", id: lia } }),
         201,
@@ -1071,7 +1052,6 @@ describe("routines on issue.created", () => {
 });
 
 describe("issues of a private channel", () => {
-  /** Ana's issue in a private channel only she is in, and an issue of no channel beside it. */
   async function hidden() {
     const t = await team();
     const secret = await seedChannel(server, t.workspaceId, {
@@ -1125,7 +1105,6 @@ describe("issues of a private channel", () => {
       expect(await titles(beto)).toEqual([open.title]);
       expect(await titles(beto, "lighthouse")).toEqual([]);
       expect(await titles(ana)).toEqual([open.title, issue.title].sort());
-      // Nothing Beto sent reached it, and Ana still reads and changes it.
       const still = await ok<Issue>(call(ana, workspaceId, "GET", `/issues/seq/${issue.number}`));
       expect([still.title, still.criteria[0]?.done]).toEqual(["Quiet merger", false]);
       const activity = await ok<{ activity: IssueActivity[] }>(
@@ -1176,7 +1155,6 @@ describe("issues of a private channel", () => {
         channelId: secret,
         author: { type: "person", id: ana.user.id },
       });
-      // Seed a legacy cross-channel parent link directly to verify read-side subIssues ACL filtering.
       await server.deps.db
         .update(schema.issues)
         .set({ parentId: open.id })
@@ -1239,7 +1217,6 @@ describe("issues of a private channel", () => {
       await ok<Issue>(call(ana, workspaceId, "PATCH", `/issues/${issue.id}`, { columnId: done }));
       await settle(server);
       expect(await notices(beto, workspaceId)).toEqual([]);
-      // The same changes on an issue of no channel do reach him.
       await ok<Issue>(call(ana, workspaceId, "PATCH", `/issues/${open.id}`, assignBeto));
       await settle(server);
       expect((await notices(beto, workspaceId)).map((x) => x.kind)).toEqual(["issue_ownership"]);
@@ -1315,7 +1292,6 @@ describe("issues of a private channel", () => {
         trigger: { kind: "event", event: "issue.created" },
         createdBy: ana.user.id,
       });
-      // Registered while it answered in the private channel, run after it was pointed at #general.
       const reg = await registerFire(server.deps, id, {
         trigger: "event",
         key: `event:issue.created:held${n}`,
@@ -1342,7 +1318,6 @@ describe("issues of a private channel", () => {
     async () => {
       const { workspaceId, ana, beto, issue } = await hidden();
       await settle(server);
-      // What the index held before issues followed their channel.
       await server.deps.db
         .update(schema.searchChunks)
         .set({ scopeKind: "workspace", channelId: null })
@@ -1353,7 +1328,6 @@ describe("issues of a private channel", () => {
             call(who, workspaceId, "GET", "/search?q=lighthouse&kinds=issue"),
           )
         ).hits.map((h) => h.sourceId);
-      // The search answers an issue by its number.
       expect(await hits(beto)).toEqual([String(issue.number)]);
       await backfillSearch(server.deps);
       await settle(server);
@@ -1383,7 +1357,6 @@ describe("issues of a private channel", () => {
       ).then((r) => ({ general: r.channels.find((c) => c.isGeneral)?.id ?? "" }));
       const wider = await open({ channelId: general });
       expect([wider.status, wider.json.error.code]).toEqual([400, "debate.issue_channel"]);
-      // Beto isn't in the channel: he can't be called to its table, and the debate (with its issue) is a 404 to him.
       const called = await open({ channelId: secret, userIds: [beto.user.id] });
       expect(called.status).toBe(400);
       await settle(server);
@@ -1468,7 +1441,6 @@ describe("issues of a private channel", () => {
         undone.json.error.message,
         JSON.stringify(undone.json).includes("buyout"),
       ]).toEqual([404, "Action not found", false]);
-      // The undoer itself checks the locked row again, for access lost after the action's own check.
       const [row] = await server.deps.db
         .select()
         .from(schema.reversibleActions)

@@ -59,7 +59,6 @@ async function base(api: BasesApi, ws: string, title: string, extra: (titleId: s
   return { id: b.id, tableId: t.id, titleId: t.titlePropId, table: saved };
 }
 
-/** Tasks (hours, done, due) and Projects (a relation to tasks, rollups and a formula reading the relation). */
 async function projectsAndTasks(api: BasesApi, ws: string) {
   const tasks = await base(api, ws, "Tasks", () => [
     { id: "hours", name: "Hours", type: "number" },
@@ -110,7 +109,6 @@ describe("bases: relation and rollup", () => {
       });
       expect(p.computed).toEqual({ sum: 5, pct: 0.5, last: { start: "2026-11-09" }, names: "Wash, Dry" });
 
-      // someone else edits the task: the project recalculates in the same request (a small source)
       await beto.api.updateRow(ws, tasks.id, t1.id, { props: { hours: 4, [tasks.titleId]: "Wash well" } });
       let detail = await ana.api.getRow(ws, projects.id, p.id);
       expect(detail.computed).toMatchObject({ sum: 7, names: "Wash well, Dry" });
@@ -120,7 +118,6 @@ describe("bases: relation and rollup", () => {
         databaseId: tasks.id,
       });
 
-      // the filter and the order by the rollup come from the SQL, like a formula's
       const big = await ana.api.query(ws, projects.id, projects.tableId, {
         filter: { prop: "sum", op: "gt", value: 6 },
       });
@@ -131,20 +128,16 @@ describe("bases: relation and rollup", () => {
       });
       expect(none.rows).toEqual([]);
 
-      // deleting the task takes it out of the sum; the id left in the relation is ignored
       await ana.api.deleteRow(ws, tasks.id, t1.id);
       detail = await ana.api.getRow(ws, projects.id, p.id);
       expect(detail.computed).toMatchObject({ sum: 3, pct: 1, names: "Dry" });
       expect(Object.keys(detail.linked)).toEqual([t2.id]);
-      // writing the relation again with the deleted id it already had passes (the screen sends what it had)
       await ana.api.updateRow(ws, projects.id, p.id, { props: { rel: [t1.id, t2.id] } });
 
-      // the CSV shows the rollup and the titles, not ids
       const { csv } = await ana.api.exportCsv(ws, projects.id, projects.tableId);
       expect(csv).toContain("Home,Dry,3,1,2026-11-09,Dry");
       await settle(server);
       expect(await notices()).toEqual([]);
-      // the base lists where its relations point
       const got = await ana.api.get(ws, projects.id);
       expect(got.relationTargets).toEqual([
         { tableId: tasks.tableId, databaseId: tasks.id, databaseTitle: "Tasks", titlePropId: tasks.titleId },
@@ -185,7 +178,6 @@ describe("bases: relation and rollup", () => {
       const row = await b.ana.api.createRow(b.workspaceId, secret.id, secret.tableId, {
         props: { [secret.titleId]: "Board", amount: 99_000 },
       });
-      // a schema pointing to the other workspace's source: rejected (without it the rollup would sum their salary)
       const mine = await a.ana.api.create(a.workspaceId, { title: "Spy" });
       const t = mine.tables[0];
       if (!t) throw new Error("no table");
@@ -221,8 +213,6 @@ describe("bases: relation and rollup", () => {
           code: "base.invalid_props",
         });
       }
-      // a row of the other workspace written straight into the database (a bug, an old import): the
-      // calculation and the titles ignore it
       const p = await a.ana.api.createRow(a.workspaceId, projects.id, projects.tableId, {
         props: { [projects.titleId]: "P", rel: [myTask.id] },
       });
@@ -241,7 +231,6 @@ describe("bases: relation and rollup", () => {
       expect(JSON.stringify(page)).not.toContain("Board");
       const { csv } = await a.ana.api.exportCsv(a.workspaceId, projects.id, projects.tableId);
       expect(csv).not.toContain("Board");
-      // and the other workspace's base doesn't show up as a target
       expect((await a.ana.api.get(a.workspaceId, projects.id)).relationTargets.map((r) => r.tableId)).toEqual(
         [tasks.tableId],
       );
@@ -254,7 +243,6 @@ describe("bases: relation and rollup", () => {
     async () => {
       const { workspaceId: ws, ana } = await team();
       const { tasks, projects, task } = await projectsAndTasks(ana.api, ws);
-      // in the task, the way back: a relation to projects with a rollup and a formula reading that rollup
       const tv = (await ana.api.get(ws, tasks.id)).tables[0];
       if (!tv) throw new Error("no table");
       const withBack = await ana.api.saveSchema(ws, tasks.id, tasks.tableId, {
@@ -291,7 +279,6 @@ describe("bases: relation and rollup", () => {
         );
         expect({ targetPropId, code: e.code }).toEqual({ targetPropId, code: "base.invalid_schema" });
       }
-      // both ways: editing the task recalculates the project, which notifies the task, which doesn't move: it ends
       const t1 = await task("Wash", { hours: 2 });
       const p = await ana.api.createRow(ws, projects.id, projects.tableId, {
         props: { [projects.titleId]: "Home", rel: [t1.id] },
@@ -333,7 +320,6 @@ describe("bases: relation and rollup", () => {
     async () => {
       const { workspaceId: ws, ana } = await team();
       const { tasks, projects, task } = await projectsAndTasks(ana.api, ws);
-      // the project rolls up a task formula that reads only stored values (allowed)...
       const tv = (await ana.api.get(ws, tasks.id)).tables[0];
       if (!tv) throw new Error("no table");
       const withDouble = await ana.api.saveSchema(ws, tasks.id, tasks.tableId, {
@@ -364,9 +350,6 @@ describe("bases: relation and rollup", () => {
       });
       await ana.api.updateRow(ws, tasks.id, t1.id, { props: { proj: [p.id] } });
       expect((await ana.api.getRow(ws, projects.id, p.id)).computed).toMatchObject({ dsum: 4 });
-      // ...and the other edit, made without looking at the project, turns that formula into one over the
-      // relation back to the project: the target isn't readable any more and the project's rollup becomes an
-      // error instead of closing a loop
       await ana.api.saveSchema(ws, tasks.id, tasks.tableId, {
         parentVersion: withDouble.schemaVersion,
         defs: withDouble.defs.map((d) =>
@@ -406,7 +389,6 @@ describe("bases: relation and rollup", () => {
       const after = await ana.api.getRow(ws, projects.id, p.id);
       expect(after.computed.sum).toEqual({ err: "bad_rollup" });
       expect(after.computed.pct).toBe(0);
-      // the dependent source keeps its schema savable: the dangling rollup was saved before, it stays as it is
       const pv = (await ana.api.get(ws, projects.id)).tables[0];
       if (!pv) throw new Error("no table");
       const renamed = await ana.api.saveSchema(ws, projects.id, projects.tableId, {
@@ -414,7 +396,6 @@ describe("bases: relation and rollup", () => {
         defs: pv.defs.map((d) => (d.id === projects.titleId ? { ...d, name: "Project" } : d)),
       });
       expect(renamed.schemaVersion).toBe(pv.schemaVersion + 1);
-      // deleting the linked base: the rollups error out, the titles go, the formula over the relation empties
       const off = server.deps.hub.onPublish((_, event) => {
         if (event.type === "base.deleted" && event.baseId === tasks.id) throw new Error("crash after delete");
       });
@@ -434,7 +415,6 @@ describe("bases: relation and rollup", () => {
       expect(gone.linked).toEqual({});
       expect((await ana.api.getRow(ws, projects.id, empty.id)).computed.pct).toEqual({ err: "bad_rollup" });
       expect((await ana.api.get(ws, projects.id)).relationTargets).toEqual([]);
-      // a new relation to a source that no longer exists is rejected
       const pv2 = (await ana.api.get(ws, projects.id)).tables[0];
       if (!pv2) throw new Error("no table");
       const e = await apiError(
@@ -465,7 +445,6 @@ describe("bases: relation and rollup", () => {
       const p2 = await ana.api.createRow(ws, other.projects.id, other.projects.tableId, {
         props: { rel: [t2.id] },
       });
-      // the task's write committed with its notice, and the process went down before marking the project
       await server.deps.db.transaction(async (tx) => {
         await tx
           .update(schema.dbRows)
@@ -506,7 +485,6 @@ describe("bases: relation and rollup", () => {
       }
       expect((await ana.api.getRow(ws, other.projects.id, p2.id)).computed.sum).toBe(10);
       expect((await ana.api.getRow(ws, projects.id, p.id)).computed).toMatchObject({ sum: 10 });
-      // running it again changes nothing
       await resumeRecalcs(server.deps);
       await settle(server);
       expect((await ana.api.getRow(ws, projects.id, p.id)).computed).toMatchObject({ sum: 10 });
@@ -525,11 +503,9 @@ describe("bases: relation and rollup", () => {
         props: { [projects.titleId]: "Home", rel: [t1.id] },
       });
       const { csv } = await ana.api.exportCsv(ws, projects.id, projects.tableId);
-      // the linked title is outside text too: a spreadsheet formula goes out protected
       expect(csv.split("\n")[1]).toBe("Home,'=cmd(),2,0,,'=cmd()");
       const done = await ana.api.importCsv(ws, projects.id, projects.tableId, { csv });
       expect(done.created).toBe(1);
-      // the relation and the 3 rollups of the line that had values, and the formula
       expect(done.skipped).toBe(4);
       const q = await ana.api.query(ws, projects.id, projects.tableId, { search: "Home" });
       expect(q.rows.map((r) => r.props.rel ?? null)).toEqual([[t1.id], null]);
@@ -577,15 +553,12 @@ describe("bases: the footer's summary and the chart", () => {
       ]);
       const r = rng(7);
       const pick = <T>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)] as T;
-      // edge values: big and tiny numbers, the first and the last day the calendar takes, an end before the start
-      // 1e308 and -1e308: their sum is exact (as `numeric` makes it), and two of the same overflow to `not_finite`
       const edgeNumbers = [0, -0, 0.1, 0.2, 1e15, -9007199254740991, 1e-12, 123456.789, 1e308, -1e308];
       const edgeDates = [
         { start: "0001-01-01" },
         { start: "9999-12-31" },
         { start: "2026-02-28", end: "2026-02-01" },
         { start: "2024-02-29" },
-        // times with offsets: compared as instants (00:30+02:00 is before 23:30Z the day before)
         { start: "2026-11-01T00:30:00+02:00" },
         { start: "2026-10-31T23:30:00Z" },
         { start: "2026-10-31T21:00:00-03:00", end: "2026-11-01T01:00:00+05:00" },
@@ -609,7 +582,6 @@ describe("bases: the footer's summary and the chart", () => {
           props: Object.fromEntries(Object.entries(props).filter(([, v]) => v !== "")),
         });
       }
-      // text in a number column: a row the recalculation hasn't taken to the new type yet
       const [stale] = await server.deps.db
         .select({ id: schema.dbRows.id })
         .from(schema.dbRows)
@@ -619,7 +591,6 @@ describe("bases: the footer's summary and the chart", () => {
         .update(schema.dbRows)
         .set({ props: sql`jsonb_set(${schema.dbRows.props}, '{n}', '"abc"'::jsonb)` })
         .where(eq(schema.dbRows.id, String(stale?.id)));
-      // and NaN and Infinity as text (a number can't hold them): ignored by the sums on both sides
       for (const text of ["NaN", "Infinity"])
         await ana.api.createRow(ws, b.id, b.tableId, { props: { [b.titleId]: text } }).then((row) =>
           server.deps.db
@@ -639,7 +610,6 @@ describe("bases: the footer's summary and the chart", () => {
           ],
         },
         { prop: "d", op: "overlaps", value: ["2026-02-10", "2026-03-31"] },
-        // the day of a time is the UTC day of its instant, in SQL and in the oracle
         { prop: "d", op: "on_or_before", value: "2026-10-31" },
         { prop: "d", op: "overlaps", value: ["2026-11-01", "2026-11-01"] },
       ];
@@ -724,7 +694,6 @@ describe("bases: the footer's summary and the chart", () => {
       ]);
       const one = await ana.api.aggregate(ws, b.id, b.tableId, { y: "v", agg: "avg" });
       expect(one.groups).toEqual([{ key: null, value: 23.5 / 4 }]);
-      // a saved view: the quick filter goes into both
       const view = await ana.api.createView(ws, b.id, {
         tableId: b.tableId,
         name: "Chart",
@@ -739,7 +708,6 @@ describe("bases: the footer's summary and the chart", () => {
         { key: "o2", value: 12.5 },
       ]);
       expect((await ana.api.summaries(ws, b.id, b.tableId, { viewId: view.id })).values).toEqual({ v: 12.5 });
-      // a summary that doesn't fit the type, a sum over a non-number, a group by a list: 400
       const e1 = await apiError(
         ana.api.summaries(ws, b.id, b.tableId, { summaries: { [b.titleId]: "sum" } }),
       );
@@ -774,7 +742,6 @@ describe("bases: the footer's summary and the chart", () => {
       const chart = await ana.api.aggregate(ws, b.id, b.tableId, { x: "v", agg: "count" });
       expect(chart.groups.length).toBe(MAX_CHART_GROUPS);
       expect(chart.total).toBe(MAX_CHART_GROUPS + 1);
-      // the summary's cap comes before the columns are looked at: one past it says "too many"
       const at = (k: number) => Object.fromEntries(Array.from({ length: k }, (_, i) => [`p${i}`, "count"]));
       const ctx = { now: Date.now(), me: { type: "person" as const, id: ana.user.id } };
       const [fresh] = await server.deps.db
@@ -818,8 +785,6 @@ describe("bases: the footer's summary and the chart", () => {
         { v: 6 },
       ];
       for (const props of rows) await ana.api.createRow(ws, b.id, b.tableId, { props });
-      // a saved filter and a quick filter: the effective and[or[...], quick] already has 3 levels (the most);
-      // the window, with 3 more, only passes because the server checks each one alone
       const deep = {
         or: [
           { prop: "v", op: "lt", value: 10 },
@@ -862,7 +827,6 @@ describe("bases: the footer's summary and the chart", () => {
       expect(sums.values).toEqual({ v: 3 });
       const agg = await ana.api.aggregate(ws, b.id, b.tableId, { viewId: view.id, within });
       expect(agg).toEqual({ groups: [{ key: null, value: 3 }], total: 2 });
-      // the window is checked alone: depth, property and value
       for (const bad of [
         { and: [within] },
         { prop: "none", op: "empty" },
@@ -921,7 +885,6 @@ describe("bases: the grid's bulk write (a paste, the fill handle, clearing a ran
       expect(out.rows[1]?.props.s).toBeUndefined();
       const q = await ana.api.query(ws, b.id, b.tableId, {});
       expect(q.rows.map((r) => r.props[b.titleId])).toEqual(["A", "B2", "C"]);
-      // the fill handle: typed values over several rows at once
       const fill = await ana.api.bulkRows(ws, b.id, b.tableId, {
         ops: q.rows.map((r) => ({ rowId: r.id, parentVersion: r.version, props: { s: "o1", v: null } })),
       });
@@ -999,7 +962,6 @@ describe("bases: the grid's bulk write (a paste, the fill handle, clearing a ran
         const e = await apiError(ana.api.bulkRows(ws, b.id, b.tableId, { ops }));
         expect([ops.length, e.code]).toEqual([ops.length, code]);
       }
-      // nothing changed in any of the three sources
       expect((await ana.api.getRow(ws, b.id, mine.id)).props.v).toBe(1);
       expect((await ana.api.getRow(ws, other.id, theirs.id)).props.v).toBe(5);
       expect((await stranger.ana.api.getRow(stranger.workspaceId, far.id, farRow.id)).props.v).toBe(9);
@@ -1024,17 +986,14 @@ describe("bases: the grid's bulk write (a paste, the fill handle, clearing a ran
           () => "ok",
           (e: unknown) => (e instanceof HttpError ? e.code : String(e)),
         );
-      // one row past the cap, straight into the domain (the route's schema has the same cap)
       const rows = (k: number) => Array.from({ length: k }, () => ({ props: {} }));
       expect(await code(bulkRows(server.deps, table, rows(MAX_BULK_ROWS + 1), me))).toBe("base.bad_bulk");
-      // the cells: exactly at the cap the columns are looked at (an unknown one), one past it is rejected first
       const cells = (k: number) => [
         { text: Object.fromEntries(Array.from({ length: k }, (_, i) => [`c${i}`, "1"])) },
       ];
       expect(await code(bulkRows(server.deps, table, cells(MAX_BULK_CELLS), me))).toBe("base.invalid_props");
       expect(await code(bulkRows(server.deps, table, cells(MAX_BULK_CELLS + 1), me))).toBe("base.bad_bulk");
       expect((await ana.api.query(ws, b.id, b.tableId, {})).total).toBe(0);
-      // the source one row short of full: two new rows are rejected whole, one fits
       await server.deps.db.execute(sql`
         insert into db_rows (id, workspace_id, table_id, position, props, computed, created_by, edited_by)
         select 'dbr_full' || g, ${ws}, ${b.tableId}, 'a' || lpad(g::text, 6, '0'), '{}'::jsonb, '{}'::jsonb,
@@ -1229,15 +1188,12 @@ describe("bases: who can call the new routes", () => {
       const outsider = withApi(await signedIn(server, "Zed", email("zed")));
       for (const call of calls(outsider.api, ws, b.id, b.tableId))
         expect((await apiError(call())).status).toBe(404);
-      // their own workspace in the path, my base's ids
       const theirs = await team();
       for (const call of calls(theirs.ana.api, theirs.workspaceId, b.id, b.tableId))
         expect((await apiError(call())).status).toBe(404);
-      // my workspace, another base's source through this base
       const other = await base(ana.api, ws, "Other", () => []);
       for (const call of calls(ana.api, ws, other.id, b.tableId))
         expect((await apiError(call())).status).toBe(404);
-      // a view of another base in the body, and a view of this base that shows another source
       const otherView = (await ana.api.get(ws, other.id)).views[0];
       expect(
         (await apiError(ana.api.summaries(ws, b.id, b.tableId, { viewId: String(otherView?.id) }))).status,
@@ -1253,7 +1209,6 @@ describe("bases: who can call the new routes", () => {
       expect((await apiError(ana.api.summaries(ws, b.id, b.tableId, { viewId: linkedView.id }))).code).toBe(
         "base.view_table",
       );
-      // every member reads and writes a base (no role check, as for the other row routes)
       const beto = withApi(await memberOf(server, ws, "Bia", email("bia"), "member"));
       expect(
         (await beto.api.bulkRows(ws, b.id, b.tableId, { ops: [{ rowId: row.id, props: { v: 3 } }] })).rows[0]
@@ -1279,7 +1234,6 @@ describe("bases: the propagation and the server's stop", () => {
         const p = await ana.api.createRow(ws, projects.id, projects.tableId, {
           props: { [projects.titleId]: "Home", rel: [t1.id] },
         });
-        // the project's source held by another write: the marking skips it and keeps the notice
         let held = true;
         let tries = 0;
         linkLocks.claimSource = async (tx, id) => {
@@ -1290,12 +1244,10 @@ describe("bases: the propagation and the server's stop", () => {
         expect(tries).toBeGreaterThan(0);
         expect((await srv.deps.db.select().from(schema.dbCalcDirty)).length).toBe(1);
         expect((await ana.api.getRow(ws, projects.id, p.id)).computed).toMatchObject({ sum: 1 });
-        // the hold ends: the retry already queued marks and recalculates
         held = false;
         await settle(srv);
         expect((await ana.api.getRow(ws, projects.id, p.id)).computed).toMatchObject({ sum: 5 });
         expect(await srv.deps.db.select().from(schema.dbCalcDirty)).toEqual([]);
-        // held again, then the server stops: the waiting retry gives up, and after the stop nothing runs
         held = true;
         await ana.api.updateRow(ws, tasks.id, t1.id, { props: { hours: 6 } });
         await stopRecalcs(srv.deps);
@@ -1304,7 +1256,6 @@ describe("bases: the propagation and the server's stop", () => {
         await settleLinks(srv.deps, false);
         await settle(srv);
         expect(tries).toBe(after);
-        // the notice stays for the next start
         expect((await srv.deps.db.select().from(schema.dbCalcDirty)).length).toBe(1);
       } finally {
         linkLocks.claimSource = original;
@@ -1334,7 +1285,6 @@ describe("bases: a propagation that keeps failing", () => {
           tries++;
           throw new Error("broken");
         };
-        // the write itself is committed and answers: the propagation's failure doesn't reach the writer
         await ana.api.updateRow(ws, tasks.id, t1.id, { props: { hours: 5 } });
         await settle(srv);
         expect(tries).toBe(MAX_LINK_FAILURES);
@@ -1349,7 +1299,6 @@ describe("bases: a propagation that keeps failing", () => {
 });
 
 describe("bases: the review's round (each defect reproduced becomes a test)", () => {
-  /** Each summary of `def` in SQL against `rollupJson` over the values JS reads from the same rows. */
   async function expectOracle(
     api: BasesApi,
     ws: string,
@@ -1395,7 +1344,6 @@ describe("bases: the review's round (each defect reproduced becomes a test)", ()
         const p = await ana.api.createRow(ws, free.projects.id, free.projects.tableId, {
           props: { [free.projects.titleId]: "Free", rel: [t2.id] },
         });
-        // a thousand notices of the held source, older than anything else
         const at = new Date(Date.parse("2026-01-01T00:00:00Z"));
         await srv.deps.db.insert(schema.dbCalcDirty).values(
           Array.from({ length: 1000 }, (_, i) => ({
@@ -1412,11 +1360,9 @@ describe("bases: the review's round (each defect reproduced becomes a test)", ()
           if (id === free.projects.tableId) freeClaims++;
           return original(tx, id);
         };
-        // the free source's write: its project is recalculated inside the same request
         await ana.api.updateRow(ws, free.tasks.id, t2.id, { props: { hours: 9 } });
         expect(freeClaims).toBe(1);
         expect((await ana.api.getRow(ws, free.projects.id, p.id)).computed).toMatchObject({ sum: 9 });
-        // the held source's thousand notices became one, with its rows once
         const left = await srv.deps.db.select().from(schema.dbCalcDirty);
         expect(left.map((n) => [n.tableId, n.rowIds])).toEqual([[held.tasks.tableId, [t1.id]]]);
         linkLocks.claimSource = original;
@@ -1447,13 +1393,11 @@ describe("bases: the review's round (each defect reproduced becomes a test)", ()
         props: { [projects.titleId]: "Big", rel: [a.id, b.id] },
       });
       expect(p.computed.sum).toEqual({ err: "not_finite" });
-      // exact, whatever the order: 1e308 + 5 − 1e308 is 5
       const d = await task("D", { hours: 5 });
       const q = await ana.api.createRow(ws, projects.id, projects.tableId, {
         props: { [projects.titleId]: "Exact", rel: [a.id, d.id, c.id] },
       });
       expect(q.computed.sum).toBe(5);
-      // from 1e308 down to -1e308: the range doesn't fit
       expect(
         (await ana.api.summaries(ws, tasks.id, tasks.tableId, { summaries: { hours: "range" } })).values,
       ).toEqual({ hours: { err: "not_finite" } });
@@ -1461,7 +1405,6 @@ describe("bases: the review's round (each defect reproduced becomes a test)", ()
       expect(
         (await ana.api.summaries(ws, tasks.id, tasks.tableId, { summaries: { hours: "sum" } })).values,
       ).toEqual({ hours: { err: "not_finite" } });
-      // the average, the median, the extremes fit: they come back as numbers
       expect(
         (await ana.api.summaries(ws, tasks.id, tasks.tableId, { summaries: { hours: "max" } })).values.hours,
       ).toBe(1e308);
@@ -1470,7 +1413,7 @@ describe("bases: the review's round (each defect reproduced becomes a test)", ()
       ).toEqual([{ key: null, value: { err: "not_finite" } }]);
       expect(
         (await ana.api.aggregate(ws, tasks.id, tasks.tableId, { y: "hours", agg: "avg" })).groups,
-      ).toEqual([{ key: null, value: 7.5e307 }]); // (3e308 + 5) / 4, without overflowing on the way
+      ).toEqual([{ key: null, value: 7.5e307 }]);
       for (const nums of [
         [1e18, -999999999999999900],
         [0.1, 0.2, -0.3],
@@ -1510,7 +1453,6 @@ describe("bases: the review's round (each defect reproduced becomes a test)", ()
       });
       const sorted = await ana.api.query(ws, b.id, b.tableId, { sorts: [{ prop: "d", dir: "asc" }] });
       expect(sorted.rows.map((r) => r.props[b.titleId])).toEqual(["r0", "r1", "r2"]);
-      // the day of a time is the UTC day of its instant: October 31st for the first two, November 1st for the last
       const oct = await ana.api.query(ws, b.id, b.tableId, {
         filter: { prop: "d", op: "eq", value: "2026-10-31" },
       });
@@ -1624,7 +1566,6 @@ describe("bases: the review's round (each defect reproduced becomes a test)", ()
       expect(await ids({ filter: { prop: "fc", op: "gte", value: 2 } })).toEqual([big.id]);
       expect(await ids({ sorts: [{ prop: "fs", dir: "desc" }] })).toEqual([big.id, small.id]);
       expect(await ids({ sorts: [{ prop: "fd", dir: "asc" }] })).toEqual([small.id, big.id]);
-      // the date rollup becomes a count: the formula that reads it is a number now
       const now = (await ana.api.get(ws, projects.id)).tables[0];
       if (!now) throw new Error("no table");
       const retyped = await ana.api.saveSchema(ws, projects.id, projects.tableId, {
@@ -1691,7 +1632,7 @@ describe("bases: the review's round (each defect reproduced becomes a test)", ()
         const { workspaceId: ws } = await seedWorkspace(first, ana, "Disk");
         const { tasks, projects, task } = await projectsAndTasks(ana.api, ws);
         const t1 = await task("Wash", { hours: 2 });
-        const rows = 2100; // past the 2,000 recalculated inside the request: the background takes them
+        const rows = 2100;
         const pv = (await ana.api.get(ws, projects.id)).tables[0];
         if (!pv) throw new Error("no table");
         await first.deps.db.execute(sql`
@@ -1700,7 +1641,6 @@ describe("bases: the review's round (each defect reproduced becomes a test)", ()
                  jsonb_build_object('rel', jsonb_build_array(${t1.id}::text)), '{"sum":2}'::jsonb, ${pv.recalc.version},
                  '{"type":"person","id":"x"}'::jsonb, '{"type":"person","id":"x"}'::jsonb
             from generate_series(1, ${rows}) g`);
-        // the stop starts as soon as the first batch of the dependents is committed
         let stopping: Promise<void> | null = null;
         first.deps.hub.onPublish((_, event) => {
           if (event.type === "base.recalc" && event.tableId === projects.tableId && event.done === false)
@@ -1711,7 +1651,6 @@ describe("bases: the review's round (each defect reproduced becomes a test)", ()
         expect(stopping).not.toBeNull();
         await stopping;
 
-        // what the first server left on disk: one batch done, the rest stale, the source still pending
         const { dbRows, dbTables } = schema;
         const disk = await openDb({ kind: "pglite", dataDir: join(dir, "db") });
         const [t] = await disk.db.select().from(dbTables).where(eq(dbTables.id, projects.tableId));
@@ -1738,7 +1677,6 @@ describe("bases: the review's round (each defect reproduced becomes a test)", ()
             .where(eq(dbRows.tableId, projects.tableId));
           const doneIds = new Set(done.map((r) => r.id));
           expect(after.filter((r) => r.id.startsWith("dbr_dep"))).toHaveLength(rows);
-          // nothing repeated: the batch the first server committed keeps its mark; nothing lost: the rest is 7
           expect(after.filter((r) => doneIds.has(r.id)).every((r) => r.computed.sum === "kept")).toBe(true);
           expect(
             after

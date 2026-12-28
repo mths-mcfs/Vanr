@@ -41,7 +41,6 @@ test(
     expect(approved.status).toBe(200);
     await settle(server);
 
-    // The server still answers (the receipt was written in the queue's transaction, not beside it).
     const done = (await call(ana, "GET", `${w}/approvals/${approval.id}`)).body;
     expect(done.result).toMatchObject({ ok: true });
     const messages = (await call(ana, "GET", `${w}/channels/${general}/messages`)).body.messages as {
@@ -52,7 +51,6 @@ test(
     const answer = messages.find((message) => message.actions.length > 0);
     expect(answer?.actions).toMatchObject([{ kind: "message_posted", target: { type: "outbox" } }]);
     expect(typeof answer?.actions[0]?.params.sendAt).toBe("string");
-    // Nothing went out yet, and undoing inside the window cancels it.
     expect((await call(ana, "GET", `${w}/channels/${sales}/messages`)).body.messages).toEqual([]);
     const undone = await call(ana, "POST", `${w}/actions/${answer?.actions[0]?.id}/undo`, {});
     expect(undone.status).toBe(200);
@@ -61,12 +59,10 @@ test(
   SERVER_TEST_MS,
 );
 
-/** Ana's workspace with Lia in #general; `ask` posts to Lia and waits until her run ends. */
 async function withLia(who: string) {
   const ana: Person = await signedIn(server, "Ana", `${who}@undo-window.test`);
   const { workspaceId, general } = await seedWorkspace(server, ana, "Workshop");
   const lia = await seedAgent(server, workspaceId, ana, `lia${who}`, [general]);
-  // Every area of the workspace, so the reminder and issue tools are hers.
   await replaceGrants(server.deps.db, workspaceId, lia.id, [{ connectionId: "", scope: "*" }]);
   const w = ws(workspaceId);
   const ask = async (directive: string) => {

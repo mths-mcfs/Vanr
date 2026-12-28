@@ -33,10 +33,6 @@ const {
 let n = 0;
 const email = (who: string) => `${who}${++n}@control.test`;
 
-/**
- * Ana owns the workspace (an admin), Beto owns the agent, Carla is a plain member. #secret is private, with Beto
- * only. Dora owns another workspace.
- */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Control");
@@ -83,7 +79,6 @@ async function seedApproval(t: Team, over: Partial<typeof approvals.$inferInsert
       ruleLabel: "to ana@acme.test",
       editable: ["body"],
       input: { body: "The report body" },
-      // The Principal Agent's approvals are decided by whoever asked: Beto, who also owns it.
       requesterUserId: t.beto.user.id,
       expiresAt: new Date(clock.getTime() + DECISION_TTL_MS),
       trail: [trailEntry(clock, "requested", "Lia asked")],
@@ -144,7 +139,6 @@ async function seedAction(
   return row;
 }
 
-/** The agent's answer in #general, where the receipt of its actions shows. */
 async function agentReply(t: Team, text = "Done.") {
   const channel = await channelInWorkspace(server.deps.db, t.workspaceId, t.general);
   if (!channel) throw new Error("no channel");
@@ -174,7 +168,6 @@ describe("approvals", () => {
         .set({ workspaceId: t.other.workspaceId })
         .where(eq(approvals.id, foreign.id));
 
-      // Whoever asked (Beto, who also owns the agent) decides and sees everything of it.
       const mine = await body(await t.beto.browser.fetch(t.url("/approvals")));
       const byId = new Map(mine.approvals.map((a: { id: string }) => [a.id, a]));
       expect(byId.get(open.id)).toMatchObject({
@@ -186,14 +179,12 @@ describe("approvals", () => {
       expect(byId.get(done.id)).toMatchObject({ decidable: false, status: "rejected" });
       expect(byId.has(foreign.id)).toBe(false);
 
-      // A member who doesn't decide sees the card of #general, not the one of a channel they don't read.
       const carla = await body(await t.carla.browser.fetch(t.url("/approvals")));
       const seen = carla.approvals.map((a: { id: string; decidable: boolean }) => [a.id, a.decidable]);
       expect(seen).toContainEqual([open.id, false]);
       expect(seen.map((s: [string, boolean]) => s[0])).not.toContain(hidden.id);
       expect((await t.carla.browser.fetch(t.url(`/approvals/${hidden.id}`))).status).toBe(404);
       expect((await t.carla.browser.fetch(t.url(`/approvals/${open.id}`))).status).toBe(200);
-      // The owner of the workspace isn't the agent's owner: no decision while Beto is a member.
       const ana = await body(await t.ana.browser.fetch(t.url(`/approvals/${open.id}`)));
       expect(ana.decidable).toBe(false);
 
@@ -203,7 +194,6 @@ describe("approvals", () => {
       expect(decided.approvals.map((a: { id: string }) => a.id)).toEqual([done.id]);
       expect((await t.beto.browser.fetch(t.url("/approvals?status=maybe"))).status).toBe(400);
 
-      // Another workspace's approval through this workspace, and this workspace by an outsider: 404.
       expect((await t.beto.browser.fetch(t.url(`/approvals/${foreign.id}`))).status).toBe(404);
       expect((await t.dora.browser.fetch(t.url("/approvals"))).status).toBe(404);
     },
@@ -218,17 +208,13 @@ describe("approvals", () => {
       const approve = (who: Person, json: unknown, id = row.id) =>
         who.browser.json(t.url(`/approvals/${id}/approve`), "POST", json);
 
-      // Only whoever asked decides: not another member, nor the workspace's owner.
       expect(await code(await approve(t.carla, { payloadHash: "hash-1" }))).toBe("forbidden");
       expect(await code(await approve(t.ana, { payloadHash: "hash-1" }))).toBe("forbidden");
       expect((await t.carla.browser.json(t.url(`/approvals/${row.id}/reject`), "POST", {})).status).toBe(403);
       expect((await t.dora.browser.json(t.url(`/approvals/${row.id}/approve`), "POST", {})).status).toBe(404);
-      // Approving needs the hash of what the person saw; rejecting doesn't.
       expect(await code(await approve(t.beto, {}))).toBe("approval.changed");
       expect(await code(await approve(t.beto, { payloadHash: "hash-0" }))).toBe("approval.changed");
       expect((await approve(t.beto, { payloadHash: 42 })).status).toBe(400);
-      // "Approve and remember" never covers K3 nor a request the gate left without a predicate (a run that read
-      // outside content, a request asked for risk).
       const k3 = await seedApproval(t, { effect: "K3" });
       expect(await code(await approve(t.beto, { payloadHash: "hash-1", remember: true }, k3.id))).toBe(
         "approval.not_rememberable",
@@ -237,7 +223,6 @@ describe("approvals", () => {
       expect(await code(await approve(t.beto, { payloadHash: "hash-1", remember: true }, tainted.id))).toBe(
         "approval.not_rememberable",
       );
-      // The edit: only an approval with editable fields, with the hash of what the person saw.
       const fixed = await seedApproval(t, { editable: [] });
       const edit = (id: string, json: unknown) =>
         t.beto.browser.json(t.url(`/approvals/${id}/edit`), "POST", json);
@@ -247,12 +232,9 @@ describe("approvals", () => {
       );
       expect((await edit(row.id, { input: "x", payloadHash: "hash-1" })).status).toBe(400);
 
-      // The Principal Agent keeps no standing rule: "remember" is refused even on a K2 request.
       expect(await code(await approve(t.beto, { payloadHash: "hash-1", remember: true }))).toBe(
         "approval.not_rememberable",
       );
-      // Everything right, but no run waits on it (the run that asked ended): the edit changes nothing, and a
-      // decision closes the request as canceled.
       const before = await approvalOf(row.id);
       const edited = await edit(row.id, { input: { body: "Shorter" }, payloadHash: "hash-1" });
       expect([edited.status, await code(edited)]).toEqual([409, "approval.gone"]);
@@ -267,7 +249,6 @@ describe("approvals", () => {
       const rules = await body(await t.beto.browser.fetch(t.url("/approval-rules")));
       expect(rules.rules).toEqual([]);
 
-      // Already decided: the same answer to whoever decides again.
       const decided = await seedApproval(t, { status: "approved", decidedAt: clock });
       expect(await code(await approve(t.beto, { payloadHash: "hash-1" }, decided.id))).toBe(
         "approval.already_resolved",
@@ -297,7 +278,6 @@ describe("approvals", () => {
       expect(won.length).toBe(1);
       const after = await approvalOf(row.id);
       expect(after.status).toBe(won[0]?.status ?? "pending");
-      // One trail entry beyond the request: the winner's.
       expect(after.trail.length).toBe(2);
 
       const stale = await seedApproval(t);
@@ -375,7 +355,6 @@ describe("approvals", () => {
       const toChannel = hub.toChannel.bind(hub);
       const toUser = hub.toUser.bind(hub);
       const sent: { to: string; decidable: unknown }[] = [];
-      // Only the approval's events (the decider's notice goes out on its own event).
       const decidableOf = (e: { type: string; approval?: unknown }) =>
         e.type.startsWith("approval.") && typeof e.approval === "object" && e.approval
           ? Reflect.get(e.approval, "decidable")
@@ -447,7 +426,6 @@ describe("always allow", () => {
       expect((await revoke(t.beto)).status).toBe(204);
       expect((await revoke(t.beto)).status).toBe(404);
       expect(await ids(t.beto)).toEqual([]);
-      // A rule past its 30 days leaves the list.
       const old = await rememberFor(t, "post|#old");
       clock = new Date(clock.getTime() + 31 * 24 * 3600_000);
       expect(await ids(t.beto)).not.toContain(old.id);
@@ -499,13 +477,11 @@ describe("proposals", () => {
       const accept = (who: Person, json: unknown = {}, id = p.id) =>
         who.browser.json(t.url(`/proposals/${id}/accept`), "POST", json);
 
-      // Carla neither owns the agent nor manages agents.
       const listed = await body(await t.carla.browser.fetch(t.url("/proposals")));
       expect(listed.proposals.find((x: { id: string }) => x.id === p.id)).toMatchObject({ decidable: false });
       expect((await accept(t.carla)).status).toBe(403);
       expect((await t.dora.browser.json(t.url(`/proposals/${p.id}/accept`), "POST", {})).status).toBe(404);
 
-      // Beto accepts with an edit: the edited text is what the agent gets, with an undo.
       const accepted = await body(await accept(t.beto, { text: "Be brief. Use short bullet points." }));
       expect(accepted).toMatchObject({ status: "accepted", after: "Be brief. Use short bullet points." });
       expect(accepted.trail.at(-1)).toMatchObject({ code: "accepted", params: { edited: "true" } });
@@ -514,7 +490,6 @@ describe("proposals", () => {
       expect(agent?.instructions).toBe("Be brief. Use short bullet points.");
       expect(await code(await accept(t.beto))).toBe("proposal.decided");
 
-      // The instructions changed after the proposal: it is stale and can't be accepted.
       const old = await seedProposal(t, { before: "Be brief.", after: "Be very brief." });
       expect(
         (await body(await t.beto.browser.fetch(t.url("/proposals")))).proposals.find(
@@ -523,7 +498,6 @@ describe("proposals", () => {
       ).toMatchObject({ stale: true });
       expect(await code(await accept(t.beto, {}, old.id))).toBe("proposal.stale");
 
-      // Rejecting: the agent learns not to propose it again.
       const rejected = await body(await t.beto.browser.json(t.url(`/proposals/${old.id}/reject`), "POST"));
       expect(rejected).toMatchObject({ status: "rejected", decidedBy: t.beto.user.id });
       const lessons = await server.deps.db
@@ -558,7 +532,6 @@ describe("proposals", () => {
         (await body(await who.browser.fetch(t.url("/proposals")))).proposals.map((x: { id: string }) => x.id);
       expect(await ids(t.carla)).not.toContain(hidden.id);
       expect(await ids(t.beto)).toContain(hidden.id);
-      // Ana manages agents: she decides the agent's instructions even without reading #secret.
       expect(await ids(t.ana)).toContain(hidden.id);
     },
     SERVER_TEST_MS,
@@ -599,7 +572,6 @@ describe("proposals", () => {
         expect(lessons.length).toBe(1);
       }
 
-      // An accepted one comes with an undo: the text from before comes back, and redo puts the accepted one again.
       const q = await seedProposal(t, { before: agent?.instructions ?? "", after: "Answer in haiku." });
       const accepted = await body(await t.beto.browser.json(t.url(`/proposals/${q.id}/accept`), "POST"));
       const undone = await t.beto.browser.json(t.url(`/actions/${accepted.actionId}/undo`), "POST");
@@ -629,7 +601,6 @@ describe("proposals", () => {
         before: "",
         after: "Approved context",
       });
-      // Beto owns the proposing agent but doesn't configure the workspace.
       expect((await t.beto.browser.json(t.url(`/proposals/${ctx.id}/accept`), "POST")).status).toBe(403);
       const accepted = await body(await t.ana.browser.json(t.url(`/proposals/${ctx.id}/accept`), "POST"));
       expect(accepted.status).toBe("accepted");
@@ -691,7 +662,6 @@ describe("questions", () => {
       expect((await answer(t.carla, { text: "" })).status).toBe(400);
       const closed = await seedQuestion({ status: "answered", answer: "Weekly" });
       expect(await code(await answer(t.carla, { choice: "Monthly" }, closed.id))).toBe("question.closed");
-      // A question in a channel the person doesn't read.
       const hidden = await seedQuestion({ channelId: t.secret });
       expect((await answer(t.carla, { choice: "Monthly" }, hidden.id)).status).toBe(404);
 
@@ -736,7 +706,6 @@ describe("undo", () => {
       expect(missing.status).toBe(404);
       const missingBody = await body(missing);
 
-      // Carla isn't in #secret and didn't ask for the action.
       const hidden = await undoAll(t.carla, message.id);
       expect(hidden.status).toBe(404);
       const hiddenBody = await body(hidden);
@@ -744,7 +713,6 @@ describe("undo", () => {
       expect(JSON.stringify(hiddenBody)).not.toContain("confidential");
       expect(JSON.stringify(hiddenBody)).not.toContain("Acquisition");
 
-      // In a channel Carla reads, actions she may not undo don't show either.
       const reply = await agentReply(t, "Done in general");
       const notHers = await seedAction(
         t,
@@ -836,7 +804,6 @@ describe("undo", () => {
       const meta = async () =>
         (await server.deps.db.select().from(messages).where(eq(messages.id, posted.id)))[0]?.meta;
 
-      // A member who neither asked, owns the agent nor manages agents.
       const stranger = await memberOf(server, t.workspaceId, "Eli", email("eli"));
       expect(await code(await undo(stranger))).toBe("action.not_yours");
       expect((await undo(t.dora)).status).toBe(404);
@@ -850,7 +817,6 @@ describe("undo", () => {
       expect((await redo(t.beto)).status).toBe(200);
       expect((await meta())?.retracted).toBeUndefined();
 
-      // Undo all: only what is still open and is the person's.
       const other = await agentReply(t, "Second post");
       const second = await seedAction(
         t,
@@ -870,7 +836,6 @@ describe("undo", () => {
       );
       for (const id of [action.id, second.id]) expect(typeof state.get(id)).toBe("string");
       expect(all.failed).toEqual([]);
-      // Ana asked for that one: Carla's "undo all" neither lists nor touches it.
       expect(state.has(notMine.id)).toBe(false);
       const [untouched] = await server.deps.db
         .select()
@@ -881,7 +846,6 @@ describe("undo", () => {
         (await t.carla.browser.json(t.url(`/messages/${newId("msg")}/actions/undo`), "POST")).status,
       ).toBe(404);
 
-      // Past the deadline nothing undoes any more.
       const late = await seedAction(
         t,
         "message_posted",
@@ -920,7 +884,6 @@ describe("undo", () => {
       const posted = await post("Posted in the room");
       const retract = await seedAction(t, "message_posted", { type: "message", id: posted.id });
       const reply = await agentReply(t, "Done in #general");
-      // The receipt is in #general (still readable); the target is the room's message.
       const viaGeneral = await seedAction(
         t,
         "message_posted",
@@ -945,7 +908,6 @@ describe("undo", () => {
       const undo = await t.carla.browser.json(t.url(`/actions/${viaGeneral.id}/undo`), "POST");
       expect(undo.status).toBe(404);
       expect((await meta(viaGeneral.target.id))?.retracted).toBeUndefined();
-      // A reminder and a file of the room: the same answer, and they stay as they are.
       const [rem] = await server.deps.db
         .insert(reminders)
         .values({
@@ -978,7 +940,6 @@ describe("undo", () => {
       expect((await t.carla.browser.json(t.url(`/actions/${made.id}/undo`), "POST")).status).toBe(404);
       const [fileNow] = await server.deps.db.select().from(schema.files).where(eq(schema.files.id, fileId));
       expect(fileNow?.deletedAt).toBeNull();
-      // Whoever still reads the room (Ana manages agents and is added) undoes and redoes as before.
       await server.deps.db
         .insert(schema.channelMemberships)
         .values({ channelId: room, memberType: "person", memberId: t.ana.user.id });
@@ -1067,7 +1028,6 @@ describe("undo", () => {
         priority: "high",
       });
 
-      // Beto renames it after the agent: the undo declines and his title stays.
       const person = { type: "person" as const, id: t.beto.user.id };
       await updateIssue(
         server.deps,
@@ -1088,7 +1048,6 @@ describe("undo", () => {
         .where(eq(reversibleActions.id, action.id));
       expect(still?.revertedAt).toBeNull();
 
-      // An issue the agent opened: undo cancels it (its number stays), redo puts it back in its column.
       const opened = await createIssue(server.deps, { workspaceId: t.workspaceId, title: "New", author: by });
       const open = await seedAction(
         t,
@@ -1138,7 +1097,6 @@ describe("undo", () => {
       expect(await bodyOf()).toMatchObject({ body: "v1", version: 3 });
       expect((await t.carla.browser.json(t.url(`/actions/${edit.id}/redo`), "POST")).status).toBe(200);
       expect(await bodyOf()).toMatchObject({ body: "v2", version: 4 });
-      // Beto saves after the agent: the undo declines and his version stays.
       const current = await bodyOf();
       if (!current) throw new Error("no page");
       await savePage(server.deps, {
@@ -1153,7 +1111,6 @@ describe("undo", () => {
       expect(await bodyOf()).toMatchObject({ body: "Beto's", version: 5 });
       void v2;
 
-      // A page the agent wrote: undo deletes it, redo writes it back with the same address.
       const fresh = await createPage(server.deps, {
         workspaceId: t.workspaceId,
         title: `Notes ${n}`,
@@ -1174,7 +1131,6 @@ describe("undo", () => {
         .where(eq(schema.knowledgePages.id, fresh.id));
       expect(back[0]).toMatchObject({ slug: fresh.slug, body: "hello", version: 1 });
 
-      // A page someone commented on stays: the delete would take the comment with no way back.
       const discussed = await createPage(server.deps, {
         workspaceId: t.workspaceId,
         title: `Discussed ${n}`,
@@ -1231,15 +1187,11 @@ describe("undo", () => {
             .from(schema.knowledgePages)
             .where(eq(schema.knowledgePages.id, page.id))
         )[0];
-      // Carla reads it: her undo applies.
       expect((await t.carla.browser.json(t.url(`/actions/${undone.id}/undo`), "POST")).status).toBe(200);
       const before = await rowOf();
       expect(before).toMatchObject({ body: "v1", version: 3 });
-      // Then only Ana reads it: Carla's redo and her other undo answer 404, and the page stays as it was.
       await restrict([`user:${t.ana.user.id}`]);
       expect((await t.carla.browser.json(t.url(`/actions/${undone.id}/redo`), "POST")).status).toBe(404);
-      // Its version is stale too (the page is at 3): the read is checked first, so the answer doesn't tell
-      // her the page changed (409 action.changed_since) either.
       expect((await t.carla.browser.json(t.url(`/actions/${pending.id}/undo`), "POST")).status).toBe(404);
       expect(await rowOf()).toMatchObject({
         body: "v1",
@@ -1255,7 +1207,6 @@ describe("undo", () => {
     "content: after undo and redo of a page the agent wrote for someone, that person still changes who reads it",
     async () => {
       const t = await team();
-      // Lia writes a restricted page for Carla: Carla counts as its creator.
       const page = await createPage(server.deps, {
         workspaceId: t.workspaceId,
         title: `For Carla ${n}`,
@@ -1269,7 +1220,6 @@ describe("undo", () => {
       const write = await seedAction(t, "wiki_written", { type: "wiki", id: page.id });
       expect((await t.carla.browser.json(t.url(`/actions/${write.id}/undo`), "POST")).status).toBe(200);
       expect((await t.carla.browser.json(t.url(`/actions/${write.id}/redo`), "POST")).status).toBe(200);
-      // She lets Beto read it: the route answers for who created the page, and she still did.
       const res = await t.carla.browser.json(
         `/api/v1/workspaces/${t.workspaceId}/wiki/pages/${page.slug}/access`,
         "PUT",
@@ -1312,13 +1262,11 @@ describe("undo", () => {
         .from(schema.knowledgePages)
         .where(eq(schema.knowledgePages.id, fresh.id));
       expect(back).toMatchObject({ slug: fresh.slug, body: "hello", access, agentEdits: "propose" });
-      // Beto, who doesn't read it, finds nothing of it in the search.
       const hits = await server.deps.search.search(
         { workspaceId: t.workspaceId, userId: t.beto.user.id },
         "hello",
       );
       expect(hits.filter((h) => h.source.kind === "wiki" && h.source.id === fresh.id)).toEqual([]);
-      // Undone again, then Carla loses the read: the redo can't bring it back.
       expect((await t.carla.browser.json(t.url(`/actions/${write.id}/undo`), "POST")).status).toBe(200);
       const saved = await server.deps.db
         .select({ params: reversibleActions.params })

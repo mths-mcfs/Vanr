@@ -13,7 +13,6 @@ const { connections, runEvents, runs } = schema;
 
 const mcp = startFakeMcp();
 const keyOnly = startFakeMcp({ keyOnly: true });
-/** An MCP server that answers a tool call with an error quoting the Authorization and the query string it got. */
 const QUOTED = "quoted-credential-value";
 const echoInitFails = false;
 const echo = Bun.serve({
@@ -23,7 +22,6 @@ const echo = Bun.serve({
     const body = (await req.json()) as { id?: number; method: string };
     if (body.id === undefined) return new Response(null, { status: 202 });
     const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id: body.id, result });
-    // An older server: it doesn't know the 2026-07-28 probe.
     if (body.method === "server/discover")
       return Response.json({
         jsonrpc: "2.0",
@@ -60,10 +58,6 @@ const echo = Bun.serve({
     });
   },
 });
-/**
- * An MCP server whose failure quotes the address it was called at, by `quote`: on `initialize` with `quoteInit`,
- * otherwise on `tools/list`. Without `quote` it answers normally.
- */
 let quote: ((url: URL) => string) | null = null;
 let quoteInit = false;
 const quoting = Bun.serve({
@@ -98,7 +92,6 @@ const quoting = Bun.serve({
     });
   },
 });
-/** Runs `work` with the quoting server failing as `how` says. */
 async function quoted<T>(how: (url: URL) => string, work: () => Promise<T>, onInit = false): Promise<T> {
   quote = how;
   quoteInit = onInit;
@@ -112,7 +105,6 @@ async function quoted<T>(how: (url: URL) => string, work: () => Promise<T>, onIn
 
 const CATALOG_HOSTS = ["mcp.linear.app", "mcp.notion.com", "api.githubcopilot.com"];
 
-/** Each catalog origin answers from the fake MCP server, which speaks of itself by its own origin. */
 const external: typeof fetch = Object.assign(
   async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
@@ -160,7 +152,6 @@ async function team() {
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
   const lia = await principalAgent(ana, workspaceId, { name: "Lia", channelIds: [general] });
   let seq = 0;
-  /** Someone (Beto by default) asks Lia for a tool and waits for the run: what the tool gave back. */
   const ask = async (tool: string, input: unknown, opts: { wait?: boolean; who?: Person } = {}) => {
     const body = `@${lia.handle} [[tool:${tool} ${JSON.stringify(input)}]]`;
     const who = opts.who ?? beto;
@@ -190,7 +181,6 @@ async function team() {
 }
 type Team = Awaited<ReturnType<typeof team>>;
 
-/** Follows the OAuth return as the person's browser (with their cookie), with the `iss` the server sent. */
 async function completeOAuth(who: Person, consentUrl: string, fake = mcp) {
   const local = toFake(consentUrl);
   const { code: authCode, state, redirectUri, iss } = await fake.authorize(local);
@@ -225,7 +215,6 @@ const connectCustom = (t: Team, who: Person, input: unknown) =>
 const saveTools = (t: Team, id: string, input: unknown) =>
   call(t.ana, "PUT", `${t.w}/connectors/custom/${id}/tools`, input);
 
-/** An own MCP server on the fake with the key, its two tools decided as given. */
 async function stock(t: Team, label: string, createAccess: "approval" | "write" = "approval") {
   const started = await ok(
     connectCustom(t, t.ana, { serverUrl: mcp.url, apiKey: mcp.apiKey, label, nextPath: "/" }),
@@ -289,11 +278,9 @@ describe("catalog connectors", () => {
       expect(new URL(consentUrl).searchParams.get("code_challenge_method")).toBe("S256");
       expect(await list(t)).toEqual([]);
 
-      // Another person with the same state (and the issuer's own iss) completes nobody's connection.
       expect((await completeOAuth(t.beto, consentUrl)).location).toContain("connector_error=state");
       expect(await list(t)).toEqual([]);
 
-      // A nextPath from outside becomes the connectors screen; one from inside is kept.
       const outside = await start("https://outside.example/steal");
       expect((await completeOAuth(t.ana, outside.consentUrl)).location).toBe(
         `/workspace/${t.workspaceId}/settings/connectors?connected=notion`,
@@ -359,7 +346,6 @@ describe("own MCP server", () => {
       ).toBe("connector.unknown_tool");
       expect(await status(call(t.beto, "POST", `${t.w}/connectors/custom/${id}/refresh`))).toBe(403);
 
-      // Refreshing lists again and keeps what the workspace decided.
       const refreshed = await ok(call(t.ana, "POST", `${t.w}/connectors/custom/${id}/refresh`));
       expect(
         refreshed.tools.map((x: { name: string; access: string; confirmed: boolean }) => [
@@ -415,9 +401,7 @@ describe("the agent's access", () => {
     expect(strict.safeParse({ owner: "a", n: 2 }).success).toBe(true);
     expect(strict.safeParse({ owner: "a", n: 0 }).success).toBe(false);
     expect(strict.safeParse({ owner: "a", extra: 1 }).success).toBe(false);
-    // Without `type`, the schema counts as an object (it's what the model sees).
     expect(argsValidator({ properties: { a: { type: "string" } } }).safeParse({ a: 1 }).success).toBe(false);
-    // An external $ref doesn't convert: plan B still requires the required keys and rejects extras.
     const fallback = argsValidator({
       properties: { a: { $ref: "https://x/y" } },
       required: ["a"],
@@ -444,7 +428,6 @@ describe("the agent's access", () => {
     const digits = argsValidator({ properties: { n: { type: "string", pattern: "^[0-9]+$" } } });
     expect(digits.safeParse({ n: "12a" }).success).toBe(false);
     expect(argsValidator({ required: ["a"] }).safeParse({}).success).toBe(false);
-    // A data value is not a schema: an enum with "format" stays whole.
     const kinds = argsValidator({ properties: { k: { enum: ["format", "pattern"] } } });
     expect(kinds.safeParse({ k: "format" }).success).toBe(true);
     expect(kinds.safeParse({ k: "other" }).success).toBe(false);
@@ -456,11 +439,9 @@ describe("the agent's access", () => {
       const t = await team();
       const path = `${t.w}/agents/${t.lia.id}/scopes`;
       const read = await ok(call(t.ana, "GET", path));
-      // The access view comes from the same list, with the same version.
       expect((await ok(call(t.ana, "GET", `${t.w}/agents/${t.lia.id}/access`))).version).toBe(read.version);
       const alpha = { connectionId: "", scope: "tool:alpha" };
       const beta = { connectionId: "", scope: "tool:beta" };
-      // Two people read the list; one saves first.
       const first = await ok(
         call(t.ana, "PUT", path, { scopes: [...read.scopes, alpha], version: read.version }),
       );
@@ -474,7 +455,6 @@ describe("the agent's access", () => {
       );
       expect(again.scopes).toEqual(expect.arrayContaining([alpha, beta]));
 
-      // PUT /access requires version for scopes and tools (including empty lists); incremental keys stay free.
       const accessPath = `${t.w}/agents/${t.lia.id}/access`;
       const acc0 = await ok(call(t.ana, "GET", accessPath));
       for (const body of [
@@ -495,7 +475,6 @@ describe("the agent's access", () => {
         version: read.version,
       });
       expect([staleTools.status, staleTools.body.error.code]).toEqual([409, "version.stale"]);
-      // Two concurrent whole-list writes from the same version produce exactly 200 + 409 (no lost update).
       const [raceA, raceB] = await Promise.all([
         call(t.ana, "PUT", accessPath, {
           tools: { allow: ["alpha", "delta"], deny: [] },
@@ -513,7 +492,6 @@ describe("the agent's access", () => {
       const expectedWinner = raceA.status === 200 ? ["alpha", "delta"] : ["alpha", "gamma"];
       expect(winner.body.tools.allow).toEqual(expectedWinner);
       expect((await ok(call(t.ana, "GET", accessPath))).tools.allow).toEqual(expectedWinner);
-      // Incremental keys still work without version.
       const toggled = await ok(call(t.ana, "PUT", accessPath, { all: false }));
       expect(toggled.all).toBe(false);
       expect((await ok(call(t.ana, "PUT", accessPath, { connectors: {} }))).all).toBe(false);
@@ -705,7 +683,6 @@ describe("an own server's address quoted back by the server", () => {
       const refresh = () => call(t.ana, "POST", `${t.w}/connectors/custom/${plus.server.id}/refresh`);
       const raw = await quoted((url) => `bad key ${url.search.slice("?key=".length)}`, refresh);
       const form = await quoted((url) => `bad key ${url.searchParams.get("key")}`, refresh);
-      // The query read and written again by the server: `+` for the space, the rest percent-encoded.
       const again = await quoted(
         (url) => `bad key ${new URLSearchParams(url.searchParams).toString().slice("key=".length)}`,
         refresh,
@@ -727,7 +704,6 @@ test(
     const id = await stock(t, "Kept");
     const [stale] = await server.deps.db.select().from(connections).where(eq(connections.id, id));
     if (!stale) throw new Error("no connection");
-    // Another credential lands after the row was read (a refresh, a new key): the client sends that one.
     await server.deps.db
       .update(connections)
       .set({

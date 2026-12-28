@@ -29,10 +29,8 @@ const lastText = (req: ModelRequest) =>
     .at(-1)
     ?.content.flatMap((c) => (c.type === "text" ? [c.text] : []))
     .join("") ?? "";
-/** An agent's turn: the argument, then the position as the debate protocol reads it. */
 const position = (answer: string) =>
   `I say ${answer}.\n${JSON.stringify({ answer, confidence: 0.7, reason: "", evidence: [] })}`;
-/** What a debate call answers, by the agent's name, the round (null: the synthesis). */
 type Script = (agent: string, round: number | null) => string;
 const byName: Script = (agent) => position(agent.toLowerCase());
 let script: Script = byName;
@@ -62,7 +60,6 @@ async function team() {
   const { workspaceId, general } = await seedWorkspace(server, ana, "Debate");
   const beto = await memberOf(server, workspaceId, "Beto", email("beto"));
   const caio = await memberOf(server, workspaceId, "Caio", email("caio"));
-  // The workspace's one agent.
   const lia = await seedAgent(server, workspaceId, ana, "lia", [general]);
   const base = `${ws(workspaceId)}/debates`;
   const open = async (who: Person, input: Record<string, unknown>) => {
@@ -84,7 +81,6 @@ describe("a turn's paid call", () => {
         if (agent === "Lia" && round === 0 && ++calls === 1) armed = true;
         return byName(agent, round);
       };
-      // The fall: the post's write fails once, right after the answer came back.
       const real = server.deps.db;
       server.deps.db = new Proxy(real, {
         get(target, prop) {
@@ -275,14 +271,12 @@ describe("the debates' debts (F2-3.2-P0-01)", () => {
       });
       await settle();
 
-      // The list and the read.
       const ids = async (who: Person) =>
         ((await call(who, "GET", base)).body.debates as { id: string }[]).map((d) => d.id);
       expect(await ids(beto)).toEqual([shown.id]);
       expect((await ids(ana)).sort()).toEqual([hidden.id, shown.id].sort());
       expect((await call(beto, "GET", `${base}/${hidden.id}`)).status).toBe(404);
       expect((await call(beto, "POST", `${base}/${hidden.id}/posts`, { body: "hi" })).status).toBe(404);
-      // The search.
       const hits = async (who: Person, q: string) =>
         (
           (await call(who, "GET", `${ws(workspaceId)}/search?q=${encodeURIComponent(q)}&kinds=debate`)).body
@@ -290,7 +284,6 @@ describe("the debates' debts (F2-3.2-P0-01)", () => {
         ).map((h) => h.sourceId);
       expect(await hits(beto, "layoffs")).toEqual([shown.id]);
       expect(await hits(ana, "Confidential")).toEqual([hidden.id]);
-      // The socket: Beto got the public debate's events and none of the private one's.
       const debateIds = betoSocket.frames
         .filter((f) => f.type === "event")
         .map((f) => ev(f))
@@ -300,14 +293,12 @@ describe("the debates' debts (F2-3.2-P0-01)", () => {
       expect(debateIds).not.toContain(hidden.id);
       betoSocket.close();
 
-      // Nobody outside the channel is called to its table: the debate stays the channel's.
       const called = await call(ana, "PUT", `${base}/${hidden.id}/participants`, {
         peopleToAdd: [caio.user.id],
       });
       expect(called.status).toBe(400);
       expect((await call(caio, "GET", `${base}/${hidden.id}`)).status).toBe(404);
       expect(await ids(caio)).not.toContain(hidden.id);
-      // Whoever joins the channel starts seeing it.
       await addToChannel(server, secret, { type: "person", id: beto.user.id });
       expect((await call(beto, "GET", `${base}/${hidden.id}`)).body.id).toBe(hidden.id);
     },
@@ -354,7 +345,6 @@ describe("an answer when closing its notice fails", () => {
       });
       await settle();
       expect((await debateById(server.deps.db, workspaceId, t.id)).round).toBe(0);
-      // The next write to the notifications fails, once.
       const db = server.deps.db;
       let failed = false;
       server.deps.db = new Proxy(db, {
@@ -378,7 +368,6 @@ describe("an answer when closing its notice fails", () => {
       }
       expect(failed).toBe(true);
       await settle();
-      // The only voter answered: the round closed and the debate went on to its synthesis, which the lead wrote.
       const row = await debateById(server.deps.db, workspaceId, t.id);
       expect([row.round, row.status, row.endReason]).toEqual([0, "done", "unanimous"]);
     },
@@ -393,7 +382,6 @@ describe("debates: who may call each route", () => {
     "another workspace, a non-member, a signed-out caller, the wrong role and a private channel are rejected",
     async () => {
       const { workspaceId, general, base, open, ana, beto, caio, lia } = await team();
-      // Caio at the table keeps it open while the routes are tried.
       const t = await open(ana, {
         title: "Guarded",
         goal: "x",
@@ -452,9 +440,7 @@ describe("debates: who may call each route", () => {
           401,
         ]);
       }
-      // The debate through the outsider's own workspace isn't there.
       expect((await call(outsider, "GET", `${ws(other.workspaceId)}/debates/${t.id}`)).status).toBe(404);
-      // A member who doesn't run the debate can't conclude, cancel, resume, change the table, make issues or judge.
       for (const action of ["conclude", "cancel", "resume", "issues", "verdict"])
         expect([
           action,
@@ -472,9 +458,7 @@ describe("debates: who may call each route", () => {
           ).status,
         ]).toEqual([action, 403]);
       expect((await call(beto, "PUT", `${base}/${t.id}/participants`, {})).status).toBe(403);
-      // Not their turn: skipping is rejected without saying whose turn it is.
       expect((await call(beto, "POST", `${base}/${t.id}/skip`)).body.error.code).toBe("debate.out_of_turn");
-      // Whoever runs the debate can't bring to the table someone outside the workspace, as a reader or a speaker.
       const table = await debateById(server.deps.db, workspaceId, t.id);
       for (const body of [{ peopleToAdd: [outsider.user.id] }, { addSpeakerUserIds: [outsider.user.id] }]) {
         const res = await call(ana, "PUT", `${base}/${t.id}/participants`, body);
@@ -486,11 +470,9 @@ describe("debates: who may call each route", () => {
       }
       const untouched = await debateById(server.deps.db, workspaceId, t.id);
       expect([untouched.userIds, untouched.speakers]).toEqual([table.userIds, table.speakers]);
-      // An admin runs anyone's debate.
       const admin = await memberOf(server, workspaceId, "Adm", email("adm"), "admin");
       expect((await call(admin, "POST", `${base}/${t.id}/cancel`)).body.status).toBe("canceled");
 
-      // A private channel: its debate and its suggestions don't exist for whoever doesn't read it.
       const secret = await seedChannel(server, workspaceId, {
         name: "private",
         visibility: "private",
@@ -535,7 +517,6 @@ describe("debates: who may call each route", () => {
       expect(
         (await call(beto, "POST", `${ws(workspaceId)}/debate-suggestions/${pm?.id}/accept`, {})).status,
       ).toBe(404);
-      // Opening a debate in a channel the person doesn't read is rejected as if it didn't exist.
       expect(
         (await call(beto, "POST", base, { title: "x", goal: "y", agentIds: [lia.id], channelId: secret }))
           .status,

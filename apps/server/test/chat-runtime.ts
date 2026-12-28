@@ -1,15 +1,10 @@
-// The real agent runtime wrapped for chat tests: routed message ids, an optional hold before routing to race a resend, and extra live runs for active-runs reveal rules.
 import type { ActiveRun, Message } from "@vanr/contract";
 import type { RuntimePort } from "../src/context";
 
 export interface ChatRuntime {
-  /** The ids of the messages the route handed to the runtime, in order. */
   routed: string[];
-  /** Live runs `activeRuns` answers besides the runtime's own, each with its workspace (the test fills it). */
   live: (ActiveRun & { workspaceId: string })[];
-  /** Called with each routed message before the runtime routes it; the test can hold it there. */
   before?: (message: Message) => Promise<void>;
-  /** Wraps the server's port. */
   port(base: RuntimePort): RuntimePort;
 }
 

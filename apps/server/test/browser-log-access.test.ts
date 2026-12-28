@@ -29,7 +29,6 @@ async function get(b: Browser, path: string) {
   };
 }
 
-/** A run of the agent in `channelId`, with one browser step that has a screenshot and a signal. */
 async function stepIn(workspaceId: string, agentId: string, channelId: string, url: string) {
   const runId = newId("run");
   await server.deps.db.insert(schema.runs).values({
@@ -90,7 +89,6 @@ describe("the agent's browser steps follow the visibility of their run", () => {
       const urls = async (b: Browser, query = "") =>
         ((await get(b, `${log}${query}`)).body?.entries ?? []).map((e) => e.url).sort();
 
-      // Ana reads every channel; Beto only #general; Cleo #general and #payroll.
       expect(await urls(ana.browser)).toEqual(
         ["https://bank.test/statement", "https://intranet.test/board/q4", "https://shop.test/"].sort(),
       );
@@ -103,7 +101,6 @@ describe("the agent's browser steps follow the visibility of their run", () => {
       expect(await urls(cleo.browser)).toEqual(["https://intranet.test/board/q4", "https://shop.test/"]);
       expect((await get(cleo.browser, `${log}/${secret.entryId}/shot`)).status).toBe(200);
 
-      // Cleo leaves #payroll: its steps and screenshot go with it.
       await server.deps.db
         .delete(schema.channelMemberships)
         .where(

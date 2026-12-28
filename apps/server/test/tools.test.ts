@@ -27,7 +27,6 @@ setDefaultTimeout(30_000);
 
 let server: RunningServer;
 beforeAll(async () => {
-  // The harness turns the undo window off, so post_message posts at once (the window needs the runtime's timer).
   server = await startTestServer();
 });
 afterAll(() => server.stop());
@@ -66,7 +65,6 @@ type Recorded = {
   params?: Record<string, unknown>;
 };
 
-/** A workspace with a person, an agent and #general; `ctx()` is a run of that agent in #general. */
 async function setup(label: string) {
   const ana = await signedIn(server, "Ana", `ana.${label}@tools.test`);
   const { workspaceId, general } = await seedWorkspace(server, ana, `Tools ${label}`);
@@ -412,7 +410,6 @@ describe("conversation tools", () => {
     await seedChannel(server, t.workspaceId, { name: "secret", visibility: "private", members: [t.ana] });
     const text = "x".repeat(300);
     const asked: { tool: string; card: unknown; preview: unknown }[] = [];
-    // The Principal Agent posts for the person who asked it, where that person reads.
     const ctx = t.ctx({
       personId: t.ana.user.id,
       async requestApproval(req) {
@@ -490,7 +487,6 @@ describe("conversation tools", () => {
 });
 
 describe("outside effects in a routine execution run once", () => {
-  /** A K2 tool to an outside destination that counts its runs; `fail` decides how a run ends. */
   function outbound(fail: { mode: "none" | "crash" | "reject" | "reached" }) {
     const state = { ran: 0 };
     const tool = define({
@@ -530,7 +526,6 @@ describe("outside effects in a routine execution run once", () => {
       content: "Already done in an earlier attempt of this routine run (not repeated):\nsent a",
       isError: false,
     });
-    // Another payload or another execution is another effect.
     await runTool(t.ctx({ effectKey }), [tool], "send_out", { text: "b" });
     await runTool(t.ctx({ effectKey: newId("rx") }), [tool], "send_out", { text: "a" });
     expect(state.ran).toBe(3);
@@ -543,12 +538,10 @@ describe("outside effects in a routine execution run once", () => {
     const effectKey = newId("rx");
     expect((await runTool(t.ctx({ effectKey }), [tool], "send_out", { text: "a" })).isError).toBe(true);
     fail.mode = "none";
-    // Refused before anything went out: the retry may send it.
     expect(await runTool(t.ctx({ effectKey }), [tool], "send_out", { text: "a" })).toEqual({
       content: "sent a",
       isError: false,
     });
-    // The request reached the partner and failed there (a timeout after the send): it may have gone out.
     fail.mode = "reached";
     const late = await runTool(t.ctx({ effectKey }), [tool], "send_out", { text: "b" });
     expect(late).toEqual({ content: "The partner did not answer in time", isError: true });

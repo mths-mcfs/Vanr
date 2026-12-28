@@ -130,7 +130,6 @@ describe("reviewsFor batched ACL", () => {
       ]);
 
       const nowIso = server.deps.now().toISOString();
-      // Both channelId and runId are null: the ONLY channel link is origin.runId.
       const agentViaOriginChannel = await queue({
         scope: "agent",
         channelId: null,
@@ -178,7 +177,6 @@ describe("reviewsFor batched ACL", () => {
         channelId: privateCh,
       });
 
-      // Neither Ana (owner/admin) nor Beto (agent owner) belongs to privateCh.
       for (const hidden of [
         agentViaOriginChannel,
         agentViaOriginSource,
@@ -202,7 +200,6 @@ describe("reviewsFor batched ACL", () => {
         .sort();
       expect(betoIds).toEqual([agentPublic.id, betoPersonal.id].sort());
 
-      // Adding Ana to privateCh unlocks all four origin.runId reviews for her (matching canDecideReview).
       await db.insert(schema.channelMemberships).values({
         channelId: privateCh,
         memberType: "person",
@@ -254,7 +251,6 @@ describe("reviewsFor batched ACL", () => {
         },
       ]);
 
-      // Oldest row is readable; 300 newer rows are in privateCh (unreadable by Ana and Beto).
       const oldestReadableId = newId("mrv");
       const batch: (typeof schema.memoryReviews.$inferInsert)[] = [
         {
@@ -312,7 +308,6 @@ describe("reviewsFor batched ACL", () => {
       }
       await db.insert(schema.memoryReviews).values(batch);
 
-      // Because LIMIT 300 applies BEFORE ACL, the 301st oldest readable row is outside the window.
       const adminRes = await countSql(() => reviewsFor(db, ana));
       expect(adminRes.result).toEqual([]);
       expect(adminRes.queries).toBeLessThanOrEqual(3);
@@ -321,7 +316,6 @@ describe("reviewsFor batched ACL", () => {
       expect(ownerRes.result).toEqual([]);
       expect(ownerRes.queries).toBeLessThanOrEqual(4);
 
-      // Marking one newer row non-pending lets the oldest readable row enter the 300-row window.
       const onePrivId = batch[1]?.id ?? "";
       expect(onePrivId).not.toBe("");
       await db

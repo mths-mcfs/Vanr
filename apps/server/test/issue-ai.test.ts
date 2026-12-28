@@ -20,7 +20,6 @@ afterAll(() => server.stop(), SERVER_TEST_MS);
 
 let n = 0;
 const email = (who: string) => `${who}${++n}@issue-ai.test`;
-/** A real 1x1 PNG (the server detects the type by the first bytes). */
 const PNG = Uint8Array.from(
   atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="),
   (c) => c.charCodeAt(0),
@@ -65,7 +64,6 @@ async function team() {
   const say = async (who: Person, channelId: string, text: string, threadId?: string) => {
     const channel = await channelInWorkspace(server.deps.db, workspaceId, channelId);
     if (!channel) throw new Error("no channel");
-    // Straight into the channel, without routing: no agent is called by these messages.
     const { message } = await postMessage(server.deps, {
       workspaceId,
       channel,
@@ -183,13 +181,11 @@ describe("a spec from the conversation", () => {
           { title: "Build the screen", criteria: [] },
         ],
       });
-      // The call goes into the ledger as "issue", paid by the chosen agent.
       const usage = await server.deps.db
         .select()
         .from(schema.usageLines)
         .where(eq(schema.usageLines.workspaceId, workspaceId));
       expect(usage.map((u) => [u.source, u.agentId])).toEqual([["issue", lia]]);
-      // The screen creates the issue and its sub-issues with the reviewed draft (the usual routes).
       const parent = await api(beto).create({
         title: spec.title,
         description: spec.description,
@@ -236,14 +232,12 @@ describe("a spec from the conversation", () => {
       });
       await say(ana, secret, "Layoffs plan");
       expect((await failed(api(beto).spec({ agentId: lia, channelId: secret }))).status).toBe(404);
-      // Lia kept to Ana: Beto doesn't talk to her.
       const audience = (visibilityMode: "owner" | "everyone") =>
         server.deps.db.update(schema.agents).set({ visibilityMode }).where(eq(schema.agents.id, lia));
       await audience("owner");
       await say(beto, general, "Buy coffee");
       expect((await failed(api(beto).spec({ agentId: lia, channelId: general }))).status).toBe(403);
       await audience("everyone");
-      // A retracted message keeps its row, but its text doesn't reach the model.
       const gone = await say(beto, general, "The salary of each one");
       await server.deps.db
         .update(schema.messages)
@@ -314,7 +308,6 @@ describe("the evidence and the check of a criterion", () => {
       );
       expect(log?.textVars).toEqual({ passed: 2, total: 4 });
 
-      // New evidence or a new text drops the old check (it held for the other one).
       const relinked = await ok<Issue>(
         api(beto).evidence(issue.id, csv, [{ kind: "link", text: "https://example.com/pr/8" }]),
       );
@@ -339,7 +332,6 @@ describe("the evidence and the check of a criterion", () => {
       const [a, b] = issue.criteria.map((c) => c.id) as [string, string];
       await ok(api(beto).evidence(issue.id, a, [{ kind: "test", text: "ok" }]));
       await ok(api(beto).evidence(issue.id, b, [{ kind: "test", text: "ok" }]));
-      // The model holds its answer until the criterion is edited: the edit lands while the checker thinks.
       const port = server.deps.runtime;
       const complete = port.complete;
       let asked!: () => void;
@@ -416,7 +408,6 @@ describe("the evidence and the check of a criterion", () => {
       const hidden = await image(ana, "salaries", secret);
       await ok(api(ana).evidence(issue.id, crit, [{ kind: "image", text: "the totals", fileId: hidden }]));
       const checked = await api(ana).check(issue.id, lia);
-      // A public channel's screenshot is read by the whole workspace: it feeds the check.
       const town = await seedChannel(server, workspaceId, {
         name: `hall${n}`,
         visibility: "public",
@@ -524,15 +515,12 @@ describe("triage with a suggestion and its reason", () => {
       const issue = await api(beto).create({ title: "Talk about layoffs" });
       const suggested = await ok<Issue>(api(beto).triage(issue.id, lia));
       expect(suggested.triage?.suggestion.labels).toBeUndefined();
-      // Ana reads the channel, but the suggestion is saved on a workspace issue that everyone reads: still none.
       const hers = await api(ana).create({ title: "Talk about layoffs" });
       expect((await ok<Issue>(api(ana).triage(hers.id, lia))).triage?.suggestion.labels).toBeUndefined();
-      // An issue of the channel itself is read by the same people: its labels may be offered there.
       const inside = await api(ana).create({ title: "Talk about layoffs", channelId: secret });
       expect((await ok<Issue>(api(ana).triage(inside.id, lia))).triage?.suggestion.labels).toEqual([
         "layoffs",
       ]);
-      // A public channel is read by the whole workspace: its labels serve a workspace issue too.
       const town = await seedChannel(server, workspaceId, {
         name: `town${n}`,
         visibility: "public",
@@ -657,7 +645,6 @@ describe("triage with a suggestion and its reason", () => {
         const agentLine = req.prompt.split("\n").find((l) => l.startsWith("Agents:")) ?? "";
         const todoId = colLine.match(/(col_\w+) \(todo/)?.[1];
         const offeredAgent = agentLine.match(/(agt_\w+)/)?.[1];
-        // Even when no agent is offered (private / null sector), return `lia` to prove cleanTriage strips it.
         return {
           ok: true,
           text: JSON.stringify({
@@ -701,7 +688,6 @@ describe("triage with a suggestion and its reason", () => {
           expect(agentsLine).toContain(lia);
           expect(triaged.triage?.suggestion.delegate).toBe(lia);
 
-          // Applying the entire triage suggestion (as the web's triagePatch does) succeeds with 200.
           const suggestion = triaged.triage?.suggestion;
           const patch = {
             triage: "accepted",
@@ -714,7 +700,6 @@ describe("triage with a suggestion and its reason", () => {
           expect(accepted.delegate).toEqual({ type: "agent", id: lia });
         }
 
-        // Private project labels must not leak into a workspace issue's triage prompt.
         await ok<Issue>(api(beto).triage(wsIssue.id, lia));
         expect(prompts.at(-1)).not.toContain("siriema-only");
       } finally {

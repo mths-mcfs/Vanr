@@ -1,4 +1,4 @@
-// Cross-module forced concurrency on a real Postgres (needs VANR_TEST_POSTGRES_URL): lock-double.ts holds a transaction at the lock point while the second waits; VANR_TEST_DROP_LOCKS=1 removes the locks and CI expects each forced test to fail (LOCK_OUTCOME_MISMATCH).
+// VANR_TEST_DROP_LOCKS=1 removes locks; CI expects LOCK_OUTCOME_MISMATCH.
 import { describe, expect, test } from "bun:test";
 import type { ProcessLaunchInput, SectorBudgetPort } from "@vanr/contract";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
@@ -48,7 +48,6 @@ const {
   usageLines,
 } = schema;
 const TEST_MS = 120_000;
-/** The sector's monthly cap, in dollars. */
 const CAP_USD = 10;
 const at = new Date("2026-12-07T12:00:00Z");
 
@@ -60,10 +59,6 @@ interface World {
   sectorId: string;
 }
 
-/**
- * A server on its own database (the motor, local unless `engine` says `dbos`, and the bus running), a workspace and
- * a sector capped at $10.
- */
 async function withWorld(
   prefix: string,
   run: (w: World) => Promise<void>,
@@ -97,7 +92,6 @@ const code = (id: string, source: unknown) => ({
   config: { source: JSON.stringify(source) },
 });
 
-/** A process of the sector with `spec` published. */
 async function published(w: World, spec: Record<string, unknown>): Promise<string> {
   const { db } = w.server.deps;
   const id = newId("prc");
@@ -113,7 +107,6 @@ async function published(w: World, spec: Record<string, unknown>): Promise<strin
   return id;
 }
 
-/** Ask, then refund on approve: the run waits on a decision item. */
 const ASK = {
   entry: "ask",
   steps: [
@@ -129,7 +122,6 @@ const runOf = async (db: Db, id: string) => {
   return row;
 };
 
-/** Polls `check` up to `ms`; past it fails with what was being waited for. */
 async function until(what: string, check: () => Promise<boolean>, ms = 30_000) {
   const end = Date.now() + ms;
   while (!(await check())) {
@@ -138,7 +130,6 @@ async function until(what: string, check: () => Promise<boolean>, ms = 30_000) {
   }
 }
 
-/** Every outcome as a string: an HTTP refusal by its status, a database error by its code. */
 const settled = (side: string, p: Promise<unknown>) =>
   p.then(
     (v) => `${side}:${typeof v === "string" ? v : "resolved"}`,
@@ -147,13 +138,11 @@ const settled = (side: string, p: Promise<unknown>) =>
 
 const withDb = (deps: AppDeps, db: Db): AppDeps => ({ ...deps, db });
 
-/** The server's own writers, as `app.ts` binds them for the decision routes. */
 const realPorts = (deps: AppDeps): DecisionPorts => ({
   wiki: wikiTxWriter(deps),
   memory: memoryTxWriter(deps),
 });
 
-/** A budget port that always lets the launch through: only the sector's row decides the forced launch. */
 const openBudget: SectorBudgetPort = {
   status: async ({ sectorId }) => ({
     sectorId,
@@ -177,7 +166,6 @@ const sectorScope = (w: World): BudgetScope => ({
 describe.skipIf(!TEST_POSTGRES_URL)(
   onPostgres("decisions, wiki, memory, the bus and the motor on Postgres"),
   () => {
-    /** The run's open decision, once the motor parked it there. */
     async function waitingRun(w: World, processId: string) {
       const motor = w.server.deps.processes;
       if (!motor) throw new Error("the server has no process motor");
@@ -200,7 +188,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
       return { runId, itemId };
     }
 
-    /** What the decision wrote: the sector's rule pages, the process's precedents and the wake intents. */
     async function written(w: World, processId: string) {
       const { db } = w.server.deps;
       const pages = await db
@@ -224,7 +211,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
       };
     }
 
-    /** Each side answers with its own page and precedent: two winners would leave two of each. */
     const answer = (side: string): ResolveInput => ({
       outcome: "resolved",
       choice: "approve",
@@ -238,7 +224,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
       },
     });
 
-    /** The run ended and ran each of its steps once: the wake moved it once. */
     async function resumedOnce(w: World, runId: string) {
       const { db } = w.server.deps;
       await until(
@@ -262,9 +247,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           const processId = await published(w, ASK);
           const { runId, itemId } = await waitingRun(w, processId);
           const ports = realPorts(w.server.deps);
-          // A holds right after locking the item (with the workspace's row locked before it, as the writers need).
-          // With the locks B waits for A, then reads the item resolved and answers 409 before writing anything;
-          // without them B reads it pending too, and both write a page and a precedent.
           const run = await forcedPair(
             w.admin,
             "joined-decision-wake",
@@ -292,7 +274,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           };
           outcome("joined-decision-wake", got, want);
           expect(got).toEqual(want);
-          // The bus delivers the one wake intent and the motor resumes the run on the committed answer.
           const resumed = await resumedOnce(w, runId);
           outcome("joined-decision-wake", resumed, {
             status: "succeeded",
@@ -433,7 +414,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
               }),
             ).then((r) => ({ kind: "decision" as const, item: i, r }));
           const ops: Promise<{ kind: string; item?: number; r: string }>[] = [];
-          // Interleaved so every kind of write runs alongside the others from the start.
           for (let i = 0; i < 20; i++) {
             if (i < ITEMS) ops.push(resolveAs(i, "a"), resolveAs(i, "b"));
             if (i < 8)
@@ -464,7 +444,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
             );
           }
           const done = await Promise.all(ops);
-          // 40P01 is a deadlock; nothing else may fail either.
           const results = done.map((d) => d.r);
           expect(results.filter((r) => r.includes("40P01"))).toEqual([]);
           expect(done.filter((d) => d.kind === "role" || d.kind === "sector").map((d) => d.r)).toEqual(
@@ -494,7 +473,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
             .where(inArray(decisionItems.id, items));
           expect(resolved.map((r) => r.status)).toEqual(Array(ITEMS).fill("resolved"));
 
-          // $1 each under a $10 cap: ten pass, and what they reserved is what the ledger settles.
           const passed = done.filter((d) => d.kind === "reserve" && d.r.startsWith("ok:"));
           expect(done.filter((d) => d.kind === "reserve" && d.r.startsWith("error:"))).toEqual([]);
           expect(passed).toHaveLength(CAP_USD);
@@ -560,8 +538,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
         await withWorld("jl_reserve", async (w) => {
           const { db } = w.server.deps;
           const access = await sectorAccess(db, w.me, w.sectorId);
-          // A holds right after its UPDATE of the sector. With the lock B's reservation waits on the row, then reads
-          // the sector paused and refuses; without it B reads it active and reserves under the kill switch.
           const run = await forcedPair(
             w.admin,
             "joined-pause-reserve",
@@ -629,8 +605,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
             dedupeKey: `event:${eventId}`,
             startedBy: null,
           };
-          // A holds right after its UPDATE of the sector. With the lock the launch waits on the sector's row, then
-          // reads it paused and refuses; without it the launch reads it active and commits a run under the pause.
           const run = await forcedPair(
             w.admin,
             "joined-pause-launch",
@@ -646,7 +620,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
                     )
                     .then(() => "paused"),
                 );
-              // A motor of its own, never started: the launch writes the run's row and nothing runs it.
               const motor = new ProcessMotor(() => withDb(w.server.deps, d), { budget: openBudget });
               return settled(
                 side,
@@ -693,7 +666,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
               agentId: agent.id,
               target: { kind: "process", processId, inputMapping: { rowId: "event.payload.rowId" } },
               triggers: [{ kind: "event", event: "base.row_created" }],
-              // Every event runs: one routine fire never skips another.
               policy: { ...DEFAULT_POLICY, overlap: "queue" },
             },
             active: true,
@@ -721,19 +693,14 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           const EVENTS = 12;
           const executions = () =>
             db.select().from(routineExecutions).where(eq(routineExecutions.routineId, routine.id));
-          // Half the events go out first; the pause comes as soon as the first of them has launched a run, with the
-          // rest of their launches in flight. The other half goes out after the pause committed.
           const before = Promise.all(Array.from({ length: EVENTS / 2 }, (_, i) => emit(i)));
           await until("the first launch", async () => (await runCount()) > 0);
           const access = await sectorAccess(db, w.me, w.sectorId);
           await pauseSector(db, access, { by: w.me.userId, reason: "kill switch", at: new Date() });
-          // A launch that read the sector before the pause committed held its row: the pause waited for it. So
-          // every run that will ever exist is here now.
           const atPause = await runCount();
           expect(atPause).toBeGreaterThanOrEqual(1);
           await before;
           await Promise.all(Array.from({ length: EVENTS / 2 }, (_, i) => emit(EVENTS / 2 + i)));
-          // A paused sector's routines take no event, so the events after the pause fire nothing at all.
           await until(
             "every event to be delivered and every routine fire to end",
             async () => {
@@ -757,9 +724,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           );
           expect(await runCount()).toBe(atPause);
           const rows = await executions();
-          // Each pre-pause fire either launched a run that committed before the pause, skipped on overlap (the
-          // routine's queue holds one running + one queued fire), or read the sector paused once the kill switch
-          // committed; no post-pause event ever launched a run.
           const launched = rows.filter((r) => r.status === "ok");
           expect(launched).toHaveLength(atPause);
           for (const r of rows.filter((r) => r.status !== "ok")) {
@@ -776,8 +740,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
             expect(postPauseIds.has(String(rowId))).toBe(false);
           }
           expect(EVENTS - launched.length).toBeGreaterThanOrEqual(EVENTS / 2);
-          // A run that committed before the pause either ran its step first or was stopped by the kill switch
-          // before running anything: none is left queued or running under the paused sector.
           await until("the runs to finish or stop", async () => {
             const runs = await db
               .select({ status: processRuns.status })

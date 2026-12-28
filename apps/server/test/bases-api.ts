@@ -1,4 +1,3 @@
-// The bases routes over raw HTTP through the signed-in browser session; failures throw ApiError with the envelope's status and code.
 import type {
   Base,
   BaseAggregateInput,
@@ -34,7 +33,6 @@ export class ApiError extends Error {
   }
 }
 
-/** The status and the code of a call that must fail: a route's answer, or a domain call's `HttpError`. */
 export async function apiError(call: Promise<unknown>): Promise<{ status: number; code: string }> {
   try {
     await call;
@@ -174,7 +172,6 @@ export function basesApi(browser: Browser) {
 
 export type BasesApi = ReturnType<typeof basesApi>;
 
-/** A schema with one property of each type (the ids come from the server after saving). */
 export function allTypes(titleId: string): BasePropDef[] {
   return [
     { id: titleId, name: "Name", type: "text" },
@@ -232,7 +229,6 @@ export async function baseWithTypes(api: BasesApi, workspaceId: string, title = 
   return { base, table: saved };
 }
 
-/** Random filters: the SQL has to return the same rows as the `rowMatches` oracle. */
 export async function fuzzAgainstOracle(
   srv: RunningServer,
   ana: { api: BasesApi; user: { id: string } },

@@ -275,9 +275,6 @@ describe("Composio mail runtime", () => {
         level: "read_write",
         policy: { recipientAllowlist: ["@partner.test"], sendsPerDay: 5 },
       });
-      // `agents_principal_chk` forbids an active non-Principal row; swapping Principal produces an archived
-      // non-Principal row strictly for testing `mail-tools.ts` parity with IMAP (`mail-tools.test.ts`).
-      // Module parity (`mail-tools.ts` non-Principal archived fixture; mirrors `mail-tools.test.ts`).
       await seedAgent(server, t.workspaceId, t.admin, `kai${n}`, []);
       gmail.messages.push({
         id: "m1",
@@ -486,7 +483,6 @@ describe("Composio mail runtime", () => {
         level: "read_write",
         policy: { recipientAllowlist: ["@partner.test"], sendsPerDay: 5 },
       });
-      // `t.agent` is the active Principal Agent (`isPrimary = true`, `archivedAt = null`).
       const run = toolRun(server.deps, t.agent, t.channel, { decide: () => "approved" });
       expect(await mailToolsFor(run.ctx)).toEqual([]);
 
@@ -602,13 +598,11 @@ describe("Composio mail runtime", () => {
         isTrash: false,
         canonicalName: "INBOX",
       });
-      // Module parity (`mail_organize.plan` against localized Graph Trash opaque id requires K3 delete permission).
       await setAgentMailbox(server.deps, t.workspaceId, t.agent.id, outlook, {
         level: "read_write",
         deletable: false,
         policy: { folders: [], recipientAllowlist: [], sendsPerDay: 5 },
       });
-      // Module parity (`mail-tools.ts` non-Principal archived fixture; mirrors `mail-tools.test.ts`).
       await seedAgent(server, t.workspaceId, t.admin, `kai${n}`, []);
       const run = toolRun(locDeps, t.agent, t.channel, { decide: () => "approved" });
       const organize = (await mailToolsFor(run.ctx)).find((tool) => tool.name === "mail_organize");
@@ -634,7 +628,6 @@ describe("Composio mail runtime", () => {
         }),
       ).toMatchObject({ effect: "K3", policy: "ask" });
 
-      // Graph /sendMail 200 with non-empty error body must fail as MailSendUncertainError.
       const sendErr = await sendMessage(locDeps, outlook, {
         from: outlook.address,
         to: ["a@b.test"],
@@ -643,7 +636,6 @@ describe("Composio mail runtime", () => {
       }).catch((e: unknown) => e);
       expect(sendErr).toBeInstanceOf(MailSendUncertainError);
 
-      // B3: Gmail searchMessages with omitted folder enforces INBOX and never leaks raw.
       const searchDeps = makeDeps((c) => {
         const p = new URL(c.endpoint).pathname;
         if (p.endsWith("/messages")) return proxyJson({ messages: [{ id: "m_in" }, { id: "m_sent" }] });
@@ -666,7 +658,6 @@ describe("Composio mail runtime", () => {
       expect(found.map((m) => m.id)).toEqual(["m_in"]);
       expect("raw" in (found[0] ?? {})).toBe(false);
 
-      // SF2: Gmail truncated history burst drains 100% across consecutive polls without stalling.
       const burstDeps = makeDeps((c) => {
         const url = new URL(c.endpoint);
         if (url.pathname.endsWith("/history")) {
@@ -723,7 +714,6 @@ describe("Composio mail runtime", () => {
       expect(b2.historyId).toBe("200");
       expect(b2.historyPageToken).toBeNull();
 
-      // Gmail move removes only authorized source label and treats same-folder move as no-op.
       const modifies: unknown[] = [];
       const moveDeps = makeDeps((c) => {
         const p = new URL(c.endpoint).pathname;
@@ -807,7 +797,6 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.routines.id, routineId));
       if (!row) throw new Error("routine missing");
 
-      // Direct fireRoutine with expectSnapshot rejects atomically after concurrent edit.
       const snap = routineFireSnapshot(row);
       await server.deps.db
         .update(schema.routines)
@@ -827,7 +816,6 @@ describe("Composio mail runtime", () => {
           .where(eq(schema.routineExecutions.routineId, routineId)),
       ).toHaveLength(0);
 
-      // Concurrent edit during pollComposio fetch aborts before inserting execution and preserves cursor.
       await server.deps.db
         .update(schema.routines)
         .set({ version: 1, target: { kind: "channel", channelId: t.general }, cursor: startCursor })
@@ -856,7 +844,6 @@ describe("Composio mail runtime", () => {
           .set({ version: 3, target: { kind: "channel", channelId: otherChannelId } })
           .where(eq(schema.routines.id, routineId));
       };
-      // Module-test double projects agentMailboxes as non-Principal without relaxing the Principal Agent rule or agents_principal_chk.
       // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle query builder for module-layer test
       const wrapMailboxes = (db: any): any =>
         new Proxy(db, {
@@ -913,7 +900,6 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.routines.id, routineId));
       expect(afterRace?.cursor).toEqual(startCursor);
 
-      // Claim-time guard skips an email execution if routine version changed after insert.
       const pendingId = newId("rrun");
       await server.deps.db.insert(schema.routineExecutions).values({
         id: pendingId,
@@ -976,7 +962,6 @@ describe("Composio mail runtime", () => {
         },
       ];
 
-      // Desk email bridge: poll 1 fails m_old metadata while m_new succeeds; poll 2 recovers m_old cleanly.
       const deskSector = await seedDeskSector(server, t.workspaceId);
       const bridgeRes = await call(t.admin, "POST", `${ws(t.workspaceId)}/desk/bridges`, {
         platform: "email",
@@ -1024,7 +1009,6 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.externalBridges.id, bridgeId));
       expect((bAfter2?.mailCursorJson as { pendingIds?: string[] })?.pendingIds ?? []).toEqual([]);
 
-      // mail-trigger (pollComposio): poll 1 fails m_old metadata while m_new drops; poll 2 recovers m_old and delivers it.
       const routineId = newId("rtn");
       const trigger = { kind: "email" as const, accountId: account.id, folder: "INBOX" };
       const policy = {
@@ -1082,7 +1066,6 @@ describe("Composio mail runtime", () => {
 
       gmail.failMetadataIds.clear();
       if (!rAfter1) throw new Error("routine missing");
-      // Module-test double projects agentMailboxes as non-Principal without relaxing the Principal Agent rule or agents_principal_chk.
       // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle query builder for module-layer test
       const wrapMailboxes = (db: any): any =>
         new Proxy(db, {
@@ -1149,7 +1132,6 @@ describe("Composio mail runtime", () => {
           lookbackDays: 7,
         },
       });
-      // Module parity (`mail-tools.ts` non-Principal archived fixture; mirrors `mail-tools.test.ts`).
       await seedAgent(server, t.workspaceId, t.admin, `kai${n}`, []);
       gmail.messages.push({
         id: "m_in",
@@ -1179,13 +1161,10 @@ describe("Composio mail runtime", () => {
       const tools = await mailToolsFor(run.ctx);
       const byName = new Map(tools.map((tool) => [tool.name, tool]));
 
-      // Folder restriction: reading a SENT-only message via folder=INBOX fails closed.
       await expect(
         byName.get("mail_read")?.run(run.ctx, { account: address, folder: "INBOX", uid: "m_sent_only" }),
       ).rejects.toThrow();
 
-      // Move to Trash aliases must require K3 delete permission even with whitespace/case/Graph alias
-      // (with open folders so folderAllowed doesn't mask the trash K3 check).
       await setAgentMailbox(server.deps, t.workspaceId, t.agent.id, account, {
         level: "read_write",
         deletable: false,
@@ -1226,7 +1205,6 @@ describe("Composio mail runtime", () => {
         },
       });
 
-      // Ambiguous group address rejected before approval/send (even on an allowed domain).
       const badSend = await run.run(tools, "mail_send", {
         account: address,
         to: ["team:buyer@partner.test"],
@@ -1236,7 +1214,6 @@ describe("Composio mail runtime", () => {
       expect(badSend.isError).toBe(true);
       expect(JSON.stringify(badSend)).toContain("Use a full email address");
 
-      // Sector mail: independent reply disablement, strict schema, pre-send refusal vs uncertain send.
       const sectorId = newId("sec");
       await server.deps.db.insert(schema.sectors).values({
         id: sectorId,
@@ -1276,7 +1253,6 @@ describe("Composio mail runtime", () => {
       });
       expect(replyOff.ok).toBe(false);
       if (!replyOff.ok) expect(replyOff.error).toContain('"reply" is off');
-      // `send` still works when only `reply` is disabled, and `send` rejects `uid`.
       const sendWithUid = await runSectorMail(server.deps, where, boxReplyOff, "send", {
         uid: "m_in",
         to: ["buyer@partner.test"],
@@ -1291,7 +1267,6 @@ describe("Composio mail runtime", () => {
       });
       expect(sendOk.ok).toBe(true);
 
-      // Re-enable reply: pre-send read failure returns ok:false with zero extra quota consumed.
       await server.deps.db
         .update(schema.mailConnections)
         .set({ disabledActions: [] })
@@ -1311,7 +1286,6 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.integrationUsage.sectorId, sectorId));
       expect(usageAfterReadFail).toHaveLength(1);
 
-      // Ambiguous Composio send (HTTP 500) retains quota unit and throws.
       gmail.failNextSendStatus = 500;
       await expect(
         runSectorMail(server.deps, where, box, "reply", {
@@ -1326,7 +1300,6 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.integrationUsage.sectorId, sectorId));
       expect(usageAfterUncertain).toHaveLength(2);
 
-      // Desk ambiguous Composio send marks delivery ambiguous without auto-retry.
       const deskSector = await seedDeskSector(server, t.workspaceId);
       const bridgeRes = await call(t.admin, "POST", `${ws(t.workspaceId)}/desk/bridges`, {
         platform: "email",
@@ -1364,7 +1337,6 @@ describe("Composio mail runtime", () => {
       ).find((m) => m.direction === "outbound");
       expect(outbound?.deliveryStatus).toBe("ambiguous");
 
-      // Routine polling: lookbackDays fails closed on missing Date, and snapshot WHERE prevents stale cursor overwrite.
       const routineId = newId("rtn");
       const trigger = { kind: "email" as const, accountId: account.id, folder: "INBOX" };
       const startCursor = {
@@ -1420,7 +1392,6 @@ describe("Composio mail runtime", () => {
         0,
       );
 
-      // Revalidation: archived agent fails closed; changing routine version mid-poll prevents cursor overwrite.
       const freshParsed = await parseMail(
         rawFrom({
           from: "buyer@partner.test",
@@ -1471,7 +1442,6 @@ describe("Composio mail runtime", () => {
     SERVER_TEST_MS,
   );
 
-  // Module-test double projects agentMailboxes as non-Principal without relaxing the Principal Agent rule or agents_principal_chk.
   // biome-ignore lint/suspicious/noExplicitAny: wraps drizzle query builder for module-layer test
   const wrapMailboxes = (db: any): any =>
     new Proxy(db, {
@@ -1588,11 +1558,9 @@ describe("Composio mail runtime", () => {
       ) as typeof fetch;
       const gDeps = { ...server.deps, fetchExternal: graphFetch } as AppDeps;
 
-      // Baseline empty folder -> records deltaLink d0.
       expect(await pollDeskEmailBridges(gDeps, { force: true })).toBe(0);
       deltaActive = true;
 
-      // Poll 1: processes 10 messages, keeps 11th in pendingIds, holds deltaLink at d0.
       expect(await pollDeskEmailBridges(gDeps, { force: true })).toBe(10);
       const [bAfter1] = await server.deps.db
         .select()
@@ -1602,7 +1570,6 @@ describe("Composio mail runtime", () => {
       expect(c1?.pendingIds).toEqual(["g11"]);
       expect(c1?.deltaLink).toBe(d0);
 
-      // Poll 2: drains g11 first, ingests the 11th message, consolidates deltaLink to d1 with 0 pending.
       expect(await pollDeskEmailBridges(gDeps, { force: true })).toBe(1);
       const [bAfter2] = await server.deps.db
         .select()
@@ -1617,7 +1584,6 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.externalMessages.bridgeId, bridgeId));
       expect(new Set(inbound.map((m) => m.externalMessageId)).size).toBe(11);
 
-      // Same 11-message Graph scenario through mail-trigger.ts (MAX_PER_POLL = 5 -> 3 polls: 5 + 5 + 1).
       const d0Rt = "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=d0rt";
       await setAgentMailbox(server.deps, t.workspaceId, t.agent.id, account, {
         level: "read",
@@ -1797,8 +1763,6 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.externalBridges.id, bridgeId));
 
       const bDeps = { ...server.deps, fetchExternal: burstFetch } as AppDeps;
-      // With maxPerPoll=10 passed to pollComposioFolder, poll 1 stops after page 0 (90 pending + pageToken=1);
-      // poll 2 drains pendingIds without calling history.list again (80 pending + pageToken=1).
       let total = await pollDeskEmailBridges(bDeps, { force: true });
       const [brP1] = await server.deps.db
         .select()
@@ -1831,7 +1795,6 @@ describe("Composio mail runtime", () => {
       expect(cP2?.historyId).toBe("100");
       expect(cP2?.historyPageToken).toBe("1");
 
-      // Finish draining the remaining 580 messages in batches of 100 without losing a single one.
       configureDeskLimitsForTest({ mailMaxPerPoll: 100, mailPollMs: 60_000 });
       for (let poll = 0; poll < 10; poll++) {
         total += await pollDeskEmailBridges(bDeps, { force: true });
@@ -1894,7 +1857,6 @@ describe("Composio mail runtime", () => {
       });
       const rtDeps = { ...server.deps, db: wrapMailboxes(server.deps.db) } as AppDeps;
 
-      // 1) Target/channel edit before retry claim -> skipped/changed, never delivered to new channel.
       const first = await fireRoutine(rtDeps, routineId, {
         trigger: "email",
         key: `email:${account.id}:INBOX:-:m_retry_1`,
@@ -1937,7 +1899,6 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.messages.channelId, otherChannelId));
       expect(msgsInOther).toHaveLength(0);
 
-      // 2) Agent edit without touching target channel -> skipped/changed.
       const retry2Id = newId("rrun");
       await server.deps.db.insert(schema.routineExecutions).values({
         id: retry2Id,
@@ -2021,7 +1982,6 @@ describe("Composio mail runtime", () => {
         deltaLink: d0,
       });
       expect(full.items.map((m) => m.id)).toEqual(["g_older", "g_newer"]);
-      // Split across two polls: page 1 advances local watermarkMs to +1000 while pinning deltaSnapshotWatermarkMs.
       const step1 = await pollComposioFolder(
         sf4Deps,
         outlook,
@@ -2052,7 +2012,6 @@ describe("Composio mail runtime", () => {
       expect(step2.items.map((m) => m.id)).toEqual(["g_older"]);
       expect(step2.deltaSnapshotWatermarkMs).toBeNull();
 
-      // SF6: listFolders fails closed when Graph deleteditems returns 404.
       const missingDeletedFetch = Object.assign(
         async (_input: string | URL | Request, init?: RequestInit) => {
           const callBody = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
@@ -2074,7 +2033,6 @@ describe("Composio mail runtime", () => {
         listFolders({ ...server.deps, fetchExternal: missingDeletedFetch } as AppDeps, outlook),
       ).rejects.toThrow(/deleteditems/i);
 
-      // SF7: Gmail Trash -> Trash move is a no-op with 0 mutation calls.
       const gmailAcct = await accountOf(t.workspaceId, t.admin.user.id, `tr-${++n}@gmail.com`, "gmail");
       const mutations: string[] = [];
       const trashFetch = Object.assign(
@@ -2176,7 +2134,6 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.externalMessages.bridgeId, bridgeId));
       expect(deskMsgs.map((m) => m.externalMessageId)).toEqual([`email:${account.id}:-:m_new`]);
 
-      // Same scenario in mail-trigger.ts: baseline partial failure does not swallow m_new.
       await setAgentMailbox(server.deps, t.workspaceId, t.agent.id, account, {
         level: "read",
         policy: { folders: ["INBOX"] },
@@ -2276,7 +2233,6 @@ describe("Composio mail runtime", () => {
           if (url.pathname.includes("/messages/delta")) {
             const tok = url.searchParams.get("$deltatoken") ?? "boot";
             deltaCalls.push(tok);
-            // D1 ALWAYS replays the same 6-message terminal page + deltaLink D2.
             if (tok === "d1") {
               return Response.json({ status: 200, data: { value: six, "@odata.deltaLink": d2 } });
             }
@@ -2294,7 +2250,6 @@ describe("Composio mail runtime", () => {
       ) as typeof fetch;
       const gDeps = { ...server.deps, fetchExternal: graphFetch } as AppDeps;
 
-      // Desk poller with maxPerPoll = 5 seeded at deltaLink = D1.
       await server.deps.db
         .update(schema.externalBridges)
         .set({
@@ -2336,7 +2291,6 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.externalMessages.bridgeId, bridgeId));
       expect(new Set(deskMsgs.map((m) => m.externalMessageId)).size).toBe(7);
 
-      // Routine trigger (mail-trigger.ts, MAX_PER_POLL = 5) on the exact same replaying D1.
       deltaCalls.length = 0;
       await setAgentMailbox(server.deps, t.workspaceId, t.agent.id, account, {
         level: "read",
@@ -2410,7 +2364,6 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.routineExecutions.routineId, routineId));
       expect(new Set(execs.map((e) => e.dedupeKey)).size).toBe(7);
 
-      // Caller-side guard in planComposioContinuation: deferred item retains deltaLink as deltaPendingLink.
       const existingCur = parseComposioCursor(
         {
           accountId: account.id,
@@ -2521,7 +2474,6 @@ describe("Composio mail runtime", () => {
       ) as typeof fetch;
       const gDeps = { ...server.deps, fetchExternal: gFetch } as AppDeps;
 
-      // (a) Deleted pending message (provider 404) is dropped and never blocks delta polling.
       const after404 = await pollComposioFolder(gDeps, outlook, "INBOX", {
         accountId: outlook.id,
         folder: "INBOX",
@@ -2537,7 +2489,6 @@ describe("Composio mail runtime", () => {
       expect(after404.items.map((m) => m.id)).toEqual(["g-new"]);
       expect(after404.deltaLink).toBe(d2);
 
-      // (b) Transient 503 stays pending and delivers once the provider recovers to 200.
       const on503 = await pollComposioFolder(gDeps, outlook, "INBOX", {
         accountId: outlook.id,
         folder: "INBOX",
@@ -2634,7 +2585,6 @@ describe("Composio mail runtime", () => {
         throw new Error("Gmail poll did not converge");
       };
 
-      // (a) Fallback messages.list: 600 messages across 6 pages newest-first, maxItems = 5.
       const listAll = Array.from({ length: 600 }, (_, i) => ({
         id: `fl_${String(600 - i).padStart(3, "0")}`,
         ts: baseMs + (600 - i) * 1000,
@@ -2705,10 +2655,8 @@ describe("Composio mail runtime", () => {
       expect(listRes.cursor.historyId).toBe("900");
       expect(listRes.cursor.listPageToken).toBeNull();
       expect(listRes.cursor.snapshotWatermarkMs).toBeUndefined();
-      // Every fallback list page must query with the frozen initial watermark, never the advanced one.
       expect(new Set(listQueries)).toEqual(new Set([`after:${Math.floor(baseMs / 1000) - 1}`]));
 
-      // (b) History pagination: 200 messages where page 2 has timestamps older than page 1.
       const histAll = [
         ...Array.from({ length: 100 }, (_, i) => ({
           id: `hp1_${i}`,
@@ -2904,7 +2852,6 @@ describe("Composio mail runtime", () => {
           }
           if (url.pathname.endsWith("/messages")) {
             listCalls++;
-            // Always replays the exact same 6-message terminal page if called again.
             return Response.json({ status: 200, data: { messages: six.map((m) => ({ id: m.id })) } });
           }
           if (url.pathname.endsWith("/history")) {
@@ -3093,7 +3040,6 @@ describe("Composio mail runtime", () => {
         return b?.mailCursorJson as { deltaLink?: string | null; pendingIds?: string[] } | null;
       };
 
-      // (a) Desk: 404 on full read discards g1 terminally and advances D1 -> D2; poll 2 fetches D2 and ingests g2.
       await resetBridge();
       g1FullStatus = 404;
       deltaCalls.length = 0;
@@ -3104,7 +3050,6 @@ describe("Composio mail runtime", () => {
       expect(await pollDeskEmailBridges(gDeps, { force: true })).toBe(1);
       expect(deltaCalls).toEqual(["d1", "d2"]);
 
-      // (b) Desk sibling: 503 on full read retains g1 and holds D1 until 200.
       await resetBridge();
       await server.deps.db
         .delete(schema.externalMessages)
@@ -3121,7 +3066,6 @@ describe("Composio mail runtime", () => {
       expect(await readBridgeCur()).toMatchObject({ deltaLink: d2 });
       expect((await readBridgeCur())?.pendingIds ?? []).toEqual([]);
 
-      // (c) mail-trigger: 404 on full read discards g1 terminally and advances D1 -> D2; poll 2 fires g2.
       await setAgentMailbox(server.deps, t.workspaceId, t.agent.id, account, {
         level: "read",
         policy: { folders: ["INBOX"] },
@@ -3216,7 +3160,6 @@ describe("Composio mail runtime", () => {
       await settle(server);
       expect(deltaCalls).toEqual(["d1", "d2"]);
 
-      // (d) mail-trigger sibling: 503 on full read retains g1 and holds D1 until 200.
       const rt503Id = newId("rtn");
       await server.deps.db.insert(schema.routines).values({
         id: rt503Id,
@@ -3340,7 +3283,6 @@ describe("Composio mail runtime", () => {
       expect(p1.listPendingTargetId).toBe("100");
       expect(p1.historyId).toBeNull();
 
-      // Between Poll 1 and Poll 2: m11 arrives at historyId 101; a pending item mutates to historyId 102.
       const mutatedPending = byId.get("b3_08");
       if (mutatedPending) mutatedPending.historyId = "102";
       const cur1 = advanceComposioCursor(
@@ -3377,7 +3319,6 @@ describe("Composio mail runtime", () => {
       expect(historyStarts).toEqual(["100"]);
       expect(p3.items.map((m) => m.id)).toEqual(["m11"]);
 
-      // Baseline (!existing) also calls /profile before messages.list and pins historyId.
       callOrder.length = 0;
       const baseBatch = await pollComposioFolder(depsB3, gmailAcct, "INBOX", null);
       expect(callOrder.slice(0, 2)).toEqual(["profile", "messages.list"]);
@@ -3394,7 +3335,6 @@ describe("Composio mail runtime", () => {
       const baseMs = Date.parse("2026-11-14T10:00:00Z");
       const gmailAddr = `r6b1-${++n}@gmail.com`;
       const gmailAcct = await accountOf(t.workspaceId, t.admin.user.id, gmailAddr, "gmail");
-      // 6 messages returned newest-first [m6, m5, m4, m3, m2, m1]; maxItems=5 picks m2..m6 and defers m1.
       const sixNewestFirst = Array.from({ length: 6 }, (_, i) => {
         const idx = 6 - i;
         return {
@@ -3509,7 +3449,6 @@ describe("Composio mail runtime", () => {
         historyId: null,
       };
 
-      // (a) Desk: m2..m5 succeed (advancing watermarkMs to t5), readMessage(m6) fails 503 once while m1 is deferred.
       await seedBridge(baseCur);
       failM6Full = true;
       failM6Meta = false;
@@ -3537,11 +3476,9 @@ describe("Composio mail runtime", () => {
       expect(new Set(deskMsgs.map((m) => m.externalMessageId))).toEqual(
         new Set(["m1", "m2", "m3", "m4", "m5", "m6"].map((id) => `email:${gmailAcct.id}:-:${id}`)),
       );
-      // Subsequent poll transitions cleanly to history.list without replaying messages.list.
       expect(await pollDeskEmailBridges(gDeps, { force: true })).toBe(0);
       expect(listCalls).toBe(1);
 
-      // (a2) Desk metadata-503 on m6 with m1 deferred also preserves snapshotWatermarkMs & listPendingTargetId.
       await server.deps.db
         .delete(schema.externalMessages)
         .where(eq(schema.externalMessages.bridgeId, bridgeId));
@@ -3572,7 +3509,6 @@ describe("Composio mail runtime", () => {
         new Set(["m1", "m2", "m3", "m4", "m5", "m6"].map((id) => `email:${gmailAcct.id}:-:${id}`)),
       );
 
-      // (b) mail-trigger: exact same 6 newest-first Gmail fallback scenario with transient 503 on readMessage(m6).
       await setAgentMailbox(server.deps, t.workspaceId, t.agent.id, gmailAcct, {
         level: "read",
         policy: { folders: ["INBOX"] },
@@ -3638,8 +3574,6 @@ describe("Composio mail runtime", () => {
         .where(eq(schema.routineExecutions.routineId, routineId));
       expect(execs).toHaveLength(6);
 
-      // (c) Symmetric Graph Desk case: d1 returns [g6..g2] + nextLink n2, n2 returns older [g1] + deltaLink d2.
-      // Disable the Gmail bridge before polling with the Graph mock fetch.
       await server.deps.db
         .update(schema.externalBridges)
         .set({ enabled: false })
@@ -3754,7 +3688,6 @@ describe("Composio mail runtime", () => {
         new Set(["g1", "g2", "g3", "g4", "g5", "g6"].map((id) => `email:${outlook.id}:-:${id}`)),
       );
 
-      // (c2) Graph terminal-page 503 on g5 with g6 deferred preserves deltaPendingLink & deltaSnapshotWatermarkMs.
       await server.deps.db
         .delete(schema.externalMessages)
         .where(eq(schema.externalMessages.bridgeId, oBridgeId));
@@ -3802,7 +3735,6 @@ describe("Composio mail runtime", () => {
         ts: baseMs + (i + 1) * 1000,
         historyId: "100",
       }));
-      // m11 arrives at historyId 101 with timestamp strictly BEFORE watermarkMs (baseMs + 9_500 < baseMs + 10_000).
       const m11 = { id: "m11", ts: baseMs + 9_500, historyId: "101" };
       const byId = new Map([...ten, m11].map((m) => [m.id, m]));
       let includeOverlap = false;
@@ -3896,15 +3828,12 @@ describe("Composio mail runtime", () => {
       expect(cur2.watermarkMs).toBe(baseMs + 10_000);
       expect(cur2.recentDeliveredIds).toHaveLength(10);
 
-      // (a) Out-of-order arrival m11 (baseMs + 9_500 < baseMs + 10_000) is accepted and promotes historyId to 102.
       const p3a = await pollComposioFolder(depsB2, gmailAcct, "INBOX", cur2, { maxItems: 5 });
       expect(historyStarts).toEqual(["100"]);
       expect(p3a.items.map((m) => m.id)).toEqual(["m11"]);
       expect(p3a.historyId).toBe("102");
       expect(p3a.recentDeliveredIds).toEqual([]);
 
-      // (b) If b3_09 (older than watermarkMs) and b3_10 (at watermarkMs) also appear in history.list(100),
-      // neither is duplicated while m11 IS delivered, and recentDeliveredIds clears afterwards.
       includeOverlap = true;
       const p3b = await pollComposioFolder(depsB2, gmailAcct, "INBOX", cur2, { maxItems: 5 });
       expect(p3b.items.map((m) => m.id)).toEqual(["m11"]);
@@ -3934,7 +3863,6 @@ describe("Composio mail runtime", () => {
       const t = await team();
       const baseMs = Date.parse("2026-11-14T10:00:00Z");
       const gmailAcct = await accountOf(t.workspaceId, t.admin.user.id, `r5sf1-${++n}@gmail.com`, "gmail");
-      // Index 7 (sf_08) sits exactly at watermarkMs and is already in seenAtWatermark.
       const ten = Array.from({ length: 10 }, (_, i) => ({
         id: `sf_${String(i + 1).padStart(2, "0")}`,
         ts: i === 7 ? baseMs : i === 8 ? baseMs + 2000 : baseMs + (i + 1) * 1000,
@@ -4006,7 +3934,6 @@ describe("Composio mail runtime", () => {
       const delivered = [...p1.items, ...p2.items].map((m) => m.id);
       expect(delivered).toHaveLength(9);
       expect(delivered).not.toContain("sf_08");
-      // Message sf_09 (baseMs + 2000 < cur1.watermarkMs = baseMs + 5000) IS delivered via frozen snapshot.
       expect(delivered).toContain("sf_09");
     },
     SERVER_TEST_MS,
@@ -4068,20 +3995,17 @@ describe("Composio mail runtime", () => {
         seenAtWatermark: [] as string[],
         historyId: "123",
       };
-      // (a) Proxy HTTP 404 -> throws 502 mail.unreachable, never falls back to messages.list.
       await expect(pollComposioFolder(gDeps, gmailAcct, "INBOX", gCur)).rejects.toMatchObject({
         status: 502,
         code: "mail.unreachable",
       });
       expect(listCalls).toBe(0);
-      // (b) Provider envelope 404 -> falls back cleanly to messages.list and commits profile historyId.
       providerMode = true;
       const fb = await pollComposioFolder(gDeps, gmailAcct, "INBOX", gCur);
       expect(listCalls).toBe(1);
       expect(fb.items.map((m) => m.id)).toEqual(["fb_1"]);
       expect(fb.historyId).toBe("500");
 
-      // Graph: proxy HTTP 410 -> throws 502 mail.unreachable; provider envelope 410 -> resyncs via bootstrap.
       const outlook = await accountOf(t.workspaceId, t.admin.user.id, `r5sf2o-${++n}@outlook.com`, "outlook");
       const oldDelta =
         "https://graph.microsoft.com/v1.0/me/mailFolders/f-inbox/messages/delta?$deltatoken=old";
@@ -4294,7 +4218,6 @@ describe("Composio mail runtime", () => {
         historyId: "100",
       };
 
-      // (1) Desk + Gmail
       const gBridgeRes = await call(t.admin, "POST", `${ws(t.workspaceId)}/desk/bridges`, {
         platform: "email",
         provider: "email_imap",
@@ -4347,7 +4270,6 @@ describe("Composio mail runtime", () => {
         .set({ enabled: false })
         .where(eq(schema.externalBridges.id, gBridgeId));
 
-      // (2) mail-trigger + Gmail
       await setAgentMailbox(server.deps, t.workspaceId, t.agent.id, gmailAcct, {
         level: "read",
         policy: { folders: ["INBOX"] },
@@ -4466,7 +4388,6 @@ describe("Composio mail runtime", () => {
         deltaLink: d1,
       };
 
-      // (3) Desk + Graph
       const oBridgeRes = await call(t.admin, "POST", `${ws(t.workspaceId)}/desk/bridges`, {
         platform: "email",
         provider: "email_imap",
@@ -4515,7 +4436,6 @@ describe("Composio mail runtime", () => {
         new Set([`email:${outlook.id}:-:om1`, `email:${outlook.id}:-:om2`]),
       );
 
-      // (4) mail-trigger + Graph
       await setAgentMailbox(server.deps, t.workspaceId, t.agent.id, outlook, {
         level: "read",
         policy: { folders: ["INBOX"] },
@@ -4683,7 +4603,6 @@ describe("Composio mail runtime", () => {
       expect(cur2.historyId).toBe("100");
       expect(cur2.recentDeliveredIds).toHaveLength(10);
 
-      // (a) [m1, m2, m3, m4, m11, m9] with maxItems=5 -> Poll 1 emits m11 and defers m9; Poll 2 rejects m9.
       histMode = "a";
       const h1 = await pollComposioFolder(depsB2, gmailAcct, "INBOX", cur2, { maxItems: 5 });
       expect(h1.items.map((m) => m.id)).toEqual(["m11"]);
@@ -4706,7 +4625,6 @@ describe("Composio mail runtime", () => {
       expect(h2.historyId).toBe("102");
       expect(h2.recentDeliveredIds).toEqual([]);
 
-      // (b) Baseline message m1 hits transient 503 during 1st catch-up -> enters prevPending -> still rejected on 200.
       histMode = "b";
       failM1MetaOnce = true;
       const b1 = await pollComposioFolder(depsB2, gmailAcct, "INBOX", cur2, { maxItems: 5 });
@@ -4852,7 +4770,6 @@ describe("Composio mail runtime", () => {
         return b?.mailCursorJson as Record<string, unknown> | null;
       };
 
-      // Poll 1: fallback returns [f1, f2] without overflow; f1 delivered, readMessage(f2) fails 503 once.
       expect(await pollDeskEmailBridges(gDeps, { force: true })).toBe(1);
       expect(await readCur()).toMatchObject({
         historyId: null,
@@ -4864,7 +4781,6 @@ describe("Composio mail runtime", () => {
       expect(listCalls).toBe(1);
       expect(historyCalls).toBe(0);
 
-      // Poll 2: f2 recovers; historyId promotes to 100 while recentDeliveredIds stays intact until history.list runs.
       expect(await pollDeskEmailBridges(gDeps, { force: true })).toBe(1);
       expect(await readCur()).toMatchObject({
         historyId: "100",
@@ -4873,7 +4789,6 @@ describe("Composio mail runtime", () => {
       });
       expect(historyCalls).toBe(0);
 
-      // Poll 3: real history.list returns [f1, f3]; f1 is NOT duplicated, only f3 is delivered, and recentDeliveredIds clears.
       expect(await pollDeskEmailBridges(gDeps, { force: true })).toBe(1);
       expect(historyCalls).toBe(1);
       const afterHist = await readCur();
@@ -5000,7 +4915,6 @@ describe("Composio mail runtime", () => {
             pendingIds: [],
           }),
         );
-        // Round-trip through parseComposioCursor to verify wire persistence keeps all 600 IDs.
         cur = parseComposioCursor(rawCur as unknown as Record<string, unknown>, gmailAcct.id, "INBOX");
       }
       expect(delivered).toBe(600);
@@ -5106,7 +5020,6 @@ describe("Composio mail runtime", () => {
         historyId: "100",
       };
 
-      // Poll 1: history.list returns [m1, m2] older than watermark + p2; simulate interruption after saving m1.
       const b1 = await pollComposioFolder(deps, gmailAcct, "INBOX", startCur, { maxItems: 2 });
       expect(b1.items.map((m) => m.id)).toEqual(["r8a_m1", "r8a_m2"]);
       expect(b1.historyPageToken).toBe("p2");
@@ -5128,7 +5041,6 @@ describe("Composio mail runtime", () => {
         historyPageToken: "p2",
       });
 
-      // Poll 2: p2 returns provider 404 while draining m2; must NOT fall back on this poll and MUST deliver m2.
       const b2 = await pollComposioFolder(deps, gmailAcct, "INBOX", curAfterM1, { maxItems: 2 });
       expect(p2Hits).toBe(1);
       expect(listCalls).toBe(0);
@@ -5161,7 +5073,6 @@ describe("Composio mail runtime", () => {
       expect(curAfterM2?.pendingIds ?? []).toEqual([]);
       expect(curAfterM2?.historyDrainOnly).toBeUndefined();
 
-      // Poll 3: with pendingIds empty, enters clean fallback messages.list and commits new historyId 200.
       if (!curAfterM2) throw new Error("cursor missing");
       const b3 = await pollComposioFolder(deps, gmailAcct, "INBOX", curAfterM2, { maxItems: 2 });
       expect(b3.gmailMode).toBe("list");
@@ -5305,7 +5216,6 @@ describe("Composio mail runtime", () => {
         return b?.mailCursorJson as Record<string, unknown> | null;
       };
 
-      // Sub-case 1: metadata 503 on m2 right after page 2 404.
       await resetBridge();
       expect(await pollDeskEmailBridges(deps, { force: true })).toBe(1);
       expect(historyCalls).toBe(2);
@@ -5319,7 +5229,6 @@ describe("Composio mail runtime", () => {
         pendingIds: ["r8b_m2"],
       });
 
-      // Poll 2: drains m2 strictly under historyDrainOnly without touching history.list or messages.list.
       expect(await pollDeskEmailBridges(deps, { force: true })).toBe(1);
       expect(historyCalls).toBe(2);
       expect(listCalls).toBe(0);
@@ -5328,13 +5237,11 @@ describe("Composio mail runtime", () => {
       expect(afterMetaDrain?.historyDrainOnly).toBeUndefined();
       expect(afterMetaDrain?.pendingIds ?? []).toEqual([]);
 
-      // Poll 3: enters fallback cleanly and commits new historyId 200.
       expect(await pollDeskEmailBridges(deps, { force: true })).toBe(0);
       expect(profileCalls).toBe(1);
       expect(listCalls).toBe(1);
       expect(await readCur()).toMatchObject({ historyId: "200" });
 
-      // Sub-case 2: full readMessage 503 on m2 right after page 2 404 (metadata succeeded for both).
       await server.deps.db
         .delete(schema.externalMessages)
         .where(eq(schema.externalMessages.bridgeId, bridgeId));
@@ -5446,7 +5353,6 @@ describe("Composio mail runtime", () => {
         historyId: "100",
       };
 
-      // Poll 1: history p1 returns A (T + 10s), p2 returns 404 -> A drained, snapshot T and seen S preserved.
       const delivered: string[] = [];
       const b1 = await pollComposioFolder(deps, gmailAcct, "INBOX", startCur, { maxItems: 5 });
       expect(b1.gmailMode).toBe("history");
@@ -5479,7 +5385,6 @@ describe("Composio mail runtime", () => {
       });
       expect(cur1.historyDrainOnly).toBeUndefined();
 
-      // Poll 2: fallback queries from frozen T, skips s0 (seenAtWatermark) and A (recentDeliveredIds), delivers B (T + 5s).
       const b2 = await pollComposioFolder(deps, gmailAcct, "INBOX", cur1, { maxItems: 5 });
       expect(profileCalls).toBe(1);
       expect(b2.gmailMode).toBe("list");
@@ -5652,7 +5557,6 @@ describe("Composio mail runtime", () => {
         return rows.map((m) => m.externalMessageId);
       };
 
-      // Sub-case 1: A (T + 10s), B (T + 5s); metadata of B fails 503 once while A succeeds.
       await resetBridge();
       expect(await pollDeskEmailBridges(deps, { force: true })).toBe(1);
       expect(historyCalls).toBe(2);
@@ -5664,7 +5568,6 @@ describe("Composio mail runtime", () => {
         pendingIds: ["r9s_b"],
         recentDeliveredIds: ["r9s_a"],
       });
-      // Poll 2: B recovers, advancing watermark to T + 5s while preserving snapshot T and recentDeliveredIds [A, B].
       expect(await pollDeskEmailBridges(deps, { force: true })).toBe(1);
       expect(listCalls).toBe(0);
       const afterMetaDrain = await readCur();
@@ -5675,7 +5578,6 @@ describe("Composio mail runtime", () => {
         recentDeliveredIds: ["r9s_a", "r9s_b"],
       });
       expect(afterMetaDrain?.historyDrainOnly).toBeUndefined();
-      // Poll 3: fallback returns [A, B]; both are excluded -> exact [A, B] delivered, zero duplicates or re-reads.
       expect(await pollDeskEmailBridges(deps, { force: true })).toBe(0);
       expect(profileCalls).toBe(1);
       expect(listCalls).toBe(1);
@@ -5690,7 +5592,6 @@ describe("Composio mail runtime", () => {
         ["r9s_a", "r9s_b"].map((id) => `email:${gmailAcct.id}:-:${id}`),
       );
 
-      // Sub-case 2: A (T + 5s) delivers while readMessage(B) (T + 10s) fails 503 once -> B must NOT enter recentDeliveredIds early.
       await server.deps.db
         .delete(schema.externalMessages)
         .where(eq(schema.externalMessages.bridgeId, bridgeId));
@@ -5904,8 +5805,6 @@ describe("Composio mail runtime", () => {
         return rows.map((m) => m.externalMessageId);
       };
 
-      // (a) Transient failure: p1 returns [A, B] + p2; A delivers, readMessage(B) 503;
-      // Poll 2 p2 returns 404 and B recovers; Poll 3 fallback returns [A, B, C] -> only C delivers.
       await resetBridge();
       expect(await pollDeskEmailBridges(deps, { force: true })).toBe(1);
       expect(historyCalls).toBe(1);
@@ -5928,7 +5827,6 @@ describe("Composio mail runtime", () => {
         recentDeliveredIds: ["r10_a", "r10_b"],
       });
       expect(afterDrainA?.historyDrainOnly).toBeUndefined();
-      // Poll 3 enters fallback [A, B, C]: skips A and B, overflows C (maxItems = 2); Poll 4 delivers C.
       expect(await pollDeskEmailBridges(deps, { force: true })).toBe(0);
       expect(profileCalls).toBe(1);
       expect(listCalls).toBe(1);
@@ -5953,8 +5851,6 @@ describe("Composio mail runtime", () => {
         ["r10_a", "r10_b", "r10_c"].map((id) => `email:${gmailAcct.id}:-:${id}`),
       );
 
-      // (b) No transient failure: p1 returns [A, B] + p2, both deliver on Poll 1;
-      // Poll 2 p2 returns 404 and fallback returns [A, B, C] -> only C delivers (never [A, B, A, B]).
       await server.deps.db
         .delete(schema.externalMessages)
         .where(eq(schema.externalMessages.bridgeId, bridgeId));
@@ -5975,7 +5871,6 @@ describe("Composio mail runtime", () => {
         snapshotWatermarkMs: baseMs,
         recentDeliveredIds: ["r10_a", "r10_b"],
       });
-      // Poll 2: p2 returns 404 with ids=[], preserves [A, B] and snapshot T into fallback [A, B, C].
       expect(await pollDeskEmailBridges(deps, { force: true })).toBe(0);
       expect(historyCalls).toBe(2);
       expect(profileCalls).toBe(1);

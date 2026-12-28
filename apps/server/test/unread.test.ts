@@ -4,8 +4,6 @@ import { SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness
 import { call, ws } from "./route-calls";
 import { memberOf } from "./seed";
 
-// The channels' unread counter: whoever doesn't have the channel open gets `channel.unread` and the channel list
-// brings the new number. Before, only the sidebar's 60 s poll moved it.
 let server: RunningServer;
 beforeAll(async () => {
   server = await startTestServer();

@@ -5,7 +5,6 @@ import { COLLAB_PATH } from "../src/wiki-collab";
 import { type Browser, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
 import { seedWorkspace } from "./seed";
 
-/** A raw socket and the promises of its open and its close code. */
 function raw(url: string, headers: Record<string, string> = {}) {
   const ws = new WebSocket(url, { headers } as never);
   const opened = new Promise<void>((resolve, reject) => {
@@ -43,7 +42,6 @@ describe("the three sockets on one server", () => {
       try {
         const { ana, browser, runner, wiki } = await threeSockets(srv, "signout");
         expect((await ana.browser.json("/api/auth/sign-out", "POST", {})).status).toBe(200);
-        // Cut by the session hook itself: both are closing when the sign-out answers.
         expect(await browser.closed).toBe(4401);
         expect(await wiki.closed).toBe(4401);
         expect(runner.ws.readyState).toBe(WebSocket.OPEN);

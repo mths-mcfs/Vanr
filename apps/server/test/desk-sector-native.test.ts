@@ -165,8 +165,6 @@ describe("a stopped sector admits no turn", () => {
           .update(sectors)
           .set(stop === "paused" ? { status: "paused", pausedAt: new Date() } : { archivedAt: new Date() })
           .where(eq(sectors.id, world.sectorId));
-        // The turn never even looks up the sector's provider; the later fences (the reservation, the save) would
-        // also stop it, but only after the work.
         const lookups: string[] = [];
         const runtime = server.deps.runtime;
         const lookup = runtime.providerForSector.bind(runtime);
