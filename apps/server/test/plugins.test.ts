@@ -4740,6 +4740,7 @@ describe("External Plugin API Gateway", () => {
     ).toBe(404);
 
     let leaseNowMs = clock.getTime();
+    let resolverCalled = false;
     let releaseFirstHttp: (() => void) | null = null;
     const firstHttpStarted = new Promise<void>((resolve) => {
       externalHandler = async () => {
@@ -4750,7 +4751,18 @@ describe("External Plugin API Gateway", () => {
         return Response.json({ ok: true });
       };
     });
-    const leaseDeps = { ...server.deps, now: () => new Date(leaseNowMs) };
+    const leaseDeps = {
+      ...server.deps,
+      now: () => new Date(leaseNowMs),
+      config: {
+        ...server.deps.config,
+        integrations: {
+          ...server.deps.config.integrations,
+          allowPrivateNetworks: false,
+          allowPlaintext: false,
+        },
+      },
+    };
     const leaseEvt = makeBusEvent(
       workspaceId,
       "issue.created",
@@ -4761,11 +4773,14 @@ describe("External Plugin API Gateway", () => {
 
     const firstDispatch = dispatchPluginEvent(leaseDeps, leaseEvt, {
       resolve: async () => {
+        resolverCalled = true;
         leaseNowMs += 59_000;
         return ["93.184.216.34"];
       },
     });
     await firstHttpStarted;
+    expect(resolverCalled).toBe(true);
+    expect(leaseNowMs).toBe(clock.getTime() + 59_000);
 
     leaseNowMs += 5_000;
     await expect(dispatchPluginEvent(leaseDeps, leaseEvt, { resolve: publicResolve })).rejects.toThrow(
@@ -4777,5 +4792,51 @@ describe("External Plugin API Gateway", () => {
     if (finishHttp) finishHttp();
     await firstDispatch;
     expect(externalCalls).toHaveLength(1);
+
+    externalCalls.length = 0;
+    externalHandler = () => Response.json({ ok: true });
+    const commitFailEvt = makeBusEvent(
+      workspaceId,
+      "issue.created",
+      {},
+      { subject: { kind: "issue", id: pubIssue.id } },
+    );
+    const origLeaseTx = leaseDeps.db.transaction.bind(leaseDeps.db);
+    let leaseTxIndex = 0;
+    const commitFailDeps = {
+      ...leaseDeps,
+      db: new Proxy(leaseDeps.db, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return async (...args: Parameters<typeof origLeaseTx>) => {
+              leaseTxIndex++;
+              if (leaseTxIndex === 2) {
+                return origLeaseTx(async (tx) => {
+                  await args[0](tx);
+                  throw new Error("simulated commit failure");
+                });
+              }
+              return origLeaseTx(...args);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      }),
+    };
+    await expect(
+      dispatchPluginEvent(commitFailDeps, commitFailEvt, { resolve: publicResolve }),
+    ).rejects.toThrow(/simulated commit failure/i);
+    expect(externalCalls).toHaveLength(0);
+    const [failedCommitRow] = await server.deps.db
+      .select()
+      .from(schema.pluginWebhookDeliveries)
+      .where(
+        and(
+          eq(schema.pluginWebhookDeliveries.installationId, instId),
+          eq(schema.pluginWebhookDeliveries.eventId, commitFailEvt.id),
+        ),
+      );
+    expect(failedCommitRow?.status).toBe("failed");
+    expect(failedCommitRow?.error).toMatch(/simulated commit failure/i);
   });
 });

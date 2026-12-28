@@ -483,7 +483,11 @@ async function deliverWebhook(
 
   const policy = netPolicy(deps.config.integrations);
   const resolve = opts?.resolve ?? policy.resolve;
-  const signal = AbortSignal.timeout(WEBHOOK_TIMEOUT_MS);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => {
+    controller.abort(new DOMException("The operation timed out", "TimeoutError"));
+  }, WEBHOOK_TIMEOUT_MS);
+  const signal = controller.signal;
   const rawFetch = rawFetchOf(deps.fetchExternal);
   let redact = pluginRedactor(deps, []);
   let status: "delivered" | "failed" = "failed";
@@ -561,9 +565,7 @@ async function deliverWebhook(
       if (!renewed) {
         return { kind: "superseded" as const };
       }
-      const pending = rawFetch(pinnedUrl, pinnedInit);
-      pending.catch(() => {});
-      return { kind: "launched" as const, pending, slug: finalLive.row.slug };
+      return { kind: "ready" as const, pinnedUrl, pinnedInit, slug: finalLive.row.slug };
     });
     if (launch.kind === "superseded") {
       return `webhook ${live.row.slug}:${target.name}: delivery_claim_superseded`;
@@ -576,7 +578,15 @@ async function deliverWebhook(
       });
       return launch.retryable ? `webhook ${live.row.slug}:${target.name}: ${launch.reason}` : null;
     }
-    const res = await launch.pending;
+    if (signal.aborted) {
+      await finishDelivery(deps, claim, {
+        status: "failed",
+        httpStatus: null,
+        error: "aborted",
+      });
+      return `webhook ${live.row.slug}:${target.name}: aborted`;
+    }
+    const res = await rawFetch(launch.pinnedUrl, launch.pinnedInit);
     httpStatus = res.status;
     res.body?.cancel().catch(() => {});
     if (res.ok) {
@@ -588,6 +598,8 @@ async function deliverWebhook(
     }
   } catch (err) {
     error = redact(err instanceof Error ? err.message : String(err)).slice(0, MAX_ERROR_CHARS);
+  } finally {
+    clearTimeout(timeout);
   }
 
   const finished = await finishDelivery(deps, claim, { status, httpStatus, error });
