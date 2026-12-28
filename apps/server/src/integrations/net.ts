@@ -79,7 +79,7 @@ const CROSS_ORIGIN_HEADERS = new Set(["accept", "content-type", "user-agent", "r
 const UNGUARDED = Symbol("unguarded");
 
 /** The request goes to the IP already checked; `Host` and the TLS SNI keep the name. */
-function pinned(url: URL, ip: string, init: RequestInit): [string, RequestInit] {
+export function pinned(url: URL, ip: string, init: RequestInit): [string, RequestInit] {
   const bare = url.hostname.replace(/^\[|\]$/g, "");
   if (bare === ip) return [url.toString(), init];
   const target = new URL(url);
@@ -94,6 +94,10 @@ function pinned(url: URL, ip: string, init: RequestInit): [string, RequestInit] 
  * Resolves and SSRF-validates `url` once, returning a prepared IP-pinned sender so callers can run a final
  * synchronized revocation/authorization gate AFTER async DNS completes and immediately before launching HTTP.
  */
+export function rawFetchOf(fetchFn: typeof fetch): typeof fetch {
+  return (fetchFn as { [UNGUARDED]?: typeof fetch })[UNGUARDED] ?? fetchFn;
+}
+
 export async function preparePinnedRequest(
   fetchFn: typeof fetch,
   url: string,
