@@ -28,6 +28,8 @@ import { AppLink, useGo, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useClock } from "../../platform/clock.tsx";
+import { PluginCardView } from "../chat/ToolCards.tsx";
+import { parsePluginEnvelope, toPluginCardData } from "../chat/tool-cards.ts";
 import { JsonView, runOpen, useDuration, useManagedSectors, useOutcome } from "./shared.tsx";
 import { type ProcessStep, readSpec, STEP_KINDS } from "./spec.ts";
 
@@ -629,6 +631,7 @@ function StepRecord({
 }) {
   const t = useMessages("processes");
   const fanOut = step.kind === "fan_out" ? parseFanOutOutput(step.output) : null;
+  const pluginEnvelope = step.kind === "connector_action" ? parsePluginEnvelope(step.output) : null;
   return (
     <>
       {step.error !== null && <p className="process-run__drawer-error">{step.error}</p>}
@@ -642,6 +645,16 @@ function StepRecord({
         </AppLink>
       )}
       {fanOut !== null && <FanOutDetails fanOut={fanOut} />}
+      {pluginEnvelope !== null && (
+        <PluginCardView
+          card={toPluginCardData(pluginEnvelope.card, {
+            key: `step-plugin-${step.id}`,
+            tool: `plugin_${pluginEnvelope.plugin}__${pluginEnvelope.tool}`,
+            detail: pluginEnvelope.plugin,
+            raw: JSON.stringify(pluginEnvelope.card, null, 2),
+          })}
+        />
+      )}
       {step.output !== null && (
         <JsonView value={stripInternal(step.output)} label={t("run.step.drawer", { step: name })} />
       )}

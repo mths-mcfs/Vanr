@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
+import { useClock } from "../../../platform/clock.tsx";
 import {
   dispatchBridgeRequest,
   injectPluginCsp,
@@ -20,6 +21,7 @@ export function PluginHostScreen() {
   const common = useMessages("common");
   const describe = useErrorMessage("control");
   const client = useVanrClient();
+  const clock = useClock();
   const toast = useToast();
 
   const pluginQuery = useApiQuery("getPlugin", { workspaceId, pluginId });
@@ -30,13 +32,26 @@ export function PluginHostScreen() {
   const [loadingSession, setLoadingSession] = useState(true);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const requestSeqRef = useRef(0);
+  const activePortRef = useRef<MessagePort | null>(null);
+  const handshakedKeyRef = useRef<string | null>(null);
   const mutateSessionRef = useRef(createSession.mutateAsync);
   mutateSessionRef.current = createSession.mutateAsync;
+
+  const retireBridgePort = useCallback(() => {
+    const port = activePortRef.current;
+    if (port !== null) {
+      port.onmessage = null;
+      port.close();
+      activePortRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     const requestKey = `${workspaceId}:${pluginId}:${reloadNonce}`;
     const seq = ++requestSeqRef.current;
     let cancelled = false;
+    retireBridgePort();
+    handshakedKeyRef.current = null;
     setSession(null);
     setSessionError(null);
     setLoadingSession(true);
@@ -57,24 +72,22 @@ export function PluginHostScreen() {
       });
     return () => {
       cancelled = true;
+      retireBridgePort();
     };
-  }, [pluginId, reloadNonce, workspaceId]);
+  }, [pluginId, reloadNonce, retireBridgePort, workspaceId]);
 
   const reload = () => {
     setReloadNonce((n) => n + 1);
   };
 
   const sendTheme = useCallback(() => {
-    const win = iframeRef.current?.contentWindow;
-    if (!win) return;
-    win.postMessage(
-      {
-        protocol: PLUGIN_BRIDGE_PROTOCOL,
-        type: "theme.sync",
-        payload: { vars: readThemeVars() },
-      },
-      "*",
-    );
+    const port = activePortRef.current;
+    if (port === null) return;
+    port.postMessage({
+      protocol: PLUGIN_BRIDGE_PROTOCOL,
+      type: "theme.sync",
+      payload: { vars: readThemeVars() },
+    });
   }, []);
 
   useEffect(() => {
@@ -87,11 +100,22 @@ export function PluginHostScreen() {
     return () => observer.disconnect();
   }, [sendTheme, session]);
 
-  useEffect(() => {
+  const onFrameLoad = useCallback(() => {
     if (session === null) return;
-    const onMessage = (event: MessageEvent) => {
-      const frameWindow = iframeRef.current?.contentWindow;
-      if (!frameWindow || event.source !== frameWindow) return;
+    const sessionKey = `${session.sessionToken}:${reloadNonce}`;
+    if (handshakedKeyRef.current === sessionKey) {
+      retireBridgePort();
+      return;
+    }
+    const frameWindow = iframeRef.current?.contentWindow;
+    if (!frameWindow) return;
+    retireBridgePort();
+    handshakedKeyRef.current = sessionKey;
+    const channel = new MessageChannel();
+    const port = channel.port1;
+    const callOptions = { headers: { "x-vanr-plugin-session": session.sessionToken } };
+    port.onmessage = (event: MessageEvent) => {
+      if (activePortRef.current !== port) return;
       const req = parseBridgeMessage(event.data);
       if (req === null) return;
       if (req.type === "bridge.ready") {
@@ -100,63 +124,81 @@ export function PluginHostScreen() {
       }
       if (!req.id) return;
       const replyId = req.id;
-      const callOptions = { headers: { "x-vanr-plugin-session": session.sessionToken } };
-      void dispatchBridgeRequest(session, req, {
-        getContext: () => ({
-          workspaceId,
-          pluginId: session.installationId,
-          pluginSlug: session.pluginSlug,
-          pluginName: session.pluginName,
-        }),
-        listKv: () => client.api.listPluginKv({ workspaceId, pluginId: session.installationId }, callOptions),
-        getKv: async (key) => {
-          const entries = await client.api.listPluginKv(
-            { workspaceId, pluginId: session.installationId },
-            callOptions,
-          );
-          return entries.find((entry) => entry.key === key)?.value ?? null;
+      void dispatchBridgeRequest(
+        session,
+        req,
+        {
+          getContext: () => ({
+            workspaceId,
+            pluginId: session.installationId,
+            pluginSlug: session.pluginSlug,
+            pluginName: session.pluginName,
+          }),
+          listKv: () =>
+            client.api.listPluginKv({ workspaceId, pluginId: session.installationId }, callOptions),
+          getKv: async (key) => {
+            const entries = await client.api.listPluginKv(
+              { workspaceId, pluginId: session.installationId },
+              callOptions,
+            );
+            return entries.find((entry) => entry.key === key)?.value ?? null;
+          },
+          setKv: (key, value) =>
+            client.api.putPluginKv(
+              {
+                workspaceId,
+                pluginId: session.installationId,
+                kvKey: key,
+                body: { value },
+              },
+              callOptions,
+            ),
+          deleteKv: (key) =>
+            client.api.deletePluginKv(
+              {
+                workspaceId,
+                pluginId: session.installationId,
+                kvKey: key,
+              },
+              callOptions,
+            ),
+          invokeTool: (tool, args) =>
+            client.api.invokePluginTool(
+              {
+                workspaceId,
+                pluginId: session.installationId,
+                body: { tool, args },
+              },
+              callOptions,
+            ),
+          toast: (title) => toast.push({ tone: "info", title }),
         },
-        setKv: (key, value) =>
-          client.api.putPluginKv(
-            {
-              workspaceId,
-              pluginId: session.installationId,
-              kvKey: key,
-              body: { value },
-            },
-            callOptions,
-          ),
-        deleteKv: (key) =>
-          client.api.deletePluginKv(
-            {
-              workspaceId,
-              pluginId: session.installationId,
-              kvKey: key,
-            },
-            callOptions,
-          ),
-        invokeTool: (tool, args) =>
-          client.api.invokePluginTool(
-            {
-              workspaceId,
-              pluginId: session.installationId,
-              body: { tool, args },
-            },
-            callOptions,
-          ),
-        toast: (title) => toast.push({ tone: "info", title }),
-      })
+        clock.now(),
+      )
         .then((result) => {
-          frameWindow.postMessage({ protocol: PLUGIN_BRIDGE_PROTOCOL, id: replyId, result }, "*");
+          if (activePortRef.current === port) {
+            port.postMessage({ protocol: PLUGIN_BRIDGE_PROTOCOL, id: replyId, result });
+          }
         })
         .catch((err) => {
-          const message = err instanceof Error ? err.message : String(err);
-          frameWindow.postMessage({ protocol: PLUGIN_BRIDGE_PROTOCOL, id: replyId, error: message }, "*");
+          if (activePortRef.current === port) {
+            const message = err instanceof Error ? err.message : String(err);
+            port.postMessage({ protocol: PLUGIN_BRIDGE_PROTOCOL, id: replyId, error: message });
+          }
         });
     };
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, [client, sendTheme, session, toast, workspaceId]);
+    port.start();
+    activePortRef.current = port;
+    frameWindow.postMessage(
+      {
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "bridge.init",
+        payload: { vars: readThemeVars() },
+      },
+      "*",
+      [channel.port2],
+    );
+  }, [client, clock, reloadNonce, retireBridgePort, sendTheme, session, toast, workspaceId]);
 
   const srcDoc = useMemo(() => (session?.html ? injectPluginCsp(session.html) : undefined), [session?.html]);
 
@@ -218,7 +260,7 @@ export function PluginHostScreen() {
             sandbox="allow-scripts"
             referrerPolicy="no-referrer"
             srcDoc={srcDoc}
-            onLoad={sendTheme}
+            onLoad={onFrameLoad}
           />
         </div>
       )}

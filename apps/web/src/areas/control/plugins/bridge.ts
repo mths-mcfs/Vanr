@@ -3,7 +3,7 @@ import type { PluginUiSession } from "@vanr/contract";
 export const PLUGIN_BRIDGE_PROTOCOL = "vanr.plugin.bridge.v1";
 
 const PLUGIN_IFRAME_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: https:; font-src data:;";
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:;";
 
 const THEME_VAR_MAP: readonly (readonly [string, string])[] = [
   ["--background", "--vr-bg"],

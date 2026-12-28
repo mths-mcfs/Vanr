@@ -60,15 +60,16 @@ function DataTable({ table, label }: { table: PreviewTable; label: string }) {
   const t = useMessages("chat");
   if (table.columns.length === 0 || table.rows.length === 0) return null;
   const hiddenCols = table.totalColumns - table.columns.length;
+  const cols = keyEntries(table.columns, (column) => column);
   return (
     <>
       <div className="chat-table-wrap">
         <table className="chat-table" aria-label={label}>
           <thead>
             <tr>
-              {table.columns.map((column) => (
-                <th key={column} scope="col">
-                  {column}
+              {cols.map((col) => (
+                <th key={col.key} scope="col">
+                  {col.item}
                 </th>
               ))}
             </tr>
@@ -77,8 +78,8 @@ function DataTable({ table, label }: { table: PreviewTable; label: string }) {
             {table.rows.map((row, rowIndex) => (
               // biome-ignore lint/suspicious/noArrayIndexKey: preview snapshot rows never reorder.
               <tr key={rowIndex}>
-                {table.columns.map((column, colIndex) => (
-                  <td key={column}>{row[colIndex] ?? ""}</td>
+                {cols.map((col, colIndex) => (
+                  <td key={col.key}>{row[colIndex] ?? ""}</td>
                 ))}
               </tr>
             ))}
@@ -365,6 +366,10 @@ function PluginStructuredCard({ card }: { card: PluginStructuredCardData }) {
       <RawToggle raw={card.raw} />
     </article>
   );
+}
+
+export function PluginCardView({ card }: { card: PluginStructuredCardData }) {
+  return <PluginStructuredCard card={card} />;
 }
 
 function ToolCard({ card }: { card: ParsedToolCard }) {

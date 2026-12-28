@@ -331,6 +331,14 @@ describe("parseToolCards", () => {
     ]);
     expect(parsed.table?.rows).toEqual([["issue.created", "2026-12-28"]]);
 
+    const sectorEnvelope = JSON.stringify({
+      plugin: "workspace-pulse",
+      installationId: "plg_1",
+      tool: "pulse_summary",
+      value: JSON.parse(payload),
+      card: JSON.parse(payload),
+    });
+
     const cards = parseToolCards([
       {
         kind: "tool",
@@ -339,6 +347,28 @@ describe("parseToolCards", () => {
         detail: null,
         input: null,
         output: payload,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+      {
+        kind: "tool",
+        key: "t_sector_plugin",
+        tool: "connector_read",
+        detail: "plugin:plg_1.pulse_summary",
+        input: null,
+        output: sectorEnvelope,
+        isError: false,
+        running: false,
+        terminal: null,
+      },
+      {
+        kind: "tool",
+        key: "t_non_plugin_connector",
+        tool: "connector_read",
+        detail: "jira.list_issues",
+        input: null,
+        output: sectorEnvelope,
         isError: false,
         running: false,
         terminal: null,
@@ -355,7 +385,10 @@ describe("parseToolCards", () => {
         terminal: null,
       },
     ]);
-    expect(cards.map((c) => [c.key, c.kind])).toEqual([["t_plugin", "plugin_card"]]);
+    expect(cards.map((c) => [c.key, c.kind])).toEqual([
+      ["t_plugin", "plugin_card"],
+      ["t_sector_plugin", "plugin_card"],
+    ]);
   });
 
   test("rejects unsafe links, embedded JSON prose, invalid schemas, and error plugin card payloads", () => {

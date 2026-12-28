@@ -6,6 +6,7 @@ import type {
   PluginScope,
   PluginToolInvokeResult,
 } from "@vanr/contract";
+import { parsePluginCard } from "@vanr/engine/plugin-card";
 import {
   Button,
   Callout,
@@ -33,6 +34,8 @@ import { type FormEvent, useMemo, useState } from "react";
 import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
+import { PluginCardView } from "../../chat/ToolCards.tsx";
+import { toPluginCardData } from "../../chat/tool-cards.ts";
 import { Block, MarkTile, PartError, PartLoading, SECRET, useLatch } from "../connections/shared.tsx";
 
 function iconFor(slug: string) {
@@ -654,12 +657,13 @@ function ManagePluginDialog({
                   const expiryLabel = tok.expiresAt
                     ? t("plugins.detail.tokenExpires", { date: tok.expiresAt.slice(0, 10) })
                     : t("plugins.detail.tokenNoExpiry");
+                  const hintLabel = tok.hint.includes("…") ? tok.hint : `…${tok.hint}`;
                   return (
                     <Row
                       key={tok.id}
                       leading={<Icon icon={KeyRound} size="sm" />}
                       title={tok.name}
-                      detail={`…${tok.hint} · ${tok.scopes.join(", ")} · ${expiryLabel}`}
+                      detail={`${hintLabel} · ${tok.scopes.join(", ")} · ${expiryLabel}`}
                       trailing={
                         <Button size="sm" variant="quiet" onClick={() => void onRevokeToken(tok.id)}>
                           {t("plugins.detail.tokenRevoke")}
@@ -782,9 +786,25 @@ function ManagePluginDialog({
                   {t("plugins.detail.testToolRun")}
                 </Button>
               </form>
-              {toolResult !== null && (
-                <pre className="conn-command">{toolResult.content || JSON.stringify(toolResult)}</pre>
-              )}
+              {toolResult !== null &&
+                (() => {
+                  const card = toolResult.card ? parsePluginCard(toolResult.card) : null;
+                  if (card !== null) {
+                    return (
+                      <PluginCardView
+                        card={toPluginCardData(card, {
+                          key: `test-${plugin.id}-${selectedTool}`,
+                          tool: `plugin_${plugin.slug}__${selectedTool}`,
+                          detail: plugin.name,
+                          raw: toolResult.content || JSON.stringify(card, null, 2),
+                        })}
+                      />
+                    );
+                  }
+                  return (
+                    <pre className="conn-command">{toolResult.content || JSON.stringify(toolResult)}</pre>
+                  );
+                })()}
             </section>
           )}
 
