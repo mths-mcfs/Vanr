@@ -1,4 +1,3 @@
-// Background work the server tracks (notification delivery, debate rounds, routines): `settle` waits for running work including work started during the wait, stop waits for what's in progress, and a piece's error is logged and breaks nothing.
 import { log } from "../logger";
 
 export class BackgroundWork {

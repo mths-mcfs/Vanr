@@ -26,7 +26,6 @@ describe("the deterministic reader", () => {
     const [ci, , wait, mail, task] = out.spec.steps;
     expect(ci?.kind === "business_ci" && ci.config.policyPageIds).toEqual(["pg_refund"]);
     expect(wait?.kind === "wait_duration" && wait.config.durationMs).toBe(2 * 86_400_000);
-    // Sending is K3 on the server, whatever the draft wrote.
     expect(mail?.kind === "connector_action" && mail.config).toMatchObject({
       service: "gmail",
       effect: "K3",

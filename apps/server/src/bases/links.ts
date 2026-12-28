@@ -1,4 +1,4 @@
-// Bases relation/rollup: a row change notes dependents in `db_calc_dirty` in its transaction; after commit `propagate` marks dependents stale. Propagate never waits (`SKIP LOCKED`) and locks in order: notices, then dependent source, then its rows, so it can't form a deadlock; a crash before marking is recovered at boot. Rollups read only stored values or readable formulas, so propagation stops after one step.
+// Lock order: notices -> dependent source -> rows (`SKIP LOCKED`). Rollups stop after one hop.
 import { type LinkedRow, type LinkedTable, rollupReadable, rollupType } from "@vanr/engine/bases/rollup";
 import { type Db, schema } from "@vanr/engine/db";
 import { planFormulas, propFType, resultTypeOf } from "@vanr/engine/formula";
@@ -11,10 +11,8 @@ const { dbTables, dbRows, dbCalcDirty } = schema;
 
 type Q = Db | Tx;
 
-/** Rows per statement: an `in` list, a notice and the dependents marked at once. */
 const CHUNK = 500;
 const MARK_CHUNK = 200;
-/** Sources taken per round of `propagate`, and rounds before it leaves the rest for later. */
 const SOURCES_PER_ROUND = 20;
 const MAX_ROUNDS = 1000;
 
@@ -58,7 +56,6 @@ function asLinkedRow(r: LinkedSourceRow): LinkedRow {
   };
 }
 
-/** The sources the relations of the schema link (only the workspace's own), with their calcVersion. */
 export async function linkedTables(
   db: Q,
   workspaceId: string,
@@ -78,7 +75,6 @@ export async function linkedTables(
   return new Map(rows.map((t) => [t.id, { ...t, plan: planFormulas(t.defs) }]));
 }
 
-/** The rows linked to `rows` by the source's relations, normalizing pending linked rows in memory. */
 export async function loadLinked(
   db: Q,
   table: TableRow,
@@ -142,15 +138,6 @@ function isTargetFormulaVolatile(defs: readonly PropDef[], targetId: string): bo
   return walksVolatile(targetId);
 }
 
-/**
- * Inspects rollup-linked tables in one query:
- * - `staleReason`: non-null when a rollup targets a computed property (`formula` or `rollup`) on a linked
- *   table with pending calculations (`calcDoneVersion < calcVersion`, or stale `calcDay` when that targeted
- *   formula is volatile).
- * - `needsRecompute`: true when a rollup targets a plain stored property on a linked table with pending
- *   calculations (e.g. a pending schema migration such as `select` -> `multi_select`), so `pureRead`
- *   recomputes in memory with normalized linked rows (within cap) or falls back to SQL stale (above cap).
- */
 export async function linkedRollupStatus(
   db: Q,
   table: TableRow,
@@ -206,11 +193,6 @@ export async function linkedRollupStatus(
   };
 }
 
-/**
- * True when any linked table feeding a rollup or formula on `table` has an unpropagated
- * `db_calc_dirty` notice in this snapshot, meaning `table`'s cached rollup/formula values may
- * lag behind committed edits on that linked table.
- */
 export async function hasPendingLinkedDirty(db: Q, table: TableRow, signal?: AbortSignal): Promise<boolean> {
   const linkedIds = [
     ...new Set(
@@ -230,11 +212,7 @@ export async function hasPendingLinkedDirty(db: Q, table: TableRow, signal?: Abo
   return dirty !== undefined;
 }
 
-/**
- * The new ids of a relation (the ones the row didn't have yet) have to be rows of the linked source, in the
- * same workspace. The ones already there pass: the linked row may have been deleted since, and the
- * calculation ignores it.
- */
+/** Validates only newly added relation IDs; existing dangling IDs are ignored by calculation. */
 export async function checkRelationIds(
   db: Q,
   table: TableRow,
@@ -263,7 +241,6 @@ export async function checkRelationIds(
   return errors;
 }
 
-/** Does the source's relation `relId` change the calculation of anything (a rollup by it or a formula reading it)? */
 function relationUsed(defs: readonly PropDef[], relId: string): boolean {
   if (defs.some((d) => d.type === "rollup" && d.rollup?.relationPropId === relId)) return true;
   const plan = planFormulas(defs);
@@ -277,7 +254,6 @@ function relationUsed(defs: readonly PropDef[], relId: string): boolean {
   return plan.order.some((f) => reaches(f.propId, new Set()));
 }
 
-/** The workspace's sources with a relation to `tableId` that the calculation uses, with those relations. */
 export async function dependentsOf(
   db: Q,
   workspaceId: string,
@@ -299,7 +275,6 @@ export async function dependentsOf(
   return out;
 }
 
-/** In the change's transaction: notes every changed row, including dependencies added before commit. */
 export async function noteChanged(
   tx: Tx,
   table: Pick<TableRow, "id" | "workspaceId">,
@@ -313,7 +288,6 @@ export async function noteChanged(
   }
 }
 
-/** "The relation `relId` points to one of these ids" (uses the GIN index of `props`). */
 function linksAny(relId: string, ids: readonly string[]) {
   return sql`(${sql.join(
     ids.map(
@@ -323,7 +297,6 @@ function linksAny(relId: string, ids: readonly string[]) {
   )})`;
 }
 
-/** Takes the dependent source for the marking, without waiting: false when another write holds it. */
 async function claimSource(tx: Tx, tableId: string): Promise<boolean> {
   const [got] = await tx
     .select({ id: dbTables.id })
@@ -333,17 +306,12 @@ async function claimSource(tx: Tx, tableId: string): Promise<boolean> {
   return got !== undefined;
 }
 
-/** Takes the dependent rows that match, skipping the ones another write holds. */
 async function lockRows(tx: Tx, where: SQL | undefined): Promise<{ id: string }[]> {
   return tx.select({ id: dbRows.id }).from(dbRows).where(where).for("update", { skipLocked: true });
 }
 
 export const linkLocks = { claimSource, lockRows };
 
-/**
- * Marks the dependents of the rows `rowIds` of the source `tableId`. Returns whether every dependent was
- * marked (false: a dependent source or row was held, so the notice has to stay).
- */
 async function markDependents(
   tx: Tx,
   workspaceId: string,
@@ -354,20 +322,19 @@ async function markDependents(
   let complete = true;
   for (const { table: y, rels } of await dependentsOf(tx, workspaceId, tableId)) {
     if (!(await linkLocks.claimSource(tx, y.id))) {
-      // held by another write: next round; gone meanwhile (its database deleted): nothing to mark
+      // Held by another write (retry next round) or deleted (nothing left to mark).
       const [still] = await tx.select({ id: dbTables.id }).from(dbTables).where(eq(dbTables.id, y.id));
       if (still) complete = false;
       continue;
     }
-    // the source read again under its lock: its calc_version is the one the marking uses
+    // Re-read calc_version under the source lock.
     const [now] = await tx
       .select({ calcVersion: dbTables.calcVersion })
       .from(dbTables)
       .where(eq(dbTables.id, y.id));
     if (!now) continue;
     if (!rowIds.length) {
-      // Deleted source: revalidate every row, including empty relations. Missing targets keep their saved
-      // result type (withRollupTypes does the same) and linkedValues publishes bad_rollup.
+      // Deleted source: revalidate all rows (including empty relations) to publish bad_rollup.
       await tx
         .update(dbTables)
         .set({ calcVersion: now.calcVersion + 1 })
@@ -388,7 +355,7 @@ async function markDependents(
             .where(inArray(dbRows.id, ids));
           touched = true;
         }
-        // A held stale row may already have read the old origin; its notice must survive that recalculation.
+        // Held stale row may have read old origin; keep notice so recalculation reruns.
         const [left] = await tx
           .select({ n: count() })
           .from(dbRows)
@@ -407,14 +374,7 @@ async function markDependents(
   return complete;
 }
 
-/**
- * Marks the dependents of the pending notices. The work is chosen by source, not by arrival: each round takes
- * the next sources with notices (oldest first) that this call hasn't seen, so a source whose dependents are
- * held is passed over and the others are handled in the same call; no free source waits for a held one. The
- * notices of one source are merged into one (each row once), so a source held for a long time keeps one
- * notice, as big as its changed rows, however many writes it gets. Adds only committed sources to `marked`,
- * even if a later source fails. Returns whether work remains for a retry.
- */
+/** Processes notices by source with SKIP LOCKED, merging duplicates; records only committed sources. */
 export async function propagate(db: Db, marked: Set<string>): Promise<boolean> {
   const seen = new Set<string>();
   let pending = false;
@@ -455,7 +415,7 @@ export async function propagate(db: Db, marked: Set<string>): Promise<boolean> {
             notices.map((n) => n.id),
           ),
         );
-        // what is left goes back as one notice, as old as the oldest one (its turn doesn't move back)
+        // Re-queue remainder with oldest timestamp so its turn does not move back.
         if (!complete)
           for (const part of rowIds.length ? chunks(rowIds, CHUNK) : [[]])
             await tx.insert(dbCalcDirty).values({
@@ -476,18 +436,12 @@ export async function propagate(db: Db, marked: Set<string>): Promise<boolean> {
 
 type SchemaProblem = { code: "bad_rollup" | "missing_relation"; propId: string };
 
-/**
- * The result type of each rollup, read from the linked source's schema. A relation whose source isn't in the
- * workspace and a rollup that doesn't close (its relation gone, a target that doesn't exist or that a rollup
- * can't read, a function that doesn't fit the type) come back in `problems`, the rollup unchanged.
- */
 export async function withRollupTypes(
   db: Q,
   self: Pick<TableRow, "id" | "workspaceId" | "titlePropId">,
   defs: PropDef[],
 ): Promise<{ defs: PropDef[]; problems: SchemaProblem[] }> {
   const tables = await linkedTables(db, self.workspaceId, defs);
-  // a relation to its own source: the rollup reads the new schema, not the saved one
   if (relationTableIds(defs).includes(self.id))
     tables.set(self.id, { id: self.id, defs, titlePropId: self.titlePropId, plan: planFormulas(defs) });
   const problems: SchemaProblem[] = [];

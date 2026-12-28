@@ -1,4 +1,4 @@
-// The assignment's plan as a table (`assignment_plan_items`), with a version and an author per edit. Every write goes through `writePlan`, which locks the assignment row: concurrent edits lose no item and an old `parentVersion` gets 409. Only the verifier writes `passes`; a person drops items instead of marking done; the agent neither removes nor rewrites items added by a person or the verifier.
+// `writePlan` locks the assignment row for atomic edits; only the verifier writes `passes`.
 import type { AssignmentActorRef, AssignmentPlanItem } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { planItemWorkState } from "@vanr/engine/work-state";
@@ -22,10 +22,7 @@ interface PlanInput {
   status?: PlanItemStatusRow;
   kind?: PlanItemRow["kind"];
   fixes?: string | null;
-  /**
-   * A validation's fix: it goes in only while the item it fixes is still done at the epoch and round that were
-   * judged, read under the plan's lock (an edit in between makes the verdict about another item).
-   */
+  /** Fixes apply only if target is still done at the judged epoch and round under plan lock. */
   judged?: { epoch: number; checks: number };
 }
 
@@ -61,7 +58,6 @@ export function toPlanItem(row: PlanItemRow): AssignmentPlanItem {
     kind: row.kind,
     fixes: row.fixes,
     status: row.status,
-    // Stuck (attempts or validation rounds ran out) waits for the person to ask for another try.
     state: stallReason ? "blocked_on_you" : planItemWorkState(row.status),
     stallReason,
     passes: row.passes,
@@ -84,7 +80,6 @@ const snapshot = (items: PlanItemRow[]) =>
   }));
 
 const ID_RE = /^[\w-]{1,40}$/;
-/** Validation group: the milestone, or the item itself (a fix goes to the group of the item it fixes). */
 export function groupOf(
   item: Pick<PlanItemRow, "id" | "milestone" | "fixes">,
   byId: ReadonlyMap<string, Pick<PlanItemRow, "id" | "milestone" | "fixes">>,
@@ -99,7 +94,6 @@ export function groupOf(
   return `i:${cur.id}`;
 }
 
-/** Item a person or the verifier added: the agent neither removes nor rewrites it. */
 const isLocked = (i: Pick<PlanItemRow, "createdBy">) =>
   i.createdBy.type === "person" || i.createdBy.type === "verifier";
 
@@ -111,14 +105,7 @@ interface PlanWrite {
   edited: string[];
 }
 
-/**
- * Replaces the plan with the given list (in the given order). `mode`:
- * - `person`: an omitted item leaves (dropped); status only `todo`/`dropped`.
- * - `agent`: an omitted item leaves, except the person's and the verifier's; any status (done = the agent
- *   says it did it; the verifier judges). The agent neither removes nor rewrites an item of a person or of
- *   the verifier: it only changes its progress.
- * - `append`: only adds the new items (fixed IDs: repeating doesn't duplicate) and touches the given status.
- */
+/** `person`: todo/dropped only; `agent`: preserves person/verifier items; `append`: idempotent adds. */
 export async function writePlan(
   deps: AppDeps,
   assignmentId: string,
@@ -158,7 +145,6 @@ export async function writePlan(
       return id;
     };
 
-    // Final list: [id, changes] in order.
     type Draft = { row: PlanItemRow | null; next: PlanItemRow };
     const drafts: Draft[] = [];
     const seen = new Set<string>();
@@ -172,7 +158,6 @@ export async function writePlan(
       const old = raw.id && byId.has(raw.id) && !seen.has(raw.id) ? (byId.get(raw.id) as PlanItemRow) : null;
       if (old) {
         seen.add(old.id);
-        // What a person or the verifier added the agent neither rewrites nor removes (the criteria are the contract).
         const locked = input.mode === "agent" && isLocked(old);
         const textChanged =
           !locked &&
@@ -186,7 +171,6 @@ export async function writePlan(
           } else if (!(locked && raw.status === "dropped")) status = raw.status;
         }
         const changed = textChanged || status !== old.status;
-        // Back to work (put back in the plan, redo): the old verdict doesn't hold for the redone item.
         const reopened = status !== old.status && (status === "todo" || status === "doing");
         const reset = textChanged || (changed && input.mode === "person");
         const next: PlanItemRow = {
@@ -196,8 +180,7 @@ export async function writePlan(
           milestone: !locked && raw.milestone !== undefined ? milestone : old.milestone,
           status,
           ...(textChanged || reopened ? { passes: null, verdict: null, verifiedAt: null } : {}),
-          // New text clears the rounds; a person touching it clears the turns (the "try again"). Once cleared, the
-          // epoch changes: the engine's keys (fix, verdict) don't collide with the old round's.
+          // Clearing rounds or turns bumps epoch so new engine keys don't collide with old rounds.
           ...(textChanged ? { checks: 0 } : {}),
           ...(changed && input.mode === "person" ? { turns: 0, checks: 0 } : {}),
           ...(reset ? { epoch: old.epoch + 1 } : {}),
@@ -209,7 +192,7 @@ export async function writePlan(
       } else {
         if (input.mode === "append" && raw.id && byId.has(raw.id)) continue;
         if (raw.judged) {
-          // The item's own row, locked: a retry (touchItem) moves its epoch without the assignment's lock.
+          // Lock item row: touchItem can bump epoch without taking the assignment lock.
           const [target] = raw.fixes
             ? await tx
                 .select({
@@ -275,7 +258,6 @@ export async function writePlan(
     const order: Draft[] = [];
     const leftovers = current.filter((i) => !seen.has(i.id));
     if (input.mode === "append") {
-      // Previous order; a touched item stays in place and a new one goes after the item it fixes (or at the end).
       order.push(...current.map((row) => ({ row, next: row })));
       for (const d of drafts) {
         if (d.row) {
@@ -283,7 +265,6 @@ export async function writePlan(
           continue;
         }
         let i = d.next.fixes ? order.findIndex((o) => o.next.id === d.next.fixes) : -1;
-        // After the other fixes of the same item.
         if (i >= 0) while (order[i + 1]?.next.fixes === d.next.fixes) i++;
         if (i >= 0) order.splice(i + 1, 0, d);
         else order.push(d);
@@ -292,7 +273,6 @@ export async function writePlan(
       order.push(...drafts);
       for (const old of leftovers) {
         if (keep(old)) {
-          // Stays where it was: after the previous neighbour that still exists.
           const before = current.slice(0, current.indexOf(old)).reverse();
           const anchor = before.find((b) => order.some((o) => o.next.id === b.id));
           const i = anchor ? order.findIndex((o) => o.next.id === anchor.id) + 1 : 0;
@@ -306,7 +286,7 @@ export async function writePlan(
         } else order.push({ row: old, next: old });
       }
     }
-    // A removed item takes its fix items with it, done or not: no fix is left without the item it fixes.
+    // Dropping an item drops all of its fix items as well.
     const gone = new Set(order.flatMap((o) => (o.next.status === "dropped" ? [o.next.id] : [])));
     for (let grew = true; grew; ) {
       grew = false;
@@ -373,7 +353,6 @@ export async function writePlan(
   });
 }
 
-/** Changes item fields that are not a plan edit (progress, summary, turns). Doesn't bump the version. */
 export async function touchItem(
   deps: AppDeps,
   assignmentId: string,
@@ -395,7 +374,6 @@ export async function touchItem(
   > & {
     turnsPlus?: number;
   },
-  /** Only an item in one of these statuses changes (the state read before may be stale). */
   from?: readonly PlanItemRow["status"][],
 ): Promise<PlanItemRow | null> {
   const { turnsPlus, ...rest } = set;
@@ -425,7 +403,6 @@ export async function planVersions(deps: AppDeps, assignmentId: string) {
     .orderBy(asc(assignmentPlanVersions.version));
 }
 
-/** An assignment from before the table: the jsonb plan becomes rows (once, at boot). */
 export async function importLegacyPlan(
   deps: AppDeps,
   row: {

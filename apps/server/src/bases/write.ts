@@ -1,4 +1,4 @@
-// Bases writing: rows and schema carry versions (409 on change); recalculation converges across crashes and processes (stale rows by calc_version, `FOR UPDATE SKIP LOCKED`). Lock order: databases (ascending id) -> sources -> rows, views and search chunks; multi-database writes find and lock the whole set first. Relation/rollup dependents are noted in the write's transaction and settled after commit.
+// Lock order: databases (asc id) -> sources -> rows/views/chunks; stale rows use SKIP LOCKED.
 import type { ActorRef, BaseViewType } from "@vanr/contract";
 import { keyBetween, keysBetween } from "@vanr/engine/bases/position";
 import { linkedValues, rollupReadable } from "@vanr/engine/bases/rollup";
@@ -75,7 +75,6 @@ const {
   sectors,
 } = schema;
 
-/** Up to how many rows the recalculation runs inside the request (beyond that it goes to the background). */
 const INLINE_RECALC = 2_000;
 const BATCH = 500;
 
@@ -85,11 +84,7 @@ export const newOptionId = () => `opt_${randomId(8)}`;
 const bad = (code: string, message: string, params?: Record<string, unknown>) =>
   new HttpError(400, code, message, params);
 
-// One lock order for every write of the bases: the rows of the databases the write reaches, in ascending id
-// (lockDatabases); then their sources (db_tables); then the rows, the views and the search chunks under
-// them. A write that can reach more than one database (deleting a source other databases show; any write on
-// a view, which a delete of the view's source also takes by cascade) finds the whole set first and locks it
-// here, before any statement that takes a row of another database, directly or by cascade.
+// Lock order: databases (asc id) -> sources -> rows, views, search chunks.
 
 async function lockDatabases(tx: Tx, ids: readonly string[]): Promise<Set<string>> {
   const found = new Set<string>();
@@ -104,14 +99,9 @@ async function lockDatabases(tx: Tx, ids: readonly string[]): Promise<Set<string
   return found;
 }
 
-/** A point inside a write where the Postgres tests hold the transaction, to force an interleaving. */
 export type LockPoint = "view:counted" | "view:moving" | "view:deleting" | "base:deleted";
 
-/**
- * The seams of the Postgres tests (bases-postgres.test.ts), in the mold of `storageLock`: `databases` is the
- * lock of the order above (a test swaps it for a double without the order to prove the tests need it), and
- * `pause` is called at each `LockPoint` with the transaction (a no-op outside the tests).
- */
+/** Test seam (`bases-postgres.test.ts`): swaps DB lock ordering and pauses at `LockPoint`s. */
 export const baseLocks = {
   databases: lockDatabases,
   pause: async (_point: LockPoint, _tx: Tx): Promise<void> => {},
@@ -120,7 +110,6 @@ export const baseLocks = {
 const busy = () =>
   conflict("base.busy", "Someone else is changing this database right now; try again", { retryable: true });
 
-/** A transaction of the bases: a deadlock (40P01) or a serialization failure (40001) is `base.busy`, never a 500. */
 async function writeTx<T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise<T> {
   try {
     return await db.transaction(fn);
@@ -131,15 +120,9 @@ async function writeTx<T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise<T> {
   }
 }
 
-/** The set of databases grew between finding it and locking it: the transaction starts over. */
 class Regrown extends Error {}
 
-/**
- * A transaction that first locks the databases `reach` finds (the write's own database first: the order
- * comes from the lock). Once the write holds its sources, it calls `recheck`: a database that joined the set
- * before the locks (a view created just then) makes the transaction start over with the new set, up to three
- * times, then `base.busy`.
- */
+/** Locks `reach` databases in order; retries up to 3x if `recheck` grows the set, else `base.busy`. */
 async function lockedTx<T>(
   deps: AppDeps,
   reach: (q: Db | Tx) => Promise<string[]>,
@@ -162,7 +145,6 @@ async function lockedTx<T>(
   }
 }
 
-/** The databases a write on these sources reaches: their owners, then every database with a view of them. */
 async function reachOfSources(q: Db | Tx, owner: string, tableIds: readonly string[]): Promise<string[]> {
   if (!tableIds.length) return [owner];
   const viewers = await q
@@ -172,10 +154,6 @@ async function reachOfSources(q: Db | Tx, owner: string, tableIds: readonly stri
   return [owner, ...viewers.map((v) => v.id)];
 }
 
-/**
- * The databases deleting `id` reaches: itself, the owners of the sources its views show (their views go by
- * cascade too) and every database with a view of its own sources.
- */
 async function reachOfDatabase(q: Db | Tx, id: string): Promise<string[]> {
   const shown = await q
     .select({ owner: dbTables.databaseId })
@@ -199,15 +177,12 @@ export interface CreateDatabaseInput {
   icon?: string | null;
   pageSlug?: string | null;
   linkedTableId?: string | null;
-  /** The sector that owns the database; the caller checks the actor may put it there. */
   sectorId?: string | null;
   actor: ActorRef;
-  /** Initial schema (an import); without it, only the title property. */
   defs?: PropDef[];
   titlePropId?: string;
   titleName?: string;
   sourceFileId?: string;
-  /** Initial rows (CSV, Drive): they go in the same transaction as the database, or nothing stays. */
   rows?: Props[];
 }
 
@@ -218,7 +193,6 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
     const [page] = await db
       .select({ id: knowledgePages.id })
       .from(knowledgePages)
-      // A page in the trash, or restricted to others, gets no new base: it answers as if it didn't exist.
       .where(
         and(
           eq(knowledgePages.slug, input.pageSlug),
@@ -251,8 +225,7 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
     : null;
   const sectorId = input.sectorId ?? null;
   const { row, table, inserted } = await writeTx(db, async (tx) => {
-    // the owning sector first (the lock order of a sector's delete: the sector, then its databases), active and in
-    // the workspace, held until the commit (an archive waits for it); "" is no sector of this workspace either
+    // Lock owning sector before databases (matches sector delete lock order).
     if (sectorId !== null) {
       const [sector] = await tx
         .select({ id: sectors.id })
@@ -267,8 +240,7 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
         .for("share");
       if (!sector) throw bad("base.sector", "Pick an active sector of this workspace");
     }
-    // a linked database: the source's database is locked, then the source read again (the lock order): a
-    // delete of it meanwhile waits, then this answers 404 instead of a view pointing at nothing
+    // Linked base: lock source's database then re-read source so concurrent deletes return 404.
     if (linked) {
       await baseLocks.databases(tx, [linked.databaseId]);
       const [source] = await tx
@@ -348,7 +320,6 @@ export async function touchDatabase(db: Db, id: string, at: Date) {
   await db.update(dbDatabases).set({ updatedAt: at }).where(eq(dbDatabases.id, id));
 }
 
-/** A person must be a member or an agent of the workspace; a file, the workspace's Drive's and out of the trash. */
 async function checkRefs(
   db: Tx,
   workspaceId: string,
@@ -445,10 +416,6 @@ async function positionOf(tx: Tx | Db, tableId: string, rowId: string): Promise<
 
 const C = (col: typeof dbRows.position) => sql`${col} collate "C"`;
 
-/**
- * The key for the row to go after `afterId`, before `beforeId` or at the end. The neighbor on the other side
- * is the next different key: two rows with the same key (inserted at the same time) don't get stuck.
- */
 async function positionFor(
   tx: Tx | Db,
   tableId: string,
@@ -488,7 +455,6 @@ function today(deps: AppDeps): string {
   return deps.now().toISOString().slice(0, 10);
 }
 
-/** Keeps each formula's inferred type in its definition (the filter, the order and the grid use it). */
 function withResultTypes(defs: PropDef[]): PropDef[] {
   const plan = planFormulas(defs);
   return defs.map((d) =>
@@ -523,12 +489,10 @@ function throwIfAborted(signal?: AbortSignal): void {
   throw err;
 }
 
-/** Yields to the macrotask queue so deadline/abort timers can fire between recomputation batches. */
 function yieldMacrotask(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-/** A row's rollups and formulas, with the linked rows already loaded (`loadLinked`): the linked values first. */
 function computeRow(
   table: TableRow,
   row: CalcRow,
@@ -555,7 +519,6 @@ function computeRow(
   return { ...links.computed, ...formulas };
 }
 
-/** Computes rollups and formulas for `rows` in memory without writing to the database. */
 export async function computeRowsInMemory<R extends CalcRow & { computed: Record<string, unknown> }>(
   db: Db,
   table: TableRow,
@@ -589,11 +552,7 @@ export async function computeRowsInMemory<R extends CalcRow & { computed: Record
   return out;
 }
 
-/**
- * What a dependent source can read of the row changed: a stored value, or a formula a rollup can read
- * (`rollupReadable`). A rollup and a formula over a relation can't be read across, so their change alone
- * notifies no one: that is what ends the propagation.
- */
+/** Only stored values or readable formulas propagate; rollups/relation formulas terminate the hop. */
 function readableMoved(
   table: TableRow,
   before: { props: Props; computed: Record<string, unknown> },
@@ -615,20 +574,14 @@ export interface RowWrite {
   beforeId?: string | null;
 }
 
-/** Who writes, the names for the formulas and the time: read before the transaction. */
 export interface WriteCtx {
   actor: ActorRef;
   names: Names;
   at: Date;
-  /** A process step's write: its event names the run. */
   processRunId?: string;
 }
 
-/**
- * Locks the source until the commit. Creating a row, importing and undoing go through here: the row cap and
- * the schema read stay valid until the write (without it, 20 creations at the same time went past the cap).
- * Lock order: the source before its database's row, and the source before a row, everywhere.
- */
+/** Locks source before database row and rows so row cap and schema checks stay atomic. */
 async function lockTable(tx: Tx, tableId: string): Promise<TableRow> {
   const [t] = await tx.select().from(dbTables).where(eq(dbTables.id, tableId)).for("update");
   if (!t) throw notFound("Table not found");
@@ -640,10 +593,7 @@ async function rowTotal(tx: Tx, tableId: string): Promise<number> {
   return Number(r?.n ?? 0);
 }
 
-// Every row write records its domain event in its own transaction (`base.row_created`, `base.row_updated`,
-// `base.row_deleted`; an import records one `base.rows_imported`), so the event exists exactly when the write
-// committed. The event carries ids, the version and which properties changed, never the values: whoever handles
-// it reads the row again. It carries the sector of the database that owns the source (null: the workspace's).
+// Events commit with write and carry ids/version/changed keys only (never row values).
 
 type RowEventType = "base.row_created" | "base.row_updated" | "base.row_deleted";
 
@@ -661,7 +611,6 @@ async function rowEvents(
   type: RowEventType,
   rows: readonly { row: Pick<RowRow, "id" | "version">; props?: string[] }[],
   actor: ActorRef,
-  /** The process run that wrote the rows: a routine started by it hears nothing from them (`routineMade`). */
   processRunId?: string,
 ) {
   if (!rows.length) return;
@@ -697,7 +646,6 @@ function checkBody(body: string | undefined | null) {
   if (body && body.length > MAX_BODY) throw bad("base.body_too_long", "Body too long");
 }
 
-/** Creates a row inside the caller's transaction, with the source already locked (no publish or search). */
 async function addRowTx(tx: Tx, table: TableRow, input: RowWrite, w: WriteCtx): Promise<RowRow> {
   if ((await rowTotal(tx, table.id)) >= MAX_ROWS)
     throw conflict("base.too_many_rows", "This database is full", { max: MAX_ROWS });
@@ -748,11 +696,6 @@ export async function createRow(
   return row;
 }
 
-/**
- * `createRow` inside the caller's transaction (a process step's, which commits with its effect key): it locks the
- * source, checks the row cap and the values and records `base.row_created` there. `afterCommit` publishes, indexes
- * and touches the database: run it once the transaction committed, never after a rollback.
- */
 export async function createRowTx(
   deps: AppDeps,
   tx: Tx,
@@ -777,7 +720,6 @@ export async function createRowTx(
   return { row, table, afterCommit };
 }
 
-/** Edits a row inside the caller's transaction (no event or search). */
 export async function updateRowTx(
   tx: Tx,
   table: TableRow,
@@ -786,8 +728,7 @@ export async function updateRowTx(
   w: WriteCtx,
 ): Promise<{ row: RowRow; before: RowRow }> {
   checkBody(input.body);
-  // the source shared before the row (the lock order): a schema save waits, so the values are checked
-  // against the schema that is there at the commit
+  // Lock source FOR SHARE before row (lock order) so concurrent schema saves wait.
   const [fresh] = await tx.select().from(dbTables).where(eq(dbTables.id, table.id)).for("share");
   if (!fresh) throw notFound("Table not found");
   const [current] = await tx
@@ -801,8 +742,7 @@ export async function updateRowTx(
       row: toRow(current, table.databaseId),
     });
   }
-  // the row leaves with the source's calc_version, so the recalculation won't go over it again: if it was
-  // still stale, the values that didn't change have to go to the new type here, as the recalculation would
+  // Row advances to calc_version: normalize untouched stale values now or recalc skips them.
   const was =
     current.calcVersion < fresh.calcVersion ? normalizeRowProps(fresh.defs, current.props) : current.props;
   const props = input.props ? await validWrite(tx, fresh, was, input.props) : was;
@@ -870,7 +810,6 @@ export async function updateRow(
   return { ...result, row: row ?? result.row };
 }
 
-/** Deletes rows inside the caller's transaction and takes them out of the search in the same commit. */
 export async function deleteRowsTx(
   tx: Tx,
   table: TableRow,
@@ -912,11 +851,6 @@ export async function deleteRows(deps: AppDeps, table: TableRow, rowIds: string[
   return gone;
 }
 
-/**
- * Reindexes the rows from the database after the commit (search-index.ts reads each locked row again, so a
- * delete that commits first leaves nothing behind). An index failure stays in the log; the boot's backfill
- * completes it.
- */
 async function indexRows(deps: AppDeps, rows: readonly Pick<RowRow, "id">[]) {
   await reindexRows(
     deps,
@@ -924,10 +858,6 @@ async function indexRows(deps: AppDeps, rows: readonly Pick<RowRow, "id">[]) {
   );
 }
 
-/**
- * Many rows at the end of the source, in batches, inside the caller's transaction: either all go in or none
- * does (importing again after a failure doesn't duplicate). `props` already validated against `table`.
- */
 async function insertRowsTx(
   tx: Tx,
   table: TableRow,
@@ -976,7 +906,6 @@ async function insertRowsTx(
     table,
     inserted.map((r) => r.id),
   );
-  // One event for the whole import: an import of thousands of rows is one thing that happened.
   await insertDomainEvent(tx, {
     workspaceId: table.workspaceId,
     sectorId: await sectorOf(tx, table),
@@ -1014,10 +943,7 @@ async function finishRowWrites(
   return touched.map((r) => byId.get(r.id) ?? r);
 }
 
-/**
- * Several row writes of the same source in one transaction, with the source locked before the rows: the undo
- * and redo of the agent's writes and the grid's bulk write. Returns the rows written, in order.
- */
+/** Batch row write in one tx (source locked before rows) for undo/redo and grid bulk edits. */
 export async function rewriteRows(
   deps: AppDeps,
   table: TableRow,
@@ -1058,17 +984,13 @@ export async function rewriteRows(
   return finishRowWrites(deps, table, actor, touched, gone);
 }
 
-/** Cap of the grid's bulk write (a paste, the fill handle, clearing a range): rows and cells per request. */
 export const MAX_BULK_ROWS = 500;
 export const MAX_BULK_CELLS = 5_000;
 
 export interface BulkOp {
-  /** Without an id: a new row at the end of the source. */
   rowId?: string;
   parentVersion?: number;
-  /** Values already in the column's type (the fill handle, clearing). */
   props?: Record<string, unknown>;
-  /** Pasted text, converted by the column's type as in the CSV; empty clears the cell. */
   text?: Record<string, string>;
 }
 
@@ -1099,7 +1021,6 @@ function parseBulkOp(
   return { ok: true, write, skipped };
 }
 
-/** Validates a batch of create ops with batched reference and relation lookups, preserving per-row error order. */
 async function validateCreateBatch(
   tx: Tx,
   table: TableRow,
@@ -1233,12 +1154,6 @@ async function validateCreateBatch(
   return { propsList, skipped };
 }
 
-/**
- * Writes a bulk of the grid in one transaction: all goes in, or nothing does (an old version of one row
- * answers 409 and undoes the rest). The caps, a row twice and the row cap of the source are rejected before
- * anything is written. Text that doesn't fit the type, or that falls on a computed column, is skipped and
- * counted, as in the import; an invalid typed value answers 400.
- */
 export async function bulkRows(
   deps: AppDeps,
   table: TableRow,
@@ -1255,7 +1170,7 @@ export async function bulkRows(
   if (new Set(ids).size !== ids.length) throw badBulk("The same row twice in one bulk write");
   const creates = ops.length - ids.length;
 
-  // Fast path strictly for simple create-only bulks: batches row inserts and per-row domain events in one tx.
+  // Fast path strictly for create-only bulks: batched inserts and events in one tx.
   if (ops.length > 0 && ids.length === 0) {
     const w: WriteCtx = { actor, names: await namesOf(deps.db, table.workspaceId), at: deps.now() };
     const { created, skipped } = await writeTx(deps.db, async (tx) => {
@@ -1348,7 +1263,6 @@ export async function bulkRows(
 
 const OPTION_TYPES = new Set(["select", "multi_select", "status"]);
 
-/** What changes a computed or stored value, or the row's searchable text. */
 function calcSignature(defs: readonly PropDef[]): string {
   return JSON.stringify(
     defs.map((d) => [
@@ -1365,10 +1279,6 @@ function calcSignature(defs: readonly PropDef[]): string {
   );
 }
 
-/**
- * Saves a source's whole schema. `parentVersion` is the version read (409 if it changed). Formulas are kept
- * with their references by id; a type that starts having options gets the options of the current values.
- */
 export async function saveSchema(
   deps: AppDeps,
   table: TableRow,
@@ -1385,13 +1295,11 @@ export async function saveSchema(
 
 type PreparedSchema = { defs: PropDef[]; recalc: boolean };
 
-/** Validates the schema and puts it in the stored shape (formula by id, options from the values, result type). */
 async function prepareSchema(db: Db | Tx, table: TableRow, input: PropDef[]): Promise<PreparedSchema> {
   const problems = checkDefs(input);
   if (problems.length) throw bad("base.invalid_schema", "Invalid schema", { problems });
   const title = input.find((d) => d.id === table.titlePropId);
   if (title?.type !== "text") throw bad("base.title_required", "The title property must stay as text");
-  // references by name become references by id (renaming later doesn't break the formula)
   let defs: PropDef[] = input.map((d) =>
     d.type === "formula" && d.formula
       ? {
@@ -1410,11 +1318,9 @@ async function prepareSchema(db: Db | Tx, table: TableRow, input: PropDef[]): Pr
       : d,
   );
   defs = await withOptionsFromValues(db, table, defs);
-  // the rollups' types first, then the formulas' (a formula over a rollup reads its type): the order the
-  // values are calculated in
+  // Compute rollup types before formulas (formulas read rollup result types).
   const linked = await withRollupTypes(db, table, defs);
-  // a relation or a rollup saved before stays as it was when its source went away (the cell shows the
-  // error): only a new or changed one has to close
+  // Existing broken links stay (cell shows error); only new or changed links must close.
   const unclosed = linked.problems.filter((p) => {
     const before = table.defs.find((d) => d.id === p.propId);
     const now = defs.find((d) => d.id === p.propId);
@@ -1425,7 +1331,6 @@ async function prepareSchema(db: Db | Tx, table: TableRow, input: PropDef[]): Pr
   return { defs, recalc: calcSignature(defs) !== calcSignature(table.defs) };
 }
 
-/** What a relation or a rollup points to (their name, their color and the result type don't count). */
 function linkShape(d: PropDef) {
   return [
     d.type,
@@ -1434,10 +1339,6 @@ function linkShape(d: PropDef) {
   ];
 }
 
-/**
- * Saves the schema with the source locked and prunes the views, inside the caller's transaction, which holds
- * the source's database and every database with a view of it (`reachOfSources`, through `lockedTx`).
- */
 async function writeSchemaTx(
   tx: Tx,
   deps: AppDeps,
@@ -1476,24 +1377,17 @@ async function writeSchemaTx(
   return { table: row as TableRow, touched, recalc };
 }
 
-/** After the commit: the recalculation, the events and the source as it ended up. */
 async function afterSchema(
   deps: AppDeps,
   saved: { table: TableRow; touched: Set<string>; recalc: boolean },
 ): Promise<TableRow> {
   if (saved.recalc) await recalcPolicy(deps, saved.table);
-  // whoever sums or reads this source by a relation recalculates whole: the target may have changed type or gone
   if (saved.recalc) for (const id of await refreshDependents(deps, saved.table)) saved.touched.add(id);
   for (const id of saved.touched) publishBase(deps, saved.table.workspaceId, id);
   const [after] = await deps.db.select().from(dbTables).where(eq(dbTables.id, saved.table.id));
   return after ?? saved.table;
 }
 
-/**
- * An import into a source that already exists: the new columns and the rows go in the same transaction, so a
- * rejected row (the cap, a value the database doesn't take) leaves no column behind. `rows` gets the source
- * already with the new schema.
- */
 export async function importRows(
   deps: AppDeps,
   table: TableRow,
@@ -1502,7 +1396,6 @@ export async function importRows(
   const w = { actor: input.actor, names: await namesOf(deps.db, table.workspaceId), at: deps.now() };
   const done = await lockedTx(
     deps,
-    // without new columns the import writes rows only: no database to lock
     async (q) => (input.defs ? reachOfSources(q, table.databaseId, [table.id]) : []),
     async (tx, held) => {
       const saved = input.defs
@@ -1526,7 +1419,6 @@ export async function importRows(
   return { table: after, created: done.inserted.length };
 }
 
-/** A property that becomes select/multi/status without options gets one option per distinct value (up to 200). */
 async function withOptionsFromValues(db: Db | Tx, table: TableRow, defs: PropDef[]): Promise<PropDef[]> {
   const out: PropDef[] = [];
   for (const d of defs) {
@@ -1571,11 +1463,9 @@ function optionNames(def: PropDef, v: unknown): string[] {
 export { normalizeRowProps };
 
 const running = new WeakMap<AppDeps, Map<string, Promise<void>>>();
-/** The propagations of the relations in progress (a request's, or a retry waiting for a held row). */
 const settling = new WeakMap<AppDeps, Set<Promise<void>>>();
 const halted = new WeakSet<AppDeps>();
 
-/** One batch: up to 500 stale rows, locked without waiting for whoever is already on them. */
 async function recalcBatch(
   deps: AppDeps,
   tableId: string,
@@ -1593,8 +1483,7 @@ async function recalcBatch(
       .limit(BATCH)
       .for("update", { skipLocked: true });
     if (!stale.length) {
-      // "done" only if, in the same statement, no row is stale: a relation's propagation may have marked one
-      // after the search above, and then its `least()` can't be undone by this update
+      // Only mark done if no row is stale in the same statement (don't undo concurrent `least()`).
       const [ok] = await tx
         .update(dbTables)
         .set({ calcDoneVersion: table.calcVersion })
@@ -1611,7 +1500,6 @@ async function recalcBatch(
         .select({ v: dbTables.calcVersion })
         .from(dbTables)
         .where(eq(dbTables.id, tableId));
-      // the version moved (a new schema): another round; otherwise a stale row is held by another process
       return { done: false, changed: [], busy: again?.v === table.calcVersion };
     }
     const now = deps.now().getTime();
@@ -1636,7 +1524,6 @@ async function recalcBatch(
          set props = v.props, computed = v.computed, version = r.version + v.bump, calc_version = ${table.calcVersion}
         from (values ${rows}) as v(id, props, computed, bump)
        where r.id = v.id`);
-    // only what dependents can read and that really changed notifies them: that is what ends the propagation
     await noteChanged(
       tx,
       table,
@@ -1651,7 +1538,6 @@ async function recalcBatch(
   });
 }
 
-/** Recalculates until no stale row is left. Idempotent: running again changes nothing. */
 export async function runRecalc(deps: AppDeps, tableId: string): Promise<void> {
   const [table] = await deps.db.select().from(dbTables).where(eq(dbTables.id, tableId));
   if (!table) return;
@@ -1662,7 +1548,6 @@ export async function runRecalc(deps: AppDeps, tableId: string): Promise<void> {
     if (done) break;
     if (!changed.length) {
       if (!busy) continue;
-      // another process holds the rows left: wait a little and check again
       if (++spins > 50) break;
       await Bun.sleep(100);
       continue;
@@ -1688,15 +1573,10 @@ export async function runRecalc(deps: AppDeps, tableId: string): Promise<void> {
     });
     publishRows(deps, after.workspaceId, after, {});
   }
-  // the dependents of this source recalculate in the background: waiting here could wait for itself
+  // Background settle avoids waiting on dependents recalculating inside this call.
   await settleLinks(deps, false);
 }
 
-/**
- * Schedules a background recalculation of the source. It is the server's background work (`runtime.track`):
- * `settle` waits for it, and `stopRecalcs` halts it between two batches. With one already running, another
- * round is queued after it: the round in progress may have gone past the rows someone just marked.
- */
 export function scheduleRecalc(deps: AppDeps, tableId: string): Promise<void> {
   let map = running.get(deps);
   if (!map) {
@@ -1722,14 +1602,12 @@ export function scheduleRecalc(deps: AppDeps, tableId: string): Promise<void> {
   return job;
 }
 
-/** Small: recalculates now (the response goes out with everything right). Big: the background. */
 async function recalcPolicy(deps: AppDeps, table: TableRow) {
   const n = (await rowCounts(deps.db, [table.id])).get(table.id) ?? 0;
   if (n <= INLINE_RECALC) await scheduleRecalc(deps, table.id);
   else void scheduleRecalc(deps, table.id);
 }
 
-/** A formula with now()/today() ages from one day to the next: the first query of the day recalculates. */
 export async function refreshVolatile(deps: AppDeps, table: TableRow, now?: Date): Promise<TableRow> {
   const day = (now ?? deps.now()).toISOString().slice(0, 10);
   if (table.calcDay === day || !planFormulas(table.defs).volatile) return table;
@@ -1744,7 +1622,6 @@ export async function refreshVolatile(deps: AppDeps, table: TableRow, now?: Date
   return after ?? bumped;
 }
 
-/** When the server starts: resumes the relations' notices and the recalculation left halfway (a crash, a deploy). */
 export async function resumeRecalcs(deps: AppDeps) {
   await settleLinks(deps, false);
   const pending = await deps.db
@@ -1754,12 +1631,6 @@ export async function resumeRecalcs(deps: AppDeps) {
   for (const t of pending) void scheduleRecalc(deps, t.id);
 }
 
-/**
- * Stops the recalculations (the server is about to close the database): each one ends after the batch it is
- * in, which commits whole, a propagation in progress ends its round, and a retry waiting for a held row
- * gives up. The rows left stay stale, and the notices left stay in the database, for `resumeRecalcs` on the
- * next start.
- */
 export async function stopRecalcs(deps: AppDeps) {
   halted.add(deps);
   for (;;) {
@@ -1769,18 +1640,10 @@ export async function stopRecalcs(deps: AppDeps) {
   }
 }
 
-/** How long a notice left by a held row waits before the next try. */
 export const LINK_RETRY_MS = 200;
-/** Failed propagations in a row before the retries stop (the notice stays for later). */
 export const MAX_LINK_FAILURES = 5;
 const failures = new WeakMap<AppDeps, number>();
 
-/**
- * After the commit: marks the rows that depend on what changed and recalculates their sources. `wait` (the
- * writer's request) recalculates the small sources now, as for the schema; without `wait` (inside a
- * recalculation, on the start) all goes to the background. A notice left by a held row, or a propagation that
- * failed (the write is committed: its error doesn't reach the writer), tries again in `LINK_RETRY_MS`.
- */
 export function settleLinks(deps: AppDeps, wait: boolean): Promise<void> {
   if (halted.has(deps)) return Promise.resolve();
   const set = settling.get(deps) ?? new Set<Promise<void>>();
@@ -1803,8 +1666,7 @@ export function settleLinks(deps: AppDeps, wait: boolean): Promise<void> {
       }
       failures.delete(deps);
     } catch (err) {
-      // a failure that repeats (the database gone, a bug) stops trying after a few: the notice stays in the
-      // database for the next write or the next start
+      // Stop retrying after MAX_LINK_FAILURES; notices stay in DB for next write or boot.
       const n = (failures.get(deps) ?? 0) + 1;
       failures.set(deps, n);
       log.error("base.links_failed", { err, attempt: n });
@@ -1820,7 +1682,6 @@ export function settleLinks(deps: AppDeps, wait: boolean): Promise<void> {
   return work;
 }
 
-/** One retry at a time: it leaves the set before trying, so one that still finds a held row queues the next. */
 const retries = new WeakMap<AppDeps, Promise<void>>();
 
 function retryLinks(deps: AppDeps) {
@@ -1838,12 +1699,6 @@ function retryLinks(deps: AppDeps) {
   deps.runtime.track(retry, "base.links");
 }
 
-/**
- * The schema of `table` changed: each source that reads this one by a relation recalculates whole (a rollup's
- * target may have changed type or gone) and gets its rollups' new result type, as a schema write of its own:
- * its database and the ones with a view of it locked first, then the source, read again under the lock (a
- * schema save of it meanwhile isn't overwritten). Returns the databases touched (for `base.updated`).
- */
 async function refreshDependents(deps: AppDeps, table: Pick<TableRow, "id" | "workspaceId">) {
   const touched: string[] = [];
   for (const { table: y } of await dependentsOf(deps.db, table.workspaceId, table.id)) {
@@ -1855,7 +1710,6 @@ async function refreshDependents(deps: AppDeps, table: Pick<TableRow, "id" | "wo
         const [current] = await tx.select().from(dbTables).where(eq(dbTables.id, y.id)).for("update");
         if (!current) return null;
         await held.recheck();
-        // the rollups' new types, then the formulas that read them
         const defs = withResultTypes((await withRollupTypes(tx, current, current.defs)).defs);
         const changed = JSON.stringify(defs) !== JSON.stringify(current.defs);
         const at = deps.now();
@@ -1885,7 +1739,6 @@ async function refreshDependents(deps: AppDeps, table: Pick<TableRow, "id" | "wo
   return touched;
 }
 
-/** A quick filter the schema accepts: the property exists, the operator fits and so does the value (if any). */
 function quickOk(q: QuickFilter, defs: readonly PropDef[]): boolean {
   const def = defs.find((d) => d.id === q.prop);
   if (!def) return false;
@@ -1894,10 +1747,6 @@ function quickOk(q: QuickFilter, defs: readonly PropDef[]): boolean {
   return !cond || checkFilter(cond, defs).length === 0;
 }
 
-/**
- * The view's config without what the current schema doesn't accept. Saving the schema passes every view of
- * the source through here: a deleted column or a changed type doesn't leave a saved view that only errors.
- */
 function pruneConfig(cfg: ViewConfig, defs: readonly PropDef[]): ViewConfig {
   const byId = new Map(defs.map((d) => [d.id, d]));
   const known = (id: string | null | undefined) => id !== null && id !== undefined && byId.has(id);
@@ -1934,7 +1783,6 @@ function validateViewConfig(config: unknown, table: TableRow): ViewConfig {
   const parsed = viewConfigSchema.safeParse(config ?? {});
   if (!parsed.success) throw bad("base.bad_view", "Invalid view settings");
   const cfg: ViewConfig = parsed.data;
-  // the effective filter includes the quick filters with a value: what would error in the query isn't saved
   validateFilter(effectiveFilter(cfg, table.defs), table.defs);
   validateSorts(cfg.sorts, table.defs);
   const known = new Set(table.defs.map((d) => d.id));
@@ -1949,22 +1797,18 @@ function validateViewConfig(config: unknown, table: TableRow): ViewConfig {
   ].filter((x): x is string => typeof x === "string");
   const unknown = refs.filter((r) => !known.has(r));
   if (unknown.length) throw bad("base.bad_view", "Unknown property in view", { props: unknown });
-  // the rest (a quick filter's operator without a value, grouping by multi or file, columns) by the same rule
   if (JSON.stringify(pruneConfig(cfg, table.defs)) !== JSON.stringify(cfg))
     throw bad("base.bad_view", "Invalid view settings");
   return cfg;
 }
 
-/** Reads the source again inside the transaction, under the locks: the schema a view is checked against. */
 async function sourceNow(tx: Tx, tableId: string): Promise<TableRow> {
   const [table] = await tx.select().from(dbTables).where(eq(dbTables.id, tableId)).for("share");
   if (!table) throw notFound("Table not found");
   return table;
 }
 
-// A view belongs to its database and shows a source of maybe another one: deleting that source takes the view
-// by cascade. So every view write locks both databases (own first; the lock sorts them), then reads the
-// source and checks the settings against the schema that is there at the commit.
+// View writes lock owning and source databases first (asc id), then re-read source schema.
 
 export async function createView(
   deps: AppDeps,
@@ -2031,8 +1875,7 @@ export async function updateView(
       if (input.config !== undefined)
         patch.config = validateViewConfig(input.config, await sourceNow(tx, table.id));
       if (input.afterId !== undefined) {
-        // the neighbors are read and the new key written with the database locked: two moves at once don't
-        // compute their keys from the same neighbors
+        // Compute position key under database lock so concurrent moves don't read same neighbors.
         const all = await tx
           .select({ id: dbViews.id, position: dbViews.position })
           .from(dbViews)
@@ -2087,15 +1930,7 @@ export async function viewIn(db: Db, database: DatabaseRow, viewId: string): Pro
   return view;
 }
 
-/**
- * Deletes a database. The views other databases had of its sources go by cascade, and so do its own views of
- * other databases' sources: every database reached (`reachOfDatabase`) is locked first, in the one order. A
- * linked database left with no view shows nothing more and goes with it; a database with a source of its own
- * gets its source's default view back (otherwise it would be left without a view, which deleteView doesn't
- * allow). The sweep looks only at the databases locked. The sources are locked next (a row or a view created
- * now waits and then fails), so the rows read are all the rows that leave, and they leave the search in the
- * same commit. A database already gone (deleted by a delete of its source just before) is a no-op.
- */
+/** Locks reached databases (asc id) then sources; restores own default views, unindexes rows. */
 export async function deleteDatabase(deps: AppDeps, database: DatabaseRow) {
   const at = deps.now();
   const result = await lockedTx(
@@ -2109,7 +1944,6 @@ export async function deleteDatabase(deps: AppDeps, database: DatabaseRow) {
         .where(eq(dbTables.databaseId, database.id))
         .orderBy(asc(dbTables.id))
         .for("update");
-      // with the sources locked no view of them can come in: the set is final here
       await held.recheck();
       const rowIds = tables.length
         ? (
@@ -2126,10 +1960,10 @@ export async function deleteDatabase(deps: AppDeps, database: DatabaseRow) {
         : [];
       await tx.delete(dbDatabases).where(eq(dbDatabases.id, database.id));
       await baseLocks.pause("base:deleted", tx);
-      // the rows went by cascade above; their chunks after them (rows before chunks, as reindex locks them)
+      // Unindex chunks after row cascade (lock order: rows before chunks).
       await unindexMany(tx, "db_row", rowIds);
       const sources = tables.map((t) => t.id);
-      // No source FK: this full invalidation survives the cascade, even for empty relations.
+      // No source FK: full invalidation survives cascade even for empty relations.
       if (sources.length)
         await tx.insert(schema.dbCalcDirty).values(
           sources.map((tableId) => ({

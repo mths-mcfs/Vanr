@@ -21,30 +21,22 @@ import {
 } from "./protocol";
 
 export interface SessionHooks {
-  /** Forwards a binding call to the FIFO host dispatcher. Untrusted `tool` and `args`. */
   onCall(tool: string, args: unknown, signal: AbortSignal): Promise<CallReply>;
-  /** Handles an on-demand `describeTool(name)` lookup (pure in-memory metadata). */
   onDescribe?(tool: string): CallReply;
   onLog(level: LogLevel, text: string): void;
-  /** Writes one message to the child. */
   send(message: ParentMessage): void;
-  /** Kills the child (SIGKILL). Called at most once, when the session ends. */
   kill(): void;
 }
 
 export interface SessionOptions {
   readonly limits: SandboxLimits;
-  /** Longest line accepted from the child, in bytes. A longer line kills the child. */
   readonly maxFrameBytes: number;
-  /** Most bytes accepted from the child's stdout over the whole run; past it the run ends with outcome `oom`. */
   readonly maxTotalBytes: number;
-  /** `performance.now()` time past which no frame is handled; the run ends with outcome `timeout`. */
   readonly deadline: number;
   readonly timeoutMs: number;
   readonly hooks: SessionHooks;
 }
 
-/** Bytes of log output tolerated above `maxLogBytes` (the child's own "truncated" note). */
 const LOG_SLACK_BYTES = 1_024;
 const STDERR_TAIL_CHARS = 2_000;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -59,9 +51,7 @@ interface QueuedCall {
   readonly args: unknown;
 }
 
-/**
- * Parent side of one sandbox run, treating every child message as hostile: oversize lines, invalid JSON/arguments, unknown types, unexpected call ids or excess calls kill the child (`killed`). Valid calls run strictly FIFO so host state such as `RiskTracker` updates before the next binding; on finish queued calls drop, the in-flight signal aborts, and `settleInFlight()` waits for it.
- */
+/** Hostile-child parser: strict FIFO `onCall` updates `RiskTracker` pre-next; aborts on exit. */
 export class ChildSession {
   readonly outcome: Promise<SandboxOutcome>;
   readonly #limits: SandboxLimits;
@@ -169,17 +159,15 @@ export class ChildSession {
       this.kill(`sandbox sent an invalid message: ${parsed.error.issues[0]?.message ?? "unknown issue"}`);
       return;
     }
-    // Checked per frame: one stdout chunk can carry many frames that arrive after the deadline.
+    // Check deadline per frame: one stdout chunk can carry multiple late frames.
     if (this.expired()) return;
     this.#handle(parsed.data);
   }
 
-  /** Keeps the tail of the child's stderr for the `killed` message of an unexpected exit. */
   stderr(chunk: Buffer): void {
     this.#stderr = (this.#stderr + chunk.toString("utf8")).slice(-STDERR_TAIL_CHARS);
   }
 
-  /** The child exited. Before an outcome, that is a crash, unless the child reports that its engine ran out of memory. */
   exited(code: number | null, signal: string | null): void {
     if (this.#finished) return;
     if (code === OOM_EXIT_CODE && signal === null) {
@@ -199,7 +187,6 @@ export class ChildSession {
     this.kill(`sandbox process exited unexpectedly (${how})${tail ? `: ${tail}` : ""}`);
   }
 
-  /** Ends the session with `outcome`, drops queued calls, aborts in-flight work, and kills the child. Idempotent. */
   finish(outcome: SandboxOutcome): void {
     if (this.#finished) return;
     this.#finished = true;
@@ -232,7 +219,6 @@ export class ChildSession {
     });
   }
 
-  /** Times the run out once the deadline has passed. Checked right before anything is forwarded, written or settled. */
   expired(): boolean {
     if (performance.now() < this.#deadline) return false;
     this.timeOut();
@@ -257,7 +243,7 @@ export class ChildSession {
   }
 
   #call(id: number, tool: string, argsJson: string): void {
-    // Count every attempt BEFORE enqueueing or parsing, including invalid/refused calls.
+    // Count every attempt before enqueueing or parsing, including invalid/refused calls.
     this.#callAttempts++;
     if (id !== this.#nextCallId) {
       this.kill(`sandbox sent call id ${id}, expected ${this.#nextCallId}`);

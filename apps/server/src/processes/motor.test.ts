@@ -67,7 +67,6 @@ const executors: ProcessExecutors = {
   agentTask: {
     async run(ctx) {
       calls.push(`agent:${ctx.stepId}`);
-      // The agent run carries the process run's id, as the composite FK of the step requires.
       const id = `run_${ctx.idempotencyKey.replaceAll(":", "_")}`;
       await deps.db
         .insert(schema.runs)
@@ -148,7 +147,6 @@ beforeAll(async () => {
       ],
     } as never,
   });
-  // The sector may reach Slack and Gmail: their connections are granted to it.
   for (const connector of ["slack", "gmail"]) {
     const conn = `conn_${connector}`;
     await db.insert(schema.connections).values({
@@ -179,7 +177,6 @@ beforeEach(async () => {
 });
 afterEach(() => motor.stop());
 
-/** A published process with `spec`, whose version is `n`. */
 async function published(
   spec: Omit<ProcessSpec, "version" | "name" | "triggers">,
   name = "P",
@@ -290,7 +287,6 @@ describe("every step kind", () => {
     });
     const id = runId(await launch(pid));
     await until(async () => (await runOf(id)).wait?.kind === "event");
-    // An event of another type doesn't move it; the right one does, through the bus subscriber.
     const sub = processEventWaits(motor, () => deps.db);
     const event = (type: string) => ({
       id: newId("evt"),
@@ -611,7 +607,6 @@ describe("version pinning, the kill switch and waking", () => {
       .from(decisionItems)
       .where(eq(decisionItems.id, step?.decisionItemId ?? ""));
     expect(item?.payload.options).toEqual(["approve", "reject"]);
-    // Resolved with no wake at all: the relay's message was lost.
     await deps.db
       .update(decisionItems)
       .set({ status: "resolved", resolution: { choice: "reject", note: null } })
@@ -731,11 +726,9 @@ describe("launch and effects across replays", () => {
     });
     const id = runId(await launch(pid));
     await until(async () => calls.length === 1);
-    // The process "dies" with the call out and its key pending; a new motor replays the step.
     await deps.db.update(processRunSteps).set({ status: "running" }).where(eq(processRunSteps.runId, id));
     hold = null;
     const replay = new ProcessMotor(() => deps, { budget, executors, sweepEveryMs: 0 });
-    // The old loop's call never returns in this story: release it only after the replay decided.
     const old = motor;
     motor = replay;
     (old as unknown as { stopped: boolean }).stopped = true;
@@ -767,11 +760,9 @@ describe("launch and effects across replays", () => {
     });
     const id = runId(await launch(pid));
     await until(async () => (await runOf(id)).status === "succeeded");
-    // Replaying the exec step (DBOS after a crash between the commit and the step's checkpoint).
     await deps.db.update(processRuns).set({ status: "running" }).where(eq(processRuns.id, id));
     const out = await stepExecute(deps, { budget, executors, stepsPerSector: 1 } as never, id, "log", 1);
     expect(out).toBe("done");
-    // The key lets a second claim of the same attempt reuse the first write instead of writing twice.
     await deps.db.update(processRunSteps).set({ status: "running" }).where(eq(processRunSteps.runId, id));
     await stepExecute(deps, { budget, executors, stepsPerSector: 1 } as never, id, "log", 1);
     expect(calls).toEqual(["mutate:memory.create"]);
@@ -933,8 +924,6 @@ describe("slots", () => {
     );
     expect(peak).toBe(1);
 
-    // Direct concurrent admission check: when a sector with maxConcurrency=1 has one running step,
-    // a second stepExecute returns "busy" without failing or running its executor.
     const singleSector = newId("sec");
     await deps.db.insert(schema.sectors).values({
       id: singleSector,
@@ -1047,7 +1036,6 @@ describe("slots", () => {
       input: {},
     });
     await deps.db.insert(processRuns).values([runRow(r1), runRow(r2), runRow(r3)]);
-    // Two steps were already running before an admin lowered maxConcurrency to 1.
     await deps.db.insert(processRunSteps).values([
       {
         id: newId("pstep"),
@@ -1072,19 +1060,14 @@ describe("slots", () => {
     ]);
 
     const cfg = { budget, executors, stepsPerSector: MAX_SECTOR_CONCURRENCY } as never;
-    // A third pending run still gets busy while running >= 1.
     expect(await stepExecute(deps, cfg, r3, "work", 1)).toBe("busy");
-    // Both already-running steps re-enter and complete instead of returning busy forever.
     expect(await stepExecute(deps, cfg, r1, "work", 1)).toBe("done");
-    // Still 1 running step (r2), so pending r3 keeps backing off.
     expect(await stepExecute(deps, cfg, r3, "work", 1)).toBe("busy");
     expect(await stepExecute(deps, cfg, r2, "work", 1)).toBe("done");
-    // Once drained to 0 running, pending r3 is admitted and completes.
     expect(await stepExecute(deps, cfg, r3, "work", 1)).toBe("done");
   });
 });
 
-/** A motor with its own executors (and options), replacing the shared one for one test. */
 async function swapMotor(extra: Partial<ProcessMotorOptions>) {
   await motor.stop();
   motor = new ProcessMotor(() => deps, { budget, executors, sweepEveryMs: 0, ...extra });
@@ -1287,7 +1270,6 @@ describe("Business CI reads the right facts and the right policies (A3, A7, A8, 
       edges: [{ from: "ci", to: "mail" }],
     });
     const id = runId(await launch(gap, { input: { amount: 1 } }));
-    // An unrouted gap waits for a person; their yes runs the check again, and the pages still missing fail it.
     await until(async () => (await runOf(id)).status === "waiting");
     const [waiting] = (await stepsOf(id)).filter((s) => s.stepId === "ci");
     expect(waiting?.status).toBe("waiting");
@@ -1412,7 +1394,6 @@ describe("event waits keep to the run's sector and to what it may read (A4, G7)"
     await until(async () => (await runOf(id)).status === "succeeded");
     expect(pokes).toBe(1);
     const [w] = (await stepsOf(id)).filter((s) => s.stepId === "w");
-    // Ids and the matched field only: the title never lands on the run.
     expect(w?.output).toMatchObject({
       event: {
         type: "issue.created",
@@ -1783,7 +1764,6 @@ describe("Business CI reads the action it gates and the steps before it (A15)", 
     expect(calls).toEqual([]);
     const low = await published(discountSpec(5));
     const id2 = runId(await launch(low));
-    // The check passes; the ungranted HubSpot destination then waits for a person.
     await until(async () => (await runOf(id2)).wait?.kind === "decision");
     const [ci] = (await stepsOf(id2)).filter((s) => s.stepId === "ci");
     expect(ci?.output?.outcome).toBe("approved");
@@ -2078,7 +2058,6 @@ describe("a timeout while the gate asks opens one decision (G10)", () => {
     });
     const id = runId(await launch(pid));
     await until(async () => (await runOf(id)).wait?.kind === "decision", 10_000);
-    // The first attempt's port answers after its timeout and after the second attempt asked.
     await until(async () => asked >= 2);
     await Bun.sleep(500);
     const items = await deps.db.select().from(decisionItems).where(eq(decisionItems.processRunId, id));
@@ -2121,7 +2100,6 @@ describe("Business CI gaps and sector objections wait for a person; blocks never
     findings: [{ outcome, message, policyId: null, ruleId: outcome === "gap_evidence" ? "cap" : null }],
   });
 
-  /** A motor whose Business CI and debate ports are these, besides the shared test ports. */
   async function restart(extra: ProcessExecutors) {
     await motor.stop();
     motor = new ProcessMotor(() => deps, { budget, executors: { ...executors, ...extra }, sweepEveryMs: 0 });
@@ -2169,7 +2147,6 @@ describe("Business CI gaps and sector objections wait for a person; blocks never
       dedupeKey: `gap:${id}:process_step:ci:1`,
       payload: { gap: "gap_criterion", processId: pid, attempt: 1 },
     });
-    // The person writes the policy with the decision; it is official, so the check reads it.
     await policyPage("pg_abroad", {
       version: 1,
       rules: [{ kind: "max_effect", id: "m", max: "K3", message: "ok" }],
@@ -2204,7 +2181,6 @@ describe("Business CI gaps and sector objections wait for a person; blocks never
     const id = runId(await launch(pid));
     await until(async () => (await runOf(id)).status === "waiting");
     const item = await itemOf(id);
-    // An official policy edited meanwhile for something else is not what the person brought.
     await policyPage("pg_unrelated", { version: 1, rules: [] });
     await deps.db
       .update(decisionItems)
@@ -2289,7 +2265,6 @@ describe("Business CI gaps and sector objections wait for a person; blocks never
     const [step] = (await stepsOf(id)).filter((s) => s.stepId === "ci");
     expect(step?.output).toMatchObject({ outcome: "approved", evidenceLookups: 1 });
 
-    // Not found: no second lookup, a person decides the gap.
     lookups.length = 0;
     found = false;
     const id2 = runId(await launch(pid));
@@ -2343,7 +2318,6 @@ describe("Business CI gaps and sector objections wait for a person; blocks never
     const [step] = (await stepsOf(id)).filter((s) => s.stepId === "deb");
     expect(step?.output).toMatchObject({ outcome: "approved", objection: "gap_criterion" });
 
-    // Free text is no yes: the objection stands and the step fails.
     const id2 = runId(await launch(pid));
     await resolveWait(id2, "resolved", "ship it anyway");
     await until(async () => (await runOf(id2)).status === "failed");
@@ -2377,7 +2351,6 @@ describe("Business CI gaps and sector objections wait for a person; blocks never
     });
     const spoke = [{ sectorId: sector, outcome: "gap_criterion" }];
     for (const [output, code] of [
-      // The material was too long to show: no sector spoke.
       [{ outcome: "gap_evidence", strongestObjection: "Too long", positions: [] }, "debate.gap_evidence"],
       [{ outcome: "gap_criterion", strongestObjection: "No policy" }, "debate.gap_criterion"],
       [{ outcome: "rejected", strongestObjection: "No", positions: spoke }, "debate.rejected"],
@@ -2665,9 +2638,7 @@ describe("fan_out & sector worker motor guarantees (S6, S8, S9, S10)", () => {
     });
 
     const id = runId(await launch(pid, { input: { items: ["a"] } }));
-    // Since fan_out persisted Flag A + Flag B, the downstream K2 slack.post (C) trips rule-of-two and asks a person.
     await until(async () => (await runOf(id)).status === "waiting", 10_000);
-    // Downstream context had `_risk` stripped so templates/models only see clean output.
     expect(observedContext[0]).toEqual({ mode: "map", summary: "ok" });
     const rows = await stepsOf(id);
     const inspectRow = rows.find((r) => r.stepId === "inspect");
@@ -2738,7 +2709,6 @@ describe("fan_out & sector worker motor guarantees (S6, S8, S9, S10)", () => {
       expect(pausedSteps[0]?.status).toBe("pending");
       expect((await runOf(pauseRunId)).costUsd).toBeCloseTo(0.01, 6);
 
-      // Resuming after sector unpauses finishes the pending attempt cleanly and adds only the cost delta.
       await deps.db
         .update(schema.sectors)
         .set({ status: "active", pausedAt: null })
@@ -2753,7 +2723,6 @@ describe("fan_out & sector worker motor guarantees (S6, S8, S9, S10)", () => {
         .where(eq(schema.sectors.id, sector));
     }
 
-    // Cancel aborts the active attempt's signal immediately.
     const cancelProc = await published({
       entry: "cancellable",
       steps: [

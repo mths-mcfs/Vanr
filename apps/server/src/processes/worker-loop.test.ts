@@ -36,7 +36,6 @@ describe("worker-loop pure helpers", () => {
         { id: "t2", role: "Reviewer", instructions: "Check policy", input: { id: 2 } },
       ]);
     }
-    // Fail-closed: omitted allowedSkills drops all planner-requested skills instead of widening.
     const noSkills = parseOrchestratePlan(fenced, 5);
     expect(noSkills.ok && noSkills.subtasks[0]?.skills).toBeUndefined();
     expect(parseOrchestratePlan("not json", 5).ok).toBe(false);
@@ -77,7 +76,6 @@ describe("worker-loop pure helpers", () => {
       const bounded = boundFanOutOutput({ mode: "map", items, costUsd: count * 0.001, summary });
       expect(outputTooLarge(bounded)).toBe(false);
       expect(sizeWithin(bounded, MAX_STEP_OUTPUT_BYTES)).toBeLessThanOrEqual(FAN_OUT_OUTPUT_TARGET_BYTES);
-      // Even after adding server-owned `_risk` metadata, it still stays well below 64 KiB.
       const withRisk = {
         ...bounded,
         _risk: { readExternal: true, readPrivate: true, sources: ["crm.list_accounts"] },
@@ -95,10 +93,9 @@ describe("worker-loop pure helpers", () => {
   });
 
   test("trimToUtf8Bytes never exceeds byte budget or splits surrogate pairs", () => {
-    const emoji = "🚀".repeat(50); // 4 bytes each = 200 bytes
+    const emoji = "🚀".repeat(50);
     const trimmed = trimToUtf8Bytes(emoji, 30);
     expect(Buffer.byteLength(trimmed)).toBeLessThanOrEqual(30);
-    // Ensure valid UTF-16 (no lone surrogate).
     expect(/[\uD800-\uDFFF]/.test(trimmed.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ""))).toBe(false);
   });
 

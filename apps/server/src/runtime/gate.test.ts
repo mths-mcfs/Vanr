@@ -19,8 +19,6 @@ import {
   type ToolDef,
 } from "./tools";
 
-// runTool with the gate, without a database: the context is fake and records what the runtime would do.
-// `rules`: remembered rules by `tool|key`; `review`: the model reviewer's verdict.
 function fakeCtx(
   decide: (req: ApprovalRequest) => Promise<ApprovalOutcome> | ApprovalOutcome,
   opts: { rules?: Record<string, string>; review?: (req: ReviewRequest) => "allow" | "ask" | null } = {},
@@ -38,9 +36,7 @@ function fakeCtx(
   const reviews: ReviewRequest[] = [];
   const ctx = {
     risk: new RiskTracker(),
-    // The agent is active: `runTool` reads its row before a call runs.
     agent: { id: "agent_gate" },
-    // Outside any sector: Business CI has nothing to judge and the gate decides alone.
     channel: { id: "channel_gate", sectorId: null },
     deps: { db: { select: () => ({ from: () => ({ where: async () => [{ archivedAt: null }] }) }) } },
     async requestApproval(req: ApprovalRequest) {
@@ -77,7 +73,6 @@ function fakeCtx(
   return { ctx, asked, settled, decisions, lookups, reviews };
 }
 
-/** A tool that sends to a destination resolved at call time (like post_message's channel). */
 function sender() {
   const state = { target: "ana@ws.test", ran: [] as unknown[] };
   const tool = define({
@@ -137,7 +132,6 @@ describe("runTool: runs only the approved effect", () => {
   });
 
   test("an approval covers the class and scope it was granted for: the same payload planned as K3 doesn't run", async () => {
-    // A move the person approved as K1 that, by the time the approval arrives, plans as a delete (K3).
     const state = { effect: "K1" as "K1" | "K3", ran: 0 };
     const tool = define({
       name: "move_note",
@@ -159,7 +153,6 @@ describe("runTool: runs only the approved effect", () => {
       return approved(req);
     });
     const out = await runTool(ctx, [tool], "move_note", { to: "bin" });
-    // The same input gives the same hash under both classes: only the class tells them apart.
     expect(asked.map((a) => a.effect)).toEqual(["K1"]);
     expect(out.isError).toBe(true);
     expect(out.content).toContain("no longer what was approved");
@@ -188,7 +181,6 @@ describe("runTool: runs only the approved effect", () => {
     });
     const out = await runTool(ctx, [tool], "file_note", { id: "n1" });
     expect([out.isError, state.ran]).toEqual([true, 0]);
-    // Unchanged, it runs.
     const again = fakeCtx((req) => approved(req));
     expect((await runTool(again.ctx, [tool], "file_note", { id: "n1" })).content).toBe("filed");
   });
@@ -257,11 +249,7 @@ describe("runTool: runs only the approved effect", () => {
   });
 });
 
-// The rule-of-two cases with the browser tools (read, type a secret, click, open a URL) belong to
-// apps/server/test/browser-security.test.ts: their plan asks the runner what the action will reach, so they run
-// with the real runner and Chrome.
 describe("the MCP connector's class", () => {
-  // A catalog connector: read access comes from the `readOnlyHint` the MCP server sends.
   const conn = {
     id: "conn1",
     connector: "notion",
@@ -328,7 +316,6 @@ describe("rule of two", () => {
         return "output from the network";
       },
     }) as ToolDef<unknown>;
-    // The first command with a secret (B+C) runs; its output raises A, and the second asks a person.
     expect((await runTool(ctx, [shell], "shell", { cmd: "curl x" })).isError).toBe(false);
     expect(asked).toEqual([]);
     await runTool(ctx, [shell], "shell", { cmd: "curl y" });
@@ -379,7 +366,6 @@ describe("request shortcuts: always allow and the reviewer", () => {
     await runTool(ctx, [tool], "send_note", { text: "hi" });
     expect(lookups).toEqual(["send_note|to:beto@ws.test"]);
     expect(state.ran).toEqual([]);
-    // The request offers to remember the new destination, not the old one.
     expect(asked[0]?.rule).toEqual({ key: "to:beto@ws.test", label: "send to beto@ws.test" });
   });
 
@@ -421,7 +407,6 @@ describe("request shortcuts: always allow and the reviewer", () => {
       rules: { "wire|bank": "rule1" },
       review: () => "allow",
     });
-    // Even with A+B (the middle ground the reviewer decides in K2), K3 stays with the person.
     ctx.risk.raise({ flag: "B", source: "secret" });
     await runTool(ctx, [wire], "wire", { amount: 10 });
     expect(lookups).toEqual([]);
@@ -430,8 +415,6 @@ describe("request shortcuts: always allow and the reviewer", () => {
     expect(asked[0]).toMatchObject({ effect: "K3", gateReason: "irreversible", rule: null });
   });
 
-  // Rule of two in the browser: it read the page (A), typed the secret (B), wants to click (C, K2).
-  // The real plan reads the runner from the database; here the browser's external destination is enough.
   const stubbed = BROWSER_TOOLS.map(
     (t) =>
       ({
@@ -459,7 +442,6 @@ describe("request shortcuts: always allow and the reviewer", () => {
         by: { kind: "reviewer", verdict: "allow" },
       },
     ]);
-    // Blind to the reasoning: neither the flags with their source (what the agent read) nor the raw input.
     expect(Object.keys(reviews[0] ?? {}).sort()).toEqual(["effect", "preview", "reason", "tool"]);
   });
 

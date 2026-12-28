@@ -126,7 +126,6 @@ describe("simulateProcess", () => {
       ],
       edges: [],
     });
-    // Untrusted content to a destination the sector holds no grant for is denied; a trusted run asks.
     expect(simulateProcess({ spec: desk, input: {}, trigger: "desk" }).wouldDo[0]?.decision).toBe("deny");
     expect(simulateProcess({ spec: desk, input: {} }).wouldDo[0]?.decision).toBe("ask");
     expect(simulateProcess({ spec: desk, input: {}, allowedServices: ["slack"] }).wouldDo[0]).toMatchObject({
@@ -268,7 +267,6 @@ describe("checks, decisions and facts (A1, A2, A3, A7, A10, G3)", () => {
 
   test("a restricted page isn't evaluated in a dry run, so its threshold can't be probed", () => {
     const hidden = { ...policy, restricted: true };
-    // The refund's amount comes from the input: below and above the hidden cap look the same.
     const outs = [100, 9_900, 10_100, 500_000].map(
       (cents) =>
         simulateProcess({ spec: refund, input: { cents }, policies: [hidden] }).steps.find(
@@ -877,11 +875,9 @@ describe("runner checks and staged writes in a dry run", () => {
     expect(sim.wouldDo).toEqual([
       { tool: "runner:rnr_1.write_files", title: "Edit", effect: "K2", decision: "ask" },
     ]);
-    // Not granted the runner, a staged write still only asks (no outside content in the run).
     expect(simulateProcess({ spec, input: { amount: 1 }, policies: [policy] }).wouldDo[0]?.decision).toBe(
       "ask",
     );
-    // A run started by outside content can't stage on a runner the sector isn't granted.
     const untrusted = simulateProcess({ spec, input: { amount: 1 }, policies: [policy], untrusted: true });
     expect(untrusted.status).toBe("failed");
     expect(untrusted.wouldDo.filter((w) => w.decision !== "deny")).toEqual([]);
@@ -965,7 +961,6 @@ describe("fan_out in walk and simulateProcess (S8, S13)", () => {
         { from: "fan_orch", to: "notify" },
       ],
     });
-    // With untrusted input (A) + fan_out raising B + external connector post raising C, rule of two asks.
     const sim = simulateProcess({
       spec,
       input: { items: ["a", "b", "c"] },

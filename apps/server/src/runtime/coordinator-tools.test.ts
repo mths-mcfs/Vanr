@@ -34,10 +34,6 @@ afterAll(() => server?.stop(), SERVER_TEST_MS);
 let n = 0;
 const email = (who: string) => `${who}${++n}@coordinator-tools.test`;
 
-/**
- * Ports that record what they were asked and answer as told. The launcher keeps the real port's promise: one run per
- * process and key, so a retry with the same key gets the first run back.
- */
 function fakePorts() {
   const launches: (ProcessLaunchInput & { authorize?: { userId: string } })[] = [];
   const coverageAsked: (string | null)[] = [];
@@ -154,10 +150,6 @@ async function seedProcess(
 const join = (workspaceId: string, sectorId: string, who: Person, role: "lead" | "member" = "member") =>
   server.deps.db.insert(sectorMembers).values({ workspaceId, sectorId, userId: who.user.id, role });
 
-/**
- * Ana owns the workspace. Beto belongs to Sales only; Carla to no sector. Sales has an active process with a run in
- * progress, a draft and a paused one; Support has one; Ops is paused; Old is archived. Lia is the Principal Agent.
- */
 async function world() {
   const fake = fakePorts();
   const ana = await signedIn(server, "Ana", email("ana"));
@@ -188,7 +180,6 @@ async function world() {
   });
   const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
   const tools = coordinatorTools(fake.ports);
-  /** A run of `agent` in the asker's own DM with it (no asker: Ana's DM, as a routine posts). */
   const session = async (asker: Person | null, agent: AgentRow = lia, channelId?: string) => {
     const dm =
       channelId ??
@@ -304,7 +295,6 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
       });
       expect(again.content).toContain("This key already started run prun_1");
 
-      // The owner starts in any live sector, here as a dry run.
       const owner = await (await w.as(w.ana))("trigger_sector_process", {
         sector: "support",
         process: "Refund",
@@ -335,14 +325,12 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
       await refused({ sector: "old", process: "Legacy" }, "Sector old not found");
       await refused({ sector: "sales", process: "Draft offer" }, "it is not published");
       await refused({ sector: "sales", process: "Cold calls" }, "it is paused");
-      // Another sector's process by its id, under a sector the member does see.
       await refused({ sector: "sales", process: w.process.refund }, "not found in Sales");
       const carla = await (await w.as(w.carla))("trigger_sector_process", {
         sector: "sales",
         process: "Follow up",
       });
       expect(carla.content).toContain("Sector sales not found");
-      // A plain member sees the sector but starts nothing, as over HTTP: only its leads and admins.
       await join(w.workspaceId, w.sector.sales, w.carla);
       for (const dryRun of [false, true]) {
         const member = await (await w.as(w.carla))("trigger_sector_process", {
@@ -355,7 +343,6 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
           "Only Sales's leads and workspace admins start its processes; ask one of them.",
         );
       }
-      // Another workspace's owner, with this workspace's ids.
       const other = await world();
       const across = await (await other.as(other.ana))("trigger_sector_process", {
         sector: w.sector.sales,
@@ -372,7 +359,6 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
     "attack: only the Principal Agent, and only for a person who asked",
     async () => {
       const w = await world();
-      // An agent that isn't the Principal Agent is an archived one now (one active agent per workspace).
       const max = await swapPrincipal(server.deps.db, {
         id: newId("agt"),
         workspaceId: w.workspaceId,
@@ -385,10 +371,8 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
       });
       const notPrimary = await (await w.as(w.ana, max))("list_sectors_status", {});
       expect([notPrimary.isError, notPrimary.content]).toEqual([true, "Not done: this agent was archived."]);
-      // A routine: nobody asked, so no one's authority to read sectors with.
       const routine = await (await w.as(null))("list_sectors_status", {});
       expect(routine.content).toBe("Sectors are read only for a person who asked in this conversation.");
-      // The role handed over mid-run stops the tools at once.
       const call = await w.as(w.ana);
       await server.deps.db
         .update(agents)
@@ -491,20 +475,16 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
       };
       const inDm = "Ask the Principal Agent in a direct message to inspect or coordinate sectors.";
       const nobody = "Sectors are read only for a person who asked in this conversation.";
-      // A shared channel: its readers would see what only Ana may.
       const shared = await w.session(w.ana, w.lia, w.general);
       refused(await shared.call("list_sectors_status", {}), inDm);
-      // A channel only Ana is in today: anyone who joins later reads the run.
       const alone = await seedChannel(server, w.workspaceId, {
         name: "ana-notes",
         visibility: "private",
         members: [w.ana],
       });
       refused(await (await w.session(w.ana, w.lia, alone)).call("list_sectors_status", {}), inDm);
-      // A DM between two people the agent was brought into.
       const pair = await w.session(w.ana, w.lia, await seedDm(server, w.workspaceId, w.ana, w.beto));
       refused(await pair.call("list_sectors_status", {}), inDm);
-      // Beto spoke in Ana's run: the run is no longer hers alone.
       const own = await w.session(w.ana);
       refused(
         await own.call(
@@ -516,11 +496,8 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
         ),
         "Someone else spoke in this run; ask again.",
       );
-      // No `personId` (nobody asked), even with a trigger message's author.
       refused(await own.call("list_sectors_status", {}, { personId: undefined }), nobody);
-      // A routine's test or review run.
       refused(await own.call("list_sectors_status", {}, { routineMode: { review: true } }), nobody);
-      // An assignment's turn and a routine's post go out as Ana while she isn't there.
       const channel = await channelRow(server, own.channelId);
       for (const meta of [
         { assignmentTurn: { assignmentId: "asg_1", itemId: "i1", n: 1 } },
@@ -605,7 +582,6 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
       const input = { sector: "sales", process: "Follow up" };
       const plan = async () => (await tool.plan?.(ctx(), input))?.payload;
 
-      // Renamed, and another process takes its name: the planned one starts, not the newcomer.
       const planned = await plan();
       await server.deps.db
         .update(processes)
@@ -617,7 +593,6 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
       expect(w.fake.launches.map((l) => l.processId)).toEqual([w.process.followUp]);
       expect(w.fake.launches.map((l) => l.processId)).not.toContain(newcomer);
 
-      // Published again while the call waited: refused, nothing starts.
       const again = await plan();
       await server.deps.db.update(processes).set({ version: 2 }).where(eq(processes.id, newcomer));
       const bumped = await tool.run(ctx(), input, { payload: again });
@@ -637,7 +612,6 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
           { flag: "A", source: "web page" },
           { flag: "B", source: "secret" },
         ]);
-      // Beto doesn't own Lia: the approval is his to decide (the route lets only him), so the gate asks.
       const beto = await w.session(w.beto);
       const asked: string[] = [];
       const rejected = await beto.call(

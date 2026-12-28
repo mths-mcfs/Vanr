@@ -31,12 +31,9 @@ import {
 import { ChildSession, killedOutcome } from "./session";
 import { BoundedWriter } from "./writer";
 
-/** Default QuickJS WASM memory ceiling (64 MiB). */
 export const DEFAULT_SANDBOX_MEMORY_BYTES = 64 * 1024 * 1024;
-/** Default QuickJS stack cap (128 KiB). */
 export const DEFAULT_SANDBOX_STACK_BYTES = 128 * 1024;
 
-/** Per-run and process-wide concurrency limiter for `code_run` subprocesses. */
 export class CodeRunAdmission {
   readonly #maxGlobal: number;
   readonly #maxPerRun: number;
@@ -87,38 +84,22 @@ export class CodeRunAdmission {
   }
 }
 
-/** Shared server-wide admission limiter for `code_run` subprocesses. */
 export const defaultCodeRunAdmission = new CodeRunAdmission({ maxGlobal: 8, maxPerRun: 1 });
 
-/** Limits and process settings of `QuickJsSandbox`. Every field has a default. */
 export interface QuickJsSandboxOptions {
-  /** Maximum binding calls per run (counted before enqueueing, including refused calls). Default 50. */
   readonly maxCalls?: number;
-  /** Maximum `describeTool(name)` lookups per run. Default 64. */
   readonly maxDescribeCalls?: number;
-  /** Maximum console bytes per run. Default 64 KiB. */
   readonly maxLogBytes?: number;
-  /** Maximum characters of one console line. Default 4,000. */
   readonly maxLogLineChars?: number;
-  /** Maximum characters of the JSON return value. Default 64 KiB. */
   readonly maxResultChars?: number;
-  /** Maximum characters of the JSON arguments of one call. Default 256 KiB. */
   readonly maxArgsChars?: number;
-  /** QuickJS stack limit. Default 128 KiB. */
   readonly stackBytes?: number;
-  /** Most bytes of binding results that may wait for the child to read them. Default 4 MiB. */
   readonly maxPendingReplyBytes?: number;
-  /** Most bytes of binding results sent to the child in one run. Default 16 MiB. */
   readonly maxReplyBytes?: number;
-  /** Override child entry path (for tests). */
   readonly childEntry?: string;
-  /** Override QuickJS WASM artifact path (for missing-artifact tests). */
   readonly wasmPath?: string;
-  /** Override QuickJS WASM path resolver (called lazily inside `run()`, for tests). */
   readonly resolveWasmPath?: () => string;
-  /** Optional concurrency admission limiter. */
   readonly admission?: CodeRunAdmission;
-  /** Called with the pid of each child process (tests use it to check the child is gone). */
   readonly onSpawn?: (pid: number) => void;
 }
 
@@ -128,7 +109,6 @@ export interface SandboxRunOptions {
   readonly memoryBytes?: number;
   readonly signal: AbortSignal;
   readonly tools?: readonly ToolSummary[];
-  /** Optional redactor run on console logs and errors on the parent BEFORE display truncation. */
   readonly redact?: (text: string) => string;
   readonly onCall: (tool: string, args: unknown, signal: AbortSignal) => Promise<CallReply>;
   readonly onDescribe?: (tool: string) => CallReply;
@@ -147,35 +127,25 @@ const DEFAULTS = {
   maxReplyBytes: 16 * 1024 * 1024,
 } as const;
 
-/** Most bytes the child may send in one run (calls, logs and the outcome), unless one frame needs more. */
 const MAX_CHILD_OUTPUT_BYTES = 16 * 1024 * 1024;
-/**
- * Upper bound on characters in a child `done` error frame (`name` <= 4,096, `message` <= 65,536, `stack` <= 65,536)
- * so small `maxArgsChars`/`maxResultChars`/`maxLogLineChars` still deliver unclipped script errors for parent redaction.
- */
+/** Bounds `done` error frames so tiny display limits still deliver full errors for redaction. */
 const MAX_DONE_ERROR_CHARS = MAX_WIRE_ERROR_NAME_CHARS + 2 * MAX_WIRE_ERROR_CHARS;
-/** Largest `start` message: the longest accepted script, JSON-escaped, plus tool summaries and limits. */
 export const MAX_START_BYTES = 6 * MAX_CODE_CHARS + 128 * 1024;
 
-// Always use `fileURLToPath(import.meta.url)` — NEVER `URL.pathname`, which leaves percent-encoding on accented paths.
+// Use `fileURLToPath`, never `URL.pathname` (breaks on percent-encoded paths).
 const here = dirname(fileURLToPath(import.meta.url));
 const moduleRequire = createRequire(fileURLToPath(import.meta.url));
 
-/** The child entry: compiled `child.js` next to this file, or `child.ts` when running from source. */
 export function childEntryPath(): string {
   const compiled = join(here, "child.js");
   return existsSync(compiled) ? compiled : join(here, "child.ts");
 }
 
-/** Explicitly resolves the matching QuickJS-ng WASM binary on disk without using `URL.pathname`. */
 export function resolveQuickJsWasmPath(): string {
   return moduleRequire.resolve("@jitl/quickjs-ng-wasmfile-release-sync/wasm");
 }
 
-/**
- * Stripped minimal environment for the Bun child process: only safe locale (and Windows `SystemRoot` when on win32).
- * Never inherits `process.env` secrets such as API keys or `DATABASE_URL`.
- */
+/** Stripped child env: safe locale only (plus Windows SystemRoot); never inherits secrets. */
 export function childEnv(
   parentEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -193,7 +163,6 @@ export function childEnv(
   return env;
 }
 
-/** Bun CLI flags for launching the isolated sandbox child process. */
 export function bunChildArgv(entry: string): string[] {
   return ["--no-env-file", entry];
 }
@@ -210,12 +179,6 @@ function positive(value: number | undefined, fallback: number): number {
   return value !== undefined && Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback;
 }
 
-/**
- * Isolated QuickJS-ng WASM sandbox running in a fresh Bun subprocess per invocation.
- * The child receives no server environment variables, dotenv loading is disabled (`--no-env-file`),
- * stdio is bounded with backpressure (`BoundedWriter`), calls execute strictly FIFO, and every exit
- * kills the child and awaits both full OS process reap and settlement of any in-flight host binding.
- */
 export class QuickJsSandbox {
   readonly #options: QuickJsSandboxOptions;
 
@@ -227,8 +190,7 @@ export class QuickJsSandbox {
     const startedAt = performance.now();
     if (opts.signal.aborted) return killedOutcome("the run was stopped before the script started");
 
-    // Resolve entry and QuickJS-ng WASM artifact lazily inside `run()` so a missing artifact
-    // never breaks server startup or module import, and fails closed as `SandboxUnavailable`.
+    // Resolve entry and WASM lazily in `run()` so missing artifacts fail closed as SandboxUnavailable.
     const entry = this.#options.childEntry ?? childEntryPath();
     if (!isRegularFile(entry)) {
       return {
@@ -302,8 +264,7 @@ export class QuickJsSandbox {
     };
     const timeoutMs = positive(opts.timeoutMs, 1);
     const deadline = startedAt + timeoutMs;
-    // Each string field is bounded in characters; JSON escaping turns one character into at most 6 bytes.
-    // Include wire log and error caps so tiny display limits still deliver full frames for parent-side redaction.
+    // JSON escaping expands chars up to 6x; keep wire caps above display limits for redaction.
     const wireLogLineChars = maxWireLogLineChars(limits.maxLogLineChars);
     const maxFrameBytes =
       6 * Math.max(limits.maxArgsChars, limits.maxResultChars, wireLogLineChars, MAX_DONE_ERROR_CHARS) +
@@ -331,8 +292,7 @@ export class QuickJsSandbox {
     });
     child.once("close", resolveReaped);
     child.once("error", () => {
-      // Only treat `error` as reaped when the process never spawned (`pid === undefined`); if it did spawn,
-      // wait for `close` so `SIGKILL` still runs and the admission slot is never released while alive.
+      // Treat `error` as reaped only if never spawned; else await `close` before releasing slot.
       if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
         resolveReaped();
       }
@@ -342,9 +302,7 @@ export class QuickJsSandbox {
     if (!stdin || !stdout || !stderr) {
       try {
         child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+      } catch {}
       await childReaped;
       return killedOutcome("the sandbox process has no stdio pipes");
     }
@@ -380,7 +338,7 @@ export class QuickJsSandbox {
         onDescribe: opts.onDescribe,
         onLog: (level, rawText) => {
           if (displayLogCapped) return;
-          // Redact BEFORE applying display line/byte truncation so no secret straddling a boundary survives.
+          // Redact before line/byte truncation so secrets straddling boundaries never leak.
           const redacted = redact(rawText);
           const text =
             redacted === OMITTED_LOG_SENTINEL
@@ -407,16 +365,14 @@ export class QuickJsSandbox {
           if (!childClosed && child.exitCode === null && child.signalCode === null) {
             try {
               child.kill("SIGKILL");
-            } catch {
-              // Child may already be gone.
-            }
+            } catch {}
           }
         },
       },
     });
     session = active;
 
-    // Listen for abort before any callback runs, then re-check: an abort during `onSpawn` must stop the run.
+    // Attach abort listener before callbacks, then re-check for aborts during `onSpawn`.
     const onAbort = (): void => active.kill("the run was stopped");
     opts.signal.addEventListener("abort", onAbort, { once: true });
     if (child.pid !== undefined) {
@@ -451,17 +407,15 @@ export class QuickJsSandbox {
 
     try {
       const outcome = await active.outcome;
-      // Ensure child is killed if not already exited, then AWAIT both OS child reap AND settlement of any in-flight call.
+      // Always kill child if alive, then await OS reap and in-flight host call settlement.
       if (!childClosed && child.exitCode === null && child.signalCode === null) {
         try {
           child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
+        } catch {}
       }
       await Promise.allSettled([childReaped, active.settleInFlight()]);
       if (outcome.ok) return outcome;
-      // Redact error fields on the parent BEFORE applying display truncation (`MAX_ERROR_NAME_CHARS` / `MAX_ERROR_CHARS`).
+      // Redact error fields before display truncation.
       const name = redact(outcome.error.name).slice(0, MAX_ERROR_NAME_CHARS);
       const message = redact(outcome.error.message).slice(0, MAX_ERROR_CHARS);
       const stack =

@@ -1,4 +1,3 @@
-// Base tools: the agent reads the schema, queries and writes rows by property and option names (no ids). Writing an existing row requires the version read (`parentVersion`); if someone saved after, the row comes back with current values and the agent decides again without overwriting.
 import type { ActorRef, BaseLinkedRow } from "@vanr/contract";
 import { effectiveFilter, type Filter, filterSchema, type Sort } from "@vanr/engine/bases/view";
 import { type Db, schema } from "@vanr/engine/db";
@@ -26,12 +25,11 @@ import { HttpError } from "../http";
 import { define, type ToolContext, type ToolDef, ToolInputError } from "./tools";
 
 const { dbDatabases, dbTables, dbViews, dbRows } = schema;
-/** The model's input: text with a NUL or half of a surrogate pair would reach SQL and fail in Postgres. */
+/** Rejects NUL bytes and lone surrogates that Postgres rejects. */
 const storable = <S extends z.ZodType>(input: S) =>
   input.refine(isStorable, { message: "Text with a NUL or a broken character" });
-/** `define` with the input checked as storable at the boundary (the content and memory tools use it too). */
 export const defineStored = <I>(def: ToolDef<I>) => define({ ...def, input: storable(def.input) });
-// the same `self` and `domain` as content-tools.ts (importing from there would make a cycle with AGENT_TOOLS)
+// Duplicated from content-tools.ts to avoid an import cycle with AGENT_TOOLS.
 const self = (ctx: ToolContext): ActorRef => ({ type: "agent", id: ctx.agent.id });
 async function domain<T>(work: Promise<T>): Promise<T> {
   try {
@@ -44,7 +42,6 @@ async function domain<T>(work: Promise<T>): Promise<T> {
 
 const escapeLike = (s: string) => s.replace(/[%_\\]/g, "\\$&");
 
-/** A database by its id or by its exact title (case does not matter). */
 async function findBase(
   ctx: ToolContext,
   ref: string,
@@ -62,7 +59,6 @@ async function findBase(
     base = found[0];
   }
   if (!base) throw new ToolInputError(`Database ${ref} not found. Use list_bases.`);
-  // a linked view: the source is the first view's
   const [own] = await db.select().from(dbTables).where(eq(dbTables.databaseId, base.id)).limit(1);
   if (own) return { base, table: own };
   const [view] = await db.select().from(dbViews).where(eq(dbViews.databaseId, base.id)).limit(1);
@@ -87,7 +83,6 @@ const optionId = (def: PropDef, v: unknown) =>
     ? (def.options?.find((o) => o.id === v || o.name.toLowerCase() === v.toLowerCase())?.id ?? v)
     : v;
 
-/** The model's filter (names) → the stored filter (property and option ids). */
 export function toFilter(table: TableRow, raw: unknown, depth = 0): Filter {
   if (depth > 3 || !raw || typeof raw !== "object") throw new ToolInputError("Invalid filter");
   const o = raw as Record<string, unknown>;
@@ -197,7 +192,6 @@ const readBaseSchema = define({
   },
 });
 
-/** Maximum row count for bounded in-memory pure-read Base recomputation before falling back to SQL. */
 export const PURE_READ_RECOMPUTE_MAX_ROWS = 2_000;
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -232,7 +226,6 @@ function rowLine(
   const mask = redact ?? ((s: string) => s);
   const values: Record<string, string> = {};
   for (const def of table.defs) {
-    // a relation: the title and the id of each linked row (the id is what the agent writes back)
     const ids = def.type === "relation" ? row.props[def.id] : undefined;
     const targetTableId = def.type === "relation" ? def.relation?.tableId : undefined;
     const rawText = Array.isArray(ids)
@@ -304,10 +297,7 @@ const queryBase = define({
       return [head, ...page.rows.map((r) => rowLine(table, r, names, linked, ctx.redact))].join("\n");
     }
 
-    // Pure-read mode (`code_run`):
-    // Resolve the base, source table, view, linked-table freshness, pending dirty propagation notices,
-    // and either bounded rows + linked rows OR the paged SQL result + linked titles inside ONE short
-    // `REPEATABLE READ, READ ONLY` transaction so zero DB reads happen before BEGIN or after COMMIT.
+    // Pure-read mode: single short REPEATABLE READ, READ ONLY tx with zero reads outside it.
     const maxRecomputeRows = ctx.pureReadRecomputeMaxRows ?? PURE_READ_RECOMPUTE_MAX_ROWS;
     throwIfAborted(ctx.signal);
 
@@ -336,7 +326,6 @@ const queryBase = define({
 
           const formulaPlan = planFormulas(table.defs);
           const volatileStale = formulaPlan.volatile && table.calcDay !== todayDay;
-          // Any pending calc version covers formulas (valid or invalid), rollups, and schema type migrations.
           const hasPendingCalc = table.calcDoneVersion < table.calcVersion;
           const hasPendingDirty = await hasPendingLinkedDirty(tx, table, ctx.signal);
           const rollupStatus = await linkedRollupStatus(tx, table, todayDay, ctx.signal);
@@ -373,8 +362,7 @@ const queryBase = define({
                 linked,
               };
             }
-            // Select only columns needed for formulas/rollups/filter/sort/display — never pull heavy `body`.
-            // Enforce the cap directly on SELECT (`maxRecomputeRows + 1`).
+            // Skip heavy `body` and enforce cap via SELECT LIMIT `maxRecomputeRows + 1`.
             const allRows = await tx
               .select({
                 id: dbRows.id,
@@ -489,7 +477,7 @@ const queryBase = define({
         ? ` [freshness: volatile formulas computed in memory for ${todayDay}; stored index from ${snap.table.calcDay ?? "unknown"}]`
         : "";
     const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.${freshness}`;
-    // Normalize any pending SQL-fallback rows before rendering so `propText` never throws on pre-migration shapes.
+    // Normalize pre-migration rows before rendering so `propText` never throws.
     const displayRows =
       snap.mode === "sql" && snap.table.calcDoneVersion < snap.table.calcVersion
         ? page.rows.map((r) =>
@@ -504,7 +492,6 @@ const queryBase = define({
   },
 });
 
-/** The value the model sent → the stored value: text becomes the property's type (an option by its name). */
 function toValue(def: PropDef, v: unknown): unknown {
   if (v === null) return null;
   if (def.type === "text" || def.type === "url") {
@@ -555,7 +542,6 @@ const upsertBaseRows = define({
   async run(ctx, input) {
     const { base, table } = await findBase(ctx, input.base);
     const names = await namesOf(ctx.deps.db, ctx.workspaceId);
-    // Every row is checked before anything is written: one wrong row leaves the whole batch out.
     const problems: string[] = [];
     const planned: { n: number; id?: string; parentVersion?: number; props: Record<string, unknown> }[] = [];
     for (const [i, r] of input.rows.entries()) {
@@ -575,7 +561,7 @@ const upsertBaseRows = define({
     const lines: string[] = [];
     let at: (typeof planned)[number] | undefined;
     try {
-      // The rows and the receipt in one transaction: all of it or none, and an undo that covers exactly it.
+      // Rows and undo receipt commit in one transaction.
       await rewriteRows(ctx.deps, table, self(ctx), async (ops) => {
         for (const p of planned) {
           at = p;
@@ -590,8 +576,7 @@ const upsertBaseRows = define({
             .from(dbRows)
             .where(and(eq(dbRows.id, p.id), eq(dbRows.tableId, ops.table.id)));
           const row = await ops.update(p.id, { props: p.props, parentVersion: p.parentVersion });
-          // the same row twice in the call is one entry (the first one's before, the last one's version): the
-          // undo checks one version per row
+          // Repeated row in one call collapses to one undo entry (first before, last version).
           const again = updated.find((u) => u.id === row.id);
           if (again) Object.assign(again, { after: row.props, version: row.version });
           else

@@ -1,4 +1,4 @@
-// Principal Agent tools to configure sectors: create, update, pause/resume, list/manage grants and summarize activity. They apply the same rules as the HTTP routes and re-read the caller's authority when running, so a role lost while an approval waited stops the change; every production change asks first and never remembers a rule.
+// Matches HTTP rules, rechecks auth on run, prod writes always ask.
 import {
   can,
   type SectorExecutionProfile,
@@ -39,10 +39,8 @@ import { coordinatorRequester, findSector, type Requester, scoped, sectorRef, sh
 
 const { members, sectorGrants } = schema;
 
-/** A refused call: it does nothing, reads as such at the gate, and its refusal comes back from `run`, scoped. */
 type Refused = { refused: string };
 
-/** The person as the sector service reads them. */
 async function memberFor(ctx: ToolContext, r: Requester): Promise<WorkspaceMember> {
   const [m] = await ctx.deps.db
     .select({ handle: members.handle })
@@ -52,7 +50,6 @@ async function memberFor(ctx: ToolContext, r: Requester): Promise<WorkspaceMembe
   return { workspaceId: ctx.workspaceId, userId: r.userId, role: r.role, handle: m.handle };
 }
 
-/** A sector the person may see, with what they may do on it, read now. */
 async function accessTo(
   ctx: ToolContext,
   ref: string,
@@ -63,7 +60,6 @@ async function accessTo(
   return { me, access: await sectorAccess(ctx.deps.db, me, sector.id) };
 }
 
-/** The service's refusal (403, 404, 409) as the tool's, for the person who asked. */
 async function service<T>(work: Promise<T>): Promise<T> {
   try {
     return await work;
@@ -73,10 +69,6 @@ async function service<T>(work: Promise<T>): Promise<T> {
   }
 }
 
-/**
- * A production write's plan: an internal write that asks the person every time, with no rule to remember (`ask`).
- * A lead's own edit (`ask: false`) runs as any internal write. A refusal plans as a read that does nothing.
- */
 async function planWrite(
   build: () => Promise<{ payload: unknown; preview: Preview; ask: boolean } | Refused>,
 ): Promise<ToolPlan> {
@@ -92,7 +84,6 @@ async function planWrite(
   }
 }
 
-/** The payload the call runs under (the approved one), or the refusal it planned. */
 function plannedOf<P>(planned: PlannedCall | undefined): P {
   const payload = planned?.payload as P | Refused | undefined;
   if (!payload) throw new ToolInputError("Nothing was planned for this call; ask again.");
@@ -106,7 +97,6 @@ const notAdmin = (what: string) => `Only workspace admins ${what}; ask one of th
 const notLead = (sector: SectorRow) =>
   `Only ${sector.name}'s leads and workspace admins change it; ask one of them.`;
 
-/** The sector the payload names, read again with the person's authority as it is now. */
 async function recheck(ctx: ToolContext, sectorId: string) {
   const { me, access } = await accessTo(ctx, sectorId);
   return { me, access, sector: access.sector };
@@ -119,7 +109,6 @@ const createInput = z
     description: z.string().max(2000).optional(),
     budgetPerMonthUsd: sectorBudgetInput.optional(),
     policy: sectorPolicyInput.optional(),
-    // A new sector holds no grants yet: its credential and runner come after, with update_sector.
     executionProfile: sectorProfileInput.omit({ credentialId: true, runnerId: true }).optional(),
   })
   .strict()
@@ -176,10 +165,6 @@ const updateInput = z
 
 type UpdateInput = z.infer<typeof updateInput>;
 
-/**
- * The fields only an admin sets: what the sector may spend, its rules, and the key, runner and concurrency limit it
- * runs with.
- */
 const adminFields = (patch: SectorPatch) =>
   patch.budgetPerMonthUsd !== undefined ||
   patch.policy !== undefined ||
@@ -187,12 +172,7 @@ const adminFields = (patch: SectorPatch) =>
   patch.executionProfile?.runnerId !== undefined ||
   patch.executionProfile?.maxConcurrency !== undefined;
 
-/**
- * The profile to send. The service replaces the model, fast model, effort and token cap as sent: a field the call
- * leaves out keeps the sector's current one, so setting only the credential, runner or concurrency limit never clears
- * the model. Admin-only fields (`credentialId`, `runnerId`, `maxConcurrency`) stay out of `kept`: the service
- * preserves them atomically under row lock when omitted, so lead edits neither wipe them nor trip `adminFields`.
- */
+/** Omitted admin fields stay out of `kept` so lead edits preserve them under lock. */
 function profileFor(current: SectorExecutionProfile, asked: SectorExecutionProfile): SectorExecutionProfile {
   const { model, fastModel, effort, maxTokens } = current;
   const kept: SectorExecutionProfile = { model, fastModel, effort, maxTokens };
@@ -302,7 +282,6 @@ export const resumeSectorTool = () =>
       const { access, sector } = await recheck(ctx, sectorId);
       if (!access.manage) throw new ToolInputError(notLead(sector));
       const row = await service(resumeSector(ctx.deps.db, access, ctx.deps.now()));
-      // Committed: the sector's paused process runs look again now, not at their next check (as the HTTP route).
       await ctx.deps.processes?.resumeSectorPaused(row.workspaceId, row.id);
       sectorChanged(ctx.deps, row.workspaceId, row.id);
       return `Resumed ${row.name}: its paused runs go on.`;
@@ -344,10 +323,7 @@ const GRANT_KINDS = [
 
 const GRANT_ONLY = ["resourceKind", "resourceId", "mode", "policy"] as const;
 
-/**
- * One flat object, not a union: the providers take a tool's input schema only with a top-level `"type": "object"`,
- * which a discriminated union's `oneOf` lacks. The action's fields are checked here instead.
- */
+// Flat object (not discriminated union): providers require top-level `"type": "object"`.
 const grantInput = z
   .object({
     action: z.enum(["grant", "revoke"]),
@@ -392,7 +368,6 @@ type PlannedGrant = { sectorId: string } & (
   | { action: "revoke"; grantId: string }
 );
 
-/** The action the input names, with its fields (the schema checked which ones it has). */
 function grantAction(input: GrantInput, sectorId: string): PlannedGrant {
   if (input.action === "revoke") return { sectorId, action: "revoke", grantId: input.grantId ?? "" };
   const { resourceKind, resourceId, mode, policy } = input;
@@ -502,7 +477,6 @@ export const summarizeSectorActivityTool = (ports: CoordinatorPorts) =>
     },
   });
 
-/** The sector configuration tools, over the ports the server binds. */
 export function sectorCoordinatorTools(ports: CoordinatorPorts) {
   return [
     createSectorTool(),

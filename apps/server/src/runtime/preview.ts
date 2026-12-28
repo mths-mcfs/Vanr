@@ -1,4 +1,3 @@
-// Preview of the exact effect on the approval card: whole text, final recipients, resolved links and diff. Links show the destination the browser would open (`[text](url)` and `<a href>`), never followed over the network.
 import { diffArrays } from "diff";
 
 const MD_LINK = /\[([^\]\n]{0,300})\]\((\S{1,2000}?)(?:\s+"[^"]*")?\)/g;
@@ -13,10 +12,7 @@ function hostOf(url: string): string | null {
   }
 }
 
-/**
- * Links of the text with their real destination. A link whose text looks like another address is marked as
- * "text → destination", so the person sees that `[bank.com](http://other.site)` goes somewhere else.
- */
+/** Marks misleading links as "text → destination" without following them over network. */
 export function linksIn(text: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -49,16 +45,10 @@ export function linksIn(text: string): string[] {
   return out;
 }
 
-/** Above this many line pairs, the diff is skipped: the whole text goes out and the new one comes in. */
 const DIFF_MAX_PAIRS = 4_000_000;
 
 const MARK = { added: "+ ", removed: "- ", same: "  " } as const;
 
-/**
- * Line diff in a short unified format: `+` new line, `-` removed line, `  ` unchanged. The lines are compared
- * whole (the `diff` package's array diff, a minimal edit script). Very large texts fall back to
- * "everything out, everything in" instead of spending the time.
- */
 export function lineDiff(before: string, after: string): string {
   const oldLines = before.split("\n");
   const newLines = after.split("\n");

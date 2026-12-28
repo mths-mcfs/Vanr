@@ -1,4 +1,4 @@
-// Assignment routes: state transitions (closing, asking for changes) run in one transaction with the assignment's row locked, so two people at once (or a double click) end in one outcome.
+// Transitions lock the assignment row in one transaction so concurrent writes converge.
 import type {
   AssignmentExecutor,
   AssignmentHarness,
@@ -56,14 +56,12 @@ export const closedError = () => new HttpError(409, "assignment.closed", "This a
 const submissionClosed = () =>
   conflict("assignment.submission_closed", "This submission was already answered");
 
-/** The assignment's row, locked until the transaction ends: whoever moves it next waits for this one. */
 async function lockAssignment(tx: Tx, id: string): Promise<AssignmentRow> {
   const [row] = await tx.select().from(assignments).where(eq(assignments.id, id)).for("update");
   if (!row || isClosed(row)) throw closedError();
   return row;
 }
 
-/** Who edits the agent's defaults: who manages agents or the agent's owner. */
 export const editsAgent = (me: WorkspaceMember, agent: AgentRow) =>
   can(me.role, "manage_agents") || agent.ownerUserId === me.userId;
 
@@ -72,10 +70,6 @@ export function requireManager(me: WorkspaceMember, row: AssignmentRow) {
     throw new HttpError(403, "assignment.forbidden", "Only the owner can change this assignment");
 }
 
-/**
- * The executor runs on the runner, the tool is on, the CLI is logged in to a plan and the person (the
- * assignment's owner) may use that plan: who paired it.
- */
 export function executorAvailable(
   runner: RunnerRow | null,
   executor: "claude_code" | "codex",
@@ -86,7 +80,6 @@ export function executorAvailable(
 
 const EXECUTOR_LABEL = { claude_code: "Claude Code", codex: "Codex" } as const;
 
-/** 409 when the executor can't run this assignment on that runner, with the reason. */
 export function requireExecutor(runner: RunnerRow | null, executor: "claude_code" | "codex", userId: string) {
   if (!runner) throw conflict("assignment.needs_environment", "Pick a runner for this assignment");
   if (!executorAvailable(runner, executor, userId))
@@ -105,16 +98,12 @@ export async function environmentReady(deps: AppDeps, row: AssignmentRow) {
   if (!deps.runners.isOnline(runner.id)) throw conflict("runner.offline", "The runner is offline");
   if (!canUsePlan(row.ownerId, runner))
     throw conflict("assignment.personal_plan", "That runner's plan is personal to who paired it");
-  // The runner may have changed since the executor was chosen: it still has to run it.
   if (row.executor !== "agent") requireExecutor(runner, row.executor, row.ownerId);
 }
 
 const queues = new Map<string, Promise<unknown>>();
 
-/**
- * One at a time per key, in this process (the server is a single process, as the job queue in engine.ts
- * assumes): creating an assignment on an existing thread checks the thread and writes the card in order.
- */
+/** Per-key in-memory mutex (single process), matching engine.ts job queue. */
 export function serialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const run = (queues.get(key) ?? Promise.resolve()).then(fn, fn);
   const tail = run.then(
@@ -128,10 +117,6 @@ export function serialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-/**
- * The owner's settings on the locked row: a limit left out keeps the value it has now (two managers changing
- * different limits at once both stay).
- */
 export async function patchAssignment(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -146,7 +131,6 @@ export async function patchAssignment(
   const next = await deps.db.transaction(async (tx) => {
     const [fresh] = await tx.select().from(assignments).where(eq(assignments.id, row.id)).for("update");
     if (!fresh) throw closedError();
-    // Who manages is decided on the locked row: a hand-over committed meanwhile counts.
     requireManager(me, fresh);
     const given = input.limits;
     const pick = (v: number | null | undefined, was: number | null) => (v !== undefined ? v : was);
@@ -238,7 +222,6 @@ export async function harnessOf(
 
 const jobRunning = () => conflict("assignment.job_running", "Wait for the running job or stop it first");
 
-/** Whether the assignment has a job queued or running, read in `tx`. */
 async function hasRunningJob(tx: Tx, assignmentId: string) {
   const [running] = await tx
     .select({ id: schema.runnerJobs.id })
@@ -253,10 +236,7 @@ async function hasRunningJob(tx: Tx, assignmentId: string) {
   return !!running;
 }
 
-/**
- * The assignment's row locked for a settings change that was decided on `row`: who manages is checked again,
- * and the fields the decision stood on must not have moved (otherwise `assignment.changed`).
- */
+/** Locks row, rechecks manager role, and rejects stale decision fields (`assignment.changed`). */
 async function lockForSettings(
   tx: Tx,
   me: WorkspaceMember,
@@ -272,10 +252,6 @@ async function lockForSettings(
   return fresh;
 }
 
-/**
- * Changes the executor (and the model). An executor on the runner needs the runner with it. In the
- * assignment's job queue and on its locked row, so no job starts on the old executor meanwhile.
- */
 export async function setHarness(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -295,7 +271,6 @@ export async function setHarness(
   return next;
 }
 
-/** The executor's write, on the locked row: the runner and the owner it was checked against still hold. */
 export function setHarnessOnLockedRow(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -314,10 +289,6 @@ export function setHarnessOnLockedRow(
   });
 }
 
-/**
- * Picks the assignment's runner (and its folder: "" clears it, absent keeps it). The executor must run there.
- * In the job queue and on the locked row: a job start in progress lands first and is seen, or reads the new one.
- */
 export async function setRunner(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -333,7 +304,6 @@ export async function setRunner(
   return next;
 }
 
-/** The runner's write, on the locked row: the executor and the owner it was checked against still hold. */
 export function setRunnerOnLockedRow(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -383,7 +353,6 @@ export async function settingsOf(
   };
 }
 
-/** Tells the executor what the person wants: the agent through the thread; Claude Code/Codex in a resumed job. */
 export async function tell(
   deps: AppDeps,
   row: AssignmentRow,
@@ -399,17 +368,12 @@ export async function tell(
     const job = await startAssignmentJob(deps, row, { extra: text });
     return { delivered: true, jobId: job.id };
   } catch (err) {
-    // Another message opened the job meanwhile: this one waits, as if the job were already running.
     if (err instanceof HttpError && err.code === "assignment.job_running") return { delivered: false };
     throw err;
   }
 }
 
-/**
- * `tell` after a person's answer that already counts. Whether to tell comes from the assignment as it is after the
- * answer (`when`), not from a read taken before it. A runner that can't take it (offline) doesn't fail the answer;
- * the miss is logged. Returns whether it was told.
- */
+/** Evaluates `when` on post-answer state; offline runner logs without failing the answer. */
 export async function tellIfPossible(
   deps: AppDeps,
   assignmentId: string,
@@ -428,12 +392,6 @@ export async function tellIfPossible(
   }
 }
 
-/**
- * Closes the assignment (done or canceled) once, even with two clicks or two people. In one transaction on the
- * locked row: accepts the given submission (or every pending one when done), supersedes the rest, expires the
- * commands that waited and moves the status. Then it stops the agent and the jobs, copies to the wiki if asked
- * and tells.
- */
 export async function finishAssignment(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -475,7 +433,6 @@ export async function finishAssignment(
   publishAssignment(deps, next, "status");
   stopAgentRun(deps, next, me);
   await cancelJobs(deps, next);
-  // The copy is extra: the assignment is closed already, so a failed copy is logged and the close goes on.
   if (input.wiki) {
     await copyToWiki(deps, next, me.userId).catch((err) =>
       log.error("assignment.wiki_copy_failed", { assignmentId: row.id, err }),
@@ -488,11 +445,6 @@ export async function finishAssignment(
   return next;
 }
 
-/**
- * The person asks for changes on a pending submission: on the locked row, the submission is answered and the
- * assignment goes back to work; the request becomes a person's plan item that the engine works on and the
- * verifier checks.
- */
 export async function requestSubmissionChanges(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -542,25 +494,18 @@ export async function requestSubmissionChanges(
   return next;
 }
 
-/**
- * Hands the assignment over on its locked row: the owner, the runner and the executor must still be the ones the
- * caller decided on (two hand-overs at once: the second finds it changed), and a runner left behind must have no
- * job running. The new owner leaves the participants; the old one stays as who decides.
- */
 export async function transferAssignment(
   deps: AppDeps,
   me: WorkspaceMember,
   row: AssignmentRow,
   input: { userId: string; runnerId: { set: string | null } | null },
 ): Promise<AssignmentRow> {
-  // In the assignment's job queue: a job start in progress either lands first (and is seen running here) or
-  // reads the new owner and runner after.
+  // Inside assignment job queue so in-flight starts see either old or new owner/runner.
   const next = await withAssignmentJobs(row.id, () => transferOnLockedRow(deps, me, row, input));
   publishAssignment(deps, next, "participants");
   return next;
 }
 
-/** The hand-over's write, on the assignment's row locked: the owner, runner and executor checked again there. */
 export function transferOnLockedRow(
   deps: AppDeps,
   me: WorkspaceMember,

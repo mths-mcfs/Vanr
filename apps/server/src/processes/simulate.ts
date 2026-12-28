@@ -1,4 +1,4 @@
-// A process run without effects: the dry run (`mode: "dry_run"`) and the interpreter pieces the live motor shares with it. `simulateProcess` is pure (spec, input, policy data): it walks the graph, evaluates JSON templates under fixed eval and byte budgets, classifies effects as the gate sees them, and writes, calls or sends nothing. Runner checks are listed as simulated and never run.
+// Pure dry-run walker and template evaluator shared with the live motor; emits no effects.
 import type { EffectClass, RiskReason } from "@vanr/contract";
 import {
   type BusinessCIFinding,
@@ -18,17 +18,14 @@ import {
 import { type ProcessSpec, type ProcessStep, runnerOfService } from "@vanr/engine/process-spec";
 import { SENSITIVE_TOOL } from "../integrations/catalog";
 
-/** Where a step stands, as the walk reads it. Only the latest attempt of each step counts. */
 export interface StepState {
   status: "failed" | "pending" | "running" | "skipped" | "succeeded" | "waiting";
-  /** What the step produced that a labeled edge can follow. */
   outcome: string | null;
 }
 
 const settled = (s: StepState | undefined) =>
   s !== undefined && (s.status === "succeeded" || s.status === "skipped" || s.status === "failed");
 
-/** The steps in an order where every step comes after the steps that lead to it; ties keep the spec's order. */
 export function topoOrder(spec: ProcessSpec): ProcessStep[] {
   const index = new Map(spec.steps.map((s, i) => [s.id, i]));
   const indegree = new Map(spec.steps.map((s) => [s.id, 0]));
@@ -52,36 +49,25 @@ export function topoOrder(spec: ProcessSpec): ProcessStep[] {
 }
 
 export interface WalkResult {
-  /** The next step to run, in walk order; null when none can run now. */
   ready: ProcessStep | null;
-  /** Steps that became unreachable: none of their incoming edges was taken. */
   skipped: string[];
-  /** Every step settled. */
   complete: boolean;
 }
 
-/** A yes: the only outcome that takes the unlabeled edges out of a check or a decision. */
 const AFFIRMATIVE: ReadonlySet<string> = new Set(["approved", "approve"]);
 export const isAffirmative = (outcome: string | null) => outcome !== null && AFFIRMATIVE.has(outcome);
 
-/** Steps whose outcome is a yes or a no: a no goes only where an edge labeled for it leads. */
 const CHECKS: ReadonlySet<ProcessStep["kind"]> = new Set(["business_ci", "debate_check", "wait_decision"]);
 export const isCheck = (step: Pick<ProcessStep, "kind">) => CHECKS.has(step.kind);
 
-/** Whether an unlabeled edge out of a step of `kind` that produced `outcome` is taken. */
 export function followsUnlabeled(kind: ProcessStep["kind"] | undefined, outcome: string | null): boolean {
   if (outcome === "timeout") return false;
   return kind !== undefined && CHECKS.has(kind) ? isAffirmative(outcome) : true;
 }
 
-/**
- * Whether a check's `outcome` lets the run go on: a yes, or an outcome some edge is labeled for. Anything else (a
- * blocked verdict, a refusal, a dismissed or canceled decision) fails the step.
- */
 export const checkRouted = (spec: ProcessSpec, step: ProcessStep, outcome: string | null) =>
   !isCheck(step) || isAffirmative(outcome) || (outcome !== null && hasEdgeFor(spec, step.id, outcome));
 
-/** `from` and every step after it. */
 function reach(spec: ProcessSpec, from: readonly string[]): Set<string> {
   const seen = new Set<string>();
   const queue = [...from];
@@ -94,12 +80,7 @@ function reach(spec: ProcessSpec, from: readonly string[]): Set<string> {
   return seen;
 }
 
-/**
- * Checks whose settled outcome wasn't affirmative: any step reachable from an untaken edge out of one of these
- * checks can only run if a taken edge reaches it from that check's own executed branch, never through an
- * unrelated second path (`prep → send` beside `ask → send`, custom-labeled yes edges, or a reject branch whose
- * escalation never fired).
- */
+/** Non-affirmative checks block downstream steps unless reached via their own executed branch. */
 function activeRefusals(spec: ProcessSpec, known: ReadonlyMap<string, StepState>) {
   return spec.steps.flatMap((step) => {
     const s = known.get(step.id);
@@ -111,7 +92,6 @@ function activeRefusals(spec: ProcessSpec, known: ReadonlyMap<string, StepState>
   });
 }
 
-/** Picks the next step of a valid spec. Settled steps keep their state; the caller records the skips. */
 export function walk(spec: ProcessSpec, states: ReadonlyMap<string, StepState>): WalkResult {
   const kindOf = new Map(spec.steps.map((s) => [s.id, s.kind]));
   const known = new Map(states);
@@ -149,8 +129,7 @@ export function walk(spec: ProcessSpec, states: ReadonlyMap<string, StepState>):
       continue;
     }
     if (undecided) continue;
-    // Refusals hold back side effects and leaf worker steps, never checks or steps feeding a check; if a refused
-    // effect prevents a downstream check from running, that skipped check also holds everything behind it.
+    // Refusals hold side effects/leaves, not checks; skipped checks still hold steps behind them.
     const acts =
       isEffect(step) ||
       ((step.kind === "agent_task" || step.kind === "fan_out") &&
@@ -171,11 +150,9 @@ export function walk(spec: ProcessSpec, states: ReadonlyMap<string, StepState>):
   return { ready, skipped, complete };
 }
 
-/** Whether some edge out of `stepId` is labeled with `outcome`. */
 export const hasEdgeFor = (spec: ProcessSpec, stepId: string, outcome: string) =>
   spec.edges.some((e) => e.from === stepId && e.when === outcome);
 
-/** The steps that lead to `stepId`, nearest last (walk order), so a nearer step's number wins in `factsOf`. */
 function upstreamOf(spec: ProcessSpec, stepId: string): string[] {
   const seen = new Set<string>();
   const queue = [stepId];
@@ -192,10 +169,6 @@ function upstreamOf(spec: ProcessSpec, stepId: string): string[] {
     .map((s) => s.id);
 }
 
-/**
- * The data a step reads: the run's input and the outputs of the steps its context names. A `business_ci` step that
- * names none reads every step before it, so its rules see the numbers the run computed, not only its input.
- */
 export function contextOf(
   spec: ProcessSpec,
   step: ProcessStep,
@@ -214,14 +187,10 @@ export function contextOf(
 
 export class TemplateError extends Error {}
 
-/** How many values one evaluation may compute. */
 const EVAL_BUDGET = 10_000;
-/** The most a step's output may weigh as JSON; a bigger one fails the step (`process.output_too_large`). */
 export const MAX_STEP_OUTPUT_BYTES = 64 * 1024;
-/** The most a launch's or a simulation's input may weigh as JSON. */
 export const MAX_INPUT_BYTES = 64 * 1024;
 
-/** The JSON size of `v` in bytes, counted only up to `limit` (it stops early past it). */
 export function sizeWithin(v: unknown, limit: number): number {
   let total = 0;
   const visit = (x: unknown): void => {
@@ -289,10 +258,6 @@ const num = (v: unknown, op: string): number => {
   return v;
 };
 
-/**
- * Evaluates a `deterministic_code` source against the step's context. The source must be one JSON object; its
- * result must be one too, and its `outcome` (a string) is what labeled edges follow.
- */
 export function evaluateTemplate(source: string, scope: unknown): Record<string, unknown> {
   let parsed: unknown;
   try {
@@ -306,7 +271,7 @@ export function evaluateTemplate(source: string, scope: unknown): Record<string,
   const spend = () => {
     if (--budget < 0) throw new TemplateError("The template computes too much");
   };
-  // Every value read or built counts its size, so repeating a big input can't grow the output past the cap.
+  // Charge every value read/built so repeating a large input cannot blow past the cap.
   const weigh = (v: unknown) => {
     bytes -= sizeWithin(v, bytes + 1);
     if (bytes < 0) throw new TemplateError(`The template's output passes ${MAX_STEP_OUTPUT_BYTES} bytes`);
@@ -343,7 +308,7 @@ export function evaluateTemplate(source: string, scope: unknown): Record<string,
 
 function operate(op: string, raw: unknown, ev: (v: unknown) => unknown): unknown {
   const args = Array.isArray(raw) ? raw : [raw];
-  // `$if`, `$and`, `$or` and `$coalesce` evaluate lazily, like their operators.
+  // Lazy evaluation for `$if`, `$and`, `$or`, and `$coalesce`.
   if (op === "$if") {
     if (args.length !== 3) throw new TemplateError("$if takes [condition, then, else]");
     return ev(args[0]) === true ? ev(args[1]) : ev(args[2]);
@@ -393,37 +358,26 @@ function operate(op: string, raw: unknown, ev: (v: unknown) => unknown): unknown
   throw new TemplateError(`Unknown operator ${op}`);
 }
 
-/** The `outcome` field of a step's output, when it is a string. */
 export const outcomeOf = (output: Record<string, unknown> | null | undefined): string | null =>
   typeof output?.outcome === "string" ? output.outcome : null;
 
 const rank = (e: EffectClass) => EFFECT_CLASSES.indexOf(e);
 export const stricter = (a: EffectClass, b: EffectClass): EffectClass => (rank(a) >= rank(b) ? a : b);
 
-/**
- * The server's class of a connector action, as the agent runtime classifies connector tools: a name that moves money,
- * deletes, publishes or sends is K3; any other outside action is at least K2. The spec's `effect` only adds to it.
- */
 export function classifyConnectorAction(service: string, action: string): EffectClass {
   return SENSITIVE_TOOL.test(`${service}.${action}`) ? "K3" : "K2";
 }
 
-/** What the server knows about an effect besides the spec. */
 export interface EffectContext {
-  /** The server's class for a connector action; absent, `classifyConnectorAction`'s. */
   serverEffect?: EffectClass | null;
-  /** The sector may reach the connector's destination. Absent: it may not, and the gate asks or denies. */
   destinationAllowed?: boolean;
-  /** A workspace rule (or a policy gap) that wants a person on this call. */
   policy?: "ask" | null;
 }
 
 const SECRET_KEY = /(pass(word)?|secret|token|api[_-]?key|auth|credential|cookie|session|private[_-]?key)/i;
 const PREVIEW_CHARS = 2_000;
-/** What a cut list or object says about the part the card leaves out. */
 const more = (n: number) => `+${n} more`;
 
-/** The input as an approver reads it: secrets hidden, long text cut, the whole bounded. */
 export function inputSummary(input: Record<string, unknown>): string {
   let nodes = 300;
   const clean = (v: unknown, depth: number): unknown => {
@@ -460,7 +414,6 @@ export function inputSummary(input: Record<string, unknown>): string {
   return text.length > PREVIEW_CHARS ? `${text.slice(0, PREVIEW_CHARS)}…` : text;
 }
 
-/** The recipients an input names (`to`, `cc`, `recipients`, `email`, `channel`), for the approval card. */
 function recipientsOf(input: Record<string, unknown>): string[] {
   const out: string[] = [];
   for (const k of ["to", "cc", "bcc", "recipients", "recipient", "email", "channel"]) {
@@ -474,7 +427,6 @@ type EffectStep = Extract<ProcessStep, { kind: "connector_action" | "mutate_work
 const isEffect = (s: ProcessStep): s is EffectStep =>
   s.kind === "connector_action" || s.kind === "mutate_workspace";
 
-/** A connector call or a workspace write as the effect gate sees it, with what the approver is shown. */
 export function effectCall(
   step: Extract<ProcessStep, { kind: "connector_action" | "mutate_workspace" }>,
   ec: EffectContext = {},
@@ -492,10 +444,10 @@ export function effectCall(
     const { service, action, effect: declared } = step.config;
     const input = step.config.input ?? {};
     const tool = `${service}.${action}`;
-    // The server's class may call a read K0, but never goes under the spec's class or a sensitive name's K3.
+    // Server class may lower reads to K0, never below spec class or sensitive K3.
     const server = ec.serverEffect ?? classifyConnectorAction(service, action);
     const effect = stricter(stricter(declared, server), SENSITIVE_TOOL.test(tool) ? "K3" : "K0");
-    // A read from outside brings untrusted content in (flag A); anything else acts outside.
+    // External read (K0) raises Flag A; all other external actions raise Flag C.
     if (effect === "K0")
       return {
         tool,
@@ -518,7 +470,6 @@ export function effectCall(
   const { target, operation } = step.config;
   const input = step.config.input ?? {};
   const tool = `workspace.${target}.${operation}`;
-  // Deleting is the irreversible write: it stays with a person.
   const effect: EffectClass = operation === "delete" ? "K3" : "K1";
   return {
     tool,
@@ -530,20 +481,15 @@ export function effectCall(
   };
 }
 
-/** Where a run came from: outside content (a desk customer, a webhook, an email, an untrusted event) or not. */
 export interface Provenance {
   untrusted: boolean;
   source: string | null;
 }
 
-/**
- * A run's risk flags, cumulative: A when outside content started it, B once a step read the workspace's data (a
- * Base, an agent's work), C once it acted outside. A run holding all three asks a person (the rule of two).
- */
+/** Cumulative flags: A untrusted input, B workspace read, C external action (rule of two). */
 export function riskOf(
   run: { trigger: string } & Partial<Provenance>,
   done: readonly ProcessStep[] = [],
-  /** What the server knew about each effect that ran (its class), as the gate saw it then. */
   contextFor: (step: EffectStep) => EffectContext = () => ({}),
 ): RiskTracker {
   const risk = new RiskTracker();
@@ -554,7 +500,6 @@ export function riskOf(
   return risk;
 }
 
-/** Raises what a step that ran adds to the run's risk. */
 export function raiseAfter(risk: RiskTracker, step: ProcessStep, call?: GateCall) {
   if (step.kind === "query_base" || step.kind === "agent_task" || step.kind === "fan_out")
     risk.raise({ flag: "B", source: `${step.kind} ${step.id}` });
@@ -562,9 +507,7 @@ export function raiseAfter(risk: RiskTracker, step: ProcessStep, call?: GateCall
     risk.record(call ?? effectCall(step));
 }
 
-/** A policy page with its rules, as a run may use it. */
 export interface ScopedPolicy extends BusinessCIPolicy {
-  /** The page has an access list: its id, rules and messages stay out of what the run shows. */
   restricted?: boolean;
 }
 
@@ -578,10 +521,6 @@ export interface CiFinding {
 const RESTRICTED_FINDING = "A restricted policy does not allow this action";
 const RESTRICTED_DRY = "A restricted policy is checked only in a live run";
 
-/**
- * The numbers a Business CI rule can read about the action: the input's top-level numbers, then the read steps'
- * (a step's output always wins over the input), then the effect's own input (`extra`).
- */
 export function factsOf(
   ctx: { input: Record<string, unknown>; steps: Record<string, Record<string, unknown>> },
   extra: readonly Record<string, unknown>[] = [],
@@ -600,7 +539,6 @@ export function factsOf(
   return facts;
 }
 
-/** The effect steps a `business_ci` step gates: what its yes leads to (unlabeled or approved edges) and after. */
 export function gatedEffects(spec: ProcessSpec, stepId: string): EffectStep[] {
   const byId = new Map(spec.steps.map((s) => [s.id, s]));
   const seen = new Set<string>();
@@ -626,10 +564,6 @@ const redact = (f: BusinessCIFinding, restricted: ReadonlySet<string>): CiFindin
 
 type FactScope = Parameters<typeof factsOf>[0];
 
-/**
- * The deterministic stage of `policies` on each call, each read with its own input's numbers over the context's
- * (`factsOf(ctx, [call.input])`); the worst outcome wins, restricted pages' findings hidden.
- */
 export function policyVerdict(input: {
   calls: readonly GateCall[];
   ctx: FactScope;
@@ -663,7 +597,6 @@ export function policyVerdict(input: {
   return { outcome: worstOutcome(outcomes), findings, semanticPending };
 }
 
-/** The action a `business_ci` step checks when it gates no effect: its facts, with nothing going out. */
 const noEffect = (step: Extract<ProcessStep, { kind: "business_ci" }>): GateCall => ({
   tool: "process.business_ci",
   effect: "K0",
@@ -672,12 +605,7 @@ const noEffect = (step: Extract<ProcessStep, { kind: "business_ci" }>): GateCall
   preview: { title: step.config.action },
 });
 
-/**
- * The deterministic Business CI of a `business_ci` step, on the effects it gates (`calls`, as the gate sees them).
- * A named page that isn't an official policy of the sector or the workspace is a `gap_criterion`, and so is a
- * text-only policy with no semantic reviewer. `dry`: a restricted page isn't evaluated at all (a dry run could probe
- * its thresholds), only reported as unchecked.
- */
+/** `dry`: skips restricted policies (avoids probing thresholds) and reports unchecked. */
 export function businessCiVerdict(
   step: Extract<ProcessStep, { kind: "business_ci" }>,
   ctx: { input: Record<string, unknown>; steps: Record<string, Record<string, unknown>> },
@@ -739,16 +667,11 @@ export interface SimulatedStep {
 export interface SimulationInput {
   spec: ProcessSpec;
   input: Record<string, unknown>;
-  /** The official policy pages a `business_ci` step may name, with their machine-readable rules. */
   policies?: readonly ScopedPolicy[];
-  /** Official policies scoped to tools (`appliesTo`): checked at every effect on those tools. */
   toolPolicies?: readonly ScopedPolicy[];
-  /** The connector services the sector may reach; any other destination is not allowed. */
   allowedServices?: readonly string[];
-  /** The answer each `wait_decision` step gets, by step id; otherwise `approve`. */
   answers?: Readonly<Record<string, string>>;
   trigger?: string;
-  /** The run came from outside content (flag A). */
   untrusted?: boolean;
   untrustedSource?: string | null;
 }
@@ -761,7 +684,6 @@ export interface Simulation {
   output: Record<string, Record<string, unknown>>;
 }
 
-/** Walks the pinned spec once, as the live motor would, recording each write instead of making it. */
 export function simulateProcess(sim: SimulationInput): Simulation {
   const { spec, input } = sim;
   const risk = riskOf({
@@ -889,8 +811,7 @@ function simulateStep(
     case "mutate_workspace": {
       let call = effectCall(step, contextFor(step));
       const scoped = (sim.toolPolicies ?? []).filter((p) => appliesToTool(p, call.tool));
-      // A restricted tool policy isn't evaluated in a dry run: the call goes to a person instead. So does a staged
-      // write on a runner: a person reads its diff first.
+      // Dry runs always ask on restricted tool policies and staged runner writes.
       let ask =
         scoped.some((p) => p.restricted) ||
         (step.kind === "connector_action" && runnerOfService(step.config.service) !== null);
@@ -917,7 +838,6 @@ function simulateStep(
   }
 }
 
-/** Whether a policy's rules name this tool (`appliesTo`). */
 export function appliesToTool(policy: BusinessCIPolicy, tool: string): boolean {
   const spec = policy.spec as { appliesTo?: { tools?: unknown } } | null;
   const tools = spec?.appliesTo?.tools;

@@ -1,4 +1,4 @@
-// Who a Principal Agent tool acts for and what they may see: tools read and start only with the authority of the person who asked, in their own DM with the agent, limited to their workspace visibility (a sector they may not see answers as missing; spend needs usage access).
+// Enforces requester-only authority in their own DM; hidden sectors answer as missing.
 import { can, type MessageMeta, type Role } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { and, count, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -18,7 +18,6 @@ export interface Requester {
 export const short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 export const usd = (n: number) => `$${n.toFixed(2)}`;
 
-/** The Principal Agent as it is now, not as the run started: a role handed over mid-run stops these tools. */
 export async function requireCoordinator(ctx: ToolContext) {
   const [row] = await ctx.deps.db
     .select({ isPrimary: agents.isPrimary, archivedAt: agents.archivedAt })
@@ -28,12 +27,7 @@ export async function requireCoordinator(ctx: ToolContext) {
     throw new ToolInputError("Only the workspace's Principal Agent coordinates sectors.");
 }
 
-/**
- * The person whose request the run answers, still a member of the workspace, asking in their own direct message with
- * the agent. A run nobody asked for (a routine, an assignment's turn, an agent's message) has no one's authority to
- * read sectors with, so it gets none. Asking pins the run to the person: once someone else spoke in it, it refuses,
- * and their messages wait for a run of their own.
- */
+/** Requires live member in their own DM; triggerless runs get none; pins run to user. */
 export async function coordinatorRequester(ctx: ToolContext): Promise<Requester> {
   await requireCoordinator(ctx);
   const { db } = ctx.deps;
@@ -56,7 +50,6 @@ export async function coordinatorRequester(ctx: ToolContext): Promise<Requester>
   if ((others?.n ?? 0) > 0)
     throw new ToolInputError("Ask the Principal Agent in a direct message to inspect or coordinate sectors.");
   if (ctx.trigger) {
-    // A routine's post and an assignment's turn post as a person who isn't there to ask.
     const [m] = await db
       .select({ meta: messages.meta })
       .from(messages)
@@ -72,10 +65,7 @@ export async function coordinatorRequester(ctx: ToolContext): Promise<Requester>
   return { userId, role: member.role };
 }
 
-/**
- * Every outcome of a coordinator tool, refusals too, is for the person who asked only. So is every approval it asks
- * for: the Principal Agent's approvals go to their requester alone (control.ts `canDecideFor`), never its owner.
- */
+/** Scopes tool output and approvals strictly to the requester (control.ts `canDecideFor`). */
 export function scoped<I>(def: ToolDef<I>): ToolDef<unknown> {
   return define<I>({
     ...def,
@@ -96,10 +86,6 @@ export function scoped<I>(def: ToolDef<I>): ToolDef<unknown> {
 export const seesEverySector = (r: Requester) => can(r.role, "configure");
 export const seesSpend = (r: Requester) => can(r.role, "view_usage");
 
-/**
- * The workspace's sectors the person may see: the ones they belong to, or every one when `all` (whoever configures the
- * workspace; for coverage, whoever sees usage).
- */
 export function visibleSectorsWhere(ctx: ToolContext, r: Requester, all = seesEverySector(r)) {
   return and(
     eq(sectors.workspaceId, ctx.workspaceId),
@@ -116,7 +102,6 @@ export function visibleSectorsWhere(ctx: ToolContext, r: Requester, all = seesEv
   );
 }
 
-/** A sector the person may see, by its id or its slug. One they may not see reads as missing. */
 export async function findSector(
   ctx: ToolContext,
   r: Requester,
@@ -134,7 +119,6 @@ export async function findSector(
   return row;
 }
 
-/** A process of the sector (not archived), by its id or its exact name (case doesn't matter). */
 export async function findProcess(ctx: ToolContext, sector: SectorRow, ref: string): Promise<ProcessRow> {
   const rows = await ctx.deps.db
     .select()

@@ -81,10 +81,6 @@ interface Request {
   args: Record<string, unknown>;
 }
 
-/**
- * A paired runner (its row) connected to the hub; `next` resolves with the next request the server sends and
- * `nextCancel` with the next cancel, in the order they arrived.
- */
 async function pairedRunner(features: string[] = []) {
   const [row] = await server.deps.db
     .insert(schema.runners)
@@ -161,7 +157,6 @@ const say = (role: "user" | "assistant", text: string): ModelMessage => ({
   content: [{ type: "text", text }],
 });
 
-/** Every event of the turn, or the error it ended with. */
 async function drain(stream: AsyncIterable<ModelEvent>): Promise<{ events: ModelEvent[]; error: unknown }> {
   const events: ModelEvent[] = [];
   try {
@@ -222,7 +217,6 @@ describe("the transcript", () => {
     expect(prompt).toContain("29: é");
     const args = { runId: "run_12345678", executor: "claude_code", system: "x", prompt, tools: [] };
     expect(opArgs["harness.turn"].safeParse(args).success).toBe(true);
-    // A single message larger than the cap keeps its end.
     const huge = transcript([
       { role: "user", content: [{ type: "text", text: `${"a".repeat(500_000)}END` }] },
     ]);
@@ -565,7 +559,6 @@ describe("a canceled turn", () => {
     expect(events).toEqual([]);
     expect(error).toBeInstanceOf(RunnerCallError);
     expect(error).toMatchObject({ code: "canceled" });
-    // The next request the runner sees is a later turn's: the aborted one never went out.
     const later = drain(provider(runner, "run_c2").stream(request([say("user", "Again")])));
     const turn = await runner.next();
     expect(turn.args.runId).toBe("run_c2");
@@ -577,7 +570,6 @@ describe("a canceled turn", () => {
 
   test("access revoked while the network policy is read cancels the turn before it goes out", async () => {
     const runner = await pairedRunner();
-    // The policy read is the turn's first query: the agent's access on the runner ends during it.
     let revoked = false;
     const db = new Proxy(server.deps.db, {
       get(target, prop) {
@@ -602,7 +594,6 @@ describe("a canceled turn", () => {
     const { events, error } = await drain(revokedTurn.stream(request([say("user", "Hi")])));
     expect(events).toEqual([]);
     expect(error).toMatchObject({ code: "canceled" });
-    // The next request the runner sees is a later turn's: the revoked one never went out.
     const later = drain(provider(runner, "run_r2").stream(request([say("user", "Again")])));
     const turn = await runner.next();
     expect(turn.args.runId).toBe("run_r2");
@@ -623,7 +614,6 @@ describe("a canceled turn", () => {
     const { events, error } = await done;
     expect(error).toMatchObject({ code: "canceled" });
     expect(events.some((e) => e.type === "turn")).toBe(false);
-    // The answer that comes after the abort finds no request: nothing more happens and no listener is left.
     answer(runner, turn.id, "accepted after abort");
     expect(getEventListeners(abort.signal, "abort").length).toBe(0);
     runner.close();

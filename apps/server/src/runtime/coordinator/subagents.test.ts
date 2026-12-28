@@ -119,7 +119,6 @@ describe("Principal Agent spawn_subagents", () => {
       const w = await world();
       const wiki = wikiApi(w.ana.browser);
 
-      // Public wiki page (Beto reads) vs private wiki page (Ana only — Beto denied).
       const publicPage = await wiki.createWikiPage(w.workspaceId, {
         title: "Shipping Policy",
         body: "Standard delivery takes 3 business days.",
@@ -135,7 +134,6 @@ describe("Principal Agent spawn_subagents", () => {
         { kind: "private", userIds: [w.ana.user.id], agentIds: [] },
       );
 
-      // Workspace Drive file (Beto reads) vs private channel Drive file (Ana only — Beto denied).
       const publicFile = await createFile(server.deps, {
         workspaceId: w.workspaceId,
         title: "Q4 Notes",
@@ -160,7 +158,6 @@ describe("Principal Agent spawn_subagents", () => {
         note: null,
       });
 
-      // Enabled skill on Principal Agent.
       const skillId = newId("skl");
       await db().insert(skills).values({
         id: skillId,
@@ -174,7 +171,6 @@ describe("Principal Agent spawn_subagents", () => {
       });
       await db().insert(skillGrants).values({ agentId: w.lia.id, skillId, enabled: true });
 
-      // Allowed Base with a volatile formula (`today()`) and stale `calcDay` to prove pure-read never mutates it.
       const nameProp = newPropId();
       const dueProp = newPropId();
       const ageProp = newPropId();
@@ -199,13 +195,10 @@ describe("Principal Agent spawn_subagents", () => {
       await rewriteRows(server.deps, openTable, { type: "person", id: w.ana.user.id }, async (ops) => {
         await ops.create({ props: { [nameProp]: "ORD-42", [dueProp]: { start: "2026-12-31" } } });
       });
-      // Force stale calcDay and verify pure-read query leaves it untouched.
       await db().update(dbTables).set({ calcDay: "2020-01-01" }).where(eq(dbTables.id, openTable.id));
       const [beforeTable] = await db().select().from(dbTables).where(eq(dbTables.id, openTable.id));
       const [beforeRow] = await db().select().from(dbRows).where(eq(dbRows.tableId, openTable.id));
 
-      // Forbidden Bases for Beto:
-      // 1) Base hosted on Ana's private wiki page
       const privNameProp = newPropId();
       const privateHostBase = await createDatabase(server.deps, {
         workspaceId: w.workspaceId,
@@ -224,7 +217,6 @@ describe("Principal Agent spawn_subagents", () => {
         await ops.create({ props: { [privNameProp]: "CEO_SALARY_LEAK" } });
       });
 
-      // 2) Linked Base on public workspace pointing to the private source Base
       const linkedMirrorBase = await createDatabase(server.deps, {
         workspaceId: w.workspaceId,
         title: "Public Mirror Of Secret",
@@ -232,7 +224,6 @@ describe("Principal Agent spawn_subagents", () => {
         actor: { type: "person", id: w.ana.user.id },
       });
 
-      // 3) Sector Base in a sector Beto does NOT belong to
       const financeSectorId = newId("sec");
       await db()
         .insert(sectors)
@@ -258,7 +249,6 @@ describe("Principal Agent spawn_subagents", () => {
         titlePropId: secNameProp,
       });
 
-      // Concurrency latch: wait until 2 tasks are simultaneously inside `provider.stream`, then release.
       let active = 0;
       let peakActive = 0;
       let arrivedFirstWave = 0;
@@ -414,7 +404,6 @@ describe("Principal Agent spawn_subagents", () => {
               return;
             }
             if (id === "t4_fail") {
-              // Billed provider failure: settles usage and reports positive costUsd while failing cleanly.
               throw new ModelError("overloaded", "Simulated mid-stream provider error", {
                 inputTokens: 150,
                 cachedTokens: 0,
@@ -469,7 +458,6 @@ describe("Principal Agent spawn_subagents", () => {
         ["t4_fail", "failed"],
       ]);
 
-      // Allowed reads succeeded without leaking restricted items.
       const t1 = parsed.results[0];
       expect(t1?.output).toContain("3 business days");
       expect(t1?.output).toContain("Launch milestone reached on Friday.");
@@ -477,7 +465,6 @@ describe("Principal Agent spawn_subagents", () => {
       expect(t1?.output).not.toContain("Exec Memo");
       expect(t1?.output).not.toContain("SECRET_ACQUISITION_TARGET");
 
-      // Pure-read wiki left zero view rows.
       const [publicPageRow] = await db()
         .select({ id: knowledgePages.id })
         .from(knowledgePages)
@@ -486,7 +473,6 @@ describe("Principal Agent spawn_subagents", () => {
       const views = await db().select().from(wikiPageViews).where(eq(wikiPageViews.pageId, publicPageRow.id));
       expect(views).toHaveLength(0);
 
-      // Allowed Base query returned row and list_bases omitted all 3 forbidden Bases.
       const t2 = parsed.results[1];
       expect(t2?.output).toContain("ORD-42");
       expect(t2?.output).toContain("Orders");
@@ -494,14 +480,12 @@ describe("Principal Agent spawn_subagents", () => {
       expect(t2?.output).not.toContain("Public Mirror Of Secret");
       expect(t2?.output).not.toContain("Finance Ledger");
 
-      // Volatile Base was NOT mutated (`refreshVolatile` never ran).
       const [afterTable] = await db().select().from(dbTables).where(eq(dbTables.id, openTable.id));
       const [afterRow] = await db().select().from(dbRows).where(eq(dbRows.tableId, openTable.id));
       expect(afterTable?.calcDay).toBe("2020-01-01");
       expect(afterTable?.calcVersion).toBe(beforeTable?.calcVersion);
       expect(afterRow?.computed).toEqual(beforeRow?.computed);
 
-      // Private Wiki page, private Drive file, private/linked/sector Bases, and operational tool all denied cleanly.
       const t3Tools = observedToolResults.get("t3_denied") ?? [];
       expect(t3Tools.find((r) => r.toolUseId === "tu_priv_sw")?.content).toBe("No wiki pages found.");
       expect(t3Tools.find((r) => r.toolUseId === "tu_priv_rw")).toMatchObject({ isError: true });
@@ -518,7 +502,6 @@ describe("Principal Agent spawn_subagents", () => {
       expect(allDeniedText).not.toContain("CEO_SALARY_LEAK");
       expect(allDeniedText).not.toContain("Finance Ledger");
 
-      // Billed failure settled cost and total cost matches usage_lines.
       const t4 = parsed.results[3];
       expect(t4?.status).toBe("failed");
       expect(t4?.error).toContain("Simulated mid-stream provider error");
@@ -528,7 +511,6 @@ describe("Principal Agent spawn_subagents", () => {
         .select()
         .from(usageLines)
         .where(and(eq(usageLines.workspaceId, w.workspaceId), eq(usageLines.source, "delegation")));
-      // 3 succeeded tasks x 2 turns each + 1 billed failed turn = 7 ledger rows.
       expect(ledgerRows).toHaveLength(7);
       const ledgerUsd = ledgerRows.reduce((sum, r) => sum + r.costMicros, 0) / 1_000_000;
       expect(parsed.costUsd).toBeCloseTo(ledgerUsd, 5);
@@ -540,10 +522,7 @@ describe("Principal Agent spawn_subagents", () => {
     "S2: exhausted workspace budget cap blocks provider calls even when the Principal Agent still has agent budget left",
     async () => {
       const w = await world();
-      // Give the Principal Agent a $5 monthly cap of its own (with $0 spent on the agent itself).
       await db().update(agents).set({ budgetPerMonthUsd: 5 }).where(eq(agents.id, w.lia.id));
-      // Record $5 of non-agent spend in the workspace this month so `workspace:<ws>` is exhausted
-      // while `agent:<lia>` still has its full $5 remaining!
       await db()
         .insert(usageLines)
         .values({
@@ -660,7 +639,6 @@ describe("Principal Agent spawn_subagents", () => {
         return turnEvents([{ type: "text", text: "done" }]);
       };
 
-      // 1. Shared channel (#general) rejected
       const inGeneral = await w.session(w.ana, { channelId: w.general });
       const resGeneral = await inGeneral.call("spawn_subagents", {
         tasks: [{ id: "g1", title: "Shared", instructions: "Analyze." }],
@@ -669,7 +647,6 @@ describe("Principal Agent spawn_subagents", () => {
       expect(resGeneral.requesterScoped).toBe(true);
       expect(resGeneral.content).toContain("direct message");
 
-      // 2. Routine / no requester rejected
       const noAsker = await w.session(null);
       const resNoAsker = await noAsker.call("spawn_subagents", {
         tasks: [{ id: "r1", title: "Routine", instructions: "Analyze." }],
@@ -677,7 +654,6 @@ describe("Principal Agent spawn_subagents", () => {
       expect(resNoAsker.isError).toBe(true);
       expect(resNoAsker.requesterScoped).toBe(true);
 
-      // 3. Non-Principal (archived) agent rejected
       const helper = await swapPrincipal(db(), {
         id: newId("agent"),
         workspaceId: w.workspaceId,
@@ -696,7 +672,6 @@ describe("Principal Agent spawn_subagents", () => {
       expect(resHelper.isError).toBe(true);
       expect(resHelper.content).toContain("archived");
 
-      // 4. Aborted AbortSignal skips provider calls cleanly
       const ac = new AbortController();
       ac.abort(new Error("user stopped"));
       const dm = await w.session(w.ana);

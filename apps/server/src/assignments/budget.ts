@@ -1,4 +1,4 @@
-// Assignment cap: USD reserved in the ledger before each call (scope `assignment`); job time and steps for the runner, which costs no USD here ("cost not measured", not USD 0).
+// Caps: USD ledger (`assignment`), plus runner job time and steps (unbilled here, not USD 0).
 import type { AssignmentUsage } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import type { BudgetScope } from "@vanr/engine/usage";
@@ -8,15 +8,13 @@ import type { AppDeps } from "../context";
 const { assignments, assignmentWork, runnerJobs } = schema;
 type AssignmentLimits = schema.AssignmentLimits;
 
-/** Default limits of each new assignment; the owner can change them. */
 export const DEFAULT_LIMITS: AssignmentLimits = { dollars: 5, minutes: 480, steps: 30 };
-/** Warns once when usage passes this fraction of the cap. */
 export const WARN_AT = 0.8;
 
 export type LimitKind = keyof AssignmentLimits;
 export const LIMIT_KINDS: readonly LimitKind[] = ["dollars", "minutes", "steps"];
 
-/** Keep accounting when the USD cap is disabled, so enabling it includes all spending. */
+/** Keep accounting while the USD cap is disabled so enabling it includes prior spend. */
 export function assignmentScope(row: { id: string; limits: AssignmentLimits }): BudgetScope {
   return {
     kind: "assignment",
@@ -26,7 +24,6 @@ export function assignmentScope(row: { id: string; limits: AssignmentLimits }): 
   };
 }
 
-/** Scope and id of a run's assignment, when the conversation is the thread of an open assignment of the agent. */
 export async function assignmentOfRun(
   deps: Pick<AppDeps, "db">,
   agentId: string,
@@ -46,10 +43,8 @@ export async function assignmentOfRun(
   return { assignmentId: row.id, scope: assignmentScope(row) };
 }
 
-/** The usage as measured: the dollars are always there (the API nulls them for whoever lacks view_usage). */
 export type MeasuredUsage = AssignmentUsage & { dollars: number; jobTokens: number };
 
-/** Usage so far: USD in the ledger, minutes of the jobs on the runner and steps the engine sent. */
 export async function assignmentUsage(
   deps: Pick<AppDeps, "db" | "ledger" | "now">,
   row: { id: string; limits: AssignmentLimits },
@@ -82,7 +77,6 @@ export async function assignmentUsage(
   };
 }
 
-/** Which cap is already hit (in order: USD, minutes, steps) and which ones passed the warning. */
 export function ceilingState(limits: AssignmentLimits, usage: Pick<MeasuredUsage, LimitKind>) {
   let hit: LimitKind | null = null;
   const warn: LimitKind[] = [];

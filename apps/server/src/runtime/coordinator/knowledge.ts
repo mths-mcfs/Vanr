@@ -1,4 +1,4 @@
-// Principal Agent knowledge tools: building a Base (database, columns, views), making a wiki page official, and premise watchers that check a page against a Base's rows. Tools act as the requester with no more than their HTTP rights: Base access checks host page live and readable plus sector membership; an add-column write pins the schema version read; promoting a page or creating a watcher rechecks authority at commit.
+// Requester ACLs, pinned schema version, and commit-time auth checks.
 import { type ActorRef, type BaseViewType, can } from "@vanr/contract";
 import { VIEW_TYPES, type ViewConfig } from "@vanr/engine/bases/view";
 import { schema } from "@vanr/engine/db";
@@ -29,7 +29,6 @@ const { dbDatabases, dbTables, dbViews, knowledgePages, members, sectors, sector
 const storable = <S extends z.ZodType>(input: S) =>
   input.refine(isStorable, { message: "Text with a NUL or a broken character" });
 
-/** A domain refusal (a 403, 404 or 409 of the HTTP routes) as the model reads it. */
 async function domain<T>(work: Promise<T>): Promise<T> {
   try {
     return await work;
@@ -39,7 +38,6 @@ async function domain<T>(work: Promise<T>): Promise<T> {
   }
 }
 
-/** The person as the workspace's write paths take them. */
 async function memberOf(ctx: ToolContext, r: Requester): Promise<WorkspaceMember> {
   const [m] = await ctx.deps.db
     .select({ handle: members.handle })
@@ -51,7 +49,6 @@ async function memberOf(ctx: ToolContext, r: Requester): Promise<WorkspaceMember
 
 const person = (r: Requester): ActorRef => ({ type: "person", id: r.userId });
 
-/** Whether the person is in the sector (an archived one has no members), or configures the workspace. */
 async function inSector(ctx: ToolContext, r: Requester, sectorId: string): Promise<boolean> {
   if (can(r.role, "configure")) return true;
   const [m] = await ctx.deps.db
@@ -72,7 +69,6 @@ async function inSector(ctx: ToolContext, r: Requester, sectorId: string): Promi
   return !!m;
 }
 
-/** Whether the person reads and writes the Base: its host page live and theirs to read, its sector theirs. */
 export async function reachesBase(ctx: ToolContext, r: Requester, base: DatabaseRow): Promise<boolean> {
   if (base.workspaceId !== ctx.workspaceId) return false;
   if (base.pageId) {
@@ -88,10 +84,7 @@ export async function reachesBase(ctx: ToolContext, r: Requester, base: Database
 
 const notFoundBase = (ref: string) => new ToolInputError(`Base ${ref} not found.`);
 
-/**
- * A Base the person reaches, by its id or its exact title (case doesn't matter), with the table it shows: its own,
- * or for a linked Base the source its first view shows (whose Base the person must reach too).
- */
+/** Finds reachable Base by id/title; linked Bases also require access to source Base. */
 export async function findBase(
   ctx: ToolContext,
   r: Requester,
@@ -133,7 +126,6 @@ export async function findBase(
   return { base, table: shown };
 }
 
-/** The column types a conversation builds; formulas, relations and the computed ones stay in the Base's screen. */
 const COLUMN_TYPES = [
   "text",
   "number",
@@ -149,7 +141,6 @@ const column = z
   .object({
     name: z.string().trim().min(1).max(100),
     type: z.enum(COLUMN_TYPES),
-    /** select and multi_select: the choices, by name. */
     options: z.array(z.string().trim().min(1).max(100)).max(50).optional(),
   })
   .strict();
@@ -168,7 +159,6 @@ function defOf(c: ColumnInput): PropDef {
   };
 }
 
-/** The schema as `saveSchema` would refuse it, in words the model can act on. */
 function checkSchema(defs: PropDef[]) {
   const problems = checkDefs(defs);
   if (!problems.length) return;
@@ -189,12 +179,9 @@ const createBaseInput = storable(
   z
     .object({
       title: z.string().trim().min(1).max(200),
-      /** The title column's name (default "Name"). */
       titleColumn: z.string().trim().min(1).max(100).optional(),
       columns: z.array(column).max(50).optional(),
-      /** The sector that owns the Base (id or slug); only its members and admins reach it. */
       sector: sectorRef.optional(),
-      /** The wiki page (slug) the Base sits in; it takes the page's audience. */
       page: z.string().trim().min(1).max(120).optional(),
     })
     .strict(),
@@ -241,7 +228,6 @@ const addColumnInput = storable(
     .object({
       base: z.string().trim().min(1).max(200),
       column,
-      /** The schema version read (create_base or a previous add_base_column): a newer one refuses. */
       schemaVersion: z.number().int().min(1).optional(),
     })
     .strict(),
@@ -285,9 +271,7 @@ const createViewInput = storable(
       base: z.string().trim().min(1).max(200),
       name: z.string().trim().min(1).max(100),
       type: z.enum(VIEW_TYPES as unknown as [BaseViewType, ...BaseViewType[]]),
-      /** Rows grouped by this column (a board's lanes). */
       groupBy: z.string().trim().min(1).max(100).optional(),
-      /** Column and option names, as query_base takes them. */
       filter: z.unknown().optional(),
       sorts: z
         .array(
@@ -330,9 +314,7 @@ export const createBaseView = () =>
 const promoteInput = storable(
   z
     .object({
-      /** The page's slug or id. */
       page: z.string().trim().min(1).max(300),
-      /** Promote even over the conflicts the check finds; needs a reason. */
       override: z.boolean().optional(),
       reason: z.string().trim().min(1).max(1000).optional(),
     })
@@ -341,11 +323,7 @@ const promoteInput = storable(
 
 type PromoteInput = z.infer<typeof promoteInput>;
 
-/**
- * What the approval pins: the page at the version the preview checked, the official pages it was checked against
- * and what the check found, and the person's choice on those conflicts. A plan made again after the approval that
- * finds anything else has another hash, so it doesn't run; an override covers only conflicts the person saw.
- */
+/** Pins page version, official snapshot hash, and conflict choice approved by user. */
 type PlannedPromotion =
   | {
       pageId: string;
@@ -360,7 +338,6 @@ type PlannedPromotion =
     }
   | { refused: string };
 
-/** The live page the person reads, by its slug or id. One they don't read is missing. */
 async function readablePage(ctx: ToolContext, r: Requester, ref: string, byIdOnly = false): Promise<WikiRow> {
   const [row] = await ctx.deps.db
     .select()
@@ -405,15 +382,12 @@ async function planPromotion(
     if (isTipOfficial(page)) return { payload: { refused: `"${page.title}" is already official.` } };
     if (input.override && !input.reason)
       return { payload: { refused: "Say why the page is promoted over its conflicts (reason)." } };
-    // A governor only: nobody else gets as far as a request, nor pays for the check. A locked page stays as it is
-    // for whoever doesn't configure the workspace (`promotePage` refuses it at the commit).
     await domain(requireGovernorOf(ctx.deps, page, me));
     if (page.locked && !can(r.role, "configure")) return { payload: { refused: "This page is locked." } };
     const report = await checkWikiPromotion(ctx.deps, page, viewerOf(me), {
       model: () => ctx.deps.runtime.providerForWorkspace(ctx.workspaceId),
     });
     const blocked = blocksPromotion(report);
-    // Conflicts without an override would only stop at the commit: no request for that.
     if (blocked && input.override !== true)
       return {
         payload: {
@@ -452,7 +426,6 @@ export const promoteWikiPage = () =>
     input: promoteInput,
     async plan(ctx, input) {
       const { payload, page, report, scope } = await planPromotion(ctx, input);
-      // A refused call does nothing: no request, and its refusal comes back from `run`, scoped.
       if ("refused" in payload || !page || !report)
         return { effect: "K0", destination: { kind: "none" }, payload };
       const findings = reportLines(report);
@@ -478,7 +451,7 @@ export const promoteWikiPage = () =>
           ? "Requires human review before becoming official (simulated check only)."
           : "No conflicts found: it becomes official.";
       return {
-        // Official policy changes production: a person approves every time, and the request is never remembered.
+        // Official policy changes always ask; never remembered.
         policy: "ask",
         payload,
         preview: {
@@ -496,7 +469,7 @@ export const promoteWikiPage = () =>
       const r = await coordinatorRequester(ctx);
       const me = await memberOf(ctx, r);
       const page = await readablePage(ctx, r, payload.pageId, true);
-      // The official pages may have changed since the plan was made again: then the approval covers other conflicts.
+      // Recheck official snapshot so approval cannot cover unseen conflicts.
       if ((await officialSnapshot(ctx.deps.db, page, viewerOf(me))) !== payload.officialSnapshot)
         throw new ToolInputError(
           `The official pages changed since "${page.title}" was checked; nothing was promoted. Ask again.`,
@@ -507,7 +480,7 @@ export const promoteWikiPage = () =>
           row: page,
           me,
           parentVersion: payload.version,
-          // Always bind commit to the exact report (findings + check mode) the person approved.
+          // Bind commit to the exact approved report hash.
           expect: { reportHash: payload.reportHash },
           ...(payload.override
             ? {
@@ -586,7 +559,7 @@ export const listKnowledgeWatchers = () =>
         : [];
       const lines: string[] = [];
       for (const w of rows) {
-        // A sector's watcher (named, or taken from its page) is its members', even on a workspace Base.
+        // Sector watchers stay restricted to sector members even on workspace Bases.
         if (w.sectorId && !(await inSector(ctx, r, w.sectorId))) continue;
         const b = bases.find((x) => x.id === w.databaseId);
         if (!b || !(await reachesBase(ctx, r, b))) continue;
@@ -594,7 +567,6 @@ export const listKnowledgeWatchers = () =>
         const table = q.tableId
           ? tables.find((t) => t.id === q.tableId)
           : tables.find((t) => t.databaseId === b.id);
-        // A linked view's source Base is checked like the Base itself.
         if (table && table.databaseId !== b.id) {
           const [source] = await db.select().from(dbDatabases).where(eq(dbDatabases.id, table.databaseId));
           if (!source || !(await reachesBase(ctx, r, source))) continue;
@@ -624,13 +596,10 @@ const createWatcherInput = storable(
     .object({
       name: z.string().trim().min(1).max(200),
       base: z.string().trim().min(1).max(200),
-      /** The wiki page (slug) whose premise the watcher checks. */
       page: z.string().trim().min(1).max(120).optional(),
       sector: sectorRef.optional(),
       agg: z.enum(AGGS),
-      /** The number column, for every agg but count. */
       column: z.string().trim().min(1).max(100).optional(),
-      /** Column and option names, as query_base takes them. */
       filter: z.unknown().optional(),
       op: z.enum(OPS),
       value: z.number().finite(),
@@ -653,7 +622,6 @@ export const createKnowledgeWatcher = () =>
       if (input.agg !== "count" && !input.column)
         throw new ToolInputError(`Name the column to ${input.agg}.`);
       const prop = input.column ? columnOf(table, input.column) : null;
-      // Checked as the watcher stores it: a filter past its limits is the model's to fix, not a crash.
       const query = watcherQuery.safeParse({
         tableId: table.id,
         filter: input.filter === undefined ? null : toFilter(table, input.filter),
@@ -680,7 +648,6 @@ export const createKnowledgeWatcher = () =>
     },
   });
 
-/** The knowledge tools of the Principal Agent; `coordinator/index.ts` registers them with the other suites. */
 export function knowledgeTools() {
   return [
     createBase(),

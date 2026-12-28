@@ -1,4 +1,3 @@
-// The agents' content tools: Drive, wiki, issues, calendar, routines and debates. The agent reads only what it sees (and what the requester sees); changes become undoable actions.
 import type { ActorRef, CalendarEvent, IssueStage, RoutineTrigger } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -102,7 +101,6 @@ export const self = (ctx: ToolContext): ActorRef => ({ type: "agent", id: ctx.ag
 const requester = (ctx: ToolContext): ActorRef | null =>
   ctx.trigger ? { type: "person", id: ctx.trigger.authorId } : null;
 
-/** A domain error (404, 409...) becomes a tool error: the model reads it and corrects itself. */
 export async function domain<T>(work: Promise<T>): Promise<T> {
   try {
     return await work;
@@ -112,7 +110,6 @@ export async function domain<T>(work: Promise<T>): Promise<T> {
   }
 }
 
-/** The agent and whoever asked (if anyone) see the file. */
 export async function visibleFile(ctx: ToolContext, id: string) {
   const { db } = ctx.deps;
   const [row] = await db
@@ -201,7 +198,7 @@ const readFile = defineStored({
         `Cannot read binary file "${mask(row.title)}" (${rawContent.contentType}) in code_run; only text and extracted documents are supported.`,
       );
     }
-    // Redact BEFORE `short()` so a secret straddling the 15k-char boundary never leaks fragments.
+    // Redact before `short()` so secrets straddling the truncation boundary never leak.
     const bodyText = mask(extracted ?? render(rawContent));
     const text = `"${mask(row.title)}" (${row.kind}, version ${v.version} of ${row.version})\n\n${short(bodyText, 15_000)}`;
     const notice = injectionNotice("file", text);
@@ -251,7 +248,6 @@ const updateFileTool = defineStored({
     note: z.string().max(300).optional(),
     title: z.string().trim().min(1).max(200).optional(),
   }),
-  // The preview shows the diff against the version read; the hash pins the version, so a change in between is rejected.
   async plan(ctx, input) {
     const row = await visibleFile(ctx, input.fileId);
     const before = render(contentOf(await versionOf(ctx.deps.db, row)));
@@ -296,8 +292,6 @@ const shareFile = defineStored({
   input: z.object({ fileId: z.string().min(1) }),
   async run(ctx, input) {
     const row = await visibleFile(ctx, input.fileId);
-    // The card shows the file's title to everyone in this conversation: only a workspace file, or one of this
-    // same channel, has that audience.
     if (row.channelId && row.channelId !== ctx.channel.id)
       throw new ToolInputError(
         `"${row.title}" belongs to another channel; this conversation's people may not all see it`,
@@ -401,10 +395,7 @@ const generateDriveArtifactTool = defineStored({
   },
 });
 
-/**
- * Who reads the wiki in the run: the agent and the person who asked, with the intersection of what both read
- * (as in the search). Without a person (a routine, another agent), only the agent.
- */
+/** Intersection of agent and requester wiki visibility (agent-only when triggerless). */
 export const wikiViewer = (ctx: ToolContext): WikiViewer => ({
   workspaceId: ctx.workspaceId,
   agentId: ctx.agent.id,
@@ -421,12 +412,12 @@ const readWikiPage = defineStored({
   async run(ctx, input) {
     const mask = (s: string) => (ctx.redact ? ctx.redact(s) : s);
     const page = await domain(pageBySlug(ctx.deps.db, wikiViewer(ctx), input.slug));
-    // A private draft's or pure script's read leaves no trace others see (the page's readers).
+    // Skip reader trace during private drafts or pureRead scripts.
     if (!ctx.draftFor && !ctx.pureRead) await recordRead(ctx.deps, page.id, self(ctx));
     const { comments, proposals } = await annotationsOf(ctx.deps.db, page);
     const open = comments.filter((c) => !c.parentId && c.status === "open");
     const pending = proposals.filter((p) => p.status === "pending").length;
-    // Redact BEFORE `short()` so secrets straddling any truncation boundary never leak fragments.
+    // Redact before `short()` so secrets straddling the truncation boundary never leak.
     const notes = [
       page.agentEdits === "propose" ? "This page takes changes only as proposals (propose_wiki_edit)." : "",
       pending ? `${pending} proposal(s) wait for review.` : "",
@@ -493,7 +484,6 @@ const updateWikiInput = z
     message: 'mode "edit" needs edits; "append" and "replace" need text',
   });
 
-/** The page's new body, the text added and the warnings: the plan (preview and hash) and the run use the same. */
 async function wikiUpdate(ctx: ToolContext, input: z.infer<typeof updateWikiInput>) {
   const row = await domain(pageBySlug(ctx.deps.db, wikiViewer(ctx), input.slug));
   if (row.agentEdits === "propose")
@@ -538,9 +528,6 @@ async function wikiUpdate(ctx: ToolContext, input: z.infer<typeof updateWikiInpu
   return { row, body, added, warnings };
 }
 
-// A safe edit: the agent says which version it read the page at (`parent_version`) and swaps quoted passages
-// (`old_str`/`new_str`) instead of sending the whole body. If the page changed since the read, a swap by
-// passage still lands in the right place (with a warning); replacing the whole body is rejected.
 const updateWikiPage = defineStored({
   name: "update_wiki_page",
   description:
@@ -550,7 +537,6 @@ const updateWikiPage = defineStored({
     "if nobody saved since parent_version. Locked pages can't be changed by agents.",
   effect: "K1",
   input: updateWikiInput,
-  // The preview and the hash use the same new body the run saves (`wikiUpdate`).
   async plan(ctx, input) {
     const { row, body, added } = await wikiUpdate(ctx, input);
     return {
@@ -634,7 +620,7 @@ const linkToWiki = defineStored({
       throw new ToolInputError(`"${from.title}" takes changes only as proposals: use propose_wiki_edit.`);
     if (from.body.includes(`[[${to.title}]]`) || from.body.includes(`[[${to.slug}]]`))
       return "Already linked.";
-    // The link writes the target's title where the first page's readers see it.
+    // Link exposes target title to `from`'s readers.
     if (!audienceWithin(from.access, to.access))
       throw new ToolInputError(
         `Not everyone who reads "${from.title}" can read the page you want to link; ask a person to link it`,
@@ -659,9 +645,6 @@ const linkToWiki = defineStored({
   },
 });
 
-// The agent reads and changes an issue only as far as both it and the person it acts for see it (`wikiViewer`):
-// one of a channel either doesn't read answers like a missing number.
-
 const listIssues = defineStored({
   name: "list_issues",
   description: "List the workspace's issues (tasks), optionally searching by text, or open one by number.",
@@ -679,7 +662,6 @@ const listIssues = defineStored({
       return `#${i.number} ${i.title} · ${col?.stage ?? "unknown"} · priority ${i.priority}\n\n${i.description}\n${crit}`.trim();
     }
     const like = input.q ? `%${escapeLike(input.q)}%` : null;
-    // Single joined read: resolves both workspace and project columns and never lazily initializes `boardColumns`.
     const rows = await db
       .select({ issue: issues, stage: boardColumns.stage })
       .from(issues)
@@ -714,9 +696,7 @@ const createIssueTool = defineStored({
     assignToMe: z.boolean().optional(),
   }),
   async run(ctx, input) {
-    // Delegated to itself for someone: as of now (not as of the run's start) the person is still a member, the
-    // agent still talks to them and both are in the run's channel, or nothing is written on their behalf. A run
-    // nobody asked for (a routine) has no requester: the agent is the assignee and its session has no requester.
+    // Recheck member, channel, and agent access now (triggerless routines run as agent).
     const person = ctx.personId ?? null;
     if (input.assignToMe && person) {
       const { db } = ctx.deps;
@@ -738,7 +718,6 @@ const createIssueTool = defineStored({
         description: input.description,
         criteria: input.criteria,
         priority: input.priority,
-        // The agent is the delegate; whoever asked is the assignee.
         assignee: input.assignToMe ? (person ? { type: "person", id: person } : self(ctx)) : null,
         delegate: input.assignToMe ? self(ctx) : null,
         channelId: ctx.channel.id,
@@ -746,7 +725,6 @@ const createIssueTool = defineStored({
         author: self(ctx),
       }),
     );
-    // The receipt first: the issue exists, so the person can undo it whatever happens to the session.
     await ctx.recordAction({
       kind: "issue_opened",
       target: { type: "issue", id: row.id, number: row.number, title: row.title },
@@ -783,7 +761,7 @@ const updateIssueTool = defineStored({
     status: z.enum(STAGES).optional(),
     priority: z.enum(["none", "low", "medium", "high", "urgent"]).optional(),
     title: z.string().trim().min(1).max(300).optional(),
-    // http(s) only: the link becomes an href on the issue, and z.url() alone accepts javascript: and data:.
+    // http(s) only: z.url() accepts javascript: and data:.
     pullRequest: z
       .url({ protocol: /^https?$/ })
       .max(500)
@@ -831,7 +809,6 @@ const commentIssue = defineStored({
   async run(ctx, input) {
     const { db } = ctx.deps;
     const row = await domain(issueNumberSeenBy(db, wikiViewer(ctx), input.number));
-    // The comment and its receipt commit together; the notification goes after, and its failure doesn't undo them.
     const act = await db.transaction(async (tx) => {
       const [saved] = await tx
         .insert(issueTimeline)
@@ -862,7 +839,6 @@ const commentIssue = defineStored({
   },
 });
 
-/** Whoever asked, as a member (to see their calendar). */
 async function asRequester(ctx: ToolContext): Promise<WorkspaceMember> {
   if (!ctx.trigger) throw new ToolInputError("Nobody asked: there's no calendar to look at");
   const [m] = await ctx.deps.db
@@ -873,7 +849,6 @@ async function asRequester(ctx: ToolContext): Promise<WorkspaceMember> {
   return { workspaceId: ctx.workspaceId, userId: m.userId, role: m.role, handle: m.handle };
 }
 
-/** "2026-11-03 09:00": the time as the person reads it in their zone. */
 function localLabel(at: Date, tz: string): string {
   const p = localParts(at, tz);
   const two = (n: number) => String(n).padStart(2, "0");
@@ -897,8 +872,7 @@ const listEvents = defineStored({
     if (to < from) throw new ToolInputError("The range ends before it starts: `to` must be after `from`");
     const events = (await eventsInRange(ctx.deps.db, me, from, to)).flatMap((r) => expand(r, from, to));
     if (events.length === 0) return `No events. (Times are in ${tz}.)`;
-    // The result stays in this conversation: outside the person's own DM, an event that only some people see
-    // (theirs, or a copy from their Google Calendar) is just busy time.
+    // Outside requester's own DM, private events appear only as busy time.
     const ownDm = ctx.channel.kind === "dm" && ctx.trigger?.authorId === me.userId;
     const shared = (e: CalendarEvent) => ownDm || !e.participants.some((p) => p.type === "person");
     return [
@@ -932,7 +906,6 @@ async function personIds(ctx: ToolContext, handles: string[]): Promise<string[]>
 const WORK_START = 9 * 60;
 const WORK_END = 18 * 60;
 
-/** Weekdays 9:00 to 18:00 in the asking person's zone; busy comes from the calendar and the outside calendars. */
 const findFreeTime = defineStored({
   name: "find_available_time",
   description:
@@ -949,10 +922,9 @@ const findFreeTime = defineStored({
     const people = [...new Set([me.userId, ...(await personIds(ctx, input.handles))])];
     const from = ctx.deps.now();
     const to = new Date(from.getTime() + input.days * 86_400_000);
-    // An outside calendar not read to its end would show its busy time as free: no time is suggested over it.
+    // Unread outside calendars must not show as free time.
     const unread = await unreadOutside(ctx.deps, ctx.workspaceId, people, to);
     if (unread.length > 0) {
-      // Who has such a calendar is named only in the asker's own DM: elsewhere the conversation would learn it.
       const ownDm = ctx.channel.kind === "dm" && ctx.trigger?.authorId === me.userId;
       const who = await ctx.deps.db
         .select({ userId: members.userId, handle: members.handle })
@@ -967,15 +939,13 @@ const findFreeTime = defineStored({
     for (const userId of people) {
       const view = { ...me, userId };
       const rows = await eventsInRange(ctx.deps.db, view, from, to);
-      // An import marked Free in Google shows on the calendar but leaves its time free, as in Google.
       const free = await freeImports(ctx.deps.db, rows);
       for (const r of rows) {
         if (free.has(r.id)) continue;
         for (const e of expand(r, from, to)) busy.push([Date.parse(e.start), Date.parse(e.end)]);
       }
     }
-    // One more than the read keeps: past it, the times left out would look free. Google's busy times count even
-    // where no event here shows them (a copy from another workspace, an import a teammate deleted here).
+    // Read one past cap so truncated busy slots never look free.
     const outside = [
       ...(await busyOf(ctx.deps.db, ctx.workspaceId, people, from, to, BUSY_LIMIT + 1)),
       ...(await googleBusyOf(ctx.deps.db, ctx.workspaceId, people, from, to, BUSY_LIMIT + 1)),
@@ -984,7 +954,7 @@ const findFreeTime = defineStored({
       return "Too many busy times in these calendars to check them all: try fewer days or fewer people.";
     for (const b of outside) busy.push([b.start.getTime(), b.end.getTime()]);
     const slots: string[] = [];
-    // Every zone's offset is a multiple of 15 minutes: a 15-minute grid in UTC holds each local :00 and :30.
+    // 15-min UTC grid aligns all timezone offsets (:00/:30).
     const step = 15 * 60_000;
     const len = input.durationMinutes * 60_000;
     let t = Math.ceil(from.getTime() / step) * step;
@@ -1006,7 +976,7 @@ const findFreeTime = defineStored({
         endMinutes > minutes;
       if (inHours && !busy.some(([s, e]) => s < t + len && e > t)) {
         slots.push(`${localLabel(start, tz)} → ${localLabel(end, tz)} ${tz} (${start.toISOString()})`);
-        t += 2 * 60 * 60_000; // spreads the suggestions
+        t += 2 * 60 * 60_000;
       } else t += step;
     }
     return slots.length ? slots.join("\n") : "No common free time found.";
@@ -1018,10 +988,6 @@ const slotSchema = z.object({
   end: z.iso.datetime({ offset: true }),
 });
 
-/**
- * Up to three times: the card goes to this conversation, a participant picks one there (or on the calendar) and
- * that one becomes the event. The other participants get a notice.
- */
 const proposeEvent = defineStored({
   name: "propose_calendar_event",
   description:
@@ -1067,9 +1033,7 @@ const proposeEvent = defineStored({
       })
       .returning();
     if (!row) throw new Error("proposal insert failed");
-    // Without its card a proposal stays off the calendar (it has a conversation and no message yet): a card that
-    // never got saved takes the proposal with it, and a card posted again for the same proposal is the same message.
-    // One saved before a later step failed is in the conversation: the proposal stays, linked to it.
+    // Fixed clientId ties card and proposal; orphan proposals roll back without a saved card.
     const clientId = `calendar-proposal:${row.id}`;
     let cardId: string;
     try {
@@ -1087,18 +1051,14 @@ const proposeEvent = defineStored({
       log.warn("calendar.proposal_card_after_save_failed", { proposalId: row.id, err });
       cardId = saved.id;
     }
-    // The card already makes the proposal visible (by its client id): the link is a shortcut, and failing to save it
-    // doesn't fail the proposal, which a retry would duplicate.
     await ctx.deps.db
       .update(calendarProposals)
       .set({ messageId: cardId })
       .where(eq(calendarProposals.id, row.id))
       .catch((err) => log.warn("calendar.proposal_link_failed", { proposalId: row.id, err }));
-    // The proposal exists from here: a notice that fails doesn't stop the others, nor a second proposal.
     let missed = 0;
     for (const userId of people.filter((id) => id !== me.userId)) {
       try {
-        // An invitee who can't read this conversation picks on the calendar, where the proposal also shows.
         const reads = await canReadChannel(ctx.deps.db, {
           workspaceId: ctx.workspaceId,
           userId,
@@ -1128,10 +1088,6 @@ const proposeEvent = defineStored({
   },
 });
 
-/**
- * Moves or renames an event the person asking may edit. It becomes an undoable action and a line in the event's
- * history; the other people get a notice. A whole series and past times stay with the person.
- */
 const updateEvent = defineStored({
   name: "update_calendar_event",
   description:
@@ -1149,17 +1105,14 @@ const updateEvent = defineStored({
     const { db } = ctx.deps;
     const seen = await domain(eventFor(db, me, input.eventId));
     const updated = await db.transaction(async (tx) => {
-      // The event is read again under its lock: the change and its history start from what it is now.
+      // Re-lock event row and recheck visibility before applying edits.
       const [row] = await tx
         .select()
         .from(calendarEntries)
         .where(eq(calendarEntries.id, seen.id))
         .for("update");
-      // Seen again too: an event made private meanwhile isn't changed by whom it no longer shows to.
       if (!row || !canSeeEvent(row, me)) throw new ToolInputError("Event not found");
       await domain(Promise.resolve().then(() => requireEditor(row, me)));
-      // As in list_events: the receipt and the reply stay in this conversation, so outside the person's own DM an
-      // event that only some people see isn't changed.
       const ownDm = ctx.channel.kind === "dm" && ctx.trigger?.authorId === me.userId;
       if (!ownDm && row.participants.some((p) => p.type === "person"))
         throw new ToolInputError("This event is private to some people: ask in your own direct conversation");
@@ -1167,7 +1120,6 @@ const updateEvent = defineStored({
       const start = input.start ? new Date(input.start) : row.start;
       const end = input.end ? new Date(input.end) : input.start ? eventEnd(row, start) : row.end;
       if (end <= start) throw new ToolInputError("The event must end after it starts");
-      // As a person's change: a whole-day event still ends on a later day in its time zone.
       await domain(Promise.resolve().then(() => checkAllDay(row.allDay, start, end, row.timezone)));
       if ((input.start || input.end) && start < ctx.deps.now())
         throw new ToolInputError("That time is in the past: pick a future time");
@@ -1281,12 +1233,7 @@ const createRoutineTool = defineStored({
   },
 });
 
-/**
- * Whether everyone in this run's conversation may know about the routine: one of this channel, of a public
- * channel, or of a file or a debate (the whole workspace sees those). A routine that writes to a person's DM or
- * conversation, or starts a sector's process (its runs are the sector's), shows only in a DM run that person
- * started.
- */
+/** Hides DM, private-channel, and process-starting routines outside the owner's DM run. */
 async function inRunAudience(ctx: ToolContext, row: RoutineRow): Promise<boolean> {
   const target = targetOf(row);
   switch (target.kind) {
@@ -1305,11 +1252,6 @@ async function inRunAudience(ctx: ToolContext, row: RoutineRow): Promise<boolean
   }
 }
 
-/**
- * The agent's routines this run may show or change: the ones its conversation's audience may know about and,
- * when a person asked, only those they see too (`canSeeRoutine`); from a run, the conversation's audience still
- * holds.
- */
 async function seenRoutines(ctx: ToolContext, rows: RoutineRow[]): Promise<RoutineRow[]> {
   const me = ctx.trigger ? await asRequester(ctx) : null;
   const out: RoutineRow[] = [];
@@ -1375,8 +1317,6 @@ const updateRoutineTool = defineStored({
       ? parseSchedulePhrase(input.schedule, input.timezone, ctx.deps.now())
       : null;
     if (parsed && !parsed.ok) throw new ToolInputError(`Couldn't understand the schedule (${parsed.code})`);
-    // The state, the schedule and the next run come from the row as it is under the lock, not from the read. A
-    // change of the content publishes a new version, by this agent.
     const row = await db.transaction(async (tx) => {
       const [locked] = await tx.select().from(routines).where(eq(routines.id, found.id)).for("update");
       if (!locked || JSON.stringify(locked.target) !== JSON.stringify(found.target))
@@ -1387,7 +1327,6 @@ const updateRoutineTool = defineStored({
           parsed.kind === "once"
             ? { kind: "once", at: parsed.at.toISOString(), timezone: input.timezone }
             : { kind: "schedule", rule: parsed.rule };
-        // The new time replaces the routine's timed trigger; the other triggers stay.
         const at = triggers.findIndex(isTimed);
         triggers = at >= 0 ? triggers.map((t, i) => (i === at ? trigger : t)) : [trigger, ...triggers];
       }
@@ -1469,7 +1408,7 @@ const openDebateTool = defineStored({
         createdBy: self(ctx),
         requesterUserId: ctx.trigger?.authorId ?? null,
         channelId: ctx.channel.id,
-        // A run that read outside content opens an untrusted debate: its conclusion carries that source (flag A).
+        // Tainted run opens an untrusted debate (Flag A).
         origin: {
           kind: "manual",
           agentId: ctx.agent.id,
@@ -1482,7 +1421,6 @@ const openDebateTool = defineStored({
   },
 });
 
-/** A debate the agent and whoever asked see; otherwise "it doesn't exist", as on the screen. */
 async function debateFor(ctx: ToolContext, debateId: string) {
   const { db } = ctx.deps;
   const debate = await domain(debateById(db, ctx.workspaceId, debateId));
@@ -1503,8 +1441,7 @@ const readDebate = defineStored({
   async run(ctx, input) {
     const { db } = ctx.deps;
     const debate = await debateFor(ctx, input.debateId);
-    // The turns of the round in progress stay hidden; while the debate is open, an agent's turn shows only its
-    // pseudonym (not even the agent itself knows who is who: the blind round holds here too).
+    // Hide in-progress round and show pseudonyms while debate is open (blind round).
     const posts = await db
       .select()
       .from(debatePosts)
@@ -1531,11 +1468,9 @@ const postInDebate = defineStored({
     const debate = await debateFor(ctx, input.debateId);
     if (debate.status === "done" || debate.status === "canceled")
       throw new ToolInputError("This debate is closed");
-    // A post outside the turn belongs to who is at the table; the other agents don't join the debate this way.
     if (!debate.agentIds.includes(ctx.agent.id))
       throw new ToolInputError("You are not at this debate's table; ask whoever opened it to add you");
-    // While the debate is open, the posts are anonymous and by round: a signed post outside the turn would
-    // break the blind round and tell who is who.
+    // Block signed off-turn posts while open so blind rounds aren't deanonymized.
     if (isAnonymous(debate))
       throw new ToolInputError("This debate is in blind rounds; give your position when the round asks you");
     const post = await domain(

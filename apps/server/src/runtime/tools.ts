@@ -1,5 +1,4 @@
-// The agents' built-in tools. Each validates its input with zod (the same schema becomes JSON Schema), declares its effect class and runs with the run's context; later modules add Drive, wiki, issue, calendar, debate and runner tools. Every call goes through `gate(run, call)` before running: the tool declares its class (K0 read, K1 internal undoable write, K2 external with a window, K3 irreversible), destination, flags, preview and payload hash; the gate allows, asks a person or denies, and an approved call re-plans with the same hash. `ask_user` asks and waits; actions that change something outside the conversation become undoable `AgentAction`s.
-// `ask_user` asks and waits; actions that change something outside the conversation become `AgentAction` (undo).
+// Built-in tools: every call passes `gate(run, call)` (K0..K3) and re-plans approved hashes.
 import type {
   AgentAction,
   AgentActionKind,
@@ -81,10 +80,8 @@ const {
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-/** Tool output longer than this is cut in the event and in the recorded step. */
 export const TOOL_OUTPUT_MAX = 20_000;
 
-/** `clientId`: a card that another path may post too dedupes on it. `mentions: false`: outside text notifies nobody. */
 export interface CardOptions {
   clientId?: string;
   mentions?: false;
@@ -98,35 +95,16 @@ export interface ToolContext {
   runId: string;
   threadId: string | null;
   trigger: { id: string; authorId: string; authorName: string } | null;
-  /** The person who started the run (the message's author, if a person): the origin of what the run writes. */
   personId?: string | null;
-  /** In a routine test, the person testing: they asked (rule A3), so a connector's questions go to them. */
   testerId?: string | null;
-  /**
-   * The runner lent to the agent when the run started (null: none). The run's admission checked who may use
-   * that one, so the run keeps it: a runner swapped in mid-run isn't used (`runners/agent-tools.ts`).
-   */
   runRunnerId?: string | null;
-  /**
-   * Owner of the `/memories/you` store this run may use, or null: no person (routine, another agent) or
-   * another person spoke in the run. Calling it pins the run to that person: from then on, a message from
-   * someone else doesn't join this run and waits for its own.
-   */
   personStore?: () => string | null;
   signal: AbortSignal;
-  /** The run's risk flags: the gate reads them; a call that ran adds to them. */
   risk: RiskTracker;
-  /**
-   * The routine execution's key (the same on every attempt). With it, an outside effect (K2/K3 or an external
-   * destination) with the same payload runs only once: the retry gets the recorded result.
-   */
   effectKey?: string;
   routineMode?: RoutineMode;
-  /** Creates the approval with the effect's preview and hash, posts the card and waits for the decision (`paused_for_approval`). */
   requestApproval(req: ApprovalRequest): Promise<ApprovalOutcome>;
-  /** Records the result of the approved execution (`appliedAt`, `result`, `trail`). */
   settleApproval(id: string, result: { ok: boolean; text: string }): Promise<void>;
-  /** Telemetry: one row per call that went through the gate. */
   recordDecision(d: {
     tool: string;
     decision: GateDecision;
@@ -134,82 +112,39 @@ export interface ToolContext {
     credential?: CredentialRef | null;
     by?: DecisionBy;
   }): Promise<void>;
-  /**
-   * The active "always allow" rule for this agent, tool and predicate. When found, it counts the use and
-   * returns the id.
-   */
   standingRule(tool: string, key: string): Promise<{ id: string } | null>;
-  /**
-   * Model reviewer: reads only the people's messages and the call. null = no verdict (off in the workspace,
-   * breaker open, no message from a person, failure): the person decides.
-   */
   review(req: ReviewRequest): Promise<"allow" | "ask" | null>;
-  /**
-   * Asks in the conversation and waits (`paused_for_input`). null: it expired or the run stopped. `to` is the person
-   * who answers (by default, the trigger's author); `toOwner`: the agent's owner answers, whoever owns it when the
-   * answer comes. `untrusted` names who wrote the text when it isn't the agent (an MCP server's question): the card
-   * then reaches the model as outside data.
-   */
   ask(
     text: string,
     choices: string[],
     opts?: { to?: string; toOwner?: true; untrusted?: string },
   ): Promise<{ answer: string; actorUserId: string } | null>;
-  /**
-   * Records an action a person can undo; the receipt goes with the agent's next message. With `tx`, the action is
-   * written in that transaction (the outbox's: the queued send and its receipt exist together or not at all).
-   */
   recordAction(
     action: {
-      /** The action's id, when the tool links something to it (the calendar's history); a new one otherwise. */
       id?: string;
       kind: AgentActionKind;
       target: AgentAction["target"];
       params?: Record<string, unknown>;
-      /** Until when it can be undone; by default, the usual window (24 h). */
       revertibleUntil?: Date;
     },
     tx?: Tx,
   ): Promise<void>;
-  /** A card in the conversation (question, proposal, approval): an agent message outside the run's text. */
   postCard(body: string, meta: MessageMeta, opts?: CardOptions): Promise<Message>;
-  /**
-   * Set in a draft-first run: the answer is this person's private draft, so the run reaches no one else.
-   * `runTool` refuses every tool off the draft allowlist (`allowedInDraft`).
-   */
   draftFor?: string | null;
-  /** Originating channel when delegated from another channel; used to isolate compacted history recall. */
   sourceChannelId?: string | null;
-  /**
-   * Set when invoked from `code_run`: workspace read tools must avoid hidden DB side effects
-   * (no wiki view recording, no persisted base formula refresh, no lazy board column creation)
-   * and reject binary/image payloads cleanly.
-   */
+  /** `code_run` nested read flag: skips hidden DB writes and rejects binary/image payloads. */
   pureRead?: boolean;
-  /** The run's assembled toolset, populated by `runTool` so `code_run` intersects it with its allowlist. */
   runTools?: readonly ToolDef<unknown>[];
-  /** Optional wall-clock deadline (`Date.now()` ms) of the enclosing run, used to clamp `code_run` timeouts. */
   runDeadlineMs?: number;
-  /** Optional secret values known to this run for redaction before truncation, IPC, and persistence. */
   knownSecrets?: () => readonly string[];
-  /**
-   * Optional redactor provided in `pureRead` mode so tools that truncate output internally
-   * (`short()` / cell clipping / search snippets) redact known secrets BEFORE truncating.
-   */
+  /** Redactor applied before internal truncation (`short()`/snippets) in `pureRead` mode. */
   redact?: (text: string) => string;
-  /** Optional override for `PURE_READ_RECOMPUTE_MAX_ROWS` in `query_base` (defaults to 2,000). */
   pureReadRecomputeMaxRows?: number;
-  /**
-   * A piece of the running command's raw output (the live terminal), in order: it becomes `run.tool_terminal`,
-   * and the transcript is kept on the result's step.
-   */
   toolTerminal(chunk: string): void;
 }
 
-/** Who settled a gate request without the person. */
 export type DecisionBy = { kind: "rule"; ruleId: string } | { kind: "reviewer"; verdict: "allow" | "ask" };
 
-/** What the model reviewer sees of the call: the exact effect, never the agent's reasoning. */
 export interface ReviewRequest {
   tool: string;
   effect: EffectClass;
@@ -217,85 +152,50 @@ export interface ReviewRequest {
   preview: Preview;
 }
 
-/** Labels of the approval card (what the screen and the notification show besides the preview). */
 export interface ToolCard {
-  /** Permission scope (`chat:post_message`, `connector:<id>:<tool>`); by default `tool:<name>`. */
   scope?: string;
-  /** Short title; by default the preview's. */
   title?: string;
   why?: string;
   connector?: string | null;
   linkedAccount?: string | null;
   issue?: { number: number; title: string } | null;
-  /** Parameters the title uses (`approvals.titles.*`): channel, recipient. */
   params?: Record<string, unknown>;
 }
 
-/** What the tool tells the gate about this call. */
 export interface ToolPlan {
-  /** This call's class; without it, the tool's. `mail_send` to a new recipient goes up to K3. */
   effect?: EffectClass;
-  /** Without it: none in K0, internal in the other classes. */
   destination?: Destination;
-  /** Flags the call raises (reading an outside page or email raises A; using a secret raises B). */
   raises?: RiskReason[];
-  /**
-   * Flags the result raises: what the tool returns comes from outside (a page's text after a click, a
-   * command's output, a file from the runner). They count for the run's next calls, not for this call's
-   * decision (otherwise every agent command with a secret would ask a person).
-   */
+  /** Result-time flags apply to subsequent calls, not this call's gate decision. */
   reads?: RiskReason[];
-  /** A workspace or agent rule that asks a person for this call. */
   policy?: "ask";
-  /** The exact effect (resolved recipients, the whole text): what the hash pins. Without it, the input. */
   payload?: unknown;
-  /** What the person sees if the gate asks. Without it, the tool's name and the input. */
   preview?: Preview;
   card?: ToolCard;
-  /** Text fields of the input the person can edit before approving. */
   editable?: string[];
-  /**
-   * The credential the action goes out with (the agent's own account, the workspace's). It goes
-   * into the audit (`gate_decisions.credential`); it is never the requester's.
-   */
   credential?: CredentialRef;
-  /**
-   * The "always allow" predicate: the resolved destination the rule covers (channel, account and
-   * recipients, exact command). Without it, the person can't remember this call.
-   */
   rule?: StandingRuleKey;
 }
 
 export interface StandingRuleKey {
-  /** What matches: the same tool, the same agent and this key. */
   key: string;
-  /** The predicate as text, without a language (channel, recipients, command); the screen adds the tool's name. */
   label: string;
 }
 
-/** Approval request built by `runTool` from the plan and the gate's decision. */
 export interface ApprovalRequest {
   tool: string;
-  /** The input that runs if approved. */
   input: unknown;
   payloadHash: string;
   effect: EffectClass;
   gateReason: GateReason;
   flags: RiskFlag[];
-  /** Why each flag is raised in the run (including the ones this call raises). */
   reasons: RiskReason[];
   preview: Preview;
   card: ToolCard;
   editable: string[];
   credential: CredentialRef | null;
-  /** The predicate the person can remember; only when the request is `rememberable`. */
   rule: StandingRuleKey | null;
-  /** The model reviewer saw it and asked for a person. */
   reviewed: boolean;
-  /**
-   * The person edited the input: validates it with the tool's schema and plans again. Returns the new effect
-   * (preview and hash) or the error, which the route returns as 400 (with `code` when it is not a plain input error).
-   */
   revise(edits: Record<string, unknown>): Promise<RevisedApproval | { error: string; code?: string }>;
 }
 
@@ -312,7 +212,6 @@ export interface ApprovalOutcome {
   decision: "approved" | "rejected" | "expired" | "canceled";
   reason: string | null;
   byName: string | null;
-  /** The approved input (the edited one, if the person edited it) and its hash. */
   input?: unknown;
   payloadHash?: string;
   edited?: boolean;
@@ -321,80 +220,51 @@ export interface ApprovalOutcome {
 export interface ToolResult {
   content: string;
   isError?: boolean;
-  /** Citable sources that go with the text (the API's `search_result` blocks). */
   searchResults?: SearchResultBlock[];
-  /** Images that go to the model after the text (the cloud screen's shot); they don't go to the database. */
   images?: ToolImage[];
-  /** True when the output includes requester-scoped content that must never be re-archived as shared. */
   requesterScoped?: boolean;
-  /** Original agent & tool access scopes carried by recalled passages (revalidated on later recall). */
   toolScopes?: schema.ArchivedToolScope[];
-  /** Referenced channel message ids carried by recalled passages (scrubbed on delete/retract). */
   sourceMessageIds?: string[];
-  /** What the call read from outside, found only when it ran (a search that brought an email): raises the flag. */
   reads?: RiskReason[];
-  /** An error that came back from the outside service (a command that ran and failed): its effect key stays. */
   reached?: boolean;
 }
 
-/** What `runTool` returns: always with `isError`. */
 export type RanTool = ToolResult & { isError: boolean };
 
 export interface ToolDef<I = unknown> {
   name: string;
   description: string;
   input: z.ZodType<I>;
-  /** A ready schema (an MCP server's tool); without it, the JSON Schema comes from `input`. */
   jsonSchema?: Record<string, unknown>;
-  /** Its own type in the API (`memory_20250818`): the real provider sends only the type; the handler is ours. */
   builtin?: ToolSpec["builtin"];
-  /** Default effect class. `plan` can raise the class for one call. */
   effect: EffectClass;
-  /** A dynamic tool that only reads (a connector's read): it may run in a draft (`allowedInDraft`). */
   draftSafe?: boolean;
-  /** Destination, flags, preview and payload of this call. Without it, the class's default. */
   plan?(ctx: ToolContext, input: I): Promise<ToolPlan>;
-  /**
-   * `planned` is the plan this call runs under, the one whose hash the approval pinned when a person approved
-   * (`runTool` passes it): a tool whose effect depends on something it resolved while planning (the runner)
-   * checks it against the payload here.
-   */
   run(ctx: ToolContext, input: I, planned?: PlannedCall): Promise<ToolResult | string>;
 }
 
 export interface PlannedCall {
   payload: unknown;
-  /** A person approved this call at the gate. */
   approved?: boolean;
 }
 
 export const define = <I>(def: ToolDef<I>): ToolDef<unknown> => def as ToolDef<unknown>;
 
 export class ToolInputError extends Error {
-  /**
-   * The call reached the outside service before it failed (a runner that timed out or dropped after the request
-   * went out): the effect may have happened, so its idempotency key stays and a retry doesn't repeat it blindly.
-   */
   reached = false;
 }
 
 export const DRAFT_REFUSAL =
   "This reply is a private draft: only reading, and what reaches no one but the person who asked, runs now. Anything others could see (a post, a card, a file, an issue, a page, a memory, a reaction, a reminder, a message out, the browser) needs a request outside draft mode.";
 
-/**
- * What a draft run may do: reads and its own plan. Everything else
- * reaches someone besides the requester, so it is refused, and a new tool is refused until it is listed here.
- * Assignment tools never run in a draft (an assignment's thread doesn't run draft-first).
- */
+/** Draft-run allowlist (K0 reads + own plan); unlisted tools fail closed. */
 export const DRAFT_ALLOWED: ReadonlySet<string> = new Set([
-  // the agent's own
   "search",
   "code_run",
   "use_skill",
   "open_skill_file",
   "update_plan",
   "list_reminders",
-  // the workspace, read
   "list_issues",
   "list_drive_files",
   "read_drive_file",
@@ -409,22 +279,17 @@ export const DRAFT_ALLOWED: ReadonlySet<string> = new Set([
   "db_list_tables",
   "db_describe_table",
   "db_query",
-  // mail, read
   "mail_read",
   "mail_search",
   "mail_folders",
   "inbox_list",
   "inbox_read",
-  // the runner, read (not the browser: it is the agent's one shared session, which its owner watches live)
   "environment_status",
   "read_file",
   "list_files",
 ]);
 
-/**
- * May this tool run in a draft run: listed and a read (K0, so a writing tool of the same name, like an
- * assignment's `update_plan`, stays out), or a connector's tool its owner classed as a read.
- */
+/** Requires allowlisted name plus K0 (or `draftSafe` connector read). */
 export function allowedInDraft(tool: Pick<ToolDef<unknown>, "name" | "effect" | "draftSafe">): boolean {
   return (DRAFT_ALLOWED.has(tool.name) && tool.effect === "K0") || tool.draftSafe === true;
 }
@@ -438,7 +303,6 @@ async function memoriesOf(db: Db, ids: string[]): Promise<MessageMemory[]> {
   return rows.map((r) => ({ ...r, agentId: r.agentId ?? "" }));
 }
 
-/** Origin of a memory the agent writes: who asked, where, the run and what outside content it read. */
 async function agentOrigin(ctx: ToolContext): Promise<schema.MemoryOrigin> {
   return {
     by: ctx.trigger ? { type: "person", id: ctx.trigger.authorId } : null,
@@ -457,7 +321,6 @@ const agentStore = (ctx: ToolContext): Store => ({
 });
 const agentAuthor = (ctx: ToolContext): Author => ({ type: "agent", id: ctx.agent.id, runId: ctx.runId });
 
-/** A write with flag A and/or a contradiction: becomes a request in the review queue so nothing changes yet. */
 async function queueForReview(
   ctx: ToolContext,
   tool: string,
@@ -517,7 +380,6 @@ async function queueForReview(
   return `Not saved yet: this run read content from outside (${from})${extra}, so this memory change waits for a person to review it. It is not in your memory until approved; don't rely on it.`;
 }
 
-/** memory.recorded in the run's channel: a memory from another channel (the one replaced) goes without its name. */
 async function announceMemory(ctx: ToolContext, row: MemoryRow) {
   ctx.deps.hub.toChannel(ctx.channel.id, {
     type: "memory.recorded",
@@ -586,7 +448,6 @@ const remember = define({
             source: "conversation",
             origin,
             originMessageId: ctx.trigger?.id ?? null,
-            // What replaces a lesson confined to this channel stays confined with it.
             channelId: targetChannelId,
             replaces: old?.id ?? null,
             validFrom: at,
@@ -656,10 +517,6 @@ const remember = define({
   },
 });
 
-/**
- * Only the agent's own store, as this run's channel sees it (a lesson confined to another channel is not found):
- * the person's and the workspace's don't go through here.
- */
 async function ownMemory(ctx: ToolContext, id: string) {
   const store = {
     scope: "agent",
@@ -679,7 +536,6 @@ const updateMemory = define({
   name: "edit_memory",
   description: "Replace the text of one of your memories when it became outdated.",
   effect: "K1",
-  // 4000 like a person's feedback, which also becomes a memory and can go stale.
   input: z.object({ id: z.string().min(1).max(64), text: z.string().trim().min(1).max(4000) }),
   async run(ctx, input) {
     const current = await ownMemory(ctx, input.id);
@@ -761,12 +617,10 @@ const forget = define({
   },
 });
 
-/** Kinds the agent can search: each only with the read scope of its area. */
 async function searchableKinds(ctx: ToolContext): Promise<SourceKind[]> {
   const allow = allowance(await grantsOf(ctx.deps.db, ctx.agent.id));
   const kinds: SourceKind[] = ["message"];
   if (allow.builtin("open_wiki_page") && !allow.denied("search_wiki")) kinds.push("wiki");
-  // A base row follows the bases' scope, not the wiki's.
   if (allow.builtin("query_base")) kinds.push("db_row");
   if (allow.builtin("read_drive_file")) kinds.push("file");
   if (allow.builtin("list_issues")) kinds.push("issue");
@@ -793,7 +647,7 @@ const search = define({
     const allowed = await searchableKinds(ctx);
     const kinds = q.kinds.length ? q.kinds.filter((k) => allowed.includes(k)) : allowed;
     if (!kinds.length) return "You don't have access to that kind of content.";
-    // An agent asked by a person: what both can read (intersection). Without a person (routine): the agent's.
+    // Intersection of agent and requester visibility (agent-only when triggerless).
     const viewer: Viewer = {
       workspaceId: ctx.workspaceId,
       agentId: ctx.agent.id,
@@ -813,8 +667,7 @@ const search = define({
       const where = h.page ? ` p. ${h.page}` : "";
       return `[${i + 1}] ${h.source.kind} · ${h.title}${where} · ${h.createdAt.slice(0, 10)} · ${h.url}\n${h.snippet}`;
     });
-    // An outside excerpt (email, webhook) in the results: the run read untrusted content, as if it had the
-    // message in its history.
+    // Untrusted search excerpts raise Flag A just like channel messages.
     const reads = [...new Set(hits.flatMap((h) => (h.untrusted ? [h.untrusted] : [])))].map(
       (source): RiskReason => ({ flag: "A", source }),
     );
@@ -875,7 +728,6 @@ const scheduleReminder = define({
     const at = new Date(input.at);
     if (at.getTime() <= ctx.deps.now().getTime()) throw new ToolInputError("The time is in the past");
     const id = newId("rem");
-    // The reminder and its receipt together: a receipt that fails leaves no reminder behind.
     await ctx.deps.db.transaction(async (tx) => {
       await tx.insert(reminders).values({
         id,
@@ -951,10 +803,6 @@ async function enabledSkill(ctx: ToolContext, name: string) {
   return row.skill;
 }
 
-/**
- * A skill's body on demand: the prompt carries only the name and description; the body comes here, in parts
- * that fit the tool output (a body takes up to 100k characters and the output is cut at 20k).
- */
 export const SKILL_PART_CHARS = 18_000;
 
 const loadSkill = define({
@@ -993,7 +841,6 @@ const readSkillFile = define({
   },
 });
 
-/** A workspace channel by name ("#sales" or "sales"), where the agent can post. */
 async function channelByName(ctx: ToolContext, raw: string): Promise<ChannelRow> {
   const name = raw.trim().replace(/^#/, "").toLowerCase();
   const [row] = await ctx.deps.db
@@ -1008,7 +855,6 @@ async function channelByName(ctx: ToolContext, raw: string): Promise<ChannelRow>
       ),
     );
   if (!row) throw new ToolInputError(`No channel #${name}`);
-  // The Principal Agent posts for whoever asked: only where that person reads, checked again when it runs.
   if (
     ctx.agent.isPrimary &&
     !(
@@ -1038,8 +884,6 @@ const postMessageTool = define({
     "Post a message in another channel of the workspace, as yourself. A person must approve it first; the call waits for the decision. To answer here, just reply normally.",
   effect: "K2",
   input: postMessageInput,
-  // The allowed destination of a post is the origin channel; another workspace channel asks a person, with the
-  // whole text in the preview.
   async plan(ctx, input) {
     const channel = await channelByName(ctx, input.channel);
     if (channel.id === ctx.channel.id) throw new ToolInputError("To post here, reply normally");
@@ -1054,7 +898,6 @@ const postMessageTool = define({
         params: { channel: `#${channel.name}`, text: input.text },
       },
       editable: ["text"],
-      // "Always allow" covers this channel, with any text.
       rule: { key: `channel:${channel.id}`, label: `#${channel.name}` },
     };
   },
@@ -1063,7 +906,6 @@ const postMessageTool = define({
     if (channel.id === ctx.channel.id) throw new ToolInputError("To post here, reply normally");
     const delay = ctx.deps.config.undoSendMs;
     if (delay > 0) {
-      // Undo window: the post waits in the queue and the requester can cancel it.
       await queueSend(ctx, {
         kind: "post",
         payload: { channelId: channel.id, text: input.text, clientId: `${ctx.runId}:post:${newId("p")}` },
@@ -1109,7 +951,6 @@ export async function createProposal(
     kind: "agent_prompt" | "workspace_context" | "workspace_memory";
     before: string;
     after: string;
-    /** The workspace memory file (workspace_memory only). */
     path?: string;
   } & {
     title: string;
@@ -1155,7 +996,6 @@ const proposeInstructions = define({
   effect: "K1",
   input: z.object({
     instructions: z.string().trim().min(1).max(20_000),
-    /** Required: without it the card would get a default English title, outside the conversation's language. */
     title: z.string().trim().min(1).max(120),
     why: z.string().trim().min(1).max(2000),
     evidence: z.string().trim().max(2000).default(""),
@@ -1203,10 +1043,6 @@ const proposeContext = define({
   },
 });
 
-/**
- * The short plan of the work: the whole list replaces the previous one and shows above the run's steps, for whoever
- * follows along (and whoever joins mid-run). No effect outside the screen.
- */
 const updatePlan = define({
   name: PLAN_TOOL,
   description:
@@ -1246,7 +1082,6 @@ interface RecallCursor {
   offsetChars: number;
   query: string;
   archiveId: string | null;
-  /** True for 5-part cursors that explicitly encode an `archiveId` pin (or explicit unpinned empty field); false for legacy 3- and 4-part cursors. */
   hasArchivePin: boolean;
 }
 
@@ -1300,10 +1135,6 @@ function decodeRecallCursor(raw: string): RecallCursor {
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
 const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
 
-/**
- * Slices `text` starting at `start` up to `maxLen` UTF-16 code units without ever splitting a UTF-16
- * surrogate pair (supplementary Unicode code points like emoji or Astral plane characters).
- */
 function sliceCodePointSafe(
   text: string,
   start: number,
@@ -1325,8 +1156,7 @@ function sliceCodePointSafe(
     isHighSurrogate(text.charCodeAt(end - 1)) &&
     isLowSurrogate(text.charCodeAt(end))
   ) {
-    // Prefer stepping back 1 code unit so the pair stays intact on the next page; if we'd make zero
-    // progress (`maxLen === 1` on a surrogate pair), step forward by 1 to include the complete pair.
+    // Keep surrogate pairs intact across page boundaries (step forward only if maxLen === 1).
     end = end - 1 > safeStart ? end - 1 : end + 1;
   }
   return { chunk: text.slice(safeStart, end), nextOffset: end };
@@ -1447,19 +1277,18 @@ function makeRecallToolAccessChecker(ctx: ToolContext): RecallToolAccessChecker 
   return {
     async canAccess(scope, archiveRunId) {
       const sameRun = archiveRunId === ctx.runId;
-      // 1. Cross-agent isolation: internal tool calls/results belong ONLY to the originating agent.
+      // Cross-agent isolation: internal tool entries belong only to the originating agent.
       if (scope.agentId !== null && scope.agentId !== ctx.agent.id) return false;
-      // 2. Fail closed for untagged legacy tool blocks from another run whose originating agent cannot be verified.
+      // Fail closed on untagged legacy cross-run tool blocks.
       if (scope.agentId === null && !sameRun) return false;
-      // 3. Fail closed for cross-run tool blocks whose originating tool name cannot be established.
+      // Fail closed on cross-run tool blocks without a tool name.
       if (!scope.toolName) return sameRun;
-      // 4. Revalidate live grant/tool authorization for the calling agent in this channel.
       const liveToolNames = await getLiveToolNames();
       if (!liveToolNames.has(scope.toolName)) return false;
       if (scope.toolName.startsWith("mail_")) {
         const action = scope.toolName.slice(5) as MailAction;
         if (!MAIL_TOOL_ACTIONS.has(action)) return false;
-        // Every `mail_*` tool is scoped to a specific mailbox; fail closed if the mailbox cannot be verified.
+        // Fail closed on `mail_*` blocks lacking a verified mailbox.
         if (!scope.mailAccount) return false;
         const boxes = await getLiveMailboxes();
         const key = scope.mailAccount.trim().toLowerCase();
@@ -1522,8 +1351,7 @@ async function formatArchivedBlock(
       toolName: name,
       ...(mailAccount ? { mailAccount } : {}),
     };
-    // Inherited entry-level toolScopes cover earlier private tool outputs the model saw before emitting
-    // this tool_use, so verify ALL inherited grants before serializing `rec.input`!
+    // Verify all inherited entry toolScopes before exposing `tool_use.input`.
     if (checkPrivateEntryScopes) {
       if (!(await checkPrivateEntryScopes())) {
         authorizedScopes.push(ownScope);
@@ -1538,8 +1366,7 @@ async function formatArchivedBlock(
     const id = typeof rec.toolUseId === "string" ? rec.toolUseId : "";
     const hasSearchResults = Array.isArray(rec.searchResults) && rec.searchResults.length > 0;
     const isRequesterScoped = entryRequesterScoped || hasSearchResults || rec.requesterScoped === true;
-    // Defense-in-depth (CWE-200): search results and recalled requester-scoped content may include passages
-    // visible only to the triggering requester; never expose snippets or searchResults from another run's shared archive.
+    // CWE-200: never expose requester-scoped search content from another run's archive.
     if (isRequesterScoped && !fctx.includeRestrictedSearch) {
       return `[tool_result ${id}: omitted (requester-scoped search)]`;
     }
@@ -1612,7 +1439,6 @@ async function formatArchivedEntry(
   authorizedScopes: schema.ArchivedToolScope[],
 ): Promise<string> {
   const entryAgentId = entry.agentId ?? fctx.archiveAgentId;
-  // Non-channel internal entries (no sourceMessageId) carrying an originating agentId belong only to that agent.
   if (!entry.sourceMessageId && entryAgentId && entryAgentId !== fctx.callingAgentId) {
     return "";
   }
@@ -1625,7 +1451,7 @@ async function formatArchivedEntry(
       ((b as Record<string, unknown>).type === "tool_use" ||
         (b as Record<string, unknown>).type === "tool_result"),
   );
-  // Defense-in-depth: never expose requester-scoped private assistant/pause frames outside the originating requester/run.
+  // Never expose requester-scoped private assistant/pause frames outside requester/run.
   if (entryRequesterScoped && !hasToolBlocks && !fctx.includeRestrictedSearch) {
     return "";
   }
@@ -1676,12 +1502,6 @@ function dedupeToolScopes(scopes: readonly schema.ArchivedToolScope[]): schema.A
   return [...seen.values()];
 }
 
-/**
- * Read-only tool to recall original pre-compaction messages and tool outputs from `thread_compaction_archives`.
- * Strictly scoped to the calling run's tenant, channel, thread, private draft audience, source channel, and live
- * agent tool/mailbox grants. Supports deterministic `maxChars` + `cursor` pagination below the 20,000-char cap.
- * Registered in `MEMORY_TOOLS` so `BUILTIN_TOOLS` vocabulary tests stay untouched while all runs receive it.
- */
 export const recallCompactedHistory = define({
   name: "recall_compacted_history",
   description:
@@ -1724,7 +1544,6 @@ export const recallCompactedHistory = define({
     }
     const effectiveQuery = startCursor ? startCursor.query : (input.query ?? "");
     const effectiveArchiveId = startCursor?.hasArchivePin ? startCursor.archiveId : (input.archiveId ?? null);
-    // Fail closed if the channel no longer exists (e.g. deleted concurrently).
     const [chan] = await db
       .select({ id: channels.id })
       .from(channels)
@@ -1735,9 +1554,7 @@ export const recallCompactedHistory = define({
       ctx.threadId === null
         ? isNull(threadCompactionArchives.threadId)
         : eq(threadCompactionArchives.threadId, ctx.threadId);
-    // Strict audience isolation:
-    // - Draft runs see shared archives (audienceUserId IS NULL) and ONLY their own draft user's archives.
-    // - Public/non-draft runs NEVER see another run's private draft/personal-memory archives.
+    // Draft runs see shared + own user archives; public runs never see private user archives.
     const audienceGuard = ctx.draftFor
       ? or(
           isNull(threadCompactionArchives.audienceUserId),
@@ -1805,7 +1622,6 @@ export const recallCompactedHistory = define({
       const hasMoreBeyondCap = isQueryScan && isLastBatch && fetched.length > SCAN_BATCH;
       const rows = hasMoreBeyondCap ? fetched.slice(0, SCAN_BATCH) : fetched;
 
-      // Batch-resolve originating agentIds from `runs` for legacy archives lacking `entry.agentId`.
       const unresolvedRuns = [...new Set(rows.map((r) => r.runId).filter((id) => !runAgentCache.has(id)))];
       if (unresolvedRuns.length > 0) {
         const foundRuns = await db
@@ -2032,7 +1848,6 @@ export function toolSpecs(tools: readonly ToolDef<unknown>[]): ToolSpec[] {
   });
 }
 
-/** The call's plan with the class's defaults: K0 without a destination, the rest internal. */
 export async function planOf(
   ctx: ToolContext,
   tool: ToolDef<unknown>,
@@ -2070,11 +1885,9 @@ const gateCallOf = (tool: string, plan: Planned, input: unknown): GateCall => ({
   preview: plan.preview,
 });
 
-/** Hash of this call's exact effect (the resolved payload; without it, the input). */
 export const hashOf = (tool: string, plan: Planned, input: unknown) =>
   payloadHash(tool, plan.payload ?? input);
 
-/** What a write would do in a test run, with the decision the gate would take. */
 export interface WouldDo {
   tool: string;
   title: string;
@@ -2082,17 +1895,11 @@ export interface WouldDo {
   decision: GateDecision["kind"];
 }
 
-/**
- * A routine's run in a special mode. `simulate`: a write doesn't run, it becomes "would do" (the gate decides the
- * same way, so the test shows what would ask a person or be refused). `review`: every write asks a person, without
- * a remembered rule or the model reviewer.
- */
 export interface RoutineMode {
   simulate?: (entry: WouldDo) => void;
   review?: boolean;
 }
 
-/** Writes, or leaves the workspace: what a test run doesn't do and review mode takes to a person. */
 export const writesOrLeaves = (plan: { effect: EffectClass; destination: Destination }) =>
   plan.effect !== "K0" || plan.destination.kind === "external";
 
@@ -2102,10 +1909,6 @@ function simulated(decision: GateDecision["kind"], title: string): string {
   return `Test run: nothing was done. In a real run this would ${would}: ${title}. Continue as if it went through.`;
 }
 
-/**
- * Validates, goes through the gate and runs. An input or tool error comes back as a result with isError (the
- * model corrects it); a denial returns the reason, so the model doesn't insist on the same path.
- */
 export async function runTool(
   ctx: ToolContext,
   tools: readonly ToolDef<unknown>[],
@@ -2114,7 +1917,7 @@ export async function runTool(
 ): Promise<RanTool> {
   const tool = tools.find((t) => t.name === name);
   if (!tool) return { content: `Unknown tool ${name}`, isError: true };
-  // A draft run reaches no one but the requester: off the allowlist, nothing is planned or written.
+  // Fail closed: draft runs refuse unlisted tools before planning.
   if (ctx.draftFor && !allowedInDraft(tool)) return { content: DRAFT_REFUSAL, isError: true };
   const parsed = tool.input.safeParse(rawInput);
   if (!parsed.success) {
@@ -2131,24 +1934,20 @@ export async function runTool(
   let call = gateCallOf(tool.name, plan, input);
   const mode = ctx.routineMode;
   const writes = writesOrLeaves(plan);
-  // Review mode: a write the table would let through asks too (as a workspace's rule would).
   const reviewed = !!mode?.review && writes;
   if (reviewed) call = { ...call, policy: "ask" };
-  // Business CI in a sector's channel, before the gate: it only makes the gate stricter (business-ci.ts). A gap
-  // asks a person, never the reviewer or a remembered rule.
+  // Sector Business CI runs pre-gate and can only tighten (gaps bypass shortcuts).
   const ci = writes && !mode?.simulate ? await businessCiGate(ctx, call) : null;
   if (ci?.kind === "blocked") return { content: ci.text, isError: true };
   const ciAsks = ci?.kind === "ask";
   if (ciAsks) call = { ...call, policy: "ask" };
   const decision = gate(ctx.risk, call);
   if (mode?.simulate && writes) {
-    // Without a preview of its own, the title is just the name: the input goes with it, so the person sees what.
     const title =
       plan.preview && plan.preview.title !== tool.name
         ? plan.preview.title
         : `${tool.name} ${JSON.stringify(input).slice(0, 300)}`;
     mode.simulate({ tool: tool.name, title, effect: plan.effect, decision: decision.kind });
-    // The flags move as if it had run: the next calls go through the gate the real way.
     ctx.risk.record(call);
     for (const r of plan.reads) ctx.risk.raise(r);
     return { content: simulated(decision.kind, title), isError: false };
@@ -2158,8 +1957,6 @@ export async function runTool(
     return { content: denied(decision.reason, ctx.risk.reasons, plan.destination), isError: true };
   }
   let approvalId: string | null = null;
-  // Shortcuts of the request, always after the gate: a rule the person remembered, then the reviewer (review mode
-  // takes neither).
   const shortcut =
     decision.kind === "ask" && !reviewed && !ciAsks ? await shortcutOf(ctx, tool.name, plan, decision) : null;
   if (shortcut?.kind === "allow") {
@@ -2173,8 +1970,7 @@ export async function runTool(
   } else if (decision.kind === "ask") {
     const known = (r: RiskReason) => ctx.risk.reasons.some((x) => x.flag === r.flag && x.source === r.source);
     const reasons = [...ctx.risk.reasons, ...plan.raises.filter((r) => !known(r))];
-    // What each version the person may approve was granted as: the class and scope the card showed, by the hash
-    // the approval pins (the first plan's, then each edit's). The hash covers the payload, not the class.
+    // Track granted class/scope per hash (payload hash alone does not cover class).
     const granted = new Map<string, Granted>([[decision.payloadHash, grantOf(plan)]]);
     const outcome = await ctx.requestApproval({
       tool: tool.name,
@@ -2194,15 +1990,13 @@ export async function runTool(
     });
     if (outcome.decision !== "approved") return { content: notApproved(outcome), isError: true };
     approvalId = outcome.id;
-    // Runs only the approved effect: plans again with the final input (the edited one, if the person edited it)
-    // and checks the hash. If something changed in between (resolved recipient, channel, payload), it doesn't run.
+    // Re-plan with final input and verify hash/class match what the user approved.
     input = outcome.input ?? input;
     const approvedHash = outcome.payloadHash ?? decision.payloadHash;
     let again: Planned;
     try {
       again = await planOf(ctx, tool, input);
     } catch (err) {
-      // Nothing ran: the approval is settled as failed either way, so it doesn't stay open.
       if (!(err instanceof ToolInputError)) {
         await ctx.settleApproval(approvalId, { ok: false, text: "Failed while planning" });
         throw err;
@@ -2211,8 +2005,6 @@ export async function runTool(
       await ctx.settleApproval(approvalId, { ok: false, text });
       return { content: text, isError: true };
     }
-    // An approval covers the effect it was granted for: the same payload, and the same class and scope. A plain
-    // move that became a delete while the person decided is not what they approved.
     const grantedAs = granted.get(approvedHash);
     const now = grantOf(again);
     if (
@@ -2230,14 +2022,12 @@ export async function runTool(
   } else {
     await ctx.recordDecision({ tool: tool.name, decision, approvalId: null, credential: plan.credential });
   }
-  // An archived agent does nothing more. The archive stops its live runs (`archiveAgent`); a call already past the
-  // gate is refused here, and the writes to its own state recheck under its row lock (`lockActiveAgent`).
+  // Recheck archived agent post-gate (writes also recheck under `lockActiveAgent`).
   if (await isArchived(ctx)) {
     const text = "Not done: this agent was archived.";
     if (approvalId) await ctx.settleApproval(approvalId, { ok: false, text });
     return { content: text, isError: true };
   }
-  // A sector paused or archived while the person decided runs nothing more in its channels.
   const sectorId = ctx.channel.sectorId;
   const sector = sectorId ? await sectorIn(ctx.deps.db, ctx.workspaceId, sectorId) : null;
   if (sectorId && (!sector || sectorStopped(sector))) {
@@ -2275,13 +2065,12 @@ export async function runTool(
   } catch (caught) {
     ctx.risk.record(call);
     for (const r of plan.reads) ctx.risk.raise(r);
-    // An archive that landed while the call ran: its write was refused under the agent's lock, nothing changed.
     const err =
       caught instanceof HttpError && caught.code === "agent.archived"
         ? new ToolInputError("Not done: this agent was archived.")
         : caught;
     if (!(err instanceof ToolInputError)) {
-      // It may have gone out (it failed midway): the key stays, and the retry doesn't repeat the effect blindly.
+      // Failed mid-call or after reaching service: retain effect key to prevent blind retries.
       if (once) await settleEffect(ctx, once.key, "failed", null);
       if (approvalId) await ctx.settleApproval(approvalId, { ok: false, text: "Failed while running" });
       throw err;
@@ -2290,11 +2079,9 @@ export async function runTool(
     reached = err.reached;
   }
   if (once && !res.isError) await settleEffect(ctx, once.key, "done", res);
-  // It reached the service and failed there: it may have gone out, so the key stays and the retry doesn't repeat it.
   else if (once && reached) await settleEffect(ctx, once.key, "failed", null);
-  // Rejected before anything went out: the key goes, and the next attempt may do it.
+  // Rejected before dispatch: delete key so retries can proceed.
   else if (once) await ctx.deps.db.delete(effectKeys).where(eq(effectKeys.key, once.key));
-  // It ran (or tried): what the call read or sent out stays in the run.
   ctx.risk.record(call);
   for (const r of plan.reads) ctx.risk.raise(r);
   res = { ...res, content: cut(res.content) };
@@ -2317,9 +2104,7 @@ export type NoWaitOutcome =
   | {
       readonly ok: true;
       readonly result: RanTool;
-      /** Whether `result.content` was truncated by `cut()`. */
       readonly truncated: boolean;
-      /** Risk reasons raised by this call (`plan.raises`, `plan.reads`, and `out.reads`). */
       readonly raised: readonly RiskReason[];
     }
   | {
@@ -2328,18 +2113,7 @@ export type NoWaitOutcome =
       readonly message: string;
     };
 
-/**
- * Pure no-wait tool execution path for `code_run` nested bindings.
- * Enforces:
- * 1. Tool is in BOTH the run's assembled toolset AND the explicit pure workspace-read `allowlist`.
- * 2. Draft mode allowlist when `ctx.draftFor` is set.
- * 3. Zod input validation.
- * 4. Effective `planOf` is `effect === "K0"` with `destination.kind === "none"`.
- * 5. Raw `gate(ctx.risk, call)` returns `"allow"` BEFORE any standing-rule or reviewer shortcuts
- *    (refusing raw `"ask"` and `"deny"` fail-closed and recording the audit decision).
- * 6. Executes with `pureRead: true`, updates `ctx.risk` synchronously on completion, rejects `ToolImage`
- *    outputs cleanly, and applies `redact` BEFORE `cut()`.
- */
+/** Pure no-wait `code_run` path: allowlist, K0/none, raw gate `allow`, pureRead, redact pre-cut. */
 export async function runToolNoWait(
   ctx: ToolContext,
   tools: readonly ToolDef<unknown>[],
@@ -2403,7 +2177,7 @@ export async function runToolNoWait(
     };
   }
   if (decision.kind === "ask") {
-    // Fail closed BEFORE standing-rule or reviewer shortcuts: code_run never waits or bypasses raw "ask".
+    // Fail closed before standing-rule or reviewer shortcuts.
     await ctx.recordDecision({ tool: tool.name, decision, approvalId: null, credential: plan.credential });
     return {
       ok: false,
@@ -2477,7 +2251,7 @@ export async function runToolNoWait(
       message: `Tool "${name}" returned binary/image output which is not supported inside code_run. Invoke "${name}" directly outside code_run.`,
     };
   }
-  // Redact BEFORE truncation and IPC serialization so secrets straddling the cut boundary never leak.
+  // Redact before truncation and IPC serialization so boundary secrets never leak.
   const redactedContent = redact(res.content);
   const truncated = redactedContent.length > TOOL_OUTPUT_MAX;
   const searchResults = res.searchResults?.map((block) => ({
@@ -2505,15 +2279,10 @@ async function isArchived(ctx: ToolContext): Promise<boolean> {
   return !row || row.archivedAt !== null;
 }
 
-/** The effect leaves Vanr (sends, publishes, deletes outside): what the retry must not repeat. */
 const isExternalEffect = (plan: Planned) =>
   plan.effect === "K2" || plan.effect === "K3" || plan.destination.kind === "external";
 
-/**
- * Idempotency key of the outside effect: the execution's key plus the hash of the tool and payload. It writes
- * `pending` before doing anything; if the key already exists, it doesn't do it again and returns the recorded
- * result (or warns that the earlier attempt stopped midway and the effect may have gone out).
- */
+/** Claims `pending` idempotency key pre-dispatch; repeats return stored result or warn. */
 async function claimEffect(
   ctx: ToolContext,
   tool: string,
@@ -2559,10 +2328,7 @@ async function settleEffect(
     .where(eq(effectKeys.key, key));
 }
 
-/**
- * A remembered rule or the reviewer: both only look at a gate "ask" and never at a K3 (`rememberable` and
- * `reviewable` in effects.ts). allow = runs without a person; ask = the reviewer saw it and asked the person.
- */
+/** Rules and reviewer apply only to gate "ask", never K3 (`rememberable`/`reviewable`). */
 async function shortcutOf(
   ctx: ToolContext,
   tool: string,
@@ -2573,8 +2339,7 @@ async function shortcutOf(
     const rule = await ctx.standingRule(tool, plan.rule.key);
     if (rule) return { kind: "allow", by: { kind: "rule", ruleId: rule.id } };
   }
-  // A draft run asks no reviewer: the reviewer's run would show the action to the channel, and the draft's
-  // approval path refuses it anyway.
+  // Draft runs skip reviewer (avoids exposing action to the channel).
   if (reviewable(decision) && !ctx.draftFor) {
     const verdict = await ctx.review({
       tool,
@@ -2587,7 +2352,6 @@ async function shortcutOf(
   return null;
 }
 
-/** The effect an approval was granted for: its class and the card's permission scope. */
 interface Granted {
   effect: EffectClass;
   scope: string | undefined;
@@ -2595,10 +2359,6 @@ interface Granted {
 
 const grantOf = (plan: Planned): Granted => ({ effect: plan.effect, scope: plan.card.scope });
 
-/**
- * The person's edit on the card: only in the editable fields, validated by the schema and planned again. The
- * revised version's class and scope go into `granted`, under its hash.
- */
 async function revise(
   ctx: ToolContext,
   tool: ToolDef<unknown>,
@@ -2616,10 +2376,8 @@ async function revise(
   if (!parsed.success) return { error: z.prettifyError(parsed.error) };
   try {
     const plan = await planOf(ctx, tool, parsed.data);
-    // The edit can change what the rule would cover: the gate decides again whether it can be remembered.
     const again = gate(ctx.risk, gateCallOf(tool.name, plan, parsed.data));
-    // An edit the gate would block outright (say, an address outside the allowlist after the run read outside
-    // content) is refused: approving it would carry out what the gate denies. The request stays as it was.
+    // Reject edits the gate would deny outright.
     if (again.kind === "deny")
       return {
         error: `The edited request is blocked (${again.reason}); it stays as it was`,
@@ -2640,7 +2398,6 @@ async function revise(
   }
 }
 
-/** The text the model gets when the gate denies: the reason and what raised the flag. */
 function denied(reason: GateReason, reasons: readonly RiskReason[], dest: Destination): string {
   const from = reasons
     .filter((r) => r.flag === "A")

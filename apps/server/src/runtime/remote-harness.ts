@@ -1,4 +1,3 @@
-// The agent thinks with Claude Code or Codex on a paired runner (the plan of whoever paired it). For the runtime it is one more provider: a turn becomes `harness.turn` on the runner, text arrives bit by bit via `harness.event`, and each CLI tool call comes back here and runs down the same path as the model's tools. The CLI runs its own tool loop, so the turn always ends `end_turn`; usage isn't billed here.
 import type { MessageMeta } from "@vanr/contract";
 import type { ModelEvent, ModelMessage, ModelProvider, ModelRequest } from "@vanr/engine/models/types";
 import { HARNESS_PROMPT_MAX, HARNESS_SYSTEM_MAX, type HarnessTurnResult } from "@vanr/engine/runner-protocol";
@@ -14,10 +13,8 @@ import {
   type UnavailableCode,
 } from "../runners/plans";
 
-/** The cap of one turn on the runner (it includes waiting for a tool's approval). */
 const HARNESS_TURN_SECONDS = 6 * 3600;
 
-/** The runner's harness didn't answer (offline, not logged in, the plan's limit...). */
 export class HarnessError extends Error {
   constructor(
     readonly code: UnavailableCode,
@@ -37,10 +34,6 @@ const TRANSCRIPT_TAIL =
   "Reply to the latest message(s) as yourself. Your reply is posted to the conversation as is. " +
   "Use your tools when they help. If there is nothing useful to add, reply with nothing.";
 
-/**
- * The conversation as text: each turn of the CLI starts from scratch (no session kept on the runner). It fits
- * in `max` characters: the oldest messages go first, and a single message larger than the cap keeps its end.
- */
 export function transcript(messages: ModelMessage[], max = HARNESS_PROMPT_MAX): string {
   const blocks = messages.map((m) => {
     const text = m.content
@@ -59,7 +52,6 @@ export function transcript(messages: ModelMessage[], max = HARNESS_PROMPT_MAX): 
       .join("\n");
     return m.role === "assistant" ? `You: ${text}` : text;
   });
-  // The header, the footer, the separators and the cut notice.
   let room = max - TRANSCRIPT_HEAD.length - TRANSCRIPT_TAIL.length - 200;
   const kept: string[] = [];
   for (let i = blocks.length - 1; i >= 0 && room > 0; i--) {
@@ -92,20 +84,13 @@ function harnessError(err: unknown, executor: Executor, runnerId: string): unkno
 }
 
 const tokens = z.number().int().nonnegative();
-/** The turn's answer as the runner sent it (the socket only checked that it is a result frame). */
 const turnResult = z.object({
   text: z.string(),
   usage: z.object({ inputTokens: tokens, outputTokens: tokens, cachedTokens: tokens }),
   model: z.string().nullable(),
 }) satisfies z.ZodType<HarnessTurnResult>;
 
-/**
- * The provider that thinks on the runner. `invoke` runs the agent's tools on the server. A turn goes out once:
- * it isn't idempotent (the CLI may already have called tools), so a failure or the deadline ends the turn with
- * the error instead of asking again. A turn whose signal is aborted ends as `canceled` (the runner's own error):
- * before it goes out nothing is sent; while it runs the runner is told to stop and what it answers later is
- * dropped, even an answer that lands in the same instant as the abort.
- */
+/** Single-shot runner turn; aborts drop late answers even on simultaneous arrival. */
 export function remoteProvider(
   deps: AppDeps,
   input: {
@@ -122,7 +107,6 @@ export function remoteProvider(
     async *stream(req: ModelRequest): AsyncIterable<ModelEvent> {
       const queue: ModelEvent[] = [];
       let wake: (() => void) | null = null;
-      // Set by the call's callbacks (an object, so the reads after the loop aren't narrowed to the initial value).
       const end: { finished: boolean; result: HarnessTurnResult | null; failure: unknown } = {
         finished: false,
         result: null,
@@ -132,7 +116,6 @@ export function remoteProvider(
         queue.push(event);
         wake?.();
       };
-      // The harness only reaches its own CLI's domain; the mode goes along because the runner has a single proxy.
       const canceled = () => new RunnerCallError("canceled", "Canceled before the turn ended");
       if (req.signal.aborted) throw canceled();
       const requiredFeature = EXECUTOR_SPECS[harness.executor].requiresFeature;
@@ -148,7 +131,7 @@ export function remoteProvider(
           harness.runner.id,
         );
       }
-      // The access is taken before the policy read: a revoke during it still cancels the turn.
+      // Read authorization before policy check so mid-check revokes still cancel the turn.
       const authorized = deps.runners.authorization(harness.runner.id, input.agent.id);
       const network = await networkPolicyFor(deps, {
         workspaceId: harness.runner.workspaceId,
@@ -247,7 +230,6 @@ const NOTICE_TEXT: Partial<Record<UnavailableCode, string>> = {
   runner_old: "requires a newer runner version",
 };
 
-/** The agent's message when the runner's harness couldn't answer (it shows translated). */
 export function harnessNotice(
   agentId: string,
   { code, executor, runnerId }: Pick<HarnessError, "code" | "executor" | "runnerId">,

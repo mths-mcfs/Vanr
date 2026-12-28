@@ -1,4 +1,4 @@
-// The assignment's verifier: a clean-context agent (one call, no history or tools) that reads the goal, criteria and proofs and is the only path that writes `passes`. Executor text goes as data between markers; the real defense is structural: the executor can't write `passes`.
+// Clean-context verifier: sole writer of `passes`; executor text is fenced as data.
 
 import { z } from "zod";
 import type { AppDeps } from "../context";
@@ -23,7 +23,6 @@ export type VerifyResult =
   | { ok: true; verdicts: Verdict[]; runId: string | null }
   | { ok: false; code: "budget" | "failed" | "unparsed"; scope?: string; error: string };
 
-/** Who judges. Tests swap in a scripted one. */
 export type Verifier = (
   deps: AppDeps,
   assignment: AssignmentRow,
@@ -38,10 +37,7 @@ const SYSTEM = [
   'Answer with JSON only: {"verdicts":[{"id":"<id>","passes":true|false,"reason":"<one sentence>"}]}.',
 ].join("\n");
 
-/**
- * Outside text (the executor's, the agent's title and criterion) neither opens nor closes the evidence block:
- * the marker becomes something else. Without it, an `</evidence>` in the summary put the rest of the text out of the block.
- */
+/** Escapes `<evidence>` tags so untrusted text cannot break out of the evidence block. */
 const fence = (s: string) => s.replace(/<(\/?\s*evidence)/gi, "‹$1");
 const cut = (s: string, n: number) => fence(s.length > n ? `${s.slice(0, n)} …` : s);
 
@@ -86,7 +82,6 @@ const answer = z.object({
   ),
 });
 
-/** Reads the answer's JSON. An item without a verdict fails; an id that wasn't asked is ignored. */
 export function parseVerdicts(text: string, ids: readonly string[]): Verdict[] | null {
   const start = text.indexOf("{");
   const end = text.lastIndexOf("}");
@@ -111,7 +106,6 @@ export function parseVerdicts(text: string, ids: readonly string[]): Verdict[] |
 const hasEvidence = (v: VerifyItem) =>
   !!v.item.summary?.trim() || v.results.some((r) => r.trim()) || v.proofs.length > 0;
 
-/** The verifier through the model of the assignment's agent, reserving on the assignment's cap. */
 export const modelVerifier: Verifier = async (deps, assignment, items) => {
   const withEvidence = items.filter(hasEvidence);
   const missing: Verdict[] = items

@@ -1,4 +1,4 @@
-// Answers read the row and write it back in one transaction with the row locked, so concurrent writers don't lose updates.
+// Updates lock the assignment row in one transaction to prevent lost writes.
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, inArray } from "drizzle-orm";
@@ -22,7 +22,6 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const submissionClosed = () =>
   conflict("assignment.submission_closed", "This submission was already answered");
 
-/** The person's opinion on a decision: replaces their earlier one and keeps everyone else's. */
 export function addOpinion(
   deps: AppDeps,
   input: { assignmentId: string; decisionId: string; userId: string; option: string },
@@ -53,7 +52,6 @@ export function addOpinion(
   });
 }
 
-/** Checks (or unchecks) one item of a pending submission's checklist, keeping the other items as they are now. */
 export function checkSubmissionItem(
   deps: AppDeps,
   input: { assignmentId: string; submissionId: string; itemId: string; verifiedBy: string | null },
@@ -91,10 +89,6 @@ const suggestionMeta = z.object({
 });
 export type Suggestion = z.infer<typeof suggestionMeta>;
 
-/**
- * Answers a suggestion of the assignment's thread (a message whose meta carries it) once: the second answer
- * finds it answered. Returns the suggestion as answered and its author.
- */
 export function answerSuggestion(
   deps: AppDeps,
   input: {
@@ -148,10 +142,7 @@ async function insertRules(tx: Tx, assignmentId: string, wanted: readonly string
   return have;
 }
 
-/**
- * Decides a pending command; "always" also saves its rules, in the same transaction (a failed rule leaves the
- * command pending, to decide again). Null when it was no longer pending.
- */
+/** "always" saves rules in the same tx; a rule failure leaves the command pending. */
 export function decideCommand(
   deps: AppDeps,
   input: { assignmentId: string; commandId: string; decision: "allow" | "deny" | "always"; by: string },
@@ -180,11 +171,7 @@ export function decideCommand(
   });
 }
 
-/**
- * Allows the job's commands that were denied and still wait, among the ones asked (compared without the spaces
- * around them), and saves their rules, in one transaction: a command someone denied meanwhile is neither
- * allowed nor turned into a rule. Returns the commands it allowed and every rule the assignment has now.
- */
+/** Allows only still-denied commands and saves their rules in one tx. */
 export function allowJobCommands(
   deps: AppDeps,
   input: { assignmentId: string; jobId: string; commands: readonly string[]; by: string },

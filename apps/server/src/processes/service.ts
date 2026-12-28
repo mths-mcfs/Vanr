@@ -1,4 +1,4 @@
-// Processes: a sector's reusable method; this module holds CRUD, immutable versions and run reads, while the durable motor runs them. Access: workspace admin or member of the process's sector reads; the sector's lead or admin creates, edits, publishes, restores, pauses, resumes, archives, deletes and launches. Lock order: sector `FOR SHARE` then process `FOR UPDATE`, then the run it inserts; a process that ran is archived, never deleted.
+// Lock order: sector FOR SHARE -> process FOR UPDATE -> run insert. Used processes archive only.
 import {
   type ActorRef,
   can,
@@ -32,7 +32,6 @@ export type ProcessRunStepRow = typeof processRunSteps.$inferSelect;
 
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
 
-/** `manage`: whoever may change the process also sees its draft. */
 export function toProcess(row: ProcessRow, manage: boolean): Process {
   return {
     id: row.id,
@@ -105,7 +104,6 @@ export function toStep(row: ProcessRunStepRow): ProcessRunStep {
   };
 }
 
-/** SHA-256 (hex) of the spec as canonical JSON: the same spec always hashes the same, whatever its key order. */
 export const specHash = (spec: ProcessSpecDocument | ProcessSpec) =>
   sha256Hex(`process-spec/v1\n${canonicalJson(spec)}`);
 
@@ -114,13 +112,10 @@ const sectorNotFound = () => notFound("Sector not found");
 const sectorArchived = () => conflict("sector.archived", "The sector is archived");
 const processArchived = () => conflict("process.archived", "The process is archived");
 
-/** What the member may do with the sector's processes. */
 export interface SectorProcessAccess {
   sectorId: string;
   workspaceId: string;
-  /** Workspace admin or owner. */
   admin: boolean;
-  /** The sector's lead, or an admin: changes and launches. */
   manage: boolean;
 }
 
@@ -128,7 +123,6 @@ export interface ProcessAccess extends SectorProcessAccess {
   process: ProcessRow;
 }
 
-/** The member's access to a sector, or 404 when they may not see it (another workspace's, or not their sector). */
 export async function sectorProcessAccess(
   db: Db,
   me: WorkspaceMember,
@@ -155,7 +149,6 @@ export async function sectorProcessAccess(
   return { sectorId, workspaceId: me.workspaceId, admin, manage: m.role === "lead" };
 }
 
-/** The process as the member may see it: 404 for another workspace's or one outside their sectors. */
 export async function processAccess(db: Db, me: WorkspaceMember, processId: string): Promise<ProcessAccess> {
   const [process] = await db
     .select()
@@ -174,11 +167,7 @@ const requireManage = (access: SectorProcessAccess) => {
   if (!access.manage) throw forbidden("Only the sector's leads and workspace admins change its processes");
 };
 
-/**
- * The person's roles read again inside a write's transaction, `FOR SHARE` until it commits: one who left the
- * workspace or the sector since the request's check gets 404, one who is no longer a lead 403. Taken after the
- * process's row, so a removal either commits first or waits for the write.
- */
+/** Re-reads member roles FOR SHARE after process row so removals either precede or wait. */
 export async function stillManages(
   tx: Tx,
   workspaceId: string,
@@ -272,7 +261,6 @@ export async function getVersion(db: Db, access: ProcessAccess, n: number): Prom
   return row;
 }
 
-/** The runs of the process, newest first. `before`: the `createdAt|id` cursor of the last run of a page. */
 export async function listRuns(
   db: Db,
   access: ProcessAccess,
@@ -336,7 +324,6 @@ export async function runSteps(db: Db, run: ProcessRunRow): Promise<ProcessRunSt
     .orderBy(processRunSteps.createdAt, processRunSteps.stepId, processRunSteps.attempt);
 }
 
-/** A draft keeps the spec's shape; its graph may still be incomplete, and `issues` says what publishing needs. */
 function draftOf(spec: unknown): { draft: ProcessSpecDocument; issues: ProcessSpecIssue[] } {
   const shape = processSpecSchema.safeParse(spec);
   if (!shape.success) {
@@ -351,10 +338,7 @@ function draftOf(spec: unknown): { draft: ProcessSpecDocument; issues: ProcessSp
     : { draft: shape.data as ProcessSpecDocument, issues: result.issues };
 }
 
-/**
- * The sector's row `FOR SHARE` and then the process's `FOR UPDATE`, in the global order. `live`: the sector must not
- * be archived (edits and publishes); a pause, an archive or a delete still work on an archived sector.
- */
+/** Locks sector FOR SHARE then process FOR UPDATE (`live` rejects archived sectors). */
 export async function lockProcess(
   tx: Tx,
   workspaceId: string,
@@ -432,7 +416,6 @@ export async function createProcess(
 export interface ProcessPatch {
   name?: string;
   description?: string;
-  /** The new draft; null drops the draft. */
   draftSpec?: unknown;
 }
 
@@ -461,11 +444,7 @@ export async function updateProcess(
   return { row, issues: checked?.issues ?? [] };
 }
 
-/**
- * Writes the next version under the process's row lock: the highest `n` read here is still the highest when the
- * insert commits, so two publishes get consecutive numbers. A draft process becomes active; a paused one stays
- * paused until someone resumes it.
- */
+/** Allocates next version `n` under the process row lock. */
 async function writeVersion(
   tx: Tx,
   locked: ProcessRow,
@@ -512,11 +491,7 @@ async function writeVersion(
 const invalidForPublish = (issues: ProcessSpecIssue[]) =>
   new HttpError(400, "process.invalid_spec", "The process can't be published yet", { issues });
 
-/**
- * Publishes the draft as the next version. A draft equal to the published version answers 409. `expect` pins what an
- * approval covered: the draft's hash and the version it was written over, checked under the row lock (409
- * `process.changed` when either moved).
- */
+/** `expect` verifies draft hash and base version under row lock (409 `process.changed`). */
 export async function publishProcess(
   db: Db,
   access: ProcessAccess,
@@ -556,7 +531,6 @@ export async function publishProcess(
   });
 }
 
-/** Publishes an old version's spec again, as a new version that says where it came from. */
 export async function restoreProcessVersion(
   db: Db,
   access: ProcessAccess,
@@ -583,7 +557,6 @@ export async function restoreProcessVersion(
   });
 }
 
-/** The process's kill switch. Pausing a paused process keeps the first reason. */
 export async function pauseProcess(
   db: Db,
   access: ProcessAccess,
@@ -625,7 +598,6 @@ export async function resumeProcess(db: Db, access: ProcessAccess, at: Date): Pr
   });
 }
 
-/** Archiving keeps the versions and the runs; runs still in flight end canceled at their next step. */
 export async function archiveProcess(db: Db, access: ProcessAccess, at: Date): Promise<ProcessRow> {
   requireManage(access);
   return db.transaction(async (tx) => {
@@ -645,10 +617,7 @@ export async function archiveProcess(db: Db, access: ProcessAccess, at: Date): P
 
 const hasHistory = () => conflict("process.has_history", "This process has runs: archive it instead");
 
-/**
- * Deletes a process that never ran, with its versions. Under the process's row lock a launch either committed its
- * run (409 here) or waits and then finds no process.
- */
+/** Locks process row so concurrent launches either commit (409 here) or see it deleted. */
 export async function deleteProcess(db: Db, access: ProcessAccess): Promise<void> {
   requireManage(access);
   try {
@@ -665,7 +634,7 @@ export async function deleteProcess(db: Db, access: ProcessAccess): Promise<void
       await tx.delete(processes).where(eq(processes.id, locked.id));
     });
   } catch (err) {
-    // RESTRICT (23001) when a run slipped in; NO ACTION (23503) from any FK a later migration adds.
+    // 23001 RESTRICT when a run slipped in; 23503 NO ACTION for future FKs.
     const code = pgCode(err);
     if (code === "23001" || code === "23503") throw hasHistory();
     throw err;

@@ -1,5 +1,4 @@
-// The assignment engine: one durable loop per assignment with fixed steps (next, act, recv) and idempotent work keys (assignment, item, attempt), so a repeated step never sends the effect twice. On Postgres DBOS runs `asg:<id>`; on PGlite the same loop runs in memory and boot recreates it from the tables.
-// and the job on the runner carries an id derived from the key, which the runner rejects when repeated.
+// Durable loop (`asg:<id>` on DBOS, in-memory on PGlite) with idempotent work keys.
 
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import type { AssignmentLimitKind, AssignmentWaitReason } from "@vanr/contract";
@@ -50,18 +49,11 @@ const {
 type AssignmentLimits = schema.AssignmentLimits;
 
 const WORKING_WAIT_MS = 10 * 60_000;
-/** A job that ended and nobody processed in 2 min (the server died in the middle): the engine processes it. */
 const SETTLE_GRACE_MS = 2 * 60_000;
-/**
- * A work row claimed and not yet bound to its run or job: the step that claimed it is still sending (posting the
- * turn, writing the files to the runner). Past this it counts as a step that died and gets reaped.
- */
 const CLAIM_GRACE_MS = 2 * 60_000;
 const RETRY_WAIT_MS = 5 * 60_000;
 const MAX_WAIT_MS = 6 * 3600_000;
-/** After a halt the cancels land a moment later: the next look is this far off. */
 const HALT_WAIT_MS = 5_000;
-/** Refusals of a job that come before anything reached the runner: the item's turn didn't happen. */
 const BEFORE_SEND = new Set([
   "runner.offline",
   "assignment.needs_environment",
@@ -71,7 +63,6 @@ const BEFORE_SEND = new Set([
   "assignment.no_job",
 ]);
 
-/** The cap a limit stops at, as the assignment row and the API name it (`dollars` is the `usd` cap). */
 const ceilingOf = (k: LimitKind): AssignmentLimitKind => (k === "dollars" ? "usd" : k);
 const limitOf = (c: AssignmentLimitKind): LimitKind => (c === "usd" ? "dollars" : c);
 
@@ -84,11 +75,8 @@ export type EngineAction =
   | { type: "overdue" }
   | { type: "stale"; since: string }
   | { type: "reap"; workId: string }
-  /** The assignment is paused or closed but a run or a job of it still goes on: stop them. */
   | { type: "halt" }
-  /** A command or a submission waits for a person without its card (a crash between the row and the card). */
   | { type: "announce" }
-  /** A job ended (or never left the server) and nobody processed its end: process it now. */
   | { type: "settle"; jobId: string }
   | { type: "plan" }
   | { type: "seed" }
@@ -99,7 +87,6 @@ export type EngineAction =
 
 type SnapItem = StateItem & Pick<PlanItemRow, "id" | "title" | "milestone" | "fixes">;
 
-/** What `next` reads. Real dates (the snapshot doesn't leave the step; only the action is recorded). */
 export interface Snapshot {
   status: AssignmentRow["status"];
   executor: AssignmentRow["executor"];
@@ -109,23 +96,15 @@ export interface Snapshot {
   dueAt: Date | null;
   wakeAt: Date | null;
   items: SnapItem[];
-  /** Work that didn't end and whether it is still alive (a run on the air, a job running). */
   open: { id: string; live: boolean }[];
-  /** The highest attempt already sent per item ("" is the planning turn). */
   lastN: Record<string, number>;
-  /** A conversation or a job running on the assignment (a person's or the agent's own). */
   busy: boolean;
   person: { decisions: { id: string; deadlineAt: Date | null }[]; others: number; submission: boolean };
   lastActivity: Date | null;
-  /** Keys (without the assignment's prefix) of the notices that go out only once. */
   emitted: string[];
-  /** A pending command or submission with no card past the claim grace. */
   unannounced: boolean;
-  /** When the grace of the first card-less one still within it runs out. */
   announceAt: Date | null;
-  /** Jobs whose end nobody processed past the grace, or that never reached the runner. */
   unsettled: string[];
-  /** A run in the thread or a job on the runner still going on. */
   stray: boolean;
 }
 
@@ -150,13 +129,10 @@ function groupsOf(items: SnapItem[]): SnapItem[][] {
   return order;
 }
 
-/** The next action, from the snapshot alone. Pure: the tests call it directly. */
 export function decide(s: Snapshot, now: Date): EngineAction {
   const t = now.getTime();
-  // The next time something comes due on its own (the due date, the assignment going quiet): the wait wakes then.
   const soon = (base: number | null): string | null => {
     const marks = [base ?? t + MAX_WAIT_MS];
-    // Kept even when already past (the snapshot's queries ran past it): the wait is then the 1 s floor.
     if (s.announceAt) marks.push(s.announceAt.getTime());
     if (s.dueAt && s.dueAt > now && !s.emitted.includes(overdueKey(s.dueAt))) marks.push(s.dueAt.getTime());
     if (s.status === "active" && s.lastActivity) {
@@ -171,7 +147,6 @@ export function decide(s: Snapshot, now: Date): EngineAction {
     until: soon(until),
   });
 
-  // Stopped (paused or closed) while a run or a job still went on, e.g. a pause whose cancel failed halfway.
   if ((s.status === "done" || s.status === "canceled" || s.status === "paused") && s.stray)
     return { type: "halt" };
   if (s.status === "done" || s.status === "canceled") return { type: "end" };
@@ -226,7 +201,6 @@ export function decide(s: Snapshot, now: Date): EngineAction {
       return { type: "validate", itemIds: judge.map((i) => i.id), round };
     }
   }
-  // Only fix items left (the person removed what they fix): nothing to submit until the plan changes.
   if (!live.some((i) => i.kind !== "fix")) return wait("idle");
   return { type: "submit" };
 }
@@ -253,10 +227,8 @@ export async function snapshotOf(deps: AppDeps, row: AssignmentRow): Promise<Sna
     .where(eq(runnerJobs.assignmentId, row.id));
   const jobById = new Map(jobs.map((j) => [j.id, j]));
   const now = deps.now().getTime();
-  // Saved and never heard from past the grace: the server fell between the row and the send to the runner.
   const lost = (j: (typeof jobs)[number]) =>
     j.status === "queued" && j.lastSignalAt === null && now - j.createdAt.getTime() >= CLAIM_GRACE_MS;
-  // Running, or ended a moment ago and the assignment still processes the end (cards, item): the engine waits.
   const live = (j: (typeof jobs)[number] | undefined) =>
     !!j &&
     ((j.status === "queued" && !lost(j)) ||
@@ -288,8 +260,7 @@ export async function snapshotOf(deps: AppDeps, row: AssignmentRow): Promise<Sna
   const runOnAir = deps.runtime.activeRun(row.agentId, row.channelId, row.threadId) !== null;
   const busy = runOnAir || jobs.some((j) => live(j));
   const stray = runOnAir || jobs.some((j) => (j.status === "queued" && !lost(j)) || j.status === "running");
-  // A pending command or submission without its card: past the grace its creator died before posting it; before,
-  // the creator is still posting, and the engine looks again when the grace runs out.
+  // Past claim grace the creator died before posting; before it, recheck at grace expiry.
   const cardless = [
     ...(await db
       .select({ createdAt: assignmentCommands.createdAt })
@@ -391,7 +362,6 @@ export async function snapshotOf(deps: AppDeps, row: AssignmentRow): Promise<Sna
   };
 }
 
-/** What a person did unblocks the item: it resets the turns of the open ones (and moves the epoch). */
 export async function resetTurns(deps: AppDeps, assignmentId: string): Promise<void> {
   await deps.db
     .update(assignmentPlanItems)
@@ -465,7 +435,6 @@ export async function act(deps: AppDeps, assignmentId: string, a: EngineAction):
 
     case "ceiling": {
       const usage = await assignmentUsage(deps, row);
-      // A cap raised since the decision: pause only if it is still hit (or a reservation was already rejected).
       if (!row.ceiling && ceilingState(row.limits, usage).hit !== a.which) return null;
       await pauseFor(
         deps,
@@ -485,7 +454,7 @@ export async function act(deps: AppDeps, assignmentId: string, a: EngineAction):
         key: key(warnKey(a.which, limit)),
         data: { which: a.which, limit, usage: await assignmentUsage(deps, row) },
       });
-      // How much of a dollars cap went is spend: an owner without view_usage isn't told, as for the agent's 80%.
+      // Mask spend amount if owner lacks view_usage.
       if (ev && (a.which !== "dollars" || (await ownerSeesSpend(deps, row))))
         await notifyOwner(deps, row, "assignment_stopped", `80% of the ${a.which} limit used`, null);
       return null;
@@ -497,8 +466,6 @@ export async function act(deps: AppDeps, assignmentId: string, a: EngineAction):
         .from(assignmentDecisions)
         .where(and(eq(assignmentDecisions.id, a.decisionId), eq(assignmentDecisions.assignmentId, row.id)));
       if (d?.status !== "pending" || !d.deadlineAt || d.deadlineAt > now) return null;
-      // With a recommendation it goes on with it (provisional: the person confirms or changes it later).
-      // Without one, it tells again.
       const [next] = await deps.db
         .update(assignmentDecisions)
         .set(d.recommendation ? { status: "provisional", chosen: d.recommendation } : { deadlineAt: null })
@@ -546,12 +513,10 @@ export async function act(deps: AppDeps, assignmentId: string, a: EngineAction):
       return null;
 
     case "halt": {
-      // Resumed since the decision: the run and the jobs are the resumed assignment's.
       if (row.status !== "paused" && !isClosed(row)) return null;
       const run = deps.runtime.activeRun(row.agentId, row.channelId, row.threadId);
       if (run) deps.runtime.cancel(run, null);
       await cancelJobs(deps, row);
-      // The cancels land a moment later: look again shortly, not at once.
       return HALT_WAIT_MS;
     }
 
@@ -620,7 +585,6 @@ async function reap(deps: AppDeps, row: AssignmentRow, workId: string): Promise<
       .from(runnerJobs)
       .where(eq(runnerJobs.id, w.refId ?? jobIdOf(w.id)));
     if (j?.status === "queued" && j.lastSignalAt === null) await settleLost(deps, j.id);
-    // The end of a job the listener didn't process (the server died in the middle): process it now and close.
     else if (j && j.status !== "queued" && j.status !== "running") {
       await jobEnded(deps, j);
       await settleJob(deps, j);
@@ -642,7 +606,6 @@ async function reap(deps: AppDeps, row: AssignmentRow, workId: string): Promise<
     });
 }
 
-/** Posts the cards a crash left out: pending commands and submissions with no card past the claim grace. */
 async function announcePending(deps: AppDeps, row: AssignmentRow): Promise<void> {
   const graceAgo = new Date(deps.now().getTime() - CLAIM_GRACE_MS);
   const commands = await deps.db
@@ -671,11 +634,6 @@ async function announcePending(deps: AppDeps, row: AssignmentRow): Promise<void>
   for (const sub of submissions) await announceSubmission(deps, row, sub, row.status === "active");
 }
 
-/**
- * The end of a job nobody processed: one that ended while the server was down (a job the agent started has no work
- * row for `reap` to find), or one saved and never sent (the server fell between the row and the send), which is
- * canceled first so it stops holding the assignment's only job slot.
- */
 async function settleLost(deps: AppDeps, jobId: string): Promise<void> {
   const [j] = await deps.db.select().from(runnerJobs).where(eq(runnerJobs.id, jobId));
   if (!j || j.settledAt) return;
@@ -693,12 +651,10 @@ async function settleLost(deps: AppDeps, jobId: string): Promise<void> {
   await jobEnded(deps, j);
 }
 
-/** Gives the item back the turn a claim counted when the turn never went out (rejected before the send, paused). */
 async function refundTurn(
   deps: AppDeps,
   assignmentId: string,
   itemId: string,
-  /** The item's epoch the claim charged: after a plan edit the turns are the new epoch's, not this attempt's. */
   epoch: number | null,
 ): Promise<void> {
   if (!itemId || epoch === null) return;
@@ -715,25 +671,13 @@ async function refundTurn(
     );
 }
 
-/**
- * Claims the work for this step: under the row's lock, a work row still `starting` becomes `running` and the
- * item gets its turn, once. Whoever finds it already claimed sends nothing: the effect (the agent's turn, the
- * job) goes out once per row even with two loops on the same assignment (a fork while the old workflow still
- * runs its step). The assignment must still be active: a step decided before a pause, a cancel or the end claims
- * nothing. A crash after the claim leaves the row running with no ref; the next step reaps it and the item goes to
- * its next attempt.
- */
-/**
- * The claim's result: `false` when nothing goes out; otherwise the item's epoch the turn was charged to (null for
- * the planning turn, which charges none).
- */
+/** Under row lock, transitions `starting`->`running` once for active assignments. */
 type Claim = false | { epoch: number | null };
 
 async function claimWork(deps: AppDeps, workId: string, item: PlanItemRow | null): Promise<Claim> {
   return deps.db.transaction(async (tx): Promise<Claim> => {
     const [w] = await tx.select().from(assignmentWork).where(eq(assignmentWork.id, workId)).for("update");
     if (w?.status !== "starting") return false;
-    // Decided while active, acted after a pause, a cancel or the end: the turn doesn't go out.
     const [a] = await tx
       .select({ status: assignments.status })
       .from(assignments)
@@ -747,8 +691,7 @@ async function claimWork(deps: AppDeps, workId: string, item: PlanItemRow | null
     }
     let charged: number | null = null;
     if (item) {
-      // Only an item still open: one the person (or the executor) finished or dropped since the decision isn't
-      // reopened by its old turn.
+      // Guard on open status so stale turns don't reopen finished or dropped items.
       const [turned] = await tx
         .update(assignmentPlanItems)
         .set({ status: "doing", turns: sql`${assignmentPlanItems.turns} + 1`, updatedAt: deps.now() })
@@ -774,7 +717,6 @@ async function claimWork(deps: AppDeps, workId: string, item: PlanItemRow | null
   });
 }
 
-/** The agent's turn (or a job on the runner) for the item. Idempotent by the work's key. */
 async function dispatch(
   deps: AppDeps,
   row: AssignmentRow,
@@ -797,16 +739,13 @@ async function dispatch(
       .set({ status: "ended", outcome, endedAt: deps.now() })
       .where(and(eq(assignmentWork.id, id), ne(assignmentWork.status, "ended")));
   };
-  // The item still exists and isn't done (the person may have taken it out of the plan meanwhile).
   const items = itemId ? await planOf(deps, row.id) : [];
   const item = items.find((i) => i.id === itemId) ?? null;
   if (itemId && (!item || item.status === "done" || item.status === "dropped")) {
     await end("canceled");
-    // The item is over: its fence has no later attempt to guard.
     deps.runtime.dropFences({ key: fenceKeyOf(row.id, itemId) });
     return null;
   }
-  // Already sent (the step ran again after sending): it only checks.
   if (w.refId) {
     const live =
       kind === "task"
@@ -829,7 +768,6 @@ async function dispatch(
   });
   publishAssignment(deps, row, "plan");
 
-  // Still this attempt's to send (another loop may have reaped it), the item still open, the assignment active.
   const sendable = async () => {
     const [still] = await db
       .select({ status: assignmentWork.status })
@@ -869,7 +807,6 @@ async function dispatch(
         .set({ refId: job.id })
         .where(and(eq(assignmentWork.id, id), ne(assignmentWork.status, "ended")))
         .returning();
-      // Reaped while the job was being started: the job doesn't go on for an attempt that no longer counts.
       if (!bound) await cancelJobs(deps, row, job.id);
       return null;
     } catch (err) {
@@ -882,9 +819,7 @@ async function dispatch(
         });
         return null;
       }
-      // Rejected before anything reached the runner (offline, no runner): the item keeps its turn.
       if (BEFORE_SEND.has(err.code)) await refundTurn(deps, row.id, item.id, claim.epoch);
-      // Another job already runs (a person asked for something): wait for it. Runner offline: try again later.
       if (err.code === "assignment.job_running") return null;
       await assignmentEvent(deps, row, {
         kind: "work_ended",
@@ -921,12 +856,10 @@ async function dispatch(
     await end("failed");
     return null;
   }
-  // The last check before the turn goes out: an attempt another loop reaped meanwhile, or an assignment paused,
-  // canceled or done meanwhile, sends nothing. The fence turns away this turn if a later attempt already went.
+  // Recheck sendable and fence right before dispatch; cancel if reaped or closed mid-send.
   if (!(await sendable())) return null;
   const fence = { key: fenceKeyOf(row.id, itemId), token: n };
-  // Read again once the run took the turn: the records say whether this attempt is still the item's (the
-  // in-memory fence alone can't, once an ended assignment's fences are dropped).
+  // Re-read DB records after enqueue: in-memory fences vanish once ended assignments drop them.
   const res = await deps.runtime.runFor({ agent, channel, trigger, fence, admit: sendable });
   if (!res.ok && res.code === "fenced") {
     await end("canceled");
@@ -952,14 +885,12 @@ async function dispatch(
     .set({ refId: res.runId })
     .where(and(eq(assignmentWork.id, id), ne(assignmentWork.status, "ended")))
     .returning();
-  // The attempt was reaped while this step was still sending: its turn doesn't go on.
-  // A run another attempt holds (the message went into a run already live) is left alone.
+  // Only cancel if reaped mid-send and no later attempt owns the same run.
   if (!bound) {
     const [owner] = await db
       .select({ id: assignmentWork.id })
       .from(assignmentWork)
       .where(eq(assignmentWork.refId, res.runId));
-    // Fenced: if a later attempt already went into the same run, the run is that attempt's and stays.
     if (!owner) deps.runtime.cancel(res.runId, null, fence);
   }
   return null;
@@ -973,7 +904,6 @@ function planBrief(row: AssignmentRow): string {
   ].join("\n\n");
 }
 
-/** What the executor gets to work on the item: the criterion, the previous verdict and what changed since its last turn. */
 async function itemBrief(
   deps: AppDeps,
   row: AssignmentRow,
@@ -981,9 +911,7 @@ async function itemBrief(
   items: PlanItemRow[],
   startedAt: Date,
 ): Promise<string> {
-  // "Since your last turn": after the start of the previous work that went out (a decision taken, a job that
-  // ended). From its start, not its end: a job the agent started in that turn can end before the turn does. An
-  // attempt refused before the send (no run or job behind it) isn't a turn the agent heard.
+  // Measure "since last turn" from previous sent work start (jobs can finish before their turn).
   const [prev] = await deps.db
     .select({ at: max(assignmentWork.startedAt) })
     .from(assignmentWork)
@@ -1025,19 +953,10 @@ async function itemBrief(
     .join("\n\n");
 }
 
-/** A validation round held this long with no end belongs to a step that died: another step may take it. */
 const ROUND_LEASE_MS = 20 * 60_000;
-/** Another step is judging this round: look again after this. */
 const ROUND_HELD_WAIT_MS = 30_000;
 
-/**
- * Claims the assignment's validation before the verifier's paid call. One claim per assignment, its row in
- * `effect_keys` with the acquisition's token: under the assignment row's lock, no other step holds it (or its
- * holder died past the lease), and the round is still the one the targets are at (`max(checks) + 1`), every target
- * done, unjudged and at the epoch this step read. Two steps on the same round (a forked workflow while the old one
- * still runs its step) make one call: the other finds it `held`, or `stale` once the first wrote its verdicts. A
- * step can't start the next round while another still writes the last one's checks.
- */
+/** Single-round claim in `effect_keys` under row lock with acquisition token and lease. */
 async function claimRound(
   deps: AppDeps,
   row: AssignmentRow,
@@ -1053,7 +972,6 @@ async function claimRound(
       .from(assignments)
       .where(eq(assignments.id, row.id))
       .for("update");
-    // Paused or closed since the decision: no paid call for it.
     if (locked?.status !== "active") return "stale";
     const [held] = await tx.select().from(effectKeys).where(eq(effectKeys.key, key));
     if (held && now.getTime() - held.createdAt.getTime() < ROUND_LEASE_MS) return "held";
@@ -1081,7 +999,7 @@ async function claimRound(
     });
     if (!due || current.length === 0 || Math.max(...current.map((c) => c.checks)) + 1 !== round)
       return "stale";
-    // The acquisition's token rides in `run_id` (a claim has no run): only this acquisition releases it.
+    // Acquisition token rides in `run_id` so only the current lease holder releases it.
     await tx
       .insert(effectKeys)
       .values({
@@ -1116,7 +1034,6 @@ async function validate(
   if (claim === "held") return ROUND_HELD_WAIT_MS;
   if (claim === "stale") return null;
   try {
-    // After the call, only the claim's holder writes: a step that outlived its lease lost the round to another.
     const holds = async () =>
       (
         await deps.db
@@ -1126,19 +1043,16 @@ async function validate(
       ).length > 0;
     return await judgeRound(deps, row, itemIds, round, holds);
   } finally {
-    // The round is judged (its checks moved on) or left unspent (a pause): either way this claim's job is done.
-    // Only this acquisition's: past the lease another step may hold the key now.
+    // Release only our acquisition token; a newer holder may own the key past lease expiry.
     await deps.db.delete(effectKeys).where(and(eq(effectKeys.key, key), eq(effectKeys.runId, claim.token)));
   }
 }
 
-/** The validation round itself, once claimed: the verifier's call, the fixes, then the verdicts. */
 async function judgeRound(
   deps: AppDeps,
   row: AssignmentRow,
   itemIds: string[],
   round: number,
-  /** Whether this step still holds the round's claim (read after the call, before anything is written). */
   holds: () => Promise<boolean>,
 ): Promise<number | null> {
   const items = await planOf(deps, row.id);
@@ -1147,7 +1061,6 @@ async function judgeRound(
     .map((id) => byId.get(id))
     .filter((i): i is PlanItemRow => !!i && i.status === "done" && i.passes !== true);
   if (targets.length === 0) return null;
-  // The evidence of the item and of its fixes (the verifier judges the original item).
   const rootOf = (i: PlanItemRow): string => {
     let cur = i;
     for (let hops = 0; hops < 20 && cur.fixes; hops++) {
@@ -1179,11 +1092,9 @@ async function judgeRound(
     };
   });
   const verifier = deps.assignmentVerifier ?? modelVerifier;
-  // Paused or closed while the input was gathered (after the claim): no paid call.
   if ((await assignmentById(deps, row.id))?.status !== "active") return null;
   const res = await verifier(deps, row, input);
   if (!(await holds())) return null;
-  // The plan as it is after the call: a fix only for an item still done, with the round that was judged.
   const after = new Map((await planOf(deps, row.id)).map((i) => [i.id, i]));
   const unchanged = (t: PlanItemRow) => {
     const now = after.get(t.id);
@@ -1202,7 +1113,6 @@ async function judgeRound(
       key: `${row.id}:vu:${round}:${targets.map((t) => `${t.id}.${t.epoch}`).join(",")}`,
       data: { round, code: res.code, error: res.error.slice(0, 500), itemIds: targets.map((t) => t.id) },
     });
-    // It counts as a round: three failures of the verifier in a row leave the item stuck (the person decides).
     for (const t of targets)
       await deps.db
         .update(assignmentPlanItems)
@@ -1218,8 +1128,7 @@ async function judgeRound(
         );
     return RETRY_WAIT_MS;
   }
-  // The fix items go in before the verdicts: a crash between the two then repeats the round's verifier call (the
-  // fix ids are fixed by item, epoch and round, so nothing doubles), instead of spending a round with no fix.
+  // Insert fix items before verdicts so crashes replay verification rather than losing fixes.
   const fixes = res.verdicts.flatMap((v) => {
     const t = targets.find((x) => x.id === v.id);
     return t && !v.passes && unchanged(t)
@@ -1243,7 +1152,6 @@ async function judgeRound(
       note: `validation round ${round}`,
     }).catch(async (err: unknown) => {
       if (!(err instanceof HttpError) || err.code !== "assignment.plan_too_long") throw err;
-      // No room for the fixes: the round isn't spent (no verdict goes in), and the person makes room.
       await pauseFor(
         deps,
         row,
@@ -1266,7 +1174,7 @@ async function judgeRound(
   for (const v of res.verdicts) {
     const t = targets.find((x) => x.id === v.id);
     if (!t) continue;
-    // Only this path writes `passes` (the executor and the person have no way to).
+    // Verifier is the only writer of `passes`.
     const [judged] = await deps.db
       .update(assignmentPlanItems)
       .set({
@@ -1324,8 +1232,6 @@ async function submit(deps: AppDeps, row: AssignmentRow): Promise<void> {
   const items = (await planOf(deps, row.id)).filter((i) => i.status !== "dropped" && i.kind !== "fix");
   if (items.length === 0 || items.some((i) => i.passes !== true)) return;
   const proofs = await proofsOf(deps, row.id);
-  // The note is data (titles and summaries); the "everything passed the verifier" sentence the screen puts in its
-  // own language.
   const note = items.map((i) => `- ${i.title}${i.summary ? `: ${i.summary.slice(0, 300)}` : ""}`).join("\n");
   const { submission } = await createSubmission(deps, row, {
     note,
@@ -1342,15 +1248,12 @@ async function submit(deps: AppDeps, row: AssignmentRow): Promise<void> {
 
 let inflight = 0;
 
-/** The `next` step. An error becomes a short wait: the workflow never goes to ERROR because of our code. */
 export async function stepNext(deps: AppDeps, assignmentId: string): Promise<EngineAction> {
   inflight++;
   try {
     const row = await assignmentById(deps, assignmentId);
     if (!row) return { type: "end" };
-    // A closed one still decides: a run or a job left going on after the close gets its halt before the end.
     const action = decide(await snapshotOf(deps, row), deps.now());
-    // Ended: the fences of its items have nothing left to turn away.
     if (action.type === "end") deps.runtime.dropFences({ prefix: `${row.id}:` });
     return action;
   } catch (err) {
@@ -1361,10 +1264,8 @@ export async function stepNext(deps: AppDeps, assignmentId: string): Promise<Eng
   }
 }
 
-/** The runtime fence of an item's attempts (`runFor`): one per assignment and item, token = the attempt's n. */
 const fenceKeyOf = (assignmentId: string, itemId: string) => `${assignmentId}:${itemId}`;
 
-/** The `act` step. Returns how long to wait (ms), or null to decide again at once. */
 export async function stepAct(deps: AppDeps, assignmentId: string, a: EngineAction): Promise<number | null> {
   inflight++;
   try {
@@ -1379,12 +1280,9 @@ export async function stepAct(deps: AppDeps, assignmentId: string, a: EngineActi
 
 export interface AssignmentEngine {
   readonly kind: "dbos" | "local";
-  /** Boot: starts the engine and makes sure each open assignment has its loop. */
   start(): Promise<void>;
   stop(): Promise<void>;
-  /** Wakes the assignment's loop (creates it if it doesn't exist yet). Doesn't throw; nothing before `start`. */
   wake(assignmentId: string): void;
-  /** Tests: waits until no step runs and no agent run is on the air. */
   idle(): Promise<void>;
 }
 
@@ -1397,7 +1295,6 @@ async function openAssignments(deps: AppDeps): Promise<AssignmentRow[]> {
     .where(inArray(assignments.status, [...LIVE_STATUSES]));
 }
 
-/** The listener of the runs' end: closes the run's work and wakes the thread's assignment. */
 function watchRuns(getDeps: () => AppDeps, engine: AssignmentEngine): void {
   const deps = getDeps();
   deps.runtime.onRunEnd((end) => {
@@ -1424,11 +1321,8 @@ function watchRuns(getDeps: () => AppDeps, engine: AssignmentEngine): void {
             key: `${row.id}:end:${w.id}`,
             data: { workId: w.id, n: w.n, outcome: w.outcome, runId: end.runId, errorCode: end.errorCode },
           });
-        // The assignment's cap rejected the reservation: the next decision pauses (the spend may be under the cap).
         if (end.errorCode === "assignment_budget_exhausted")
           await deps.db.update(assignments).set({ ceiling: "usd" }).where(eq(assignments.id, row.id));
-        // A cap that isn't the assignment's (the channel's or the agent's month): trying again only spends
-        // steps and repeats the notice. It pauses and says which cap ran out; whoever can raise it decides.
         const outside =
           end.errorCode === "channel_budget_exhausted"
             ? "this channel's monthly budget"
@@ -1453,7 +1347,6 @@ function watchRuns(getDeps: () => AppDeps, engine: AssignmentEngine): void {
   });
 }
 
-/** A local loop's mailbox: a wake that arrives outside the wait isn't lost. */
 class Mailbox {
   private pending = false;
   private resolve: (() => void) | null = null;
@@ -1486,7 +1379,6 @@ class Mailbox {
   }
 }
 
-/** PGlite: the same loop in memory, one per assignment; the boot recreates it (the state is in the tables). */
 export class LocalEngine implements AssignmentEngine {
   readonly kind = "local" as const;
   private loops = new Map<string, { box: Mailbox; done: Promise<void> }>();
@@ -1527,7 +1419,6 @@ export class LocalEngine implements AssignmentEngine {
     const deps = this.getDeps();
     while (!this.stopped) {
       const a = await stepNext(deps, assignmentId);
-      // Stopped while deciding: the decision isn't acted on (the next start decides again).
       if (a.type === "end" || this.stopped) return;
       const ms = await stepAct(deps, assignmentId, a);
       if (this.stopped) return;
@@ -1553,17 +1444,13 @@ export class LocalEngine implements AssignmentEngine {
   }
 }
 
-/** The deps of the process that owns DBOS (one per process: the workflow's step finds the deps here). */
 let durableDeps: (() => AppDeps) | null = null;
 const depsForStep = () => {
   if (!durableDeps) throw new Error("the assignment engine is not running in this process");
   return durableDeps();
 };
 
-/**
- * The workflow. Stable code (rule 2 in durable.ts): only the three steps, in a loop. The plan is read only inside
- * the step, the act step checks the database, and there is no DBOS.patch.
- */
+/** DBOS workflow (rule 2 in durable.ts): three loop steps only, no DB reads outside steps, no patch. */
 async function assignmentWorkflowFn(assignmentId: string): Promise<string> {
   for (;;) {
     const a = await DBOS.runStep(() => stepNext(depsForStep(), assignmentId), { name: "next" });
@@ -1582,7 +1469,6 @@ function assignmentWorkflow() {
 export const workflowIdOf = (assignmentId: string, fork = 0) =>
   fork ? `asg:${assignmentId}:f${fork}` : `asg:${assignmentId}`;
 
-/** Postgres: one durable workflow per assignment. */
 export class DbosEngine implements AssignmentEngine {
   readonly kind = "dbos" as const;
   private engine: { stop(): Promise<void> } | null = null;
@@ -1626,11 +1512,7 @@ export class DbosEngine implements AssignmentEngine {
     durableDeps = null;
   }
 
-  /**
-   * Makes sure each open assignment has a live workflow. DBOS resumes this version's PENDING ones on its own at
-   * launch. PENDING of another version, ERROR, MAX_RECOVERY and CANCELLED become a fork from step 0 in this
-   * version (the state is in our tables, so starting over converges).
-   */
+  /** DBOS resumes current PENDING; stale PENDING, ERROR, MAX_RECOVERY, CANCELLED fork from step 0. */
   async sweep(): Promise<void> {
     const deps = this.getDeps();
     for (const row of await openAssignments(deps)) await this.ensure(row);
@@ -1673,7 +1555,6 @@ export class DbosEngine implements AssignmentEngine {
     void (async () => {
       const row = await assignmentById(this.getDeps(), assignmentId);
       if (!row || isClosed(row)) {
-        // Closed: the loop wakes to end.
         if (row?.workflowId) await DBOS.send(row.workflowId, "wake", "wake");
         return;
       }
@@ -1692,7 +1573,6 @@ export class DbosEngine implements AssignmentEngine {
   }
 }
 
-/** Assignments from before the plan table: the jsonb becomes rows (once). */
 async function recoverPlans(deps: AppDeps): Promise<void> {
   const rows = await deps.db
     .select()

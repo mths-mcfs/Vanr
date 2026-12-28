@@ -6,9 +6,6 @@
 // - Replaced local-filesystem bindings with Vanr's minimal async workspace API: `listTools()`, `describeTool(name)`, `call(name, args)`.
 // - Counts every `call(...)` attempt against `maxCalls` before enqueueing/sending (including invalid or refused attempts).
 
-/**
- * Sandbox child process started by `QuickJsSandbox` for one run with a minimal env, then killed. Reads newline-delimited JSON on stdin (`start`, `reply`, `describe_reply`), runs the script in a QuickJS-ng WASM VM, and writes `call`, `describe`, `log` and `done` messages to stdout. The script sees only ECMAScript built-ins, `console`, `listTools()`, `describeTool(name)` and `call(name, args)`.
- */
 import { existsSync, readFileSync, statSync, writeSync } from "node:fs";
 import * as variantModule from "@jitl/quickjs-ng-wasmfile-release-sync";
 import {
@@ -34,28 +31,17 @@ import {
   type StartMessage,
 } from "./protocol";
 
-/** File name the script is compiled under; stack frames of the script carry it. */
 const SCRIPT_FILE = "script.js";
 const SHIM_FILE = "shim.js";
 const WASM_PAGE_BYTES = 64 * 1024;
 
-/** Initial memory of the WASM build (its INITIAL_MEMORY, 16 MiB). */
 const INITIAL_PAGES = 256;
-/** Largest memory the WASM build declares (2 GiB). */
 const MAX_PAGES = 32_768;
-/**
- * Exit code that tells the parent the engine ran out of memory. The child exits with it from inside
- * the refused memory growth, so no message can follow; must equal `OOM_EXIT_CODE` in protocol.ts.
- */
+/** Exit code on refused WASM memory growth; must match `OOM_EXIT_CODE` in protocol.ts. */
 const OOM_EXIT_CODE = 86;
-/**
- * Sizes the Emscripten glue tries per growth request before the allocation fails (its `_emscripten_resize_heap`
- * retries with 20%, 10% and 5% of overgrowth); a success in between means the request was served.
- */
 const GROW_ATTEMPTS = 3;
 
-// Incoming messages (from the parent). Validated even though the parent is the
-// trusted side: a malformed message ends the process.
+// Validate parent frames even as the trusted side: malformed frames exit.
 
 const int = z.number().int().positive();
 const LimitsSchema = z.strictObject({
@@ -106,10 +92,7 @@ type IncomingMessage = z.infer<typeof ParentMessageSchema>;
 
 const retryWait = new Int32Array(new SharedArrayBuffer(4));
 
-/**
- * Writes a complete message to stdout before returning. The child can then exit during a memory growth
- * failure without dropping earlier messages. If the pipe is full, the parent can still enforce its deadline.
- */
+/** Flush complete frame before return so OOM exits don't drop prior messages. */
 function writeMessage(message: ChildMessage): void {
   const bytes = Buffer.from(`${JSON.stringify(message)}\n`, "utf8");
   let offset = 0;
@@ -134,11 +117,7 @@ function fatal(message: string): never {
   process.exit(70);
 }
 
-// In-VM shim. Evaluated before the script; its completion value is a function
-// that receives the host natives (never exposed as globals), installs
-// `console`, `listTools`, `describeTool`, and `call`, and returns the runner.
-// It captures the intrinsics it uses first, so a script that overrides
-// `JSON.stringify` or `Promise.prototype.then` only breaks its own values.
+// Captures intrinsics before script runs so script overrides can't spoof the shim.
 
 const SHIM = `(function (hostCall, hostDescribe, hostLog, hostDone, maxResultChars, maxWireLogChars, toolsJson) {
   'use strict';
@@ -379,8 +358,6 @@ const SHIM = `(function (hostCall, hostDescribe, hostLog, hostDone, maxResultCha
   };
 })`;
 
-// One run.
-
 type DoneOutcome = Extract<ChildMessage, { type: "done" }>["outcome"];
 
 interface ErrorInfo {
@@ -391,7 +368,6 @@ interface ErrorInfo {
 
 const LooseErrorSchema = z.object({ name: z.string(), message: z.string(), stack: z.string().optional() });
 
-/** Keeps only the stack frames of the script itself without slicing; oversize stacks become a fixed sentinel. */
 function trimStack(stack: string | undefined): string | undefined {
   if (stack === undefined) return undefined;
   const frames = stack.split("\n").filter((line) => line.includes(`${SCRIPT_FILE}:`));
@@ -421,10 +397,6 @@ function isOutOfMemory(info: ErrorInfo): boolean {
   return /out of memory/i.test(info.message);
 }
 
-/**
- * The variant package's types describe its CommonJS entry, while ESM loads
- * its default export. Checked at runtime instead of cast.
- */
 function syncVariant(candidate: unknown): QuickJSSyncVariant {
   if (
     typeof candidate === "object" &&
@@ -442,12 +414,7 @@ function syncVariant(candidate: unknown): QuickJSSyncVariant {
   throw new Error("the QuickJS variant package did not load as expected");
 }
 
-/**
- * Makes running out of memory fatal for the run. QuickJS-ng's own accounting (`runtime.setMemoryLimit`) undercounts
- * in this WASM build because `malloc_usable_size` is unavailable, so the hard limit is the maximum of the WebAssembly
- * memory itself. When every size the glue tries for one growth request is refused, the process exits immediately
- * with `OOM_EXIT_CODE` so no catch, finally, or later statement of the script runs.
- */
+/** Hard limit via WASM memory max (`malloc_usable_size` missing); exits with `OOM_EXIT_CODE`. */
 function exitOnRefusedGrowth(memory: WebAssembly.Memory): void {
   const grow = memory.grow.bind(memory);
   let refused = 0;
@@ -464,7 +431,6 @@ function exitOnRefusedGrowth(memory: WebAssembly.Memory): void {
   };
 }
 
-/** Pages of WASM memory a run may use: all of it, initial memory included, fits in `memoryBytes`. */
 function memoryPages(memoryBytes: number): number {
   return Math.min(MAX_PAGES, Math.floor(memoryBytes / WASM_PAGE_BYTES));
 }
@@ -493,7 +459,7 @@ class VmRun {
     this.#rt = qjs.newRuntime();
     this.#rt.setMemoryLimit(start.limits.memoryBytes);
     this.#rt.setMaxStackSize(start.limits.stackBytes);
-    // Also stops a script that keeps running after the run ended, so the final message can flush.
+    // Also interrupts scripts continuing after `#done` so the final frame can flush.
     this.#rt.setInterruptHandler(() => this.#done || Date.now() > this.#deadline);
     this.#ctx = this.#rt.newContext();
     this.#timer = setTimeout(
@@ -588,7 +554,7 @@ class VmRun {
       const clientError = ctx.getString(clientErrorHandle);
       const deferred = ctx.newPromise();
       const handle = deferred.handle.dup();
-      // Count every attempt BEFORE checking args or sending, including refused/invalid calls.
+      // Count every attempt before validating args or sending (including invalid/refused calls).
       this.#attemptedCalls++;
       if (this.#done) {
         this.#refuse(deferred, "cancelled", "the run has ended");
@@ -715,7 +681,6 @@ class VmRun {
         raw = "the script failed with an unreadable error";
       }
       const info = toErrorInfo(raw);
-      // An explicit memory error with no refused growth behind it (e.g. one allocation over the QuickJS limit).
       if (info.name === "InternalError" && isOutOfMemory(info)) {
         this.#finish({ ok: false, kind: "oom", error: info });
         return;
@@ -750,7 +715,6 @@ class VmRun {
     }
   }
 
-  /** The VM threw past the shim: an interrupt (deadline), out of memory, a syntax error or a shim failure. */
   #fail(errorHandle: QuickJSHandle): void {
     let raw: unknown;
     try {
@@ -760,9 +724,7 @@ class VmRun {
     }
     try {
       errorHandle.dispose();
-    } catch {
-      // The process exits after the run; a leaked handle does not matter then.
-    }
+    } catch {}
     const info = toErrorInfo(raw);
     if (Date.now() > this.#deadline || info.message === "interrupted") {
       this.#finish({
@@ -775,10 +737,8 @@ class VmRun {
     this.#finish({ ok: false, kind: isOutOfMemory(info) ? "oom" : "error", error: info });
   }
 
-  /** A host-side exception (e.g. a WASM trap when an allocation inside the bindings layer fails). */
   #hostFailure(err: unknown): void {
     const message = err instanceof Error ? err.message : String(err);
-    // Deep recursion that outruns the host stack before QuickJS's own check: the run ends, as a script error.
     if (err instanceof RangeError && /call stack/i.test(message)) {
       this.#finish({
         ok: false,
@@ -802,11 +762,7 @@ class VmRun {
     });
   }
 
-  /**
-   * Sends the outcome and exits. The runtime is not disposed: the process
-   * ends here, and disposing a runtime with live objects aborts the WASM
-   * module instead of returning.
-   */
+  /** Exit without disposing runtime: disposing with live objects aborts WASM. */
   #finish(outcome: DoneOutcome): void {
     if (this.#done) return;
     this.#done = true;
@@ -814,8 +770,6 @@ class VmRun {
     exitWith(outcome);
   }
 }
-
-// Main: read stdin lines, start on the first `start`, route replies.
 
 let run: VmRun | undefined;
 let started = false;
@@ -899,5 +853,5 @@ process.stdin.on("data", (chunk: string) => {
     nl = buffered.indexOf("\n");
   }
 });
-// The parent went away: nothing can reply any more.
+// Parent closed stdin: exit immediately.
 process.stdin.on("end", () => process.exit(0));

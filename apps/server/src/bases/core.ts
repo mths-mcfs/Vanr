@@ -1,4 +1,3 @@
-// Bases core: loads a database, source and view inside the workspace, builds API shapes, resolves names, publishes events and feeds search. Databases belong to the workspace; deleting one is for its creator or `configure`; agents need `bases:read|write`.
 import {
   type ActorRef,
   type Base,
@@ -27,10 +26,8 @@ export type DatabaseRow = typeof dbDatabases.$inferSelect;
 export type TableRow = typeof dbTables.$inferSelect;
 export type RowRow = typeof dbRows.$inferSelect;
 export type ViewRow = typeof dbViews.$inferSelect;
-/** A transaction of the database, for whoever reads or writes inside the caller's one. */
 export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-/** Rows per database: the 100 thousand cap. */
 export const MAX_ROWS = 100_000;
 export const MAX_BODY = 500_000;
 export const MAX_VIEWS = 50;
@@ -44,11 +41,7 @@ export async function databaseById(db: Db | Tx, workspaceId: string, id: string)
   return row;
 }
 
-/**
- * The source `tableId` as the database `databaseId` sees it: its own, or another database's that a view of
- * this one shows (a linked view). Anything else is a 404, even when the source exists in another database of
- * the workspace.
- */
+/** Resolves own source or a source shown via a linked view of this database; else 404. */
 export async function tableIn(
   db: Db,
   workspaceId: string,
@@ -76,7 +69,6 @@ export async function tableIn(
   return table;
 }
 
-/** The row and its source, as the database `databaseId` sees them (the same rule as `tableIn`). */
 export async function rowIn(
   db: Db,
   workspaceId: string,
@@ -164,7 +156,6 @@ function pageOf(pages: { id: string; slug: string; title: string }[], id: string
   return p ? { slug: p.slug, title: p.title } : null;
 }
 
-/** `viewer` decides the page each database sits on: a restricted page they don't read shows as none. */
 export async function toSummaries(db: Db, rows: DatabaseRow[], viewer: WikiViewer): Promise<BaseSummary[]> {
   if (!rows.length) return [];
   const tables = await db
@@ -226,12 +217,10 @@ export async function toBase(db: Db, row: DatabaseRow, me: WorkspaceMember | nul
   };
 }
 
-/** The ids of the sources the relations of `defs` point to. */
 export function relationTableIds(defs: readonly PropDef[]): string[] {
   return [...new Set(defs.flatMap((d) => (d.type === "relation" && d.relation ? [d.relation.tableId] : [])))];
 }
 
-/** The sources the relations point to (only the workspace's own), with the database of each. */
 async function relationTargets(
   db: Db,
   workspaceId: string,
@@ -251,13 +240,8 @@ async function relationTargets(
     .where(and(eq(dbTables.workspaceId, workspaceId), inArray(dbTables.id, ids)));
 }
 
-/** Rows looked up per statement (the size of an `in` list). */
 const LOOKUP_CHUNK = 500;
 
-/**
- * Title and place of the rows the relations of `rows` link (the ones that exist, of the right source and of
- * the same workspace): a relation cell shows the name, not the id.
- */
 export async function linkedTitles(
   db: Db | Tx,
   table: TableRow,
@@ -301,7 +285,6 @@ export async function linkedTitles(
 
 export type Names = (a: PropActor) => string;
 
-/** The name of each person and agent of the workspace, for formulas and text. */
 export async function namesOf(db: Db | Tx, workspaceId: string): Promise<Names> {
   const people = await db
     .select({ id: members.userId, name: users.name })
@@ -318,12 +301,10 @@ export async function namesOf(db: Db | Tx, workspaceId: string): Promise<Names> 
   return (a) => map.get(`${a.type}:${a.id}`) ?? a.id;
 }
 
-/** Something in the database changed (title, views, schema): the client fetches the database again. */
 export function publishBase(deps: AppDeps, workspaceId: string, databaseId: string) {
   deps.hub.toWorkspace(workspaceId, { type: "base.updated", baseId: databaseId });
 }
 
-/** Rows changed (created, edited, deleted): the client reloads the queries of the source. */
 export function publishRows(
   deps: AppDeps,
   workspaceId: string,
@@ -342,10 +323,6 @@ export function publishRows(
 
 const actorKey = (a: ActorRef) => `${a.type === "person" ? "user" : "agent"}:${a.id}`;
 
-/**
- * The row's text for the search (search-index.ts reads the row and calls this): the title and each property
- * with a value, then the body. The database belongs to the whole workspace, and so does its row.
- */
 export function rowChunks(
   table: TableRow,
   row: Pick<
@@ -378,7 +355,6 @@ export function rowChunks(
   ];
 }
 
-/** Keep option IDs while adapting a single choice between scalar and list representations. */
 export function normalizeRowProps(defs: readonly PropDef[], props: Props): Props {
   const shaped = { ...props };
   for (const def of defs) {
@@ -396,17 +372,11 @@ export function normalizeRowProps(defs: readonly PropDef[], props: Props): Props
   return normalizeProps(defs, shaped);
 }
 
-/** The columns of the row a cell can read: its values, its formulas and who created and edited it, when. */
 export type CellRow = Pick<
   RowRow,
   "props" | "computed" | "createdAt" | "createdBy" | "editedAt" | "editedBy"
 >;
 
-/**
- * The text of a cell (a formula's and a rollup's too, by the computed value). The automatic properties live in
- * the row's columns, not in `props`: the times go out as ISO instants, the people by name. A relation becomes
- * the titles of the linked rows when `linked` comes; without it, it stays out (an id says nothing to a reader).
- */
 export function cellText(
   def: PropDef,
   row: CellRow,
