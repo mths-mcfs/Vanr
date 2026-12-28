@@ -136,8 +136,9 @@ function stripUrlCredentials(raw: string): string {
 
 function sanitizeManifestForMember(
   manifest: PluginManifest,
-  redact: (text: string) => string,
+  redact: ((text: string) => string) | null,
 ): PluginManifest {
+  const safeText = (text: string) => (redact ? redact(text) : "");
   return {
     ...manifest,
     ...(manifest.connectors
@@ -167,13 +168,19 @@ function sanitizeManifestForMember(
           },
         }
       : {}),
-    ...(manifest.skills ? { skills: manifest.skills.map((s) => ({ ...s, body: redact(s.body) })) } : {}),
+    ...(manifest.skills ? { skills: manifest.skills.map((s) => ({ ...s, body: safeText(s.body) })) } : {}),
     ...(manifest.ui
       ? {
           ui: {
             ...manifest.ui,
-            ...(manifest.ui.html !== undefined ? { html: redact(manifest.ui.html) } : {}),
-            ...(manifest.ui.url !== undefined ? { url: redact(stripUrlCredentials(manifest.ui.url)) } : {}),
+            ...(manifest.ui.html !== undefined ? { html: safeText(manifest.ui.html) } : {}),
+            ...(manifest.ui.url !== undefined
+              ? {
+                  url: redact
+                    ? redact(stripUrlCredentials(manifest.ui.url))
+                    : stripUrlOrigin(manifest.ui.url),
+                }
+              : {}),
           },
         }
       : {}),
@@ -210,17 +217,22 @@ export function toPluginInstallation(
   opts?: { memberView?: boolean },
 ): PluginInstallation {
   let secretMap: Record<string, string> = {};
+  let secretsReadable = true;
   if (row.sealedSecrets) {
     try {
       secretMap = openPluginSecrets(deps, row.sealedSecrets);
     } catch {
       secretMap = {};
+      secretsReadable = false;
     }
   }
   const secretKeys = opts?.memberView ? [] : Object.keys(secretMap).sort();
   const rawManifest = row.manifestJson;
   const m = opts?.memberView
-    ? sanitizeManifestForMember(rawManifest, pluginRedactor(deps, Object.values(secretMap).filter(Boolean)))
+    ? sanitizeManifestForMember(
+        rawManifest,
+        secretsReadable ? pluginRedactor(deps, Object.values(secretMap).filter(Boolean)) : null,
+      )
     : rawManifest;
   const provisioned: PluginProvisionedRefs = {
     connectionIds: row.provisionedJson?.connectionIds ?? [],
@@ -1004,6 +1016,15 @@ export async function createPluginUiSession(
   const allowTools = (ui.allowTools ?? []).filter((name) => declaredTools.has(name));
   const allowKv = Boolean(ui.allowKv && row.grantedScopes.includes("kv:read"));
   const allowKvWrite = Boolean(ui.allowKv && row.grantedScopes.includes("kv:write"));
+  let secretValues: string[] = [];
+  if (row.sealedSecrets) {
+    try {
+      secretValues = Object.values(openPluginSecrets(deps, row.sealedSecrets)).filter(Boolean);
+    } catch {
+      throw new HttpError(500, "plugin.secrets_unreadable", "Plugin secrets could not be decrypted");
+    }
+  }
+  const redact = pluginRedactor(deps, secretValues);
   const expiresAt = new Date(deps.now().getTime() + UI_SESSION_TTL_MS);
   const sessionToken = signUiSessionPayload(deps, {
     installationId: row.id,
@@ -1016,15 +1037,6 @@ export async function createPluginUiSession(
     allowKvWrite,
     exp: expiresAt.getTime(),
   });
-  let secretValues: string[] = [];
-  if (row.sealedSecrets) {
-    try {
-      secretValues = Object.values(openPluginSecrets(deps, row.sealedSecrets)).filter(Boolean);
-    } catch {
-      secretValues = [];
-    }
-  }
-  const redact = pluginRedactor(deps, secretValues);
   return {
     installationId: row.id,
     pluginSlug: row.slug,

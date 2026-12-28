@@ -1284,6 +1284,19 @@ describe("Codex R1 hardening: manifest sanitization, strict connector keys, KV k
       .from(schema.skills)
       .where(eq(schema.skills.id, skillId));
     expect(skillRowAfter?.body).not.toContain(laterSecret);
+
+    await server.deps.db
+      .update(schema.pluginInstallations)
+      .set({ sealedSecrets: "corrupted-ciphertext" })
+      .where(eq(schema.pluginInstallations.id, id));
+    const failedUi = await call(member, "POST", `${w}/plugins/${id}/ui-session`);
+    expect(failedUi.status).toBe(500);
+    expect(JSON.stringify(failedUi.body)).not.toContain(secretVal);
+    const failedMemberGet = await call(member, "GET", `${w}/plugins/${id}`);
+    expect(failedMemberGet.status).toBe(200);
+    expect(failedMemberGet.body.manifest.ui.html).toBe("");
+    expect(failedMemberGet.body.manifest.skills[0].body).toBe("");
+    expect(JSON.stringify(failedMemberGet.body)).not.toContain(secretVal);
   });
 
   test("connector secret binding never falls back to shared api_key when dedicated key is removed", async () => {
