@@ -40,7 +40,7 @@ function buildBootstrapScript(nonce: string): string {
   }
   const proto = JSON.stringify(PLUGIN_BRIDGE_PROTOCOL);
   const token = JSON.stringify(nonce);
-  return `<script>(function(){var P=${proto},N=${token},s=window.parent,h=false,a=false;function hi(){if(h)return;h=true;try{s.postMessage({protocol:P,type:"bridge.hello",nonce:N},"*");}catch(_){}}window.addEventListener("message",function(e){if(e.source!==s)return;var m=e.data;if(!m||m.protocol!==P||m.type!=="bridge.init"||m.nonce!==N||!e.ports||!e.ports[0]||a)return;a=true;try{e.ports[0].postMessage({protocol:P,type:"bridge.ready",nonce:N});}catch(_){}});if(document.readyState==="complete")hi();else window.addEventListener("load",hi,{once:true});})();</script>`;
+  return `<script>(function(){var P=${proto},N=${token},s=window.parent,h=false,a=false;function hi(){if(h)return;h=true;try{s.postMessage({protocol:P,type:"bridge.hello",nonce:N},"*");}catch(_){}}window.addEventListener("message",function(e){if(e.source!==s)return;var m=e.data;if(!m||m.protocol!==P||m.type!=="bridge.init"||!e.ports||!e.ports[0]||a)return;a=true;try{e.ports[0].postMessage({protocol:P,type:"bridge.ready",nonce:N});}catch(_){}});if(document.readyState==="complete")hi();else window.addEventListener("load",hi,{once:true});})();</script>`;
 }
 
 export function injectPluginCsp(html: string, initNonce?: string): string {
@@ -96,7 +96,9 @@ export interface BridgeHandlers {
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function readKvKey(payload: Record<string, unknown>): string {

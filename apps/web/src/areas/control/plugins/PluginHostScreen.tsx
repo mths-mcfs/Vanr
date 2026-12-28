@@ -290,7 +290,6 @@ export function PluginHostScreen() {
         {
           protocol: PLUGIN_BRIDGE_PROTOCOL,
           type: "bridge.init",
-          nonce: expected,
           payload: { vars: readThemeVars() },
         },
         "*",

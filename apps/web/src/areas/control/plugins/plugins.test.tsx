@@ -198,6 +198,34 @@ describe("plugin iframe bridge helpers", () => {
 
     await expect(
       dispatchBridgeRequest(
+        restrictedSession,
+        {
+          protocol: PLUGIN_BRIDGE_PROTOCOL,
+          id: "2c2",
+          type: "tool.invoke",
+          payload: { tool: "pulse_summary", args: new Map([["a", 1]]) },
+        },
+        handlers,
+        fixedNow,
+      ),
+    ).rejects.toThrow("JSON object");
+
+    await expect(
+      dispatchBridgeRequest(
+        restrictedSession,
+        {
+          protocol: PLUGIN_BRIDGE_PROTOCOL,
+          id: "2c3",
+          type: "tool.invoke",
+          payload: new Date(),
+        },
+        handlers,
+        fixedNow,
+      ),
+    ).rejects.toThrow("JSON object");
+
+    await expect(
+      dispatchBridgeRequest(
         writableKvSession,
         { protocol: PLUGIN_BRIDGE_PROTOCOL, id: "2d", type: "kv.set", payload: { key: "notes" } },
         handlers,
@@ -427,17 +455,32 @@ describe("PluginsSection and PluginHostScreen", () => {
       await user.click(openLink);
       const frame = (await screen.findByTitle("Workspace Pulse")) as HTMLIFrameElement;
       const nonce = extractNonce(frame.getAttribute("srcdoc"));
+      const initMessages: unknown[] = [];
+      const frameWin = frame.contentWindow;
+      if (!frameWin) throw new Error("missing iframe contentWindow");
+      const origPostMessage = frameWin.postMessage.bind(frameWin);
+      frameWin.postMessage = ((data: unknown, ...rest: unknown[]) => {
+        initMessages.push(data);
+        return (origPostMessage as (...a: unknown[]) => void)(data, ...rest);
+      }) as typeof frameWin.postMessage;
       dispatchWindowMessage({
         source: frame.contentWindow,
         origin: "null",
         data: { protocol: PLUGIN_BRIDGE_PROTOCOL, type: "bridge.hello", nonce },
       });
       await waitFor(() => expect(capturedPorts.length).toBe(1));
+      expect(initMessages.length).toBe(1);
+      expect(JSON.stringify(initMessages[0])).not.toContain(nonce);
       const firstPort = capturedPorts[0];
       if (!firstPort) throw new Error("missing first port");
       const replies: unknown[] = [];
       firstPort.onmessage = (ev: MessageEvent) => replies.push(ev.data);
       firstPort.start();
+      firstPort.postMessage({
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "bridge.ready",
+        nonce: "ffffffffffffffffffffffffffffffff",
+      });
       firstPort.postMessage({ protocol: PLUGIN_BRIDGE_PROTOCOL, id: "unauth_1", type: "context.get" });
       await new Promise((resolve) => setTimeout(resolve, 40));
       expect(replies.length).toBe(0);
