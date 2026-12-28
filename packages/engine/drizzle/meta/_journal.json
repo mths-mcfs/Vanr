@@ -218,6 +218,13 @@
       "when": 1798192344796,
       "tag": "0030_agent_repositories_nullable",
       "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1798441385073,
+      "tag": "0031_plugins_system",
+      "breakpoints": true
     }
   ]
 }

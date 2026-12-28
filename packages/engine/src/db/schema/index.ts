@@ -9,6 +9,7 @@ export * from "./desk";
 export * from "./events";
 export * from "./integrations";
 export * from "./memory";
+export * from "./plugins";
 export * from "./processes";
 export * from "./runners";
 export * from "./search";

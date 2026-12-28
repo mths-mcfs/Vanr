@@ -101,6 +101,7 @@ export const sectorGrants = pgTable(
         "data_source",
         "database",
         "mail_connection",
+        "plugin",
         "runner",
         "runner_folder",
       ],
@@ -131,7 +132,7 @@ export const sectorGrants = pgTable(
     index("sector_grants_resource_idx").on(t.workspaceId, t.resourceKind, t.resourceId),
     check(
       "sector_grants_kind_chk",
-      sql`${t.resourceKind} in ('connection', 'credential', 'data_source', 'database', 'mail_connection', 'runner', 'runner_folder')`,
+      sql`${t.resourceKind} in ('connection', 'credential', 'data_source', 'database', 'mail_connection', 'plugin', 'runner', 'runner_folder')`,
     ),
     check("sector_grants_mode_chk", sql`${t.mode} in ('read', 'use', 'write')`),
     check("sector_grants_policy_chk", sql`jsonb_typeof(${t.policy}) = 'object'`),
