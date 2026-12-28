@@ -122,8 +122,7 @@ export function filterFirstPartyFontSource(source: string, origin: string): stri
       } else if (!rawUrl.startsWith("//") && !/^[a-z][a-z0-9+.-]*:/i.test(rawUrl)) {
         kept.push(match[0]);
       }
-    } catch {
-    }
+    } catch {}
   }
   return kept.join(", ");
 }

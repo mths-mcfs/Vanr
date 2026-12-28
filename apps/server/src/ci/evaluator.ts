@@ -591,8 +591,7 @@ export function liveBaseFacts(db: Db): BusinessCIPorts["baseFacts"] {
         );
         const value = res.groups[0]?.value;
         if (typeof value === "number" && Number.isFinite(value)) out[q.name] = value;
-      } catch {
-      }
+      } catch {}
     }
     return out;
   };

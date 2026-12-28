@@ -132,8 +132,7 @@ export async function extractInWorker(
       if (pid === null) return;
       try {
         process.kill(pid, "SIGKILL");
-      } catch {
-      }
+      } catch {}
     };
     const cleanup = () => {
       clearTimeout(timer);

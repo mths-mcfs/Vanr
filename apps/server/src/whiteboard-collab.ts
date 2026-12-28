@@ -164,8 +164,7 @@ export function createWhiteboardCollab(
     if (closeArgs) {
       try {
         ws.close(closeArgs[0], closeArgs[1]);
-      } catch {
-      }
+      } catch {}
     }
   };
 
@@ -246,16 +245,14 @@ export function createWhiteboardCollab(
       if (!room.sockets.has(target)) continue;
       try {
         target.send(text);
-      } catch {
-      }
+      } catch {}
     }
     if (evicted && rooms.get(room.key) === room && room.sockets.size > 0) {
       const peersMsg = JSON.stringify({ type: "peers", peers: peerList(room) });
       for (const remaining of [...room.sockets]) {
         try {
           remaining.send(peersMsg);
-        } catch {
-        }
+        } catch {}
       }
     }
   }
@@ -435,8 +432,7 @@ export function createWhiteboardCollab(
           }
           try {
             ws.send(JSON.stringify({ type: "error", code: "rate_limited" }));
-          } catch {
-          }
+          } catch {}
           if (ws.data.rate.violations >= limits.maxViolationsBeforeClose) {
             detachSocket(ws, CLOSE.rateLimited);
           }
@@ -502,8 +498,7 @@ export function createWhiteboardCollab(
         if (nextJson !== incomingNormalized && room.sockets.has(ws)) {
           try {
             ws.send(JSON.stringify(payload));
-          } catch {
-          }
+          } catch {}
         }
       });
     },

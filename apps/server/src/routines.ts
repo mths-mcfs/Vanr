@@ -1609,8 +1609,7 @@ async function claimRoutineExecution(deps: AppDeps, registered: ExecutionRow) {
           run.status,
         ]);
         if (queued) return { kind: "skipped" as const, row: queued };
-      } catch {
-      }
+      } catch {}
     }
     const row =
       (await finishRun(

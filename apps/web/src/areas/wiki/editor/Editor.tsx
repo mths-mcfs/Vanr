@@ -2491,8 +2491,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         } else if (trigger.kind !== "slash") {
           mentionAnchor = { left: coords.left, top: coords.top, bottom: coords.bottom };
         }
-      } catch {
-      }
+      } catch {}
     });
   }
 

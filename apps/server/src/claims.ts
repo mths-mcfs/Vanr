@@ -13,10 +13,7 @@ const PROCESS = newId("proc");
 
 export type ClaimOutput = { content: string; isError: boolean };
 
-export type Claim =
-  | { token: string }
-  | { done: ClaimOutput | null }
-  | "held";
+export type Claim = { token: string } | { done: ClaimOutput | null } | "held";
 
 export async function claim(
   db: Db | Tx,

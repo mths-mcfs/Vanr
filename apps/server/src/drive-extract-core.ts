@@ -210,8 +210,7 @@ async function runNativeExtract(
     if (!reaped) {
       try {
         child.kill("SIGKILL");
-      } catch {
-      }
+      } catch {}
       await child.exited.catch(() => {});
       reaped = true;
     }
@@ -219,8 +218,7 @@ async function runNativeExtract(
   const onAbort = () => {
     try {
       child.kill("SIGKILL");
-    } catch {
-    }
+    } catch {}
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   let out: string;

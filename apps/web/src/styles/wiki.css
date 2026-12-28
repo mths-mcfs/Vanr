@@ -808,16 +808,17 @@
   }
 
   :where(
-    .wiki-about__body,
-    .wiki-governance,
-    .wiki-notes__section,
-    .wiki-props,
-    .wiki-props__new,
-    .wiki-watchers,
-    .wiki-links__section,
-    .wiki-promotion,
-    .wiki-promotion__body
-  ) > :where(* + .vr-group-label, * + :has(> .vr-group-label:first-child)) {
+      .wiki-about__body,
+      .wiki-governance,
+      .wiki-notes__section,
+      .wiki-props,
+      .wiki-props__new,
+      .wiki-watchers,
+      .wiki-links__section,
+      .wiki-promotion,
+      .wiki-promotion__body
+    )
+    > :where(* + .vr-group-label, * + :has(> .vr-group-label:first-child)) {
     margin-top: 1.75rem;
   }
 

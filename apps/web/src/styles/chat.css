@@ -1,5 +1,4 @@
 @layer vanr.app {
-
   .chat-side {
     display: flex;
     flex-direction: column;

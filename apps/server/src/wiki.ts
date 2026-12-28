@@ -930,8 +930,7 @@ export async function deletePageProvenanceSidecars(
         await blobs.delete(key).catch(() => {});
       });
     });
-  } catch {
-  }
+  } catch {}
 }
 
 export async function readProvenanceSidecar(
@@ -1002,8 +1001,7 @@ export async function writeProvenanceSidecar(
     } else {
       await run();
     }
-  } catch {
-  }
+  } catch {}
 }
 
 export async function provenanceOf(

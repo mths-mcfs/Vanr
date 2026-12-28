@@ -794,8 +794,7 @@ describe("a fall while a time comes due", () => {
           const deps =
             fall < c.writes
               ? { ...crash.deps, db: fallingAt(fall) }
-              :
-                {
+              : {
                   ...crash.deps,
                   runtime: {
                     ...crash.deps.runtime,

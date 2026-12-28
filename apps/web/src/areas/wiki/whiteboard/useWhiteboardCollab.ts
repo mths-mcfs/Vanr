@@ -138,8 +138,7 @@ export function useWhiteboardCollab({
       if (socketRef.current === sock) socketRef.current = null;
       try {
         sock.close(1000, "closed");
-      } catch {
-      }
+      } catch {}
     };
   }, [enabled, fileId, openSocket, workspaceId]);
 
@@ -151,8 +150,7 @@ export function useWhiteboardCollab({
     if (!scene || !sock || sock.readyState !== 1) return;
     try {
       sock.send(JSON.stringify({ type: "scene", scene }));
-    } catch {
-    }
+    } catch {}
   }, []);
 
   const sendScene = useCallback(

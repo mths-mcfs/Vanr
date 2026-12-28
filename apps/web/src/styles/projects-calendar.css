@@ -1,5 +1,4 @@
 @layer vanr.app {
-
   .work-cal-entry[data-kind="due"][data-span] {
     border-inline-start: 3px solid var(--vr-accent);
   }

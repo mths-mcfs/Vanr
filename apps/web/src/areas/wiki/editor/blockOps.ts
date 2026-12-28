@@ -1152,8 +1152,7 @@ function restoreSelectionInMovedBlock(
         tr.setSelection(TextSelection.create(tr.doc, from, to));
         return;
       }
-    } catch {
-    }
+    } catch {}
   }
   tr.setSelection(Selection.near(tr.doc.resolve(Math.min(newPos + 1, tr.doc.content.size))));
 }

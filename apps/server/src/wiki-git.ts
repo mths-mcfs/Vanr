@@ -752,8 +752,7 @@ export function createMemoryGitFs(maxTotalBytes: number, maxEntries = 10_000) {
       async symlink(_target: string, _path: string) {
         throw fsError("EPERM", "Symlinks are forbidden in Wiki Git sync");
       },
-      async chmod() {
-      },
+      async chmod() {},
     },
   };
 }

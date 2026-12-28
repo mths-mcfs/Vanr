@@ -1,5 +1,4 @@
 @layer vanr.app {
-
   .work-col__spaces {
     display: flex;
     flex-direction: column;
