@@ -1,18 +1,3 @@
-// The runner's post-bots isolation under load: `validate.run` read-only snapshots, staging promotions and normal
-// sandboxed work of several sectors, all at the same time. validate-run.test.ts, staging.test.ts and
-// sector-scope.test.ts check each of these on its own; here they run together:
-//
-// - Validators of three sectors at once, two of them per sector sharing that sector's validation folder, while
-//   stagings promote into those same sectors and an srt-sandboxed command rewrites them: each validator reads only
-//   its own sector's snapshot, never another sector's files, stagings or validation folders or any sector's secret,
-//   writes nothing outside its scratch, and reaches neither the network nor a Unix socket. Nothing is left in the validation folders.
-// - A snapshot taken while a promotion moves its temporary files away is retaken from what is left instead of
-//   failing the validation or silently missing a file.
-// - Stagings of one folder promoting at once from separate processes: one wins whole, the others conflict and undo,
-//   no file is left half written or mixed from two stagings, and no temporary file or staging folder stays behind.
-//
-// The CI sandbox job runs this file with VANR_SANDBOX_REQUIRED=1 (bubblewrap and socat installed), where a skipped
-// test is a failure.
 import { afterAll, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";

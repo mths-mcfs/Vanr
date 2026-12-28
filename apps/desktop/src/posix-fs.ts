@@ -1,7 +1,3 @@
-// POSIX dirfd-relative filesystem syscalls and Linux subreaper control via Bun FFI.
-// Provides kernel-anchored `openat`, `mkdirat`, `renameat`, and `unlinkat` relative to an
-// already-verified directory descriptor so private config reads and atomic writes never resolve
-// mutable ancestor pathnames through `AT_FDCWD`.
 import { dlopen, FFIType, read } from "bun:ffi";
 import { constants as osConstants } from "node:os";
 
@@ -120,7 +116,6 @@ function loadLinuxDirOps(): PosixDirOps | null {
         },
       };
     } catch {
-      // Try next libc candidate.
     }
   }
   return null;
@@ -226,7 +221,6 @@ export function enableLinuxChildSubreaper(): boolean {
       });
       return lib.symbols.prctl(LINUX_PR_SET_CHILD_SUBREAPER, 1n, 0n, 0n, 0n) === 0;
     } catch {
-      // Try next libc candidate.
     }
   }
   return false;

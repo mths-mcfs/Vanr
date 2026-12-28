@@ -1,5 +1,3 @@
-// The drawing of a look on a 100-unit tile: one soft silhouette per body, its eyes, and the colours the tile,
-// the body and its edge light take from the tile's gradient and the body's ink.
 import type { AgentColor, AgentEyes, AgentLook, DrawnBody } from "./agentLook.ts";
 
 type Hex = `#${string}`;

@@ -1,13 +1,3 @@
-// Every frame the runner sends is assembled here. The rule is to mask: every string of the frame, at any depth,
-// goes through the secret mask, except
-//   (a) a value of a closed set the protocol schema defines (a literal, an enum, the discriminator of a union),
-//       derived from the schema itself and kept only when the value is one of that set; and
-//   (b) an id the runner generated or the server sent in its request, listed in EXEMPT_IDS with the reason.
-// Keys of an object the protocol defines are not data and stay; keys of a free value (a tool input) are masked.
-// A field new in the protocol is masked without anyone listing it. Then every string and list is cut to its
-// limit in the schema, and the frame is validated with that schema before it leaves. A frame that still fails
-// becomes the minimal valid frame of its type (built from the ids and the error only, masked the same way), or
-// is not sent, as INVALID says for each type.
 import { types } from "node:util";
 import { type JobSnapshot, type RunnerFrame, runnerFrame } from "@vanr/engine/runner-protocol";
 import type { z } from "zod";
@@ -42,8 +32,6 @@ export const EXEMPT_IDS: Record<string, string> = {
  * result interfaces of the protocol (ExecResult, ReadResult, …), not data. Every string in it is masked.
  */
 export const PROTOCOL_KEYS = new Set(["result:data"]);
-
-// ---- the schema ----
 
 type Def = {
   type: string;
@@ -97,8 +85,6 @@ function setProp(out: Record<string, unknown>, key: string, value: unknown): voi
     out[key] = value;
   }
 }
-
-// ---- the walk ----
 
 const DEPTH_MAX = 64;
 const TOO_DEEP = "[too deep]";
@@ -307,8 +293,6 @@ function shapeFrame(frame: unknown, masks: Masks): unknown {
   return walkCompiled(COMPILED_FRAME, frame, masks);
 }
 
-// ---- the exemptions, listed (for the tests and the review) ----
-
 /** Every string path of each frame type, with what the walk does with it: `masked`, `closed` (a) or `id` (b). */
 export function framePaths(): Map<string, Map<string, "masked" | "closed" | "id" | "free">> {
   const out = new Map<string, Map<string, "masked" | "closed" | "id" | "free">>();
@@ -375,8 +359,6 @@ export const HELLO_JOBS_MAX = (() => {
   const jobs = hello && !(hello instanceof Map) ? defOf(hello).shape?.jobs : undefined;
   return (jobs && maxOf(jobs)) ?? 200;
 })();
-
-// ---- an invalid frame ----
 
 const ID_MAX = 64;
 const idOf = (v: unknown): string | null =>
@@ -884,8 +866,6 @@ export function assembleSnapshot(job: JobSnapshot, masks: Masks): JobSnapshot {
   return frame.job;
 }
 
-// ---- the size of a frame ----
-
 /**
  * The most a frame takes on the socket, in bytes. The server closes the runner's socket over 4 MiB
  * (its `MAX_FRAME` for this socket counts characters: a byte count is never smaller).
@@ -974,8 +954,6 @@ export function prepare(frame: RunnerFrame, masks: Masks): SerializedFrame | nul
 export function serialize(frame: RunnerFrame, masks: Masks): string | null {
   return prepare(frame, masks)?.json ?? null;
 }
-
-// ---- flows ----
 
 /**
  * Frames that carry pieces of one text (the text deltas of a harness turn, the output of a command, the lines

@@ -1,6 +1,3 @@
-// Gallery only. Copies every rule that styles :hover, :focus-visible or :active into a rule keyed
-// on [data-gallery-state], inside the same cascade layer, so the States page can pin an element
-// in a pointer state using the package's real CSS instead of a hand-written imitation.
 const STATES: Array<[pseudo: RegExp, attribute: string]> = [
   [/:hover/g, '[data-gallery-state~="hover"]'],
   [/:focus-visible/g, '[data-gallery-state~="focus"]'],

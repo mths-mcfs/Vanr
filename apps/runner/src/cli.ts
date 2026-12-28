@@ -1,9 +1,3 @@
-// Claude Code and Codex on the plan of whoever paired the runner. The login stays in the CLI itself (the
-// runner and the server never see a token). The danger is the CLI swapping the plan for an API key without
-// anyone noticing: `ANTHROPIC_API_KEY` in the environment wins over the subscription in `claude -p`, and an
-// agent secret with that name would land in the process environment. So the runner starts the CLIs with a
-// clean environment, rejects secrets with those names and checks the login before each use (`claude auth
-// status`, `codex login status`). If the CLI is not on the plan, the turn does not run.
 import { spawnSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";

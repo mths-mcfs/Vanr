@@ -1,7 +1,3 @@
-// Origin-checked desktop webview bridge scripts, native Electrobun navigation rules, and
-// external-link URL validation.
-// Remote Vanr workspace pages run sandboxed with strict last-match navigation rules locked to the
-// exact trusted Vanr origin; local setup/pairing views are locked to `views://setup/*`.
 import { isLoopbackHost, isSameTrustedOrigin, validateServerUrl } from "./config.ts";
 
 export type DesktopHostPlatform = "macos" | "linux" | "windows";

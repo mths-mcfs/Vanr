@@ -1,7 +1,3 @@
-// Dedicated Electrobun 2.x worker entrypoint (referenced by `electrobun.config.ts`).
-// Statically imports `electrobun/main` so Hutch bundles the native SDK directly, and starts the
-// desktop shell unconditionally because Electrobun 2.0.8 runs the Bun entry inside a worker where
-// `import.meta.main === false`.
 import Electrobun, {
   BrowserView,
   BrowserWindow,

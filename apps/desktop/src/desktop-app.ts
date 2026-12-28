@@ -1,8 +1,3 @@
-// Desktop shell controller wiring the single native Vanr BrowserWindow (sandboxed with strict
-// navigation rules), bundled first-run setup & explicit pairing view (`views://setup/index.html`),
-// live AtWork system tray with WebSocket realtime & Pause/Resume controls, global quick-open
-// hotkey, native notifications, embedded vanr-runner supervisor, and synchronous `before-quit`
-// veto ensuring runner cleanup completes before exiting.
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { PRODUCT } from "@vanr/product";
@@ -138,12 +133,10 @@ function resolveWorkspaceSectionUrl(config: DesktopConfig, section: string): str
   return isSameTrustedOrigin(url, server) ? url : resolveWorkspaceWindowUrl(config);
 }
 
-/** The workspace's decision queue: `/workspace/<id>/decisions`. */
 export function resolveWorkspaceDecisionsUrl(config: DesktopConfig): string {
   return resolveWorkspaceSectionUrl(config, "decisions");
 }
 
-/** The workspace's sectors hub: `/workspace/<id>/sectors`. */
 export function resolveWorkspaceSectorsUrl(config: DesktopConfig): string {
   return resolveWorkspaceSectionUrl(config, "sectors");
 }
@@ -337,7 +330,6 @@ export class DesktopApp {
     return this.window;
   }
 
-  /** Opens or focuses the bundled local `views://setup/index.html` setup & explicit pairing window. */
   openSetupWindow(): DesktopWindow | null {
     if (this.shuttingDown) return null;
     if (!this.setupWindow) {
@@ -376,11 +368,7 @@ export class DesktopApp {
     return true;
   }
 
-  /**
-   * Validates and handles an incoming `vanr://` deep link. Open routes focus and navigate strictly
-   * on the configured server origin; pairing links only reveal Setup (never auto-pair or overwrite
-   * a configured server silently — D5-5).
-   */
+  /** Validates and handles an incoming `vanr://` deep link. Open routes focus and navigate strictly on the configured server origin; pairing links only reveal Setup. */
   handleDeepLink(rawUrl: string): boolean {
     if (this.shuttingDown) return false;
     const parsed = parseDeepLinkUrl(rawUrl);
@@ -410,7 +398,6 @@ export class DesktopApp {
     return true;
   }
 
-  /** Updates desktop preferences, applies live side effects (hotkey, nav rules, tray), and persists them. */
   updatePreferences(patch: Partial<DesktopConfigInput>): DesktopConfig {
     const candidate = parseDesktopConfig({ ...this.config, ...patch });
     const prevHotkey = this.config.quickOpenHotkey;
@@ -724,7 +711,6 @@ export class DesktopApp {
         try {
           this.beforeQuitUnsub();
         } catch {
-          // Best-effort cleanup.
         }
         this.beforeQuitUnsub = null;
       }
@@ -810,7 +796,7 @@ export class DesktopApp {
 
     this.trayController.start();
 
-    // D5-5: autoStartRunner only starts if the embedded runner is ALREADY explicitly paired.
+    // autoStartRunner only starts if the embedded runner is already explicitly paired.
     if (this.config.autoStartRunner) {
       await this.supervisor.start();
     }
@@ -1136,7 +1122,7 @@ export class DesktopApp {
       return;
     }
     if (actionId === "runner.pair") {
-      // Explicit pairing only (D5-5): open the setup/pairing UI so the user confirms pairing.
+      // Explicit pairing only: open the setup/pairing UI so the user confirms pairing.
       this.openSetupWindow();
       this.onPairRequested?.();
       if (this.config.serverUrl && !this.pairingInProgress) {

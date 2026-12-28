@@ -1,9 +1,3 @@
-// Embedded vanr-runner process supervisor.
-// Enforces explicit pairing (D5-5: never silently auto-pairs), real runner config contract
-// validation (server + runnerId + token + typed access/update fields), ancestor-verified storage
-// I/O, packaged app resource resolution, isolated allowlisted env, serialized lifecycle mutations,
-// full process-tree / descendant cleanup on stop AND unexpected exit, pairing-prompt log isolation,
-// and persisted `autoUpdate` policy enforcement directly in `runnerHome/config.json`.
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -173,7 +167,7 @@ export interface RunnerSupervisorOptions {
   readonly resourcesDir?: string | null;
   readonly execPath?: string;
   readonly logBuffer?: LogRingBuffer;
-  /** Desired runner `autoUpdate` flag persisted into `runnerHome/config.json` (D5-5 default: `false`). */
+  /** Desired runner `autoUpdate` flag persisted into `runnerHome/config.json` (default: `false`). */
   readonly autoUpdate?: boolean;
   readonly gracefulStopTimeoutMs?: number;
   /** Dedicated bounded termination grace for cancelling/reaping pending pairing processes (default 250 ms). */
@@ -754,10 +748,7 @@ export class RunnerSupervisor {
     };
   }
 
-  /**
-   * Starts the embedded runner if and only if `runnerHome/config.json` already holds a valid
-   * explicit pairing matching the real runner config contract. Never silently auto-pairs (D5-5).
-   */
+  /** Starts the embedded runner only when `runnerHome/config.json` already holds a valid explicit pairing matching the real runner config contract. */
   start(): Promise<RunnerStatus> {
     return this.enqueue(() => this.startInternal(true));
   }
@@ -778,12 +769,10 @@ export class RunnerSupervisor {
     });
   }
 
-  /** Sets `paused: true` in `runnerHome/config.json` (matching `vanr-runner pause` hot-reload). */
   pause(): Promise<RunnerStatus> {
     return this.enqueue(() => this.setPausedInternal(true));
   }
 
-  /** Sets `paused: false` in `runnerHome/config.json` (matching `vanr-runner resume` hot-reload). */
   resume(): Promise<RunnerStatus> {
     return this.enqueue(() => this.setPausedInternal(false));
   }
@@ -815,11 +804,7 @@ export class RunnerSupervisor {
     }
   }
 
-  /**
-   * Runs the explicit runner pairing CLI flow (`vanr-runner pair --server=... [--name] [--dir] [--no-exec] [--new]`),
-   * keeping confirmation codes and verification URLs out of `LogRingBuffer` and enforcing D5-5
-   * `autoUpdate` preference directly in `runnerHome/config.json`.
-   */
+  /** Runs the explicit runner pairing CLI flow (`vanr-runner pair --server=... [--name] [--dir] [--no-exec] [--new]`), keeping confirmation codes and verification URLs out of `LogRingBuffer` and enforcing the `autoUpdate` preference in `runnerHome/config.json`. */
   async pair(request: PairRequest): Promise<PairResult> {
     const validated = validatePairInput(request);
     if (this.disposed) {
@@ -942,7 +927,6 @@ export class RunnerSupervisor {
                     recordPairingSecret(val);
                   }
                 } catch {
-                  // Ignore non-URL prompt text.
                 }
                 if (!promptLogged) {
                   promptLogged = true;
@@ -1026,7 +1010,7 @@ export class RunnerSupervisor {
           throw new RunnerPairError("failed", safeErr);
         }
 
-        // Enforce desktop's D5-5 autoUpdate preference directly in runnerHome/config.json.
+        // Enforce the desktop autoUpdate preference directly in runnerHome/config.json.
         const enforced = updateRunnerConfigPolicy(this.runnerHome, { autoUpdate: this.autoUpdate });
         const inspection = inspectRunnerPairing(this.runnerHome);
         if (!enforced || !inspection.paired || !inspection.summary) {
@@ -1556,7 +1540,6 @@ export class RunnerSupervisor {
           try {
             child.child.kill("SIGKILL");
           } catch {
-            // Best effort.
           }
         }
       }

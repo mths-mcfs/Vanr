@@ -11,7 +11,6 @@ export type TileProps = Omit<ComponentPropsWithRef<"span">, "children"> & {
   /** The sector tone the tile is filled with, under a white icon. Leave it out when the content
    *  paints itself, as the Principal Agent's face does. */
   tone?: SectorTone;
-  /** The glyph on the tone. */
   icon?: LucideIcon;
   size?: TileSize;
   /** Content instead of an icon: <AgentSigil /> for the Principal Agent's face, which fills the tile. */

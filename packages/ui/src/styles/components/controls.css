@@ -1,5 +1,4 @@
 @layer vanr.components {
-  /* Button */
 
   .vr-button {
     --_height: var(--vr-control-md);
@@ -256,8 +255,6 @@
     rotate: 180deg;
   }
 
-  /* Field */
-
   .vr-field {
     display: flex;
     flex-direction: column;
@@ -312,8 +309,6 @@
   .vr-field[data-disabled] .vr-field__label {
     color: var(--vr-fg-disabled);
   }
-
-  /* Checkbox, Radio, Switch */
 
   .vr-choice {
     display: inline-flex;
@@ -481,7 +476,6 @@
     color: var(--vr-fg-disabled);
   }
 
-  /* Motion exists only for readers who have not asked for less of it. */
   @media (prefers-reduced-motion: no-preference) {
     .vr-button {
       transition:

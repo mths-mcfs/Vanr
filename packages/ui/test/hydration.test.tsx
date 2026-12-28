@@ -1,5 +1,3 @@
-// Server HTML hydrated in a DOM: generated ids must be the same on both sides, so labels keep
-// pointing at their controls after hydration.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { act } from "react";

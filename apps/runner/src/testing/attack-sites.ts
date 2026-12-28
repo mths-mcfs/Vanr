@@ -1,9 +1,3 @@
-// Test sites for the attacks on the agent's browser, with no internet. Everything runs on loopback:
-// - the "site" answers on 127.0.0.2 (http and https, with a self-signed certificate), in a range the
-//   test policy allows (`SITE_RANGE`), and picks the page by the requested name (Host header);
-// - the "victim" sits on 127.0.0.1 on the SAME port as the site's http and counts every hit: it is the
-//   internal service the attack wants to reach. In the tests it must end with zero hits;
-// - the fake resolver points the test names at those addresses (the runner's proxy uses it).
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

@@ -1,5 +1,3 @@
-// A seeded generator for the property tests (xorshift32), with a count of what it produced: the tests print
-// and check the spread of cuts and choices, so a generator that degenerates (always the same cut) fails.
 export function seeded(seed: number) {
   let state = seed >>> 0 || 1;
   const counts = new Map<string, Map<number, number>>();

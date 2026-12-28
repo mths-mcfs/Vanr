@@ -1,5 +1,3 @@
-// Kills a child and its descendants: process groups on POSIX, `taskkill /T /F` on Windows.
-// `deps` lets tests observe or stub the spawner without touching real processes.
 import { spawnSync } from "node:child_process";
 
 export interface ProcessTreeDeps {

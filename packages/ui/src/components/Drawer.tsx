@@ -9,7 +9,6 @@ export const DrawerTrigger = DialogPrimitive.Trigger;
 export const DrawerClose = DialogPrimitive.Close;
 
 export type DrawerContentProps = Omit<ComponentPropsWithRef<typeof DialogPrimitive.Content>, "title"> & {
-  /** Names the panel for assistive tech; not shown. */
   title: ReactNode;
   side?: "left" | "right";
   /** edge: flush with the side of the window. floating: a card that stands clear of the edges. */
@@ -60,7 +59,6 @@ export function DrawerContent({
 export type FloatingPanelProps = {
   /** Names the panel for assistive tech; not shown. */
   label: string;
-  /** Escape inside the panel. */
   onClose: () => void;
   children: ReactNode;
   className?: string;

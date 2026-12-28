@@ -1,14 +1,3 @@
-// `validate.run`: runs a check against a read-only copy of a work folder, in a sandbox of its own.
-//
-// The copy (the snapshot) leaves out the runner's file secrets (by path and by content), any `.git`, links
-// that leave the folder and anything that is not a file, folder or link. It is hashed as mounted and again
-// after the run. The check sees the snapshot read-only at `/work`, writes only to its own scratch folder and a
-// private `/tmp`, starts with a clean environment, has no network and cannot open a Unix socket.
-//
-// This sandbox does not go through `srt` (sandbox.ts): `srt` is one per process, its network mode is shared
-// with the live commands and it lets every Unix socket through for the harness. Here each run is its own
-// bubblewrap invocation (`--unshare-all`, no user namespaces inside, a seccomp filter that refuses
-// `socket(AF_UNIX)` and io_uring) or its own Seatbelt profile on macOS (deny by default).
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -480,7 +469,6 @@ export async function execute(
           try {
             child.kill("SIGKILL");
           } catch {
-            // already exited
           }
         }
       };

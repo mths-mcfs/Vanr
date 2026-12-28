@@ -1,14 +1,3 @@
-// The agents' secrets in this environment. Nothing stays in plain text in store.json: each value (and
-// each private key of an open request) is encrypted with AES-256-GCM
-// using the key the server sends in `welcome`. The key only exists in the runner's memory while
-// it is connected, and the server never sees the values (only the sealed box, which it does not open).
-// A file secret becomes a file only while a command runs, and goes away at the end.
-//
-// A sector request has a vault of its own per `(workspaceId, sectorId)`, whose entries are sealed with the sector
-// in the authenticated data: an entry copied between vaults (between two sectors, or from the agent's vault outside
-// a sector) does not open. Nothing moves between vaults: a secret the agent had before sectors is stored again for
-// the sector, through `secret.prepare` and `secret.store` with the sector's scope (re-provisioning, never
-// re-sealing). A sector request opens only the entries its allowlist names; the masks still cover every vault.
 import {
   closeSync,
   constants,

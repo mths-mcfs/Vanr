@@ -1,13 +1,3 @@
-// Network proxy of the agent's browser. Chrome starts with `--proxy-server` pointing here and with
-// `--proxy-bypass-list=<-loopback>` (without it, it skips the proxy for localhost): every connection of the
-// page (navigation, redirect, fetch, WebSocket, iframe, image) goes through here with the NAME of the target,
-// because with an HTTP proxy the proxy is the one that resolves DNS. Here the name is resolved, each IP is checked and
-// the connection goes to the checked IP. So a DNS that answers a public IP at the check and a
-// private one at the connection (DNS rebinding) does not get through: there is no second resolution.
-//
-// Blocks loopback, link-local (including 169.254.169.254, the cloud metadata), private network and CGNAT,
-// except the ranges the owner allowed for the agent (net-address.ts). Only http (absolute form) and
-// CONNECT (https and ws/wss); the rest gets 405.
 import { lookup } from "node:dns/promises";
 import net from "node:net";
 import { type AddressKind, addressAllowed, parseIp } from "@vanr/engine/net-address";

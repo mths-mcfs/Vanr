@@ -21,7 +21,7 @@ import {
   update,
 } from "./update";
 
-// Signed updater (F5-3.3-P0-01). A local server serves the manifest and the bundle; each test sets up
+// Signed updater. A local server serves the manifest and the bundle; each test sets up
 // what the server offers. The installed runner is a file that prints its version, like the real bundle.
 const dir = mkdtempSync(join(tmpdir(), "runner-update-"));
 let offer: { manifest: Record<string, unknown> | null; bundle: Uint8Array } = {

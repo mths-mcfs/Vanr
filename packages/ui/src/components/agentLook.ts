@@ -1,7 +1,3 @@
-// An agent's look: the options this package draws, and a lenient reading of what an agent has stored.
-// Colour and eyes are free text at the API; body and ink are the contract's closed lists. Every list starts
-// with the value a missing or unknown part reads as. Agents saved before these options existed keep what they
-// have stored, and each of their parts is drawn as the closest option of today.
 import { AGENT_INKS, type AgentInk, OFFERED_AGENT_BODIES } from "@vanr/contract";
 
 /** The gradient of the tile behind the body. */

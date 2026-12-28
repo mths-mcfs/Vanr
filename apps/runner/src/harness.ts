@@ -1,9 +1,3 @@
-// The harness in the environment: an agent turn thought by the Claude Code or Codex installed here, on the plan
-// of whoever paired. Each turn is a new process (`claude -p` or `codex exec`), with no saved session:
-// the server sends the whole context (instructions and the conversation). The CLI does not use its own tools
-// (no shell, no file editing): the agent acts only through its own tools, which arrive over MCP and
-// run on the server with the usual permissions and approvals. Before starting the CLI, the runner checks
-// that the login is a subscription; on Claude Code it checks again at `init` (`apiKeySource`).
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -607,7 +601,6 @@ export class Harnesses {
           }
           return result;
         } catch {
-          // already exited
           return { delivered: false, terminal: false };
         }
       };

@@ -587,7 +587,6 @@ class VmRun {
       const clientError = ctx.getString(clientErrorHandle);
       const deferred = ctx.newPromise();
       const handle = deferred.handle.dup();
-      // Count every attempt BEFORE admission or validation, including refused calls.
       this.#attemptedCalls++;
       if (this.#done) {
         this.#refuse(deferred, "cancelled", "the run has ended");

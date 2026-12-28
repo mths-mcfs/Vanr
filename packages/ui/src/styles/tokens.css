@@ -1,20 +1,3 @@
-/*
- * Vanr design tokens.
- *
- * Every color is written once as light-dark(<sage>, <obsidian>). The active scheme comes from
- * `color-scheme`: it follows the OS by default and is pinned by <html data-theme="light|dark">.
- * Portalled overlays (dialog, menu, tooltip, select, toast) live in <body>, so they inherit the
- * scheme from the document root.
- *
- * More attributes on <html> restyle the same tokens:
- *   data-accent="violet|amber|sage"  trades the monochrome accent for a color
- *   data-depth="flat|rich"           takes the shadows off, or makes them deeper
- *   data-grain="off"                 makes every surface smooth
- *   data-motion="off"                stills everything, as prefers-reduced-motion does (base.css)
- *   data-shape="round|square"        draws agents and people in one shape (components/display.css)
- *
- * The contrast test (test/contrast.test.ts) parses this file: keep color values as literal hex.
- */
 @layer vanr.tokens {
   :root {
     color-scheme: light dark;
@@ -56,12 +39,10 @@
     --vr-decision: light-dark(#7a4100, #eda33c);
     --vr-decision-wash: light-dark(#f3e0bf, #3a2a12);
 
-    /* Destructive fill */
     --vr-danger: light-dark(#b42318, #ee8579);
     --vr-danger-hover: light-dark(#961c13, #f5a39a);
     --vr-on-danger: light-dark(#ffffff, #2b0b07);
 
-    /* Tones: text and wash pairs for callouts, toasts and status badges */
     --vr-info-fg: light-dark(#2944c8, #9aacff);
     --vr-info-wash: light-dark(#dde2f6, #252b47);
     --vr-success-fg: light-dark(#2b6637, #7ccb8f);
@@ -104,7 +85,6 @@
     --vr-agent-ink-tile: light-dark(#3d3a34, #7a766c);
     --vr-on-tile: light-dark(#ffffff, #ffffff);
 
-    /* Type */
     --vr-font-ui: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
     --vr-font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", monospace;
     --vr-font-title: var(--vr-font-ui);
@@ -126,7 +106,6 @@
     --vr-weight-medium: 500;
     --vr-weight-strong: 600;
 
-    /* Space: 4 px grid */
     --vr-space-1: 0.25rem;
     --vr-space-2: 0.5rem;
     --vr-space-3: 0.75rem;
@@ -137,7 +116,6 @@
     --vr-space-10: 2.5rem;
     --vr-space-12: 3rem;
 
-    /* Shape */
     --vr-radius-1: 4px;
     --vr-radius-2: 8px;
     --vr-radius-3: 12px;
@@ -160,7 +138,6 @@
       inset 0 1px 0 light-dark(rgb(255 254 249 / 0.7), rgb(255 255 255 / 0.08)),
       0 14px 36px light-dark(rgb(38 39 28 / 0.14), rgb(0 0 0 / 0.56));
 
-    /* Control heights */
     --vr-control-sm: 1.5rem;
     --vr-control-md: 2rem;
     --vr-control-lg: 2.5rem;
@@ -174,7 +151,6 @@
     --vr-z-toast: 600;
     --vr-z-tooltip: 700;
 
-    /* Motion */
     --vr-duration-fast: 120ms;
     --vr-duration-base: 150ms;
     --vr-duration-slow: 180ms;

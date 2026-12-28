@@ -1,6 +1,3 @@
-// Attacks on the agent's browser with a real Chrome (Playwright's Chromium), with no internet: the network
-// and origin rules. Test sites on loopback (testing/attack-sites.ts) and a victim on 127.0.0.1 that counts
-// hits; each test reproduces the attack and shows the block: the victim and the blocked site end with no hits.
 import { expect, test } from "bun:test";
 import { html, SITE_IP } from "./testing/attack-sites";
 import {

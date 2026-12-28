@@ -71,8 +71,6 @@
     flex-shrink: 0;
   }
 
-  /* Spinner: a dash that travels round a square, the same square as the sigil tile. */
-
   .vr-spinner {
     display: inline-flex;
     width: 1rem;
@@ -132,8 +130,6 @@
     border-radius: 50%;
   }
 
-  /* Tabs */
-
   .vr-tabs__list {
     display: flex;
     gap: var(--vr-space-1);
@@ -183,8 +179,6 @@
   .vr-tabs__content:focus-visible {
     outline-offset: 4px;
   }
-
-  /* Callout */
 
   .vr-callout {
     display: flex;
@@ -336,7 +330,6 @@
     stroke-width: 2.75;
   }
 
-  /* A face: the drawing is the whole tile, with its own colors. */
   .vr-sigil--face,
   .vr-sigil--face[data-working] {
     border: 0;
@@ -381,7 +374,6 @@
     border-radius: 24%;
   }
 
-  /* A run in progress, as one character. */
   .vr-ticker {
     font-family: var(--vr-font-mono);
   }
@@ -438,8 +430,6 @@
     border-color: var(--vr-line-control);
     color: var(--vr-neutral-fg);
   }
-
-  /* Chip */
 
   .vr-chip {
     display: inline-flex;
@@ -525,8 +515,6 @@
     cursor: not-allowed;
   }
 
-  /* Surface */
-
   .vr-surface {
     min-width: 0;
     color: var(--vr-fg);
@@ -566,8 +554,6 @@
     box-shadow: inset 2px 0 0 var(--vr-accent);
   }
 
-  /* Kbd */
-
   .vr-kbd {
     display: inline-flex;
     align-items: center;
@@ -584,8 +570,6 @@
     font-size: var(--vr-text-xs);
     line-height: 1;
   }
-
-  /* Empty state: an empty slot on the bench, waiting for the first piece. */
 
   .vr-empty {
     display: flex;
@@ -629,8 +613,6 @@
     margin-top: var(--vr-space-3);
   }
 
-  /* Error state: a view that failed to load */
-
   .vr-error-state {
     display: flex;
     gap: var(--vr-space-3);
@@ -666,8 +648,6 @@
   .vr-error-state__action {
     margin-top: var(--vr-space-2);
   }
-
-  /* Banner: a strip across the top of a region */
 
   .vr-banner {
     display: flex;
@@ -719,8 +699,6 @@
     flex-shrink: 0;
   }
 
-  /* Wordmark */
-
   .vr-wordmark {
     --_size: 1.25rem;
     display: inline-flex;
@@ -770,7 +748,6 @@
     }
   }
 
-  /* Motion exists only for readers who have not asked for less of it. */
   @media (prefers-reduced-motion: no-preference) {
     .vr-sigil__eyes {
       transition: translate var(--vr-duration-fast) var(--vr-ease);

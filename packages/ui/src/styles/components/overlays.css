@@ -185,8 +185,6 @@
     background-color: var(--vr-line);
   }
 
-  /* Dialog */
-
   .vr-dialog__overlay {
     position: fixed;
     inset: 0;
@@ -347,8 +345,6 @@
     border-top: var(--vr-border) solid var(--vr-line);
   }
 
-  /* Tooltip */
-
   .vr-tooltip {
     z-index: var(--vr-z-tooltip);
     max-width: min(16rem, calc(100vw - 2rem));
@@ -359,8 +355,6 @@
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
   }
-
-  /* Toast */
 
   .vr-toast__viewport {
     position: fixed;
@@ -474,7 +468,6 @@
     color: var(--vr-fg);
   }
 
-  /* Motion exists only for readers who have not asked for less of it. */
   @media (prefers-reduced-motion: no-preference) {
     .vr-popover[data-state="open"] {
       animation: vr-rise var(--vr-duration-base) var(--vr-ease);

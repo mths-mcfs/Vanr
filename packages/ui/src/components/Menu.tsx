@@ -7,9 +7,7 @@ import { GlassLayer } from "../liquid-glass/index.ts";
 import { Icon } from "./Icon.tsx";
 
 type ItemExtras = {
-  /** Leading icon, usually an <Icon />. */
   icon?: ReactNode;
-  /** Keyboard shortcut hint, usually a <Kbd />. */
   shortcut?: ReactNode;
   tone?: "default" | "danger";
 };
@@ -23,8 +21,6 @@ function ItemInner({ icon, shortcut, children }: ItemExtras & { children: ReactN
     </>
   );
 }
-
-/* Dropdown menu */
 
 export const Menu = DropdownPrimitive.Root;
 export const MenuTrigger = DropdownPrimitive.Trigger;
@@ -110,8 +106,6 @@ export function MenuRadioItem({ children, className, ...props }: MenuRadioItemPr
     </DropdownPrimitive.RadioItem>
   );
 }
-
-/* Context menu */
 
 export const ContextMenu = ContextPrimitive.Root;
 export const ContextMenuTrigger = ContextPrimitive.Trigger;

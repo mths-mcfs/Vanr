@@ -1,5 +1,3 @@
-// Attacks on the agent's browser with a real Chrome (Playwright's Chromium), with no internet: secrets, the
-// screen, a person taking over and the checked actions. Test sites on loopback (testing/attack-sites.ts).
 import { expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";

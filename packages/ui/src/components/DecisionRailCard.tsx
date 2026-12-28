@@ -3,11 +3,8 @@ import { cx } from "../internal/cx.ts";
 
 export type DecisionRailCardProps = Omit<ComponentPropsWithRef<"article">, "title"> & {
   title: ReactNode;
-  /** The kind of decision, above the title: "Knowledge gap". */
   kind?: ReactNode;
-  /** Context beside the kind: a SectorBadge, an EffectScaleBar, an age. */
   meta?: ReactNode;
-  /** The action bar: the buttons that settle the decision. */
   actions?: ReactNode;
 };
 

@@ -1,6 +1,3 @@
-// Public library exports and programmatic bootstrap for @vanr/desktop.
-// Packaged Electrobun builds execute `src/electrobun-entry.ts` (which statically imports
-// `electrobun/main` and runs unconditionally inside Electrobun's worker).
 import { DesktopApp, type DesktopAppOptions } from "./desktop-app.ts";
 import { type DesktopRuntime, loadElectrobunRuntime } from "./electrobun-adapter.ts";
 

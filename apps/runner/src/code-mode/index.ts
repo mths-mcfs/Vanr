@@ -1,8 +1,3 @@
-// Public entrypoint for Runner Local Code Mode (`code.mode`).
-// Creates an ephemeral per-execution `scratchDir`, runs the isolated QuickJS WASM sandbox with
-// FIFO-serialized Vanr workspace ops, guarantees cleanup of `scratchDir` and child PIDs on every exit,
-// and masks all logs, results, and errors with `StreamMasker` BEFORE truncation.
-
 import { chmodSync, mkdtempSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -98,7 +93,6 @@ export function createIsolatedScratchDir(
     try {
       chmodSync(created, 0o700);
     } catch {
-      // best effort
     }
     let canonical: string;
     try {

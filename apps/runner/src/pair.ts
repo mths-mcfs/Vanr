@@ -1,5 +1,3 @@
-// Pairing with a device code: the runner asks for a code, shows the link and asks the server every
-// few seconds whether someone confirmed. Once confirmed, it writes the token to the config.
 import { arch, homedir, hostname, platform } from "node:os";
 import { join } from "node:path";
 import { PRODUCT } from "@vanr/product";

@@ -1,7 +1,3 @@
-// Runner update (F5-3.3-P0-01). Asks the server for the latest version, checks the manifest signature
-// with the public key pinned here (the private one lives only on the server, in RUNNER_SIGNING_KEY),
-// rejects an equal or older version, downloads the bundle, checks size and sha256, runs the new bundle with
-// `version` before swapping, and only then swaps the file (the old one stays in `.prev`). The caller restarts.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";

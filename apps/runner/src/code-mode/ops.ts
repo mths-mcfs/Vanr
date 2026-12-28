@@ -1,9 +1,3 @@
-// Local workspace operations for Runner Local Code Mode (`read`, `grep`, `glob`, `edit`, `write`, `bash`, `undo`).
-// Every operation binds authorization to opened file/directory descriptors, routes through Vanr's real
-// runner access checks, `judgePath` / `judgeCommand` approval policies, `protectedPath` escalation guards,
-// mandatory live OS sandbox (`bubblewrap`/`seatbelt`), atomic `FileJournal` snapshots, linear-time
-// interruptible `glob`/`grep` matchers, and `StreamMasker`.
-
 import { closeSync, lstatSync, mkdirSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
@@ -431,7 +425,6 @@ function resetScratchDir(dir: string): void {
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   } catch {
-    // best effort cleanup
   }
 }
 

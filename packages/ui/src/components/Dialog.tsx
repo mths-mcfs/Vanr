@@ -14,7 +14,6 @@ export const DialogClose = DialogPrimitive.Close;
 export type DialogContentProps = Omit<ComponentPropsWithRef<typeof DialogPrimitive.Content>, "title"> & {
   title: ReactNode;
   description?: ReactNode;
-  /** Buttons at the bottom, usually a cancel and a primary action. */
   footer?: ReactNode;
   size?: "sm" | "md" | "lg";
 } & (

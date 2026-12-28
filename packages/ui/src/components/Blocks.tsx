@@ -17,11 +17,6 @@ import { SwitchControl } from "./Choice.tsx";
 import { joinIds } from "./Field.tsx";
 import { Icon } from "./Icon.tsx";
 
-// The block language every screen is built with: a Screen column holds Groups, a Group is a raised
-// box of rows (Row, SwitchRow, IdentityRow) that may end in GroupActions. Styles: blocks.css.
-
-/* ---------- Screen ---------- */
-
 /** narrow: 680px, conversations and forms. default: 760px, lists. wide and full: real tables,
  *  boards and calendars only. */
 export type ScreenWidth = "narrow" | "default" | "wide" | "full";
@@ -40,11 +35,8 @@ export function Screen({ width = "default", className, ...props }: ScreenProps) 
   return <div {...props} className={cx("vr-screen", `vr-screen--${width}`, className)} />;
 }
 
-/* ---------- Group ---------- */
-
 const LIST_ROW = Symbol.for("vanr.listRow");
 
-/** Marks a component whose element is one line of a list group. */
 function markListRow<T extends object>(component: T): T {
   Object.defineProperty(component, LIST_ROW, { value: true });
   return component;
@@ -113,8 +105,6 @@ export function Group({ label, list, children, className, ...props }: GroupProps
   );
 }
 
-/* ---------- Rows ---------- */
-
 /** muted (default): a status or a date. strong: the figure the row is about. decision: waits for
  *  the person, in amber; nothing else uses it. */
 export type RowValueTone = "muted" | "strong" | "decision";
@@ -142,7 +132,6 @@ function resolveTrailing(trailing: Trailing | undefined, link: ReactElement | un
 
 const shows = (node: Trailing) => node !== null && node !== false;
 
-/** The link a row was given, carrying the row's class and content. */
 function linkRow(link: ReactElement, className: string, trailing: boolean, content: ReactNode): ReactElement {
   const element = link as ReactElement<Record<string, unknown>>;
   const own = typeof element.props.className === "string" ? element.props.className : undefined;
@@ -155,7 +144,6 @@ function linkRow(link: ReactElement, className: string, trailing: boolean, conte
 }
 
 export type RowProps = RowAction & {
-  /** What the line is. One line, cut with an ellipsis. */
   title: ReactNode;
   /** A muted middle column: when it runs, where it lives. Aligned across the rows of a group. */
   detail?: ReactNode;
@@ -165,7 +153,6 @@ export type RowProps = RowAction & {
    */
   value?: ReactNode;
   valueTone?: RowValueTone;
-  /** Before the title: a Tile size="sm", an Avatar, a small marker. */
   leading?: ReactNode;
   /** After the value: "chevron" for navigation, or a short node. Link rows get a chevron by
    *  default; pass null to drop it. A switch goes in a SwitchRow, not here. */
@@ -293,16 +280,12 @@ export function SwitchRow({ title, detail, className, id, ...props }: SwitchRowP
 }
 
 export type IdentityRowProps = RowAction & {
-  /** A Tile: the sector's tone and icon, or the Principal Agent's face. */
   tile: ReactNode;
-  /** The thing's name. It is the screen's subject, so it is not repeated as a page title. */
   name: ReactNode;
-  /** One sentence: what the thing is or does. */
   description?: ReactNode;
   /** The name's element. h2 by default; pass h1 when this identity opens the screen. A button row
    *  always renders a span, since a button cannot hold a heading. */
   nameAs?: "h1" | "h2" | "h3" | "p";
-  /** A short status on the right: "due today" (tone decision), "until Friday". */
   value?: ReactNode;
   valueTone?: RowValueTone;
   /** "chevron" for navigation, or a node: a Switch with labelPosition="start". Link rows get a

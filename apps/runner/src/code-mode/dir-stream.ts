@@ -1,16 +1,3 @@
-// Truly incremental, bounded directory enumeration across both Bun and Node.js.
-// On Bun 1.4.x, `node:fs`'s `Dir.read()`/`Dir.readSync()` eagerly materialize the entire directory via
-// `fs.readdir()`/`fs.readdirSync()` on first read. On verified POSIX ABIs (Linux x64/arm64 and macOS
-// arm64/x64), when running under Bun we call libc `opendir`/`readdir`/`closedir` directly via a
-// dynamically loaded `bun:ffi` binding (invisible to `bun build --target=node` so the standalone
-// bundle remains 100% compatible with Node.js). On Node.js, we use `fs.opendir`/`fs.opendirSync`
-// with an explicit small `bufferSize` (32) so libuv reads incrementally. On Windows, Node 22+ uses
-// `fs.promises.opendir` incrementally (bounded per call with entry/name budgets that preserve symlink
-// metadata so callers can reject them). Bun on Windows has no POSIX libc FFI and its `Dir` is eager,
-// so both sync and async enumeration fail closed with `BoundedDirUnavailableError`. On POSIX Bun, if
-// the bounded libc backend is unavailable (unsupported ABI or dlopen failure), we also fail closed
-// instead of falling back to Bun's eager `Dir`.
-
 import { type Dir, type Dirent, opendirSync } from "node:fs";
 import { opendir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -241,7 +228,6 @@ function loadBunPosixLibc(): LoadedPosixLibc | null {
       };
       return cachedLibc;
     } catch {
-      // Try next libc candidate.
     }
   }
   cachedLibc = null;

@@ -32,7 +32,7 @@ import { fakeCliBin, fakeCliLog, testMcpCommand } from "./testing/fake-cli";
 import { realSandbox, signedInPolicy, testSocat } from "./testing/sandbox";
 import { openValidator } from "./validate-run";
 
-// Sandbox of the agent's processes (F5-3.3-P0-02, 03 and 04). The policy part is pure; the attack part
+// Sandbox of the agent's processes. The policy part is pure; the attack part
 // runs the real `srt` (bubblewrap + socat) when the host has it, and proves the rejection when it does not.
 const dir = mkdtempSync(join(tmpdir(), "runner-sbx-"));
 const home = join(dir, "runner-home");
@@ -732,7 +732,6 @@ describe("real srt", async () => {
         fetch: () => new Response("cm-local-server"),
       });
       try {
-        // 1. Real bubblewrap filesystem isolation: bash inside Code Mode cannot read runner token or ~/.ssh,
         //    cannot write outside agent folder or into .git/hooks or .bashrc, and CAN write inside agent folder & scratchDir.
         const fsRes = await codeModeOp(
           ctx,
@@ -772,7 +771,6 @@ describe("real srt", async () => {
         expect(fsVal.u.bashRan).toBe(true);
         expect(fsVal.u.rollbackBoundary.bashEffectsReverted).toBe(false);
 
-        // 2. Real socat network proxy isolation inside Code Mode bash.
         const curlCmd = `curl -sS -m 10 --noproxy '' -x "$HTTP_PROXY" http://127.0.0.1:${server.port}/; echo " rc=$?"`;
         const netDenied = await codeModeOp(
           ctx,
@@ -788,7 +786,6 @@ describe("real srt", async () => {
         expect(JSON.parse(netDenied.result as string).stdout).not.toContain("cm-local-server");
         expect(netDenied.blocked).toEqual(["127.0.0.1"]);
 
-        // 3. Policy fail-closed: delete command & denied command never spawn bubblewrap.
         const policyRefused = await codeModeOp(
           ctx,
           {
@@ -814,7 +811,6 @@ describe("real srt", async () => {
         expect(policyRefused.bashRan).toBe(false);
         expect(existsSync(join(root, "cm-inside.txt"))).toBe(true);
 
-        // 4. Real bubblewrap enforces Code Mode path deny/ask rules, manual read-only mounts, and scratch quota.
         mkdirSync(join(root, "denied-zone"), { recursive: true });
         writeFileSync(join(root, "denied-zone", "private.txt"), "DENIED-HOST-DATA");
         mkdirSync(join(root, "ask-zone"), { recursive: true });
@@ -910,7 +906,6 @@ describe("real srt", async () => {
           after: [],
         });
 
-        // 5. Default $HOME-based workspace layout: manual mode preserves writable child mount
         //    under read-only parent workspace inside $HOME (and keeps escalation stubs blocked).
         const homeWs = mkdtempSync(join(h, ".vanr-home-sb-test-"));
         try {

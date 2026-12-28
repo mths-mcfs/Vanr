@@ -27,7 +27,6 @@ export const WORK_STATUSES = Object.keys(STATUS_ICON) as WorkStatus[];
 
 export type StatusBadgeProps = Omit<ComponentPropsWithRef<"span">, "children"> & {
   status: WorkStatus;
-  /** The visible status text, in the interface language. */
   label: string;
 };
 

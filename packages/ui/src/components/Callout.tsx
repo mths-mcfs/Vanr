@@ -12,7 +12,6 @@ const ICON: Record<CalloutTone, LucideIcon> = { ...TONE_ICON, decision: ShieldQu
 export type CalloutProps = Omit<ComponentPropsWithRef<"div">, "title"> & {
   tone?: CalloutTone;
   title?: ReactNode;
-  /** Buttons or links under the text. */
   actions?: ReactNode;
 };
 

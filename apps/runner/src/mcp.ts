@@ -1,7 +1,3 @@
-// The agent's tools inside Claude Code and Codex. The CLI starts `<runner> mcp` as an MCP server
-// (stdio); that process talks to the runner over a Unix socket (0600, in the runner folder) and
-// identifies itself with the turn token, which only exists while the turn runs. The runner relays each call
-// to the server (`harness.tool`), which runs the tool with the usual permissions and approvals.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
@@ -198,8 +194,6 @@ export class McpBridge {
     rmSync(this.path, { force: true });
   }
 }
-
-// ---- the MCP server (stdio) the CLI starts: `<runner> mcp` ----
 
 /**
  * Speaks MCP (line-delimited JSON-RPC) on stdin/stdout and relays to the runner over the socket. It ends when

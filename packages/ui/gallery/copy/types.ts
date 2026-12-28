@@ -1,6 +1,3 @@
-// Example copy for the gallery, grouped by the gallery section that shows it. Keys name what the
-// text illustrates. The pt-BR strings run longer on purpose: they are the stress test for
-// wrapping and truncation.
 import type { EffectClass } from "@vanr/contract";
 import type { CalloutTone, CoverageKind, SectorTone, Tone, WorkStatus } from "@vanr/ui";
 
@@ -44,7 +41,6 @@ export type Copy = {
     pageIntro: string;
   };
   sectionHeads: Record<SectionId, { title: string; note: string }>;
-  /** Type section. */
   typeSpecimen: { headline: string; paragraph: string; logLine: string };
   /** Buttons section, also reused as dialog and state-matrix actions. */
   buttonLabels: {
@@ -86,7 +82,6 @@ export type Copy = {
     byHandOption: string;
     shelvedRoutinesOption: string;
   };
-  /** Overlays section. */
   renameDialog: { trigger: string; heading: string; explanation: string; closeButton: string };
   deleteDialog: { trigger: string; question: string; consequence: string; confirmButton: string };
   threadMenu: {
@@ -102,9 +97,7 @@ export type Copy = {
   copyIdTooltip: { buttonName: string; hint: string };
   popoverSample: { trigger: string; heading: string; body: string; closeButton: string };
   floatingPanelSample: { trigger: string; label: string; heading: string; body: string; closeButton: string };
-  /** Tabs section. */
   workspaceTabs: { labels: Record<WorkspaceTab, string>; panels: Record<WorkspaceTab, string> };
-  /** Feedback section. */
   notifications: {
     regionName: string;
     dismissButton: string;
@@ -145,7 +138,6 @@ export type Copy = {
     };
     killSwitch: { label: string; running: string; paused: string; lockedLabel: string };
   };
-  /** Surfaces section. */
   surfaceSamples: {
     planeNames: Record<"desk" | "chrome" | "sheet" | "float", string>;
     digestName: string;
@@ -153,7 +145,6 @@ export type Copy = {
     runLogHeading: string;
     taskTitles: string[];
   };
-  /** Empty state section. */
   emptyRoutines: { heading: string; explanation: string; createButton: string };
   /** Faces section: the name of each part of a look, and what the rows under them show. */
   faceParts: Record<"body" | "color" | "eyes" | "ink", string>;
@@ -206,7 +197,6 @@ export type Copy = {
     settings: { label: string; rows: Array<{ title: string; on: boolean }> };
     composer: { heading: string; label: string; placeholder: string };
   };
-  /** Loading section. */
   loadingSample: { threadsLoading: string; tickerLine: string };
   /** Glass section: WebGL2 surfaces and sliding lens with CSS fallback. */
   glassSamples: {
@@ -216,7 +206,6 @@ export type Copy = {
     lensLabel: string;
     lensOptions: Record<"day" | "week" | "month", string>;
   };
-  /** States page. */
   stateMatrix: {
     columnNames: Record<MatrixColumn, string>;
     notApplicable: string;

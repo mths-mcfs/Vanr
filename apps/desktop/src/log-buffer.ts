@@ -1,8 +1,3 @@
-// Bounded, secret-redacting log ring buffer for the desktop app and embedded runner.
-// Enforces max entry count, max total UTF-8 bytes, and per-line length caps, stripping ANSI/control
-// chars and redacting credentials across the full input BEFORE fragmenting or truncating so
-// split/continued/oversized lines never leak unredacted credential suffixes.
-
 export type LogStream = "stdout" | "stderr" | "system";
 
 export interface LogEntry {
@@ -620,7 +615,6 @@ export class LogRingBuffer {
     return created;
   }
 
-  /** Returns stored entries oldest-to-newest, optionally limited to the most recent `limit` entries. */
   entries(limit?: number): LogEntry[] {
     if (this.count === 0) return [];
     const take = limit === undefined ? this.count : Math.max(0, Math.min(this.count, Math.floor(limit)));

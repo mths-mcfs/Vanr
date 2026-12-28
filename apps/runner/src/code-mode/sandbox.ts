@@ -222,7 +222,6 @@ export class RunnerCodeSandbox {
       try {
         child.kill("SIGKILL");
       } catch {
-        // ignore
       }
       await childReaped;
       return {
@@ -308,7 +307,6 @@ export class RunnerCodeSandbox {
             try {
               child.kill("SIGKILL");
             } catch {
-              // Child may already be gone.
             }
           }
         },
@@ -353,7 +351,6 @@ export class RunnerCodeSandbox {
         try {
           child.kill("SIGKILL");
         } catch {
-          // ignore
         }
       }
       await Promise.allSettled([childReaped, active.settleInFlight()]);

@@ -1,7 +1,3 @@
-// Fake `claude` and `codex` for the tests (never the real one). They speak the same protocol the runner
-// uses: `--version`, the login check (`claude auth status --json`, `codex login status`) and the harness
-// turn in line-delimited JSON. In the turn, they start the runner's MCP server as the real CLI would
-// and call the tool asked for in the conversation with `[[call:name {json}]]`. Everything they saw goes to the log.
 import { spawn } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -28,7 +24,6 @@ const RUNNER_MAIN = resolve(import.meta.dir, "..", "main.ts");
 /** Command of the runner's MCP server for the tests (the same `mcp` of the runner CLI). */
 export const testMcpCommand = (): string[] => [process.execPath, RUNNER_MAIN, "mcp"];
 
-/** Writes the fake executable in `dir` and returns its path. */
 export function fakeCliBin(dir: string, name: string, config: FakeCliConfig): string {
   const cfg = join(dir, `${name}.json`);
   writeFileSync(cfg, JSON.stringify(config));
@@ -54,8 +49,6 @@ export function fakeCliLog(path: string): Record<string, unknown>[] {
     .filter(Boolean)
     .map((l) => JSON.parse(l) as Record<string, unknown>);
 }
-
-// ---- the executable ----
 
 const out = (obj: unknown) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 
@@ -119,7 +112,6 @@ function requestedCalls(prompt: string): { name: string; input: unknown }[] {
   }));
 }
 
-/** Calls the requested tools (in parallel) and builds the answer. */
 async function callAll(
   mcp: ReturnType<typeof mcpClient>,
   prompt: string,

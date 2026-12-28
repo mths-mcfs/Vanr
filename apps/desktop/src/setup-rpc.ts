@@ -1,5 +1,3 @@
-// Shared typed RPC contract between the bundled local `views://setup/index.html` setup/pairing
-// window and the desktop main process. Zero runner tokens or session cookies cross this boundary.
 import type { DesktopConfig } from "./config.ts";
 import type { WindowRpcConfig } from "./electrobun-adapter.ts";
 import type { PairPromptInfo, RunnerStatus } from "./runner-supervisor.ts";

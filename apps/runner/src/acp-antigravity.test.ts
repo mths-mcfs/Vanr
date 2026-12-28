@@ -756,7 +756,6 @@ test("Harnesses.turn enforces fail-closed refusals: tool off, not logged in, san
     });
   };
 
-  // 1. Tool disabled -> not_allowed (even when optional fields are omitted).
   const disabledTools = { claude: false, codex: false, commands: false, browser: false };
   const hDisabled = makeHarnesses({ tools: disabledTools, acp: acpCfg });
   await expect(hDisabled.turn(agent, turnArgs("antigravity"), makeIo())).rejects.toMatchObject({
@@ -766,7 +765,6 @@ test("Harnesses.turn enforces fail-closed refusals: tool off, not logged in, san
     code: "not_allowed",
   });
 
-  // 2. Not logged in / unconfigured -> not_logged_in.
   const emptyAgy = join(dir, "empty-agy-refusal");
   mkdirSync(emptyAgy, { recursive: true });
   const enabledTools = {
@@ -785,7 +783,6 @@ test("Harnesses.turn enforces fail-closed refusals: tool off, not logged in, san
     code: "not_logged_in",
   });
 
-  // 3. Sandbox off -> sandbox_not_ready (requireSandbox: true), ACP binary never starts.
   const hSandboxOff = makeHarnesses({ tools: enabledTools, acp: acpCfg, sandbox: sandboxOff() });
   await expect(hSandboxOff.turn(agent, turnArgs("antigravity"), makeIo())).rejects.toMatchObject({
     code: "sandbox_not_ready",
@@ -796,7 +793,6 @@ test("Harnesses.turn enforces fail-closed refusals: tool off, not logged in, san
   expect(readLog(agyLog).some((e) => e.event === "acp_started")).toBe(false);
   expect(readLog(acpLog)).toEqual([]);
 
-  // 4. Disabled PR-7 executors are registered and fail closed with not_allowed.
   for (const executor of ["cline", "copilot", "hermes"] as const) {
     await expect(hSandboxOff.turn(agent, turnArgs(executor), makeIo())).rejects.toMatchObject({
       code: "not_allowed",

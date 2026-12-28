@@ -39,9 +39,7 @@ const SWITCH_REFRACTION = 26;
 const SWITCH_KNOB_BOUNCE = 0.3;
 
 type Labelled = {
-  /** Visible label next to the control. */
   label: ReactNode;
-  /** Secondary line under the label. */
   hint?: ReactNode;
 };
 

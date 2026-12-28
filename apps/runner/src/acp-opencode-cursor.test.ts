@@ -473,7 +473,6 @@ test("OpenCode preset: strict auth list parsing distinguishes none, api_key, and
   ).toBe("subscription");
   expect(classifyOpencodeAuthList('[{"provider":"anthropic","type":"oauth"}]')).toBe("subscription");
 
-  // 1. Empty [] with exit 0 -> login: "none" (never subscription), and host keys stripped.
   const emptyBin = createFakeBin("opencode", {
     version: "opencode v2.5.1",
     authList: { stdout: "[]\n", exit: 0 },
@@ -497,7 +496,6 @@ test("OpenCode preset: strict auth list parsing distinguishes none, api_key, and
     expect(entry.leakedEnv).toEqual([]);
   }
 
-  // 2. Empty [] with OPENCODE_API_KEY in host env -> login: "api_key".
   const watchEnvKey = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false", opencode: emptyBin.binPath },
     installed: ["opencode"],
@@ -506,7 +504,6 @@ test("OpenCode preset: strict auth list parsing distinguishes none, api_key, and
   expect(watchEnvKey.states().opencode?.login).toBe("api_key");
   expect(() => watchEnvKey.requireReady("opencode")).toThrow(/API key/);
 
-  // 3. API-key-only entry -> login: "api_key" (refused for subscription).
   const apiOnlyBin = createFakeBin("opencode", {
     version: "opencode v2.5.1",
     authList: {
@@ -524,7 +521,6 @@ test("OpenCode preset: strict auth list parsing distinguishes none, api_key, and
   expect(watchApiOnly.states().opencode?.login).toBe("api_key");
   expect(() => watchApiOnly.requireReady("opencode")).toThrow(/API key/);
 
-  // 4. OAuth entry -> login: "subscription", even when host env carries API keys (stripped before exec).
   const oauthBin = createFakeBin("opencode", {
     version: "opencode v2.5.1",
     authList: {
@@ -574,7 +570,7 @@ test("OpenCode Harnesses.turn end-to-end: per-turn isolated XDG state, sanitized
   const personalOpencode = join(personHome, ".local", "share", "opencode");
   mkdirSync(personalOpencode, { recursive: true });
   const authPath = join(personalOpencode, "auth.json");
-  // S2: Mixed host auth.json (OAuth + API key + wellknown) must strip non-OAuth entries before staging.
+  // Mixed host auth.json (OAuth + API key + wellknown) strips non-OAuth entries before staging.
   writeFileSync(
     authPath,
     JSON.stringify({
@@ -588,7 +584,7 @@ test("OpenCode Harnesses.turn end-to-end: per-turn isolated XDG state, sanitized
   const policy = { ...defaultPolicyContext(runnerHome), home: personHome, cliDirs: {} };
   const baseStateDir = agentCliStateDir(policy, agent, "opencode");
 
-  // S1 + S2: Concurrent turns get independent per-turn XDG dirs and sanitized OAuth-only auth.json (0600).
+  // Concurrent turns get independent per-turn XDG dirs and sanitized OAuth-only auth.json (0600).
   const first = agentAcpState("opencode", policy, binPath, agent);
   const second = agentAcpState("opencode", policy, binPath, agent);
   expect(first.stateDir).not.toBe(second.stateDir);
@@ -682,7 +678,7 @@ test("OpenCode Harnesses.turn end-to-end: per-turn isolated XDG state, sanitized
   expect(existsSync(turn1Dir as string)).toBe(false);
   expect(readdirSync(baseStateDir)).toEqual([]);
 
-  // S1: Switch host auth.json from OpenAI OAuth to Anthropic OAuth before Turn 2.
+  // Switch host auth.json from OpenAI OAuth to Anthropic OAuth before Turn 2.
   writeFileSync(
     authPath,
     JSON.stringify({
@@ -727,7 +723,6 @@ test("Cursor preset: discovers cursor-agent with validated fallback to agent, ne
   const preset = getAcpPreset("cursor");
   expect(preset?.acpArgs({})).toEqual(["acp"]);
 
-  // 1. Real Cursor fallback `agent` installed under a `cursor-agent/` path (also via symlink from neutral bin dir).
   const cursorAgent = createFakeBin("cursor-agent", {
     version: "Tip: You can start the Cursor CLI with `agent`.\n2026.12.15-99da7c2",
     statusReply: { stdout: "Logged in as dev@example.com\n", exit: 0 },
@@ -742,7 +737,7 @@ test("Cursor preset: discovers cursor-agent with validated fallback to agent, ne
   const symlinkedAgent = join(symlinkPathDir, "agent");
   symlinkSync(fallbackAgent.binPath, symlinkedAgent);
 
-  // S3: Neutral `agent` binary (not under a cursor install path) MUST NOT even be spawned on the host.
+  // Neutral `agent` binary (not under a cursor install path) must not be spawned on the host.
   const neutralMarker = join(dir, "neutral-agent-executed.marker");
   const neutralAgent = createFakeBin("agent", {
     subDir: "neutral-bin",
@@ -770,7 +765,6 @@ test("Cursor preset: discovers cursor-agent with validated fallback to agent, ne
   expect(watchNeutral.states()).toEqual({});
   expect(existsSync(neutralMarker)).toBe(false);
 
-  // 2. S3: Even under a `cursor-agent/` directory (or explicit override), a non-Cursor binary whose
   // --version and --help do not mention Cursor is rejected by detect (returns null), even if status says Logged in.
   const spoofedInCursorDir = createFakeBin("agent", {
     subDir: "fake-install/cursor-agent/bad",
@@ -797,7 +791,6 @@ test("Cursor preset: discovers cursor-agent with validated fallback to agent, ne
   });
   expect(watchSpoofedExplicit.states()).toEqual({});
 
-  // 3. Fallback `agent` under `cursor-agent/` whose --version mentions Cursor passes detection.
   const watchFallback = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false" },
     installed: ["cursor"],
@@ -807,7 +800,6 @@ test("Cursor preset: discovers cursor-agent with validated fallback to agent, ne
     cursor: { version: "cursor-agent 2026.12.15-99da7c2", login: "subscription", plan: null },
   });
 
-  // 4. CURSOR_API_KEY in host env -> login: "api_key" (and stripped before executing cursor-agent).
   const watchHostKey = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false", cursor: cursorAgent.binPath },
     installed: ["cursor"],
@@ -821,7 +813,6 @@ test("Cursor preset: discovers cursor-agent with validated fallback to agent, ne
     expect(entry.leakedEnv).toEqual([]);
   }
 
-  // 5. Logged out status (even with exit 0) -> login: "none" (Cursor identity verified via --help).
   const loggedOutBin = createFakeBin("cursor-agent", {
     version: "2026.12.15-99da7c2",
     helpText: "Usage: agent [options]\nStart the Cursor Agent",
@@ -835,7 +826,6 @@ test("Cursor preset: discovers cursor-agent with validated fallback to agent, ne
   expect(watchLoggedOut.states().cursor?.login).toBe("none");
   expect(() => watchLoggedOut.requireReady("cursor")).toThrow(RunnerError);
 
-  // 6. Status reporting API key -> login: "api_key".
   const statusApiKeyBin = createFakeBin("cursor-agent", {
     version: "2026.12.15-99da7c2",
     helpText: "Usage: agent [options]\nStart the Cursor Agent",
@@ -1180,12 +1170,10 @@ test("RunnerClient hello omits spoofed cursor-agent/bad/agent from executors and
     }
   };
 
-  // 1. Spoofed `cursor-agent/bad/agent` on PATH fails Cursor identity check -> omitted from hello.executors & cli.
   const spoofedHello = await captureHello({ name: "spoofed_cursor", pathEnv: spoofed.binDir });
   expect(spoofedHello.executors).not.toContain("cursor");
   expect(spoofedHello.cli.cursor).toBeUndefined();
 
-  // 2. Valid `cursor-agent` (even when logged out -> login: "none") is announced in hello.executors & cli.cursor.
   const validHello = await captureHello({ name: "valid_cursor", cursorBin: validLoggedOut.binPath });
   expect(validHello.executors).toContain("cursor");
   expect(validHello.cli.cursor).toEqual({ version: "2026.12.15-99da7c2", login: "none", plan: null });

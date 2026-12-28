@@ -1,8 +1,3 @@
-// Draws the surface grain: one 128x128 RGBA tile per grained plane and theme, into src/styles/grain.
-// Only the frame is grained (the desk and the chrome); the sheet and the floating planes are smooth
-// and have no tile. Each pixel either darkens or lightens the plane under it by a few percent, so the
-// color of the plane stays what tokens.css says. Run `bun run grain` after changing a tile; the output is committed and
-// test/grain.test.ts checks it against this file.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";

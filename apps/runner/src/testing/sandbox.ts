@@ -1,7 +1,3 @@
-// Real sandbox in the tests. `srt` on Linux needs bubblewrap and socat; socat is often not
-// installed, so it comes from the Ubuntu .deb (`apt-get download`, no install and no root) and stays in
-// ~/.cache/vanr/socat, like the pgvector of the test Postgres. Without bubblewrap or a way to find
-// socat, `realSandbox()` returns the `unavailable` state and the test checks the rejection.
 import { spawnSync } from "node:child_process";
 import {
   copyFileSync,

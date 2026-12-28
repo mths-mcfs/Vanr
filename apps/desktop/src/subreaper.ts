@@ -1,10 +1,3 @@
-// Linux child-subreaper launcher for Vanr Desktop's embedded runner supervisor.
-// Runs inside a tiny dedicated Bun helper child (leaving the desktop / test process untouched)
-// that enables `PR_SET_CHILD_SUBREAPER` before spawning the runner, guaranteeing that detached
-// (`setsid`) runner jobs and their grandchildren reparent directly to this helper instead of PID 1
-// and are completely terminated + reaped before the helper exits on either graceful stop OR
-// unexpected runner exit.
-
 export const SUPERVISOR_TREE_ID_ENV = "VANR_SUPERVISOR_TREE_ID";
 export const SUBREAPER_GRACE_MS_ENV = "VANR_SUBREAPER_GRACE_MS";
 

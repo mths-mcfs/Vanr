@@ -1,15 +1,3 @@
-// Sandbox of the processes the runner starts for the agents (F5-3.3-P0-02 and P0-03): a command (`exec`),
-// a job (`job.start`) and a harness (`harness.turn`) run inside `srt` (Anthropic's sandbox-runtime:
-// bubblewrap on Linux, Seatbelt on macOS). The whole home becomes unreadable; only the agent's folder comes back,
-// plus the folders allowed for it and what the process needs to start (binaries, the Claude Code or
-// Codex login). Writes only in the agent's folders, minus the escalation paths. The runner folder (token,
-// secrets) never comes back. Network only through the `srt` proxy: each process carries its list of domains, and
-// what the proxy blocks comes back in the result (it becomes a new domain request on the server).
-//
-// `srt` is a single object per process; the file policy goes per call and the domain policy by a random id
-// of each process (the proxy recognizes the process by the proxy user). With no sandbox
-// available, the runner does not start the process, unless the person turned the sandbox off in this
-// environment (`sandbox off` in the CLI).
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";

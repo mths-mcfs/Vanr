@@ -1,7 +1,3 @@
-// What the eyes of the agents on screen do by themselves: now and then one of them blinks, and the ones asked
-// to follow the pointer turn to it. One timer and one listener serve every face, and both stop with the last
-// one. A working agent's scan is CSS.
-
 const BLINK_EVERY_MS = 2400;
 const BLINK_MS = 260;
 /** How far the eyes turn, in units of the 100-unit tile, and how many tiles away they turn all the way. */

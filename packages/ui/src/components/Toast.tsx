@@ -19,7 +19,6 @@ export type ToastInput = {
 type QueuedToast = ToastInput & { id: string; open: boolean };
 
 type ToastApi = {
-  /** Queues a toast and returns its id. */
   push: (toast: ToastInput) => string;
   dismiss: (id: string) => void;
 };

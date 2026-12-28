@@ -1,7 +1,3 @@
-// Generic Agent Client Protocol (ACP) client over line-delimited JSON-RPC 2.0 stdio.
-// Runs every ACP binary inside the live OS sandbox (`requireSandbox: true`) with a sanitized
-// environment, bridges Vanr agent tools through `McpBridge` over Unix socket, disables host
-// filesystem and terminal capabilities, and enforces fail-closed permission filtering.
 import { type ChildProcess, spawn } from "node:child_process";
 import { join } from "node:path";
 import type { HarnessEvent, HarnessTurnResult } from "@vanr/engine/runner-protocol";
@@ -81,15 +77,10 @@ export type TrackedToolCall = {
 };
 
 export interface AcpTurnInput {
-  /** ACP executable path or name. */
   cmd: string;
-  /** Arguments passed to the ACP executable (e.g. `["acp", "--stdio"]`). */
   argv: string[];
-  /** Isolated working directory for the turn and `session/new.cwd`. */
   cwd: string;
-  /** Optional system instructions prepended deterministically to the prompt. */
   system?: string;
-  /** Turn prompt sent in `session/prompt`. */
   prompt: string;
   /** Optional model identifier applied via `session/set_config_option` or `session/set_model`. */
   model?: string;
@@ -105,9 +96,7 @@ export interface AcpTurnInput {
   sandbox: CommandSandbox;
   /** Runner sandbox policy context. */
   policy: PolicyContext;
-  /** Maximum duration of the turn in milliseconds. */
   timeoutMs: number;
-  /** Streaming text sink and abort signal. */
   io: {
     signal: AbortSignal;
     emit: (event: HarnessEvent) => void;
@@ -650,7 +639,6 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
         child.kill(signal);
         return { delivered: true, terminal: process.platform === "win32" || signal === "SIGKILL" };
       } catch {
-        // already exited
         return { delivered: false, terminal: false };
       }
     }
@@ -685,7 +673,6 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
       try {
         child.stdin?.end();
       } catch {
-        // ignore closed stdin
       }
       termSentAt = Date.now();
       const result = killGroup("SIGTERM");
@@ -937,7 +924,6 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<HarnessTurnResult
         try {
           child.stdin?.end();
         } catch {
-          // ignore closed stdin
         }
         shutdownTimer = setTimeout(() => {
           shutdownTimer = null;

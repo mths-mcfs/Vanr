@@ -1,17 +1,3 @@
-// Derives the color pairs the components actually paint, straight from their CSS, so the contrast
-// test cannot drift from the styles. A small model of the cascade:
-//
-// 1. Elements: every `className` in src/components, expanded over its template and conditional
-//    parts (`vr-button--${variant}` becomes one element per variant class the CSS defines).
-// 2. States: every attribute or pseudo-class qualifier the CSS uses on that element or its
-//    ancestors (hover, :active, :disabled, data-state, aria-pressed...), combined up to three at a
-//    time, one value per attribute.
-// 3. Cascade: for each element, state set and surface, the winning declaration of each color
-//    property by specificity and source order, with color and custom properties inherited from
-//    the block element a `block__part` class belongs to.
-// 4. Pairs: text on its background, border and box-shadow lines on the background inside and the
-//    surface outside, SVG fills on their background, filled dots on their container, and the
-//    focus ring on every surface. Elevation shadows and grain are decoration and make no pair.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -47,8 +33,6 @@ const NOT_A_COLOR = /^(border|ring|radius|space|control|duration|ease|z-|text|we
 /** Graphics with no text of their own: they need 3:1 (WCAG 1.4.11), not 4.5:1. */
 const GRAPHIC =
   /(__icon|__chevron|__thumb|__dot|__indicator|__remove|__close|__mark|__strokes|__joint|__track|__head|__segment|__swatch|__step|__rail|--icon)$|^vr-(checkbox|radio|switch|killswitch|spinner|skeleton|icon|sigil)$/;
-
-/* ---------- CSS ---------- */
 
 type Rule = { selector: string; decls: Map<string, string>; order: number };
 
@@ -116,8 +100,6 @@ export function componentCss(): string {
     .join("\n")
     .replace(/\/\*[\s\S]*?\*\//g, "");
 }
-
-/* ---------- Selectors ---------- */
 
 type Qual = string; // normalized: ':hover', '[data-state="checked"]', '[aria-pressed="true"]', ':has(...)'
 type Compound = { classes: string[]; quals: Qual[]; nots: Qual[][] };
@@ -198,8 +180,6 @@ function parseSelector(text: string): Selector[] {
   return result;
 }
 
-/* ---------- Elements ---------- */
-
 type Element = { file: string; classes: string[] };
 
 function classNameExpressions(source: string): string[] {
@@ -262,8 +242,6 @@ export function componentElements(css: string): Element[] {
   }
   return elements;
 }
-
-/* ---------- Cascade ---------- */
 
 type Model = { rules: Rule[]; elements: Element[] };
 
@@ -353,8 +331,6 @@ function stateSets(quals: Qual[], max = 3): Set<Qual>[] {
   return out;
 }
 
-/* ---------- Values ---------- */
-
 type Resolved = { token: string } | { none: true } | { current: true } | { decorative: true };
 
 function resolve(value: string | undefined, vars: Computed): Resolved {
@@ -370,8 +346,6 @@ function resolve(value: string | undefined, vars: Computed): Resolved {
     .pop();
   return token === undefined ? { none: true } : { token };
 }
-
-/* ---------- Pairs ---------- */
 
 export function derivePairs(): Pair[] {
   const css = componentCss();

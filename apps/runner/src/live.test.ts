@@ -1,6 +1,3 @@
-// The live view with a real Chrome: the frame's ack waits for the network to drain, a native dialog waits for
-// the person who drives, a touch becomes a click, Ctrl or Cmd with a letter is a shortcut, and moving with the
-// button held drags. The page reports what happened to a `/note` of the test site.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

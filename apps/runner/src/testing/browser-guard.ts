@@ -1,6 +1,3 @@
-// The real Chrome of the browser attack tests (browser-network.test.ts and browser-actions.test.ts): the
-// loopback test sites and their victim, the browser with the test proxy resolver, and the calls the tests
-// make. Each test file starts its own sites and browser in its own beforeAll.
 import { afterAll, beforeAll } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

@@ -134,7 +134,6 @@ export class Cdp {
     try {
       this.ws.close();
     } catch {
-      // already closed
     }
   }
 }

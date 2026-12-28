@@ -1,5 +1,3 @@
-/* Sectors and the decisions they raise: sector badge, coverage bar, effect scale, decision card,
-   kill switch. */
 @layer vanr.components {
   /* Sector badge: the sector's agent tone, and a pause glyph and word while its kill switch holds it. */
 

@@ -522,7 +522,7 @@ test("protocol blocks Cline/Copilot keys and COPILOT_PROVIDER_* globally while k
   );
   expect(copilotEnv).toEqual({ PATH: "/usr/bin", SAFE_SECRET: "ok" });
 
-  // S5: explicit opts.env passed to createCliRun still passes through global + preset blockedEnv filters.
+  // Explicit opts.env passed to createCliRun still passes through global and preset blockedEnv filters.
   const probeBin = createFakeBin("cline", { version: "cline 3.2.0" });
   const runner = createCliRun({ PATH: process.env.PATH }, copilotPreset?.blockedEnv);
   const res = runner(probeBin.binPath, ["--version"], {
@@ -545,7 +545,6 @@ test("protocol blocks Cline/Copilot keys and COPILOT_PROVIDER_* globally while k
 test("Cline preset: detects subscription vs none vs api_key, strips API keys on detect, and rejects invalid binary", () => {
   expect(getAcpPreset("cline")?.acpArgs({})).toEqual(["--acp"]);
 
-  // 1. Failing --version returns null.
   const broken = createFakeBin("cline", { versionExit: 1 });
   const watchBroken = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false", cline: broken.binPath },
@@ -555,7 +554,6 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
   });
   expect(watchBroken.states()).toEqual({});
 
-  // 2. Clean home with "Not logged in" status (even exit 0) -> login: "none".
   const loggedOut = createFakeBin("cline", {
     version: "cline 3.2.0",
     authStatus: { stdout: "Not logged in\n", exit: 0 },
@@ -573,7 +571,6 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
   });
   expect(() => watchNone.requireReady("cline")).toThrow(RunnerError);
 
-  // 3. CLINE_API_KEY in host env -> login: "api_key" (and stripped before executing cline).
   const watchEnvKey = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false", cline: loggedOut.binPath },
     installed: ["cline"],
@@ -592,7 +589,6 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
     expect(entry.leakedEnv).toEqual([]);
   }
 
-  // 4. API-key-only secrets.json -> login: "api_key".
   const apiHome = join(dir, "cline-api-home");
   mkdirSync(join(apiHome, ".cline", "data"), { recursive: true });
   writeFileSync(
@@ -609,7 +605,6 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
   expect(watchApiFile.states().cline?.login).toBe("api_key");
   expect(() => watchApiFile.requireReady("cline")).toThrow(/API key/);
 
-  // 5. S2: auth status reporting logged in WITHOUT a local file -> login: "none" (parity with turn).
   const loggedInStatus = createFakeBin("cline", {
     version: "cline 3.2.0",
     authStatus: { stdout: "Logged in as dev@example.com\n", exit: 0 },
@@ -625,7 +620,6 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
   });
   expect(() => watchNoFile.requireReady("cline")).toThrow(RunnerError);
 
-  // 6. Cline OAuth account in secrets.json -> login: "subscription" (and auth status "Not logged in" contradicts it).
   const subHome = join(dir, "cline-sub-home");
   mkdirSync(join(subHome, ".cline", "data"), { recursive: true });
   writeFileSync(
@@ -651,7 +645,6 @@ test("Cline preset: detects subscription vs none vs api_key, strips API keys on 
   });
   expect(watchContradicted.states().cline?.login).toBe("none");
 
-  // 7. S4: spoofed binary ("OtherTool 1.2.3") is rejected immediately without calling auth status.
   const spoofedCline = createFakeBin("cline", {
     version: "OtherTool 1.2.3",
     authStatus: { stdout: "Logged in as dev@example.com\n", exit: 0 },
@@ -977,7 +970,6 @@ test("Cline Harnesses.turn end-to-end: sanitized OAuth-only secrets, concurrent 
 test("Copilot preset: detects subscription vs none vs api_key, strips tokens on detect, and rejects invalid binary", () => {
   expect(getAcpPreset("copilot")?.acpArgs({})).toEqual(["--acp"]);
 
-  // 1. Failing --version returns null.
   const broken = createFakeBin("copilot", { versionExit: 1 });
   const watchBroken = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false", copilot: broken.binPath },
@@ -987,7 +979,6 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
   });
   expect(watchBroken.states()).toEqual({});
 
-  // 2. Empty home + "Not logged in" (even exit 0) -> login: "none".
   const loggedOut = createFakeBin("copilot", {
     version: "copilot 1.4.0",
     authStatus: { stdout: "Not logged in to GitHub Copilot\n", exit: 0 },
@@ -1008,7 +999,6 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
     expect(entry.leakedEnv).toEqual([]);
   }
 
-  // 3. COPILOT_GITHUB_TOKEN without local login -> login: "api_key" (never accepted as subscription).
   const watchEnvToken = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false", copilot: loggedOut.binPath },
     installed: ["copilot"],
@@ -1018,7 +1008,6 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
   expect(watchEnvToken.states().copilot?.login).toBe("api_key");
   expect(() => watchEnvToken.requireReady("copilot")).toThrow(/API key/);
 
-  // 4. S2: auth status / gh hosts.yml without valid ~/.copilot files -> login: "none" (parity with turn).
   const loggedInCopilot = createFakeBin("copilot", {
     version: "copilot 1.4.0",
     authStatus: { stdout: "Logged in to GitHub Copilot\n", exit: 0 },
@@ -1036,7 +1025,7 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
     copilot: { version: "copilot 1.4.0", login: "none", plan: null },
   });
 
-  // S2: config.json with last_logged_in_user and empty logged_in_users: [] -> NOT subscription ("none").
+  // config.json with last_logged_in_user and empty logged_in_users: [] is not a subscription ("none").
   const loggedOutConfigHome = join(dir, "copilot-last-user-only-home");
   mkdirSync(join(loggedOutConfigHome, ".copilot"), { recursive: true });
   writeFileSync(
@@ -1052,7 +1041,6 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
   });
   expect(watchLoggedOutConfig.states().copilot?.login).toBe("none");
 
-  // 5. Local ~/.copilot/hosts.json -> login: "subscription", and ~/.config/github-copilot/apps.json also works.
   const subHome = join(dir, "copilot-sub-home");
   mkdirSync(join(subHome, ".copilot"), { recursive: true });
   writeFileSync(
@@ -1076,7 +1064,7 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
   });
   expect(watchSub.requireReady("copilot").login).toBe("subscription");
 
-  // S3: COPILOT_PROVIDER_BASE_URL / COPILOT_PROVIDER_API_KEY / COPILOT_PROVIDER_BEARER_TOKEN in host env -> api_key even with hosts.json.
+  // COPILOT_PROVIDER_* in host env classify as api_key even with hosts.json.
   for (const override of [
     { COPILOT_PROVIDER_BASE_URL: "https://byok.example" },
     { COPILOT_PROVIDER_API_KEY: "test-key" },
@@ -1092,7 +1080,7 @@ test("Copilot preset: detects subscription vs none vs api_key, strips tokens on 
     expect(() => watchByok.requireReady("copilot")).toThrow(/API key/);
   }
 
-  // S4: spoofed binary ("OtherTool 1.2.3") is rejected immediately without calling auth status.
+  // Spoofed binary ("OtherTool 1.2.3") is rejected immediately without calling auth status.
   const spoofedCopilot = createFakeBin("copilot", {
     version: "OtherTool 1.2.3",
     authStatus: { stdout: "Logged in to GitHub Copilot\n", exit: 0 },
@@ -1266,7 +1254,6 @@ test("Hermes preset & Harnesses.turn end-to-end: configured vs none, read-only p
     toolCall: { name: "remember", arguments: { note: "hello-hermes" } },
   });
 
-  // 1. Failing --version or spoofed product name ("OtherTool 1.2.3") returns null.
   const broken = createFakeBin("hermes", { versionExit: 1 });
   const watchBroken = new CliWatch({
     bins: { claude: "/bin/false", codex: "/bin/false", hermes: broken.binPath },
@@ -1289,7 +1276,6 @@ test("Hermes preset & Harnesses.turn end-to-end: configured vs none, read-only p
     }).states(),
   ).toEqual({});
 
-  // 2. Missing or comment-only ~/.hermes/config.yaml -> login: "none".
   const emptyHome = join(dir, "hermes-empty-home");
   mkdirSync(join(emptyHome, ".hermes"), { recursive: true });
   writeFileSync(join(emptyHome, ".hermes", "config.yaml"), "# comment only\n   \n");
@@ -1305,7 +1291,6 @@ test("Hermes preset & Harnesses.turn end-to-end: configured vs none, read-only p
   });
   expect(() => watchNone.requireReady("hermes")).toThrow(/not configured/);
 
-  // 3. Valid ~/.hermes/config.yaml -> login: "configured".
   const runnerHome = join(dir, "harness-hermes-home");
   const personHome = join(dir, "person-hermes-home");
   const personalHermes = join(personHome, ".hermes");
@@ -1519,7 +1504,6 @@ test("CLI vanr tools enable/disable cline|copilot|hermes, sandbox off refusal, a
   const badHermes = createFakeBin("hermes", { version: "OtherTool 1.2.3" });
   const validHermes = createFakeBin("hermes", { version: "hermes 0.8.0" });
 
-  // Verify badHermes is also omitted when passed as hermes bin (S4 across all 3).
   expect(
     new CliWatch({
       bins: { claude: "/bin/false", codex: "/bin/false", hermes: badHermes.binPath },

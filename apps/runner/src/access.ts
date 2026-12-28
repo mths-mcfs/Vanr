@@ -1,6 +1,3 @@
-// What each agent may touch in this environment. A relative path stays in the agent's folder inside the
-// work folder; an absolute path only counts inside a folder allowed for it. A symlink is resolved before
-// deciding, and system folders can never be allowed.
 import {
   type Dirent,
   existsSync,
@@ -105,12 +102,7 @@ export const inside = (child: string, parent: string) => {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 };
 
-/**
- * Escalation paths (F5-3.3-P0-04): files that another program runs or reads as configuration
- * outside the sandbox. Writing them would give the agent a command running as the person (git hook,
- * the project's MCP server, shell rc, Claude Code and Codex hooks and commands). They apply at any
- * depth, inside any folder the agent may write.
- */
+/** Escalation paths: files that another program runs or reads as configuration outside the sandbox. Writing them would give the agent a command running as the person (git hook, the project's MCP server, shell rc, Claude Code and Codex hooks and commands). They apply at any depth, inside any folder the agent may write. */
 const PROTECTED_FILES = [
   ".bashrc",
   ".bash_profile",

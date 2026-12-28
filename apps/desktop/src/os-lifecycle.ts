@@ -1,6 +1,3 @@
-// OS lifecycle helpers for Vanr Desktop: single-instance PID lock anchored to a verified
-// dirfd (`posix-fs.ts`), opt-in login autostart generators/sync (Linux, macOS, Windows) with
-// injectable FS/exec, and fail-closed `vanr://` deep-link parsing.
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -29,8 +26,6 @@ const MAX_DEEP_LINK_LENGTH = 2_048;
 
 const ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const PAIR_CODE_RE = /^[A-Za-z0-9-]{4,32}$/;
-
-// ---- Single-instance lock ----
 
 export type SingleInstanceLockFailureReason =
   | "already_running"
@@ -89,7 +84,6 @@ function safeCloseFd(fd: number): void {
   try {
     closeSync(fd);
   } catch {
-    // Best-effort close.
   }
 }
 
@@ -352,8 +346,6 @@ export function acquireSingleInstanceLock(
   }
 }
 
-// ---- OS Autostart (Linux, macOS, Windows) ----
-
 export interface AutostartEntryOptions {
   readonly execPath: string;
   readonly args?: readonly string[];
@@ -546,7 +538,6 @@ function tryLstatAutostart(fs: AutostartFs, path: string): AutostartStat | null 
   }
 }
 
-/** Enables or disables OS login autostart using injectable FS/exec adapters for deterministic tests. */
 export function syncAutostart(options: SyncAutostartOptions): AutostartSyncResult {
   const platform = options.platform ?? process.platform;
   const fs = options.fs ?? defaultAutostartFs;
@@ -698,8 +689,6 @@ export function syncAutostart(options: SyncAutostartOptions): AutostartSyncResul
     };
   }
 }
-
-// ---- Deep-link `vanr://` fail-closed parser ----
 
 export type ParsedDeepLink =
   | {

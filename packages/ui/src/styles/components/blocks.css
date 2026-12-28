@@ -1,7 +1,4 @@
-/* Blocks: the one block language every screen is built with (components/Blocks.tsx). A screen column
-   holds groups; a group is a raised box of rows split by a faint hairline. */
 @layer vanr.components {
-  /* Screen: the content column inside the sheet. The first block starts 40px from the top. */
 
   .vr-screen {
     --_width: 47.5rem;
@@ -23,8 +20,6 @@
     --_width: none;
   }
 
-  /* Group label: quiet, 34px above its group and 10px below, 4px in from the box's edge. */
-
   .vr-group-label {
     margin: 2.125rem 4px 0.625rem;
     font-size: 0.8125rem;
@@ -36,8 +31,6 @@
   .vr-screen > .vr-group-label:first-child {
     margin-top: 0;
   }
-
-  /* Group: a raised box with a soft elevation and no border line. */
 
   .vr-group {
     margin: 0;
@@ -70,8 +63,6 @@
     background-color: var(--vr-line);
     pointer-events: none;
   }
-
-  /* Row: leading, title, detail, value, trailing, 16px apart. */
 
   .vr-row {
     display: flex;
@@ -167,7 +158,6 @@
     font-weight: var(--vr-weight-medium);
   }
 
-  /* A quiet note after the figure: "US$ 38 of US$ 120". */
   .vr-row__value small {
     margin-inline-start: -0.4375rem;
     font-size: inherit;
@@ -200,8 +190,6 @@
     height: 15px;
     color: var(--vr-fg-subtle);
   }
-
-  /* Identity row: tile, name and one sentence. */
 
   .vr-identity {
     display: flex;
@@ -265,8 +253,6 @@
     cursor: not-allowed;
   }
 
-  /* Group actions: the buttons of a group, on the right. */
-
   .vr-group-actions {
     display: flex;
     flex-wrap: wrap;
@@ -274,8 +260,6 @@
     gap: var(--vr-space-2);
     padding: var(--vr-space-3) 0.875rem 0.875rem;
   }
-
-  /* Tile: a sector's tone under a white glyph, or a face that paints itself. */
 
   .vr-tile {
     display: inline-grid;
@@ -351,8 +335,6 @@
     --_size: 100%;
     border-radius: inherit;
   }
-
-  /* Meter: a thin bar of the foreground color on a faint track. */
 
   .vr-meter {
     display: inline-block;

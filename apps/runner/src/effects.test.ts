@@ -106,8 +106,6 @@ const codeOf = (p: Promise<unknown>) =>
     (e) => (e instanceof RunnerError ? `${e.code}: ${e.message}` : String(e)),
   );
 
-// ---- one test per row of the table in SecretStore.materialize ----
-
 /** A store whose values the test sets per agent (the read path of `materialize`), unlocked. */
 async function storeOf(home: string, values: Map<string, { name: string; target: string; value: string }[]>) {
   const store = new SecretStore(home);
@@ -678,8 +676,6 @@ test("exec and job.start with a secret path taken by the person run nothing", as
   );
   rmSync(join(root, "taken.json"));
 });
-
-// ---- round 11: short writes, failed checks, the root by its real path, masked logs ----
 
 /** Runs `code` (importing the store) in a child under `ulimit -f 1` (1 KiB files), with a deadline. */
 function underFileLimit(code: string): string {

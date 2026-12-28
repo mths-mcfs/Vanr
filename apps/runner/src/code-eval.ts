@@ -1,8 +1,3 @@
-// `code.eval`: JavaScript an agent wrote, run by QuickJS compiled to WebAssembly. The code gets the language and
-// a `console`, and nothing of the environment: no files, network, processes or variables.
-// It runs in a worker because QuickJS only checks its deadline between the code's own steps: a long built-in call
-// would hold the runner past it, so the worker is killed. The worker starts from this same file, which in the
-// bundle is the whole runner (main.ts runs no command there).
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import type { CodeEvalResult } from "@vanr/engine/runner-protocol";
 import { cutText } from "@vanr/engine/text";

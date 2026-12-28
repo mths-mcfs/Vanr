@@ -1,8 +1,3 @@
-// Desktop app-data storage and strict non-secret configuration.
-// Enforces 0700 dirs, 0600 files, atomic temp+rename writes, ancestor-wide symlink refusal,
-// true dirfd-relative `openat`/`mkdirat`/`fchmod`/`renameat`/`unlinkat` anchored to verified
-// `O_DIRECTORY | O_NOFOLLOW` descriptors, strict server URL validation, and Zod strict schema
-// validation so runner tokens or session cookies are never written to desktop config.
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -59,9 +54,9 @@ export interface DesktopConfig {
   readonly workspaceId: string | null;
   readonly quickOpenHotkey: string;
   readonly notificationsEnabled: boolean;
-  /** Starts the embedded runner on launch ONLY when it is already explicitly paired (D5-5). */
+  /** Starts the embedded runner on launch only when already explicitly paired. */
   readonly autoStartRunner: boolean;
-  /** Runner self-update preference; defaults off with no paid desktop auto-updater backend (D5-5). */
+  /** Runner self-update preference; defaults off. */
   readonly runnerAutoUpdate: boolean;
   /** Opt-in OS login autostart; defaults off until explicitly enabled by the user. */
   readonly launchAtLogin: boolean;
@@ -341,7 +336,6 @@ function safeCloseFd(fd: number): void {
   try {
     closeSync(fd);
   } catch {
-    // Best-effort close.
   }
 }
 
@@ -888,7 +882,6 @@ export function writeDesktopConfig(configDir: string, config: DesktopConfigInput
   return validated;
 }
 
-/** Applies a validated partial update to the persisted desktop configuration. */
 export function updateDesktopConfig(configDir: string, patch: Partial<DesktopConfigInput>): DesktopConfig {
   const current = loadDesktopConfig(configDir);
   return writeDesktopConfig(configDir, { ...current, ...patch });

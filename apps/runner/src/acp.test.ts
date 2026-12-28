@@ -539,8 +539,6 @@ function basePolicy() {
   return defaultPolicyContext(home);
 }
 
-// ---- Prova 1: Mandatory sandbox (`requireSandbox: true`) ----
-
 test("rejects with sandbox_not_ready and never spawns ACP binary when sandbox is off", async () => {
   const fake = createFakeAcp({});
   const opened = await bridge.open([], async () => ({ content: "", isError: false }));
@@ -621,8 +619,6 @@ test("rejects with sandbox_not_ready when sandbox is unavailable or wrapSandbox 
     opened.close();
   }
 });
-
-// ---- Prova 2 & Prova 3: Handshake, env array format, real McpBridge round-trip, streaming ----
 
 test("enforces initialize capabilities, array env format, env sanitization, and real McpBridge tool round-trip", async () => {
   const _meta = { mcpServer: "agent", toolName: "remember" };
@@ -740,8 +736,6 @@ test("enforces initialize capabilities, array env format, env sanitization, and 
     opened.close();
   }
 });
-
-// ---- Prova 4: Strict `session/request_permission` + fail-closed `fs/*` and `terminal/*` ----
 
 test("approves only Vanr MCP tools, rejects host tools, and returns -32601 for fs/* and terminal/*", async () => {
   const stdOptions = [
@@ -872,7 +866,6 @@ test("approves only Vanr MCP tools, rejects host tools, and returns -32601 for f
     expect(fsReply?.error?.code).toBe(-32601);
     expect(termReply?.error?.code).toBe(-32601);
 
-    // S1 R2: cross-field _meta swaps reject even when both tools are allowed; matching update approves.
     const tc = { toolCallId: "tc-m" };
     const metaCases: Array<[Record<string, unknown>, number]> = [
       [{ toolName: "remember" }, 1],
@@ -894,8 +887,6 @@ test("approves only Vanr MCP tools, rejects host tools, and returns -32601 for f
     opened.close();
   }
 });
-
-// ---- Prova 5: AbortSignal, timeout, error classification, unexpected exit, oversized line, model ----
 
 test("AbortSignal sends session/cancel, kills child without leak, releases sandbox, and rejects with canceled", async () => {
   const fake = createFakeAcp({ hangOnPrompt: true, spawnStubbornHelper: true });
@@ -1164,14 +1155,12 @@ test("handles optional model selection via session/set_model, -32601 fallback, a
   };
 
   try {
-    // 1. Supported session/set_model
     const setModelOk = await runWithModel({ setModelMode: "ok" }, "gemini-4-neon");
     expect(setModelOk.res.model).toBe("gemini-4-neon");
     expect(setModelOk.log.find((e) => e.event === "rpc" && e.method === "session/set_model")?.params).toEqual(
       { sessionId: "sess_test_1", modelId: "gemini-4-neon" },
     );
 
-    // 2. Unsupported session/set_model (-32601) does not fail the turn
     const setModelMissing = await runWithModel(
       {
         setModelMode: "not_found",
@@ -1184,12 +1173,10 @@ test("handles optional model selection via session/set_model, -32601 fallback, a
     expect(setModelMissing.res.model).toBe("default-model");
     expect(setModelMissing.res.usage).toEqual({ inputTokens: 7, outputTokens: 3, cachedTokens: 0 });
 
-    // 3. Invalid model (-32602) fails cleanly
     const errInvalid = await runWithModel({ setModelMode: "invalid" }, "bad-model").catch((e) => e);
     expect(errInvalid).toBeInstanceOf(RunnerError);
     expect((errInvalid as RunnerError).code).toBe("harness_failed");
 
-    // 4. Server advertises configOptions with category "model" -> calls session/set_config_option
     const setConfig = await runWithModel(
       { configOptions: [{ id: "model_choice", category: "model", currentValue: "old-model" }] },
       "new-model",
@@ -1202,8 +1189,6 @@ test("handles optional model selection via session/set_model, -32601 fallback, a
     opened.close();
   }
 });
-
-// ---- Pure unit tests for permission filtering, prompt formatting, usage extraction, and error mapping ----
 
 test("isAllowedAcpToolCall and selectPermissionOutcome fail closed on every spoofing vector", () => {
   const allowed = new Set(["remember", exposedName("very_long_tool_name_".repeat(4))]);

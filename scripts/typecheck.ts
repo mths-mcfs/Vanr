@@ -1,5 +1,3 @@
-// Runs tsc on every project in the monorepo that has a tsconfig.json, in parallel,
-// and exits non-zero if any of them fails.
 import { dirname, join } from "node:path";
 
 const PATTERNS = ["apps/*/tsconfig.json", "packages/*/tsconfig.json", "scripts/tsconfig.json"];

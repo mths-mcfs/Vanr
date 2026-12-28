@@ -1,5 +1,3 @@
-// Native OS notification bridge with text sanitization, length/byte caps, per-key deduplication,
-// and sliding-window rate limiting.
 import { stripAnsiAndControl, truncateUtf8 } from "./log-buffer.ts";
 
 export interface NotificationPayload {

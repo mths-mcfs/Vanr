@@ -1,8 +1,3 @@
-// The agent's browser on the environment's Chrome/Chromium, through the DevTools protocol (CDP).
-// Each agent has its own headless Chrome, with a persistent profile in the runner folder (the login
-// the person did through the browser request keeps working). The elements get numbers in `read`: the page's,
-// with its open shadow roots, and those of the iframes the agent may read. The actions take that number or a
-// CSS selector of the page.
 import { type ChildProcess, spawn } from "node:child_process";
 import { join } from "node:path";
 import {
@@ -781,8 +776,6 @@ export class CdpBrowser implements BrowserDriver {
     return shot?.data;
   }
 
-  // ---- session (one Chrome per agent) ----
-
   // The agent opens the page and someone starts watching at the same time: both operations arrive
   // before Chrome finishes starting and need the same session.
   private async session(
@@ -1255,8 +1248,6 @@ export class CdpBrowser implements BrowserDriver {
     s.proc.kill("SIGTERM");
   }
 
-  // ---- page ----
-
   /** The active tab's own document. */
   private top(s: Session, page = this.page(s)): At {
     return { sessionId: page.sessionId, frameId: page.targetId };
@@ -1395,8 +1386,6 @@ export class CdpBrowser implements BrowserDriver {
       "The page kept changing while it was read; call browser_read again",
     );
   }
-
-  // ---- documents and elements ----
 
   /**
    * The documents the agent may read in the active tab: the page first, then the iframes, each under its own
@@ -2381,8 +2370,6 @@ export class CdpBrowser implements BrowserDriver {
       }
     }
   }
-
-  // ---- live view ----
 
   private async startStream(s: Session, fps: number, force = false) {
     const sessionId = this.page(s).sessionId;

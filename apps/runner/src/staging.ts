@@ -1,20 +1,3 @@
-// Staging: changes to a work folder go to a folder of their own first and reach the work folder only on
-// `promote`. The promise is per file, not all-or-nothing across files.
-//
-// Each change is committed with POSIX calls on one folder at a time (any local filesystem): the new content is
-// written and fsynced to a temporary file next to its target first, a file being replaced or deleted is moved
-// aside with `rename(2)` and checked to be the exact revision (device, inode, size, mode, SHA-256) staged from,
-// and the new file goes in with `link(2)`, which never replaces anything that appeared at the path meanwhile.
-// So a writer that does not use staging and replaces files by rename is never overwritten: its file is moved
-// back, or kept, and the change is a conflict. One that edits the file in place through a descriptor it opened
-// earlier is not fenced: an edit landing after the moved file was checked goes with the old file when the promote
-// completes, and comes back with it on rollback.
-//
-// A journal on disk, fsynced, names every change before the first write, and each change's temporary file by
-// inode before it is linked: a file at the target is the runner's only when it is that inode. A conflict or an
-// interruption undoes the changes already made, newest first; a file someone else changed is left as it is and
-// named in the result. `recover()` does the same from the journal after the process died, and every undo step
-// can run again. One promote, recover or discard at a time per staging, across processes (a lock file).
 import { randomBytes } from "node:crypto";
 import {
   closeSync,

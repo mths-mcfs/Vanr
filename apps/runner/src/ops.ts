@@ -1,5 +1,3 @@
-// File and command ops the server asks for. Each one gets the agent (to find its folder and its
-// secrets) and returns the protocol result; an error becomes a RunnerError with the code.
 import { spawn } from "node:child_process";
 import {
   closeSync,
@@ -341,7 +339,6 @@ export async function execOp(
           }
           return result;
         } catch {
-          // already exited
           return { delivered: false, terminal: false };
         }
       };
@@ -692,8 +689,6 @@ export async function listOp(ctx: OpContext, args: { path: string }): Promise<Li
   }
   return { path: args.path, entries, truncated: names.length > entries.length + hidden.size };
 }
-
-// ---- validate.run and staging ----
 
 const DIFF_MAX = 200_000;
 

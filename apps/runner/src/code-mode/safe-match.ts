@@ -1,11 +1,3 @@
-// Linear-time pattern matchers for Runner Local Code Mode (`glob` and `grep`).
-// Uses dynamic programming for globs and a lockstep Thompson NFA simulation for regexes so
-// caller-supplied patterns NEVER trigger catastrophic backtracking (ReDoS) on the runner host.
-
-// ---------------------------------------------------------------------------
-// 1. Linear-time DP glob matcher (`**`, `*`, `?`, `[abc]`, `[!abc]`, `{a,b}`)
-// ---------------------------------------------------------------------------
-
 type GlobToken =
   | { readonly kind: "starstar_dir" }
   | { readonly kind: "starstar" }
@@ -383,9 +375,7 @@ export function compileGlob(pattern: string): (relPosix: string) => boolean {
   };
 }
 
-// ---------------------------------------------------------------------------
-// 2. Linear-time Thompson NFA regex matcher for `grep({ regex: true })`
-// ---------------------------------------------------------------------------
+// Linear-time Thompson NFA regex matcher for `grep({ regex: true })`.
 
 const MAX_NFA_STATES = 1_024;
 const MAX_REPEAT_BOUND = 200;
@@ -537,7 +527,7 @@ class RegexParser {
 
   #tryParseBraceQuantifier(): { min: number; max: number | null } | null {
     const save = this.#pos;
-    this.#pos++; // skip `{`
+    this.#pos++;
     const m = /^(\d+)(,(\d*))?\}/.exec(this.#src.slice(this.#pos));
     if (!m) {
       this.#pos = save;
@@ -610,7 +600,7 @@ class RegexParser {
   }
 
   #parseEscape(): RegexAst {
-    this.#pos++; // skip `\`
+    this.#pos++;
     if (this.#pos >= this.#src.length) throw new Error("Trailing backslash in regex");
     const ch = this.#src[this.#pos] as string;
     if (ch >= "1" && ch <= "9") {
@@ -670,7 +660,7 @@ class RegexParser {
   }
 
   #parseCharClass(): RegexAst {
-    this.#pos++; // skip `[`
+    this.#pos++;
     let negated = false;
     if (this.#peek() === "^") {
       negated = true;
@@ -717,7 +707,7 @@ class RegexParser {
         continue;
       }
       if (this.#peek() === "-" && this.#src[this.#pos + 1] !== "]" && this.#pos + 1 < this.#src.length) {
-        this.#pos++; // skip `-`
+        this.#pos++;
         const end = readItem();
         if (end.pred || end.ch === undefined || start.ch === undefined) {
           throw new Error("Invalid character range in character class");

@@ -13,9 +13,7 @@ export function Kbd({ className, ...props }: KbdProps) {
 export type EmptyStateProps = Omit<ComponentPropsWithRef<"div">, "title"> & {
   title: ReactNode;
   description?: ReactNode;
-  /** Usually an <Icon size="lg" />. */
   icon?: ReactNode;
-  /** The next step, usually a primary <Button />. */
   action?: ReactNode;
 };
 
@@ -33,7 +31,6 @@ export function EmptyState({ title, description, icon, action, className, ...pro
 export type ErrorStateProps = Omit<ComponentPropsWithRef<"div">, "title"> & {
   /** What failed, in the person's words: "The agents could not be loaded". */
   title: ReactNode;
-  /** Why, when it is known. */
   description?: ReactNode;
   /** The way out, usually a <Button /> that tries again. */
   action?: ReactNode;

@@ -1,8 +1,3 @@
-// Live view frames at the requested rate (fps). Chrome's screencast only sends a frame when the
-// page changes: a frame that arrives early is held (only the newest) and goes out when the
-// interval is up. Dropping it would leave the screen frozen on a stale state when the page stops changing
-// right after a click.
-
 interface Clock {
   now(): number;
   setTimeout(fn: () => void, ms: number): unknown;

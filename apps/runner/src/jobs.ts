@@ -1,8 +1,3 @@
-// Long jobs in the environment: the executor of an assignment (Claude Code, Codex) or a shell command.
-// State in `jobs/journal.json`; the output goes to `jobs/<id>/output.log`. The `job.done` is kept
-// until the server confirms it (`job.ack`), even if the connection drops in between. A job that was running
-// when the runner stopped comes back as `interrupted`. Claude Code and Codex run on the plan of whoever paired:
-// an environment without an API key, the login checked first, and Claude Code stops if `init` reports another source.
 import { execFileSync, spawn } from "node:child_process";
 import {
   appendFileSync,
@@ -1090,7 +1085,6 @@ export class Jobs {
         }
         return result;
       } catch {
-        // already exited
         return { delivered: false, terminal: false };
       }
     };

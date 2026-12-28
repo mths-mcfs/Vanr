@@ -1,9 +1,3 @@
-// Safe file-descriptor-bound filesystem operations for Runner Local Code Mode.
-// Binds directory traversal, file reads, staging, atomic rename, parent mkdir, and unlink/rmdir
-// directly to verified directory descriptors (`/proc/self/fd/<dirFd>` on Linux, failing closed if
-// identity verification is unavailable), rejects non-regular files and hard links (`nlink > 1`),
-// and enforces full-revision (`dev`, `ino`, `size`, `mode`, SHA-256) commit guards.
-
 import { createHash, randomBytes } from "node:crypto";
 import {
   type BigIntStats,

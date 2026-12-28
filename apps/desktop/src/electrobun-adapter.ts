@@ -1,6 +1,3 @@
-// Strongly typed desktop runtime contracts with an Electrobun 2.0.8 adapter (fed statically by
-// `electrobun-entry.ts` in packaged builds, or dynamically for loader tests) and a headless
-// in-memory runtime mirroring Electrobun's synchronous `before-quit` veto semantics for CI/tests.
 import { parseWindowBounds, type WindowBounds } from "./config.ts";
 import type { ShortcutBackend } from "./hotkeys.ts";
 import type { NotificationBackend, NotificationPayload } from "./notifications.ts";
@@ -107,15 +104,12 @@ export interface DesktopRuntime {
   createTray(options: TrayOptions): DesktopTray;
   readonly shortcuts: DesktopShortcutManager;
   readonly notifications: DesktopNotifier;
-  /** Opens a validated `https:` (or loopback `http:`) URL in the OS default browser. */
   openExternal(url: string): boolean;
   /** Reads in-memory session cookies for the given trusted URL (never written to desktop config). */
   getSessionCookies?(url: string): readonly DesktopCookie[];
   /** Registers a synchronous `before-quit` handler; set `event.response = { allow: false }` to veto. */
   onBeforeQuit(handler: (event: BeforeQuitEvent) => void): () => void;
-  /** Subscribes to OS deep-link events (e.g. `vanr://...`). */
   onOpenUrl?(handler: (url: string) => void): () => void;
-  /** Requests application quit (returns `false` if vetoed by a `before-quit` handler). */
   quit(): boolean;
 }
 
@@ -676,8 +670,6 @@ export async function loadElectrobunRuntime(options?: {
   );
 }
 
-// ---- Headless / Test Desktop Runtime ----
-
 export interface HeadlessDesktopWindow extends DesktopWindow {
   readonly options: WindowOptions;
   readonly sandbox: boolean;
@@ -724,9 +716,7 @@ export interface HeadlessDesktopRuntime extends DesktopRuntime {
   quitVetoCount: number;
   rejectShortcutRegistration: boolean;
   triggerShortcut(accelerator: string): boolean;
-  /** Mirrors Electrobun's OS `open-url` deep-link dispatch. */
   simulateOpenUrl(url: string): void;
-  /** Mirrors Electrobun's synchronous `before-quit` dispatch; returns `false` if vetoed. */
   triggerBeforeQuit(): boolean;
 }
 

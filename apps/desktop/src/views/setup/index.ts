@@ -1,5 +1,3 @@
-// Browser entrypoint for the bundled local `views://setup/index.html` first-run setup and
-// explicit embedded-runner pairing UI. Communicates exclusively over Electrobun RPC.
 import { Electroview } from "electrobun/view";
 import type { SetupActionResult, SetupViewState } from "../../setup-rpc.ts";
 

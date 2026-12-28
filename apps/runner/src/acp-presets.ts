@@ -1,6 +1,3 @@
-// Declarative registry of ACP harness presets for the runner.
-// Each preset describes binary discovery, ACP launch arguments, sandbox network domains,
-// blocked/reserved environment variables, and clean login/configuration detection.
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, join, resolve, sep } from "node:path";
 import type { HarnessExecutor, RunnerCli } from "@vanr/contract";
@@ -215,7 +212,6 @@ function parseCursorStatus(r: { status: number | null; stdout: string; stderr?: 
         }
       }
     } catch {
-      // fall through to text parsing
     }
   }
 
@@ -432,7 +428,6 @@ function parseAuthStatusOutput(r: {
         }
       }
     } catch {
-      // fall through to text parsing
     }
   }
 

@@ -1,11 +1,3 @@
-// Live AtWork system tray controller.
-// Fetches the workspace's agent + active runs matching `apps/web/src/frame/at-work.ts` semantics
-// (the non-archived agent with an active run: the one Principal Agent; a sector's own run has no agent
-// and only counts), the decisions waiting on the signed-in person (matching
-// `apps/web/src/frame/waiting.ts`), and the workspace's sectors with their running process runs, over a
-// strict-origin, size-bounded, abortable HTTP client with authenticated in-memory session cookies, real
-// Vanr WebSocket realtime (`/api/v1/realtime`) plus reconnect-on-EOF SSE support, exponential backoff, tray
-// Pause/Resume runner actions, and Principal Agent transition notifications.
 import { type Agent, can, type Role, type WorkingRun } from "@vanr/contract";
 import { PRODUCT } from "@vanr/product";
 import { z } from "zod";
@@ -211,7 +203,6 @@ const OPERATIONS_EVENTS: ReadonlySet<string> = new Set([
   "knowledge.premise_challenged",
 ]);
 
-/** Whether a realtime event should refresh the tray: run lifecycle, sectors, processes and decisions. */
 export function isTrayRefreshEvent(eventType: string): boolean {
   return (
     RELEVANT_RUN_EVENTS.has(eventType) ||
@@ -368,7 +359,6 @@ export function principalOf<T extends AtWorkAgent>(agents: readonly T[]): T | un
   return agents.every((agent) => agent.isPrimary === undefined) ? agents[0] : undefined;
 }
 
-/** Builds Vanr's realtime WebSocket URL (`ws(s)://<origin>/api/v1/realtime?workspaceId=...`). */
 export function buildRealtimeWebSocketUrl(serverUrl: string, workspaceId: string): string {
   const normalized = validateServerUrl(serverUrl);
   if (!workspaceIdRe.test(workspaceId)) {
@@ -910,7 +900,6 @@ export class HttpAtWorkClient implements AtWorkClient {
           try {
             this.activeSocket?.close(WS_CLOSE_SESSION_ENDED, "auth_required");
           } catch {
-            // Best effort.
           }
           return;
         }
@@ -1068,7 +1057,6 @@ export class HttpAtWorkClient implements AtWorkClient {
         try {
           socket?.close(1000, "aborted");
         } catch {
-          // Best effort.
         }
         finish(1000);
       };
@@ -1095,7 +1083,6 @@ export class HttpAtWorkClient implements AtWorkClient {
             try {
               socket.send(JSON.stringify({ type: "ping" }));
             } catch {
-              // Socket close handler triggers reconnect.
             }
           }
         }, this.realtimePingMs);
@@ -1175,7 +1162,6 @@ export class HttpAtWorkClient implements AtWorkClient {
             }
           }
         } catch {
-          // Ignore malformed or binary frames.
         }
       };
 
@@ -1319,7 +1305,6 @@ export class HttpAtWorkClient implements AtWorkClient {
                   currentEvent = kind;
                 }
               } catch {
-                // Ignore non-JSON SSE data frames.
               }
             }
           }
@@ -1693,7 +1678,6 @@ export class AtWorkTrayController {
     }
   }
 
-  /** Immediately aborts any in-flight HTTP/WS/SSE connection and cancels scheduled poll timers. */
   stop(): void {
     this.started = false;
     this.generation++;
@@ -1707,7 +1691,6 @@ export class AtWorkTrayController {
     }
   }
 
-  /** Reconfigures client/interval cleanly, aborting any in-flight requests from the previous config. */
   reconfigure(patch: { readonly client?: AtWorkClient | null; readonly pollIntervalMs?: number }): void {
     const wasStarted = this.started;
     this.stop();
@@ -1745,7 +1728,6 @@ export class AtWorkTrayController {
     this.renderTray();
   }
 
-  /** Triggers an immediate poll and restarts realtime if auth recovered after `auth_required`. */
   async refreshNow(): Promise<AtWorkSnapshot> {
     if (!this.client) return this.getSnapshot();
     const gen = this.generation;

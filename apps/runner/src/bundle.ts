@@ -1,5 +1,3 @@
-// Runner bundle: a single .mjs file that runs on Node 22+ or on Bun. The server ships it through
-// install.sh with its sha256; `bun run build` writes it to dist/ so the server does not build it in production.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";

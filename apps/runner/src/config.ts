@@ -1,6 +1,3 @@
-// Runner config on the customer's host: `~/.vanr-runner/config.json`, folder 0700, file 0600,
-// atomic write (temporary file + rename). The token authenticates the runner; the agents' secrets
-// live in another file, encrypted (see secrets.ts).
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";

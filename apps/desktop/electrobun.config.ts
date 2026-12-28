@@ -1,8 +1,3 @@
-// Electrobun 2.x desktop packaging config for Vanr.
-// Uses native OS webviews (no bundled CEF), bundles the setup/pairing view, brand assets, and
-// embedded vanr-runner.mjs resource, disables unawaited exitOnLastWindowClosed, and reads release
-// signing/update settings strictly from environment variables (safe local-dev defaults: off/none).
-
 export type ElectrobunUpdateAuthority = "direct" | "external" | "none";
 
 export interface ElectrobunDesktopConfig {

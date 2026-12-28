@@ -1,6 +1,3 @@
-// Decides whether a CI run passed, from the `needs` context of the final job.
-// Usage: NEEDS_JSON='${{ toJSON(needs) }}' bun scripts/ci/gate.ts <required-job>...
-
 const JOB_RESULTS = ["success", "failure", "cancelled", "skipped"] as const;
 export type JobResult = (typeof JOB_RESULTS)[number];
 

@@ -1,7 +1,3 @@
-// Global quick-open hotkey validation and lifecycle management.
-// Validates accelerators strictly (at least one modifier + one primary key) and unregisters previous
-// bindings before re-binding or on shutdown so zero system shortcuts are leaked.
-
 export const DEFAULT_QUICK_OPEN_HOTKEY = "CommandOrControl+Shift+Space";
 
 export interface ShortcutBackend {
@@ -205,7 +201,6 @@ export class QuickOpenHotkeyManager {
     return false;
   }
 
-  /** Changes the active accelerator while preserving the existing callback. */
   rebind(accelerator: string): boolean {
     if (!this.current) {
       throw new HotkeyError("not_registered", "Cannot rebind before a quick-open handler is registered");

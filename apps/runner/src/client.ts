@@ -1,10 +1,3 @@
-// The runner's connection to the server. Before each connection it trades the device credential for a
-// short single-use session (`POST /api/v1/runners/session`), which also returns the new credential (the
-// old one stops working once the new one is used). It opens the WebSocket, authenticates in `hello` with the session,
-// answers pings, reconnects with a growing wait (1 s to 60 s, ±20%) and serves the requests
-// (`request`) with the ops. A rejection (`rejected`) ends it for good: invalid credential, runner removed
-// or revoked, or another connection in place of this one. An old version (`outdated`) or a hint of a new version in
-// `welcome`: the runner updates itself with the signed bundle and exits with `updated` to start the new one.
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";

@@ -349,7 +349,6 @@ describe("self-referential and overlapping mask labels", () => {
       for (let i = 0; i <= sample.length; i++) {
         expect(stream([sample.slice(0, i), sample.slice(i)], boundaryMasks)).toBe(batch);
       }
-      // Verify across all four byte encodings in maskBytes.
       const encodings = [
         (s: string) => Buffer.from(s, "utf8"),
         (s: string) => Buffer.from(s, "utf16le"),

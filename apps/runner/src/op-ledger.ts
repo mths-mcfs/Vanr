@@ -1,14 +1,3 @@
-// Answers of the requests that carry an idempotency key (`IDEMPOTENT_OPS`), kept on disk: a retry after a dropped
-// connection, a server restart or a runner restart gets the first success instead of running the op again.
-//
-// An op that changes the disk calls `mutating()` right before it does, after its own checks: that writes the
-// request's identity (op, key, arguments). A retry that finds it without an answer (the runner stopped, or the
-// answer could not be written, after the op may have changed the disk) runs with `resumed`, and the op answers
-// from what it left on disk (a staging's commit journal begun under this key, its missing folder). A failure
-// before `mutating()` leaves nothing, so its retry runs as new. A failure, and a run every caller gave up on,
-// leave no answer. The same key arriving while the first request still runs shares it: the run stops only once
-// every caller has gone, and a retry arriving while such a run stops waits for it to end, then runs anew. A key
-// used again with other arguments is refused. Entries go away a week after they were written.
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
