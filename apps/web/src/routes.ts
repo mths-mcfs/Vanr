@@ -86,6 +86,7 @@ export const ROUTES = {
 
   approvals: inWorkspace("/approvals", "control"),
   proposals: inWorkspace("/proposals", "control"),
+  pluginView: inWorkspace("/plugins/$pluginId", "control"),
 
   sectors: inWorkspace("/sectors", "sectors"),
   sector: inWorkspace("/sectors/$sectorId", "sectors"),
@@ -122,6 +123,7 @@ export const SETTINGS_SECTIONS = {
   providers: "agents",
   runners: "agents",
   connectors: "control",
+  plugins: "control",
   "data-sources": "control",
   bridges: "desk",
   access: "control",

@@ -2338,6 +2338,94 @@
     box-sizing: border-box;
   }
 
+  .chat-tool-card__metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(7.25rem, 1fr));
+    gap: var(--vr-space-2);
+  }
+
+  .chat-tool-card__metric {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .chat-tool-card__metric-label {
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-xs);
+    line-height: var(--vr-text-xs-lh);
+  }
+
+  .chat-tool-card__metric-value {
+    color: var(--vr-fg);
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .chat-tool-card__metric[data-tone="warning"] .chat-tool-card__metric-value {
+    color: var(--vr-warning-fg);
+  }
+
+  .chat-tool-card__metric[data-tone="danger"] .chat-tool-card__metric-value {
+    color: var(--vr-danger-fg);
+  }
+
+  .chat-tool-card__metric-delta {
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-xs);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .chat-tool-card__fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+    gap: var(--vr-space-2) var(--vr-space-4);
+    margin: 0;
+  }
+
+  .chat-tool-card__field {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .chat-tool-card__field dt {
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-xs);
+  }
+
+  .chat-tool-card__field dd {
+    margin: 0;
+    color: var(--vr-fg);
+    font-size: var(--vr-text-sm);
+    overflow-wrap: anywhere;
+  }
+
+  .chat-tool-card__callout {
+    margin: 0;
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-inline-start: 3px solid var(--vr-line-strong, var(--vr-line));
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-bg-sunken);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+  }
+
+  .chat-tool-card__links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2) var(--vr-space-4);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: var(--vr-text-sm);
+  }
+
   .chat-side__working {
     flex: none;
     width: var(--vr-space-2);

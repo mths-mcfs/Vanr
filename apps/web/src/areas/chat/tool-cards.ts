@@ -1,3 +1,5 @@
+import type { PluginCard } from "@vanr/contract";
+import { parsePluginCard } from "@vanr/engine/plugin-card";
 import { blocksOf, isSafeHref } from "./body.tsx";
 import type { LiveStep } from "./live.ts";
 
@@ -86,7 +88,23 @@ export interface RawToolCardData {
   raw: string;
 }
 
-export type ParsedToolCard = QueryBaseCardData | CodeRunCardData | SearchCardData | RawToolCardData;
+export interface PluginStructuredCardData {
+  kind: "plugin_card";
+  key: string;
+  tool: string;
+  detail: string | null;
+  card: PluginCard;
+  table: PreviewTable | null;
+  truncated: boolean;
+  raw: string;
+}
+
+export type ParsedToolCard =
+  | QueryBaseCardData
+  | CodeRunCardData
+  | SearchCardData
+  | PluginStructuredCardData
+  | RawToolCardData;
 
 const CUT_MARKER = /\r?\n?\[(?:…|\.{2,3})\s*(?:cut|truncated)\]\s*$/i;
 
@@ -603,15 +621,111 @@ export function parseSearchOutput(
   };
 }
 
+export function toPluginCardData(
+  card: PluginCard,
+  meta: { key: string; tool: string; detail: string | null; raw: string; truncated?: boolean },
+): PluginStructuredCardData {
+  const table: PreviewTable | null = card.table
+    ? {
+        columns: card.table.columns.slice(0, MAX_TABLE_COLUMNS),
+        rows: card.table.rows.slice(0, MAX_TABLE_ROWS).map((row) => row.slice(0, MAX_TABLE_COLUMNS)),
+        totalColumns: card.table.columns.length,
+        parsedRowCount: card.table.rows.length,
+      }
+    : null;
+
+  return {
+    kind: "plugin_card",
+    key: meta.key,
+    tool: meta.tool,
+    detail: meta.detail,
+    card,
+    table,
+    truncated: meta.truncated ?? false,
+    raw: meta.raw,
+  };
+}
+
+export function parsePluginEnvelope(
+  value: unknown,
+): { plugin: string; installationId: string; tool: string; card: PluginCard } | null {
+  if (!isPlainObject(value)) return null;
+  if (
+    typeof value.plugin !== "string" ||
+    value.plugin.trim() === "" ||
+    typeof value.installationId !== "string" ||
+    value.installationId.trim() === "" ||
+    typeof value.tool !== "string" ||
+    value.tool.trim() === ""
+  ) {
+    return null;
+  }
+  const card = parsePluginCard(value.card);
+  if (card === null) return null;
+  return {
+    plugin: value.plugin.trim(),
+    installationId: value.installationId.trim(),
+    tool: value.tool.trim(),
+    card,
+  };
+}
+
+export function parsePluginCardOutput(
+  raw: string,
+  meta: { key: string; tool: string; detail: string | null; isError: boolean },
+): PluginStructuredCardData | null {
+  if (meta.isError) return null;
+  const isDirectPlugin = meta.tool.startsWith("plugin_");
+  const isSectorPluginRead =
+    meta.tool === "connector_read" && typeof meta.detail === "string" && meta.detail.startsWith("plugin:");
+  if (!isDirectPlugin && !isSectorPluginRead) return null;
+  const { text, truncated } = stripCutMarker(raw);
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (isSectorPluginRead) {
+    const env = parsePluginEnvelope(parsed);
+    if (env === null) return null;
+    return toPluginCardData(env.card, {
+      key: meta.key,
+      tool: `plugin_${env.plugin}__${env.tool}`,
+      detail: env.plugin,
+      raw,
+      truncated,
+    });
+  }
+
+  const card = parsePluginCard(parsed);
+  if (card === null) return null;
+  return toPluginCardData(card, { ...meta, raw, truncated });
+}
+
 export function parseToolCards(steps: readonly LiveStep[]): ParsedToolCard[] {
   const out: ParsedToolCard[] = [];
   for (const step of steps) {
     if (step.kind !== "tool" || step.running || step.output === null) continue;
-    if (!STRUCTURED_CARD_TOOLS.has(step.tool)) continue;
     const meta = { key: step.key, detail: step.detail, isError: step.isError };
-    if (step.tool === "query_base") out.push(parseQueryBaseOutput(step.output, meta));
-    else if (step.tool === "code_run") out.push(parseCodeRunOutput(step.output, meta));
-    else if (step.tool === "search") out.push(parseSearchOutput(step.output, meta));
+    if (step.tool === "query_base") {
+      out.push(parseQueryBaseOutput(step.output, meta));
+      continue;
+    }
+    if (step.tool === "code_run") {
+      out.push(parseCodeRunOutput(step.output, meta));
+      continue;
+    }
+    if (step.tool === "search") {
+      out.push(parseSearchOutput(step.output, meta));
+      continue;
+    }
+    const pluginCard = parsePluginCardOutput(step.output, { ...meta, tool: step.tool });
+    if (pluginCard !== null) out.push(pluginCard);
   }
   return out;
 }
