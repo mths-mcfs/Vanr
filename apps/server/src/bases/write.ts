@@ -581,7 +581,7 @@ export interface WriteCtx {
   processRunId?: string;
 }
 
-/** Locks source before database row and rows so row cap and schema checks stay atomic. */
+/** Locks the source (`db_tables`) after any required database lock and before data-row writes so row-cap and schema checks stay atomic until commit. */
 async function lockTable(tx: Tx, tableId: string): Promise<TableRow> {
   const [t] = await tx.select().from(dbTables).where(eq(dbTables.id, tableId)).for("update");
   if (!t) throw notFound("Table not found");

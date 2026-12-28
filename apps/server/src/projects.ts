@@ -1,4 +1,4 @@
-// Projects, members, and statuses. Lock order: issue-board -> board-columns -> projects/sectors.
+// Projects, members, and statuses. Lock order: projects -> advisory locks (issue-board -> board-columns) -> issues (asc id).
 import {
   can,
   type IssueColumnInput,

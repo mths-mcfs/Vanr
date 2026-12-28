@@ -345,7 +345,11 @@ export async function archiveSector(db: Db, access: SectorAccess, at: Date): Pro
   return now;
 }
 
-/** Locks row (`FOR SHARE` order matching `reserve`); rejects open reservations (409) and RESTRICT history (409). */
+/**
+ * Locks the sector row `FOR UPDATE` first (matching `reserve`'s `FOR NO KEY UPDATE` lock order).
+ * Rejects any open reservation — even expired, since a late settle still writes its lines — with 409 `sector.in_use`,
+ * and processes/RESTRICT history with 409 `sector.has_history`.
+ */
 export async function deleteSector(db: Db, access: SectorAccess): Promise<void> {
   if (!access.admin) throw forbidden();
   const { sector } = access;
@@ -753,7 +757,11 @@ export function sectorBudget(db: Db): BatchSectorBudgetPort {
   };
 }
 
-/** Precedence: sector grants (`use`/`write` before `read`) -> agent own -> workspace (`agent_grants`); sector `read` hides agent own account. Fails closed on inactive/paused/cross-workspace. */
+/**
+ * Connector credentials by identity: sector grants (`use`/`write` before `read`) when `sectorId` is set,
+ * or agent own -> workspace (`agent_grants`) when `agentId` is set.
+ * Fails closed (returns `[]`) on simultaneous `sectorId` and `agentId`, cross-workspace/paused/archived sector, or cross-workspace/archived agent.
+ */
 export function sectorCredentials(db: Db): SectorCredentialPort {
   const candidates = async (input: {
     workspaceId: string;

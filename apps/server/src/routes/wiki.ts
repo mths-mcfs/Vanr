@@ -606,7 +606,7 @@ export function registerWiki(app: Hono<AppEnv>) {
           note: `link: "${row.title}" → "${input.title}"`,
           // Recheck audience on the locked linker against current page access.
           inTx: async (tx, linker) => {
-            // `FOR SHARE` skips concurrently restricted linkers to avoid deadlock (keeps old title as alias).
+            // Lock the renamed page `FOR SHARE SKIP LOCKED`: if a conflicting lock is held on it, skip rewriting this linker without deadlocking (keeping the old title as an alias).
             const [now] = await tx
               .select({ access: knowledgePages.access })
               .from(knowledgePages)

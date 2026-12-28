@@ -579,7 +579,7 @@ type Candidate = Awaited<ReturnType<typeof candidatesOf>>[number];
 
 type CredentialPick = Candidate & { sectorGrantMode: "read" | "use" | "write" | null };
 
-/** Picks each service's credential: sector grant -> agent's own -> workspace's; none if the sector is paused or ungranted. */
+/** Picks each service's credential: outside a sector, agent's own -> workspace's; inside a sector, delegates to `sectorCredentials` (which fails closed with none when both `sectorId` and `agentId` are set, or when the sector is paused/ungranted). */
 async function picksOf(
   deps: AppDeps,
   agent: AgentRow,

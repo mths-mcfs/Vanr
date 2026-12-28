@@ -1804,8 +1804,9 @@ export interface UpdateIssueOptions {
   boardLocked?: boolean;
   columnsLocked?: boolean;
   parentsLocked?: boolean;
-  /** Pre-collected project IDs locked `FOR SHARE` before board/column/issue locks. */
+  /** Pre-collected project IDs to lock `FOR SHARE` before board/column/issue locks. */
   lockProjectIds?: readonly string[];
+  /** Bypasses project lock acquisition; callers must already hold `FOR SHARE` on these project IDs in canonical ascending order. */
   lockedProjectIds?: ReadonlySet<string>;
   /** Revalidated against destination column `agentId` under `lockColumns`; throws `ColumnAgentChangedError` on mismatch. */
   expectedColumnAgentId?: string | null;

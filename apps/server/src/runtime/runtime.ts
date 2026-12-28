@@ -1468,7 +1468,7 @@ export class AgentRuntime implements RuntimePort {
       });
   }
 
-  /** Serializes lookup + steer/start/end per conversation key (mutant: drop-admission.ts). */
+  /** Serializes lookup + steer/start/end per conversation key (mutant: drop-admission.ts). Never await run completion inside `work`, since `ended()` also enters `admit` and would deadlock. */
   private admit<T>(key: string, work: () => Promise<T>): Promise<T> {
     const turn = (this.admissions.get(key) ?? Promise.resolve()).then(work);
     const tail = turn.then(
