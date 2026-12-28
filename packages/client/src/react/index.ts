@@ -1,5 +1,3 @@
-// @vanr/client/react: provider, query and mutation hooks over the client, and cache invalidation driven by
-// the realtime events.
 export {
   type ApiMutationOptions,
   type ApiQueryOptions,

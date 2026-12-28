@@ -37,14 +37,11 @@ test("IPv4 hidden inside IPv6 follows the IPv4 rule", () => {
   expect(addressKind("::ffff:169.254.169.254")).toBe("link_local");
   expect(addressKind("64:ff9b::a00:1")).toBe("private");
   expect(addressKind("2002:c0a8:0101::1")).toBe("private");
-  // The rest of ::/16 (compatible, translated) stays out, like the integrations' `net.ts`.
   expect(addressKind("::10.0.0.1")).toBe("reserved");
   expect(addressKind("::ffff:0:10.0.0.5")).toBe("reserved");
   expect(addressKind("::ffff:0:8.8.8.8")).toBe("reserved");
-  // Local-use NAT64, which leads to the person's network (adversarial review).
   expect(addressKind("64:ff9b:1::a00:5")).toBe("private");
   expect(addressAllowed("64:ff9b:1::a00:5", []).ok).toBe(false);
-  // 2001::/23 (Teredo, benchmark): no site lives there.
   expect(addressKind("2001:2::1")).toBe("reserved");
   expect(addressKind("2001:0:4136:e378::1")).toBe("reserved");
   expect(addressKind("2001:200::1")).toBe("public");

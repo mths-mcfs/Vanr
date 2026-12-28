@@ -1,9 +1,3 @@
-// The realtime events a browser receives, each with the schema of its payload. The event names are the
-// ones in the server's event table; the names in that table that never reach a browser (the runner's
-// protocol and the browser's own frames) are listed apart, each with why.
-//
-// A payload declares what the client relies on. Ids the event is scoped by are required; the rest is
-// optional, because the event only signals and the client reads the source of truth again over HTTP.
 import * as C from "../contract-schemas.ts";
 import type { Infer } from "../schema.ts";
 import * as s from "../schema.ts";
@@ -17,14 +11,13 @@ const run = <S extends Record<string, s.AnySchema>>(extra: S) =>
 const runnerId = { runnerId: id };
 
 export const BROWSER_EVENTS = {
-  // Runs and agents at work.
   "run.status_changed": run({
     status: opt(s.string),
     sourceMessageId: opt(s.nullable(id)),
     initiatedBy: opt(s.nullable(id)),
     startedAt: opt(s.string),
   }),
-  // `seq` counts the deltas of a run from 0, so a repeated one can be dropped; `turn` counts model turns.
+  // `seq` is 0-based for deduping; `turn` counts model turns.
   "run.text_delta": run({ text: opt(s.string), seq: opt(s.number), turn: opt(s.number) }),
   "run.thinking": run({ text: opt(s.string) }),
   "run.commentary": run({ text: opt(s.string), turn: opt(s.number) }),
@@ -33,7 +26,6 @@ export const BROWSER_EVENTS = {
     tool: opt(s.nullable(s.string)),
     toolUseId: opt(s.string),
     detail: opt(s.nullable(s.string)),
-    // What the tool was asked; an `update_plan` call's input is the run's new plan.
     input: opt(s.unknown),
     turn: opt(s.number),
   }),
@@ -44,7 +36,6 @@ export const BROWSER_EVENTS = {
     text: opt(s.string),
     turn: opt(s.number),
   }),
-  // A piece of a running command's raw terminal output; `offset` is where it goes in the whole output.
   "run.tool_terminal": run({
     tool: opt(s.string),
     toolUseId: opt(s.string),
@@ -74,7 +65,6 @@ export const BROWSER_EVENTS = {
   }),
   "memory.recorded": s.object({ agentId: id, memoryId: opt(id) }),
 
-  // Channels and messages.
   "message.posted": s.object({ message: C.Message }),
   "message.reactions_updated": s.object({ messageId: id, reactions: s.array(C.ReactionCount) }),
   "message.routed": s.object({
@@ -91,9 +81,7 @@ export const BROWSER_EVENTS = {
   "message.actions_updated": s.object({ messageId: id, actions: s.array(C.AgentAction) }),
   "message.updated": s.object({ message: C.Message }),
   "message.deleted": s.object({ messageId: id, channelId: opt(id), threadId: opt(s.nullable(id)) }),
-  // The message waits for the agent's run to end (the queue); "send now" takes it in.
   "message.queued": s.object({ messageId: id, agentId: id, runId: opt(id) }),
-  // To the requester alone: a draft-first run's answer waits as their draft.
   "draft.created": s.object({ draft: C.ReplyDraft }),
   "draft.updated": s.object({ draftId: id, channelId: id, status: s.literal("posted", "discarded") }),
   "thread.info_changed": s.object({ threadId: id, channelId: opt(id), replyCount: opt(s.number) }),
@@ -108,7 +96,6 @@ export const BROWSER_EVENTS = {
   }),
   "person.typing": s.object({ userId: id, ttlMs: s.number }),
 
-  // Human in the loop.
   "approval.requested": s.object({ approvalId: opt(id), agentId: opt(id) }),
   "approval.resolved": s.object({ approvalId: opt(id), agentId: opt(id) }),
   "proposal.created": s.object({ proposalId: opt(id), agentId: opt(id) }),
@@ -124,17 +111,14 @@ export const BROWSER_EVENTS = {
   "connector.scope": s.object({ connectionId: opt(id), messageId: opt(id) }),
   "connector.task": s.object({ messageId: opt(id), taskId: opt(id) }),
 
-  // The agent's browser, seen live.
-  // A binary frame on the wire (`@vanr/contract`'s live frame): the JPEG arrives raw, in `image`.
+  // Binary frame on the wire: raw JPEG arrives in `image`.
   "live_view.frame": s.object({
     agentId: id,
     image: s.bytes,
     seq: s.number,
     metadata: s.object({ deviceWidth: s.number, deviceHeight: s.number, url: s.nullable(s.string) }),
   }),
-  /** A native dialog waits on the view (`null`: none), without its text: the screen asks for it. */
   "live_view.dialog_waiting": s.object({ agentId: id, dialogId: s.nullable(id) }),
-  /** The waiting dialog's text, the answer to the screen's `live_view.fetch_dialog` (`null`: none). */
   "live_view.dialog": s.object({
     agentId: id,
     dialog: s.nullable(
@@ -155,7 +139,6 @@ export const BROWSER_EVENTS = {
   "live_view.ended": s.object({ agentId: id, reason: opt(s.string) }),
   "live_view.unavailable": s.object({ agentId: id, reason: opt(s.string) }),
 
-  // Runners, jobs and environments.
   "runner.paired": s.object(runnerId),
   "runner.updated": s.object({ ...runnerId, name: opt(s.string) }),
   "runner.deleted": s.object(runnerId),
@@ -168,7 +151,6 @@ export const BROWSER_EVENTS = {
   "job.updated": s.object({ job: C.Job }),
   "environment.updated": s.object({ agentId: id, environment: opt(C.AgentEnvironment) }),
 
-  // Work.
   "assignment.updated": s.object({ assignmentId: id, threadId: opt(id), messageId: opt(id) }),
   "assignment.trail_event": s.object({ assignmentId: id, threadId: opt(id) }),
   "debate.updated": s.object({ debateId: id }),
@@ -178,29 +160,21 @@ export const BROWSER_EVENTS = {
   "debate.concluded": s.object({ debateId: id, title: opt(s.string) }),
   "debate.suggestion_updated": s.object({ messageId: id, suggestion: C.DebateSuggestion }),
   "issue.created": s.object({ issueId: opt(id), number: opt(s.number) }),
-  /** Only the id: each reader asks the issue again, through what they may see. */
   "issue.updated": s.object({ issueId: id }),
   "issue_column.list_updated": s.object({ columns: s.array(C.IssueColumn) }),
-  /** Only the id: each reader asks the project again, through what they may see. */
   "project.updated": s.object({ projectId: id }),
-  /** Sent when a project is deleted or when a viewer loses access to it. */
   "project.deleted": s.object({ projectId: id }),
-  /** Sent to the workspace when a workspace-global work tag is created or deleted. */
   "work_tag.list_updated": s.object({}),
-  /** Sent to the workspace when a workspace-global work template is created, updated or deleted. */
   "work_template.list_updated": s.object({}),
   "calendar_event.saved": s.object({ event: C.CalendarEvent }),
   "calendar_event.removed": s.object({ eventId: id, instanceStart: opt(s.string) }),
-  /** The person's pending proposals changed (a new one, or one decided): the calendar asks again. */
   "calendar_proposal.list_updated": s.object({}),
-  /** A proposal was decided: its card asks again, through what the reader may see. */
   "calendar_proposal.updated": s.object({ proposalId: id }),
   "routine.event": s.object({ routineId: id, runId: opt(id) }),
   "notification.shown": s.object({ notification: C.AppNotification }),
   "notification.hidden": s.object({ id }),
   "notification.counts_updated": s.object({ counts: C.NotificationCounts }),
 
-  // Content.
   "file.created": s.object({ fileId: opt(id), channelId: opt(s.nullable(id)) }),
   "file.updated": s.object({ fileId: opt(id), channelId: opt(s.nullable(id)) }),
   "file.deleted": s.object({ fileId: opt(id), channelId: opt(s.nullable(id)) }),
@@ -210,27 +184,19 @@ export const BROWSER_EVENTS = {
   "base.rows": s.object({ baseId: id, tableId: opt(id) }),
   "base.recalc": s.object({ baseId: id, tableId: id, processed: s.number, done: s.boolean }),
 
-  // Atendimento (Desk).
   "desk.bridge_updated": s.object({ bridgeId: id }),
   "desk.conversation_updated": s.object({ conversationId: id, bridgeId: opt(id) }),
   "desk.message_created": s.object({ conversationId: id, messageId: id, bridgeId: opt(id) }),
 
-  // Sectors, processes, decisions and official knowledge: ids only, to the whole workspace. Each reader asks
-  // again over HTTP, through what it may see.
-  /** A sector's row, members or grants changed (also when it was created or deleted). */
   "sector.updated": s.object({ sectorId: id }),
-  /** A process's row, draft or versions changed (also when it was created or deleted). */
   "process.updated": s.object({ processId: id, sectorId: opt(id) }),
-  /** A run started, ended, or a person stopped or resumed it. */
   "process.run_updated": s.object({
     processId: id,
     runId: id,
     sectorId: opt(s.nullable(id)),
     status: opt(s.string),
   }),
-  /** A queued decision was resolved or dismissed. */
   "decision.updated": s.object({ decisionId: id, sectorId: opt(s.nullable(id)) }),
-  /** A knowledge watcher saw its page's premise break. */
   "knowledge.premise_challenged": s.object({
     watcherId: id,
     pageId: opt(s.nullable(id)),
@@ -271,5 +237,4 @@ export const NOT_BROWSER_EVENTS = {
 
 export const isBrowserEvent = (name: string): name is BrowserEventName => Object.hasOwn(BROWSER_EVENTS, name);
 
-/** Why a channel's reconnect cursor could not be replayed continuously and requires an HTTP refetch. */
 export type ChannelResyncReason = "evicted" | "cursor_ahead" | "epoch_mismatch";

@@ -1,5 +1,3 @@
-// Agents and what belongs to them: harness, channels, runs, credentials, memories, undoable actions,
-// skills and reminders.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";
@@ -22,7 +20,6 @@ export interface CreateAgentBody {
 }
 
 export type UpdateAgentBody = Partial<Omit<CreateAgentBody, "channelIds" | "handle">> & {
-  /** Why the instructions changed (kept with the version). */
   instructionsReason?: string;
 };
 
@@ -37,7 +34,7 @@ export interface CreateSkillBody {
 
 const ImportedFiles = s.array(s.object({ path: s.string, text: s.string }));
 
-/** Rolling-upgrade wire decoder: legacy servers omit bitemporal fields (`validFrom`, `validUntil`, `supersededBy`, `confidence`). */
+/** Legacy servers omit bitemporal fields. */
 const MemoryWire: s.Schema<T.Memory> = s.map(
   C.Memory,
   (memory): T.Memory => ({
@@ -49,7 +46,7 @@ const MemoryWire: s.Schema<T.Memory> = s.map(
   }),
 );
 
-/** Rolling-upgrade wire decoder: legacy servers omit `reason`, `conflictingMemoryId`, and `conflictingMemory`. */
+/** Legacy servers omit `reason`, `conflictingMemoryId`, and `conflictingMemory`. */
 const MemoryReviewWire: s.Schema<T.MemoryReview> = s.map(
   C.MemoryReview,
   (review): T.MemoryReview => ({
@@ -67,7 +64,7 @@ export const agents = {
   listAgents: e("GET", "/api/v1/workspaces/:workspaceId/agents", s.field("agents", s.array(C.Agent))),
   getTeam: e("GET", "/api/v1/workspaces/:workspaceId/team", C.Team),
   createAgent: e("POST", "/api/v1/workspaces/:workspaceId/agents", C.Agent).body<CreateAgentBody>(),
-  /** The workspace's principal agent (comes before `getAgent`: `principal` is not an agent id). */
+  /** Registered before `getAgent`: `principal` is not an agent id. */
   getPrincipalAgent: e("GET", "/api/v1/workspaces/:workspaceId/agents/principal", C.AgentDetail),
   getAgent: e("GET", "/api/v1/workspaces/:workspaceId/agents/:agentId", C.AgentDetail),
   updateAgent: e("PATCH", "/api/v1/workspaces/:workspaceId/agents/:agentId", C.Agent).body<UpdateAgentBody>(),
@@ -127,7 +124,6 @@ export const agents = {
     apiKey?: string;
     baseUrl?: string;
     customModels?: T.CustomModelSpec[];
-    /** The provider-side account and project the key is scoped to, when the provider has them. */
     providerAccount?: string;
     providerProject?: string;
   }>(),
@@ -141,7 +137,6 @@ export const agents = {
     customModels?: T.CustomModelSpec[];
   }>(),
   deleteCredential: e("DELETE", "/api/v1/workspaces/:workspaceId/credentials/:credentialId", NOTHING).query<{
-    /** Also deletes what was stored with the key instead of only revoking it. */
     purge?: boolean;
   }>(),
   getCredentialPlatform: e(
@@ -160,7 +155,6 @@ export const agents = {
     s.object({ run: C.Run, steps: s.array(C.RunStep) }),
   ),
   cancelRun: e("POST", "/api/v1/workspaces/:workspaceId/runs/:runId/cancel", NOTHING),
-  /** Someone else's private drafts the agent is writing: only how many, for whoever may stop them. */
   getPrivateDrafts: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/agents/:agentId/private-drafts",
@@ -171,13 +165,11 @@ export const agents = {
     "/api/v1/workspaces/:workspaceId/agents/:agentId/private-drafts/stop",
     s.field("stopped", s.number),
   ),
-  /** null when the channel is gone. */
   listChannelActiveRuns: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/channels/:channelId/active-runs",
     s.field("runs", s.array(C.ActiveRun)),
   ).orNullOn(404),
-  /** null for someone who may not see spending. */
   getUsage: e("GET", "/api/v1/workspaces/:workspaceId/usage", s.field("usage", s.array(AgentUsage))).orNullOn(
     403,
   ),
@@ -213,7 +205,7 @@ export const agents = {
     validFrom?: string | null;
     validUntil?: string | null;
     confidence?: number;
-    /** The version the edit is based on; a different current one fails with `memory.changed`. */
+    /** Fails with `memory.changed` if current version differs. */
     expectedSha256?: string;
     reason?: string;
   }>(),

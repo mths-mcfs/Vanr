@@ -4,7 +4,6 @@ import { estimateTokens } from "./tool-tokens";
 test("counts tokens, not characters", async () => {
   expect(await estimateTokens("")).toBe(0);
   expect(await estimateTokens("hello world")).toBe(2);
-  // Four characters per token would say 3.
   expect(await estimateTokens("日本語の文章を書く")).toBe(5);
 });
 

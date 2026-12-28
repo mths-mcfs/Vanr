@@ -1,4 +1,3 @@
-// Binary HTTP transport tests for Bases XLSX client methods (zero base64 JSON wrapping).
 import { describe, expect, test } from "bun:test";
 import { createClient } from "../src/client.ts";
 

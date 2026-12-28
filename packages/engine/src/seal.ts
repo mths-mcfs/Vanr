@@ -1,6 +1,4 @@
-// Encryption of secrets stored in the database (the credentials' API keys).
-// AES-256-GCM with a key derived from the server secret by HKDF-SHA256; each use has its own `info`, so the
-// same master key does not serve two purposes.
+// AES-256-GCM with per-purpose HKDF-SHA256 keys derived from the server secret.
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 
 const VERSION = "v1";
@@ -34,7 +32,6 @@ export function createSealer(masterSecret: string, purpose: string): Sealer {
   };
 }
 
-/** Hint to show the key without revealing it: the prefix and the last 4 characters. */
 export function keyPreview(key: string): string {
   const prefix = key.startsWith("sk-ant-") ? "sk-ant-" : key.startsWith("sk-") ? "sk-" : "";
   return `${prefix}…${key.slice(-4)}`;

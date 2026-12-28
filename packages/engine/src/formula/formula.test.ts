@@ -45,7 +45,7 @@ const DEFS: PropDef[] = [
   { id: "p_by", name: "By", type: "creator" },
 ];
 
-const NOW = Date.UTC(2026, 9, 22, 15, 30, 0); // 2026-10-22 15:30Z
+const NOW = Date.UTC(2026, 9, 22, 15, 30, 0);
 
 function row(props: Props = {}): RowData {
   return {
@@ -74,7 +74,6 @@ const BASE: Props = {
 
 const names = (a: { type: string; id: string }) => (a.id === "u1" ? "Ana" : a.id === "a1" ? "Bot" : a.id);
 
-/** Value as JSON, or `#code` for an error (from the checker or at runtime). */
 function run(src: string, props: Props = BASE): unknown {
   const r = previewFormula(src, DEFS, row(props), { now: NOW, names });
   if (r.ok) return r.value;
@@ -264,7 +263,7 @@ describe("text", () => {
     expect(run('slice("abcdef", -2)')).toBe("ef");
     expect(run('contains("Ana Souza", "Sou")')).toBe(true);
     expect(run('test("abc", "b")')).toBe(true);
-    expect(run('test("abc", ".*")')).toBe(false); // literal, no regex
+    expect(run('test("abc", ".*")')).toBe(false);
     expect(run('startsWith("abc", "ab")')).toBe(true);
     expect(run('endsWith("abc", "bc")')).toBe(true);
     expect(run('replace("a-b-c", "-", "+")')).toBe("a+b-c");
@@ -301,8 +300,8 @@ describe("dates (UTC)", () => {
     expect(run('year(parseDate("2026-10-22"))')).toBe(2026);
     expect(run('month(parseDate("2026-10-22"))')).toBe(10);
     expect(run('date(parseDate("2026-10-22"))')).toBe(22);
-    expect(run('day(parseDate("2026-10-25"))')).toBe(7); // Sunday
-    expect(run('day(parseDate("2026-10-19"))')).toBe(1); // Monday
+    expect(run('day(parseDate("2026-10-25"))')).toBe(7);
+    expect(run('day(parseDate("2026-10-19"))')).toBe(1);
     expect(run('week(parseDate("2026-01-01"))')).toBe(1);
     expect(run('week(parseDate("2027-01-01"))')).toBe(53);
     expect(run('hour(parseDate("2026-10-22T13:45:00Z"))')).toBe(13);
@@ -329,7 +328,6 @@ describe("dates (UTC)", () => {
     expect(run('dateAdd(prop("When"), 1, "days")')).toEqual({ start: "2026-10-21", end: "2026-10-26" });
     expect(run('dateBetween(parseDate("2026-10-25"), parseDate("2026-10-20"), "days")')).toBe(5);
     expect(run('dateBetween(parseDate("2026-10-20"), parseDate("2026-10-25"), "days")')).toBe(-5);
-    // consistent with dateAdd: 01-31 + 1 month = 02-28, so there is 1 month between the two
     expect(run('dateBetween(parseDate("2026-02-28"), parseDate("2026-01-31"), "months")')).toBe(1);
     expect(run('dateBetween(parseDate("2026-02-27"), parseDate("2026-01-31"), "months")')).toBe(0);
     expect(run('dateBetween(parseDate("2026-03-31"), parseDate("2026-01-31"), "months")')).toBe(2);
@@ -408,7 +406,6 @@ describe("lists", () => {
     const bigRes = evaluateRow(planFormulas(defs), defs, row(), { now: NOW });
     expect(bigRes.computed.f_big).toBe(2500);
 
-    // Nested arrays in order, distinct types, delimiter-like strings, and -0 === 0 keeping first value.
     expect(run("unique([[1, 2], [2, 1], [1, 2], [1, [2]], [[1], 2]])")).toEqual([
       [1, 2],
       [2, 1],
@@ -433,7 +430,6 @@ describe("lists", () => {
     expect(posZeroFirst).toHaveLength(1);
     expect(Object.is(posZeroFirst[0], 0)).toBe(true);
 
-    // Dates match on start/end ignoring time and keep the first value; ranges with end stay distinct.
     expect(run('unique([parseDate("2026-10-22"), parseDate("2026-10-22T00:00:00Z")])')).toEqual([
       { start: "2026-10-22" },
     ]);
@@ -446,7 +442,6 @@ describe("lists", () => {
       ),
     ).toBe(2);
 
-    // People match on type/id ignoring name and keep person vs agent with same id distinct.
     expect(run('unique([prop("Who").first(), prop("By")]).length()')).toBe(1);
     expect(
       run('unique(prop("Who")).length()', {
@@ -458,7 +453,6 @@ describe("lists", () => {
       }),
     ).toBe(2);
 
-    // Repeated huge text inside nested lists and exponential DAGs still hit too_many_steps.
     expect(run('let(x, repeat("b", 100000), length(unique(map(split(repeat("a", 9999), ""), [x]))))')).toBe(
       "#too_many_steps",
     );
@@ -467,12 +461,10 @@ describe("lists", () => {
   });
 
   test("a list doubling inside a list does not blow up (steps counted)", () => {
-    // 2^25 logical items in little memory: flat/format/equal count a step per item
     const nest = Array.from({ length: 25 }, (_, i) => `let(x${i + 1}, [x${i}, x${i}], `).join("");
     const src = `let(x0, [1], ${nest}format(x25)${")".repeat(25)})`;
     expect(String(run(src))).toMatch(/^#(too_many_steps|text_too_long)$/);
     expect(run(`let(x0, [1], ${nest}flat(flat(x25)).length()${")".repeat(25)})`)).toBe(8);
-    // two equal trees with no shared reference: equality walks down item by item
     const pairs = Array.from(
       { length: 25 },
       (_, i) => `x${i + 1}, [x${i}, x${i}], y${i + 1}, [y${i}, y${i}]`,
@@ -495,7 +487,6 @@ describe("limits of the whole row", () => {
     exprs.map((expression, i) => ({ id: `f${i}`, name: `F${i}`, type: "formula", formula: { expression } }));
 
   test("attack: big text inside map neither holds the server nor reaches the database", () => {
-    // adversarial review: 3 formulas like this wrote 90 million characters in a 10 s createRow
     const defs = formulas(Array(3).fill('map(split(repeat("a", 300), ""), repeat("b", 100000))'));
     const t0 = performance.now();
     const r = evaluateRow(planFormulas(defs), defs, row(), { now: NOW });
@@ -504,7 +495,6 @@ describe("limits of the whole row", () => {
   });
 
   test("attack: huge text is rejected before it exists, and comparing big text costs steps", () => {
-    // adversarial review, round 2: each of these allocated 1 to 1.8 GB or took hundreds of ms
     const refs = 'let(x, repeat("b", 100000), map(split(repeat("a", 9999), ""), x))';
     const cases: [string, string][] = [
       ['length(replaceAll(repeat("a", 20000), "a", repeat("b", 50000)))', "text_too_long"],
@@ -513,12 +503,10 @@ describe("limits of the whole row", () => {
       [`length(unique(${refs}))`, "too_many_steps"],
       [`${refs} == ${refs}`, "too_many_steps"],
       ['length(upper(repeat("ß", 100000)))', "text_too_long"],
-      // round 3: reading the whole text (length, substring, slice, split by character) costs too
       [`sum(map(${refs}, length(current)))`, "too_many_steps"],
       [`length(map(${refs}, substring(current, 0, 1)))`, "too_many_steps"],
       [`length(map(${refs}, slice(current, -1)))`, "too_many_steps"],
       [`length(map(${refs}, length(split(current, ""))))`, "list_too_long"],
-      // JSON escapes a line break with 2 characters: the output limit counts the escape
       ['repeat("\\n", 99000)', "too_large"],
     ];
     for (const [expr, code] of cases) {
@@ -530,7 +518,6 @@ describe("limits of the whole row", () => {
       expect(process.memoryUsage().rss - rss).toBeLessThan(200e6);
       expect(r.computed.f0).toEqual({ err: code });
     }
-    // a control character becomes \u0001 in JSON: 6 characters for 1
     const control = [...DEFS, ...formulas(['prop("Name")'])];
     const r = evaluateRow(planFormulas(control), control, row({ p_name: "\u0001".repeat(99_000) }), {
       now: NOW,
@@ -561,7 +548,6 @@ describe("limits of the whole row", () => {
   });
 
   test("text out of a formula goes into Postgres: no NUL and no lone surrogate half", () => {
-    // the text functions count by whole character; this covers what comes from outside unvalidated
     expect(run('substring("\u{1F600}x", 0, 1)')).toBe("\u{1F600}");
     expect(run('prop("Name") + "!"', { p_name: "a\u0000b\uD800c" })).toBe("ab\uFFFDc!");
   });
@@ -580,13 +566,11 @@ describe("limits of the whole row", () => {
     expect(jsonSize("\\", 1e9)).toBe(4);
     expect(jsonSize('a\nb"c\\d\u0000e\u001ff', 1e9)).toBe(30);
 
-    // Exhaustive check across all 65,536 UTF-16 code units for exact bit-for-bit parity.
     for (let c = 0; c <= 0xffff; c++) {
       const expected = c < 0x20 ? 8 : c === 0x22 || c === 0x5c ? 4 : 3;
       expect(jsonSize(String.fromCharCode(c), 1e9)).toBe(expected);
     }
 
-    // Verify exact too_large threshold for "\n" (6 chars reserved per newline + 2 quotes).
     const maxNewlines = Math.floor((FORMULA_LIMITS.maxRowOutput - 2) / 6);
     const defs = formulas(['prop("Name")']);
     const withName = [...DEFS, ...defs];
@@ -601,7 +585,6 @@ describe("limits of the whole row", () => {
 describe("indexed prop and option resolution", () => {
   test("resolveProp enforces id -> exact name -> case-insensitive name priority and first-match tie-breaking", () => {
     const defs: PropDef[] = [
-      // Extra padding columns (>16) so PropIndex exercises its Map-backed tier path too.
       ...Array.from({ length: 20 }, (_, i) => ({
         id: `pad_${i}`,
         name: `Pad ${i}`,
@@ -627,7 +610,6 @@ describe("indexed prop and option resolution", () => {
     expect(resolveProp(defs, "DELTA")?.id).toBe("p_case_mix_1");
     expect(resolveProp(defs, "missing")).toBeUndefined();
 
-    // Same priority and tie-breaking inside evaluateRow after >4 distinct misses (triggers Map index).
     const withFormula: PropDef[] = [
       ...defs,
       {
@@ -695,7 +677,6 @@ describe("indexed prop and option resolution", () => {
       "Alpha:First,Beta:First,t_unknown:First",
     );
 
-    // Mutate option names in place between evaluations: no stale cached Map may survive.
     statusOpt.name = "RenamedStatus";
     tagOpt.name = "RenamedAlpha";
     expect(evaluateRow(plan, defs, data, { now: NOW }).computed.f_out).toBe(
@@ -815,8 +796,6 @@ describe("library", () => {
     expect(missing).toEqual([]);
   });
 });
-
-// ---------- fuzz ----------
 
 function rng(seed: number) {
   let s = seed >>> 0;

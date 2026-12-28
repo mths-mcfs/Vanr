@@ -1,8 +1,3 @@
-// Formulas, part 3: the function library. Each function knows how to infer its type (checked while
-// typing) and how to run. The "lazy" ones (if, ifs, let, lets, map, filter, find, findIndex, some, every,
-// sort, and, or) receive the argument trees: they evaluate only the branch that counts and bind `current`
-// and `index` per item. Empty (`null`) comes in as the neutral value of the expected type (0, "", false,
-// []); an empty date gives empty.
 import { FORMULA_LIMITS, type FormulaErrorCode, type Node, type Span } from "./syntax";
 import {
   type FDate,
@@ -22,10 +17,7 @@ import {
 
 export type TScope = ReadonlyMap<string, FType>;
 
-/**
- * A table looked up by a name the user wrote (function, unit): no prototype, so `toString` or
- * `constructor` are unknown names like any other, not inherited functions.
- */
+/** Null-prototype lookup so `toString`/`constructor` are rejected as unknown. */
 function lookup<T>(entries: Record<string, T>): Readonly<Record<string, T>> {
   return Object.freeze(Object.assign(Object.create(null) as Record<string, T>, entries));
 }
@@ -38,7 +30,6 @@ export interface Checker {
 
 export interface Evaluator {
   eval(n: Node, scope: VScope): FValue;
-  /** Counts steps; fails with `too_many_steps`. */
   tick(n?: number): void;
   now(): number;
   rowId(): string;
@@ -63,18 +54,15 @@ export interface FnSpec {
   arity: [number, number];
   infer(args: Node[], c: Checker, scope: TScope, at: Span): FType;
   run(args: Node[], e: Evaluator, scope: VScope, at: Span): FValue;
-  /** Changes with the clock (now, today): the stored result goes stale. */
   volatile?: boolean;
 }
-
-// ---------- runtime helpers ----------
 
 function num(v: FValue, e: Evaluator, at: Span): number {
   if (v === null) return 0;
   if (typeof v === "number") return v;
   return e.fail("type_mismatch", at, { expected: "number", got: typeName(typeOf(v)) });
 }
-/** Reading text costs by its length, like creating and comparing it: `length(x)` over 10 thousand references to x too. */
+/** Charges read cost proportional to text length. */
 function str(v: FValue, e: Evaluator, at: Span): string {
   if (v === null) return "";
   if (typeof v === "string") {
@@ -83,7 +71,7 @@ function str(v: FValue, e: Evaluator, at: Span): string {
   }
   return e.fail("type_mismatch", at, { expected: "text", got: typeName(typeOf(v)) });
 }
-/** Whole characters (an emoji counts as 1). Building the list allocates a string per character: it costs more than reading. */
+/** Allocates one string per code point; costs more than reading. */
 function chars(v: FValue, e: Evaluator, at: Span): string[] {
   const s = str(v, e, at);
   e.tick(Math.floor(s.length / 10));
@@ -112,7 +100,7 @@ export function textOk(s: string, e: Evaluator, at: Span): string {
   if (s.length > FORMULA_LIMITS.maxText) e.fail("text_too_long", at, { max: FORMULA_LIMITS.maxText });
   return s;
 }
-/** Length limit of a list being built. Its cost is charged once, on the finished value (`made` in index.ts). */
+/** Length limit only; cost is charged on finished value in `made`. */
 export function listOk(l: FValue[], e: Evaluator, at: Span): FValue[] {
   if (l.length > FORMULA_LIMITS.maxList) e.fail("list_too_long", at, { max: FORMULA_LIMITS.maxList });
   return l;
@@ -128,7 +116,6 @@ function textCost(a: FValue, b: FValue, e: Evaluator) {
     e.tick(Math.floor(Math.min(a.length, b.length) / FORMULA_LIMITS.textPerStep));
 }
 
-/** Deep equality, counting steps (lists repeated inside lists do not blow up). */
 export function equal(a: FValue, b: FValue, e: Evaluator): boolean {
   e.tick();
   textCost(a, b, e);
@@ -143,7 +130,7 @@ export function equal(a: FValue, b: FValue, e: Evaluator): boolean {
   return false;
 }
 
-/** Prefix-free canonical key matching `equal()`, charging nodes and text length before materializing keys. */
+/** Prefix-free key matching `equal()`; charges nodes/text before allocation. */
 function uniqueKey(v: FValue, e: Evaluator): string | null {
   e.tick();
   if (v === null) return "e";
@@ -177,7 +164,6 @@ function uniqueKey(v: FValue, e: Evaluator): string | null {
 
 const KIND_ORDER = ["number", "text", "boolean", "date", "person", "list", "empty"];
 
-/** Total order used by sort and the comparison operators: number, text, date, boolean. */
 export function compare(a: FValue, b: FValue, e: Evaluator): number {
   e.tick();
   textCost(a, b, e);
@@ -203,7 +189,6 @@ export function formatNumber(n: number): string {
   return String(Number(n.toPrecision(15)));
 }
 
-/** Text of any value (format, concatenation with +). */
 export function show(v: FValue, e: Evaluator, at: Span): string {
   e.tick();
   if (v === null) return "";
@@ -228,13 +213,9 @@ export function show(v: FValue, e: Evaluator, at: Span): string {
     .replace(/:00Z$|Z$/, "")}`;
 }
 
-// ---------- builders ----------
-
 interface Overload {
   params: FType[];
-  /** How many of the last params are optional. */
   optional?: number;
-  /** Type repeated after the params (variadic). */
   rest?: FType;
   ret: FType | ((args: FType[]) => FType);
 }
@@ -261,7 +242,6 @@ function pick(overloads: Overload[], types: FType[]): Overload | { mismatch: num
   return best ?? { mismatch: 0, expected: overloads[0]?.params[0] ?? T.any };
 }
 
-/** A plain function: evaluates every argument and calls `impl`. */
 function eager(
   overloads: Overload[],
   impl: (vals: FValue[], e: Evaluator, at: Span, args: Node[]) => FValue,
@@ -305,7 +285,6 @@ function math(fn: (n: number) => number): FnSpec {
   );
 }
 
-/** Numbers from loose arguments or lists (sum(1, 2), sum([1, 2]), sum(prop("List"))). */
 function numbers(vals: FValue[], e: Evaluator, at: Span): number[] {
   const out: number[] = [];
   for (const v of vals) {
@@ -322,8 +301,6 @@ const aggregate = (fn: (ns: number[]) => FValue): FnSpec =>
     const r = fn(ns);
     return typeof r === "number" ? finite(r, e, at) : r;
   });
-
-// ---------- dates ----------
 
 const UNITS = lookup<string>({
   year: "years",
@@ -411,7 +388,6 @@ function isoWeek(ms: number): number {
   return 1 + Math.round((thursday - (firstThursday - firstDay * 864e5 + 3 * 864e5)) / (7 * 864e5));
 }
 
-/** formatDate: YYYY YY MM M DD D HH H hh h mm ss A; text between [brackets] comes out literally. */
 export function formatDate(d: FDate, fmt: string): string {
   const one = (ms: number) => {
     const x = new Date(ms);
@@ -445,8 +421,6 @@ const datePart = (fn: (x: Date) => number): FnSpec =>
     const d = date(v as FValue, e, at);
     return d ? fn(new Date(d.start)) : null;
   });
-
-// ---------- lazy ----------
 
 function lambdaInfer(args: Node[], c: Checker, scope: TScope, itemType: FType): FType {
   const inner = new Map(scope);
@@ -704,8 +678,6 @@ function boolArgs(args: Node[], c: Checker, scope: TScope): FType {
   return B;
 }
 
-// ---------- plain ----------
-
 const firstType = (ts: FType[]) => ts[0] ?? T.any;
 
 const EAGER: Record<string, FnSpec> = {
@@ -797,7 +769,7 @@ const EAGER: Record<string, FnSpec> = {
   contains: eager([{ params: [S, S], ret: B }], ([t, s], e, at) =>
     str(t as FValue, e, at).includes(str(s as FValue, e, at)),
   ),
-  // A literal pattern, no regex: a user's regex opens ReDoS (exponential backtracking on the server).
+  // Literal match only: user regex risks ReDoS.
   test: eager([{ params: [S, S], ret: B }], ([t, s], e, at) =>
     str(t as FValue, e, at).includes(str(s as FValue, e, at)),
   ),
@@ -821,12 +793,12 @@ const EAGER: Record<string, FnSpec> = {
     const parts = text.split(find);
     e.tick(parts.length);
     const by = str(r as FValue, e, at);
-    // the size comes from arithmetic before building: 20 thousand replacements by 50 thousand characters would be 1 GB
+    // Bound expanded length before allocating replacements.
     if (text.length + (parts.length - 1) * (by.length - find.length) > FORMULA_LIMITS.maxText)
       e.fail("text_too_long", at, { max: FORMULA_LIMITS.maxText });
     return parts.join(by);
   }),
-  // "ß" becomes "SS": changing case can grow the text
+  // Case conversion can grow text (e.g. `ß` -> `SS`).
   lower: eager([{ params: [S], ret: S }], ([t], e, at) =>
     textOk(str(t as FValue, e, at).toLowerCase(), e, at),
   ),

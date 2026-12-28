@@ -77,12 +77,10 @@ describe("occurrences", () => {
       timezone: "UTC",
       start: "2026-10-20T00:00:00Z",
     };
-    // Occurrence k sits at start + 7k min; the last one (k = 999) at 6993 min. From 6990 min: only it.
     const from = new Date(Date.parse("2026-10-20T00:00:00Z") + 6990 * 60_000);
     expect(iso(occurrences(rule, { from }))).toEqual([
       new Date(Date.parse("2026-10-20T00:00:00Z") + 6993 * 60_000).toISOString(),
     ]);
-    // A series that ended before from (999,999 minutes since 1990) spends no step at all.
     const old: RecurrenceRule = {
       freq: "minutely",
       count: 999_999,
@@ -111,7 +109,6 @@ describe("occurrences", () => {
   });
 
   test("the count shortcut over past days matches the exact walk, across a daylight saving gap", () => {
-    // New York skips 02:00-03:00 on 2026-03-08: 02:15 and 02:45 fold into one instant that day.
     const rule: RecurrenceRule = {
       freq: "daily",
       count: 40,
@@ -133,7 +130,6 @@ describe("occurrences", () => {
       times: ["08:00"],
       timezone: "UTC",
     };
-    // 2026-10-23 is a Friday.
     const got = nextRuns(rule, new Date("2026-10-23T09:00:00Z"), 2);
     expect(iso(got)).toEqual(["2026-10-26T08:00:00.000Z", "2026-10-27T08:00:00.000Z"]);
   });
@@ -200,7 +196,6 @@ describe("occurrences", () => {
   });
 
   test("daylight saving: 9:00 local stays 9:00 local", () => {
-    // New York goes from UTC-4 to UTC-5 on 2026-11-01.
     const rule: RecurrenceRule = { freq: "daily", times: ["09:00"], timezone: "America/New_York" };
     const got = nextRuns(rule, new Date("2026-10-31T00:00:00Z"), 2);
     expect(iso(got)).toEqual(["2026-10-31T13:00:00.000Z", "2026-11-01T14:00:00.000Z"]);

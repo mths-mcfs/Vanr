@@ -52,9 +52,7 @@ test("monthly spend and reservations exclude later months when querying history"
 
 describe("price per call", () => {
   test("Haiku's long prompt tier applies per call; batch at half price", () => {
-    // 100k input: 0.10/M → 0.01 + 1k output at 0.50/M → 0.0005.
     expect(costUsd(PRICES, { model: "claude-haiku-5-5", usage: usage(100_000), at })).toBeCloseTo(0.0105, 6);
-    // 100,001: the long tier (0.50 and 2.50).
     expect(costUsd(PRICES, { model: "claude-haiku-5-5", usage: usage(100_001), at })).toBeCloseTo(0.0525, 4);
     expect(
       costUsd(PRICES, { model: "claude-haiku-5-5", usage: usage(100_000), at, batch: true }),
@@ -68,16 +66,13 @@ describe("price per call", () => {
     expect(() => estimateUsd(PRICES, { model: "no-such-model", promptBytes: 1, maxTokens: 1, at })).toThrow(
       "No price for the model no-such-model",
     );
-    // The plan of whoever paired the runner pays for its own models.
     expect(costUsd(PRICES, { ...call, keySource: "plan" })).toBe(0);
   });
 
   test("OpenAI, Google and OpenRouter models: the list's price, with its long tier and its dated changes", () => {
     const million = { inputTokens: 1_000_000, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 1_000_000 };
     const cost = (model: string, u: Usage, when = at) => costUsd(PRICES, { model, usage: u, at: when });
-    // Over 272k the prompt pays the long tier: 4 + 15.
     expect(cost("gpt-6.2-sol", million)).toBeCloseTo(19, 10);
-    // 200k in at 2, 50k read at 0.10, 10k written at 2.50 and 1k out at 10.
     const cached = {
       inputTokens: 200_000,
       cachedTokens: 50_000,
@@ -90,7 +85,6 @@ describe("price per call", () => {
     expect(cost("gemini-3.8-flash", million, new Date("2026-12-31T00:00:00Z"))).toBeCloseTo(4.5, 10);
     expect(cost("gemini-3.8-flash", million, new Date("2027-01-01T00:00:00Z"))).toBeCloseTo(9, 10);
     expect(PRICES.at("gpt-6.2-sol", at)?.version).toBe(`gpt-6.2-sol@${PRICE_LIST}`);
-    // The list prices a free model at nothing, and matches some ids by pattern: neither is a price here.
     for (const model of ["gemma-4-31b-it", "gpt-4o-2024-08-06", "openai:gpt-6-luna"])
       expect(PRICES.at(model, at)).toBeNull();
   });
@@ -124,7 +118,6 @@ describe("price per call", () => {
     expect(
       costUsd(PRICES, { model: "claude-opus-5-5", usage: { ...u, inferenceGeo: "us" }, at }),
     ).toBeCloseTo(26.4);
-    // No fast mode on the model: the field does not change the price.
     expect(costUsd(PRICES, { model: "claude-sonnet-5-5", usage: { ...u, speed: "fast" }, at })).toBeCloseTo(
       12,
     );
@@ -175,7 +168,6 @@ describe("price per call", () => {
       [0, "claude-haiku-5-5", "chat", "message"],
       [1, "claude-opus-5-5", "advisor", "advisor_message"],
     ]);
-    // 30,000 × 4 / 1M + 700 × 20 / 1M = 0.134.
     expect(lines[1]?.costUsd).toBeCloseTo(0.134, 6);
     expect(lines[1]?.priceVersion).toBe("claude-opus-5-5@2026-01-01");
   });
@@ -208,7 +200,6 @@ describe("table versioned by date", () => {
       const p = PRICES.at(m.id, new Date("2100-01-01T00:00:00Z"));
       expect(p?.input).toBeGreaterThan(0);
       expect(p?.output).toBeGreaterThan(0);
-      // The reservation counts the whole prompt as a cache write: it has to be the dearest input.
       expect(p?.cacheWrite5m).toBeGreaterThanOrEqual(p?.input ?? Number.POSITIVE_INFINITY);
       const ownTable = m.provider === "anthropic" || m.provider === "inception" || m.id === "muse-ember-1.0";
       expect(PRICE_TABLE.some((r) => r.model === m.id)).toBe(ownTable);
@@ -224,7 +215,6 @@ describe("estimate before the call", () => {
       maxTokens: 16_000,
       at,
     });
-    // (300k tokens at 5/M for the 5 min write + 16k at 20/M) × 1.1 = (1.5 + 0.32) × 1.1.
     expect(est).toBeCloseTo(2.002, 6);
     expect(
       estimateUsd(PRICES, { model: "claude-opus-5-5", promptBytes: 0, maxTokens: 16_000, at, speed: "fast" }),
@@ -239,7 +229,6 @@ describe("estimate before the call", () => {
     expect(utf8Bytes("👍👍")).toBe(new TextEncoder().encode("👍👍").length);
   });
 
-  // Oracle: any real call whose prompt has at most one token per byte costs at most the reservation.
   test("fuzz: the real cost never exceeds the reservation (mixed text, Haiku's long tier, region)", () => {
     let seed = 7;
     const rand = () => {
@@ -256,7 +245,6 @@ describe("estimate before the call", () => {
       const bytes = utf8Bytes(text);
       const maxTokens = 1 + Math.floor(rand() * 16_000);
       const est = estimateUsd(PRICES, { model, promptBytes: bytes, maxTokens, at });
-      // Real tokens between 1 per character and 1 per byte, split across input, cache read and cache write.
       const tokens = Math.ceil(text.length + rand() * (bytes - text.length));
       const cached = Math.floor(rand() * tokens);
       const write = Math.floor(rand() * (tokens - cached));

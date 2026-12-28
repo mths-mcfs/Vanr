@@ -1,5 +1,4 @@
-// Processes: a sector's reusable multi-step method. Each publication is an immutable version; a run pins the
-// version it started with, so editing the process never changes a run in flight.
+// Immutable published versions; runs pin the version they started with.
 import type {
   ActorRef,
   ProcessRunMode,
@@ -47,9 +46,7 @@ export const processes = pgTable(
       .notNull()
       .default("draft"),
     pausedReason: text("paused_reason"),
-    /** The published version (`process_versions.n`) new runs start with; null until the first publish. */
     version: integer("version"),
-    /** An edit not published yet. */
     draftSpec: jsonb("draft_spec_json").$type<ProcessSpecDocument>(),
     createdBy: text("created_by"),
     createdAt: createdAt(),
@@ -77,7 +74,6 @@ export const processVersions = pgTable(
     processId: text("process_id").notNull(),
     n: integer("n").notNull(),
     spec: jsonb("spec_json").$type<ProcessSpecDocument>().notNull(),
-    /** SHA-256 of the canonical spec. */
     specHash: text("spec_hash").notNull(),
     author: jsonb("author").$type<ActorRef>().notNull(),
     note: text("note"),
@@ -101,7 +97,6 @@ export const processRuns = pgTable(
     workspaceId: workspace(),
     sectorId: text("sector_id").notNull(),
     processId: text("process_id").notNull(),
-    /** The version the run started with. */
     version: integer("version").notNull(),
     status: text("status", {
       enum: ["queued", "running", "waiting", "paused", "succeeded", "failed", "canceled"],
@@ -121,14 +116,11 @@ export const processRuns = pgTable(
     sourceEventId: text("source_event_id"),
     /** Idempotency of the launch (event id, routine slot, client key): one run per key and process. */
     dedupeKey: text("dedupe_key"),
-    /** DBOS workflow id (`proc:<runId>`). */
     workflowId: text("workflow_id"),
     input: jsonb("input_json").$type<Record<string, unknown>>().notNull().default({}),
     output: jsonb("output_json").$type<Record<string, unknown>>(),
-    /** What the run waits for while `waiting`: a duration, an event or a decision, with its deadline. */
     wait: jsonb("wait_json").$type<ProcessWait>(),
     waitUntil: ts("wait_until"),
-    /** Dry run: the writes the run would do, each with the gate's decision. */
     wouldDo: jsonb("would_do").$type<{ tool: string; title: string; effect: string; decision: string }[]>(),
     error: text("error"),
     errorCode: text("error_code"),
@@ -178,7 +170,6 @@ export const processRunSteps = pgTable(
     id: text("id").primaryKey(),
     workspaceId: workspace(),
     runId: text("run_id").notNull(),
-    /** Id of the step in the pinned spec. */
     stepId: text("step_id").notNull(),
     attempt: integer("attempt").notNull().default(1),
     kind: text("kind").notNull(),
@@ -191,9 +182,7 @@ export const processRunSteps = pgTable(
     input: jsonb("input_json").$type<Record<string, unknown>>(),
     output: jsonb("output_json").$type<Record<string, unknown>>(),
     error: text("error"),
-    /** Idempotency key of the step's outside effect (`effect_keys.key`). */
     effectKey: text("effect_key"),
-    /** Agent run the step started (`agent_task`). */
     agentRunId: text("agent_run_id"),
     decisionItemId: text("decision_item_id"),
     costUsd: doublePrecision("cost_usd").notNull().default(0),

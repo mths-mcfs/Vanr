@@ -195,7 +195,6 @@ test("duplicate option names keep first-match semantics, per-definition lookup, 
   expect(normalizeProps([dupDef], { p_dup: null })).toEqual({});
   expect(applyProps([dupDef], { p_dup: "o_first" }, { p_dup: null })).toEqual({ ok: true, props: {} });
 
-  // Option validation stays scoped to the definition passed in, never cached globally by prop id.
   const altDef: PropDef = {
     id: "p_dup",
     name: "Priority",
@@ -211,7 +210,6 @@ test("duplicate option names keep first-match semantics, per-definition lookup, 
     props: { p_dup: "o_only" },
   });
 
-  // Second normalization attempt converts compatible text values and drops invalid ones.
   const numDef: PropDef = { id: "p_n", name: "Value", type: "number" };
   expect(normalizeProps([numDef], { p_n: "3,5" as unknown as PropValue })).toEqual({ p_n: 3.5 });
   expect(normalizeProps([numDef], { p_n: "nope" as unknown as PropValue })).toEqual({});

@@ -37,14 +37,12 @@ describe("wiki anchor TextQuoteSelector locator", () => {
     const anchor = anchorAt(before, second, "roller".length);
     const { position: _pos, ...withoutPos } = anchor;
 
-    // Prefix changed slightly, suffix still uniquely identifies the 2nd occurrence.
     const edited = "Morning shift: clean the roller carefully.\nNight shift: clean the roller quickly.";
     const expected = edited.lastIndexOf("roller");
     expect(locateTextQuote(edited, withoutPos)).toEqual({ start: expected, end: expected + 6 });
   });
 
   test("returns null for ambiguous ties without enough disambiguating context", () => {
-    // Repeated word with empty context and no position.
     expect(
       locateTextQuote("alpha target beta and gamma target delta", {
         quote: "target",
@@ -53,7 +51,6 @@ describe("wiki anchor TextQuoteSelector locator", () => {
       }),
     ).toBeNull();
 
-    // Two occurrences with identical whole context and no position.
     const twins = "Section A: repeat target here.\nSection B: repeat target here.";
     expect(
       locateTextQuote(twins, {
@@ -63,7 +60,6 @@ describe("wiki anchor TextQuoteSelector locator", () => {
       }),
     ).toBeNull();
 
-    // Two occurrences tying on partial context without position.
     expect(
       locateTextQuote(twins, {
         quote: "target",
@@ -72,7 +68,6 @@ describe("wiki anchor TextQuoteSelector locator", () => {
       }),
     ).toBeNull();
 
-    // Two identical contexts equidistant from a stale position.
     const symmetric = "aa target bb || aa target bb";
     const first = symmetric.indexOf("target");
     const second = symmetric.lastIndexOf("target");
@@ -95,7 +90,6 @@ describe("wiki anchor TextQuoteSelector locator", () => {
     const anchor = anchorAt(twins, second, "2 days".length);
 
     expect(locateTextQuote(twins, anchor)).toEqual({ start: second, end: second + 6 });
-    // Shifted by a small prefix added at the top of the document: still strictly closer to the 2nd twin.
     const shifted = `Intro\n${twins}`;
     const shiftedSecond = shifted.lastIndexOf("2 days");
     expect(locateTextQuote(shifted, anchor)).toEqual({ start: shiftedSecond, end: shiftedSecond + 6 });
@@ -106,7 +100,6 @@ describe("wiki anchor TextQuoteSelector locator", () => {
     expect(locateTextQuote("Hello world", { quote: "missing", prefix: "Hello ", suffix: "" })).toBeNull();
     expect(locateTextQuote("Costs anything", { quote: "(.*)", prefix: "", suffix: "" })).toBeNull();
 
-    // Same words elsewhere with unrelated surrounding context -> orphan.
     const before = "Finance deadline: 2 days.\n\nSupport deadline: 2 days!";
     const firstAnchor = anchorAt(before, before.indexOf("2 days"), "2 days".length);
     expect(locateTextQuote("Support deadline: 2 days!", firstAnchor)).toBeNull();
@@ -144,7 +137,6 @@ describe("wiki anchor TextQuoteSelector locator", () => {
     expect(locate(text, hostile, stats)).not.toBeNull();
     expect(stats.checked).toBe(LOCATE_CANDIDATES);
 
-    // Under unique mode, the tied candidates are rejected while still respecting the ceiling.
     const uniqueStats = { checked: 0 };
     expect(locateTextQuote(text, hostile, uniqueStats)).toBeNull();
     expect(uniqueStats.checked).toBe(LOCATE_CANDIDATES);
@@ -192,7 +184,6 @@ describe("wiki anchor TextQuoteSelector locator", () => {
     const sample = anchorAt(repeated, 200 * 6, 4);
     const { position: _pos, ...withoutPos } = sample;
 
-    // Whole-context loop: returns null immediately on the 2nd valid match instead of validating ~3000 candidates.
     let wholeCalls = 0;
     expect(
       locateAnchor(repeated, withoutPos, {
@@ -205,7 +196,6 @@ describe("wiki anchor TextQuoteSelector locator", () => {
     ).toBeNull();
     expect(wholeCalls).toBe(2);
 
-    // Invalid candidates before the 2nd valid match are skipped, stopping as soon as 2 valid matches are found.
     let skippedCalls = 0;
     expect(
       locateAnchor(repeated, withoutPos, {
@@ -218,7 +208,6 @@ describe("wiki anchor TextQuoteSelector locator", () => {
     ).toBeNull();
     expect(skippedCalls).toBe(5);
 
-    // Non-unique mode without position returns immediately on the 1st valid match.
     let nonUniqueCalls = 0;
     expect(
       locateAnchor(repeated, withoutPos, {
@@ -233,8 +222,6 @@ describe("wiki anchor TextQuoteSelector locator", () => {
     );
     expect(nonUniqueCalls).toBe(1);
 
-    // Partial-context loop: avoids validating candidates that cannot beat or break the top tie,
-    // while keeping LOCATE_CANDIDATES and the 501-candidate truncation rule intact.
     const partialHostile = "e ".repeat(1000);
     const partialAnchor = { quote: "e", prefix: `x${" e".repeat(15)} `, suffix: ` ${"e ".repeat(15)}y` };
     let partialValidCalls = 0;
@@ -252,7 +239,6 @@ describe("wiki anchor TextQuoteSelector locator", () => {
     expect(partialStats.checked).toBe(LOCATE_CANDIDATES);
     expect(partialValidCalls).toBeLessThanOrEqual(20);
 
-    // 501-candidate cap (S7/A4) still rejects under requireUnique with isValidCandidate and resolves under locate().
     const cappedText = `section 1 done? ${"1 ".repeat(499)}section 1 done?`;
     const cappedAnchor = { quote: "1", prefix: "section ", suffix: " done!" };
     expect(

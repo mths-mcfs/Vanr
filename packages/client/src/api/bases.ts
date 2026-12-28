@@ -1,11 +1,9 @@
-// Bases (databases inside the workspace): tables, schema, rows, views, CSV/XLSX import and export.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { DOWNLOAD, endpoint as e, NOTHING } from "../endpoint.ts";
 import * as s from "../schema.ts";
 import { BaseImportResult, BaseQueryResult, BaseRowDetail } from "./shapes.ts";
 
-/** CSV export payload. */
 const BaseTableExport = s.object({ fileName: s.string, csv: s.string });
 
 export interface BaseQueryBody {
@@ -23,7 +21,6 @@ export interface BaseQueryBody {
 export interface BaseRowBody {
   props?: Record<string, unknown>;
   body?: string;
-  /** Position: right after (or before) this row. */
   afterId?: string | null;
   beforeId?: string | null;
 }

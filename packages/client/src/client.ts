@@ -1,12 +1,9 @@
-// createClient: one object with every API method, built over its own transport (no global state).
-
 import { type Endpoints, endpoints, type MethodName } from "./api/index.ts";
 import type { CallArgs, Caller, CallOptions, CallResult } from "./endpoint.ts";
 import { createTransport, type Transport, type TransportOptions } from "./http.ts";
 
 export type ClientOptions = TransportOptions;
 
-/** Every method, by name: `api.listChannels({ workspaceId })`. */
 export type Api = { [K in MethodName]: Caller<Endpoints[K]> };
 
 export type ArgsOf<K extends MethodName> = CallArgs<Endpoints[K]>;
@@ -15,7 +12,6 @@ export type ResultOf<K extends MethodName> = CallResult<Endpoints[K]>;
 export interface VanrClient {
   readonly api: Api;
   readonly transport: Transport;
-  /** Calls a method by name (what the React layer uses to derive cache keys from the name). */
   call<K extends MethodName>(
     method: K,
     args: ArgsOf<K> | undefined,

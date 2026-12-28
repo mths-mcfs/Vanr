@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { batchIdempotencyKey, type DebounceBatch, type DebounceClock, DebounceQueue } from "../src/debounce";
 
-/** A clock the test moves by hand: timers fire in order as time passes. */
 function manualClock() {
   let now = 0;
   let next = 0;
@@ -36,7 +35,6 @@ interface Msg {
 }
 const msg = (id: string): Msg => ({ id });
 
-/** A turn that waits until the test releases it, then persists only if the fence passes. */
 function harness(quietMs = 1000, maxWaitMs = 5000) {
   const { clock, advance } = manualClock();
   const started: DebounceBatch<Msg>[] = [];
@@ -185,7 +183,6 @@ describe("the debounce queue", () => {
     expect(queue.pending("conv")).toEqual([]);
   });
 
-  /** Sol's probe: `a` fences at 10 and its save holds; `b` arrives during the save. */
   function overlap(saveFails: boolean) {
     const { clock, advance } = manualClock();
     const runs: { at: number; ids: string[] }[] = [];

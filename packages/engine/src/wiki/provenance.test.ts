@@ -118,11 +118,11 @@ describe("deriveWikiProvenance", () => {
     expect(prov.version).toBe(2);
     expect(prov.hasLiveEdits).toBe(false);
     expect(prov.blocks.map((b) => [b.blockIndex, b.authorKind, b.version])).toEqual([
-      [0, "person", 1], // # Overview
-      [1, "person", 1], // Human intro.
-      [2, "person", 1], // ## Details
-      [3, "agent", 2], // Agent expanded details.
-      [4, "agent", 2], // - Agent bullet
+      [0, "person", 1],
+      [1, "person", 1],
+      [2, "person", 1],
+      [3, "agent", 2],
+      [4, "agent", 2],
     ]);
     expect(prov.blocks[3]?.author).toEqual(AGENT);
     expect(prov.lines[0]).toMatchObject({ line: 1, authorKind: "person", version: 1, source: "revision" });
@@ -198,7 +198,6 @@ describe("deriveWikiProvenance", () => {
       },
       {
         version: 3,
-        // Human moves the unchanged Agent paragraph above the Human intro paragraph without editing its text.
         body: "# Roadmap\n\nAgent drafted section line 1.\nAgent drafted section line 2.\n\nHuman intro paragraph.\n\nNew human footer.\n",
         author: OTHER_HUMAN,
         createdAt: "2026-11-03T14:00:00.000Z",
@@ -212,7 +211,6 @@ describe("deriveWikiProvenance", () => {
       author: HUMAN,
       version: 1,
     });
-    // Moved unchanged Agent block keeps Agent's original authorship and version!
     expect(prov.blocks[1]).toMatchObject({
       blockType: "paragraph",
       authorKind: "agent",
@@ -578,7 +576,6 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
       assertMatchesMilkdown(note.text);
     }
 
-    // S1: table inside blockquote closes when line exits blockquote; link def stays separate and resolves ref.
     const tableExitBlocks = assertMatchesMilkdown(
       "> A | B\n> --- | ---\n> a | b\n[ref]: /url\n\nVeja [*texto*][ref].",
     );
@@ -589,14 +586,12 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
     ]);
     expect(tableExitBlocks[2]?.textHash).toBe(provenanceBlockHash("Veja [*texto*][ref]."));
 
-    // S1: ordered list starting with 2. after a blockquote does not lazily continue the blockquote.
     const listAfterBqBlocks = assertMatchesMilkdown("> A\n2. B");
     expect(listAfterBqBlocks.map((b) => [b.blockType, b.startLine, b.endLine])).toEqual([
       ["blockquote", 1, 1],
       ["list", 2, 2],
     ]);
 
-    // Schema v2: toggle blocks, highlight marks (combined with bold), and opaque wiki_mention hashes match Milkdown 1-to-1.
     const v2Doc = [
       "Before ==**bold** highlight== and @(vanr:person:usr_ana).",
       "",
@@ -620,13 +615,11 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
       ["paragraph", 13, 13],
     ]);
 
-    // Changing a mention ID or toggle summary changes the block textHash (F10 + F12).
     const swappedMention = assertMatchesMilkdown(v2Doc.replace("usr_ana", "usr_jo"));
     expect(swappedMention[0]?.textHash).not.toBe(v2Blocks[0]?.textHash);
     const renamedSummary = assertMatchesMilkdown(v2Doc.replace("Release Steps", "Deploy Steps"));
     expect(renamedSummary[1]?.textHash).not.toBe(v2Blocks[1]?.textHash);
 
-    // Round 2 parity checks: A1 non-canonical nested details, A5 depth cap, S3 atom marks, S4/S7 highlights, S8 Turkish İ.
     for (const sample of [
       [
         "<details><summary>A</summary>",
@@ -645,7 +638,6 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
       "==[[A]]==\n\n==@(vanr:person:usr_1)==\n\n[@(vanr:person:usr_1)](https://example.org)\n\n==a $math$ b==",
       "**==bold==**s\n\n==**bold**==s\n\npré==-pago==\n\n==https://example.com==\n\n==https://example.com==.",
       `${"<details><summary>A</summary>\n\n".repeat(20)}X\n\n${"</details>\n\n".repeat(20)}`,
-      // Round 3 parity checks: S4 literal '=' adjacent to '==', S7 styled autolinks, S11 multi-line opaque blockquote, S12 #tag/block-id boundaries.
       "==x=42==\n\nx==\\=42==\n\n==x==\\===42==\n\n==x\\===42\n\nx\\===42==\n\n==x==\\=42",
       "==**https://example.com**==\n\n==*https://example.com*==\n\n==_https://example.com_==\n\n==~~https://example.com~~==\n\n==**_https://example.com_**==",
       "> **Review\n> @(vanr:person:usr_1)** today.\n\n> > **Review\n> > @(vanr:person:usr_1)** today.",
@@ -654,7 +646,6 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
       assertMatchesMilkdown(sample);
     }
 
-    // S12: human `==**#bug**==` followed by agent `#bug` keeps distinct hashes and authorship.
     const prov = deriveWikiProvenance([
       {
         version: 1,
@@ -676,7 +667,6 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
   });
 
   test("stays linear on adversarial emphasis and link reference definition inputs", () => {
-    // Warm up once before measuring linear-time bounds.
     splitMarkdownBlocks("*a ".repeat(64) + " b*".repeat(64));
     splitMarkdownBlocks("[r]: /url\n".repeat(64));
 
@@ -701,7 +691,6 @@ describe("splitMarkdownBlocks CommonMark/GFM/wikiSyntax parity", () => {
     expect(refBlocks).toHaveLength(8000);
     expect(refMs).toBeLessThan(50);
 
-    // A7: alternating images and links scale linearly instead of scanning all prior atoms per link.
     splitMarkdownBlocks("![i](p) [a](b) ".repeat(256));
     const linkAtomInput = "![i](p) [a](b) ".repeat(16000);
     const tLink = performance.now();

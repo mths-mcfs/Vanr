@@ -1,15 +1,6 @@
-// Agent memory: memory tool paths, limits and when a write goes to the review queue. Pure: no database
-// dependency; the server keeps the items in Postgres.
-//
-// The tree the model sees lives under /memories, with three stores:
-//   /memories/agent/…      the agent's (read and write)
-//   /memories/you/…        the person who started the run (read and write; only they see it on screen)
-//   /memories/workspace/…  the workspace's (read only; changes by proposal or by an admin)
-// Sector and process precedents are stored memories too, but the model never sees them as a folder.
 import type { MemoryScope } from "@vanr/contract";
 import type { RiskTracker, RunRisk } from "./effects";
 
-/** The stores the memory tool shows as folders. */
 export type VirtualMemoryScope = Extract<MemoryScope, "agent" | "person" | "workspace">;
 
 export const MEMORY_ROOT = "/memories";
@@ -18,29 +9,18 @@ const STORE_DIRS = { agent: "agent", person: "you", workspace: "workspace" } as 
   string
 >;
 
-/** Maximum size of an item (like the memory stores: 100 kB). */
 export const MEMORY_ITEM_MAX_BYTES = 100_000;
-/** Items per store. */
 export const MEMORY_STORE_MAX_ITEMS = 10_000;
 export const MEMORY_PATH_MAX = 300;
 const SEGMENT_MAX = 100;
 const DEPTH_MAX = 8;
-/** Letters, digits, space, dot, hyphen, underscore, parentheses and `@`. No `/` inside a segment. */
 const SEGMENT = /^[\p{L}\p{N}][\p{L}\p{N} ._()@-]*$/u;
 
-export type MemoryPath =
-  /** `/memories` (`view` only). */
-  | { kind: "root" }
-  /** A store's folder or a folder inside it (empty `path` = the store's root). */
-  | { kind: "store"; scope: VirtualMemoryScope; path: string };
+export type MemoryPath = { kind: "root" } | { kind: "store"; scope: VirtualMemoryScope; path: string };
 
 export class MemoryPathError extends Error {}
 
-/**
- * Reads a memory tool path. Rejects anything that is not `/memories/<store>/<segments>` with simple
- * segments: `..`, `.`, double slashes, backslash, `%`, control bytes, a relative path, another root. It is
- * the path traversal defense the memory tool docs ask for.
- */
+/** Path traversal guard: allows only `/memories/<store>/<simple-segments>`. */
 export function parseMemoryPath(raw: string): MemoryPath {
   if (typeof raw !== "string" || raw.length === 0) throw new MemoryPathError("The path is empty");
   if (raw.length > MEMORY_PATH_MAX) throw new MemoryPathError("The path is too long");
@@ -67,17 +47,14 @@ export function parseMemoryPath(raw: string): MemoryPath {
 
 export const isVirtualMemoryScope = (scope: MemoryScope): scope is VirtualMemoryScope => scope in STORE_DIRS;
 
-/** Path the model sees for a store item. Sector and process stores have none: asking for one throws. */
 export function virtualPath(scope: MemoryScope, path: string): string {
   if (!isVirtualMemoryScope(scope))
     throw new MemoryPathError(`The ${scope} store has no path in ${MEMORY_ROOT}`);
   return path ? `${MEMORY_ROOT}/${STORE_DIRS[scope]}/${path}` : `${MEMORY_ROOT}/${STORE_DIRS[scope]}`;
 }
 
-/** Short note from `remember` (no file): shows in the tree as `remembered/<id>.md`. */
 export const rememberedPath = (id: string) => `remembered/${id}.md`;
 
-/** Is the item inside the folder (empty `dir` = the whole store)? */
 export const isUnder = (path: string, dir: string) =>
   dir === "" || path === dir || path.startsWith(`${dir}/`);
 
@@ -85,28 +62,21 @@ export function utf8Bytes(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
-/** SHA-256 (hex) of the text: precondition against concurrent writes (like the stores' `content_sha256`). */
 export function contentSha256(text: string): string {
   const hasher = new Bun.CryptoHasher("sha256");
   hasher.update(text);
   return hasher.digest("hex");
 }
 
-/**
- * A memory write by a run with flag A (it read an email, page, connector or outside message) is not valid on
- * its own: it goes to the review queue. Memory is what the next sessions read as trusted, and the attack
- * (MemGhost, Jul 2026) is exactly an email that makes the agent store a lie.
- */
+/** Flag-A writes route to the review queue so untrusted reads cannot poison trusted memory. */
 export function memoryWriteNeedsReview(risk: RunRisk): boolean {
   return risk.flags.has("A");
 }
 
-/** The sources that raised A, for the item's origin and the queue card. */
 export function untrustedSources(risk: RiskTracker | RunRisk): string[] {
   return risk.reasons.filter((r) => r.flag === "A").map((r) => r.source);
 }
 
-/** Numbered lines as the memory tool shows them (`view`): a 6-column number, a tab, the line. */
 export function numberLines(text: string, range?: readonly [number, number]): string {
   const lines = text.split("\n");
   const start = range ? Math.max(1, range[0]) : 1;
@@ -139,12 +109,10 @@ function normalizeMemoryTextInternal(text: string, ascii: boolean): string {
   return sliced.toLocaleLowerCase();
 }
 
-/** Normalized text for deterministic duplicate detection and contradiction comparison. */
 export function normalizeMemoryText(text: string): string {
   return normalizeMemoryTextInternal(text, !NON_ASCII_RE.test(text));
 }
 
-/** Normalized subject (`about` or path stem) for matching memories on the same topic. */
 export function normalizeMemorySubject(subject: string | null | undefined): string | null {
   if (!subject) return null;
   const cleaned = subject
@@ -224,12 +192,7 @@ const STOP_WORDS = new Set([
   "ou",
 ]);
 
-/**
- * Extracts `<key/predicate>` + `<value>` from single-valued declarative statements (e.g. "Office opens at 9",
- * "Billing currency is USD", "Moeda de cobrança é real", "Language: English"). Uses Unicode letter/digit
- * boundaries instead of ASCII `\b` so accented Portuguese separators like `é` and `às` match reliably.
- * Multi-valued verbs (`uses`, `supports`, `runs on`) are excluded so compatible facts never trigger conflicts.
- */
+/** Unicode-boundary declarative `<key><sep><val>` extractor (EN/PT-BR); skips multi-valued verbs. */
 const PREDICATE_SEP_RE =
   /(?::|=|(?<![\p{L}\p{N}_])(?:is|was|opens at|closes at|prefers?|lives in|works at|costs?|defaults? to|set to|orders?|é|era|abre às|abre as|fecha às|fecha as|prefere|mora em|trabalha em|fica em|custa|definid[oa] como)(?![\p{L}\p{N}_])) /giu;
 
@@ -346,8 +309,7 @@ function hasReplacementMarker(raw: string, norm: string, ascii: boolean): boolea
   );
 }
 
-// Require a whitespace or punctuation boundary between an additive connector and the preserved value so
-// identifiers like `E123` vs `123` are never mistaken for Portuguese `e` ("and") + `123`.
+// Boundary prevents `E123` from matching Portuguese `e` ("and") + `123`.
 const ADDITIVE_RAW_TAIL_RE =
   /^(?:\s*[,&+]\s*|\s+(?:and|plus|also|as\s+well\s+as|e|tamb[eé]m|al[eé]m\s+de)(?:\s+|(?=[,&+])))(?=\S)/iu;
 const ADDITIVE_RAW_HEAD_RE =
@@ -445,11 +407,7 @@ export interface ContradictionMatch {
   detail: string;
 }
 
-/**
- * Deterministic contradiction check between two memories in the same store and channel visibility.
- * Identical normalized text is a duplicate, not a contradiction. Flags opposing polarity or conflicting
- * values on the same subject (`about`, `path`, or matching declarative predicate).
- */
+/** Flags polarity or value conflicts in same store/channel; exact normalized duplicates return null. */
 export function detectMemoryContradiction(
   existing: ContradictionCandidate,
   candidate: ContradictionCandidate,
@@ -480,7 +438,6 @@ export function detectMemoryContradiction(
   const predA = aShorter ? predShort : predLong;
   const predB = aShorter ? predLong : predShort;
 
-  // 1. Same single-valued declarative predicate/key with an incompatible replacement value.
   if (
     predA &&
     predB &&
@@ -494,7 +451,6 @@ export function detectMemoryContradiction(
     };
   }
 
-  // 2. Polarity opposition (negation vs affirmation) on matching subject or strongly overlapping statement.
   const maybeSignalA = !asciiA || SIGNAL_ASCII_GATE_RE.test(normA);
   const maybeSignalB = !asciiB || SIGNAL_ASCII_GATE_RE.test(normB);
   if (!maybeSignalA && !maybeSignalB) {
@@ -544,7 +500,6 @@ export function detectMemoryContradiction(
     }
   }
 
-  // 3. Explicit replacement / supersession markers (EN + PT-BR) referencing an overlapping fact.
   if (
     hasReplacement ||
     (opposingPolarity &&

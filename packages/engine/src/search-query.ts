@@ -1,20 +1,12 @@
-// The search query: Slack-style operators, splitting text into chunks, and the snippet around the term.
-// Pure (no database): the server, the in-memory reference and the front end share it.
 import type { SourceKind } from "./search";
 import { fold } from "./text";
 
-/** Facets `has:` knows. The indexer tags every chunk with the ones that apply to it. */
 const HAS_FACETS = ["link", "file", "image", "code", "mention"] as const;
 export type HasFacet = (typeof HAS_FACETS)[number];
 
-/** State `is:` values (the other `is:` values pick the source kind). */
 const IS_FACETS = ["thread", "dm", "pinned", "agent", "mine"] as const;
 export type IsFacet = (typeof IS_FACETS)[number];
 
-/**
- * `is:` and `type:` words that pick the source kind, by interface language. People type them in the
- * search box, so they are interface text: each language adds its own words for the same kinds.
- */
 const KIND_WORDS_BY_LANGUAGE: Readonly<Record<"en" | "pt-BR", Readonly<Record<string, SourceKind>>>> = {
   en: {
     message: "message",
@@ -44,39 +36,26 @@ const KIND_WORDS_BY_LANGUAGE: Readonly<Record<"en" | "pt-BR", Readonly<Record<st
   },
 };
 
-/**
- * Every language's words at once: the query is read the same whatever the interface language. A `Map`,
- * so a word typed in the query only finds the table's own entries (`constructor` is not a kind).
- */
+/** Map avoids prototype hits like `constructor` on query words. */
 const KIND_WORDS: ReadonlyMap<string, SourceKind> = new Map(
   Object.values(KIND_WORDS_BY_LANGUAGE).flatMap((words) => Object.entries(words)),
 );
 
-/** The query as read: free text (words, phrases and exclusions) and the operators still to resolve. */
 export interface ParsedQuery {
-  /** Loose words (folded: no accents, lowercase). */
   terms: string[];
-  /** Quoted phrases (folded). */
   phrases: string[];
-  /** Words and phrases with a leading `-`. */
   exclude: string[];
-  /** `from:` handles (without `@`); `me` is whoever searches. */
   from: string[];
-  /** `in:` channel names (without `#`) or the `@handle` of the DM. */
   in: string[];
   has: HasFacet[];
   is: IsFacet[];
   kinds: SourceKind[];
-  /** `before:`/`after:` as ISO dates (YYYY-MM-DD), exclusive as in Slack. */
   before: string | null;
   after: string | null;
-  /** A loose `@handle`: a source written by the handle or mentioning it. */
   mentions: string[];
-  /** Operators that could not be read (invalid date, unknown `has:`). The screen shows them. */
   warnings: string[];
 }
 
-/** The free text back, in the format `search()` reads (words, "phrases" and -exclusions). */
 export function textOf(q: Pick<ParsedQuery, "terms" | "phrases" | "exclude">): string {
   const quote = (s: string) => (s.includes(" ") ? `"${s}"` : s);
   return [...q.terms, ...q.phrases.map((p) => `"${p}"`), ...q.exclude.map((e) => `-${quote(e)}`)].join(" ");
@@ -91,7 +70,6 @@ function isoDate(v: string): string | null {
   return Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== v ? null : v;
 }
 
-/** Splits into pieces, honoring quotes: `a "b c" -"d e" from:x` → a, "b c", -"d e", from:x. */
 function tokens(input: string): string[] {
   const out: string[] = [];
   const re = /(-?)"([^"]*)"?|(\S+)/g;
@@ -102,7 +80,6 @@ function tokens(input: string): string[] {
   return out;
 }
 
-/** Only letters and digits: what becomes a lexeme. Everything else separates words. */
 export function words(text: string): string[] {
   return fold(text).match(/[\p{L}\p{N}]+/gu) ?? [];
 }
@@ -182,7 +159,6 @@ export function parseQuery(input: string): ParsedQuery {
   return q;
 }
 
-/** Only the free text (no operators): what `SearchIndex.search` receives as the query. */
 export interface TextQuery {
   terms: string[];
   phrases: string[];
@@ -194,10 +170,6 @@ export function parseText(input: string): TextQuery {
   return { terms, phrases, exclude };
 }
 
-/**
- * The chunk matches the query (the in-memory reference uses this; Postgres does it in SQL): every word
- * and phrase as whole words, no exclusion, and `prefix` as the start of some word.
- */
 export function matchesText(
   q: TextQuery,
   haystack: string,
@@ -215,17 +187,12 @@ export function matchesText(
   return match === "any" ? all.some(Boolean) : all.every(Boolean);
 }
 
-// ---- Chunks ----
-
-/** Target size of a chunk (~800 tokens of Portuguese). */
 const CHUNK_CHARS = 3000;
 const CHUNK_OVERLAP = 200;
-/** A source never becomes more chunks than this (a 2 MB file gives ~700). */
 export const MAX_CHUNKS = 1000;
 
 export interface TextPart {
   text: string;
-  /** Page (PDF, slide, spreadsheet), when the source has one. */
   page?: number;
 }
 
@@ -246,7 +213,6 @@ type Block =
     }
   | { kind: "prose"; text: string; headings: readonly string[] };
 
-/** Scans Markdown into heading, fenced-code and prose blocks while tracking active heading breadcrumbs. */
 function parseBlocks(text: string): Block[] {
   const lines = text.split("\n");
   const blocks: Block[] = [];
@@ -363,7 +329,6 @@ function formatBreadcrumb(headings: readonly string[], maxPrefix: number): strin
   const innerMax = maxPrefix - 2;
   const full = headings.join(" > ");
   if (full.length <= innerMax) return `# ${full}`;
-  // Keep the most specific trailing heading when the full path is long.
   const tail = headings.at(-1) ?? full;
   if (tail.length <= innerMax) return `# ${tail}`;
   if (innerMax < 2) return "";
@@ -380,7 +345,6 @@ function formatBreadcrumb(headings: readonly string[], maxPrefix: number): strin
   return `# ${tail.slice(0, cut)}…`;
 }
 
-/** Picks a breadcrumb prefix and remaining body budget such that `prefix + sep + body <= cap`. */
 function fitPrefix(
   headings: readonly string[],
   cap: number,
@@ -393,7 +357,6 @@ function fitPrefix(
   return { prefix, budget: cap - cost };
 }
 
-/** Finds the best cut point within `budget` characters of `text` starting at `at`. */
 function proseCutEnd(text: string, at: number, budget: number): number {
   const safeBudget = Math.max(1, budget);
   let end = safeSliceEnd(text, at, Math.min(text.length, at + safeBudget));
@@ -407,7 +370,6 @@ function proseCutEnd(text: string, at: number, budget: number): number {
   return end;
 }
 
-/** Advances `at` after emitting `text.slice(at, end)` with bounded overlap aligned to a word start. */
 function proseNextAt(text: string, at: number, end: number, budget: number): number {
   const overlap = Math.min(CHUNK_OVERLAP, Math.floor(Math.max(1, budget) / 4));
   let nextAt = safeSliceStart(text, Math.max(at + 1, end - overlap), at + 1);
@@ -416,7 +378,6 @@ function proseNextAt(text: string, at: number, end: number, budget: number): num
   return nextAt > at && nextAt < end ? nextAt : end;
 }
 
-/** Splits a single prose block that exceeds the available budget, cutting at paragraph/sentence/line/word. */
 function splitProse(text: string, budget: number): string[] {
   const pieces: string[] = [];
   let at = 0;
@@ -430,7 +391,6 @@ function splitProse(text: string, budget: number): string[] {
   return pieces;
 }
 
-/** Longest contiguous run of `ch` anywhere inside `lines`. */
 function maxCharRun(lines: readonly string[], ch: "`" | "~"): number {
   let max = 0;
   for (const line of lines) {
@@ -447,11 +407,7 @@ function maxCharRun(lines: readonly string[], ch: "`" | "~"): number {
   return max;
 }
 
-/**
- * Chooses opening and closing fence lines that cannot be prematurely closed by any sliced line in
- * `lines` while leaving at least 1 character of inner budget inside `budget`. Returns `null` if no
- * safe fence wrapper fits within `budget`.
- */
+/** Picks a fence that cannot be closed by body lines within `budget`. */
 function chooseSafeFence(
   openLine: string,
   closeLine: string,
@@ -482,8 +438,7 @@ function chooseSafeFence(
     }
   }
 
-  // Pathological fence markers (e.g. 700+/1500+ backticks in the fence or body): pick whichever
-  // delimiter needs the shorter safe run, preserving info metadata when valid and within budget.
+  // Pick whichever delimiter needs the shorter safe run.
   const altCh: "`" | "~" = minBtLen <= minTildeLen ? "`" : "~";
   const altLen = Math.min(minBtLen, minTildeLen);
   const altMarker = altCh.repeat(altLen);
@@ -500,10 +455,6 @@ function chooseSafeFence(
   return null;
 }
 
-/**
- * Splits an oversized fenced code block into balanced fenced chunks within `budget`, preferring
- * function/class boundaries, then blank lines, then line boundaries.
- */
 function splitCodeBlock(
   openLine: string,
   closeLine: string,
@@ -521,7 +472,6 @@ function splitCodeBlock(
   let start = 0;
 
   while (start < lines.length && out.length < maxChunks) {
-    // Expand until adding the next line would overflow innerBudget.
     let len = 0;
     let end = start;
     while (end < lines.length) {
@@ -532,7 +482,6 @@ function splitCodeBlock(
       if (len >= innerBudget) break;
     }
 
-    // Single line longer than innerBudget: slice it cleanly on UTF-16 boundaries with balanced safe fences.
     if (end === start + 1 && (lines[start] as string).length > innerBudget) {
       const longLine = lines[start] as string;
       let k = 0;
@@ -545,7 +494,6 @@ function splitCodeBlock(
       continue;
     }
 
-    // If more code follows, look back for a function/class declaration or blank line in the trailing 70%.
     if (end < lines.length && end - start > 1) {
       let bestFunc = -1;
       let bestBlank = -1;
@@ -574,16 +522,7 @@ function splitCodeBlock(
   return out.length ? out : [`${open}\n${close}`];
 }
 
-/**
- * Splits into chunks of up to `max` UTF-16 code units, preserving Markdown heading breadcrumbs on splits,
- * keeping fenced code blocks intact whenever they fit under `max`, and breaking oversized code blocks
- * on function/class or blank-line boundaries. Every page becomes at least one chunk of its own.
- *
- * UTF-16 surrogate pairs are never split across chunks: every chunk has length `<= max` (for `max >= 1`),
- * except when `max === 1` and a single non-BMP character (2 UTF-16 code units) cannot fit in 1 code unit,
- * in which case that single code point is emitted intact (length 2) rather than emitting a lone surrogate
- * or dropping text.
- */
+/** Never splits UTF-16 surrogates (at `max === 1`, emits a full 2-unit code point intact). */
 export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPart[] {
   const cap = Math.max(1, Math.floor(Number.isFinite(max) ? max : CHUNK_CHARS));
   const minBody = Math.max(1, Math.min(16, Math.floor(cap / 2)));
@@ -619,7 +558,6 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
       if (out.length >= MAX_CHUNKS) break;
 
       if (block.kind === "heading") {
-        // If current chunk cannot also hold this heading, start a fresh chunk at the heading.
         if (current && current.length + 2 + block.text.length > cap) {
           flush();
         }
@@ -646,7 +584,6 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
       const { prefix, budget: bodyBudget } = fitPrefix(block.headings, cap, 2, minBody);
 
       if (block.kind === "code") {
-        // Under the chunk cap: never split a code fence. Flush current chunk first if needed.
         if (block.text.length <= bodyBudget) {
           if (current && current.length + 2 + block.text.length > cap) flush();
           if (!current) startChunk(prefix, block.text);
@@ -657,13 +594,11 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
           }
           continue;
         }
-        // Fits intact within cap without breadcrumb: preserve the code fence whole before splitting.
         if (block.text.length <= cap) {
           flush();
           emit(block.text);
           continue;
         }
-        // Oversized code block (> cap): split on function/blank-line boundaries with balanced fences.
         const remaining = MAX_CHUNKS - out.length;
         const withPrefix = splitCodeBlock(
           block.openLine,
@@ -715,7 +650,6 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
         continue;
       }
 
-      // Prose block.
       if (block.text.length <= bodyBudget) {
         if (!current) {
           startChunk(prefix, block.text);
@@ -734,9 +668,7 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
         }
       }
 
-      // Oversized prose block (or paragraph immediately following a pending heading that overflows cap):
-      // pack the first slice into the remaining space of `current` (avoiding heading-only chunks) and
-      // keep a short final slice in `current` so subsequent sections pack cleanly without hitting MAX_CHUNKS.
+      // Pack oversized prose into remaining chunk space to avoid heading-only chunks.
       let at = 0;
       if (current && cap - current.length - 2 >= minBody) {
         const firstBudget = cap - current.length - 2;
@@ -773,7 +705,6 @@ export function chunkText(parts: readonly TextPart[], max = CHUNK_CHARS): TextPa
   return out;
 }
 
-/** A snippet of up to `size` characters around the first query word that appears in the text. */
 export function snippetFor(text: string, q: TextQuery, size = 200): string {
   const flat = text.replace(/\s+/g, " ").trim();
   if (flat.length <= size) return flat;
@@ -796,7 +727,6 @@ export function snippetFor(text: string, q: TextQuery, size = 200): string {
   return `${start > 0 ? "…" : ""}${cut}${end < flat.length ? "…" : ""}`;
 }
 
-/** Position in the original text that matches position `i` of the folded text. */
 function mapIndex(original: string, i: number): number {
   let folded = 0;
   for (let k = 0; k < original.length; k++) {
@@ -811,7 +741,6 @@ function mapIndex(original: string, i: number): number {
   return original.length;
 }
 
-/** `has:` facets of a markdown text (link, code, mention). File and image come from the source. */
 export function textFacets(text: string): HasFacet[] {
   const out = new Set<HasFacet>();
   if (/https?:\/\/\S+/i.test(text)) out.add("link");

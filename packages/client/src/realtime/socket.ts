@@ -1,10 +1,3 @@
-// The browser's realtime connection (/api/v1/realtime?workspaceId=). It reconnects on its own with a
-// growing wait and a ceiling, subscribes again to every channel (and live view) it had after each
-// reconnect, and hands each event over already validated against its payload schema. Two close codes end
-// it for good: 4401 (the session ended) and 4003 (the person left the workspace).
-//
-// Events only signal: after a reconnect the app refetches over HTTP (`onReconnect`), since anything that
-// happened while the socket was down was not delivered.
 import { decodeLiveFrame } from "@vanr/contract";
 import { type Clock, systemClock } from "../clock.ts";
 import * as C from "../contract-schemas.ts";
@@ -17,7 +10,6 @@ import {
   isBrowserEvent,
 } from "./events.ts";
 
-/** The part of a WebSocket the client uses (tests pass a fake one). */
 export interface SocketLike {
   readonly readyState: number;
   send(data: string): void;
@@ -38,55 +30,37 @@ export const CLOSE_REMOVED = 4003;
 export const RECONNECT_BASE_MS = 500;
 export const RECONNECT_CAP_MS = 30_000;
 export const PING_EVERY_MS = 25_000;
-/** With no frame at all for this long the connection is taken as dead and replaced. */
 export const SILENCE_LIMIT_MS = 60_000;
-/**
- * A connection counts as healthy once it has stayed open this long; only then does the wait go back to the
- * base. One that drops sooner (accepted, then cut right away) counts as a failed attempt.
- */
+/** Backoff resets only after staying open this long. */
 export const STABLE_AFTER_MS = 30_000;
 
 export type RealtimeStatus = "connecting" | "open" | "reconnecting" | "removed" | "signed_out" | "stopped";
 
-/** Where an event came from: a channel the client subscribed to, the person, or the whole workspace. */
 export type EventScope = { kind: "channel"; channelId: string } | { kind: "user" } | { kind: "workspace" };
 
 export interface RealtimeEvent<E extends BrowserEventName = BrowserEventName> {
   type: E;
   payload: EventPayload<E>;
   scope: EventScope;
-  /** Per-channel monotonic sequence number, when delivered on a channel stream. */
   seq?: number;
-  /** True when replayed from the server's channel buffer after a reconnect. */
   replay?: boolean;
 }
 
 export type AnyRealtimeEvent = { [E in BrowserEventName]: RealtimeEvent<E> }[BrowserEventName];
 
 export interface RealtimeOptions {
-  /** Origin of the server; empty means the page's own (`ws(s)://` + host). */
   baseUrl?: string;
   workspaceId: string;
   createSocket?: (url: string) => SocketLike;
   clock?: Clock;
-  /** 0..1, for the jitter on each wait (tests pass a fixed one). */
   random?: () => number;
-  /** The socket came back after a drop: refetch what may have changed meanwhile. */
   onReconnect?: () => void;
-  /** The connection ended for good (4401 or 4003). */
   onEnded?: (status: "removed" | "signed_out") => void;
-  /** A frame that failed validation or named an event this client doesn't know. Dropped after this. */
   onIgnoredFrame?: (info: { reason: string; frame: unknown }) => void;
-  /** The server stopped sending a channel (access to it was lost). */
   onUnsubscribed?: (channelId: string) => void;
-  /**
-   * The channel's replay buffer could not satisfy `afterSeq` (evicted or server restarted):
-   * the app should refetch the channel's authoritative state over HTTP.
-   */
   onChannelResync?: (channelId: string, reason: ChannelResyncReason) => void;
 }
 
-/** Wait before reconnect attempt `attempt` (0-based): doubling from the base up to the cap, with jitter. */
 export function reconnectDelay(attempt: number, random: () => number): number {
   const ceiling = Math.min(RECONNECT_CAP_MS, RECONNECT_BASE_MS * 2 ** attempt);
   // Between half and all of the ceiling, so many tabs that dropped together don't come back together.
@@ -125,7 +99,6 @@ const ServerFrame = s.union(
 
 type Listener = (event: AnyRealtimeEvent) => void;
 
-/** A real WebSocket behind the SocketLike shape. */
 function browserSocket(url: string): SocketLike {
   const ws = new WebSocket(url);
   // The live view's frames come binary (`@vanr/contract`'s live frame).
@@ -148,7 +121,6 @@ function browserSocket(url: string): SocketLike {
   return adapter;
 }
 
-/** Empty outside a browser. */
 const pageOrigin = () => (globalThis as { location?: { origin: string } }).location?.origin ?? "";
 
 export function realtimeUrl(baseUrl: string, workspaceId: string): string {
@@ -157,10 +129,7 @@ export function realtimeUrl(baseUrl: string, workspaceId: string): string {
   return `${ws}/api/v1/realtime?workspaceId=${encodeURIComponent(workspaceId)}`;
 }
 
-/**
- * The socket of the wiki's live pages (/api/v1/wiki/collab?workspaceId=): each open page keeps its Yjs
- * document in sync over it with the server's Hocuspocus. The session cookie signs it in.
- */
+/** Yjs Hocuspocus socket; authenticates via session cookie. */
 export function wikiCollabUrl(baseUrl: string, workspaceId: string, schemaVersion?: number): string {
   const origin = baseUrl || pageOrigin();
   const ws = origin.replace(/^http/, "ws");
@@ -169,17 +138,12 @@ export function wikiCollabUrl(baseUrl: string, workspaceId: string, schemaVersio
   return `${ws}/api/v1/wiki/collab?workspaceId=${encodeURIComponent(workspaceId)}${version}`;
 }
 
-/**
- * The socket of a collaborative Excalidraw whiteboard (/api/v1/wiki/whiteboard/collab): authenticates
- * with the session cookie and broadcasts validated scene snapshots to co-editors on the same Drive file.
- */
 export function whiteboardCollabUrl(baseUrl: string, workspaceId: string, fileId: string): string {
   const origin = baseUrl || pageOrigin();
   const ws = origin.replace(/^http/, "ws");
   return `${ws}/api/v1/wiki/whiteboard/collab?workspaceId=${encodeURIComponent(workspaceId)}&fileId=${encodeURIComponent(fileId)}`;
 }
 
-/** Opens a whiteboard collaboration socket using the configured factory or the browser WebSocket. */
 export function openWhiteboardSocket(url: string, createSocket?: (url: string) => SocketLike): SocketLike {
   return createSocket ? createSocket(url) : browserSocket(url);
 }
@@ -193,26 +157,15 @@ export class RealtimeClient {
   private cancelStable: (() => void) | null = null;
   private lastFrameAt = 0;
   private readonly channels = new Set<string>();
-  /** Channels whose subscription the server has acknowledged on the current socket. */
   private readonly confirmedChannels = new Set<string>();
-  /** Last confirmed contiguous sequence number per channel, sent as `afterSeq` on reconnect. */
   private readonly channelSeq = new Map<string, number>();
-  /** Stream generation/epoch per channel from the server's `subscribed` ack, sent on reconnect. */
   private readonly channelEpoch = new Map<string, string>();
-  /**
-   * Tracks in-flight channel resumes separately from `channelSeq`: if a live `toUser` event (e.g. seq 3)
-   * arrives while `canReadChannel` is awaiting on the server, it is recorded in `early` without promoting
-   * `confirmed` so a lower replayed sequence (e.g. seq 2) is delivered instead of dropped.
-   */
+  /** In-flight resumes kept apart from `channelSeq` so pre-ack live frames cannot drop earlier replays. */
   private readonly pendingResume = new Map<
     string,
     {
       confirmed: number;
-      /**
-       * Early live frames received before replay finishes, held keyed by `seq` so listeners always
-       * receive replayed + live events in strict ascending `seq` order (and pre-ack drops never
-       * double-deliver unconfirmed events).
-       */
+      /** Early live frames keyed by `seq` to emit replayed and live frames in strict ascending order. */
       buffered: Map<
         number,
         {
@@ -261,7 +214,6 @@ export class RealtimeClient {
     this.connect("connecting");
   }
 
-  /** Closes the connection and stops reconnecting (the app unmounted or switched workspace). */
   stop(): void {
     this.clearTimers();
     this.confirmedChannels.clear();
@@ -274,7 +226,6 @@ export class RealtimeClient {
     this.setStatus("stopped");
   }
 
-  /** Receives the channel's events from now on, across reconnects. */
   subscribe(channelId: string): void {
     this.channels.add(channelId);
     this.sendSubscribe(channelId);
@@ -292,17 +243,14 @@ export class RealtimeClient {
     this.send({ type: "unsubscribe", channelId });
   }
 
-  /** Last confirmed contiguous channel cursor, or undefined before the channel has reported a sequence. */
   channelCursor(channelId: string): number | undefined {
     return this.channelSeq.get(channelId);
   }
 
-  /** Last server stream epoch recorded for `channelId`, if any. */
   channelStreamEpoch(channelId: string): string | undefined {
     return this.channelEpoch.get(channelId);
   }
 
-  /** Tells the channel the person is typing (the server throttles it). */
   typing(channelId: string): void {
     this.send({ type: "typing", channelId });
   }
@@ -321,7 +269,6 @@ export class RealtimeClient {
     this.send({ type: "live_view.input", agentId, events });
   }
 
-  /** Asks for the text of the dialog waiting on a watched live view: it comes as `live_view.dialog`. */
   fetchLiveDialog(agentId: string): void {
     this.send({ type: "live_view.fetch_dialog", agentId });
   }
@@ -348,24 +295,20 @@ export class RealtimeClient {
     return () => this.statusListeners.delete(listener);
   }
 
-  /** Called after each reconnect (not the first connection): what changed meanwhile wasn't delivered. */
   onReconnect(listener: () => void): () => void {
     this.reconnectListeners.add(listener);
     return () => this.reconnectListeners.delete(listener);
   }
 
-  /** Called when the server could not replay a channel continuously and the client must refetch state. */
   onChannelResync(listener: (channelId: string, reason: ChannelResyncReason) => void): () => void {
     this.resyncListeners.add(listener);
     return () => this.resyncListeners.delete(listener);
   }
 
-  /** Whether the server has acknowledged subscribing to `channelId` on the current connection. */
   isChannelSubscribed(channelId: string): boolean {
     return this.confirmedChannels.has(channelId);
   }
 
-  /** Called when the server acknowledges subscribing to a channel (`subscribed`). */
   onChannelSubscribed(listener: (channelId: string) => void): () => void {
     this.subscribedListeners.add(listener);
     return () => this.subscribedListeners.delete(listener);
@@ -564,7 +507,6 @@ export class RealtimeClient {
           notifySubscribed();
           return;
         }
-        // Fresh subscribe (no prior cursor): initialize cursor when no replay frames follow.
         if (
           frame.seq !== undefined &&
           !this.channelSeq.has(frame.channelId) &&
@@ -585,7 +527,6 @@ export class RealtimeClient {
     }
   }
 
-  /** A binary frame is the live view's: its header becomes the event and the raw JPEG goes in `image`. */
   private receiveLiveFrame(data: ArrayBuffer | Uint8Array) {
     const live = decodeLiveFrame(data);
     if (!live) return this.ignore("not a live view frame", data);
@@ -680,9 +621,7 @@ export class RealtimeClient {
           return;
         }
         if (frame.replay === true) {
-          // Flush any earlier buffered live frames (`bufferedSeq < frame.seq`) in ascending order
-          // BEFORE emitting this replayed frame and advancing `confirmed`, so requester-only events
-          // received pre-ack (e.g. seq 2 before channel replay seq 3) are never dropped.
+          // Flush earlier buffered live frames before this replay so pre-ack requester events are not dropped.
           const earlier = [...resume.buffered.entries()]
             .filter(([seq]) => seq < frameSeq)
             .sort((a, b) => a[0] - b[0]);
@@ -704,8 +643,7 @@ export class RealtimeClient {
           }
           return;
         }
-        // Buffer early/concurrent live frames while replay is in progress instead of emitting them
-        // out of order: finishResume will flush them in strict ascending `seq` order once replay ends.
+        // Buffer live frames during replay; `finishResume` flushes them in ascending `seq` order.
         if (!resume.buffered.has(frame.seq)) {
           resume.buffered.set(frame.seq, { frame, raw });
         }

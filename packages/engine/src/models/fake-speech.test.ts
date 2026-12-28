@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { aboutToUse, afterTool, echo, tidy } from "./fake-speech";
 
 test("the answer after the tools shows no id, directive or internal format", () => {
-  // The screenshot case: save and search the history, with the request full of test directives.
   const remembered = afterTool(
     "remember",
     { text: "Trip to Chicago in November" },
@@ -39,14 +38,12 @@ test("known answers are reworded for the reader; the rest is only cleaned up", (
   expect(
     afterTool("browser_navigate", { url: "airbnb.com" }, "Airbnb — https://airbnb.com/\n\nLong text", false),
   ).toBe("Went to the site: Airbnb — https://airbnb.com/");
-  // A command: what it printed; on error, the code and the stderr.
   expect(afterTool("execute_code", { command: "echo hi" }, "exit code: 0\nstdout:\nhi\n", false)).toBe(
     "Ran the command: hi.",
   );
   expect(afterTool("execute_code", { command: "false" }, "exit code: 2\nstderr:\nboom", true)).toBe(
     "I couldn't run the command: exited with code 2: boom.",
   );
-  // The end of a request to a person: the structured result becomes a sentence, with the reason and the note.
   const failed =
     'Handoff result: {"result":"not_done","status":"failed","reason":"site_blocked","note":"nothing showed up"}\nThe person could not do it.';
   expect(afterTool("browser_ask_person", {}, failed, true)).toBe(
@@ -60,7 +57,6 @@ test("known answers are reworded for the reader; the rest is only cleaned up", (
   expect(
     afterTool("browser_ask_person", {}, 'Handoff result: {"result":"not_done","status":"expired"}', true),
   ).toBe("I couldn't ask a person for help in the browser: nobody finished in time.");
-  // A tool the table does not know: says the name and the cleaned-up result.
   expect(afterTool("github_open_pr", {}, "Opened PR pr_abcdefgh12 on repo", false)).toBe(
     "Used github_open_pr: Opened PR on repo.",
   );
@@ -80,7 +76,6 @@ test("the speech before the tools and the echo without tools", () => {
 });
 
 test("review: a directive with a list, a directive cut in the middle, empty output, a timeout and reminders", () => {
-  // A directive with `]` inside the JSON (the ask_user choices) and a directive cut before another line.
   expect(
     afterTool(
       "list_events",
@@ -89,9 +84,7 @@ test("review: a directive with a list, a directive cut in the middle, empty outp
       false,
     ),
   ).toBe("Checked the calendar: Ask this; Note.");
-  // A wiki link is not a directive: it stays.
   expect(echo("see [[Vacation]] and tell me")).toBe("Got the request: see [[Vacation]] and tell me.");
-  // `echo $EMPTY`: the marker has no content after trimming.
   expect(afterTool("execute_code", {}, "exit code: 0\nstdout:\n\n", false)).toBe(
     "Ran the command: no output.",
   );

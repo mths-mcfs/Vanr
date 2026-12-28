@@ -1,4 +1,3 @@
-// Manual row order by fractional keys: inserting between two rows writes only the new one.
 // A port of the algorithm of Rocicorp's `fractional-indexing` (CC0-1.0, https://github.com/rocicorp/fractional-indexing),
 // with base 62 digits. The order is byte order: in Postgres, `ORDER BY position COLLATE "C"`.
 
@@ -35,7 +34,6 @@ function integerPart(key: string): string {
   return key.slice(0, len);
 }
 
-/** A well-formed key (the server rejects keys that are not). */
 export function isPosition(key: string): boolean {
   try {
     if (!/^[0-9A-Za-z]{2,1024}$/.test(key) || key === SMALLEST_INT) return false;
@@ -86,7 +84,6 @@ function decrement(x: string): string | null {
   return h + digs.join("");
 }
 
-/** A key strictly between `a` and `b` (null = no bound on that side). */
 export function keyBetween(a: string | null, b: string | null): string {
   if (a !== null && !isPosition(a)) throw new PositionError(`invalid key: ${a}`);
   if (b !== null && !isPosition(b)) throw new PositionError(`invalid key: ${b}`);
@@ -114,7 +111,6 @@ export function keyBetween(a: string | null, b: string | null): string {
   return i < b ? i : ia + midpoint(a.slice(ia.length), null);
 }
 
-/** `n` ordered keys between `a` and `b`, short even for a large n (CSV import). */
 export function keysBetween(a: string | null, b: string | null, n: number): string[] {
   if (n <= 0) return [];
   if (n === 1) return [keyBetween(a, b)];

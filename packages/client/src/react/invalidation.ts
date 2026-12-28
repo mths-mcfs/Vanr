@@ -1,8 +1,3 @@
-// What each realtime event makes stale, as a table: event -> the cache keys to refetch. An event that
-// changes nothing cached says why instead. High-frequency message events (`message.posted`,
-// `message.updated`, `message.deleted`) surgically patch existing matching message pages in place
-// while still invalidating derived lists (unread counts, pins, threads, filtered views). A test walks
-// the server's event table and fails if an event is in neither place.
 import type { QueryClient } from "@tanstack/react-query";
 import type { Message } from "@vanr/contract";
 import type { MethodName } from "../api/index.ts";
@@ -20,7 +15,6 @@ export type InvalidationRule<E extends BrowserEventName> =
   | { keys: (payload: EventPayload<E>, ctx: InvalidationContext) => KeyPrefix[] }
   | { none: string };
 
-/** A prefix inside the event's workspace; undefined values are dropped (they would match nothing). */
 const ws =
   (ctx: InvalidationContext) =>
   (method: MethodName, extra: Record<string, string | null | undefined> = {}): KeyPrefix => {
@@ -139,7 +133,6 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
   "channel.unread": { keys: (_p, ctx) => [ws(ctx)("listChannels"), ws(ctx)("getDms")] },
   "channel.budget": { keys: (_p, ctx) => [ws(ctx)("listChannels")] },
 
-  // An approval is also an item of the decision queue (`action_approval`).
   "approval.requested": {
     keys: (p, ctx) => [
       ws(ctx)("listApprovals"),
@@ -394,7 +387,6 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
     ],
   },
   "desk.bridge_updated": {
-    // A rebind or a pause changes what an open conversation's header says about its sector and replies.
     keys: (_p, ctx) => [ws(ctx)("listDeskBridges"), ws(ctx)("getDeskConversation")],
   },
   "desk.conversation_updated": {
@@ -422,9 +414,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
         k("getSectorBudget", { sectorId }),
         k("listSectorMembers", { sectorId }),
         k("listSectorGrants", { sectorId }),
-        // A paused or archived sector changes what its processes may do.
         k("listProcesses"),
-        // Sector membership or status changes affect which projects, tasks, files, notifications, tags, templates, views, checklists, links, and sessions a reader can see.
         k("listProjects"),
         k("getProject"),
         k("listWorkTags"),
@@ -443,7 +433,6 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
         k("getFile"),
         k("listNotifications"),
         k("listNotificationCounts"),
-        // ...whether its desk conversations reply on their own, and what a bridge bound to it may reach.
         k("getDeskConversation"),
         k("getDeskSectorResources", { sectorId }),
       ];
@@ -469,7 +458,6 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
         k("listProcessRuns", { processId }),
         k("getProcessRun", { processId, runId }),
         k("listProcessRunSteps", { processId, runId }),
-        // A run's waits and asks are items of the queue, and its spend is the sector's.
         k("listDecisions"),
         k("getSectorBudget", { sectorId: p.sectorId }),
       ];
@@ -491,11 +479,9 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
   },
 };
 
-/** The prefixes an event makes stale (empty for the ones that change nothing cached). */
 export function keysForEvent(event: AnyRealtimeEvent, workspaceId: string): KeyPrefix[] {
   const rule = INVALIDATION[event.type] as InvalidationRule<typeof event.type>;
   if ("none" in rule) return [];
-  // `event` pairs its type with its payload; the table is indexed the same way.
   return (rule.keys as (p: unknown, ctx: InvalidationContext) => KeyPrefix[])(event.payload, {
     workspaceId,
     scope: event.scope,
@@ -652,9 +638,7 @@ function hasRepublishSignals(message: Message): boolean {
 }
 
 function isAmbiguousMainFeedInsert(current: readonly Message[], message: Message): boolean {
-  // An unseen message cannot be proved to belong in the main channel feed if it carries republish or
-  // existing-thread signals (for example a moved thread root with `source_channel_id != null`
-  // republished on retract, redo, delete, or quote scrub, or an older historical message).
+  // Unseen republishes or moved thread roots cannot be proved to belong in the main feed.
   if (hasRepublishSignals(message)) return true;
   const last = current.at(-1);
   if (last !== undefined && compareIsoTimestamps(message.createdAt, last.createdAt) < 0) return true;
@@ -693,8 +677,7 @@ function classifyEditOrder(existing: Message, incoming: Message): "apply" | "sta
   const wasRetracted = existing.meta?.retracted !== undefined;
   const isRetracted = incoming.meta?.retracted !== undefined;
   if (!wasRetracted && isRetracted) return "apply";
-  // Leaving retraction could be a legitimate redo or a delayed original `message.posted` echo:
-  // route to fallback reconciliation so a stale echo never resurrects retracted content.
+  // Leaving retraction may be a redo or stale echo; reconcile instead of resurrecting.
   if (wasRetracted && !isRetracted) return "tie";
   // Never let a delayed echo resurrect a scrubbed quote excerpt or un-delete a file attachment flag.
   if (
@@ -722,10 +705,7 @@ function hasScrubbedQuoteChange(existing: Message, incoming: Message): boolean {
 }
 
 function mergeExistingMessage(existing: Message, incoming: Message): Message {
-  // Shared channel events omit reader-specific fields (`usage` when `seesSpend` is false, `runId`
-  // for closed draft runs) and `postMessage` echoes omit hydrated extras (`actions`, `reactions`,
-  // `memories`, `receipts`). Apply confirmed event fields while preserving hydrated reader state
-  // and never regressing a cached root's `replyCount` on concurrent edits/republishes.
+  // Preserve hydrated reader fields and replyCount; events and echoes omit reader-specific fields.
   const isDeleted = incoming.deletedAt != null;
   const isRetracted = incoming.meta?.retracted !== undefined;
   return {
@@ -776,8 +756,7 @@ function patchPosted(
   parsed: ParsedMessageKey,
   knownMovedThread: boolean,
 ): PatchResult {
-  // Always replace an existing message in place (e.g. retractions or quote updates republished via
-  // `message.posted`), preserving page order, historical cursor boundaries, and hydrated reader fields.
+  // Replace existing messages in place to preserve page order, cursors, and hydrated fields.
   const existingIndex = current.findIndex((m) => m.id === message.id);
   if (existingIndex >= 0) {
     const existing = current[existingIndex];
@@ -793,8 +772,7 @@ function patchPosted(
       if (order === "tie") return { kind: "fallback" };
       const next = current.slice();
       next[existingIndex] = mergeExistingMessage(existing, message);
-      // Mask retractions and scrubbed quotes immediately, and reconcile with the server so a delayed
-      // undo snapshot arriving after redo cannot permanently hide a redone post or its quote excerpt.
+      // Reconcile retractions/scrubbed quotes so a late undo echo cannot hide a redo.
       const needsReconcile =
         (existing.meta?.retracted === undefined && message.meta?.retracted !== undefined) ||
         hasScrubbedQuoteChange(existing, message);
@@ -805,7 +783,6 @@ function patchPosted(
   // Never append new messages into historical cursor pages (`before` set): preserve pagination boundaries.
   if (parsed.before !== undefined) return { kind: "unchanged" };
   if (parsed.threadId === undefined) {
-    // Channel main feed excludes thread replies, routine test openers, and explicitly moved thread roots.
     if (
       message.threadId !== null ||
       message.meta?.routine?.test === true ||
@@ -813,8 +790,7 @@ function patchPosted(
     ) {
       return { kind: "unchanged" };
     }
-    // Cached moved thread info can be stale after `return` clears `source_channel_id` on the server, so
-    // route known-moved thread republishes to fallback reconciliation rather than dropping permanently.
+    // Cached moved-thread state may lag `return`; reconcile instead of dropping permanently.
     if (knownMovedThread || isAmbiguousMainFeedInsert(current, message)) return { kind: "fallback" };
   } else if (message.threadId !== parsed.threadId && message.id !== parsed.threadId) {
     return { kind: "unchanged" };
@@ -898,9 +874,7 @@ function isPatchableMessageEvent(event: AnyRealtimeEvent): event is PatchableMes
 }
 
 interface PatchOutcome {
-  /** Non-standard or filtered message queries that need standard invalidation. */
   fallbackKeys: (readonly unknown[])[];
-  /** Matching message queries with an in-flight fetch that could overwrite our patch with stale data. */
   inFlightKeys: (readonly unknown[])[];
 }
 
@@ -926,8 +900,7 @@ function matchesMessageEvent(event: PatchableMessageEvent, parsed: ParsedMessage
 
 function shouldReconcileInFlight(event: PatchableMessageEvent, parsed: ParsedMessageKey): boolean {
   if (!matchesMessageEvent(event, parsed)) return false;
-  // Brand-new `message.posted` events cannot affect historical cursor pages (`before` set),
-  // whereas republishes, edits, and deletes can.
+  // New `message.posted` skips historical cursor pages (`before` set); updates/deletes still apply.
   if (parsed.before !== undefined && event.type === "message.posted") {
     return hasRepublishSignals(event.payload.message);
   }
@@ -979,11 +952,6 @@ function patchMaskingOnly(current: readonly Message[], event: PatchableMessageEv
   return current;
 }
 
-/**
- * Surgically updates existing cached `listChannelMessages` pages for `message.posted`, `message.updated`,
- * and `message.deleted`. Returns keys of filtered/non-standard queries and in-flight queries that still
- * need reconciliation.
- */
 export function patchMessageCacheForEvent(
   qc: QueryClient,
   event: PatchableMessageEvent,
@@ -1017,8 +985,7 @@ export function patchMessageCacheForEvent(
       continue;
     }
     if (query.state.isInvalidated) {
-      // Preserve pending invalidation (e.g. reconnect/resync or back-to-back undo republishes),
-      // while still masking deletions, retractions, and scrubbed quotes immediately on cached rows.
+      // Preserve pending invalidation while immediately masking deletions, retractions, and quotes.
       let masked = false;
       if (Array.isArray(query.state.data)) {
         const current = query.state.data as readonly Message[];
@@ -1036,7 +1003,6 @@ export function patchMessageCacheForEvent(
       continue;
     }
     if (query.state.status === "error") {
-      // Failed queries (even with stale data) recover via fallback invalidation instead of staying stuck.
       if (inFlight && shouldReconcileInFlight(event, parsed)) {
         inFlightKeys.push(query.queryKey);
       } else {
@@ -1068,7 +1034,6 @@ export function patchMessageCacheForEvent(
         else fallbackKeys.push(query.queryKey);
       } else if (result.kind === "patched") {
         qc.setQueryData(query.queryKey, result.next);
-        // If a pre-event fetch is still in flight, replace it so its older snapshot cannot clobber the patch.
         if (inFlight) inFlightKeys.push(query.queryKey);
       } else if (inFlight && shouldReconcileInFlight(event, parsed)) {
         inFlightKeys.push(query.queryKey);
@@ -1087,11 +1052,9 @@ export function patchMessageCacheForEvent(
         else fallbackKeys.push(query.queryKey);
       } else if (result.kind === "patched") {
         qc.setQueryData(query.queryKey, result.next);
-        // If a pre-event fetch is still in flight, replace it so its older snapshot cannot clobber the patch.
         if (inFlight) inFlightKeys.push(query.queryKey);
       } else if (inFlight && shouldReconcileInFlight(event, parsed)) {
-        // Unseen or stale edited IDs must not mutate idle pages, but an in-flight fetch may have
-        // already read the pre-event row on the server and must be replaced before it resolves.
+        // Skip idle pages for unseen IDs, but replace in-flight fetches that may read the pre-event row.
         inFlightKeys.push(query.queryKey);
       }
       continue;
@@ -1101,11 +1064,9 @@ export function patchMessageCacheForEvent(
 
     if (next !== current) {
       qc.setQueryData(query.queryKey, next);
-      // If a pre-event fetch is still in flight, replace it so its older snapshot cannot clobber the patch.
       if (inFlight) inFlightKeys.push(query.queryKey);
     } else if (inFlight && shouldReconcileInFlight(event, parsed)) {
-      // Unseen deleted IDs must not mutate idle pages, but an in-flight fetch may have
-      // already read the pre-event row on the server and must be replaced before it resolves.
+      // Skip idle pages for unseen deletes, but replace in-flight fetches that may read the pre-delete row.
       inFlightKeys.push(query.queryKey);
     }
   }
@@ -1179,11 +1140,7 @@ function patchThreadReplyCountForEvent(
 }
 
 async function cancelUnreplaceableInFlight(qc: QueryClient, queryKey: readonly unknown[], exact: boolean) {
-  // Cancel matching in-flight fetches that `refetchQueries(..., { cancelRefetch: true })` would not
-  // replace: initial no-data fetches (`status === "pending"` / `data === undefined`), which TanStack
-  // Query reuses, and inactive/disabled/static fetches that could resolve later and clear `isInvalidated`.
-  // Active queries with cached data rely on `cancelRefetch: true` (silent cancel) so freshly masked
-  // cache entries are never reverted back to `#revertState` while the replacement fetch runs.
+  // Cancel pending/inactive fetches `cancelRefetch` skips; active ones cancel silently to avoid `#revertState`.
   const toCancel = qc
     .getQueryCache()
     .findAll({ queryKey, ...(exact ? { exact: true } : {}) })
@@ -1208,7 +1165,6 @@ async function invalidatePrefixReconcilingInFlight(qc: QueryClient, queryKey: re
   await qc.invalidateQueries({ queryKey });
 }
 
-/** Refetches all channel-scoped and derived queries after a realtime channel resync signal. */
 export async function invalidateForChannelResync(
   qc: QueryClient,
   workspaceId: string,

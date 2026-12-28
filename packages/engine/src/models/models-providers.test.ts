@@ -1,5 +1,3 @@
-// Catalog, pricing and wire-level checks for the six added native API providers: xAI, DeepSeek, Mistral, Kimi,
-// Inception and Muse.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { CREDENTIAL_PROVIDERS } from "@vanr/contract";
 import { costUsd, usageLines } from "../usage";
@@ -309,7 +307,6 @@ interface ProviderCase {
 }
 
 const CASES: readonly ProviderCase[] = [
-  // 1000 in + 100 out
   { kind: "xai", model: "grok-4.7", path: "/responses", protocol: "responses", expectedCostUsd: 0.0026 },
   {
     kind: "deepseek",
@@ -607,7 +604,6 @@ describe("customProvider wire behavior", () => {
     }).stream(request("gpt-6.2-sol", { maxTokens: 4096 }))) {
       // drain
     }
-    // Same reasoning-capable model (`gpt-6-luna`, thinkingLevelMap.off = "none") across default, "high", and "off".
     await run("openai", request("gpt-6-luna", { maxTokens: 4096 }));
     for await (const _ of piProvider("openai", "sk-openai-workspace", {
       baseUrl: api.url.origin,
@@ -637,7 +633,6 @@ describe("customProvider wire behavior", () => {
     expect(sent[4]?.body.include).toContain("reasoning.encrypted_content");
     expect(sent[5]?.body.include).toBeUndefined();
 
-    // mercury-2 has a 128,000-token window; pack oversized tools and pin a trailing small tool.
     const hugeDescription = "word ".repeat(50_000);
     const smallTool = {
       name: "small",
@@ -680,7 +675,6 @@ describe("customProvider wire behavior", () => {
     expect(tools.map((t) => t.name)).toEqual(snapshot);
     expect(kept.map((t) => t.name)).toEqual(["pinned_last", "first_unpinned"]);
 
-    // Three images reserve 3 * IMAGE_TOKENS tokens (4,800), leaving no budget for a large tool set in a 5,000-token input window.
     const bigTool = tool("big_tool", "word ".repeat(200));
     const twoImages = request("demo", {
       messages: [
@@ -706,10 +700,8 @@ describe("customProvider wire behavior", () => {
       ],
     });
     expect(IMAGE_TOKENS).toBe(1600);
-    // 5,000 window - 100 maxOut - 100 safety = 4,800 inputBudget; 2 images = 3,200 -> room left for bigTool (~200 tok).
     const withRoom = await fitToolsToBudget([bigTool], twoImages, 5_000, 100);
     expect(withRoom.map((t) => t.name)).toEqual(["big_tool"]);
-    // 3,400 window - 100 maxOut - 68 safety = 3,232 inputBudget; 2 images = 3,200 -> only ~32 tokens left, trims bigTool.
     const starved = await fitToolsToBudget([bigTool], twoImages, 3_400, 100);
     expect(starved).toEqual([]);
   });

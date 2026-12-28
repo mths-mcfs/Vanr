@@ -1,16 +1,11 @@
-// Writes a domain event in the caller's transaction: the event exists exactly when the change committed.
 import type { DomainEventInput } from "@vanr/contract";
 import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
 import { newId } from "../ids";
 import { domainEvents } from "./schema/events";
 
-/** Any Drizzle database or transaction over Postgres. */
 type Writer = Pick<PgDatabase<PgQueryResultHKT, Record<string, unknown>>, "insert">;
 
-/**
- * Inserts the event and returns its id. With a `dedupeKey` already recorded in the workspace, it inserts
- * nothing and returns null: the producer retried and the first event stands.
- */
+/** Returns null when `dedupeKey` already exists in the workspace. */
 export async function insertDomainEvent(tx: Writer, event: DomainEventInput): Promise<string | null> {
   const id = newId("evt");
   const rows = await tx

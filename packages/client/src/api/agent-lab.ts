@@ -1,4 +1,3 @@
-// The agent lab: test cases, evaluations, drafts from a description and memory consolidation.
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";
 import * as s from "../schema.ts";

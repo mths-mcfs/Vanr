@@ -1,7 +1,3 @@
-// Signed runner updates. The server signs the bundle manifest (version, sha256, size) with Ed25519; the
-// runner checks it with the public key pinned in its own code and rejects a manifest without a signature, with
-// a wrong signature or with an equal or older version. Keys travel raw in base64 (32 bytes): the private one
-// is the seed, the public one is the point.
 import {
   createPrivateKey,
   createPublicKey,
@@ -27,7 +23,6 @@ export const updateManifest = z.object({
     .int()
     .min(1)
     .max(50 * 1024 * 1024),
-  /** Path of the bundle on the server (the signed sha256 is what guarantees the content). */
   url: z.string().startsWith("/").max(200),
   signature: z.string().max(200).optional(),
 });
@@ -57,7 +52,6 @@ const publicKeyOf = (rawB64: string): KeyObject =>
     type: "spki",
   });
 
-/** Public key (raw base64) that matches the seed. */
 export const publicKeyFor = (seedB64: string) =>
   createPublicKey(privateKeyOf(seedB64))
     .export({ format: "der", type: "spki" })
@@ -94,7 +88,6 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-/** New key pair (for the runner signing key script): seed and public key, both in base64. */
 export function generateUpdateKeys(): { seed: string; publicKey: string } {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   return {

@@ -54,7 +54,6 @@ describe("terminal output for the model", () => {
   });
 
   test("a huge, pathological input ends fast", () => {
-    // Process CPU, not wall clock: on a loaded machine only the clock grows.
     const cpu = () => {
       const u = process.cpuUsage();
       return (u.user + u.system) / 1000;
@@ -71,7 +70,6 @@ test("erasing in the line hides what the command erased", () => {
   expect(plainTerminal("ERROR: failed\r\x1b[2KOK\n")).toBe("OK\n");
   expect(plainTerminal("loading 50%\r\x1b[Kdone\n")).toBe("done\n");
   expect(plainTerminal("\x1b[31mred\x1b[0m\n")).toBe("red\n");
-  // `ESC[1K` erases through the cursor's cell; the cursor stays where it was.
   expect(plainTerminal("abc\r\x1b[1K")).toBe(" bc");
   expect(plainTerminal("abcdef\b\b\b\x1b[1Kx")).toBe("   xef");
   expect(plainTerminal("abcdef\b\b\x1b[2Kx")).toBe("    x");

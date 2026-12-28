@@ -1,5 +1,4 @@
-// Connection to a customer's database (the databases integration). Queries run in a READ ONLY
-// transaction. Postgres enforces statement_timeout; PGlite in tests stores it but does not enforce it.
+// READ ONLY customer DB queries; PGlite stores but does not enforce `statement_timeout`.
 import { isIP } from "node:net";
 import type { PGlite } from "@electric-sql/pglite";
 import postgres from "postgres";
@@ -10,7 +9,6 @@ export interface SqlResult {
 }
 
 export interface ReadOnlySession {
-  /** One SELECT/VALUES/TABLE/WITH query usable as a subquery, without a terminating semicolon. */
   query(text: string): Promise<SqlResult>;
 }
 
@@ -26,22 +24,16 @@ export interface SqlTarget {
   username: string;
   password: string;
   sslmode: "disable" | "require" | "verify-full";
-  /** Address already checked for connecting; `host` is still the name used for TLS. */
   address?: string;
 }
 
 export type SqlConnector = (target: SqlTarget) => Promise<SqlConnection>;
 
-/** Statement timeout for the current transaction, never below 100 ms. */
 const timeoutSql = (ms: number) => `set local statement_timeout = ${Math.max(100, Math.floor(ms))}`;
 
-/**
- * The server parses input as a subquery, excluding transaction/session commands without a SQL parser
- * here. The caller must also use the extended protocol, so input cannot escape into a second command.
- */
+/** Subquery + extended protocol blocks transaction/session commands and multi-statement injection. */
 const readQuery = (text: string) => `select * from (\n${text}\n) as read_only_query`;
 
-/** Real Postgres. One connection per use; the caller closes it. */
 export const postgresConnector: SqlConnector = async (t) => {
   const sql = postgres({
     host: t.address ?? t.host,
@@ -79,7 +71,6 @@ export const postgresConnector: SqlConnector = async (t) => {
   return { readOnly, close: () => sql.end({ timeout: 2 }) };
 };
 
-/** An already open PGlite (tests): the "customer database" is an in-memory Postgres. */
 export function pgliteConnector(pg: PGlite): SqlConnector {
   return async () => ({
     async readOnly(timeoutMs, fn) {
@@ -126,7 +117,6 @@ function getMemorySnapshot(): Promise<Blob | File> {
   return memorySnapshot;
 }
 
-/** In-memory Postgres for tests that need a "customer database". */
 export async function memoryPostgres(): Promise<PGlite> {
   const [{ PGlite }, loadDataDir] = await Promise.all([import("@electric-sql/pglite"), getMemorySnapshot()]);
   const pg = new PGlite({ loadDataDir, relaxedDurability: true });

@@ -8,7 +8,6 @@ import { Worker } from "node:worker_threads";
 import { lockDataDir } from "./lock";
 
 const made: string[] = [];
-/** A fresh directory under the system temp dir (set TMPDIR to move it). */
 function scratch(): string {
   const dir = mkdtempSync(join(tmpdir(), "vanr-lock-"));
   made.push(dir);
@@ -26,7 +25,6 @@ test("a symlink to an open directory is the same directory", () => {
   try {
     symlinkSync(real, link);
     expect(() => lockDataDir(link)).toThrow("already open");
-    // Through a link to the parent, before the directory exists on disk.
     symlinkSync(root, join(root, "parent"));
     expect(() => lockDataDir(join(root, "parent", "db"))).toThrow("already open");
   } finally {
@@ -34,7 +32,6 @@ test("a symlink to an open directory is the same directory", () => {
   }
 });
 
-/** Real processes and workers use the same acquire/release barrier, without acquisition hooks. */
 function ownerScript(root: string): string {
   const script = join(root, "owner.ts");
   writeFileSync(
@@ -72,7 +69,6 @@ for (const content of [null, "", "999999999"]) {
     try {
       const replies = children.map((child) => once(child, "message"));
       for (const child of children) child.send("acquire");
-      // Every winner keeps its lock until every contender has replied.
       const results = await Promise.all(replies);
       expect(results.filter(([acquired]) => acquired === true)).toHaveLength(content === null ? 1 : 0);
       if (content !== null) expect(readFileSync(`${dir}.lock`, "utf8")).toBe(content);

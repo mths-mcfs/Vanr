@@ -1,15 +1,8 @@
-// A test vault in the Obsidian format: notes with the syntax the import has to understand (front matter
-// with properties, aliases, #tags, [[links]] with link text, heading and block, ![[embeds]], ^block ids,
-// callouts, %% comments, == highlights, tasks, tables, footnotes, math) and two binary attachments. It
-// serves the editor round trip (md → editor → md) and the zip import and export tests. Text written for
-// the test; it does not come from a real vault.
-
 export interface VaultFile {
   path: string;
   text: string;
 }
 
-// A transparent 1×1 PNG and a minimal PDF.
 const PNG_1X1 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==";
 const PDF_MIN =

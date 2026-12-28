@@ -1,5 +1,3 @@
-// The validators: they accept exactly what the contract describes, strip what it doesn't, say where a value
-// went wrong, and the generated file is what the generator makes from today's contract.
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { DEFAULT_MCP_SCOPES } from "@vanr/contract";

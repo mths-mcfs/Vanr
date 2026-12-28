@@ -31,7 +31,6 @@ describe("calendar edges of a rule", () => {
   });
 
   test("a local mean time offset with seconds is kept to the second", () => {
-    // New York before 1883 is local mean time, UTC-4:56:02.
     const at = zonedTime({ y: 1850, m: 6, d: 1 }, 9, 0, "America/New_York");
     expect(at.toISOString()).toBe("1850-06-01T13:56:02.000Z");
     expect(localParts(at, "America/New_York")).toEqual({ y: 1850, m: 6, d: 1, hh: 9, mm: 0 });

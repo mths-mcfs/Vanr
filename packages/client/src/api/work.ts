@@ -1,4 +1,3 @@
-// Routines, the calendar, issues, notifications and Web Push.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";
@@ -17,10 +16,8 @@ export interface CalendarEventBody {
   description?: string | null;
 }
 
-/** Which part of a recurring series a change applies to. */
 export interface SeriesScope {
   scope?: "all" | "following" | "this";
-  /** The occurrence the change starts at (for `this` and `following`). */
   instanceStart?: string;
 }
 
@@ -31,7 +28,6 @@ const Sessions = s.field("sessions", s.array(C.IssueSession));
 export const work = {
   listRoutines: e("GET", "/api/v1/workspaces/:workspaceId/routines", s.field("routines", s.array(C.Routine))),
   createRoutine: e("POST", "/api/v1/workspaces/:workspaceId/routines", C.Routine).body<T.RoutineInput>(),
-  /** Publishes the fields that came as a new version; `version` is the one the screen edited. */
   updateRoutine: e(
     "PATCH",
     "/api/v1/workspaces/:workspaceId/routines/:routineId",
@@ -42,7 +38,6 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/routines/:routineId/draft",
     C.Routine,
   ).body<T.RoutineDraftBody>(),
-  /** Discards or publishes the draft the caller opened (`revision`): one saved since stays (409). */
   discardRoutineDraft: e(
     "DELETE",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/draft",
@@ -58,25 +53,21 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/routines/:routineId/versions",
     s.field("versions", s.array(C.RoutineVersion)),
   ),
-  /** Version `n` at any age, as the list shows it. */
   getRoutineVersion: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/versions/:n",
     C.RoutineVersion,
   ),
-  /** Restores version `n` over the current `version` the caller saw (409 when it moved). */
   restoreRoutineVersion: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/versions/:n/restore",
     C.Routine,
   ).query<{ version: number }>(),
-  /** Runs the draft (or the published version) with writes turned into "would do"; `key` runs once. */
   testRoutine: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/test",
     C.RoutineStarted,
   ).body<T.RoutineTestBody>(),
-  /** Runs again with that run's payload, on the published version; the same `key` runs once. */
   replayRoutineRun: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/runs/:runId/replay",
@@ -93,7 +84,6 @@ export const work = {
   ).body<{
     name?: string;
   }>(),
-  /** `key` is chosen by the client: the same click sent twice runs once. */
   runRoutine: e("POST", "/api/v1/workspaces/:workspaceId/routines/:routineId/run", C.Routine).body<{
     key?: string;
   }>(),
@@ -102,7 +92,6 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/routines/:routineId/estimate",
     C.RoutineEstimate,
   ),
-  /** "Skip this one": the run at that future time doesn't happen (`skip: false` undoes it before the time). */
   skipRoutineRun: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/skips",
@@ -113,7 +102,7 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/routines/:routineId/runs",
     s.field("runs", s.array(C.RoutineRun)),
   ),
-  /** Makes (or replaces) the webhook secret; it is only ever shown in this answer. */
+  /** Secret is returned only in this response. */
   createRoutineWebhookSecret: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/routines/:routineId/webhook-secret",
@@ -151,7 +140,6 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/calendar/events/:eventId",
     NOTHING,
   ).query<SeriesScope>(),
-  /** Picks one of the offered times (`option`, default the first); it becomes the event. */
   confirmCalendarProposal: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/calendar/proposals/:proposalId/confirm",
@@ -168,7 +156,7 @@ export const work = {
     s.field("changes", s.array(C.CalendarEventChange)),
   ),
   getCalendarFeed: e("GET", "/api/v1/workspaces/:workspaceId/calendar/feed", C.CalendarFeed),
-  /** Makes (or replaces) the person's ICS feed; the address with its token only comes in this answer. */
+  /** Token URL is returned only in this response. */
   createCalendarFeed: e("POST", "/api/v1/workspaces/:workspaceId/calendar/feed", C.CalendarFeed),
   revokeCalendarFeed: e("DELETE", "/api/v1/workspaces/:workspaceId/calendar/feed", NOTHING),
   listOutsideCalendars: e(
@@ -192,7 +180,6 @@ export const work = {
     NOTHING,
   ),
   getGoogleCalendar: e("GET", "/api/v1/workspaces/:workspaceId/calendar/google", C.GoogleCalendarStatus),
-  /** The address of Google's consent screen; the browser goes there and comes back to the calendar. */
   connectGoogleCalendar: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/calendar/google/connect",
@@ -259,7 +246,6 @@ export const work = {
     C.Issue,
   ),
   listIssueSessions: e("GET", "/api/v1/workspaces/:workspaceId/issues/:issueId/sessions", Sessions),
-  /** The sessions of the issues the person delegated or owns ("My sessions"). */
   listMyIssueSessions: e("GET", "/api/v1/workspaces/:workspaceId/issue-sessions", Sessions),
   listIssueFields: e("GET", "/api/v1/workspaces/:workspaceId/issue-fields", Fields),
   createIssueField: e(
@@ -319,7 +305,6 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/issue-columns/:issueColumnId",
     Columns,
   ).body<T.IssueColumnPatch>(),
-  /** The column's issues move to `moveTo`. */
   deleteIssueColumn: e(
     "DELETE",
     "/api/v1/workspaces/:workspaceId/issue-columns/:issueColumnId",
@@ -356,7 +341,6 @@ export const work = {
     "/api/v1/workspaces/:workspaceId/notifications/:notificationId/save",
     C.AppNotification,
   ).body<{ saved: boolean }>(),
-  /** The notification stays and comes back to the top at `at` (null clears it). */
   remindNotification: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/notifications/:notificationId/remind",

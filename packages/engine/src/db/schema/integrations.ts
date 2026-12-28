@@ -25,11 +25,9 @@ const workspace = () =>
 
 export type ToolAccessLevel = "read" | "write" | "approval" | "off";
 
-/** A tool of an MCP server as stored: what the server said and what the workspace decided. */
 export interface StoredTool {
   name: string;
   description: string;
-  /** Name the workspace gave it (empty = the server's). */
   label: string;
   access: ToolAccessLevel;
   proposedAccess: ToolAccessLevel;
@@ -39,38 +37,27 @@ export interface StoredTool {
   confirmed: boolean;
 }
 
-/** Workspace connection to a catalog connector or to its own MCP server (`custom`). */
 export const connections = pgTable(
   "connections",
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
-    /** Catalog id; "custom" for an own MCP server. */
     connector: text("connector").notNull(),
     custom: boolean("custom").notNull().default(false),
     label: text("label").notNull(),
     accountDisplayName: text("account_display_name"),
-    /** MCP server address (from the catalog or entered). */
     serverUrl: text("server_url"),
     authKind: text("auth_kind", { enum: ["api_key", "oauth", "none"] }).notNull(),
     /** Sealed JSON: {apiKey} or the OAuth tokens. */
     secret: text("secret"),
     tools: jsonb("tools").$type<StoredTool[]>().notNull().default([]),
     vettedAt: ts("vetted_at"),
-    /** `pending`: OAuth started and did not come back. */
     status: text("status", { enum: ["pending", "active", "reauth_required"] })
       .notNull()
       .default("active"),
     createdBy: text("created_by"),
-    /**
-     * An agent's own account: only that agent uses it, instead of the workspace connection for the same
-     * service. null = workspace connection.
-     */
+    /** Agent's own account overrides the workspace connection for that service. */
     agentId: text("agent_id").references(() => agents.id, { onDelete: "cascade" }),
-    /**
-     * The service asked for more scope (`insufficient_scope`): what is still to request and how many times
-     * this same set was requested. Cleared when the person authorizes.
-     */
     scopeRequest: jsonb("scope_request").$type<ScopeRequest | null>(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
@@ -79,25 +66,20 @@ export const connections = pgTable(
   (t) => [
     index("connections_workspace_idx").on(t.workspaceId),
     index("connections_agent_idx").on(t.agentId),
-    // An agent has one own account per service: a second connect of the same service is rejected.
     uniqueIndex("connections_agent_connector_uq")
       .on(t.agentId, t.connector)
       .where(sql`${t.agentId} is not null and ${t.revokedAt} is null and ${t.status} <> 'pending'`),
   ],
 );
 
-/** Pending extra authorization step on an OAuth connection. */
 export interface ScopeRequest {
   /** Union of the scope already requested and what the service required (RFC 6749 §3.3). */
   scope: string;
-  /** Times this same set was requested; at the limit, it stops asking. */
   attempts: number;
-  /** Tool that asked (for the card). */
   tool: string;
   at: string;
 }
 
-/** OAuth round trip (connector, own MCP server, GitHub App): the state is the key. */
 export const oauthStates = pgTable(
   "oauth_states",
   {
@@ -105,7 +87,6 @@ export const oauthStates = pgTable(
     workspaceId: workspace(),
     userId: text("user_id").notNull(),
     kind: text("kind", { enum: ["connector", "github_app", "mail"] }).notNull(),
-    /** Connection (or mail account) the callback completes. */
     targetId: text("target_id"),
     /** Sealed JSON: PKCE verifier, client and token endpoint. */
     secret: text("secret"),
@@ -116,11 +97,7 @@ export const oauthStates = pgTable(
   (t) => [index("oauth_states_exp_idx").on(t.expiresAt)],
 );
 
-/**
- * An agent's permissions as raw scopes. `connectionId` is empty for built-ins and for the special ones: `*`
- * (everything), `tool:<name>` (allow) and `deny:<name>` (deny). On a connection: `connector:*` (the whole
- * connection) or a connector scope (`linear:read`).
- */
+/** Empty `connectionId` for built-ins, `*`, `tool:<name>`, and `deny:<name>`. */
 export const agentGrants = pgTable(
   "agent_grants",
   {
@@ -134,11 +111,7 @@ export const agentGrants = pgTable(
   (t) => [primaryKey({ columns: [t.agentId, t.connectionId, t.scope] })],
 );
 
-/**
- * An agent's restriction in a channel: the channel can only lower the level the workspace granted on a
- * connection (`*` = all). `off` removes it, `read` leaves read-only, `approval` requires a person for every
- * write.
- */
+/** Channel rules can only restrict workspace grants (`*` = all connections). */
 export const agentChannelAccess = pgTable(
   "agent_channel_access",
   {
@@ -156,7 +129,6 @@ export const agentChannelAccess = pgTable(
 export const githubInstallations = pgTable(
   "github_installations",
   {
-    /** GitHub installation id. An installation belongs to a single workspace. */
     id: text("id").primaryKey(),
     workspaceId: workspace(),
     accountUsername: text("account_username").notNull(),
@@ -193,7 +165,6 @@ export const mailConnections = pgTable(
     status: text("status", { enum: ["pending", "active", "reauth_required"] })
       .notNull()
       .default("active"),
-    /** Sealed JSON: servers and password (IMAP) or the hosted account. */
     secret: text("secret"),
     disabledActions: jsonb("disabled_actions").$type<string[]>().notNull().default([]),
     confirmActions: jsonb("confirm_actions").$type<string[]>().notNull().default([]),
@@ -245,12 +216,10 @@ export const dataSources = pgTable(
     sslmode: text("sslmode", { enum: ["disable", "require", "verify-full"] })
       .notNull()
       .default("require"),
-    /** Sealed password. */
     secret: text("secret").notNull(),
     status: text("status", { enum: ["active", "reauth_required"] })
       .notNull()
       .default("active"),
-    /** The database user can write: we warn that a read-only user is better. */
     canWrite: boolean("can_write").notNull().default(false),
     disabledActions: jsonb("disabled_actions").$type<string[]>().notNull().default([]),
     hiddenSuggestion: jsonb("hidden_suggestion").$type<string[]>().notNull().default([]),
@@ -277,7 +246,6 @@ export const agentDatabases = pgTable(
   (t) => [primaryKey({ columns: [t.agentId, t.connectionId] })],
 );
 
-/** Usage with a daily quota: sending email and querying databases. */
 export const integrationUsage = pgTable(
   "integration_usage",
   {
@@ -325,7 +293,6 @@ export const workspaceStorage = pgTable("workspace_storage", {
     .references(() => workspaces.id, { onDelete: "cascade" }),
   kind: text("kind", { enum: ["builtin", "s3"] }).notNull(),
   s3: jsonb("s3").$type<S3ConfigRow>(),
-  /** Sealed JSON: {accessKeyId, secretAccessKey}. */
   secret: text("secret"),
   accessKeyIdPreview: text("access_key_id_preview"),
   secretPreview: text("secret_preview"),
@@ -333,7 +300,6 @@ export const workspaceStorage = pgTable("workspace_storage", {
   updatedAt: updatedAt(),
 });
 
-/** A field of a form an MCP server asked for (`elicitation/create`), already checked. */
 export interface StoredFormField {
   key: string;
   title: string;
@@ -356,11 +322,7 @@ export type ConnectorTaskStatus =
   | "cancelled"
   | "expired";
 
-/**
- * A long task of an MCP server (the Tasks extension): its durable handle. The runtime's tick polls the due ones
- * (`next_poll_at`), taking each with `FOR UPDATE SKIP LOCKED` and a lease (`lease_until`), so two instances
- * never poll the same task.
- */
+/** Polled with `FOR UPDATE SKIP LOCKED` and `lease_until`. */
 export const connectorTasks = pgTable(
   "connector_tasks",
   {
@@ -375,17 +337,12 @@ export const connectorTasks = pgTable(
     channelId: text("channel_id").notNull(),
     threadId: text("thread_id"),
     runId: text("run_id"),
-    /** The person who asked the agent; null when no person started the run (the agent's owner answers then). */
     requestedBy: text("requested_by"),
-    /** The tool's name on the server, its label and the connection's name, as the conversation shows them. */
     tool: text("tool").notNull(),
     toolLabel: text("tool_label").notNull(),
     label: text("label").notNull(),
     remoteTaskId: text("remote_task_id").notNull(),
-    /**
-     * The tool's access and whether a person approved the call, as it was planned: every answer and poll after it
-     * goes out only under the same (a tool moved to "ask for approval" since then stops the task).
-     */
+    /** Pinned at plan time; re-checked on every poll and answer. */
     access: text("access", { enum: ["read", "write", "approval", "off"] })
       .$type<ToolAccessLevel>()
       .notNull(),
@@ -397,22 +354,17 @@ export const connectorTasks = pgTable(
       .notNull(),
     statusMessage: text("status_message"),
     pollIntervalMs: integer("poll_interval_ms").notNull(),
-    /** When the tick takes it next: a poll while open, the card and result while an ended task isn't published. */
     nextPollAt: ts("next_poll_at"),
     expiresAt: ts("expires_at"),
     leaseUntil: ts("lease_until"),
-    /** Open questions (`input_required`), and the ones declined without asking. */
     forms: jsonb("forms").$type<StoredInputForm[]>(),
     declined: jsonb("declined").$type<string[]>(),
     /** Keys of the questions the server took an answer for: a poll that only repeats them is still `working`. */
     answered: jsonb("answered").$type<string[]>().notNull().default([]),
     result: text("result"),
     isError: boolean("is_error").notNull().default(false),
-    /** Rounds of questions the server asked, inline and on the card; past the cap, the task is cancelled. */
     rounds: integer("rounds").notNull().default(0),
-    /** Polls in a row that failed (network, server down); past the cap, the task fails. */
     failures: integer("failures").notNull().default(0),
-    /** The card's message in the conversation. */
     messageId: text("message_id"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
@@ -423,11 +375,6 @@ export const connectorTasks = pgTable(
   ],
 );
 
-/**
- * The agent's own mailbox, at a provider of mailboxes for agents (AgentMail; in memory in tests). One per agent.
- * Mail that arrives comes through the signed webhook and is kept in `agent_mail_inbox_messages`; the agent reads and
- * sends with the `inbox_*` tools.
- */
 export const agentMailInboxes = pgTable(
   "agent_mail_inboxes",
   {
@@ -437,10 +384,8 @@ export const agentMailInboxes = pgTable(
       .notNull()
       .references(() => agents.id, { onDelete: "cascade" }),
     provider: text("provider", { enum: ["agentmail", "memory"] }).notNull(),
-    /** The mailbox's id at the provider (AgentMail's `inbox_id`). */
     remoteId: text("remote_id").notNull(),
     address: text("address").notNull(),
-    /** Sends per day (a 24 h window, the atomic quota in `integration_usage`). */
     dailySendCap: integer("daily_send_cap").notNull().default(20),
     createdBy: text("created_by"),
     createdAt: createdAt(),
@@ -477,10 +422,7 @@ export const agentMailInboxMessages = pgTable(
   ],
 );
 
-/**
- * A personal token for the product's own MCP server: an outside agent (a coding assistant) searches and reads what
- * the person reads, nothing more. Only the SHA-256 is kept; the token is shown once, when created.
- */
+/** Read-only personal MCP token; only SHA-256 is stored. */
 export const mcpTokens = pgTable(
   "mcp_tokens",
   {
@@ -489,7 +431,6 @@ export const mcpTokens = pgTable(
     userId: text("user_id").notNull(),
     name: text("name").notNull(),
     tokenHash: text("token_hash").notNull(),
-    /** The last 4 characters, so the person recognizes the token in the list. */
     hint: text("hint").notNull(),
     scopes: jsonb("scopes").$type<McpScope[]>().notNull().default(["chat", "wiki", "issues"]),
     createdAt: createdAt(),

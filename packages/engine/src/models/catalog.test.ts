@@ -28,7 +28,6 @@ test("catalog charges advisor iterations, one-hour cache and pricing multipliers
       },
     ],
   };
-  // Haiku output: 0.0005. Advisor: (8 cache + 0.02 output) * 2 fast * 1.1 US.
   expect(callCostUsd("claude-haiku-5-5", usage)).toBeCloseTo(17.6445, 10);
 });
 

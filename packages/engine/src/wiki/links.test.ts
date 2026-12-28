@@ -63,7 +63,6 @@ describe("rewriteLinks", () => {
     const md = "[[Old]] [[old#T|a]] ![[Old#^b]] `[[Old]]` [[Other]]";
     const out = rewriteLinks(md, (l) => (l.target.toLowerCase() === "old" ? { target: "New" } : null));
     expect(out).toEqual({ md: "[[New]] [[New#T|a]] ![[New#^b]] `[[Old]]` [[Other]]", count: 3 });
-    // New link text only when asked for; null removes the link text.
     expect(rewriteLinks("[[Old]] [[Old|a]]", () => ({ target: "x", linkText: "New" })).md).toBe(
       "[[x|New]] [[x|New]]",
     );
@@ -123,7 +122,6 @@ describe("resolveTarget", () => {
 
   test("createTargetIndex matches resolveTarget across all stages, ties and edge cases", () => {
     const pages: (LinkPage & { id: string })[] = [
-      // Restricted earlier stage must still beat public later stage.
       { id: "r-slug", slug: "stage-key", title: "Other 1", folder: "deep/a", restricted: true },
       { id: "p-title", slug: "other-title", title: "Stage-Key", folder: "", restricted: false },
       { id: "r-title", slug: "r-title-slug", title: "Title-Key", folder: "deep/b", restricted: true },
@@ -145,15 +143,12 @@ describe("resolveTarget", () => {
         restricted: true,
       },
       { id: "p-fa", slug: "p-fa-slug", title: "Folder Alias", folder: "F", aliases: ["Alias-Key", "Sub"] },
-      // Ties within title stage: public > restricted, then folder.length, then lexical slug, then input order.
       { id: "tie-restricted", slug: "a-tie", title: "Tie", folder: "", restricted: true },
       { id: "tie-long-folder", slug: "a-tie-2", title: "Tie", folder: "longer", restricted: false },
       { id: "tie-slug-b", slug: "b-tie", title: "Tie", folder: "aa", restricted: false },
       { id: "tie-slug-a", slug: "a-tie-3", title: "Tie", folder: "bb", restricted: false },
-      // Exact tie on restricted + folder.length + slug: first entry in input list wins.
       { id: "dup-first", slug: "same-slug", title: "Same", folder: "x", restricted: false },
       { id: "dup-second", slug: "same-slug", title: "Same", folder: "y", restricted: false },
-      // Stage 6 slugify fallback & uppercase slug non-match & prototype keys.
       { id: "slugify-hit", slug: "reunion-notes", title: "Unrelated", folder: "z", aliases: null },
       { id: "upper-slug", slug: "UpperSlug", title: "Different", folder: "" },
       { id: "proto-key", slug: "tostring", title: "constructor", folder: "proto", aliases: ["__proto__"] },
@@ -198,7 +193,6 @@ describe("resolveTarget", () => {
       }
     }
 
-    // Explicit stage-order assertions: restricted slug beats public title; restricted folder/title beats public alias.
     const index = createTargetIndex(pages);
     expect(index.resolve("stage-key")?.id).toBe("r-slug");
     expect(index.resolve("A/B/Item")?.id).toBe("r-ft");
@@ -287,7 +281,6 @@ test("comments can surround fences without exposing links, headings or tags", ()
 test("overlapping comment enclosing tilde fence hides trailing links, block ids, headings and tags", () => {
   const hiddenOnly = "%%\n~~~\ncode\n~~~\n[[private]]\n%%";
   expect(parseWikiLinks(hiddenOnly)).toEqual([]);
-  // codeRanges still keeps the enclosed fence entry for callers that filter fences by opening marker.
   expect(codeRanges(hiddenOnly).length).toBe(2);
 
   const mixed = [
@@ -375,7 +368,6 @@ describe("cleanHeading", () => {
   });
 
   test("runs in linear time on adversarial delimiter and link inputs", () => {
-    // Warm up JIT once before timing linear-time bounds.
     cleanHeading("*a ".repeat(64) + " b*".repeat(64));
 
     const inputs = [

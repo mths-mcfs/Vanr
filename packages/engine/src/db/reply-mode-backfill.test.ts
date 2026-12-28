@@ -1,5 +1,3 @@
-// The reply-mode backfill (0011) over a database migrated up to the migration before it: an agent that answered
-// without a mention keeps doing so, in a channel and in its DM; every other membership, and a new one, mentions.
 import { expect, test } from "bun:test";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +11,6 @@ import { MIGRATIONS_DIR, schema } from "./index";
 
 const BACKFILL = "0012_reply_mode_backfill";
 
-/** The migrations folder without the backfill and everything after it. */
 function before(dir: string): void {
   cpSync(MIGRATIONS_DIR, dir, { recursive: true });
   const path = join(dir, "meta", "_journal.json");
@@ -42,12 +39,9 @@ test("the backfill turns the legacy auto answer into the auto mode, and a new me
       insert into channels (id, workspace_id, name) values ('general', 'w', 'general');
       insert into channels (id, workspace_id, name, kind, visibility, dm_key) values ('dm', 'w', 'dm', 'dm', 'private', 'lia:u');`);
     await db.insert(channelMemberships).values([
-      // Answering every message in #general, and in its DM (the DM always wrote the old flag on).
       { channelId: "general", memberType: "agent", memberId: "lia", autoAnswer: true },
       { channelId: "dm", memberType: "agent", memberId: "lia", autoAnswer: true },
-      // Mention only.
       { channelId: "general", memberType: "agent", memberId: "rui", autoAnswer: false },
-      // A person never has a mode of their own, whatever the flag says.
       { channelId: "general", memberType: "person", memberId: "u", autoAnswer: true },
     ]);
 
@@ -64,7 +58,6 @@ test("the backfill turns the legacy auto answer into the auto mode, and a new me
     expect(await mode("general", "rui")).toBe("mention");
     expect(await mode("general", "u")).toBe("mention");
 
-    // A channel made after the migration: the agent joins mentioning.
     await db.insert(channels).values({ id: "shop", workspaceId: "w", name: "shop" });
     await db.insert(channelMemberships).values({ channelId: "shop", memberType: "agent", memberId: "rui" });
     expect(await mode("shop", "rui")).toBe("mention");

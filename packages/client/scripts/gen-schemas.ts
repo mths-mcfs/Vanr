@@ -1,12 +1,3 @@
-// Generates src/contract-schemas.ts: one runtime validator per type declared in @vanr/contract.
-//
-//   bun run --cwd packages/client schemas
-//
-// The contract is plain TypeScript types, so this reads its source with a small parser for the subset it
-// uses (interfaces with `extends`, literal unions, arrays, tuples, inline objects, `Record`, `Partial`,
-// intersections, one index signature). Each schema is annotated with its contract type and `Schema<T>` is
-// invariant, so the typechecker rejects a schema that doesn't describe exactly its type; a test regenerates
-// the file and fails when the committed copy is stale.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -30,16 +21,12 @@ interface Decl {
   name: string;
   file: string;
   node: Node;
-  /** Bases of an interface, merged before its own fields. */
   bases: string[];
 }
 
 // `ports.ts` holds in-process service interfaces (methods), never a wire type.
 const SKIP = new Set(["index.ts", "permissions.ts", "ports.ts"]);
-/**
- * Optional fields of these types read an unknown value as absent (`s.lenient`): the server may store or
- * send a value a client release doesn't know yet, and one agent's look must not break a whole list.
- */
+/** Unknown values read as absent (`s.lenient`) so newer server agent styles don't break lists. */
 const LENIENT = new Set(["AgentBody", "AgentExtra", "AgentInk", "AgentMouth"]);
 
 function stripComments(src: string): string {
@@ -150,14 +137,13 @@ class Parser {
     }
     return { k: "ref", name: tok, args };
   }
-  /** After `{`: fields up to the matching `}`. */
   members(): Node {
     const fields: Field[] = [];
     let rest: Node | null = null;
     while (!this.eat("}")) {
       this.eat("readonly");
       if (this.eat("[")) {
-        this.next(); // key name
+        this.next();
         this.expect(":");
         this.expect("string");
         this.expect("]");
@@ -176,7 +162,6 @@ class Parser {
   }
 }
 
-/** Every interface and `type X =` declared at the top of the contract sources, in file order. */
 export function readContract(dir: string): Decl[] {
   const decls: Decl[] = [];
   const files = readdirSync(dir)
@@ -220,7 +205,6 @@ class Emitter {
     this.byName = new Map(decls.map((d) => [d.name, d]));
   }
 
-  /** The fields of an object-like type: an interface (with its bases), an inline object or an intersection. */
   fieldsOf(n: Node): { fields: Field[]; rest: Node | null } | null {
     if (n.k === "object") return { fields: n.fields, rest: n.rest };
     if (n.k === "inter") {
@@ -313,7 +297,6 @@ class Emitter {
       return this.emitObject(n);
     }
     if (n.name === "Exclude" && a && b) {
-      // Only over literal unions: what is left of the first after taking out the second.
       const from = this.literalsOf(a);
       const out = this.literalsOf(b);
       if (!from || !out)
@@ -325,7 +308,6 @@ class Emitter {
     return `s.lazy(() => ${n.name})`;
   }
 
-  /** The values of a literal union (through named aliases), or null when it isn't one. */
   literalsOf(n: Node): (string | number | boolean)[] | null {
     if (n.k === "lit") return [n.value];
     if (n.k === "union") {
@@ -357,7 +339,6 @@ class Emitter {
   }
 }
 
-/** Type names the contract's index re-exports (the ones a client can name). */
 export function exportedTypes(dir: string): Set<string> {
   const index = stripComments(readFileSync(join(dir, "index.ts"), "utf8"));
   const names = new Set<string>();

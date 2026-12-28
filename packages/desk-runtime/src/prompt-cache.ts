@@ -1,10 +1,5 @@
-// The static prefix of every desk call: who the business is, its FAQ and its policies. It changes only
-// when the operator changes them, so it is cached for an hour; anything per conversation (the stage, the
-// transcript) goes in the messages after it.
-
 export interface DeskPrefixInput {
   business: string;
-  /** The operator's instructions for this channel (trusted configuration). */
   persona: string;
   faq: readonly { question: string; answer: string }[];
   policies: readonly string[];
@@ -46,11 +41,7 @@ const RULES = [
   "Write short messages in the customer's language.",
 ];
 
-/**
- * The same input always compiles to the same bytes, so the cache keeps hitting. A FAQ that does not fit
- * is refused instead of cut: a truncated FAQ answers wrong without anyone noticing. `limit` can only
- * lower the ceiling, never raise it past `MAX_PREFIX_TOKENS`.
- */
+/** Deterministic byte output for caching; refuses over-limit FAQ instead of truncating. */
 export function compilePrefix(input: DeskPrefixInput, limit = MAX_PREFIX_TOKENS): CompiledPrefix {
   if (!Number.isFinite(limit) || limit <= 0) throw new RangeError(`Invalid prefix limit: ${limit}`);
   const ceiling = Math.min(limit, MAX_PREFIX_TOKENS);

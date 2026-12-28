@@ -27,32 +27,23 @@ const assignment = () =>
 
 export type PlanItemStatusRow = "todo" | "doing" | "blocked_on_you" | "done" | "dropped";
 
-/**
- * Legacy plan, as jsonb on the assignment itself. Only the boot import reads it (the plan lives in
- * `assignment_plan_items`).
- */
+/** Legacy jsonb plan; only boot import reads it. */
 export interface AssignmentPlanRow {
   version: number;
   items: { id: string; title: string; status: PlanItemStatusRow; note?: string }[];
 }
 
-/** Who changed it: a person, the assignment's agent, the verifier (clean context) or the engine. */
 export interface AssignmentActor {
   type: "person" | "agent" | "verifier" | "system";
   id: string | null;
 }
 
-/**
- * Assignment cap: dollars for the harness through the API; job minutes and steps (runs and jobs) for the
- * runner.
- */
 export interface AssignmentLimits {
   dollars: number | null;
   minutes: number | null;
   steps: number | null;
 }
 
-/** Assignment: a goal with its own thread, plan, decisions and submission. */
 export const assignments = pgTable(
   "assignments",
   {
@@ -67,7 +58,6 @@ export const assignments = pgTable(
       .notNull()
       .references(() => agents.id, { onDelete: "cascade" }),
     channelId: text("channel_id").notNull(),
-    /** Id of the root message (the plan card). */
     threadId: text("thread_id").notNull(),
     executor: text("executor", { enum: ["agent", "claude_code", "codex"] })
       .notNull()
@@ -79,27 +69,19 @@ export const assignments = pgTable(
       .notNull()
       .default("when_safe"),
     resumeJobs: boolean("resume_jobs").notNull().default(true),
-    /** Executor model; null uses the agent's. */
     model: text("model"),
     /** Legacy (see AssignmentPlanRow). */
     plan: jsonb("plan").$type<AssignmentPlanRow>().notNull().default({ version: 0, items: [] }),
-    /** Plan version in `assignment_plan_items` (each edit by a person, the agent or the verifier adds 1). */
     planVersion: integer("plan_version").notNull().default(0),
-    /** Durable workflow driving the assignment; a fork changes the id. */
     workflowId: text("workflow_id"),
     limits: jsonb("limits")
       .$type<AssignmentLimits>()
       .notNull()
       .default({ dollars: 5, minutes: 480, steps: 30 }),
-    /** Cap that paused the assignment (null: not paused by a cap). */
     ceiling: text("ceiling").$type<AssignmentLimitKind>(),
-    /** Assignment deadline (optional): once passed, the owner is notified. */
     dueAt: ts("due_at"),
-    /** The engine waits until this time (the agent asked to come back later, decision deadline). */
     wakeAt: ts("wake_at"),
-    /** Why the engine is waiting (working, person, submission, timer, paused, ceiling, stuck...). */
     waitReason: text("wait_reason"),
-    /** What the agent reported (becomes notes.md). */
     findings: jsonb("findings").$type<{ text: string; at: string; prUrl?: string }[]>().notNull().default([]),
     outcome: text("outcome", { enum: ["done", "canceled"] }),
     wikiPageId: text("wiki_page_id"),
@@ -163,10 +145,7 @@ export const assignmentDecisions = pgTable(
       .notNull()
       .default([]),
     messageId: text("message_id"),
-    /**
-     * Decision deadline: once passed, the assignment goes on with the recommendation (or asks again,
-     * without one).
-     */
+    /** Past deadline, continues with recommendation (or re-asks). */
     deadlineAt: ts("deadline_at"),
     createdAt: createdAt(),
   },
@@ -194,7 +173,6 @@ export const assignmentReviews = pgTable(
   (t) => [index("assignment_reviews_assignment_idx").on(t.assignmentId)],
 );
 
-/** Command the executor wants to run that needs a person (assignment autonomy). */
 export const assignmentCommands = pgTable(
   "assignment_commands",
   {
@@ -207,7 +185,6 @@ export const assignmentCommands = pgTable(
     state: text("state", { enum: ["pending", "allowed", "denied", "expired"] })
       .notNull()
       .default("pending"),
-    /** Rules written by "always approve" (e.g. `Bash(npm test *)`). */
     rules: jsonb("rules").$type<string[]>().notNull().default([]),
     always: boolean("always").notNull().default(false),
     decidedBy: text("decided_by"),
@@ -254,7 +231,6 @@ export const assignmentSubmissions = pgTable(
   (t) => [index("assignment_submissions_assignment_idx").on(t.assignmentId)],
 );
 
-/** Autonomy counters (commands allowed automatically, asked, blocked). */
 export const assignmentCommandStats = pgTable("assignment_command_stats", {
   assignmentId: text("assignment_id")
     .primaryKey()
@@ -264,10 +240,7 @@ export const assignmentCommandStats = pgTable("assignment_command_stats", {
   blocked: integer("blocked").notNull().default(0),
 });
 
-/**
- * Plan item (deliverable): the engine reads one at a time, inside a step. Only the verifier writes
- * `passes`; the executor marks `done` and leaves the summary and the proofs.
- */
+/** Only the verifier writes `passes`; executor marks `done`. */
 export const assignmentPlanItems = pgTable(
   "assignment_plan_items",
   {
@@ -275,35 +248,22 @@ export const assignmentPlanItems = pgTable(
     id: text("id").notNull(),
     ord: integer("ord").notNull(),
     title: text("title").notNull(),
-    /** Definition of done (what the verifier checks). */
     criteria: text("criteria").notNull().default(""),
-    /**
-     * Milestone: items of the same milestone are validated together at its end. Without one, the item is
-     * its own milestone.
-     */
     milestone: text("milestone"),
     kind: text("kind", { enum: ["work", "fix", "change"] })
       .notNull()
       .default("work"),
-    /** Fix item: which item it fixes. */
     fixes: text("fixes"),
     status: text("status", { enum: ["todo", "doing", "blocked_on_you", "done", "dropped"] })
       .notNull()
       .default("todo"),
-    /** null: not verified; true/false: the verifier's verdict. */
     passes: boolean("passes"),
     verdict: text("verdict"),
     verifiedAt: ts("verified_at"),
-    /** Verdicts already given to this item (validation rounds). */
     checks: integer("checks").notNull().default(0),
-    /** What the executor says it did. */
     summary: text("summary"),
-    /** Times the engine sent work on this item since a person's last action. */
     turns: integer("turns").notNull().default(0),
-    /**
-     * How many times the loop counters (`turns`, `checks`) were reset. Part of the engine's keys (fix,
-     * verdict, stuck): after "try again", round 1 is a different round 1.
-     */
+    /** Counter reset count scoping engine keys across retries. */
     epoch: integer("epoch").notNull().default(0),
     createdBy: jsonb("created_by").$type<AssignmentActor>().notNull(),
     updatedBy: jsonb("updated_by").$type<AssignmentActor>().notNull(),
@@ -317,7 +277,6 @@ export const assignmentPlanItems = pgTable(
   ],
 );
 
-/** Each plan version: who changed it, what they said and a snapshot of the items. */
 export const assignmentPlanVersions = pgTable(
   "assignment_plan_versions",
   {
@@ -335,11 +294,7 @@ export const assignmentPlanVersions = pgTable(
   (t) => [primaryKey({ columns: [t.assignmentId, t.version] })],
 );
 
-/**
- * Work the engine dispatched, keyed by (assignment, item, attempt). A durable workflow step runs at least
- * once: when repeated, it finds the row and does not dispatch again; the job carries an id derived from the
- * key and the runner rejects the repeat.
- */
+/** Dedupe table for at-least-once workflow dispatch. */
 export const assignmentWork = pgTable(
   "assignment_work",
   {
@@ -349,7 +304,6 @@ export const assignmentWork = pgTable(
     itemId: text("item_id").notNull(),
     n: integer("n").notNull(),
     kind: text("kind", { enum: ["plan", "run", "task"] }).notNull(),
-    /** The run (agent in the conversation) or the job (runner). */
     refId: text("ref_id"),
     status: text("status", { enum: ["starting", "running", "ended"] })
       .notNull()
@@ -384,7 +338,6 @@ export const assignmentEvents = pgTable(
   ],
 );
 
-/** Proof in the submission: diff, test log, screenshot (a file), preview (link) and changed files. */
 export const assignmentProofs = pgTable(
   "assignment_proofs",
   {
@@ -403,7 +356,6 @@ export const assignmentProofs = pgTable(
   (t) => [index("assignment_proofs_assignment_idx").on(t.assignmentId)],
 );
 
-/** How far each person has seen the trail ("what changed since you looked"). */
 export const assignmentSeen = pgTable(
   "assignment_seen",
   {

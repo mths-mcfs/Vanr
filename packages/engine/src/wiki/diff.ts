@@ -1,5 +1,3 @@
-// Difference between two versions of a page: by line, and by word inside a changed line.
-// Long unchanged stretches become a "gap" with the count, as in GitHub's diff.
 import { diffLines, diffWordsWithSpace } from "diff";
 
 export type DiffPart = { kind: "same" | "add" | "del"; text: string };
@@ -12,7 +10,6 @@ const splitLines = (value: string) => {
   return lines;
 };
 
-/** Lines of the difference, with `context` unchanged lines around each change. */
 export function diffText(
   before: string,
   after: string,
@@ -26,7 +23,6 @@ export function diffText(
     const c = changes[i];
     if (!c) continue;
     const next = changes[i + 1];
-    // A block of lines replaced by another of the same size: marks the words that changed.
     if (c.removed && next?.added) {
       const del = splitLines(c.value);
       const add = splitLines(next.value);
@@ -63,7 +59,6 @@ export function diffText(
     if (kind === "del") removed += lines.length;
     for (const t of lines) all.push({ kind, text: t });
   }
-  // Collapses what is far from any change.
   const near = all.map(() => false);
   all.forEach((l, i) => {
     if (l.kind === "same") return;

@@ -1,18 +1,12 @@
-// IP addresses: what kind each one is (public, loopback, private network...) and whether it falls in a CIDR
-// range. The proxy of the agent's browser decides with this after resolving the name, on the runner; the
-// server uses it in its checks before sending the action. No Node dependency: the web app imports it too.
-
 export type AddressKind =
   | "public"
   | "loopback"
   | "link_local"
   | "private"
-  /** 100.64.0.0/10, the provider's network (CGNAT): it reaches hosts that are not on the internet. */
   | "shared"
   /** 0.0.0.0/8 and `::`: on Linux, connecting to it is connecting to the host itself. */
   | "unspecified"
   | "multicast"
-  /** Documentation, benchmark, broadcast, Teredo, discard: nothing legitimate for a browser. */
   | "reserved";
 
 /** Kinds that a range allowed by the owner can open. The others never open. */
@@ -29,8 +23,7 @@ function parseV4(text: string): Uint8Array | null {
   const out = new Uint8Array(4);
   for (let i = 0; i < 4; i++) {
     const p = parts[i] ?? "";
-    // Only the canonical decimal form: "0177.0.0.1" and "0x7f.1" are not IPs here (the browser's URL parser
-    // already converts those forms before they reach the proxy or the rule).
+    // Canonical decimal only; browsers convert octal/hex before the proxy sees them.
     if (!/^(0|[1-9]\d{0,2})$/.test(p)) return null;
     const n = Number(p);
     if (n > 255) return null;
@@ -71,7 +64,6 @@ function parseV6(text: string): Uint8Array | null {
   return out;
 }
 
-/** IP literal (with or without brackets), or null if it is not an IP. */
 export function parseIp(text: string): Ip | null {
   const bare = text.startsWith("[") && text.endsWith("]") ? text.slice(1, -1) : text;
   const v4 = parseV4(bare);
@@ -104,15 +96,12 @@ const zeros = (b: Uint8Array, from: number, to: number) => b.subarray(from, to).
 function v6Kind(b: Uint8Array): AddressKind {
   if (zeros(b, 0, 16)) return "unspecified";
   if (zeros(b, 0, 15) && b[15] === 1) return "loopback";
-  // IPv4 inside IPv6: mapped (::ffff:a.b.c.d), NAT64 (64:ff9b::/96) and 6to4 (2002:AABB:CCDD::) resolve to
-  // the IPv4 inside.
+  // Unwrap IPv4-mapped (`::ffff:`), NAT64 (`64:ff9b::/96`), and 6to4 (`2002::`) addresses.
   if (zeros(b, 0, 10) && b[10] === 0xff && b[11] === 0xff) return v4Kind(b.subarray(12));
-  // The rest of ::/16 (IPv4-compatible ::a.b.c.d, translated ::ffff:0:a.b.c.d) does not go out to the
-  // internet: it stays out, whatever the IPv4 inside.
+  // Rest of `::/16` (IPv4-compatible/translated) stays reserved.
   if (b[0] === 0 && b[1] === 0) return "reserved";
   if (startsWith(b, [0x00, 0x64, 0xff, 0x9b]) && zeros(b, 4, 12)) return v4Kind(b.subarray(12));
-  // Local-use NAT64 (64:ff9b:1::/48): the translator belongs to the person's network and the IPv4 may sit in
-  // any position, depending on the prefix they chose. It counts as a whole private network.
+  // Local-use NAT64 (`64:ff9b:1::/48`) is treated as private.
   if (startsWith(b, [0x00, 0x64, 0xff, 0x9b, 0x00, 0x01])) return "private";
   if (startsWith(b, [0x20, 0x02])) return v4Kind(b.subarray(2, 6));
   const first = b[0] ?? 0;
@@ -128,7 +117,6 @@ function v6Kind(b: Uint8Array): AddressKind {
   return "public";
 }
 
-/** Kind of the address, or null if the text is not an IP. */
 export function addressKind(text: string): AddressKind | null {
   const ip = parseIp(text);
   if (!ip) return null;
@@ -141,11 +129,7 @@ interface Cidr {
   bits: number;
 }
 
-/**
- * A CIDR range (`10.0.0.0/8`, `fd00::/8`) or a single IP. Ranges that are too wide (shorter than /8 on IPv4,
- * /16 on IPv6) are not valid: opening the whole internet this way makes no sense and would open everything at
- * once.
- */
+/** Rejects ranges wider than /8 (IPv4) or /16 (IPv6). */
 export function parseCidr(text: string): Cidr | null {
   const [addr = "", bitsText, extra] = text.trim().split("/");
   if (extra !== undefined) return null;
@@ -178,11 +162,7 @@ function unwrap(ip: Ip): Ip {
 
 type AddressVerdict = { ok: true } | { ok: false; kind: AddressKind };
 
-/**
- * The whole range is a network that can be allowed (loopback, link-local, private, CGNAT): its first and last
- * address fall in the same allowable kind. `8.8.8.0/24` (public, already open) and `10.0.0.0/7` (it takes
- * `11.0.0.0/8`, public) do not pass.
- */
+/** First and last address must share the same openable kind. */
 export function rangeOpenable(text: string): boolean {
   const cidr = parseCidr(text);
   if (!cidr) return false;
@@ -199,10 +179,6 @@ export function rangeOpenable(text: string): boolean {
   return OPENABLE.has(a) && kind(last) === a;
 }
 
-/**
- * May the browser connect to this IP? Public yes; loopback, link-local, private and CGNAT only if a range
- * allowed by the owner covers the address; the rest never.
- */
 export function addressAllowed(text: string, ranges: readonly string[]): AddressVerdict {
   const ip = parseIp(text);
   if (!ip) return { ok: false, kind: "reserved" };

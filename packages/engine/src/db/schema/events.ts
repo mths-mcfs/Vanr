@@ -1,6 +1,4 @@
-// Transactional outbox of domain events. A mutation inserts its event in the same transaction
-// (`insertDomainEvent`), and a consumer claims pending rows later, so an event exists exactly when the change
-// committed.
+// Transactional outbox: events exist exactly when the mutating transaction commits.
 import type { ActorRef, DomainEventStatus } from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
@@ -26,7 +24,6 @@ export const domainEvents = pgTable(
       .notNull()
       .references(() => workspaces.id, { onDelete: "cascade" }),
     sectorId: text("sector_id"),
-    /** `<area>.<what happened>`: `base.row_updated`, `process.decision_resolved`. */
     type: text("type").notNull(),
     subjectKind: text("subject_kind"),
     subjectId: text("subject_id"),
@@ -34,7 +31,6 @@ export const domainEvents = pgTable(
     actor: jsonb("actor").$type<ActorRef>(),
     /** Flag A: the event carries content from outside the workspace (a customer message, an email). */
     untrusted: boolean("untrusted").notNull().default(false),
-    /** Where an untrusted event came from (`desk:<bridgeId>`). */
     source: text("source"),
     /** One event per key in the workspace: a producer that retries inserts it once. */
     dedupeKey: text("dedupe_key"),
@@ -46,7 +42,6 @@ export const domainEvents = pgTable(
     availableAt: ts("available_at").notNull().defaultNow(),
     claimedAt: ts("claimed_at"),
     claimedBy: text("claimed_by"),
-    /** Subscribers that already handled the event: a retry skips them. */
     deliveredTo: jsonb("delivered_to").$type<string[]>().notNull().default([]),
     deliveredAt: ts("delivered_at"),
     lastError: text("last_error"),

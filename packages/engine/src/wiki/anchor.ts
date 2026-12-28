@@ -1,18 +1,8 @@
-// Contextual TextQuoteSelector anchor resolution shared between the server and the web editor.
-// Locates a quoted passage by its surrounding prefix and suffix (and optional stored position hint),
-// resolving unique matches directly, disambiguating repeated occurrences deterministically, and
-// returning null when the passage is gone or ambiguous.
 import type { WikiAnchor } from "@vanr/contract";
 
 export const CONTEXT = 32;
-/** Occurrences of the quote checked one by one when the whole context does not appear. */
 export const LOCATE_CANDIDATES = 500;
-/**
- * When the whole context isn't in the text, the occurrence that keeps the most of it is the candidate, and it
- * takes the comment only if it keeps this share of the context the anchor stored (before and after, added),
- * or one whole side of it at least `MIN_SIDE` long. Otherwise the comment is an orphan: the same words
- * elsewhere, among other text, are not the passage, and in doubt the comment is not moved.
- */
+/** Minimum context share (or one `MIN_SIDE` side) before treating anchor as orphaned. */
 export const MIN_CONTEXT_SHARE = 0.6;
 export const MIN_SIDE = 8;
 
@@ -21,18 +11,10 @@ export interface LocateStats {
 }
 
 export interface LocateOptions {
-  /** Occurrences scored (lets tests prove the candidate ceiling by count rather than wall clock). */
   stats?: LocateStats;
-  /**
-   * When true, ties between multiple equally good occurrences return `null` instead of guessing the
-   * first one. Inline highlights use this so uncertain anchors stay silent rather than marking the
-   * wrong passage.
-   */
+  /** Returns null on equally good ties instead of picking the first match. */
   requireUnique?: boolean;
-  /**
-   * Optional filter rejecting candidate ranges `[start, end)` that fail structural checks
-   * (such as matching inside an inline atom or across incompatible formatting marks).
-   */
+  /** Rejects candidate ranges failing structural checks (e.g. inside inline atoms). */
   isValidCandidate?: (start: number, end: number) => boolean;
 }
 
@@ -41,7 +23,6 @@ export interface TextQuoteRange {
   end: number;
 }
 
-/** The anchor of a passage that starts at `at` in the text. */
 export function anchorAt(text: string, at: number, length: number): WikiAnchor {
   return {
     quote: text.slice(at, at + length),
@@ -51,7 +32,6 @@ export function anchorAt(text: string, at: number, length: number): WikiAnchor {
   };
 }
 
-/** How many characters before `end` in the text match the end of `prefix` (without copying the text). */
 const tailMatch = (text: string, end: number, prefix: string) => {
   let n = 0;
   while (n < prefix.length && end - 1 - n >= 0 && text[end - 1 - n] === prefix[prefix.length - 1 - n]) n++;
@@ -64,14 +44,7 @@ const headMatch = (text: string, start: number, suffix: string) => {
   return n;
 };
 
-/**
- * Where the anchor is in the text. First the whole context (before + quote + after): at the stored `position`
- * if it's still there, else the unique occurrence or the one nearest `position` over every occurrence.
- * If the text around it changed, the occurrence of the quote that keeps the most context, looking at most at
- * `LOCATE_CANDIDATES` of them, nearest `position` on a tie, and only if it keeps enough of it
- * (`MIN_CONTEXT_SHARE`, `MIN_SIDE`). When `requireUnique` is true, ties without a closer `position` return
- * `null`. The search is literal (`indexOf`): the quote's characters are never a pattern.
- */
+/** Exact whole-context scan first, then fuzzy match capped at `LOCATE_CANDIDATES` via literal `indexOf`. */
 export function locateAnchor(text: string, anchor: WikiAnchor, options?: LocateOptions): number | null {
   const { quote, prefix, suffix, position } = anchor;
   if (!quote) return null;
@@ -174,15 +147,10 @@ export function locateAnchor(text: string, anchor: WikiAnchor, options?: LocateO
   return best.at;
 }
 
-/** Server-compatible anchor lookup returning the UTF-16 start offset or `null` when orphaned. */
 export function locate(text: string, anchor: WikiAnchor, stats?: LocateStats): number | null {
   return locateAnchor(text, anchor, { stats, requireUnique: false });
 }
 
-/**
- * Unambiguous TextQuoteSelector lookup returning `{ start, end }` UTF-16 offsets, or `null` when the
- * quote is missing, lacks sufficient context, or ties ambiguously across multiple occurrences.
- */
 export function locateTextQuote(
   text: string,
   anchor: WikiAnchor,
