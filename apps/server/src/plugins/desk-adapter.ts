@@ -153,15 +153,17 @@ export async function runPluginDeskInbound(
     secretValues: Object.values(mergedSecrets).filter(Boolean),
     timeoutMs: adapter.timeoutMs ?? PLUGIN_DESK_MAX_TIMEOUT_MS,
     maxTimeoutMs: PLUGIN_DESK_MAX_TIMEOUT_MS,
-    allowWrites: true,
+    allowWrites: false,
+    readOnly: true,
     expectedManifestHash: row.manifestHash,
     authorizeOp: createPluginOpAuthorizer({
       workspaceId: row.workspaceId,
       sectorId: null,
       installationId: row.id,
       expectedManifestHash: row.manifestHash,
-      readOnly: false,
+      readOnly: true,
       requireActive: true,
+      requiredScope: "desk:bridge",
     }),
   });
   if (!res.outcome.ok) {
@@ -246,7 +248,8 @@ export async function runPluginDeskOutbound(
     secretValues,
     timeoutMs: adapter.timeoutMs ?? PLUGIN_DESK_MAX_TIMEOUT_MS,
     maxTimeoutMs: PLUGIN_DESK_MAX_TIMEOUT_MS,
-    allowWrites: true,
+    allowWrites: false,
+    readOnly: true,
     redactResult: false,
     expectedManifestHash: row.manifestHash,
     authorizeOp: createPluginOpAuthorizer({
@@ -254,8 +257,9 @@ export async function runPluginDeskOutbound(
       sectorId: null,
       installationId: row.id,
       expectedManifestHash: row.manifestHash,
-      readOnly: false,
+      readOnly: true,
       requireActive: true,
+      requiredScope: "desk:bridge",
     }),
   });
   if (!res.outcome.ok) {

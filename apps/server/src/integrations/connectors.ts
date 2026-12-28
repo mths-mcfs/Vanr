@@ -6,7 +6,7 @@ import {
   type MessageMeta,
   type SaveToolsInput,
 } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { newId, randomId } from "@vanr/engine/ids";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
 import { PRODUCT } from "@vanr/product";
@@ -934,16 +934,27 @@ export async function startScopeStepUp(
 }
 
 export async function refreshCustom(deps: AppDeps, row: ConnectionRow): Promise<ConnectionRow> {
+  const pluginMeta = await pluginConnectorMeta(deps.db, row.workspaceId, row.id);
+  if (pluginMeta?.inactive) {
+    throw new HttpError(
+      409,
+      "plugin.unavailable",
+      "The owning plugin is paused, uninstalled, or no longer defines this connector",
+    );
+  }
   const tools = await listToolsOf(deps, row);
   return saveDiscoveredTools(deps, row, tools);
 }
 
+type ConnTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
 async function pluginConnectorMeta(
-  deps: AppDeps,
+  db: Db | ConnTx,
   workspaceId: string,
   connectionId: string,
+  opts?: { lock?: "share" },
 ): Promise<{ defaultToolAccess?: ToolAccessLevel; inactive: boolean } | null> {
-  const [inst] = await deps.db
+  const query = db
     .select({
       status: pluginInstallations.status,
       uninstalledAt: pluginInstallations.uninstalledAt,
@@ -958,6 +969,7 @@ async function pluginConnectorMeta(
       ),
     )
     .limit(1);
+  const [inst] = await (opts?.lock === "share" ? query.for("share") : query);
   if (!inst) return null;
   const prov = inst.provisionedJson as {
     connectionIds?: string[];
@@ -972,24 +984,35 @@ async function pluginConnectorMeta(
       : undefined;
   return {
     defaultToolAccess: mapped?.defaultToolAccess ?? def?.defaultToolAccess,
-    inactive: inst.status !== "active" || inst.uninstalledAt !== null,
+    inactive: inst.status !== "active" || inst.uninstalledAt !== null || !def,
   };
 }
 
-async function saveDiscoveredTools(
+export async function saveDiscoveredTools(
   deps: AppDeps,
   row: ConnectionRow,
   tools: McpTool[],
 ): Promise<ConnectionRow> {
-  const pluginMeta = await pluginConnectorMeta(deps, row.workspaceId, row.id);
   return deps.db.transaction(async (tx) => {
+    const pluginMeta = await pluginConnectorMeta(tx, row.workspaceId, row.id, { lock: "share" });
     const [current] = await tx.select().from(connections).where(eq(connections.id, row.id)).for("update");
     if (!current || current.revokedAt) throw notFound("Connection not found");
+    if (pluginMeta?.inactive) {
+      const [paused] = await tx
+        .update(connections)
+        .set({
+          status: "reauth_required",
+          updatedAt: deps.now(),
+        })
+        .where(eq(connections.id, row.id))
+        .returning();
+      return paused ?? current;
+    }
     const [updated] = await tx
       .update(connections)
       .set({
         tools: mergeTools(tools, current.tools, current.custom, pluginMeta?.defaultToolAccess),
-        status: pluginMeta?.inactive ? "reauth_required" : "active",
+        status: "active",
         updatedAt: deps.now(),
       })
       .where(eq(connections.id, row.id))

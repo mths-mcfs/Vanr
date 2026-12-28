@@ -1,11 +1,12 @@
 import type { PluginScope } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { sha256Hex } from "@vanr/engine/ids";
+import { parsePluginCard } from "@vanr/engine/plugin-card";
 import { and, desc, eq, gt, isNull, or, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx } from "../context";
-import { forbidden, notFound, param, readJson, unauthorized } from "../http";
+import { badRequest, forbidden, notFound, param, readJson, unauthorized } from "../http";
 import { PRIORITIES } from "../issue-ai";
 import { createIssueTx } from "../issues";
 import { postMessage } from "../messages";
@@ -26,7 +27,9 @@ const createIssueBody = z
     projectId: z.string().trim().min(1).max(80).optional(),
   })
   .strict();
-const postMessageBody = z.object({ body: z.string().trim().min(1).max(20_000) }).strict();
+const postMessageBody = z
+  .object({ body: z.string().trim().min(1).max(20_000), card: z.unknown().optional() })
+  .strict();
 
 interface PluginApiAuth {
   tokenId: string;
@@ -41,7 +44,7 @@ interface PluginApiAuth {
 async function revalidatePluginTokenTx(
   tx: PluginTx,
   auth: PluginApiAuth,
-  now: Date,
+  getNow: () => Date,
   requiredScope: PluginScope,
   lockMode: "share" | "update",
 ): Promise<void> {
@@ -65,7 +68,7 @@ async function revalidatePluginTokenTx(
     throw forbidden(`Plugin lacks ${requiredScope} scope`);
   }
   const [tok] = await tx
-    .select({ scopes: pluginTokens.scopes })
+    .select({ scopes: pluginTokens.scopes, expiresAt: pluginTokens.expiresAt })
     .from(pluginTokens)
     .where(
       and(
@@ -73,12 +76,11 @@ async function revalidatePluginTokenTx(
         eq(pluginTokens.workspaceId, auth.workspaceId),
         eq(pluginTokens.installationId, auth.installationId),
         isNull(pluginTokens.revokedAt),
-        gt(pluginTokens.expiresAt, now),
       ),
     )
     .limit(1)
     .for("share");
-  if (!tok) throw unauthorized();
+  if (!tok || tok.expiresAt.getTime() <= getNow().getTime()) throw unauthorized();
   if (!tok.scopes.includes(requiredScope)) {
     throw forbidden(`Plugin token lacks ${requiredScope} scope`);
   }
@@ -179,16 +181,15 @@ export function registerPluginApi(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const auth = await authenticate(deps, c, "kv:write");
     const input = await readJson(c, kvPutBody);
-    const now = deps.now();
     const entry = await putPluginKvValue(deps.db, {
       workspaceId: auth.workspaceId,
       installationId: auth.installationId,
       key: param(c, "kvKey"),
       value: input.value,
-      now,
+      now: deps.now(),
       requireActive: true,
       requireWriteScope: true,
-      authorizeOp: (tx) => revalidatePluginTokenTx(tx, auth, now, "kv:write", "update"),
+      authorizeOp: (tx) => revalidatePluginTokenTx(tx, auth, deps.now, "kv:write", "update"),
     });
     return c.json(entry);
   });
@@ -196,11 +197,10 @@ export function registerPluginApi(app: Hono<AppEnv>) {
   app.delete(`${PLUGIN_API_PREFIX}/kv/:kvKey`, async (c) => {
     const deps = c.get("deps");
     const auth = await authenticate(deps, c, "kv:write");
-    const now = deps.now();
     await deletePluginKv(deps.db, auth.workspaceId, auth.installationId, param(c, "kvKey"), {
       requireActive: true,
       requireWriteScope: true,
-      authorizeOp: (tx) => revalidatePluginTokenTx(tx, auth, now, "kv:write", "update"),
+      authorizeOp: (tx) => revalidatePluginTokenTx(tx, auth, deps.now, "kv:write", "update"),
     });
     return c.body(null, 204);
   });
@@ -251,10 +251,9 @@ export function registerPluginApi(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const auth = await authenticate(deps, c, "issues:write");
     const input = await readJson(c, createIssueBody);
-    const now = deps.now();
     let afterCommit: () => Promise<void> = async () => {};
     const row = await deps.db.transaction(async (tx) => {
-      await revalidatePluginTokenTx(tx, auth, now, "issues:write", "share");
+      await revalidatePluginTokenTx(tx, auth, deps.now, "issues:write", "share");
       if (input.channelId) {
         const [ch] = await tx
           .select({ id: channels.id })
@@ -385,6 +384,10 @@ export function registerPluginApi(app: Hono<AppEnv>) {
     const auth = await authenticate(deps, c, "chat:post");
     const channelId = param(c, "channelId");
     const input = await readJson(c, postMessageBody);
+    const card = input.card === undefined ? null : parsePluginCard(input.card);
+    if (input.card !== undefined && !card) {
+      throw badRequest("Invalid plugin card", { field: "card" });
+    }
     const [channel] = await deps.db
       .select()
       .from(channels)
@@ -399,7 +402,6 @@ export function registerPluginApi(app: Hono<AppEnv>) {
       )
       .limit(1);
     if (!channel) throw notFound("Channel not found");
-    const now = deps.now();
     const posted = await postMessage(deps, {
       workspaceId: auth.workspaceId,
       channel,
@@ -408,15 +410,17 @@ export function registerPluginApi(app: Hono<AppEnv>) {
       clientId: null,
       mentions: false,
       meta: {
+        untrusted: `plugin:${auth.slug} (${auth.installationId})`,
         plugin: {
           installationId: auth.installationId,
           slug: auth.slug,
           name: auth.name,
           untrusted: true,
+          ...(card ? { card } : {}),
         },
       },
       guard: async (tx) => {
-        await revalidatePluginTokenTx(tx, auth, now, "chat:post", "share");
+        await revalidatePluginTokenTx(tx, auth, deps.now, "chat:post", "share");
         const [liveChannel] = await tx
           .select({ id: channels.id })
           .from(channels)

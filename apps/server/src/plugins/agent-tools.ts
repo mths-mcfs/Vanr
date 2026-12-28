@@ -1,4 +1,4 @@
-import type { EffectClass, PluginManifestTool, SectorGrantMode } from "@vanr/contract";
+import type { EffectClass, PluginManifestTool, PluginScope, SectorGrantMode } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { injectionNotice } from "@vanr/engine/injection";
 import { and, eq, isNull } from "drizzle-orm";
@@ -46,6 +46,7 @@ export function createPluginOpAuthorizer(input: {
   expectedManifestHash: string;
   readOnly: boolean;
   requireActive?: boolean;
+  requiredScope?: PluginScope;
   signal?: AbortSignal;
 }): PluginOpAuthorizer {
   return async (tx, op) => {
@@ -85,6 +86,9 @@ export function createPluginOpAuthorizer(input: {
     }
     if (inst.manifestHash !== input.expectedManifestHash) {
       throw new HttpError(409, "plugin.manifest_changed", "Plugin manifest changed during execution");
+    }
+    if (input.requiredScope && !inst.grantedScopes.includes(input.requiredScope)) {
+      throw new HttpError(403, "plugin.scope_missing", `Plugin lacks ${input.requiredScope} scope`);
     }
     if (!inst.grantedScopes.includes(op)) {
       throw new HttpError(403, "plugin.scope_missing", `Plugin lacks ${op} scope`);

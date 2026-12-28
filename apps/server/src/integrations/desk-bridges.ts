@@ -17,6 +17,7 @@ import {
   runPluginDeskInbound,
   runPluginDeskOutbound,
 } from "../plugins/desk-adapter";
+import { openPluginSecrets } from "../plugins/service";
 import { sectorStopped } from "../sectors";
 import {
   autoReplyOn,
@@ -60,6 +61,7 @@ const {
   externalConversations: convs,
   externalMessages: msgs,
   members,
+  pluginInstallations,
   sectors,
   users,
 } = schema;
@@ -706,10 +708,49 @@ export async function updateDeskBridge(
           (curRow.provider === "uazapi" && input.apiToken !== undefined && !hashEq(nextTok, curTokHash));
     if (destChanged && !isEmail) {
       if (isPlugin) {
-        if (input.apiToken === undefined && cur.apiToken) {
+        if (cur.clientToken && input.clientToken === undefined) {
+          throw badRequest("Update or clear clientToken on destination switch", { field: "clientToken" });
+        }
+        const pluginIds = [
+          ...new Set([curRow.pluginInstallationId, nextPlugin].filter((id): id is string => Boolean(id))),
+        ].sort();
+        let hasPluginFallback = false;
+        let prevPluginApiToken = "";
+        if (pluginIds.length > 0) {
+          const pluginRows = await tx
+            .select({ id: pluginInstallations.id, sealedSecrets: pluginInstallations.sealedSecrets })
+            .from(pluginInstallations)
+            .where(
+              and(
+                eq(pluginInstallations.workspaceId, me.workspaceId),
+                inArray(pluginInstallations.id, pluginIds),
+              ),
+            )
+            .for("share");
+          hasPluginFallback = pluginRows.some((r) => r.sealedSecrets !== null);
+          const prevRow = pluginRows.find((r) => r.id === curRow.pluginInstallationId);
+          if (prevRow?.sealedSecrets) {
+            try {
+              const opened = openPluginSecrets(deps, prevRow.sealedSecrets);
+              if (opened.apiToken) prevPluginApiToken = opened.apiToken;
+            } catch {
+              prevPluginApiToken = "";
+            }
+          }
+        }
+        const mustReplaceApiToken = Boolean(cur.apiToken) || hasPluginFallback;
+        if (mustReplaceApiToken && (input.apiToken === undefined || !nextTok)) {
           throw badRequest("Changing destination requires a new, different API token", { field: "apiToken" });
         }
         if (input.apiToken !== undefined && nextTok && cur.apiToken && hashEq(nextTok, curTokHash)) {
+          throw badRequest("Changing destination requires a new, different API token", { field: "apiToken" });
+        }
+        if (
+          input.apiToken !== undefined &&
+          nextTok &&
+          prevPluginApiToken &&
+          hashEq(nextTok, sha256Hex(prevPluginApiToken))
+        ) {
           throw badRequest("Changing destination requires a new, different API token", { field: "apiToken" });
         }
       } else {

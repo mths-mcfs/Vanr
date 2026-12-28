@@ -115,6 +115,7 @@ import {
 import { utilityPayer } from "../models";
 import { closeNotifications, notificationTick } from "../notifications";
 import { deliverDue } from "../outbox";
+import { pluginProvisionedSkillIds } from "../plugins/skills";
 import { drainQueues, dueRoutines, resumeRoutineHandoffs } from "../routines";
 import { mayStopRun } from "../run-access";
 import {
@@ -4334,12 +4335,14 @@ export class AgentRuntime implements RuntimePort {
       personId: requesterOf(live.trigger),
       channelId: channel.id,
     });
-    const skillRows = await db
-      .select({ name: skills.name, description: skills.description })
+    const rawSkillRows = await db
+      .select({ id: skills.id, name: skills.name, description: skills.description })
       .from(skills)
       .innerJoin(skillGrants, and(eq(skillGrants.skillId, skills.id), eq(skillGrants.agentId, agent.id)))
       .where(eq(skillGrants.enabled, true))
       .orderBy(asc(skills.name));
+    const blockedSkills = agent.isPrimary ? await pluginProvisionedSkillIds(db, live.workspaceId) : null;
+    const skillRows = blockedSkills ? rawSkillRows.filter((s) => !blockedSkills.has(s.id)) : rawSkillRows;
     let where = `the channel #${channel.name}`;
     if (channel.kind === "dm") where = `a direct message with ${await this.personName(live)}`;
     const parts = [

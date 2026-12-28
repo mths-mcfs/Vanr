@@ -55,6 +55,7 @@ import { viewMemory } from "../memory-view";
 import { channelNameOf, postMessage, reactionsFor } from "../messages";
 import { notifyReaction } from "../notify-sources";
 import { queueSend } from "../outbox";
+import { pluginProvisionedSkillIds } from "../plugins/skills";
 import { resolveFilters } from "../search-index";
 import { sectorIn, sectorStopped } from "../sectors";
 import { businessCiGate } from "./business-ci";
@@ -800,6 +801,12 @@ async function enabledSkill(ctx: ToolContext, name: string) {
       and(eq(skills.workspaceId, ctx.workspaceId), eq(skills.name, name), eq(skillGrants.enabled, true)),
     );
   if (!row) throw new ToolInputError(`You don't have the skill ${name} enabled`);
+  if (ctx.agent.isPrimary) {
+    const blocked = await pluginProvisionedSkillIds(ctx.deps.db, ctx.workspaceId);
+    if (blocked.has(row.skill.id)) {
+      throw new ToolInputError(`You don't have the skill ${name} enabled`);
+    }
+  }
   return row.skill;
 }
 

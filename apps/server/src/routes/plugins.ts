@@ -12,9 +12,10 @@ import type {
 import { PLUGIN_SCOPES } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";
-import { type AppEnv, type Ctx, requireUser } from "../context";
-import { badRequest, forbidden, param, readJson } from "../http";
-import { deletePluginKv, listPluginKv, putPluginKvValue } from "../plugins/sandbox";
+import { type AppDeps, type AppEnv, type Ctx, requireUser } from "../context";
+import { badRequest, forbidden, param, readJson, unauthorized } from "../http";
+import { createPluginOpAuthorizer } from "../plugins/agent-tools";
+import { deletePluginKv, type KvOp, listPluginKv, type PluginTx, putPluginKvValue } from "../plugins/sandbox";
 import {
   applyPluginProcessTemplate,
   createPluginToken,
@@ -103,6 +104,22 @@ async function resolvePluginCaller(
   return { kind: "admin" };
 }
 
+function uiKvAuthorizer(deps: AppDeps, session: VerifiedPluginUiSession, requiredOp: KvOp) {
+  const base = createPluginOpAuthorizer({
+    workspaceId: session.workspaceId,
+    sectorId: null,
+    installationId: session.installationId,
+    expectedManifestHash: session.manifestHash,
+    readOnly: requiredOp === "kv:read",
+    requireActive: true,
+    requiredScope: requiredOp,
+  });
+  return async (tx: PluginTx, op: KvOp) => {
+    await base(tx, op);
+    if (deps.now().getTime() >= session.expiresAtMs) throw unauthorized();
+  };
+}
+
 export function registerPlugins(app: Hono<AppEnv>) {
   const P = `${WORKSPACE}/plugins`;
 
@@ -177,7 +194,14 @@ export function registerPlugins(app: Hono<AppEnv>) {
       if (!caller.session.allowKv) {
         throw forbidden("Plugin UI session cannot read KV");
       }
-      return c.json({ entries: await listPluginKv(deps.db, me.workspaceId, caller.session.installationId) });
+      return c.json({
+        entries: await listPluginKv(deps.db, me.workspaceId, caller.session.installationId, {
+          requireActive: true,
+          requireScope: true,
+          expectedManifestHash: caller.session.manifestHash,
+          authorizeOp: uiKvAuthorizer(deps, caller.session, "kv:read"),
+        }),
+      });
     }
     const row = await pluginRowById(deps.db, me.workspaceId, pluginId);
     return c.json({ entries: await listPluginKv(deps.db, me.workspaceId, row.id) });
@@ -201,6 +225,7 @@ export function registerPlugins(app: Hono<AppEnv>) {
       requireActive: true,
       requireWriteScope: true,
       expectedManifestHash: caller.kind === "ui" ? caller.session.manifestHash : undefined,
+      authorizeOp: caller.kind === "ui" ? uiKvAuthorizer(deps, caller.session, "kv:write") : undefined,
     });
     return c.json(entry);
   });
@@ -222,6 +247,7 @@ export function registerPlugins(app: Hono<AppEnv>) {
         requireActive: true,
         requireWriteScope: true,
         expectedManifestHash: caller.kind === "ui" ? caller.session.manifestHash : undefined,
+        authorizeOp: caller.kind === "ui" ? uiKvAuthorizer(deps, caller.session, "kv:write") : undefined,
       },
     );
     return c.body(null, 204);

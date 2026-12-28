@@ -5,10 +5,18 @@ import { newId } from "@vanr/engine/ids";
 import { and, eq, isNull, lte, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import type { BusEvent, Subscriber } from "../events/bus";
-import { guardedFetch, netPolicy, type Resolver } from "../integrations/net";
+import {
+  netPolicy,
+  parseServerUrl,
+  pinned,
+  type Resolver,
+  raceSignal,
+  rawFetchOf,
+  resolveHost,
+} from "../integrations/net";
 import { log } from "../logger";
 import { createPluginOpAuthorizer } from "./agent-tools";
-import { pluginRedactor, runPluginScript } from "./sandbox";
+import { applyStagedKvOpsTx, pluginRedactor, runPluginScript } from "./sandbox";
 import { deriveWebhookSecret, openPluginSecrets, type PluginRow } from "./service";
 
 const {
@@ -169,9 +177,44 @@ async function canPluginSeeEvent(db: Db, row: PluginRow, event: BusEvent): Promi
   return false;
 }
 
-async function isLiveEventSubscriber(db: Db, workspaceId: string, installationId: string): Promise<boolean> {
-  const [live] = await db
-    .select({ id: pluginInstallations.id })
+type ClaimResult =
+  | { kind: "claimed"; id: string; attempt: number }
+  | { kind: "delivered" }
+  | { kind: "busy" };
+
+class ClaimSupersededError extends Error {
+  constructor() {
+    super("delivery_claim_superseded");
+  }
+}
+
+class SubscriberUnavailableError extends Error {
+  constructor(
+    readonly reason: string,
+    readonly retryable: boolean,
+  ) {
+    super(reason);
+  }
+}
+
+async function loadLiveSubscriber<K extends "webhook" | "hook">(
+  db: Db,
+  workspaceId: string,
+  installationId: string,
+  kind: K,
+  name: string,
+  event: BusEvent,
+  opts?: { expectedManifestHash?: string },
+): Promise<
+  | {
+      ok: true;
+      row: PluginRow;
+      entry: K extends "webhook" ? PluginManifestWebhook : PluginManifestHook;
+    }
+  | { ok: false; reason: string; retryable: boolean }
+> {
+  const [row] = await db
+    .select()
     .from(pluginInstallations)
     .where(
       and(
@@ -179,11 +222,30 @@ async function isLiveEventSubscriber(db: Db, workspaceId: string, installationId
         eq(pluginInstallations.id, installationId),
         eq(pluginInstallations.status, "active"),
         isNull(pluginInstallations.uninstalledAt),
-        sql`'events:subscribe' = any(${pluginInstallations.grantedScopes})`,
       ),
     )
     .limit(1);
-  return Boolean(live);
+  if (!row?.grantedScopes.includes("events:subscribe")) {
+    return { ok: false, reason: "plugin_unavailable", retryable: false };
+  }
+  if (opts?.expectedManifestHash && row.manifestHash !== opts.expectedManifestHash) {
+    return { ok: false, reason: "manifest_changed", retryable: true };
+  }
+  const entry =
+    kind === "webhook"
+      ? (row.manifestJson.webhooks ?? []).find((w) => w.name === name)
+      : (row.manifestJson.hooks ?? []).find((h) => h.name === name);
+  if (!entry || !allowsEvent(entry, event)) {
+    return { ok: false, reason: "subscription_removed", retryable: false };
+  }
+  if (!(await canPluginSeeEvent(db, row, event))) {
+    return { ok: false, reason: "event_not_visible", retryable: false };
+  }
+  return {
+    ok: true,
+    row,
+    entry: entry as K extends "webhook" ? PluginManifestWebhook : PluginManifestHook,
+  };
 }
 
 async function claimDelivery(
@@ -196,7 +258,7 @@ async function claimDelivery(
     eventId: string;
     eventType: string;
   },
-): Promise<{ claimed: true; id: string } | { claimed: false }> {
+): Promise<ClaimResult> {
   const now = deps.now();
   const staleBefore = new Date(now.getTime() - STALE_PENDING_MS);
   return deps.db.transaction(async (tx) => {
@@ -217,8 +279,8 @@ async function claimDelivery(
         deliveredAt: now,
       })
       .onConflictDoNothing()
-      .returning({ id: pluginWebhookDeliveries.id });
-    if (inserted) return { claimed: true, id: inserted.id };
+      .returning({ id: pluginWebhookDeliveries.id, attempts: pluginWebhookDeliveries.attempts });
+    if (inserted) return { kind: "claimed", id: inserted.id, attempt: inserted.attempts };
     const [existing] = await tx
       .select({
         id: pluginWebhookDeliveries.id,
@@ -234,7 +296,8 @@ async function claimDelivery(
         ),
       )
       .limit(1);
-    if (!existing || existing.status === "delivered") return { claimed: false };
+    if (!existing) return { kind: "busy" };
+    if (existing.status === "delivered") return { kind: "delivered" };
     if (existing.status === "failed") {
       const [reclaimed] = await tx
         .update(pluginWebhookDeliveries)
@@ -246,8 +309,10 @@ async function claimDelivery(
           deliveredAt: now,
         })
         .where(and(eq(pluginWebhookDeliveries.id, existing.id), eq(pluginWebhookDeliveries.status, "failed")))
-        .returning({ id: pluginWebhookDeliveries.id });
-      return reclaimed ? { claimed: true, id: reclaimed.id } : { claimed: false };
+        .returning({ id: pluginWebhookDeliveries.id, attempts: pluginWebhookDeliveries.attempts });
+      return reclaimed
+        ? { kind: "claimed", id: reclaimed.id, attempt: reclaimed.attempts }
+        : { kind: "busy" };
     }
     const [stale] = await tx
       .update(pluginWebhookDeliveries)
@@ -262,17 +327,17 @@ async function claimDelivery(
           lte(pluginWebhookDeliveries.deliveredAt, staleBefore),
         ),
       )
-      .returning({ id: pluginWebhookDeliveries.id });
-    return stale ? { claimed: true, id: stale.id } : { claimed: false };
+      .returning({ id: pluginWebhookDeliveries.id, attempts: pluginWebhookDeliveries.attempts });
+    return stale ? { kind: "claimed", id: stale.id, attempt: stale.attempts } : { kind: "busy" };
   });
 }
 
 async function finishDelivery(
   deps: AppDeps,
-  id: string,
+  claim: { id: string; attempt: number },
   outcome: { status: "delivered" | "failed"; httpStatus: number | null; error: string | null },
-): Promise<void> {
-  await deps.db
+): Promise<boolean> {
+  const updated = await deps.db
     .update(pluginWebhookDeliveries)
     .set({
       status: outcome.status,
@@ -280,64 +345,123 @@ async function finishDelivery(
       error: outcome.error,
       deliveredAt: deps.now(),
     })
-    .where(eq(pluginWebhookDeliveries.id, id));
+    .where(
+      and(
+        eq(pluginWebhookDeliveries.id, claim.id),
+        eq(pluginWebhookDeliveries.status, "pending"),
+        eq(pluginWebhookDeliveries.attempts, claim.attempt),
+      ),
+    )
+    .returning({ id: pluginWebhookDeliveries.id });
+  return updated.length > 0;
 }
 
 async function deliverWebhook(
   deps: AppDeps,
-  row: PluginRow,
-  webhook: PluginManifestWebhook,
+  target: { installationId: string; slug: string; name: string },
   event: BusEvent,
-  secrets: Record<string, string>,
   opts?: { resolve?: Resolver },
 ): Promise<string | null> {
+  const pre = await loadLiveSubscriber(
+    deps.db,
+    event.workspaceId,
+    target.installationId,
+    "webhook",
+    target.name,
+    event,
+  );
+  if (!pre.ok) return null;
+
   const claim = await claimDelivery(deps, {
-    workspaceId: row.workspaceId,
-    installationId: row.id,
+    workspaceId: event.workspaceId,
+    installationId: target.installationId,
     kind: "webhook",
-    name: webhook.name,
+    name: target.name,
     eventId: event.id,
     eventType: event.type,
   });
-  if (!claim.claimed) return null;
+  if (claim.kind === "delivered") return null;
+  if (claim.kind === "busy") {
+    return `webhook ${pre.row.slug}:${target.name}: delivery busy`;
+  }
 
-  if (!(await isLiveEventSubscriber(deps.db, row.workspaceId, row.id))) {
-    await finishDelivery(deps, claim.id, {
+  const live = await loadLiveSubscriber(
+    deps.db,
+    event.workspaceId,
+    target.installationId,
+    "webhook",
+    target.name,
+    event,
+  );
+  if (!live.ok) {
+    await finishDelivery(deps, claim, {
       status: "failed",
       httpStatus: null,
-      error: "plugin_unavailable",
+      error: live.reason,
     });
     return null;
   }
 
-  const signingSecret = secrets.webhook_secret || deriveWebhookSecret(deps, row.id, webhook.name);
-  const body = JSON.stringify({
-    id: event.id,
-    type: event.type,
-    workspaceId: event.workspaceId,
-    sectorId: event.sectorId,
-    subjectKind: event.subjectKind,
-    subjectId: event.subjectId,
-    payload: event.payload,
-    untrusted: event.untrusted,
-    occurredAt: event.occurredAt,
-  });
-  const signature = `sha256=${createHmac("sha256", signingSecret).update(body, "utf8").digest("hex")}`;
   const policy = netPolicy(deps.config.integrations);
-  const redact = pluginRedactor(deps, [signingSecret, ...Object.values(secrets)]);
-  const fetcher = guardedFetch(
-    deps.fetchExternal,
-    policy.allowPrivate,
-    opts?.resolve ?? policy.resolve,
-    policy.allowPlaintext,
-  );
-
+  const resolve = opts?.resolve ?? policy.resolve;
+  const signal = AbortSignal.timeout(WEBHOOK_TIMEOUT_MS);
+  const rawFetch = rawFetchOf(deps.fetchExternal);
+  let redact = pluginRedactor(deps, []);
   let status: "delivered" | "failed" = "failed";
   let httpStatus: number | null = null;
   let error: string | null = null;
 
   try {
-    const res = await fetcher(webhook.url, {
+    const checked = parseServerUrl(live.entry.url, policy.allowPrivate, policy.allowPlaintext);
+    const ip = await raceSignal(
+      resolveHost(checked.hostname, policy.allowPrivate, "blocked_host", resolve),
+      signal,
+    );
+    const finalLive = await loadLiveSubscriber(
+      deps.db,
+      event.workspaceId,
+      target.installationId,
+      "webhook",
+      target.name,
+      event,
+      { expectedManifestHash: live.row.manifestHash },
+    );
+    if (!finalLive.ok) {
+      await finishDelivery(deps, claim, {
+        status: "failed",
+        httpStatus: null,
+        error: finalLive.reason,
+      });
+      return finalLive.retryable ? `webhook ${live.row.slug}:${target.name}: ${finalLive.reason}` : null;
+    }
+    if (
+      parseServerUrl(finalLive.entry.url, policy.allowPrivate, policy.allowPlaintext).toString() !==
+      checked.toString()
+    ) {
+      await finishDelivery(deps, claim, {
+        status: "failed",
+        httpStatus: null,
+        error: "manifest_changed",
+      });
+      return `webhook ${finalLive.row.slug}:${target.name}: manifest_changed`;
+    }
+    const secrets = finalLive.row.sealedSecrets ? openPluginSecrets(deps, finalLive.row.sealedSecrets) : {};
+    const signingSecret =
+      secrets.webhook_secret || deriveWebhookSecret(deps, finalLive.row.id, finalLive.entry.name);
+    redact = pluginRedactor(deps, [signingSecret, ...Object.values(secrets)]);
+    const body = JSON.stringify({
+      id: event.id,
+      type: event.type,
+      workspaceId: event.workspaceId,
+      sectorId: event.sectorId,
+      subjectKind: event.subjectKind,
+      subjectId: event.subjectId,
+      payload: event.payload,
+      untrusted: event.untrusted,
+      occurredAt: event.occurredAt,
+    });
+    const signature = `sha256=${createHmac("sha256", signingSecret).update(body, "utf8").digest("hex")}`;
+    const [pinnedUrl, pinnedInit] = pinned(checked, ip, {
       method: "POST",
       redirect: "manual",
       headers: {
@@ -345,11 +469,12 @@ async function deliverWebhook(
         "x-vanr-signature-256": signature,
         "x-vanr-event": event.type,
         "x-vanr-event-id": event.id,
-        "idempotency-key": `vanr:${row.id}:${webhook.name}:${event.id}`,
+        "idempotency-key": `vanr:${finalLive.row.id}:${finalLive.entry.name}:${event.id}`,
       },
       body,
-      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+      signal,
     });
+    const res = await rawFetch(pinnedUrl, pinnedInit);
     httpStatus = res.status;
     res.body?.cancel().catch(() => {});
     if (res.ok) {
@@ -363,43 +488,76 @@ async function deliverWebhook(
     error = redact(err instanceof Error ? err.message : String(err)).slice(0, MAX_ERROR_CHARS);
   }
 
-  await finishDelivery(deps, claim.id, { status, httpStatus, error });
-  return status === "failed" ? `webhook ${row.slug}:${webhook.name}: ${error ?? "failed"}` : null;
+  const finished = await finishDelivery(deps, claim, { status, httpStatus, error });
+  if (!finished) return `webhook ${live.row.slug}:${target.name}: delivery_claim_superseded`;
+  return status === "failed" ? `webhook ${live.row.slug}:${target.name}: ${error ?? "failed"}` : null;
 }
 
 async function deliverHook(
   deps: AppDeps,
-  row: PluginRow,
-  hook: PluginManifestHook,
+  target: { installationId: string; slug: string; name: string },
   event: BusEvent,
-  secretValues: readonly string[],
 ): Promise<string | null> {
+  const pre = await loadLiveSubscriber(
+    deps.db,
+    event.workspaceId,
+    target.installationId,
+    "hook",
+    target.name,
+    event,
+  );
+  if (!pre.ok) return null;
+
   const claim = await claimDelivery(deps, {
-    workspaceId: row.workspaceId,
-    installationId: row.id,
+    workspaceId: event.workspaceId,
+    installationId: target.installationId,
     kind: "hook",
-    name: hook.name,
+    name: target.name,
     eventId: event.id,
     eventType: event.type,
   });
-  if (!claim.claimed) return null;
+  if (claim.kind === "delivered") return null;
+  if (claim.kind === "busy") {
+    return `hook ${pre.row.slug}:${target.name}: delivery busy`;
+  }
 
-  if (!(await isLiveEventSubscriber(deps.db, row.workspaceId, row.id))) {
-    await finishDelivery(deps, claim.id, {
+  const live = await loadLiveSubscriber(
+    deps.db,
+    event.workspaceId,
+    target.installationId,
+    "hook",
+    target.name,
+    event,
+  );
+  if (!live.ok) {
+    await finishDelivery(deps, claim, {
       status: "failed",
       httpStatus: null,
-      error: "plugin_unavailable",
+      error: live.reason,
     });
     return null;
   }
 
+  let secrets: Record<string, string> = {};
+  try {
+    secrets = live.row.sealedSecrets ? openPluginSecrets(deps, live.row.sealedSecrets) : {};
+  } catch (err) {
+    const error = pluginRedactor(
+      deps,
+      [],
+    )(err instanceof Error ? err.message : String(err)).slice(0, MAX_ERROR_CHARS);
+    await finishDelivery(deps, claim, { status: "failed", httpStatus: null, error });
+    return `hook ${live.row.slug}:${target.name}: ${error}`;
+  }
+  const secretValues = Object.values(secrets).filter(Boolean);
+
   try {
     const run = await runPluginScript(deps, {
-      workspaceId: row.workspaceId,
-      installationId: row.id,
-      slug: row.slug,
-      label: `hook:${hook.name}`,
-      code: hook.code,
+      workspaceId: live.row.workspaceId,
+      installationId: live.row.id,
+      slug: live.row.slug,
+      label: `hook:${live.entry.name}`,
+      code: live.entry.code,
       bindings: {
         kind: "hook",
         event: {
@@ -416,16 +574,17 @@ async function deliverHook(
           occurredAt: event.occurredAt,
         },
       },
-      grantedScopes: row.grantedScopes,
+      grantedScopes: live.row.grantedScopes,
       secretValues,
-      timeoutMs: hook.timeoutMs,
+      timeoutMs: live.entry.timeoutMs,
       allowWrites: true,
-      expectedManifestHash: row.manifestHash,
+      stageWrites: true,
+      expectedManifestHash: live.row.manifestHash,
       authorizeOp: createPluginOpAuthorizer({
-        workspaceId: row.workspaceId,
+        workspaceId: live.row.workspaceId,
         sectorId: null,
-        installationId: row.id,
-        expectedManifestHash: row.manifestHash,
+        installationId: live.row.id,
+        expectedManifestHash: live.row.manifestHash,
         readOnly: false,
         requireActive: true,
       }),
@@ -435,24 +594,94 @@ async function deliverHook(
         .redactText(`${run.outcome.error.name}: ${run.outcome.error.message}`)
         .slice(0, MAX_ERROR_CHARS);
       log.warn("plugin.hook_failed", {
-        plugin: row.slug,
-        hook: hook.name,
+        plugin: live.row.slug,
+        hook: live.entry.name,
         eventId: event.id,
         error,
       });
-      await finishDelivery(deps, claim.id, { status: "failed", httpStatus: null, error });
-      return `hook ${row.slug}:${hook.name}: ${error}`;
+      const finished = await finishDelivery(deps, claim, { status: "failed", httpStatus: null, error });
+      if (!finished) return `hook ${live.row.slug}:${target.name}: delivery_claim_superseded`;
+      return `hook ${live.row.slug}:${live.entry.name}: ${error}`;
     }
-    await finishDelivery(deps, claim.id, { status: "delivered", httpStatus: null, error: null });
+    const stagedOps = run.stagedOps ?? [];
+    await deps.db.transaction(async (tx) => {
+      const [inst] = await tx
+        .select()
+        .from(pluginInstallations)
+        .where(
+          and(
+            eq(pluginInstallations.workspaceId, live.row.workspaceId),
+            eq(pluginInstallations.id, live.row.id),
+            isNull(pluginInstallations.uninstalledAt),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      if (inst?.status !== "active" || !inst.grantedScopes.includes("events:subscribe")) {
+        throw new SubscriberUnavailableError("plugin_unavailable", false);
+      }
+      if (inst.manifestHash !== live.row.manifestHash) {
+        throw new SubscriberUnavailableError("manifest_changed", true);
+      }
+      const liveHook = (inst.manifestJson.hooks ?? []).find((h) => h.name === live.entry.name);
+      if (!liveHook || !allowsEvent(liveHook, event)) {
+        throw new SubscriberUnavailableError("subscription_removed", false);
+      }
+      if (stagedOps.length > 0 && !inst.grantedScopes.includes("kv:write")) {
+        throw new SubscriberUnavailableError("kv_write_revoked", false);
+      }
+      if (!(await canPluginSeeEvent(tx as unknown as Db, inst, event))) {
+        throw new SubscriberUnavailableError("event_not_visible", false);
+      }
+      const [completed] = await tx
+        .update(pluginWebhookDeliveries)
+        .set({
+          status: "delivered",
+          httpStatus: null,
+          error: null,
+          deliveredAt: deps.now(),
+        })
+        .where(
+          and(
+            eq(pluginWebhookDeliveries.id, claim.id),
+            eq(pluginWebhookDeliveries.status, "pending"),
+            eq(pluginWebhookDeliveries.attempts, claim.attempt),
+          ),
+        )
+        .returning({ id: pluginWebhookDeliveries.id });
+      if (!completed) throw new ClaimSupersededError();
+      if (stagedOps.length > 0) {
+        await applyStagedKvOpsTx(tx, {
+          workspaceId: inst.workspaceId,
+          installationId: inst.id,
+          ops: stagedOps,
+          now: deps.now(),
+          secretValues,
+        });
+      }
+    });
     return null;
   } catch (err) {
+    if (err instanceof ClaimSupersededError) {
+      return `hook ${live.row.slug}:${target.name}: delivery_claim_superseded`;
+    }
+    if (err instanceof SubscriberUnavailableError) {
+      const finished = await finishDelivery(deps, claim, {
+        status: "failed",
+        httpStatus: null,
+        error: err.reason,
+      });
+      if (!finished) return `hook ${live.row.slug}:${target.name}: delivery_claim_superseded`;
+      return err.retryable ? `hook ${live.row.slug}:${target.name}: ${err.reason}` : null;
+    }
     const error = pluginRedactor(
       deps,
       secretValues,
     )(err instanceof Error ? err.message : String(err)).slice(0, MAX_ERROR_CHARS);
-    log.warn("plugin.hook_error", { plugin: row.slug, hook: hook.name, eventId: event.id, err });
-    await finishDelivery(deps, claim.id, { status: "failed", httpStatus: null, error });
-    return `hook ${row.slug}:${hook.name}: ${error}`;
+    log.warn("plugin.hook_error", { plugin: live.row.slug, hook: target.name, eventId: event.id, err });
+    const finished = await finishDelivery(deps, claim, { status: "failed", httpStatus: null, error });
+    if (!finished) return `hook ${live.row.slug}:${target.name}: delivery_claim_superseded`;
+    return `hook ${live.row.slug}:${target.name}: ${error}`;
   }
 }
 
@@ -494,19 +723,14 @@ export async function dispatchPluginEvent(
   for (const row of rows) {
     const hooks = (row.manifestJson.hooks ?? []).filter((h) => allowsEvent(h, event));
     const webhooks = (row.manifestJson.webhooks ?? []).filter((w) => allowsEvent(w, event));
-    if (hooks.length === 0 && webhooks.length === 0) continue;
-    if (!(await canPluginSeeEvent(deps.db, row, event))) continue;
-    let secrets: Record<string, string> = {};
-    try {
-      secrets = row.sealedSecrets ? openPluginSecrets(deps, row.sealedSecrets) : {};
-    } catch (err) {
-      log.warn("plugin.event_dispatch_failed", { plugin: row.slug, eventId: event.id, err });
-      continue;
+    for (const hook of hooks) {
+      const target = { installationId: row.id, slug: row.slug, name: hook.name };
+      tasks.push(() => deliverHook(deps, target, event));
     }
-    const secretValues = Object.values(secrets).filter(Boolean);
-    for (const hook of hooks) tasks.push(() => deliverHook(deps, row, hook, event, secretValues));
-    for (const webhook of webhooks)
-      tasks.push(() => deliverWebhook(deps, row, webhook, event, secrets, opts));
+    for (const webhook of webhooks) {
+      const target = { installationId: row.id, slug: row.slug, name: webhook.name };
+      tasks.push(() => deliverWebhook(deps, target, event, opts));
+    }
   }
   if (tasks.length === 0) return;
   const failures = await runBounded(tasks, MAX_CONCURRENT_DELIVERIES);
