@@ -964,24 +964,32 @@ export async function refreshCustom(deps: AppDeps, row: ConnectionRow): Promise<
     }
     if (!current.secret) {
       if (current.authKind !== "none") {
-        return { current, secret: null as ConnSecret | null, needsOAuth: false, missingSecret: true };
+        return { current, secret: null as ConnSecret | null, needsOAuth: false, authFailed: true };
       }
       return {
         current,
         secret: { kind: "none" } as ConnSecret,
         needsOAuth: false,
-        missingSecret: false,
+        authFailed: false,
       };
     }
-    const opened = openSecret(deps, current.secret);
+    let opened: ConnSecret;
+    try {
+      opened = openSecret(deps, current.secret);
+    } catch (err) {
+      if (err instanceof McpAuthRequired) {
+        return { current, secret: null as ConnSecret | null, needsOAuth: false, authFailed: true };
+      }
+      throw err;
+    }
     return {
       current,
       secret: opened,
       needsOAuth: pluginMeta === null && opened.kind === "oauth",
-      missingSecret: false,
+      authFailed: false,
     };
   });
-  if (authorized.missingSecret) {
+  if (authorized.authFailed) {
     await markNeedsReconnect(deps, authorized.current.id);
     throw new HttpError(400, "connector.auth", "The server rejected the credential");
   }

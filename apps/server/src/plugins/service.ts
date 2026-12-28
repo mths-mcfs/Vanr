@@ -117,6 +117,14 @@ export function intersectScopes(
   return PLUGIN_SCOPES.filter((scope) => allowed.has(scope) && picked.has(scope));
 }
 
+function stripUrlOrigin(raw: string): string {
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return "";
+  }
+}
+
 function stripUrlCredentials(raw: string): string {
   try {
     const parsed = new URL(raw);
@@ -136,7 +144,7 @@ function sanitizeManifestForMember(
       ? {
           connectors: manifest.connectors.map((c) => ({
             ...c,
-            serverUrl: stripUrlCredentials(c.serverUrl),
+            serverUrl: stripUrlOrigin(c.serverUrl),
           })),
         }
       : {}),
@@ -144,7 +152,7 @@ function sanitizeManifestForMember(
       ? {
           webhooks: manifest.webhooks.map((w) => ({
             ...w,
-            url: stripUrlCredentials(w.url),
+            url: stripUrlOrigin(w.url),
           })),
         }
       : {}),
@@ -165,7 +173,7 @@ function sanitizeManifestForMember(
           ui: {
             ...manifest.ui,
             ...(manifest.ui.html !== undefined ? { html: redact(manifest.ui.html) } : {}),
-            ...(manifest.ui.url !== undefined ? { url: stripUrlCredentials(manifest.ui.url) } : {}),
+            ...(manifest.ui.url !== undefined ? { url: redact(stripUrlCredentials(manifest.ui.url)) } : {}),
           },
         }
       : {}),
@@ -337,15 +345,18 @@ export async function getPlugin(
 }
 
 async function provisionSkills(
+  deps: AppDeps,
   tx: Tx,
   workspaceId: string,
   manifest: PluginManifest,
   installationId: string,
+  secrets: Record<string, string>,
   byUserId: string,
   now: Date,
 ): Promise<string[]> {
   const skillIds: string[] = [];
   const orderedSkills = [...(manifest.skills ?? [])].sort((a, b) => a.name.localeCompare(b.name));
+  const redact = pluginRedactor(deps, Object.values(secrets).filter(Boolean));
   if (orderedSkills.length > 0) {
     await tx.execute(
       sql`select pg_advisory_xact_lock(hashtextextended(${`plugin_skills:${workspaceId}`}, 0))`,
@@ -373,7 +384,7 @@ async function provisionSkills(
           name: candidate,
           description: item.description,
           source: "custom",
-          body: item.body,
+          body: redact(item.body),
           createdBy: byUserId,
           createdAt: now,
           updatedAt: now,
@@ -390,6 +401,31 @@ async function provisionSkills(
     skillIds.push(insertedId);
   }
   return skillIds;
+}
+
+async function syncProvisionedSkills(
+  deps: AppDeps,
+  tx: Tx,
+  cur: PluginRow,
+  secrets: Record<string, string>,
+  now: Date,
+): Promise<void> {
+  const skillIds = cur.provisionedJson?.skillIds ?? [];
+  if (skillIds.length === 0) return;
+  const redact = pluginRedactor(deps, Object.values(secrets).filter(Boolean));
+  const rows = await tx
+    .select({ id: skills.id, body: skills.body })
+    .from(skills)
+    .where(and(eq(skills.workspaceId, cur.workspaceId), inArray(skills.id, skillIds)));
+  for (const row of rows) {
+    const nextBody = redact(row.body);
+    if (nextBody !== row.body) {
+      await tx
+        .update(skills)
+        .set({ body: nextBody, updatedAt: now })
+        .where(and(eq(skills.workspaceId, cur.workspaceId), eq(skills.id, row.id)));
+    }
+  }
 }
 
 function resolveConnectorApiKey(
@@ -609,7 +645,16 @@ export async function installPlugin(
         })
         .returning();
       if (!inserted) throw new Error("plugin insert returned nothing");
-      const skillIds = await provisionSkills(tx, me.workspaceId, manifest, id, me.userId, now);
+      const skillIds = await provisionSkills(
+        deps,
+        tx,
+        me.workspaceId,
+        manifest,
+        id,
+        initialSecrets,
+        me.userId,
+        now,
+      );
       const { connectionIds, connectors: connectorRefs } = await provisionConnectors(
         deps,
         tx,
@@ -799,6 +844,7 @@ export async function updatePluginSecrets(
       .where(eq(pluginInstallations.id, cur.id))
       .returning();
     await syncProvisionedConnections(deps, tx, cur, cur.manifestJson, cur.status, next, now);
+    await syncProvisionedSkills(deps, tx, cur, next, now);
     return row ?? cur;
   });
   deps.hub.toWorkspace(me.workspaceId, { type: "plugin.updated", pluginId: updated.id });
@@ -970,6 +1016,15 @@ export async function createPluginUiSession(
     allowKvWrite,
     exp: expiresAt.getTime(),
   });
+  let secretValues: string[] = [];
+  if (row.sealedSecrets) {
+    try {
+      secretValues = Object.values(openPluginSecrets(deps, row.sealedSecrets)).filter(Boolean);
+    } catch {
+      secretValues = [];
+    }
+  }
+  const redact = pluginRedactor(deps, secretValues);
   return {
     installationId: row.id,
     pluginSlug: row.slug,
@@ -977,8 +1032,8 @@ export async function createPluginUiSession(
     title: ui.title,
     description: ui.description ?? null,
     slot: ui.slot,
-    html: ui.html ?? null,
-    url: ui.url ?? null,
+    html: ui.html !== undefined ? redact(ui.html) : null,
+    url: ui.url !== undefined ? redact(stripUrlCredentials(ui.url)) : null,
     allowTools,
     allowKv,
     allowKvWrite,

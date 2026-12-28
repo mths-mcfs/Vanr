@@ -1216,9 +1216,29 @@ describe("Codex R1 hardening: manifest sanitization, strict connector keys, KV k
     expect(badUiUrl.status).toBe(400);
 
     const secretVal = "member-hidden-secret-9988";
+    const laterSecret = "later-rotated-secret-5544";
     const inst = await call(admin, "POST", `${w}/plugins`, {
       manifest: customManifest({
         slug: `san-${newId("s").toLowerCase().slice(-8)}`,
+        webhooks: [
+          {
+            name: "wh1",
+            url: `https://hooks.example.com/services/${secretVal}/notify`,
+            events: ["issue.created"],
+          },
+        ],
+        skills: [
+          {
+            name: `san-sk-${newId("k").toLowerCase().slice(-5)}`,
+            description: "Guide",
+            body: `Token=${secretVal} Later=${laterSecret}`,
+          },
+        ],
+        ui: {
+          title: "UI",
+          slot: "app",
+          html: `<p>${secretVal}</p>`,
+        },
         tools: [
           {
             name: "secret_tool",
@@ -1233,16 +1253,37 @@ describe("Codex R1 hardening: manifest sanitization, strict connector keys, KV k
     });
     expect(inst.status).toBe(201);
     const id = inst.body.id as string;
+    const skillId = inst.body.provisioned.skillIds[0] as string;
 
     const memberGet = await call(member, "GET", `${w}/plugins/${id}`);
     expect(memberGet.status).toBe(200);
     expect(memberGet.body.secretKeys).toEqual([]);
     expect(memberGet.body.manifest.tools[0].code).toBe("");
+    expect(memberGet.body.manifest.webhooks[0].url).toBe("https://hooks.example.com");
     expect(JSON.stringify(memberGet.body)).not.toContain(secretVal);
 
     const memberList = await call(member, "GET", `${w}/plugins`);
     expect(memberList.status).toBe(200);
     expect(JSON.stringify(memberList.body)).not.toContain(secretVal);
+
+    const uiSession = await call(member, "POST", `${w}/plugins/${id}/ui-session`);
+    expect(uiSession.status).toBe(200);
+    expect(uiSession.body.html).not.toContain(secretVal);
+    expect(uiSession.body.html).toContain("[redacted]");
+
+    const [skillRow] = await server.deps.db
+      .select({ body: schema.skills.body })
+      .from(schema.skills)
+      .where(eq(schema.skills.id, skillId));
+    expect(skillRow?.body).not.toContain(secretVal);
+    expect(skillRow?.body).toContain("[redacted]");
+
+    await call(admin, "PUT", `${w}/plugins/${id}/secrets`, { secrets: { extra: laterSecret } });
+    const [skillRowAfter] = await server.deps.db
+      .select({ body: schema.skills.body })
+      .from(schema.skills)
+      .where(eq(schema.skills.id, skillId));
+    expect(skillRowAfter?.body).not.toContain(laterSecret);
   });
 
   test("connector secret binding never falls back to shared api_key when dedicated key is removed", async () => {
