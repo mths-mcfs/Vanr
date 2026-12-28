@@ -205,6 +205,7 @@ export default {
   "grants.kind.mail_connection": "Mailbox",
   "grants.kind.runner": "Runner",
   "grants.kind.runner_folder": "Runner folder",
+  "grants.kind.plugin": "Plugin",
 
   "error.sector.has_history":
     "This sector has history or routines, so it can't be deleted. Archive it instead.",

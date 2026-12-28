@@ -77,6 +77,7 @@ import {
   type TestModelCheck,
   validateCustomBaseUrl,
 } from "../models";
+import { pluginProvisionedSkillIds } from "../plugins/skills";
 import { mayStopRun, readableRun, readableRuns } from "../run-access";
 import { recheckLiveViews } from "../runners/browser-live";
 import {
@@ -685,10 +686,16 @@ export function registerAgents(app: Hono<AppEnv>) {
           .select({ id: skills.id })
           .from(skills)
           .where(and(eq(skills.workspaceId, me.workspaceId), eq(skills.autoGrantNewAgents, true)));
-        if (autoGranted.length) {
+        const filtered = created?.isPrimary
+          ? await (async () => {
+              const blocked = await pluginProvisionedSkillIds(tx, me.workspaceId);
+              return autoGranted.filter((s) => !blocked.has(s.id));
+            })()
+          : autoGranted;
+        if (filtered.length) {
           await tx
             .insert(skillGrants)
-            .values(autoGranted.map((s) => ({ agentId: id, skillId: s.id, enabled: true })));
+            .values(filtered.map((s) => ({ agentId: id, skillId: s.id, enabled: true })));
         }
         return created;
       });
@@ -1508,6 +1515,15 @@ export function registerAgents(app: Hono<AppEnv>) {
         .from(skills)
         .where(and(eq(skills.workspaceId, me.workspaceId), inArray(skills.id, ids)));
       if (found.length !== ids.length) throw badRequest("Unknown skill", { field: "skills" });
+    }
+    if (row.isPrimary) {
+      const enabledIds = input.skills.filter((s) => s.enabled).map((s) => s.id);
+      if (enabledIds.length > 0) {
+        const pluginSkills = await pluginProvisionedSkillIds(db, me.workspaceId);
+        if (enabledIds.some((id) => pluginSkills.has(id))) {
+          throw forbidden("Principal Agent cannot be granted plugin-provisioned skills");
+        }
+      }
     }
     for (const s of input.skills) {
       await db

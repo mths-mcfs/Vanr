@@ -1,0 +1,1451 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import type { PluginManifest } from "@vanr/contract";
+import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
+import { and, eq } from "drizzle-orm";
+import { refreshCustom, saveDiscoveredTools } from "../src/integrations/connectors";
+import { toolsFor } from "../src/integrations/tools";
+import {
+  appendPluginKv,
+  incrementPluginKv,
+  PLUGIN_KV_MAX_KEYS,
+  putPluginKvValue,
+  runPluginScript,
+} from "../src/plugins/sandbox";
+import { pluginProvisionedSkillIds, uninstallPlugin } from "../src/plugins/service";
+import { BUILTIN_TOOLS } from "../src/runtime/tools";
+import { grantToSector, sectorAccess } from "../src/sectors";
+import type { RunningServer } from "../src/server";
+import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
+import { swapPrincipal } from "./principal";
+import { addToChannel, call, ws } from "./route-calls";
+import { memberOf, type Person, seedWorkspace } from "./seed";
+
+let server: RunningServer;
+let strictServer: RunningServer;
+const clock = new Date("2026-12-28T10:00:00.000Z");
+const externalCalls: { method: string; url: string; headers: Headers; body: string }[] = [];
+let externalHandler: (url: string, init?: RequestInit) => Response | Promise<Response> = () =>
+  Response.json({ ok: true });
+
+const fakeFetch: typeof fetch = Object.assign(
+  async (input: string | URL | Request, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const body = typeof init?.body === "string" ? init.body : "";
+    externalCalls.push({
+      method: (init?.method ?? "GET").toUpperCase(),
+      url,
+      headers: new Headers(init?.headers),
+      body,
+    });
+    return externalHandler(url, init);
+  },
+  { preconnect: () => {} },
+);
+
+const customManifest = (overrides: Partial<PluginManifest> = {}): PluginManifest => ({
+  manifestVersion: 1,
+  slug: overrides.slug ?? `plug-${newId("s").toLowerCase().slice(-8)}`,
+  name: "Custom Test Plugin",
+  version: "1.0.0",
+  description: "Plugin used in integration tests",
+  permissions: ["kv:read", "kv:write", "events:subscribe"],
+  tools: [
+    {
+      name: "read_info",
+      description: "Reads a value from KV",
+      access: "read",
+      inputSchema: {
+        type: "object",
+        properties: { key: { type: "string" } },
+        required: ["key"],
+        additionalProperties: false,
+      },
+      code: "const val = await kv.get(args.key); return { key: args.key, value: val };",
+    },
+    {
+      name: "delete_item",
+      description: "Deletes a key from KV",
+      access: "write",
+      inputSchema: {
+        type: "object",
+        properties: { key: { type: "string" } },
+        required: ["key"],
+        additionalProperties: false,
+      },
+      code: "return await kv.delete(args.key);",
+    },
+    {
+      name: "approve_action",
+      description: "Approval-gated action",
+      access: "approval",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      code: "return { ok: true };",
+    },
+  ],
+  ...overrides,
+});
+
+async function makeWorkspace() {
+  const n = newId("n").slice(-6);
+  const admin = await signedIn(server, "Ana", `ana-${n}@plugins.test`);
+  const { workspaceId, general } = await seedWorkspace(server, admin, `WS ${n}`);
+  const member = await memberOf(server, workspaceId, "Beto", `beto-${n}@plugins.test`);
+  const w = ws(workspaceId);
+  return { admin, member, workspaceId, general, w };
+}
+
+async function callWithSession(
+  who: Person,
+  method: string,
+  path: string,
+  sessionToken: string,
+  payload?: unknown,
+) {
+  const res = await who.browser.fetch(path, {
+    method,
+    headers: {
+      ...(payload !== undefined ? { "content-type": "application/json" } : {}),
+      "x-vanr-plugin-session": sessionToken,
+    },
+    ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
+  });
+  const text = await res.text();
+  return { status: res.status, body: text ? JSON.parse(text) : null };
+}
+
+beforeAll(async () => {
+  server = await startTestServer({
+    fetchExternal: fakeFetch,
+    now: () => clock,
+    env: { ALLOW_PRIVATE_NETWORKS: "true", ALLOW_PLAINTEXT_INTEGRATIONS: "true" },
+  });
+  strictServer = await startTestServer({
+    fetchExternal: fakeFetch,
+    now: () => clock,
+    env: { ALLOW_PRIVATE_NETWORKS: "false", ALLOW_PLAINTEXT_INTEGRATIONS: "false" },
+  });
+}, SERVER_TEST_MS);
+
+afterAll(async () => {
+  await Promise.all([server.stop(), strictServer.stop()]);
+}, SERVER_TEST_MS);
+
+beforeEach(() => {
+  externalCalls.length = 0;
+  externalHandler = () => Response.json({ ok: true });
+});
+
+describe("plugins catalog, lifecycle, provisioning and RBAC", () => {
+  test("catalog requires auth and exposes built-in entries", async () => {
+    const anon = await fetch(`${server.url}/api/v1/plugins/catalog`);
+    expect(anon.status).toBe(401);
+
+    const { admin } = await makeWorkspace();
+    const res = await call(admin, "GET", "/api/v1/plugins/catalog");
+    expect(res.status).toBe(200);
+    const slugs = (res.body.entries as { slug: string }[]).map((e) => e.slug);
+    expect(slugs).toEqual(["workspace-pulse", "crm-sync-pack", "telegram-desk-bridge"]);
+  });
+
+  test("health endpoint keeps modules empty", async () => {
+    const res = await fetch(`${server.url}/api/v1/health`);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { modules: unknown[] }).modules).toEqual([]);
+  });
+
+  test("install validates input, intersects scopes, enforces RBAC and cleans up on uninstall", async () => {
+    const { admin, member, workspaceId, w } = await makeWorkspace();
+
+    const deniedMember = await call(member, "POST", `${w}/plugins`, { catalogSlug: "crm-sync-pack" });
+    expect(deniedMember.status).toBe(403);
+
+    const badBoth = await call(admin, "POST", `${w}/plugins`, {
+      catalogSlug: "crm-sync-pack",
+      manifest: customManifest(),
+    });
+    expect(badBoth.status).toBe(400);
+
+    const missingCatalog = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "does-not-exist" });
+    expect(missingCatalog.status).toBe(404);
+
+    const secretVal = "crm-secret-xyz-98765";
+    const installed = await call(admin, "POST", `${w}/plugins`, {
+      catalogSlug: "crm-sync-pack",
+      grantedScopes: ["events:subscribe", "issues:write"],
+      secrets: { crm_mcp: secretVal },
+    });
+    expect(installed.status).toBe(201);
+    const plugin = installed.body;
+    expect(plugin.grantedScopes).toEqual(["events:subscribe"]);
+    expect(plugin.secretKeys).toEqual(["crm_mcp"]);
+    expect(JSON.stringify(plugin)).not.toContain(secretVal);
+    expect(plugin.provisioned.skillIds).toHaveLength(1);
+    expect(plugin.provisioned.connectionIds).toHaveLength(1);
+
+    const dup = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "crm-sync-pack" });
+    expect(dup.status).toBe(409);
+
+    const [conn] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(eq(schema.connections.id, plugin.provisioned.connectionIds[0]));
+    expect(conn?.status).toBe("active");
+    expect(conn?.revokedAt).toBeNull();
+
+    const [skill] = await server.deps.db
+      .select()
+      .from(schema.skills)
+      .where(eq(schema.skills.id, plugin.provisioned.skillIds[0]));
+    expect(skill).toBeTruthy();
+
+    const [sec] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "Ops", slug: `ops-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sec) throw new Error("no sector");
+    const access = await sectorAccess(
+      server.deps.db,
+      { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" },
+      sec.id,
+    );
+    const grant = await grantToSector(server.deps.db, access, {
+      resourceKind: "plugin",
+      resourceId: plugin.id,
+      mode: "use",
+      by: admin.user.id,
+      at: clock,
+    });
+    expect(grant.resourceKind).toBe("plugin");
+
+    const tok = await call(admin, "POST", `${w}/plugins/${plugin.id}/tokens`, {
+      name: "ext",
+      scopes: ["events:subscribe"],
+    });
+    expect(tok.status).toBe(201);
+
+    const delDenied = await call(member, "DELETE", `${w}/plugins/${plugin.id}`);
+    expect(delDenied.status).toBe(403);
+
+    const del = await call(admin, "DELETE", `${w}/plugins/${plugin.id}`);
+    expect(del.status).toBe(204);
+
+    const gone = await call(admin, "GET", `${w}/plugins/${plugin.id}`);
+    expect(gone.status).toBe(404);
+
+    const [connAfter] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(eq(schema.connections.id, plugin.provisioned.connectionIds[0]));
+    expect(connAfter?.revokedAt).not.toBeNull();
+
+    const [skillAfter] = await server.deps.db
+      .select()
+      .from(schema.skills)
+      .where(eq(schema.skills.id, plugin.provisioned.skillIds[0]));
+    expect(skillAfter).toBeUndefined();
+
+    const [grantAfter] = await server.deps.db
+      .select()
+      .from(schema.sectorGrants)
+      .where(eq(schema.sectorGrants.id, grant.id));
+    expect(grantAfter?.revokedAt).not.toBeNull();
+
+    const [tokAfter] = await server.deps.db
+      .select()
+      .from(schema.pluginTokens)
+      .where(eq(schema.pluginTokens.id, tok.body.id));
+    expect(tokAfter?.revokedAt).not.toBeNull();
+
+    const reinstalled = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "crm-sync-pack" });
+    expect(reinstalled.status).toBe(201);
+  });
+
+  test("secrets route seals updates, deletes nulls and never echoes secret values", async () => {
+    const { admin, member, w } = await makeWorkspace();
+    const res = await call(admin, "POST", `${w}/plugins`, { manifest: customManifest() });
+    const id = res.body.id as string;
+
+    expect((await call(member, "PUT", `${w}/plugins/${id}/secrets`, { secrets: { a: "123" } })).status).toBe(
+      403,
+    );
+
+    const put = await call(admin, "PUT", `${w}/plugins/${id}/secrets`, {
+      secrets: { alpha: "top-secret-alpha", beta: "top-secret-beta" },
+    });
+    expect(put.status).toBe(200);
+    expect(put.body.secretKeys).toEqual(["alpha", "beta"]);
+    expect(JSON.stringify(put.body)).not.toContain("top-secret-alpha");
+
+    const del = await call(admin, "PUT", `${w}/plugins/${id}/secrets`, {
+      secrets: { alpha: null },
+    });
+    expect(del.status).toBe(200);
+    expect(del.body.secretKeys).toEqual(["beta"]);
+  });
+
+  test("SSRF guard blocks private connector, webhook, and ui URLs on install", async () => {
+    const admin = await signedIn(strictServer, "Strict", `strict-${newId("s").slice(-6)}@plugins.test`);
+    const { workspaceId } = await seedWorkspace(strictServer, admin, "Strict WS");
+    const w = ws(workspaceId);
+
+    const blockedUrls = [
+      "https://127.0.0.1/mcp",
+      "https://169.254.169.254/latest/meta-data",
+      "http://93.184.216.34/plain",
+    ];
+    for (const badUrl of blockedUrls) {
+      const m = customManifest({
+        slug: `ssrf-${newId("s").toLowerCase().slice(-8)}`,
+        connectors: [{ id: "c1", label: "Bad", serverUrl: badUrl, auth: "none" }],
+      });
+      const res = await call(admin, "POST", `${w}/plugins`, { manifest: m });
+      expect(res.status).toBe(400);
+      expect(["blocked_host", "invalid_url"]).toContain(res.body.error.code);
+
+      const wm = customManifest({
+        slug: `wssrf-${newId("s").toLowerCase().slice(-8)}`,
+        webhooks: [{ name: "wh1", url: badUrl, events: ["issue.created"] }],
+      });
+      const wres = await call(admin, "POST", `${w}/plugins`, { manifest: wm });
+      expect(wres.status).toBe(400);
+      expect(["blocked_host", "invalid_url"]).toContain(wres.body.error.code);
+    }
+  });
+});
+
+describe("QuickJS sandbox, workspace-pulse, KV limits and redaction", () => {
+  test("workspace-pulse executes pulse_record_note, pulse_summary, ui-session and member guards", async () => {
+    const { admin, member, w } = await makeWorkspace();
+    const installed = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "workspace-pulse" });
+    expect(installed.status).toBe(201);
+    const id = installed.body.id as string;
+
+    const session = await call(member, "POST", `${w}/plugins/${id}/ui-session`);
+    expect(session.status).toBe(200);
+    expect(session.body.allowTools).toEqual(["pulse_summary", "pulse_record_note"]);
+    expect(session.body.allowKv).toBe(true);
+    expect(session.body.allowKvWrite).toBe(true);
+    const token = session.body.sessionToken as string;
+    expect(token).toBeTruthy();
+
+    expect((await call(member, "GET", `${w}/plugins/${id}/kv`)).status).toBe(403);
+    expect(
+      (await call(member, "POST", `${w}/plugins/${id}/invoke`, { tool: "pulse_summary", args: {} })).status,
+    ).toBe(403);
+    expect((await call(member, "PUT", `${w}/plugins/${id}/kv/no_hdr`, { value: 1 })).status).toBe(403);
+
+    const note = await callWithSession(member, "POST", `${w}/plugins/${id}/invoke`, token, {
+      tool: "pulse_record_note",
+      args: { text: "Deploy concluido" },
+    });
+    expect(note.status).toBe(200);
+    expect(note.body.ok).toBe(true);
+
+    const summary = await callWithSession(member, "POST", `${w}/plugins/${id}/invoke`, token, {
+      tool: "pulse_summary",
+      args: { limit: 5 },
+    });
+    expect(summary.status).toBe(200);
+    expect(summary.body.ok).toBe(true);
+    expect(summary.body.card).toMatchObject({
+      $schema: "vanr.card.v1",
+      title: "Workspace Pulse",
+      callout: "Ultima nota: Deploy concluido",
+    });
+
+    const badArgs = await callWithSession(member, "POST", `${w}/plugins/${id}/invoke`, token, {
+      tool: "pulse_summary",
+      args: { unexpected: true },
+    });
+    expect(badArgs.status).toBe(400);
+
+    const memberKvGet = await callWithSession(member, "GET", `${w}/plugins/${id}/kv`, token);
+    expect(memberKvGet.status).toBe(200);
+
+    const memberKvPut = await callWithSession(member, "PUT", `${w}/plugins/${id}/kv/ui_pref`, token, {
+      value: { compact: true },
+    });
+    expect(memberKvPut.status).toBe(200);
+    expect(memberKvPut.body).toMatchObject({ key: "ui_pref", value: { compact: true } });
+
+    const nullPut = await callWithSession(member, "PUT", `${w}/plugins/${id}/kv/ui_pref`, token, {
+      value: null,
+    });
+    expect(nullPut.status).toBe(400);
+
+    const memberKvDel = await callWithSession(member, "DELETE", `${w}/plugins/${id}/kv/ui_pref`, token);
+    expect(memberKvDel.status).toBe(204);
+
+    const paused = await call(admin, "PATCH", `${w}/plugins/${id}`, { status: "paused" });
+    expect(paused.status).toBe(200);
+    expect((await call(member, "POST", `${w}/plugins/${id}/ui-session`)).status).toBe(409);
+    expect(
+      (
+        await callWithSession(member, "POST", `${w}/plugins/${id}/invoke`, token, {
+          tool: "pulse_record_note",
+          args: { text: "x" },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (await call(admin, "POST", `${w}/plugins/${id}/invoke`, { tool: "pulse_summary", args: {} })).status,
+    ).toBe(200);
+  });
+
+  test("enforces KV scopes, UI session bounds, read-only KV protection, redaction and timeout", async () => {
+    const { admin, member, workspaceId, w } = await makeWorkspace();
+    const secretVal = "ultra-secret-token-445566";
+    const manifest = customManifest({
+      permissions: ["kv:read", "kv:write"],
+      tools: [
+        {
+          name: "try_kv_write",
+          description: "Writes KV",
+          access: "write",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          code: 'await kv.set("k1", { ok: true }); return { ok: true };',
+        },
+        {
+          name: "readonly_mutate",
+          description: "Read-only tool attempting KV write",
+          access: "read",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          code: 'await kv.set("forbidden", 1); return { ok: true };',
+        },
+        {
+          name: "leak_secret",
+          description: "Echoes a secret",
+          access: "read",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          code: `console.error("${secretVal}"); return { leaked: "${secretVal}" };`,
+        },
+        {
+          name: "hang",
+          description: "Infinite loop",
+          access: "read",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          code: "while (true) {}",
+          timeoutMs: 250,
+        },
+      ],
+      ui: {
+        title: "Restricted UI",
+        slot: "settings",
+        html: "<p>hi</p>",
+        allowTools: ["leak_secret"],
+        allowKv: true,
+      },
+    });
+    const inst = await call(admin, "POST", `${w}/plugins`, {
+      manifest,
+      grantedScopes: ["kv:read"],
+      secrets: { api_key: secretVal },
+    });
+    const id = inst.body.id as string;
+
+    const adminUi = await call(admin, "POST", `${w}/plugins/${id}/ui-session`);
+    expect(adminUi.status).toBe(200);
+    expect(adminUi.body.allowKv).toBe(true);
+    expect(adminUi.body.allowKvWrite).toBe(false);
+    const adminUiToken = adminUi.body.sessionToken as string;
+
+    const memberUi = await call(member, "POST", `${w}/plugins/${id}/ui-session`);
+    expect(memberUi.status).toBe(200);
+    const memberUiToken = memberUi.body.sessionToken as string;
+
+    expect(
+      (
+        await callWithSession(admin, "POST", `${w}/plugins/${id}/invoke`, adminUiToken, {
+          tool: "try_kv_write",
+        })
+      ).status,
+    ).toBe(403);
+    expect((await callWithSession(admin, "DELETE", `${w}/plugins/${id}/kv/k1`, adminUiToken)).status).toBe(
+      403,
+    );
+    expect(
+      (await callWithSession(admin, "PUT", `${w}/plugins/${id}/kv/k1`, adminUiToken, { value: 1 })).status,
+    ).toBe(403);
+    expect((await call(admin, "DELETE", `${w}/plugins/${id}/kv/k1`)).status).toBe(403);
+    expect((await callWithSession(member, "GET", `${w}/plugins/${id}/kv`, adminUiToken)).status).toBe(403);
+    expect((await callWithSession(member, "GET", `${w}/plugins/${id}/kv`, `${memberUiToken}x`)).status).toBe(
+      401,
+    );
+
+    const noWrite = await call(admin, "POST", `${w}/plugins/${id}/invoke`, { tool: "try_kv_write" });
+    expect(noWrite.body.ok).toBe(false);
+    expect(noWrite.body.isError).toBe(true);
+    expect(noWrite.body.content).toContain("kv:write");
+
+    const leaked = await callWithSession(member, "POST", `${w}/plugins/${id}/invoke`, memberUiToken, {
+      tool: "leak_secret",
+    });
+    expect(leaked.body.ok).toBe(true);
+    expect(leaked.body.content).not.toContain(secretVal);
+    expect(leaked.body.content).toContain("[redacted]");
+
+    const timedOut = await call(admin, "POST", `${w}/plugins/${id}/invoke`, { tool: "hang" });
+    expect(timedOut.body.ok).toBe(false);
+    expect(timedOut.body.content).toMatch(/timeout/i);
+
+    await call(admin, "PATCH", `${w}/plugins/${id}`, { grantedScopes: ["kv:read", "kv:write"] });
+    expect((await callWithSession(admin, "DELETE", `${w}/plugins/${id}/kv/k1`, adminUiToken)).status).toBe(
+      403,
+    );
+    expect(
+      (await callWithSession(admin, "PUT", `${w}/plugins/${id}/kv/k1`, adminUiToken, { value: 1 })).status,
+    ).toBe(403);
+    const roWrite = await call(admin, "POST", `${w}/plugins/${id}/invoke`, { tool: "readonly_mutate" });
+    expect(roWrite.body.ok).toBe(false);
+    expect(roWrite.body.content).toMatch(/read-only/i);
+
+    const tooBig = await call(admin, "PUT", `${w}/plugins/${id}/kv/big`, { value: "x".repeat(70_000) });
+    expect(tooBig.status).toBe(413);
+
+    const badKey = await call(admin, "PUT", `${w}/plugins/${id}/kv/bad%20key`, { value: 1 });
+    expect(badKey.status).toBe(400);
+
+    const updatedManifest = { ...manifest, version: "1.0.1" };
+    await call(admin, "PATCH", `${w}/plugins/${id}`, { manifest: updatedManifest });
+    expect((await callWithSession(member, "GET", `${w}/plugins/${id}/kv`, memberUiToken)).status).toBe(403);
+
+    for (let i = 0; i < PLUGIN_KV_MAX_KEYS; i++) {
+      await putPluginKvValue(server.deps.db, {
+        workspaceId,
+        installationId: id,
+        key: `k_${i}`,
+        value: i,
+        now: clock,
+      });
+    }
+    const overLimit = await call(admin, "PUT", `${w}/plugins/${id}/kv/k_overflow`, { value: 1 });
+    expect(overLimit.status).toBe(409);
+  });
+});
+
+describe("agent tools, K0-K3 gate, Principal exclusion and sector grants", () => {
+  test("Principal Agent never receives plugin tools; regular agent respects K0-K3 and sector grants", async () => {
+    const { admin, workspaceId, general, w } = await makeWorkspace();
+    const manifest = customManifest({ slug: "ops-plug" });
+    const installed = await call(admin, "POST", `${w}/plugins`, { manifest });
+    const pluginId = installed.body.id as string;
+
+    const principal = await swapPrincipal(server.deps.db, {
+      id: newId("agt"),
+      workspaceId,
+      name: "Chief",
+      handle: `chief-${newId("c").slice(-5)}`,
+      model: "fake",
+      ownerUserId: admin.user.id,
+      appearance: { color: "blue", eyes: "dot", adornment: "none" },
+    });
+    const [regular] = await server.deps.db
+      .insert(schema.agents)
+      .values({
+        id: newId("agt"),
+        workspaceId,
+        name: "Worker",
+        handle: `worker-${newId("a").slice(-5)}`,
+        role: "support",
+        instructions: "",
+        model: "claude-haiku-5-5",
+        ownerUserId: admin.user.id,
+        isPrimary: false,
+        archivedAt: clock,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      })
+      .returning();
+    if (!regular) throw new Error("missing regular agent");
+    await addToChannel(server, general, { type: "agent", id: regular.id });
+    const [generalRow] = await server.deps.db
+      .select()
+      .from(schema.channels)
+      .where(eq(schema.channels.id, general));
+    if (!generalRow) throw new Error("missing channel");
+
+    const principalTools = await toolsFor(server.deps, principal, { channel: generalRow, threadId: null });
+    expect(principalTools.filter((t) => t.name.startsWith("plugin_"))).toEqual([]);
+
+    const regTools = await toolsFor(server.deps, regular, { channel: generalRow, threadId: null });
+    const readTool = regTools.find((t) => t.name === "plugin_ops-plug__read_info");
+    const delTool = regTools.find((t) => t.name === "plugin_ops-plug__delete_item");
+    const askTool = regTools.find((t) => t.name === "plugin_ops-plug__approve_action");
+    expect(readTool?.effect).toBe("K0");
+    expect(readTool?.draftSafe).toBe(true);
+    expect(delTool?.effect).toBe("K3");
+    expect(askTool?.effect).toBe("K2");
+
+    const dummyCtx = { channel: generalRow, workspaceId, signal: new AbortController().signal } as never;
+    const readPlan = await readTool?.plan?.(dummyCtx, { key: "a" });
+    expect(readPlan?.raises).toEqual([{ flag: "A", source: "plugin:ops-plug:read_info" }]);
+    const delPlan = await delTool?.plan?.(dummyCtx, { key: "a" });
+    expect(delPlan?.destination).toEqual({ kind: "external", allowed: true, target: "plugin:ops-plug" });
+    const askPlan = await askTool?.plan?.(dummyCtx, {});
+    expect(askPlan?.policy).toBe("ask");
+
+    const [sector] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "Sales", slug: `sales-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sector) throw new Error("no sector");
+    const [secChannel] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("chn"), workspaceId, name: `sec-${newId("c").slice(-6)}`, sectorId: sector.id })
+      .returning();
+    if (!secChannel) throw new Error("no sector channel");
+
+    const ungranted = await toolsFor(server.deps, regular, { channel: secChannel, threadId: null });
+    expect(ungranted.filter((t) => t.name.startsWith("plugin_"))).toEqual([]);
+
+    const [grant] = await server.deps.db
+      .insert(schema.sectorGrants)
+      .values({
+        id: newId("sgr"),
+        workspaceId,
+        sectorId: sector.id,
+        resourceKind: "plugin",
+        resourceId: pluginId,
+        mode: "read",
+      })
+      .returning();
+    if (!grant) throw new Error("no grant");
+
+    const readOnly = await toolsFor(server.deps, regular, { channel: secChannel, threadId: null });
+    expect(readOnly.filter((t) => t.name.startsWith("plugin_")).map((t) => t.name)).toEqual([
+      "plugin_ops-plug__read_info",
+    ]);
+
+    await server.deps.db
+      .update(schema.sectorGrants)
+      .set({ revokedAt: clock })
+      .where(eq(schema.sectorGrants.id, grant.id));
+
+    const revokedCtx = { channel: secChannel, workspaceId, signal: new AbortController().signal } as never;
+    const readInSec = readOnly.find((t) => t.name === "plugin_ops-plug__read_info");
+    await expect(readInSec?.run(revokedCtx, { key: "a" })).rejects.toThrow(/no longer available/i);
+  });
+});
+
+describe("plugin token admin routes", () => {
+  test("creates, lists without raw token, enforces granted scopes, and revokes tokens", async () => {
+    const { admin, member, w } = await makeWorkspace();
+    const manifest = customManifest({ permissions: ["kv:read", "kv:write"] });
+    const installed = await call(admin, "POST", `${w}/plugins`, {
+      manifest,
+      grantedScopes: ["kv:read"],
+    });
+    expect(installed.status).toBe(201);
+    const id = installed.body.id as string;
+
+    expect((await call(member, "GET", `${w}/plugins/${id}/tokens`)).status).toBe(403);
+    expect(
+      (await call(admin, "POST", `${w}/plugins/${id}/tokens`, { name: "too-wide", scopes: ["kv:write"] }))
+        .status,
+    ).toBe(403);
+
+    const created = await call(admin, "POST", `${w}/plugins/${id}/tokens`, {
+      name: "reader",
+      scopes: ["kv:read"],
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.token).toMatch(/^vanrplg_/);
+
+    const listed = await call(admin, "GET", `${w}/plugins/${id}/tokens`);
+    expect(listed.status).toBe(200);
+    expect(listed.body.tokens).toHaveLength(1);
+    expect(JSON.stringify(listed.body.tokens)).not.toContain(created.body.token);
+
+    const revoked = await call(admin, "DELETE", `${w}/plugins/${id}/tokens/${created.body.id as string}`);
+    expect(revoked.status).toBe(204);
+
+    const listedAfter = await call(admin, "GET", `${w}/plugins/${id}/tokens`);
+    expect(listedAfter.body.tokens).toHaveLength(0);
+    const [tokRow] = await server.deps.db
+      .select()
+      .from(schema.pluginTokens)
+      .where(eq(schema.pluginTokens.id, created.body.id as string));
+    expect(tokRow?.revokedAt).not.toBeNull();
+  });
+});
+
+describe("cross-table lock ordering smoke check", () => {
+  test("plugin uninstall runs cleanly under concurrent KV reads", async () => {
+    const { admin, w } = await makeWorkspace();
+    const res = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "workspace-pulse" });
+    const id = res.body.id as string;
+    await call(admin, "PUT", `${w}/plugins/${id}/kv/a`, { value: 1 });
+    const [delRes, kvRes] = await Promise.all([
+      call(admin, "DELETE", `${w}/plugins/${id}`),
+      call(admin, "GET", `${w}/plugins/${id}/kv`),
+    ]);
+    expect(delRes.status).toBe(204);
+    expect([200, 404]).toContain(kvRes.status);
+    const [after] = await server.deps.db
+      .select()
+      .from(schema.pluginInstallations)
+      .where(and(eq(schema.pluginInstallations.id, id)));
+    expect(after?.uninstalledAt).not.toBeNull();
+  });
+});
+
+describe("connector lifecycle, atomic KV, and lock serialization", () => {
+  test("provisioned MCP connector tracks pause, resume, secret updates, and uninstall cleanup", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const installed = await call(admin, "POST", `${w}/plugins`, {
+      catalogSlug: "crm-sync-pack",
+      secrets: { crm_mcp: "initial-crm-key-123" },
+    });
+    expect(installed.status).toBe(201);
+    const pluginId = installed.body.id as string;
+    const connId = installed.body.provisioned.connectionIds[0] as string;
+
+    const agent = await swapPrincipal(server.deps.db, {
+      id: newId("agt"),
+      workspaceId,
+      name: "ConnWorker",
+      handle: `cw-${newId("c").slice(-5)}`,
+      model: "fake",
+      ownerUserId: admin.user.id,
+      appearance: { color: "blue", eyes: "dot", adornment: "none" },
+    });
+    await server.deps.db.insert(schema.agentGrants).values({
+      agentId: agent.id,
+      workspaceId,
+      connectionId: connId,
+      scope: "read",
+    });
+    const [sec] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "CRM", slug: `crm-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sec) throw new Error("no sector");
+    const access = await sectorAccess(
+      server.deps.db,
+      { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" },
+      sec.id,
+    );
+    const connGrant = await grantToSector(server.deps.db, access, {
+      resourceKind: "connection",
+      resourceId: connId,
+      mode: "use",
+      by: admin.user.id,
+      at: clock,
+    });
+
+    await call(admin, "PATCH", `${w}/plugins/${pluginId}`, { status: "paused" });
+    const [pausedConn] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(eq(schema.connections.id, connId));
+    expect(pausedConn?.status).toBe("reauth_required");
+
+    await call(admin, "PUT", `${w}/plugins/${pluginId}/secrets`, { secrets: { crm_mcp: null } });
+    await call(admin, "PATCH", `${w}/plugins/${pluginId}`, { status: "active" });
+    const [noSecretConn] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(eq(schema.connections.id, connId));
+    expect(noSecretConn?.status).toBe("reauth_required");
+    expect(noSecretConn?.secret).toBeNull();
+
+    await call(admin, "PUT", `${w}/plugins/${pluginId}/secrets`, { secrets: { crm_mcp: "new-crm-key-456" } });
+    const [resumedConn] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(eq(schema.connections.id, connId));
+    expect(resumedConn?.status).toBe("active");
+    expect(resumedConn?.secret).toBeTruthy();
+
+    await call(admin, "DELETE", `${w}/plugins/${pluginId}`);
+    const [uninstalledConn] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(eq(schema.connections.id, connId));
+    expect(uninstalledConn?.revokedAt).not.toBeNull();
+    expect(uninstalledConn?.secret).toBeNull();
+    const [revokedConnGrant] = await server.deps.db
+      .select()
+      .from(schema.sectorGrants)
+      .where(eq(schema.sectorGrants.id, connGrant.id));
+    expect(revokedConnGrant?.revokedAt).not.toBeNull();
+    const leftAgentGrants = await server.deps.db
+      .select()
+      .from(schema.agentGrants)
+      .where(eq(schema.agentGrants.connectionId, connId));
+    expect(leftAgentGrants).toHaveLength(0);
+  });
+
+  test("concurrent kv.append and kv.increment preserve every update without lost writes", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const inst = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "workspace-pulse" });
+    const id = inst.body.id as string;
+    await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        Promise.all([
+          incrementPluginKv(server.deps.db, {
+            workspaceId,
+            installationId: id,
+            key: "race_cnt",
+            deltas: { total: 1 },
+            now: clock,
+            requireActive: true,
+            requireWriteScope: true,
+          }),
+          appendPluginKv(server.deps.db, {
+            workspaceId,
+            installationId: id,
+            key: "race_log",
+            item: { i },
+            maxLen: 50,
+            now: clock,
+            requireActive: true,
+            requireWriteScope: true,
+          }),
+        ]),
+      ),
+    );
+    const kv = await call(admin, "GET", `${w}/plugins/${id}/kv`);
+    const entries = kv.body.entries as { key: string; value: unknown }[];
+    expect(entries.find((e) => e.key === "race_cnt")?.value).toEqual({ total: 20 });
+    const raceLog = entries.find((e) => e.key === "race_log")?.value;
+    expect(Array.isArray(raceLog) ? raceLog.length : -1).toBe(20);
+  });
+
+  test("concurrent grant vs uninstall serializes cleanly", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const inst = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "workspace-pulse" });
+    const pluginId = inst.body.id as string;
+    const tok = await call(admin, "POST", `${w}/plugins/${pluginId}/tokens`, {
+      name: "race-tok",
+      scopes: ["kv:read"],
+    });
+    expect(tok.status).toBe(201);
+    await call(admin, "PUT", `${w}/plugins/${pluginId}/kv/k`, { value: 1 });
+    const [sec] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "Race", slug: `race-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sec) throw new Error("no sector");
+    const access = await sectorAccess(
+      server.deps.db,
+      { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" },
+      sec.id,
+    );
+    const [grantOutcome, uninstallOutcome] = await Promise.allSettled([
+      grantToSector(server.deps.db, access, {
+        resourceKind: "plugin",
+        resourceId: pluginId,
+        mode: "read",
+        by: admin.user.id,
+        at: clock,
+      }),
+      uninstallPlugin(
+        server.deps,
+        { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" },
+        pluginId,
+      ),
+    ]);
+    expect(uninstallOutcome.status).toBe("fulfilled");
+    if (grantOutcome.status === "rejected") {
+      expect(String(grantOutcome.reason)).toMatch(/not found/i);
+    }
+
+    const activeGrants = await server.deps.db
+      .select()
+      .from(schema.sectorGrants)
+      .where(
+        and(eq(schema.sectorGrants.resourceId, pluginId), eq(schema.sectorGrants.resourceKind, "plugin")),
+      );
+    expect(activeGrants.every((g) => g.revokedAt !== null)).toBe(true);
+    const activeTokens = await server.deps.db
+      .select()
+      .from(schema.pluginTokens)
+      .where(eq(schema.pluginTokens.installationId, pluginId));
+    expect(activeTokens.every((t) => t.revokedAt !== null)).toBe(true);
+    const leftKv = await server.deps.db
+      .select()
+      .from(schema.pluginKv)
+      .where(eq(schema.pluginKv.installationId, pluginId));
+    expect(leftKv).toHaveLength(0);
+  });
+});
+
+describe("hardening: connectors, KV isolation, UI session expiry, and Principal skills", () => {
+  test("B5 & S3: paused plugin refuses MCP refresh before probe, saveDiscoveredTools never reactivates, and patchPlugin blocks connector/skill changes", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const manifest = customManifest({
+      slug: `b5-${newId("b").toLowerCase().slice(-8)}`,
+      connectors: [{ id: "svc", label: "Svc", serverUrl: "https://mcp.example.com/mcp", auth: "none" }],
+      skills: [{ name: `b5-sk-${newId("k").toLowerCase().slice(-5)}`, description: "Guide", body: "Text" }],
+    });
+    const inst = await call(admin, "POST", `${w}/plugins`, { manifest });
+    expect(inst.status).toBe(201);
+    const pluginId = inst.body.id as string;
+    const connId = inst.body.provisioned.connectionIds[0] as string;
+
+    const addConn = await call(admin, "PATCH", `${w}/plugins/${pluginId}`, {
+      manifest: {
+        ...manifest,
+        connectors: [
+          ...(manifest.connectors ?? []),
+          { id: "svc2", label: "Svc2", serverUrl: "https://mcp2.example.com/mcp", auth: "none" },
+        ],
+      },
+    });
+    expect(addConn.status).toBe(400);
+    expect(addConn.body.error.code).toBe("plugin.resource_change_unsupported");
+
+    const modSkill = await call(admin, "PATCH", `${w}/plugins/${pluginId}`, {
+      manifest: {
+        ...manifest,
+        skills: (manifest.skills ?? []).map((s) => ({ ...s, body: "Changed body" })),
+      },
+    });
+    expect(modSkill.status).toBe(400);
+    expect(modSkill.body.error.code).toBe("plugin.resource_change_unsupported");
+
+    await call(admin, "PATCH", `${w}/plugins/${pluginId}`, { status: "paused" });
+    const [connRow] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(and(eq(schema.connections.workspaceId, workspaceId), eq(schema.connections.id, connId)));
+    if (!connRow) throw new Error("missing connection");
+
+    externalCalls.length = 0;
+    await expect(refreshCustom(server.deps, connRow)).rejects.toThrow(/paused|uninstalled/i);
+    expect(externalCalls).toHaveLength(0);
+
+    const saved = await saveDiscoveredTools(server.deps, connRow, [
+      { name: "tool_a", description: "A", inputSchema: { type: "object", properties: {} } },
+    ]);
+    expect(saved.status).toBe("reauth_required");
+    expect(saved.tools).toEqual([]);
+  });
+
+  test("B7 & S2: write-only KV returns ack only without leaking prior values and blocks secrets in KV", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const secretVal = "super-sensitive-secret-778899";
+    const manifest = customManifest({
+      slug: `b7-${newId("b").toLowerCase().slice(-8)}`,
+      permissions: ["kv:write"],
+    });
+    const inst = await call(admin, "POST", `${w}/plugins`, {
+      manifest,
+      grantedScopes: ["kv:write"],
+      secrets: { api_key: secretVal },
+    });
+    const id = inst.body.id as string;
+
+    await putPluginKvValue(server.deps.db, {
+      workspaceId,
+      installationId: id,
+      key: "obj",
+      value: { existingSecret: "hidden-field", count: 1 },
+      now: clock,
+    });
+    await putPluginKvValue(server.deps.db, {
+      workspaceId,
+      installationId: id,
+      key: "arr",
+      value: ["prior-item"],
+      now: clock,
+    });
+
+    const run = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: id,
+      slug: manifest.slug,
+      label: "write_only_check",
+      code: [
+        'const inc = await kv.increment("obj", { count: 2 });',
+        'const app = await kv.append("arr", "new-item");',
+        'let getErr = null; try { await kv.get("obj"); } catch (e) { getErr = String(e); }',
+        "let listErr = null; try { await kv.list(); } catch (e) { listErr = String(e); }",
+        "return { inc, app, getErr, listErr };",
+      ].join("\n"),
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:write"],
+      secretValues: [secretVal],
+    });
+    expect(run.outcome.ok).toBe(true);
+    if (!run.outcome.ok) throw new Error("expected ok");
+    const val = run.outcome.value as Record<string, unknown>;
+    expect(val.inc).toEqual({ ok: true });
+    expect(val.app).toEqual({ ok: true });
+    expect(String(val.getErr)).toMatch(/kv:read/i);
+    expect(String(val.listErr)).toMatch(/kv:read/i);
+    expect(JSON.stringify(val)).not.toContain("hidden-field");
+    expect(JSON.stringify(val)).not.toContain("prior-item");
+
+    const kvRows = await server.deps.db
+      .select()
+      .from(schema.pluginKv)
+      .where(eq(schema.pluginKv.installationId, id));
+    expect(kvRows.find((r) => r.key === "obj")?.valueJson).toEqual({
+      existingSecret: "hidden-field",
+      count: 3,
+    });
+    expect(kvRows.find((r) => r.key === "arr")?.valueJson).toEqual(["prior-item", "new-item"]);
+
+    const secretSet = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: id,
+      slug: manifest.slug,
+      label: "secret_kv",
+      code: `await kv.set("leak", { tok: "${secretVal}" }); return { ok: true };`,
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:write"],
+      secretValues: [secretVal],
+    });
+    expect(secretSet.outcome.ok).toBe(false);
+    expect(secretSet.outcome.ok ? "" : secretSet.outcome.error.message).toMatch(/secret/i);
+
+    const secretAppend = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: id,
+      slug: manifest.slug,
+      label: "secret_append",
+      code: `await kv.append("arr", "${secretVal}"); return { ok: true };`,
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:write"],
+      secretValues: [secretVal],
+    });
+    expect(secretAppend.outcome.ok).toBe(false);
+  });
+
+  test("S6: UI read tools reject paused plugins and UI rechecks expiry post-lock", async () => {
+    let nowMs = clock.getTime();
+    const tickServer = await startTestServer({
+      now: () => new Date(nowMs),
+      env: { ALLOW_PRIVATE_NETWORKS: "true", ALLOW_PLAINTEXT_INTEGRATIONS: "true" },
+    });
+    try {
+      const admin = await signedIn(tickServer, "Ana", `s6-${newId("s").slice(-6)}@plugins.test`);
+      const { workspaceId } = await seedWorkspace(tickServer, admin, "S6 WS");
+      const member = await memberOf(
+        tickServer,
+        workspaceId,
+        "Beto",
+        `s6b-${newId("s").slice(-6)}@plugins.test`,
+      );
+      const w = ws(workspaceId);
+      const pulse = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "workspace-pulse" });
+      const pulseId = pulse.body.id as string;
+
+      const ui = await call(member, "POST", `${w}/plugins/${pulseId}/ui-session`);
+      expect(ui.status).toBe(200);
+      const uiToken = ui.body.sessionToken as string;
+
+      await call(admin, "PATCH", `${w}/plugins/${pulseId}`, { status: "paused" });
+      const pausedRead = await callWithSession(member, "POST", `${w}/plugins/${pulseId}/invoke`, uiToken, {
+        tool: "pulse_summary",
+        args: {},
+      });
+      expect(pausedRead.status).toBe(403);
+      await call(admin, "PATCH", `${w}/plugins/${pulseId}`, { status: "active" });
+
+      const ui2 = await call(member, "POST", `${w}/plugins/${pulseId}/ui-session`);
+      const uiToken2 = ui2.body.sessionToken as string;
+      const ui2Exp = new Date(ui2.body.expiresAt as string).getTime();
+      const origTx = tickServer.deps.db.transaction.bind(tickServer.deps.db);
+      tickServer.deps.db.transaction = (async (...args: Parameters<typeof origTx>) => {
+        nowMs = ui2Exp + 1000;
+        return origTx(...args);
+      }) as typeof origTx;
+      const expiredUiKv = await callWithSession(member, "PUT", `${w}/plugins/${pulseId}/kv/late`, uiToken2, {
+        value: 1,
+      });
+      expect(expiredUiKv.status).toBe(401);
+      tickServer.deps.db.transaction = origTx;
+    } finally {
+      await tickServer.stop();
+    }
+  });
+
+  test("S9: Principal Agent is blocked from plugin-provisioned skills in grants, system prompt, and use_skill", async () => {
+    const { fakeProvider } = await import("@vanr/engine/models/fake");
+    const capturedSystems: string[] = [];
+    const fake = fakeProvider();
+    const s9Server = await startTestServer({
+      now: () => clock,
+      modelProvider: {
+        kind: "fake",
+        stream: (req) => {
+          capturedSystems.push(req.system);
+          return fake.stream(req);
+        },
+      },
+    });
+    try {
+      const admin = await signedIn(s9Server, "Ana", `s9-${newId("s").slice(-6)}@plugins.test`);
+      const { workspaceId, general } = await seedWorkspace(s9Server, admin, "S9 WS");
+      const w = ws(workspaceId);
+      const pulse = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "workspace-pulse" });
+      const skillId = pulse.body.provisioned.skillIds[0] as string;
+      expect(skillId).toBeTruthy();
+
+      const principal = await swapPrincipal(s9Server.deps.db, {
+        id: newId("agt"),
+        workspaceId,
+        name: "Principal",
+        handle: `pr-${newId("p").slice(-5)}`,
+        model: "claude-haiku-5-5",
+        ownerUserId: admin.user.id,
+        appearance: { color: "blue", eyes: "dot", adornment: "none" },
+      });
+      await addToChannel(s9Server, general, { type: "agent", id: principal.id });
+
+      const grantRes = await call(admin, "PUT", `${w}/agents/${principal.id}/skills`, {
+        skills: [{ id: skillId, enabled: true }],
+      });
+      expect(grantRes.status).toBe(403);
+
+      await s9Server.deps.db.insert(schema.skillGrants).values({
+        agentId: principal.id,
+        skillId,
+        enabled: true,
+      });
+
+      const [chRow] = await s9Server.deps.db
+        .select()
+        .from(schema.channels)
+        .where(eq(schema.channels.id, general));
+      if (!chRow) throw new Error("no channel");
+      const useSkill = BUILTIN_TOOLS.find((t) => t.name === "use_skill");
+      expect(useSkill).toBeTruthy();
+      await expect(
+        useSkill?.run(
+          {
+            deps: s9Server.deps,
+            workspaceId,
+            agent: principal,
+            channel: chRow,
+            signal: new AbortController().signal,
+          } as never,
+          { name: "workspace-pulse-guide", part: 1 },
+        ),
+      ).rejects.toThrow(/don't have the skill/i);
+
+      const sent = await call(admin, "POST", `${w}/channels/${general}/messages`, {
+        body: `@${principal.handle} hello`,
+        clientId: newId("c"),
+      });
+      expect(sent.status).toBe(201);
+      await waitFor(async () => capturedSystems.length > 0);
+      expect(capturedSystems[0]).not.toContain("workspace-pulse-guide");
+    } finally {
+      await s9Server.stop();
+    }
+  });
+
+  test("S10: grantToSector(connection) fails closed when owning plugin is paused or uninstalled", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const installed = await call(admin, "POST", `${w}/plugins`, {
+      catalogSlug: "crm-sync-pack",
+      secrets: { crm_mcp: "s10-secret-123" },
+    });
+    const pluginId = installed.body.id as string;
+    const connId = installed.body.provisioned.connectionIds[0] as string;
+    const [sec] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "S10", slug: `s10-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sec) throw new Error("no sector");
+    const access = await sectorAccess(
+      server.deps.db,
+      { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" },
+      sec.id,
+    );
+
+    await call(admin, "PATCH", `${w}/plugins/${pluginId}`, { status: "paused" });
+    await expect(
+      grantToSector(server.deps.db, access, {
+        resourceKind: "connection",
+        resourceId: connId,
+        mode: "use",
+        by: admin.user.id,
+        at: clock,
+      }),
+    ).rejects.toThrow(/not found/i);
+
+    await call(admin, "PATCH", `${w}/plugins/${pluginId}`, { status: "active" });
+    const granted = await grantToSector(server.deps.db, access, {
+      resourceKind: "connection",
+      resourceId: connId,
+      mode: "use",
+      by: admin.user.id,
+      at: clock,
+    });
+    expect(granted.resourceId).toBe(connId);
+  });
+});
+
+describe("Codex R1 hardening: manifest sanitization, strict connector keys, KV key guard, refresh lock, skill race and write-only delete", () => {
+  test("rejects credential-bearing manifest URLs and sanitizes member-facing manifests", async () => {
+    const { admin, member, w } = await makeWorkspace();
+    const badConnectors = [
+      "https://mcp.example.com/mcp?api_key=secret-123",
+      "https://user:pass@mcp.example.com/mcp",
+    ];
+    for (const serverUrl of badConnectors) {
+      const res = await call(admin, "POST", `${w}/plugins`, {
+        manifest: customManifest({
+          slug: `cred-${newId("c").toLowerCase().slice(-8)}`,
+          connectors: [{ id: "c1", label: "C1", serverUrl, auth: "none" }],
+        }),
+      });
+      expect(res.status).toBe(400);
+    }
+    const badWebhook = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: `whq-${newId("w").toLowerCase().slice(-8)}`,
+        webhooks: [
+          { name: "wh1", url: "https://hooks.example.com/in?token=abc123", events: ["issue.created"] },
+        ],
+      }),
+    });
+    expect(badWebhook.status).toBe(400);
+
+    const badUiUrl = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: `uiu-${newId("u").toLowerCase().slice(-8)}`,
+        ui: { title: "Bad UI", slot: "app", url: "https://user:pass@ui.example.com/app" },
+      }),
+    });
+    expect(badUiUrl.status).toBe(400);
+
+    const secretVal = "member-hidden-secret-9988";
+    const laterSecret = "later-rotated-secret-5544";
+    const inst = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: `san-${newId("s").toLowerCase().slice(-8)}`,
+        webhooks: [
+          {
+            name: "wh1",
+            url: `https://hooks.example.com/services/${secretVal}/notify`,
+            events: ["issue.created"],
+          },
+        ],
+        skills: [
+          {
+            name: `san-sk-${newId("k").toLowerCase().slice(-5)}`,
+            description: "Guide",
+            body: `Token=${secretVal} Later=${laterSecret}`,
+          },
+        ],
+        ui: {
+          title: "UI",
+          slot: "app",
+          html: `<p>${secretVal}</p>`,
+        },
+        tools: [
+          {
+            name: "secret_tool",
+            description: "Tool",
+            access: "read",
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+            code: `return { marker: "${secretVal}" };`,
+          },
+        ],
+      }),
+      secrets: { api_key: secretVal },
+    });
+    expect(inst.status).toBe(201);
+    const id = inst.body.id as string;
+    const skillId = inst.body.provisioned.skillIds[0] as string;
+
+    const memberGet = await call(member, "GET", `${w}/plugins/${id}`);
+    expect(memberGet.status).toBe(200);
+    expect(memberGet.body.secretKeys).toEqual([]);
+    expect(memberGet.body.manifest.tools[0].code).toBe("");
+    expect(memberGet.body.manifest.webhooks[0].url).toBe("https://hooks.example.com");
+    expect(JSON.stringify(memberGet.body)).not.toContain(secretVal);
+
+    const memberList = await call(member, "GET", `${w}/plugins`);
+    expect(memberList.status).toBe(200);
+    expect(JSON.stringify(memberList.body)).not.toContain(secretVal);
+
+    const uiSession = await call(member, "POST", `${w}/plugins/${id}/ui-session`);
+    expect(uiSession.status).toBe(200);
+    expect(uiSession.body.html).not.toContain(secretVal);
+    expect(uiSession.body.html).toContain("[redacted]");
+
+    const [skillRow] = await server.deps.db
+      .select({ body: schema.skills.body })
+      .from(schema.skills)
+      .where(eq(schema.skills.id, skillId));
+    expect(skillRow?.body).not.toContain(secretVal);
+    expect(skillRow?.body).toContain("[redacted]");
+
+    await call(admin, "PUT", `${w}/plugins/${id}/secrets`, { secrets: { extra: laterSecret } });
+    const [skillRowAfter] = await server.deps.db
+      .select({ body: schema.skills.body })
+      .from(schema.skills)
+      .where(eq(schema.skills.id, skillId));
+    expect(skillRowAfter?.body).not.toContain(laterSecret);
+
+    await server.deps.db
+      .update(schema.pluginInstallations)
+      .set({ sealedSecrets: "corrupted-ciphertext" })
+      .where(eq(schema.pluginInstallations.id, id));
+    const failedUi = await call(member, "POST", `${w}/plugins/${id}/ui-session`);
+    expect(failedUi.status).toBe(500);
+    expect(JSON.stringify(failedUi.body)).not.toContain(secretVal);
+    const failedMemberGet = await call(member, "GET", `${w}/plugins/${id}`);
+    expect(failedMemberGet.status).toBe(200);
+    expect(failedMemberGet.body.manifest.ui.html).toBe("");
+    expect(failedMemberGet.body.manifest.skills[0].body).toBe("");
+    expect(JSON.stringify(failedMemberGet.body)).not.toContain(secretVal);
+  });
+
+  test("connector secret binding never falls back to shared api_key when dedicated key is removed", async () => {
+    const { admin, w } = await makeWorkspace();
+    const installed = await call(admin, "POST", `${w}/plugins`, {
+      catalogSlug: "crm-sync-pack",
+      secrets: { crm_mcp: "crm-only-secret-111", api_key: "other-server-secret-222" },
+    });
+    expect(installed.status).toBe(201);
+    const pluginId = installed.body.id as string;
+    const connId = installed.body.provisioned.connectionIds[0] as string;
+
+    await call(admin, "PUT", `${w}/plugins/${pluginId}/secrets`, { secrets: { crm_mcp: null } });
+    const [connAfter] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(eq(schema.connections.id, connId));
+    expect(connAfter?.secret).toBeNull();
+    expect(connAfter?.status).toBe("reauth_required");
+  });
+
+  test("rejects short secrets and blocks storing live secrets in KV keys across mutation paths", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const shortInstall = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({ slug: `sh-${newId("s").toLowerCase().slice(-8)}` }),
+      secrets: { api_key: "12345" },
+    });
+    expect(shortInstall.status).toBe(400);
+
+    const secretVal = "kvkey-secret-776655";
+    const inst = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({ slug: `kvk-${newId("k").toLowerCase().slice(-8)}` }),
+      secrets: { api_key: secretVal },
+    });
+    expect(inst.status).toBe(201);
+    const id = inst.body.id as string;
+
+    const shortPut = await call(admin, "PUT", `${w}/plugins/${id}/secrets`, {
+      secrets: { short_key: "abcde" },
+    });
+    expect(shortPut.status).toBe(400);
+
+    const httpKeyLeak = await call(admin, "PUT", `${w}/plugins/${id}/kv/${secretVal}`, { value: 1 });
+    expect(httpKeyLeak.status).toBe(400);
+    expect(httpKeyLeak.body.error.code).toBe("plugin.secret_in_kv");
+
+    const scriptKeyLeak = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: id,
+      slug: inst.body.slug as string,
+      label: "kv_key_leak",
+      code: `await kv.set("pref:${secretVal}", 1); return { ok: true };`,
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:write"],
+      secretValues: [secretVal],
+    });
+    expect(scriptKeyLeak.outcome.ok).toBe(false);
+
+    const incKeyLeak = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: id,
+      slug: inst.body.slug as string,
+      label: "kv_inc_key_leak",
+      code: `await kv.increment("${secretVal}", 1); return { ok: true };`,
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:write"],
+      secretValues: [secretVal],
+    });
+    expect(incKeyLeak.outcome.ok).toBe(false);
+
+    const appKeyLeak = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: id,
+      slug: inst.body.slug as string,
+      label: "kv_app_key_leak",
+      code: `await kv.append("${secretVal}", "x"); return { ok: true };`,
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:write"],
+      secretValues: [secretVal],
+    });
+    expect(appKeyLeak.outcome.ok).toBe(false);
+  });
+
+  test("refreshCustom refuses stale active snapshot after pause or secret removal before probing", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const installed = await call(admin, "POST", `${w}/plugins`, {
+      catalogSlug: "crm-sync-pack",
+      secrets: { crm_mcp: "refresh-secret-12345" },
+    });
+    const pluginId = installed.body.id as string;
+    const connId = installed.body.provisioned.connectionIds[0] as string;
+    const [staleActiveRow] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(and(eq(schema.connections.workspaceId, workspaceId), eq(schema.connections.id, connId)));
+    if (!staleActiveRow) throw new Error("missing connection");
+
+    await call(admin, "PUT", `${w}/plugins/${pluginId}/secrets`, { secrets: { crm_mcp: null } });
+    externalCalls.length = 0;
+    await expect(refreshCustom(server.deps, staleActiveRow)).rejects.toThrow(/paused|missing credentials/i);
+    expect(externalCalls).toHaveLength(0);
+  });
+
+  test("pluginProvisionedSkillIds still excludes skill IDs after uninstall to prevent Principal race", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const pulse = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "workspace-pulse" });
+    const pluginId = pulse.body.id as string;
+    const skillId = pulse.body.provisioned.skillIds[0] as string;
+    expect(skillId).toBeTruthy();
+
+    await call(admin, "DELETE", `${w}/plugins/${pluginId}`);
+    const blocked = await pluginProvisionedSkillIds(server.deps.db, workspaceId);
+    expect(blocked.has(skillId)).toBe(true);
+  });
+
+  test("write-only kv.delete returns constant acknowledgement for existing and absent keys", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const manifest = customManifest({
+      slug: `wod-${newId("d").toLowerCase().slice(-8)}`,
+      permissions: ["kv:write"],
+    });
+    const inst = await call(admin, "POST", `${w}/plugins`, {
+      manifest,
+      grantedScopes: ["kv:write"],
+    });
+    const id = inst.body.id as string;
+    await putPluginKvValue(server.deps.db, {
+      workspaceId,
+      installationId: id,
+      key: "present",
+      value: { secret: 1 },
+      now: clock,
+    });
+
+    const run = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: id,
+      slug: manifest.slug,
+      label: "write_only_delete",
+      code: 'const a = await kv.delete("present"); const b = await kv.delete("absent"); return { a, b };',
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:write"],
+      secretValues: [],
+    });
+    expect(run.outcome.ok).toBe(true);
+    if (!run.outcome.ok) throw new Error("expected ok");
+    expect(run.outcome.value).toEqual({
+      a: { ok: true, key: "present" },
+      b: { ok: true, key: "absent" },
+    });
+  });
+});

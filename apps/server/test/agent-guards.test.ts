@@ -165,6 +165,8 @@ const OTHER_FAMILIES: Record<string, string> = {
   me: "the person's own profile",
   members: "people",
   notifications: "the person's inbox",
+  plugins:
+    "workspace plugin installations, KV, tokens and UI host; plugin tools and skills are gated to active sector agents and refused to the Principal Agent",
   processes: "a sector's processes; an agent_task step runs on the sector itself, with no agent",
   projects:
     "project CRUD, members and custom statuses; status agentId validates active agent and talk access in projects.ts",

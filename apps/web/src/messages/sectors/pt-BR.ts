@@ -208,6 +208,7 @@ export default {
   "grants.kind.mail_connection": "Caixa de e-mail",
   "grants.kind.runner": "Runner",
   "grants.kind.runner_folder": "Pasta do runner",
+  "grants.kind.plugin": "Plugin",
 
   "error.sector.has_history": "Este setor tem histórico ou rotinas, então não pode ser excluído. Arquive-o.",
   "error.sector.slug_taken": "Outro setor já usa este nome. Escolha outro.",

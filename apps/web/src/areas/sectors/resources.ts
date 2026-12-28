@@ -9,6 +9,7 @@ export const GRANT_KINDS: readonly SectorGrantKind[] = [
   "mail_connection",
   "runner",
   "runner_folder",
+  "plugin",
 ];
 
 export const GRANT_MODES: readonly SectorGrantMode[] = ["read", "use", "write"];
@@ -36,6 +37,7 @@ export function useResources(workspaceId: string, wanted: ReadonlySet<SectorGran
   const dataSources = useApiQuery("listDatabases", args, on("data_source"));
   const mail = useApiQuery("listMailAccounts", args, on("mail_connection"));
   const runners = useApiQuery("listRunners", args, on("runner", "runner_folder"));
+  const plugins = useApiQuery("listPlugins", args, on("plugin"));
 
   const catalog = connections.data?.map((each) => ({
     id: each.id,
@@ -79,6 +81,11 @@ export function useResources(workspaceId: string, wanted: ReadonlySet<SectorGran
         live: runner.revokedAt === null,
       })),
     ),
+    plugin: plugins.data?.map((plugin) => ({
+      id: plugin.id,
+      name: plugin.name,
+      live: plugin.status === "active",
+    })),
   };
   return {
     options: (kind) => {

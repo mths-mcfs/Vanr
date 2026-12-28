@@ -562,7 +562,7 @@ export const SecretBox: Schema<C.SecretBox> = s.object({ ct: s.string, epk: s.st
 export const AgentSecret: Schema<C.AgentSecret> = s.object({ browser: s.nullable(s.lazy(() => SecretBrowserBinding)), fulfilledAt: s.string, fulfilledByUserId: s.string, name: s.string, runnerId: s.string, target: s.lazy(() => SecretTarget) });
 export const SectorStatus: Schema<C.SectorStatus> = s.literal("active", "paused");
 export const SectorMemberRole: Schema<C.SectorMemberRole> = s.literal("lead", "member");
-export const SectorGrantKind: Schema<C.SectorGrantKind> = s.literal("connection", "credential", "data_source", "database", "mail_connection", "runner", "runner_folder");
+export const SectorGrantKind: Schema<C.SectorGrantKind> = s.literal("connection", "credential", "data_source", "database", "mail_connection", "plugin", "runner", "runner_folder");
 export const SectorGrantMode: Schema<C.SectorGrantMode> = s.literal("read", "use", "write");
 export const SectorBrowserPolicy: Schema<C.SectorBrowserPolicy> = s.object({ level: s.lazy(() => BrowserLevel), sites: s.array(s.lazy(() => SiteRule)) });
 export const SectorCommandPolicy: Schema<C.SectorCommandPolicy> = s.object({ mode: s.lazy(() => CommandApprovalMode), rules: s.array(s.lazy(() => CommandRule)) });
