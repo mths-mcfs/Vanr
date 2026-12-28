@@ -5534,6 +5534,16 @@ describe("Desk bridge plugin adapter", () => {
     );
     expect(redactedRoutingB.status).toBe(400);
 
+    const redactedWhitespaceRouting = await receiveDeskWebhook(
+      server.deps,
+      bridgeId,
+      { webhookSecret: whSecret, unauthAdmitted: true },
+      Buffer.from(
+        JSON.stringify({ id: "m-red-ws", chat: "  secret-inst-A-1111 ", acct: "acct-alpha", text: "hi" }),
+      ),
+    );
+    expect(redactedWhitespaceRouting.status).toBe(400);
+
     const origTx = server.deps.db.transaction.bind(server.deps.db);
     let mutatedManifest = false;
     const manifestDriftDeps = {

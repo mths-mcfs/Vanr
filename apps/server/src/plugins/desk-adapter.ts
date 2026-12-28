@@ -236,17 +236,35 @@ export async function runPluginDeskInbound(
     };
   }
   const rawV = rawParsed.data;
-  const routingFields = [
-    rawV.externalKey,
-    rawV.externalMessageId,
-    rawV.contactHandle,
-    rawV.senderId,
-    rawV.chatId,
-    rawV.accountRef,
-  ];
-  for (const field of routingFields) {
-    if (typeof field !== "string") continue;
-    if (REDACTED_MARKER_RE.test(field) || redactDeskText(field, res.redactText, secretValues) !== field) {
+  const rawObj =
+    res.outcome.value && typeof res.outcome.value === "object" && !Array.isArray(res.outcome.value)
+      ? (res.outcome.value as Record<string, unknown>)
+      : null;
+  const routingKeys = [
+    "externalKey",
+    "externalMessageId",
+    "contactHandle",
+    "senderId",
+    "chatId",
+    "accountRef",
+  ] as const;
+  for (const key of routingKeys) {
+    const untrimmed = rawObj?.[key];
+    if (
+      typeof untrimmed === "string" &&
+      (REDACTED_MARKER_RE.test(untrimmed) ||
+        redactDeskText(untrimmed, res.redactText, secretValues) !== untrimmed)
+    ) {
+      return {
+        kind: "invalid",
+        message: "Desk adapter routing identifier cannot contain secret or redacted values",
+      };
+    }
+    const trimmed = rawV[key];
+    if (
+      typeof trimmed === "string" &&
+      (REDACTED_MARKER_RE.test(trimmed) || redactDeskText(trimmed, res.redactText, secretValues) !== trimmed)
+    ) {
       return {
         kind: "invalid",
         message: "Desk adapter routing identifier cannot contain secret or redacted values",
@@ -262,6 +280,15 @@ export async function runPluginDeskInbound(
     };
   }
   const v = parsed.data;
+  for (const key of routingKeys) {
+    const val = v[key];
+    if (typeof val === "string" && (REDACTED_MARKER_RE.test(val) || val !== rawV[key])) {
+      return {
+        kind: "invalid",
+        message: "Desk adapter routing identifier cannot contain secret or redacted values",
+      };
+    }
+  }
   const senderId = v.senderId ?? v.contactHandle ?? v.externalKey;
   if (!senderId) return { kind: "invalid", message: "Desk adapter event missing senderId or contactHandle" };
   const externalMessageId =
