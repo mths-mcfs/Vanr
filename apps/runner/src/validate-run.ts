@@ -120,6 +120,7 @@ const launch = (vars: Record<string, string>, argv: string[]) => {
   return [PERL, "-e", LAUNCHER, "--", String(pairs.length / 2), ...pairs, ...argv];
 };
 
+/** Runs each check in an independent bwrap/Seatbelt sandbox instead of shared `srt`, which permits MCP Unix sockets and shares network policy. */
 export async function openValidator(
   opts: { bwrapPath?: string | null; trustedToolDirs?: string[]; platform?: NodeJS.Platform } = {},
 ): Promise<Validator> {

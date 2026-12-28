@@ -4,6 +4,7 @@ import type { PairPromptInfo, RunnerStatus } from "./runner-supervisor.ts";
 
 export type SetupPairingStatus = "idle" | "pairing" | "paired" | "cancelled" | "error";
 
+/** Trust boundary for the local setup/pairing view: runner tokens and session cookies must never cross this RPC interface. */
 export interface SetupViewState {
   readonly serverUrl: string | null;
   readonly workspaceId: string | null;

@@ -28,6 +28,7 @@ export function evaluate(input: {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(new RunnerError("canceled", "Canceled"));
     const job: Job = { codeEval: { code, timeoutMs } };
+    // Runs in an independently terminable worker because QuickJS only checks its interrupt deadline between JS steps, so a long built-in call can exceed it.
     const worker = new Worker(new URL(import.meta.url), {
       workerData: job,
       env: {},
@@ -61,7 +62,7 @@ export function evaluate(input: {
   });
 }
 
-/** Mask before cut; re-cut after mask/NUL escaping since both can grow text. */
+/** Mask before cut; skip `mask.end()` when truncated so flushing cannot expose a partial secret, and re-cut after mask/NUL escaping since both can grow text. */
 function maskText(raw: string, masks: [string, string][]): { text: string; cut: boolean } {
   const mask = new StreamMasker(masks);
   const cut = raw.length > TEXT_MAX;

@@ -93,7 +93,7 @@ export const LIST_FN = `function (roles, ...nodes) {
   });
 }`;
 
-/** Sets value directly on element (insertText leaks to focused cross-origin iframes). */
+/** Sets value directly on element (insertText leaks to focused cross-origin iframes); mask must be applied before assigning the secret so screenshots and live frames never capture plaintext. */
 export const TYPE_SECRET_FN = `function (value, sites, field) {
   const host = location.hostname.toLowerCase().replace(/\\.+$/, "");
   if (location.protocol !== "https:") return { err: "scheme", host };
