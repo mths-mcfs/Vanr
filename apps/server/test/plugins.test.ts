@@ -4,7 +4,7 @@ import type { PluginManifest } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
-import { toBusEvent } from "../src/events/bus";
+import { type BusEvent, toBusEvent } from "../src/events/bus";
 import { refreshCustom, saveDiscoveredTools } from "../src/integrations/connectors";
 import { toolsFor } from "../src/integrations/tools";
 import { issueRoutines } from "../src/issues";
@@ -128,6 +128,8 @@ async function callWithSession(
   return { status: res.status, body: text ? JSON.parse(text) : null };
 }
 
+let nextTestIssueNumber = 10_000;
+
 async function seedIssue(
   workspaceId: string,
   createdByUserId: string,
@@ -150,7 +152,7 @@ async function seedIssue(
     .values({
       id: newId("iss"),
       workspaceId,
-      number: Math.floor(Math.random() * 100_000) + 1,
+      number: ++nextTestIssueNumber,
       title: opts.title ?? "Test issue",
       columnId: col.id,
       channelId: opts.channelId ?? null,
@@ -162,30 +164,44 @@ async function seedIssue(
   return issue;
 }
 
+function makeBusEvent(
+  workspaceId: string,
+  type: string,
+  payload: Record<string, unknown>,
+  opts: {
+    untrusted?: boolean;
+    subject?: { kind: string; id: string };
+    sectorId?: string | null;
+  } = {},
+): BusEvent {
+  return {
+    id: newId("evt"),
+    workspaceId,
+    type,
+    sectorId: opts.sectorId ?? null,
+    subjectKind: opts.subject?.kind ?? null,
+    subjectId: opts.subject?.id ?? null,
+    payload,
+    actor: null,
+    untrusted: opts.untrusted ?? false,
+    source: "test",
+    occurredAt: clock.toISOString(),
+    attempt: 1,
+    dedupeKey: null,
+  };
+}
+
 async function emitDomainEvent(
   workspaceId: string,
   type: string,
   payload: Record<string, unknown>,
   untrusted = false,
   subject?: { kind: string; id: string },
+  sectorId: string | null = null,
 ) {
-  const [row] = await server.deps.db
-    .insert(schema.domainEvents)
-    .values({
-      id: newId("evt"),
-      workspaceId,
-      type,
-      subjectKind: subject?.kind ?? null,
-      subjectId: subject?.id ?? null,
-      payload,
-      untrusted,
-      source: "test",
-      occurredAt: clock,
-    })
-    .returning();
-  if (!row) throw new Error("failed to insert domain event");
-  await dispatchPluginEvent(server.deps, toBusEvent(row), { resolve: publicResolve });
-  return row;
+  const event = makeBusEvent(workspaceId, type, payload, { untrusted, subject, sectorId });
+  await dispatchPluginEvent(server.deps, event, { resolve: publicResolve });
+  return event;
 }
 
 beforeAll(async () => {
@@ -3559,7 +3575,7 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
       .digest("hex")}`;
     expect(first?.headers.get("x-vanr-signature-256")).toBe(expectedSig);
 
-    await dispatchPluginEvent(server.deps, toBusEvent(trustedEv), { resolve: publicResolve });
+    await dispatchPluginEvent(server.deps, trustedEv, { resolve: publicResolve });
     expect(externalCalls).toHaveLength(2);
 
     const [privChannel] = await server.deps.db
@@ -3755,24 +3771,15 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
       })
       .returning();
     if (!row) throw new Error("no plugin");
-    const [evt] = await strictServer.deps.db
-      .insert(schema.domainEvents)
-      .values({
-        id: newId("evt"),
-        workspaceId,
-        type: "issue.created",
-        subjectKind: "issue",
-        subjectId: pubIssue.id,
-        payload: {},
-        untrusted: false,
-        source: "test",
-        occurredAt: clock,
-      })
-      .returning();
-    if (!evt) throw new Error("no event");
+    const evt = makeBusEvent(
+      workspaceId,
+      "issue.created",
+      {},
+      { subject: { kind: "issue", id: pubIssue.id } },
+    );
 
     externalCalls.length = 0;
-    await expect(dispatchPluginEvent(strictServer.deps, toBusEvent(evt))).rejects.toThrow(/private network/i);
+    await expect(dispatchPluginEvent(strictServer.deps, evt)).rejects.toThrow(/private network/i);
     expect(externalCalls).toHaveLength(0);
     const deliveries = await strictServer.deps.db
       .select()
@@ -3825,7 +3832,7 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
         .values({
           id: newId("iss"),
           workspaceId,
-          number: Math.floor(Math.random() * 100_000) + 1,
+          number: ++nextTestIssueNumber,
           title: "B3 issue",
           columnId: col.id,
           createdBy: { type: "person", id: admin.user.id },
@@ -3845,24 +3852,8 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
       .returning();
     if (!privCh) throw new Error("no priv channel");
 
-    const makeEvt = async (issueId: string) => {
-      const [row] = await strictServer.deps.db
-        .insert(schema.domainEvents)
-        .values({
-          id: newId("evt"),
-          workspaceId,
-          type: "issue.created",
-          subjectKind: "issue",
-          subjectId: issueId,
-          payload: {},
-          untrusted: false,
-          source: "test",
-          occurredAt: clock,
-        })
-        .returning();
-      if (!row) throw new Error("no event");
-      return toBusEvent(row);
-    };
+    const makeEvt = async (issueId: string) =>
+      makeBusEvent(workspaceId, "issue.created", {}, { subject: { kind: "issue", id: issueId } });
 
     const issue1 = await makeStrictIssue();
     externalCalls.length = 0;
@@ -4521,5 +4512,270 @@ describe("External Plugin API Gateway", () => {
     } finally {
       await tickServer.stop();
     }
+  });
+
+  test("denies knowledge/sector events, archived wiki pages, deleted/mismatched messages, renews webhook lease before launch, and hides rotated secrets in KV reads", async () => {
+    const { admin, workspaceId, general, w } = await makeWorkspace();
+    const manifest = customManifest({
+      slug: `r1fix-${newId("r").toLowerCase().slice(-8)}`,
+      permissions: ["kv:read", "kv:write", "events:subscribe", "issues:read", "bases:read", "wiki:read"],
+      webhooks: [{ name: "all_wh", url: "https://hooks.example.com/all", events: ["*"] }],
+    });
+    const inst = await call(admin, "POST", `${w}/plugins`, { manifest });
+    const instId = inst.body.id as string;
+
+    const [pubPage] = await server.deps.db
+      .insert(schema.knowledgePages)
+      .values({
+        id: newId("pg"),
+        workspaceId,
+        slug: "live-page",
+        title: "Live Page",
+        body: "visible",
+        docStatus: "official",
+        officialVersion: 1,
+        updatedBy: { type: "person", id: admin.user.id },
+        access: null,
+      })
+      .returning();
+    const [archivedPage] = await server.deps.db
+      .insert(schema.knowledgePages)
+      .values({
+        id: newId("pg"),
+        workspaceId,
+        slug: "archived-page",
+        title: "Archived Page",
+        body: "hidden",
+        docStatus: "archived",
+        officialVersion: null,
+        updatedBy: { type: "person", id: admin.user.id },
+        access: null,
+      })
+      .returning();
+    if (!pubPage || !archivedPage) throw new Error("no pages");
+
+    const [archivedHostBase] = await server.deps.db
+      .insert(schema.dbDatabases)
+      .values({
+        id: newId("dbs"),
+        workspaceId,
+        title: "Archived Page Base",
+        pageId: archivedPage.id,
+        createdBy: { type: "person", id: admin.user.id },
+      })
+      .returning();
+    if (!archivedHostBase) throw new Error("no base");
+
+    const [sec] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "SecEvt", slug: `secevt-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sec) throw new Error("no sector");
+
+    const pubIssue = await seedIssue(workspaceId, admin.user.id, { title: "Sector event issue" });
+
+    externalCalls.length = 0;
+    await emitDomainEvent(
+      workspaceId,
+      "knowledge.premise_challenged",
+      { pageId: pubPage.id, databaseId: archivedHostBase.id, value: 42 },
+      false,
+      { kind: "knowledge_watcher", id: newId("kw") },
+    );
+    await emitDomainEvent(
+      workspaceId,
+      "issue.created",
+      { title: "Sector scoped" },
+      false,
+      { kind: "issue", id: pubIssue.id },
+      sec.id,
+    );
+    await emitDomainEvent(workspaceId, "wiki.page_updated", { pageId: archivedPage.id }, false, {
+      kind: "wiki_page",
+      id: archivedPage.id,
+    });
+    await emitDomainEvent(workspaceId, "base.row_created", { databaseId: archivedHostBase.id }, false, {
+      kind: "base",
+      id: archivedHostBase.id,
+    });
+    expect(externalCalls).toHaveLength(0);
+
+    await emitDomainEvent(workspaceId, "wiki.page_updated", { pageId: pubPage.id }, false, {
+      kind: "wiki_page",
+      id: pubPage.id,
+    });
+    expect(externalCalls).toHaveLength(1);
+
+    const [privCh] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("chn"), workspaceId, name: "msg-priv", visibility: "private", kind: "channel" })
+      .returning();
+    if (!privCh) throw new Error("no priv ch");
+    const [deletedMsg] = await server.deps.db
+      .insert(schema.messages)
+      .values({
+        id: newId("msg"),
+        workspaceId,
+        channelId: general,
+        authorKind: "person",
+        authorId: admin.user.id,
+        body: "deleted body",
+        deletedAt: clock,
+      })
+      .returning();
+    const [retractedMsg] = await server.deps.db
+      .insert(schema.messages)
+      .values({
+        id: newId("msg"),
+        workspaceId,
+        channelId: general,
+        authorKind: "person",
+        authorId: admin.user.id,
+        body: "retracted body",
+        meta: { retracted: { at: clock.toISOString(), by: admin.user.id } },
+      })
+      .returning();
+    const [privMsg] = await server.deps.db
+      .insert(schema.messages)
+      .values({
+        id: newId("msg"),
+        workspaceId,
+        channelId: privCh.id,
+        authorKind: "person",
+        authorId: admin.user.id,
+        body: "private body",
+      })
+      .returning();
+    const [liveMsg] = await server.deps.db
+      .insert(schema.messages)
+      .values({
+        id: newId("msg"),
+        workspaceId,
+        channelId: general,
+        authorKind: "person",
+        authorId: admin.user.id,
+        body: "public body",
+      })
+      .returning();
+    if (!deletedMsg || !retractedMsg || !privMsg || !liveMsg) throw new Error("no messages");
+
+    externalCalls.length = 0;
+    await emitDomainEvent(workspaceId, "message.created", { channelId: general }, false, {
+      kind: "message",
+      id: deletedMsg.id,
+    });
+    await emitDomainEvent(workspaceId, "message.created", { channelId: general }, false, {
+      kind: "message",
+      id: retractedMsg.id,
+    });
+    await emitDomainEvent(workspaceId, "message.created", { channelId: general }, false, {
+      kind: "message",
+      id: privMsg.id,
+    });
+    expect(externalCalls).toHaveLength(0);
+
+    await emitDomainEvent(workspaceId, "message.created", { channelId: general }, false, {
+      kind: "message",
+      id: liveMsg.id,
+    });
+    expect(externalCalls).toHaveLength(1);
+
+    const tokRes = await call(admin, "POST", `${w}/plugins/${instId}/tokens`, {
+      name: "r1fix-tok",
+      scopes: ["kv:read", "kv:write", "wiki:read"],
+    });
+    const headers = {
+      authorization: `Bearer ${tokRes.body.token as string}`,
+      "content-type": "application/json",
+    };
+
+    const wikiRes = await fetch(`${server.url}/api/v1/plugin-api/wiki`, { headers });
+    expect(wikiRes.status).toBe(200);
+    const wikiSlugs = ((await wikiRes.json()) as { pages: { slug: string }[] }).pages.map((p) => p.slug);
+    expect(wikiSlugs).toEqual(["live-page"]);
+
+    expect(
+      (
+        await fetch(`${server.url}/api/v1/plugin-api/kv/safe`, {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ value: { ok: true } }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(`${server.url}/api/v1/plugin-api/kv/soon_secret_val`, {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ value: { token: "rotated-secret-value-77" } }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(`${server.url}/api/v1/plugin-api/kv/rotated-secret-key-88`, {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ value: { ok: true } }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const rotateSec = await call(admin, "PUT", `${w}/plugins/${instId}/secrets`, {
+      secrets: {
+        rotated_val: "rotated-secret-value-77",
+        rotated_key: "rotated-secret-key-88",
+      },
+    });
+    expect(rotateSec.status).toBe(200);
+
+    const kvListRes = await fetch(`${server.url}/api/v1/plugin-api/kv`, { headers });
+    expect(kvListRes.status).toBe(200);
+    const kvKeys = ((await kvListRes.json()) as { entries: { key: string }[] }).entries.map((e) => e.key);
+    expect(kvKeys).toEqual(["safe"]);
+    expect((await fetch(`${server.url}/api/v1/plugin-api/kv/soon_secret_val`, { headers })).status).toBe(404);
+    expect(
+      (await fetch(`${server.url}/api/v1/plugin-api/kv/rotated-secret-key-88`, { headers })).status,
+    ).toBe(404);
+
+    let leaseNowMs = clock.getTime();
+    let releaseFirstHttp: (() => void) | null = null;
+    const firstHttpStarted = new Promise<void>((resolve) => {
+      externalHandler = async () => {
+        resolve();
+        await new Promise<void>((done) => {
+          releaseFirstHttp = done;
+        });
+        return Response.json({ ok: true });
+      };
+    });
+    const leaseDeps = { ...server.deps, now: () => new Date(leaseNowMs) };
+    const leaseEvt = makeBusEvent(
+      workspaceId,
+      "issue.created",
+      {},
+      { subject: { kind: "issue", id: pubIssue.id } },
+    );
+    externalCalls.length = 0;
+
+    const firstDispatch = dispatchPluginEvent(leaseDeps, leaseEvt, {
+      resolve: async () => {
+        leaseNowMs += 59_000;
+        return ["93.184.216.34"];
+      },
+    });
+    await firstHttpStarted;
+
+    leaseNowMs += 5_000;
+    await expect(dispatchPluginEvent(leaseDeps, leaseEvt, { resolve: publicResolve })).rejects.toThrow(
+      /delivery busy/i,
+    );
+    expect(externalCalls).toHaveLength(1);
+
+    const finishHttp = releaseFirstHttp as (() => void) | null;
+    if (finishHttp) finishHttp();
+    await firstDispatch;
+    expect(externalCalls).toHaveLength(1);
   });
 });

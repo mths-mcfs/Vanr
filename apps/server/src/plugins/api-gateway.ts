@@ -2,7 +2,7 @@ import type { PluginScope } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { sha256Hex } from "@vanr/engine/ids";
 import { parsePluginCard } from "@vanr/engine/plugin-card";
-import { and, desc, eq, gt, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, ne, or, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx } from "../context";
@@ -11,7 +11,7 @@ import { PRIORITIES } from "../issue-ai";
 import { createIssueTx } from "../issues";
 import { postMessage } from "../messages";
 import { deletePluginKv, getPluginKv, listPluginKv, type PluginTx, putPluginKvValue } from "./sandbox";
-import { openPluginSecrets, PLUGIN_TOKEN_PREFIX } from "./secrets";
+import { openPluginSecretValues, PLUGIN_TOKEN_PREFIX } from "./secrets";
 
 const { channels, dbDatabases, issues, knowledgePages, pluginInstallations, pluginTokens, projects } = schema;
 
@@ -170,6 +170,38 @@ async function authenticate(deps: AppDeps, c: Ctx, requiredScope?: PluginScope):
   };
 }
 
+function containsLiveSecret(entry: { key: string; value: unknown }, secrets: readonly string[]): boolean {
+  if (secrets.length === 0) return false;
+  const serialized = JSON.stringify(entry.value) ?? "";
+  for (const secret of secrets) {
+    if (secret.length === 0) continue;
+    const escaped = JSON.stringify(secret).slice(1, -1);
+    if (
+      entry.key.includes(secret) ||
+      entry.key.includes(escaped) ||
+      serialized.includes(secret) ||
+      serialized.includes(escaped)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function loadLiveSecretValuesTx(
+  deps: AppDeps,
+  tx: PluginTx,
+  workspaceId: string,
+  installationId: string,
+): Promise<string[]> {
+  const [row] = await tx
+    .select({ sealedSecrets: pluginInstallations.sealedSecrets })
+    .from(pluginInstallations)
+    .where(and(eq(pluginInstallations.workspaceId, workspaceId), eq(pluginInstallations.id, installationId)))
+    .limit(1);
+  return row?.sealedSecrets ? openPluginSecretValues(deps, row.sealedSecrets) : [];
+}
+
 export function registerPluginApi(app: Hono<AppEnv>) {
   app.get(`${PLUGIN_API_PREFIX}/me`, async (c) => {
     const deps = c.get("deps");
@@ -188,25 +220,29 @@ export function registerPluginApi(app: Hono<AppEnv>) {
   app.get(`${PLUGIN_API_PREFIX}/kv`, async (c) => {
     const deps = c.get("deps");
     const auth = await authenticate(deps, c, "kv:read");
+    let liveSecrets: string[] = [];
     const entries = await listPluginKv(deps.db, auth.workspaceId, auth.installationId, {
       authorizeOp: async (tx) => {
         await revalidatePluginTokenTx(tx, auth, deps.now, "kv:read", "share");
+        liveSecrets = await loadLiveSecretValuesTx(deps, tx, auth.workspaceId, auth.installationId);
       },
     });
     touchPluginTokenUsage(deps, auth.tokenId, deps.now());
-    return c.json({ entries });
+    return c.json({ entries: entries.filter((entry) => !containsLiveSecret(entry, liveSecrets)) });
   });
 
   app.get(`${PLUGIN_API_PREFIX}/kv/:kvKey`, async (c) => {
     const deps = c.get("deps");
     const auth = await authenticate(deps, c, "kv:read");
+    let liveSecrets: string[] = [];
     const entry = await getPluginKv(deps.db, auth.workspaceId, auth.installationId, param(c, "kvKey"), {
       authorizeOp: async (tx) => {
         await revalidatePluginTokenTx(tx, auth, deps.now, "kv:read", "share");
+        liveSecrets = await loadLiveSecretValuesTx(deps, tx, auth.workspaceId, auth.installationId);
       },
     });
     touchPluginTokenUsage(deps, auth.tokenId, deps.now());
-    if (!entry) throw notFound("KV key not found");
+    if (!entry || containsLiveSecret(entry, liveSecrets)) throw notFound("KV key not found");
     return c.json(entry);
   });
 
@@ -222,7 +258,7 @@ export function registerPluginApi(app: Hono<AppEnv>) {
       now: deps.now(),
       requireActive: true,
       requireWriteScope: true,
-      openSecrets: (sealed) => Object.values(openPluginSecrets(deps, sealed)).filter(Boolean),
+      openSecrets: (sealed) => openPluginSecretValues(deps, sealed),
       authorizeOp: async (tx) => {
         await revalidatePluginTokenTx(tx, auth, deps.now, "kv:write", "update");
       },
@@ -414,6 +450,7 @@ export function registerPluginApi(app: Hono<AppEnv>) {
           and(
             eq(knowledgePages.workspaceId, auth.workspaceId),
             isNull(knowledgePages.deletedAt),
+            ne(knowledgePages.docStatus, "archived"),
             isNull(knowledgePages.access),
             isNull(knowledgePages.sectorId),
           ),

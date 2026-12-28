@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import type { PluginManifestHook, PluginManifestWebhook } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq, isNull, lte, sql } from "drizzle-orm";
+import { and, eq, isNull, lte, ne, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import type { BusEvent, Subscriber } from "../events/bus";
 import {
@@ -95,6 +95,7 @@ async function isPublicWikiPage(
         eq(knowledgePages.workspaceId, workspaceId),
         eq(knowledgePages.id, pageId),
         isNull(knowledgePages.deletedAt),
+        ne(knowledgePages.docStatus, "archived"),
         isNull(knowledgePages.access),
         isNull(knowledgePages.sectorId),
       ),
@@ -111,6 +112,7 @@ async function canPluginSeeEvent(
   lock?: "share",
 ): Promise<boolean> {
   if (!row.grantedScopes.includes("events:subscribe")) return false;
+  if (event.sectorId !== null) return false;
   const family = event.type.split(".")[0] ?? "";
   if (family === "issue") {
     if (!row.grantedScopes.includes("issues:read")) return false;
@@ -190,7 +192,7 @@ async function canPluginSeeEvent(
     }
     return true;
   }
-  if (family === "wiki" || family === "knowledge") {
+  if (family === "wiki") {
     if (!row.grantedScopes.includes("wiki:read")) return false;
     const pageId =
       event.subjectKind === "wiki_page"
@@ -202,23 +204,53 @@ async function canPluginSeeEvent(
     return isPublicWikiPage(db, event.workspaceId, pageId, lock);
   }
   if (family === "message" || family === "chat") {
-    let channelId =
-      typeof event.payload.channelId === "string"
-        ? event.payload.channelId
-        : event.subjectKind === "channel"
+    const payloadChannelId = typeof event.payload.channelId === "string" ? event.payload.channelId : null;
+    if (family === "message" || event.subjectKind === "message") {
+      const messageId =
+        event.subjectKind === "message"
           ? event.subjectId
-          : null;
-    if (!channelId && event.subjectKind === "message" && event.subjectId) {
-      const msgQuery = db
+          : typeof event.payload.messageId === "string"
+            ? event.payload.messageId
+            : null;
+      if (!messageId) return false;
+      const [peek] = await db
         .select({ channelId: messages.channelId })
         .from(messages)
-        .where(and(eq(messages.workspaceId, event.workspaceId), eq(messages.id, event.subjectId)))
+        .where(
+          and(
+            eq(messages.workspaceId, event.workspaceId),
+            eq(messages.id, messageId),
+            isNull(messages.deletedAt),
+            sql`${messages.meta} -> 'retracted' is null`,
+          ),
+        )
         .limit(1);
-      const [msg] = await (lock === "share" ? msgQuery.for("share") : msgQuery);
-      channelId = msg?.channelId ?? null;
+      if (!peek) return false;
+      if (payloadChannelId !== null && peek.channelId !== payloadChannelId) return false;
+      if (!(await isPublicChannelRow(db, event.workspaceId, peek.channelId, lock))) return false;
+      if (lock === "share") {
+        const [lockedMsg] = await db
+          .select({ channelId: messages.channelId })
+          .from(messages)
+          .where(
+            and(
+              eq(messages.workspaceId, event.workspaceId),
+              eq(messages.id, messageId),
+              isNull(messages.deletedAt),
+              sql`${messages.meta} -> 'retracted' is null`,
+            ),
+          )
+          .limit(1)
+          .for("share");
+        if (!lockedMsg || lockedMsg.channelId !== peek.channelId) return false;
+      }
+      return true;
     }
-    if (!channelId) return false;
-    return isPublicChannelRow(db, event.workspaceId, channelId, lock);
+    if (event.subjectKind === "channel" && event.subjectId) {
+      if (payloadChannelId !== null && payloadChannelId !== event.subjectId) return false;
+      return isPublicChannelRow(db, event.workspaceId, event.subjectId, lock);
+    }
+    return false;
   }
   return false;
 }
@@ -483,17 +515,6 @@ async function deliverWebhook(
       ) {
         return { kind: "aborted" as const, reason: "manifest_changed", retryable: true };
       }
-      const [claimRow] = await tx
-        .select({
-          status: pluginWebhookDeliveries.status,
-          attempts: pluginWebhookDeliveries.attempts,
-        })
-        .from(pluginWebhookDeliveries)
-        .where(eq(pluginWebhookDeliveries.id, claim.id))
-        .for("share");
-      if (claimRow?.status !== "pending" || claimRow.attempts !== claim.attempt) {
-        return { kind: "superseded" as const };
-      }
       if (signal.aborted) {
         return { kind: "aborted" as const, reason: "aborted", retryable: true };
       }
@@ -526,6 +547,20 @@ async function deliverWebhook(
         body,
         signal,
       });
+      const [renewed] = await tx
+        .update(pluginWebhookDeliveries)
+        .set({ deliveredAt: deps.now() })
+        .where(
+          and(
+            eq(pluginWebhookDeliveries.id, claim.id),
+            eq(pluginWebhookDeliveries.status, "pending"),
+            eq(pluginWebhookDeliveries.attempts, claim.attempt),
+          ),
+        )
+        .returning({ id: pluginWebhookDeliveries.id });
+      if (!renewed) {
+        return { kind: "superseded" as const };
+      }
       const pending = rawFetch(pinnedUrl, pinnedInit);
       pending.catch(() => {});
       return { kind: "launched" as const, pending, slug: finalLive.row.slug };
