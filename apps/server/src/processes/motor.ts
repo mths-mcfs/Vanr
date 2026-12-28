@@ -280,6 +280,8 @@ export interface ConnectorActionPort {
       effect: string;
       input: Record<string, unknown>;
       idempotencyKey: string;
+      expectedManifestHash?: string;
+      expectedAccess?: string;
     },
   ): Promise<StepResult>;
 }
@@ -331,6 +333,18 @@ export interface EffectPolicyPort {
     input: Record<string, unknown>;
   }): Promise<boolean>;
   approval?(input: { workspaceId: string; sectorId: string; tool: string }): Promise<"ask" | null>;
+  pluginSnapshot?(input: {
+    workspaceId: string;
+    sectorId: string;
+    service: string;
+    action: string;
+  }): Promise<{
+    effect: EffectClass;
+    access: string;
+    approval: "ask" | null;
+    destinationAllowed: boolean;
+    manifestHash: string;
+  } | null>;
 }
 
 export interface ProcessMotorOptions {
@@ -1986,6 +2000,24 @@ async function effectContextFor(
 ): Promise<EffectContext> {
   const port = cfg.effects;
   const where = { workspaceId: run.workspaceId, sectorId: run.sectorId };
+  if (step.kind === "connector_action" && step.config.service.startsWith("plugin:") && port?.pluginSnapshot) {
+    const snap = await port.pluginSnapshot({
+      ...where,
+      service: step.config.service,
+      action: step.config.action,
+    });
+    if (!snap) {
+      return { serverEffect: null, destinationAllowed: false, policy: null };
+    }
+    return {
+      serverEffect: snap.effect,
+      destinationAllowed: snap.destinationAllowed,
+      policy: snap.approval,
+      pluginManifestHash: snap.manifestHash,
+      pluginAccess: snap.access,
+      pluginEffect: snap.effect,
+    };
+  }
   const tool =
     step.kind === "connector_action"
       ? `${step.config.service}.${step.config.action}`
@@ -2018,8 +2050,9 @@ async function gateEffect(
   ctx: StepContext,
   risk: RiskTracker,
   staged?: StagedGate,
+  preloadedContext?: EffectContext,
 ): Promise<GateCall | null> {
-  let call = effectCall(step, await effectContextFor(deps, cfg, run, step));
+  let call = effectCall(step, preloadedContext ?? (await effectContextFor(deps, cfg, run, step)));
   if (staged) call = { ...call, input: staged.input, preview: staged.preview, policy: "ask" };
   const policies = await toolPoliciesFor(
     deps.db,
@@ -2129,7 +2162,8 @@ async function connectorEffect(
   if (staged) return stagedEffect(deps, cfg, run, step, row, ctx, risk, effect, staged.write);
   const port = cfg.executors.connector;
   if (!port) throw missing("connector runner");
-  const call = await gateEffect(deps, cfg, run, step, row, ctx, risk);
+  const ec = await effectContextFor(deps, cfg, run, step);
+  const call = await gateEffect(deps, cfg, run, step, row, ctx, risk, undefined, ec);
   if (!call) return "waiting";
   const { db } = deps;
   const key = effectKeyOf(run, step);
@@ -2159,6 +2193,8 @@ async function connectorEffect(
       effect: call.effect,
       input: step.config.input ?? {},
       idempotencyKey: key,
+      ...(ec.pluginManifestHash ? { expectedManifestHash: ec.pluginManifestHash } : {}),
+      ...(ec.pluginAccess ? { expectedAccess: ec.pluginAccess } : {}),
     });
   } catch (err) {
     if (notSent(err)) {

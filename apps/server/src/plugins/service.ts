@@ -22,6 +22,7 @@ import type {
 } from "@vanr/contract";
 import { can, PLUGIN_SCOPES } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
+import { canonicalJson } from "@vanr/engine/effects";
 import { newId, sha256Hex } from "@vanr/engine/ids";
 import { PLUGIN_CATALOG, pluginCatalogEntry } from "@vanr/engine/plugin-catalog";
 import { parsePluginCard, validatePluginManifest } from "@vanr/engine/plugin-manifest";
@@ -37,7 +38,7 @@ import { argsValidator } from "../integrations/tools";
 import { createProcess, deleteProcess, publishProcess, sectorProcessAccess } from "../processes/service";
 import { processChanged } from "../realtime/signals";
 import { createPluginOpAuthorizer } from "./agent-tools";
-import { pluginRedactor, runPluginScript } from "./sandbox";
+import { type KvOp, type PluginTx, pluginRedactor, runPluginScript } from "./sandbox";
 
 const {
   agentGrants,
@@ -261,6 +262,8 @@ export async function pluginRowById(db: Db | Tx, workspaceId: string, pluginId: 
   if (!row) throw notFound("Plugin not found");
   return row;
 }
+
+export { pluginProvisionedSkillIds } from "./skills";
 
 export async function listPlugins(deps: AppDeps, workspaceId: string): Promise<PluginInstallation[]> {
   const rows = await deps.db
@@ -592,8 +595,21 @@ export async function patchPlugin(
   }
   const updated = await deps.db.transaction(async (tx) => {
     const cur = await lockPluginRow(tx, me.workspaceId, pluginId);
-    if (nextValidated && nextValidated.manifest.slug !== cur.slug) {
-      throw badRequest("Plugin slug cannot be changed", { field: "manifest" });
+    if (nextValidated) {
+      if (nextValidated.manifest.slug !== cur.slug) {
+        throw badRequest("Plugin slug cannot be changed", { field: "manifest" });
+      }
+      if (
+        canonicalJson(cur.manifestJson.connectors ?? []) !==
+          canonicalJson(nextValidated.manifest.connectors ?? []) ||
+        canonicalJson(cur.manifestJson.skills ?? []) !== canonicalJson(nextValidated.manifest.skills ?? [])
+      ) {
+        throw new HttpError(
+          400,
+          "plugin.resource_change_unsupported",
+          "Uninstall and reinstall the plugin to change connector or skill definitions",
+        );
+      }
     }
     const manifest = nextValidated?.manifest ?? cur.manifestJson;
     const hash = nextValidated?.hash ?? cur.manifestHash;
@@ -858,6 +874,7 @@ export interface VerifiedPluginUiSession {
   allowTools: string[];
   allowKv: boolean;
   allowKvWrite: boolean;
+  expiresAtMs: number;
 }
 
 function uiSessionKey(deps: AppDeps): Buffer {
@@ -989,6 +1006,7 @@ export async function verifyPluginUiSession(
     allowTools,
     allowKv,
     allowKvWrite,
+    expiresAtMs: c.exp,
   };
 }
 
@@ -999,12 +1017,16 @@ export async function invokePluginTool(
   input: PluginToolInvokeInput,
   opts?: { uiSession?: VerifiedPluginUiSession },
 ): Promise<PluginToolInvokeResult> {
-  const row = opts?.uiSession?.row ?? (await pluginRowById(deps.db, me.workspaceId, pluginId));
+  const uiSession = opts?.uiSession;
+  const row = uiSession?.row ?? (await pluginRowById(deps.db, me.workspaceId, pluginId));
   const tool = (row.manifestJson.tools ?? []).find((t) => t.name === input.tool);
   if (!tool) throw notFound("Plugin tool not found");
-  if (opts?.uiSession) {
-    if (!opts.uiSession.allowTools.includes(tool.name)) {
+  if (uiSession) {
+    if (!uiSession.allowTools.includes(tool.name)) {
       throw forbidden("This plugin tool is not allowed by the UI session");
+    }
+    if (row.status !== "active") {
+      throw forbidden("Plugin is paused");
     }
   } else if (!can(me.role, "configure")) {
     throw forbidden("Admin permission or a valid plugin UI session is required");
@@ -1034,7 +1056,22 @@ export async function invokePluginTool(
     }
   }
   const readOnly = tool.access === "read";
-  const pinnedHash = opts?.uiSession?.manifestHash ?? row.manifestHash;
+  const requireActive = uiSession ? true : !readOnly;
+  const pinnedHash = uiSession?.manifestHash ?? row.manifestHash;
+  const baseAuthorize = createPluginOpAuthorizer({
+    workspaceId: me.workspaceId,
+    sectorId: null,
+    installationId: row.id,
+    expectedManifestHash: pinnedHash,
+    readOnly,
+    requireActive,
+  });
+  const authorizeOp = uiSession
+    ? async (tx: PluginTx, op: KvOp) => {
+        await baseAuthorize(tx, op);
+        if (deps.now().getTime() >= uiSession.expiresAtMs) throw unauthorized();
+      }
+    : baseAuthorize;
   const run = await runPluginScript(deps, {
     workspaceId: me.workspaceId,
     installationId: row.id,
@@ -1048,14 +1085,7 @@ export async function invokePluginTool(
     allowWrites: !readOnly && row.status === "active",
     readOnly,
     expectedManifestHash: pinnedHash,
-    authorizeOp: createPluginOpAuthorizer({
-      workspaceId: me.workspaceId,
-      sectorId: null,
-      installationId: row.id,
-      expectedManifestHash: pinnedHash,
-      readOnly,
-      requireActive: !readOnly,
-    }),
+    authorizeOp,
   });
   const redact = run.redactText ?? pluginRedactor(deps, secretValues);
   if (!run.outcome.ok) {

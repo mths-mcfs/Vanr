@@ -21,6 +21,7 @@ import {
 import { type InMemoryRow, queryRows } from "../../bases/query";
 import { canSeeFile, contentOf, textOf, versionOf, visibleFilesSql } from "../../drive";
 import { HttpError } from "../../http";
+import { pluginProvisionedSkillIds } from "../../plugins/skills";
 import { excerptOf } from "../../wiki";
 import { canReadPage, readablePagesSql } from "../../wiki-access";
 import { toFilter } from "../base-tools";
@@ -504,6 +505,12 @@ const useSkillTool: SubagentTool<{ name: string; part: number }> = {
         ),
       );
     if (!row) throw new ToolInputError(`Skill "${input.name}" is not enabled.`);
+    if (ctx.agent.isPrimary) {
+      const blocked = await pluginProvisionedSkillIds(ctx.deps.db, ctx.workspaceId);
+      if (blocked.has(row.skill.id)) {
+        throw new ToolInputError(`Skill "${input.name}" is not enabled.`);
+      }
+    }
     const skill = row.skill;
     const partSize = Math.min(SKILL_PART_CHARS, SUBAGENT_TOOL_RESULT_MAX_CHARS);
     const parts = Math.max(1, Math.ceil(skill.body.length / partSize));

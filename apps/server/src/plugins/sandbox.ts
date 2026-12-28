@@ -51,7 +51,21 @@ export function throwIfPluginAborted(signal?: AbortSignal): void {
   }
 }
 
-export function assertValidKvValue(value: unknown): { normalized: unknown; bytes: number } {
+export function assertNoSecretInKv(serialized: string, secretValues: readonly string[] | undefined): void {
+  if (!secretValues || secretValues.length === 0) return;
+  for (const secret of secretValues) {
+    if (secret.length < 6) continue;
+    const escaped = JSON.stringify(secret).slice(1, -1);
+    if (serialized.includes(secret) || serialized.includes(escaped)) {
+      throw new HttpError(400, "plugin.secret_in_kv", "Plugin KV cannot store secret values");
+    }
+  }
+}
+
+export function assertValidKvValue(
+  value: unknown,
+  secretValues?: readonly string[],
+): { normalized: unknown; bytes: number; serialized: string } {
   if (value === undefined || value === null) {
     throw new HttpError(400, "plugin.invalid_kv_value", "KV value must be non-null JSON");
   }
@@ -70,11 +84,12 @@ export function assertValidKvValue(value: unknown): { normalized: unknown; bytes
       limitBytes: PLUGIN_KV_MAX_VALUE_BYTES,
     });
   }
+  assertNoSecretInKv(serialized, secretValues);
   const normalized = JSON.parse(serialized) as unknown;
   if (!isStorable(normalized)) {
     throw new HttpError(400, "plugin.invalid_kv_value", "KV value contains unstorable characters");
   }
-  return { normalized, bytes };
+  return { normalized, bytes, serialized };
 }
 
 export const toKvEntry = (row: typeof pluginKv.$inferSelect): PluginKvEntry => ({
@@ -240,10 +255,11 @@ export async function putPluginKvValue(
     expectedManifestHash?: string;
     signal?: AbortSignal;
     authorizeOp?: PluginOpAuthorizer;
+    secretValues?: readonly string[];
   },
 ): Promise<PluginKvEntry> {
   const key = assertValidKvKey(input.key);
-  const { normalized } = assertValidKvValue(input.value);
+  const { normalized } = assertValidKvValue(input.value, input.secretValues);
   return db.transaction(async (tx) => {
     await authorizeKvTx(
       tx,
@@ -330,9 +346,15 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function parseIncrementDeltas(
-  raw: unknown,
-): { kind: "number"; delta: number } | { kind: "map"; entries: [string, number][] } {
+type ParsedIncrement = { kind: "number"; delta: number } | { kind: "map"; entries: [string, number][] };
+
+export type StagedKvOp =
+  | { kind: "set"; key: string; value: unknown }
+  | { kind: "delete"; key: string }
+  | { kind: "increment"; key: string; parsed: ParsedIncrement }
+  | { kind: "append"; key: string; item: unknown; limit: number };
+
+function parseIncrementDeltas(raw: unknown): ParsedIncrement {
   if (typeof raw === "number") {
     if (!Number.isFinite(raw)) {
       throw new HttpError(400, "plugin.invalid_kv_value", "Increment delta must be a finite number");
@@ -362,6 +384,142 @@ function parseIncrementDeltas(
     entries.push([k, v]);
   }
   return { kind: "map", entries };
+}
+
+function parseAppendLimit(maxLen: unknown): number {
+  const rawMax = maxLen === undefined ? PLUGIN_KV_DEFAULT_APPEND_LEN : maxLen;
+  if (typeof rawMax !== "number" || !Number.isFinite(rawMax)) {
+    throw new HttpError(400, "plugin.invalid_kv_value", "maxLen must be a finite number");
+  }
+  return Math.max(1, Math.min(PLUGIN_KV_MAX_APPEND_LEN, Math.floor(rawMax)));
+}
+
+function computeIncrementValue(
+  hasExisting: boolean,
+  currentValue: unknown,
+  parsed: ParsedIncrement,
+): unknown {
+  if (parsed.kind === "number") {
+    const base = hasExisting ? currentValue : 0;
+    if (typeof base !== "number" || !Number.isFinite(base)) {
+      throw new HttpError(400, "plugin.invalid_kv_value", "Cannot increment non-numeric KV value");
+    }
+    const sum = base + parsed.delta;
+    if (!Number.isFinite(sum)) {
+      throw new HttpError(400, "plugin.invalid_kv_value", "Increment result must be a finite number");
+    }
+    return sum;
+  }
+  const base = hasExisting ? currentValue : {};
+  if (!isPlainRecord(base)) {
+    throw new HttpError(400, "plugin.invalid_kv_value", "Cannot increment non-object KV value");
+  }
+  const next: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (!FORBIDDEN_KEYS.has(k)) next[k] = v;
+  }
+  for (const [k, delta] of parsed.entries) {
+    const cur = Object.hasOwn(next, k) ? next[k] : 0;
+    if (typeof cur !== "number" || !Number.isFinite(cur)) {
+      throw new HttpError(400, "plugin.invalid_kv_value", `Cannot increment non-numeric field "${k}"`);
+    }
+    const sum = cur + delta;
+    if (!Number.isFinite(sum)) {
+      throw new HttpError(400, "plugin.invalid_kv_value", `Increment overflow on field "${k}"`);
+    }
+    next[k] = sum;
+  }
+  return next;
+}
+
+function computeAppendValue(
+  hasExisting: boolean,
+  currentValue: unknown,
+  item: unknown,
+  limit: number,
+): unknown {
+  const base = hasExisting ? currentValue : [];
+  if (!Array.isArray(base)) {
+    throw new HttpError(400, "plugin.invalid_kv_value", "Cannot append to non-array KV value");
+  }
+  return [...base, item].slice(-limit);
+}
+
+export async function applyStagedKvOpsTx(
+  tx: PluginTx,
+  input: {
+    workspaceId: string;
+    installationId: string;
+    ops: readonly StagedKvOp[];
+    now: Date;
+    secretValues?: readonly string[];
+  },
+): Promise<void> {
+  for (const op of input.ops) {
+    if (op.kind === "set") {
+      const { normalized } = assertValidKvValue(op.value, input.secretValues);
+      const [existing] = await tx
+        .select({ key: pluginKv.key })
+        .from(pluginKv)
+        .where(
+          and(
+            eq(pluginKv.workspaceId, input.workspaceId),
+            eq(pluginKv.installationId, input.installationId),
+            eq(pluginKv.key, op.key),
+          ),
+        );
+      await upsertKvWithLimit(
+        tx,
+        {
+          workspaceId: input.workspaceId,
+          installationId: input.installationId,
+          key: op.key,
+          value: normalized,
+          now: input.now,
+        },
+        Boolean(existing),
+      );
+      continue;
+    }
+    if (op.kind === "delete") {
+      await tx
+        .delete(pluginKv)
+        .where(
+          and(
+            eq(pluginKv.workspaceId, input.workspaceId),
+            eq(pluginKv.installationId, input.installationId),
+            eq(pluginKv.key, op.key),
+          ),
+        );
+      continue;
+    }
+    const [existing] = await tx
+      .select({ valueJson: pluginKv.valueJson })
+      .from(pluginKv)
+      .where(
+        and(
+          eq(pluginKv.workspaceId, input.workspaceId),
+          eq(pluginKv.installationId, input.installationId),
+          eq(pluginKv.key, op.key),
+        ),
+      );
+    const nextRaw =
+      op.kind === "increment"
+        ? computeIncrementValue(Boolean(existing), existing?.valueJson, op.parsed)
+        : computeAppendValue(Boolean(existing), existing?.valueJson, op.item, op.limit);
+    const { normalized } = assertValidKvValue(nextRaw, input.secretValues);
+    await upsertKvWithLimit(
+      tx,
+      {
+        workspaceId: input.workspaceId,
+        installationId: input.installationId,
+        key: op.key,
+        value: normalized,
+        now: input.now,
+      },
+      Boolean(existing),
+    );
+  }
 }
 
 export async function incrementPluginKv(
@@ -405,39 +563,7 @@ export async function incrementPluginKv(
           eq(pluginKv.key, key),
         ),
       );
-    let nextRaw: unknown;
-    if (parsed.kind === "number") {
-      const base = existing ? existing.valueJson : 0;
-      if (typeof base !== "number" || !Number.isFinite(base)) {
-        throw new HttpError(400, "plugin.invalid_kv_value", "Cannot increment non-numeric KV value");
-      }
-      const sum = base + parsed.delta;
-      if (!Number.isFinite(sum)) {
-        throw new HttpError(400, "plugin.invalid_kv_value", "Increment result must be a finite number");
-      }
-      nextRaw = sum;
-    } else {
-      const base = existing ? existing.valueJson : {};
-      if (!isPlainRecord(base)) {
-        throw new HttpError(400, "plugin.invalid_kv_value", "Cannot increment non-object KV value");
-      }
-      const next: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(base)) {
-        if (!FORBIDDEN_KEYS.has(k)) next[k] = v;
-      }
-      for (const [k, delta] of parsed.entries) {
-        const cur = Object.hasOwn(next, k) ? next[k] : 0;
-        if (typeof cur !== "number" || !Number.isFinite(cur)) {
-          throw new HttpError(400, "plugin.invalid_kv_value", `Cannot increment non-numeric field "${k}"`);
-        }
-        const sum = cur + delta;
-        if (!Number.isFinite(sum)) {
-          throw new HttpError(400, "plugin.invalid_kv_value", `Increment overflow on field "${k}"`);
-        }
-        next[k] = sum;
-      }
-      nextRaw = next;
-    }
+    const nextRaw = computeIncrementValue(Boolean(existing), existing?.valueJson, parsed);
     const { normalized } = assertValidKvValue(nextRaw);
     return upsertKvWithLimit(
       tx,
@@ -467,15 +593,12 @@ export async function appendPluginKv(
     expectedManifestHash?: string;
     signal?: AbortSignal;
     authorizeOp?: PluginOpAuthorizer;
+    secretValues?: readonly string[];
   },
 ): Promise<PluginKvEntry> {
   const key = assertValidKvKey(input.key);
-  const { normalized: item } = assertValidKvValue(input.item);
-  const rawMax = input.maxLen === undefined ? PLUGIN_KV_DEFAULT_APPEND_LEN : input.maxLen;
-  if (typeof rawMax !== "number" || !Number.isFinite(rawMax)) {
-    throw new HttpError(400, "plugin.invalid_kv_value", "maxLen must be a finite number");
-  }
-  const limit = Math.max(1, Math.min(PLUGIN_KV_MAX_APPEND_LEN, Math.floor(rawMax)));
+  const { normalized: item } = assertValidKvValue(input.item, input.secretValues);
+  const limit = parseAppendLimit(input.maxLen);
   return db.transaction(async (tx) => {
     await authorizeKvTx(
       tx,
@@ -500,12 +623,8 @@ export async function appendPluginKv(
           eq(pluginKv.key, key),
         ),
       );
-    const base = existing ? existing.valueJson : [];
-    if (!Array.isArray(base)) {
-      throw new HttpError(400, "plugin.invalid_kv_value", "Cannot append to non-array KV value");
-    }
-    const next = [...base, item].slice(-limit);
-    const { normalized } = assertValidKvValue(next);
+    const next = computeAppendValue(Boolean(existing), existing?.valueJson, item, limit);
+    const { normalized } = assertValidKvValue(next, input.secretValues);
     return upsertKvWithLimit(
       tx,
       {
@@ -543,6 +662,7 @@ export interface PluginScriptRunInput {
   maxTimeoutMs?: number;
   allowWrites?: boolean;
   readOnly?: boolean;
+  stageWrites?: boolean;
   expectedManifestHash?: string;
   authorizeOp?: PluginOpAuthorizer;
   redactResult?: boolean;
@@ -554,6 +674,7 @@ export interface PluginScriptRunResult {
   outcome: SandboxOutcome;
   durationMs: number;
   redactText: (text: string) => string;
+  stagedOps?: StagedKvOp[];
 }
 
 const jsLiteral = (value: unknown): string =>
@@ -621,6 +742,34 @@ function redactJsonValue(value: unknown, redactText: (text: string) => string): 
   return value;
 }
 
+function overlayStagedOps(
+  base: readonly PluginKvEntry[],
+  ops: readonly StagedKvOp[],
+  nowIso: string,
+  secretValues: readonly string[],
+): PluginKvEntry[] {
+  const map = new Map<string, PluginKvEntry>();
+  for (const entry of base) map.set(entry.key, entry);
+  for (const op of ops) {
+    if (op.kind === "set") {
+      map.set(op.key, { key: op.key, value: op.value, updatedAt: nowIso });
+      continue;
+    }
+    if (op.kind === "delete") {
+      map.delete(op.key);
+      continue;
+    }
+    const cur = map.get(op.key);
+    const nextRaw =
+      op.kind === "increment"
+        ? computeIncrementValue(cur !== undefined, cur?.value, op.parsed)
+        : computeAppendValue(cur !== undefined, cur?.value, op.item, op.limit);
+    const { normalized } = assertValidKvValue(nextRaw, secretValues);
+    map.set(op.key, { key: op.key, value: normalized, updatedAt: nowIso });
+  }
+  return [...map.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
 export async function runPluginScript(
   deps: AppDeps,
   input: PluginScriptRunInput,
@@ -630,6 +779,8 @@ export async function runPluginScript(
   const scopes = new Set(input.grantedScopes);
   const allowWrites = input.allowWrites !== false;
   const readOnly = input.readOnly === true;
+  const stageWrites = input.stageWrites === true;
+  const stagedOps: StagedKvOp[] = [];
   const redactText = pluginRedactor(deps, input.secretValues, input.redact);
   const script = buildPluginScript(input.code, input.bindings);
   const startedAt = performance.now();
@@ -655,12 +806,28 @@ export async function runPluginScript(
         const key = keyOf(args);
         if (!key) return toolErr("KV key must match ^[a-zA-Z0-9._:-]{1,120}$");
         const entry = await getPluginKv(deps.db, input.workspaceId, input.installationId, key, authOpts);
-        return { ok: true, value: entry ? entry.value : null };
+        if (!stageWrites || stagedOps.length === 0) {
+          return { ok: true, value: entry ? entry.value : null };
+        }
+        const keyOps = stagedOps.filter((op) => op.key === key);
+        const overlaid = overlayStagedOps(
+          entry ? [entry] : [],
+          keyOps,
+          deps.now().toISOString(),
+          input.secretValues,
+        );
+        return { ok: true, value: overlaid[0] ? overlaid[0].value : null };
       }
       if (name === "kv.list") {
         if (!scopes.has("kv:read")) return denied("Plugin lacks kv:read scope");
         const entries = await listPluginKv(deps.db, input.workspaceId, input.installationId, authOpts);
-        return { ok: true, value: entries };
+        if (!stageWrites || stagedOps.length === 0) {
+          return { ok: true, value: entries };
+        }
+        return {
+          ok: true,
+          value: overlayStagedOps(entries, stagedOps, deps.now().toISOString(), input.secretValues),
+        };
       }
       if (name === "kv.set") {
         const blocked = requireWriteAllowed();
@@ -668,6 +835,11 @@ export async function runPluginScript(
         const key = keyOf(args);
         if (!key) return toolErr("KV key must match ^[a-zA-Z0-9._:-]{1,120}$");
         const value = isPlainRecord(args) ? args.value : undefined;
+        if (stageWrites) {
+          const { normalized } = assertValidKvValue(value, input.secretValues);
+          stagedOps.push({ kind: "set", key, value: normalized });
+          return { ok: true, value: { ok: true, key } };
+        }
         await putPluginKvValue(deps.db, {
           workspaceId: input.workspaceId,
           installationId: input.installationId,
@@ -679,6 +851,7 @@ export async function runPluginScript(
           expectedManifestHash: input.expectedManifestHash,
           signal: opSignal,
           authorizeOp: input.authorizeOp,
+          secretValues: input.secretValues,
         });
         return { ok: true, value: { ok: true, key } };
       }
@@ -687,6 +860,10 @@ export async function runPluginScript(
         if (blocked) return blocked;
         const key = keyOf(args);
         if (!key) return toolErr("KV key must match ^[a-zA-Z0-9._:-]{1,120}$");
+        if (stageWrites) {
+          stagedOps.push({ kind: "delete", key });
+          return { ok: true, value: { ok: true, key } };
+        }
         const deleted = await deletePluginKv(deps.db, input.workspaceId, input.installationId, key, {
           requireActive: true,
           requireWriteScope: true,
@@ -702,7 +879,12 @@ export async function runPluginScript(
         const key = keyOf(args);
         if (!key) return toolErr("KV key must match ^[a-zA-Z0-9._:-]{1,120}$");
         const deltas = isPlainRecord(args) ? args.deltas : undefined;
-        const entry = await incrementPluginKv(deps.db, {
+        if (stageWrites) {
+          const parsed = parseIncrementDeltas(deltas);
+          stagedOps.push({ kind: "increment", key, parsed });
+          return { ok: true, value: { ok: true } };
+        }
+        await incrementPluginKv(deps.db, {
           workspaceId: input.workspaceId,
           installationId: input.installationId,
           key,
@@ -714,7 +896,7 @@ export async function runPluginScript(
           signal: opSignal,
           authorizeOp: input.authorizeOp,
         });
-        return { ok: true, value: entry.value };
+        return { ok: true, value: { ok: true } };
       }
       if (name === "kv.append") {
         const blocked = requireWriteAllowed();
@@ -723,7 +905,13 @@ export async function runPluginScript(
         if (!key) return toolErr("KV key must match ^[a-zA-Z0-9._:-]{1,120}$");
         const item = isPlainRecord(args) ? args.item : undefined;
         const maxLen = isPlainRecord(args) ? args.maxLen : undefined;
-        const entry = await appendPluginKv(deps.db, {
+        if (stageWrites) {
+          const { normalized } = assertValidKvValue(item, input.secretValues);
+          const limit = parseAppendLimit(maxLen);
+          stagedOps.push({ kind: "append", key, item: normalized, limit });
+          return { ok: true, value: { ok: true } };
+        }
+        await appendPluginKv(deps.db, {
           workspaceId: input.workspaceId,
           installationId: input.installationId,
           key,
@@ -735,14 +923,16 @@ export async function runPluginScript(
           expectedManifestHash: input.expectedManifestHash,
           signal: opSignal,
           authorizeOp: input.authorizeOp,
+          secretValues: input.secretValues,
         });
-        return { ok: true, value: entry.value };
+        return { ok: true, value: { ok: true } };
       }
       return denied(`Unknown host binding: ${name}`, "unknown_binding");
     } catch (err) {
       const msg = redactText(err instanceof Error ? err.message : String(err));
       if (err instanceof HttpError && err.status === 403) return denied(msg, err.code);
       if (err instanceof HttpError && err.status === 409) return denied(msg, err.code);
+      if (err instanceof HttpError && err.status === 400) return toolErr(msg, err.code);
       return toolErr(msg);
     }
   };
@@ -767,11 +957,13 @@ export async function runPluginScript(
   });
 
   const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
-  if (!rawOutcome.ok) return { outcome: rawOutcome, durationMs, redactText };
-  if (input.redactResult === false) return { outcome: rawOutcome, durationMs, redactText };
+  const staged = stageWrites ? { stagedOps } : {};
+  if (!rawOutcome.ok) return { outcome: rawOutcome, durationMs, redactText, ...staged };
+  if (input.redactResult === false) return { outcome: rawOutcome, durationMs, redactText, ...staged };
   return {
     outcome: { ok: true, value: redactJsonValue(rawOutcome.value, redactText) },
     durationMs,
     redactText,
+    ...staged,
   };
 }

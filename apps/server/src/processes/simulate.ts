@@ -372,6 +372,9 @@ export interface EffectContext {
   serverEffect?: EffectClass | null;
   destinationAllowed?: boolean;
   policy?: "ask" | null;
+  pluginManifestHash?: string;
+  pluginAccess?: string;
+  pluginEffect?: EffectClass;
 }
 
 const SECRET_KEY = /(pass(word)?|secret|token|api[_-]?key|auth|credential|cookie|session|private[_-]?key)/i;
@@ -448,13 +451,21 @@ export function effectCall(
     const server = ec.serverEffect ?? classifyConnectorAction(service, action);
     const effect = stricter(stricter(declared, server), SENSITIVE_TOOL.test(tool) ? "K3" : "K0");
     // External read (K0) raises Flag A; all other external actions raise Flag C.
+    const hashedInput = ec.pluginManifestHash
+      ? {
+          ...input,
+          _pluginManifestHash: ec.pluginManifestHash,
+          ...(ec.pluginAccess ? { _pluginAccess: ec.pluginAccess } : {}),
+          ...(ec.pluginEffect ? { _pluginEffect: ec.pluginEffect } : {}),
+        }
+      : input;
     if (effect === "K0")
       return {
         tool,
         effect,
         destination: { kind: "none" },
         raises: [{ flag: "A", source: tool }],
-        input,
+        input: hashedInput,
         preview: preview(tool, service, input),
         ...policy,
       };
@@ -462,7 +473,7 @@ export function effectCall(
       tool,
       effect,
       destination: { kind: "external", allowed: ec.destinationAllowed ?? false, target: service },
-      input,
+      input: hashedInput,
       preview: preview(tool, service, input),
       ...policy,
     };

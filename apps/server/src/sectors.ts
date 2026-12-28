@@ -467,6 +467,21 @@ async function grantable(
   const one = async (rows: Promise<unknown[]>) => (await rows).length > 0;
   switch (kind) {
     case "connection": {
+      const p = schema.pluginInstallations;
+      const [owner] = await db
+        .select({ status: p.status, uninstalledAt: p.uninstalledAt })
+        .from(p)
+        .where(
+          and(
+            eq(p.workspaceId, workspaceId),
+            sql`${p.provisionedJson} -> 'connectionIds' @> ${JSON.stringify([id])}::jsonb`,
+          ),
+        )
+        .limit(1)
+        .for("share");
+      if (owner && (owner.status !== "active" || owner.uninstalledAt !== null)) {
+        return false;
+      }
       const t = schema.connections;
       return one(
         db
@@ -480,7 +495,8 @@ async function grantable(
               isNull(t.revokedAt),
               ne(t.connector, "wiki_git"),
             ),
-          ),
+          )
+          .for("share"),
       );
     }
     case "credential": {
