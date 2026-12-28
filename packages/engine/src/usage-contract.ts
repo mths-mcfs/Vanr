@@ -1,5 +1,3 @@
-// Usage ledger contract test. Every UsageLedger implementation runs it: the in-memory one
-// (usage.test.ts) and the Postgres one in the server.
 import { describe, expect, test } from "bun:test";
 import type { Usage } from "./models/types";
 import {
@@ -10,10 +8,6 @@ import {
   type UsageLedger,
 } from "./usage";
 
-/**
- * A fixed, round price for the contract's arithmetic: 1 USD per million input tokens on model `m`; the
- * advisor `adv` charges 2 USD per million output tokens.
- */
 export const CONTRACT_PRICES: PriceBook = {
   at: (model) =>
     model === "m"
@@ -69,7 +63,6 @@ export function ledgerContract(name: string, make: () => Promise<UsageLedger> | 
       expect((await ledger.settle(r.reservation, call(0.2))).costUsd).toBeCloseTo(0.2);
       await ledger.settle(r.reservation, call(0.2));
       expect(await ledger.spent(agent, at)).toBeCloseTo(0.2);
-      // 0.2 spent + 0.8 new = 1: it fits.
       expect((await ledger.reserve({ workspaceId: "o1", scopes: [agent], estimateUsd: 0.8, at })).ok).toBe(
         true,
       );
@@ -118,7 +111,6 @@ export function ledgerContract(name: string, make: () => Promise<UsageLedger> | 
           ],
         },
       };
-      // 0.1 for the executor + 50k output at 2/M = 0.1 for the advisor.
       expect((await ledger.settle(r.reservation, withAdvisor)).costUsd).toBeCloseTo(0.2);
       expect(await ledger.spent(agent, at)).toBeCloseTo(0.2);
     });
@@ -161,7 +153,6 @@ export function ledgerContract(name: string, make: () => Promise<UsageLedger> | 
       expect((await ledger.reserve({ workspaceId: "o1", scopes: [agent], estimateUsd: 0.01, at })).ok).toBe(
         false,
       );
-      // The environment's plan: the line exists, the cost is 0.
       expect((await ledger.record({ ...call(5), keySource: "plan" }, [agent])).costUsd).toBe(0);
       expect(await ledger.spent(agent, at)).toBeCloseTo(1.5);
     });
@@ -169,7 +160,6 @@ export function ledgerContract(name: string, make: () => Promise<UsageLedger> | 
     test("the workspace scope counts every call of the workspace in the month, whatever its scopes", async () => {
       const ledger = await make();
       const workspace: BudgetScope = { kind: "workspace", id: "o1", limitUsd: 1, period: "month" };
-      // An agent's call (not reserved in the workspace scope) and a call of another workspace.
       await ledger.record(call(0.6), [agent]);
       await ledger.record({ ...call(0.5), workspaceId: "o2" }, []);
       await ledger.record(call(0.3, new Date("2026-09-30T23:00:00Z")), []);
@@ -179,7 +169,6 @@ export function ledgerContract(name: string, make: () => Promise<UsageLedger> | 
       ).toBe(false);
       const fits = await ledger.reserve({ workspaceId: "o1", scopes: [workspace], estimateUsd: 0.3, at });
       expect(fits.ok).toBe(true);
-      // The open reservation holds its room until it settles.
       expect(
         (await ledger.reserve({ workspaceId: "o1", scopes: [workspace], estimateUsd: 0.2, at })).ok,
       ).toBe(false);
@@ -199,7 +188,6 @@ export function ledgerContract(name: string, make: () => Promise<UsageLedger> | 
       });
       await ledger.record(embedding("embedding", 5), []);
       await ledger.record(embedding("search", 5), []);
-      // A search answer (it has its asker) counts.
       await ledger.record({ ...call(0.4), agentId: null, runId: null, source: "search" }, []);
       expect(await ledger.spent(workspace, at)).toBeCloseTo(0.4, 6);
       expect(

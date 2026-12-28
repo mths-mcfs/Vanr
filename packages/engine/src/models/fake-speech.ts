@@ -1,11 +1,3 @@
-// How the test model speaks. Without an Anthropic key it is the one answering in the product, so the
-// speech has to be readable: short sentences about what it did, with no ids, no test directives and none
-// of the raw text a tool returns to the model (with ids and internal formats).
-
-/**
- * Per tool: what it is about to do (base form), what it did (past) and where the detail after the colon
- * comes from: a field of the request, `=` for the result, `^` for its first line.
- */
 const SPEECH: Readonly<Record<string, readonly [doing: string, done: string, detail?: string]>> = {
   remember: ["save to memory", "Saved to memory", "text"],
   edit_memory: ["edit the memory", "Edited the memory", "text"],
@@ -59,7 +51,6 @@ const SPEECH: Readonly<Record<string, readonly [doing: string, done: string, det
   environment_status: ["check the environment", "Checked the environment"],
   environment_start: ["start the environment", "Started the environment"],
   environment_stop: ["stop the environment", "Stopped the environment"],
-  // Screen actions: the model calls each one by name.
   computer: ["use the screen", "Used the screen"],
   screenshot: ["look at the screen", "Looked at the screen"],
   left_click: ["click on the screen", "Clicked on the screen"],
@@ -122,7 +113,6 @@ const SPEECH: Readonly<Record<string, readonly [doing: string, done: string, det
 const speechOf = (tool: string) =>
   (Object.hasOwn(SPEECH, tool) ? SPEECH[tool] : undefined) ?? ([`use ${tool}`, `Used ${tool}`, "="] as const);
 
-/** A note from whoever helped in the browser, in parentheses and without the final period (the sentence ends with one). */
 const note = (text: string | undefined) => (text?.trim() ? ` (${text.trim().replace(/[.!]+$/, "")})` : "");
 
 const HANDOFF_REASON: Record<string, string> = {
@@ -132,7 +122,6 @@ const HANDOFF_REASON: Record<string, string> = {
   other: "another reason",
 };
 
-/** The end of a request to a person (`Handoff result: {…}` from `browser_ask_person`) for whoever reads. */
 function handoffSpeech(json: string): string {
   let r: { result?: string; status?: string; reason?: string; note?: string };
   try {
@@ -148,10 +137,8 @@ function handoffSpeech(json: string): string {
   return "the person handed the browser back";
 }
 
-/** Known tool answers (written for the model) in the words of whoever reads them. */
 const KNOWN_RESULTS: readonly [RegExp, (m: RegExpMatchArray) => string][] = [
-  // `execute_code` output: what the command printed, or the exit code and the error.
-  // The text arrives trimmed: output with only whitespace leaves the marker (`stdout:`) with no newline after it.
+  // Trimmed whitespace-only output leaves `stdout:` with no trailing newline.
   [
     /^exit code: (\S+)(?:\nstdout:(?:\n([\s\S]*?))?)?(?:\nstderr:(?:\n([\s\S]*?))?)?(?:\n\(output truncated on the environment\))?$/,
     (m) => {
@@ -163,7 +150,6 @@ const KNOWN_RESULTS: readonly [RegExp, (m: RegExpMatchArray) => string][] = [
       return `${why}${said ? `: ${said}` : ""}`;
     },
   ],
-  // Reminders (`<id> at <ISO>: text`, one per line): the text and, in parentheses, when.
   [
     /^\w+ at \d{4}-\d\d-\d\dT\S+: [^\n]*(?:\n\w+ at \d{4}-\d\d-\d\dT\S+: [^\n]*)*$/,
     (m) =>
@@ -189,26 +175,20 @@ const KNOWN_RESULTS: readonly [RegExp, (m: RegExpMatchArray) => string][] = [
 
 /** The `fake.ts` directives (same grammar as `TOOL_RE` and `SLOW_RE`); a wiki `[[Page]]` stays. */
 const DIRECTIVES = /\[\[(?:tool:[a-z_]+(?:\s+\{[^\n]*?\})?|slow:\d{1,5}|fail|silent|advise)\]\]/g;
-/** A directive cut at the end of the line (the server cuts long excerpts), without the closing `]]`. */
 const CUT_DIRECTIVES = /\[\[(?:tool:|slow:|fail|silent|t|s|f)(?:(?!\]\])[^\n])*$/gm;
-/** A server ISO date (`2026-10-22T10:00:00.000Z`), in UTC as it came. */
 const ISO_TIMES = /\b\d{4}-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::\d\d(?:\.\d+)?)?Z\b/g;
-/** Internal ids (`mem_x8…`, `toolu_fake_3`): for the model, not for the reader. */
 const IDS = /\b(?:[a-z]{2,6}_[a-z0-9]{8,}|toolu_fake_\d+)\b/g;
-/** A context prefix at the start of the line (`[#channel 2026-10-21T23:54]`). */
 const LINE_TAGS = /^\[[^\]\n]*\]\s*/gm;
 
 function cut(text: string, max: number): string {
   if (text.length <= max) return text;
   const head = text.slice(0, max - 1);
-  // Only goes back to the last space if the word was cut in half.
   const whole = /\s/.test(text[max - 1] ?? "");
   const space = head.lastIndexOf(" ");
   const kept = whole || space <= max / 2 ? head : head.slice(0, space);
   return `${kept.replace(/[\s.,;:]+$/, "")}…`;
 }
 
-/** Outside text (a request or a result) cleaned up to appear in a sentence. */
 export function tidy(text: string, max = 140): string {
   const raw = text.replace(DIRECTIVES, "").replace(CUT_DIRECTIVES, "").trim();
   let plain = raw;
@@ -230,7 +210,7 @@ export function tidy(text: string, max = 140): string {
   return cut(lines.slice(0, 2).join("; "), max);
 }
 
-/** Ends the sentence with a period, unless it already ends in punctuation or an address (the period would stick to it). */
+/** Skips trailing period when text already ends with punctuation or a URL. */
 const sentence = (text: string) => (/[.!?…]$|https?:\/\/\S+$/.test(text) ? text : `${text}.`);
 
 function inputText(input: unknown, field: string): string {
@@ -239,18 +219,15 @@ function inputText(input: unknown, field: string): string {
   return typeof value === "string" || typeof value === "number" ? tidy(String(value), 100) : "";
 }
 
-/** "a, b and c". */
 function list(items: readonly string[]): string {
   if (items.length <= 1) return items[0] ?? "";
   return `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
 }
 
-/** The speech before the tools: "I'll save to memory and search." */
 export function aboutToUse(tools: readonly string[]): string {
   return sentence(`I'll ${list([...new Set(tools.map((t) => speechOf(t)[0]))])}`);
 }
 
-/** One line per tool that came back: what it did and the gist of the result, or what went wrong. */
 export function afterTool(tool: string, input: unknown, result: string, isError: boolean): string {
   const [doing, done, detail] = speechOf(tool);
   if (isError) {
@@ -268,7 +245,6 @@ export function afterTool(tool: string, input: unknown, result: string, isError:
   return sentence(shown ? `${done}: ${shown}` : done);
 }
 
-/** An answer without tools: repeats the request and says whose it is (the runtime puts "Name (@handle):" in front). */
 export function echo(text: string): string {
   const from = /^([^\n:]{1,80}?) \(@[\w.-]+\):\s*/.exec(text);
   const asked = tidy(from ? text.slice(from[0].length) : text, 200);

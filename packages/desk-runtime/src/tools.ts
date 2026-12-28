@@ -1,7 +1,6 @@
-// The only tools a desk model can reach. Which ones a channel gets comes from its trusted configuration;
-// a call to anything else, or with input that fails its schema, never runs. Lookups are read-only ports
-// the caller scopes to the bridge's grants; saving a field, handing off and starting a process are
-// returned to the caller, which persists them only after the batch's fence passes.
+// Only configured desk tools are exposed; unknown names or invalid inputs never run.
+// Lookups are read-only ports scoped by the caller to the bridge's grants; lead-field saves, handoffs,
+// and process triggers are returned to the caller and persisted only after batch fencing succeeds.
 import type { ToolSpec } from "@vanr/engine/models/types";
 import { z } from "zod";
 import { HANDOFF_REASONS, type HandoffReason } from "./types";
@@ -40,7 +39,7 @@ const CalendarQuery = z
   });
 export type CalendarQuery = z.output<typeof CalendarQuery>;
 
-/** Read-only lookups, already limited by the caller to what the bridge was granted. */
+/** Read-only lookups already scoped by the caller to the bridge's grants. */
 export interface DeskPorts {
   catalogSearch?(query: CatalogQuery, signal: AbortSignal): Promise<readonly DeskRow[]>;
   calendarCheck?(query: CalendarQuery, signal: AbortSignal): Promise<readonly CalendarSlot[]>;
@@ -48,9 +47,9 @@ export interface DeskPorts {
 
 export interface DeskToolConfig {
   ports: DeskPorts;
-  /** Field names the business collects from leads. */
+  /** Lead field names the business allows this desk channel to collect. */
   leadFields: readonly string[];
-  /** Sector processes this channel may start, bound in the bridge's configuration. */
+  /** Sector processes this channel is configured to trigger. */
   processes: readonly { key: string; description: string }[];
 }
 
@@ -191,7 +190,7 @@ export class DeskToolset {
     return this.tools.get(name)?.parse(input) ?? { tool: null, error: `The tool ${name} is not available.` };
   }
 
-  /** Runs a lookup. A failing port is an error result for the model, never a failed turn. */
+  /** Runs a read-only lookup; port failures return a model-visible error result, never a failed turn. */
   async lookup(
     call: Extract<DeskCall, { tool: "catalog_search" | "calendar_check" }>,
     signal: AbortSignal,

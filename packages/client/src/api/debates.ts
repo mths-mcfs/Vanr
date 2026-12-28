@@ -1,4 +1,3 @@
-// Debates: rounds between agents and people that end in a synthesis and a verdict.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e } from "../endpoint.ts";
@@ -9,7 +8,6 @@ export interface CreateDebateBody {
   title: string;
   goal: string;
   agentIds: string[];
-  /** Sectors seated at a cross-sector debate. */
   sectorIds?: string[];
   userIds?: string[];
   rounds?: number;
@@ -17,12 +15,10 @@ export interface CreateDebateBody {
   deadline?: string;
   speakers?: T.DebateSpeaker[];
   options?: string[];
-  /** Share of the workspace budget the debate may spend, in percent. */
   spendCapPercent?: number;
   sourceIssueId?: string;
   channelId?: string;
   style?: T.DebateStyle;
-  /** Roles other than `debater`; `checker` only for an agent. */
   roles?: { speaker: T.DebateSpeaker; role: T.DebateRole }[];
 }
 
@@ -30,7 +26,6 @@ export const debates = {
   listDebates: e("GET", "/api/v1/workspaces/:workspaceId/debates", s.field("debates", s.array(C.Debate))),
   getDebate: e("GET", "/api/v1/workspaces/:workspaceId/debates/:debateId", C.DebateDetail),
   createDebate: e("POST", "/api/v1/workspaces/:workspaceId/debates", C.DebateDetail).body<CreateDebateBody>(),
-  /** The most opening a debate with these agents and rounds can cost. */
   estimateDebate: e("GET", "/api/v1/workspaces/:workspaceId/debates/estimate", C.DebateEstimate).query<{
     agentIds: readonly string[];
     sectorIds?: readonly string[];
@@ -80,11 +75,9 @@ export const debates = {
       issues: s.array(s.object({ id: s.string, number: s.number, title: s.string })),
     }),
   ).body<{ items: { title: string; owner?: string; step?: string; description?: string }[] }>(),
-  /** The person's vote, apart from the agents' majority; null takes it back. */
   voteDebate: e("POST", "/api/v1/workspaces/:workspaceId/debates/:debateId/vote", C.DebateDetail).body<{
     answer: string | null;
   }>(),
-  /** Takes a role at the table (sitting down if needed); null leaves the table. */
   takeDebateRole: e("POST", "/api/v1/workspaces/:workspaceId/debates/:debateId/role", C.DebateDetail).body<{
     role: "debater" | "devil" | null;
   }>(),

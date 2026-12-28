@@ -1,11 +1,9 @@
-// Channels, messages, direct messages, pins, threads and search.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";
 import * as s from "../schema.ts";
 import { ThreadFollow, ThreadPage } from "./shapes.ts";
 
-/** Who a direct message or a channel membership is about. */
 export type MemberTarget = { userId: string } | { agentId: string };
 
 export type ThreadAction = "archive" | "close" | "move" | "reopen" | "return" | "unarchive";
@@ -23,26 +21,20 @@ export interface ThreadsQuery {
 
 export interface CreatePrincipalThreadBody {
   body: string;
-  /** Chosen by the client so a retried start is stored once and the echo can be matched. */
+  /** Client-generated key for retry dedupe and echo matching. */
   clientId: string;
-  /** File ids. */
   attachments?: string[];
   title?: string;
 }
 
 export interface PostMessageBody {
   body: string;
-  /** Chosen by the client so a retried post is stored once and the echo can be matched. */
   clientId: string;
   threadId?: string;
   replyTo?: string;
-  /** File ids. */
   attachments?: string[];
   spawnsThread?: boolean;
-  /**
-   * With the agent at work in this conversation: `now` (the default) joins the run at its next tool boundary;
-   * `queue` waits for its end and becomes the next request.
-   */
+  /** `now` joins the active run at its next tool boundary; `queue` waits for it to end. */
   delivery?: "now" | "queue";
 }
 
@@ -107,13 +99,13 @@ export const chat = {
     "/api/v1/workspaces/:workspaceId/channels/:channelId/messages",
     C.Message,
   ).body<PostMessageBody>(),
-  /** Only the text changes: an edit doesn't call the agent again. */
+  /** Edits message text only; does not re-invoke the agent. */
   editMessage: e("PATCH", "/api/v1/workspaces/:workspaceId/messages/:messageId", C.Message).body<{
     body: string;
   }>(),
-  /** The "message deleted" mark stays; its author or an admin deletes it. */
+  /** Soft-deletes the message (keeps the deleted tombstone); author or admin only. */
   deleteMessage: e("DELETE", "/api/v1/workspaces/:workspaceId/messages/:messageId", NOTHING),
-  /** A message waiting for the run's end joins it now, at the next tool boundary. */
+  /** Promotes a queued message into the active run at its next tool boundary. */
   steerMessage: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/messages/:messageId/steer",
@@ -160,13 +152,11 @@ export const chat = {
   ),
 
   listThreads: e("GET", "/api/v1/workspaces/:workspaceId/threads", ThreadPage).query<ThreadsQuery>(),
-  /** The requester's threads with the principal agent, newest first (only those in their own DM with it). */
   listPrincipalThreads: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/agents/principal/threads",
     ThreadPage,
   ).query<{ cursor?: string; limit?: number }>(),
-  /** Starts a thread with the principal agent from its first message; the agent answers inside the thread. */
   createPrincipalThread: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/agents/principal/threads",
@@ -190,9 +180,9 @@ export const chat = {
     omittedMessageIds?: string[];
   }>(),
   deleteThread: e("DELETE", "/api/v1/workspaces/:workspaceId/threads/:threadId", NOTHING),
-  /** `action` is a ThreadAction. */
+  /** `action` is a `ThreadAction`. */
   runActionOnThread: e("POST", "/api/v1/workspaces/:workspaceId/threads/:threadId/:action", C.ThreadInfo),
-  /** A muted agent doesn't carry on in the thread without an @mention. */
+  /** Muted agents stop replying in the thread unless explicitly @mentioned. */
   muteThreadAgent: e(
     "PUT",
     "/api/v1/workspaces/:workspaceId/threads/:threadId/muted-agents/:agentId",
@@ -221,17 +211,15 @@ export const chat = {
     s.field("runs", s.array(C.WorkingRun)),
   ),
 
-  /** A recap of the channel (or a thread) with the messages each point comes from. */
   recapChannel: e("POST", "/api/v1/workspaces/:workspaceId/channels/:channelId/recap", C.Recap).body<{
     threadId?: string;
   }>(),
-  /** The agent's drafts that only I see in this channel. */
   listChannelDrafts: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/channels/:channelId/drafts",
     s.field("drafts", s.array(C.ReplyDraft)),
   ),
-  /** Posts the draft as the agent's message (with my edits, when `body` is given). */
+  /** Posts the draft as the agent's message (with optional edited `body`). */
   postDraft: e("POST", "/api/v1/workspaces/:workspaceId/drafts/:draftId/post", C.Message).body<{
     body?: string;
   }>(),

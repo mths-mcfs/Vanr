@@ -1,12 +1,8 @@
-// Runtime validators for data that comes from outside the process: HTTP responses, socket frames and
-// anything read back from storage. Each validator returns a fresh value holding only what it declares,
-// so an extra field the server adds never leaks into the app as an untyped property.
-//
-// `Schema<T>` is invariant in T: `const x: Schema<Channel> = object({...})` only compiles when the object
-// describes exactly the Channel type, which is how the generated schemas are held to @vanr/contract.
-
+// Runtime boundary validators for client responses: every object schema constructs a fresh object
+// containing only declared fields so undeclared server fields never leak. `Schema<T>` invariance pins
+// generated schemas to `@vanr/contract` types.
 export interface Issue {
-  /** Where in the value it failed, as a JSON path (`$.messages[3].author.id`). */
+  /** JSON-path expression pointing to the failing field (e.g. `$.items[0].id`). */
   path: string;
   expected: string;
 }
@@ -20,12 +16,12 @@ export interface Schema<T> {
   readonly __type?: (value: T) => T;
 }
 
-/** A field that may be absent. Only `object` reads the mark. */
+/** Marker interface for optional object properties (`T | undefined`). */
 export interface OptionalSchema<T> extends Schema<T | undefined> {
   readonly optional: true;
 }
 
-/** Any schema, for generic constraints (no phantom member, so every Schema<T> fits). */
+/** Erased schema interface accepted by combinators (`tuple`, `union`, `object`). */
 export interface AnySchema {
   readonly expected: string;
   check(value: unknown, path: string): Result<unknown>;
@@ -47,9 +43,8 @@ export const string = primitive("string", (v): v is string => typeof v === "stri
 export const number = primitive("number", (v): v is number => typeof v === "number" && Number.isFinite(v));
 export const boolean = primitive("boolean", (v): v is boolean => typeof v === "boolean");
 export const nullValue = primitive("null", (v): v is null => v === null);
-/** Raw bytes, as the client decodes them from a binary frame (never from JSON). */
+/** Raw bytes decoded from a binary frame (never JSON). */
 export const bytes = primitive("bytes", (v): v is Uint8Array => v instanceof Uint8Array);
-/** Any JSON value, passed through as is (the contract says `unknown`). */
 export const unknown: Schema<unknown> = { expected: "any value", check: (v) => ok(v) };
 
 type Literal = string | number | boolean;
@@ -85,10 +80,7 @@ export function optional<T>(inner: Schema<T>): OptionalSchema<T> {
   };
 }
 
-/**
- * An optional field that reads a value it doesn't accept as absent instead of failing the whole answer:
- * for closed lists that a newer server may extend (an agent's body, mouth, extra).
- */
+/** Treats unknown values as absent for forward-compatible closed unions. */
 export function lenient<T>(inner: Schema<T>): OptionalSchema<T> {
   return {
     get expected() {
@@ -143,10 +135,7 @@ export function tuple<const S extends readonly AnySchema[]>(...items: S): Schema
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-/**
- * Sets an own property whatever its name. A plain `out[k] = v` with k = "__proto__" would replace the
- * object's prototype instead (and drop the key); defining the property keeps it as data, like JSON.parse.
- */
+/** Defines own data property so `__proto__` is kept as data instead of mutating prototype. */
 function put(out: object, key: string, value: unknown): void {
   Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
 }
@@ -173,10 +162,7 @@ export function record<T>(value: Schema<T>): Schema<Record<string, T>> {
   };
 }
 
-/**
- * A map keyed by a closed set (`Partial<Record<Kind, V>>`). A key outside the set is dropped rather than
- * rejected: a newer server may know a kind this client doesn't, and the typed value stays correct.
- */
+/** Drops keys outside the closed set for forward compatibility. */
 export function partialRecord<K extends string, T>(
   keys: Schema<K>,
   value: Schema<T>,
@@ -210,7 +196,7 @@ export type InferShape<S extends Shape> = Flatten<
 >;
 
 export function object<S extends Shape>(shape: S): Schema<InferShape<S>>;
-/** With `rest`, keys outside the shape are kept and checked against it (an index signature). */
+/** With `rest`, undeclared keys are preserved and validated against `rest` (index signature). */
 export function object<S extends Shape, R>(
   shape: S,
   rest: Schema<R>,
@@ -243,7 +229,7 @@ export function object(shape: Shape, rest?: AnySchema): Schema<Record<string, un
 
 const depth = (path: string) => (path.match(/[.[]/g) ?? []).length;
 
-/** The first member that accepts the value wins; a discriminated union is checked by its tag first. */
+/** First matching member wins; discriminated unions check their tag first. */
 export function union<const S extends readonly AnySchema[]>(...members: S): Schema<Infer<S[number]>> {
   const expected = () => members.map((m) => m.expected).join(" | ");
   return {
@@ -257,7 +243,6 @@ export function union<const S extends readonly AnySchema[]>(...members: S): Sche
         if (r.ok) return ok(r.value as Infer<S[number]>);
         if (!deepest || depth(r.issue.path) > depth(deepest.path)) deepest = r.issue;
       }
-      // The member that got furthest says the most about what was wrong.
       return {
         ok: false,
         issue: deepest && deepest.path !== path ? deepest : { path, expected: expected() },
@@ -266,7 +251,6 @@ export function union<const S extends readonly AnySchema[]>(...members: S): Sche
   };
 }
 
-/** Both object schemas over the same value, their outputs merged (`Base & { extra }`). */
 export function merge<A extends object, B extends object>(a: Schema<A>, b: Schema<B>): Schema<A & B> {
   return {
     get expected() {
@@ -298,7 +282,7 @@ export function lazy<T>(get: () => Schema<T>): Schema<T> {
   };
 }
 
-/** A value checked by `inner` and then turned into another (`{ channels: [...] }` into the array). */
+/** Validates with `inner` and transforms the result (e.g. unwrapping `{ channels }` to an array). */
 export function map<A, B>(inner: Schema<A>, to: (a: A) => B): Schema<B> {
   return {
     get expected() {
@@ -311,7 +295,7 @@ export function map<A, B>(inner: Schema<A>, to: (a: A) => B): Schema<B> {
   };
 }
 
-/** `{ [key]: T }` checked and unwrapped to T: most list routes answer `{ channels: Channel[] }`. */
+/** Validates `{ [key]: T }` and unwraps `T`. */
 export function field<K extends string, T>(key: K, inner: Schema<T>): Schema<T> {
   return map(object({ [key]: inner } as Record<K, Schema<T>>), (o) => (o as Record<K, T>)[key]);
 }
@@ -323,7 +307,7 @@ export class ValidationError extends Error {
   }
 }
 
-/** Checks a whole value and throws ValidationError when it doesn't match. */
+/** Validates `value` against `schema` or throws `ValidationError`. */
 export function parse<T>(schema: Schema<T>, value: unknown): T {
   const r = schema.check(value, "$");
   if (!r.ok) throw new ValidationError(r.issue);

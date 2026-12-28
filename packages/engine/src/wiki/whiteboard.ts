@@ -1,11 +1,3 @@
-// Shared parser, security sanitizer, serializer, and deterministic CRDT-style element/file reconciler
-// for Excalidraw (.excalidraw) whiteboard documents across server co-editing rooms and web UI.
-// Enforces:
-// - Bounded payload size (2 MiB max), bounded element count (5,000), bounded embedded files (50), bounded depth (12)
-// - Prototype-pollution defense (strips __proto__, constructor, prototype at every depth)
-// - XSS defense: blocks iframe/embeddable/magicframe element types, restricts element links to http(s): only,
-//   and restricts embedded file dataURLs to raster image types (png/jpeg/gif/webp — never svg or html)
-// - Deterministic, commutative element-level reconciliation by (id, version, versionNonce, updated, isDeleted)
 import { z } from "zod";
 
 export const EXCALIDRAW_MAX_BYTES = 2 * 1024 * 1024;
@@ -31,7 +23,6 @@ const SAFE_COLOR_RE = /^(?:transparent|#[0-9a-fA-F]{3,8}|(?:rgb|rgba|hsl|hsla)\(
 
 const encoder = new TextEncoder();
 
-/** Strictly allows http: and https: URLs; rejects javascript:, data:, HTML tags, and control chars. */
 export function sanitizeWhiteboardUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (trimmed === "" || trimmed.length > 2048 || /[<>]/.test(trimmed)) return null;
@@ -179,7 +170,6 @@ export const ExcalidrawElementSchema = z
       .transform((value) => (typeof value === "string" ? sanitizeWhiteboardUrl(value) : null)),
     locked: z.boolean().optional(),
     customData: SafeCustomDataSchema.optional(),
-    // Text elements
     text: z.string().max(100_000).optional(),
     originalText: z.string().max(100_000).optional(),
     fontSize: z.number().finite().min(1).max(1000).optional(),
@@ -189,7 +179,6 @@ export const ExcalidrawElementSchema = z
     containerId: z.string().max(128).nullable().optional(),
     autoResize: z.boolean().optional(),
     lineHeight: z.number().finite().min(0.1).max(10).optional(),
-    // Linear, elbow arrow & freedraw elements
     points: z.array(PointTupleSchema).max(10_000).optional(),
     lastCommittedPoint: PointTupleSchema.nullable().optional(),
     startBinding: BindingSchema.nullable().optional(),
@@ -203,7 +192,6 @@ export const ExcalidrawElementSchema = z
     polygon: z.boolean().optional(),
     pressures: z.array(z.number().finite()).max(10_000).optional(),
     simulatePressure: z.boolean().optional(),
-    // Image & frame elements
     fileId: z.string().max(128).nullable().optional(),
     status: z.enum(["pending", "saved", "error"]).optional(),
     scale: z.tuple([z.number().finite(), z.number().finite()]).optional(),
@@ -255,7 +243,6 @@ export type ExcalidrawParseResult =
   | { ok: true; document: SafeExcalidrawDocument }
   | { ok: false; error: "too_large" | "invalid_json" | "invalid_schema" };
 
-/** Parses and sanitizes an `.excalidraw` JSON payload safely under strict size and schema bounds. */
 export function parseExcalidraw(raw: string): ExcalidrawParseResult {
   if (encoder.encode(raw).byteLength > EXCALIDRAW_MAX_BYTES) {
     return { ok: false, error: "too_large" };
@@ -277,7 +264,6 @@ export function parseExcalidraw(raw: string): ExcalidrawParseResult {
   return { ok: true, document: result.data };
 }
 
-/** Creates a valid minimal empty `.excalidraw` JSON string. */
 export function createEmptyExcalidraw(theme: "light" | "dark" = "light"): string {
   const doc: SafeExcalidrawDocument = {
     type: "excalidraw",
@@ -290,7 +276,6 @@ export function createEmptyExcalidraw(theme: "light" | "dark" = "light"): string
   return JSON.stringify(doc, null, 2);
 }
 
-/** Validates, sanitizes, and serializes a whiteboard scene for safe persistence. */
 export function serializeExcalidraw(input: {
   elements: readonly unknown[];
   appState?: Record<string, unknown>;
@@ -315,15 +300,7 @@ export function serializeExcalidraw(input: {
   return { ok: true, json };
 }
 
-/**
- * Deterministic, antisymmetric precedence order for two versions of the same Excalidraw element ID.
- * Positive means `a` wins over `b`:
- *   1. Higher `version` wins
- *   2. Equal `version`: lower `versionNonce` wins (matches Excalidraw's official tie-break)
- *   3. Equal `versionNonce`: higher `updated` wins
- *   4. Equal `updated`: `isDeleted: true` wins over `false`
- *   5. Final deterministic tie-break on canonical JSON string
- */
+/** Precedence: version > lower versionNonce > updated > isDeleted > canonical JSON. */
 function compareElementPrecedence(a: SafeExcalidrawElement, b: SafeExcalidrawElement): number {
   const va = a.version ?? 0;
   const vb = b.version ?? 0;
@@ -342,11 +319,7 @@ function compareElementPrecedence(a: SafeExcalidrawElement, b: SafeExcalidrawEle
   return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
-/**
- * Deterministic element-level and file-map reconciliation for concurrent whiteboard edits.
- * Disjoint drawings merge cleanly without clobbering; edits to the same element ID converge
- * deterministically by `(version, versionNonce, updated, isDeleted)`.
- */
+/** Deterministic element- and file-level merge for concurrent edits. */
 export function reconcileExcalidrawDocuments(
   base: SafeExcalidrawDocument,
   incoming: SafeExcalidrawDocument,

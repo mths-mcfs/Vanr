@@ -1,4 +1,3 @@
-// The wiki: pages with versions, drafts, metadata, the link graph, trash, import and export.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { DOWNLOAD, endpoint as e, NOTHING } from "../endpoint.ts";
@@ -15,7 +14,6 @@ import {
   WikiPropSchema,
 } from "./shapes.ts";
 
-/** Where appended text came from (the page links back to it). */
 export type WikiAppendSource =
   | { kind: "message"; messageId: string; channelId: string }
   | { kind: "debate"; debateId: string }
@@ -24,7 +22,6 @@ export type WikiAppendSource =
 const Pages = s.field("pages", s.array(C.WikiPageSummary));
 const WATCHERS = "/api/v1/workspaces/:workspaceId/wiki/watchers" as const;
 
-/** The number a watcher reads from a Base: rows counted, or `agg` over the number column `prop`. */
 export interface WikiWatcherQuery {
   tableId?: string;
   filter?: T.BaseFilter | null;
@@ -32,7 +29,6 @@ export interface WikiWatcherQuery {
   prop?: string;
 }
 
-/** The condition the number keeps while the page's premise holds. */
 export interface WikiWatcherAssertion {
   op: "lt" | "lte" | "gt" | "gte" | "eq" | "neq";
   value: number;
@@ -44,7 +40,6 @@ export interface PromoteWikiPageExpect {
 
 export interface PromoteWikiPageBody {
   parentVersion: number;
-  /** What to do with the check's findings: nothing written, promote anyway (with `reason`), or propose fixes. */
   resolution?: "cancel" | "override" | "propose";
   reason?: string;
   proposals?: {
@@ -53,20 +48,17 @@ export interface PromoteWikiPageBody {
     note?: string;
     edits: { oldStr: string; newStr: string }[];
   }[];
-  /** What the approval saw: refuses to commit if findings or official neighbors changed since the check. */
   expect?: PromoteWikiPageExpect;
 }
 
 export const wiki = {
   listWikiPages: e("GET", "/api/v1/workspaces/:workspaceId/wiki/pages", Pages),
   getWikiSearch: e("GET", "/api/v1/workspaces/:workspaceId/wiki/search", Pages).query<{ q: string }>(),
-  /** Searches active, reader-visible mention candidates (`page`, `person`, `agent`, `sector`, `base`, `row`, `issue`). */
   searchWikiMentions: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/wiki/mentions",
     C.WikiMentionsSearchResult,
   ).query<T.WikiMentionsSearchQuery>(),
-  /** Resolves a batch of opaque `@(vanr:<kind>:<id>)` mentions against the current reader's ACL. */
   resolveWikiMentions: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/wiki/mentions/resolve",
@@ -80,7 +72,7 @@ export const wiki = {
   ).body<T.CreateWikiPageInput>(),
   replaceWikiPage: e("PUT", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId", C.WikiPage).body<{
     body: string;
-    /** The version the edit started from; a newer one fails with `page_changed`. */
+    /** Fails with `page_changed` if a newer version exists. */
     parentVersion: number;
     folder?: string;
     tags?: string[];
@@ -91,10 +83,9 @@ export const wiki = {
     props?: Record<string, unknown>;
     altTitles?: string[];
     tags?: string[];
-    /** How agents change the page: directly, or only through proposals a person reviews. */
     agentEdits?: "direct" | "propose";
     docKind?: T.WikiDocKind;
-    /** Official only through `promoteWikiPage`. */
+    /** `official` is only set via `promoteWikiPage`. */
     docStatus?: "draft" | "archived";
     sectorId?: string | null;
     policySpec?: T.WikiPolicySpec | null;
@@ -125,11 +116,8 @@ export const wiki = {
   pinWikiPage: e("POST", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/pin", C.WikiPage).body<{
     pinned: boolean;
   }>(),
-  /** Marks a wiki page as a personal favorite for the current user (idempotent). */
   favoriteWikiPage: e("POST", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/favorite", NOTHING),
-  /** Removes a wiki page from the current user's personal favorites (idempotent). */
   unfavoriteWikiPage: e("DELETE", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/favorite", NOTHING),
-  /** Applies an active template's body, icon and cover to an empty wiki page. */
   applyWikiTemplate: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/apply-template",
@@ -193,11 +181,9 @@ export const wiki = {
     C.WikiVaultImportResult,
   ).form<{ file: { blob: Blob; fileName: string }; folder?: string }>(),
   exportWiki: e("GET", "/api/v1/workspaces/:workspaceId/wiki/export", DOWNLOAD),
-  /** Who reads the page: null gives it back to the whole workspace. Who created it or an admin. */
   setWikiPageAccess: e("PUT", "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/access", C.WikiPage).body<{
     access: T.WikiAccessInput;
   }>(),
-  /** The page's comments and proposals. */
   getWikiPageAnnotations: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/annotations",
@@ -208,7 +194,6 @@ export const wiki = {
     "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/comments",
     C.WikiComment,
   ).body<T.WikiCommentInput>(),
-  /** Resolves a comment thread; `reopenWikiAnnotation` opens it again. */
   resolveWikiAnnotation: e(
     "PUT",
     "/api/v1/workspaces/:workspaceId/wiki/annotations/:annotationId/resolution",
@@ -224,7 +209,6 @@ export const wiki = {
     "/api/v1/workspaces/:workspaceId/wiki/annotations/:annotationId",
     NOTHING,
   ),
-  /** Accepts or rejects each pending change of a proposal. */
   decideWikiAnnotation: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/wiki/annotations/:annotationId/decide",
@@ -235,35 +219,28 @@ export const wiki = {
     "/api/v1/workspaces/:workspaceId/wiki/attachments",
     s.field("attachments", s.array(C.WikiAttachment)),
   ),
-  /** Per-block and per-line authorship provenance (human vs agent) for a wiki page. */
   getWikiPageProvenance: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/provenance",
     C.WikiPageProvenance,
   ),
-  /** Workspace admin-only wiki Git sync configuration and last sync summary. */
   getWikiGitConfig: e("GET", "/api/v1/workspaces/:workspaceId/wiki/git", C.WikiGitConfig),
-  /** Configures or updates the workspace wiki Git remote and encrypted token (admins only). */
   setWikiGitConfig: e(
     "PUT",
     "/api/v1/workspaces/:workspaceId/wiki/git",
     C.WikiGitConfig,
   ).body<T.WikiGitConfigInput>(),
-  /** Removes the workspace wiki Git sync configuration and stored token (admins only). */
   deleteWikiGitConfig: e("DELETE", "/api/v1/workspaces/:workspaceId/wiki/git", NOTHING),
-  /** Manually runs a wiki Git sync against the configured remote (admins only). */
   syncWikiGit: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/wiki/git/sync",
     C.WikiGitSyncResult,
   ).body<T.WikiGitSyncInput>(),
-  /** The promotion's check alone, for the owner to read before promoting. */
   checkWikiPagePromotion: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/promotion/check",
     WikiPromotionReport,
   ),
-  /** Draft (or archived) to official; findings block it until the owner overrides or proposes fixes. */
   promoteWikiPage: e(
     "POST",
     "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/promote",
@@ -289,7 +266,6 @@ export const wiki = {
   }>(),
   deleteWikiWatcher: e("DELETE", `${WATCHERS}/:watcherId`, NOTHING),
   checkWikiWatcher: e("POST", `${WATCHERS}/:watcherId/check`, KnowledgeWatcherCheck),
-  /** The official external FAQ a customer channel answers from, for the workspace or a sector. */
   getWikiFaq: e("GET", "/api/v1/workspaces/:workspaceId/wiki/faq", ExternalFaqPackage).query<{
     sectorId?: string;
   }>(),

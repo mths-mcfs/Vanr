@@ -1,12 +1,3 @@
-// Price table versioned by date (USD per million tokens). A new price comes in as a new row with the date
-// it takes effect; the old row stays, and the ledger keeps the version used for each call, so the past
-// can be recomputed. Reference: Anthropic's pricing page (October 2026).
-//
-// Cache: a 5 min write = 1.25x the input, a 1 h write = 2x; a read = `cacheRead`. Batch: half. Fast mode
-// (Opus 5.5): 2x. US-only inference (`inference_geo: us`): 1.1x.
-//
-// Non-Anthropic models are priced by the list bundled in `@pydantic/genai-prices` when present, or by dated rows
-// in `PRICE_TABLE` above. A model in neither has no price, and a call on it is refused (usage.ts).
 import { calcPrice, type ModelPrice } from "@pydantic/genai-prices";
 import type { CustomModelSpec } from "@vanr/contract";
 import { type DatedPrice, datedPriceBook, type Price, type PriceBook, type TokenPrice } from "../usage";
@@ -19,7 +10,6 @@ const tokens = (input: number, output: number, cacheRead: number): TokenPrice =>
   cacheWrite1h: input * 2,
 });
 
-/** Date of the first version: applies to every call before the next row of the same model. */
 const FIRST = "2026-01-01";
 
 export const PRICE_TABLE: readonly DatedPrice[] = [
@@ -45,13 +35,10 @@ export const PRICE_TABLE: readonly DatedPrice[] = [
       longPrompt: { above: 200_000, price: tokens(0.3, 1.5, 0.012) },
     },
   },
-  // Search embeddings (Voyage): input only. https://www.mongodb.com/docs/voyageai/management/billing/
   { model: "voyage-4", from: FIRST, price: tokens(0.06, 0, 0) },
-  // The offline embedder of dev and tests costs nothing.
   { model: "fake-embed", from: FIRST, price: tokens(0, 0, 0) },
 ];
 
-/** The installed version of the list: goes to the ledger with the model, to recompute a call. */
 export const PRICE_LIST = "genai-prices-0.2.5";
 const LISTED_PROVIDERS = [
   "openai",
@@ -64,10 +51,7 @@ const LISTED_PROVIDERS = [
   "meta",
 ];
 
-/**
- * The list's price in the ledger's shape. Cache tokens with no price of their own are charged as input. Null when the
- * input or the output has no price (a free model is not billable here), or when it has more tiers than the ledger's one.
- */
+/** Returns null if input/output are unpriced or extra pricing tiers exist. */
 function listedPrice(list: ModelPrice): Omit<Price, "version"> | null {
   const starts = new Set<number>();
   const rate = (key: string, long: boolean): number | null => {
@@ -123,10 +107,7 @@ export const PRICES: PriceBook = {
   },
 };
 
-/**
- * Credential-scoped price book for a custom OpenAI-compatible provider.
- * Uses only the credential's declared rates (defaulting to $0), never falling back to catalog prices.
- */
+/** Uses only declared custom rates (default $0); never falls back to catalog prices. */
 export function customPriceBook(models: readonly CustomModelSpec[]): PriceBook {
   const byId = new Map<string, Price>();
   for (const m of models) {

@@ -1,5 +1,3 @@
-// The client's surface against the route table: every method in the table exists here with the same verb
-// and path, nothing exists here that the table doesn't list, and each method really calls that verb and path.
 import { describe, expect, test } from "bun:test";
 import { endpoints } from "../src/api/index.ts";
 import type { ArgsOf } from "../src/client.ts";
@@ -9,10 +7,6 @@ import table from "./route-table.json";
 
 type Row = { name: string; verb: string; path: string };
 
-/**
- * Divergences approved by the orchestrator: route-table.json already carries the corrected row for each of
- * these, while vocab.json (the table it was copied from) still has the old one until it is fixed.
- */
 const APPROVED_DIVERGENCES: Record<string, string> = {
   uploadFile: "was listFileFiles with GET; it uploads one file as multipart and the server route is POST",
   uploadFileVersion: "was GET; it uploads a new version as multipart and the server route is POST",

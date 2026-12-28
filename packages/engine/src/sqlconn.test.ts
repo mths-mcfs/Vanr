@@ -23,7 +23,6 @@ type TestDatabase = {
   rows(text: string): Promise<Record<string, unknown>[]>;
 };
 
-/** Postgres tests use only the explicitly configured disposable database, as catalog.test.ts does. */
 async function withDatabase(kind: "PGlite" | "Postgres", fn: (db: TestDatabase) => Promise<void>) {
   if (kind === "PGlite") {
     const pg = await memoryPostgres();

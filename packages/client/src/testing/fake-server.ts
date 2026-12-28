@@ -1,11 +1,3 @@
-// An in-memory Vanr server behind a fetch function: account, workspaces, channels and messages, with the
-// real error envelope. For the client's own tests and for building the web app before the server lands.
-//
-//   const server = createFakeServer();
-//   const client = createClient({ fetch: server.fetch });
-//
-// Routes the table knows but this fake doesn't implement answer 501; unknown paths answer 404
-// `route_not_found`, like the server.
 import type * as T from "@vanr/contract";
 import { endpoints, type MethodName } from "../api/index.ts";
 import * as C from "../contract-schemas.ts";
@@ -47,7 +39,6 @@ export interface FakeState {
   members: (T.Person & { workspaceId: string })[];
   channels: (Omit<T.Channel, "isMember" | "unreadCount"> & { workspaceId: string; memberIds: string[] })[];
   messages: T.Message[];
-  /** Per person and channel: id of the last message they read. */
   reads: Map<string, string>;
   sectors: FakeSector[];
   projects: (Omit<T.Project, "openIssueCount" | "statuses"> & { workspaceId: string })[];
@@ -124,11 +115,8 @@ export interface FakeState {
 }
 
 export interface FakeServerOptions {
-  /** Who is signed in; null answers 401 to everything that needs a session. Default: the first seed user. */
   actingUser?: string | null;
-  /** Starts empty instead of with the sample workspace. */
   empty?: boolean;
-  /** Clock for createdAt fields (tests pass a fixed one). */
   now?: () => Date;
 }
 
@@ -136,7 +124,6 @@ export interface FakeServer {
   fetch: (url: string, init: RequestInit) => Promise<Response>;
   state: FakeState;
   signIn(userId: string | null): void;
-  /** Ids from the sample data, for tests. */
   sample: { workspaceId: string; defaultChannelId: string; userId: string };
 }
 
@@ -301,10 +288,6 @@ function parseTemplateTask(raw: unknown, label: string): T.WorkTemplateTask {
   return out;
 }
 
-/**
- * Validates and normalizes every internal field and limit of a template payload, mirroring
- * `apps/server/src/routes/work-productivity.ts` and `apps/server/src/work-templates.ts` (S9).
- */
 function parseTemplatePayload(kind: T.WorkTemplateKind, raw: unknown): T.WorkTemplatePayload {
   const obj = asPlainRecord(raw, "payload");
   rejectUnknownKeys(obj, ["color", "icon", "defaultView", "statuses", "tasks", "task"], "payload");
@@ -508,7 +491,6 @@ function emptyMessage(
   };
 }
 
-/** A small workspace with two people, three channels and a short conversation. */
 function sampleState(): FakeState {
   const ada: T.User = { id: "user_ada", email: "ada@harbor.example", image: null, name: "Ada Park" };
   const sam: T.User = { id: "user_sam", email: "sam@harbor.example", image: null, name: "Sam Rivera" };
@@ -1443,7 +1425,6 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         req.body,
       );
       if (!input.body.trim()) throw new Fail(400, "invalid_request", "The message is empty");
-      // A retried post (same clientId) is stored once.
       const existing = state.messages.find((x) => x.clientId === input.clientId && x.author.id === m.userId);
       if (existing) return existing;
       const msg = {
@@ -3175,7 +3156,6 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         requireProjectAction(m, input.projectId, "edit_task");
       }
 
-      // Dry-run validation across all targets before applying any write (full atomic rollback parity).
       const planned: {
         issue: FakeState["issues"][number];
         nextProjectId: string | null;
@@ -3433,7 +3413,6 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       } else if (!isAdmin(m.role)) {
         throw new Fail(403, "forbidden", "Only an admin can edit a workspace template");
       }
-      // Validate the entire patch before mutating the stored template (S9).
       let nextName: string | undefined;
       if (input.name !== undefined) {
         const trimmed = input.name.trim();

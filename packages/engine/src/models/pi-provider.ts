@@ -1,7 +1,3 @@
-// Non-Anthropic API providers through `pi-ai`, each on the workspace's own key. Anthropic has its own provider
-// (anthropic.ts): prompt caching, the advisor, the API's memory and computer tools and the native citations are only
-// there. Here a tool goes with its whole definition and a search result goes as text.
-
 import type {
   Api,
   AssistantMessage,
@@ -115,9 +111,7 @@ const APIS: Record<PiProviderKind, { api: ProviderStreams; models: Readonly<Reco
 const RETRIES = 2;
 /** The Responses API refuses a smaller `max_output_tokens`. */
 const OPENAI_MIN_OUTPUT = 16;
-/** Short calls (triage, reviewer, compact checks) leave little of `maxTokens` for thinking. */
 const SHORT_CALL_MAX_TOKENS = 1024;
-/** Approximate tokens per image block (avoids counting raw base64 characters as text tokens). */
 export const IMAGE_TOKENS = 1600;
 
 function reasoningFor(
@@ -195,7 +189,6 @@ export async function fitToolsToBudget(
   return kept;
 }
 
-/** The assistant's message as it goes back in the next turns, and its tool ids by the ones the runtime got. */
 class PiTurn {
   constructor(
     readonly message: AssistantMessage,
@@ -234,7 +227,6 @@ function messagesOf(messages: readonly ModelMessage[]): Message[] {
             if (c.type !== "tool_use") return [];
             return [{ type: "toolCall", id: c.id, name: c.name, arguments: Object(c.input) }];
           }),
-          // Not written by this model: nothing of it is replayed as the model's own.
           api: "",
           provider: "",
           model: "",
@@ -279,7 +271,6 @@ const Counts = z
   // A finished answer always read a prompt: without its count, the call would be recorded as free.
   .refine((u) => u.input + u.cacheRead + u.cacheWrite > 0, "no prompt tokens");
 
-/** Undefined when the response has no valid count: nothing to charge by. */
 function usageOf(raw: PiUsage, opts: { allowReportedCost?: boolean } = {}): Usage | undefined {
   const u = Counts.safeParse(raw);
   if (!u.success) return undefined;
@@ -328,7 +319,6 @@ function turnOf(
   return { type: "turn", content, raw: new PiTurn(message, callIds), stop, usage };
 }
 
-/** `status`: of the last response; none when the last request got no answer. */
 function errorCode(status: number | null): ModelErrorCode {
   if (status === null) return "network";
   if (status === 401 || status === 403) return "auth";
@@ -338,7 +328,6 @@ function errorCode(status: number | null): ModelErrorCode {
   return status >= 400 ? "bad_request" : "invalid_response";
 }
 
-/** `baseUrl` only in tests: a local server in place of the provider's API. */
 export function piProvider(
   kind: PiProviderKind,
   apiKey: string,
@@ -368,7 +357,6 @@ export function piProvider(
             }
           : {}),
       };
-      // A builtin is a tool of Anthropic's API.
       const common = await fitToolsToBudget(
         req.tools.filter((t) => !t.builtin),
         req,
@@ -378,8 +366,7 @@ export function piProvider(
       );
       const reasoning = reasoningFor(model, "low", opts.reasoning);
       let status: number | null = null;
-      // The SDKs add what they find in the server's environment (OPENAI_ORG_ID, OPENAI_CUSTOM_HEADERS): the request
-      // goes out with the workspace's key and nothing else.
+      // Strip ambient SDK env headers (`OPENAI_ORG_ID`, etc.) so only the workspace key is sent.
       const send = async (url: string | URL | Request, init?: RequestInit) => {
         status = null;
         const headers = new Headers({ accept: "*/*", "content-type": "application/json" });
@@ -410,8 +397,7 @@ export function piProvider(
           cacheRetention: req.cacheTtl === "1h" ? "long" : "short",
           ...(kind === "openai"
             ? {
-                // The standard tier whatever the project's default is, since it is the one the ledger charges; and the
-                // output cap always, which pi-ai leaves out for a key that doesn't start with `sk-`.
+                // Force standard tier (ledger rate) and explicit output cap (pi-ai omits it for non-`sk-` keys).
                 onPayload: (payload: unknown) => ({
                   max_output_tokens: Math.max(req.maxTokens, OPENAI_MIN_OUTPUT),
                   ...(payload as object),
@@ -434,7 +420,6 @@ export function piProvider(
   };
 }
 
-/** Custom OpenAI-compatible provider (Ollama, LM Studio, vLLM, gateways). Allows an empty API key. */
 export function customProvider(opts: CustomProviderOptions): ModelProvider {
   const baseUrl = opts.baseUrl.trim().replace(/\/+$/, "");
   if (!baseUrl) throw new ModelError("bad_request", "The custom credential has no base URL");

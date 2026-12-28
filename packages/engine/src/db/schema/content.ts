@@ -1,5 +1,3 @@
-// Workspace content: files (with versions and trash), wiki and debates.
-
 import type {
   ActorRef,
   DebateCalibration,
@@ -44,25 +42,20 @@ export interface Actor {
   id: string;
 }
 
-/** Who speaks at a debate: a person, an agent, or a sector seated at a cross-sector debate. */
 export interface DebateSeat {
   type: "person" | "agent" | "sector";
   id: string;
 }
 
-/** Who reads a restricted page: whoever reads a channel, or a list of principals. */
 export type WikiAccess = { kind: "channel"; channelId: string } | { kind: "private"; principals: string[] };
 
-/** A quoted passage of a page (W3C TextQuoteSelector): the text and a little of what comes before and after. */
 export interface WikiAnchor {
   quote: string;
   prefix: string;
   suffix: string;
-  /** Where the quote started in the text the comment was made on (picks among identical contexts). */
   position?: number;
 }
 
-/** One change of a proposal, accepted or rejected on its own. */
 export interface WikiHunk {
   id: string;
   oldStr: string;
@@ -74,8 +67,6 @@ const workspace = () =>
   text("workspace_id")
     .notNull()
     .references(() => workspaces.id, { onDelete: "cascade" });
-
-// ---- Files ----
 
 export const files = pgTable(
   "files",
@@ -93,7 +84,6 @@ export const files = pgTable(
     projectId: text("project_id"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
-    /** In the trash: hidden from lists and deleted for good at `expungeAt`. */
     deletedAt: ts("deleted_at"),
     deletedBy: jsonb("deleted_by").$type<Actor>(),
     expungeAt: ts("expunge_at"),
@@ -117,20 +107,14 @@ export const fileVersions = pgTable(
       .notNull()
       .references(() => files.id, { onDelete: "cascade" }),
     version: integer("version").notNull(),
-    /** Structured content (document, table, diff, diagram, html); null for an uploaded file. */
     content: jsonb("content").$type<Record<string, unknown>>(),
-    /** Uploaded file: BlobStore key, name, type, size, and the text when it is text. */
     blobKey: text("blob_key"),
     fileName: text("file_name"),
     contentType: text("content_type"),
     size: integer("size"),
     text: text("text"),
-    /** Extracted text (markdown per page: PDF page, slide, sheet) from the extraction queue. */
     pages: jsonb("pages").$type<{ page: number; markdown: string }[]>(),
-    /**
-     * Extraction queue for this version: `none` (no file, or a type without text), `pending`, `working`
-     * (claimed at `extract_claimed_at`; back to pending if it stalls), `ready`, `failed`.
-     */
+    /** `working` claims `extract_claimed_at`; stalled rows revert to `pending`. */
     extractStatus: text("extract_status", { enum: ["none", "pending", "working", "ready", "failed"] })
       .notNull()
       .default("none"),
@@ -140,9 +124,7 @@ export const fileVersions = pgTable(
     /** Type sniffed from the first bytes (what the server serves), not what the browser claimed. */
     detectedType: text("detected_type"),
     sha256: text("sha256"),
-    /** Thumbnail (webp image) in the BlobStore. */
     thumbKey: text("thumb_key"),
-    /** PDF preview of Office files (docx, xlsx, pptx), when a converter is configured. */
     previewKey: text("preview_key"),
     note: text("note"),
     author: jsonb("author").$type<Actor>().notNull(),
@@ -156,18 +138,13 @@ export const fileVersions = pgTable(
   ],
 );
 
-/**
- * Chunked, resumable upload: chunks go to a work file on the server's disk, in order (`received` is the
- * next expected byte); at the end the file becomes a blob and a file. An abandoned session goes away at
- * `expires_at`.
- */
+/** Sequential resumable upload (`received` = next expected byte); expires at `expires_at`. */
 export const uploadSessions = pgTable(
   "upload_sessions",
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
     userId: text("user_id").notNull(),
-    /** New version of an existing file; null creates a new file. */
     fileId: text("file_id"),
     parentVersion: integer("parent_version"),
     channelId: text("channel_id"),
@@ -181,7 +158,6 @@ export const uploadSessions = pgTable(
     contentType: text("content_type").notNull(),
     size: integer("size").notNull(),
     received: integer("received").notNull().default(0),
-    /** sha256 computed by the browser (optional); completion checks it. */
     sha256: text("sha256"),
     status: text("status", { enum: ["open", "completing", "done"] })
       .notNull()
@@ -196,8 +172,6 @@ export const uploadSessions = pgTable(
   (t) => [index("upload_sessions_expires_idx").on(t.expiresAt)],
 );
 
-// ---- Wiki ----
-
 export const knowledgePages = pgTable(
   "knowledge_pages",
   {
@@ -210,53 +184,35 @@ export const knowledgePages = pgTable(
     body: text("body").notNull().default(""),
     version: integer("version").notNull().default(1),
     pinned: boolean("pinned").notNull().default(false),
-    /** Locked: only admins edit (agents do not). */
     locked: boolean("locked").notNull().default(false),
     sourceType: text("source_type", { enum: ["obsidian"] }),
     updatedBy: jsonb("updated_by").$type<Actor & { actingFor?: string }>().notNull(),
-    /** Typed properties: `{ [propId]: value }`, defined in wiki_prop_schemas. */
     props: jsonb("props").$type<Props>().notNull().default({}),
-    /** Other titles of the page: they also resolve [[links]]. */
     aliases: jsonb("aliases").$type<string[]>().notNull().default([]),
-    /**
-     * Who reads it. Null: the whole workspace. `channel`: whoever reads the channel (an agent only as a
-     * member). `private`: only these (`user:<id>` and `agent:<id>`). It holds everywhere: lists, search,
-     * links, graph, the live editor and agents.
-     */
+    /** Enforced across lists, search, links, graph, live editor, and agents. */
     access: jsonb("access").$type<WikiAccess>(),
-    /** How an agent changes the page: directly or through a proposal a person reviews. */
     agentEdits: text("agent_edits", { enum: ["direct", "propose"] })
       .notNull()
       .default("direct"),
-    /** `policy`: a rule Business CI checks actions against; `faq_external`: compiled for customer channels. */
     docKind: text("doc_kind", { enum: ["doc", "policy", "faq_external"] })
       .$type<WikiDocKind>()
       .notNull()
       .default("doc"),
-    /** Promoting a draft to `official` runs the wiki CI. */
     docStatus: text("doc_status", { enum: ["draft", "official", "archived"] })
       .$type<WikiDocStatus>()
       .notNull()
       .default("draft"),
-    /** Pinned official version currently in effect (`= version` when official, `< version` while under review). */
+    /** Pinned official version (`< version` while edits are under review). */
     officialVersion: integer("official_version"),
-    /** Sector the page belongs to; null = global to the workspace. */
     sectorId: text("sector_id"),
-    /** Machine-checkable limits of a `policy` page. */
     policySpec: jsonb("policy_spec_json").$type<WikiPolicySpec>(),
-    /** Parent page in the workspace tree; null = root page. */
     parentId: text("parent_id"),
-    /** Sibling ordering position within the parent (or root). */
     sortOrder: doublePrecision("sort_order"),
-    /** Optional page icon (emoji or icon key, up to 64 chars). */
     icon: text("icon"),
-    /** Optional page cover (built-in preset or Drive fileId). */
     cover: jsonb("cover").$type<WikiCover>(),
-    /** Whether the page can be used as a template for new or empty pages. */
     isTemplate: boolean("is_template").notNull().default(false),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
-    /** In the trash: hidden from lists, links and search; deleted for good at `expungeAt`. */
     deletedAt: ts("deleted_at"),
     deletedBy: jsonb("deleted_by").$type<Actor>(),
     expungeAt: ts("expunge_at"),
@@ -299,15 +255,11 @@ export const pageRevisions = pgTable(
     version: integer("version").notNull(),
     title: text("title").notNull(),
     body: text("body").notNull(),
-    /** Properties at this version (restoring brings back body, title and properties). */
     props: jsonb("props").$type<Props>(),
     /** Document kind at this version (read by official consumers when this version is pinned). */
     docKind: text("doc_kind", { enum: ["doc", "policy", "faq_external"] }).$type<WikiDocKind>(),
-    /** Sector at this version (null = global to the workspace). */
     sectorId: text("sector_id"),
-    /** Machine-checkable limits of a `policy` page at this version. */
     policySpec: jsonb("policy_spec_json").$type<WikiPolicySpec>(),
-    /** Promotion and exception record when this version was made official. */
     promotionMeta: jsonb("promotion_meta").$type<WikiPromotionMeta>(),
     author: jsonb("author").$type<Actor & { actingFor?: string }>().notNull(),
     note: text("note"),
@@ -322,10 +274,7 @@ export const pageRevisions = pgTable(
   ],
 );
 
-/**
- * [[ ]] links of each page, extracted on save: backlinks, graph, mentions and renames without reading every
- * page. A null `targetId` is a link to a page that does not exist (yet).
- */
+/** Null `targetId` denotes an unresolved link. */
 export const pageLinks = pgTable(
   "page_links",
   {
@@ -335,7 +284,6 @@ export const pageLinks = pgTable(
     ordinal: integer("ordinal").notNull(),
     workspaceId: workspace(),
     targetId: text("target_id").references(() => knowledgePages.id, { onDelete: "set null" }),
-    /** Target as written in the text (without anchor and label). */
     targetText: text("target_text").notNull(),
     /** `slugify` of the target: finds the link when a new page gets that slug (`[[Foo_Bar]]` → `foo-bar`). */
     targetSlug: text("target_slug").notNull().default(""),
@@ -351,7 +299,6 @@ export const pageLinks = pgTable(
   ],
 );
 
-/** Property definitions for the workspace's pages, one list per workspace. */
 export const wikiPropSchemas = pgTable("wiki_prop_schemas", {
   workspaceId: text("workspace_id")
     .primaryKey()
@@ -361,11 +308,7 @@ export const wikiPropSchemas = pgTable("wiki_prop_schemas", {
   updatedAt: updatedAt(),
 });
 
-/**
- * Live page session (Yjs): the shared draft. `state` is the full Yjs update in base64; `parentVersion` is
- * the page version the draft started from; `dirty` says whether there are edits not yet published as a
- * version.
- */
+/** Full Yjs update (base64) started at `parentVersion`. */
 export const wikiPageDocs = pgTable("wiki_page_docs", {
   pageId: text("page_id")
     .primaryKey()
@@ -373,21 +316,16 @@ export const wikiPageDocs = pgTable("wiki_page_docs", {
   state: text("state").notNull(),
   parentVersion: integer("parent_version").notNull(),
   dirty: boolean("dirty").notNull().default(false),
-  /** Who edited the draft since the last version (they become authors of the published version). */
   editors: jsonb("editors").$type<Actor[]>().notNull().default([]),
-  /** Last edit to the draft (auto-publish waits for 5 minutes of quiet). */
   editedAt: ts("edited_at"),
   updatedAt: updatedAt(),
 });
 
-/** Attachments of an imported vault: vault path → file (to resolve ![[x.png]]). */
 export const wikiAttachments = pgTable(
   "wiki_attachments",
   {
     workspaceId: workspace(),
-    /** Path in the vault, as imported (`attachments/diagram.png`). */
     path: text("path").notNull(),
-    /** Lowercased path: the lookup key. */
     pathKey: text("path_key").notNull(),
     fileId: text("file_id")
       .notNull()
@@ -397,11 +335,6 @@ export const wikiAttachments = pgTable(
   (t) => [primaryKey({ columns: [t.workspaceId, t.pathKey] })],
 );
 
-/**
- * A page's annotations: a comment anchored on a passage (replies in `parentId`) and a proposal, whose
- * changes are accepted or rejected one by one. A comment may ask an agent to act on it (`agentId`,
- * with the request's message in `messageId`).
- */
 export const pageAnnotations = pgTable(
   "page_annotations",
   {
@@ -411,21 +344,16 @@ export const pageAnnotations = pgTable(
       .notNull()
       .references(() => knowledgePages.id, { onDelete: "cascade" }),
     kind: text("kind", { enum: ["comment", "proposal"] }).notNull(),
-    /** A reply: the comment it answers (comments only). */
     parentId: text("parent_id"),
     author: jsonb("author").$type<Actor & { actingFor?: string }>().notNull(),
-    /** A comment: its text. A proposal: the agent's note. */
     body: text("body").notNull().default(""),
     anchor: jsonb("anchor").$type<WikiAnchor>(),
     hunks: jsonb("hunks").$type<WikiHunk[]>().notNull().default([]),
     /** The page version the proposal's changes were checked against (the latest when it was made). */
     parentVersion: integer("parent_version"),
-    /** A comment: `open` or `resolved`. A proposal: `pending` until no change is pending, then `done`. */
     status: text("status", { enum: ["open", "resolved", "pending", "done"] }).notNull(),
-    /** "Act on this comment": the agent asked and the request's message. */
     agentId: text("agent_id"),
     messageId: text("message_id"),
-    /** Who resolved the thread or decided the proposal's last change, and when. */
     handledBy: jsonb("handled_by").$type<Actor>(),
     handledAt: ts("handled_at"),
     createdAt: createdAt(),
@@ -434,10 +362,7 @@ export const pageAnnotations = pgTable(
   (t) => [index("page_annotations_page_idx").on(t.pageId, t.createdAt)],
 );
 
-/**
- * What happened in the wiki, in order. Reading joins it with the page and hides what the reader doesn't
- * read; a page deleted for good leaves its rows without `pageId` (and out of every reading).
- */
+/** Hard-deleted pages leave `pageId` null and drop from reads. */
 export const wikiChangeLog = pgTable(
   "wiki_change_log",
   {
@@ -449,17 +374,12 @@ export const wikiChangeLog = pgTable(
     }).notNull(),
     title: text("title").notNull(),
     author: jsonb("author").$type<Actor & { actingFor?: string }>().notNull(),
-    /** The saved version (update), the old title (rename), the new folder (move). */
     detail: text("detail"),
     at: ts("at").notNull().defaultNow(),
   },
   (t) => [index("wiki_change_log_workspace_at_idx").on(t.workspaceId, t.at)],
 );
 
-/**
- * The workspace's last wiki check: the contradictions a model found between linked pages (orphans and
- * broken links are computed when read, for the reader). `checked` holds the pairs already asked.
- */
 export const wikiChecks = pgTable("wiki_checks", {
   workspaceId: text("workspace_id")
     .primaryKey()
@@ -471,17 +391,12 @@ export const wikiChecks = pgTable("wiki_checks", {
   ranAt: ts("ran_at").notNull(),
 });
 
-/**
- * Watches a premise of the wiki against live data: a Base query and the condition it must keep. When the
- * condition breaks, the watcher emits `knowledge.premise_challenged`.
- */
 export const knowledgeWatchers = pgTable(
   "knowledge_watchers",
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
     sectorId: text("sector_id"),
-    /** The page whose premise is watched. */
     pageId: text("page_id"),
     databaseId: text("database_id").notNull(),
     name: text("name").notNull(),
@@ -520,7 +435,6 @@ export const knowledgeWatchers = pgTable(
   ],
 );
 
-/** Reads per reader (agent or person): how many and when the last one was. */
 export const wikiPageViews = pgTable(
   "wiki_page_views",
   {
@@ -535,7 +449,6 @@ export const wikiPageViews = pgTable(
   (t) => [primaryKey({ columns: [t.pageId, t.readerType, t.readerId] })],
 );
 
-/** Personal favorites per user on wiki pages. */
 export const wikiPageFavorites = pgTable(
   "wiki_page_favorites",
   {
@@ -555,8 +468,6 @@ export const wikiPageFavorites = pgTable(
     }).onDelete("cascade"),
   ],
 );
-
-// ---- Debates ----
 
 export const debates = pgTable(
   "debates",
@@ -579,17 +490,11 @@ export const debates = pgTable(
     requesterUserId: text("requester_user_id"),
     leadUserId: text("lead_user_id"),
     agentIds: jsonb("agent_ids").$type<string[]>().notNull().default([]),
-    /** Sectors seated at a cross-sector debate: each argues from its own official policies and precedents. */
     sectorIds: jsonb("sector_ids").$type<string[]>().notNull().default([]),
     userIds: jsonb("user_ids").$type<string[]>().notNull().default([]),
-    /**
-     * Speaking order in each round: agents and the people who took a speaker slot (the rest only comment).
-     */
     speakers: jsonb("speakers").$type<DebateSeat[]>().notNull().default([]),
     leadAgentId: text("lead_agent_id"),
-    /** Who still speaks in this round, in order. */
     pendingSpeakers: jsonb("pending_speakers").$type<DebateSeat[]>().notNull().default([]),
-    /** `synthesis`: the lead stalled writing the synthesis (absent: an agent's turn in a round). */
     stallInfo: jsonb("stall_info").$type<{
       agentId: string;
       round: number;
@@ -600,19 +505,12 @@ export const debates = pgTable(
     origin: jsonb("origin").$type<Record<string, unknown>>(),
     synthesis: jsonb("synthesis").$type<Record<string, unknown>>(),
     issueIds: jsonb("issue_ids").$type<string[]>().notNull().default([]),
-    /** Answer options (empty = free answer); the majority is grouped by option. */
     options: jsonb("options").$type<string[]>().notNull().default([]),
     /** Each agent's pseudonym (A, B...), drawn on open; identities show only when the debate closes. */
     pseudonyms: jsonb("pseudonyms").$type<Record<string, string>>().notNull().default({}),
-    /**
-     * Debate cap: % of the monthly budget of the cheapest agent at the table, and the USD amount at
-     * opening.
-     */
     spendCapPercent: doublePrecision("spend_cap_percent"),
     spendCapUsd: doublePrecision("spend_cap_usd"),
-    /** Why the debate ended (unanimous, no_change, max_rounds, budget, deadline, concluded). */
     endReason: text("end_reason"),
-    /** Verdict accepted or reverted by the moderator. */
     verdictState: jsonb("verdict_state").$type<{
       state: "accepted" | "reverted";
       acceptedAt: string;
@@ -620,7 +518,6 @@ export const debates = pgTable(
       revertedAt?: string;
       revertedBy?: string;
     }>(),
-    /** Blind reads: synthesis against a single agent's answer, in an order drawn per person. */
     blindReviews: jsonb("blind_reviews")
       .$type<
         { userId: string; debateFirst: boolean; pick: "debate" | "single" | "tie" | null; at: string }[]
@@ -664,7 +561,6 @@ export const debatePosts = pgTable(
     }).notNull(),
     round: integer("round").notNull(),
     body: text("body").notNull(),
-    /** Claim of the turn (answer, key, confidence, reason, evidence, whether it changed). */
     claimData: jsonb("claim_data").$type<DebateClaim>(),
     /** Turn of the round in progress: nobody reads it until the round closes (blind, parallel rounds). */
     hiddenUntilRoundEnd: boolean("hidden_until_round_end").notNull().default(false),

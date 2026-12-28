@@ -1,7 +1,5 @@
-// Search on Postgres: `search_chunks` with FTS (portuguese + simple), pg_trgm on the title and, when the
-// database has pgvector, a halfvec(1024) vector with HNSW. All three legs carry the permission in the
-// WHERE (the channels the viewer reads right now, computed in the query) and only then are fused by RRF.
-// Passes search-contract.ts on PGlite (no vector) and on a real Postgres (with vector).
+// Postgres search over `search_chunks` (FTS + pg_trgm + optional pgvector).
+// All three legs enforce viewer permissions in SQL WHERE before `LIMIT` and only then fuse via RRF.
 import { createHash } from "node:crypto";
 import { type SQL, sql } from "drizzle-orm";
 import type { Db } from "./db";
@@ -21,34 +19,19 @@ import { boostWithGraph, type GraphEdge, pageRank } from "./search-graph";
 import { parseText, snippetFor, type TextQuery, words } from "./search-query";
 import { fold } from "./text";
 
-/** What the permission needs to know about the world, asked at query time. */
 export interface SearchAccess {
-  /**
-   * Channels the principal (`user:<id>` or `agent:<id>`) reads right now in the workspace. A person:
-   * the public ones and the ones they belong to (private channels and DMs). An agent: only the ones it
-   * belongs to. `null`: not in the workspace.
-   */
+  /** Returns null if not in workspace; agents read only member channels. */
   readable(workspaceId: string, principal: string): Promise<readonly string[] | null>;
   /** Public channel right now: only workspace and public channel chunks go to the vector (an outside service). */
   isPublicChannel(channelId: string): Promise<boolean>;
-  /**
-   * Optional live SQL predicate evaluating whether `channelIdColumn` is currently a public channel.
-   * When provided, cloud embedding load and write-back enforce visibility atomically in SQL.
-   */
+  /** Live SQL predicate keeping cloud embedding load/write-back atomic. */
   publicChannelSql?: (channelIdColumn: SQL) => SQL;
-  /**
-   * Optional live SQL predicate enforcing current source-row ACL (e.g. project visibility on issues/files)
-   * inside every search leg before `LIMIT` and on the final read.
-   */
+  /** Live source-row ACL applied inside every leg before `LIMIT` and on final read. */
   sourceAccessSql?: (viewer: Viewer, chunk: { sourceKind: SQL; sourceId: SQL }) => SQL | null;
-  /**
-   * Optional live SQL predicate verifying that a chunk's source row is still publicly embeddable by cloud
-   * embedders (e.g. not belonging to a `sector` or `private` project).
-   */
+  /** Live SQL check excluding private/sector sources from cloud embeddings. */
   cloudEmbedSourceSql?: (chunk: { sourceKind: SQL; sourceId: SQL }) => SQL;
 }
 
-/** The contract test's world as a `SearchAccess` (the same one the `canRead` oracle reads). */
 export function worldAccess(world: AccessWorld): SearchAccess {
   return {
     async readable(_workspaceId, principal) {
@@ -69,17 +52,11 @@ export function worldAccess(world: AccessWorld): SearchAccess {
 interface PgSearchOptions {
   access: SearchAccess;
   embedder?: Embedder | null;
-  /** Optional local reranker applied after viewer permission filtering (skipped in `typing` mode). */
   reranker?: Reranker | null;
-  /** Called if the optional reranker fails so the server can log it while preserving RRF/graph results. */
   onRerankError?: (err: unknown) => void;
-  /** Viewer-scoped wiki link edges (pre-filtered on both endpoints by the server layer). */
   wikiGraph?: (viewer: Viewer) => Promise<readonly GraphEdge[]>;
-  /** Called if loading the viewer wiki graph fails so the server can log it while preserving search results. */
   onGraphError?: (err: unknown) => void;
-  /** Called if query-time embedding fails so the server can log it while falling back to lexical + title + graph. */
   onEmbedError?: (err: unknown) => void;
-  /** Called with the tokens of every embedder call (the server records them in the ledger). */
   onEmbed?: (e: {
     workspaceId: string;
     model: string;
@@ -90,11 +67,8 @@ interface PgSearchOptions {
   now?: () => Date;
 }
 
-/** Candidates per leg before the fusion. */
 const LEG_LIMIT = 150;
-/** RRF constant (Cormack et al.): 60 is the usual value in the literature. */
 const RRF_K = 60;
-/** Vector work stuck for longer than this goes back to the queue (a process that died). */
 const EMBED_STALE_MS = 10 * 60_000;
 /** Max rows per multi-row INSERT (500 * 27 params = 13,500, well below Postgres's 65,535 bind limit). */
 const INSERT_BATCH = 500;
@@ -102,19 +76,13 @@ const INSERT_BATCH = 500;
 // biome-ignore lint/suspicious/noExplicitAny: the row shape is the one of the SELECT right below
 type Row = Record<string, any>;
 
-/** postgres-js returns the list; PGlite, `{ rows }`. */
 function rowsOf(result: unknown): Row[] {
   if (Array.isArray(result)) return result as Row[];
   return ((result as { rows?: Row[] }).rows ?? []) as Row[];
 }
 
-/** A chunk's identity across reindexes: `search_chunks_source_uq`. */
 const chunkKey = (r: Row) => `${r.source_kind}:${r.ordinal}:${r.source_id}`;
 
-/**
- * What a stored chunk says, without what is derived from it (`title_fold`, `tsv`) and with the vector only as
- * "may go out or not" (its progress is the queue's). Equal on both sides: replacing the chunk changes nothing.
- */
 const chunkFacts = (r: {
   workspaceId: string;
   ordinal: number;
@@ -161,7 +129,6 @@ const chunkFacts = (r: {
     r.embedModel,
   ]);
 
-/** The facts of a row of `search_chunks`, read back as `chunkFacts` writes them. */
 const rowFacts = (r: Row, activeModel: string | null) =>
   chunkFacts({
     workspaceId: r.workspace_id,
@@ -220,10 +187,7 @@ function prepareChunk(raw: ChunkInput, embed: boolean, activeKey: string | null)
 const NUL = "\u0000";
 const storable = (s: string) => s.replaceAll(NUL, "");
 
-/**
- * A text[] literal. An element with NUL (a filter id typed in the query) cannot equal any stored value,
- * so it is left out instead of failing the whole statement.
- */
+/** Drops NUL filter items so Postgres never fails the query. */
 const storableList = (xs: readonly string[]) => xs.filter((x) => !x.includes(NUL));
 const textArray = (xs: readonly string[]) =>
   sql`${`{${storableList(xs)
@@ -261,11 +225,7 @@ function sourceWhere(sources: readonly SourceRef[]): SQL {
   )`;
 }
 
-/**
- * Acquires transaction-scoped advisory locks for deduplicated source keys in strictly ascending
- * `hashtextextended(key, 0)` order so concurrent `upsert`, `upsertMany`, `remove`, and `embedPending`
- * write-backs never deadlock.
- */
+/** Sorted `hashtextextended` advisory locks prevent deadlocks across concurrent writes. */
 async function lockSourceKeys(tx: Db, rawKeys: readonly string[]): Promise<void> {
   const keys = [...new Set(rawKeys)];
   if (!keys.length) return;
@@ -282,10 +242,7 @@ async function lockSourceKeys(tx: Db, rawKeys: readonly string[]): Promise<void>
     select pg_advisory_xact_lock(h) from locked`);
 }
 
-/**
- * Acquires `FOR UPDATE` row locks on `search_chunks` in strictly ascending `id` order as a standalone
- * statement so PostgreSQL's planner can never skip `LockRows` before multi-UPDATE write-backs.
- */
+/** Standalone `FOR UPDATE` in ascending `id` order so planner cannot skip `LockRows`. */
 async function lockChunkIds(tx: Db, rawIds: readonly number[]): Promise<void> {
   const ids = [...new Set(rawIds)];
   if (!ids.length) return;
@@ -296,16 +253,11 @@ async function lockChunkIds(tx: Db, rawIds: readonly number[]): Promise<void> {
     for update`);
 }
 
-/**
- * The query's tsquery: each word (stemmed or exact) and each phrase (exact), all of them (`all`) or any
- * (`any`, for a natural-language question), and no exclusion.
- */
 function tsQuery(q: TextQuery, prefix: string | undefined, match: "all" | "any"): SQL | null {
   const parts: SQL[] = [];
   for (const t of q.terms)
     parts.push(sql`(plainto_tsquery('portuguese', ${t}) || plainto_tsquery('simple', ${t}))`);
   for (const p of q.phrases) parts.push(sql`phraseto_tsquery('simple', ${p})`);
-  // The prefix is only letters and digits (parseText guarantees it): safe inside to_tsquery.
   if (prefix) parts.push(sql`to_tsquery('simple', ${`${prefix}:*`})`);
   if (!parts.length) return null;
   return sql`(${sql.join(parts, match === "any" ? sql` || ` : sql` && `)})`;
@@ -336,7 +288,6 @@ export class PgSearchIndex implements SearchIndex {
     private readonly opts: PgSearchOptions,
   ) {}
 
-  /** The same index over another connection (the transaction of whoever saves or hides the source). */
   withDb(db: Db): PgSearchIndex {
     const other = new PgSearchIndex(db, this.opts);
     other.vector = this.vector;
@@ -347,10 +298,7 @@ export class PgSearchIndex implements SearchIndex {
     return this.opts.now?.() ?? new Date();
   }
 
-  /**
-   * Turns the vector on when the database ships pgvector: the column, the partial HNSW index and the
-   * queue. Idempotent. A database without the extension is lexical only; any other failure is an error.
-   */
+  /** Idempotent; databases without pgvector stay lexical-only. */
   async ensureVector(): Promise<boolean> {
     if (this.vector !== null) return this.vector;
     const available = rowsOf(
@@ -374,7 +322,6 @@ export class PgSearchIndex implements SearchIndex {
     return true;
   }
 
-  /** The vector is on (a database with pgvector and an embedder). */
   async vectorOn(): Promise<boolean> {
     return !!this.opts.embedder && (await this.ensureVector());
   }
@@ -396,11 +343,7 @@ export class PgSearchIndex implements SearchIndex {
     await this.upsertMany([{ source, chunks }]);
   }
 
-  /**
-   * Atomically replaces chunks for many sources in O(1) SQL statements per `INSERT_BATCH` chunks.
-   * Deduplicates sources (last entry wins) and acquires `pg_advisory_xact_lock` in strictly
-   * ascending `hashtextextended(key, 0)` order so concurrent batches never deadlock.
-   */
+  /** Deduplicates sources and locks in sorted advisory order to prevent deadlocks. */
   async upsertMany(entries: readonly UpsertEntry[], opts?: { inTx?: boolean }): Promise<void> {
     if (!entries.length) return;
     const byKey = new Map<string, UpsertEntry>();
@@ -477,15 +420,14 @@ export class PgSearchIndex implements SearchIndex {
     });
 
     const run = async (tx: Db) => {
-      // Coordinate complete replacements, even when sources have no rows yet, in strictly ascending
+      // Lock even empty sources in sorted advisory hash order to prevent deadlocks.
       // advisory hash order so concurrent batches `[A, B]` and `[B, A]`, single `upsert`/`remove`,
       // and `embedPending` write-backs never deadlock.
       await lockSourceKeys(
         tx,
         preparedSources.map((s) => s.key),
       );
-      // A replay of sources the index already holds as they are writes nothing: the rows, their ids
-      // and their vectors stay.
+      // Unchanged replay is a no-op so row ids and vectors stay intact.
       const current = rowsOf(
         await tx.execute(sql`
           select source_kind, source_id, workspace_id, ordinal, title, text_hash, url, scope_kind, channel_id,
@@ -510,8 +452,7 @@ export class PgSearchIndex implements SearchIndex {
       if (!changed.length) return;
 
       const existingChanged = changed.filter((s) => storedByKey.has(s.key));
-      // The vector of an unchanged chunk (same hash AND same provider-qualified embedding_model) stays:
-      // editing a page does not resend it, while switching providers or models never mixes vectors.
+      // Preserve vectors only when hash and provider-qualified `embedding_model` both match.
       const keepByKey = new Map<string, Map<string, string>>();
       if (vector && activeKey) {
         const needKeep = existingChanged.filter((s) => s.prepared.some((p) => p.embed));
@@ -594,10 +535,6 @@ export class PgSearchIndex implements SearchIndex {
     }
   }
 
-  /**
-   * Returns the IDs from `sources` whose stored `search_chunks` do not match `chunks` (exact same facts
-   * comparison as `upsert`, batched over the page in O(1) queries).
-   */
   async staleSources(
     kind: SourceKind,
     sources: readonly { id: string; chunks: readonly ChunkInput[] }[],
@@ -695,7 +632,6 @@ export class PgSearchIndex implements SearchIndex {
     });
   }
 
-  /** Deletes everything of the workspace (workspace deleted). */
   async purgeWorkspace(workspaceId: string): Promise<void> {
     await this.db.execute(sql`
       with doomed as materialized (
@@ -708,11 +644,6 @@ export class PgSearchIndex implements SearchIndex {
       where id in (select id from doomed)`);
   }
 
-  /**
-   * A channel changed visibility. The permission already lives in the query; this only changes the
-   * vector: a channel that turns private loses its vectors at once (and leaves the queue), a channel
-   * that turns public joins the queue.
-   */
   async channelVisibility(channelId: string, isPublic: boolean): Promise<void> {
     if (this.opts.embedder?.isLocal) {
       if (isPublic) {
@@ -757,13 +688,7 @@ export class PgSearchIndex implements SearchIndex {
       where c.id = l.id`);
   }
 
-  /**
-   * Reconciles stored vectors against the active embedder's provider-qualified identity and privacy boundary:
-   * - Under cloud (`!isLocal`), private/DM chunks with stale vectors or queue entries are cleared to `none`.
-   * - Pre-upgrade untagged (`embedding_model IS NULL`) Voyage public/workspace vectors are tagged in-place
-   *   when Voyage `voyage-4` is active (zero vectors wiped, zero paid re-embeds).
-   * - Eligible chunks missing a vector for `embedderStorageKey(embedder)` are queued as `pending`.
-   */
+  /** Clears private cloud vectors, tags legacy Voyage in-place, and queues missing chunks. */
   async reconcileEmbeddings(batch = 500): Promise<number> {
     const embedder = this.opts.embedder;
     if (!embedder || !(await this.ensureVector())) return 0;
@@ -915,11 +840,7 @@ export class PgSearchIndex implements SearchIndex {
     return updated;
   }
 
-  /**
-   * The vector queue (a tick): claims up to `batch` pending chunks with SKIP LOCKED (two instances never
-   * claim the same one), enforces live cloud privacy atomically on load and on write-back (without holding
-   * a DB transaction open across the provider call), and stores provider-qualified provenance.
-   */
+  /** Claims pending chunks with `SKIP LOCKED` and checks live privacy outside provider tx. */
   async embedPending(batch = 64): Promise<number> {
     const embedder = this.opts.embedder;
     if (!embedder || !(await this.ensureVector())) return 0;
@@ -946,7 +867,6 @@ export class PgSearchIndex implements SearchIndex {
         returning id, workspace_id, source_kind, source_id, scope_kind, channel_id`),
     );
     if (!picked.length) return 0;
-    // One call per workspace: the cost goes to the ledger of whoever owns the text.
     const byWorkspace = new Map<string, Row[]>();
     for (const r of picked) byWorkspace.set(r.workspace_id, [...(byWorkspace.get(r.workspace_id) ?? []), r]);
     let n = 0;
@@ -957,8 +877,7 @@ export class PgSearchIndex implements SearchIndex {
       );
       let rows: Row[];
       if (cloudEligibleSql) {
-        // Single-statement MVCC snapshot: atomically clears ineligible claims (locked in id order)
-        // and loads only live-eligible text.
+        // Single-statement MVCC clears ineligible claims and loads only live-eligible text.
         rows = rowsOf(
           await this.db.execute(sql`
             with locked as materialized (
@@ -1060,8 +979,7 @@ export class PgSearchIndex implements SearchIndex {
           "document",
         );
       } catch (err) {
-        // Puts back in the queue what was not written yet (what was written is `done` and stays),
-        // acquiring source advisory locks then row locks in `id ASC` order to match `upsertMany`.
+        // Requeue unwritten chunks under sorted advisory + `id ASC` row locks.
         const pickedIds = sql.join(
           picked.map((r) => sql`${r.id}`),
           sql`, `,
@@ -1217,7 +1135,7 @@ export class PgSearchIndex implements SearchIndex {
     return n;
   }
 
-  /** The permission in the WHERE: what the person reads AND what the agent reads (intersection). `null`: nothing. */
+  /** Viewer permission SQL: user ∩ agent intersection; null = empty. */
   private async permission(viewer: Viewer): Promise<SQL | null> {
     if (!viewer.userId && !viewer.agentId) return null;
     const parts: SQL[] = [sql`c.workspace_id = ${viewer.workspaceId}`];
@@ -1272,7 +1190,6 @@ export class PgSearchIndex implements SearchIndex {
     const lexicalMatch = phrases.length
       ? sql`(${sql.join([...(terms ? [sql`c.tsv @@ ${terms}`] : []), ...phrases], join)})`
       : null;
-    // With `any`, a free term can match approximately. A phrase-only query still needs a real phrase.
     const requirePhrases = phrases.length && (match === "all" || !terms);
     const excl = excluded(q);
     // Also on the final read: a chunk rewritten after the legs must still pass them.
@@ -1285,9 +1202,7 @@ export class PgSearchIndex implements SearchIndex {
     const limit = Math.max(1, Math.min(opts.limit ?? 20, 500));
     const legLimit = Math.max(LEG_LIMIT, limit);
 
-    // A leg names a chunk by its source and ordinal, not by `id`: a reindex between two statements (the
-    // backfill replays every live file each tick) deletes and inserts the rows, so the ids a leg read are
-    // gone by the final read while the source still has the chunk.
+    // Legs reference source+ordinal, not `id`, because concurrent reindex replaces rows.
     const legs: Row[][] = [];
     const lexical = rowsOf(
       await this.db.execute(sql`
@@ -1298,7 +1213,6 @@ export class PgSearchIndex implements SearchIndex {
     );
     legs.push(lexical);
 
-    // Name: a title close to the whole query (a typo, a file name).
     const name = [...q.terms, ...q.phrases, ...(prefix ? [prefix] : [])].join(" ");
     if (name.length >= 3) {
       const byNameLimit = Math.min(legLimit, 50);
@@ -1347,8 +1261,7 @@ export class PgSearchIndex implements SearchIndex {
           if (v) {
             const activeKey = embedderStorageKey(this.opts.embedder);
             const byVector = await this.db.transaction(async (tx) => {
-              // With a filter, HNSW alone returns few rows (ef_search 40 and 10% readable gives ~4): the
-              // iterative scan keeps walking the graph until enough rows pass the WHERE.
+              // `hnsw.iterative_scan` prevents under-recall with selective WHERE filters.
               await tx.execute(sql`set local hnsw.iterative_scan = relaxed_order`);
               await tx.execute(sql`set local hnsw.ef_search = 100`);
               return rowsOf(
@@ -1367,8 +1280,7 @@ export class PgSearchIndex implements SearchIndex {
       }
     }
 
-    // RRF: each leg votes 1/(60 + position); whoever shows up in more than one rises. A tie goes to the
-    // smaller id, the older chunk.
+    // RRF 1/(60+rank); smaller `id` wins ties.
     const fused = new Map<string, { row: Row; id: number; score: number }>();
     for (const leg of legs)
       leg.forEach((row, i) => {

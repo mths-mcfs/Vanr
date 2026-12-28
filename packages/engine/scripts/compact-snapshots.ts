@@ -1,5 +1,3 @@
-// Minifies Drizzle's generated meta/*_snapshot.json files to a single line so migration PRs
-// don't add ~19k lines of indented JSON to GitHub's line counter.
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -14,7 +12,6 @@ export function compactSnapshotText(raw: string): string {
   return `${JSON.stringify(JSON.parse(raw))}\n`;
 }
 
-/** Rewrites every expanded `*_snapshot.json` in `metaDir` to one line and returns the changed filenames. */
 export function compactSnapshots(metaDir: string = META_DIR): string[] {
   const changed: string[] = [];
   for (const name of readdirSync(metaDir).filter(isSnapshotFile).sort()) {

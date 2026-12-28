@@ -1,7 +1,6 @@
-// YAML front matter at the edges: it comes in on import and when an external agent writes markdown, and
-// goes out on export. Inside the product the body has no front matter and the properties live in `props`.
-// The YAML comes from outside: YAML aliases are capped (against the "billion laughs" alias bomb), keys
-// that touch the prototype are dropped and the result holds only JSON types.
+// Untrusted YAML frontmatter boundary (import/export and external markdown writes).
+// Defends against untrusted YAML: aliases are capped (billion-laughs), prototype keys are stripped,
+// and output is restricted to finite JSON values.
 import { parseDocument, stringify } from "yaml";
 
 export type FrontmatterData = Record<string, unknown>;
@@ -32,8 +31,8 @@ function clean(value: unknown, depth: number): unknown {
 }
 
 /**
- * Splits the front matter from the body. Without front matter: empty `data` and the whole text in the
- * body. Invalid YAML, or YAML that is not a map: empty `data`, `error` set and the body without the block.
+ * Splits YAML frontmatter from body. Absent frontmatter returns empty `data` with full body;
+ * invalid or non-map YAML returns empty `data`, sets `error`, and strips the frontmatter block.
  */
 export function splitFrontmatter(text: string): {
   data: FrontmatterData;
@@ -56,7 +55,6 @@ export function splitFrontmatter(text: string): {
   }
 }
 
-/** A `---` block with the YAML of the data (empty when there is no data). */
 export function formatFrontmatter(data: FrontmatterData): string {
   const keys = Object.keys(data).filter((k) => data[k] !== undefined);
   if (!keys.length) return "";
@@ -69,10 +67,7 @@ const asList = (v: unknown): string[] =>
     .map((x) => (typeof x === "string" || typeof x === "number" ? String(x).trim() : ""))
     .filter(Boolean);
 
-/**
- * Keys the wiki understands on its own: `title`, `tags`/`tag`, `aliases`/`alias` (Obsidian's other
- * titles of a page). The rest becomes properties. Keys are compared without case, as in Obsidian.
- */
+/** Extracts case-insensitive wiki meta keys (`title`, `tags`/`tag`, `aliases`/`alias`); remaining keys stay in `rest`. */
 export function vaultMeta(data: FrontmatterData): {
   title: string | null;
   tags: string[];

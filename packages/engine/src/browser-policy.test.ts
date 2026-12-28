@@ -70,7 +70,6 @@ test("a sensitive site blocks the agent even when listed, and lets the person in
     category: "bank",
   });
   expect(siteAccess({ ...p, driver: "person" }, "https://www.itau.com.br/").kind).toBe("write");
-  // The same name inside another domain is not the bank.
   expect(sensitiveCategory("itau.com.br.evil.example")).toBeNull();
   expect(sensitiveCategory("google.com")).toBeNull();
 });
@@ -94,7 +93,7 @@ test("a private-network IP literal is blocked, even written another way, and for
     "http://192.168.0.1/",
   ]) {
     const v = siteAccess(policy({ level: "free" }), url);
-    if (url.includes("localhost")) continue; // a name: the proxy, which resolves it, is the one that blocks
+    if (url.includes("localhost")) continue;
     expect([url, v]).toEqual([url, { kind: "blocked", reason: "private_network" }]);
     expect([url, siteAccess(policy({ driver: "person" }), url).kind]).toEqual([url, "blocked"]);
   }
@@ -125,7 +124,6 @@ test("site patterns", () => {
   expect(hostMatches("www.example.org", "example.org")).toBe(false);
   expect(checkRanges(["10.0.0.0/8", "192.168.1.5"]).ok).toBe(true);
   expect(checkRanges(["10.0.0.0/8", "lan"])).toEqual({ ok: false, bad: "lan" });
-  // A public range (already open) or one that spills into the public space is not an "allowed private network".
   expect(checkRanges(["8.8.8.0/24"])).toEqual({ ok: false, bad: "8.8.8.0/24" });
   expect(checkRanges(["10.0.0.0/7"])).toEqual({ ok: false, bad: "10.0.0.0/7" });
   expect(
@@ -161,7 +159,7 @@ test("modified Enter and Space retain purchase and form consequences", () => {
 test("consequential action: purchase, publish, delete and form submit escalate; search and navigation do not", () => {
   const post = { method: "post", action: "https://loja.test/pedido", search: false };
   const get = { method: "get", action: "https://loja.test/busca", search: true };
-  // Without `method` the browser says GET, but the page's JavaScript sends it as it likes (an SPA comment box).
+  // Missing method reads as GET, but SPA scripts submit it as a mutation.
   const spa = { method: "get", action: "https://loja.test/post", search: false };
   const cases: [ElementFacts | null, AimedAction, string | undefined, string | null][] = [
     [el({ label: "Finalizar compra" }), "click", undefined, "purchase"],
@@ -171,25 +169,19 @@ test("consequential action: purchase, publish, delete and form submit escalate; 
     [el({ tag: "a", label: "Delete", href: "https://x.test/del?id=3" }), "click", undefined, "delete"],
     [el({ label: "Publicar" }), "click", undefined, "publish"],
     [el({ label: "Enviar mensagem" }), "click", undefined, "send"],
-    // A POST form submit button, whatever its text (login, sign up).
     [el({ type: "submit", label: "Entrar", form: post, submits: true }), "click", undefined, "submit"],
-    // A GET form is navigation (search), like opening the URL.
     [el({ type: "submit", label: "Buscar", form: get, submits: true }), "click", undefined, null],
     [el({ tag: "a", label: "Próxima página", href: "https://x.test/2" }), "click", undefined, null],
     [el({ label: "Aceitar cookies" }), "click", undefined, null],
     [el({ label: "Posts" }), "click", undefined, null],
     [null, "click", undefined, null],
-    // Enter in a field: submits the POST form; not the GET one; outside a form and in a textarea, the page decides.
     [el({ tag: "input", type: "text", editable: true, label: "q", form: post }), "press", "Enter", "submit"],
     [el({ tag: "input", type: "search", editable: true, label: "q", form: get }), "press", "Enter", null],
     [el({ tag: "textarea", editable: true, label: "Mensagem" }), "press", "Enter", "submit"],
     [el({ tag: "input", type: "text", editable: true, label: "Comprar" }), "press", "Tab", null],
-    // Enter or space on a button is a click on it; space in a field is just a space.
     [el({ label: "Confirmar pagamento" }), "press", " ", "purchase"],
     [el({ tag: "input", type: "text", editable: true, form: post }), "press", " ", null],
-    // Sending a file from the environment to the site always asks.
     [null, "upload", undefined, "upload"],
-    // Adversarial review (round 3): a form that is not a search, focus on something the page drew, labels.
     [el({ type: "submit", label: "OK", form: spa, submits: true }), "click", undefined, "submit"],
     [
       el({ tag: "input", type: "text", editable: true, label: "nome", form: spa }),
@@ -202,7 +194,7 @@ test("consequential action: purchase, publish, delete and form submit escalate; 
     [el({ tag: "input", type: "checkbox", label: "Excluir minha conta" }), "check", undefined, "delete"],
     [el({ tag: "select", label: "Plano" }), "select", "Cancelar assinatura", "delete"],
     [el({ tag: "input", type: "checkbox", label: "Lembrar de mim" }), "check", undefined, null],
-    // Round 4: Enter on a form checkbox or range submits (implicit submission); space only toggles.
+    // Enter on a form checkbox or range submits implicitly; space only toggles.
     [el({ tag: "input", type: "checkbox", label: "Lembrar", form: post }), "press", "Enter", "submit"],
     [el({ tag: "input", type: "range", label: "Volume", form: post }), "press", "Enter", "submit"],
     [el({ tag: "input", type: "checkbox", label: "Lembrar", form: get }), "press", "Enter", null],

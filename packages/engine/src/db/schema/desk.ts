@@ -70,7 +70,6 @@ export const externalBridges = pgTable(
     enabled: boolean("enabled").notNull().default(true),
     /** Sector the bridge answers for. Without one the bridge is unbound: auto-reply stays paused. */
     sectorId: text("sector_id"),
-    /** Process a new conversation may start; it must belong to the bridge's sector. */
     intakeProcessId: text("intake_process_id"),
     outboundPersona: jsonb("outbound_persona_json").$type<T.DeskOutboundPersona | null>(),
     deskConfig: jsonb("desk_config_json").$type<T.DeskConfig>().notNull().default({}),
@@ -80,9 +79,7 @@ export const externalBridges = pgTable(
   },
   (t) => [
     unique("external_bridges_workspace_id_id_uq").on(t.workspaceId, t.id),
-    // These FKs null only their own columns (the migration writes the column lists): deleting a sector or a
-    // process keeps the bridge and its workspace. The intake process must be one of the bridge's sector's; with
-    // no sector, it must at least be the workspace's.
+    // FKs null only own cols in SQL; intake process must belong to bridge's sector (or workspace).
     foreignKey({
       name: "external_bridges_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],

@@ -43,7 +43,6 @@ describe("memory tool paths", () => {
     expect(() => parseMemoryPath("/memories/process/x.md")).toThrow(MemoryPathError);
   });
 
-  // Attack: leaving the agent's store to read or write another one, or outside /memories.
   test.each([
     "/memories/agent/../you/x.md",
     "/memories/agent/../../etc/passwd",
@@ -153,7 +152,6 @@ describe("normalization and contradiction detection", () => {
         { about: "deploy", text: "Deploy window is only Friday." },
       ).contradicts,
     ).toBe(true);
-    // Portuguese accented separator `é` and `abre às` must match Unicode word boundaries.
     expect(
       detectMemoryContradiction(
         { about: null, text: "Moeda de cobrança é real" },
@@ -166,7 +164,6 @@ describe("normalization and contradiction detection", () => {
         { about: null, text: "O escritório abre às 9h." },
       ).contradicts,
     ).toBe(true);
-    // Prefix letters like `E` glued onto `123` must NOT be mistaken for Portuguese connector `e` ("and").
     expect(
       detectMemoryContradiction(
         { about: null, text: "Account code is 123" },
@@ -245,7 +242,6 @@ describe("normalization and contradiction detection", () => {
       detail: 'conflicting value for "a orders x is"',
     });
 
-    // Mandatory space after `:` / `=` and Unicode word boundaries.
     expect(detectMemoryContradiction({ text: "X:1" }, { text: "X:2" }).contradicts).toBe(false);
     expect(detectMemoryContradiction({ text: "X=1" }, { text: "X=2" }).contradicts).toBe(false);
     expect(detectMemoryContradiction({ text: "caféis ótimo" }, { text: "caféis péssimo" }).contradicts).toBe(
@@ -256,7 +252,6 @@ describe("normalization and contradiction detection", () => {
       detail: 'conflicting value for "😀 :"',
     });
 
-    // Replacement markers inspect raw text (`.` does not cross newlines), unlike normalized predicates.
     expect(
       detectMemoryContradiction({ text: "a switched from x\ny to z" }, { text: "a switched from x\ny to y" })
         .contradicts,
@@ -286,13 +281,11 @@ describe("normalization and contradiction detection", () => {
       ).contradicts,
     ).toBe(false);
 
-    // Long inputs are not truncated: a conflict after >18 KB still matches.
     const prefix = `a ${"orders x ".repeat(2_000)}is `;
     expect(detectMemoryContradiction({ text: `${prefix}alpha` }, { text: `${prefix}beta` }).contradicts).toBe(
       true,
     );
 
-    // Long whitespace runs without a closing marker stay linear and do not break valid matches.
     const longSpaces = `Acme replaced Stripe${" ".repeat(16_000)}yesterday`;
     expect(
       detectMemoryContradiction(

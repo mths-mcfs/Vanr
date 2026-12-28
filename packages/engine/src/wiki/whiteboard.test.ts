@@ -64,7 +64,6 @@ describe("reconcileExcalidrawDocuments (P1 #3)", () => {
     expect(mergedVer.ok).toBe(true);
     if (mergedVer.ok) expect(mergedVer.document.elements[0]?.x).toBe(99);
 
-    // Equal version: lower versionNonce wins deterministically regardless of merge order.
     const tieLow = makeDoc([
       { id: "box", type: "rectangle", x: 42, y: 0, width: 50, height: 50, version: 2, versionNonce: 10 },
     ]);
@@ -79,7 +78,6 @@ describe("reconcileExcalidrawDocuments (P1 #3)", () => {
       expect(m2.document.elements[0]?.x).toBe(42);
     }
 
-    // Soft-deleted element at newer version wins.
     const deleted = makeDoc([
       {
         id: "box",

@@ -1,6 +1,3 @@
-// Search contract test. Every SearchIndex implementation runs it: the in-memory one (search.test.ts)
-// and the Postgres one (search-pg.test.ts). The fuzz builds a random world (public and private channels,
-// people, agents, DMs, chunks) and checks that no result leaks to someone who cannot read it.
 import { describe, expect, test } from "bun:test";
 import type {
   AccessWorld,
@@ -13,7 +10,6 @@ import type {
 } from "./search";
 import { canRead } from "./search";
 
-/** Deterministic generator (mulberry32): the same seed replays the failing case. */
 export function rng(seed: number) {
   let a = seed >>> 0;
   return () => {
@@ -88,7 +84,6 @@ function buildWorld(seed: number): FuzzWorld {
               kind: "private",
               principals: [`user:${pick(users)}`, ...(r() < 0.5 ? [`agent:${pick(agents)}`] : [])],
             };
-    // 5% of the chunks belong to another workspace: they must never show up.
     const chunkWorkspace = r() < 0.05 ? "workspace_b" : workspaceId;
     const text = Array.from({ length: 6 }, () => pick(WORDS)).join(" ");
     chunks.push({
@@ -143,7 +138,6 @@ export function searchContract(
           }
         }
         expect(leaks).toEqual([]);
-        // The fuzz only counts if search returns something: with no results, "nothing leaked" is empty.
         expect(found).toBeGreaterThan(100);
         // 200 queries plus loading the world: 4 to 10 s on a real Postgres, twice that on a busy runner.
       }, 120_000);

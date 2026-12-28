@@ -1,13 +1,3 @@
-// Notification rules, the pure part: which tab a notice goes to, why, whether it breaks through the quiet and
-// when it goes out by push and email. No database or Bun: the server decides with this and the web app shows
-// the same reason.
-//
-// Deterministic rules, in this order:
-// 1. An open request (`waiting`) always stays in "Action needed": an approval never disappears or gets demoted.
-// 2. The person's first matching rule (kind, channel, agent) picks the tab.
-// 3. Without a rule: the priority the notifier asked for, or the kind's default (DM and mention need you).
-//
-// Used by everything that notifies someone (through the server's `notify`).
 import type {
   NotificationKind,
   NotificationPriority,
@@ -18,7 +8,6 @@ import type {
   WorkStateName,
 } from "@vanr/contract";
 
-/** Default reason of each kind (the notifier may give a more precise one). */
 export const REASON_OF_KIND: Record<NotificationKind, NotificationReason> = {
   mention: "mentioned",
   thread_followup: "thread_followup",
@@ -41,14 +30,12 @@ export const REASON_OF_KIND: Record<NotificationKind, NotificationReason> = {
   calendar_change: "event_changed",
 };
 
-/** Reasons that break through the quiet while the request is open. */
 const CRITICAL_REASONS: ReadonlySet<NotificationReason> = new Set([
   "approval_requested",
   "question_raised",
   "agent_failed",
 ]);
 
-/** Kinds that need you even without an open request: someone talked to you. */
 const NEEDS_YOU_KINDS: ReadonlySet<NotificationKind> = new Set(["dm", "mention"]);
 
 interface ClassifyInput {
@@ -91,8 +78,6 @@ export function classify(input: ClassifyInput, rules: readonly NotificationRule[
   return { tab, critical, reason, ruleId: null };
 }
 
-// ---- preferences ----
-
 export const DEFAULT_SETTINGS: NotificationSettings = {
   push: true,
   email: true,
@@ -107,11 +92,7 @@ export const DEFAULT_SETTINGS: NotificationSettings = {
 
 export const MAX_RULES = 50;
 
-/**
- * Conservative default: only "Action needed" leaves the app. Push for everything in that tab; email only for
- * an open request (the "waiting on you" one). Kind and channel can turn it off, and email can be turned on for
- * DM and mention by kind. "FYI" never goes out by push or email (it goes to the digest).
- */
+/** Only `action_needed` leaves the app (email only for open requests); `fyi` goes to digest. */
 export function wantsChannel(
   channel: "push" | "email",
   n: { tab: NotificationTab; waiting: boolean; kind: NotificationKind; channelId?: string | null },
@@ -127,9 +108,6 @@ export function wantsChannel(
   return channel === "push" ? true : n.waiting;
 }
 
-// ---- quiet ----
-
-/** "HH:MM" → minutes of the day; null if invalid. */
 function parseClock(v: string): number | null {
   const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(v);
   return m ? Number(m[1]) * 60 + Number(m[2]) : null;
@@ -161,7 +139,6 @@ function wallFormatter(tz: string): Intl.DateTimeFormat {
   return f;
 }
 
-/** The wall clock at the minute `t` (epoch minutes) in the zone, as epoch minutes of that local date and time. */
 function wallMinutes(t: number, tz: string): number {
   const parts = wallFormatter(tz).formatToParts(new Date(t * MINUTE));
   const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
@@ -171,12 +148,7 @@ function wallMinutes(t: number, tz: string): number {
 const offsetAt = (t: number, tz: string) => wallMinutes(t, tz) - t;
 const minuteOfDay = (wall: number) => ((wall % DAY_MINUTES) + DAY_MINUTES) % DAY_MINUTES;
 
-/**
- * First minute at or after `from` (epoch minutes) whose local clock is outside the window. Between two time
- * zone transitions the clock moves with real time, so the exit is exactly the minutes left to `end`; when a
- * transition falls inside that stretch, the walk restarts at the transition (found by bisection), where the
- * clock may jump over the end (a skipped hour) or back into the window (a repeated hour).
- */
+/** Bisects DST transitions to find the first local minute outside the quiet window. */
 function quietExit(from: number, tz: string, inside: (minute: number) => boolean, end: number): number {
   let t = from;
   for (let hop = 0; hop < 8; hop++) {
@@ -197,11 +169,7 @@ function quietExit(from: number, tz: string, inside: (minute: number) => boolean
   return t;
 }
 
-/**
- * Until when the person is quiet at `now` (do not disturb or quiet hours), or null if not. The end of the quiet
- * hours is the first minute their local clock is outside the window, computed exactly in their time zone
- * (daylight saving switches included). A window with `start` equal to `end` is off, not a quiet without end.
- */
+/** DST-aware quiet end, or null; `start === end` disables quiet hours. */
 export function silenceUntil(s: NotificationSettings, tz: string, now: Date): Date | null {
   let until: Date | null = null;
   if (s.dndUntil) {
@@ -222,10 +190,6 @@ export function silenceUntil(s: NotificationSettings, tz: string, now: Date): Da
   return until;
 }
 
-/**
- * When to send: now, or at the end of the quiet. Critical breaks through the quiet. Email waits for the delay
- * (the request may be seen in the app first).
- */
 export function dueAt(
   channel: "push" | "email",
   n: { critical: boolean },
@@ -240,13 +204,7 @@ export function dueAt(
   return quiet && quiet > base ? quiet : base;
 }
 
-// ---- the request behind the notice (derived waiting) ----
-
-/**
- * The request the notice stands for, read from the `groupKey`. The notice is "waiting on you" while the
- * request is open; the server checks the state in the database on create and on each tick, and closes what
- * was already handled.
- */
+/** Server re-checks open state from `groupKey` on create and tick. */
 export type RequestRef =
   | { type: "approval"; id: string }
   | { type: "question"; id: string }
@@ -277,8 +235,6 @@ export function requestOf(groupKey: string): RequestRef | null {
       return null;
   }
 }
-
-// ---- state shown in the inbox ----
 
 export function notificationWorkState(n: { kind: NotificationKind; waiting: boolean }): WorkStateName | null {
   if (n.waiting) return "blocked_on_you";

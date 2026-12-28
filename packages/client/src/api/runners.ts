@@ -1,4 +1,3 @@
-// Runners (the paired hosts agents work on), their pairing, the agent's environment and its network requests.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { DOWNLOAD, endpoint as e, NOTHING } from "../endpoint.ts";
@@ -50,7 +49,6 @@ export const runners = {
     C.Runner,
   ).body<{ name?: string }>(),
   denyRunnerPairing: e("POST", "/api/v1/runner-pairings/:pairingCode/deny", NOTHING),
-  /** null when there is no build for that target and architecture. */
   getDesktopReleaseLatest: e("GET", "/api/v1/desktop/releases/latest", DesktopRelease)
     .query<{ target: string; arch: string }>()
     .orNullOn(404),
@@ -81,7 +79,6 @@ export const runners = {
     "/api/v1/workspaces/:workspaceId/agents/:agentId/environment/target",
     C.EnvironmentTarget,
   ).body<{ runnerId: string | null; cloud?: boolean }>(),
-  /** When the agent's commands and file writes wait for a person. */
   getAgentCommandPolicy: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/agents/:agentId/environment/approval",
@@ -92,7 +89,6 @@ export const runners = {
     "/api/v1/workspaces/:workspaceId/agents/:agentId/environment/approval",
     C.AgentCommandPolicy,
   ).body<{ mode: T.CommandApprovalMode; rules: T.CommandRule[] }>(),
-  /** The agent's cloud machine: minutes used against the day's limit and the month's budget. */
   getAgentCloudUsage: e(
     "GET",
     "/api/v1/workspaces/:workspaceId/agents/:agentId/environment/cloud",

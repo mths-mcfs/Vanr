@@ -9,8 +9,6 @@ import type { ProcessRunMode, ProcessRunStatus, ProcessRunTrigger } from "./proc
 import type { SectorGrantMode } from "./sectors.ts";
 import type { WikiDocKind, WikiDocStatus, WikiPolicySpec } from "./wiki.ts";
 
-// ---- Sector budget ----
-
 export interface SectorBudgetStatus {
   /** Null when the sector has no monthly cap. */
   limitUsd: number | null;
@@ -38,8 +36,6 @@ export interface SectorBudgetPort {
     at: Date;
   }): Promise<SectorBudgetCheck>;
 }
-
-// ---- Sector credentials ----
 
 /** Who owns a credential an action may use. */
 export type CredentialOwner = "agent" | "sector" | "workspace";
@@ -75,8 +71,6 @@ export interface SectorCredentialPort {
     credential: CredentialCandidate;
   }): Promise<boolean>;
 }
-
-// ---- Process launch ----
 
 export interface ProcessLaunchInput {
   /** One run per key and process: a retried launch returns the first run. */
@@ -114,8 +108,6 @@ export interface ProcessLaunchPort {
   launch(input: ProcessLaunchInput): Promise<ProcessLaunchResult>;
 }
 
-// ---- External FAQ ----
-
 /** The `faq_external` pages of a sector compiled into one block a customer channel can cache. */
 export interface CompiledFaqPackage {
   compiledAt: Date;
@@ -133,8 +125,6 @@ export interface FaqCompilerPort {
     sectorId: string | null;
   }): Promise<CompiledFaqPackage>;
 }
-
-// ---- Precedents ----
 
 /** A past decision kept in a sector's or a process's memory. */
 export interface Precedent {
@@ -161,8 +151,6 @@ export interface PrecedentPort {
   }): Promise<Precedent[]>;
 }
 
-// ---- Coverage ----
-
 export interface CoveragePort {
   coverage(input: {
     workspaceId: string;
@@ -171,8 +159,6 @@ export interface CoveragePort {
     at: Date;
   }): Promise<KnowledgeCoverage>;
 }
-
-// ---- Writers inside a caller's transaction ----
 
 /**
  * A write done inside the caller's transaction. `afterCommit` runs what must wait for the commit (search

@@ -1,5 +1,3 @@
-// A WhatsApp-style session end to end, offline: bursts go through the debounce queue, each batch runs
-// one desk turn against the fake provider, and only a fenced batch persists its outcome.
 import { describe, expect, test } from "bun:test";
 import { anthropicProvider } from "@vanr/engine/models/anthropic";
 import { fakeProvider } from "@vanr/engine/models/fake";

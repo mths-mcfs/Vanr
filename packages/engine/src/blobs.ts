@@ -6,16 +6,13 @@ export interface Blob {
   contentType: string;
 }
 
-/** File opened without reading it: `body.slice(a, b)` reads only that range (Range, first bytes, stream). */
 interface BlobHandle {
   size: number;
   contentType: string;
   body: globalThis.Blob;
 }
 
-/** File storage (avatar, logo, Drive). Disk in dev, memory in tests, optional S3. */
 export interface BlobStore {
-  /** With a Blob (`Bun.file`, `open().body`), it writes as a stream, without loading the whole file. */
   put(key: string, data: Uint8Array | globalThis.Blob, contentType: string): Promise<void>;
   get(key: string): Promise<Blob | null>;
   open(key: string): Promise<BlobHandle | null>;
@@ -40,10 +37,7 @@ export function memoryBlobs(): BlobStore {
   };
 }
 
-/**
- * Blobs on disk. The bytes live under `<root>/data/<key>` and the content type under `<root>/meta/<key>`: two
- * separate trees, so no key can name another key's metadata (a key must stay inside `data`).
- */
+/** Separate `<root>/data` and `<root>/meta` trees prevent keys from targeting metadata. */
 export function diskBlobs(root: string): BlobStore {
   const base = normalize(root).replace(/[/\\]+$/, "");
   const dataRoot = join(base, "data");

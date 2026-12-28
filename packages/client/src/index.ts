@@ -1,5 +1,3 @@
-// @vanr/client: the typed HTTP client for every Vanr route, the realtime connection and the error type.
-// The React layer is `@vanr/client/react`; the in-memory server for tests is `@vanr/client/testing`.
 export type * from "./api/agents.ts";
 export type * from "./api/assignments.ts";
 export type * from "./api/bases.ts";

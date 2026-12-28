@@ -28,7 +28,6 @@ describe("work states", () => {
     for (const s of runs.status.enumValues) expect(WORK_STATES).toContain(runWorkState(s));
     for (const s of assignments.status.enumValues)
       expect(WORK_STATES).toContain(assignmentWorkState(s, { waitingOnPerson: false }));
-    // The plan is jsonb: the list comes from the row type, and the type here has to be the same.
     const plan: readonly PlanItemStatusRow[] = ["todo", "doing", "blocked_on_you", "done", "dropped"];
     const same: PlanItemStatusRow extends PlanItemStatus
       ? PlanItemStatus extends PlanItemStatusRow
@@ -42,7 +41,6 @@ describe("work states", () => {
       expect(WORK_STATES).toContain(routineRunWorkState(s));
     for (const s of debates.status.enumValues)
       expect(WORK_STATES).toContain(debateWorkState(s, { waitingPerson: false }));
-    // An issue session stores every state but `stale`, which is worked out on read.
     expect([...issueSessions.state.enumValues, "stale"].sort()).toEqual([...ISSUE_SESSION_STATES].sort());
     for (const s of ISSUE_SESSION_STATES) expect(WORK_STATES).toContain(issueSessionWorkState(s));
   });
@@ -107,7 +105,6 @@ describe("activities from the steps (the activity contract)", () => {
       toolUseId: "t1",
     });
     expect(acts[1]?.output).toHaveLength(2000);
-    // A tool with no result yet is still running: no `ok`.
     const running = activitiesFromSteps("r2", [
       { seq: 1, kind: "tool_call", at, data: { name: "x", toolUseId: "a" } },
     ]);

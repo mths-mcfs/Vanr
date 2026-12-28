@@ -1,5 +1,4 @@
-// Where the conversation is in the sales funnel. Stages only move forward; `handoff` is the last one and
-// sticks until the caller resets the conversation.
+// Stages only move forward; `handoff` sticks until reset.
 import { FUNNEL_STAGES, type FunnelStage } from "./types";
 
 export type FunnelEvent = "reply" | "lead_field" | "catalog" | "calendar" | "process" | "handoff";

@@ -1,19 +1,4 @@
-// Effect decision. Every tool call with an effect goes through gate(run, call), which returns allow, ask
-// (with a preview and the payload hash) or deny (with a reason).
-//
-// Effect class:
-//   K0 read · K1 internal write that can be undone · K2 external with a window (post, email to an allowed
-//   destination) · K3 irreversible (money, new recipient, delete, publish).
-// Flags per run, decided on the server (the "rule of two", Meta 2025-10-31):
-//   A read untrusted content (web, outside email, connector, channel with a guest)
-//   B has access to sensitive data (browser login, secret, credential)
-//   C changes state outside or communicates outside (every K2/K3 call or one with an external destination)
-// A run never holds all three without a person deciding.
-//
-// Tools declare their class and destination and call gate(); they do not rewrite the table.
-//
-// The effect class, the gate reason and the risk reason (why a flag went up, shown on the approval card and in
-// the run log; `source` is the tool and target, e.g. `browser_read https://example.com`) are contract types.
+// Effect gate (K0-K3) and risk flags (A untrusted, B secret, C external); never allows A+B+C without a person.
 import type { EffectClass, EffectPreview, GateReason, RiskReason } from "@vanr/contract";
 
 export const EFFECT_CLASSES = ["K0", "K1", "K2", "K3"] as const satisfies readonly EffectClass[];
@@ -28,30 +13,20 @@ export interface RunRisk {
 }
 
 export type Destination =
-  /** No destination (a read, the agent's own memory). */
   | { kind: "none" }
-  /** Inside the workspace: source channel, wiki, issue. `public` = visible to guests or outside the workspace. */
   | { kind: "internal"; public?: boolean }
-  /** Outside the workspace. `allowed` = workspace or thread domain, source channel, origin allowed for the agent. */
   | { kind: "external"; allowed: boolean; target: string };
 
-/** What the approver sees: the exact effect, not the intent. */
 export type Preview = EffectPreview;
 
 export interface GateCall {
   tool: string;
   effect: EffectClass;
   destination: Destination;
-  /** Flags this call raises (reading an outside page raises A; typing a secret raises B). */
   raises?: readonly RiskReason[];
-  /** The call's exact payload: it is what the hash pins. */
   input: unknown;
   preview: Preview;
-  /**
-   * A workspace or agent rule that requires a person on this call, beyond the table (mailbox in "ask" mode,
-   * `execute_code` with approval, connector with "approval" access, an explicit request of the assignment). It
-   * never relaxes the table: it only adds the request.
-   */
+  /** `policy: "ask"` only tightens the table; never relaxes deny/ask. */
   policy?: "ask";
 }
 
@@ -63,12 +38,10 @@ export type GateDecision =
       effect: EffectClass;
       flags: RiskFlag[];
       preview: Preview;
-      /** SHA-256 of the payload as canonical JSON. The approval only runs a payload with this hash. */
       payloadHash: string;
     }
   | { kind: "deny"; reason: GateReason; effect: EffectClass; flags: RiskFlag[] };
 
-/** The run's flags after this call. C goes up on an external effect (K2/K3) or an external destination. */
 function flagsAfter(run: RunRisk, call: GateCall): Set<RiskFlag> {
   const flags = new Set(run.flags);
   for (const r of call.raises ?? []) flags.add(r.flag);
@@ -76,15 +49,7 @@ function flagsAfter(run: RunRisk, call: GateCall): Set<RiskFlag> {
   return flags;
 }
 
-/**
- * Decision table:
- *   K0 automatic, unless the call closes the rule of two.
- *   K1 automatic with undo; asks if A is up and the destination is public or external.
- *   K2 automatic only with an allowed destination and without A+B together.
- *   K3 always a person, with a preview.
- * Deny only when the call would carry untrusted content outside an allowed destination.
- * `policy: "ask"` (workspace rule) adds a request where the table would let it pass; it does not remove a deny.
- */
+/** K0 auto; K1 undo (ask A+pub/ext); K2 no A+B; K3 human; deny A to unallowed external. */
 export function gate(run: RunRisk, call: GateCall): GateDecision {
   const flags = flagsAfter(run, call);
   const list = RISK_FLAGS.filter((f) => flags.has(f));
@@ -116,26 +81,16 @@ export function gate(run: RunRisk, call: GateCall): GateDecision {
   return { kind: "allow", effect: call.effect, flags: list };
 }
 
-// ---- Shortcuts for a request ----
 // Always after the gate, never instead of it: only an "ask" can become "allow", and never in K3.
 
-/** Validity of an "always allow" rule. */
 export const STANDING_RULE_TTL_MS = 30 * 24 * 3600_000;
 
-/**
- * Can a person remember this request ("always allow": agent + tool + resolved destination)? Only a
- * workspace-rule request (`policy`) in K1/K2 and in a run without A: what the table asks for because of risk
- * stays with the person, and with outside content in the run the text may have come from an injection.
- */
+/** Standing rules only cover K1/K2 policy asks without flag A. */
 export function rememberable(d: GateDecision): boolean {
   return d.kind === "ask" && d.reason === "policy" && d.effect !== "K3" && !d.flags.includes("A");
 }
 
-/**
- * Can the model reviewer decide this request? Only the middle ground of risk between K1 and K2: the rule of
- * two or outside content going to a public destination. A workspace request belongs to the person; K3 is
- * never the model's.
- */
+/** Reviewer covers only K1/K2 risk middle ground, never K3 or policy asks. */
 export function reviewable(d: GateDecision): boolean {
   return (
     d.kind === "ask" &&
@@ -147,7 +102,6 @@ export function reviewable(d: GateDecision): boolean {
 /** Reviewer breaker: 3 person requests in a row or 10 in the last 50 turn the reviewer off. */
 export const REVIEW_BREAKER = { consecutive: 3, window: 50, maxAsks: 10 } as const;
 
-/** `recent`: the reviewer's verdicts, newest first. Open = the reviewer does not decide. */
 export function breakerOpen(recent: readonly ("allow" | "ask")[]): boolean {
   let streak = 0;
   for (const v of recent) {
@@ -159,7 +113,6 @@ export function breakerOpen(recent: readonly ("allow" | "ask")[]): boolean {
   return asks >= REVIEW_BREAKER.maxAsks;
 }
 
-/** Risk tracker of a run. The harness keeps one per run and calls raise() after each call. */
 export class RiskTracker implements RunRisk {
   private readonly set = new Set<RiskFlag>();
   private readonly list: RiskReason[] = [];
@@ -181,7 +134,6 @@ export class RiskTracker implements RunRisk {
     if (!this.list.some((r) => r.flag === reason.flag && r.source === reason.source)) this.list.push(reason);
   }
 
-  /** After the call ran: records what it raised (including C, if it went outside). */
   record(call: GateCall): void {
     for (const r of call.raises ?? []) this.raise(r);
     if (flagsAfter({ flags: new Set(), reasons: [] }, call).has("C"))
@@ -189,7 +141,6 @@ export class RiskTracker implements RunRisk {
   }
 }
 
-/** JSON with sorted keys and no spaces: the same input always gives the same text. */
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") {
     if (typeof value === "number" && !Number.isFinite(value))
@@ -212,7 +163,6 @@ export function payloadHash(tool: string, input: unknown): string {
   return hasher.digest("hex");
 }
 
-/** Is the approval valid for this payload? Editing the payload after approval invalidates it. */
 export function approvalMatches(approvedHash: string, tool: string, input: unknown): boolean {
   return approvedHash === payloadHash(tool, input);
 }

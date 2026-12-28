@@ -1,34 +1,22 @@
-// Canonical grouping and summary encoding for Markdown `<details><summary>...</summary>` toggle blocks.
-// Shared across Milkdown (`milkdown.ts`), server block preservation (`wiki-md.ts`), proposals, and
-// synchronous provenance splitting (`provenance.ts`) so every parser sees identical block boundaries.
+// Shared `<details><summary>` grouping matching Milkdown, server, and provenance boundaries.
 
 export interface ToggleOpenMatch {
-  /** Decoded plain-text summary. */
   summary: string;
-  /** Start offset of `<summary>` relative to the matched raw HTML snippet. */
   summaryTagStart: number;
-  /** End offset immediately after `</summary>` relative to the matched raw HTML snippet. */
   summaryTagEnd: number;
-  /** Start offset of the summary inner text relative to the matched raw HTML snippet. */
   summaryTextStart: number;
-  /** End offset of the summary inner text relative to the matched raw HTML snippet. */
   summaryTextEnd: number;
 }
 
 export interface ToggleGroupAdapter<T> {
-  /** Returns the raw HTML text when `item` is an HTML block node, or `null` otherwise. */
   htmlOf(item: T): string | null;
-  /** Builds a grouped toggle item from its opening HTML node, matched summary metadata, body children, and optional closing HTML node (omitted for single-block empty toggles). */
   createToggle(open: T, match: ToggleOpenMatch, body: T[], close: T | null): T;
 }
 
 const SUMMARY_OPEN = "<summary>";
 const SUMMARY_CLOSE = "</summary>";
 
-/**
- * Maximum structured nesting depth for `<details><summary>` toggles. Deeper toggles stay literal
- * Markdown so pathological nesting cannot overflow the Yjs/ProseMirror recursion stack.
- */
+/** Caps nesting so pathological input cannot overflow Yjs/ProseMirror recursion. */
 export const MAX_TOGGLE_DEPTH = 16;
 
 /** ASCII-only case-insensitive prefix match at `at` without shifting UTF-16 offsets (e.g. `İ`). */
@@ -51,29 +39,22 @@ export function indexOfAsciiIgnoreCase(str: string, lowerAscii: string, from = 0
   return -1;
 }
 
-/** Encodes toggle summary text into single-line HTML-safe text inside `<summary>...</summary>`. */
 export function encodeToggleSummary(text: string): string {
   return text.replace(/\r?\n/g, " ").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-/** Decodes HTML-escaped entities produced by `encodeToggleSummary`. */
 export function decodeToggleSummary(raw: string): string {
   return raw.replace(/&(lt|gt|amp);/g, (_, entity: string) =>
     entity === "lt" ? "<" : entity === "gt" ? ">" : "&",
   );
 }
 
-/**
- * Matches the `<details>\s*<summary>...</summary>` prefix at the start of `raw` (after optional leading
- * horizontal whitespace) and returns the summary match plus the index immediately after `</summary>`.
- */
 function matchTogglePrefix(raw: string): { match: ToggleOpenMatch; afterSummary: number } | null {
   let pos = 0;
   while (pos < raw.length && (raw.charCodeAt(pos) === 32 || raw.charCodeAt(pos) === 9)) pos++;
   if (!matchesAsciiIgnoreCase(raw, pos, "<details>")) return null;
   pos += 9;
 
-  // Allow optional whitespace (including one line break) between `<details>` and `<summary>`.
   let newlines = 0;
   while (pos < raw.length) {
     const ch = raw.charCodeAt(pos);
@@ -127,19 +108,15 @@ function isHorizontalWsOnly(s: string, from: number): boolean {
 function isHtmlTagBoundary(code: number): boolean {
   return (
     Number.isNaN(code) ||
-    code === 62 || // '>'
-    code === 32 || // ' '
-    code === 9 || // '\t'
-    code === 10 || // '\n'
-    code === 13 || // '\r'
-    code === 12 // '\f'
+    code === 62 ||
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 12
   );
 }
 
-/**
- * Counts unmatched `</details>` closes and unmatched `<details ...>` opens inside a non-canonical
- * HTML block while ignoring HTML comments (`<!-- ... -->`).
- */
 function scanDetailsBalance(raw: string): { opens: number; closes: number } {
   let opens = 0;
   let closes = 0;
@@ -179,14 +156,12 @@ function scanDetailsBalance(raw: string): { opens: number; closes: number } {
   return { opens, closes };
 }
 
-/** Matches an opening toggle HTML block (`<details><summary>...</summary>`). */
 export function parseToggleOpenHtml(raw: string): ToggleOpenMatch | null {
   const prefix = matchTogglePrefix(raw);
   if (!prefix) return null;
   return isHorizontalWsOnly(raw, prefix.afterSummary) ? prefix.match : null;
 }
 
-/** Matches a self-contained empty toggle HTML block (`<details><summary>...</summary></details>`). */
 export function parseToggleEmptyHtml(raw: string): ToggleOpenMatch | null {
   const prefix = matchTogglePrefix(raw);
   if (!prefix) return null;
@@ -200,7 +175,6 @@ export function parseToggleEmptyHtml(raw: string): ToggleOpenMatch | null {
   return isHorizontalWsOnly(raw, pos + 10) ? prefix.match : null;
 }
 
-/** Matches a closing toggle HTML block (`</details>`). */
 export function isToggleCloseHtml(raw: string): boolean {
   let pos = 0;
   while (pos < raw.length && (raw.charCodeAt(pos) === 32 || raw.charCodeAt(pos) === 9)) pos++;
@@ -208,12 +182,7 @@ export function isToggleCloseHtml(raw: string): boolean {
   return isHorizontalWsOnly(raw, pos + 10);
 }
 
-/**
- * Groups matching `<details><summary>...</summary>`, inner blocks, and `</details>` sequences into
- * single toggle items in one linear pass. Supports nested toggles up to `maxDepth`, balances inner
- * non-canonical `<details ...>...</details>` pairs without prematurely closing an outer toggle, and
- * leaves unclosed openers intact.
- */
+/** Linear-pass toggle grouper balancing non-canonical `<details>` inside outer toggles. */
 export function groupToggleItems<T>(
   items: readonly T[],
   adapter: ToggleGroupAdapter<T>,
@@ -279,8 +248,7 @@ export function groupToggleItems<T>(
         }
       }
 
-      // Non-canonical HTML block (e.g. `<details open>`, `<summary class="fold">`, multi-line summary).
-      // Track its `<details>`/`</details>` balance so inner closes never close an outer canonical toggle.
+      // Track non-canonical `<details>` balance so inner closes never close outer toggles.
       const { opens, closes } = scanDetailsBalance(html);
       if (opens > 0 || closes > 0) {
         let nextDepth = rawDepth;

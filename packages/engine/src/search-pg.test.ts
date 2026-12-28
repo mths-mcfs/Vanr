@@ -1,8 +1,3 @@
-// The search contract against the real implementation: the same contract test (fuzz without leaks,
-// recall, removing/going private, the agent ∩ person intersection) on PGlite (no vector) and on a real
-// Postgres (with pgvector and the fake embedder), plus what only SQL has: operators, vector and queue.
-// The real Postgres runs only where a disposable one is available (the CI `postgres` job starts one);
-// each index gets a database of its own, so the tests never see each other's rows.
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -19,7 +14,6 @@ import { PgSearchIndex, worldAccess } from "./search-pg";
 
 const url = process.env.VANR_TEST_POSTGRES_URL;
 
-/** PGlite returns `{ rows }`. */
 const StateRows = z.array(z.object({ source_id: z.string(), embed_state: z.string() }));
 const IdRows = z.array(z.object({ id: z.string(), embed_state: z.string() }));
 
@@ -30,11 +24,7 @@ afterAll(async () => {
 
 let shared: Promise<OpenDb> | null = null;
 
-/**
- * An empty `search_chunks` on PGlite. Opening and migrating takes ~2 s, so the tests (which run one at a
- * time) share one in-memory database and each starts from an emptied table with the ids reset, as a new
- * database would have.
- */
+/** Shares one in-memory PGlite instance across tests, truncating between runs. */
 async function pglite() {
   shared ??= openDb({ kind: "pglite", dataDir: null }).then((o) => {
     opened.push(o);
@@ -47,7 +37,6 @@ async function pglite() {
 
 let databases = 0;
 
-/** A new, empty database on the server of `VANR_TEST_POSTGRES_URL`, with the migrations applied. */
 async function realPostgres() {
   const admin = postgres(url ?? "", { max: 1, onnotice: () => {} });
   const name = `search_${process.pid}_${Date.now().toString(36)}_${databases++}`;
@@ -75,7 +64,6 @@ if (url)
       embedder: fakeEmbedder(),
     });
     expect(await index.vectorOn()).toBe(true);
-    // Every contract insert goes through the queue before searching: the vector must honor the permission too.
     const upsert = index.upsert.bind(index);
     index.upsert = async (s, c) => {
       await upsert(s, c);
@@ -157,7 +145,6 @@ describe("search in SQL: beyond the contract", () => {
         ...(real ? { embedder: fakeEmbedder() } : {}),
         access: {
           ...access,
-          // The second read is the permission check after the legs: the file is saved again right then.
           async readable(workspaceId, principal) {
             if (++reads === 2) await index.upsert(src, version("2026-10-11T12:00:00Z"));
             return access.readable(workspaceId, principal);
@@ -194,15 +181,12 @@ describe("search in SQL: beyond the contract", () => {
       await index.upsert(src, version());
       await index.upsert(src, [...version()].reverse());
       expect(await rows()).toEqual(first);
-      // The channel the file sits in is now private (no `channelVisibility` on the way): the replay takes the
-      // chunks off the vector queue.
       await index.upsert(src, version({ scope: { kind: "channel", channelId: "priv" } }));
       const moved = await rows();
       expect(moved.map((r) => r.embed_state)).toEqual(["none", "none"]);
       expect(moved.map((r) => r.id)).not.toEqual(first.map((r) => r.id));
       await index.upsert(src, version({ scope: { kind: "channel", channelId: "priv" }, page: 2 }));
       expect((await rows()).map((r) => r.id)).not.toEqual(moved.map((r) => r.id));
-      // The same `title\ntext` split elsewhere hashes the same, and is still another chunk.
       await index.upsert(src, [chunk({ title: "Nota", text: "light\nhouse" })]);
       const split = await rows();
       await index.upsert(src, [chunk({ title: "Nota\nlight", text: "house" })]);
@@ -323,7 +307,6 @@ describe("search in SQL: beyond the contract", () => {
     expect(await ids({ after: "2026-10-05" })).toEqual(["m3"]);
     expect(await ids({ after: "2026-10-01", before: "2026-10-09" })).toEqual(["m2"]);
     expect(await ids({ mentions: ["user:u2"] })).toEqual(["m2"]);
-    // A filter opens nothing: u2 does not read the private channel, not even with `in:` pointing at it.
     expect(
       (
         await index.search({ workspaceId: "o", userId: "u2" }, "deploy", {
@@ -376,7 +359,6 @@ describe("search in SQL: beyond the contract", () => {
     await index.upsert({ kind: "message", id: "p1" }, [
       chunk({ text: "observabilidade secreta", scope: { kind: "channel", channelId: "priv" } }),
     ]);
-    // A public channel queues the chunk for the vector; a private one never does.
     expect(await states()).toEqual([
       ["p1", "none"],
       ["v1", "pending"],
@@ -519,7 +501,6 @@ describe("search in SQL: beyond the contract", () => {
       (await index.search({ workspaceId: "o", userId: "u1" }, "marker_549")).map((h) => h.ordinal),
     ).toEqual([549]);
 
-    // Channel visibility is NOT cached across separate upsert() invocations.
     publicChannels.delete("pub");
     await index.upsert(source, chunks);
     expect(callsByChannel.get("pub")).toBe(2);
@@ -534,7 +515,6 @@ describe("search in SQL: beyond the contract", () => {
       );
     expect(states).toEqual([{ embed_state: "none" }]);
 
-    // Empty replacement deletes every batched chunk cleanly.
     await index.upsert(source, []);
     const remaining = z
       .array(z.object({ c: z.number() }))
@@ -569,7 +549,6 @@ describe("search in SQL: beyond the contract", () => {
       ]),
     ).toEqual([]);
 
-    // Content or page change marks only that source stale; missing source is stale.
     expect(
       await index.staleSources("file", [
         { id: "fa", chunks: [chunk({ title: "A", text: "alpha edited", page: 1 })] },
@@ -578,7 +557,6 @@ describe("search in SQL: beyond the contract", () => {
       ]),
     ).toEqual(["fa", "fc"]);
 
-    // Channel turning private marks only the channel-scoped source stale under cloud embedder.
     publicChannels.delete("pub");
     expect(
       await index.staleSources("file", [
@@ -592,7 +570,6 @@ describe("search in SQL: beyond the contract", () => {
     const db = await pglite();
     const index = new PgSearchIndex(db, { access: worldAccess(world), embedder: fakeEmbedder() });
 
-    // 60 sources * 12 chunks = 720 chunks (> INSERT_BATCH = 500) plus a duplicate entry for s0.
     const entries = [
       {
         source: { kind: "wiki" as const, id: "s0" },
@@ -622,7 +599,6 @@ describe("search in SQL: beyond the contract", () => {
     expect(total[0]?.c).toBe(720);
 
     const u1: Viewer = { workspaceId: "o", userId: "u1" };
-    // Earlier duplicate entry for s0 was superseded by the last entry.
     expect(await index.search(u1, "stale_duplicate_payload")).toEqual([]);
     expect((await index.search(u1, "chunkmarker0x11")).map((h) => h.source.id)).toEqual(["s0"]);
     expect((await index.search(u1, "chunkmarker59x11")).map((h) => h.source.id)).toEqual(["s59"]);
@@ -642,9 +618,8 @@ describe("search in SQL: beyond the contract", () => {
     const s1Before = await idsFor("s1");
     const s2Before = await idsFor("s2");
 
-    // Re-upserting s1 unchanged + s2 modified + s3 emptied in one batch leaves s1 row IDs intact.
     await index.upsertMany([
-      entries[2]!, // s1 unchanged
+      entries[2]!,
       {
         source: { kind: "message", id: "s2" },
         chunks: [chunk({ ordinal: 0, text: "s2_replaced_payload", scope: { kind: "workspace" } })],
@@ -684,11 +659,9 @@ describe("search in SQL: beyond the contract", () => {
         );
     const first = await snapshot();
 
-    // Reverse order replay produces identical rows without rewriting.
     await index.upsertMany([b, a]);
     expect(await snapshot()).toEqual(first);
 
-    // Reverse order overwrite with new text converges cleanly.
     await index.upsertMany([
       { ...b, chunks: [chunk({ title: "Beta2", text: "beta updated", scope: { kind: "workspace" } })] },
       { ...a, chunks: [chunk({ title: "Alpha2", text: "alpha updated", scope: { kind: "workspace" } })] },
@@ -778,7 +751,6 @@ describe("search in SQL: beyond the contract", () => {
       expect(hits.every((h) => h.ordinal === 0)).toBe(true);
     }
 
-    // Below threshold title is excluded; ordinal > 0 never matches via title-only trigram.
     expect(await index.search(viewer, "cronogrma operacional")).not.toContainEqual(
       expect.objectContaining({ source: { kind: "wiki", id: "ordinal-gt0-only" } }),
     );
@@ -818,7 +790,6 @@ describe("search in SQL: beyond the contract", () => {
       },
     ]);
 
-    // phrases.length === 0: match "all", match "any", and mode "typing" emit a single tsv @@ predicate.
     for (const [query, opts, want] of [
       ["alvo hotel", { match: "all" as const }, ["exact-phrase"]],
       ["alvo orçamentação", { match: "any" as const }, ["exact-phrase", "other-term"]],
@@ -832,7 +803,6 @@ describe("search in SQL: beyond the contract", () => {
       expect(lexicalQuery?.match(/tsv @@/g)?.length).toBe(1);
     }
 
-    // phrases.length > 0: keeps ts_filter(c.tsv, '{A,D}') for both match "all" and match "any".
     for (const [query, opts, want] of [
       ['"hotel eco"', { match: "all" as const }, ["exact-phrase"]],
       ['"eco hotel"', { match: "all" as const }, ["reversed-phrase"]],
@@ -1055,7 +1025,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       await saving;
       resume.resolve();
       await pending;
-      // A stale upsert may have queued a new row outside the original batch.
       await index.embedPending();
       expect(deliveries).toEqual([["Nota\npublic document"]]);
     },
@@ -1077,17 +1046,14 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     ]);
     expect(await index.embedPending()).toBe(1);
     const u1: Viewer = { workspaceId: "o", userId: "u1" };
-    // "observabilidad infraestrutur" does not match lexically (not even by stem), but the vector finds it.
     const hits = await index.search(u1, "observabilidad infraestrutur");
     expect(hits.map((h) => h.source.id)).toEqual(["v1"]);
-    // Editing without changing the text does not send it to the embedder again.
     const before = embedder.calls;
     await index.upsert(src, [
       chunk({ title: "Arquitetura", text: "infraestrutura de observabilidade distribuída" }),
     ]);
     expect(await index.embedPending()).toBe(0);
     expect(embedder.calls).toBe(before);
-    // The channel turns private: the vector leaves at once.
     await index.channelVisibility("pub", false);
     expect(await index.search(u1, "observabilidad infraestrutur")).toEqual([]);
   });
@@ -1121,7 +1087,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
 
     const voyageIndex = new PgSearchIndex(db, { access, embedder: cloudEmbedder });
     expect(await voyageIndex.ensureVector()).toBe(true);
-    // ensureVector idempotently adds nullable embedding_model text alongside embedding halfvec(1024).
     const cols = await db.execute(
       sql`select column_name from information_schema.columns where table_name = 'search_chunks' and column_name in ('embedding', 'embedding_model') order by column_name`,
     );
@@ -1149,7 +1114,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
         scope: { kind: "private", principals: ["user:u1"] },
       }),
     ]);
-    // Voyage embeds ONLY the public chunk and stores embedding_model = 'voyage-4'.
     expect(await voyageIndex.embedPending()).toBe(1);
     expect(cloudDeliveries.flat()).toEqual(["Public\ninfraestrutura observabilidade aberta"]);
 
@@ -1170,13 +1134,11 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       { source_id: "w-priv", embed_state: "none", embedding_model: null, has_vec: false },
     ]);
 
-    // Switch to local-bge-m3: before reconciliation, voyage-4 vectors MUST NOT be scored by local-bge-m3.
     const localIndex = new PgSearchIndex(db, { access, embedder: localA });
     const u1: Viewer = { workspaceId: "o", userId: "u1" };
     const u2: Viewer = { workspaceId: "o", userId: "u2" };
     expect(await localIndex.search(u1, "observabilidad infraestrutur")).toEqual([]);
 
-    // Upsert replay under local-bge-m3 MUST NOT reuse the cached voyage-4 vector.
     await localIndex.upsert(pubSrc, [
       chunk({ title: "Public", text: "infraestrutura observabilidade aberta" }),
     ]);
@@ -1187,7 +1149,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       has_vec: false,
     });
 
-    // Reconcile queues private/DM chunks too under local mode; embedPending embeds all 3.
     expect(await localIndex.reconcileEmbeddings()).toBe(2);
     expect(await localIndex.embedPending()).toBe(3);
     expect(await rowStates()).toEqual([
@@ -1196,20 +1157,15 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       { source_id: "w-priv", embed_state: "done", embedding_model: "local:local-bge-m3", has_vec: true },
     ]);
 
-    // Local semantic search finds private chunks for u1 (non-lexical query: only the vector leg can hit),
-    // and NEVER leaks them to u2.
     const u1Hits = await localIndex.search(u1, "observabilidad confidenc");
     expect(u1Hits.map((h) => h.source.id)).toContain("m-priv");
     expect((await localIndex.search(u2, "observabilidad confidenc")).map((h) => h.source.id)).not.toContain(
       "m-priv",
     );
 
-    // Switching to a second local model (local-nomic) excludes local-bge-m3 vectors immediately.
     const localBIndex = new PgSearchIndex(db, { access, embedder: localB });
     expect(await localBIndex.search(u1, "observabilidad confidenc")).toEqual([]);
 
-    // Queue a fresh private chunk + stale working claim under local mode, then switch back to cloud Voyage
-    // WITHOUT calling reconcile first: dequeue MUST reject private chunks to 'none' and NEVER send them to Voyage!
     await localIndex.upsert({ kind: "message", id: "m-queued-local" }, [
       chunk({
         title: "DM",
@@ -1222,9 +1178,7 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     );
 
     const voyageBack = new PgSearchIndex(db, { access, embedder: cloudEmbedder });
-    // Before reconcile, local-bge-m3 vectors are excluded from Voyage vector scoring.
     expect(await voyageBack.search(u1, "observabilidad infraestrutur")).toEqual([]);
-    // Dequeue discards BOTH the pending local private chunk AND the stale working private wiki chunk.
     cloudDeliveries.length = 0;
     expect(await voyageBack.embedPending()).toBe(0);
     expect(cloudDeliveries).toEqual([]);
@@ -1242,7 +1196,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       has_vec: false,
     });
 
-    // Reconcile under Voyage clears remaining local private vectors and re-queues ONLY public chunks.
     await voyageBack.reconcileEmbeddings();
     expect(await voyageBack.embedPending()).toBe(1);
     expect(cloudDeliveries.flat()).toEqual(["Public\ninfraestrutura observabilidade aberta"]);
@@ -1268,7 +1221,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       },
     };
 
-    // 1. Local model literally named "voyage-4" embeds public + private chunks under `local:voyage-4`.
     const localIdx = new PgSearchIndex(db, { access, embedder: localSameName });
     await localIdx.upsert({ kind: "message", id: "local-pub" }, [
       chunk({ text: "infraestrutura observabilidade publica" }),
@@ -1281,7 +1233,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     ]);
     expect(await localIdx.embedPending()).toBe(2);
 
-    // 2. Switch to cloud Voyage ("voyage:voyage-4"): local vectors are NOT scored, private is cleared, public re-embeds.
     const voyageIdx = new PgSearchIndex(db, { access, embedder: cloudVoyage });
     const u1: Viewer = { workspaceId: "o", userId: "u1" };
     expect(await voyageIdx.search(u1, "observabilidad infraestrutur")).toEqual([]);
@@ -1289,18 +1240,15 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     expect(await voyageIdx.embedPending()).toBe(1);
     expect(voyageDeliveries.flat()).toEqual(["Nota\ninfraestrutura observabilidade publica"]);
 
-    // 3. Simulate pre-upgrade untagged Voyage row (embedding_model IS NULL, embed_state = 'done', vector present).
     await db.execute(sql`update search_chunks set embedding_model = null where source_id = 'local-pub'`);
     voyageDeliveries.length = 0;
     expect(await voyageIdx.reconcileEmbeddings()).toBe(1);
     expect(await voyageIdx.embedPending()).toBe(0);
     expect(voyageDeliveries).toEqual([]);
-    // Preserved pre-upgrade vector is tagged `voyage:voyage-4` in-place and immediately searchable.
     expect((await voyageIdx.search(u1, "observabilidad infraestrutur")).map((h) => h.source.id)).toEqual([
       "local-pub",
     ]);
 
-    // 4. Switching to local invalidates pre-upgrade NULL rows (since they belong to Voyage).
     await db.execute(sql`update search_chunks set embedding_model = null where source_id = 'local-pub'`);
     expect(await localIdx.reconcileEmbeddings()).toBe(2);
     const [requeued] = (await db.execute(
@@ -1312,7 +1260,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
   test("S8 + S9: query embedding outage falls back to lexical hits, and [70000, 0, ...] normalizes cleanly into halfvec", async () => {
     const db = await realPostgres();
     const access = worldAccess(world);
-    // S9: local provider returning out-of-halfvec-range [70000, 0, ...] normalizes to [1, 0, ...] and persists.
     const hugeEmb = localEmbedder({
       url: "http://127.0.0.1:11434",
       model: "huge-vec",
@@ -1326,7 +1273,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     await okIdx.upsert({ kind: "wiki", id: "hv1" }, [chunk({ title: "Halfvec", text: "cobalt telemetry" })]);
     expect(await okIdx.embedPending()).toBe(1);
 
-    // S8: query embedding 503 falls back cleanly to lexical hits and calls onEmbedError.
     const embedErrors: unknown[] = [];
     const downIdx = new PgSearchIndex(db, {
       access,
@@ -1366,7 +1312,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
         ...baseAccess,
         async isPublicChannel(channelId) {
           checks++;
-          // Flip chan-a private right after the first dequeue check (simulating race before dispatch).
           if (flipBeforeDispatch && channelId === "chan-a" && checks === 2) {
             publicChannels.delete("chan-a");
           }
@@ -1418,7 +1363,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     ]);
     expect(await index.embedPending()).toBe(2);
 
-    // Update only ordinal 1: ordinal 0 keeps its done vector in the batched insert, ordinal 1 goes pending.
     await index.upsert(source, [
       chunk({ ordinal: 0, text: "steady vector chunk zero" }),
       chunk({ ordinal: 1, text: "modified vector chunk one" }),
@@ -1456,7 +1400,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     await index.upsertMany([mk("lock-a", "seed a"), mk("lock-b", "seed b")]);
     expect(await index.embedPending()).toBe(4);
 
-    // Concurrent opposing batch orders [A, B] vs [B, A] and single upserts must never deadlock.
     await Promise.all([db.execute(sql`select 1`), db.execute(sql`select 1`), db.execute(sql`select 1`)]);
     const settled = await Promise.allSettled([
       index.upsertMany([mk("lock-a", "wave1 a"), mk("lock-b", "wave1 b")]),
@@ -1466,7 +1409,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     ]);
     expect(settled.map((r) => r.status)).toEqual(["fulfilled", "fulfilled", "fulfilled", "fulfilled"]);
 
-    // Cloud reconcileEmbeddings with publicChannelSql ignores clean private/DM chunks in SQL.
     await index.upsertMany([
       {
         source: { kind: "message", id: "priv-clean" },
@@ -1480,7 +1422,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     expect(await index.embedPending()).toBe(5);
     expect(await index.reconcileEmbeddings()).toBe(0);
 
-    // Unchanged source keeps done vector; edited chunk re-queues while sibling chunk keeps done vector.
     await index.upsertMany([
       {
         source: { kind: "wiki", id: "lock-a" },
@@ -1530,8 +1471,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       const index = new PgSearchIndex(db, { access, embedder });
       expect(await index.vectorOn()).toBe(true);
 
-      // Seed background done rows so the planner chooses the source_uq index (visiting 'a' before 'z')
-      // while 'z' has a smaller search_chunks.id than 'a'.
       const bgEntries = Array.from({ length: 400 }, (_, i) => ({
         source: { kind: "wiki" as const, id: `bg-${String(i).padStart(4, "0")}` },
         chunks: [chunk({ text: `background item ${i}`, scope: { kind: "channel", channelId: "priv" } })],
@@ -1547,7 +1486,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       await index.upsert(srcA, [chunk({ text: "before_text_a", scope: { kind: "workspace" } })]);
       await db.execute(sql`analyze search_chunks`);
 
-      // Pause inside embedPending's batched UPDATE when marking 'z' done to force overlap with upsertMany.
       await db.execute(sql`
         create or replace function test_pause_z_embed() returns trigger as $$
         begin
@@ -1602,11 +1540,9 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     const srcA: SourceRef = { kind: "db_row", id: "a" };
     await index.upsert(srcZ, [chunk({ text: "before_rollback_z", scope: { kind: "workspace" } })]);
     await index.upsert(srcA, [chunk({ text: "before_rollback_a", scope: { kind: "workspace" } })]);
-    // Reorder heap tuples (update z in-place so a can appear before z on a heap/bitmap scan) and analyze.
     await db.execute(sql`update search_chunks set updated_at = updated_at where source_id = 'z'`);
     await db.execute(sql`analyze search_chunks`);
 
-    // Pause when returning 'a' to pending on provider failure to force overlap with upsertMany([a, z]).
     await db.execute(sql`
       create or replace function test_pause_a_pending() returns trigger as $$
       begin
@@ -1661,11 +1597,9 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     await modelA.upsert(srcZ, [chunk({ text: "before_reconcile_z", scope: { kind: "workspace" } })]);
     await modelA.upsert(srcA, [chunk({ text: "before_reconcile_a", scope: { kind: "workspace" } })]);
     expect(await modelA.embedPending(64)).toBe(2);
-    // Move z tuple after a in physical heap order, then analyze.
     await db.execute(sql`update search_chunks set updated_at = updated_at where source_id = 'z'`);
     await db.execute(sql`analyze search_chunks`);
 
-    // Pause when reconcileEmbeddings re-queues 'a' on model switch to force overlap with upsertMany([a, z]).
     await db.execute(sql`
       create or replace function test_pause_a_reconcile() returns trigger as $$
       begin
@@ -1717,14 +1651,11 @@ describe.skipIf(!url)("search on a real Postgres", () => {
         async embed(texts: readonly string[], kind: "document" | "query") {
           call++;
           if (call === 1) {
-            // Insert 'a' while 'z' is claimed so rolling 'z' back places 'z' after 'a' in physical heap order
-            // while 'z' still has the smaller search_chunks.id.
             await index.upsert(srcA, [
               chunk({ text: "missed_cleanup_a", scope: { kind: "channel", channelId: "pub" } }),
             ]);
             throw new Error("simulated first embed failure");
           }
-          // Channel turns private during the second provider call so every row in the slice loses cloud eligibility.
           await db.execute(sql`update test_channel_visibility set is_public = false where id = 'pub'`);
           const res = await base.embed(texts, kind);
           writeBackStarting.resolve();
@@ -1748,7 +1679,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       await db.execute(sql`analyze search_chunks`);
       await db.execute(sql`analyze test_channel_visibility`);
 
-      // Pause on 'a' during the working -> none transition to force overlap with channelVisibility(false) / purgeWorkspace.
       await db.execute(sql`
         create or replace function test_pause_a_missed_clear() returns trigger as $$
         begin
@@ -1835,7 +1765,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       },
     }) as Db;
 
-    // Seed 5,000 rows (1,000 sources x 5 ordinals) so Postgres planner chooses real index scans.
     await rawDb.execute(sql`
       insert into search_chunks (
         workspace_id, source_kind, source_id, ordinal, title, title_fold, text, tsv, url,
@@ -1922,7 +1851,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     ]);
     await rawDb.execute(sql`analyze search_chunks`);
 
-    // 1. GiST trigram KNN + single tsv @@ + JOIN unnest hydration plans.
     captured.length = 0;
     const viewer: Viewer = { workspaceId: "o", userId: "u1" };
     const hits = await index.search(viewer, "planejamneto estrategico trimestral");
@@ -1936,10 +1864,8 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     expect(byNameEntry).toBeDefined();
     expect(hydrationEntry).toBeDefined();
 
-    // Lexical leg without phrases emits a single tsv @@ predicate.
     expect(lexicalEntry?.sqlText.match(/tsv @@/g)?.length).toBe(1);
 
-    // byName leg uses partial GiST KNN + Incremental Sort on <= 1000 and partial GIN on > 1000, with 0 Seq Scan.
     const byNameNodes = flattenPlan(byNameEntry!.plan);
     expect(
       byNameNodes.some(
@@ -1956,7 +1882,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     ).toBe(true);
     expect(byNameNodes.some((n) => n["Node Type"] === "Seq Scan")).toBe(false);
 
-    // Hydration uses JOIN unnest + Index Scan on search_chunks_source_uq with 0 Seq Scan.
     const hydrationNodes = flattenPlan(hydrationEntry!.plan);
     expect(
       hydrationNodes.some(
@@ -1967,7 +1892,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
     ).toBe(true);
     expect(hydrationNodes.some((n) => n["Node Type"] === "Seq Scan")).toBe(false);
 
-    // 2. Deterministic parity with word_similarity on ties and accents on Postgres 18.6.
     const tieHits = await index.search(viewer, "relatrio orcamentario");
     const refTies = z.array(z.object({ source_id: z.string(), ws: z.number(), dist: z.number() })).parse(
       await rawDb.execute(sql`
@@ -1984,7 +1908,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       expect(Math.abs(r.dist - (1 - r.ws))).toBeLessThan(1e-6);
     }
 
-    // 3. Live permission revocation between legs and JOIN unnest hydration hides revoked channel cleanly.
     reads = 0;
     revokeOnRead = 2;
     const revHits = await index.search({ workspaceId: "o", userId: "u2" }, "albatroz");
@@ -2014,7 +1937,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       return full;
     };
 
-    // 1. Create a fresh Postgres database at migration 0025 (before 0026).
     const admin = postgres(url ?? "", { max: 1, onnotice: () => {} });
     const dbName = `search_s1_${process.pid}_${Date.now().toString(36)}_${databases++}`;
     try {
@@ -2041,7 +1963,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
       expect(targetTag).toStartWith("0026_");
       for (const tag of tags.slice(0, tags.indexOf(targetTag))) await runMigration(tag);
 
-      // Seed the exact S1 repro row (400 MD5 hashes = 13,199 chars, body = quasarabc) BEFORE applying 0026.
       const longTitleRows = z
         .array(z.object({ long_title: z.string() }))
         .parse(
@@ -2064,19 +1985,16 @@ describe.skipIf(!url)("search on a real Postgres", () => {
         [longTitle],
       );
 
-      // Applying 0026 succeeds with 0 errors (no 54000 index row size overflow).
       await runMigration(targetTag);
 
       const index = new PgSearchIndex(db, { access: worldAccess(world) });
       const viewer: Viewer = { workspaceId: "o", userId: "u1" };
 
-      // Migrated 13,199-char row is searchable by body AND by title substring/typo.
       expect((await index.search(viewer, "quasarabc")).map((h) => h.source.id)).toEqual(["migrated-long"]);
       const token42 = md5("42");
       const token42Typo = `${token42.slice(0, 15)}${token42[15] === "a" ? "b" : "a"}${token42.slice(16)}`;
       expect((await index.search(viewer, token42Typo)).map((h) => h.source.id)).toEqual(["migrated-long"]);
 
-      // 2. Upsert a new 13,199-char title row on 0026 + exact 1000-byte and 1001-byte boundary titles.
       const newLongTitle = buildAdversarialTitle(13199, "nebulosaestelar");
       const exact1000Title = buildAdversarialTitle(1000, "zafirocemlimite");
       const exact1001Title = buildAdversarialTitle(1001, "zafiroumlimite");
@@ -2110,7 +2028,6 @@ describe.skipIf(!url)("search on a real Postgres", () => {
         { source_id: "upserted-long", len: 13199 },
       ]);
 
-      // Body + title typo queries find the upserted 13,199-char row and both boundary rows cleanly.
       expect((await index.search(viewer, "quasarupserted")).map((h) => h.source.id)).toEqual([
         "upserted-long",
       ]);

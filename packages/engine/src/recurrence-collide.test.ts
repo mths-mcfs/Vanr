@@ -4,7 +4,6 @@ import { nextRuns, occurrences } from "./recurrence";
 
 const iso = (d: Date[]) => d.map((x) => x.toISOString());
 const NY = "America/New_York";
-// 2024-03-10: 02:00 EST jumps to 03:00 EDT (07:00Z); 02:15, 02:45 and 03:00 all land on 07:00Z.
 const gapDay = (extra: Partial<RecurrenceRule> = {}): RecurrenceRule => ({
   freq: "daily",
   timezone: NY,
@@ -41,14 +40,12 @@ describe("times that collide in the daylight saving gap are one occurrence", () 
 
   test("outside the switches, and in the repeated hour, distinct times stay distinct", () => {
     const rule: RecurrenceRule = { freq: "daily", timezone: NY, times: ["01:15", "01:45", "02:15", "02:45"] };
-    // 2024-03-12: an ordinary day, four occurrences.
     expect(iso(occurrences(rule, { from: new Date("2024-03-12T05:00:00Z"), limit: 4 }))).toEqual([
       "2024-03-12T05:15:00.000Z",
       "2024-03-12T05:45:00.000Z",
       "2024-03-12T06:15:00.000Z",
       "2024-03-12T06:45:00.000Z",
     ]);
-    // 2024-11-03: 02:00 EDT goes back to 01:00 EST; 01:15 and 01:45 run once each, at their first occurrence.
     expect(iso(occurrences(rule, { from: new Date("2024-11-03T04:00:00Z"), limit: 4 }))).toEqual([
       "2024-11-03T05:15:00.000Z",
       "2024-11-03T05:45:00.000Z",

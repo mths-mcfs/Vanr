@@ -1,10 +1,8 @@
-// Workspaces, the people in them, invitations and settings.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";
 import * as s from "../schema.ts";
 
-/** An image sent inline, base64-encoded. */
 export interface ImageBody {
   imageBase64: string;
   contentType: string;
@@ -75,7 +73,6 @@ export const workspaces = {
   resendInvitation: e("POST", "/api/v1/workspaces/:workspaceId/invitations/:invitationId/resend", InviteLink),
   deleteInvitation: e("DELETE", "/api/v1/workspaces/:workspaceId/invitations/:invitationId", NOTHING),
   createInviteLink: e("POST", "/api/v1/workspaces/:workspaceId/invite-links", InviteLink),
-  /** null when the invitation doesn't exist (or no longer does). */
   getInvitation: e("GET", "/api/v1/invitations/:invitationId", C.InvitationPreview).orNullOn(404),
   acceptInvitation: e(
     "POST",

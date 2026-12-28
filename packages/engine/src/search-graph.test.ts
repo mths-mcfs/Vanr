@@ -6,10 +6,10 @@ describe("pageRank on graphology DirectedGraph", () => {
   test("hub page with incoming links outranks leaf pages, mass sums to 1, self-loops and duplicates ignored", () => {
     const edges: GraphEdge[] = [
       { from: "a", to: "hub" },
-      { from: "a", to: "hub" }, // duplicate
+      { from: "a", to: "hub" },
       { from: "b", to: "hub" },
       { from: "c", to: "hub" },
-      { from: "hub", to: "hub" }, // self-loop
+      { from: "hub", to: "hub" },
       { from: "c", to: "leaf" },
     ];
     const ranks = pageRank(edges);
@@ -29,7 +29,6 @@ describe("pageRank on graphology DirectedGraph", () => {
     const edges: GraphEdge[] = [];
     const n = 1000;
     for (let i = 0; i < n; i++) {
-      // Deterministic sparse graph with a few well-connected hubs.
       for (let k = 1; k <= 5; k++) {
         const target = k === 1 ? i % 10 : (i * 31 + k * 97) % n;
         if (target !== i) edges.push({ from: `p${i}`, to: `p${target}` });
@@ -40,7 +39,6 @@ describe("pageRank on graphology DirectedGraph", () => {
     const elapsed = performance.now() - start;
     expect(ranks.size).toBe(n);
     expect(elapsed).toBeLessThan(100);
-    // Hub nodes (p0..p9) should rank well above average 1/n.
     expect(ranks.get("p0") ?? 0).toBeGreaterThan(1 / n);
   });
 });
@@ -74,7 +72,6 @@ describe("exact-title, heading and graph RRF boosts", () => {
     const exactHeading = titleHeadingBoost("deploy guide", "Runbook", "# Deploy Guide\n\nBody");
     expect(titleHeadingBoost("deploy guide", "Runbook", continuation)).toBe(exactHeading);
     expect(titleHeadingBoost("deploy guide", "Runbook", "# Deploy Gui…\n\nBody")).toBe(exactHeading);
-    // Plain first-line prose without `# ` or ` > ` is never treated as a heading.
     expect(titleHeadingBoost("deploy guide", "Runbook", "Deploy Guide\n\nPlain prose paragraph.")).toBe(0);
   });
 
@@ -114,7 +111,6 @@ describe("exact-title, heading and graph RRF boosts", () => {
       "onboarding",
       ranks,
     );
-    // Wiki hub rises above isolated wiki and above a message that happens to share the same id.
     expect(hits[0]?.sourceKind).toBe("wiki");
     expect(hits[0]?.sourceId).toBe("hub");
     expect(hits[0]?.score).toBeGreaterThan(hits[1]?.score ?? 0);

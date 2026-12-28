@@ -1,14 +1,11 @@
-// Shared, browser-safe provenance fingerprinting and ProseMirror block helpers.
-// Kept free of Milkdown runtime/top-level-await imports so apps/web bundles stay lean and sync.
+// Browser-safe provenance hashing without Milkdown/top-level-await imports.
 import type { Node as ProseNode } from "@milkdown/kit/prose/model";
 import type { WikiProvenanceBlockType } from "@vanr/contract";
 
-/** Normalizes plain text so Markdown blocks and ProseMirror top-level nodes produce matching fingerprints. */
 export function normalizeProvenanceText(text: string): string {
   return text.replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-/** Pure, browser-safe 64-bit FNV-1a fingerprint (16 hex chars) for aligning blocks across Markdown and ProseMirror. */
 export function provenanceBlockHash(text: string): string {
   const norm = normalizeProvenanceText(text);
   let h1 = 0x811c9dc5;
@@ -47,10 +44,6 @@ export function proseNodeBlockType(name: string): WikiProvenanceBlockType {
   }
 }
 
-/**
- * Extracts normalized block text from a ProseMirror top-level node so server-side provenance
- * derivation and browser-side Milkdown decorations produce identical block fingerprints.
- */
 export function extractProseBlockText(node: ProseNode): string {
   return node.textBetween(0, node.content.size, " ", (leaf) => {
     if (leaf.type.name === "wiki_link") {

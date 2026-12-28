@@ -1,9 +1,3 @@
-// Formulas per column: our own engine, with the semantics of Notion Formulas 2.0. The same code runs on
-// the server (recalculation, stored in `computed`) and in the browser (type and error while typing).
-//
-// planFormulas(defs) compiles every formula of the table: resolves `prop("…")` by id or name, builds the
-// dependency graph, finds cycles and checks types in topological order. evaluateRow runs the plan on a
-// row, with a step limit; an error in one formula becomes `{ err }` only there and in what depends on it.
 import type { FormulaResultType, PropActor, PropDef, Props } from "../props";
 import {
   type Checker,
@@ -55,7 +49,6 @@ export function resultTypeOf(t: FType): FormulaResultType {
   return t.k === "empty" ? "any" : t.k;
 }
 
-/** Type of a property inside a formula. */
 export function propFType(def: PropDef, formulaTypes?: ReadonlyMap<string, FType>): FType {
   switch (def.type) {
     case "number":
@@ -85,7 +78,6 @@ export function propFType(def: PropDef, formulaTypes?: ReadonlyMap<string, FType
   }
 }
 
-/** The type saved in the schema (`resultType`) back as a formula type. */
 function typeOfResult(r: FormulaResultType | undefined): FType {
   switch (r) {
     case "number":
@@ -105,7 +97,6 @@ function typeOfResult(r: FormulaResultType | undefined): FType {
   }
 }
 
-/** Finds the property of `prop("…")`: id first, then exact name, then name without case. */
 export function resolveProp(defs: readonly PropDef[], ref: string): PropDef | undefined {
   let byName: PropDef | undefined;
   for (const d of defs) {
@@ -120,10 +111,7 @@ export function resolveProp(defs: readonly PropDef[], ref: string): PropDef | un
   return undefined;
 }
 
-/**
- * Ephemeral lookup index for a single check/plan/evaluate call; discarded when the call returns so
- * mutated `defs` can never leave stale entries behind.
- */
+/** Call-scoped index; discarded on return so mutated `defs` are never stale. */
 class PropIndex {
   private readonly resolved = new Map<string, PropDef | undefined>();
   private byId: Map<string, PropDef> | null = null;
@@ -334,12 +322,10 @@ class TypeChecker implements Checker {
 export interface FormulaCheck {
   type: FType;
   errors: FormulaError[];
-  /** Ids of the properties read. */
   deps: string[];
   volatile: boolean;
 }
 
-/** Checks a single formula (the editor calls it on every keystroke). */
 export function checkFormula(
   src: string,
   defs: readonly PropDef[],
@@ -375,15 +361,12 @@ export interface CompiledFormula {
 }
 
 export interface FormulaPlan {
-  /** Formulas without errors, in calculation order (dependencies first). */
   order: CompiledFormula[];
-  /** Errors per formula (syntax, type, unknown property, cycle). */
   errors: Map<string, FormulaError[]>;
   types: Map<string, FType>;
   volatile: boolean;
 }
 
-/** Compiles every formula of the table, in dependency graph order. */
 export function planFormulas(defs: readonly PropDef[]): FormulaPlan {
   const index = new PropIndex(defs);
   const formulas = defs.filter((d) => d.type === "formula");
@@ -405,7 +388,6 @@ export function planFormulas(defs: readonly PropDef[]): FormulaPlan {
       errors.set(d.id, [err.error]);
     }
   }
-  // topological order with cycle detection (three-color DFS)
   const color = new Map<string, 0 | 1 | 2>();
   const sorted: string[] = [];
   const inCycle = new Set<string>();
@@ -453,8 +435,6 @@ export function planFormulas(defs: readonly PropDef[]): FormulaPlan {
   return { order, errors, types, volatile };
 }
 
-// ---------- execution ----------
-
 export class FormulaRuntimeError extends Error {
   constructor(
     readonly code: RuntimeErrorCode,
@@ -465,7 +445,6 @@ export class FormulaRuntimeError extends Error {
   }
 }
 
-/** What the formula reads from the row. */
 export interface RowData {
   id: string;
   props: Props;
@@ -473,15 +452,10 @@ export interface RowData {
   createdBy: PropActor | null;
   editedAt: string;
   editedBy: PropActor | null;
-  /**
-   * What comes from other rows: the titles of the linked rows (relation) and the rollup's value, by the
-   * property id. Whoever runs the formula loads them first; without them a relation is an empty list.
-   */
   extra?: Readonly<Record<string, FValue>>;
 }
 
 export interface EvalContext {
-  /** ms of "now" (now, today): one per recalculation, so the whole row sees the same instant. */
   now: number;
   names?: (a: PropActor) => string;
 }
@@ -490,13 +464,11 @@ function actorValue(a: PropActor, names?: (a: PropActor) => string): FValue {
   return { kind: "person", type: a.type, id: a.id, name: names?.(a) ?? a.id };
 }
 
-/** An instant recorded by the system (created/edited at): always with a time. */
 function instant(text: string | undefined): FValue {
   const ms = text ? Date.parse(text) : Number.NaN;
   return Number.isFinite(ms) ? { kind: "date", start: ms, time: true } : null;
 }
 
-/** Value of a stored property, as the formula sees it. */
 export function propValue(def: PropDef, row: RowData, names?: (a: PropActor) => string): FValue {
   return readPropValue(def, row, names);
 }
@@ -578,7 +550,6 @@ class RowEvaluator implements Evaluator {
     private readonly row: RowData,
     private readonly ctx: EvalContext,
     private readonly formulaValues: ReadonlyMap<string, FValue | FormulaRuntimeError>,
-    /** Steps already spent by the row's other formulas. */
     private readonly rowBudget: { steps: number },
   ) {}
 
@@ -589,12 +560,7 @@ class RowEvaluator implements Evaluator {
       this.fail("too_many_steps", [0, 0], { max: FORMULA_LIMITS.maxSteps });
   }
 
-  /**
-   * The single check on every value a function or operator makes, and on every property read. New text costs by its length: without
-   * this, `map(list, repeat("b", 100000))` fit in the steps. A new list costs one step per item, whichever
-   * function copied it: without this, `map(xs, reverse(xs))` copied millions of items for a few thousand
-   * steps. A number that is not finite is an error, never a value (it would be stored as null).
-   */
+  /** Charges text/list output cost and rejects non-finite numbers. */
   private made(v: FValue, at: Span): FValue {
     if (typeof v === "string" && v.length >= FORMULA_LIMITS.textPerStep)
       this.tick(Math.floor(v.length / FORMULA_LIMITS.textPerStep));
@@ -627,8 +593,7 @@ class RowEvaluator implements Evaluator {
         return out;
       }
       case "prop": {
-        // A property read is a door through which a list enters: a stored list is copied on every read
-        // (propValue) and another formula's list is handed over. Both pay per item, like a made value.
+        // Property reads copy/hand over lists, so charge per item.
         const def = this.index.resolve(n.ref);
         if (!def) return this.fail("dependency_error", n.at, { name: n.ref });
         if (def.type === "formula") {
@@ -727,7 +692,6 @@ class RowEvaluator implements Evaluator {
   }
 }
 
-/** Empty against a number/text/boolean becomes the other side's neutral value; against a date, the comparison is false. */
 function coerceForCompare(a: FValue, b: FValue): [FValue, FValue] {
   const neutral = (other: FValue): FValue =>
     typeof other === "number"
@@ -744,13 +708,10 @@ function coerceForCompare(a: FValue, b: FValue): [FValue, FValue] {
 }
 
 export interface RowResult {
-  /** JSON values per formula id (absent = empty). */
   computed: Record<string, ComputedJson>;
-  /** Steps spent (sum over the formulas). */
   steps: number;
 }
 
-/** Runs the table's formulas on a row. */
 export function evaluateRow(
   plan: FormulaPlan,
   defs: readonly PropDef[],
@@ -790,7 +751,6 @@ export function evaluateRow(
   return { computed, steps };
 }
 
-/** Evaluates a standalone formula on a row (preview in the editor). */
 export function previewFormula(
   src: string,
   defs: readonly PropDef[],

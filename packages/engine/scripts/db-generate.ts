@@ -1,4 +1,3 @@
-// Runs `drizzle-kit generate` forwarding CLI flags, then compacts generated `meta/*_snapshot.json` files.
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { compactSnapshots } from "./compact-snapshots.ts";

@@ -1,4 +1,3 @@
-// Projects, project members, custom per-project statuses, checklists, tags, My Work, bulk actions, and templates.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";

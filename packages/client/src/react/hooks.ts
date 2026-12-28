@@ -1,4 +1,3 @@
-// Queries and mutations over the client, keyed by method and arguments.
 import {
   type UseMutationOptions,
   type UseQueryOptions,
@@ -15,7 +14,6 @@ import type { RealtimeClient, RealtimeEvent } from "../realtime/socket.ts";
 import { type KeyPrefix, prefixKey, type QueryKeyOf, queryKey } from "./keys.ts";
 import { useVanrContext } from "./provider.tsx";
 
-/** Retries a failed query only when trying again can help, up to this many times. */
 export const QUERY_RETRIES = 3;
 
 export const shouldRetry = (failureCount: number, error: unknown): boolean =>
@@ -34,7 +32,6 @@ export type ApiQueryOptions<K extends MethodName> = Omit<
   "queryFn" | "queryKey"
 >;
 
-/** `useApiQuery("listChannels", { workspaceId })`. Pass `enabled: false` while an argument is unknown. */
 export function useApiQuery<K extends MethodName>(
   method: K,
   args: ArgsOf<K> | undefined,
@@ -53,11 +50,9 @@ export type ApiMutationOptions<K extends MethodName> = Omit<
   UseMutationOptions<ResultOf<K>, ApiError, ArgsOf<K>>,
   "mutationFn"
 > & {
-  /** What the change made stale; refetched after it succeeds, before `onSuccess`. */
   invalidates?: (args: ArgsOf<K>, result: ResultOf<K>) => KeyPrefix[];
 };
 
-/** `useApiMutation("createChannel").mutate({ workspaceId, body })`. */
 export function useApiMutation<K extends MethodName>(method: K, options: ApiMutationOptions<K> = {}) {
   const client = useVanrClient();
   const qc = useQueryClient();
@@ -77,7 +72,7 @@ export function useApiMutation<K extends MethodName>(method: K, options: ApiMuta
   });
 }
 
-/** Runs `handler` for each event of this type while mounted (the latest handler, without resubscribing). */
+/** Always invokes the latest `handler` without resubscribing. */
 export function useRealtimeEvent<E extends BrowserEventName>(
   type: E,
   handler: (event: RealtimeEvent<E>) => void,

@@ -1,4 +1,3 @@
-// Decisions: one queue for what waits on a person (approvals, knowledge gaps, process asks, handoffs).
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e } from "../endpoint.ts";
@@ -10,9 +9,9 @@ const D = `${W}/:decisionId` as const;
 export interface ResolveDecisionBody {
   choice: string;
   note?: string;
-  /** The payload the person saw; a changed item answers 409. */
+  /** Returns 409 if the item changed since approval. */
   payloadHash?: string;
-  /** A wiki page written in the same transaction as the resolution (`pageId: null` creates one). */
+  /** Written in the same transaction (`pageId: null` creates one). */
   wiki?: {
     pageId: string | null;
     title: string;
@@ -20,7 +19,6 @@ export interface ResolveDecisionBody {
     docKind?: T.WikiDocKind;
     version?: number;
   };
-  /** A precedent for the sector or the process, written in the same transaction. */
   precedent?: {
     text: string;
     kind?: "decision" | "fact" | "lesson" | "preference";
@@ -38,7 +36,6 @@ export const decisions = {
     cursor?: string;
     limit?: number;
   }>(),
-  /** How much the official knowledge decided alone, for a sector or the workspace. */
   getDecisionCoverage: e("GET", `${W}/coverage`, C.KnowledgeCoverage).query<{
     window?: T.CoverageWindow;
     sectorId?: string;

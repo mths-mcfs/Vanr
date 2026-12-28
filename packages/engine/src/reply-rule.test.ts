@@ -40,7 +40,6 @@ describe("who answers", () => {
       ids: ["eva"],
       reason: "dm",
     });
-    // Silence is a channel setting: a mention in a DM still calls a silent agent.
     expect(
       whoAnswers({ ...base, isDm: true, members: [{ id: "eva", mode: "silent" }], agentMentionIds: ["eva"] }),
     ).toMatchObject({ ids: ["eva"], silenced: [], reason: "mention" });

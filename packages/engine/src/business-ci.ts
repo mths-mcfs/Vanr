@@ -1,14 +1,3 @@
-// Business CI: checks an action against the workspace's official policies before it runs. A verdict has four
-// outcomes: approved, blocked, gap_evidence (a fact the policy needs is missing) and gap_criterion (no usable
-// policy covers the action).
-//
-// This module holds the parts with no model and no database: the deterministic stage over a policy's
-// machine-readable rules (`policy_spec_json`) and Base numbers, the cache key for the semantic reviewer and the
-// fail-closed reader of that reviewer's answer.
-//
-// The effect gate always wins. A verdict carries the gate's decision for the same call, and "approved" never
-// turns an "ask" into "allow": K3 stays with a person and the rule of two still asks. Business CI can only
-// add a reason to stop.
 import type { EffectClass } from "@vanr/contract";
 import { z } from "zod";
 import { filterSchema } from "./bases/view";
@@ -25,7 +14,6 @@ import {
 export const BUSINESS_CI_OUTCOMES = ["approved", "blocked", "gap_evidence", "gap_criterion"] as const;
 export type BusinessCIOutcome = (typeof BUSINESS_CI_OUTCOMES)[number];
 
-/** Worst first: combining verdicts keeps the earliest of these. */
 const SEVERITY: readonly BusinessCIOutcome[] = ["blocked", "gap_criterion", "gap_evidence", "approved"];
 
 export function worstOutcome(outcomes: readonly BusinessCIOutcome[]): BusinessCIOutcome {
@@ -37,7 +25,6 @@ type Comparator = (typeof COMPARATORS)[number];
 
 const factName = z.string().regex(/^[a-z][a-z0-9_.]{0,63}$/);
 
-/** A number in a rule: a constant, a fact about the action, or a figure read from a Base. */
 const operand = z.union([
   z.strictObject({ value: z.number() }),
   z.strictObject({ fact: factName }),
@@ -56,7 +43,6 @@ const policyRule = z.discriminatedUnion("kind", [
     right: operand,
     message: z.string().min(1).max(500),
   }),
-  /** The highest effect class this policy lets through. */
   z.strictObject({
     kind: z.literal("max_effect"),
     id: ruleId,
@@ -66,7 +52,6 @@ const policyRule = z.discriminatedUnion("kind", [
 ]);
 export type PolicyRule = z.infer<typeof policyRule>;
 
-/** A Base figure a rule reads as `{ "base": name }`: one aggregate over one table, read live at each check. */
 export const policyBaseQuery = z.strictObject({
   name: factName,
   databaseId: z.string().min(1).max(100),
@@ -76,10 +61,8 @@ export const policyBaseQuery = z.strictObject({
   filter: filterSchema.nullable().optional(),
 });
 
-/** The machine-readable part of a policy page (`policy_spec_json`). */
 export const policySpecSchema = z.strictObject({
   version: z.literal(1),
-  /** Tools the policy covers. Absent: every action. */
   appliesTo: z.strictObject({ tools: z.array(z.string().min(1).max(100)).min(1).max(100) }).optional(),
   rules: z.array(policyRule).min(1).max(100),
   baseQueries: z.array(policyBaseQuery).max(10).optional(),
@@ -87,16 +70,13 @@ export const policySpecSchema = z.strictObject({
 export type PolicySpec = z.infer<typeof policySpecSchema>;
 
 export interface BusinessCIPolicy {
-  /** Wiki page id. */
   id: string;
-  /** The page's `policy_spec_json`. Null on a text-only policy, which only the semantic stage reads. */
   spec: unknown;
-  /** Figures resolved from this policy's own `baseQueries`; present keys take precedence over shared `baseFacts`. */
+  /** Policy-specific `baseQueries` override shared `baseFacts`. */
   baseFacts?: Readonly<Record<string, number | undefined>>;
 }
 
 export interface BusinessCIAction extends GateCall {
-  /** Numbers about the action itself (discount_pct, amount_cents, margin_pct). */
   facts?: Readonly<Record<string, number>>;
 }
 
@@ -107,10 +87,6 @@ export interface BusinessCIFinding {
   message: string;
 }
 
-/**
- * Who may let the action run, from the effect gate alone: `auto` (the gate allows), `reviewer` (the gate asks
- * and the model reviewer may decide), `human` (the gate asks and only a person decides) or `denied`.
- */
 export type Authorization = "auto" | "reviewer" | "human" | "denied";
 
 export interface BusinessCIVerdict {
@@ -118,7 +94,6 @@ export interface BusinessCIVerdict {
   findings: BusinessCIFinding[];
   gate: GateDecision;
   authorization: Authorization;
-  /** A text-only policy covers the action and the semantic review has not been combined in yet. */
   semanticPending: boolean;
 }
 
@@ -147,17 +122,11 @@ function compare(left: number, op: Comparator, right: number): boolean {
   }
 }
 
-/**
- * Stage one of Business CI, with no model: runs the effect gate on the call and every applicable policy rule.
- * A missing or non-finite fact is a `gap_evidence`; a policy whose spec does not parse, or no policy that
- * covers the action's tool, is a `gap_criterion`; a failed rule, a class above a policy's `max_effect` or a
- * gate deny is `blocked`. A text-only policy leaves `semanticPending` set until `combineVerdicts`.
- */
+/** Deterministic gate + rules: missing fact = gap_evidence; invalid/missing policy = gap_criterion. */
 export function evaluateDeterministicPolicies(input: {
   run: RunRisk;
   action: BusinessCIAction;
   policies: readonly BusinessCIPolicy[];
-  /** Figures read from Bases for this action, by name. */
   baseFacts?: Readonly<Record<string, number>>;
 }): BusinessCIVerdict {
   const { action, policies } = input;
@@ -232,10 +201,7 @@ export function evaluateDeterministicPolicies(input: {
   };
 }
 
-/**
- * Adds the semantic reviewer's verdict to the deterministic one. The worse outcome wins, and the gate's
- * decision and authorization stay as they were: the reviewer cannot authorize anything.
- */
+/** Worse outcome wins; the semantic reviewer never overrides the gate decision. */
 export function combineVerdicts(
   deterministic: BusinessCIVerdict,
   semantic: SemanticVerdict,
@@ -255,16 +221,11 @@ export function combineVerdicts(
   };
 }
 
-/** True only when the policies approve, no semantic review is pending and the effect gate allows on its own. */
 export function runsWithoutPerson(verdict: BusinessCIVerdict): boolean {
   return verdict.outcome === "approved" && !verdict.semanticPending && verdict.authorization === "auto";
 }
 
-/**
- * Cache key of a semantic review: SHA-256 (hex) over the policies (text and rules, in any order) and the action
- * (tool, class, destination, input and facts), as the JSON the reviewer receives: a `Date` counts by its ISO
- * text. A changed policy or action misses the cache; a non-finite number or a bigint throws.
- */
+/** SHA-256 over policies + action; throws on non-finite numbers or bigint. */
 export function businessCICacheKey(
   policies: readonly { id: string; text: string; spec: unknown }[],
   action: BusinessCIAction,
@@ -297,9 +258,7 @@ export function businessCICacheKey(
 export interface SemanticVerdict {
   outcome: BusinessCIOutcome;
   reason: string;
-  /** Policy ids the reviewer cited. */
   citations: string[];
-  /** The answer was off format and was read as `blocked`. */
   malformed: boolean;
 }
 
@@ -313,10 +272,7 @@ const FENCE = /^```(?:json)?\n([\s\S]*)\n```$/;
 const JSON_TOKEN =
   /[ \t\n\r]*(?:([{}[\]:,])|("(?:[^"\\]|\\.)*")|(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)|(true|false|null))/y;
 
-/**
- * JSON.parse that also refuses an object with the same member name twice, compared after unescaping. Strings and
- * numbers are decoded by JSON.parse itself, so escapes and control characters follow the standard.
- */
+/** Rejects duplicate object keys after JSON escape decoding. */
 function parseStrictJson(text: string): unknown {
   const tokens: string[] = [];
   const end = text.trimEnd().length;
@@ -373,12 +329,7 @@ function parseStrictJson(text: string): unknown {
   return out;
 }
 
-/**
- * Reads the blind reviewer's answer: exactly one JSON object `{outcome, reason, citations?}`, alone or in one
- * ```json fence. Anything else is `blocked` with `malformed: true`: prose around the object, an unknown or
- * repeated key, an outcome outside the four, a citation of a policy the reviewer was not shown, or an approval
- * that cites none of the policies it was shown (with no policy shown, an approval needs no citation).
- */
+/** Parses one strict JSON verdict; malformed or uncited approvals fail closed as `blocked`. */
 export function parseSemanticVerdict(text: string, shownPolicyIds: readonly string[]): SemanticVerdict {
   const refuse = (why: string): SemanticVerdict => ({
     outcome: "blocked",

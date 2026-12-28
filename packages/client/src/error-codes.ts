@@ -1,5 +1,3 @@
-// The error codes the server can answer with (the `code` of `{ "error": { code, message } }`).
-// Kept in step with the server by hand; a code missing here still reaches the app as `http_<status>`.
 export const SERVER_ERROR_CODES = [
   "access.unknown_connection",
   "access.unknown_scope",

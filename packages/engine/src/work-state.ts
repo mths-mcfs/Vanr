@@ -1,10 +1,3 @@
-// Work states and activities. One work state enum for chat, team, assignment, inbox, issue, routine and
-// debate; the activity kinds of a run; and the table of tone, icon and text.
-//
-// The state comes from the server's event (the stored status), never from guessing in the web app. Each
-// screen converts its status with the functions below and draws it with WORK_STATE_VISUAL.
-//
-// No database or Bun dependency: the web app imports this file. The status types are the contract's.
 import type {
   AssignmentStatus,
   DebateStatus,
@@ -16,10 +9,7 @@ import type {
   WorkStateName,
 } from "@vanr/contract";
 
-/**
- * running: an agent working · blocked_on_you: stopped, waiting on a person · stopped: stopped without news
- * (stale) or paused · due: scheduled, with a time · failed: failed · done: done or closed.
- */
+/** running · blocked_on_you · stopped (stale/paused) · due · failed · done. */
 export const WORK_STATES = [
   "running",
   "blocked_on_you",
@@ -29,16 +19,12 @@ export const WORK_STATES = [
   "done",
 ] as const satisfies readonly WorkStateName[];
 
-/** Tone of the UI Chip (blue agent, amber waiting on you, green done, red failed). */
 type WorkTone = "agent" | "waiting" | "neutral" | "done" | "danger";
 
 interface WorkStateVisual {
   tone: WorkTone;
-  /** Icon name from the UI kit (IconName). */
   icon: "sparkle" | "question" | "pause" | "clock" | "warning" | "check";
-  /** i18n key of the short label. */
   labelKey: `workState.${WorkStateName}`;
-  /** Announce in a polite region when entering this state. */
   announce: boolean;
 }
 
@@ -50,8 +36,6 @@ export const WORK_STATE_VISUAL: Record<WorkStateName, WorkStateVisual> = {
   failed: { tone: "danger", icon: "warning", labelKey: "workState.failed", announce: true },
   done: { tone: "done", icon: "check", labelKey: "workState.done", announce: true },
 };
-
-// ---- stored statuses → work state ----
 
 export function runWorkState(status: RunStatus): WorkStateName {
   switch (status) {
@@ -70,7 +54,6 @@ export function runWorkState(status: RunStatus): WorkStateName {
   }
 }
 
-/** `waitingOnPerson`: a pending decision, review, command or submission (the threads' action-needed rule). */
 export function assignmentWorkState(
   status: AssignmentStatus,
   o: { waitingOnPerson: boolean; stale?: boolean },
@@ -121,10 +104,7 @@ export function routineRunWorkState(status: RoutineRunStatus): WorkStateName {
   return "done";
 }
 
-/**
- * The agent's session tied to an issue (`issue_sessions`). `stale` isn't stored: it is an open session with
- * no news for too long, worked out when read.
- */
+/** `stale` is computed on read, never stored. */
 export const ISSUE_SESSION_STATES = [
   "pending",
   "active",
@@ -158,39 +138,26 @@ export function debateWorkState(status: DebateStatus, o: { waitingPerson: boolea
   return o.waitingPerson ? "blocked_on_you" : "running";
 }
 
-// ---- activities of a run ----
-
 const ACTIVITY_KINDS = ["thought", "action", "elicitation", "response", "error"] as const;
-/**
- * thought: the agent's intermediate speech · action: a tool call (with its result) · elicitation: a question or
- * approval for a person · response: the final answer · error: a failure.
- */
 type ActivityKind = (typeof ACTIVITY_KINDS)[number];
 
 export interface Activity {
   kind: ActivityKind;
   runId: string;
-  /** Order within the run (the run event's seq). */
   seq: number;
   at: string;
   text?: string;
-  /** action: the tool's name, a summary of its input and its result (no result: still running). */
   tool?: string;
-  /** action: the call's id, the same as the live `run.tool_call` events'. */
   toolUseId?: string;
   detail?: string;
   ok?: boolean;
-  /** action: the start of the result (up to 2,000 characters). */
   output?: string;
-  /** action: the command's raw terminal (only its end, past the cap), and whether its start was dropped. */
   terminal?: string;
   terminalCut?: boolean;
-  /** elicitation: the linked approval or question. */
   approvalId?: string;
   questionId?: string;
 }
 
-/** A stored step (run events). */
 export interface StoredStep {
   seq: number;
   kind: "text" | "tool_call" | "tool_result";
@@ -200,17 +167,14 @@ export interface StoredStep {
     name?: string;
     isError?: boolean;
     toolUseId?: string;
-    /** tool_call: what the agent said before calling (it becomes a thought) and the input. */
     commentary?: string;
     input?: unknown;
-    /** tool_result: what the tool returned, and the command's raw terminal (only its end, past the cap). */
     content?: string;
     terminal?: string;
     terminalCut?: boolean;
   };
 }
 
-/** The tool the agent shows the short plan of its work with. */
 export const PLAN_TOOL = "update_plan";
 export const PLAN_STEP_STATUSES = ["pending", "in_progress", "done", "canceled"] as const;
 export type PlanStepStatus = (typeof PLAN_STEP_STATUSES)[number];
@@ -219,7 +183,6 @@ export interface PlanStep {
   status: PlanStepStatus;
 }
 
-/** The plan in an `update_plan` input (the whole input replaces the plan); null when it isn't one. */
 export function planOf(input: unknown): PlanStep[] | null {
   const steps = (input as { steps?: unknown } | null)?.steps;
   if (!Array.isArray(steps)) return null;
@@ -232,7 +195,6 @@ export function planOf(input: unknown): PlanStep[] | null {
   return out;
 }
 
-/** The run's latest plan (its last `update_plan`), or null when the agent made none. */
 export function planFromSteps(steps: readonly StoredStep[]): PlanStep[] | null {
   for (let i = steps.length - 1; i >= 0; i--) {
     const s = steps[i];
@@ -241,7 +203,6 @@ export function planFromSteps(steps: readonly StoredStep[]): PlanStep[] | null {
   return null;
 }
 
-/** A short summary of the input for the tool's line: the first text it has. */
 export function toolDetail(input: unknown): string | null {
   if (typeof input !== "object" || input === null) return null;
   for (const value of Object.values(input)) {
@@ -255,12 +216,7 @@ export function toolDetail(input: unknown): string | null {
 
 const OUTPUT_PREVIEW = 2000;
 
-/**
- * Activities of a run from its stored steps (the runtime stores them so: what the agent said before a tool goes in
- * that tool_call, and every text step was posted as a message). The commentary becomes a thought; a text, a
- * response; each tool's result joins its action; `ask_user` and `request_approval` become elicitation. The
- * `update_plan` stays out (it is the plan, `planFromSteps`).
- */
+/** Commentary becomes thought, tool results join actions, and `update_plan` is excluded. */
 export function activitiesFromSteps(runId: string, steps: readonly StoredStep[], failed = false): Activity[] {
   const out: Activity[] = [];
   const byUse = new Map<string, Activity>();

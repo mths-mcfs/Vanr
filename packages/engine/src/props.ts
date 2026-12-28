@@ -1,10 +1,3 @@
-// Typed properties. One format for wiki page properties, database rows and issue fields: the
-// definition (PropDef), the value stored in `props jsonb` keyed by the property id (so a rename does
-// not break anything), validation on write and formatting on read.
-//
-// Formulas are a property type here; their engine lives in `formula/`. Relation and rollup only make sense
-// in a database (the wiki and the issues don't offer them): a relation keeps the ids of rows of another
-// source, and a rollup is computed from them, like a formula.
 import { z } from "zod";
 
 export const PROP_TYPES = [
@@ -28,7 +21,7 @@ export const PROP_TYPES = [
 ] as const;
 export type PropType = (typeof PROP_TYPES)[number];
 
-/** Types the system fills in: writes are rejected. */
+/** System-computed property types; direct writes are rejected. */
 export const COMPUTED_TYPES: ReadonlySet<PropType> = new Set([
   "created_time",
   "creator",
@@ -38,10 +31,8 @@ export const COMPUTED_TYPES: ReadonlySet<PropType> = new Set([
   "rollup",
 ]);
 
-/** Linked rows per relation cell. */
 export const MAX_RELATED = 100;
 
-/** Rollup functions, over the value of a property of the linked rows. */
 export const ROLLUP_FNS = [
   "show_original",
   "show_unique",
@@ -71,42 +62,25 @@ export type RollupFn = (typeof ROLLUP_FNS)[number];
 export interface PropOption {
   id: string;
   name: string;
-  /** A tone name from packages/ui (neutral, agent, waiting, done, danger) or a free color. */
   color?: string;
 }
 
 export interface PropDef {
-  /** Stable id (`prop_…`): the key in `props`. */
   id: string;
   name: string;
   type: PropType;
-  /** select, multi_select and status. */
   options?: PropOption[];
-  /** status: groups (to do, in progress, done) with the option ids. */
   groups?: { todo: string[]; inProgress: string[]; done: string[] };
-  /** number: display format. */
   numberFormat?: "plain" | "percent" | "currency_brl" | "currency_usd";
-  /** date: also stores the time. */
   withTime?: boolean;
-  /**
-   * formula: the expression keeps references by id (`prop("prop_…")`) so a rename does not break it;
-   * the screen shows them by name. `resultType` is the type inferred on the last schema save. The value
-   * lives in `computed`, not in `props` (engine in `formula/`).
-   */
+  /** Stores refs by id (`prop("prop_...")`) so renames never break formulas. */
   formula?: { expression: string; resultType?: FormulaResultType };
-  /** relation: the source (`dbt_…`) of the linked rows; the value is the list of row ids (`dbr_…`). */
   relation?: { tableId: string };
-  /**
-   * rollup: `fn` over the property `targetPropId` of the rows linked by the relation `relationPropId`.
-   * The value lives in `computed`, like a formula's; `resultType` is saved with the schema.
-   */
   rollup?: { relationPropId: string; targetPropId: string; fn: RollupFn; resultType?: FormulaResultType };
 }
 
-/** Type of a formula result (the same as in `formula/index.ts`). */
 export type FormulaResultType = "number" | "text" | "boolean" | "date" | "person" | "list" | "any";
 
-/** A person or an agent: the same shape as the client's `ActorRef` (`person` is the user id). */
 export interface PropActor {
   type: "person" | "agent";
   id: string;
@@ -122,21 +96,16 @@ export type PropValue =
   | PropActor[]
   | null;
 
-/** Stored value: `{ [propId]: value }`. A property without a value is absent (not `null`). */
+/** Stored property map `{ [propId]: value }`; an unset property is absent rather than `null`. */
 export type Props = Record<string, PropValue>;
 
-/**
- * Checkbox words, one list for every reader (CSV inference and parsing, front matter). Case is ignored.
- * Portuguese yes/no stay accepted on import.
- */
+/** Shared EN/PT-BR checkbox words for CSV and frontmatter. */
 export const CHECKED_WORDS = ["true", "yes", "sim", "x", "1", "✓", "✔"] as const;
 export const UNCHECKED_WORDS = ["false", "no", "não", "nao", "0"] as const;
 const CHECKED: ReadonlySet<string> = new Set(CHECKED_WORDS);
 const CHECKBOX_WORDS: ReadonlySet<string> = new Set([...CHECKED_WORDS, ...UNCHECKED_WORDS]);
 
-/** The text means a checked box. */
 export const isChecked = (text: string) => CHECKED.has(text.trim().toLowerCase());
-/** The text is a checkbox word, checked or not. */
 export const isCheckboxWord = (text: string) => CHECKBOX_WORDS.has(text.trim().toLowerCase());
 
 export type PropError = { propId: string; code: "unknown_prop" | "read_only" | "invalid" | "unknown_option" };
@@ -146,7 +115,6 @@ export type PropError = { propId: string; code: "unknown_prop" | "read_only" | "
 const BAD_TEXT = /\u0000|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 const BAD_TEXT_ALL = new RegExp(BAD_TEXT.source, "g");
 
-/** A value Postgres stores: no text inside it (keys included) has a NUL or a lone surrogate half. */
 export function isStorable(v: unknown): boolean {
   if (typeof v === "string") return !BAD_TEXT.test(v);
   if (Array.isArray(v)) return v.every(isStorable);
@@ -155,12 +123,10 @@ export function isStorable(v: unknown): boolean {
   return true;
 }
 
-/** Text Postgres stores: NUL is dropped, a lone surrogate half becomes U+FFFD. */
 export function storableText(s: string): string {
   return s.replace(BAD_TEXT_ALL, (c) => (c === "\u0000" ? "" : "\uFFFD"));
 }
 
-/** Does the day exist in the (proleptic Gregorian) calendar? Years 0 to 9999 as written, no shift. */
 export function isCalendarDay(year: number, month: number, day: number): boolean {
   if (month < 1 || month > 12 || day < 1) return false;
   const d = new Date(0);
@@ -169,7 +135,6 @@ export function isCalendarDay(year: number, month: number, day: number): boolean
   return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
 }
 
-/** A calendar day, or an ISO instant with valid clock fields and an explicit offset. */
 export function isCalendarIso(text: string): boolean {
   const m =
     /^(\d{4})-(\d{2})-(\d{2})(?:T([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))?$/.exec(
@@ -206,8 +171,8 @@ function schemaFor(def: PropDef): z.ZodType<PropValue> {
 }
 
 /**
- * Validates a (partial) write: only the keys sent. `null` clears the value. Rejects an unknown
- * property, a computed type and an option that does not exist. Returns the new props (old + write).
+ * Validates a partial property write: `null` clears a value; rejects unknown properties, computed types,
+ * and unknown select/status options. Returns merged props (`old + patch`).
  */
 export function applyProps(
   defs: readonly PropDef[],
@@ -250,7 +215,6 @@ export function applyProps(
   return errors.length ? { ok: false, errors } : { ok: true, props: next };
 }
 
-/** Short text for tables, CSV and search. Dates and numbers in a stable format (the front end localizes). */
 export function propText(
   def: PropDef,
   value: PropValue | undefined,
@@ -285,7 +249,6 @@ export function propText(
   }
 }
 
-/** The option names of a multi-select's text: a JSON list of strings, or the older form separated by commas. */
 export function multiNames(t: string): string[] {
   if (t.startsWith("[")) {
     try {
@@ -298,7 +261,6 @@ export function multiNames(t: string): string[] {
   return t.split(",").map((s) => s.trim());
 }
 
-/** Reads text (CSV, front matter): the inverse of propText for the editable types. */
 export function parsePropText(def: PropDef, text: string): PropValue | undefined {
   // Empty text is a value; an empty cell of another type means no value.
   if (def.type === "text") return text;
@@ -339,8 +301,6 @@ export function parsePropText(def: PropDef, text: string): PropValue | undefined
   }
 }
 
-// ---------- property definitions (the schema of a table) ----------
-
 export const MAX_PROPS = 200;
 export const MAX_OPTIONS = 200;
 
@@ -352,7 +312,6 @@ const optionSchema = z
   })
   .strict();
 
-/** A definition received from outside (API, agent tool). */
 export const propDefSchema = z
   .object({
     id: z.string().regex(/^[\w-]{1,64}$/),
@@ -402,12 +361,6 @@ export type DefsError =
   | { code: "bad_rollup"; propId: string }
   | { code: "too_many_props" };
 
-/**
- * Checks a whole schema: unique ids and names (names compared without case), unique options, status
- * groups only with options that exist, formulas with an expression, a relation with its source and a rollup
- * over a relation of the same schema. Formula types belong to the engine (`formula/`); whether the source
- * and the rollup's target exist is checked by the server, which reads the other source.
- */
 export function checkDefs(defs: readonly PropDef[]): DefsError[] {
   const errors: DefsError[] = [];
   if (defs.length > MAX_PROPS) errors.push({ code: "too_many_props" });
@@ -442,7 +395,6 @@ export function checkDefs(defs: readonly PropDef[]): DefsError[] {
   return errors;
 }
 
-/** Text of any stored value, without looking at the type (the basis of the conversion when the type changes). */
 export function rawText(value: unknown): string {
   if (value === null || value === undefined) return "";
   if (Array.isArray(value)) return value.map(rawText).filter(Boolean).join(", ");
@@ -456,9 +408,8 @@ export function rawText(value: unknown): string {
 }
 
 /**
- * Brings the values in line with the current schema: drops deleted properties and computed types, keeps
- * what is valid and converts the rest through text (a number in text becomes a number, an option name
- * becomes the option). What does not convert is dropped. Runs on the recalculation after a type change.
+ * Reconciles stored props after schema changes: drops deleted/computed properties, keeps valid values,
+ * converts compatible values via text, and drops values that fail conversion.
  */
 export function normalizeProps(defs: readonly PropDef[], props: Props): Props {
   const byId = new Map(defs.map((d) => [d.id, d]));

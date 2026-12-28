@@ -1,4 +1,3 @@
-// Anthropic provider: the Messages API streamed, with tools and caching of the prefix (tools + system).
 import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
 import { COMPUTER_OFF, COMPUTER_TOOLSET } from "./computer";
@@ -19,7 +18,6 @@ import {
 } from "./types";
 
 const JSON_RETRIES = 2;
-/** Beta of the advisor tool. */
 export const ADVISOR_BETA = "advisor-tool-2026-03-01";
 
 function searchResultParam(r: SearchResultBlock): Anthropic.SearchResultBlockParam {
@@ -82,7 +80,6 @@ function toParam(m: ModelMessage): Anthropic.MessageParam {
   return { role: m.role, content };
 }
 
-/** The stop reason as text: a value this version does not know reads as `other`. */
 function stopOf(reason: string | null): StopReason {
   switch (reason) {
     case "end_turn":
@@ -101,8 +98,8 @@ function stopOf(reason: string | null): StopReason {
   }
 }
 
-// The response is outside data: it is checked here, once, and converted to the runtime's types. What
-// does not fit is an invalid response (the turn fails with a ModelError), never a guess.
+// Provider responses are untrusted external data: validate once into runtime types and fail with
+// `ModelError` on schema mismatches instead of guessing values.
 
 /** A token count: a non-negative integer. A negative one would turn a call into credit. */
 const tokenCount = z.number().int().nonnegative();
@@ -118,12 +115,11 @@ const ApiText = z.object({
   text: z.string(),
   citations: z.array(z.looseObject({ type: z.string() })).nullish(),
 });
-/** A tool block needs an id: without it the result cannot be matched back to the call. */
+/** Tool blocks require a non-empty `id` so tool results can be matched back to the call. */
 const ApiToolUse = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   input: z.unknown().optional(),
-  /** A toolset's action (`computer`): the name is the action and the family comes here. */
   toolset_name: z.string().min(1).nullish(),
 });
 
@@ -143,7 +139,7 @@ const ApiUsage = z.object({
 });
 
 const isNumber = z.custom<number>((v) => typeof v === "number");
-/** Has the shape of an iteration (a type and the two counts); anything else in the list is dropped. */
+/** Shape filter for iteration entries; malformed items without a type and numeric counts are dropped. */
 const IterationShape = z.object({ type: z.string(), input_tokens: isNumber, output_tokens: isNumber });
 /** An iteration with that shape whose counts are valid; invalid counts are an invalid response. */
 const ApiIteration = z.object({
@@ -170,7 +166,6 @@ function parse<T>(schema: z.ZodType<T>, value: unknown, what: string): T {
   return r.data;
 }
 
-/** The runtime's content from the assembled blocks (each one already checked when it arrived). */
 function contentOf(blocks: readonly Block[]): ModelContent[] {
   const out: ModelContent[] = [];
   for (const block of blocks) {
@@ -226,10 +221,7 @@ function iterationsOf(raw: unknown): UsageIteration[] {
   return out;
 }
 
-/**
- * The response usage in the runtime's format: 1 h cache, speed, region and each iteration. With no
- * well-formed iteration, the top-level usage is the whole call.
- */
+/** Parses provider usage (cache tiers, speed, geo, iterations); falls back to top-level usage if no valid iterations exist. */
 export function usageOf(raw: unknown): Usage {
   const u = parse(ApiUsage, raw, "usage");
   const iterations = iterationsOf(u.iterations);
@@ -247,13 +239,9 @@ export function usageOf(raw: unknown): Usage {
   };
 }
 
-// ---- The stream, one event at a time ----
-
-/** A content block as it arrived (fields the SDK may add are kept: the block goes back unchanged). */
 type Block = { type: string } & Record<string, unknown>;
 const AnyBlock = z.looseObject({ type: z.string() });
 const ApiThinking = z.object({ thinking: z.string(), signature: z.string().optional() });
-/** Block types whose input arrives as JSON pieces (`input_json_delta`). */
 const TOOL_INPUT_BLOCKS = new Set(["tool_use", "server_tool_use", "mcp_tool_use"]);
 
 const BlockEvent = z.object({ index: z.number().int().nonnegative() });
@@ -276,7 +264,6 @@ const JsonDelta = z.object({ partial_json: z.string() });
 const ThinkingDelta = z.object({ thinking: z.string() });
 const SignatureDelta = z.object({ signature: z.string() });
 
-/** Tool input that is not JSON once its block closes: the one failure worth a fresh request. */
 class ToolInputJsonError extends Error {}
 
 function malformed(message: string): ModelError {
@@ -291,12 +278,7 @@ const COUNTERS = [
   "cache_creation_input_tokens",
 ] as const;
 
-/**
- * The stream as a small automaton: `message_start` once, then blocks opened, filled and closed one
- * at a time in index order, then `message_delta`s and `message_stop`. Every event is checked against
- * the state and its schema when it arrives, before anything is accumulated or handed on; what does not
- * fit is an invalid response. Unknown event and delta types are skipped, as the SDK skips them.
- */
+/** Validates SSE state transitions and schemas per event; skips unknown event/delta types. */
 class StreamAssembler {
   private phase: "before" | "message" | "stopped" = "before";
   private readonly blocks: Block[] = [];
@@ -307,7 +289,6 @@ class StreamAssembler {
   endedWith: string | null = null;
   toolInputError: ToolInputJsonError | null = null;
 
-  /** Checks one event and returns what the consumer sees now (text pieces, the thinking signal). */
   push(raw: unknown): ModelEvent[] {
     const event = parse(AnyBlock, raw, "stream event");
     switch (event.type) {
@@ -377,16 +358,12 @@ class StreamAssembler {
     }
   }
 
-  /** The finished message: its blocks as they go back to the API, and its usage. */
   finish(): { blocks: Block[]; usage: Usage } {
     if (this.phase !== "stopped") throw malformed("the stream ended before message_stop");
     return { blocks: this.blocks, usage: usageOf(this.rawUsage()) };
   }
 
-  /**
-   * What the API reported so far for a message cut short (an abort, a dropped stream): billed all the
-   * same. Undefined before `message_start` or when the counts do not validate.
-   */
+  /** Usage already billed before an abort or dropped stream. */
   seenUsage(): Usage | undefined {
     if (this.phase === "before") return undefined;
     try {
@@ -489,7 +466,6 @@ function mapError(err: unknown, usage?: Usage): unknown {
   return usage ? new ModelError("network", err instanceof Error ? err.message : String(err), usage) : err;
 }
 
-/** The call's usage as ledger iterations, each carrying the call's speed, region and tier. */
 function paidIterations(usage: Usage): UsageIteration[] {
   const iterations = usage.iterations?.length ? usage.iterations : [{ ...usage, type: "message" }];
   return iterations.map((it) => ({
@@ -500,7 +476,6 @@ function paidIterations(usage: Usage): UsageIteration[] {
   }));
 }
 
-/** The tool definition as it goes over the wire. */
 function advisorTool(a: AdvisorSpec) {
   return {
     type: "advisor_20260301",
@@ -513,7 +488,6 @@ function advisorTool(a: AdvisorSpec) {
   } as const;
 }
 
-/** `fetch` only in tests: checks what goes over the wire without a network. */
 export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch } = {}): ModelProvider {
   const client = new Anthropic({ apiKey, maxRetries: 2, ...(opts.fetch ? { fetch: opts.fetch } : {}) });
   return {
@@ -521,7 +495,6 @@ export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch }
     async *stream(req: ModelRequest): AsyncIterable<ModelEvent> {
       const tools: Anthropic.ToolUnion[] = req.tools.map((t): Anthropic.ToolUnion => {
         if (t.builtin === "memory_20250818") return { type: "memory_20250818", name: "memory" };
-        // The screen toolset: no name nor screen size; what the machine can't do goes turned off.
         if (t.builtin === COMPUTER_TOOLSET)
           return {
             type: COMPUTER_TOOLSET,
@@ -535,11 +508,8 @@ export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch }
           ...(t.deferLoading ? { defer_loading: true } : {}),
         };
       });
-      // On-demand loading: with deferred tools, the API's search finds and loads them.
       if (req.tools.some((t) => t.deferLoading)) tools.push({ ...TOOL_SEARCH_TOOL });
-      // Advisor: a server tool in beta, outside the SDK's stable types. Its result (`advisor_tool_result`,
-      // encrypted on Opus 5.5) comes back in `raw` and is repeated unchanged in the following turns of the
-      // run; its cost comes in `usage.iterations` (advisor_message).
+      // Advisor results replay raw in `raw`; cost arrives in `usage.iterations`.
       if (req.advisor) tools.push(advisorTool(req.advisor) as unknown as Anthropic.ToolUnion);
       const options = {
         signal: req.signal,
@@ -550,8 +520,7 @@ export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch }
         stream: true,
         model: req.model,
         max_tokens: req.maxTokens,
-        // Tools come before the system prompt: the cache point on the system prompt covers both. A 1 h
-        // prefix may precede the 5 min tail below; the API refuses only the reverse order.
+        // Tools precede system so cache covers both; 1h prefix must precede 5m tail.
         system: [
           {
             type: "text",
@@ -561,7 +530,6 @@ export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch }
         ],
         tools,
         messages: req.messages.map(toParam),
-        // And the conversation history, on the last block.
         cache_control: { type: "ephemeral" },
       };
       const paid: UsageIteration[] = [];
@@ -595,7 +563,6 @@ export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch }
           yield { type: "turn", content, raw: blocks, stop, usage: billedUsage };
           return;
         } catch (err) {
-          // An attempt cut before its end still bills what its stream already reported.
           const seen = counted ? undefined : assembler.seenUsage();
           const spent = seen
             ? paid.length
@@ -604,8 +571,7 @@ export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch }
             : billedUsage;
           if (req.signal.aborted || err instanceof ModelError || err instanceof Anthropic.APIError)
             throw mapError(err, spent);
-          // With eager_input_streaming, an input that does not parse as JSON rejects the turn. Retries a
-          // few times, only if nothing was shown yet (otherwise the streamed text would come out twice).
+          // Retry `eager_input_streaming` JSON errors only before any output was streamed.
           if (err instanceof ToolInputJsonError) {
             if (!streamed && attempt < JSON_RETRIES) continue;
             throw new ModelError("invalid_tool_input", err.message, spent);

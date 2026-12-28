@@ -1,4 +1,3 @@
-// Auth tables (user, session, account and verification models), mapped by the Drizzle adapter of the auth library.
 import { boolean, index, pgTable, text } from "drizzle-orm/pg-core";
 import { createdAt, ts, updatedAt } from "./columns";
 
@@ -60,7 +59,6 @@ export const verifications = pgTable("verifications", {
   updatedAt: updatedAt(),
 });
 
-/** Landing page waitlist. The token confirms the email address. */
 export const waitlist = pgTable("waitlist", {
   email: text("email").primaryKey(),
   token: text("token").notNull().unique(),

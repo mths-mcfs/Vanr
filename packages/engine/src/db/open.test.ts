@@ -6,10 +6,8 @@ import { PGlite } from "@electric-sql/pglite";
 import { sql } from "drizzle-orm";
 import { openDb, schema } from "./index";
 
-/** Starting PGlite on disk takes several seconds. */
 const SLOW = 60_000;
 const dirs: string[] = [];
-/** A fresh data directory under the system temp dir (set TMPDIR to move it). */
 function dataDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "vanr-open-"));
   dirs.push(dir);
@@ -78,7 +76,6 @@ test(
   "an open that fails after taking the lock releases it",
   async () => {
     const dir = dataDir();
-    // A data directory that is not a Postgres one: PGlite cannot start on it.
     writeFileSync(join(dir, "PG_VERSION"), "not a version\n");
     await expect(openDb({ kind: "pglite", dataDir: dir })).rejects.toThrow();
     expect(existsSync(lockOf(dir))).toBe(false);

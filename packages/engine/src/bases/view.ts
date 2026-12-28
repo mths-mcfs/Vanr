@@ -1,7 +1,3 @@
-// Database views: type, filters, sorting, grouping, columns and quick filters, in the shape of the Notion
-// Views API. The server translates the filter to SQL over `props`/`computed`; `rowMatches` here is the
-// oracle of the same rule (the server test compares the two by fuzzing) and lets the front end update the
-// screen before the response arrives.
 import { z } from "zod";
 import { parseIso, utcMs } from "../formula/values";
 import { isCalendarIso, type PropActor, type PropDef } from "../props";
@@ -17,7 +13,6 @@ export const VIEW_TYPES = [
   "form",
 ] as const;
 
-/** Operator family of a property. */
 export type FilterKind =
   | "text"
   | "number"
@@ -43,7 +38,6 @@ export const OPS_BY_KIND = {
   list: ["contains", "not_contains", "empty", "not_empty"],
 } as const satisfies Record<FilterKind, readonly string[]>;
 
-/** Family of the property (formula and rollup: by the result type; relation: a list of row ids). */
 export function filterKind(def: PropDef): FilterKind {
   switch (def.type) {
     case "relation":
@@ -89,7 +83,6 @@ export function filterKind(def: PropDef): FilterKind {
   }
 }
 
-/** A date relative to today (UTC), resolved when the query runs. */
 export const RELATIVE_DATES = [
   "today",
   "tomorrow",
@@ -182,7 +175,6 @@ export const viewConfigSchema = z
     cardSize: z.enum(["small", "medium", "large"]).optional(),
     openMode: z.enum(["side", "center", "full"]).optional(),
     wrap: z.boolean().optional(),
-    /** Calendar and timeline (dates), chart, form and per-column summaries. */
     dateProp: z.string().max(64).nullable().optional(),
     endProp: z.string().max(64).nullable().optional(),
     chart: z
@@ -208,10 +200,7 @@ const num = z.number().finite();
 const listItem = z.union([word, num]);
 const who = z.union([actor, z.literal("me")]);
 
-/**
- * The value each operator accepts, per family; empty and not empty ignore the value. Without this, `eq`
- * with a list on a select was true in SQL and false in the oracle, and a person with a list became invalid SQL.
- */
+/** Rejects list values on select/person to match SQL validation. */
 const VALUES: { [K in FilterKind]: Partial<Record<(typeof OPS_BY_KIND)[K][number], z.ZodType>> } = {
   text: { eq: word, neq: word, contains: word, not_contains: word, starts_with: word, ends_with: word },
   number: { eq: num, neq: num, gt: num, gte: num, lt: num, lte: num },
@@ -232,7 +221,6 @@ const VALUES: { [K in FilterKind]: Partial<Record<(typeof OPS_BY_KIND)[K][number
     on_or_before: dateValue,
     on_or_after: dateValue,
     between: z.tuple([dateValue, dateValue]),
-    /** The date's span (start and end) touches [from, to]: the calendar and the timeline ask for the window. */
     overlaps: z.tuple([dateValue, dateValue]),
   },
   checkbox: { eq: z.boolean() },
@@ -240,7 +228,6 @@ const VALUES: { [K in FilterKind]: Partial<Record<(typeof OPS_BY_KIND)[K][number
   list: { contains: listItem, not_contains: listItem },
 };
 
-/** Problems of a filter against the schema (a property that does not exist, an operator or value that does not fit). */
 export function checkFilter(filter: Filter, defs: readonly PropDef[], depth = 1): string[] {
   if (depth > MAX_FILTER_DEPTH) return ["too_deep"];
   if ("and" in filter || "or" in filter) {
@@ -267,7 +254,6 @@ export function checkFilter(filter: Filter, defs: readonly PropDef[], depth = 1)
   return [];
 }
 
-/** The filter without the conditions the current schema rejects (a deleted column, a changed type or option). */
 export function pruneFilter(filter: Filter | null | undefined, defs: readonly PropDef[]): Filter | null {
   if (!filter) return null;
   if ("and" in filter || "or" in filter) {
@@ -286,7 +272,6 @@ export function countConditions(filter: Filter): number {
   return 1;
 }
 
-/** The view's effective filter: the saved one AND the quick filters that have a value. */
 export function effectiveFilter(
   config: ViewConfig,
   defs: readonly PropDef[],
@@ -321,13 +306,7 @@ function defaultOp(def: PropDef | undefined, value: unknown): string {
   return "eq";
 }
 
-// ---------- oracle ----------
-
-/**
- * Upper case the text filter ignores: ASCII and Latin-1 (all of Portuguese, for one). SQL does the same
- * mapping with `translate`, which does not depend on the database locale (ILIKE in a database with the C
- * locale does not match "Á" with "á").
- */
+/** ASCII + Latin-1 case fold matching Postgres `translate()` regardless of C locale. */
 export const FOLD_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞ";
 export const FOLD_LOWER = "abcdefghijklmnopqrstuvwxyzàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþ";
 
@@ -348,7 +327,7 @@ export function foldCase(s: string): string {
   }
   if (!hasUpper) return s;
   if (!hasNonLatin1) return s.toLowerCase();
-  // Mixed non-Latin-1 + Latin-1 uppercase: fold only FOLD_UPPER -> FOLD_LOWER so Postgres translate() parity holds.
+  // Match Postgres translate(): fold only FOLD_UPPER -> FOLD_LOWER.
   let out = "";
   let start = 0;
   for (let i = 0; i < len; i++) {
@@ -362,7 +341,6 @@ export function foldCase(s: string): string {
   return start < len ? out + s.slice(start) : out;
 }
 
-/** What the oracle needs from the row (the same the SQL query reads). */
 export interface RowView {
   props: Record<string, unknown>;
   computed: Record<string, unknown>;
@@ -378,7 +356,6 @@ function isoDay(ms: number): string {
   return `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
 }
 
-/** The day (UTC) of a date filter value, absolute or relative to `now`. */
 export function resolveDay(value: unknown, now: number): string | null {
   if (typeof value === "string") return /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : null;
   if (!value || typeof value !== "object" || !("rel" in value)) return null;
@@ -403,7 +380,6 @@ export function resolveDay(value: unknown, now: number): string | null {
   }
 }
 
-/** Raw value of the cell as the query reads it (props, computed or a system column). A formula error = empty. */
 export function cellOf(def: PropDef, row: RowView): unknown {
   switch (def.type) {
     case "created_time":
@@ -428,17 +404,13 @@ function isEmpty(v: unknown): boolean {
   return v === undefined || v === null || v === "" || (Array.isArray(v) && v.length === 0);
 }
 
-/**
- * The calendar day of a date's text: a day as written; a date with a time, the UTC day of its instant (so
- * `2026-11-01T00:30+02:00` is October 31st, the same day as `2026-10-31T22:30Z`). An invalid time: null.
- */
+/** UTC calendar day of an instant, or null if invalid. */
 export function dayOfText(text: string): string | null {
   if (!text.includes("T")) return text.slice(0, 10);
   const p = parseIso(text);
   return p ? isoDay(p.ms) : null;
 }
 
-/** Day of a date cell: `start` (props, formula) or the recorded instant (created/edited at). */
 function dayOf(def: PropDef, v: unknown): string | null {
   if (v === undefined || v === null) return null;
   if (def.type === "created_time" || def.type === "edited_time") {
@@ -450,7 +422,6 @@ function dayOf(def: PropDef, v: unknown): string | null {
   return null;
 }
 
-/** End day of a date's span (`{start, end}`); without an end, null. */
 function endDayOf(v: unknown): string | null {
   if (typeof v !== "object" || v === null || !("end" in v)) return null;
   return typeof v.end === "string" && v.end ? dayOfText(v.end) : null;
@@ -651,7 +622,7 @@ function compileNode(
           };
         }
         case "group": {
-          // the group name comes from the filter: only the three own keys, never an inherited one
+          // Guard prototype keys on filter group names.
           const g =
             want === "todo" || want === "inProgress" || want === "done" ? (def.groups?.[want] ?? []) : [];
           if (g.length === 0) return () => false;
@@ -831,11 +802,7 @@ function compileNode(
   }
 }
 
-/**
- * Compile a filter once for evaluating a batch of rows against the same schema and context (`now`, `me`).
- * Pre-resolves property definitions, folded text needles, option sets, actors, and relative dates.
- * Discard the returned predicate after the batch so schema mutations are never seen as stale.
- */
+/** Batch-scoped compiled predicate; discard after evaluation. */
 export function compileFilter(
   filter: Filter | null | undefined,
   defs: readonly PropDef[],
@@ -850,7 +817,6 @@ export function compileFilter(
   return compileNode(filter, defById, ctx);
 }
 
-/** Filter a batch of rows using a single compiled filter predicate, discarded after evaluation. */
 export function filterRows<R extends RowView>(
   filter: Filter | null | undefined,
   defs: readonly PropDef[],
@@ -867,7 +833,6 @@ export function filterRows<R extends RowView>(
   return out;
 }
 
-/** Does the row match the filter? `me` is who is querying (for "person is me"). */
 export function rowMatches(
   filter: Filter | null | undefined,
   defs: readonly PropDef[],
@@ -937,7 +902,7 @@ export function rowMatches(
         case "not_in":
           return s === null || !list.includes(s);
         case "group": {
-          // the group name comes from the filter: only the three own keys, never an inherited one
+          // Guard prototype keys on filter group names.
           const g =
             want === "todo" || want === "inProgress" || want === "done" ? (def.groups?.[want] ?? []) : [];
           return s !== null && g.includes(s);

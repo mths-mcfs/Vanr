@@ -1,6 +1,3 @@
-// The React layer end to end, in a DOM: a query reads through the provider, a realtime event refetches
-// what it made stale, a mutation refetches what it declares, a reconnect refetches everything, and the
-// provider owns the socket's lifetime.
 import { expect, test } from "bun:test";
 
 // The DOM globals must not leak into the other test files, so this file runs itself in a child process.
@@ -47,7 +44,6 @@ if (process.env.VANR_CLIENT_DOM_TEST !== "1") {
     return { server, client, sockets, clock, realtime, queryClient, host, root };
   }
 
-  /** Lets fetches, React Query and React settle. */
   const settle = async () => {
     for (let i = 0; i < 5; i++) await act(() => new Promise((r) => setTimeout(r, 0)));
   };
@@ -117,7 +113,6 @@ if (process.env.VANR_CLIENT_DOM_TEST !== "1") {
     t.sockets.last.open();
     expect(t.realtime.status).toBe("open");
 
-    // Someone else posts: the server stores it and tells the channel.
     const posted = await createClient({ fetch: t.server.fetch }).api.createChannelMessage({
       workspaceId,
       channelId,
@@ -169,7 +164,6 @@ if (process.env.VANR_CLIENT_DOM_TEST !== "1") {
     await settle();
     const fetchesBeforeEvent = messageFetches;
 
-    // Live message.posted updates the UI via setQueryData with zero extra GET /messages requests.
     const posted = await createClient({ fetch: t.server.fetch }).api.createChannelMessage({
       workspaceId,
       channelId,
@@ -182,7 +176,6 @@ if (process.env.VANR_CLIENT_DOM_TEST !== "1") {
     expect(t.host.textContent).toContain("Patched live without refetch.");
     expect(messageFetches).toBe(fetchesBeforeEvent);
 
-    // A channel resync signal (e.g. evicted buffer) forces an authoritative HTTP refetch.
     await createClient({ fetch: t.server.fetch }).api.createChannelMessage({
       workspaceId,
       channelId,
@@ -239,7 +232,6 @@ if (process.env.VANR_CLIENT_DOM_TEST !== "1") {
     await settle();
     expect(t.host.textContent).toBe("general,firmware,field-tests,handshake,tides");
 
-    // A channel made while the socket was down shows up after the reconnect, with no event for it.
     t.sockets.last.drop();
     const firmware = t.server.state.channels[1];
     if (firmware) t.server.state.channels.push({ ...firmware, id: "ch_late", name: "late" });

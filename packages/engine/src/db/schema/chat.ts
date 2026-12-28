@@ -35,11 +35,8 @@ export const channels = pgTable(
     createdBy: text("created_by"),
     createdAt: createdAt(),
     archivedAt: ts("archived_at"),
-    /** Monthly cap on agent spend in this channel; null = no channel cap. */
     budgetPerMonthUsd: doublePrecision("budget_per_month_usd"),
-    /** Last channel spend warning (`75:2026-10`, `90:…`, `exhausted:…`): one of each per month. */
     budgetNotice: text("budget_notice"),
-    /** Sector the channel belongs to (its exception chat). */
     sectorId: text("sector_id"),
   },
   (t) => [
@@ -67,18 +64,11 @@ export const channelMemberships = pgTable(
     memberId: text("member_id").notNull(),
     /** Legacy: copied into `replyMode` by the conversation migration; neither read nor written. */
     autoAnswer: boolean("auto_answer").notNull().default(false),
-    /**
-     * Agents only: when it speaks in this channel. `mention`: only when @mentioned, in the DM and in a thread it
-     * already spoke in (the default); `auto`: also without a mention; `silent`: it doesn't speak here, not even
-     * when mentioned.
-     */
+    /** `mention` (default), `auto` (no mention), or `silent` (never replies). */
     replyMode: text("reply_mode", { enum: ["mention", "auto", "silent"] })
       .notNull()
       .default("mention"),
-    /**
-     * Agents only, public channels only: the final answer becomes a draft that only the person who asked sees
-     * (agent_drafts), and they post or discard it.
-     */
+    /** Public channels only: reply waits in `agent_drafts` for the requester. */
     draftFirst: boolean("draft_first").notNull().default(false),
     lastReadAt: ts("last_read_at"),
     lastReadMessageId: text("last_read_message_id"),
@@ -100,7 +90,6 @@ export const messages = pgTable(
     channelId: text("channel_id")
       .notNull()
       .references(() => channels.id, { onDelete: "cascade" }),
-    /** Id of the root message when this is a thread reply; null in the main conversation. */
     threadId: text("thread_id"),
     authorKind: text("author_kind", { enum: ["person", "agent"] }).notNull(),
     authorId: text("author_id").notNull(),
@@ -114,13 +103,9 @@ export const messages = pgTable(
     replyCount: integer("reply_count").notNull().default(0),
     lastReplyAt: ts("last_reply_at"),
     editedAt: ts("edited_at"),
-    /** Deleted: the "message deleted" mark stays; the text, the files and the mentions go. */
     deletedAt: ts("deleted_at"),
     deletedBy: text("deleted_by"),
-    /**
-     * Written true with the post and cleared once its effects ran (the search, the events, the thread, the
-     * notices and, for a person's post, the join and the routing): a resend of its clientId runs what's missing.
-     */
+    /** Cleared after post side effects run; clientId resend finishes any pending work. */
     effectsPending: boolean("effects_pending").notNull().default(false),
     createdAt: createdAt(),
   },
@@ -134,11 +119,7 @@ export const messages = pgTable(
   ],
 );
 
-/**
- * An agent's draft that only the person who asked sees: in a public channel with `draftFirst`, the run's answer
- * waits here until that person posts it (it becomes the agent's message) or discards it. It lives outside the
- * messages table on purpose: lists, search, unread counts and notifications never see a draft.
- */
+/** Kept outside `messages` so lists, search, unread, and notifications never see drafts. */
 export const agentDrafts = pgTable(
   "agent_drafts",
   {
@@ -152,17 +133,13 @@ export const agentDrafts = pgTable(
     threadId: text("thread_id"),
     agentId: text("agent_id").notNull(),
     runId: text("run_id").notNull(),
-    /** Who asked: the only person who sees, posts or discards it. */
     forUserId: text("for_user_id").notNull(),
     body: text("body").notNull(),
     meta: jsonb("meta").$type<Record<string, unknown>>().notNull().default({}),
     status: text("status", { enum: ["pending", "posted", "discarded"] })
       .notNull()
       .default("pending"),
-    /**
-     * Posted: the message the draft became. Set only once that message is written, and the run opens to the
-     * channel only then (run-access.ts).
-     */
+    /** Set only once posted; run opens to the channel then. */
     messageId: text("message_id"),
     decidedAt: ts("decided_at"),
     createdAt: createdAt(),
@@ -202,7 +179,6 @@ export const pins = pgTable(
   (t) => [primaryKey({ columns: [t.channelId, t.messageId] })],
 );
 
-/** Thread state (the id is the root message's). Created on the first reply or by threads.create. */
 export const threads = pgTable(
   "threads",
   {
@@ -215,7 +191,6 @@ export const threads = pgTable(
     channelId: text("channel_id")
       .notNull()
       .references(() => channels.id, { onDelete: "cascade" }),
-    /** Channel the thread came from, when it was moved. */
     sourceChannelId: text("source_channel_id"),
     state: text("state", { enum: ["open", "closed", "archived"] })
       .notNull()
@@ -227,7 +202,6 @@ export const threads = pgTable(
     createdByType: text("created_by_type", { enum: ["person", "agent"] }).notNull(),
     createdById: text("created_by_id").notNull(),
     resolvedSuggestion: boolean("resolved_suggestion").notNull().default(false),
-    /** Agents muted in this thread: they don't carry on without an @mention. */
     mutedAgentIds: jsonb("muted_agent_ids").$type<string[]>().notNull().default([]),
     firstReplyAt: ts("first_reply_at"),
     lastTouchedAt: ts("last_touched_at").notNull(),

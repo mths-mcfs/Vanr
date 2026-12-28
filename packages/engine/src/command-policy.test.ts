@@ -38,7 +38,6 @@ describe("reading the command", () => {
     expect(analyzeCommand("FOO=1 sudo -u bob env -i X=2 nice -n 5 timeout 30 make build").commands).toEqual([
       ["make", "build"],
     ]);
-    // Quoted text and comments run nothing; the backstop still flags the name, so these ask (the accepted cost).
     const quoted = analyzeCommand("echo 'a; rm -rf /' \"b && rm x\" > out.txt 2>&1");
     expect(quoted.commands).toEqual([["echo", "a; rm -rf /", "b && rm x"]]);
     expect(quoted.deletes).toEqual(["rm (named in the command)"]);
@@ -99,7 +98,6 @@ describe("reading the command", () => {
     ];
     for (const [cmd, why] of cases)
       expect({ cmd, o: analyzeCommand(cmd).opaque }).toEqual({ cmd, o: expect.arrayContaining([why]) });
-    // An interpreter's version and help are not code.
     expect(analyzeCommand("python3 --version").opaque).toEqual([]);
     expect(analyzeCommand("python3 script.py --flag").opaque).toEqual([]);
   });
@@ -114,7 +112,6 @@ describe("reading the command", () => {
       "shred f",
       "git reset --hard",
     ];
-    // `prefix`: a command wrapper, valid only before a simple command; `compound`: the result isn't one.
     const wraps: { f: (c: string) => string; prefix?: true; compound?: true }[] = [
       { f: (c: string) => `sudo ${c}`, prefix: true },
       { f: (c: string) => `env A=1 ${c}`, prefix: true },
@@ -130,13 +127,11 @@ describe("reading the command", () => {
       { f: (c: string) => `X=$(${c})`, compound: true },
       { f: (c: string) => `nohup ${c} &`, prefix: true, compound: true },
       { f: (c: string) => `if true; then ${c}; fi`, compound: true },
-      // Shell options before the script, and a script from the shell's input.
       { f: (c: string) => `sh -c -- '${c}'` },
       { f: (c: string) => `bash -c -e '${c}'` },
       { f: (c: string) => `bash -c -o errexit '${c}'` },
       { f: (c: string) => `bash -ec '${c}'` },
       { f: (c: string) => `bash <<< '${c}'` },
-      // Wrapper options that take a value, written every way.
       { f: (c: string) => `sudo --user root ${c}`, prefix: true },
       { f: (c: string) => `sudo -Hu root ${c}`, prefix: true },
       { f: (c: string) => `sudo -T 5 ${c}`, prefix: true },
@@ -166,7 +161,6 @@ describe("reading the command", () => {
         const pick = rnd(wraps.length);
         const w = wraps[pick] as (typeof wraps)[number];
         if (w.prefix && !simpleCmd) continue;
-        // Quotes don't nest: a wrap that adds quotes goes around a command without any.
         const quotes = /['"]/.test(w.f(""));
         if (quotes && quoted) continue;
         const next = w.f(cmd);
@@ -178,7 +172,6 @@ describe("reading the command", () => {
       const facts = analyzeCommand(cmd);
       expect({ cmd, found: facts.deletes.length > 0 }).toEqual({ cmd, found: true });
       expect(judgeCommand(cmd, { mode: "auto", rules: [], sandboxed: true }).kind).toBe("ask");
-      // The same wraps around a denied program: the rule holds through them.
       const denied = cmd.replace(deleterOf(cmd), "git push origin main");
       const verdict = judgeCommand(denied, { mode: "auto", rules: [denyPush], sandboxed: true });
       expect({ denied, kind: verdict.kind }).toEqual({ denied, kind: "deny" });
@@ -211,7 +204,6 @@ describe("reading the command", () => {
         const refused = judgeCommand(cmd, { ...auto, rules: [rule("command", "curl", "deny")] });
         expect({ cmd, kind: refused.kind }).toEqual({ cmd, kind: "deny" });
       }
-    // Plain forms stay readable: nothing unread, and Auto runs them.
     for (const cmd of [
       "ls -la",
       "sudo -u root ls",
@@ -257,7 +249,6 @@ describe("decision by mode and rule", () => {
     expect(judgeCommand("ls", manual)).toMatchObject({ kind: "ask", why: ["manual"] });
     const allowRm: ApprovalPolicy = { ...manual, rules: [rule("command", "rm", "allow")] };
     expect(judgeCommand("rm x", allowRm)).toMatchObject({ kind: "ask", why: ["delete"] });
-    // An "allow" rule doesn't cover what can't be read.
     expect(judgeCommand("npm test $(cat x)", manual)).toMatchObject({ kind: "ask" });
   });
 
@@ -279,9 +270,7 @@ describe("decision by mode and rule", () => {
       "timeout 5 git push",
     ])
       expect({ cmd, v: judgeCommand(cmd, policy).kind }).toEqual({ cmd, v: "deny" });
-    // `git pushy` is not `git push`; `git status` passes.
     expect(judgeCommand("git status", policy).kind).toBe("run");
-    // The backstop: the denied program named anywhere, even as text, refuses (the accepted cost).
     expect(judgeCommand("echo git push", policy).kind).toBe("deny");
   });
 
@@ -303,7 +292,6 @@ describe("decision by mode and rule", () => {
       expect(judgeCommand(c, auto)).toMatchObject({ kind: "ask" });
       expect(judgeCommand(c, auto)).toMatchObject({ kind: "ask", why: ["delete"] });
     }
-    // What runs no command still runs alone.
     for (const c of [
       "sed -e 's/hello/world/g' f",
       "sed -i '/^#/d' f",
@@ -497,7 +485,6 @@ describe("review attacks", () => {
       const refused = judgeCommand(cmd, { ...auto, rules: [rule("command", "curl", "deny")] });
       expect({ cmd, kind: refused.kind }).toEqual({ cmd, kind: "deny" });
     }
-    // The shell's literal `-c` text is read, and so is `rbash -c`.
     expect(analyzeCommand("rbash -c 'rm -rf build'").deletes).toEqual(["rm"]);
     expect(judgeCommand("bash -c 'git status'", auto)).toEqual({ kind: "run", by: "auto" });
   });
@@ -609,7 +596,6 @@ describe("review attacks", () => {
     const deny = { ...auto, rules: [rule("command", "git push", "deny")] };
     const many = `${Array.from({ length: 600 }, () => "true").join("; ")}; git push`;
     expect(judgeCommand(many, deny).kind).toBe("deny");
-    // Without the denied name, the cut alone refuses under a deny rule.
     const cut = `${Array.from({ length: 600 }, () => "true").join("; ")}; ls`;
     expect(judgeCommand(cut, deny)).toMatchObject({ kind: "deny", unread: ["too many commands"] });
     const deep = `${"$(".repeat(50)}git push${")".repeat(50)}`;
@@ -628,7 +614,6 @@ describe("review attacks", () => {
     expect(judgeCommand("/opt/x/tool run", policy)).toEqual({ kind: "run", by: "rule" });
     expect(judgeCommand("/tmp/tool run", policy).kind).toBe("ask");
     expect(judgeCommand("tool run", policy).kind).toBe("ask");
-    // A deny rule with a path still refuses the same name anywhere.
     expect(judgeCommand("/tmp/tool run", manual([rule("command", "/opt/x/tool", "deny")])).kind).toBe("deny");
   });
 
@@ -698,7 +683,6 @@ describe("review attacks", () => {
       }).toEqual({ cmd, kind: "ask" });
       expect({ cmd, kind: judgeCommand(cmd, denyPushClean).kind }).toEqual({ cmd, kind: "deny" });
     }
-    // A literal subcommand, and an alias that isn't the subcommand, read as before.
     for (const cmd of ["git status", "git -c alias.st=status log", "git -c color.ui=never log"])
       expect({ cmd, kind: judgeCommand(cmd, denyPushClean).kind }).toEqual({ cmd, kind: "run" });
   });
@@ -719,8 +703,6 @@ describe("review attacks", () => {
       });
       expect({ cmd, kind: judgeCommand(cmd, denyClean).kind }).toEqual({ cmd, kind: "deny" });
     }
-    // A literal key with a literal value reads as before. With a value from a variable, the quotes are gone by
-    // now, so it reads as `-c k=$V`, which can add a word: it asks (round 12, as `git -C "$DIR"`).
     expect(judgeCommand("git -c color.ui=never log", denyClean).kind).toBe("run");
     expect(judgeCommand('git -c "color.ui=$C" log', auto).kind).toBe("ask");
   });
@@ -844,7 +826,6 @@ describe("review attacks", () => {
       "git -c c[o]re.x=y status",
       "git -C {.,x} status",
       "git -C {a..c} status",
-      // An escaped or quoted `}` or space doesn't end the brace: bash still expands these.
       "git -C {src\\}/..,clean} -fdx",
       'git -C {"x y",clean} -fdx',
       'git -C {"a\\" b",clean} -fdx',
@@ -906,7 +887,6 @@ describe("review attacks", () => {
   });
 });
 
-// Verdicts of the round 3 reader in sandboxed Auto / Auto with `deny rm`.
 const COMMON_ROUND_4: Record<string, string[]> = {
   "run/run": [
     "npm test",

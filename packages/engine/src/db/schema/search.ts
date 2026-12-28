@@ -1,7 +1,3 @@
-// Search: all searchable content becomes chunks scoped to who may read them. Permission is
-// computed at query time (channels the reader can read now), so a channel made private disappears at once.
-// The vector column (`embedding halfvec(1024)`) is not declared here: it is added at boot, only when Postgres
-// has pgvector. Without it, search is lexical and by name only.
 import { sql } from "drizzle-orm";
 import { bigserial, customType, index, integer, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
 import { ts } from "./columns";
@@ -18,33 +14,23 @@ export const searchChunks = pgTable(
     sourceId: text("source_id").notNull(),
     ordinal: integer("ordinal").notNull(),
     title: text("title").notNull(),
-    /** Folded title (no accents, lowercase): `pg_trgm` finds names with typos. */
     titleFold: text("title_fold").notNull(),
     text: text("text").notNull(),
     /** portuguese (stemmed) + simple (exact word), from the folded title (weight A) and text. */
     tsv: tsvector("tsv").notNull(),
     url: text("url").notNull(),
-    /**
-     * Scope: `workspace`, `channel` (with `channel_id`; `principals` also read from outside) or `private`
-     * (`principals` only).
-     */
     scopeKind: text("scope_kind", { enum: ["workspace", "channel", "private"] }).notNull(),
     channelId: text("channel_id"),
     principals: text("principals").array().notNull().default(sql`'{}'::text[]`),
-    /** `user:<id>` or `agent:<id>`. */
     authorId: text("author_id"),
     page: integer("page"),
     has: text("has").array().notNull().default(sql`'{}'::text[]`),
     isFacets: text("is_facets").array().notNull().default(sql`'{}'::text[]`),
     mentions: text("mentions").array().notNull().default(sql`'{}'::text[]`),
-    /** Where the outside text came from (email, webhook); null = written in the workspace. */
     untrusted: text("untrusted"),
     createdAt: ts("created_at").notNull(),
     updatedAt: ts("updated_at").notNull(),
-    /**
-     * Vector queue: `none` (never sent out: private, DM, private channel), `pending`, `working`, `done`.
-     * The text hash avoids storing a vector for text that has since changed.
-     */
+    /** `none` never leaves server (private/DM); text hash guards stale writes. */
     embedState: text("embed_state", { enum: ["none", "pending", "working", "done"] })
       .notNull()
       .default("none"),

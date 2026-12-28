@@ -15,7 +15,6 @@ describe("local times around daylight saving", () => {
     expect(zonedTime({ y: 2024, m: 10, d: 6 }, 2, 15, "Australia/Lord_Howe").toISOString()).toBe(
       "2024-10-05T15:30:00.000Z",
     );
-    // Santiago skips midnight: 00:00 on 2024-09-08 becomes 01:00.
     expect(zonedTime({ y: 2024, m: 9, d: 8 }, 0, 0, "America/Santiago").toISOString()).toBe(
       "2024-09-08T04:00:00.000Z",
     );

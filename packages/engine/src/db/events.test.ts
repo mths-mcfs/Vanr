@@ -12,14 +12,11 @@ test("a domain event commits with its transaction, once per dedupe key", async (
     const event = { workspaceId: "w1", type: "base.row_updated", subjectKind: "row", subjectId: "row_1" };
     const first = await insertDomainEvent(db, { ...event, dedupeKey: "row_1@3", payload: { version: 3 } });
     expect(first).toStartWith("evt_");
-    // A retried producer records nothing new; the same key in another workspace is another event.
     expect(await insertDomainEvent(db, { ...event, dedupeKey: "row_1@3" })).toBeNull();
     expect(await insertDomainEvent(db, { ...event, workspaceId: "w2", dedupeKey: "row_1@3" })).toStartWith(
       "evt_",
     );
-    // Without a key, every call is its own event.
     expect(await insertDomainEvent(db, event)).not.toBe(await insertDomainEvent(db, event));
-    // Rolled back with the change it described.
     await expect(
       db.transaction(async (tx) => {
         await insertDomainEvent(tx, { ...event, dedupeKey: "row_1@4" });

@@ -1,5 +1,3 @@
-// An agent's appearance read from the server: an optional part (body, ink, mouth, extra) holding a value this
-// client doesn't know reads as absent, so a newer server or an old row never breaks a whole agent list.
 import { expect, test } from "bun:test";
 import { createClient } from "../src/client.ts";
 

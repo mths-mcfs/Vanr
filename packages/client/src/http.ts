@@ -1,5 +1,3 @@
-// The transport: turns an endpoint and its arguments into a fetch, and the response into either the
-// validated value or an ApiError. Nothing here is global; every client carries its own options.
 import type { Clock } from "./clock.ts";
 import { systemClock } from "./clock.ts";
 import type { AnyEndpoint, CallOptions, Download, QueryParams } from "./endpoint.ts";
@@ -10,15 +8,11 @@ import * as s from "./schema.ts";
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
 export interface TransportOptions {
-  /** Origin of the server (`https://vanr.example`). Empty: the page's own origin, with its session cookie. */
   baseUrl?: string;
   fetch?: FetchLike;
-  /** Deadline for each call, until the whole JSON answer (or a download's headers) arrives. */
   timeoutMs?: number;
-  /** Extra headers on every call (a bearer token outside the browser, for instance). */
   headers?: () => Record<string, string>;
   credentials?: RequestInit["credentials"];
-  /** The clock the deadline runs on; tests pass a manual one. */
   clock?: Clock;
 }
 
@@ -35,7 +29,6 @@ export interface Transport {
     args: Record<string, unknown> | undefined,
     options?: CallOptions,
   ): Promise<unknown>;
-  /** The absolute URL a call would hit (for `<img src>`, links and the socket). */
   url(path: string, query?: QueryParams): string;
 }
 
@@ -56,11 +49,7 @@ const hasControl = (v: string) =>
     return code < 0x20 || code === 0x7f;
   });
 
-/**
- * Why a path parameter can't be sent, or null when it can. A value that the URL parser would resolve
- * (`.`, `..`) or split (`/`, `\`, `?`, `#`) changes which route the call hits, so it is rejected before
- * anything is sent; the same after percent-decoding, since some servers decode before routing.
- */
+/** Rejects route-splitting or dot segments before and after percent-decoding. */
 export function badPathParam(value: unknown): string | null {
   if (typeof value !== "string" || value === "") return "is missing";
   let decoded = value;
@@ -135,7 +124,6 @@ function sizeOf(header: string | null): number | null {
   return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
-/** The error from a non-2xx answer: the envelope when the body has one, `http_<status>` otherwise. */
 export function errorFromBody(status: number, statusText: string, text: string): ApiError {
   let raw: unknown;
   try {
@@ -155,11 +143,7 @@ export function errorFromBody(status: number, statusText: string, text: string):
   });
 }
 
-/**
- * The download's stream as the caller sees it: every failure comes out as the ApiError `fail` makes (abort,
- * deadline or network), an abort ends it at once even if the source never notices, and ending it either
- * way cancels the source.
- */
+/** Maps stream errors via `fail` and cancels source on abort. */
 function guardStream(
   source: ReadableStream<Uint8Array>,
   signal: AbortSignal,

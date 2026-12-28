@@ -64,7 +64,6 @@ describe("smart Markdown and code chunking", () => {
 
     const chunks = chunkText([{ text: md }], 180);
     expect(chunks.length).toBeGreaterThanOrEqual(3);
-    // Continuation chunks carry the active heading breadcrumb path.
     for (const c of chunks.slice(1)) {
       expect(c.text).toContain("Architecture > Authentication > Token Refresh");
     }
@@ -123,12 +122,10 @@ describe("smart Markdown and code chunking", () => {
     const codeChunks = chunks.filter((c) => c.text.includes("```ts"));
     expect(codeChunks.length).toBeGreaterThanOrEqual(2);
     for (const c of codeChunks) {
-      // Every split chunk preserves the heading breadcrumb and has balanced opening/closing fences.
       expect(c.text).toContain("Engine > Helpers");
       const fences = c.text.match(/^```/gm) ?? [];
       expect(fences.length).toBe(2);
     }
-    // Function bodies are not cut in half across the boundary between alphaStep and betaStep.
     const betaChunk = codeChunks.find((c) => c.text.includes("export function betaStep"));
     expect(betaChunk?.text).toContain("const second = y + 3;");
     expect(betaChunk?.text).toContain("return second * 4;");
@@ -146,22 +143,18 @@ describe("smart Markdown and code chunking", () => {
   });
 
   test("strictly enforces the max cap across oversized headings, prose with breadcrumbs, and code blocks", () => {
-    // Long single heading exceeding default cap (3000).
     const longHeadingChunks = chunkText([{ text: `# ${"a".repeat(4000)}` }]);
     expect(longHeadingChunks.length).toBeGreaterThanOrEqual(2);
     for (const c of longHeadingChunks) expect(c.text.length).toBeLessThanOrEqual(3000);
 
-    // Prose after a heading breadcrumb at minimum cap (32).
     const tightProseChunks = chunkText([{ text: `# A\n\n${"x".repeat(40)}` }], 32);
     expect(tightProseChunks.length).toBeGreaterThanOrEqual(2);
     for (const c of tightProseChunks) expect(c.text.length).toBeLessThanOrEqual(32);
 
-    // Fenced code block at minimum cap (32).
     const tightCodeChunks = chunkText([{ text: `\`\`\`ts\n${"x".repeat(40)}\n\`\`\`` }], 32);
     expect(tightCodeChunks.length).toBeGreaterThanOrEqual(2);
     for (const c of tightCodeChunks) expect(c.text.length).toBeLessThanOrEqual(32);
 
-    // Fenced code block with oversized info metadata exceeding cap (32).
     const hugeMetaChunks = chunkText([{ text: `\`\`\`${"lang".repeat(20)}\n${"x".repeat(40)}\n\`\`\`` }], 32);
     expect(hugeMetaChunks.length).toBeGreaterThanOrEqual(2);
     for (const c of hugeMetaChunks) expect(c.text.length).toBeLessThanOrEqual(32);
@@ -177,7 +170,6 @@ describe("smart Markdown and code chunking", () => {
       const open = /^(`{3,}|~{3,})/.exec(lines[0] ?? "")?.[1] ?? "";
       expect(open.length).toBeGreaterThanOrEqual(4);
       expect(lines.at(-1)).toBe(open);
-      // No interior line can close the chosen fence delimiter.
       const interior = lines.slice(1, -1);
       for (const line of interior) {
         const closing = new RegExp(`^ {0,3}${open[0]}{${open.length},}[ \\t]*$`);
@@ -217,7 +209,6 @@ describe("smart Markdown and code chunking", () => {
     expect(chunks.length).toBeLessThan(900);
     for (const c of chunks) {
       expect(c.text.length).toBeLessThanOrEqual(3000);
-      // Never emits a heading-only chunk like "## Section 1".
       expect(/^#{1,6}\s+Section \d+$/.test(c.text.trim())).toBe(false);
     }
     expect(chunks.some((c) => c.text.includes("TAIL_MARKER_650"))).toBe(true);
@@ -230,7 +221,6 @@ describe("smart Markdown and code chunking", () => {
     expect(chunks.some((c) => c.text.includes("# API"))).toBe(true);
     for (const c of chunks) expect(c.text.length).toBeLessThanOrEqual(3000);
 
-    // Single heading represented by the code breadcrumb still avoids emitting a heading-only chunk.
     const single = chunkText([{ text: `# API\n\n\`\`\`ts\n${"x".repeat(3100)}\n\`\`\`` }]);
     expect(single.some((c) => c.text.trim() === "# API")).toBe(false);
     expect(single.every((c) => c.text.startsWith("# API\n\n"))).toBe(true);
@@ -249,7 +239,6 @@ describe("smart Markdown and code chunking", () => {
   });
 
   test("handles pathological 700+ and 1500+ backtick fences and interior backtick runs within cap", () => {
-    // 700-backtick opening & closing fence around ordinary oversized code shrinks to safe short fences.
     const bt700 = "`".repeat(700);
     const md700 = `${bt700} ts\n${"const step = 1;\n".repeat(260)}${bt700}`;
     const chunks700 = chunkText([{ text: md700 }], 3000);
@@ -261,7 +250,6 @@ describe("smart Markdown and code chunking", () => {
       expect(c.text.endsWith("\n```")).toBe(true);
     }
 
-    // 1500-backtick interior run inside a backtick code block switches cleanly to tilde fences without exceeding cap.
     const bt1500 = "`".repeat(1500);
     const md1500 = `\`\`\`ts\nconst s = "${bt1500}";\n${"x".repeat(2000)}\n\`\`\``;
     const chunks1500 = chunkText([{ text: md1500 }], 3000);
@@ -272,7 +260,6 @@ describe("smart Markdown and code chunking", () => {
       expect(c.text.endsWith("\n~~~")).toBe(true);
     }
 
-    // Both 1500+ backticks and 1500+ tildes in body fall back cleanly to prose slicing under cap.
     const both1500 = `\`\`\`\nconst a = "${"`".repeat(1500)}";\nconst b = "${"~".repeat(1500)}";\n\`\`\``;
     const chunksBoth = chunkText([{ text: both1500 }], 3000);
     expect(chunksBoth.length).toBeGreaterThanOrEqual(2);
@@ -365,29 +352,24 @@ describe("fold and snippetFor ASCII fast path + Unicode parity", () => {
       return false;
     };
 
-    // Pure ASCII text longer than snippet size.
     const asciiText = `${"alpha beta gamma delta ".repeat(20)}TargetMatch ${"omega ".repeat(20)}`;
     const asciiSnip = snippetFor(asciiText, parseQuery("targetmatch"), 80);
     expect(asciiSnip).toContain("TargetMatch");
     expect(asciiSnip.startsWith("…")).toBe(true);
     expect(asciiSnip.endsWith("…")).toBe(true);
 
-    // ASCII text with many backticks and carets (which fold to length 0).
     const codeText = `${"```code^2``` ".repeat(40)}TargetCode ${"trailing ".repeat(20)}`;
     const codeSnip = snippetFor(codeText, parseQuery("targetcode"), 80);
     expect(codeSnip).toContain("TargetCode");
 
-    // Precomposed and decomposed accented text (NFD changes code-unit length for combining marks).
     const accentedText = `${"Ação rápida e cafe\u0301 com revisão ".repeat(15)}Orçamento ${"final ".repeat(20)}`;
     const accentedSnip = snippetFor(accentedText, parseQuery("orcamento"), 80);
     expect(accentedSnip).toContain("Orçamento");
 
-    // Characters whose NFD decomposition expands code-unit length (Arabic alef madda آ -> ا + combining madda).
     const expandingText = `${"آ ".repeat(150)}NeedleWord ${"after ".repeat(30)}`;
     const expandingSnip = snippetFor(expandingText, parseQuery("needleword"), 80);
     expect(expandingSnip).toContain("NeedleWord");
 
-    // Surrogate pairs mixed with accented text around match and slice boundaries.
     const emojiAccented = `${"🚀 Ação 😀 cafe\u0301 ".repeat(25)}Encontrado ${"🎉 fim ".repeat(25)}`;
     const emojiSnip = snippetFor(emojiAccented, parseQuery("encontrado"), 61);
     expect(emojiSnip).toContain("Encontrado");

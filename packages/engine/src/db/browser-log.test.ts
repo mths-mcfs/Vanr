@@ -13,7 +13,6 @@ const entry = (id: string) => ({
   at: new Date(),
 });
 
-/** The database error message, or "ok" when the statement went through. */
 const result = (q: PromiseLike<unknown>) =>
   Promise.resolve(q).then(
     () => "ok",
@@ -25,13 +24,11 @@ test("the browser log only grows: the database rejects UPDATE, DELETE and TRUNCA
   const log = schema.browserLogEntries;
   try {
     await db.insert(log).values([entry("ble_1"), entry("ble_2")]);
-    // What an agent (or a bug) would do to erase the trail: change the URL, delete an entry, empty it.
     const rejected = "browser_log_entries is append-only";
     expect(await result(db.update(log).set({ url: "https://other.example/" }))).toContain(rejected);
     expect(await result(db.delete(log))).toContain(rejected);
     expect(await result(db.execute(sql`truncate browser_log_entries`))).toContain(rejected);
     expect((await db.select().from(log)).map((r) => r.url)).toEqual([null, null]);
-    // Retention cleanup turns the switch on for its own transaction only.
     await db.transaction(async (tx) => {
       await tx.execute(sql`select set_config('app.browser_log_purge', 'on', true)`);
       await tx.delete(log).where(sql`${log.id} = 'ble_1'`);

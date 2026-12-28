@@ -1,4 +1,3 @@
-// The desk runtime talks to customers: it must never reach the internal agent runtime or the runner.
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -9,10 +8,6 @@ import { createVirtualFileSystem } from "typescript/unstable/fs";
 const root = resolve(import.meta.dir, "..");
 const src = join(root, "src");
 
-/**
- * Every module specifier of each source, as TypeScript's parser collects them for module resolution:
- * imports, `import type`, re-exports, side-effect imports, `import()` calls and `import("...").Type`.
- */
 async function specifiersOf(sources: readonly string[]): Promise<string[][]> {
   const config = "/p/tsconfig.json";
   const names = sources.map((_, i) => `/p/${i}.ts`);

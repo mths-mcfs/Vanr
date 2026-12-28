@@ -25,7 +25,6 @@ describe("action credential: level by workspace and channel", () => {
   });
 
   test("a channel only restricts: the strictest of the connection rule and the * rule wins", () => {
-    // `*` = read beats the connection's `approval`.
     expect(effectiveLevel("write", rules, "ch_fin", ["con_stripe"])).toEqual({ level: "read", ask: false });
     expect(effectiveLevel("write", rules, "ch_rh", ["con_linear"])).toBeNull();
     expect(effectiveLevel("write", rules, "ch_rh", ["con_stripe"])).toEqual({ level: "write", ask: false });
@@ -40,7 +39,6 @@ describe("action credential: level by workspace and channel", () => {
 
   test("a rule set on one account of a service applies to the other account of the same service", () => {
     const rules: ChannelRule[] = [{ channelId: "c", connectionId: "con_workspace_linear", level: "off" }];
-    // The agent got its own Linear account: the rule on the workspace account still applies to it.
     expect(effectiveLevel("write", rules, "c", ["con_agente_linear", "con_workspace_linear"])).toBeNull();
     expect(effectiveLevel("write", rules, "c", ["con_agente_linear"])).toEqual({
       level: "write",
@@ -109,8 +107,6 @@ describe("action credential: which credential applies to the agent", () => {
 });
 
 describe("action credential: sector > agent > workspace", () => {
-  // One service (linear): a workspace account granted to the sector, the agent's own, a plain workspace account
-  // and another agent's own.
   const linear = [
     { id: "ws_plain", agentId: null, sectorGranted: false },
     { id: "rui_own", agentId: "ag_rui", sectorGranted: false },

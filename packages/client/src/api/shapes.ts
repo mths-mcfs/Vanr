@@ -1,5 +1,4 @@
-// Answers whose shape @vanr/contract doesn't declare yet: pages, counts and small results that only one
-// route returns. Their types come from these schemas (Infer), so the type and the check can't drift.
+// Schemas missing from @vanr/contract; types derive via Infer.
 import * as C from "../contract-schemas.ts";
 import type { Infer } from "../schema.ts";
 import * as s from "../schema.ts";
@@ -119,7 +118,6 @@ export const BaseQueryResult = s.object({
   total: s.number,
   nextCursor: s.nullable(s.string),
   groups: s.optional(s.array(s.object({ key: s.nullable(s.string), count: s.number }))),
-  /** Title and place of each row that these rows' relations link to. */
   linked: s.optional(s.record(C.BaseLinkedRow)),
 });
 export type BaseQueryResult = Infer<typeof BaseQueryResult>;
@@ -228,7 +226,6 @@ export const FileText = s.object({
 });
 export type FileText = Infer<typeof FileText>;
 
-/** A sector's month: its cap, what it spent and what runs hold (`SectorBudgetStatus`). */
 export const SectorBudgetStatus = s.object({
   limitUsd: s.nullable(s.number),
   paused: s.boolean,
@@ -240,7 +237,6 @@ export const SectorBudgetStatus = s.object({
 });
 export type SectorBudgetStatus = Infer<typeof SectorBudgetStatus>;
 
-/** What a process spec still needs before it publishes. */
 export const ProcessSpecIssue = s.object({
   code: s.string,
   message: s.string,
@@ -249,15 +245,12 @@ export const ProcessSpecIssue = s.object({
 });
 export type ProcessSpecIssue = Infer<typeof ProcessSpecIssue>;
 
-/** A process written or changed, with what its draft still needs. */
 export const ProcessSaved = s.object({ process: C.Process, issues: s.array(ProcessSpecIssue) });
 export type ProcessSaved = Infer<typeof ProcessSaved>;
 
-/** A version published or restored, and the process after it. */
 export const ProcessPublished = s.object({ process: C.Process, version: C.ProcessVersion });
 export type ProcessPublished = Infer<typeof ProcessPublished>;
 
-/** The drafter's spec from a description; nothing is saved until the person creates the process with it. */
 export const ProcessDraft = s.object({
   spec: C.ProcessSpecDocument,
   issues: s.array(ProcessSpecIssue),
@@ -266,7 +259,6 @@ export const ProcessDraft = s.object({
 });
 export type ProcessDraft = Infer<typeof ProcessDraft>;
 
-/** A dry run's walk of the spec: each step as it would go and each write it would make. */
 export const ProcessSimulation = s.object({
   mode: s.literal("dry_run"),
   status: s.literal("failed", "succeeded"),
@@ -287,7 +279,6 @@ export type DecisionPage = Infer<typeof DecisionPage>;
 
 const PageRefShape = { slug: s.string, title: s.string };
 
-/** The check a page passes on its way to official. */
 export const WikiPromotionReport = s.object({
   pageId: s.string,
   version: s.number,
@@ -334,7 +325,6 @@ export const WikiPromotionOutcome = s.union(
 );
 export type WikiPromotionOutcome = Infer<typeof WikiPromotionOutcome>;
 
-/** A watcher checked now: the number it read, whether its premise held, and whether that fired. */
 export const KnowledgeWatcherCheck = s.object({
   watcher: C.KnowledgeWatcher,
   value: s.nullable(s.number),
@@ -344,7 +334,6 @@ export const KnowledgeWatcherCheck = s.object({
 });
 export type KnowledgeWatcherCheck = Infer<typeof KnowledgeWatcherCheck>;
 
-/** The official `faq_external` pages a customer channel answers from, compiled into one text. */
 export const ExternalFaqPackage = s.object({
   compiledAt: s.string,
   hash: s.string,

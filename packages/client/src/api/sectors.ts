@@ -1,4 +1,3 @@
-// Sectors: the parts of the business that own processes, a budget, members and the resources granted to them.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";
@@ -13,7 +12,6 @@ export interface CreateSectorGrantBody {
   resourceKind: T.SectorGrantKind;
   resourceId: string;
   mode?: T.SectorGrantMode;
-  /** Limits on how the sector uses the resource (quotas, allowed operations). */
   policy?: Record<string, unknown>;
 }
 
@@ -22,7 +20,7 @@ export const sectors = {
   createSector: e("POST", W, One).body<T.SectorInput>(),
   getSector: e("GET", S, One),
   updateSector: e("PATCH", S, One).body<T.SectorPatch>(),
-  /** Only a sector with no history; archive keeps one that has it (409 `sector.has_history`). */
+  /** Fails with 409 `sector.has_history` if the sector has history. */
   deleteSector: e("DELETE", S, NOTHING),
   archiveSector: e("POST", `${S}/archive`, One),
   pauseSector: e("POST", `${S}/pause`, One).body<{ reason?: string | null }>(),

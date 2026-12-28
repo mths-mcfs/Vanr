@@ -1,12 +1,3 @@
-// Wiki editor schema on Milkdown 7 (ProseMirror + remark), the same in the browser and on the server.
-// The markdown is the source of truth and the round trip md → editor → md must not change the text.
-// What plain markdown does not know becomes a first-class node/mark or an atom that comes out identical:
-// - `highlight` mark: ==highlighted text==;
-// - `toggle` / `toggle_summary`: <details><summary>...</summary>\n\n...\n\n</details>;
-// - `wiki_mention`: opaque entity reference @(vanr:<kind>:<id>);
-// - `wiki_link`: [[target]], [[target|text]], [[target#Heading]], [[target#^block]], ![[embed]];
-// - `wiki_raw`: %%comment%%, [!callout], $math$, #tag, ^block id, link reference and
-//   definition (`[x][ref]`, `[ref]: url`), a lone `<br>`, $$ and %% blocks.
 import { remarkStringifyOptionsCtx } from "@milkdown/kit/core";
 import type { Ctx, MilkdownPlugin } from "@milkdown/kit/ctx";
 import { commonmark, syncHeadingIdPlugin } from "@milkdown/kit/preset/commonmark";
@@ -33,21 +24,14 @@ export { WIKI_EDITOR_SCHEMA_VERSION } from "./schema-version";
 
 export type RawKind = "comment" | "mark" | "callout" | "math" | "tag" | "block" | "ref" | "html";
 
-/** Inline snippets kept as atoms. Order matters: links before everything else. */
 export const INLINE_RAW =
   /!?\[\[[^\]\n]+?\]\]|%%[^\n]*?%%|\[![A-Za-z-]+\][+-]?|\$(?=\S)[^$\n]*?\S\$(?!\d)|(?<=^|\s)#[\p{L}\p{N}_/-]*\p{L}[\p{L}\p{N}_/-]*|(?<=\s)\^[A-Za-z0-9-]+(?=\s*$)/mu;
 
-/**
- * A whole paragraph that is a raw block: $$ math $$, a multi-line %% comment %%, or a paragraph with an
- * HTML tag split over more than one line (the indentation of the inner lines would be lost). The same
- * as `/^(?:\$\$[\s\S]*?\$\$|%%[\s\S]*?%%)\s*$|<[A-Za-z][\w-]*\s[^<>]*\n[^<>]*>/`, in one pass: that
- * expression backtracks over every line break of an unclosed tag (quadratic in the paragraph).
- */
+/** Single-pass raw block check (avoids regex backtracking on unclosed HTML tags). */
 export function isBlockRaw(text: string): boolean {
   const trimmed = text.trimEnd();
   for (const fence of ["$$", "%%"])
     if (trimmed.length >= 4 && trimmed.startsWith(fence) && trimmed.endsWith(fence)) return true;
-  // `<tag` then one space; then up to the first `<` or `>`: a `>` there with a line break before it.
   const word = /[\w-]/;
   for (let i = text.indexOf("<"); i >= 0; ) {
     let j = i + 1;
@@ -98,8 +82,6 @@ type MdNode = {
 
 const atom = (raw: string): MdNode =>
   rawKind(raw) === "link" ? { type: "wikiLink", value: raw } : { type: "wikiRaw", value: raw };
-
-// ---- Micromark highlight (`==text==`) helpers (O(N) resolver + GFM autolink boundary reservation).
 
 const UNICODE_WS = /\s/;
 
@@ -205,8 +187,7 @@ function resolveAllHighlight(events: MicromarkEvent[], context: MicromarkContext
     const ev = events[index];
     if (!ev) continue;
 
-    // Reserve a trailing `==` swallowed by a GFM literal autolink (`==https://example.com==`) when a
-    // highlight opener is waiting to close, leaving standalone URLs ending in `==` untouched.
+    // Reserve trailing `==` swallowed by GFM autolink while a highlight opener is active.
     if (
       openers.length > 0 &&
       ev[0] === "enter" &&
@@ -232,8 +213,7 @@ function resolveAllHighlight(events: MicromarkEvent[], context: MicromarkContext
             (innerTok.end._index === innerTok.start._index + 1 && innerTok.end._bufferIndex === -1));
         if (sameChunk && raw.endsWith("==") && !raw.endsWith("===")) {
           const topOpen = openers[openers.length - 1] ?? -1;
-          // Collect unmatched inner emphasis/strikethrough openers inside the active highlight so
-          // `==**https://example.com**==` splits both `**` and `==` off the autolink URL.
+          // Split unmatched inner emphasis/strike openers off GFM autolinks too.
           const innerOpeners: {
             type: "attentionSequence" | "strikethroughSequenceTemporary";
             text: string;
@@ -439,11 +419,6 @@ function makeToggleSummaryNode(src: string, open: MdNode, match: ToggleOpenMatch
   };
 }
 
-/**
- * A remark plugin that runs before commonmark: parses `highlight` (`==...==`), opaque `wiki_mention`
- * (`@(vanr:<kind>:<id>)`), grouped `toggle` blocks (`<details><summary>...</summary>`), and replaces
- * syntax Milkdown does not know with `wikiLink`/`wikiRaw` nodes holding the original text.
- */
 export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown>>) {
   // Consume raw source as an HTML token, before CommonMark decodes escapes or parses marks.
   const inline = new RegExp(`^(?:${INLINE_RAW.source})$`, "mu");
@@ -755,7 +730,6 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
             out.push(slice.startsWith("\\[[") ? { type: "wikiRaw", value: slice } : atom(slice));
             continue;
           }
-          // Reference and definition: Milkdown turns them into inline links (remark-inline-links).
           if (child.type === "linkReference" || child.type === "imageReference") {
             out.push({ type: "wikiRaw", value: stripContainerContinuation(slice, prefix) });
             continue;
@@ -768,7 +742,6 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
             });
             continue;
           }
-          // A lone `<br>` in a block: Milkdown reads it as an empty paragraph and writes `<br />`.
           if (flow && child.type === "html" && /^<br\s*\/?>$/i.test((child.value ?? "").trim())) {
             out.push({
               type: "paragraph",
@@ -801,7 +774,6 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
         }
         if (child.type === "text" && child.value) {
           let last = 0;
-          // Tags and block ids cannot contain CommonMark inline markup or escapes.
           for (const m of child.value.matchAll(
             /(?<=^|\s)#[\p{L}\p{N}_/-]*\p{L}[\p{L}\p{N}_/-]*|(?<=\s)\^[A-Za-z0-9-]+(?=\s*$)/gmu,
           )) {
@@ -815,8 +787,7 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
           continue;
         }
         walk(child, child.type === "wikiToggle" ? toggleDepth + 1 : toggleDepth, childPrefix);
-        // Keep `==...==` opaque when it wraps any inline atom (wiki_link, wiki_mention, math, image)
-        // because y-prosemirror only preserves marks on text nodes.
+        // Keep `==...==` opaque around inline atoms because y-prosemirror drops marks on atoms.
         if (
           child.type === "wikiHighlight" &&
           slice !== null &&
@@ -839,7 +810,6 @@ export function remarkWikiSyntax(this: ThisParameterType<RemarkPluginRaw<unknown
 
 const wikiSyntax = $remark("wikiSyntax", () => remarkWikiSyntax);
 
-/** The link label on screen: the link text, or the target with the anchor. */
 export function linkLabel(raw: string): string {
   const inner = raw.replace(/^!?\[\[|\]\]$/g, "");
   const { target, anchor, linkText } = parseLinkInner(inner);
@@ -1011,9 +981,7 @@ export const toggleSummaryNode = $nodeSchema("toggle_summary", () => ({
   },
   toMarkdown: {
     match: (n) => n.type.name === "toggle_summary",
-    runner: () => {
-      // Serialized by the parent `toggle` node into `<details><summary>...</summary>`.
-    },
+    runner: () => {},
   },
 }));
 
@@ -1044,14 +1012,10 @@ export const toggleNode = $nodeSchema("toggle", () => ({
   },
 }));
 
-// In remark-stringify, `peek` tells the first character of the node. With the default (`<`, from html),
-// a line break before `[[x]]` turned into a space: the raw text came from that position, so this is safe.
+// `peek: () => "a"` prevents `<` default from turning a newline before `[[x]]` into a space.
 const rawHandler = Object.assign((node: { value: string }) => node.value, { peek: () => "a" });
 
-/**
- * Serializer options: `-` for lists and rules, and the handler for the atoms. Goes in the editor's
- * `.config()`: Milkdown's init reads the options once, before running the plugins.
- */
+/** Must run in `.config()` before plugins initialize. */
 export function configureWikiMarkdown(ctx: Ctx) {
   ctx.update(remarkStringifyOptionsCtx, (o) => ({
     ...o,
@@ -1061,11 +1025,7 @@ export function configureWikiMarkdown(ctx: Ctx) {
   }));
 }
 
-/**
- * A cell without alignment stays `null`, as remark reads it. gfm defaults to "left"; Yjs does not keep
- * null attributes, so the cell came back from the live session as "left" and a table nobody touched
- * went out with `:---` on publish.
- */
+/** Keeps `align: null` so Yjs never turns unaligned cells into `"left"`. */
 const alignNull =
   (prev: GetNodeSchema): GetNodeSchema =>
   (ctx) => {
@@ -1075,10 +1035,7 @@ const alignNull =
 
 const ATOM_NODE_TYPES = new Set(["wiki_mention", "wiki_link", "wiki_raw"]);
 
-/**
- * Strips marks applied locally to inline atom nodes (`wiki_mention`, `wiki_link`, `wiki_raw`) so a
- * local editor never diverges from peers: `y-prosemirror` only syncs marks attached to text nodes.
- */
+/** Strips local marks on inline atoms because y-prosemirror only syncs text marks. */
 const stripMarksOnAtoms = $prose(
   () =>
     new Plugin({
@@ -1140,11 +1097,7 @@ const stripMarksOnAtoms = $prose(
     }),
 );
 
-/**
- * Plugins in `.use()` order: the wiki syntax before commonmark (to catch references before
- * remark-inline-links), then the presets and the changes to their schema. No plugin here may change
- * the document on its own when it opens: in Yjs, that counts as an edit.
- */
+/** Order matters: wiki syntax before commonmark; plugins must not mutate docs on open. */
 export const wikiMarkdownPlugins: MilkdownPlugin[] = [
   wikiSyntax,
   highlightMark,
@@ -1152,9 +1105,7 @@ export const wikiMarkdownPlugins: MilkdownPlugin[] = [
   wikiMentionNode,
   wikiRawNode,
   stripMarksOnAtoms,
-  // Without the automatic heading ids: the browser wrote them into the document when the page opened,
-  // and in Yjs that becomes an edit by someone who is only reading (a dirty draft and the wrong author).
-  // The table of contents uses the heading position, not the id.
+  // Skip automatic heading ids: writing them on open creates phantom Yjs edits.
   commonmark.filter((p) => p !== syncHeadingIdPlugin),
   gfm,
   // Keep `paragraph` first in the `block` group so empty docs fill with a paragraph, not a toggle.

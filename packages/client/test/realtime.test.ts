@@ -1,5 +1,3 @@
-// The realtime client against a fake socket and a manual clock: reconnection with a growing, capped wait,
-// subscriptions sent again after a reconnect, the close codes that end it, and typed, validated events.
 import { describe, expect, test } from "bun:test";
 import { encodeLiveFrame } from "@vanr/contract";
 import { ManualClock } from "../src/clock.ts";
@@ -66,7 +64,6 @@ describe("connection", () => {
     const full = (n: number) => reconnectDelay(n, () => 1);
     expect([0, 1, 2, 3].map(full)).toEqual([500, 1000, 2000, 4000]);
     expect(full(20)).toBe(RECONNECT_CAP_MS);
-    // With jitter it stays between half and all of the ceiling.
     expect(reconnectDelay(0, () => 0)).toBe(RECONNECT_BASE_MS / 2);
   });
 
@@ -238,7 +235,6 @@ describe("events", () => {
       "read",
       "offline",
     ]);
-    // The result keeps the call's id and whether it failed, as the runtime sends them.
     const result = parse(BROWSER_EVENTS["run.tool_result"], { agentId: "a", toolUseId: "c", isError: true });
     expect([result.toolUseId, result.isError]).toEqual(["c", true]);
   });
@@ -278,7 +274,6 @@ describe("events", () => {
     sockets.last.pushBinary(
       encodeLiveFrame({ type: "live_view.frame", agentId: "a", seq: 7, metadata }, jpeg),
     );
-    // Binary junk (a header larger than the buffer) and a header of the wrong shape reach nobody.
     sockets.last.pushBinary(new Uint8Array([0, 0, 9, 9, 1]));
     const wrong = new TextEncoder().encode(JSON.stringify({ type: "live_view.frame", agentId: "a" }));
     sockets.last.pushBinary(new Uint8Array([0, 0, 0, wrong.length, ...wrong]));

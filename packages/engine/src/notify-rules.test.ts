@@ -110,7 +110,6 @@ describe("wantsChannel (conservative default)", () => {
       false,
     );
     expect(wantsChannel("push", needs, s({ channels: { c1: { push: false } } }))).toBe(false);
-    // A muted channel beats a kind turned on.
     expect(
       wantsChannel(
         "push",
@@ -145,12 +144,10 @@ describe("quiet", () => {
 
   test("a window that crosses midnight, in the person's time zone", () => {
     const quiet = s({ quietHours: { enabled: true, start: "22:00", end: "08:00" } });
-    // 23:00 in São Paulo (UTC-3) = 02:00 UTC; it ends at 08:00 local = 11:00 UTC.
     expect(silenceUntil(quiet, "America/Sao_Paulo", at("2026-10-23T02:00:00Z"))?.toISOString()).toBe(
       "2026-10-23T11:00:00.000Z",
     );
     expect(silenceUntil(quiet, "America/Sao_Paulo", at("2026-10-22T15:00:00Z"))).toBeNull();
-    // Off, or start = end: no quiet.
     expect(
       silenceUntil(
         s({ quietHours: { enabled: false, start: "00:00", end: "23:59" } }),
@@ -169,7 +166,6 @@ describe("quiet", () => {
 
   test("daylight saving switch (New York, 2026-11-01): the end is 08:00 on the new clock", () => {
     const quiet = s({ quietHours: { enabled: true, start: "22:00", end: "08:00" } });
-    // 23:00 EDT on 10/31 = 03:00 UTC; at 02:00 the clock goes back to 01:00 (EST, UTC-5).
     expect(silenceUntil(quiet, "America/New_York", at("2026-11-01T03:00:00Z"))?.toISOString()).toBe(
       "2026-11-01T13:00:00.000Z",
     );

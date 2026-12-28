@@ -1,6 +1,3 @@
-// One desk turn: the model answers a batch of customer messages, calling at most a few lookups on the
-// way, and the turn ends in a structured outcome. Each model call is reserved against the caller's
-// budget before it is sent and settled with what it cost.
 import {
   addUsage,
   billedUsage,
@@ -27,13 +24,11 @@ export const DEFAULT_STEPS = 4;
 export const MAX_STEPS = 6;
 const DEFAULT_MAX_TOKENS = 1000;
 
-/** A reservation for one model call: settled with its usage, or released when nothing was billed. */
 export interface StepHold {
   settle(usage: Usage): Promise<void>;
   release(): Promise<void>;
 }
 
-/** Reserves the next call; null when the budget refuses it. */
 export type ReserveStep = (req: ModelRequest, step: number) => Promise<StepHold | null>;
 
 export interface DeskTurnInput {
@@ -44,11 +39,9 @@ export interface DeskTurnInput {
   history: readonly DeskHistoryEntry[];
   batch: readonly DeskInbound[];
   stage: FunnelStage;
-  /** Lead fields saved in earlier turns. */
   known?: Readonly<Record<string, string>>;
   reserve: ReserveStep;
   signal: AbortSignal;
-  /** Model calls allowed in this turn, at most `MAX_STEPS`. */
   maxSteps?: number;
   maxTokens?: number;
 }
