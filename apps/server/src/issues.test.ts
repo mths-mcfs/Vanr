@@ -1,6 +1,3 @@
-// The issues domain without its routes (routes/issues comes with the routines and the messages): the board's
-// columns, the number and the position of a new issue, the timeline, the notices, the API shape and the end of
-// an agent's session, called the way the routes and the runtime call them, over a real server's database.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -119,7 +116,6 @@ describe("board columns", () => {
       .values({ id: newId("col"), workspaceId: ws, name: "Backlog", stage: "todo", position: 9 })
       .returning();
     if (!extra) throw new Error("no extra column");
-    // The person dragged "Backlog" to the end and "done" to the front: the stages still lead.
     const dragged = [
       ...cols.filter((c) => c.stage === "done"),
       ...cols.filter((c) => c.stage !== "done"),
@@ -151,12 +147,10 @@ describe("creating an issue", () => {
     expect(rows.map((r) => r.number).sort((a, b) => a - b)).toEqual(
       Array.from({ length: n }, (_, i) => i + 1),
     );
-    // Each new one goes above every one before it: the first at 0, then one less each time.
     const byNumber = [...rows].sort((a, b) => a.number - b.number);
     expect(byNumber.map((r) => r.boardPosition)).toEqual(
       Array.from({ length: n }, (_, i) => (i === 0 ? 0 : -i)),
     );
-    // Another workspace counts on its own.
     const { owner: other, workspaceId: ws2 } = await freshWorkspace("Other");
     const first = await createIssue(server.deps, { workspaceId: ws2, title: "First", author: person(other) });
     expect(first.number).toBe(1);
@@ -264,7 +258,6 @@ describe("changing an issue", () => {
       assignee: person(beto),
       author: person(ana),
     });
-    // Caio changes it: Ana (who opened it) and Beto (assigned) follow it; Caio hears nothing of his own change.
     const changed = await updateIssue(
       server.deps,
       row,
@@ -291,14 +284,12 @@ describe("changing an issue", () => {
       ["labels", "issues.activity.labels", { labels: "api, web" }],
     ]);
     expect(events.every((e) => e.author.id === caio.user.id && e.kind === "event")).toBe(true);
-    // After the change the new assignee (Caio) and whoever opened it (Ana) follow it; Caio made the change.
     expect(await noticesOf(caio.user.id, `issue_progress:${row.id}`)).toEqual([]);
     const [moved, ...again] = await noticesOf(ana.user.id, `issue_progress:${row.id}`);
     expect(again).toEqual([]);
     expect(moved?.latest).toEqual({ title: "New title", previousStatus: "todo", newStatus: "in_progress" });
     expect(await noticesOf(caio.user.id, `issue_ownership:${row.id}`)).toEqual([]);
 
-    // The same values again: nothing new on the timeline.
     await updateIssue(
       server.deps,
       changed,
@@ -307,7 +298,6 @@ describe("changing an issue", () => {
     );
     expect((await timeline(row.id)).length).toBe(events.length + 1);
 
-    // A column of the same stage is a column move, not a status change; removing the assignee and the date.
     const [extra] = await server.deps.db
       .insert(schema.boardColumns)
       .values({ id: newId("col"), workspaceId, name: "Doing now", stage: "in_progress", position: 9 })
@@ -330,7 +320,6 @@ describe("changing an issue", () => {
     const cols = await columnsOf(server.deps.db, workspaceId);
     const stage = (s: string) => cols.find((c) => c.stage === s)?.id ?? "";
     const row = await createIssue(server.deps, { workspaceId, title: "Raced", author: person(ana) });
-    // Both callers read the issue in "todo" before either wrote.
     await Promise.all([
       updateIssue(server.deps, row, { columnId: stage("in_progress") }, person(ana)),
       updateIssue(server.deps, row, { columnId: stage("done") }, person(beto)),
@@ -406,7 +395,6 @@ describe("the API shape", () => {
     await debate("In general", { issueIds: [parent.id], channelId: general });
     await debate("Hidden", { issueIds: [parent.id], channelId: secret });
     await debate("Unrelated", { issueIds: [child.id] });
-    // A work or a source saved in a shape the contract doesn't have doesn't reach the API.
     await server.deps.db
       .update(issues)
       .set({ work: { state: "dreaming", reason: null, runId: null }, source: { kind: "email" } })
@@ -445,9 +433,7 @@ describe("the end of an agent's session", () => {
     };
     const issue = await createIssue(server.deps, { workspaceId, title: "Working", author: person(ana) });
     const open = await session(issue.id, { messageId: "msg_1" });
-    // Replaced by a newer request: the old message's end doesn't reopen or close it again.
     const replaced = await session(issue.id, { messageId: "msg_2", state: "canceled", reason: "replaced" });
-    // Served by another run: this run's end leaves it alone.
     const other = await session(issue.id, { messageId: "msg_3", state: "active", runId: "run_other" });
     await syncSessions(server.deps, {
       workspaceId,
@@ -460,7 +446,6 @@ describe("the end of an agent's session", () => {
       const [row] = await server.deps.db.select().from(issueSessions).where(eq(issueSessions.id, id));
       return row && { state: row.state, reason: row.reason, runId: row.runId, ended: row.endedAt !== null };
     };
-    // It ends with the run, which never took it: only an admission ties a session to a run.
     expect(await stateOf(open)).toEqual({ state: "error", reason: "budget", runId: null, ended: true });
     expect(await stateOf(replaced)).toEqual({
       state: "canceled",
@@ -469,7 +454,6 @@ describe("the end of an agent's session", () => {
       ended: false,
     });
     expect(await stateOf(other)).toEqual({ state: "active", reason: null, runId: "run_other", ended: false });
-    // Another workspace's messages don't reach this one's sessions.
     const { workspaceId: ws } = await freshWorkspace("Away");
     const fresh = await session(issue.id, { messageId: "msg_4" });
     await syncSessions(server.deps, {
@@ -482,7 +466,6 @@ describe("the end of an agent's session", () => {
   });
 });
 
-/** The error's status, code and message (the message names the kind that wasn't found). */
 const notFoundOf = async (p: Promise<unknown>) => {
   try {
     await p;
@@ -537,10 +520,8 @@ describe("what an issue points to", () => {
         code: "not_found",
         message,
       });
-    // Nothing was written: the next issue takes the number right after the one before the attempts.
     const after = await createIssue(server.deps, { ...base, title: "After" });
     expect(after.number).toBe(before.number + 1);
-    // The same links inside the workspace are taken.
     const own = await createIssue(server.deps, {
       ...base,
       channelId: general,
@@ -638,7 +619,6 @@ async function ownMessage(): Promise<string> {
 }
 
 describe("positions on the board", () => {
-  /** The column's issues from top to bottom, and whether their positions are all different. */
   const columnOf = async (columnId: string) => {
     const rows = await server.deps.db
       .select({ title: issues.title, position: issues.boardPosition })
@@ -658,7 +638,6 @@ describe("positions on the board", () => {
     const by = person(owner);
     const make = (title: string, columnId?: string) =>
       createIssue(server.deps, { workspaceId: ws, title, columnId, author: by });
-    // In "done", top to bottom: C, B, A (each new one goes on top).
     const a = await make("A", done);
     const b = await make("B", done);
     await make("C", done);
@@ -676,17 +655,14 @@ describe("positions on the board", () => {
       by,
     );
     expect(await columnOf(done)).toEqual({ titles: ["Top", "C", "B", "Mid", "A", "End"], unique: true });
-    // Asking for a neighbor's exact position puts it right before that neighbor.
     const same = await make("Same");
     await updateIssue(server.deps, same, { columnId: done, boardPosition: b.boardPosition }, by);
     expect(await columnOf(done)).toEqual({
       titles: ["Top", "C", "Same", "B", "Mid", "A", "End"],
       unique: true,
     });
-    // Moving inside the column (no column change) follows the same rule.
     await updateIssue(server.deps, top, { boardPosition: a.boardPosition + 0.5 }, by);
     expect((await columnOf(done)).titles).toEqual(["C", "Same", "B", "Mid", "A", "Top", "End"]);
-    // Or by the card it goes under: between two, at the end, back on top; an issue that isn't in the column isn't found.
     const under = await make("Under");
     await updateIssue(server.deps, under, { columnId: done, after: b.id }, by);
     const last = await make("Last");
@@ -738,7 +714,6 @@ describe("positions on the board", () => {
     });
     expect(created.completedAt).toBeInstanceOf(Date);
 
-    // Move out of done via updateIssueTx -> clears completedAt; archive -> sets archivedAt
     const moved = await server.deps.db.transaction(async (tx) => {
       const res = await updateIssueTx(server.deps, tx, created, { columnId: todo.id, archived: true }, by, {
         viewer: v,
@@ -749,7 +724,6 @@ describe("positions on the board", () => {
     expect(moved.row.completedAt).toBeNull();
     expect(moved.row.archivedAt).toBeInstanceOf(Date);
 
-    // Deleting a non-done column into done sets completedAt on moved tasks
     const [extraTodo] = await server.deps.db
       .insert(schema.boardColumns)
       .values({ id: newId("col"), workspaceId: ws, name: "Queue", stage: "todo", position: 9 })
@@ -767,7 +741,6 @@ describe("positions on the board", () => {
     expect(reloaded.columnId).toBe(done.id);
     expect(reloaded.completedAt).toBeInstanceOf(Date);
 
-    // Subtask ordering in toIssue: subtaskPosition ASC NULLS LAST, then number ASC
     const p = await createIssue(server.deps, { workspaceId: ws, title: "Parent", author: by });
     const sNull = await createIssue(server.deps, {
       workspaceId: ws,

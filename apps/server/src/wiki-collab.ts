@@ -1,16 +1,4 @@
-// The wiki's live session: Hocuspocus (Yjs) inside Bun.serve, at /api/v1/wiki/collab?workspaceId=. One
-// document per page (`wiki/<workspace>/<slug>`). The Yjs state is the draft: it lives in wiki_page_docs
-// (debounced autosave) and becomes a version on publish (the button), after 5 min without an edit or when
-// the last person leaves. A write through the API (agent, another tab, restore) enters the session with the
-// smallest change; with a dirty draft it merges three ways against the parent version (parentVersion) and,
-// if the changes cross, the draft stays put with a conflict notice.
-//
-// A connection doesn't outlive the right that opened it. Every message to it and from it goes through its
-// gate (`Peer`): the session, the membership and the page's lock are read again first, and a connection
-// that lost them is closed instead (a member on a page locked since then is closed too, and reconnects read
-// only). Every draft save and every publish reads the page locked and checks again, in its own
-// transaction, everyone whose edits it carries. An update that would take the page past MAX_BODY is
-// answered with SyncStatus false and never applied, stored or relayed.
+// Live wiki CRDT sessions (Hocuspocus/Yjs): rechecks auth/locks per batch and in save tx; rejects updates exceeding MAX_BODY.
 
 import type { Document } from "@hocuspocus/server";
 import { Hocuspocus } from "@hocuspocus/server";
@@ -56,125 +44,68 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 export const COLLAB_PATH = "/api/v1/wiki/collab";
 const docName = (workspaceId: string, slug: string) => `wiki/${workspaceId}/${slug}`;
-/**
- * The largest message accepted from a client. The page body is capped at 500 thousand characters (MAX_BODY),
- * at most 3 bytes each in UTF-8 for one UTF-16 unit, so a whole page pasted at once (1.5 MB plus the Yjs
- * structure) fits; anything larger is closed before it is decoded.
- */
 export const MAX_UPDATE = 2 * 1024 * 1024;
-/** The socket's own frame cap, just above MAX_UPDATE: a larger frame never reaches the server's code. */
 export const MAX_FRAME = MAX_UPDATE + 64 * 1024;
 const AGENT_PRESENCE_MS = 10_000;
 const AGENT_COLOR = "#2f6fed";
-/**
- * How long a connection's right (session, membership, the pages' lock), once read from the database, stands
- * without reading it again, by the injected clock. Within it no message reads the database. What changes
- * through the server's own paths takes effect at once: a deleted session (the auth hook), a lock or unlock
- * and a membership or role change (recheckPage, recheckUser); the session's expiry is checked against the
- * clock on every message. Only a change made outside the server's routes waits up to this long.
- */
+/** Auth cache TTL; route changes invalidate immediately, session expiry checks clock per message. */
 export const RIGHT_TTL_MS = 5_000;
-/**
- * The most operations one page's queue holds (`pendingUpdates`): past it an incoming update is rejected
- * (SyncStatus false) and its connection closes (4412), like any other rejected update. A mutable object so a
- * test can lower it.
- */
 export const LIVE_LIMITS = {
   pendingUpdates: 256,
-  /**
-   * The live document's encoded Yjs state (text, structure and the history Yjs keeps), checked before an
-   * update is applied and before the draft is saved. The body is capped at MAX_BODY characters (up to 1.5
-   * MB in UTF-8); the rest is room for the structure and for what a long session deletes.
-   */
   stateBytes: 8 * 1024 * 1024,
-  /**
-   * What waits in one connection's incoming buffer (it fills while its updates wait for the page's queue):
-   * past either cap that connection closes. Four whole-page pastes, or minutes of typing.
-   */
   inBytes: 4 * MAX_UPDATE,
   inMessages: 512,
-  /** Sockets one person keeps open on one page (tabs) and in all: past either, the next one is rejected. */
   connectionsPerPage: 8,
   connectionsPerPerson: 32,
 };
-/** The waits before each new try of an automatic publish or draft save the database aborted (wiki.busy). */
 export const RETRY_MS = [1_000, 2_000, 4_000, 8_000, 16_000] as const;
-/** How long the gate waits for the server to answer an update it forwarded (it always does, or closes). */
 const ACK_MS = 30_000;
-/** How long a stop waits for the live documents to save and unload before it stops writing. */
 export const CLOSE_MS = 10_000;
 
-/** Close codes of a connection the server drops. */
 const CLOSE = {
   sessionEnded: [4401, "session-ended"],
   revoked: [4403, "access-revoked"],
   readOnly: [4409, "reconnect-read-only"],
   malformed: [4400, "malformed-message"],
-  // The client contract for 4413 and 4412: the local document diverged from the server's (an update of it
-  // was rejected), so the client drops its local document and loads the page again from the server.
+  // 4412/4413 signal client divergence so it drops local state and reloads.
   tooLarge: [4413, "content-too-large"],
   outOfSync: [4412, "out-of-sync"],
-  // The client's editor schema is older than the server's: reject before syncing so old nodes cannot strip new ones.
-  // Legacy v1 tabs omit `schemaVersion` and only stop retrying on 4403 (`WIKI_CLOSE.revoked`); explicit older
-  // versions know 4414 (`WIKI_CLOSE.OUTDATED_SCHEMA`) and show the reload prompt.
+  // Legacy v1 tabs omit schemaVersion and stop retrying only on 4403; newer clients use 4414.
   legacySchema: [4403, "outdated-schema"],
   outdatedSchema: [4414, "outdated-schema"],
-  // Too much at once from one person: incoming buffer full or too many sockets on the page.
   tooMany: [4429, "too-many-messages"],
 } as const satisfies Record<string, readonly [number, string]>;
 
 export interface WikiLive {
-  /** A version was saved outside the live session (API, agent, restore). */
   pageSaved(row: WikiRow): void;
-  /** The page went to the trash or was deleted: closes the session without publishing. */
   pageClosed(row: Pick<WikiRow, "workspaceId" | "slug">): void;
-  /** A page's comments or proposals changed after commit: notifies connected readers of its room. */
   annotationsChanged(
     row: Pick<WikiRow, "workspaceId" | "slug">,
     detail: { action: string; annotationId?: string },
   ): void;
-  /**
-   * The page's access changed (lock, unlock): its connections are checked again now; a member on a locked
-   * page is closed (it reconnects read only) and a read-only one on an unlocked page reconnects to write.
-   */
   recheckPage(row: Pick<WikiRow, "workspaceId" | "slug">): Promise<void>;
-  /** A person's membership or role changed: their connections in the workspace are checked again now. */
   recheckUser(workspaceId: string, userId: string): Promise<void>;
-  /** A sign-in session ended (sign-out, revoked): its connections close now. */
   sessionEnded(sessionId: string): void;
-  /** Publishes the draft now (the button). `force` goes over a newer version (conflict). */
   publish(row: WikiRow, by: Author, opts?: { force?: boolean; canBypassLock?: boolean }): Promise<WikiRow>;
-  /** Throws the draft away: the session goes back to the published version. */
   discard(row: WikiRow, by: ActorRef, canBypassLock: boolean): Promise<void>;
-  /** Waits for the queued work (tests and shutdown). */
   settled(): Promise<void>;
-  /** Live Hocuspocus draft provenance overlay for an authorized page (null when clean). */
   liveProvenance(
     row: Pick<WikiRow, "id" | "workspaceId" | "slug" | "version" | "body">,
     db?: Db,
   ): Promise<{ parentVersion: number; steps: LiveProvenanceStep[] } | null>;
-  /**
-   * Serializes a write that requires a clean live draft (`applyTemplate`) through the page's queue,
-   * rejecting with `409 wiki.dirty_draft` if the session is dirty and reconciling the saved version
-   * into the live document before releasing the queue.
-   */
+  /** Runs `fn` through page queue, rejecting dirty drafts and reconciling into live doc. */
   runOnClean(row: Pick<WikiRow, "id" | "workspaceId" | "slug">, fn: () => Promise<WikiRow>): Promise<WikiRow>;
-  /** Pages held in memory now (a live document with its session). */
   loaded(): number;
   close(): Promise<void>;
 }
 
-/** The wiki socket's data, filled in at the upgrade. */
 export interface CollabSocketData {
   kind: "wiki";
   workspaceId: string;
   userId: string;
   name: string;
-  /** The sign-in session that opened the socket: it must stay valid for the socket to stay open. */
   sessionId: string;
-  /** When that session expires (ms): checked against the clock on every message, without the database. */
   sessionExpiresAt: number;
-  /** Editor schema version negotiated via `schemaVersion` (`null` when omitted by legacy tabs, `0` when malformed). */
   schemaVersion: number | null;
   req: Request;
   peer?: Peer;
@@ -196,25 +127,19 @@ interface Session {
   pageId: string;
   workspaceId: string;
   parentVersion: number;
-  /** Body of the parent version: the reference of the text-preserving serialization and of the merge. */
   baseBody: string;
   dirty: boolean;
-  /** Counts the people's changes: whoever publishes knows whether someone typed while the version was saved. */
   edits: number;
   editors: ActorRef[];
   editedAt: Date | null;
-  /** Recent Hocuspocus live update snapshots with their human author, for provenance attribution. */
   liveSteps: TrackedProvenanceStep[];
-  /** A newer version that couldn't be merged into the draft (the changes cross). */
   conflictVersion: number | null;
-  /** True while a legacy v1 dirty draft exceeds MAX_BODY strictly from v2 delimiter escaping on load. */
   legacyOverflow?: boolean;
   closed: boolean;
   idle?: ReturnType<typeof setTimeout>;
   agentPresence?: ReturnType<typeof setTimeout>;
 }
 
-/** Why a draft save was rejected: nothing is written and the session closes without publishing. */
 class DraftRejected extends Error {
   constructor(readonly reason: "gone" | "too_large") {
     super(`draft rejected: ${reason}`);
@@ -223,15 +148,12 @@ class DraftRejected extends Error {
 
 const b64 = (u: Uint8Array) => Buffer.from(u).toString("base64");
 
-/** Whether a shared type holds anything not deleted (Yjs keeps deleted items as small tombstones). */
 function liveContent(type: { _start: Y.Item | null; _map: Map<string, Y.Item> }): boolean {
   for (let item = type._start; item; item = item.right) if (!item.deleted) return true;
   for (const item of type._map.values()) if (!item.deleted) return true;
   return false;
 }
 const unb64 = (s: string) => new Uint8Array(Buffer.from(s, "base64"));
-
-// ---- The wire format of a Hocuspocus message: varString(document key), varUint(type), then the payload.
 
 const MSG_SYNC = 0;
 const MSG_SYNC_REPLY = 4;
@@ -240,7 +162,6 @@ const MSG_SYNC_STATUS = 8;
 const SYNC_STEP2 = 1;
 const SYNC_UPDATE = 2;
 
-/** A lib0 varUint at `at` and the position after it, or null past the end. */
 function varUint(bytes: Uint8Array, at: number): [number, number] | null {
   let num = 0;
   let mult = 1;
@@ -257,13 +178,11 @@ interface Head {
   rawKey: string;
   documentName: string;
   type: number;
-  /** For a sync message that carries a document update (step 2 or update): the Yjs update. */
   update: Uint8Array | null;
 }
 
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
-/** The message's head; null when it doesn't parse (a malformed message). */
 function parseHead(bytes: Uint8Array): Head | null {
   const len = varUint(bytes, 0);
   if (!len || len[1] + len[0] > bytes.length) return null;
@@ -294,7 +213,6 @@ function parseHead(bytes: Uint8Array): Head | null {
   return head;
 }
 
-/** The SyncStatus a server answers to an update (false: rejected, nothing was applied). */
 function syncStatus(rawKey: string, applied: boolean): Uint8Array {
   const key = new TextEncoder().encode(rawKey);
   const out: number[] = [];
@@ -306,10 +224,6 @@ function syncStatus(rawKey: string, applied: boolean): Uint8Array {
   return new Uint8Array([...out, ...key, MSG_SYNC_STATUS, applied ? 1 : 0]);
 }
 
-/**
- * A stable color per person. It stays away from the product's role colors: blue is an agent, amber is
- * "waiting for you", green is done and red is failed.
- */
 function colorFor(id: string): string {
   const palette = ["#862e9c", "#c2255c", "#5f3dc4", "#0b7285", "#a61e4d", "#6b4f3a", "#495057"];
   let h = 0;
@@ -317,7 +231,6 @@ function colorFor(id: string): string {
   return palette[h % palette.length] as string;
 }
 
-/** Checks origin, session and membership before opening the socket (the same rule as the realtime socket). */
 export async function checkCollabUpgrade(
   deps: AppDeps,
   req: Request,
@@ -368,27 +281,17 @@ export async function checkCollabUpgrade(
 
 type Verdict = "ok" | "revoked" | "session_ended" | "read_only";
 
-/**
- * One socket: the gate every message to it and from it waits at. Messages queue in order; before a batch
- * goes out or in, the connection's right is read again (`verdict`); a connection that lost it is closed and
- * its queue dropped.
- */
 export class Peer {
-  /** Documents this socket authenticated to, and whether it got them read only. */
   readonly docs = new Map<string, { slug: string; readOnly: boolean }>();
   private readonly out: Uint8Array[] = [];
   private readonly in: Uint8Array[] = [];
-  /** Messages received and not yet delivered (waiting in `in` or in the batch being delivered). */
   private inBytes = 0;
   private inCount = 0;
   private pumping = false;
   closed = false;
-  /** When this connection's right was last read from the database (ms, by the injected clock). */
   rightReadAt: number | null = null;
   rightGeneration = 0;
-  /** Waiters for the server's SyncStatus on a document key (the answer to a forwarded update). */
   readonly acks = new Map<string, () => void>();
-  /** What Hocuspocus sees as the socket: its sends go through the gate. */
   readonly socket: {
     readonly readyState: number;
     send(bytes: Uint8Array): void;
@@ -416,8 +319,7 @@ export class Peer {
     if (this.closed) return;
     const head = bytes.length > 1 ? parseHead(bytes) : null;
     if (head?.type === MSG_SYNC_STATUS) this.acks.get(head.rawKey)?.();
-    // The server closed this document's connection (an error in one of its messages): the socket is no
-    // longer authenticated to it, and an update waiting for its answer won't get one.
+    // Clear auth and pending acks when server closes a document connection.
     if (head?.type === MSG_CLOSE) {
       this.docs.delete(head.documentName);
       this.acks.get(head.rawKey)?.();
@@ -428,8 +330,7 @@ export class Peer {
 
   receive(bytes: Uint8Array) {
     if (this.closed) return;
-    // A client that sends faster than its updates get through the page's queue closes here, before its
-    // buffer holds more than LIVE_LIMITS allows.
+    // Close fast senders before incoming buffer exceeds LIVE_LIMITS.
     if (this.inCount + 1 > LIVE_LIMITS.inMessages || this.inBytes + bytes.byteLength > LIVE_LIMITS.inBytes)
       return this.close(CLOSE.tooMany);
     this.inCount++;
@@ -438,7 +339,6 @@ export class Peer {
     void this.pump();
   }
 
-  /** Sends now, past the queue: only an answer to a message of this connection, right after its verdict. */
   sendNow(bytes: Uint8Array) {
     if (!this.closed) this.ws.send(bytes);
   }
@@ -449,7 +349,6 @@ export class Peer {
     this.ws.close(code, reason);
   }
 
-  /** The socket closed (or is closing): nothing more goes out or in. */
   ended() {
     this.closed = true;
     this.out.length = 0;
@@ -460,7 +359,6 @@ export class Peer {
     this.acks.clear();
   }
 
-  /** Closes the connection for a verdict other than ok; true when it is still open. */
   apply(verdict: Verdict): boolean {
     if (verdict === "ok") return true;
     this.close(
@@ -505,14 +403,10 @@ export function createWikiCollab(
   const idleMs = opts.idlePublishMs ?? 5 * 60_000;
   const sessions = new Map<string, Session>();
   const queues = new Map<string, Promise<unknown>>();
-  /** How many operations wait in (or run at the head of) each page's queue. */
   const depth = new Map<string, number>();
   const peers = new Set<Peer>();
-  /** Timers of the automatic publish and draft save's next try: a stop clears them. */
   const retryTimers = new Set<ReturnType<typeof setTimeout>>();
-  /** Updates waiting for their document to load. */
   const loading = new Map<string, Set<(s: Session | null) => void>>();
-  /** Set once a stop finished: nothing reads or writes the database after it. */
   let stopped = false;
   let md: WikiMarkdown | null = null;
   const markdown = async () => {
@@ -520,12 +414,7 @@ export function createWikiCollab(
     return md;
   };
 
-  /**
-   * The page's queue: everything that changes its document in memory runs here, one at a time (an update
-   * from the socket, a load, a version saved elsewhere, a discard, a publish, a draft save). An operation that
-   * holds it through its own transaction (discard, publish) makes the updates that arrive meanwhile wait, so
-   * they are applied after it, on top of its result, and only then acknowledged.
-   */
+  /** Per-page serial queue; updates wait behind held save/publish/discard transactions. */
   function serial<T>(key: string, job: () => Promise<T>): Promise<T> {
     const prev = queues.get(key) ?? Promise.resolve();
     depth.set(key, (depth.get(key) ?? 0) + 1);
@@ -542,7 +431,6 @@ export function createWikiCollab(
     return next;
   }
 
-  /** Runs `job` after `ms`, as the next try of an automatic step; a stop cancels it. */
   function later(ms: number, job: () => void) {
     const timer = setTimeout(() => {
       retryTimers.delete(timer);
@@ -551,9 +439,6 @@ export function createWikiCollab(
     retryTimers.add(timer);
   }
 
-  // ---- Who may stay connected, and who may have their edits saved.
-
-  /** Access reads, authentication, loads and upgrades: a stop drains them and rejects new work. */
   const reading = new Set<Promise<unknown>>();
   let closing = false;
 
@@ -588,7 +473,6 @@ export function createWikiCollab(
       .where(and(eq(authSessions.id, sessionId), eq(authSessions.userId, userId)));
     if (closing) return "revoked";
     if (!sess || sess.expiresAt.getTime() <= at) return "session_ended";
-    // The session may have been extended since the upgrade: the clock checks against the stored expiry.
     p.data.sessionExpiresAt = sess.expiresAt.getTime();
     const [m] = await db
       .select({ role: members.role })
@@ -600,8 +484,7 @@ export function createWikiCollab(
       return "ok";
     }
     const slugs = [...p.docs.values()].map((d) => d.slug);
-    // Only the pages the person still reads: one restricted away from them (or to a channel they left)
-    // is gone for this connection, like a deleted one.
+    // Treat pages restricted away from this user as deleted for this connection.
     const pages = await db
       .select({
         id: knowledgePages.id,
@@ -659,7 +542,6 @@ export function createWikiCollab(
     }
   };
 
-  /** The page's markdown the document holds now (what a publish would save). */
   async function textOf(s: Session, doc: Y.Doc) {
     const m = await markdown();
     return m.serializePreserving(m.fromYDoc(doc), s.baseBody);
@@ -675,11 +557,6 @@ export function createWikiCollab(
     }
   }
 
-  /**
-   * Saves the draft: everything the session accepted while each editor had the right is legitimate and is
-   * kept, like an HTTP save made a second before a removal. The page is read locked in the same transaction
-   * (it must exist outside the trash); `extra` adds the check of whoever asked for this save (discard).
-   */
   async function persist(s: Session, doc: Y.Doc, extra?: (tx: Tx, page: WikiRow) => Promise<void>) {
     if (stopped) throw new Error("wiki live session stopped");
     const deps = getDeps();
@@ -715,10 +592,7 @@ export function createWikiCollab(
     );
   }
 
-  /**
-   * Saves the draft unless a legacy v1 dirty draft still exceeds MAX_BODY after v2 delimiter escaping,
-   * preserving the original v1 bytes in the database until the author shortens it within MAX_BODY.
-   */
+  /** Preserves legacy v1 bytes when v2 delimiter escaping alone pushes a dirty draft over MAX_BODY. */
   async function persistDraft(s: Session, doc: Y.Doc) {
     if (s.legacyOverflow) {
       if ((await textOf(s, doc)).length > MAX_BODY) return;
@@ -727,11 +601,7 @@ export function createWikiCollab(
     await persist(s, doc);
   }
 
-  /**
-   * Prepares a persisted Yjs state for the current editor schema and live limits: trims foreign shared
-   * types and oversized history, and upgrades legacy v1 states (lacking `wiki_meta.schemaVersion >= 2`)
-   * once on load without touching v2 CRDT history or attributing an edit to the reader.
-   */
+  /** Trims foreign types/oversized history and upgrades legacy v1 states once on load. */
   async function loadableState(s: Session, state: Uint8Array): Promise<Uint8Array> {
     const doc = new Y.Doc();
     try {
@@ -801,7 +671,6 @@ export function createWikiCollab(
     }
   }
 
-  /** A draft that can't be saved: the session closes without publishing and its memory is let go. */
   function abandon(name: string, s: Session, err: unknown) {
     log.warn("wiki.draft_rejected", { err, pageId: s.pageId });
     s.closed = true;
@@ -814,11 +683,6 @@ export function createWikiCollab(
     return row && !row.deletedAt ? row : null;
   }
 
-  /**
-   * Brings version `row` into the document. Without a draft it becomes the version. With a draft, a
-   * three-way merge; if the changes cross (or the merge would pass MAX_BODY), nothing changes and the
-   * conflict is marked. Returns the block where the change began (for the agent's presence) or null.
-   */
   async function reconcile(s: Session, doc: Y.Doc, row: WikiRow): Promise<number | null> {
     if (row.version <= s.parentVersion) return null;
     const m = await markdown();
@@ -869,7 +733,6 @@ export function createWikiCollab(
       s.editors = [];
       s.liveSteps = [];
     } else {
-      // Rebase each recorded live step onto the new base body so earlier authors retain attribution.
       const rebasedSteps: TrackedProvenanceStep[] = [];
       for (const step of oldSteps) {
         const mergedStep = merge3(oldBaseBody, step.body, row.body);
@@ -901,7 +764,6 @@ export function createWikiCollab(
     hocuspocus.documents.get(name)?.broadcastStateless(JSON.stringify(payload));
   }
 
-  /** The blue ghost: the agent's presence on the block it changed, for a few seconds. */
   async function agentPresence(
     name: string,
     s: Session,
@@ -925,12 +787,7 @@ export function createWikiCollab(
     }, AGENT_PRESENCE_MS);
   }
 
-  /**
-   * Publishes the document as a version. The save's transaction reads the page locked (savePage): it must
-   * exist outside the trash and, if locked, the publisher must still be an admin there. The button's
-   * publisher is the person who asked; the automatic publisher is whoever edited last. Their current role
-   * is read in the transaction.
-   */
+  /** Re-checks page lock and publisher role inside `savePage`'s transaction. */
   async function publishSession(
     name: string,
     s: Session,
@@ -950,8 +807,7 @@ export function createWikiCollab(
         currentVersion: page.version,
       });
     if (text === page.body) {
-      // Nothing to publish, but the draft is saved clean: by someone who may write the page, checked in the
-      // save's transaction; only once it committed does the session take the new state.
+      // Mark clean only after save tx commits.
       const clean = {
         dirty: false,
         editors: [],
@@ -967,8 +823,7 @@ export function createWikiCollab(
         const pinned = hasActiveOfficial(locked) ? await pinnedOfficialMeta(tx, locked) : null;
         if (governedText(locked, pinned)) await requirePageGovernor(tx, locked, by, pinned);
       });
-      // Clean only if nothing changed since the snapshot saved (the change counter); otherwise the draft
-      // stays dirty with what came after, on the published version.
+      // Keep dirty if edits arrived while saving.
       if (s.edits === seen) Object.assign(s, clean);
       else Object.assign(s, { parentVersion: page.version, baseBody: page.body, conflictVersion: null });
       return page;
@@ -984,7 +839,6 @@ export function createWikiCollab(
       origin: "live",
       attributionOnly: opts.automatic === true,
     });
-    // Retain per-author attribution for multi-author collaborative drafts across publish.
     if (
       publishedSteps.length > 0 &&
       publishedSteps.some((st) => st.author.type !== by.type || st.author.id !== by.id)
@@ -1000,8 +854,7 @@ export function createWikiCollab(
     }
     s.parentVersion = saved.version;
     s.baseBody = saved.body;
-    // What was typed while saving didn't go into the version: the draft stays dirty, with who edited, and
-    // goes out on the next publish (or into the merge of a version that comes from outside).
+    // Leave dirty if edits arrived during publish.
     s.dirty = s.edits !== seen;
     if (!s.dirty) {
       s.editors = [];
@@ -1016,7 +869,6 @@ export function createWikiCollab(
     return saved;
   }
 
-  /** Automatic publish (quiet or end of the session): the author is whoever edited last. */
   async function autoPublish(name: string, s: Session, doc: Y.Doc, note: string, attempt = 0) {
     if (!s.dirty || s.closed || s.conflictVersion !== null) return;
     const author = s.editors.at(-1);
@@ -1024,22 +876,15 @@ export function createWikiCollab(
     const others = s.editors.length - 1;
     try {
       await publishSession(name, s, doc, author, others > 0 ? `${note} +${others}` : note, {
-        // The role is read again in the save's transaction (savePage); this is only the ceiling.
         canBypassLock: true,
         automatic: true,
       });
     } catch (err) {
       if (err instanceof HttpError && err.code === "wiki.busy") return retryPublish(name, s, note, attempt);
-      // Conflict or lock: the draft stays saved and the page shows the notice.
       log.warn("wiki.autopublish_skipped", { err, pageId: s.pageId });
     }
   }
 
-  /**
-   * The database aborted an automatic publish (a deadlock): it tries again after RETRY_MS, on the page's
-   * document if it is still open or on its saved draft. Out of tries, the draft stays dirty and whoever is
-   * connected hears that the page wasn't published.
-   */
   function retryPublish(name: string, s: Session, note: string, attempt: number) {
     const wait = RETRY_MS[attempt];
     if (wait === undefined) {
@@ -1051,7 +896,6 @@ export function createWikiCollab(
     const slug = name.split("/")[2] ?? "";
     later(wait, () => {
       void serial(s.pageId, () =>
-        // No draft save on the way: a publish saves its own, and a failed one leaves the draft as it was.
         withDocument(
           { id: s.pageId, workspaceId: s.workspaceId, slug },
           (live, doc) => autoPublish(name, live, doc, note, attempt + 1),
@@ -1061,10 +905,6 @@ export function createWikiCollab(
     });
   }
 
-  /**
-   * The database aborted a draft save (a deadlock): it tries again after RETRY_MS, with the document as it
-   * is then if the same session is still open. Out of tries, whoever is connected hears it.
-   */
   function retrySave(name: string, s: Session, attempt: number) {
     const wait = RETRY_MS[attempt];
     if (wait === undefined) {
@@ -1111,7 +951,6 @@ export function createWikiCollab(
         .from(members)
         .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, context.userId)));
       if (closing || !m) throw new Error("forbidden");
-      // The page must be one the person reads; one they don't is gone, like one that doesn't exist.
       const page = await pageBySlug(deps.db, { workspaceId, userId: context.userId }, slug).catch(() => null);
       if (closing || !page) throw new Error("not_found");
       if (
@@ -1119,7 +958,6 @@ export function createWikiCollab(
         !(await mayWriteText(deps.db, page, context.userId, m.role))
       )
         connectionConfig.readOnly = true;
-      // One person's sockets on one page (tabs): past the cap the newest one closes.
       const open = [...peers].filter(
         (o) =>
           o !== context.peer && !o.closed && o.data.userId === context.userId && o.docs.has(documentName),
@@ -1129,8 +967,7 @@ export function createWikiCollab(
         throw new Error("too_many_connections");
       }
       context.peer.docs.set(documentName, { slug, readOnly: connectionConfig.readOnly });
-      // A read cached before the page was registered missed any recheck in between: the next one goes to the
-      // database, and a read still in flight from before doesn't store its answer.
+      // Bump rightGeneration so cached/in-flight reads from before registration are invalidated.
       context.peer.rightGeneration++;
       context.peer.rightReadAt = null;
     }),
@@ -1185,8 +1022,7 @@ export function createWikiCollab(
           Y.applyUpdate(document, await loadableState(s, unb64(saved.state)));
           await reconcile(s, document, page);
         } else {
-          // The page's first session: seed it from the markdown and save it at once, so whoever reconnects
-          // later merges with the same history (and doesn't duplicate the text).
+          // Seed first session from markdown and persist so reconnects share common history.
           const m = await markdown();
           Y.applyUpdate(document, Y.encodeStateAsUpdate(m.toYDoc(page.body)));
         }
@@ -1198,8 +1034,7 @@ export function createWikiCollab(
       });
     }),
     async beforeHandleAwareness({ states, context, connection }) {
-      // Presence is declared by the client: the server stamps who it is (nobody passes for another person
-      // or for the agent).
+      // Server overwrites client-declared presence identity.
       if (!connection || !context) return;
       for (const [id, state] of states) {
         if (!state || typeof state !== "object") {
@@ -1224,7 +1059,6 @@ export function createWikiCollab(
       const actor: ActorRef = { type: "person", id: context.userId };
       s.editors = [...s.editors.filter((e) => e.id !== context.userId), actor];
       armIdle(documentName, s, document);
-      // Capture snapshot synchronously from warm Milkdown instance so overlapping edits never drop steps.
       const syncSnapshot = textOfSync(s, document);
       if (syncSnapshot !== null) {
         recordStep(s, { body: syncSnapshot, author: actor, at: at.toISOString(), editSeq });
@@ -1249,7 +1083,6 @@ export function createWikiCollab(
       if (!s) return;
       clearTimeout(s.idle);
       clearTimeout(s.agentPresence);
-      // End of the session: the draft becomes a version. An error here can't hold the document in memory.
       await serial(s.pageId, () => autoPublish(documentName, s, document, "session")).catch((err) =>
         log.warn("wiki.session_publish_failed", { err, pageId: s.pageId }),
       );
@@ -1259,34 +1092,23 @@ export function createWikiCollab(
     },
   });
 
-  /**
-   * A message from a socket that passed its gate. An update to a document is checked against the document
-   * as it is (one update per document at a time, until the server acknowledges it): an invalid one closes
-   * the connection; one that would take the page past MAX_BODY is answered with SyncStatus false and
-   * dropped.
-   */
   async function deliver(p: Peer, bytes: Uint8Array) {
     const conn = p.data.conn;
     if (!conn) return;
     if (bytes.byteLength > MAX_UPDATE) return p.close(CLOSE.tooLarge);
-    // A ping or pong is one byte; Hocuspocus answers it.
     if (bytes.length === 1) return conn.handleMessage(bytes);
     const head = parseHead(bytes);
     if (!head) return p.close(CLOSE.malformed);
-    // Only the plain document name is spoken here: a key with a suffix (`name\0…`, Hocuspocus's multiplexing,
-    // which the editor doesn't use) would be answered under the plain name, and the wait for that answer
-    // would hold the page's queue.
+    // Reject Hocuspocus multiplexed keys (`name\0...`) that would stall the page queue.
     if (head.rawKey !== head.documentName) return p.close(CLOSE.malformed);
     const doc = p.docs.get(head.documentName);
     if (!head.update) return conn.handleMessage(bytes);
-    // An update for a document this socket hasn't authenticated to is dropped: Hocuspocus would queue it and
-    // apply it after the authentication, past the checks below.
+    // Drop updates for unauthenticated documents before Hocuspocus queues them.
     if (!doc) return;
     if (doc.readOnly) return conn.handleMessage(bytes);
     const update = head.update;
     const loaded = await whenLoaded(head.documentName);
     if (!loaded) return p.close(CLOSE.revoked);
-    // A page whose queue is full rejects the update like any other rejection: the sender diverged.
     if ((depth.get(loaded.pageId) ?? 0) >= LIVE_LIMITS.pendingUpdates) {
       p.sendNow(syncStatus(head.rawKey, false));
       return p.close(CLOSE.outOfSync);
@@ -1302,9 +1124,7 @@ export function createWikiCollab(
         p.sendNow(syncStatus(head.rawKey, false));
         return p.close(CLOSE.outOfSync);
       }
-      // Rejected: the client's document now differs from the server's and every later update of it depends
-      // on this one, so the connection closes after the rejection instead of acknowledging what can't apply.
-      // Over a limit: the page's length or links, the encoded state, or content outside the editor's fragment.
+      // Close after negative SyncStatus so subsequent dependent updates are never acknowledged.
       if (size === "too_large" || (size > MAX_BODY && !s.legacyOverflow)) {
         p.sendNow(syncStatus(head.rawKey, false));
         return p.close(CLOSE.tooLarge);
@@ -1321,8 +1141,7 @@ export function createWikiCollab(
       });
       conn.handleMessage(bytes);
       await acked;
-      // An update that depends on something the server never got stays pending: it was not applied, so the
-      // positive answer still in this connection's queue is dropped with the connection, after a negative one.
+      // Reject updates leaving pendingStructs/pendingDs (missing dependencies).
       if (!pendingBefore && hasPending(document)) {
         p.sendNow(syncStatus(head.rawKey, false));
         p.close(CLOSE.outOfSync);
@@ -1334,7 +1153,6 @@ export function createWikiCollab(
     });
   }
 
-  /** Whether `wiki_meta` contains only the server-stamped integer `schemaVersion` key. */
   const validMeta = (type: { _start: Y.Item | null; _map: Map<string, Y.Item> }) => {
     for (let item = type._start; item; item = item.right) if (!item.deleted) return false;
     for (const [key, item] of type._map) {
@@ -1349,7 +1167,6 @@ export function createWikiCollab(
     return true;
   };
 
-  /** Whether a shared type other than the editor's fragment (or valid `wiki_meta`) holds anything not deleted. */
   const foreignContent = (doc: Y.Doc) =>
     [...doc.share].some(([key, type]) => {
       if (key === YFRAGMENT) return false;
@@ -1357,10 +1174,8 @@ export function createWikiCollab(
       return liveContent(type);
     });
 
-  /** Whether the document holds updates Yjs couldn't apply yet (they miss what they depend on). */
   const hasPending = (doc: Y.Doc) => doc.store.pendingStructs !== null || doc.store.pendingDs !== null;
 
-  /** The document's session once it loaded (an update waits for it, to be checked against it); null if it didn't. */
   function whenLoaded(name: string): Promise<Session | null> {
     const s = sessions.get(name);
     if (s) return Promise.resolve(s);
@@ -1377,11 +1192,6 @@ export function createWikiCollab(
     });
   }
 
-  /**
-   * The page's length once `update` is applied to a copy of the document; null for an invalid update,
-   * "too_large" past the link or state cap, or with content in a shared type other than the editor's fragment
-   * (which the page's text doesn't count, so it would grow the saved state unseen).
-   */
   async function sizeAfter(
     s: Session,
     document: Y.Doc,
@@ -1399,8 +1209,7 @@ export function createWikiCollab(
       });
       Y.applyUpdate(probe, update);
       if (metaTouched) return "too_large";
-      // A new item integrated under a deleted parent disappears without becoming pending. Reject it
-      // before Hocuspocus can confirm it, excluding deletions the update itself intentionally carries.
+      // Reject new items under deleted parents (they disappear silently without becoming pending).
       const decoded = Y.decodeUpdate(update);
       const meta = probe.share.get(YMETA);
       for (const item of decoded.structs) {
@@ -1423,7 +1232,6 @@ export function createWikiCollab(
         return "too_large";
       const text = await textOf(s, probe);
       checkLinks(text);
-      // A NUL can't be published (Postgres text can't hold it): an update that brings one is invalid.
       if (text.includes("\0")) return null;
       if (text.length > MAX_BODY) {
         if (!s.legacyOverflow) return "too_large";
@@ -1440,7 +1248,6 @@ export function createWikiCollab(
     }
   }
 
-  /** Opens the loaded document (or the saved one) for a change made by the server. */
   async function withDocument<T>(
     row: Pick<WikiRow, "id" | "workspaceId" | "slug">,
     fn: (s: Session, doc: Y.Doc, live: Document | null) => Promise<T>,
@@ -1459,7 +1266,6 @@ export function createWikiCollab(
         });
       return result;
     }
-    // No open session: works on the saved state, if the page already had a session.
     const deps = getDeps();
     const [saved] = await deps.db.select().from(wikiPageDocs).where(eq(wikiPageDocs.pageId, row.id));
     if (!saved) return null;
@@ -1500,7 +1306,6 @@ export function createWikiCollab(
     }
   }
 
-  /** Checks a socket's right now, outside a message: closes it, or makes a read-only one reconnect to write. */
   async function recheck(p: Peer, slug?: string) {
     if (closing || p.closed) return;
     p.rightReadAt = null;
@@ -1615,8 +1420,7 @@ export function createWikiCollab(
         withDocument(
           row,
           async (s, doc) => {
-            // The reset is built on a copy and saved under the transaction that authorizes it (the lock, by
-            // the role read there); only once that committed does the shared document change and hear of it.
+            // Commit reset under lock/role check before mutating shared live document.
             const m = await markdown();
             const copy = new Y.Doc();
             try {
@@ -1752,14 +1556,12 @@ export function createWikiCollab(
     },
     async close() {
       if (stopped) return;
-      // No new right read starts; the ones in flight, the draft saves and the publishes are waited for (the
-      // database closes right after), the sessions saving their drafts on the way out.
+      // Block new reads and wait for in-flight saves/publishes before DB closes.
       closing = true;
       hocuspocus.closeConnections();
       for (const p of peers) p.close(CLOSE.revoked);
       for (const timer of retryTimers) clearTimeout(timer);
       retryTimers.clear();
-      // The warning is its own timer: the wait below can be held by an operation that never ends.
       const slow = setTimeout(
         () =>
           log.error("wiki.close_slow", {
@@ -1777,12 +1579,10 @@ export function createWikiCollab(
       } finally {
         clearTimeout(slow);
       }
-      // From here nothing touches the database: a late job is dropped.
       stopped = true;
     },
   };
 
-  /** Close code for an outdated or legacy-unversioned client, or `null` when compatible. */
   const schemaClose = (version: number | null): readonly [number, string] | null =>
     version === null
       ? CLOSE.legacySchema
@@ -1790,7 +1590,6 @@ export function createWikiCollab(
         ? CLOSE.outdatedSchema
         : null;
 
-  /** The person's open sockets, all pages. */
   const socketsOf = (userId: string) =>
     [...peers].filter((p) => !p.closed && p.data.userId === userId).length;
 
@@ -1799,7 +1598,6 @@ export function createWikiCollab(
       if (closing) return ws.close(...CLOSE.revoked);
       const schemaReject = schemaClose(ws.data.schemaVersion);
       if (schemaReject) return ws.close(...schemaReject);
-      // Upgrades checked at the same time can all pass the cap at the upgrade; the extra ones close here.
       if (socketsOf(ws.data.userId) >= LIVE_LIMITS.connectionsPerPerson) return ws.close(...CLOSE.tooMany);
       const peer = new Peer(ws.data, ws, { verdict, deliver });
       ws.data.peer = peer;

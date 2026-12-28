@@ -1,6 +1,3 @@
-// "Save this flow as a skill": from a run, a model writes the draft of a skill (name, description, steps). The
-// person edits it and saves it through `createSkill`, which keeps the source run. Only whoever reads the run asks
-// for the draft; a skill from a private run asks for a confirmation when it is saved.
 import type { SkillDraft } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { asc, eq, inArray } from "drizzle-orm";
@@ -13,9 +10,7 @@ import { readableRun } from "./run-access";
 
 const { runEvents, channels } = schema;
 
-/** Largest run transcript sent to the model, in bytes. */
 export const TRANSCRIPT_MAX_BYTES = 40_000;
-/** Longest tool result kept in the transcript, in characters. */
 export const RESULT_MAX_CHARS = 500;
 const SKILL_DRAFT_MAX_TOKENS = 4000;
 
@@ -36,7 +31,6 @@ const field = (data: Record<string, unknown>, key: string) => {
   return typeof v === "string" ? v : v === undefined || v === null ? "" : JSON.stringify(v);
 };
 
-/** The run's steps as text: the request, what the agent said and each tool with a short result. */
 async function transcript(
   db: Db,
   runId: string,
@@ -67,7 +61,6 @@ async function transcript(
   return { text, tools: [...new Set(tools)], steps: worked };
 }
 
-/** The run happened in a private channel or a DM (directly or through a delegation): the skill would show it to the workspace. */
 export async function runIsPrivate(
   db: Db,
   run: { channelId: string | null; sourceChannelId: string | null },
@@ -88,10 +81,6 @@ function cleanName(name: string): string {
   return /^[\p{L}\p{N}]/u.test(out) ? out : `Flow ${out}`.trim().slice(0, 60);
 }
 
-/**
- * The draft of a skill from a finished run the person can read. It asks the agent's model, so it is rejected at
- * its entry, before anything else, while the runtime isn't there.
- */
 export async function draftSkillFromRun(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -99,12 +88,9 @@ export async function draftSkillFromRun(
 ): Promise<SkillDraft> {
   const run = await readableRun(me.workspaceId, me.userId, runId, deps.db);
   if (run.status !== "done") throw new HttpError(409, "skill_draft.run_not_done", "The run has not finished");
-  // A sector's own run has no agent to write the draft.
   if (!run.agentId) throw notFound("Agent not found");
   const agent = await agentInWorkspace(deps.db, me.workspaceId, run.agentId);
-  // The draft is written by the run's agent and spends from it: an archived agent doesn't answer anymore.
   requireActiveAgent(agent);
-  // Whether the run did anything comes from its events, never from the request's text.
   const { text, tools, steps } = await transcript(deps.db, run.id, run.what);
   if (steps === 0)
     throw new HttpError(409, "skill_draft.empty", "This run has no steps to turn into a skill");
@@ -131,7 +117,6 @@ export async function draftSkillFromRun(
     };
   if (!(await deps.testModelFor(me.workspaceId))(agent))
     throw new HttpError(502, "skill_draft.unreadable", "The model did not return a draft. Try again.");
-  // Test model: the fixed draft lists the run's request and tools.
   return {
     ...base,
     name: cleanName(`Flow of ${agent.name} ${run.what}`),

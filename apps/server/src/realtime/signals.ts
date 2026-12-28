@@ -1,6 +1,4 @@
-// Signals for the sectors, processes, decisions and knowledge areas: ids only, sent after the write committed.
-// Sector directory changes (`sector.updated`) go to the workspace; sector-owned process, run, decision and watcher
-// signals go only to workspace admins and members of that sector so outsiders learn nothing of a sector's activity.
+// Id-only realtime signals; sector-scoped signals go only to admins and sector members.
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, inArray } from "drizzle-orm";
 import type { RealtimeEvent } from "./hub";

@@ -1,32 +1,22 @@
-// Reading GitHub repositories: agent instructions and skill folders.
-// Only github.com is accepted (no arbitrary URL: keeps the server from fetching an internal address), and every
-// request goes through the fetch injected in the deps (the network guard of integrations/net.ts; the tests replace
-// it with a fake one). A private repository is read with the token of the workspace's own GitHub App installation,
-// which the caller passes explicitly; without one the repository is read as public.
+// GitHub repo reader: restricted to github.com via injected fetchExternal (SSRF guard).
 import { parseSkillMd, validateSkillFrontmatter } from "@vanr/engine/skill-md";
 import { z } from "zod";
 import { badRequest, HttpError } from "./http";
 
-/** Largest file read, in bytes: past it the read stops before keeping more. */
 export const MAX_FILE = 100_000;
-/** Most files a skill folder may have next to its SKILL.md. */
 export const MAX_FILES = 30;
-/** Largest folder listing the API may answer, in bytes. */
 const MAX_LISTING = 1_000_000;
 
 export interface RepoRef {
   owner: string;
   repo: string;
-  /** Branch, tag or commit; null uses the repository's default. */
   ref: string | null;
-  /** Folder or file inside the repository, without a leading slash. */
   path: string;
   kind: "tree" | "blob";
 }
 
 const NAME = /^[A-Za-z0-9_.-]{1,100}$/;
 
-/** https://github.com/owner/repo[/tree|blob/ref/path]. Anything else is 400. */
 export function parseGithubUrl(raw: string): RepoRef {
   let url: URL;
   try {
@@ -60,10 +50,7 @@ function rawUrl(r: RepoRef, path: string): string {
 
 type Read = { kind: "ok"; text: string } | { kind: "missing" } | { kind: "too_large" };
 
-/**
- * Reads the body up to `max` bytes. Past it the read stops (the stream is cancelled) before anything more is
- * kept, so an answer of any size never sits in memory whole.
- */
+/** Cancels stream once `max` bytes are read to bound memory. */
 async function capped(res: Response, max: number): Promise<Read> {
   if (!res.body) return { kind: "ok", text: "" };
   const reader = res.body.getReader();
@@ -116,10 +103,6 @@ const INSTRUCTION_FILES = [
   "README.md",
 ];
 
-/**
- * The instruction files of a repository folder, or the one file a blob URL points at: the ones that exist,
- * and one past MAX_FILE is left out.
- */
 export async function importInstructions(fetcher: typeof fetch, ref: RepoRef, token: string | null) {
   const candidates =
     ref.kind === "blob" ? [ref.path] : INSTRUCTION_FILES.map((f) => (ref.path ? `${ref.path}/${f}` : f));
@@ -164,11 +147,7 @@ const tooManyFiles = () =>
     max: MAX_FILES,
   });
 
-/**
- * A skill folder on GitHub: the SKILL.md and the text files next to it, read with `token` (the workspace's own
- * installation; null reads it as public). Everything is read before anything is saved: a file past MAX_FILE or a
- * folder with more than MAX_FILES files rejects the whole import. What comes back is the repository's data.
- */
+/** Reads whole folder before returning; rejects if any file exceeds MAX_FILE or folder exceeds MAX_FILES. */
 export async function importSkill(
   fetcher: typeof fetch,
   ref: RepoRef,
@@ -180,7 +159,6 @@ export async function importSkill(
   if (read.kind === "missing") throw new HttpError(404, "skill.not_found", "No SKILL.md at that address");
   if (read.kind === "too_large") throw tooLarge(skillPath);
   const md = read.text;
-  // The SKILL.md must pass the standard's validator (Agent Skills), with the name equal to the folder's.
   const dirName = dir.split("/").at(-1) || undefined;
   const strict = parseSkillMd(md);
   const problems = strict.ok ? validateSkillFrontmatter(strict.frontmatter, dirName) : strict.problems;

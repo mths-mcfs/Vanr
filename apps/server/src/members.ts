@@ -22,7 +22,6 @@ const {
   googleCalendarConnections,
 } = schema;
 
-/** Handles already taken in the workspace. People and agents share the same @ namespace. */
 export async function takenHandles(db: Db, workspaceId: string): Promise<Set<string>> {
   const rows = await db
     .select({ handle: members.handle })
@@ -35,13 +34,7 @@ export async function takenHandles(db: Db, workspaceId: string): Promise<Set<str
   return new Set([...rows.map((r) => r.handle), ...agentRows.map((r) => r.handle)]);
 }
 
-/**
- * Adds the person to the workspace with a free handle and to #general. Idempotent: an existing member keeps
- * their role. It locks the workspace row first, like role changes and removals (`lockedRoles`): admissions run
- * one at a time, and a check that read the members under a share lock on the workspace (an approval's owner,
- * decisions/service.ts) still holds when it commits. A member renaming themselves takes no such lock, so a
- * handle claimed since the read is skipped and the next one tried, in the same transaction.
- */
+/** Locks workspace row first (matches `lockedRoles`); retries handle selection without lock on concurrent rename. */
 export async function joinWorkspace(
   db: Db,
   input: { workspaceId: string; userId: string; name: string; role: Role },
@@ -78,7 +71,6 @@ export async function joinWorkspace(
   });
 }
 
-/** Creates the workspace with the requester as owner and the #general channel. */
 export async function createWorkspace(
   db: Db,
   input: { name: string; context: string; timezone?: string; user: { id: string; name: string } },
@@ -108,14 +100,9 @@ export async function createWorkspace(
   return { workspaceId, defaultChannelId: generalId };
 }
 
-/** The name a workspace's own Principal Agent starts with; its @ comes from it. */
 export const PRINCIPAL_NAME = "Principal";
 
-/**
- * The workspace's Principal Agent, created when it has none. Idempotent and safe to call at once: it runs under the
- * role's lock (`lockPrincipal`), so two calls create one. A stale flag on an archived agent (the unique index covers
- * archived rows) comes off first. It starts with no grants: the Principal Agent never holds connector access.
- */
+/** Idempotent under `lockPrincipal`; clears stale `isPrimary` on archived rows. Starts with zero grants. */
 export async function ensurePrincipal(db: Db, workspaceId: string, ownerUserId: string): Promise<AgentRow> {
   const { agents, agentGrants } = schema;
   return db.transaction(async (tx) => {
@@ -151,7 +138,6 @@ export async function ensurePrincipal(db: Db, workspaceId: string, ownerUserId: 
       })
       .returning();
     if (!created) throw new Error("principal insert returned nothing");
-    // Every built-in area of the workspace, no connector and no `*`.
     await tx
       .insert(agentGrants)
       .values(BUILTIN_SCOPES.map((s) => ({ agentId: id, workspaceId, connectionId: "", scope: s.id })));
@@ -173,7 +159,6 @@ export const avatarUrl = (workspaceId: string, userId: string, key: string | nul
     ? `/api/v1/workspaces/${workspaceId}/people/${userId}/avatar?v=${encodeURIComponent(key.slice(-12))}`
     : null;
 
-/** Online: seen in the last 2 min (the WebSocket and the workspace middleware update lastOnlineAt). */
 const ONLINE_MS = 2 * 60_000;
 
 export async function memberRows(db: Db, workspaceId: string, userId?: string) {
@@ -224,7 +209,6 @@ export function toPerson(
   const seen = r.lastOnlineAt;
   return {
     ...toMember(workspaceId, r),
-    // Active now: a WebSocket open in this workspace or some request in the last 2 min.
     online: (online?.(r.userId) ?? false) || (seen ? now.getTime() - seen.getTime() < ONLINE_MS : false),
     lastOnlineAt: seen?.toISOString() ?? null,
     memberSince: r.memberSince.toISOString(),
@@ -233,10 +217,7 @@ export function toPerson(
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-/**
- * Role changes and removals of one workspace run one at a time: each locks the workspace row first and only then
- * reads the roles it decides on, so two owners demoting each other or leaving at once can't leave it without one.
- */
+/** Locks workspace row before reading roles so concurrent owner demotions/removals serialize. */
 async function lockedRoles(tx: Tx, workspaceId: string, actorId: string, target: string) {
   await tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId)).for("update");
   const rows = await tx
@@ -250,7 +231,6 @@ async function lockedRoles(tx: Tx, workspaceId: string, actorId: string, target:
   return { actor, current };
 }
 
-/** Makes sure the workspace keeps at least one owner after `userId` stops being one. */
 async function assertAnotherOwner(tx: Tx, workspaceId: string, userId: string) {
   const [row] = await tx
     .select({ n: count() })
@@ -259,7 +239,6 @@ async function assertAnotherOwner(tx: Tx, workspaceId: string, userId: string) {
   if ((row?.n ?? 0) === 0) throw conflict("last_owner", "The workspace needs at least one owner");
 }
 
-/** Role: nobody changes their own; touching an owner (from or to) needs manage_owners. */
 export async function changeRole(
   db: Db,
   input: { workspaceId: string; actorId: string; target: string; role: Role },
@@ -280,10 +259,6 @@ export async function changeRole(
   });
 }
 
-/**
- * Remove: manage_members removes others; anyone can leave. An owner leaves only if another owner stays. The
- * person also leaves the workspace's channels.
- */
 export async function removeMember(
   db: Db,
   input: { workspaceId: string; actorId: string; target: string; at: Date },
@@ -298,7 +273,6 @@ export async function removeMember(
       await assertAnotherOwner(tx, workspaceId, target);
     }
     await tx.delete(members).where(and(eq(members.workspaceId, workspaceId), eq(members.userId, target)));
-    // Their MCP tokens end with the membership: rejoining doesn't bring an old one back.
     await tx
       .update(mcpTokens)
       .set({ revokedAt: at })
@@ -309,8 +283,7 @@ export async function removeMember(
           isNull(mcpTokens.revokedAt),
         ),
       );
-    // So do their calendar feed address and their Google Calendar link: rejoining needs a new address and a new
-    // consent (the link waits for it as if Google had refused the token, until it is unlinked).
+    // Revoke calendar feed and Google link on removal so rejoining requires re-consent.
     await tx
       .update(calendarIcsFeeds)
       .set({ revokedAt: at })
@@ -323,7 +296,6 @@ export async function removeMember(
       );
     await tx
       .update(googleCalendarConnections)
-      // The running round loses its lease too: its ending can't clear the mark.
       .set({ error: RECONNECT, syncingUntil: null })
       .where(
         and(
@@ -340,7 +312,6 @@ export async function removeMember(
       eq(channelMemberships.memberId, target),
       inArray(channelMemberships.channelId, workspaceChannels),
     );
-    // A private channel they were the last one in is archived with their leave.
     const ids = (
       await tx.select({ id: channelMemberships.channelId }).from(channelMemberships).where(mine)
     ).map((r) => r.id);

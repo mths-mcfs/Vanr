@@ -1,9 +1,3 @@
-// "Describe it and I build it": the person describes the agent and a model proposes name, handle, role,
-// instructions, skills and model. For a new agent the draft fills the form (nothing is saved); for an existing
-// one, the instructions become a proposal with a diff, to accept or reject.
-//
-// Both entries call the agent runtime (the workspace's provider, or a completion paid by the agent): until the
-// runtime is there they are rejected at the entry, before the hourly slot or anything else is taken.
 import { type AgentDraft, type BuilderResult, type CustomModelSpec, can } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -24,22 +18,15 @@ import { onWorkspaceBudget } from "./workspace-spend";
 
 const { skills, proposals } = schema;
 
-/** Building an agent is low volume and high value: the most capable model of the catalog. */
 export const BUILDER_MODEL = "claude-opus-5-5";
 const BUILDER_MAX_TOKENS = 4000;
 const BUILDER_TIMEOUT_MS = 120_000;
 export const DESCRIPTION_MAX = 2000;
-/** Drafts per person per hour (a new agent's draft has no agent cap to weigh on). */
 export const DRAFTS_PER_HOUR = 20;
 
-/**
- * The Claude models a draft may pick: Haiku for the routine work, Opus for the deep one. The catalog has more, but a
- * drafted agent only gets one of these two.
- */
 export const DRAFT_MODELS: readonly string[] = ["claude-haiku-5-5", "claude-opus-5-5"];
 
 type ProviderKind = ModelProvider["kind"];
-/** What a draft picks from: the models of the provider that will run the agent. */
 const draftModels = (kind: ProviderKind, customModels?: readonly CustomModelSpec[]) =>
   kind === "custom"
     ? (customModels ?? []).map((m) => ({ id: m.id, label: m.label?.trim() || m.id }))
@@ -56,7 +43,6 @@ export const DRAFT_PRUNE_INTERVAL_MS = 60_000;
 const drafted = new Map<string, number[]>();
 let lastPruneAt: number | null = null;
 
-/** Clears the in-memory draft rate-limit table (tests only). */
 export function resetDraftSlots() {
   drafted.clear();
   lastPruneAt = null;
@@ -71,7 +57,6 @@ function pruneDrafted(nowMs: number, since: number) {
   lastPruneAt = nowMs;
 }
 
-/** Counts one draft of the person; past the hour's limit, rejects. */
 export function takeDraftSlot(userId: string, now: Date) {
   const nowMs = now.getTime();
   const since = nowMs - DRAFT_WINDOW_MS;
@@ -95,7 +80,6 @@ export function takeDraftSlot(userId: string, now: Date) {
   drafted.set(userId, recent);
 }
 
-/** Number of users currently tracked in the hourly draft window. */
 export const draftedUserCount = () => drafted.size;
 
 const reply = z.object({
@@ -151,7 +135,6 @@ const slug = (s: string) =>
     .replace(/^[-_]+|[-_]+$/g, "")
     .slice(0, 32);
 
-/** A free handle in the workspace: the requested one, else the name, with -2, -3... if it exists. */
 function freeHandle(wanted: string, name: string, taken: Set<string>): string {
   let base = slug(wanted);
   if (!HANDLE_RE.test(base)) base = slug(name);
@@ -163,11 +146,7 @@ function freeHandle(wanted: string, name: string, taken: Set<string>): string {
   }
 }
 
-/**
- * The draft that counts: only roles of the catalog, only the builder's models, only skills of the workspace
- * itself, a free handle. Everything that comes from the model goes through here (it may invent, or be led to
- * ask for something off the list).
- */
+/** Restricts model output to valid catalog roles, models, workspace skills, and a free handle. */
 export function toDraft(
   raw: z.infer<typeof reply>,
   ctx: {
@@ -193,7 +172,6 @@ export function toDraft(
         : "custom";
   return {
     name,
-    // On an existing agent the handle doesn't change through the draft.
     handle: current ? current.handle : freeHandle(raw.handle ?? "", name, ctx.taken),
     role,
     instructions: (raw.instructions ?? "").trim().slice(0, 20_000) || current?.instructions || "",
@@ -207,10 +185,6 @@ export function toDraft(
   };
 }
 
-/**
- * The test model's fixed draft (no Anthropic key): the description becomes the instructions, so the screen
- * works in dev. Whoever sees the draft knows it came from the test model (`testModel`).
- */
 function testDraft(description: string, current: AgentRow | null): z.infer<typeof reply> {
   const words = description.trim().split(/\s+/).slice(0, 3).join(" ");
   return {
@@ -231,7 +205,6 @@ async function workspaceSkillsOf(deps: AppDeps, workspaceId: string): Promise<Wo
     .orderBy(asc(skills.name));
 }
 
-/** The model's draft; without JSON, the fixed one when the test model answered. */
 function parsed(text: string, testModel: boolean, description: string, current: AgentRow | null) {
   const out = reply.safeParse(jsonFrom(text));
   if (out.success && (out.data.instructions ?? "").trim()) return { raw: out.data, testModel: false };
@@ -239,10 +212,7 @@ function parsed(text: string, testModel: boolean, description: string, current: 
   throw new HttpError(502, "agent_draft.unreadable", "The model did not return a draft. Try again.");
 }
 
-/**
- * A new agent: there is no agent to pay yet. It calls through the workspace's credential (or the platform's) on
- * the workspace's month budget, and records in the ledger without an agent; the per-person hourly limit stays.
- */
+/** Drafts a new agent on the workspace credential and monthly budget, enforcing the per-person hourly cap. */
 export async function draftNewAgent(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -261,7 +231,6 @@ export async function draftNewAgent(
   const system = builderSystem(workspaceSkills, null, provider.kind, customModels);
   const model = utilityModelFor(provider, BUILDER_MODEL);
   const viaTest = (await deps.testModelFor(me.workspaceId))({ credentialId: null, harnessKind: "model" });
-  // On the workspace's month budget: out of it, 402 workspace.budget before the call.
   let text: string;
   try {
     text = await onWorkspaceBudget(
@@ -310,14 +279,12 @@ export async function draftNewAgent(
   });
 }
 
-/** An existing agent: it pays on its own cap, and the new instructions become a proposal. */
 export async function proposeFromDescription(
   deps: AppDeps,
   me: WorkspaceMember,
   agent: AgentRow,
   description: string,
 ): Promise<BuilderResult> {
-  // Whoever answers for the agent: its owner, or whoever manages agents.
   if (
     agent.workspaceId !== me.workspaceId ||
     (agent.ownerUserId !== me.userId && !can(me.role, "manage_agents"))

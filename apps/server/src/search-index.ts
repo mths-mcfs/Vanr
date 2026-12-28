@@ -1,9 +1,4 @@
-// Search on the server: the index in Postgres, the access read from the database and what becomes a chunk.
-//
-// Each source is reindexed by reading its state from the database (`reindex`), in a transaction that locks
-// the source's row (`FOR SHARE`). Whoever hides the source (retracting a message, the trash, deleting a
-// page) takes the chunks out in the same transaction as the write (`unindex`). So no execution order
-// leaves retracted text in the search: a backfill that read before waits for the lock and reads again.
+// Postgres search index: reindex locks source rows FOR SHARE; hide/delete unindexes in the same tx.
 import type { ActorRef } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import {
@@ -56,17 +51,11 @@ const {
   searchChunks,
 } = schema;
 
-/**
- * The sources the server indexes. Each one's producer comes in with its area: files with the Drive (here),
- * messages with the chat (S6), wiki pages with the wiki (S4), issues (S4), debates (S3) and the rows of the
- * bases (bases/write.ts).
- */
 export type IndexedKind = Extract<SourceKind, "message" | "wiki" | "file" | "issue" | "debate" | "db_row">;
 
 export const actorKey = (a: ActorRef | { type: "person" | "agent"; id: string }) =>
   `${a.type === "person" ? "user" : "agent"}:${a.id}`;
 
-/** The access in the database: the same as `readableChannelsSql` (person) and the agent's channels, without archived ones. */
 export function dbAccess(db: Db): SearchAccess {
   return {
     async readable(workspaceId, principal) {
@@ -91,7 +80,6 @@ export function dbAccess(db: Db): SearchAccess {
           .from(agents)
           .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, id)));
         if (!a) return null;
-        // An agent: only where it is a member, and an archived channel is left out.
         const rows = await db.execute(sql`
           select c.id from ${channels} c join ${channelMemberships} cm on cm.channel_id = c.id
           where c.workspace_id = ${workspaceId} and c.archived_at is null
@@ -168,7 +156,6 @@ export function rowsOf(result: unknown): Record<string, any>[] {
   return (result as { rows?: Record<string, unknown>[] }).rows ?? [];
 }
 
-/** The embedder from the configuration: Voyage with a key, loopback local endpoint, or fake (tests, dev). */
 export function embedderFor(config: Config, fetchImpl?: typeof fetch): Embedder | null {
   const e = config.search.embedder;
   if (e.kind === "voyage") return voyageEmbedder({ apiKey: e.apiKey, fetch: fetchImpl });
@@ -177,7 +164,6 @@ export function embedderFor(config: Config, fetchImpl?: typeof fetch): Embedder 
   return null;
 }
 
-/** Optional local loopback reranker from the configuration. */
 export function rerankerFor(config: Config, fetchImpl?: typeof fetch): Reranker | null {
   const r = config.search.reranker;
   if (!r) return null;
@@ -195,10 +181,7 @@ const MAX_SHADOW_SCAN = 50_000;
 const JS_TRIM_CHARS =
   " \t\n\r\f\v\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
 
-/**
- * Resolves shadow links among live (`deletedAt IS NULL`) readable pages only: prefers the stored
- * `targetId` iff that page is both alive and readable to `viewer`, otherwise resolves `targetText`.
- */
+/** Resolves shadow links among live readable pages only. */
 async function resolveShadowTargets(
   db: Db,
   viewer: WikiViewer,
@@ -267,11 +250,7 @@ async function resolveShadowTargets(
   });
 }
 
-/**
- * Viewer-scoped wiki link edges as page IDs for PageRank. Filters BOTH source and target pages
- * directly in SQL via `readablePagesSql` BEFORE applying `LIMIT maxEdges`, so unreadable links
- * never consume the scan budget or alter another viewer's graph.
- */
+/** Filters source and target via `readablePagesSql` before `LIMIT maxEdges`. */
 export async function viewerWikiEdges(
   db: Db,
   viewer: Viewer,
@@ -313,9 +292,7 @@ export async function viewerWikiEdges(
   }
   if (edges.length >= maxEdges) return edges;
 
-  // Shadow re-resolution: paginate candidate links whose stored targetId is unreadable or soft-deleted
-  // using a keyset cursor and bounded scan cap so duplicate resolved (source, target) pairs never
-  // consume unique edge budget before `seen` deduplication.
+  // Keyset-paginate shadow links with a scan cap so duplicate pairs never exhaust unique edge budget.
   const maxScan = Math.min(Math.max(maxEdges * 8, 256), MAX_SHADOW_SCAN);
   let scanned = 0;
   let cursor: { sourceId: string; ordinal: number } | null = null;
@@ -445,7 +422,6 @@ class ServerSearchIndex extends PgSearchIndex {
   }
 }
 
-/** The server's index. Embeddings go into the ledger as `embedding` (0 USD when local). */
 export function createSearchIndex(
   deps: Pick<AppDeps, "db" | "config" | "ledger" | "now">,
   fetchImpl?: typeof fetch,
@@ -478,7 +454,6 @@ export function createSearchIndex(
   });
 }
 
-/** Handle -> `user:<id>`/`agent:<id>` in the workspace (people and agents share the handle space). */
 async function principalsByHandle(db: Db, workspaceId: string, handles: string[]): Promise<string[]> {
   if (!handles.length) return [];
   const people = await db
@@ -497,14 +472,8 @@ async function principalsByHandle(db: Db, workspaceId: string, handles: string[]
   return out;
 }
 
-/** With nobody (or no channel) by that name, the filter can't turn into "no filter". */
 const NOBODY = "none:";
 
-/**
- * Operators to filters with ids, for whoever searches (`self`: `user:<id>` or `agent:<id>`). `in:` takes a
- * channel name or an `@handle` (the DM with the person or the agent). The permission stays in the index:
- * an `in:` for a channel the searcher doesn't read opens nothing.
- */
 export async function resolveFilters(
   db: Db,
   workspaceId: string,
@@ -529,7 +498,6 @@ export async function resolveFilters(
     if (q.from.includes("me")) ids.push(self);
     f.authors = ids.length ? ids : [NOBODY];
   }
-  // `is:mine` is "written by me" and adds to `from:` as an AND (by Beto and mine at once = nothing).
   if (q.is.includes("mine")) f.authors = !f.authors ? [self] : f.authors.includes(self) ? [self] : [NOBODY];
   const is = q.is.filter((x) => x !== "mine");
   if (is.length) f.is = is;
@@ -557,7 +525,6 @@ export async function resolveFilters(
       q.in.filter((x) => x.startsWith("@")).map((x) => x.slice(1)),
     )) {
       const [type, id] = p.split(":") as [string, string];
-      // The DM between the searcher and the handle: both are members.
       const rows = rowsOf(
         await db.execute(sql`
           select c.id from ${channels} c
@@ -574,8 +541,6 @@ export async function resolveFilters(
   return f;
 }
 
-// ---- What becomes a chunk ----
-
 const WIKI_CHUNK_CHARS = 1500;
 const WIKI_MAX_CHUNKS = 400;
 
@@ -584,14 +549,12 @@ function chunksOf(
   parts: readonly TextPart[],
 ): ChunkInput[] {
   const pieces = chunkText(parts.filter((p) => p.text.trim()));
-  // A source without text (a binary file, an empty page) is still found by its title.
   if (!pieces.length) return [{ ...base, ordinal: 0, text: "" }];
   return pieces.map((p, i) => ({ ...base, ordinal: i, text: p.text, ...(p.page ? { page: p.page } : {}) }));
 }
 
 const unique = <T>(xs: T[]) => [...new Set(xs)];
 
-/** A file's search text: the structured content, the file's text or the extracted pages. */
 export function fileParts(version: typeof fileVersions.$inferSelect): TextPart[] {
   const content = contentOf(version);
   switch (content.kind) {
@@ -619,7 +582,6 @@ export function fileParts(version: typeof fileVersions.$inferSelect): TextPart[]
   }
 }
 
-/** Builds the expected search chunks for a file row and its current version. Restricted project files stay out. */
 function fileChunks(
   row: typeof files.$inferSelect,
   v: typeof fileVersions.$inferSelect | null,
@@ -692,13 +654,10 @@ function messageChunks(
 }
 
 function wikiPageChunks(page: typeof knowledgePages.$inferSelect | undefined): ChunkInput[] {
-  // A page in the trash stays out of the search (whoever trashes it takes it out in the same commit;
-  // here the reindex doesn't bring it back).
   if (!page || page.deletedAt) return [];
   const base: Omit<ChunkInput, "ordinal" | "text"> = {
     workspaceId: page.workspaceId,
     title: page.title,
-    // The page's own audience: the search filters in SQL, before the limit.
     scope: accessScope(page.access),
     url: `/workspace/${page.workspaceId}/wiki/${page.slug}`,
     authorId: actorKey(page.updatedBy),
@@ -706,8 +665,7 @@ function wikiPageChunks(page: typeof knowledgePages.$inferSelect | undefined): C
     createdAt: page.createdAt.toISOString(),
     facets: { has: textFacets(page.body), is: page.pinned ? ["pinned"] : [] },
   };
-  // Balanced fence-aware Markdown chunking with unambiguous heading breadcrumbs (preserving wiki caps).
-  // Strip opaque `@(vanr:<kind>:<id>)` mentions before chunking so global search and Cmd+K never leak raw IDs.
+  // Strip opaque inline mentions before chunking so search never leaks raw IDs.
   const searchableBody = stripWikiMentions(page.body);
   const pieces = chunkText([{ text: searchableBody }], WIKI_CHUNK_CHARS).slice(0, WIKI_MAX_CHUNKS);
   if (!pieces.length) return [{ ...base, ordinal: 0, text: "" }];
@@ -719,15 +677,13 @@ function issueChunks(
   projectVisibility?: string | null,
 ): ChunkInput[] {
   if (!row) return [];
-  // Tasks inside restricted (`sector` / `private`) projects stay out of the global workspace search index
-  // and external embeddings; returning `[]` also removes stale entries when a task or project is restricted.
+  // Keep restricted-project tasks out of global search and cloud embeddings.
   if (row.projectId !== null && projectVisibility !== "workspace") return [];
   const text = [row.description, ...row.criteria.map((c) => `- ${c.text}`)].join("\n");
   return chunksOf(
     {
       workspaceId: row.workspaceId,
       title: `#${row.number} ${row.title}`,
-      // An issue opened in a channel is read by whoever reads the channel; one of no channel, by everyone.
       scope: row.channelId ? { kind: "channel", channelId: row.channelId } : { kind: "workspace" },
       url: `/workspace/${row.workspaceId}/issues/${row.number}`,
       authorId: actorKey(row.createdBy),
@@ -746,8 +702,6 @@ function debateChunks(
   if (!row) return [];
   const synthesis = row.synthesis ? JSON.stringify(row.synthesis) : "";
   const text = [row.goal, synthesis, ...posts.map((p) => p.body)].filter(Boolean).join("\n\n");
-  // The same rule as the debate's visibility: without a channel, the workspace; with a channel, whoever
-  // reads it (a person at the table who left the channel no longer does), and the agents at the table.
   const also = unique(row.agentIds.map((id) => `agent:${id}`));
   return chunksOf(
     {
@@ -796,9 +750,7 @@ async function candidateProjectIds(
 async function lockProjectVisibilities(tx: Tx, projectIds: readonly string[]) {
   const sorted = unique([...projectIds]).sort();
   if (!sorted.length) return new Map<string, string>();
-  // Canonical lock order: lock referenced project rows in ascending ID order with FOR SHARE BEFORE
-  // locking issues or files (`FOR SHARE`) so concurrent `PATCH /projects/:id` (`projects FOR NO KEY UPDATE`
-  // -> `issues FOR UPDATE`) strictly serializes without lock inversion (S17).
+  // Lock order: projects (asc id FOR SHARE) -> issues/files (FOR SHARE) to serialize with PATCH /projects/:id.
   const found = await tx
     .select({ id: projects.id, visibility: projects.visibility })
     .from(projects)
@@ -808,11 +760,7 @@ async function lockProjectVisibilities(tx: Tx, projectIds: readonly string[]) {
   return new Map(found.map((p) => [p.id, p.visibility]));
 }
 
-/**
- * Re-reads and locks live source rows in canonical order (`projects asc id FOR SHARE` before
- * `issues`/`files` asc id `FOR SHARE`) so `upsertMany` never indexes stale post-commit snapshots or
- * deadlocks against `updateProject`. Missing, deleted, trashed, or retracted sources yield empty chunks.
- */
+/** Locks projects before source rows (`ORDER BY id ASC FOR SHARE`) so chunks never reflect stale state or deadlock. */
 async function buildMany(
   tx: Tx,
   kind: IndexedKind,
@@ -926,8 +874,6 @@ async function buildMany(
         const postRows = await tx
           .select({ debateId: debatePosts.debateId, body: debatePosts.body })
           .from(debatePosts)
-          // A turn hidden until the round ends (a blind round) only goes in when it opens: before that, not
-          // even the search shows it.
           .where(and(inArray(debatePosts.debateId, debateIds), eq(debatePosts.hiddenUntilRoundEnd, false)))
           .orderBy(debatePosts.createdAt);
         for (const p of postRows) {
@@ -971,10 +917,7 @@ async function buildMany(
   }
 }
 
-/**
- * Reindexes the source from the database (idempotent: calling it twice gives the same). An error in the index
- * doesn't bring down whoever saved: it stays in the log and the boot's backfill completes what was missing.
- */
+/** Idempotent reindex; failures log and rely on boot backfill. */
 export async function reindex(deps: Pick<AppDeps, "db" | "search">, ref: { kind: IndexedKind; id: string }) {
   try {
     let hints: string[] = [];
@@ -1001,11 +944,7 @@ export async function reindex(deps: Pick<AppDeps, "db" | "search">, ref: { kind:
 
 const REINDEX_BATCH = 500;
 
-/**
- * Reindexes many sources of one kind in batched transactions: deduplicates IDs, locks referenced projects
- * first (`ORDER BY id ASC FOR SHARE`) and live source rows second (`ORDER BY id ASC FOR SHARE`), builds
- * chunks from fresh state, and writes via `upsertMany` (which acquires advisory locks in ascending hash order).
- */
+/** Batched reindex locking projects then source rows in ascending ID order. */
 export async function reindexMany(
   deps: Pick<AppDeps, "db" | "search">,
   kind: IndexedKind,
@@ -1044,15 +983,10 @@ export async function reindexMany(
   }
 }
 
-/**
- * Reindexes many rows of the bases (an import, a recalculation) the way `reindex` does one source: the rows
- * locked and read back in the transaction that writes their chunks, one transaction per batch.
- */
 export async function reindexRows(deps: Pick<AppDeps, "db" | "search">, rowIds: readonly string[]) {
   await reindexMany(deps, "db_row", rowIds);
 }
 
-/** Takes many sources of one kind out of the search, inside the transaction that deletes them. */
 export async function unindexMany(tx: Db | Tx, kind: IndexedKind, ids: readonly string[]) {
   for (let i = 0; i < ids.length; i += 5_000) {
     await tx
@@ -1061,7 +995,6 @@ export async function unindexMany(tx: Db | Tx, kind: IndexedKind, ids: readonly 
   }
 }
 
-/** Takes the source out of the search inside the transaction of whoever hides or deletes it (same commit). */
 export async function unindex(tx: Db, deps: Pick<AppDeps, "search">, ref: SourceRef) {
   await deps.search.withDb(tx).remove(ref);
 }
@@ -1082,13 +1015,8 @@ async function reindexStale(
   return stale.length;
 }
 
-/**
- * Replays live files and wiki pages, including stale chunks left by failed indexing, recovers missing
- * base rows, and retries failed message edits.
- */
 export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch = 500): Promise<number> {
-  // Reconcile stored vectors first so pre-upgrade untagged Voyage rows are tagged in-place before
-  // live files are replayed (zero vectors wiped and zero paid re-embeds on upgrade).
+  // Reconcile untagged legacy Voyage rows in-place before replaying live files.
   let n = await deps.search.reconcileEmbeddings(batch);
   let after = "";
   for (;;) {
@@ -1167,7 +1095,6 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
     n += ids.length;
     if (ids.length < batch) break;
   }
-  // Issues of a channel indexed as workspace-wide, or issues in restricted projects with stale chunks.
   let issueAfter = "";
   for (;;) {
     const ids = rowsOf(
@@ -1196,7 +1123,6 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
     n += ids.length;
     if (ids.length < batch) break;
   }
-  // Existing chat history missing from search_chunks (non-deleted, non-retracted, non-empty messages).
   let msgAfter = "";
   for (;;) {
     const ids = rowsOf(
@@ -1229,7 +1155,6 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
     n += ids.length;
     if (ids.length < batch) break;
   }
-  // Retry failed reindexes after message edits: stored chunks still point at an older edit.
   let editedMsgAfter = "";
   for (;;) {
     const ids = rowsOf(
@@ -1253,7 +1178,6 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
     n += ids.length;
     if (ids.length < batch) break;
   }
-  // Clean stale search_chunks left behind by deleted or retracted messages without re-scanning already-clean ones.
   let staleMsgAfter = "";
   for (;;) {
     const ids = rowsOf(
@@ -1277,13 +1201,11 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
     n += ids.length;
     if (ids.length < batch) break;
   }
-  // Reconcile existing chunks (including chat history) whose vectors do not match the active embedder's model
-  // or privacy boundary (Voyage <-> local, or local model switch).
+  // Reconcile chunks whose embeddings mismatch the active embedder or privacy boundary.
   n += await deps.search.reconcileEmbeddings(batch);
   return n;
 }
 
-/** Tick: the vector queue. */
 export async function searchTick(deps: Pick<AppDeps, "search">): Promise<number> {
   try {
     return await deps.search.embedPending();

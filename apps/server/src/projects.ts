@@ -1,8 +1,4 @@
-// Projects, project members, and custom per-project statuses.
-//
-// Access rules live in `work-access.ts` (`visibleProjectsSql`, `resolveProjectAccess`, `requireProjectAccess`,
-// `projectAudienceUserIds`). Lock order matches `issues.ts`: `issue-board` (when mutating issues) ->
-// `board-columns` (when mutating statuses) -> row locks (`projects`, `sectors`).
+// Projects, members, and statuses. Lock order: issue-board -> board-columns -> projects/sectors.
 import {
   can,
   type IssueColumnInput,
@@ -134,8 +130,6 @@ export function toProjectMember(row: MemberRow): ProjectMember {
   };
 }
 
-// ---- Realtime (audience-filtered, never `toWorkspace` for `sector` or `private`) ----
-
 function emitProjectEvent(
   deps: Pick<AppDeps, "hub">,
   workspaceId: string,
@@ -151,7 +145,6 @@ function emitProjectEvent(
   for (const userId of audience) deps.hub.toUser(workspaceId, userId, event);
 }
 
-/** Publishes a project event strictly to the users authorized to see `project`. */
 export async function publishProject(
   deps: Pick<AppDeps, "db" | "hub">,
   workspaceId: string,
@@ -185,8 +178,6 @@ function publishAudienceTransition(
     deps.hub.toUser(workspaceId, userId, { type: "project.updated", projectId });
   }
 }
-
-// ---- Helpers ----
 
 async function openIssueCountsByProject(
   db: Db,
@@ -247,7 +238,6 @@ async function projectStatusesIn(tx: Db | Tx, workspaceId: string, projectId: st
     .orderBy(asc(boardColumns.position), asc(boardColumns.id));
 }
 
-/** Checks that `sectorId` exists in the workspace, the caller is a member (or admin), and the sector is active. */
 export async function requireWritableSector(tx: Tx, me: WorkspaceMember, sectorId: string): Promise<void> {
   const [sector] = await tx
     .select({ id: sectors.id, archivedAt: sectors.archivedAt })
@@ -312,8 +302,6 @@ async function countOtherManagers(
   return Number(row?.count ?? 0);
 }
 
-// ---- Projects ----
-
 export async function listProjects(
   db: Db,
   me: WorkspaceMember,
@@ -364,7 +352,6 @@ export async function createProject(
   input: ProjectInput,
 ): Promise<{ project: Project; statuses: ProjectStatus[] }> {
   const sectorId = input.sectorId ?? null;
-  // D1: sector-bound projects default to `sector` visibility; workspace-level projects default to `workspace`.
   const visibility: ProjectVisibility = input.visibility ?? (sectorId ? "sector" : "workspace");
   if (visibility === "sector" && !sectorId) {
     throw badRequest("A sector project requires a sectorId");
@@ -480,8 +467,7 @@ export async function updateProject(
         .returning();
       if (!next) throw notFound("Project not found");
 
-      // D5 + D6: only on a transition from non-private to private, wipe any prior memberships and
-      // enroll only the actor as manager. Editing an already-private project leaves members untouched (S4).
+      // Only non-private -> private wipes prior members and enrolls actor as manager; editing private leaves members intact.
       if (current.visibility !== "private" && nextVisibility === "private") {
         await tx
           .delete(projectMembers)
@@ -495,9 +481,7 @@ export async function updateProject(
         });
       }
 
-      // S4/S16/S18 (D4): when restricting visibility (to private, or workspace -> sector / sector change), enforce
-      // D4 on existing project tasks and open sessions preserving canonical lock order:
-      // projects (FOR NO KEY UPDATE) -> board_columns -> issues (asc id FOR UPDATE) -> issue_sessions.
+      // Lock order: projects (FOR NO KEY UPDATE) -> board_columns -> issues (asc id FOR UPDATE) -> issue_sessions.
       const restrictedForAgents =
         (current.visibility !== "private" && nextVisibility === "private") ||
         (current.visibility === "workspace" && nextVisibility === "sector") ||
@@ -545,8 +529,7 @@ export async function updateProject(
           }
         } else if (nextVisibility === "sector") {
           for (const iss of projectIssues) {
-            // S16: D4 in work-access.ts grants sector read access strictly via persisted `delegate`, never via
-            // legacy `assignee.type === "agent"`. Only keep sessions for an authorized persisted `delegate`.
+            // Sector projects grant agent access strictly via persisted `delegate`, never legacy `assignee.type === "agent"`.
             const storedDelegate = iss.delegate?.type === "agent" ? iss.delegate : null;
             let allowedAgentId: string | null = null;
             let clearDelegate = false;
@@ -635,8 +618,7 @@ export async function updateProject(
       };
     });
 
-  // Publish immediately after commit, before awaiting search reindexing (S2), so a newer restriction's
-  // `project.deleted` event can never be overtaken by an older reopen's `workspace: project.updated`.
+  // Publish before reindexing so a newer restriction's delete cannot be overtaken by a reopen.
   publishAudienceTransition(
     deps,
     me.workspaceId,
@@ -707,8 +689,6 @@ export async function deleteProject(deps: AppDeps, me: WorkspaceMember, projectI
   emitProjectEvent(deps, me.workspaceId, audience, "project.deleted", projectId);
 }
 
-// ---- Project members ----
-
 export async function listProjectMembers(
   db: Db,
   me: WorkspaceMember,
@@ -742,7 +722,6 @@ export async function addProjectMember(
   input: ProjectMemberInput,
 ): Promise<ProjectMember> {
   const viewer = viewerOf(me);
-  // D2: invited project member defaults to `editor`.
   const role: ProjectMemberRole = input.role ?? "editor";
   const at = deps.now();
   const { project, member } = await deps.db.transaction(async (tx) => {
@@ -923,8 +902,6 @@ export async function removeProjectMember(
   emitProjectEvent(deps, me.workspaceId, afterAudience, "project.updated", projectId);
 }
 
-// ---- Project custom statuses ----
-
 export async function listProjectStatuses(
   db: Db,
   me: WorkspaceMember,
@@ -1044,8 +1021,7 @@ export async function updateProjectStatus(
       stageChanged &&
       ((col.stage !== "done" && nextStage === "done") || (col.stage === "done" && nextStage !== "done"))
     ) {
-      // Pre-lock affected issue rows in ascending `id` order before updating so non-column bulk edits
-      // (`projects FOR SHARE -> issues asc id FOR NO KEY UPDATE`) cannot form a circular wait (S3).
+      // Pre-lock affected issues in ascending `id` order before updating to avoid circular waits.
       await tx
         .select({ id: issues.id })
         .from(issues)
@@ -1130,8 +1106,7 @@ export async function deleteProjectStatus(
       throw conflict("issue.column_last_of_stage", "Each stage keeps at least one status");
     }
 
-    // Pre-lock every remapped issue in ascending `id` order (`FOR NO KEY UPDATE`) before running the
-    // board-position-ordered remap UPDATE so concurrent non-column bulk edits cannot deadlock (S3).
+    // Pre-lock remapped issues in ascending `id` order (`FOR NO KEY UPDATE`) before ordered remap UPDATE.
     const linkedRows = await tx
       .select({ id: issues.id })
       .from(issues)

@@ -20,22 +20,12 @@ export interface AuthDeps {
   config: Pick<Config, "publicUrl" | "authSecret" | "social" | "authRateLimit">;
   mailer: Mailer;
   trustedOrigins: string[];
-  /**
-   * Decides whether this email may create an account (open sign-up, first install or a pending invite).
-   * `busy`: the installation is empty but another sign-up holds the first user's place; try again soon.
-   */
   signupAllowed: (email: string, headers: Headers | null) => Promise<SignupDecision>;
-  /** A sign-in session was deleted (sign-out, revoked): every live connection it opened closes now. */
   onSessionEnded?: (sessionId: string) => void | Promise<void>;
-  /** Tests: replaces Better Auth's default scrypt hasher via DI only (never from env or Config). */
   password?: PasswordHasher;
 }
 
-/**
- * Requests per IP (the verified client address resolved against TRUSTED_PROXIES by app.ts) in each window,
- * in seconds, on the routes that guess passwords, create accounts or send email. The rest of /api/auth gets
- * the global limit. The counters live in the process: the server is a single instance per database.
- */
+/** Per-IP sliding-window limits (in-process; single instance per database). */
 export const AUTH_RATE_LIMITS = {
   global: { window: 60, max: 100 },
   rules: {
@@ -48,11 +38,6 @@ export const AUTH_RATE_LIMITS = {
   },
 } as const;
 
-/**
- * Better Auth with the Drizzle adapter. Email and password always; GitHub and Google only with their
- * environment variables. The sign-up block lives in the user creation hook, so it also applies to
- * social login (the first social login creates the user).
- */
 export function createAuth(deps: AuthDeps) {
   const { github, google } = deps.config.social;
   return betterAuth({

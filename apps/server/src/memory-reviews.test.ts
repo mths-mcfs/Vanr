@@ -1,6 +1,3 @@
-// The memory review queue: who decides (the agent's editors in the agent's store, only the person in theirs), an
-// approval applies the write once even with two decisions at once, and a memory that changed since the agent asked
-// fails the review without applying anything.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";
@@ -51,13 +48,11 @@ beforeAll(async () => {
     name: "Lia",
     handle: "lia",
     model: "claude-haiku-5-5",
-    // Beto owns the agent: he edits it without managing agents.
     ownerUserId: b.user.id,
     appearance: { color: "blue", eyes: "dot", adornment: "none" },
   });
 }, SERVER_TEST_MS);
 afterAll(() => server.stop(), SERVER_TEST_MS);
-// A test that makes its own agent the workspace's Principal archives Lia; the next one gets her back.
 beforeEach(() => reinstatePrincipal(server.deps.db, agentId));
 
 const origin = {
@@ -207,7 +202,6 @@ describe("memory reviews", () => {
       text: "Agent's version",
       baseSha256: contentSha256("Remembered"),
     });
-    // The note gets a path before the approval (its text unchanged).
     await server.deps.db
       .update(schema.memories)
       .set({ path: "notes/now-a-file.md" })
@@ -215,7 +209,6 @@ describe("memory reviews", () => {
     expect(await code(approveReview(server.deps, ana, queued.id))).toBe("memory_review.changed");
     const [kept] = await server.deps.db.select().from(schema.memories).where(eq(schema.memories.id, note.id));
     expect(kept?.text).toBe("Remembered");
-    // A file with a path that didn't move still applies.
     const file = await createMemory(
       server.deps.db,
       server.deps.now(),
@@ -300,7 +293,6 @@ describe("memory reviews", () => {
       toolTerminal: () => {},
     });
 
-    // Trusted run writes a contradicting memory -> routed to memory_reviews with reason="contradiction".
     const res = await runTool(makeCtx(t2), BUILTIN_TOOLS, "remember", {
       about: "office-hours",
       text: "Office opens at 10am.",
@@ -320,7 +312,6 @@ describe("memory reviews", () => {
     expect(viewed.conflictingMemoryId).toBe(oldMem.id);
     expect(viewed.conflictingMemory?.text).toBe("Office opens at 9am.");
 
-    // Resolve via "supersede" at t3.
     const depsAtT3 = { ...server.deps, now: () => t3 };
     const resolved = await approveReview(depsAtT3, ana, conflictReview.id, "supersede");
     expect(resolved.status).toBe("approved");
@@ -341,24 +332,20 @@ describe("memory reviews", () => {
     expect(oldAfter?.supersededBy).toBe(newAfter.id);
     expect(newAfter.text).toBe("Office opens at 10am.");
     expect(newAfter.validFrom?.toISOString()).toBe(t3.toISOString());
-    // Pure contradiction (no flag A) stays trusted (`untrustedSource: false`).
     expect(newAfter.untrustedSource).toBe(false);
 
-    // Both old and new have immutable memory_versions recorded.
     expect((await memoryVersionsOf(server.deps.db, oldMem.id)).map((v) => v.op)).toEqual([
       "create",
       "archive",
     ]);
     expect((await memoryVersionsOf(server.deps.db, newAfter.id)).map((v) => v.op)).toEqual(["create"]);
 
-    // Bitemporal asOf read: before t3 returns old fact; at/after t3 returns new fact.
     const scopeWhere = eq(schema.memories.about, "office-hours");
     const atT2 = await memoriesAt(server.deps.db, scopeWhere, { asOf: t2 });
     expect(atT2.map((m) => m.text)).toEqual(["Office opens at 9am."]);
     const atT3 = await memoriesAt(server.deps.db, scopeWhere, { asOf: t3 });
     expect(atT3.map((m) => m.text)).toEqual(["Office opens at 10am."]);
 
-    // Named path supersession: replacing a named file at the same path hits zero unique index collision.
     const namedOld = await createMemory(
       server.deps.db,
       t1,
@@ -435,7 +422,6 @@ describe("memory reviews", () => {
     expect(origStillActive?.supersededBy).toBeNull();
     expect(addedActive?.archived).toBe(false);
 
-    // Stale conflict: conflicting memory changed since review was queued -> supersede fails atomically.
     const staleRev = await review({
       path: null,
       about: "deploy-window",
@@ -478,7 +464,6 @@ describe("memory reviews", () => {
       text: "Beto prefers morning standups.",
     });
 
-    // Beto (member, even though he owns the agent) cannot see or decide workspace reviews.
     expect((await reviewsFor(server.deps.db, beto)).some((r) => r.id === wsRev.id)).toBe(false);
     expect(
       (await reviewsFor(server.deps.db, beto, undefined, { includeWorkspace: true })).some(
@@ -486,9 +471,7 @@ describe("memory reviews", () => {
       ),
     ).toBe(false);
     expect(await code(approveReview(server.deps, beto, wsRev.id))).toBe("forbidden");
-    // Rolling-upgrade safety: default reviewsFor omits "workspace" scope so legacy clients never fail decoding.
     expect((await reviewsFor(server.deps.db, ana)).some((r) => r.id === wsRev.id)).toBe(false);
-    // Ana (workspace owner/admin) CAN see workspace reviews when opted in, and NEVER sees Beto's person review.
     expect(
       (await reviewsFor(server.deps.db, ana, undefined, { includeWorkspace: true })).some(
         (r) => r.id === wsRev.id,
@@ -501,7 +484,6 @@ describe("memory reviews", () => {
     ).toBe(false);
     expect(await code(approveReview(server.deps, ana, betoPersonal.id))).toBe("not_found");
 
-    // Ana approves workspace review; Beto approves his own person review.
     expect((await approveReview(server.deps, ana, wsRev.id)).status).toBe("approved");
     expect((await approveReview(server.deps, beto, betoPersonal.id)).status).toBe("approved");
   });
@@ -571,8 +553,6 @@ describe("memory reviews", () => {
     expect(bAfter?.archived).toBe(true);
     expect(bAfter?.supersededBy).toBe(resolvedAB.resultMemoryId);
 
-    // Update review with conflict: if conflicting memory changed since queued (conflicting_base_sha256 mismatch),
-    // fail atomically without modifying EITHER memory.
     const targetMem = await createMemory(
       server.deps.db,
       t1,
@@ -617,7 +597,6 @@ describe("memory reviews", () => {
       reasons: [{ flag: "contradiction", source: "contradiction" }],
       origin: { at: t1.toISOString(), by: null, channel: null, name: null },
     });
-    // Mutate conflictMem text before approval.
     await changeMemory(
       server.deps.db,
       t2,
@@ -639,7 +618,6 @@ describe("memory reviews", () => {
     expect(tUnchanged?.text).toBe("Office opens at 8am.");
     expect(cUnchanged?.archived).toBe(false);
 
-    // Update review with conflict: if target became archived/expired, refuse to archive conflictMem!
     const archivedTargetRev = await review({
       op: "update",
       memoryId: targetMem.id,
@@ -683,7 +661,6 @@ describe("memory reviews", () => {
     });
     const baseMs = Date.parse("2026-09-01T00:00:00Z");
     const origin = { at: new Date(baseMs).toISOString(), by: null, channel: null, name: null };
-    // Oldest row (index 0) is the conflicting fact, buried behind 260 newer active items!
     const oldestConflictId = newId("mem");
     await server.deps.db.insert(schema.memories).values([
       {
@@ -727,8 +704,6 @@ describe("memory reviews", () => {
     );
     expect(found?.memory.id).toBe(oldestConflictId);
 
-    // Concurrent conflicting `remember` calls under the store lock: at most ONE active memory commits,
-    // and the losing concurrent call routes to a contradiction review instead of writing a second active conflict.
     const [chan] = await server.deps.db
       .insert(schema.channels)
       .values({ id: newId("ch"), workspaceId, name: `race-${bulkAgentId.slice(-5)}`, visibility: "public" })
@@ -788,7 +763,6 @@ describe("memory reviews", () => {
     const tFuture = new Date("2026-12-01T00:00:00Z");
     const depsT2 = { ...server.deps, now: () => t2 };
 
-    // 1. Same-path conflict refuses `keep_both` cleanly (leaving review pending so `supersede` still works).
     const sharedPath = `policies/same-${newId("p")}.md`;
     const existingFile = await createMemory(
       server.deps.db,
@@ -818,10 +792,8 @@ describe("memory reviews", () => {
     expect(await code(approveReview(depsT2, ana, samePathRev.id, "keep_both"))).toBe(
       "memory_review.same_path",
     );
-    // Review stayed pending and succeeds on `supersede`.
     expect((await approveReview(depsT2, ana, samePathRev.id, "supersede")).status).toBe("approved");
 
-    // 2. Normal `create` replacement review checks `baseSha256` on the locked `replaces` target.
     const orig = await createMemory(
       server.deps.db,
       t1,
@@ -854,8 +826,6 @@ describe("memory reviews", () => {
     );
     expect(await code(approveReview(depsT2, ana, staleReplaceRev.id))).toBe("memory_review.changed");
 
-    // 3. Unchanged future-scheduled (`validFrom > at`) conflicting memory CAN be superseded cleanly
-    //    before activation, closing its window to an empty canceled interval `[validFrom, validFrom)`.
     const futureMem = await createMemory(
       server.deps.db,
       t1,
@@ -892,14 +862,12 @@ describe("memory reviews", () => {
     expect(canceledFuture?.validFrom?.toISOString()).toBe(tFuture.toISOString());
     expect(canceledFuture?.validUntil?.toISOString()).toBe(tFuture.toISOString());
     expect(canceledFuture?.supersededBy).toBe(approvedFuture.resultMemoryId);
-    // Canceled future memory is excluded at every historical `asOf` (before, at, and after tFuture).
     const futureWhere = eq(schema.memories.id, futureMem.id);
     expect(await memoriesAt(server.deps.db, futureWhere, { asOf: t2 })).toEqual([]);
     expect(await memoriesAt(server.deps.db, futureWhere, { asOf: tFuture })).toEqual([]);
     expect(
       await memoriesAt(server.deps.db, futureWhere, { asOf: new Date(tFuture.getTime() + 60_000) }),
     ).toEqual([]);
-    // Unarchiving a canceled-before-start (non-superseded) future memory restores it cleanly too.
     const canceledUnSuperseded = await createMemory(
       server.deps.db,
       t1,
@@ -934,8 +902,6 @@ describe("memory reviews", () => {
     expect(unarchivedFuture.validFrom?.toISOString()).toBe(tFuture.toISOString());
     expect(unarchivedFuture.validUntil).toBeNull();
 
-    // 4. An already-expired (`validUntil <= at`) conflicting memory still fails liveness on `supersede`,
-    //    and a future-scheduled memory whose text was edited before approval still fails `expectedSha256`.
     const expiredMem = await createMemory(
       server.deps.db,
       t1,
@@ -966,8 +932,6 @@ describe("memory reviews", () => {
       "memory_review.changed",
     );
 
-    // 5. `op: "update"` supersede against an unchanged future-scheduled conflict succeeds cleanly too,
-    //    while editing a future-scheduled memory before approval still triggers `memory_review.changed`.
     const targetForUpdate = await createMemory(
       server.deps.db,
       t1,
@@ -1092,7 +1056,6 @@ describe("memory reviews", () => {
       origin: { at: t1.toISOString(), by: null, channel: null, name: null },
     });
 
-    // Verify lockStore executes cleanly in a transaction and concurrent approveReview + createMemory complete cleanly.
     await server.deps.db.transaction(async (tx) => {
       await lockStore(tx, { scope: "agent", workspaceId, agentId });
     });
@@ -1140,7 +1103,6 @@ describe("memory reviews", () => {
     const [agentRow] = await server.deps.db.select().from(schema.agents).where(eq(schema.agents.id, agentId));
     if (!chan || !agentRow) throw new Error("missing edit_memory fixtures");
 
-    // Current memory valid [t1, tCutoff); future memory starts at tCutoff (non-overlapping!).
     const currentMem = await createMemory(
       server.deps.db,
       t1,

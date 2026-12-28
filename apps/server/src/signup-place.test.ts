@@ -1,11 +1,6 @@
-// The first user's place under generated interleavings (fixed seed): sections that take their turns one at a
-// time, deadlines that pass at any moment, reads, hashes and INSERTs that answer in any order, INSERTs that
-// succeed or fail. The decision is the server's own (`signupDecision`), with the place it uses. On an
-// installation that started empty, never two users without an invite.
 import { describe, expect, test } from "bun:test";
 import { FirstUserPlace, signupDecision } from "./signup-queue";
 
-/** mulberry32: a small seeded generator, so a failing interleaving can be replayed by its seed. */
 function random(seed: number) {
   let a = seed >>> 0;
   return () => {
@@ -23,13 +18,11 @@ interface Outcome {
   steps: number;
 }
 
-/** One interleaving of `sections` sign-ups. */
 async function interleaving(seed: number, sections: number): Promise<Outcome> {
   const rnd = random(seed);
   const place = new FirstUserPlace(() => 0);
   let users = 0;
   let inserts = 0;
-  /** Steps waiting for the scheduler to let them go on. */
   const waiting: (() => void)[] = [];
   const step = () =>
     new Promise<void>((resolve) => {
@@ -37,7 +30,6 @@ async function interleaving(seed: number, sections: number): Promise<Outcome> {
     });
   const settled: Promise<unknown>[] = [];
   let next = 0;
-  /** The turn running now and whether its deadline already passed. */
   type Running = { expire(): void; ended: boolean; late: boolean };
   const turnNow: { current: Running | null } = { current: null };
 
@@ -49,16 +41,14 @@ async function interleaving(seed: number, sections: number): Promise<Outcome> {
     next++;
     const turn = place.begin();
     if (!turn) {
-      // The place is held: this sign-up is turned away at once, and the next one gets the turn.
       startNext();
       return;
     }
     const me = { expire: () => turn.expire(), ended: false, late: false };
     turnNow.current = me;
     const work = turn.run(async () => {
-      await step(); // reading and hashing the password
+      await step();
       const decision = await signupDecision(place, {
-        // The database reads the count, and the answer arrives later: by then it may be stale.
         users: async () => {
           const seen = users;
           await step();
@@ -68,7 +58,7 @@ async function interleaving(seed: number, sections: number): Promise<Outcome> {
       });
       if (decision !== "allow") return;
       inserts++;
-      await step(); // the INSERT, until the database answers
+      await step();
       if (rnd() < 0.5) throw new Error("insert failed");
       users++;
       expect(users).toBeLessThanOrEqual(1);
@@ -91,7 +81,6 @@ async function interleaving(seed: number, sections: number): Promise<Outcome> {
     const canExpire = current !== null && !current.late && !current.ended;
     if (waiting.length === 0 && !canExpire) break;
     if (canExpire && (waiting.length === 0 || rnd() < 0.2)) {
-      // The running turn's deadline passes: the queue moves on, the late work goes on by itself.
       if (current) {
         current.late = true;
         current.expire();
@@ -119,7 +108,6 @@ describe("the first user's place under generated interleavings", () => {
       if (out.users === 1) withUser++;
       if (out.inserts > 1) secondTries++;
     }
-    // The generator reached both kinds of ending, and runs where a first INSERT failed and another followed.
     expect(withUser).toBeGreaterThan(0);
     expect(withUser).toBeLessThan(runs);
     expect(secondTries).toBeGreaterThan(0);

@@ -1,16 +1,4 @@
-// Work templates (project and task templates) with atomic application.
-//
-// Access rules (mirroring D7 for work tags + work-access.ts for project scopes):
-// - `GET /work-templates`: returns workspace-global templates (`project_id IS NULL`) plus templates of projects
-//   visible via `visibleProjectsSql(me)`. With `?projectId=`, requires project `view` (404 when invisible).
-// - `POST /work-templates`: project-scoped requires `edit_task` (404 invisible, 403 viewer); global allows any
-//   workspace member.
-// - `PATCH` / `DELETE /work-templates/:templateId`: project-scoped requires `manage` (404 when project is
-//   invisible); global requires workspace admin/owner (`can(me.role, "configure")`).
-// - `POST /work-templates/:templateId/apply`: requires read access on the source template (404 when invisible)
-//   and write access on the destination (`sectorId` for project templates; `projectId` `create_task` for task
-//   templates), then creates the full project (statuses + root tasks + subtasks + checklists/items) or full
-//   task (root task + subtasks + checklists/items) in one atomic transaction.
+// Atomic project/task templates (global edits require configure; project templates follow project ACLs).
 import {
   type ActorRef,
   can,
@@ -67,11 +55,7 @@ export function toWorkTemplate(row: TemplateRow): WorkTemplate {
   };
 }
 
-/**
- * Resolves the status rows to seed for a project template, preserving custom statuses in stage order and
- * defensively filling any stage protected by `projects.ts` (`todo`, `in_progress`, `reviewing`, `done`,
- * `canceled`) from `DEFAULT_PROJECT_STATUSES` (S6).
- */
+/** Preserves custom statuses and fills any missing protected stage from `DEFAULT_PROJECT_STATUSES`. */
 export function resolveProjectTemplateStatuses(
   statuses?: WorkTemplatePayload["statuses"],
 ): readonly { name: string; stage: IssueStage; color?: ProjectTone | null }[] {
@@ -336,7 +320,6 @@ export async function applyWorkTemplate(
             throw badRequest("Project name must be 1 to 120 characters");
           }
           const sectorId = input.sectorId ?? null;
-          // D1: sector-bound projects default to `sector`; workspace-level projects default to `workspace`.
           const visibility: ProjectVisibility = input.visibility ?? (sectorId ? "sector" : "workspace");
           if (visibility === "sector" && !sectorId) {
             throw badRequest("A sector project requires a sectorId");
@@ -496,7 +479,6 @@ export async function applyWorkTemplate(
           };
         }
 
-        // kind === "task"
         const taskDef = tpl.payload.task;
         if (!taskDef) throw badRequest("Task template has no task definition");
 
@@ -518,8 +500,7 @@ export async function applyWorkTemplate(
         await lockColumns(tx, me.workspaceId);
         if (hasSubtasks) await lockParents(tx, me.workspaceId);
 
-        // Read strictly without seeding when an explicit columnId was requested; otherwise seed workspace
-        // default columns inside `tx` under `lockColumns` after all ACL and input validations pass (S2).
+        // Seed workspace default columns inside tx under `lockColumns` after validations pass.
         const cols =
           input.columnId !== undefined && input.columnId !== null
             ? await readColumnsForBoard(tx, me.workspaceId, destProjectId)

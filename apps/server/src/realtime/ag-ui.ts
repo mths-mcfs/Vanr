@@ -1,6 +1,3 @@
-// Typed `@ag-ui/core@1.0.5` event adapter for Vanr realtime run events.
-// Translates Vanr's internal run stream payloads into schema-validated AG-UI protocol events while
-// preserving channel/thread/run identity and sequence metadata in `rawEvent` when needed.
 import { type AGUIEvent, EventType } from "@ag-ui/core";
 import { EventSchema } from "@ag-ui/core/schemas";
 import type { RealtimeEvent } from "./hub";
@@ -23,10 +20,6 @@ function messageIdOf(runId: string, event: RealtimeEvent): string {
   return turn !== undefined ? `${runId}:turn:${turn}` : runId;
 }
 
-/**
- * Adapts a Vanr realtime event into one or more `@ag-ui/core@1.0.5` events.
- * Every emitted event conforms to `@ag-ui/core/schemas`'s `EventSchema`.
- */
 export function toAgUiEvents(event: RealtimeEvent, ctx?: AgUiAdaptContext): AGUIEvent[] {
   const timestamp = ctx?.timestamp ?? Date.now();
   const threadId = threadKeyOf(event, ctx);
@@ -286,7 +279,6 @@ export function toAgUiEvents(event: RealtimeEvent, ctx?: AgUiAdaptContext): AGUI
   }
 }
 
-/** Validates an event against `@ag-ui/core@1.0.5`'s Zod 4 `EventSchema`. */
 export function validateAgUiEvent(event: unknown) {
   return EventSchema.safeParse(event);
 }

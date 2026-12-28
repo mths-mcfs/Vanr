@@ -1,12 +1,4 @@
-// Knowledge coverage: how much of a sector's work decided itself in the last 7 or 30 days.
-//
-// - automatic: calls the effect gate let through without a person (its rules, an "always allow", the reviewer);
-// - blocked: calls it stopped, denied or sent to a person;
-// - gaps: knowledge gaps queued (the official knowledge had no criterion or no evidence to decide).
-//
-// Without a sector it counts the whole workspace. Every count is filtered by the workspace first: no tenant
-// sees another's numbers. The gate's calls count only where the viewer reads their conversation (or the call
-// had none), as in the approval stats: the coordinator binds the port for the person it acts for.
+// Knowledge coverage per sector (or workspace); gate counts respect the viewer's readable conversations.
 import type { CoveragePort, CoverageWindow, KnowledgeCoverage } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, gt, inArray, lte, sql } from "drizzle-orm";

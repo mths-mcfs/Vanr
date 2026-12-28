@@ -1,6 +1,3 @@
-// Consolidation of an agent's memory: a job of ours, on Opus, reads the agent's store and proposes a new set
-// (merge duplicates, rewrite, archive what lost its value). It waits for review; applying checks that no item
-// it read changed and writes through the versioned writer.
 import type { MemoryConsolidation, MemoryConsolidationTier1 } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -32,9 +29,7 @@ const { memories, memoryConsolidations } = schema;
 type ConsolidationRow = typeof memoryConsolidations.$inferSelect;
 type ConsolidatedItem = ConsolidationRow["items"][number];
 
-/** The high-value case: the model that rewrites the agent's long-term memory. */
 const CONSOLIDATION_MODEL = "claude-opus-5-5";
-/** What fits in one read: items and bytes of text (the rest waits for the next one). */
 export const CONSOLIDATION_MAX_ITEMS = 200;
 export const CONSOLIDATION_MAX_BYTES = 150_000;
 const CONSOLIDATION_MAX_TOKENS = 16_000;
@@ -80,11 +75,7 @@ type ProposedItem = z.infer<typeof reply>["items"][number];
 
 const utf8 = (s: string) => new TextEncoder().encode(s).length;
 
-/**
- * The set that counts: only ids of the read (the model doesn't reach another store), each id once, and the
- * untrusted mark inherited from the sources (not from what the model says). A read item the model forgot stays
- * as it is.
- */
+/** Keeps only IDs from `read` (deduped) and propagates `untrusted` from sources, ignoring model flags. */
 export function normalizeItems(raw: readonly ProposedItem[], read: readonly MemoryRow[]): ConsolidatedItem[] {
   const byId = new Map(read.map((r) => [r.id, r]));
   const used = new Set<string>();
@@ -128,9 +119,7 @@ export function normalizeItems(raw: readonly ProposedItem[], read: readonly Memo
 }
 
 export interface Tier1PrePassResult {
-  /** Deterministic actions resolved before Tier-2 LLM synthesis. */
   decided: ConsolidatedItem[];
-  /** Remaining unique, non-expired, non-superseded items forwarded to Tier-2 LLM synthesis. */
   remaining: MemoryRow[];
   stats: MemoryConsolidationTier1;
 }
@@ -144,14 +133,7 @@ function compareExpiryLongestFirst(a: MemoryRow, b: MemoryRow): number {
   return b.validUntil.getTime() - a.validUntil.getTime();
 }
 
-/**
- * Tier-1 deterministic pre-pass executed BEFORE Tier-2 LLM synthesis:
- * 0. Excludes future-scheduled items (`validFrom > at`) so consolidation never pulls future validity forward.
- * 1. Drops items expired past `validUntil`.
- * 2. Drops items superseded in a replacement/supersession chain (`supersededBy` set or replaced by another active item).
- * 3. Merges exact normalized duplicates (same path + normalized `about` + normalized text), preserving untrusted provenance.
- * Reports exact item and byte savings; skips Tier-2 LLM completely when fewer than 2 items remain.
- */
+/** Tier-1 deterministic pass before Tier-2 LLM: excludes future notes, expires/drops superseded, merges exact duplicates. */
 export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PrePassResult {
   const decided: ConsolidatedItem[] = [];
   const live: MemoryRow[] = [];
@@ -160,10 +142,8 @@ export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PreP
   let deduplicated = 0;
   let savedBytes = 0;
 
-  // 0. Exclude future-scheduled notes so consolidation never pulls future validity forward to today.
   const eligible = read.filter((row) => row.validFrom === null || row.validFrom.getTime() <= at.getTime());
 
-  // 1. Expire past-validUntil items deterministically.
   for (const row of eligible) {
     if (row.validUntil !== null && row.validUntil.getTime() <= at.getTime()) {
       decided.push({
@@ -181,7 +161,6 @@ export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PreP
     live.push(row);
   }
 
-  // 2. Link superseded chains: drop items already pointing to a successor or replaced by another live item.
   const replacedIds = new Set<string>();
   for (const row of live) {
     if (row.replaces) replacedIds.add(row.replaces);
@@ -204,8 +183,7 @@ export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PreP
     active.push(row);
   }
 
-  // 3. Deduplicate exact normalized duplicates (scoped by channelId, path, and normalized `about` so
-  //    confined private-channel notes and distinct subjects never merge across boundaries).
+  // Group duplicates strictly by channelId, path, and normalized `about`.
   const groups = new Map<string, MemoryRow[]>();
   for (const row of active) {
     const key = JSON.stringify([
@@ -226,7 +204,6 @@ export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PreP
       if (only) remaining.push(only);
       continue;
     }
-    // Prefer verified, then pinned, then longest-lived (permanent first, else latest validUntil), then most recently updated.
     const canonical =
       [...bucket].sort(
         (a, b) =>
@@ -268,7 +245,6 @@ export function runTier1PrePass(read: readonly MemoryRow[], at: Date): Tier1PreP
   };
 }
 
-/** Without a real model: merges only the exact duplicates (same channel, path, subject, and text ignoring case). */
 function testConsolidation(read: readonly MemoryRow[]): ProposedItem[] {
   const groups = new Map<string, string[]>();
   for (const r of read) {
@@ -292,7 +268,6 @@ function testConsolidation(read: readonly MemoryRow[]): ProposedItem[] {
   );
 }
 
-// A lesson confined to a channel stays out of the consolidation: merged into a shared item, it would leave it.
 const agentStore = (agent: AgentRow) => ({
   scope: "agent" as const,
   workspaceId: agent.workspaceId,
@@ -300,13 +275,7 @@ const agentStore = (agent: AgentRow) => ({
   seenFrom: null,
 });
 
-/**
- * What goes into the read: the active items, first the ones no applied consolidation read and then the ones read
- * longest ago (the window turns between rounds), in path order, up to the cap of items and of bytes. An item that
- * doesn't fit in the bytes left stays out without keeping out the next ones.
- */
 async function readStore(db: Db, agent: AgentRow, at: Date): Promise<{ read: MemoryRow[]; total: number }> {
-  // Exclude future-scheduled notes (`validFrom > at`) so consolidation never pulls future validity forward to today.
   const where = and(
     storeWhere(agentStore(agent)),
     eq(memories.archived, false),
@@ -335,11 +304,6 @@ async function readStore(db: Db, agent: AgentRow, at: Date): Promise<{ read: Mem
   return { read, total: n?.n ?? 0 };
 }
 
-/**
- * Opens the consolidation (one open per agent: the partial unique index claims it, so of two starts at the same
- * time only one opens) and runs the job in the background. The job asks the runtime for the text (`complete`):
- * without it, the start is rejected before anything is written.
- */
 export async function startConsolidation(deps: AppDeps, me: WorkspaceMember, agent: AgentRow) {
   const at = deps.now();
   const { read, total } = await readStore(deps.db, agent, at);
@@ -370,10 +334,6 @@ export async function startConsolidation(deps: AppDeps, me: WorkspaceMember, age
   return row;
 }
 
-/**
- * The job. Its writes only touch a consolidation still `running`; the server's stop waits for it (`track`, then
- * `settle`) before it closes the database, so nothing is written after that.
- */
 async function runConsolidation(
   deps: AppDeps,
   row: ConsolidationRow,
@@ -476,21 +436,13 @@ async function consolidationOf(db: Db, agent: AgentRow, id: string) {
   return row;
 }
 
-/**
- * Applies the set: locks the consolidation, the store (before items, as replacement reviews do), and each active item
- * it read in id order; checks the hash of all of them (if one changed, nothing changes
- * and it becomes `failed: changed`) and writes through the versioned writer. Two applies at the same time: the
- * second waits for the consolidation's lock and finds it already applied. The item locks are FOR NO KEY UPDATE:
- * the versions inserted at the same time (a foreign key to the item) don't wait for them.
- */
+/** Lock order: agent -> consolidation -> store -> active items (FOR NO KEY UPDATE, ascending id). */
 export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, agent: AgentRow, id: string) {
   await consolidationOf(deps.db, agent, id);
-  // Scope write checks to the agent's whole store so confined-channel consolidations keep their confinement
-  // intact, while explicitly refusing any merge whose sources span different channels.
+  // Reject merges whose sources span different channels.
   const store = { scope: "agent" as const, workspaceId: agent.workspaceId, agentId: agent.id };
   const author = { type: "person" as const, id: me.userId };
   const result = await deps.db.transaction(async (tx) => {
-    // The agent first, as every write to its store: an archive that landed after the route's check refuses here.
     await lockActiveAgent(tx, agent.id);
     const [row] = await tx
       .select()
@@ -500,7 +452,6 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
     if (row?.status !== "ready") return { row, stale: false, closed: true };
     await lockStore(tx, store);
     const ids = Object.keys(row.bases);
-    // Archived sources already invalidate the proposal; locking them can deadlock with a restore.
     const current = ids.length
       ? await tx
           .select()
@@ -509,8 +460,7 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
           .orderBy(asc(memories.id))
           .for("no key update")
       : [];
-    // Sample wall-clock time AFTER acquiring the store and row locks so a source expiring while we
-    // waited on a concurrent transaction is caught cleanly before any write executes.
+    // Sample `now()` after locks so expirations during lock wait abort cleanly.
     const at = deps.now();
     const byId = new Map(current.map((m) => [m.id, m]));
     const expiredNoLongerStale = row.items.some(
@@ -522,9 +472,7 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
           return !m || m.validUntil === null || m.validUntil.getTime() > at.getTime();
         }),
     );
-    // Every source of a merge or rewrite must still be live (unarchived, unsuperseded, and within
-    // its valid window) at apply time; if any source expired or was superseded after the proposal
-    // was generated, abort cleanly so permanent sources are never archived into an expired merge.
+    // Abort if any merge/rewrite source expired or was superseded after proposal generation.
     const liveSourceInvalidated = row.items.some(
       (item) =>
         (item.action === "merge" || item.action === "rewrite") &&
@@ -592,9 +540,7 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
                 normalizeMemoryText(s.text) === normalizeMemoryText(first.text),
             ) &&
             normalizeMemoryText(item.text) === normalizeMemoryText(first.text));
-        // Exact-duplicate deduplication preserves permanent (`validUntil: null`) if any duplicate is permanent,
-        // or the latest finite `validUntil` among expiring duplicates so a permanent fact never disappears.
-        // Synthesis merges combining distinct facts keep the earliest finite `validUntil`.
+        // Exact-dup dedup keeps permanent (null) or latest validUntil; synthesis merges keep earliest finite validUntil.
         const mergedValidUntil = isExactDuplicateDedup
           ? sourceRows.some((s) => s.validUntil === null) || sourceExpiries.length === 0
             ? null
@@ -602,7 +548,6 @@ export async function applyConsolidation(deps: AppDeps, me: WorkspaceMember, age
           : sourceExpiries.length > 0
             ? sourceExpiries.reduce((min, d) => (d.getTime() < min.getTime() ? d : min))
             : null;
-        // Propagate channel confinement from the sources (all sources share the same channelId due to crossChannelMerge guard).
         const mergedChannelId = first.channelId;
         const merged = await createMemory(
           tx,

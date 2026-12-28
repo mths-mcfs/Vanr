@@ -1,10 +1,6 @@
 import { stat } from "node:fs/promises";
 import { isAbsolute, join, normalize, relative } from "node:path";
 
-/**
- * SPA fallback: files under /assets cached for 4 h (the name has a hash), any other path
- * that is not /api gets index.html.
- */
 export function createStatic(distDir: string) {
   const root = normalize(distDir);
   const exists = async (path: string) => {
@@ -14,13 +10,12 @@ export function createStatic(distDir: string) {
       return false;
     }
   };
-  /** The requested file, only when it is inside the build ("dist-x" does not count as "dist"). */
   const inside = (pathname: string) => {
     let decoded: string;
     try {
       decoded = decodeURIComponent(pathname);
     } catch {
-      return null; // A malformed "%" is not a file: it falls back to index.html, not to a 500.
+      return null;
     }
     const target = normalize(join(root, decoded));
     const rel = relative(root, target);

@@ -1,6 +1,3 @@
-// The workspace's wiki: markdown pages with versions, folders, tags, typed properties, alternate titles,
-// [[page]] links (page_links table), a 30-day trash and the agents' reads. Every saved version updates the
-// links, the search (seam 5) and the page's live session, if there is one.
 import type {
   ActorRef,
   WikiAccessInput,
@@ -63,21 +60,16 @@ const {
 export type WikiRow = typeof knowledgePages.$inferSelect;
 export type Author = ActorRef & { actingFor?: string };
 
-/** Whether the page's current tip version is itself official. */
 export const isTipOfficial = (row: Pick<WikiRow, "docStatus">) => row.docStatus === "official";
 
-/** Whether the page has an active official version (either the tip itself, or an earlier pinned version). */
 export const hasActiveOfficial = (row: Pick<WikiRow, "docStatus" | "officialVersion">) =>
   row.docStatus === "official" || row.officialVersion !== null;
 
-/** Whether the page is governed rather than a plain draft (active official version or archived). */
 export const isGovernedStatus = (row: Pick<WikiRow, "docStatus" | "officialVersion">) =>
   hasActiveOfficial(row) || row.docStatus === "archived";
 
-/** Alias used by all official readers to LEFT JOIN the pinned official revision in `page_revisions`. */
 export const officialRev = alias(pageRevisions, "official_rev");
 
-/** SQL predicate: the page has an active official version (tip official, or diverged with its pinned revision present). */
 export const hasActiveOfficialSql = () =>
   or(
     eq(knowledgePages.docStatus, "official"),
@@ -88,23 +80,16 @@ export const hasActiveOfficialSql = () =>
     ),
   ) as SQL;
 
-/** SQL predicate: the page's tip diverged from its pinned official version (`draft` with `official_version`). */
 export const divergedOfficialSql = () =>
   and(eq(knowledgePages.docStatus, "draft"), isNotNull(knowledgePages.officialVersion)) as SQL;
 
-/** Effective official version number for a page with an active official version. */
 export const officialVersionExpr = () =>
   sql<number>`coalesce(${knowledgePages.officialVersion}, ${knowledgePages.version})`;
 
-/** LEFT JOIN condition pairing each page with its pinned official revision. */
 export const officialRevisionJoinOn = () =>
   and(eq(officialRev.pageId, knowledgePages.id), eq(officialRev.version, officialVersionExpr())) as SQL;
 
-/**
- * Projected fields of the pinned official version. Falls back to `knowledge_pages` ONLY when the tip itself
- * is official (`doc_status = 'official'`); when diverged (`draft`), requires the pinned `page_revisions` row
- * so draft tip content or metadata can never leak as official.
- */
+/** Falls back to `knowledge_pages` only when tip is official; diverged drafts read strictly from pinned `page_revisions`. */
 export const officialColumns = {
   version: officialVersionExpr(),
   title: sql<string>`case when ${officialRev.pageId} is not null then ${officialRev.title} when ${knowledgePages.docStatus} = 'official' then ${knowledgePages.title} else null end`,
@@ -151,13 +136,8 @@ export const MAX_BODY = 500_000;
 export const MAX_ICON = 64;
 export const DEFAULT_UNTITLED_TITLE = "Untitled";
 export const COVER_PRESET_RE = /^[A-Za-z0-9_-]{1,64}$/;
-/** Characters that break a [[link]] by title (Obsidian rejects them too; the vault import strips them). */
 export const TITLE_BREAKS_LINK = /[[\]|#^]/;
 
-/**
- * Text with a NUL character anywhere (Postgres text can't hold it): rejected at the border with 400, in a
- * value or a key, however deep.
- */
 export function rejectNul(value: unknown): void {
   const has = (v: unknown): boolean =>
     typeof v === "string"
@@ -290,11 +270,7 @@ function normalizeAltTitles(aliases: string[] | undefined, title: string): strin
   return out;
 }
 
-/**
- * `[[target#…|…]]` (or `![[…]]`) → `target`, as `/!?\[\[([^\]|#]+)(?:[#|][^\]]*)?\]\]/g` would replace it,
- * in one pass: the inner text runs to the first `]`. That expression rescanned the rest of the text from
- * every `[[` with no closing.
- */
+/** Single-pass replacement avoiding regex backtracking on unclosed `[[`. */
 function linkTargets(text: string): string {
   const stop = new Int32Array(text.length + 1).fill(text.length);
   for (let i = text.length - 1; i >= 0; i--) stop[i] = text[i] === "]" ? i : (stop[i + 1] as number);
@@ -326,12 +302,7 @@ export function excerptOf(body: string): string {
   return plain.length > EXCERPT ? `${plain.slice(0, EXCERPT - 1)}…` : plain;
 }
 
-/**
- * Computes the exact `excerptOf(fullBody)` from a strict prefix of `fullBody`, or returns `null` when
- * the suffix past the prefix could still alter the first `EXCERPT` normalized characters or the `…`
- * truncation decision (e.g. an unclosed code fence, `%%` comment, `@(vanr:...` mention, `[[target|alias`
- * cut at the boundary, or fewer than `EXCERPT + 1` stable normalized characters).
- */
+/** Computes `excerptOf(fullBody)` from a prefix, returning null when the suffix could still change the excerpt. */
 export function excerptFromPrefix(prefix: string): string | null {
   const afterFences = prefix.replace(/```[\s\S]*?```/g, " ");
   const fenceIdx = afterFences.indexOf("```");
@@ -401,10 +372,6 @@ export function excerptFromPrefix(prefix: string): string | null {
   return plain.length > EXCERPT ? `${plain.slice(0, EXCERPT - 1)}…` : null;
 }
 
-/**
- * Who asks for the page: a reader (a person, an agent or both, with the per-page access) or the server
- * itself (the live session loading a document, a rename's relinking), which sees the whole workspace.
- */
 export type Reader = WikiViewer | { workspaceId: string; system: true };
 const readerWhere = (r: Reader) => ("system" in r ? undefined : readablePagesSql(r));
 export function readerFilesWhere(r: Reader): SQL | undefined {
@@ -435,7 +402,6 @@ export interface ReaderProjection {
   visibleCoverFiles: Set<string>;
 }
 
-/** Projects a cover for a reader: presets pass through; Drive files pass only if active and visible. */
 export function projectCover(
   cover: WikiCover | null,
   visibleCoverFiles?: ReadonlySet<string>,
@@ -445,11 +411,7 @@ export function projectCover(
   return visibleCoverFiles?.has(cover.fileId) ? cover : null;
 }
 
-/**
- * Batch reader projection for list, search and detail views: resolves which pages the current user
- * favorited, which referenced `parentId` rows are active and readable, and which Drive `cover.fileId`
- * values are active and visible to this reader (preserving person+agent intersection).
- */
+/** Batch-resolves favorites, readable `parentId`, and visible Drive `cover.fileId` (keeping person+agent intersection). */
 export async function projectForReader(
   db: Db | Tx,
   reader: Reader,
@@ -559,10 +521,6 @@ export function toSummary(
   };
 }
 
-/**
- * A page by its slug. One in the trash only with `trashed: true`. A page the reader doesn't read is 404,
- * like one that doesn't exist.
- */
 export async function pageBySlug(
   db: Db,
   reader: Reader,
@@ -584,7 +542,6 @@ export async function pageBySlug(
   return row;
 }
 
-/** Pages outside the trash that the reader reads. */
 export async function allPages(db: Db, reader: Reader, opts?: { limit?: number }): Promise<WikiRow[]> {
   const query = db
     .select()
@@ -606,7 +563,6 @@ export interface WikiPageNode {
   folder: string;
 }
 
-/** Light page rows for the graph: slug, title and folder only, without loading page bodies. */
 export async function listPageNodes(db: Db, reader: Reader): Promise<WikiPageNode[]> {
   return db
     .select({
@@ -640,11 +596,6 @@ function hasMoreThanCodePoints(s: string, limit: number): boolean {
   return false;
 }
 
-/**
- * Page summaries for `GET /wiki/pages`, reading only a prefix of each body and falling back to full
- * bodies inside the same REPEATABLE READ snapshot only for rows whose prefix cannot guarantee the
- * exact `excerptOf(body)` output.
- */
 export async function listPageSummaries(
   db: Db,
   reader: Reader,
@@ -803,11 +754,6 @@ export async function historyOf(db: Db, pageId: string): Promise<WikiVersion[]> 
 
 const MAX_PROVENANCE_REVISIONS = 500;
 
-/**
- * Per-block and per-line authorship provenance for an already ACL-verified page row, derived from
- * committed `page_revisions` (bounded to `version <= row.version`) plus an optional live Hocuspocus
- * draft overlay when the draft sits on `row.version`.
- */
 const provenanceStepSchema = z.object({
   body: z.string(),
   author: z.object({
@@ -831,7 +777,6 @@ const provenanceIndexSchema = z.object({
 const SIDECAR_IO_CONCURRENCY = 8;
 const pageSidecarLocks = new Map<string, Promise<void>>();
 
-/** Test seam for deterministic publish-vs-purge provenance sidecar race tests; no-op in production. */
 export const wikiProvenanceHooks = {
   beforeSidecarWrite: async (_key: string): Promise<void> => {},
 };
@@ -946,12 +891,7 @@ async function updateProvenanceIndexUnlocked(
   await blobs.put(key, bytes, "application/json");
 }
 
-/**
- * Deletes all provenance sidecar blobs (draft, index manifest, known revision versions, indexed
- * versions, and any matching keys under the page prefix) for a purged page.
- * Serialized with `writeProvenanceSidecar` via `withPageSidecarLock` so delayed publishes cannot
- * recreate sidecar or index blobs after purge.
- */
+/** Serialized with `writeProvenanceSidecar` via `withPageSidecarLock` so delayed publishes cannot recreate purged blobs. */
 export async function deletePageProvenanceSidecars(
   blobs: BlobStore | undefined,
   workspaceId: string,
@@ -991,7 +931,6 @@ export async function deletePageProvenanceSidecars(
       });
     });
   } catch {
-    // Non-fatal: blob cleanup never fails an already-committed purge.
   }
 }
 
@@ -1064,15 +1003,9 @@ export async function writeProvenanceSidecar(
       await run();
     }
   } catch {
-    // Non-fatal: provenance sidecars never block wiki edits or publishes.
   }
 }
 
-/**
- * Derives per-line and per-block authorship provenance from the page's committed revision history
- * (`page_revisions`), indexed multi-author publish sidecars (read with bounded concurrency), and
- * optional live Hocuspocus edits. Callers MUST verify page read access before calling.
- */
 export async function provenanceOf(
   db: Db,
   row: Pick<WikiRow, "id" | "workspaceId" | "version" | "body" | "updatedBy" | "updatedAt">,
@@ -1158,7 +1091,6 @@ async function draftOf(db: Db, pageId: string): Promise<WikiDraft | null> {
 }
 
 export async function toPage(db: Db, row: WikiRow, me: WorkspaceMember | null): Promise<WikiPage> {
-  // An inbound link from a page the reader doesn't read stays out (not even its title shows).
   const viewer: WikiViewer = me ? viewerOf(me) : { workspaceId: row.workspaceId };
   const [history, reads, inbound, draft, access, accessEditable, agentEditsEditable, projection] =
     await Promise.all([
@@ -1203,10 +1135,7 @@ export async function toPage(db: Db, row: WikiRow, me: WorkspaceMember | null): 
   };
 }
 
-/**
- * The slug of a page being restricted: the title's with 8 drawn letters, so neither `-2` nor another
- * title lands on it (a new page of someone else with the same title would otherwise show it exists).
- */
+/** Random 8-letter suffix prevents guessing or colliding with restricted page slugs. */
 export function restrictedSlug(title: string): string {
   const letters = "abcdefghijklmnopqrstuvwxyz";
   const tail = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => letters[b % 26]).join("");
@@ -1229,7 +1158,6 @@ async function freeSlug(db: Db | Tx, workspaceId: string, title: string): Promis
   for (let i = 2; ; i++) if (!taken.has(`${base}-${i}`)) return `${base}-${i}`;
 }
 
-/** Mutable seam for deterministic `23505` slug collision retry tests. */
 export const wikiSlug = {
   free: freeSlug,
 };
@@ -1238,7 +1166,6 @@ const MAX_SLUG_RETRIES = 8;
 const isSlugCollision = (err: unknown) =>
   isUniqueViolation(err) && pgConstraint(err) === "knowledge_pages_slug_uq";
 
-/** Retries a page-creation transaction when a concurrent `freeSlug` loses a `23505` slug race. */
 export async function createWithSlugRetry<T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -1254,16 +1181,13 @@ export async function createWithSlugRetry<T>(db: Db, fn: (tx: Tx) => Promise<T>)
   }
 }
 
-/** After a write: search and live session. A failure here doesn't undo the version (it goes to the log). */
 export async function afterWrite(deps: AppDeps, row: WikiRow, origin: SaveOrigin) {
   await reindex(deps, { kind: "wiki", id: row.id });
   if (origin !== "live") deps.wikiLive.pageSaved(row);
 }
 
-/** Where the write came from: the live session doesn't get back what it published itself. */
 export type SaveOrigin = "api" | "live";
 
-/** What kind of document a page is: its kind, its status, its sector and a policy's limits. */
 export interface DocFields {
   docKind?: WikiDocKind;
   docStatus?: WikiDocStatus;
@@ -1271,12 +1195,7 @@ export interface DocFields {
   policySpec?: WikiPolicySpec | null;
 }
 
-/**
- * `wiki.page_updated` in the write's transaction: the event exists exactly when the change committed. Only ids
- * and the page's document fields go in it, never the title or the text, so a consumer can't leak a page its
- * reader doesn't read. Every change it records is a new version, keyed by it (a retried producer records it
- * once).
- */
+/** Records `wiki.page_updated` in-tx with IDs and doc fields only (no title/body leak). */
 export async function recordPageUpdated(
   tx: Tx,
   page: WikiRow,
@@ -1303,7 +1222,6 @@ export async function recordPageUpdated(
   });
 }
 
-/** A new page's fields. */
 export interface NewPage {
   workspaceId: string;
   title: string;
@@ -1315,9 +1233,7 @@ export interface NewPage {
   author: Author;
   sourceType?: "obsidian";
   note?: string | null;
-  /** Who reads the new page; absent, the whole workspace. A restricted page gets an unguessable slug. */
   access?: WikiAccess | null;
-  /** The document fields; the caller checked the sector and who may make the page official. */
   doc?: DocFields;
   parentId?: string | null;
   sortOrder?: number | null;
@@ -1335,10 +1251,6 @@ export async function createPage(
   return row;
 }
 
-/**
- * New pages (and the property schema they need) in one transaction: all of them or none. Each one is
- * checked (title, text, links) before anything is written.
- */
 export async function createPages(
   deps: AppDeps,
   workspaceId: string,
@@ -1393,11 +1305,6 @@ export interface CreateRoutePageInput {
   access?: WikiAccessInput;
 }
 
-/**
- * Route page creation: defaults missing/blank title to `"Untitled"`, validates parent, cover file and
- * template inside the same transaction (inheriting restricted template access or enforcing `audienceWithin`),
- * and retries safely on `23505` slug collisions.
- */
 export async function createPageFromRoute(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -1588,15 +1495,7 @@ export async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<Wiki
 
 export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-/**
- * The page's row read for a write: locked until the write's transaction ends, so a lock, a trash or another
- * save that lands meanwhile waits and the write decides on the state it read here. FOR NO KEY UPDATE: no
- * write but the delete changes the page's key, and that lock doesn't conflict with the key-share lock a new
- * [[link]] row takes on the page it points to (so two saves that link to each other don't deadlock).
- * `forDelete` is the strong lock of the delete for good. Each write locks one page; a write that ever
- * needs more must lock them all first, in id order. A mutable seam: the Postgres race tests swap `row` for
- * an unlocked read (VANR_TEST_WIKI_UNLOCKED) and for the old FOR UPDATE (VANR_TEST_WIKI_FOR_UPDATE).
- */
+/** Locks page `FOR NO KEY UPDATE` (does not conflict with FK KEY SHARE from new links); `forDelete` uses strong delete lock. Race tests can swap `row`. */
 export const pageLock = {
   row: async (tx: Tx, id: string): Promise<WikiRow | null> => {
     const [row] = await tx
@@ -1612,10 +1511,6 @@ export const pageLock = {
   },
 };
 
-/**
- * A wiki write's transaction. A deadlock or a serialization failure Postgres aborted becomes `wiki.busy`
- * (409, nothing was written), which the client may repeat, never a 500.
- */
 export async function writeTx<T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise<T> {
   try {
     return await db.transaction(fn);
@@ -1629,12 +1524,6 @@ export async function writeTx<T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise<T>
   }
 }
 
-/** A person's role in the workspace read inside the write's transaction (null: not a member any more). */
-/**
- * A person's membership read for a write: FOR SHARE, so a removal that comes after waits for the write to
- * commit, and one that committed before leaves nothing to read. A mutable seam: the Postgres race test
- * swaps it for a read without the lock (VANR_TEST_WIKI_MEMBER_UNLOCKED).
- */
 export const memberLock = {
   role: async (tx: Tx, workspaceId: string, userId: string) => {
     const [m] = await tx
@@ -1648,7 +1537,6 @@ export const memberLock = {
 
 const roleIn = (tx: Tx, workspaceId: string, userId: string) => memberLock.role(tx, workspaceId, userId);
 
-/** The person's role in the sector (null: not in it), held until the write that reads it ends (`lock`). */
 export async function sectorRole(db: Db, workspaceId: string, userId: string, sectorId: string, lock = true) {
   const q = db
     .select({ role: sectorMembers.role })
@@ -1664,7 +1552,6 @@ export async function sectorRole(db: Db, workspaceId: string, userId: string, se
   return m?.role ?? null;
 }
 
-/** Whether a person with `role` governs official pages of `sectorId`: an admin, or the sector's lead. */
 async function governsWith(
   db: Db,
   workspaceId: string,
@@ -1678,10 +1565,6 @@ async function governsWith(
   return !!sectorId && (await sectorRole(db, workspaceId, userId, sectorId, lock)) === "lead";
 }
 
-/**
- * Whether `who` governs the official pages of `sectorId` (null: the workspace's), by the roles read in `tx`: a
- * workspace admin, or the sector's lead. Never an agent: making a rule official is a person's decision.
- */
 export async function governs(tx: Tx, workspaceId: string, who: ActorRef, sectorId: string | null) {
   if (who.type !== "person") return false;
   return governsWith(tx, workspaceId, who.id, await roleIn(tx, workspaceId, who.id), sectorId);
@@ -1692,10 +1575,6 @@ export interface OfficialMeta {
   sectorId: string | null;
 }
 
-/**
- * Reads the pinned official revision's `{ docKind, sectorId }` when the tip diverged from an active official
- * version, or returns the tip's values when the tip itself is official (null when there is no active official).
- */
 export async function pinnedOfficialMeta(
   db: Db | Tx,
   row: Pick<WikiRow, "id" | "version" | "docKind" | "docStatus" | "sectorId" | "officialVersion">,
@@ -1712,7 +1591,6 @@ export async function pinnedOfficialMeta(
   return { docKind: rev.docKind, sectorId: rev.sectorId };
 }
 
-/** Distinct sectors whose governor authority applies to `row` (tip sector plus pinned official sector if different). */
 export function governedSectors(
   row: Pick<WikiRow, "sectorId">,
   pinned?: Pick<OfficialMeta, "sectorId"> | null,
@@ -1721,18 +1599,12 @@ export function governedSectors(
   return [row.sectorId, pinned.sectorId];
 }
 
-/**
- * A policy page with an active official version (tip or pinned earlier version) or archived: what Business CI
- * enforces is its text, so only its governor changes it, through any path (an edit, an agent's tool, an
- * accepted proposal, the live session). Also protects pages whose pinned official revision is a policy even
- * if the tip draft changed `docKind`.
- */
+/** Protects active official policies (including pinned policy revisions when tip draft changes `docKind`). */
 export const governedText = (
   row: Pick<WikiRow, "docKind" | "docStatus" | "officialVersion">,
   pinned?: Pick<OfficialMeta, "docKind"> | null,
 ) => isGovernedStatus(row) && (row.docKind === "policy" || pinned?.docKind === "policy");
 
-/** Checks that `who` governs every sector required for `row` (tip sector and pinned official sector). */
 export async function requirePageGovernor(
   tx: Tx,
   row: Pick<
@@ -1767,7 +1639,6 @@ async function governsPageWith(
   return { ok: true };
 }
 
-/** Whether the member may write the text of `row` live: any page but a governed policy, which needs its governor. */
 export async function mayWriteText(
   db: Db,
   row: Pick<
@@ -1791,21 +1662,13 @@ export const governorOnly = (sectorId: string | null) =>
       : "Only an admin can change the workspace's official pages",
   );
 
-/** Whether `who` may write a locked page, decided with the role read in `tx`: only a person who is an admin. */
 export async function bypassesLock(tx: Tx, workspaceId: string, who: ActorRef): Promise<boolean> {
   if (who.type !== "person") return false;
   const role = await roleIn(tx, workspaceId, who.id);
   return !!role && can(role, "configure");
 }
 
-/** A person who writes must still be a member when the write commits; an agent's access is its run's. */
-/**
- * One read-only snapshot of the database (REPEATABLE READ): a page read through it is checked against its
- * access and its content is read in the same version, so whoever loses the read between the check and
- * the content gets a 404 or the content of before, never what was written after. A mutable seam: the
- * Postgres race test holds a read at `checked` (right after the access check) and swaps `snapshot` for
- * plain statements (VANR_TEST_WIKI_NO_SNAPSHOT) to see the leak come back.
- */
+/** REPEATABLE READ snapshot ensuring access check and content read match; race tests can swap `snapshot`. */
 export const wikiRead = {
   snapshot<T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise<T> {
     return db.transaction(fn, { isolationLevel: "repeatable read", accessMode: "read only" });
@@ -1815,11 +1678,6 @@ export const wikiRead = {
 
 export const snapshot = <T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise<T> => wikiRead.snapshot(db, fn);
 
-/**
- * A person who writes on a page must still read it, decided on the row the write locked: one restricted
- * away from them between their request's check and the write is 404, like a page that doesn't exist (the
- * write would otherwise answer with what was written after). An agent's access is its run's.
- */
 export async function requireReader(tx: Tx, page: WikiRow, who: ActorRef) {
   if (who.type !== "person") return;
   if (!(await canReadPage(tx, { workspaceId: page.workspaceId, userId: who.id }, page)))
@@ -1833,14 +1691,12 @@ export async function requireWriter(tx: Tx, workspaceId: string, who: ActorRef) 
 
 export const pageLocked = () => new HttpError(403, "wiki.page_locked", "This page is locked");
 
-/** The page's row for a write that needs it outside the trash, locked in `tx`. */
 export async function livePage(tx: Tx, id: string): Promise<WikiRow> {
   const row = await pageLock.row(tx, id);
   if (!row || row.deletedAt) throw notFound("Page not found");
   return row;
 }
 
-/** A new version's fields, for `savePage` and for a write inside a caller's transaction (`writeVersion`). */
 export interface VersionInput {
   author: Author;
   canBypassLock: boolean;
@@ -1851,48 +1707,29 @@ export interface VersionInput {
   aliases?: string[];
   props?: Props;
   note?: string | null;
-  /** The document fields written with the version; the caller checked who may change them. */
   doc?: DocFields;
   icon?: string | null;
   cover?: WikiCover | null;
   inTx?: (tx: Tx, page: WikiRow) => Promise<void>;
-  /** Automatic publication may credit a former member for edits accepted before they left. */
   attributionOnly?: boolean;
-  /** Whose role decides the lock when the author is only the credit (a proposal's decider). */
   lockBypassBy?: ActorRef;
-  /**
-   * The body computed on the locked row, after `inTx` (a proposal's accepted changes land on the text
-   * as it is now, so there is no parent version to check). Null: nothing to save; the transaction
-   * still commits what `inTx` and `bodyFor` wrote, and the page comes back unchanged.
-   */
   bodyFor?: (tx: Tx, page: WikiRow) => Promise<string | null>;
-  /** What `wiki.page_updated` says the version was (a promotion's own action), when not a plain update. */
   event?: { action: "promoted"; extra?: Record<string, unknown> };
-  /** Promotion metadata persisted on the new revision (only set by `promotePage`). */
   promotionMeta?: WikiPromotionMeta | null;
 }
 
-/**
- * Saves a new version. The page is re-read locked inside the transaction: a lock, a trash or a newer
- * version that landed after the caller read `row` decides here. On a locked page only who may bypass the
- * lock writes: `canBypassLock` is the caller's ceiling, and the author's role is read again in the
- * transaction. `inTx` runs with the locked row before anything is written (the live session checks its
- * editors there).
- */
 export async function savePage(
   deps: AppDeps,
   input: VersionInput & { row: WikiRow; parentVersion?: number; origin?: SaveOrigin },
 ): Promise<WikiRow> {
   checkVersion(input, input.row);
   const at = deps.now();
-  // Without a parent version the caller saves over the version it read.
   const expected = input.parentVersion ?? input.row.version;
   const result = await writeTx(deps.db, (tx) => writeVersion(tx, input.row.id, expected, input, at));
   if (result.saved) await afterWrite(deps, result.row, input.origin ?? "api");
   return result.row;
 }
 
-/** The checks of a version's fields that need no database, against the row the caller read. */
 export function checkVersion(input: VersionInput, row: Pick<WikiRow, "title">) {
   if (input.title !== undefined && input.title !== row.title) checkTitle(input.title);
   rejectNul([
@@ -1912,11 +1749,6 @@ export function checkVersion(input: VersionInput, row: Pick<WikiRow, "title">) {
   if (input.body !== undefined) checkLinks(input.body);
 }
 
-/**
- * The version written in `tx`, the caller's transaction, over the page `pageId` locked here: `expected` is
- * the version the edit was made over (another save first is 409). The search and the live session wait for
- * the caller's commit (`afterWrite`). `checkVersion` ran before.
- */
 export async function writeVersion(
   tx: Tx,
   pageId: string,
@@ -1930,8 +1762,7 @@ export async function writeVersion(
     await requireReader(tx, row, input.author);
   }
   const decider = input.lockBypassBy ?? input.author;
-  // Who decides for someone else's text must still read the page: a 404 before the lock's 403, which
-  // would tell them the page is locked.
+  // Check reader access (404) before lock check (403) to avoid leaking lock state.
   if (input.lockBypassBy) await requireReader(tx, row, input.lockBypassBy);
   if (row.locked && !(input.canBypassLock && (await bypassesLock(tx, row.workspaceId, decider))))
     throw pageLocked();
@@ -1945,17 +1776,14 @@ export async function writeVersion(
   const next = row.version + 1;
   const body = computed ?? input.body ?? row.body;
   const title = input.title ?? row.title;
-  // Who decides the text of a governed policy is its governor, read in this transaction: the author, or the
-  // decider who accepts someone else's text.
+  // Check governor on locked row (checks pinned official revision if diverged).
   const pinned = hasActiveOfficial(row) ? await pinnedOfficialMeta(tx, row) : null;
   if (governedText(row, pinned) && (body !== row.body || title !== row.title))
     await requirePageGovernor(tx, row, decider, pinned);
   const aliases = input.aliases !== undefined ? normalizeAltTitles(input.aliases, title) : row.aliases;
   const props = input.props ?? row.props;
   const doc = input.doc ?? {};
-  // Any new version without explicit `docStatus: "official"` never inherits the official stamp: an active
-  // official page keeps `officialVersion` pinned on its approved version while the new tip enters review
-  // (`draft`). Explicit `draft` or `archived` clears `officialVersion` to null.
+  // New versions drop tip `official` status while preserving `officialVersion` on review drafts.
   let nextDocStatus: WikiDocStatus;
   let nextOfficialVersion: number | null;
   if (doc.docStatus === "official") {
@@ -2044,7 +1872,6 @@ export async function writeVersion(
       at,
       detail: updated.folder,
     });
-  // A rename or a move alone has its own line; anything else (body, properties, tags) is an "update".
   if (body !== row.body || props !== row.props || (title === row.title && updated.folder === row.folder))
     await logChange(tx, {
       page: updated,
@@ -2057,11 +1884,6 @@ export async function writeVersion(
   return { saved: true, row: updated };
 }
 
-/**
- * A state change without a new version (pin, lock, move), on the page re-read locked; `guard` decides with
- * that row inside the transaction. Only the one with an author (move) counts as a change of the page;
- * pinning and locking keep the "who changed it and when" the page shows.
- */
 export async function patchPage(
   deps: AppDeps,
   row: WikiRow,
@@ -2079,12 +1901,10 @@ export async function patchPage(
       .where(eq(knowledgePages.id, row.id))
       .returning();
     if (!changed) throw notFound("Page not found");
-    // The folder, the slug and the access change who wins a link's tie (`resolveTarget`).
     if (set.folder !== undefined || set.slug !== undefined || set.access !== undefined)
       await reresolveLinks(tx, changed.workspaceId, [...namesOf(page), ...namesOf(changed)]);
     return changed;
   });
-  // The lock, the folder and the access change who may keep a live connection: checked again now.
   if (set.locked !== undefined || set.folder !== undefined || set.access !== undefined)
     await deps.wikiLive.recheckPage(updated);
   await reindex(deps, { kind: "wiki", id: updated.id });
@@ -2093,13 +1913,7 @@ export async function patchPage(
 
 const MAX_ANCESTOR_DEPTH = 1000;
 
-/**
- * Moves a wiki page's folder, parent page (`null` moves to root), and/or sibling `sortOrder`.
- * Omitting `parentId` or `sortOrder` leaves that column untouched. When `parentId` is specified,
- * acquires a workspace-scoped advisory transaction lock before checking direct parent readability
- * and walking the full ancestor chain (including restricted and trashed ancestors without leaking
- * them) so concurrent moves can never close a cycle.
- */
+/** Acquires workspace advisory lock before checking parent readability and walking ancestors (prevents cycles). */
 export async function movePage(
   deps: AppDeps,
   row: WikiRow,
@@ -2233,20 +2047,17 @@ export async function movePage(
   return updated;
 }
 
-/** Guard of a write that a lock forbids (move): only who bypasses the lock, by the role read in `tx`. */
 export const unlockedFor = (who: ActorRef) => async (tx: Tx, page: WikiRow) => {
   await requireWriter(tx, page.workspaceId, who);
   await requireReader(tx, page, who);
   if (page.locked && !(await bypassesLock(tx, page.workspaceId, who))) throw pageLocked();
 };
 
-/** Guard of the lock itself: an admin by the role read in `tx`. */
 export const adminOnly = (who: ActorRef) => async (tx: Tx, page: WikiRow) => {
   if (!(await bypassesLock(tx, page.workspaceId, who))) throw forbidden("Only admins can lock pages");
   await requireReader(tx, page, who);
 };
 
-/** Guard of a write any member may do (pin): still a member when it commits. */
 export const memberOnly = (who: ActorRef) => async (tx: Tx, page: WikiRow) => {
   await requireWriter(tx, page.workspaceId, who);
   await requireReader(tx, page, who);
@@ -2273,31 +2084,20 @@ async function firstAuthor(db: Db | Tx, pageId: string): Promise<Author | undefi
   return first?.author;
 }
 
-/** Whether `userId` created the page: its first version is theirs, or an agent's made for them. */
 const createdBy = (first: Author | undefined, userId: string) =>
   first?.type === "person" ? first.id === userId : first?.actingFor === userId;
 
-/**
- * Whether the reader may change who reads the page: who created it and an admin. Being able to edit is not
- * enough, or any member would lock the workspace's page away even from who wrote it. A read for the page's
- * `accessEditable`; the write checks it again in its transaction (`accessManagerOnly`).
- */
+/** Creator or admin for plain drafts; governor for official/archived pages. Re-checked in tx. */
 export async function canManageAccess(db: Db, row: WikiRow, me: WorkspaceMember | null): Promise<boolean> {
   if (!me || row.deletedAt) return false;
   if (can(me.role, "configure")) return true;
   if (row.locked) return false;
-  // An official (or in-review over official) or archived page's audience is its governor's: who created it
-  // doesn't hide or open it alone.
+  // Governed page audience changes require its governor.
   if (isGovernedStatus(row)) return (await governsPageWith(db, row, me.userId, me.role, false)).ok;
   return createdBy(await firstAuthor(db, row.id), me.userId);
 }
 
-/**
- * Whether the reader may change how agents edit this page (`agentEdits`): an admin, the governor of the
- * page's sector (and its pinned official sector if different), or the creator of a plain draft with no
- * active official version. A read for `agentEditsEditable`; `patchMeta` checks it again on the locked row
- * (`requireAgentEditsManager`).
- */
+/** Evaluated against original locked row before any `sectorId` change in `patchMeta`. */
 export async function canManageAgentEdits(
   db: Db | Tx,
   row: WikiRow,
@@ -2311,10 +2111,7 @@ export async function canManageAgentEdits(
   return createdBy(await firstAuthor(db, row.id), me.userId);
 }
 
-/**
- * Guard for changing `agentEdits` inside a write transaction, evaluated on the original locked page row
- * before any `sectorId` change in the same PATCH.
- */
+// Check `agentEdits` permission on original locked row before changing `sectorId`.
 export async function requireAgentEditsManager(tx: Tx, page: WikiRow, userId: string): Promise<void> {
   const role = await roleIn(tx, page.workspaceId, userId);
   if (!role) throw forbidden("You are not a member of this workspace any more");
@@ -2332,7 +2129,6 @@ export async function requireAgentEditsManager(tx: Tx, page: WikiRow, userId: st
     );
 }
 
-/** Guard of the access change, with the role read in `tx`: an admin, or who created the unlocked page. */
 export const accessManagerOnly = (userId: string) => async (tx: Tx, page: WikiRow) => {
   const role = await roleIn(tx, page.workspaceId, userId);
   if (!role) throw forbidden("You are not a member of this workspace any more");
@@ -2352,7 +2148,6 @@ export const accessManagerOnly = (userId: string) => async (tx: Tx, page: WikiRo
     );
 };
 
-/** Who may trash, restore or delete for good: who created the page or an admin, never past a lock. */
 async function deleterCheck(
   db: Db | Tx,
   row: WikiRow,
@@ -2373,12 +2168,10 @@ async function deleterCheck(
     throw forbidden("Only who created the page or an admin can delete it");
 }
 
-/** The trash list's `canPurge`: the same rule, on the role the request carries (a read, nothing is written). */
 export async function requireDeleter(db: Db, row: WikiRow, me: WorkspaceMember) {
   await deleterCheck(db, row, me.userId, me.role, false);
 }
 
-/** The page of a trash write, re-read locked, and the rule checked on it with the role read in `tx`. */
 async function deletablePage(
   tx: Tx,
   id: string,
@@ -2393,7 +2186,6 @@ async function deletablePage(
   return row;
 }
 
-/** Sends to the trash: gone from lists, inbound links and search; comes back within 30 days. */
 export async function trashPage(
   deps: AppDeps,
   row: WikiRow,
@@ -2401,7 +2193,6 @@ export async function trashPage(
   inTx?: (tx: Tx, page: WikiRow) => Promise<void>,
 ): Promise<WikiRow> {
   const at = deps.now();
-  // Leaves the search in the same commit that puts it in the trash (seam 5).
   const trashed = await writeTx(deps.db, async (tx) => {
     const locked = await deletablePage(tx, row.id, me, false);
     await inTx?.(tx, locked);
@@ -2420,7 +2211,6 @@ export async function trashPage(
     return r;
   });
   deps.wikiLive.pageClosed(trashed);
-  // A link with the same name moves to another page outside the trash, if there is one.
   await reresolveLinks(deps.db, trashed.workspaceId, namesOf(trashed));
   return trashed;
 }
@@ -2447,10 +2237,6 @@ export async function untrashPage(deps: AppDeps, row: WikiRow, me: WorkspaceMemb
   return restored;
 }
 
-/**
- * Deletes for good (with versions, links and draft, by the cascade). From the trash route, `me` must still
- * be allowed when it commits; the trash tick passes none and checks the page is still due.
- */
 export async function purgePage(deps: AppDeps, row: WikiRow, me?: WorkspaceMember) {
   const purgedRevisions = await writeTx(deps.db, async (tx) => {
     if (me) await deletablePage(tx, row.id, me, true, pageLock.forDelete);
@@ -2474,7 +2260,6 @@ export async function purgePage(deps: AppDeps, row: WikiRow, me?: WorkspaceMembe
   return false;
 }
 
-/** A page written outside createPage (redoing an undone creation): links and search. */
 export async function refreshPage(deps: AppDeps, id: string) {
   const [row] = await deps.db.select().from(knowledgePages).where(eq(knowledgePages.id, id));
   if (!row || row.deletedAt) return;
@@ -2483,7 +2268,6 @@ export async function refreshPage(deps: AppDeps, id: string) {
   await reindex(deps, { kind: "wiki", id: row.id });
 }
 
-/** Tick: deletes for good what passed the 30 days in the trash (up to 100 at a time). */
 export async function purgeWikiTrash(deps: AppDeps): Promise<number> {
   const due = await deps.db
     .select()
@@ -2495,7 +2279,6 @@ export async function purgeWikiTrash(deps: AppDeps): Promise<number> {
   return purged;
 }
 
-/** Property definitions of the workspace's pages (seam 4). */
 export async function propSchemaOf(
   db: Db | Tx,
   workspaceId: string,
@@ -2504,7 +2287,6 @@ export async function propSchemaOf(
   return { defs: (row?.defs ?? []) as PropDef[], version: row?.version ?? 0 };
 }
 
-/** Replaces the definitions, checking the version (0 = doesn't exist yet). */
 export async function savePropSchema(
   deps: AppDeps,
   workspaceId: string,
@@ -2548,7 +2330,6 @@ async function writePropSchema(
   });
 }
 
-/** Partial write of properties through seam 4; a validation error becomes 400 with the list. */
 export function writeProps(defs: PropDef[], current: Props, write: Record<string, unknown>): Props {
   const result = applyProps(defs, current, write);
   if (!result.ok)
@@ -2595,19 +2376,13 @@ async function setFavorite(deps: AppDeps, me: WorkspaceMember, slug: string, on:
   });
 }
 
-/** Marks a readable, active page as a personal favorite for `me` (idempotent). */
 export const favoritePage = (deps: AppDeps, me: WorkspaceMember, slug: string) =>
   setFavorite(deps, me, slug, true);
 
-/** Removes a readable, active page from `me`'s personal favorites (idempotent). */
 export const unfavoritePage = (deps: AppDeps, me: WorkspaceMember, slug: string) =>
   setFavorite(deps, me, slug, false);
 
-/**
- * Applies an active, readable workspace template (`isTemplate === true`) to an empty page without
- * concurrent dirty live edits, enforcing `audienceWithin(target, template)` so restricted template
- * content never leaks to a wider audience.
- */
+/** Runs on clean draft only; enforces `audienceWithin(target, template)`. */
 export async function applyTemplate(
   deps: AppDeps,
   row: WikiRow,

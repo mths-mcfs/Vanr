@@ -1,24 +1,4 @@
-// The consumer of the domain event outbox (`domain_events`). A mutation writes its event in its own transaction
-// (`insertDomainEvent`); the bus claims pending rows later and hands each one to the subscribers that take it.
-//
-// Claim: one short transaction selects one due row `FOR UPDATE SKIP LOCKED` and marks it `processing` with a
-// lease (`available_at` moves to the lease's end) and a claim token in `claimed_by`. A bus claims a row only
-// when it is about to deliver it, so the lease and the attempt start with the work. Two buses never take the
-// same row at once: the second one skips the locked row. The lease is what recovers a crash: a row still
-// `processing` past its lease is due again, and the next claim counts another attempt.
-//
-// Delivery: before each subscriber the bus renews its lease, which only works while the row is still its own
-// and the lease hasn't run out; each subscriber that succeeds is appended to `delivered_to`, so a retry skips
-// it. Every write after the claim is fenced by the claim token: a bus whose lease ran out and was taken over
-// writes nothing and starts no other subscriber. A subscriber can still run twice when the process dies
-// between its effect and the append (the row's lease expires and the next claim runs it again), so
-// subscribers make their effect idempotent on the event id (`decisionWakeRelay` sends with `wake:<event id>`
-// as its idempotency key).
-//
-// Failure: a subscriber that fails doesn't stop the others; once all ran, the row goes back to `pending` with
-// an exponential backoff for the ones that failed, and to `dead` once it used up its attempts (a failing
-// subscriber, or a row whose lease expired that many times because it kills its worker).
-// All times are the database's (`now()`), the clock that wrote `available_at` in the first place.
+// Domain event outbox consumer: claims via `FOR UPDATE SKIP LOCKED`, fences writes by claim token, renews lease per subscriber, retries with backoff to `dead`. All times use DB `now()`.
 import type { ActorRef, DomainEvent } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { randomId } from "@vanr/engine/ids";
@@ -29,44 +9,27 @@ import { log } from "../logger";
 const { domainEvents } = schema;
 type EventRow = typeof domainEvents.$inferSelect;
 
-/** An event as a subscriber gets it: the row's contract fields, its dedupe key and which attempt this is. */
 export interface BusEvent extends DomainEvent {
-  /** 1 on the first delivery; a retry after a failure or an expired lease counts up. */
   attempt: number;
   dedupeKey: string | null;
 }
 
 export interface Subscriber {
-  /** Stable and unique on the bus: `delivered_to` records it, so a retry skips a subscriber that succeeded. */
   name: string;
-  /**
-   * The event types it takes: an exact type (`issue.created`), a prefix (`base.*`) or `*`. Without it, every
-   * type.
-   */
   types?: readonly string[];
-  /** Only this workspace's events. */
   workspaceId?: string;
-  /**
-   * Takes events whose content came from outside the workspace (flag A, `untrusted`). Off by default: a
-   * customer's message or an email never drives a subscriber that didn't ask for it.
-   */
+  /** Opt-in for untrusted (flag A) events; off by default. */
   untrusted?: boolean;
-  /** Runs the effect. It may run again for the same event after a crash, so it must be idempotent on `event.id`. */
   handle(event: BusEvent): Promise<void>;
 }
 
 export interface BusOptions {
-  /** Rows a pass delivers at most, claimed one at a time. */
   batch?: number;
-  /** First retry delay; each further attempt doubles it, up to `maxBackoffMs`. */
   baseBackoffMs?: number;
-  /** How long a claim holds a row before another bus may take it again. Renewed after each subscriber. */
   leaseMs?: number;
   maxAttempts?: number;
   maxBackoffMs?: number;
-  /** Pause between ticks when the last one left nothing due. */
   pollMs?: number;
-  /** Prefix of the claim tokens, to tell the workers apart in `claimed_by`. */
   workerId?: string;
 }
 
@@ -80,7 +43,6 @@ const DEFAULTS = {
   workerId: "bus",
 } satisfies Required<BusOptions>;
 
-/** Whether `sub` takes `event`. */
 export function takes(sub: Subscriber, event: Pick<BusEvent, "type" | "untrusted" | "workspaceId">): boolean {
   if (sub.workspaceId !== undefined && sub.workspaceId !== event.workspaceId) return false;
   if (event.untrusted && !sub.untrusted) return false;
@@ -90,7 +52,6 @@ export function takes(sub: Subscriber, event: Pick<BusEvent, "type" | "untrusted
   );
 }
 
-/** The delay before attempt `attempts + 1`, after `attempts` failed. */
 export function backoffMs(attempts: number, opts: Pick<BusOptions, "baseBackoffMs" | "maxBackoffMs"> = {}) {
   const base = opts.baseBackoffMs ?? DEFAULTS.baseBackoffMs;
   const max = opts.maxBackoffMs ?? DEFAULTS.maxBackoffMs;
@@ -118,11 +79,7 @@ export function toBusEvent(row: EventRow): BusEvent {
 const after = (ms: number) => sql`now() + ${ms} * interval '1 millisecond'`;
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err)).slice(0, 2_000);
 
-/**
- * Claims the next due row for `token`, or `id` when it is due. A `partial` claim (a producer delivering its own
- * event right after the commit) takes only a `pending` row and counts no attempt: the bus that delivers the
- * rest counts them. Either way a row in its backoff isn't due.
- */
+/** Claims next due row; `partial` claims only `pending` rows without incrementing `attempts`. */
 async function claim(
   db: Db,
   input: { token: string; leaseMs: number; id?: string; partial?: boolean },
@@ -134,8 +91,7 @@ async function claim(
     lte(domainEvents.availableAt, sql`now()`),
   ];
   if (input.id) where.push(eq(domainEvents.id, input.id));
-  // An idle poll reads once and opens no transaction. A row seen here may be gone or locked by the time of the
-  // claim: the locked read below decides.
+  // Idle poll avoids opening a transaction; locked claim below is authoritative.
   const [seen] = await db
     .select({ id: domainEvents.id })
     .from(domainEvents)
@@ -166,10 +122,7 @@ async function claim(
   });
 }
 
-/**
- * Writes to a row this claim still holds; false once another claim took it over. `live` also requires the
- * lease to be still running: what starts a subscriber never runs on a lease that ran out.
- */
+/** Fenced write by claim token; `live` also requires an unexpired lease. */
 async function fenced(
   db: Db,
   row: EventRow,
@@ -194,11 +147,7 @@ async function fenced(
 
 type Outcome = "delivered" | "released" | "retry" | "dead" | "lost";
 
-/**
- * Runs the subscribers that take a claimed row and haven't handled it yet, every one of them even when one
- * fails, then settles the row. A `partial` delivery hands the row back as `pending` once its subscribers ran
- * (or failed), for the bus to finish.
- */
+/** Runs remaining matching subscribers even if one fails; `partial` returns the row to `pending`. */
 async function deliver(
   db: Db,
   row: EventRow,
@@ -207,7 +156,6 @@ async function deliver(
 ): Promise<Outcome> {
   const { token, partial, opts } = input;
   if (!partial && row.attempts > opts.maxAttempts) {
-    // Its lease expired on every attempt: the event takes its worker down with it.
     const dead = await fenced(db, row, token, {
       status: "dead",
       lastError: "lease expired on every attempt",
@@ -218,13 +166,10 @@ async function deliver(
   const event = toBusEvent(row);
   const errors: string[] = [];
   const matching = subs.filter((sub) => takes(sub, event));
-  // Each attempt starts one subscriber further along the stable list, before skipping who already succeeded:
-  // within as many attempts as there are subscribers, each one runs first on a fresh lease, so one that
-  // outlives the lease can't keep another from ever running.
+  // Rotate starting subscriber per attempt so one slow handler cannot starve others behind lease expiry.
   const start = matching.length > 0 ? (Math.max(1, row.attempts) - 1) % matching.length : 0;
   const rotated = [...matching.slice(start), ...matching.slice(0, start)];
   for (const sub of rotated.filter((s) => !row.deliveredTo.includes(s.name))) {
-    // Still ours and within the lease, renewed for this subscriber: otherwise another bus has it.
     if (!(await fenced(db, row, token, { availableAt: after(opts.leaseMs) }, true))) return "lost";
     try {
       await sub.handle(event);
@@ -261,10 +206,7 @@ async function deliver(
   return kept ? "delivered" : "lost";
 }
 
-/**
- * Settles a row whose subscriber failed: back to `pending` after the backoff, or `dead` on its last attempt. A
- * `partial` delivery hands it straight back: the bus retries the subscriber and counts the attempt.
- */
+/** Returns row to `pending` with backoff (or `dead`); `partial` hands straight back without counting an attempt. */
 async function failed(
   db: Db,
   row: EventRow,
@@ -294,12 +236,7 @@ async function failed(
 
 const newToken = (workerId: string) => `${workerId}:${randomId(12)}`;
 
-/**
- * Delivers one event to `subs` right after the transaction that wrote it committed, without waiting for the
- * bus. The row goes back to `pending` afterwards (with the subscribers that succeeded in `delivered_to`), so
- * the bus still delivers it to everyone else and retries a subscriber that failed here. When the bus holds
- * the row already, this does nothing: the bus delivers it. True when every subscriber that takes it succeeded.
- */
+/** Delivers right after commit without blocking the bus; no-op if the bus already holds the row. */
 export async function deliverNow(
   db: Db,
   eventId: string,
@@ -313,11 +250,6 @@ export async function deliverNow(
   return (await deliver(db, row, subs, { token, partial: true, opts })) === "released";
 }
 
-/**
- * The bus: subscribers, and a loop that claims and delivers due events until `stop`. `tick` runs one pass
- * (the tests drive it by hand). `stop` clears the timer and waits for the pass in progress, so nothing runs
- * after it resolves.
- */
 export class DomainEventBus {
   readonly #db: Db;
   readonly #opts: Required<BusOptions>;
@@ -325,7 +257,6 @@ export class DomainEventBus {
   #timer: ReturnType<typeof setTimeout> | null = null;
   #running: Promise<number> | null = null;
   #started = false;
-  /** The last pass used its whole batch, or a producer nudged during it: the next pass runs at once. */
   #again = false;
 
   constructor(db: Db, options: BusOptions = {}) {
@@ -333,7 +264,6 @@ export class DomainEventBus {
     this.#opts = { ...DEFAULTS, ...options };
   }
 
-  /** Adds a subscriber; returns the function that removes it. */
   subscribe(sub: Subscriber): () => void {
     if (this.#subs.has(sub.name)) throw new Error(`domain event subscriber "${sub.name}" already registered`);
     this.#subs.set(sub.name, sub);
@@ -346,10 +276,6 @@ export class DomainEventBus {
     return [...this.#subs.values()];
   }
 
-  /**
-   * One pass: claims a due row and delivers it, then the next, up to `batch` rows. Returns how many rows it
-   * settled as delivered. A pass already in progress is joined, not started twice.
-   */
   tick(): Promise<number> {
     this.#running ??= this.#pass().finally(() => {
       this.#running = null;
@@ -368,7 +294,6 @@ export class DomainEventBus {
         partial: false,
         opts: this.#opts,
       }).catch((err) => {
-        // The database went away mid-delivery: the lease brings the row back, and this pass ends.
         log.error("domain_event.deliver_failed", { eventId: row.id, err });
         return "failed" as const;
       });
@@ -379,14 +304,12 @@ export class DomainEventBus {
     return delivered;
   }
 
-  /** Starts the loop. Idempotent. */
   start(): void {
     if (this.#started) return;
     this.#started = true;
     this.#schedule(0);
   }
 
-  /** Runs a pass soon instead of after the poll pause (a producer that just committed an event). */
   nudge(): void {
     if (!this.#started) return;
     if (this.#running) this.#again = true;
@@ -408,7 +331,6 @@ export class DomainEventBus {
     this.#timer.unref?.();
   }
 
-  /** Stops the loop and waits for the pass in progress. */
   async stop(): Promise<void> {
     this.#started = false;
     if (this.#timer) clearTimeout(this.#timer);
@@ -417,29 +339,16 @@ export class DomainEventBus {
   }
 }
 
-// ---- process.decision_resolved wake relay (P7) ----
-
 export const DECISION_RESOLVED = "process.decision_resolved";
-/** The topic a process workflow waits on (`DBOS.recv`) for a resolved decision. */
 export const DECISION_TOPIC = "decision";
 
-/** How many times the relay follows the waiting workflow to a new id before it leaves the event to a retry. */
 const WAKE_HOPS = 5;
 
 export interface WakeTarget {
-  /**
-   * `DBOS.send`: one message per destination and idempotency key, however many times it is called. The same
-   * key sent to another workflow is another message.
-   */
   send(workflowId: string, message: unknown, topic: string, idempotencyKey: string): Promise<void>;
-  /**
-   * The workflow waiting for the decision now (a run forked onto a new version has a new id), or null when
-   * nothing waits any more (the run ended or was canceled).
-   */
   workflowFor(event: BusEvent): Promise<string | null>;
 }
 
-/** The workflow the event names: `payload.workflowId`, else the process run's `proc:<runId>`. */
 export function workflowFromPayload(event: Pick<BusEvent, "payload">): string | null {
   const { workflowId, runId } = event.payload;
   if (typeof workflowId === "string" && workflowId) return workflowId;
@@ -447,16 +356,7 @@ export function workflowFromPayload(event: Pick<BusEvent, "payload">): string | 
   return null;
 }
 
-/**
- * Wakes the process waiting on a resolved decision. The decision commits its wake intent in the same
- * transaction (`process.decision_resolved`); this delivers it after the commit. A worker that dies after
- * `send` and before the bus records the delivery runs it again on the next claim, and the idempotency key
- * (`wake:<event id>`) makes that second send a no-op. The run can fork onto a new workflow between the lookup
- * and the send, leaving the message in the canceled one's inbox: after each send the relay looks again and
- * sends to the new workflow too, until the one it sent to is still the one waiting. A run that keeps changing
- * fails the delivery, and the bus retries it. A fork after the relay's last lookup still misses the message:
- * the process motor (PR-B4) reads the committed decision when its workflow starts or resumes.
- */
+/** Sends `wake:<event id>` (idempotent); re-checks current workflow after each send to follow concurrent version forks. */
 export function decisionWakeRelay(target: WakeTarget): Subscriber {
   return {
     name: "process.decision_wake",

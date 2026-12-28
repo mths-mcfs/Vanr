@@ -115,10 +115,7 @@ const EnvSchema = z.object({
    * offer updates. The public key it derives is pinned in the runner.
    */
   RUNNER_SIGNING_KEY: z.string().optional(),
-  /**
-   * Debate default: `debate` (round 0 + 1 challenge only on disagreement) or `vote` (round 0 + synthesis).
-   * Owner's rule: if the harness with a real model shows that the debate does not beat a simple majority, it becomes `vote`.
-   */
+  /** Default debate mode: `debate` (round 0 + 1 challenge on disagreement) or `vote`. */
   DEBATE_DEFAULT_MODE: z.enum(["debate", "vote"]).default("debate"),
   /** Default cap of a debate, in % of the monthly budget of the cheapest agent at the table. */
   DEBATE_CAP_PCT: z.coerce.number().min(0.1).max(100).default(5),
@@ -130,14 +127,12 @@ export interface Config {
   db: { kind: "postgres"; url: string } | { kind: "pglite"; dataDir: string | null };
   dataDir: string;
   authSecret: string;
-  /** Better Auth's rate limits (see `AUTH_RATE_LIMITS` in auth.ts). */
   authRateLimit: boolean;
   signupOpen: boolean;
   social: {
     github: { clientId: string; clientSecret: string } | null;
     google: { clientId: string; clientSecret: string } | null;
   };
-  /** Base of the Google Calendar push address; null uses `publicUrl` when it is https (otherwise only the sweep). */
   googlePushUrl: string | null;
   mail:
     | { provider: "file"; dir: string; from: string }
@@ -151,22 +146,16 @@ export interface Config {
     | { provider: "fake"; delayMs: number; forced: boolean }
     | { provider: "anthropic"; apiKey: string }
     | { provider: "workspace_only" };
-  /** `auto`: defers the tools that are not pinned when the definitions are heavy. */
   toolSearch: "auto" | "off";
   connectorTaskInlineMs: number;
   webDist: string;
-  /** Extra origins that Better Auth and the WebSockets accept, besides the public URL. */
   trustedOrigins: string[];
-  /** Verified reverse proxy peer IPs allowed to forward client addresses; empty trusts direct socket peer IPs only. */
   trustedProxies: string[];
-  /** Web Push: fixed VAPID keys (production) or null to generate a local pair. */
   push: { vapid: { publicKey: string; privateKey: string } | null; subject: string };
   debate: { defaultMode: "debate" | "vote"; spendCapPercent: number };
-  /** How long the agent's email and post wait before going out (undo cancels); 0 = at once. */
   undoSendMs: number;
   edition: "selfhost" | "cloud";
   version: string;
-  /** Durable engine of the assignments (DBOS), only with Postgres. */
   durable: { version: string; poolSize: number };
   search: {
     embedder:
@@ -177,13 +166,10 @@ export interface Config {
     reranker: { kind: "local"; url: string; model: string | null; protocol: LocalRerankProtocol } | null;
   };
   drive: { gotenbergUrl: string | null; whisperUrl: string | null };
-  /** The cloud machine's provider; null = only paired runners. */
   cloud: { provider: "e2b"; apiKey: string; template: string } | null;
-  /** Signs the runner update manifest (the seed and the public key it derives). */
   runnerSigning: { seed: string; publicKey: string } | null;
   integrations: {
     allowPrivateNetworks: boolean;
-    /** Connections without TLS (see `NetPolicy` in integrations/net.ts). */
     allowPlaintext: boolean;
     githubApp: {
       appId: string;
@@ -191,7 +177,6 @@ export interface Config {
       privateKey: string;
       apiUrl: string;
       webUrl: string;
-      /** Without it the App can't be installed from here (the callback has nothing to verify with). */
       oauthClient: { clientId: string; clientSecret: string } | null;
     } | null;
     composio: { apiKey: string; apiUrl: string; authConfigs: { gmail?: string; outlook?: string } } | null;
@@ -212,10 +197,8 @@ export const VERSION = "0.1.0";
 const DEV_SECRET = "dev-secret-only-for-local-use-change-me";
 /** The webhook secret of the in-memory mailbox provider (tests and journeys sign with it). */
 export const MEMORY_INBOX_SECRET = `whsec_${Buffer.from("memory-inbox-secret-for-tests!").toString("base64")}`;
-/** Vite in dev: the default extra origin outside production. */
 const DEV_ORIGIN = "http://localhost:5173";
 
-/** TRUSTED_ORIGINS: a comma-separated list; each item has to be a valid http(s) origin. */
 function parseOrigins(raw: string | undefined): string[] {
   const items = (raw ?? "")
     .split(",")
@@ -234,7 +217,6 @@ function parseOrigins(raw: string | undefined): string[] {
   });
 }
 
-/** Reads the configuration from the environment. Invalid values stop the boot with zod's message. */
 export function loadConfig(env: Record<string, string | undefined>): Config {
   const e = EnvSchema.parse(env);
   const inbox = e.AGENT_INBOX ?? (e.AGENTMAIL_API_KEY ? "agentmail" : null);

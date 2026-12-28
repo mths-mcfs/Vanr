@@ -1,6 +1,3 @@
-// Routines: a document asks the runtime for a text (`complete`), a conversation runs the agent (`runFor`) and a
-// debate opens one; the fire, the schedule, the queue, the overlap, the retries and the recovery of an interrupted
-// execution. An interrupted execution is saved the way the execution saves it while it runs.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { RoutineTrigger } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -91,7 +88,6 @@ async function newRoutine(values: Partial<typeof routines.$inferInsert> = {}): P
   return row;
 }
 
-/** The deps with the background work observed (see debates.test.ts) and, optionally, another clock. */
 function observed(now?: Date) {
   const deps = server.deps;
   const outcomes: Promise<unknown>[] = [];
@@ -117,7 +113,6 @@ function observed(now?: Date) {
   };
 }
 
-/** Done with these routines: their executions left recorded go with them, so no later sweep takes them. */
 const drop = (...rows: RoutineRow[]) =>
   Promise.all(rows.map((r) => server.deps.db.delete(routines).where(eq(routines.id, r.id))));
 
@@ -141,7 +136,6 @@ const debatesOf = (routineId: string) =>
     .where(and(eq(debates.workspaceId, workspaceId)))
     .then((rows) => rows.filter((d) => (d.origin as { routineId?: string } | null)?.routineId === routineId));
 
-/** Intercepts the real write, including inside transactions, after it reached the database. */
 function interceptWrites(
   db: AppDeps["db"],
   after: (table: unknown, values: Record<string, unknown>) => Promise<void>,
@@ -178,16 +172,13 @@ describe("the next time", () => {
   });
 
   test("in the rule's time zone, across a daylight saving change, after the series ends and anchored in the past", () => {
-    // 09:00 in São Paulo (UTC-3) is 12:00 UTC.
     expect(nextRunFor(schedule({ timezone: "America/Sao_Paulo" }), new Date("2026-11-14T13:00:00Z"))).toEqual(
       new Date("2026-11-15T12:00:00Z"),
     );
-    // New York moves to daylight time on 2027-03-14: 09:00 is 14:00 UTC the day before and 13:00 UTC on that day.
     const ny = schedule({ timezone: "America/New_York" });
     expect(nextRunFor(ny, new Date("2027-03-12T15:00:00Z"))).toEqual(new Date("2027-03-13T14:00:00Z"));
     expect(nextRunFor(ny, new Date("2027-03-13T15:00:00Z"))).toEqual(new Date("2027-03-14T13:00:00Z"));
     expect(nextRunFor(schedule({ until: "2026-11-01" }), new Date("2026-11-14T13:00:00Z"))).toBeNull();
-    // An hourly series of 2 anchored at its creation: the creation's own instant doesn't count, then it ends.
     const anchor = new Date("2026-11-14T10:00:00Z");
     const hourly: RoutineTrigger = { kind: "schedule", rule: { freq: "hourly", count: 2, timezone: "UTC" } };
     expect(seriesRule({ freq: "hourly", count: 2, timezone: "UTC" }, anchor).count).toBe(3);
@@ -195,7 +186,6 @@ describe("the next time", () => {
     const second = first && nextRunFor(hourly, first, anchor);
     expect([first, second]).toEqual([new Date("2026-11-14T11:00:00Z"), new Date("2026-11-14T12:00:00Z")]);
     expect(second && nextRunFor(hourly, second, anchor)).toBeNull();
-    // Long after the anchor the count still holds: no next time.
     expect(nextRunFor(hourly, new Date("2026-12-01T00:00:00Z"), anchor)).toBeNull();
     expect(
       nextRunFor(
@@ -278,7 +268,6 @@ describe("executing", () => {
         expect([target.kind, run?.status, run?.agentId]).toEqual([target.kind, "done", agent.id]);
         if (target.kind === "file") expect(after?.summaryKey).toBe("routines.run.file");
         else {
-          // The agent's answer is the execution's message, posted by the agent in the routine's conversation.
           const [reply] = await server.deps.db
             .select()
             .from(schema.messages)
@@ -332,7 +321,6 @@ describe("executing", () => {
           and(eq(notifications.kind, "routine_report"), eq(notifications.groupKey, `routine:${routine.id}`)),
         );
       expect(told.map((n) => n.userId)).toEqual([ana.user.id]);
-      // The debate's agent turn runs on the runtime: nothing in the background failed.
       expect(await watch.failures()).toEqual([]);
       expect(toRun(done)).toMatchObject({
         status: "ok",
@@ -356,7 +344,6 @@ describe("executing", () => {
         reason: "overlap",
         dedupeKey: null,
       });
-      // The key went: the sender can deliver again.
       expect(
         (await registerFire(server.deps, skip.id, { trigger: "webhook", key: "webhook:o1" })).duplicate,
       ).toBe(false);
@@ -372,7 +359,6 @@ describe("executing", () => {
         ["queued", null],
         ["skipped", "overlap"],
       ]);
-      // The previous execution ended: two queue sweeps at once, one execution.
       await server.deps.db
         .update(routines)
         .set({ runningSince: null, runningUntil: null })
@@ -571,7 +557,6 @@ describe("a fall in the middle", () => {
       const delays: number[] = [];
       let current = reg.run;
       for (let attempt = 1; attempt <= 4; attempt++) {
-        // The execution began (as `startRoutineRun` saves it) and the server fell.
         const startedAt = new Date(clock);
         const deadlineAt = new Date(clock + 30 * MIN);
         await server.deps.db
@@ -582,7 +567,6 @@ describe("a fall in the middle", () => {
           .update(routines)
           .set({ runningSince: startedAt, runningUntil: deadlineAt })
           .where(eq(routines.id, routine.id));
-        // Within the grace it is still running.
         const early = observed(new Date(deadlineAt.getTime() + STALE_GRACE_MS - 1000));
         await drainQueues(early.deps);
         expect(await early.failures()).toEqual([]);
@@ -695,7 +679,6 @@ describe("the schedule", () => {
       ]);
       expect((await routineRow(routine.id)).nextFireAt?.toISOString()).toBe("2026-11-14T13:00:00.000Z");
 
-      // "Once", two hours late: run once with the delay under the default, skipped under `skip`.
       const onceAt = new Date(at.getTime() - 120 * MIN);
       const once = { kind: "once", at: onceAt.toISOString(), timezone: "UTC" };
       const late = await newRoutine({ trigger: once, nextFireAt: onceAt });
@@ -717,7 +700,6 @@ describe("the schedule", () => {
       expect((await executionsOf(ancient.id)).map((r) => [r.status, r.reason])).toEqual([
         ["skipped", "missed"],
       ]);
-      // Without a next time the routine turns itself off.
       for (const r of [late, skipped, ancient])
         expect(await routineRow(r.id)).toMatchObject({ active: false, nextFireAt: null });
     },
@@ -746,7 +728,6 @@ describe("the schedule", () => {
 });
 
 describe("a fall while a time comes due", () => {
-  // Only the routine under test comes due in these ticks: the earlier tests' routines are switched off.
   beforeEach(() =>
     server.deps.db
       .update(routines)
@@ -754,10 +735,6 @@ describe("a fall while a time comes due", () => {
       .then(() => undefined),
   );
 
-  /**
-   * The database as `dueRoutines` sees it, falling at its `at`-th write inside a transaction (0: the move of the
-   * next time, 1: the first record...): the transaction rolls back, as a process that died would leave it.
-   */
   function fallingAt(at: number): AppDeps["db"] {
     const db = server.deps.db;
     return new Proxy(db, {
@@ -783,7 +760,6 @@ describe("a fall while a time comes due", () => {
     });
   }
 
-  /** After the fall: the next tick, then the queue's sweep past PENDING_STALE_MS. */
   async function recover(at: Date) {
     const tick = observed(at);
     await dueRoutines(tick.deps);
@@ -801,7 +777,6 @@ describe("a fall while a time comes due", () => {
       const at = new Date("2026-12-01T12:00:00Z");
       const cases: { trigger: Record<string, unknown>; slot: Date; writes: number }[] = [
         { trigger: { kind: "once", at: at.toISOString(), timezone: "UTC" }, slot: at, writes: 2 },
-        // Two hours late: the move, the record of the missed times, the fire.
         {
           trigger: { kind: "schedule", rule: { freq: "hourly", timezone: "UTC" } },
           slot: new Date(at.getTime() - 120 * MIN),
@@ -819,7 +794,7 @@ describe("a fall while a time comes due", () => {
           const deps =
             fall < c.writes
               ? { ...crash.deps, db: fallingAt(fall) }
-              : // After the commit: the process dies before the execution starts.
+              :
                 {
                   ...crash.deps,
                   runtime: {
@@ -875,7 +850,6 @@ describe("a fall while a time comes due", () => {
       await recover(at);
       expect((await executionsOf(last.id)).map((r) => [r.status, r.reason])).toEqual([["ok", null]]);
 
-      // The same orphan when a person paused the routine: it doesn't run.
       const pausedByPerson = await newRoutine({
         trigger: { kind: "schedule", rule: { freq: "hourly", timezone: "UTC" } },
         nextFireAt: at,
@@ -924,7 +898,6 @@ describe("a fall while a time comes due", () => {
           ["skipped", "missed", new Date(at.getTime() - 5 * MIN).toISOString()],
           ["ok", null, at.toISOString()],
         ]);
-        // Every 5 minutes from 90 days ago up to 5 minutes ago.
         expect(rows[0]?.summaryVars).toEqual({
           count: lag / (5 * MIN),
           from: new Date(at.getTime() - lag).toISOString(),
@@ -1004,7 +977,6 @@ describe("events", () => {
 });
 
 describe("what the screen sees", () => {
-  /** An agent run of the workspace, in `channelId` (none: a file's), that cost `costUsd`. */
   async function agentRun(costUsd: number, channelId: string | null = null): Promise<string> {
     const id = newId("run");
     await server.deps.db
@@ -1027,7 +999,6 @@ describe("what the screen sees", () => {
         members: [ana],
       });
       const routine = await newRoutine({ target: { kind: "file" } });
-      // A file's run has no channel of its own: the channel it was fired for is what hides it.
       await execution(routine.id, { channelId: privateCh, runId: await agentRun(5) });
       await execution(routine.id, { runId: await agentRun(1) });
       const viewer = (p: Person) => ({ workspaceId, userId: p.user.id });
@@ -1047,7 +1018,6 @@ describe("what the screen sees", () => {
         visibility: "private",
         members: [ana],
       });
-      // While it runs, an execution has no run yet: the channel it runs for is what hides it.
       const routine = await newRoutine({ target: { kind: "file" }, runningSince: new Date() });
       await execution(routine.id, { status: "running", channelId: privateCh });
       const [asBob] = await toRoutines(
@@ -1144,10 +1114,8 @@ describe("what the screen sees", () => {
       const asAdmin = { ...asBob, role: "admin" as const };
       const asAna = { workspaceId, userId: ana.user.id, role: "member" as const, handle: "ana" };
       expect(await canSeeRoutine(server.deps, asBob, inChannel)).toBe(false);
-      // An admin who isn't in the private channel doesn't read its routine's runs.
       expect(await canSeeRoutine(server.deps, asAdmin, inChannel)).toBe(false);
       expect(await canSeeRoutine(server.deps, asAna, inChannel)).toBe(true);
-      // One that answers in the creator's DM with the agent is the creator's alone.
       for (const kind of ["dm", "conversation"] as const) {
         const inDm = await newRoutine({ target: { kind } });
         expect(await canSeeRoutine(server.deps, asAna, inDm)).toBe(true);

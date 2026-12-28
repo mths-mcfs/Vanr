@@ -1,5 +1,3 @@
-// Drive: files with versions (structured content or an uploaded file in the BlobStore) and a 30-day trash.
-// A channel's file only shows to whoever reads the channel; without a channel, to the whole workspace.
 import type { ActorRef, File, FileContent, FileDetail, TrashedFile } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -28,16 +26,12 @@ export type FileRow = typeof files.$inferSelect;
 export type FileVersionRow = typeof fileVersions.$inferSelect;
 
 export const TRASH_DAYS = 30;
-/** Sent in one form (the whole file goes through memory). Larger than this, a chunked upload. */
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
-/** Default aggregate binary storage quota per workspace across retained Drive files (active + unpurged trash, 1 GiB). */
 export const WORKSPACE_DRIVE_QUOTA_BYTES = 1024 * 1024 * 1024;
-/** A plain text file up to this size keeps its text with it (search, preview and the agent's reading). */
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 
 export type DriveQuotaDeps = AppDeps & { workspaceDriveQuotaBytes?: number };
 
-/** Resolves the workspace Drive storage quota (per-deps override -> WORKSPACE_DRIVE_QUOTA_BYTES env -> 1 GiB). */
 export function workspaceDriveQuotaBytes(deps: DriveQuotaDeps): number {
   if (
     typeof deps.workspaceDriveQuotaBytes === "number" &&
@@ -54,7 +48,6 @@ export function workspaceDriveQuotaBytes(deps: DriveQuotaDeps): number {
   return WORKSPACE_DRIVE_QUOTA_BYTES;
 }
 
-/** Total binary bytes held by all retained Drive file versions (active and unpurged trash) in a workspace. */
 export async function workspaceDriveUsageBytes(db: Db, workspaceId: string): Promise<number> {
   const [row] = await db
     .select({ total: sql<string>`coalesce(sum(${fileVersions.size}), 0)` })
@@ -65,7 +58,7 @@ export async function workspaceDriveUsageBytes(db: Db, workspaceId: string): Pro
   return Number.isFinite(total) ? total : 0;
 }
 
-/** Serializes workspace Drive quota checks/writes before locking individual file rows (prevents AB/BA deadlocks). */
+/** Serializes workspace Drive quota checks before file row locks to prevent AB/BA deadlocks. */
 export async function lockDriveQuota(db: Db, workspaceId: string): Promise<void> {
   await db.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`drive-quota:${workspaceId}`}, 0))`);
 }
@@ -153,7 +146,6 @@ export function contentOf(v: FileVersionRow): FileContent {
   return parsed.success ? parsed.data : { kind: "document", markdown: "" };
 }
 
-/** The text of an uploaded file: the extracted pages, each under its number, or the text kept with it. */
 export function textOf(v: FileVersionRow): string | null {
   if (!v.pages?.length) return v.text;
   if (v.pages.length === 1) return v.pages[0]?.markdown ?? null;
@@ -175,7 +167,6 @@ export function toFileDetail(
   };
 }
 
-/** Builds a `FileDetail` with live project write capabilities (`editable` and `deletable` are false for viewers). */
 export async function fileDetailFor(
   db: Db,
   row: FileRow,
@@ -199,10 +190,6 @@ export function toTrashed(row: FileRow): TrashedFile {
   };
 }
 
-/**
- * Who may see a file: requires project view access (when `projectId` is set) AND channel access (when
- * `channelId` is set). Without either, visible to the whole workspace.
- */
 export async function canSeeFile(db: Db, row: FileRow, viewer: ActorRef): Promise<boolean> {
   if (row.projectId) {
     const projectViewer =
@@ -229,7 +216,6 @@ export async function canSeeFile(db: Db, row: FileRow, viewer: ActorRef): Promis
   return !!m;
 }
 
-/** A live file (out of the trash) the actor sees; otherwise 404, the same as one that doesn't exist. */
 export async function fileFor(db: Db, workspaceId: string, id: string, viewer: ActorRef): Promise<FileRow> {
   const [row] = await db
     .select()
@@ -276,14 +262,10 @@ export async function publishFileDeleted(deps: AppDeps, row: FileRow): Promise<v
   await dispatchFileEvent(deps, row, { type: "file.deleted", fileId: row.id, channelId: row.channelId });
 }
 
-// Each write has a key of its own (version plus a random suffix). With the key from the version alone, two
-// uploads on the same parentVersion wrote the file in the same place: the one that lost the race (409) had
-// already overwritten the bytes of the one that won. The key lives in the version (`blobKey`), so the old
-// ones remain.
+// Random suffix per version key prevents a losing concurrent upload from overwriting the winner's bytes.
 const blobKey = (workspaceId: string, fileId: string, version: number) =>
   `files/${workspaceId}/${fileId}/${version}-${randomId(8)}`;
 
-/** Writes the file and, if the database write doesn't happen, deletes what was left orphaned. */
 async function withBlob<T>(
   deps: AppDeps,
   key: string | null,
@@ -305,7 +287,6 @@ async function withBlob<T>(
   }
 }
 
-/** Visibility in SQL (before `limit`): requires both channel access and project access when set. */
 export function visibleFilesSql(viewer: ActorRef, workspaceId: string): SQL {
   const channelOk = or(
     isNull(files.channelId),
@@ -323,16 +304,11 @@ export function visibleFilesSql(viewer: ActorRef, workspaceId: string): SQL {
   return and(channelOk, projectOk) as SQL;
 }
 
-/**
- * A file for a version: bytes in memory (agent, small form) or a Blob read as a stream (the work file of
- * a chunked upload, an old version restored).
- */
 export type FilePayload = { fileName: string; contentType: string } & (
   | { bytes: Uint8Array }
   | { blob: globalThis.Blob; sha256?: string }
 );
 
-/** What the version records of the file: size, hash, type from the bytes and the text when it is small text. */
 interface PreparedFile {
   data: Uint8Array | globalThis.Blob;
   fileName: string;
@@ -359,7 +335,6 @@ export async function prepareFile(file: FilePayload): Promise<PreparedFile> {
       ? new Bun.CryptoHasher("sha256").update(file.bytes).digest("hex")
       : (file.sha256 ?? (await sha256Of(file.blob)));
   const detectedType = sniffType(head, file.fileName);
-  // Small text stays with it (search, preview and the agent's reading at once); the rest goes to the queue.
   const inlineText = detectedType && isTextual(detectedType) && size <= MAX_TEXT_BYTES;
   const text = inlineText
     ? new TextDecoder("utf-8", { fatal: false }).decode(
@@ -369,10 +344,8 @@ export async function prepareFile(file: FilePayload): Promise<PreparedFile> {
   return { data, fileName: file.fileName, contentType: file.contentType, size, sha256, detectedType, text };
 }
 
-/** The FormData Bun's Request returns (the global DOM type is another one). */
 export type Form = Awaited<ReturnType<Request["formData"]>>;
 
-/** Reads the file from the multipart, with the limits and errors the screen understands. */
 export async function readFormFile(form: Form): Promise<FilePayload> {
   const file = form.get("file");
   if (!(file instanceof File)) throw new HttpError(400, "file_required", "Attach a file");
@@ -391,10 +364,7 @@ export async function readFormFile(form: Form): Promise<FilePayload> {
 type UploadClaim = Pick<typeof uploadSessions.$inferSelect, "id" | "updatedAt">;
 type DriveTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-/**
- * Locks a project `FOR SHARE` (canonical lock order: `projects` before `drive-quota`/`files`/`upload_sessions`)
- * and verifies that `actor` can attach or modify files in it (404 when invisible, 403 when read-only).
- */
+/** Lock order: `projects FOR SHARE` before `drive-quota`/`files`/`upload_sessions`. */
 export async function requireLockedProjectComment(
   tx: DriveTx,
   workspaceId: string,
@@ -447,10 +417,7 @@ function viewerOfActor(workspaceId: string, actor: ActorRef) {
   return actor.type === "person" ? { workspaceId, userId: actor.id } : { workspaceId, agentId: actor.id };
 }
 
-/**
- * Fast read-only precheck for `issueId` uploads before touching staging disk or blob storage.
- * The authoritative check runs under `projects FOR SHARE -> issues FOR SHARE` inside `runWithLockedIssueUploadScope`.
- */
+/** Precheck before staging; authoritative check runs under `projects -> issues` locks in `runWithLockedUploadScope`. */
 export async function assertIssueUploadScope(
   db: Db,
   workspaceId: string,
@@ -469,11 +436,7 @@ export async function assertIssueUploadScope(
   }
 }
 
-/**
- * Runs a Drive write transaction under the canonical lock order:
- * `projects (asc id FOR SHARE)` -> `issues (FOR SHARE)` (when `issueId` is provided) -> caller writes.
- * Retries cleanly if the issue moved to another project between probing and acquiring locks.
- */
+/** Lock order: `projects (asc id FOR SHARE)` -> `issues (FOR SHARE)` -> caller writes; retries if issue moved. */
 export async function runWithLockedUploadScope<T>(
   db: Db,
   workspaceId: string,
@@ -551,10 +514,6 @@ export async function runWithLockedUploadScope<T>(
 
 interface NewFile {
   upload?: UploadClaim;
-  /**
-   * Runs in the file's own transaction, before it commits: a check that throws rolls the file and its
-   * version back (and the bytes go), and a write here commits with the file or not at all.
-   */
   inTx?: (tx: Parameters<Parameters<AppDeps["db"]["transaction"]>[0]>[0], row: FileRow) => Promise<void>;
   workspaceId: string;
   title: string;
@@ -566,7 +525,6 @@ interface NewFile {
   note?: string | null;
 }
 
-/** Creates a file with version 1 (structured content or an uploaded file). */
 export async function createFile(
   deps: AppDeps,
   input: NewFile & ({ content: StructuredContent } | { file: FilePayload }),
@@ -659,10 +617,6 @@ function versionData(
   };
 }
 
-/**
- * A new version. A `parentVersion` other than the current one (someone saved first) answers 409, so the
- * screen shows the conflict instead of erasing the other person's change.
- */
 export async function addVersion(
   deps: AppDeps,
   input: {
@@ -695,7 +649,6 @@ export async function addVersion(
       }
       if (file) await assertDriveQuota(tx, deps, row.workspaceId, file.size, true);
       await confirmBlobs(tx, [key]);
-      // Only goes up if nobody went up first (two saves at once don't become the same version).
       const [updated] = await tx
         .update(files)
         .set({
@@ -738,7 +691,6 @@ export async function fileBytes(deps: AppDeps, v: FileVersionRow) {
   return v.blobKey ? deps.blobs.get(v.blobKey) : null;
 }
 
-/** Sends it to the trash; it leaves the lists and is deleted for good after 30 days. */
 export async function trashFile(deps: AppDeps, row: FileRow, by: ActorRef): Promise<FileRow> {
   const at = deps.now();
   // Canonical lock order: `projects FOR SHARE` before updating `files` and `search_chunks`.
@@ -785,8 +737,7 @@ export async function restoreFile(deps: AppDeps, row: FileRow, by: ActorRef): Pr
         .where(eq(fileVersions.fileId, row.id));
       const restoreBytes = Number(fileSum?.total ?? 0);
       if (Number.isFinite(restoreBytes) && restoreBytes > 0) {
-        // Retained trash blobs are already counted in `workspaceDriveUsageBytes`; verify the workspace
-        // stays within its current quota without double-counting the file being restored.
+        // Trash blobs are already counted in usage; avoid double-counting restored file.
         const quotaBytes = workspaceDriveQuotaBytes(deps);
         const usedBytes = await workspaceDriveUsageBytes(tx, row.workspaceId);
         if (usedBytes > quotaBytes) {
@@ -811,7 +762,6 @@ export async function restoreFile(deps: AppDeps, row: FileRow, by: ActorRef): Pr
   return updated;
 }
 
-/** Deletes for good what passed the trash's deadline (the runtime's tick). */
 export async function purgeTrash(deps: AppDeps): Promise<number> {
   const due = await deps.db
     .select()

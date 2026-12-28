@@ -1,9 +1,4 @@
-// A conversation recap with sources: "what did I miss" in a channel or a thread. The latest messages the person may
-// read go numbered to the model, which returns short points citing the numbers; the server checks every number
-// against the list it sent (an invented source goes) and the screen shows plain text, without markdown (a remote
-// image in a recap would be a leak channel).
-// With the test model (no Anthropic key), the recap is a sample made here (the latest lines), marked as a test.
-// The cost goes into the ledger as `recap`, on the workspace's month budget, with a cap per person.
+// Source-cited conversation recap; drops invented citations and renders plain text (no markdown image leaks).
 import type { ActorRef, Recap, RecapPoint, RecapSource } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { utilityModelFor } from "@vanr/engine/models/catalog";
@@ -20,12 +15,10 @@ import { onWorkspaceBudget } from "./workspace-spend";
 const { messages, users } = schema;
 
 export const RECAP_MODEL = "claude-haiku-5-5";
-/** Messages the recap reads (the newest ones). */
 export const RECAP_MESSAGES = 150;
 const RECAP_BODY_CHARS = 1200;
 const RECAP_MAX_TOKENS = 2048;
 const RECAP_POINTS = 8;
-/** Recaps per person in the window: the key may be the platform's. */
 export const RECAP_LIMIT = { max: 10, windowMs: 10 * 60_000 };
 const asked = new Map<string, number[]>();
 const MESSAGES_TAG = /<\/?\s*messages\b[^>]*>/gi;
@@ -34,7 +27,6 @@ export const RECAP_SYSTEM = `You summarize a team chat for someone catching up. 
 
 Write at most ${RECAP_POINTS} short points, most important first: decisions, open questions, requests waiting for someone, and what changed. Each point is one line that starts with "- " and ends with the numbers of the messages it comes from, like [3] or [3][7]. Use only numbers that exist. Write in the language most of the messages use. No preamble, no closing line.`;
 
-/** Counts the recap in the person's window (all their workspaces together); past it, 429. Per process. */
 function take(me: WorkspaceMember, now: number): void {
   const recent = (asked.get(me.userId) ?? []).filter((t) => now - t < RECAP_LIMIT.windowMs);
   if (recent.length >= RECAP_LIMIT.max) {
@@ -50,10 +42,7 @@ function take(me: WorkspaceMember, now: number): void {
     for (const [k, ts] of asked) if (!ts.some((t) => now - t < RECAP_LIMIT.windowMs)) asked.delete(k);
 }
 
-/**
- * The points of the model's answer: one "- text [n][m]" line per point. A number outside 1..total goes, and a point
- * left with no source goes with it (a claim nobody can check); a line without text goes; at most `RECAP_POINTS`.
- */
+/** Drops citations outside 1..total and points left with no citation. */
 export function parseRecap(text: string, total: number): RecapPoint[] {
   const points: RecapPoint[] = [];
   for (const raw of text.split("\n")) {
@@ -73,10 +62,7 @@ export function parseRecap(text: string, total: number): RecapPoint[] {
   return points;
 }
 
-/**
- * The recap's points from the model's answer. An answer with text but no point that cites a message is out of format
- * and fails: no uncited claim goes to the person. No text at all is an empty recap.
- */
+/** Rejects uncited prose; empty text yields an empty recap. */
 export function recapPointsOf(text: string, total: number): RecapPoint[] {
   const points = parseRecap(text, total);
   if (!points.length && text.trim())
@@ -104,8 +90,6 @@ export async function recapConversation(
       );
     if (!root) throw notFound("Thread not found");
   }
-  // Who answers: the agents' resolver (the workspace's key, else the platform's, else the test model outside
-  // production), looked up before the recap counts.
   const lookup = await deps.runtime.providerForWorkspace(me.workspaceId);
   take(me, deps.now().getTime());
   const where = input.threadId
@@ -129,7 +113,6 @@ export async function recapConversation(
       .orderBy(desc(messages.createdAt), desc(messages.id))
       .limit(RECAP_MESSAGES)
   )
-    // A retracted post says nothing any more, and an empty one has nothing to cite.
     .filter((m) => m.body.trim() && (m.meta as { retracted?: unknown }).retracted === undefined)
     .reverse();
   const test = (await deps.testModelFor(me.workspaceId))({ credentialId: null, harnessKind: "model" });
@@ -159,7 +142,6 @@ export async function recapConversation(
   }));
 
   if (test) {
-    // A sample without a model: the latest lines, each citing its own message.
     const points = rows.slice(-5).map((m) => ({
       text: `${who(m)}: ${m.body.replace(/\s+/g, " ").slice(0, 160)}`,
       sources: [rows.indexOf(m) + 1],

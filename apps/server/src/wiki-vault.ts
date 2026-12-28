@@ -1,7 +1,4 @@
-// An Obsidian vault as a zip: import (notes, attachments, alternate titles, #tags and front matter as
-// properties) and export (the pages as .md with front matter and the imported attachments). The zip comes
-// from outside: the limits count what comes out of the decompressor, not the size the header declares (zip
-// bomb), and a path with `..`, absolute or with a drive letter is rejected (zip slip).
+// Obsidian zip import/export; counts real decompressed bytes (zip bomb) and rejects traversal paths (zip slip).
 import type { ActorRef, WikiAttachment, WikiVaultImportResult } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { formatFrontmatter, splitFrontmatter, vaultMeta } from "@vanr/engine/wiki/frontmatter";
@@ -32,11 +29,8 @@ import { checkLinks } from "./wiki-links";
 const { wikiAttachments, fileVersions, files } = schema;
 
 export const VAULT_LIMITS = {
-  /** Files in the zip (folders don't count). */
   entries: 2000,
-  /** Sum of what comes out of the decompressor. */
   totalBytes: 100 * 1024 * 1024,
-  /** One note: the body is capped at 500 thousand characters (up to 4 bytes each in UTF-8). */
   noteBytes: 2 * 1024 * 1024,
   attachmentBytes: MAX_UPLOAD_BYTES,
   attachments: 500,
@@ -52,7 +46,6 @@ export interface VaultEntry {
   bytes: Uint8Array;
 }
 
-/** A path in the zip → a safe path, or null (absolute, drive letter, `..`). */
 export function safeVaultPath(name: string): string | null {
   const p = name.replace(/\\/g, "/");
   if (p.startsWith("/") || /^[a-zA-Z]:/.test(p) || p.includes("\0")) return null;
@@ -61,17 +54,12 @@ export function safeVaultPath(name: string): string | null {
   return parts.join("/") || null;
 }
 
-/** Every zip ends with the end-of-central-directory record (up to 64 KB of comment after it). */
 function hasZipEnd(zip: Uint8Array): boolean {
   for (let i = zip.byteLength - 22; i >= Math.max(0, zip.byteLength - 22 - 0xffff); i--)
     if (zip[i] === 0x50 && zip[i + 1] === 0x4b && zip[i + 2] === 0x05 && zip[i + 3] === 0x06) return true;
   return false;
 }
 
-/**
- * Unpacks counting real bytes: the zip goes in in 16 KB slices, so the decompressor never lets out more than
- * ~16 MB at once, and the file that passes the limit is cut.
- */
 export function unzipVault(zip: Uint8Array): {
   entries: VaultEntry[];
   failed: { path: string; error: string }[];
@@ -81,7 +69,6 @@ export function unzipVault(zip: Uint8Array): {
   const failed: { path: string; error: string }[] = [];
   let count = 0;
   let total = 0;
-  /** What the headers say the files unpack to: past the cap the import stops before inflating more. */
   let declared = 0;
   let fatal: HttpError | null = null;
   const tooLarge = () =>
@@ -90,7 +77,6 @@ export function unzipVault(zip: Uint8Array): {
     });
   const uz = new Unzip((file) => {
     if (fatal) return;
-    // A NUL in a name is rejected for the whole vault, like any text of the wiki.
     if (file.name.includes("\0")) {
       fatal = new HttpError(400, "wiki.invalid_text", "A file name in the vault contains a NUL character");
       return;
@@ -137,7 +123,6 @@ export function unzipVault(zip: Uint8Array): {
         return;
       }
       if (size > max) {
-        // The header lied about the size (or didn't say it): cut here.
         done = true;
         file.terminate();
         failed.push({ path, error: "wiki.import.too_large" });
@@ -166,7 +151,6 @@ export function unzipVault(zip: Uint8Array): {
     throw new HttpError(400, "wiki.import.invalid_zip", "This is not a valid zip file");
   }
   if (fatal) throw fatal;
-  // A vault zipped with its outer folder: the folder goes away.
   const tops = new Set(
     [...entries, ...failed].map((e) => (e.path.includes("/") ? e.path.split("/")[0] : "")),
   );
@@ -198,7 +182,6 @@ const CONTENT_TYPES: Record<string, string> = {
 const contentTypeOf = (path: string) =>
   CONTENT_TYPES[path.split(".").pop()?.toLowerCase() ?? ""] ?? "application/octet-stream";
 
-/** Imports notes and attachments. A page with the same title in the same folder stays as it is (skipped). */
 export async function importVault(
   deps: AppDeps,
   input: {
@@ -216,11 +199,9 @@ export async function importVault(
     propsCreated: [],
     failed: [...(input.failed ?? [])],
   };
-  // The folder as a whole is checked before the first note is written: then every note goes in one
-  // transaction, so a rejected import leaves nothing behind.
+  // Check NUL across whole vault before transaction so rejected imports leave nothing.
   rejectNul([input.folder, input.files.map((f) => f.path)]);
-  // A note with the title and folder of a page the importer reads is skipped. A restricted page they don't
-  // read doesn't count: skipping the note would confirm that page exists.
+  // Ignore unreadable restricted pages when skipping duplicates (avoids existence leak).
   const importerViewer = viewerOfAuthor(input.workspaceId, input.author);
   const existing = await allPages(deps.db, importerViewer);
   const key = (f: string, t: string) => `${f}\u0000${t.toLowerCase()}`;
@@ -269,7 +250,6 @@ export async function importVault(
     const props = frontmatterToProps(defs, meta.rest);
     defs = props.defs;
     for (const name of props.created) if (!result.propsCreated.includes(name)) result.propsCreated.push(name);
-    // Past the property route's caps the property isn't created: the note goes in without it.
     if (props.overLimit.length) result.failed.push({ path: file.path, error: "wiki.import.too_many_props" });
     pages.push({
       workspaceId: input.workspaceId,
@@ -297,8 +277,7 @@ export async function importVault(
     result.created = pages.length;
   }
 
-  // Check all active attachment paths across the workspace (without channel ACL filtering) so importing
-  // a vault never overwrites an existing active attachment link or creates a duplicate file in the Drive.
+  // Check active attachment paths without ACL filtering to avoid overwriting or duplicating Drive files.
   const occupiedRows = await deps.db
     .select({ pathKey: wikiAttachments.pathKey })
     .from(wikiAttachments)
@@ -311,8 +290,7 @@ export async function importVault(
       ),
     );
   const liveAttachments = new Set(occupiedRows.map((a) => a.pathKey));
-  // Each attachment commits with its file only while the author is still a member, read (and held) in the
-  // file's own transaction; past a removal, no attachment more is written and the answer says which.
+  // Re-check author membership inside each attachment transaction.
   let removed = false;
   for (const file of others) {
     if (removed) {
@@ -327,7 +305,6 @@ export async function importVault(
     const path = normalizeFolder([input.folder ?? "", file.path].join("/"));
     const pathKey = path.toLowerCase();
     // An attachment already at the same path stays as it is, like the notes: importing the same vault again
-    // doesn't duplicate a file in the Drive.
     if (liveAttachments.has(pathKey)) {
       result.skipped++;
       continue;
@@ -341,8 +318,7 @@ export async function importVault(
         file: { bytes: file.bytes, fileName: name.slice(0, 255), contentType: contentTypeOf(name) },
         inTx: async (tx, row) => {
           await requireWriter(tx, input.workspaceId, input.author);
-          // Lock `files` (`FOR SHARE`) before `wiki_attachments` (`FOR UPDATE`) to match `purgeTrash`
-          // (`DELETE FROM files` -> `ON DELETE CASCADE` on `wiki_attachments`) and prevent deadlocks.
+          // Lock order: files (FOR SHARE) -> wiki_attachments (FOR UPDATE), matching purgeTrash.
           for (;;) {
             const [peek] = await tx
               .select({ fileId: wikiAttachments.fileId })
@@ -415,13 +391,11 @@ export async function importVault(
     liveAttachments.add(pathKey);
     result.attachments++;
   }
-  // Nothing was written: the removed author gets the same answer as for notes.
   if (removed && !result.created && !result.attachments)
     throw new HttpError(403, "forbidden", "You are not a member of this workspace any more");
   return result;
 }
 
-/** Imported attachments (path in the vault → file) visible to `viewer`, for the editor to resolve ![[file]]. */
 export async function attachmentsOf(deps: AppDeps, viewer: WikiViewer): Promise<WikiAttachment[]> {
   return deps.db
     .select({
@@ -449,12 +423,7 @@ const fileSafe = (s: string) =>
     .join("")
     .trim() || "page";
 
-/**
- * The vault as a zip, streamed: one note per page the exporter reads (front matter with tags, alternate
- * titles and properties) and the imported attachments, each read and compressed only when the reader asks
- * for more. Opaque inline entity mentions (`@(vanr:<kind>:<id>)`) in page bodies are always emitted verbatim
- * and never resolved to entity titles, so restricted titles cannot leak into exported archives.
- */
+/** Streams vault zip; emits opaque inline mentions verbatim so restricted titles never leak. */
 export async function exportVault(deps: AppDeps, viewer: WikiViewer): Promise<ReadableStream<Uint8Array>> {
   const { workspaceId } = viewer;
   const pages = await allPages(deps.db, viewer);
@@ -480,8 +449,7 @@ export async function exportVault(deps: AppDeps, viewer: WikiViewer): Promise<Re
           ),
           title: p.title,
         };
-        // A body that starts with a divider (`---`) would be read as front matter on the way back: it gets an
-        // empty block in front so it stays body.
+        // Prefix empty block when body starts with --- so round-trip does not parse it as front matter.
         const head =
           formatFrontmatter(data) || (splitFrontmatter(p.body).body !== p.body ? "---\n---\n" : "");
         return enc.encode(`${head}${p.body}`);
@@ -524,7 +492,6 @@ export async function exportVault(deps: AppDeps, viewer: WikiViewer): Promise<Re
         if (final) controller.close();
       };
     },
-    // One file per pull: the stream asks again only when its reader took what was there.
     async pull() {
       while (next < entries.length) {
         const entry = entries[next++];

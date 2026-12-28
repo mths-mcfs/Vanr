@@ -1,8 +1,4 @@
-// Authenticated live Excalidraw whiteboard co-editing rooms mounted at `/api/v1/wiki/whiteboard/collab`.
-// Enforces session cookie, Origin, workspace membership, and live Drive file ACLs (`canSeeFile`)
-// on upgrade AND on EVERY incoming message AND EVERY outgoing recipient broadcast (zero stale cache),
-// validates every scene through `@vanr/engine/wiki/whiteboard`, reconciles concurrent disjoint edits
-// deterministically at element/file level, and enforces per-socket and per-room rate limits.
+// Live Excalidraw collab: zero-cache live ACL checks on upgrade, every message, and every recipient broadcast.
 import { schema } from "@vanr/engine/db";
 import {
   EXCALIDRAW_MAX_BYTES,
@@ -99,13 +95,9 @@ export interface WhiteboardSocketData {
 }
 
 export interface WhiteboardLive {
-  /** Called after `addVersion` persists a new file version so co-editors advance their base version. */
   fileSaved(row: Pick<FileRow, "id" | "workspaceId" | "version" | "title">, sceneText: string | null): void;
-  /** Called when a file is trashed or deleted: disconnects all co-editors on that room. */
   fileClosed(row: Pick<FileRow, "id" | "workspaceId">): void;
-  /** Called when a sign-in session ends: disconnects sockets belonging to that session. */
   sessionEnded(sessionId: string): void;
-  /** Closes all whiteboard rooms cleanly during server shutdown. */
   close(): void;
 }
 
@@ -114,9 +106,7 @@ interface RoomState {
   workspaceId: string;
   fileId: string;
   baseVersion: number;
-  /** Latest persisted Drive snapshot for `baseVersion` (kept separate from reconciled live room state). */
   persistedDoc: SafeExcalidrawDocument | null;
-  /** Reconciled live room document combining persisted Drive baseline + in-flight/live peer drawings. */
   liveDoc: SafeExcalidrawDocument | null;
   liveScene: string | null;
   sockets: Set<Bun.ServerWebSocket<WhiteboardSocketData>>;
@@ -175,7 +165,6 @@ export function createWhiteboardCollab(
       try {
         ws.close(closeArgs[0], closeArgs[1]);
       } catch {
-        // Socket already closing.
       }
     }
   };
@@ -188,10 +177,7 @@ export function createWhiteboardCollab(
     return [...unique.values()];
   };
 
-  /**
-   * Live DB verification (zero TTL cache) checking session validity, workspace membership,
-   * non-trashed file row, and Drive `canSeeFile` ACL. Revoked sockets are closed immediately.
-   */
+  /** Zero-cache live DB check for session, membership, file row, and `canSeeFile`. */
   async function verifyLiveAccess(ws: Bun.ServerWebSocket<WhiteboardSocketData>): Promise<boolean> {
     if (closing) {
       detachSocket(ws, CLOSE.revoked);
@@ -239,10 +225,7 @@ export function createWhiteboardCollab(
     return true;
   }
 
-  /**
-   * Re-verifies live ACLs for EVERY recipient before delivering a broadcast.
-   * Any passive recipient whose access was revoked is immediately disconnected and receives nothing.
-   */
+  /** Re-verifies every recipient's ACL before send; disconnects revoked sockets immediately. */
   async function broadcastAuthorized(
     room: RoomState,
     payload: Record<string, unknown>,
@@ -264,7 +247,6 @@ export function createWhiteboardCollab(
       try {
         target.send(text);
       } catch {
-        // Socket closing; cleaned up in `close`.
       }
     }
     if (evicted && rooms.get(room.key) === room && room.sockets.size > 0) {
@@ -273,7 +255,6 @@ export function createWhiteboardCollab(
         try {
           remaining.send(peersMsg);
         } catch {
-          // ignore
         }
       }
     }
@@ -332,7 +313,6 @@ export function createWhiteboardCollab(
       return fail(429, "too_many_connections", "Too many whiteboard connections open");
     }
 
-    // Seed room state if not yet loaded, validating through the full Excalidraw allowlist.
     const key = roomKey(workspaceId, fileId);
     if (!rooms.has(key)) {
       let initialRaw = latest.text;
@@ -456,7 +436,6 @@ export function createWhiteboardCollab(
           try {
             ws.send(JSON.stringify({ type: "error", code: "rate_limited" }));
           } catch {
-            // ignore
           }
           if (ws.data.rate.violations >= limits.maxViolationsBeforeClose) {
             detachSocket(ws, CLOSE.rateLimited);
@@ -464,7 +443,6 @@ export function createWhiteboardCollab(
           return;
         }
 
-        // Revalidate sender's live session, membership, and Drive ACL with zero caching.
         if (!(await verifyLiveAccess(ws))) return;
 
         const text = typeof raw === "string" ? raw : raw.toString("utf8");
@@ -488,14 +466,12 @@ export function createWhiteboardCollab(
           return;
         }
 
-        // Validate full Excalidraw element/file schema (not envelope-only!).
         const parsed = parseExcalidraw(scene);
         if (!parsed.ok) {
           ws.send(JSON.stringify({ type: "error", code: parsed.error }));
           return;
         }
 
-        // Reconcile deterministically against current live room document so disjoint drawings merge cleanly!
         let nextDoc: SafeExcalidrawDocument;
         let nextJson: string;
         const incomingNormalized = JSON.stringify(parsed.document, null, 2);
@@ -522,15 +498,11 @@ export function createWhiteboardCollab(
           senderId: ws.data.userId,
           senderName: ws.data.name,
         };
-        // Broadcast reconciled scene to EVERY authorized peer (revalidating each recipient's ACL!).
         await broadcastAuthorized(room, payload, ws);
-        // If reconciliation merged concurrent edits from other peers that the sender lacked,
-        // also echo the reconciled snapshot back to the sender so all peers converge immediately.
         if (nextJson !== incomingNormalized && room.sockets.has(ws)) {
           try {
             ws.send(JSON.stringify(payload));
           } catch {
-            // ignore
           }
         }
       });
@@ -560,8 +532,7 @@ export function createWhiteboardCollab(
         room.baseVersion = row.version;
         const validated = parseValidatedScene(sceneText);
         if (validated) {
-          // Keep persisted Drive snapshot separate from live room state: reconcile into `liveDoc`
-          // so another peer's concurrent live drawing is NEVER erased by an in-flight save snapshot!
+          // Reconcile persisted Drive snapshot into `liveDoc` so concurrent live peer edits are preserved.
           room.persistedDoc = validated.doc;
           if (room.liveDoc) {
             const reconciled = reconcileExcalidrawDocuments(room.liveDoc, validated.doc);

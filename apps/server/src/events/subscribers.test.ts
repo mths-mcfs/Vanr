@@ -1,4 +1,3 @@
-// The `premise_challenged` item names the watched column as the Base calls it now, never by its `p_…` id.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -55,7 +54,6 @@ test("a challenged premise reads the column's current name; a removed column fal
       ),
     );
   if (!event) throw new Error("no event");
-  // Each delivery under a fresh id is a new event to the subscriber: its own item, whatever the bus did.
   const deliver = async () => {
     const id = newId("evt");
     await premiseChallengedDecisions(server.deps).handle({
@@ -98,7 +96,6 @@ test("a challenged premise reads the column's current name; a removed column fal
   expect(await deliver()).toEqual(["min(p_margin) = 12 (expected >= 30)"]);
 });
 
-/** Ana's source Base inside a page only she reads, with a breach waiting to happen, and Beto in the workspace. */
 async function restrictedSource(tag: string) {
   const ana = await signedIn(server, "Ana", `ana.${tag}@subscribers.test`);
   const { workspaceId } = await seedWorkspace(server, ana, "Ops");
@@ -163,7 +160,6 @@ async function restrictedSource(tag: string) {
           eq(schema.domainEvents.type, "knowledge.premise_challenged"),
         ),
       );
-  // A late delivery of each recorded event, under a fresh id: how many items it queues.
   const redeliver = async () => {
     let queued = 0;
     for (const event of await events()) {
@@ -227,7 +223,6 @@ test("R2: a standalone linked Base over a restricted source: only the source's r
 
   expect(await s.items(s.ana)).toEqual(["No page", "Public page"]);
   expect(await s.items(s.beto)).toEqual([]);
-  // The source's page fills the first free slot: the subject without a premise page, the host beside one.
   expect(await s.payloadOf("No page")).toMatchObject({ subjectId: boardId });
   expect(await s.payloadOf("Public page")).toMatchObject({ hostPageId: boardId });
 

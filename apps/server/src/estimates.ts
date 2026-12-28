@@ -1,14 +1,4 @@
-// The estimated cost before running. Where a real upper bound exists, the sum is the cap's own reservation: each
-// call reserves the prompt in bytes as cache-write tokens (the most expensive input price) plus the maximum output,
-// and the real cost never exceeds the reservation. So the sum of the reservations the work can make is an honest
-// ceiling, not a guess:
-//   Debate: (the agents' turns × rounds + the synthesis), each with the prompt's fixed text and the fields at their
-//   maximum size (title, goal, the conversation cut at TRANSCRIPT_CHARS); 3 bytes per character is UTF-8's worst
-//   case for one JavaScript character.
-//   A routine that writes a document: one call with today's request, plus the ceiling of the outside content
-//   (`ROUTINE_CONTEXT_CHARS`) when the trigger brings some (webhook, email, event).
-// A routine that talks in a channel has no fixed ceiling (the agent decides how many tools it uses): it shows what
-// the latest executions really cost, measured in the ledger.
+// Cost upper bounds using reservation pricing (prompt UTF-8 worst-case bytes as cache-write + max output); channel routines use recent ledger actuals.
 import type { RoutineEstimate } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { DEFAULT_MODEL } from "@vanr/engine/models/catalog";
@@ -36,36 +26,24 @@ import {
 
 const { agents, routineExecutions, runs, sectors } = schema;
 
-/** A sector seated at a debate, as the estimate prices its turns: on its execution profile's model. */
 export interface SectorSpeaker {
   name: string;
   description: string;
   model: string;
 }
 
-/** The maximum output of a call outside a conversation (`runtime.complete` without `maxTokens`). */
 const COMPLETE_MAX_TOKENS = 4000;
-/** UTF-8's worst case per JavaScript string unit. */
 const BYTES_PER_CHAR = 3;
-/** The maximum size of a debate's title and goal (the route's schema). */
 const TITLE_CHARS = 200;
 const GOAL_CHARS = 4000;
-/** How many of the routine's executions go into the average. */
 const RECENT_RUNS = 10;
 
 const callUsd = (model: string, promptBytes: number, at: Date) =>
   estimateUsd(PRICES, { model, promptBytes, maxTokens: COMPLETE_MAX_TOKENS, at });
 
-/** Without a price there is no ceiling to show: the runtime refuses the call. */
 const priced = (speakers: readonly { model: string }[], at: Date) =>
   speakers.every((a) => PRICES.at(a.model, at));
 
-/**
- * The ceiling of opening a debate: every turn of the agents and sectors in every round, plus the synthesis (by the
- * first agent, or by `lead`, the Principal Agent of a cross-sector debate). The title and the goal at the route's
- * maximum, unless the text is already known (the routine that opens the debate). No ceiling when a speaker's model
- * has no price.
- */
 export function debateEstimate(
   speakers: readonly AgentRow[],
   input: { roundLimit: number; format?: "decision" | "plan"; titleChars?: number; goalChars?: number },
@@ -73,7 +51,6 @@ export function debateEstimate(
   table: { sectors?: readonly SectorSpeaker[]; lead?: AgentRow | null } = {},
 ): { calls: number; upToUsd: number | null } {
   const seated = table.sectors ?? [];
-  // `roundLimit` counts the challenge rounds after the blind round 0: each agent speaks roundLimit + 1 times.
   const roundLimit = Math.min(Math.max(0, input.roundLimit), MAX_ROUNDS);
   const turns = roundLimit + 1;
   const debate = { title: "", goal: "", round: roundLimit, roundLimit, format: input.format ?? "decision" };
@@ -85,7 +62,6 @@ export function debateEstimate(
   const calls = (speakers.length + seated.length) * turns + (lead ? 1 : 0);
   if (!priced([...speakers, ...seated, ...(lead ? [lead] : [])], at)) return { calls, upToUsd: null };
   let upToUsd = 0;
-  // The longest turn: outside the blind round, with options and positions at the ceiling (TURN_EXTRA_CHARS).
   const turn = { pseudonym: "", blind: false, options: "", context: "" };
   const extra = BYTES_PER_CHAR * TURN_EXTRA_CHARS;
   for (const agent of speakers)
@@ -155,7 +131,6 @@ function pickOrdered<T>(ids: readonly string[], byId: ReadonlyMap<string, T>): T
   return out;
 }
 
-/** The workspace's agents, in the order asked (a repeated one counts once; an archived or outside one, none). */
 export async function speakerAgents(
   db: Db,
   workspaceId: string,
@@ -164,7 +139,6 @@ export async function speakerAgents(
   return pickOrdered(ids, await speakerAgentsMap(db, workspaceId, ids));
 }
 
-/** The workspace's live sectors, in the order asked (a repeated one counts once), with their turn's model. */
 export async function speakerSectors(
   db: Db,
   workspaceId: string,
@@ -173,13 +147,11 @@ export async function speakerSectors(
   return pickOrdered(ids, await speakerSectorsMap(db, workspaceId, ids));
 }
 
-/** Preloaded live agents and sectors for batching `estimateRoutine` across a list of routines. */
 export interface RoutineSpeakers {
   agents: ReadonlyMap<string, AgentRow>;
   sectors: ReadonlyMap<string, SectorSpeaker>;
 }
 
-/** Loads all live agents and sectors referenced by `file` and `debate` routines in at most 2 queries. */
 export async function loadRoutineSpeakers(
   db: Db,
   workspaceId: string,
@@ -204,12 +176,6 @@ export async function loadRoutineSpeakers(
   return { agents: agentsById, sectors: sectorsById };
 }
 
-/**
- * What each routine's latest executions cost (the sum of each run's ledger), from the newest to the oldest, in one
- * query for all of them (the calendar asks for the week's routines at once). Only the runs the person sees count
- * (`visibleRunsSql`, the history's rule): a run they can't read, or one fired for a channel they don't read, doesn't
- * show through its cost.
- */
 export async function recentRoutineCosts(
   db: Db,
   routineIds: readonly string[],
@@ -252,7 +218,6 @@ export async function recentRoutineCosts(
   return out;
 }
 
-/** `estimateRoutine`, evaluated synchronously against preloaded `RoutineSpeakers`. */
 export function estimateRoutineWithSpeakers(
   row: RoutineRow,
   recent: number[],
@@ -280,10 +245,6 @@ export function estimateRoutineWithSpeakers(
   return routineEstimate({ upToUsd: bound?.upToUsd ?? null, calls: bound?.calls ?? null, recent });
 }
 
-/**
- * What one run of the routine costs: the ceiling when there is one (a file, a debate) and what the latest runs
- * measured. A trigger can add outside content to the request (webhook, email, event): the largest one counts.
- */
 export async function estimateRoutine(
   db: Db,
   workspaceId: string,
@@ -315,10 +276,6 @@ export function routineEstimate(input: {
   };
 }
 
-/**
- * The ceiling of a routine that writes a document: one call with the request as it is, plus `extraChars` of the
- * outside content the trigger can add.
- */
 export function fileUpToUsd(
   agent: AgentRow,
   system: string,

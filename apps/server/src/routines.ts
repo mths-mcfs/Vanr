@@ -1,12 +1,4 @@
-// Routines: an agent gets the same request on a schedule (a recurrence rule), once, on a workspace event, on an
-// email or on a webhook (up to 8 triggers per routine). The result goes to a channel, to the DM or a new
-// conversation with whoever created it, to a document in the Drive or to a debate. Each publication is a version;
-// an edit can wait as a draft, and a test run runs it with every write turned into "would do".
-//
-// Executing reaches the runtime by the target: a document asks for a text (`complete`), a conversation runs the
-// agent (`runFor`); a debate only opens one (its turns are the debate's own); a process target starts a durable
-// process run through the `ProcessLaunchPort` the server binds (`bindRoutineProcessLaunch`). A routine can belong
-// to a sector: the sector's pause stops it. Domain events reach routines through `handleDomainEventForRoutines`.
+// Multi-trigger routines (schedule/once/event/email/webhook) targeting chat, file, debate, or process.
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import {
   type ActorRef,
@@ -113,19 +105,11 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
  */
 export const SERIES_ENDED = "ended";
 
-/**
- * Events that fire a routine. Only what people do fires one (keeps a routine from firing a routine). The producers:
- * a debate that concludes (`debates.ts`) and an issue created (routes/issues, a later slice).
- */
+/** Events that fire routines (human/system actions only, preventing routine loops). */
 export const ROUTINE_EVENTS = ["issue.created", "debate.concluded"] as const;
-/**
- * A domain event type an event trigger may name (`<area>.<what happened>`: `base.row_created`,
- * `knowledge.premise_challenged`). The two above are its oldest ones; `handleDomainEventForRoutines` delivers any.
- */
 export const EVENT_TYPE = /^[a-z][a-z0-9_]{0,39}(\.[a-z][a-z0-9_]{0,39}){1,3}$/;
 const RECENT = 14;
 
-/** The default rules of a routine (whatever the routine didn't set). */
 export const DEFAULT_POLICY: RoutinePolicy = {
   missed: "once",
   missedWindowMin: 60,
@@ -159,7 +143,6 @@ export const policySchema = z
   .strict()
   .partial();
 
-/** The rules in effect: the saved ones over the default (what doesn't pass the schema falls back to the default). */
 export function policyOf(row: Pick<RoutineRow, "policy">): RoutinePolicy {
   const parsed = policySchema.safeParse(row.policy ?? {});
   return { ...DEFAULT_POLICY, ...(parsed.success ? parsed.data : {}) };
@@ -184,7 +167,6 @@ export const ruleSchema = z
   })
   .strict() satisfies z.ZodType<RecurrenceRule>;
 
-/** A valid rule, or 400 with the code the screen translates (`rule.timezone`, `rule.too_often`...). */
 export function checkRule(rule: RecurrenceRule): RecurrenceRule {
   const code = validateRule(rule);
   if (code) throw new HttpError(400, code, "Invalid recurrence rule", { code });
@@ -235,7 +217,6 @@ const baseTargetSchemas = [
   z.object({ kind: z.literal("channel"), channelId: z.string().min(1) }),
   z.object({ kind: z.literal("dm") }),
   z.object({ kind: z.literal("file") }),
-  // A debate seats sectors (`sectorIds`, the Principal Agent sums it up); `agentIds` only on a routine made before.
   z
     .object({
       kind: z.literal("debate"),
@@ -251,9 +232,7 @@ const baseTargetSchemas = [
 
 /** Path segments that would reach an object's prototype: never read, never written. */
 export const FORBIDDEN_SEGMENTS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
-/** A run input's field name. */
 const INPUT_FIELD = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-/** One step of a path into the fire's payload: a key or an array index. */
 const PATH_SEGMENT = /^[A-Za-z0-9_-]{1,64}$/;
 export const MAPPING_MAX_FIELDS = 50;
 export const MAPPING_MAX_DEPTH = 12;
@@ -295,7 +274,6 @@ export const targetSchema = z.discriminatedUnion("kind", [
   processTargetSchema,
 ]) satisfies z.ZodType<RoutineTarget>;
 
-/** A routine's target as it is stored and run (matches the widened contract union). */
 export type StoredTarget = RoutineTarget;
 export type StoredContent = RoutineContent;
 export type StoredDraft = RoutineDraft;
@@ -304,14 +282,9 @@ export const storedTargetSchema = targetSchema;
 
 const contractView = <T extends { target: StoredTarget }>(v: T): T => v;
 
-/** Only one per routine (`nextFireAt` is its). */
 export const isTimed = (t: RoutineTrigger): t is Extract<RoutineTrigger, { kind: "schedule" | "once" }> =>
   t.kind === "schedule" || t.kind === "once";
 
-/**
- * A routine's triggers: at most one timed (schedule or "once"), one email (the mailbox's cursor) and one webhook
- * (the secret); events, any number (with different filters).
- */
 export const triggersSchema = z
   .array(triggerSchema)
   .min(1)
@@ -325,7 +298,6 @@ export const triggersSchema = z
       ctx.addIssue({ code: "custom", message: "Only one webhook per routine" });
   });
 
-/** The first saved trigger, read through its schema (the row is outside data for this code). */
 export function triggerOf(row: Pick<RoutineRow, "id" | "trigger">): RoutineTrigger {
   const parsed = triggerSchema.safeParse(row.trigger);
   if (!parsed.success) throw new Error(`routine ${row.id} has an invalid trigger`);
@@ -347,7 +319,6 @@ export function splitTriggers(list: RoutineTrigger[]): {
   return { trigger: json(first), extraTriggers: rest.map(json) };
 }
 
-/** For a jsonb column (the column's type is generic). */
 function json(value: object): Record<string, unknown> {
   return value as unknown as Record<string, unknown>;
 }
@@ -357,23 +328,17 @@ export const emailTrigger = (list: RoutineTrigger[]) =>
   list.find((t): t is Extract<RoutineTrigger, { kind: "email" }> => t.kind === "email") ?? null;
 export const hasWebhook = (list: RoutineTrigger[]) => list.some((t) => t.kind === "webhook");
 
-/** The saved target, read through its schema. */
 export function targetOf(row: Pick<RoutineRow, "id" | "target">): RoutineTarget {
   const parsed = targetSchema.safeParse(row.target);
   if (!parsed.success) throw new Error(`routine ${row.id} has an invalid target`);
   return parsed.data;
 }
 
-/** Alias kept for callers within this module. */
 export function storedTargetOf(row: Pick<RoutineRow, "id" | "target">): StoredTarget {
   return targetOf(row);
 }
 
-/**
- * The next scheduled execution (only a schedule and "once" have a time). `anchor` is the start of the series (the
- * routine's creation): without it, `count` and the hourly step would count again on every fire and the series
- * would never end.
- */
+/** `anchor` keeps `count` and hourly steps fixed across fires. */
 export function nextRunFor(trigger: RoutineTrigger, after: Date, anchor?: Date): Date | null {
   if (trigger.kind === "schedule") {
     const from = anchor ?? after;
@@ -392,18 +357,13 @@ export function nextRunFor(trigger: RoutineTrigger, after: Date, anchor?: Date):
   return null;
 }
 
-/**
- * The rule as the routine counts it: without `start`, the series begins at the instant of creation, and the
- * occurrence that falls exactly on it (hourly step, a rule without a fixed time) never runs, because the next time
- * is always after now. In RFC 5545 it counts in `count`; here `count` is the number of executions, so it stays out.
- */
+/** Uses creation instant as implicit start; excludes the creation instant itself from `count`. */
 export function seriesRule(rule: RecurrenceRule, anchor: Date): RecurrenceRule {
   if (!rule.count || rule.start) return rule;
   const first = occurrences(rule, { from: anchor, limit: 1, anchor })[0];
   return first?.getTime() === anchor.getTime() ? { ...rule, count: rule.count + 1 } : rule;
 }
 
-/** The start of the series (a rule with `start` uses its own): the last trigger change, or the creation. */
 export const anchorOf = (row: Pick<RoutineRow, "createdAt" | "scheduleFrom">) =>
   row.scheduleFrom ?? row.createdAt;
 
@@ -412,24 +372,13 @@ export const nextRunOf = (list: RoutineTrigger[], after: Date, anchor: Date) => 
   return t ? nextRunFor(t, after, anchor) : null;
 };
 
-/**
- * The webhook's address. It carries only the public hook id, never the secret: the request proves itself with the
- * signature (webhook-signature.ts), which the hook's route checks.
- */
 export function webhookUrl(deps: AppDeps, row: RoutineRow): string | null {
   return hasWebhook(triggersOf(row)) && row.hookId
     ? `${deps.config.publicUrl}/api/v1/hooks/routines/${row.hookId}`
     : null;
 }
 
-/**
- * The runs of a routine the person may see, beyond seeing the routine: each run follows the channel it was fired
- * for or answered in, which can differ from the routine's target now (the target moved from a private channel). A
- * run of a channel they don't read doesn't show at all, not its reply, its channel or when and how it went. A run
- * with no channel (a file's or a debate's) follows the routine's own visibility: the callers only reach here once
- * `canSeeRoutine` let the person in. Once an execution has its agent run, that run must also be one the person
- * reads (`readableRuns`), so the history, `running` and the estimate's `recent` all keep the same runs out.
- */
+/** Scopes runs by fired/answered channel and `readableRuns` (not current routine target). */
 export function visibleRunsSql(
   db: Db,
   viewer: { workspaceId: string; userId: string },
@@ -444,7 +393,6 @@ export function visibleRunsSql(
 
 type RecentFireRow = Pick<ExecutionRow, "id" | "routineId" | "at" | "status">;
 
-/** The latest executions up to now (a "skip this one" marked for later hasn't happened yet). */
 async function recentFires(
   db: Db,
   viewer: { workspaceId: string; userId: string },
@@ -492,7 +440,6 @@ async function recentFires(
   return out;
 }
 
-/** The routines with a run in progress the person sees: a run in a channel they can't read doesn't show as running. */
 async function visiblyRunning(
   db: Db,
   viewer: { workspaceId: string; userId: string },
@@ -557,7 +504,6 @@ export const contentOf = (row: RoutineRow): StoredContent => ({
   policy: policyOf(row),
 });
 
-/** The saved draft; one that fails its schemas reads as none. */
 export function draftOf(row: Pick<RoutineRow, "draft">): StoredDraft | null {
   const d = row.draft as Partial<StoredDraft> | null;
   if (!d) return null;
@@ -578,19 +524,13 @@ export function draftOf(row: Pick<RoutineRow, "draft">): StoredDraft | null {
   };
 }
 
-/**
- * Who changes, runs and holds the secret of the routine (and sees its draft and its test runs), among those who see
- * it: an admin, or its creator, who for a routine in a sector must still lead it (`leadsSector`, which
- * `editsRoutine` reads). It runs as its creator, so another lead never puts their text in the creator's name, and a
- * creator demoted or taken out of the sector no longer operates it.
- */
+/** Editable by admin or creator (who must still lead the routine's sector). */
 export const canEditRoutine = (
   me: WorkspaceMember,
   row: Pick<RoutineRow, "createdBy" | "sectorId">,
   leadsSector = false,
 ) => can(me.role, "configure") || (row.createdBy === me.userId && (!row.sectorId || leadsSector));
 
-/** `canEditRoutine`, with whether the person leads the routine's sector read from the database. */
 export async function editsRoutine(
   db: Db,
   me: WorkspaceMember,
@@ -601,10 +541,7 @@ export async function editsRoutine(
   return canEditRoutine(me, row, (await sectorRole(db, me.workspaceId, row.sectorId, me.userId)) === "lead");
 }
 
-/**
- * Who stops the routine (turns it off or deletes it), among those who see it: whoever changes it, its creator
- * always (demoted or out of the sector, they can still stop what runs in their name), and any lead of its sector.
- */
+/** Stoppable by editors, creator (even after demotion), or any lead of the sector. */
 export async function stopsRoutine(
   db: Db,
   me: WorkspaceMember,
@@ -614,7 +551,6 @@ export async function stopsRoutine(
   return !!row.sectorId && (await sectorRole(db, me.workspaceId, row.sectorId, me.userId)) === "lead";
 }
 
-/** Preloaded channel readability and sector roles for batching routine ACL checks in O(1) queries. */
 export interface RoutineAccess {
   readableChannels: ReadonlySet<string>;
   sectorRoles: ReadonlyMap<string, SectorMemberRole>;
@@ -630,10 +566,6 @@ export interface RoutineAccessSubject {
   targets: readonly StoredTarget[];
 }
 
-/**
- * Preloads channel readability and sector membership roles for a batch of routines (and any targets to check,
- * such as published targets, draft targets, or version targets) in at most 2 queries.
- */
 export async function loadRoutineAccess(
   db: Db,
   me: WorkspaceMember,
@@ -688,7 +620,6 @@ export async function loadRoutineAccess(
   };
 }
 
-/** `editsRoutine`, evaluated synchronously against preloaded `RoutineAccess`. */
 export function editsRoutineWithAccess(
   me: WorkspaceMember,
   row: Pick<RoutineRow, "createdBy" | "sectorId">,
@@ -697,7 +628,6 @@ export function editsRoutineWithAccess(
   return canEditRoutine(me, row, !!row.sectorId && access.sectorRoles.get(row.sectorId) === "lead");
 }
 
-/** `canSeeRoutine`, evaluated synchronously against preloaded `RoutineAccess`. */
 export function canSeeRoutineWithAccess(
   me: WorkspaceMember,
   row: Pick<RoutineRow, "createdBy" | "sectorId">,
@@ -715,7 +645,6 @@ export function canSeeRoutineWithAccess(
   return target.kind === "file" || target.kind === "debate";
 }
 
-/** `readsContent`, evaluated synchronously against preloaded `RoutineAccess`. */
 export function readsContentWithAccess(
   me: WorkspaceMember,
   row: Pick<RoutineRow, "createdBy" | "sectorId">,
@@ -725,10 +654,6 @@ export function readsContentWithAccess(
   return editsRoutineWithAccess(me, row, access) && canSeeRoutineWithAccess(me, row, target, access);
 }
 
-/**
- * The routines as the person sees them: their recent runs only as far as `visibleRunsSql` lets, and the draft only
- * for whoever may change the routine.
- */
 export async function toRoutines(
   deps: AppDeps,
   viewer: WorkspaceMember,
@@ -855,7 +780,6 @@ export async function routineById(db: Db, workspaceId: string, id: string): Prom
 
 interface Outcome {
   status: "ok" | "silent" | "failed" | "skipped";
-  /** Why it was skipped or failed; decides whether the failure gets a retry (`RETRYABLE`). */
   reason?: string | null;
   summary: string | null;
   summaryKey: string | null;
@@ -864,20 +788,15 @@ interface Outcome {
   threadId?: string | null;
   messageId?: string | null;
   runId?: string | null;
-  /** A test run: the writes the execution would do. */
   wouldDo?: RoutineWouldDo[];
 }
 
-/**
- * A process launch checked and built inside the execution, still to be sent to the motor (`sendLaunch`). The motor
- * may start a DBOS workflow, which DBOS refuses inside a step, so the routine's workflow sends it from its body.
- */
+/** Deferred outside DBOS step because DBOS forbids starting child workflows inside steps. */
 interface PendingLaunch {
   launch: ProcessLaunchInput;
   missing: string[];
 }
 
-/** What `execute` hands back: the run's outcome, or a process launch still to send. */
 type Executed = Outcome | PendingLaunch;
 
 const fail = (
@@ -893,58 +812,31 @@ const fail = (
   ...(params ? { summaryVars: params } : {}),
 });
 
-/**
- * Failures worth another attempt: the model or the network, the agent busy in the conversation, a server error, a
- * stop in the middle and the agent out of the channel (someone may put it back; an attempt that fails before the
- * model costs nothing). An archived agent, a deleted channel, the personal plan, a person's "stop" and the caps
- * (spend, turns, time) don't get better by trying again.
- */
+/** Transient failures retry; permanent errors (archived, deleted, caps, personal plan) do not. */
 const RETRYABLE = new Set(["model", "busy", "error", "interrupted", "agent_not_in_channel"]);
-/** The wait before attempt n+1: 1 min, 4 min, 16 min... */
 export const RETRY_BASE_MS = 60_000;
 export const retryDelayMs = (attempt: number) => RETRY_BASE_MS * 4 ** (attempt - 1);
-/** "Once" recovers a missed time up to 7 days; older than that becomes `missed`. */
 export const CATCH_UP_MAX_MS = 7 * 24 * 60 * 60_000;
-/** Slack over the time cap before an execution counts as interrupted (the server fell in the middle). */
 export const STALE_GRACE_MS = 5 * 60_000;
-/** A lock and an execution saved without a deadline (before this version) were worth 30 min. */
 const LEGACY_LOCK_MS = 30 * 60_000;
-/** A `pending` record stopped for longer than this: the process fell before it began. */
 export const PENDING_STALE_MS = 2 * 60_000;
 
-/**
- * The trigger's context pasted into the request. `untrusted` says where the outside part came from (email,
- * webhook): the run that reads the request raises flag A with that source.
- */
 export interface RoutineContext {
   text: string;
   untrusted?: string;
-  /** The channel the text comes from: checked again when the run starts, since the target may have changed. */
   channelId?: string;
-  /** The sector the event came from: checked again when the run starts, since the creator may have left it. */
   sectorId?: string;
-  /** The project-scoped issue the event came from: revalidated when the run starts. */
   issueId?: string;
-  /**
-   * The fire's structured payload (`event`, `webhook`, a test's sample), within FIRE_DATA_CHARS: what a process
-   * target's `inputMapping` reads (`fireRoot`).
-   */
   data?: Record<string, unknown>;
 }
 
-/**
- * Ceiling of what comes from outside with the request (the webhook's body, an email, an event). The webhook
- * already rejects more than 10 thousand bytes and the email cuts the text at 4 thousand, but a header and an event
- * had no limit. With the ceiling, the routine's cost estimate (estimates.ts) stays an upper bound.
- */
+/** Caps external trigger context so cost estimates remain an upper bound. */
 export const ROUTINE_CONTEXT_CHARS = 12_000;
 const CONTEXT_SEPARATOR = "\n\n---\n";
 
-/** Triggers that bring outside content into the request. */
 export const carriesContext = (trigger: RoutineTrigger) =>
   trigger.kind === "webhook" || trigger.kind === "email" || trigger.kind === "event";
 
-/** How many characters the request can gain from the outside content, at most (the largest of its triggers). */
 export const contextChars = (triggers: RoutineTrigger[]) =>
   triggers.some(carriesContext) ? ROUTINE_CONTEXT_CHARS + CONTEXT_SEPARATOR.length : 0;
 
@@ -991,7 +883,7 @@ function buildEmailBinding(routine: RoutineRow, key: string | null | undefined):
   } satisfies EmailBinding);
 }
 
-/** Routine binding snapshot checked atomically inside the fire transaction to prevent TOCTOU redirection. */
+/** Binding snapshot checked atomically inside fire tx to prevent TOCTOU redirection. */
 export interface FireSnapshot {
   version: number;
   active?: boolean;
@@ -1003,26 +895,17 @@ export interface FireSnapshot {
   policy: unknown;
 }
 
-/** A fire: what fired it, the dedupe key and the scheduled time (schedule and "once"). */
 export interface Fire {
   trigger: RoutineRunTrigger;
-  /** The fire's key (event id, `webhook-id`, email UID, client key). */
   key?: string | null;
   scheduledFor?: Date | null;
   context?: RoutineContext;
   params?: Record<string, string | number>;
   replayOf?: string;
-  /** When set, `fireRoutine` locks the routine row and aborts without inserting if any field changed. */
   expectSnapshot?: FireSnapshot;
-  /** Extra authorization check run inside the same transaction that inserts the execution row. */
   verifyInTx?: (tx: Tx, routine: RoutineRow) => Promise<boolean>;
 }
 
-/**
- * Records the fire before running: a `pending` row in `routine_executions`, unique per (routine, scheduled time) and
- * per (routine, key). A second fire with the same time or the same key writes nothing and comes back `duplicate`
- * with the row that exists. The context is cut to ROUTINE_CONTEXT_CHARS here, before it is saved.
- */
 async function registerFireChecked(
   deps: AppDeps,
   routineId: string,
@@ -1112,12 +995,6 @@ export async function registerFire(
   return reg;
 }
 
-/**
- * The channel a fire answers in, as the routine's target says now: the run keeps it from the start, so a run that
- * ends early, or a skipped one, stays with that channel's readers after the target moves (`visibleRunsSql`). A DM
- * routine's run is in its creator's DM with the agent; a file or a debate has none. A test run answers in the
- * tester's DM with the agent of the content it tests (the target channel sees nothing of it).
- */
 async function fireChannel(
   db: Db | Tx,
   published: RoutineRow,
@@ -1128,10 +1005,8 @@ async function fireChannel(
   const tested = test ? fire?.params?.content : undefined;
   const row = typeof tested === "string" ? withContent(published, tested) : published;
   const target = storedTargetOf(row);
-  // A process run has no conversation: the run follows the routine's own visibility.
   if (target.kind === "process") return null;
   if (target.kind === "channel" && !test) return target.channelId;
-  // Only a process routine runs without an agent, and it has no conversation (above).
   const agentId = row.agentId;
   if (
     agentId &&
@@ -1142,7 +1017,7 @@ async function fireChannel(
       userId: test ? testerOf(row, fire?.params) : row.createdBy,
       other: { type: "agent" as const, id: agentId },
     };
-    // An archived agent's fire fails (`agent_gone`): it keeps a DM that exists and doesn't open a new one.
+    /** Archived agents keep existing DMs without opening new ones. */
     const [agent] = await db
       .select({ archivedAt: agents.archivedAt })
       .from(agents)
@@ -1153,7 +1028,6 @@ async function fireChannel(
   return null;
 }
 
-/** The `pending` row of a fire, or null when one with the same time or key exists (in the caller's transaction). */
 async function insertFire(
   db: Db | Tx,
   at: Date,
@@ -1189,10 +1063,8 @@ async function insertFire(
   return run ?? null;
 }
 
-/** Reason of an execution a person skipped ahead of time. */
 export const USER_SKIP = "user";
 
-/** Whether the active routine runs at that time (its schedule or its one-off time, wherever the trigger sits). */
 export function runsAt(row: RoutineRow, at: Date): boolean {
   if (!row.active) return false;
   const trigger = timedTrigger(triggersOf(row));
@@ -1208,16 +1080,9 @@ export function runsAt(row: RoutineRow, at: Date): boolean {
   return hit?.getTime() === at.getTime();
 }
 
-/**
- * "Skip this one": records that time's execution as `skipped` before it comes. The scheduler records the planned
- * time under a key unique per routine, so it finds the row and doesn't run. The row's `at` is the time itself:
- * until then it shows neither in the history nor as the latest run. It carries the channel the run would answer in,
- * so the history keeps it with that channel's readers. Skipping again changes nothing; a time that already has an
- * execution recorded (queue, retry) gives 409.
- */
+/** Records a `skipped` execution ahead of time under the planned time's unique key. */
 export async function skipRun(deps: AppDeps, row: RoutineRow, at: Date, by: string) {
   const trigger = timedTrigger(triggersOf(row));
-  // A run that won't happen doesn't open a conversation: only one that exists keeps it.
   const channelId = await fireChannel(deps.db, row, undefined, { open: false });
   // Checked right before the write: the time may have come while the request waited (a lock, the line above).
   if (at <= deps.now()) throw new HttpError(400, "routine.skip_past", "That time has already passed");
@@ -1246,10 +1111,6 @@ export async function skipRun(deps: AppDeps, row: RoutineRow, at: Date, by: stri
     throw new HttpError(409, "routine.skip_taken", "That run is already registered");
 }
 
-/**
- * Undoes "skip this one" (or every skip marked, without `at`) while the time hasn't come: after it the scheduler has
- * passed and the row is history.
- */
 export async function unskipRuns(deps: AppDeps, routineId: string, at?: Date): Promise<number> {
   const gone = await deps.db
     .delete(routineExecutions)
@@ -1266,7 +1127,6 @@ export async function unskipRuns(deps: AppDeps, routineId: string, at?: Date): P
   return gone.length;
 }
 
-/** Records and runs (waits for the end). For whoever needs the result: email, tests. */
 export async function fireRoutine(deps: AppDeps, routineId: string, fire: Fire) {
   const reg = await registerFireChecked(deps, routineId, fire);
   if ("aborted" in reg) return { run: null, duplicate: false as const, aborted: true as const };
@@ -1274,7 +1134,6 @@ export async function fireRoutine(deps: AppDeps, routineId: string, fire: Fire) 
   return { run: await startRoutineRun(deps, reg.run), duplicate: false as const };
 }
 
-/** Writes to the execution; with `from`, only if it is still in one of those statuses. */
 async function updateRun(
   deps: AppDeps,
   id: string,
@@ -1289,11 +1148,7 @@ async function updateRun(
   return row ?? null;
 }
 
-/**
- * The owner of a recorded execution: whoever marks `notBefore` first takes it. Whoever recorded it marks it at once;
- * the queue's sweep only takes the one nobody marked for `PENDING_STALE_MS` (the owner fell), and two sweeps at
- * the same time don't take the same one (one conditional UPDATE).
- */
+/** Claims ownership via `notBefore`; sweeps only claim rows stale past `PENDING_STALE_MS`. */
 async function own(deps: AppDeps, run: ExecutionRow): Promise<ExecutionRow | null> {
   const now = deps.now();
   const [row] = await deps.db
@@ -1313,10 +1168,7 @@ async function own(deps: AppDeps, run: ExecutionRow): Promise<ExecutionRow | nul
   return row ?? null;
 }
 
-/**
- * The routine's lock: one execution at a time (one conditional UPDATE). A lock past its holder's deadline and the
- * slack (the server fell) counts as free. The deadline is the time cap as of when the execution began.
- */
+/** Single execution lock per routine; stale locks expire after saved deadline + grace. */
 async function claim(
   deps: AppDeps,
   row: RoutineRow,
@@ -1337,7 +1189,6 @@ async function claim(
         or(
           isNull(routines.runningSince),
           lt(routines.runningUntil, expired),
-          // A lock from before the saved deadline: it was worth 30 min.
           and(
             isNull(routines.runningUntil),
             lt(routines.runningSince, new Date(expired.getTime() - LEGACY_LOCK_MS)),
@@ -1349,16 +1200,10 @@ async function claim(
   return claimed ? { at, until } : null;
 }
 
-/** Deterministic DBOS workflow ID for a routine execution (`rtn:<id>` or `rtn:<id>:f<N>`). */
 export const routineWorkflowId = (executionId: string, fork = 0) =>
   fork ? `rtn:${executionId}:f${fork}` : `rtn:${executionId}`;
 
-/**
- * DBOS workflow for one routine execution (rule 2 in durable.ts): fixed three-step shape
- * (`claim` -> `execute` -> `complete`); all table reads and writes happen inside `DBOS.runStep`, while
- * child workflow launches (opening a debate workflow or starting the next queued routine execution)
- * happen strictly in the workflow body outside any step.
- */
+/** DBOS workflow (keep step shape stable): claim -> execute -> complete; launch child workflows in body only. */
 async function routineWorkflowFn(executionId: string): Promise<string> {
   return trackDurableWorkflow(async () => {
     const claimed = await DBOS.runStep(() => stepClaimRoutine(getDurableDeps(), executionId), {
@@ -1369,18 +1214,14 @@ async function routineWorkflowFn(executionId: string): Promise<string> {
       name: "routine_execute",
     });
     if (!executed) return "already_finished";
-    // The motor may start the process run's own workflow, which DBOS refuses inside a step: the launch checked
-    // and built in `routine_execute` goes out from here. A replay after a fall sends it again with the same
-    // dedupe key, and the motor answers with the run it already started.
+    // Launch process workflow from workflow body (idempotent via dedupe key).
     const outcome = "launch" in executed ? await sendLaunch(getDurableDeps(), executed) : executed;
     const debateId =
       outcome.status === "ok" && typeof outcome.summaryVars?.debateId === "string"
         ? outcome.summaryVars.debateId
         : null;
     if (debateId && !isDurableStopping()) {
-      // Launch the debate workflow directly from the workflow body (never inside a step) and do NOT
-      // call `handle.getResult()` without awaiting it: an unawaited `getResult()` on a child handle
-      // races `recordOperationResult` against `routineWorkflowFn` completion.
+      // Launch debate workflow in body; avoid unawaited handle.getResult() racing completion.
       await DBOS.startWorkflow(registerDebateWorkflow(), {
         workflowID: debateWorkflowId(debateId),
       })(debateId);
@@ -1418,11 +1259,6 @@ function applyRoutineContent(row: RoutineRow, content: StoredContent, version: n
   };
 }
 
-/**
- * Loads the execution along with the exact routine definition selected at `routine_claim`:
- * - Test runs with a draft snapshot preserve `summaryVars.content`.
- * - Published runs whose routine was later edited reload the claimed historical version from `routine_versions`.
- */
 async function loadRunningContext(deps: AppDeps, executionId: string) {
   const [run] = await deps.db.select().from(routineExecutions).where(eq(routineExecutions.id, executionId));
   if (!run) return null;
@@ -1467,12 +1303,7 @@ async function clearRoutineHandoff(db: Db, executionId: string): Promise<void> {
 
 const HANDOFF_PAGE_SIZE = 50;
 
-/**
- * Resumes routine executions whose old-version DBOS workflow was cancelled during a version upgrade
- * right before the replacement workflow started. Called on boot after DBOS launches; `drainQueues`
- * also sweeps these markers on every tick. Keyset-paginates all marked rows so large upgrades never
- * leave overflow executions stranded.
- */
+/** Resumes executions marked during version-upgrade handoff via keyset pagination. */
 export async function resumeRoutineHandoffs(deps: AppDeps): Promise<number> {
   if (!canUseDurable(deps) || isDurableStopping()) return 0;
   const activeVersion = durableVersion();
@@ -1524,7 +1355,6 @@ async function stepClaimRoutine(
   if (current.durableHandoffAt !== null) {
     await clearRoutineHandoff(deps.db, executionId);
   }
-  // Recovery re-entry path: a persisted `running` execution already claimed by this workflow continues into execute.
   if (current.status === "running") return { run: true, status: "running" };
   if (current.status !== "pending" && current.status !== "queued") {
     return { run: false, status: current.status };
@@ -1566,9 +1396,7 @@ async function stepCompleteRoutine(
     .orderBy(asc(routineExecutions.notBefore), asc(routineExecutions.at))
     .limit(1);
   if (!next) return { status: done.status, nextExecutionId: null, nextWorkflowId: null };
-  // A queued execution (`overlap: "queue"`) typically already ran its base workflow `rtn:<id>` to
-  // `SUCCESS` when `stepClaimRoutine` parked it as `queued`. Compute a fresh fork ID when the latest
-  // workflow already terminated so launching it from the workflow body executes immediately.
+  // Fork ID needed when parked queued execution's base workflow already returned SUCCESS.
   const baseId = routineWorkflowId(next.id);
   const latest = await findLatestWorkflow(baseId);
   let nextWorkflowId: string | null = baseId;
@@ -1592,10 +1420,6 @@ async function stepCompleteRoutine(
   };
 }
 
-/**
- * Claims a `pending` or `queued` execution for running (owning `notBefore`, locking the routine row
- * `FOR NO KEY UPDATE`, checking pause/overlap, and transitioning the execution row to `running`).
- */
 async function claimRoutineExecution(deps: AppDeps, registered: ExecutionRow) {
   const { db } = deps;
   const [before] = await db.select().from(routines).where(eq(routines.id, registered.routineId));
@@ -1607,10 +1431,7 @@ async function claimRoutineExecution(deps: AppDeps, registered: ExecutionRow) {
     run = owned;
   }
   const mine = run;
-  // The definition the execution runs with is read under the routine's row lock, in the transaction that claims
-  // it: an edit or a pause committed before this point is seen, and one that comes later waits for the claim. Read
-  // before the transaction, a concurrent edit or pause could run the fire with the old definition. FOR NO KEY
-  // UPDATE: an execution inserted at the same time (its foreign key takes KEY SHARE on this row) doesn't wait.
+  // Read definition under routine `FOR NO KEY UPDATE` so edits/pauses serialize and FK inserts don't block.
   const decided = await db.transaction(async (tx) => {
     const scoped = { ...deps, db: tx };
     const [fresh] = await tx
@@ -1619,8 +1440,6 @@ async function claimRoutineExecution(deps: AppDeps, registered: ExecutionRow) {
       .where(eq(routines.id, mine.routineId))
       .for("no key update");
     if (!fresh) return { kind: "gone" as const };
-    // A test runs the content (draft or published) and version chosen when it was asked; everything else, the
-    // published version.
     const vars = mine.trigger === "test" ? mine.summaryVars : null;
     const definition = typeof vars?.content === "string" ? withContent(fresh, vars.content) : fresh;
     const version = typeof vars?.version === "number" ? vars.version : fresh.version;
@@ -1735,10 +1554,7 @@ async function claimRoutineExecution(deps: AppDeps, registered: ExecutionRow) {
       }
     }
     const policy = policyOf(definition);
-    // A fire from before a person's pause doesn't run any more, and the key goes (the sender delivers again once
-    // it is turned on). A routine whose series ended isn't paused: the fire recorded before the end (in the same
-    // transaction that turned it off) runs, even as an orphan after a fall. "Run now" and "once" (and their
-    // retries) were asked for already, so they run with the routine paused.
+    // Series-ended, run-now, and once fires still run; paused fires drop and release their dedupe key.
     const paused = !fresh.active && fresh.pausedReason !== SERIES_ENDED;
     if (paused && !(await askedExplicitly(scoped, mine))) {
       const skipped = await finishRun(
@@ -1755,8 +1571,7 @@ async function claimRoutineExecution(deps: AppDeps, registered: ExecutionRow) {
       );
       return { kind: "skipped" as const, row: skipped ?? mine };
     }
-    // The sector's kill switch stops every run of its routines, asked for or not (a test too). The key stays: a
-    // redelivered event doesn't run it again once the sector resumes.
+    // Sector pause stops all fires (tests included) while keeping the dedupe key.
     const stopped = await sectorStop(tx, fresh.workspaceId, fresh.sectorId, { lock: true });
     if (stopped) {
       const skipped = await finishRun(
@@ -1795,10 +1610,8 @@ async function claimRoutineExecution(deps: AppDeps, registered: ExecutionRow) {
         ]);
         if (queued) return { kind: "skipped" as const, row: queued };
       } catch {
-        // There is one in the queue already (unique index): this one skips.
       }
     }
-    // Skipped: the key goes, so the sender (webhook, email) can deliver again.
     const row =
       (await finishRun(
         deps,
@@ -1817,11 +1630,6 @@ async function claimRoutineExecution(deps: AppDeps, registered: ExecutionRow) {
   return decided;
 }
 
-/**
- * Takes a recorded (`pending`) or queued (`queued`) execution to its end. On Postgres with DBOS active
- * it runs as a deterministic DBOS workflow (`rtn:<executionId>`); locally or under instrumented test
- * doubles it runs in-process.
- */
 export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): Promise<ExecutionRow> {
   if (canUseDurable(deps)) {
     const baseId = routineWorkflowId(registered.id);
@@ -1832,8 +1640,7 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
         await clearRoutineHandoff(deps.db, registered.id);
         await DBOS.retrieveWorkflow<string>(latest.workflowID).getResult();
       } else {
-        // Persist durable handoff intent BEFORE cancelling the old-version workflow so a crash right
-        // after `cancelWorkflow` is always resumed on restart (`resumeRoutineHandoffs`) or `drainQueues`.
+        // Persist handoff marker before cancelling old workflow so crashes recover cleanly.
         const handoffActive = await markRoutineHandoff(deps, registered.id);
         await DBOS.cancelWorkflow(latest.workflowID);
         if (handoffActive) {
@@ -1893,7 +1700,6 @@ export async function startRoutineRun(deps: AppDeps, registered: ExecutionRow): 
     outcome = fail("routines.run.error", err instanceof Error ? err.message : String(err), "error");
   }
   const done = (await completeRun(deps, routine, policy, running, outcome)) ?? running;
-  // The next one of the queue (overlap or a retry that came due) runs now, in the background.
   deps.runtime.track(drainRoutine(deps, routine.id), "routine.queue");
   return done;
 }
@@ -1903,7 +1709,6 @@ async function askedExplicitly(deps: AppDeps, run: ExecutionRow): Promise<boolea
   return trigger === "manual" || trigger === "once" || trigger === "test" || trigger === "replay";
 }
 
-/** The routine with the content the test was asked for, as it was then (`snapshot`, saved with the fire). */
 function withContent(row: RoutineRow, snapshot: string): RoutineRow {
   const d = draftOf({ draft: JSON.parse(snapshot) });
   if (!d) return row;
@@ -1925,11 +1730,7 @@ async function release(deps: AppDeps, routineId: string, claimedAt: Date) {
     .where(and(eq(routines.id, routineId), eq(routines.runningSince, claimedAt)));
 }
 
-/**
- * Writes the end, only if the execution hasn't ended yet (the recovery and the normal end don't run each other
- * over). `from` narrows it: whoever skips writes only if the row is still in the status it read, so as not to
- * close the execution another process already began.
- */
+/** Writes terminal status only if still unfinished (and matching `from` if given). */
 async function finishRun(
   deps: AppDeps,
   run: ExecutionRow,
@@ -1944,7 +1745,6 @@ async function finishRun(
       summary: outcome.summary,
       summaryKey: outcome.summaryKey,
       summaryVars: { ...(run.summaryVars ?? {}), ...(outcome.summaryVars ?? {}) },
-      // Where it answered; a run that ended before posting keeps the channel it was fired for.
       channelId: outcome.channelId ?? run.channelId,
       threadId: outcome.threadId ?? null,
       messageId: outcome.messageId ?? null,
@@ -1958,7 +1758,6 @@ async function finishRun(
   return row ?? null;
 }
 
-/** The result, release and retry/pause commit together; notifications and the alert run only after the commit. */
 async function completeRun(
   deps: AppDeps,
   routine: RoutineRow,
@@ -1979,7 +1778,6 @@ async function completeRun(
   return result?.done ?? null;
 }
 
-/** After the end: the retry, the notice and the pause after N failures in a row; `failed` asks for the alert. */
 async function afterRun(
   deps: AppDeps,
   routine: RoutineRow,
@@ -2052,7 +1850,6 @@ async function afterRun(
   return null;
 }
 
-/** Failed executions in a row up to this one (a retry chain counts once; a test run doesn't count). */
 async function failureStreak(deps: AppDeps, routineId: string): Promise<number> {
   const ended = sql`coalesce(${routineExecutions.finishedAt}, ${routineExecutions.at})`;
   const counted = and(
@@ -2077,13 +1874,6 @@ async function failureStreak(deps: AppDeps, routineId: string): Promise<number> 
   return streak?.n ?? 0;
 }
 
-/**
- * The failure alert: the routine's agent writes in its creator's DM or in the routine's channel (`policy.alert`).
- * It alerts on the first failure, every 3 in a row and when the routine pauses itself, so a routine that fails every
- * 15 minutes without pausing doesn't flood the conversation. The text goes out in the reader's language
- * (`bodyTemplate`). Posting it in the creator's DM keeps the failure summary (which can quote the event's text)
- * where only the creator reads it; the routine's channel already reads what the routine posts.
- */
 async function alertFailure(
   deps: AppDeps,
   routine: RoutineRow,
@@ -2095,7 +1885,6 @@ async function alertFailure(
   const streak = await failureStreak(deps, routine.id);
   if (!paused && streak !== 1 && streak % 3 !== 0) return;
   const { db } = deps;
-  // A sector's process routine has no agent to write the alert: whoever answers for the sector is told instead.
   if (!routine.agentId) return alertOverseers(deps, routine, run, streak, paused);
   const [agent] = await db
     .select()
@@ -2126,7 +1915,6 @@ async function alertFailure(
       channel,
       author: { type: "agent", id: agent.id },
       body: body.trim(),
-      // One alert per execution, even if the end runs again.
       clientId: `routine-alert:${run.id}`,
       meta: {
         bodyTemplate: template,
@@ -2135,16 +1923,10 @@ async function alertFailure(
       },
     });
   } catch (err) {
-    // The agent left the channel (someone changed it): the notification still tells.
     log.warn("routine.alert_failed", { routineId: routine.id, err });
   }
 }
 
-/**
- * The failure alert of a routine with no agent: a notification to its sector's leads, or to the workspace's admins
- * when it has no sector or the sector has no lead. Its creator already has the run's notice (`afterRun`). The
- * summary can quote the event's text, and both read the sector's work.
- */
 async function alertOverseers(
   deps: AppDeps,
   routine: RoutineRow,
@@ -2198,10 +1980,6 @@ async function alertOverseers(
   }
 }
 
-/**
- * N executions in a row that failed (a failure that already has a retry doesn't count: the chain counts once, on
- * its last attempt) turn the routine off with `pausedReason: failures`.
- */
 async function pauseAfterFailures(deps: AppDeps, routine: RoutineRow, policy: RoutinePolicy) {
   const n = policy.pauseAfterFailures;
   if (n <= 0) return false;
@@ -2216,8 +1994,7 @@ async function pauseAfterFailures(deps: AppDeps, routine: RoutineRow, policy: Ro
         sql`coalesce(${routineExecutions.trigger}, '') <> 'test'`,
       ),
     )
-    // An old row (without `finished_at`) goes in the order by the fire's time, not at the top (NULL comes first in
-    // Postgres in descending order).
+    // Fallback to `at` for legacy rows without `finished_at` (NULLS FIRST in Postgres DESC).
     .orderBy(desc(sql`coalesce(${routineExecutions.finishedAt}, ${routineExecutions.at})`))
     .limit(n);
   if (last.length < n || last.some((r) => r.status !== "failed")) return false;
@@ -2229,7 +2006,6 @@ async function pauseAfterFailures(deps: AppDeps, routine: RoutineRow, policy: Ro
   return !!paused;
 }
 
-/** Runs the next one of this routine's queue, if its time has come. */
 async function drainRoutine(deps: AppDeps, routineId: string): Promise<void> {
   const [next] = await deps.db
     .select()
@@ -2246,14 +2022,9 @@ async function drainRoutine(deps: AppDeps, routineId: string): Promise<void> {
   if (next) await startRoutineRun(deps, next);
 }
 
-/** The runtime's tick: queues that came due (retries and overlap) and executions the server left in the middle. */
 export async function drainQueues(deps: AppDeps): Promise<number> {
   const activeVersion = canUseDurable(deps) ? durableVersion() : null;
-  // Partition all `PENDING`/`ENQUEUED` DBOS routine workflows once:
-  // - `active` (current version) + `staleVersion` (older version) are excluded BEFORE `limit(50)`
-  //   so legacy sweepers never starve and never misclassify older-version DBOS executions as legacy.
-  // - `staleVersion` executions are routed through `startRoutineRun`, which cancels the older-version
-  //   workflow and forks it onto `activeVersion`.
+  // Exclude active and stale-version DBOS workflows before LIMIT(50); fork stale-version ones onto activeVersion.
   const partitioned = activeVersion
     ? await partitionPendingWorkflows("rtn:", activeVersion)
     : { active: new Set<string>(), staleVersion: new Set<string>() };
@@ -2282,9 +2053,7 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
       }
     }
   }
-  // Resume every execution whose old-version workflow was cancelled right before a crash/error prevented
-  // starting the replacement fork. Keyset-paginate all marked handoffs so bursts past 50 never stall, and
-  // exclude ALL `durable_handoff_at IS NOT NULL` rows in SQL before legacy recovery / orphan sweeps run.
+  // Resume marked handoffs via keyset pagination; exclude them before legacy sweeps.
   if (activeVersion) {
     let handoffCursor: string | null = null;
     for (;;) {
@@ -2321,8 +2090,6 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
   }
   const protectedIds = [...new Set([...partitioned.active, ...partitioned.staleVersion, ...dispatched])];
   await recoverInterrupted(deps, protectedIds, activeVersion !== null);
-  // Recorded and never begun: the process fell between recording and running. The row holds the key (the
-  // redelivery comes back `duplicate`), so it is the one that runs; `own` decides who takes it.
   const stale = new Date(deps.now().getTime() - PENDING_STALE_MS);
   const orphans = await deps.db
     .select()
@@ -2350,12 +2117,7 @@ export async function drainQueues(deps: AppDeps): Promise<number> {
   return due.length;
 }
 
-/**
- * A `running` execution older than its time cap plus the slack: the process fell in the middle. It closes as
- * `failed` (`interrupted`), the lock is released and a retry is marked like any failure.
- * DBOS-owned (`PENDING`/`ENQUEUED` on active version) executions are excluded before `LIMIT` so one
- * recovery owner holds each execution and legacy rows are never starved.
- */
+/** Recovers interrupted runs past deadline + grace, excluding DBOS-owned rows before LIMIT. */
 async function recoverInterrupted(deps: AppDeps, protectedIds: readonly string[], excludeHandoffs = false) {
   const { db } = deps;
   const now = deps.now().getTime();
@@ -2369,7 +2131,6 @@ async function recoverInterrupted(deps: AppDeps, protectedIds: readonly string[]
         eq(routineExecutions.status, "running"),
         excludeHandoffs ? isNull(routineExecutions.durableHandoffAt) : undefined,
         protectedIds.length > 0 ? notInArray(routineExecutions.id, [...protectedIds]) : undefined,
-        // The deadline saved when it began (changing the cap later doesn't shorten a live execution).
         or(
           lt(routineExecutions.deadlineAt, expired),
           and(
@@ -2393,25 +2154,15 @@ async function recoverInterrupted(deps: AppDeps, protectedIds: readonly string[]
   }
 }
 
-// ---- Process target ----
-
 const launchers = new WeakMap<object, ProcessLaunchPort>();
 
-/**
- * Binds the process motor that process routines start runs with. The binding follows `deps.config`, which every
- * copy of the deps keeps (a transaction's, the durable workflow's), so the DBOS step finds it too. C0 binds the
- * real `ProcessMotor` at startup; without one, a process routine fails with `process_unavailable`.
- */
+/** Binds process motor onto `deps.config` so DBOS steps inherit it. */
 export function bindRoutineProcessLaunch(deps: Pick<AppDeps, "config">, port: ProcessLaunchPort | null) {
   if (port) launchers.set(deps.config, port);
   else launchers.delete(deps.config);
 }
 
-/**
- * Reads a dot path (`event.payload.rowId`, `webhook.body.items.0.sku`) from the fire's payload. Only own keys of
- * plain objects and array indexes are followed, never a prototype: a path through `__proto__`, `constructor` or
- * `prototype`, a malformed or too deep path, or one that runs out reads as missing (`undefined`).
- */
+/** Reads dot path over own keys and array indices only; blocks `__proto__`, `constructor`, `prototype`. */
 export function readPath(root: unknown, path: string): unknown {
   const parts = path.split(".");
   if (parts.length > MAPPING_MAX_DEPTH) return undefined;
@@ -2427,10 +2178,6 @@ export function readPath(root: unknown, path: string): unknown {
   return at;
 }
 
-/**
- * The run's input: each field read from its path, in field order, as plain JSON. A path that reads nothing leaves
- * its field out (the process's own input schema decides whether it was required) and is listed in `missing`.
- */
 export function mapProcessInput(
   mapping: Record<string, string>,
   root: unknown,
@@ -2447,10 +2194,8 @@ export function mapProcessInput(
   return { input, missing };
 }
 
-/** The most a fire keeps of its structured payload (`RoutineContext.data`); past it, the payload is left out. */
 export const FIRE_DATA_CHARS = 16_000;
 
-/** The payload as plain JSON within FIRE_DATA_CHARS, or null when it doesn't fit (or isn't an object). */
 export function fireData(value: unknown): Record<string, unknown> | null {
   let text: string;
   try {
@@ -2463,19 +2208,13 @@ export function fireData(value: unknown): Record<string, unknown> | null {
   return isPlainObject(parsed) ? parsed : null;
 }
 
-/** What fired a retry chain first, and when: a retry answers with its first attempt's trigger and times. */
 interface Origin {
   trigger: string | null;
   at: Date;
   scheduledFor: Date | null;
 }
 
-/**
- * What a process routine's `inputMapping` reads from: the fire's structured payload (`event`, `webhook`, a test's
- * sample) under the fire's own facts, which the payload can't overwrite: `trigger`, `firedAt` and `scheduledFor`
- * (of the chain's first attempt, so a retry maps the same input), `routine` and `text` (the context the agent
- * would read).
- */
+/** Core facts overlay payload so payload cannot overwrite `trigger`, `firedAt`, `scheduledFor`, `routine`, or `text`. */
 function fireRoot(
   row: RoutineRow,
   origin: Origin,
@@ -2494,7 +2233,6 @@ function fireRoot(
   });
 }
 
-/** What fired the execution first: a retry answers for the attempt it retries (its trigger and its times). */
 async function originOf(deps: AppDeps, run: ExecutionRow): Promise<Origin> {
   if (run.trigger !== "retry" || !run.retryOf)
     return { trigger: run.trigger, at: run.at, scheduledFor: run.scheduledFor };
@@ -2509,11 +2247,7 @@ async function originOf(deps: AppDeps, run: ExecutionRow): Promise<Origin> {
   return root ?? { trigger: null, at: run.at, scheduledFor: null };
 }
 
-/**
- * Whoever a routine runs as (its creator, or the tester of a process's dry run) may still run it: a member of the
- * workspace, and for a routine in a sector an admin or the sector's lead (who may scope a routine to it). A creator
- * demoted or taken out of the sector keeps no way to run it, not even through a webhook secret they already hold.
- */
+/** Creator/tester must still be a member (and admin/lead for sector routines) even with a held webhook secret. */
 export async function launchAuthority(
   db: Db,
   row: Pick<RoutineRow, "workspaceId" | "sectorId">,
@@ -2536,14 +2270,7 @@ const authorityFailure = (authority: "creator_gone" | "sector_authority_lost"): 
         "sector_authority_lost",
       );
 
-/**
- * Checks and builds the process launch; `sendLaunch` sends it. A test run starts a dry run (its writes become
- * "would do" in the process run). The launch key is the retry chain's first execution, so a retried attempt gets
- * the run the first one started. Whoever starts it must still hold the sector (`launchAuthority`), and the process
- * must still be live and of the routine's sector: a process archived or moved since the routine was saved, or a
- * routine moved to another sector, fails without a retry. Only a real event's run carries its id
- * (`sourceEventId`), never a test's sample.
- */
+/** Uses first attempt as launch dedupe key; re-verifies `launchAuthority` and matching sector. */
 async function prepareLaunch(
   deps: AppDeps,
   row: RoutineRow,
@@ -2588,7 +2315,6 @@ async function prepareLaunch(
       routineId: row.id,
       routineExecutionId: run.id,
       sourceEventId: fromEvent && typeof event?.id === "string" ? event.id : null,
-      // The motor reads flag A back from the fire (`routineExecutionId`): its trigger and its payload's `untrusted`.
       untrusted: !!context?.untrusted || origin.trigger === "webhook" || origin.trigger === "email",
       startedBy: { type: "person", id: startedBy },
     },
@@ -2596,11 +2322,6 @@ async function prepareLaunch(
   };
 }
 
-/**
- * Sends a prepared launch to the motor and maps its answer. A paused sector or process and an exhausted budget skip
- * (no retry, and they don't count toward the routine's pause after failures); a process gone or never published
- * fails, as a broken routine does; a motor that throws fails with a retry.
- */
 async function sendLaunch(deps: AppDeps, { launch, missing }: PendingLaunch): Promise<Outcome> {
   const port = launchers.get(deps.config);
   if (!port)
@@ -2625,7 +2346,6 @@ async function sendLaunch(deps: AppDeps, { launch, missing }: PendingLaunch): Pr
       summaryVars: {
         processId: result.run.processId,
         processRunId: result.run.id,
-        // Not `version`: a test run keeps the routine's tested version under that name.
         processVersion: result.run.version,
         ...(result.duplicate ? { duplicate: 1 } : {}),
         ...(missing.length ? { missing: missing.join(",") } : {}),
@@ -2664,8 +2384,6 @@ async function sendLaunch(deps: AppDeps, { launch, missing }: PendingLaunch): Pr
   }
 }
 
-// ---- Sectors ----
-
 async function memberRole(db: Db, workspaceId: string, userId: string): Promise<Role | null> {
   const [m] = await db
     .select({ role: members.role })
@@ -2693,7 +2411,6 @@ async function sectorRole(
   return m?.role ?? null;
 }
 
-/** Whether a person reads a sector's work: an admin, or one of its members. */
 export async function readsSector(
   db: Db,
   workspaceId: string,
@@ -2705,11 +2422,7 @@ export async function readsSector(
   return can(role, "configure") || (await sectorRole(db, workspaceId, sectorId, userId)) !== null;
 }
 
-/**
- * Why the routine's sector keeps it from running now, or null. With `lock`, the sector's row is read `FOR SHARE`:
- * a pause committed first is seen, and one that comes later waits for the claim. A sector row that is gone counts
- * as archived (the foreign key clears `sector_id` first, so it shouldn't happen).
- */
+/** Checks sector stop under `FOR SHARE` when `lock` is true so pauses serialize with claims. */
 export async function sectorStop(
   db: Db,
   workspaceId: string,
@@ -2726,15 +2439,10 @@ export async function sectorStop(
   return sector.status === "paused" || sector.pausedAt ? "sector_paused" : null;
 }
 
-/**
- * A sector a person may scope a routine to: in the workspace, not archived, and one they manage (its lead, or an
- * admin), as the sectors module rules for the sector's own settings.
- */
 export async function requireRoutineSector(
   db: Db,
   me: WorkspaceMember,
   sectorId: string,
-  /** `allowArchived`: the sector a routine leaves, so an archived sector doesn't trap its routines. */
   { allowArchived = false }: { allowArchived?: boolean } = {},
 ): Promise<void> {
   const [sector] = await db
@@ -2747,11 +2455,7 @@ export async function requireRoutineSector(
     throw forbidden("Only the sector's lead or an admin can attach a routine to it");
 }
 
-/**
- * The process a routine may start: in the workspace, not archived, one the person reads (an admin, or a member of
- * its sector), and of the routine's own sector. A process of a sector the person doesn't read answers 404, the same
- * as one that doesn't exist, before the sector is compared: the 400 would tell a foreign process's sector.
- */
+/** Returns 404 before sector check when caller cannot read the process (avoids leaking its sector). */
 export async function requireRoutineProcess(
   db: Db,
   workspaceId: string,
@@ -2774,7 +2478,6 @@ export async function requireRoutineProcess(
     );
 }
 
-/** What the model receives in a routine that writes a document (the cost estimate starts from the same text). */
 export function fileRoutineSystem(agent: Pick<AgentRow, "name" | "handle" | "instructions">): string {
   return (
     `You are ${agent.name} (@${agent.handle}), an AI agent on ${PRODUCT.name}. A routine asks you to ` +
@@ -2790,12 +2493,8 @@ async function execute(
   opts?: { deferDebateAdvance?: boolean },
 ): Promise<Executed> {
   const { db } = deps;
-  // The column's type predates `data`; the row holds a whole `RoutineContext`.
   const context = (run.payload as RoutineContext | null) ?? undefined;
   const target = storedTargetOf(row);
-  // A sector's process routine runs with no agent (the process gates its own steps). Any other routine answers
-  // through its agent, and one archived (or none) fails. Only the agent's checks depend on it: the context checks
-  // below hold for every routine.
   let agent: AgentRow | undefined;
   if (row.agentId !== null) {
     [agent] = await db
@@ -2803,7 +2502,6 @@ async function execute(
       .from(agents)
       .where(and(eq(agents.id, row.agentId), isNull(agents.archivedAt)));
     if (!agent) return fail("routines.run.agent_gone", "The agent was archived", "agent_gone");
-    // A personal-plan agent only runs the routine of whoever paired its runner (before posting the request).
     const planOwner = (await withPlanOwner(db, agent)).planOwnerUserId;
     if (planOwner !== null && planOwner !== row.createdBy)
       return fail("routines.run.personal_plan", `${agent.name} ${PERSONAL_PLAN_TEXT}`, "personal_plan");
@@ -2825,7 +2523,6 @@ async function execute(
         "private_context",
       );
   }
-  // Nor a sector's event to a creator who no longer reads that sector, or to a routine moved out of it.
   if (
     context?.sectorId &&
     ((row.sectorId && row.sectorId !== context.sectorId) ||
@@ -2838,8 +2535,7 @@ async function execute(
     );
   if (target.kind === "process") return prepareLaunch(deps, row, run, target, context);
   if (!agent) return fail("routines.run.agent_gone", "The agent was archived", "agent_gone");
-  // A sector's routine runs as its creator only while they still hold the sector, whatever fired it (a held webhook
-  // secret, a schedule set before they were demoted).
+  // Re-check sector authority at execution time (including webhook/scheduled triggers).
   if (row.sectorId) {
     const authority = await launchAuthority(db, row, row.createdBy);
     if (authority) return authorityFailure(authority);
@@ -2848,7 +2544,6 @@ async function execute(
     ? `${row.prompt}${CONTEXT_SEPARATOR}${context.text.slice(0, ROUTINE_CONTEXT_CHARS)}`
     : row.prompt;
   const stamp = deps.now().toISOString().slice(0, 16).replace("T", " ");
-  // A hard cap: the spend counts for the whole chain (the retries share the same cap).
   const root = run.retryOf ?? run.id;
   const fullTimeoutMs =
     run.deadlineAt && run.startedAt
@@ -2867,7 +2562,6 @@ async function execute(
     deadlineAt: runDeadlineAt,
     effectKey: `rrun:${root}`,
   };
-  // A test run: a write becomes "would do"; review mode: every write asks a person.
   const test = run.trigger === "test";
   const wouldDo: RoutineWouldDo[] = [];
   if (test) limits.mode = { simulate: (e) => wouldDo.push(e) };
@@ -2881,8 +2575,7 @@ async function execute(
         "The tester has no conversation with the agent",
         "channel_gone",
       );
-    // Non-test file writes are guarded by `effect_keys` so a crash after `createFile` commits never
-    // duplicates the document or re-pays the model on DBOS recovery.
+    // Guard non-test file writes with `effect_keys` to prevent duplicate files on recovery.
     const fileEffectKey = `routine-file:${root}`;
     let fileClaimToken: string | null = null;
     if (!test) {
@@ -2911,8 +2604,7 @@ async function execute(
         fileClaimToken = got.token;
       }
     }
-    // Atomic conditional DELETE so a release can NEVER erase a receipt that already committed `done`
-    // (or a claim taken over by another attempt).
+    // Conditional DELETE ensures release never removes a `done` receipt or another attempt's claim.
     const releaseFileClaim = async () => {
       if (!fileClaimToken) return;
       const token = fileClaimToken;
@@ -2939,7 +2631,6 @@ async function execute(
         initiatedBy: row.createdBy,
         source: "routine",
         what: `Routine: ${row.name}`,
-        // A test run is read where it ran (the tester's DM), never by every member.
         ...(test && run.channelId ? { sourceChannelId: run.channelId } : {}),
         system: fileRoutineSystem(agent),
         prompt,
@@ -2978,7 +2669,6 @@ async function execute(
           ],
         };
       }
-      // An archive that landed while the model wrote: the file doesn't go in the archived agent's name.
       const [still] = await db
         .select({ archivedAt: agents.archivedAt })
         .from(agents)
@@ -2990,9 +2680,7 @@ async function execute(
           runId: result.runId,
         };
       }
-      // Commit the file row AND the `effect_keys` receipt in the SAME transaction (`createFile.inTx`).
-      // If post-commit `reindex` throws or the process crashes after commit, the receipt is already
-      // `done` and recovery reuses the committed file without calling the model or creating a duplicate.
+      // Commit file row and `effect_keys` receipt in the same tx so recovery reuses it.
       const claimToken = fileClaimToken;
       const { row: file } = await createFile(deps, {
         workspaceId: row.workspaceId,
@@ -3063,8 +2751,6 @@ async function execute(
     if (!existingDebate && remainingTimeoutMs() <= 0) {
       return fail("routines.run.time_limit", "The routine reached its time limit", "time_limit");
     }
-    // The debate spends from each seated sector's month in its creator's name: only while each is active (a paused
-    // one skips its turns) and they still read it.
     const sectorIds = target.sectorIds ?? [];
     if (!existingDebate)
       for (const sectorId of sectorIds)
@@ -3084,13 +2770,11 @@ async function execute(
       goal: prompt,
       agentIds: target.agentIds,
       sectorIds,
-      // A cross-sector debate is summed up by the routine's own agent (the Principal Agent by default).
       ...(sectorIds.length > 0 ? { leadAgentId: agent.id } : {}),
       roundLimit: target.roundLimit,
       createdBy: { type: "agent", id: agent.id },
       requesterUserId: row.createdBy,
       deferAdvance: opts?.deferDebateAdvance === true,
-      // The goal carries the outside text (email, webhook): the origin is marked, and the search raises flag A.
       origin: {
         kind: "routine",
         agentId: agent.id,
@@ -3106,9 +2790,7 @@ async function execute(
     };
   }
 
-  // A conversation: the routine posts the request in its creator's name, and the agent answers there. A test run
-  // runs in the tester's DM with the agent, in the tester's name (the target channel sees nothing), in a thread of
-  // its own: it never shares the agent's turn with a real run in that DM.
+  // Tests run in the tester's DM inside an isolated thread.
   const tester = test ? testerOf(row, run.summaryVars) : row.createdBy;
   const dm = (userId: string) =>
     openDm(db, {
@@ -3122,8 +2804,7 @@ async function execute(
     return fail("routines.run.channel_gone", "The channel no longer exists", "channel_gone");
   const room = test ? await channelInWorkspace(db, row.workspaceId, await dm(tester)) : channel;
   if (!room) return fail("routines.run.channel_gone", "The channel no longer exists", "channel_gone");
-  // The run is where it posts, from now on: its target may have moved since the fire, and whoever sees the run in
-  // progress (`running`, the history) is whoever reads this channel.
+  // Persist resolved channelId so run visibility tracks where it actually ran.
   await db.update(routineExecutions).set({ channelId: room.id }).where(eq(routineExecutions.id, run.id));
   const [inChannel] = await db
     .select({ id: schema.channelMemberships.memberId })
@@ -3142,7 +2823,6 @@ async function execute(
       "agent_not_in_channel",
     );
   const routineRef = { routineId: row.id, name: row.name };
-  // A routine in the Principal Agent's DM opens a thread of its own, listed in `/agent` like a conversation there.
   const principalDm = target.kind === "dm" && agent.isPrimary;
   const ownThread = test || target.kind === "conversation" || principalDm;
   const { message } = await postMessage(deps, {
@@ -3150,7 +2830,6 @@ async function execute(
     channel: room,
     author: { type: "person", id: tester },
     body: prompt,
-    // One message per attempt: resending the same attempt doesn't post twice.
     clientId: `routine:${run.id}`,
     meta: {
       routine: { ...routineRef, ...(test ? { test: true } : {}) },
@@ -3165,16 +2844,9 @@ async function execute(
   };
   const [trigger] = await db.select().from(messages).where(eq(messages.id, message.id));
   if (!trigger) return { ...fail("routines.run.error", "Message not saved", "error"), ...session };
-  // A test's or the Principal DM's thread exists from its opener on: the run history and `/agent` list it even when
-  // the agent stays silent.
   if (test || principalDm)
     await ensureThread(db, { root: trigger, by: { type: "person", id: tester }, at: deps.now() });
-  // Crash recovery check:
-  // - If the prior run ended in a terminal failure or user/archived cancellation (`errorCode !== "interrupted"`),
-  //   preserve that terminal outcome (using the same mapping as the uninterrupted path) without calling `runFor` again.
-  // - If the prior run completed (`status === "done"`), reuse its reply (or silent outcome) without re-running.
-  // - Only if the prior run was interrupted by crash/shutdown (`errorCode === "interrupted"`) do we fall through
-  //   to start a fresh run (never treating a pre-crash failure notice posted under an interrupted run as `ok`).
+  // On recovery, preserve terminal outcomes and `done` replies; only re-run `errorCode === "interrupted"`.
   const [priorRun] = await db
     .select()
     .from(runs)
@@ -3287,7 +2959,6 @@ async function execute(
       ...withRun,
       ...(test ? { wouldDo: recordedWouldDo } : {}),
     };
-  // In a test run the reply stayed in the DM; in a channel it would go out there.
   if (test && room.id !== channel.id)
     recordedWouldDo.push({
       tool: "reply",
@@ -3325,7 +2996,7 @@ async function loadFinalReply(
       .limit(1);
     return row ?? null;
   }
-  // Fallback for pre-0018 `done` runs where `final_message_id` did not exist.
+  // Fallback for legacy done runs lacking final_message_id.
   const rows = await db
     .select({ id: messages.id, body: messages.body, meta: messages.meta })
     .from(messages)
@@ -3335,7 +3006,6 @@ async function loadFinalReply(
   return reply ? { id: reply.id, body: reply.body } : null;
 }
 
-/** A run's error code → why the execution failed (the caps get no retry). */
 const LIMIT_REASONS: Record<string, string> = {
   budget_exhausted: "budget",
   routine_budget: "routine_budget",
@@ -3343,13 +3013,9 @@ const LIMIT_REASONS: Record<string, string> = {
   time_limit: "time_limit",
 };
 
-/** The most occurrences counted one by one for the record of the times missed in a row (past it: "at least"). */
 export const MISSED_COUNT_CAP = 1000;
 
-/**
- * The latest occurrence of the rule in [notBefore, before), or null. It looks back in windows that double (1 minute,
- * 2, 4...), so a routine late by months costs a few dozen small expansions, never one per missed time.
- */
+/** Doubles lookback windows so long outages stay O(log gap). */
 function latestBefore(rule: RecurrenceRule, anchor: Date, before: Date, notBefore: Date): Date | null {
   const end = before.getTime();
   const floor = notBefore.getTime();
@@ -3362,10 +3028,6 @@ function latestBefore(rule: RecurrenceRule, anchor: Date, before: Date, notBefor
   }
 }
 
-/**
- * How many occurrences fall in [first, last] (both occurrences of the rule). A fixed step (minutely, hourly) is
- * counted by arithmetic; the rest one by one up to MISSED_COUNT_CAP.
- */
 function countBetween(
   rule: RecurrenceRule,
   anchor: Date,
@@ -3385,13 +3047,7 @@ function countBetween(
   return { count: found.length, atLeast: found.length >= MISSED_COUNT_CAP };
 }
 
-/**
- * Routines that came due (the runtime's tick). For each one, moving its next time and recording what it owes
- * happen in one transaction (the compare-and-swap on `nextFireAt` keeps two instances apart): after a fall at any
- * point, either the time is still due or its fire is recorded. The time that runs is the latest one already due;
- * the older ones missed while the server was off become one `missed` record with how many and from when to when.
- * The latest one itself, missed beyond the window, is `missed` under `skip`; under `once` it runs late, up to 7 days.
- */
+/** Advances `nextFireAt` (CAS) and records owed/missed fires in one tx. */
 export async function dueRoutines(deps: AppDeps): Promise<number> {
   const { db } = deps;
   const at = deps.now();
@@ -3421,7 +3077,6 @@ export async function dueRoutines(deps: AppDeps): Promise<number> {
     const fire = await db.transaction(async (tx) => {
       const [claimed] = await tx
         .update(routines)
-        // Without a next time ("once", a series that ended), the routine turns itself off: nothing more to run.
         .set({
           nextFireAt: next,
           ...(next || triggersOf(row).some((t) => !isTimed(t))
@@ -3487,27 +3142,22 @@ export async function dueRoutines(deps: AppDeps): Promise<number> {
       );
     });
     if (!fire) continue;
-    // A fall from here on leaves the fire `pending`: the queue's sweep runs it after PENDING_STALE_MS.
     deps.runtime.track(startRoutineRun(deps, fire), "routine.scheduled");
     started++;
   }
   return started;
 }
 
-/** What an event's filter looks at: who did it, the labels and the text (title and body). */
 export interface EventFacts {
   author: ActorRef | null;
   labels: string[];
   text: string;
 }
 
-/** The most text a filter's expression runs over. */
 export const EVENT_MATCH_CHARS = 4000;
 
-/** The ceiling of one filter check in Postgres; past it, the event doesn't match. */
 export const EVENT_MATCH_TIMEOUT_MS = 500;
 
-/** Checks cut by the `statement_timeout` (the test proves the cut by this count, not by the clock). */
 export const eventMatchStats = { timeouts: 0 };
 
 const isQueryCanceled = (err: unknown) => {
@@ -3515,12 +3165,7 @@ const isQueryCanceled = (err: unknown) => {
   return e?.code === "57014" || e?.cause?.code === "57014";
 };
 
-/**
- * The filter's expression runs in Postgres (`~*`), not in JavaScript: without a group reference or a lookaround,
- * Postgres matches by automaton, without the exponential backtracking of `(a+)+$`. A group reference (`\1`) and a
- * lookaround (`(?=`, `(?!`, `(?<=`, `(?<!`) are refused before (`patternProblem`): a nested lookaround costs n⁴. The
- * `statement_timeout` is the second lock, on real Postgres (PGlite doesn't apply it).
- */
+/** Runs regex in Postgres (`~*`) automaton without backrefs/lookarounds plus `statement_timeout` (PGlite ignores timeout). */
 async function textMatches(db: Db, pattern: string, text: string): Promise<boolean> {
   return db.transaction(async (tx) => {
     await tx.execute(sql.raw(`set local statement_timeout = ${EVENT_MATCH_TIMEOUT_MS}`));
@@ -3532,7 +3177,6 @@ async function textMatches(db: Db, pattern: string, text: string): Promise<boole
   });
 }
 
-/** Whether the filter's expression can be used: null if so, otherwise the error's code. */
 export async function patternProblem(db: Db, pattern: string): Promise<string | null> {
   if (/\\[1-9]|\\k</.test(pattern)) return "routine.pattern_backref";
   if (/\(\?<?[=!]/.test(pattern)) return "routine.pattern_lookaround";
@@ -3544,7 +3188,6 @@ export async function patternProblem(db: Db, pattern: string): Promise<string | 
   }
 }
 
-/** Whether the event passes the trigger's filter: every condition present must match. */
 export async function eventMatches(db: Db, filter: RoutineEventFilter | undefined, facts: EventFacts) {
   if (!filter) return true;
   if (filter.authors?.length) {
@@ -3567,12 +3210,7 @@ export async function eventMatches(db: Db, filter: RoutineEventFilter | undefine
   return true;
 }
 
-/**
- * A workspace event that fires routines (only what people do). The event's id is the dedupe key. Each trigger's
- * filter (author, label, expression) decides before anything is recorded, so an event that doesn't pass doesn't
- * even wake the agent; and the channel the event comes from decides first which routines it may reach at all
- * (`keptInChannel`), whatever their filters say.
- */
+/** Applies channel visibility (`keptInChannel`) before filters; event ID is dedupe key. */
 export async function fireRoutineEvent(
   deps: AppDeps,
   input: {
@@ -3580,13 +3218,9 @@ export async function fireRoutineEvent(
     event: (typeof ROUTINE_EVENTS)[number];
     eventId: string;
     context: string;
-    /** The channel the context comes from: a private one or a DM keeps it among the people who read it. */
     channelId?: string | null;
-    /** Issue subject ID when firing an issue event (resolved automatically for `issue.created`). */
     issueId?: string | null;
-    /** What the filters look at; without it, no author, no labels and the context as the text. */
     facts?: EventFacts;
-    /** The domain event as structured data (`domainEventData`): a process target maps its input from it. */
     data?: Record<string, unknown> | null;
   },
   opts?: { deferStart?: boolean },
@@ -3639,21 +3273,13 @@ export async function fireRoutineEvent(
       triggered.push(reg.run);
       if (!opts?.deferStart) deps.runtime.track(startRoutineRun(deps, reg.run), "routine.event");
     } else if (opts?.deferStart && reg.run?.status === "pending") {
-      // Recovery re-entry after a crash between `registerFire` and clearing the outbox: return the
-      // still-pending execution so the workflow body starts its deterministic `rtn:<id>` workflow immediately.
       triggered.push(reg.run);
     }
   }
   return triggered;
 }
 
-// ---- Domain events ----
-
-/**
- * Whether a routine produced the event, directly or through a process run it started, or an agent did: such an
- * event fires no routine, or two routines could feed each other forever (the oldest events' rule: only what people
- * do fires one). People, outside content (a desk's customer) and the system itself (a calendar reminder) fire.
- */
+/** Blocks events created by routines, routine-started processes, or agents to prevent loops. */
 async function routineMade(db: Db, event: DomainEvent): Promise<boolean> {
   if (event.actor?.type === "agent") return true;
   if (event.source?.startsWith("routine:")) return true;
@@ -3674,12 +3300,7 @@ async function routineMade(db: Db, event: DomainEvent): Promise<boolean> {
   return !!run?.routineId;
 }
 
-/**
- * Whether the event may reach this routine. Whoever created the routine must still be in the workspace. A sector's
- * event reaches only its own sector's routines, or a routine with no sector, and only while the creator reads that
- * sector. A routine in a sector hears nothing once its creator no longer reads the sector, or while the sector is
- * paused or archived (its runs would only skip).
- */
+/** Checks creator membership, sector readability, and active sector state. */
 async function eventReaches(db: Db, row: RoutineRow, event: DomainEvent): Promise<boolean> {
   if (!(await memberRole(db, row.workspaceId, row.createdBy))) return false;
   if (event.sectorId && row.sectorId && event.sectorId !== row.sectorId) return false;
@@ -3688,10 +3309,7 @@ async function eventReaches(db: Db, row: RoutineRow, event: DomainEvent): Promis
   return (await sectorStop(db, row.workspaceId, row.sectorId)) === null;
 }
 
-/**
- * The channel an event's content comes from: the payload's `channelId`, else, for an issue's event (B3 puts the
- * channel on `issue.created` only), the issue's own channel, read here and not from the payload.
- */
+/** Uses payload `channelId`, else reads issue's live channel from DB. */
 async function eventChannel(db: Db, event: DomainEvent): Promise<string | null> {
   if (typeof event.payload.channelId === "string") return event.payload.channelId;
   if (event.subjectKind !== "issue" || !event.subjectId) return null;
@@ -3704,7 +3322,6 @@ async function eventChannel(db: Db, event: DomainEvent): Promise<string | null> 
 
 const textField = (v: unknown) => (typeof v === "string" ? v : "");
 
-/** What a trigger's filter looks at in a domain event: its actor, the payload's labels and its text fields. */
 function domainEventFacts(event: DomainEvent): EventFacts {
   const p = event.payload;
   const labels = Array.isArray(p.labels) ? p.labels.filter((l): l is string => typeof l === "string") : [];
@@ -3715,7 +3332,6 @@ function domainEventFacts(event: DomainEvent): EventFacts {
   return { author: event.actor, labels, text: text.slice(0, EVENT_MATCH_CHARS) };
 }
 
-/** The event as a fire's data (`{ event }`): what a process target maps its input from, with the run's `sourceEventId`. */
 export function domainEventData(event: DomainEvent): Record<string, unknown> | null {
   const meta = {
     id: event.id,
@@ -3734,10 +3350,6 @@ export function domainEventData(event: DomainEvent): Record<string, unknown> | n
   );
 }
 
-/**
- * The fire of a domain event: the agent reads the event as context (marked as outside data when the event carries
- * outside content, flag A, with its source), and a process target maps its input from `event`.
- */
 function domainEventContext(
   event: DomainEvent,
   channelId: string | null,
@@ -3757,16 +3369,7 @@ function domainEventContext(
   };
 }
 
-/**
- * The domain event subscriber: fires the active routines of the event's workspace with an event trigger on its type,
- * whose filters (authors, labels, expression) pass. `issue.created` and `debate.concluded` keep their own producers
- * (`fireRoutineEvent`), whose visibility rules know their content; every other type comes here. The fire's key is
- * the event's id, so a redelivered event (the bus delivers at least once) runs each routine once. An event a
- * routine or an agent made fires nothing (`routineMade`); a private channel's event (`eventChannel`) reaches
- * only the routines `keptInChannel` lets it; an issue's event also checks project scope (`issueReachesRoutine`);
- * and a sector's event stays within what `eventReaches` allows.
- * `processLaunch` binds the process motor for these deps (`bindRoutineProcessLaunch`).
- */
+/** Delivers domain events (except `issue.created`/`debate.concluded`) with event-ID dedupe and ACL checks. */
 export async function handleDomainEventForRoutines(
   deps: AppDeps,
   event: DomainEvent,
@@ -3828,11 +3431,7 @@ export async function handleDomainEventForRoutines(
   return triggered;
 }
 
-/**
- * The routines an event's context may reach. A public channel's (or no channel's) reaches them all. A private
- * channel's or a DM's reaches only a routine whose creator reads that channel and that answers back in it or in
- * the creator's own DM with the agent, so its text never lands where someone outside the channel reads it.
- */
+/** Private/DM events reach only routines whose creator reads the channel and that reply inside it or their DM. */
 async function keptInChannel(db: Db, rows: RoutineRow[], channelId: string | null): Promise<RoutineRow[]> {
   if (channelId === null) return rows;
   const kept: RoutineRow[] = [];
@@ -3840,7 +3439,6 @@ async function keptInChannel(db: Db, rows: RoutineRow[], channelId: string | nul
   return kept;
 }
 
-/** Whether text from `channelId` may reach this routine, by the rule of `keptInChannel`. */
 async function contextReaches(db: Db, row: RoutineRow, channelId: string): Promise<boolean> {
   const channel = await channelInWorkspace(db, row.workspaceId, channelId);
   if (channel?.kind === "channel" && channel.visibility === "public") return true;
@@ -3879,12 +3477,7 @@ function contextIssueRef(
   return null;
 }
 
-/**
- * Whether an issue event may reach this routine. Channel restrictions apply first. For an issue inside a
- * restricted (`sector` / `private`) project, delivery is blocked unless recipient and destination stay within
- * the issue's audience: creator's own DM (while the creator sees the issue), or a process routine of the same
- * sector for a `sector` project with no private channel.
- */
+/** Restricted project issue events deliver only to the creator's DM or a same-sector process routine (no private channel). */
 async function issueReachesRoutine(
   db: Db,
   row: RoutineRow,
@@ -3915,14 +3508,7 @@ async function issueReachesRoutine(
   return false;
 }
 
-/**
- * Who sees it and its runs: whoever created it (one that starts a sector's process, while they still read the
- * sector; any other stays theirs to see and stop); and everyone who reads the target channel or sees the
- * workspace's Drive and debates. A routine that answers in its creator's DM with the agent (`dm`, `conversation`)
- * is the creator's alone. Configuring the workspace doesn't open
- * another person's DM or a private channel one doesn't read. A routine that starts a process is seen by whoever
- * reads its sector's work (its members, and the admins).
- */
+/** DM routines stay creator-only; process routines follow sector visibility; `configure` never bypasses private channels. */
 export async function canSeeRoutine(deps: AppDeps, me: WorkspaceMember, row: RoutineRow): Promise<boolean> {
   const target = storedTargetOf(row);
   if (
@@ -3946,15 +3532,11 @@ export async function canSeeRoutine(deps: AppDeps, me: WorkspaceMember, row: Rou
   return target.kind === "file" || target.kind === "debate";
 }
 
-/**
- * Turning on needs a next time: a "once" that already passed and a series that ended (`until`, `count`) would stay
- * on without ever running. A routine without a timed trigger (event, email, webhook) has none.
- */
 export function nextRunToActivate(list: RoutineTrigger[], now: Date, anchor: Date): Date | null {
   const t = timedTrigger(list);
   if (!t) return null;
   const next = nextRunFor(t, now, anchor);
-  // E12: another trigger (event, email, webhook) still runs it, so it turns on without a next time.
+  // Non-timed triggers still activate with null nextFireAt.
   if (!next && list.some((each) => !isTimed(each))) return null;
   if (!next)
     throw t.kind === "once"
@@ -3963,7 +3545,6 @@ export function nextRunToActivate(list: RoutineTrigger[], now: Date, anchor: Dat
   return next;
 }
 
-/** Creates the routine with its version 1 (`author` published it). */
 export async function insertRoutine(
   deps: AppDeps,
   values: {
@@ -3972,7 +3553,6 @@ export async function insertRoutine(
     active: boolean;
     createdBy: string;
     author: ActorRef;
-    /** The sector it runs for (the caller checked it: `requireRoutineSector`). */
     sectorId?: string | null;
   },
 ): Promise<RoutineRow> {
@@ -4015,25 +3595,17 @@ export async function insertRoutine(
 export interface RoutineEdit {
   content: StoredContent;
   active: boolean;
-  /** A person's explicit pause: no reason is left over (a fire recorded at the series' end doesn't run). */
   paused?: boolean;
-  /** Different triggers were sent: the series starts again now (and so does the `count`). */
   restart: boolean;
   restoredFrom?: number | null;
   clearDraft?: boolean;
-  /** Another sector (null: none); left out, it stays. A setting of the routine, outside its versions. */
   sectorId?: string | null;
 }
 
-/** Equal regardless of key order (Postgres' jsonb reorders what the screen sent). */
 const sameJson = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
-/** The same triggers as published: sending them again doesn't restart the series. */
 export const sameTriggers = (a: RoutineTrigger[], b: RoutineTrigger[]) => sameJson(a, b);
 
-/**
- * E13: a draft kept over a newer version carries only the fields (each policy setting on its own) it changed from
- * its base; the rest stay current.
- */
+/** Rebases draft onto newer version, keeping only fields changed from `base`. */
 export function rebased(base: StoredContent, draft: StoredContent, current: StoredContent): StoredContent {
   const fields = ["name", "prompt", "agentId", "target", "triggers"] as const;
   const untouched = fields.filter((field) => sameJson(draft[field], base[field]));
@@ -4043,20 +3615,14 @@ export function rebased(base: StoredContent, draft: StoredContent, current: Stor
   return { ...draft, ...Object.fromEntries(untouched.map((field) => [field, current[field]])), policy };
 }
 
-/**
- * Saves an edit. Content that differs from the published one becomes a new version (`version` + 1, a row in
- * `routine_versions`); the swap is conditioned on the version read, so two edits at once don't write the same
- * version (the second gets 409 `routine.changed`). Turning on, off and the next time follow the usual rules.
- */
+/** Bumps version with optimistic version check (409 `routine.changed`). */
 export async function saveRoutine(
   deps: AppDeps,
   row: RoutineRow,
   edit: RoutineEdit,
   author: ActorRef,
 ): Promise<RoutineRow> {
-  // An agent's tool can't tell who in the sector asked (or whether anyone did): a sector's routine changes over HTTP.
-  // Load `ToolInputError` lazily to avoid a `content-undo -> routines -> runtime/tools -> control -> content-undo`
-  // module cycle while still reporting a clean tool error instead of failing the run as internal.
+  // Lazy-import ToolInputError to break the content-undo <-> routines <-> tools <-> control cycle.
   if (row.sectorId && author.type === "agent") {
     const { ToolInputError } = await import("./runtime/tools");
     throw new ToolInputError("Sector routines cannot be modified by an agent tool");
@@ -4068,8 +3634,6 @@ export async function saveRoutine(
   const turnedOn = edit.active && !row.active;
   const scheduleChanged = edit.restart || turnedOn;
   const anchor = edit.restart ? now : anchorOf(row);
-  // Turning on again (or changing the time of one that is on) without a next time is an error, not a routine left
-  // on and stopped.
   const nextFireAt = scheduleChanged && edit.active ? nextRunToActivate(content.triggers, now, anchor) : null;
   const webhook = hasWebhook(content.triggers);
   const version = changed ? row.version + 1 : row.version;
@@ -4091,7 +3655,6 @@ export async function saveRoutine(
         ...(turnedOn || edit.paused ? { pausedReason: null } : {}),
         ...(webhook && !row.hookId ? { hookId: newId("hook") } : {}),
         ...(webhook ? {} : { hookId: null, webhookSecret: null }),
-        // Another inbox or folder: the cursor starts again (the first check only marks the position).
         ...(sameJson(emailTrigger(before.triggers), emailTrigger(content.triggers)) ? {} : { cursor: null }),
         ...(edit.clearDraft ? { draft: null } : {}),
         ...(edit.sectorId !== undefined ? { sectorId: edit.sectorId } : {}),
@@ -4101,7 +3664,6 @@ export async function saveRoutine(
     if (!updated)
       throw new HttpError(409, "routine.changed", "Someone changed this routine; reload and try again");
     if (changed) {
-      // A routine from before versions: the version in effect goes into the history before the new one.
       await tx
         .insert(routineVersions)
         .values({
@@ -4123,7 +3685,6 @@ export async function saveRoutine(
         createdAt: now,
       });
     }
-    // A new schedule: the skips marked were for the old series.
     if (edit.restart)
       await tx
         .delete(routineExecutions)
@@ -4146,10 +3707,7 @@ function versionContent(raw: Record<string, unknown>, routineId: string): Stored
   return content;
 }
 
-/**
- * A5 (pending card): an older version's or a draft's content is shown only to an editor who reads where it answers;
- * other viewers see the version's number, author and date.
- */
+/** Historical versions and drafts expose content only to editors who read the destination. */
 export async function readsContent(
   deps: AppDeps,
   viewer: WorkspaceMember,
@@ -4162,7 +3720,6 @@ export async function readsContent(
   );
 }
 
-/** The versions, newest first (a routine from before versions shows the one in effect). */
 export async function versionsOf(db: Db, row: RoutineRow): Promise<RoutineVersion[]> {
   const rows = await db
     .select()
@@ -4188,7 +3745,7 @@ export async function versionsOf(db: Db, row: RoutineRow): Promise<RoutineVersio
   return list;
 }
 
-/** One version at any age, as the list shows it: the editor names a stale draft's conflicts against its base (E13). */
+/** Loads any historical version for rebasing stale drafts. */
 export async function listedVersionOf(db: Db, row: RoutineRow, n: number): Promise<RoutineVersion> {
   const [v] = await db
     .select()
@@ -4202,7 +3759,6 @@ export async function listedVersionOf(db: Db, row: RoutineRow, n: number): Promi
       content: contractView(versionContent(v.content, row.id)),
       createdAt: v.createdAt.toISOString(),
     };
-  // A current version saved before versions were stored is the one the list makes up first.
   const [current] = n === row.version ? await versionsOf(db, row) : [];
   if (current) return current;
   throw notFound("Version not found");
@@ -4218,7 +3774,6 @@ export async function versionOf(db: Db, row: RoutineRow, n: number): Promise<Sto
   return versionContent(v.content, row.id);
 }
 
-/** Saves the draft over `baseVersion` when the screen sent the version it is on, else over the draft's base. */
 export async function saveDraft(
   deps: AppDeps,
   row: RoutineRow,
@@ -4242,12 +3797,11 @@ export async function saveDraft(
   return updated;
 }
 
-/** Who asked for a test run (`by`, saved with the fire); its sample goes to their DM with the agent (A6). */
+/** Requester of a test run (sample goes to their DM). */
 function testerOf(row: RoutineRow, vars: Record<string, string | number> | null | undefined): string {
   return typeof vars?.by === "string" ? vars.by : row.createdBy;
 }
 
-/** A run's summary variables without what the fire kept for itself (the tested content and version, who tested). */
 function publicVars(vars: Record<string, string | number>): Record<string, string | number> {
   const { content: _content, version: _version, by: _by, emailBinding: _emailBinding, ...rest } = vars;
   return rest;

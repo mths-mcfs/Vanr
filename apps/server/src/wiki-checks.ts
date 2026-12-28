@@ -1,22 +1,4 @@
-// The wiki check: orphan pages (no other page links to them), broken links (to a page that doesn't exist or
-// is in the trash) and contradictions between linked pages, which a Haiku checks pair by pair. Each pair is
-// checked once per version of its two pages (`checked`): the next check pays only for the pairs that changed.
-//
-// Orphans and broken links come out when read, from the pages the reader reads: a link to a restricted page
-// is "missing" for whoever doesn't read it, as in the panel, and a link from a restricted page takes no page
-// off their orphans. Only the contradictions (which cost a model) are stored, with page ids, and they show
-// when the reader reads both pages. With the test model (no key), only pairs whose text carries
-// [[reply:...]] are asked: the fake provider would otherwise just repeat the request.
-//
-// Running it: the route ("run now", at most once a minute); a daily tick per workspace is not on yet. Either way `checkWorkspace` claims the workspace's turn in one statement first, so two runs
-// that land together check once.
-//
-// Promoting a page to `official` runs its own check on that page alone (`checkWikiPromotion`), as the
-// promoter reads the wiki: its broken links, the processes and bases it touches, and the official pages
-// closest to it (words and pgvector, searched among the official pages it may meet only, so a page that says
-// the opposite without a single [[link]] still shows however many drafts say the same), each asked against the
-// draft by the same model and budget as the pairs above. A neighbor left unasked (no model, no budget, a
-// failed answer) blocks like a contradiction.
+// Wiki health & promotion checks; orphans/broken links compute per viewer, contradictions store page pairs. Unchecked neighbors block promotion.
 import { createHash } from "node:crypto";
 import type { WikiCheckFinding, WikiCheckReport, WikiDocKind, WikiPolicySpec } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -70,11 +52,8 @@ const {
 } = schema;
 
 export const CHECK_MODEL = "claude-haiku-5-5";
-/** How often a daily tick would check a workspace's wiki (no tick runs it yet). */
 export const CHECK_EVERY_MS = 24 * 3600_000;
-/** "Run now": at most once a minute per workspace (the check calls the model). */
 export const CHECK_NOW_GAP_MS = 60_000;
-/** Pairs the model checks per run (the rest waits for the next one). */
 export const CHECK_PAIRS = 12;
 const PAIR_CHARS = 6000;
 const PAIR_MAX_TOKENS = 512;
@@ -98,7 +77,6 @@ function stripPageTags(text: string): string {
   }
 }
 
-/** The model's answer: `null` without a contradiction; otherwise the short text. */
 export function parseCheck(text: string): string | null {
   const t = text.trim();
   if (!t || /^NONE\b/i.test(t)) return null;
@@ -110,13 +88,11 @@ const pairKey = (a: { id: string; version: number }, b: { id: string; version: n
 
 type PageRow = { id: string; title: string; body: string; version: number };
 
-/** Who answers the check: the workspace's model, and whether it is the test model. */
 export interface CheckModel {
   provider: ModelProvider;
   test: boolean;
 }
 
-/** Whether the workspace's month budget stopped the check before every pair was asked. */
 type PairOutcome = { summary: string | null } | "skipped" | "out_of_budget";
 
 async function askPair(
@@ -126,14 +102,12 @@ async function askPair(
   a: PageRow,
   b: PageRow,
 ): Promise<PairOutcome> {
-  // With the test model, only the pairs made for it (with [[reply:...]]).
   if (model.test && !/\[\[reply:/.test(a.body + b.body)) return "skipped";
   const text = (p: PageRow) => stripPageTags(p.body.slice(0, PAIR_CHARS));
   const title = (p: PageRow) => p.title.replace(/[<>"]/g, "");
   const prompt = `<page title="${title(a)}">\n${text(a)}\n</page>\n\n<page title="${title(b)}">\n${text(b)}\n</page>`;
   const modelId = utilityModelFor(model.provider, CHECK_MODEL);
   try {
-    // Each pair reserves on the workspace's month budget before it is asked.
     const out = await onWorkspaceBudget(
       deps,
       {
@@ -174,10 +148,6 @@ async function askPair(
   }
 }
 
-/**
- * Runs the workspace's check and stores the contradictions (null model: none is asked this time). Out of the month's
- * budget it stops asking (the pairs left wait for the next check) and says so.
- */
 async function runCheck(
   deps: AppDeps,
   workspaceId: string,
@@ -204,7 +174,6 @@ async function runCheck(
     .where(and(eq(pageLinks.workspaceId, workspaceId), isNull(source.deletedAt), eq(pageLinks.embed, false)));
 
   const findings: Stored[] = [];
-  // Contradictions: pairs of linked pages, once per version of the pair.
   const [prev] = await db.select().from(wikiChecks).where(eq(wikiChecks.workspaceId, workspaceId));
   const checked: Record<string, string> = { ...(prev?.checked ?? {}) };
   const pairs = new Map<string, [PageRow, PageRow]>();
@@ -239,7 +208,6 @@ async function runCheck(
     const summary = checked[key];
     if (summary) findings.push({ kind: "contradiction", pageIds: [a.id, b.id], summary });
   }
-  // Only the current pairs stay in the cache (an old version doesn't come back), up to MAX_CHECKED.
   const keep = Object.fromEntries(
     Object.entries(checked)
       .filter(([k]) => pairs.has(k))
@@ -256,10 +224,6 @@ async function runCheck(
   return { outOfBudget };
 }
 
-/**
- * Takes the workspace's turn: writes the new `ranAt` only if the last check is older than `gapMs`, in one
- * statement. Whoever comes after (another tick, another click) sees the new `ranAt` and doesn't run.
- */
 export async function claimCheck(deps: AppDeps, workspaceId: string, gapMs: number): Promise<boolean> {
   const now = deps.now();
   const claimed = await deps.db
@@ -274,12 +238,6 @@ export async function claimCheck(deps: AppDeps, workspaceId: string, gapMs: numb
   return claimed.length > 0;
 }
 
-/**
- * Checks a workspace's wiki if its turn is free (`gapMs` since the last check): "busy" when another run has it,
- * "out_of_budget" when the month's budget stopped it before every pair was asked (what it found is stored). The
- * model is looked up first, before the claim writes anything. The run is the server's background work, so stopping
- * the server waits for it before the database closes.
- */
 export async function checkWorkspace(
   deps: AppDeps,
   workspaceId: string,
@@ -294,13 +252,8 @@ export async function checkWorkspace(
   return (await work).outOfBudget ? "out_of_budget" : "ran";
 }
 
-/**
- * The wiki's health as the reader sees it: orphans and broken links counted only among the pages they read
- * (now, not at the last check) and the last check's contradictions between two pages they read.
- */
 export async function readChecks(db: Db, viewer: WikiViewer): Promise<WikiCheckReport> {
   const [row] = await db.select().from(wikiChecks).where(eq(wikiChecks.workspaceId, viewer.workspaceId));
-  // Also the trashed ones: a link to a page in the trash the reader reads is "trashed", not "missing".
   const readable = await db
     .select({
       id: knowledgePages.id,
@@ -330,8 +283,6 @@ export async function readChecks(db: Db, viewer: WikiViewer): Promise<WikiCheckR
         .where(and(eq(pageLinks.workspaceId, viewer.workspaceId), eq(pageLinks.embed, false)))
         .orderBy(asc(pageLinks.sourceId), asc(pageLinks.ordinal))
     : [];
-  // Each link where it leads for the reader: a page they don't read changes nothing they see.
-  // In the pages' order (by slug), never by ids or rows: the answer depends only on what the reader reads.
   const fromMine = stored
     .filter((l) => ref(l.sourceId))
     .sort((a, b) => {
@@ -357,7 +308,6 @@ export async function readChecks(db: Db, viewer: WikiViewer): Promise<WikiCheckR
     broken.add(key);
     brokenFindings.push({ kind: "broken_link", page, target: l.text, state: target ? "trashed" : "missing" });
   }
-  // An orphan: nobody links to it. A pinned page counts as a way in; a one-page wiki has no orphan.
   if (live.length > 1)
     for (const p of live)
       if (!inbound.has(p.id) && !p.pinned)
@@ -382,7 +332,6 @@ const storedFinding = z.object({
   summary: z.string(),
 });
 
-/** The stored contradictions, read back from the jsonb column (anything else in it is skipped). */
 function storedFindings(raw: readonly unknown[]): Stored[] {
   return raw.flatMap((f) => {
     const parsed = storedFinding.safeParse(f);
@@ -390,55 +339,35 @@ function storedFindings(raw: readonly unknown[]): Stored[] {
   });
 }
 
-/** Official pages the promotion asks the model about: the closest ones the search finds. */
 export const PROMOTION_NEIGHBORS = 5;
-/** Words of the page that make the search's query. */
 const QUERY_WORDS = 48;
-/** Processes and bases a report lists. */
 const MAX_IMPACTED = 50;
 
 type PageRef = { slug: string; title: string };
 type ContradictionPageRef = PageRef & { version: number; currentVersion?: number };
 
-/** What promoting a page would run into, as the promoter reads the wiki. Nothing here names a page they can't read. */
 export interface PromotionReport {
   pageId: string;
   version: number;
-  /** What the governor approves: the page's document fields at `version`. */
   document: { docKind: WikiDocKind; sectorId: string | null; policySpec: WikiPolicySpec | null };
-  /** Links of the page that lead nowhere for the promoter: they block the promotion. */
   brokenLinks: { target: string; state: "missing" | "trashed" }[];
-  /** Official pages the model found saying the opposite: they block the promotion. */
   contradictions: { page: ContradictionPageRef; summary: string }[];
-  /** The official pages the search found closest, asked or not. */
   neighbors: (PageRef & { docKind: WikiDocKind; sectorId: string | null })[];
-  /** Processes the page governs: its sector's, or every sector's for a workspace policy. */
   impactedProcesses: { id: string; name: string; sectorId: string; status: string }[];
-  /** Bases whose rows watch a premise of the page, or that sit inside it. */
   impactedBases: { id: string; title: string }[];
-  /** A model answered every neighbor. */
   modelChecked: boolean;
-  /**
-   * Official pages no model compared (no model, the budget, a failed or empty answer, a vector search that
-   * failed, pages awaiting their embedding past the cap): they block the promotion.
-   */
   uncheckedNeighbors: number;
-  /** The official pages the check compared against (ids and versions): the promotion commits only over them. */
   officialSnapshot: string;
-  /** Canonical SHA-256 hash of the report's findings, official snapshot and check mode for `expect`. */
   reportHash: string;
-  /** The month's budget stopped the questions before every neighbor was asked. */
   outOfBudget: boolean;
   testModel: boolean;
 }
 
-/** Canonical SHA-256 hash of broken links (independent of length or count). */
 export function brokenLinksHash(links: readonly { target: string; state: string }[]): string {
   const items = links.map((l) => `${l.state}:${l.target}`).sort();
   return createHash("sha256").update(JSON.stringify(items)).digest("hex");
 }
 
-/** Canonical SHA-256 hash binding a promotion confirmation to the exact report shown. */
 export function promotionReportHash(
   r: Pick<
     PromotionReport,
@@ -468,11 +397,9 @@ export function promotionReportHash(
     .digest("hex");
 }
 
-/** Whether the report keeps a page from becoming official without an override. */
 export const blocksPromotion = (r: PromotionReport) =>
   r.brokenLinks.length > 0 || r.contradictions.length > 0 || r.uncheckedNeighbors > 0;
 
-/** The page's words as a search query: letters and digits only, so nothing in the text becomes an operator. */
 export function neighborQuery(title: string, body: string): string {
   const words = new Set<string>();
   for (const w of `${title} ${body.slice(0, 4000)}`.match(/[\p{L}\p{N}]+/gu) ?? []) {
@@ -483,7 +410,6 @@ export function neighborQuery(title: string, body: string): string {
   return [...words].join(" ");
 }
 
-/** The page's own links that lead nowhere for the viewer (the panel's rule): missing or in the trash. */
 export async function brokenLinksOf(
   db: Db,
   page: WikiRow,
@@ -527,11 +453,7 @@ export async function brokenLinksOf(
   return out;
 }
 
-/**
- * The official pages `page` meets, as `viewer` reads them: a sector page meets its sector's and the
- * workspace's; a workspace page meets every sector's. Must be used on a query that LEFT JOINs `officialRev`
- * via `officialRevisionJoinOn()`.
- */
+/** Requires LEFT JOIN `officialRev` via `officialRevisionJoinOn()`. */
 function meetsSql(page: WikiRow, viewer: WikiViewer): SQL {
   return and(
     eq(knowledgePages.workspaceId, page.workspaceId),
@@ -543,12 +465,10 @@ function meetsSql(page: WikiRow, viewer: WikiViewer): SQL {
   ) as SQL;
 }
 
-/** Active official pages whose tip still matches their pinned official version (so `search_chunks` is current). */
 function tipOfficialMeetsSql(page: WikiRow, viewer: WikiViewer): SQL {
   return and(meetsSql(page, viewer), eq(knowledgePages.docStatus, "official")) as SQL;
 }
 
-/** The ids and pinned official versions of the official pages `page` meets, as one hash (excluding `page` itself). */
 export async function officialSnapshot(db: Db, page: WikiRow, viewer: WikiViewer): Promise<string> {
   const rows = await db
     .select({ id: knowledgePages.id, version: officialColumns.version })
@@ -561,7 +481,6 @@ export async function officialSnapshot(db: Db, page: WikiRow, viewer: WikiViewer
     .digest("hex");
 }
 
-/** The query's embedding, recorded in the ledger like the search's own. */
 async function queryVector(deps: AppDeps, embedder: Embedder, workspaceId: string, words: string) {
   const { vectors, tokens } = await embedder.embed([words], "query");
   await deps.ledger.record(
@@ -592,14 +511,7 @@ type OfficialNeighbor = {
   sectorId: string | null;
 };
 
-/**
- * The official pages closest to the page: a lexical leg (any of its words) and, with pgvector and an
- * embedder, a vector leg, both searched among the tip-official pages it meets only (`tipOfficialMeetsSql`
- * inside the query, before the limit, so no number of drafts pushes an official page out), fused by rank
- * (RRF). Official pages whose tip diverged into review (`doc_status = 'draft' AND official_version IS NOT NULL`)
- * are excluded from `search_chunks` (which indexes only the tip) and have their pinned official revisions
- * compared directly, counting any excess past `PROMOTION_NEIGHBORS` in `unsearched`.
- */
+/** RRF search over tip-official pages; diverged draft-over-official pages compare pinned revisions directly. */
 async function neighborsOf(
   deps: AppDeps,
   page: WikiRow,
@@ -607,9 +519,7 @@ async function neighborsOf(
 ): Promise<{ rows: OfficialNeighbor[]; unsearched: number }> {
   const embedder = embedderFor(deps.config, deps.fetchExternal);
   const access = dbAccess(deps.db);
-  // A cloud embedder sees workspace and public-channel text only (the index's `canEmbed` rule): it never
-  // embeds private or private-channel pages, and a non-embeddable draft is never sent to it, so its vector
-  // leg is skipped like a failed one.
+  // Skip cloud embedder for non-embeddable pages; treat as unsearched.
   const cloudOnly = !!embedder && !embedder.isLocal;
   const embeddableSql = cloudOnly
     ? or(
@@ -623,8 +533,7 @@ async function neighborsOf(
       )
     : undefined;
   const words = neighborQuery(page.title, page.body);
-  // When no searchable term remains (for instance short CJK text), neither search leg can run: count every
-  // eligible official page as unsearched rather than letting the draft pass unchecked.
+  // Empty query terms count all eligible official pages as unsearched (fail closed).
   if (!words) {
     const [eligible] = await deps.db
       .select({ n: count() })
@@ -653,8 +562,7 @@ async function neighborsOf(
     !cloudOnly ||
     page.access === null ||
     (page.access.kind === "channel" && (await access.isPublicChannel(page.access.channelId)));
-  // Official pages still waiting for their embedding (one promoted a moment ago) can't be found by vector:
-  // they are compared directly, after the search's own; past the cap they count as unsearched.
+  // Pending embeddings are compared directly; excess past cap counts as unsearched.
   let pending: string[] = [];
   let pendingCondition: SQL | undefined;
   let vectorFailed = false;
@@ -666,7 +574,6 @@ async function neighborsOf(
       const chunk = (cond: SQL) =>
         sql`exists (select 1 from ${searchChunks} where ${searchChunks.workspaceId} = ${page.workspaceId} and ${searchChunks.sourceKind} = 'wiki' and ${searchChunks.sourceId} = ${knowledgePages.id} and ${cond})`;
       const embedded = chunk(sql`embedding is not null and embedding_model = ${v.key}`);
-      // Chunks the index marked `none` (never embedded) wait for nothing, unless others are queued.
       const queued = chunk(sql`embed_state in ('pending', 'working')`);
       const never = chunk(sql`embed_state = 'none'`);
       const cond = and(
@@ -709,9 +616,7 @@ async function neighborsOf(
   const pendingTaken = pending.filter((id) => !seen.has(id)).slice(0, PROMOTION_NEIGHBORS);
   for (const id of pendingTaken) seen.add(id);
 
-  // Diverged official pages (`draft` with `official_version`): their `search_chunks` index the draft tip,
-  // not the pinned official revision, so compare their pinned revisions directly (excluding IDs already selected
-  // above to avoid duplicates under concurrent edits).
+  // Compare pinned revisions directly for diverged official pages (search_chunks holds draft tip).
   const divergedTop = await deps.db
     .select({ id: knowledgePages.id })
     .from(knowledgePages)
@@ -745,10 +650,7 @@ async function neighborsOf(
     : [];
   const byId = new Map(found.map((r) => [r.id, r]));
   const rows = order.flatMap((id) => byId.get(id) ?? []);
-  // Count every eligible official page not in `comparedIds` that still needs direct comparison: diverged
-  // official pages, pending-embedding tip-official pages (including any that were pending in the vector
-  // snapshot even if their embeddings finished right after `near`), or (when vector search failed/skipped)
-  // any embeddable tip-official page. A single COUNT(*) over one OR avoids double-counting and cap drift.
+  // Single COUNT(*) over OR counts all remaining uncompared official pages without drift.
   const leftoverPending = pending.filter((id) => !comparedIds.has(id));
   const tipUnsearchedCondition = vectorFailed
     ? and(eq(knowledgePages.docStatus, "official"), embeddableSql)
@@ -812,18 +714,12 @@ async function impactedOf(db: Db, page: WikiRow) {
   return { impactedProcesses, impactedBases: watched };
 }
 
-/**
- * The promotion check of `page` (its text as saved now), as `viewer` reads the wiki. The deterministic
- * part (links, processes, bases) needs no model; the neighbors are asked only with one, on the workspace's
- * month budget. It writes nothing: the promotion decides with the report.
- */
 export async function checkWikiPromotion(
   deps: AppDeps,
   page: WikiRow,
   viewer: WikiViewer,
   opts: { model: () => Promise<ModelProvider | { error: string }> },
 ): Promise<PromotionReport> {
-  // Taken first: an official page that lands after it changes the snapshot, and the promotion checks again.
   const snapshot = await officialSnapshot(deps.db, page, viewer);
   const [brokenLinks, { rows: neighbors, unsearched }, impacted, lookup] = await Promise.all([
     brokenLinksOf(deps.db, page, viewer),
@@ -848,7 +744,6 @@ export async function checkWikiPromotion(
         break;
       }
       if (res === "failed") continue;
-      // "skipped": the test model, asked only the pairs made for it, answers the others with no contradiction.
       answered++;
       if (res !== "skipped") {
         evaluated++;

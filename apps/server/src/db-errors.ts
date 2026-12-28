@@ -1,4 +1,3 @@
-/** SQLSTATE code of the error (Drizzle wraps the driver error in `cause`). */
 export function pgCode(err: unknown): string | null {
   let cur: unknown = err;
   for (let i = 0; i < 5 && typeof cur === "object" && cur !== null; i++) {

@@ -1,7 +1,4 @@
-// Drive text extraction (runs inside the extraction Worker): PDF per page, Office, OpenDocument, EPUB, HTML and
-// plain text become markdown per page. An outside file is hostile: the zip is read as a stream counting the bytes
-// that come out (a zip bomb stops at the limit, even with a size that lies in the header), and the total text has a
-// cap.
+// Drive text extraction in Worker: counts inflated stream bytes (ignores lying zip headers) to stop zip bombs.
 
 import { isTextual, isZipDocument } from "@vanr/engine/file-type";
 import { Unzip, UnzipInflate, zipSync } from "fflate";
@@ -12,15 +9,10 @@ export interface Page {
 }
 
 export interface ExtractLimits {
-  /** Uncompressed bytes per file inside the zip. */
   entryBytes: number;
-  /** Uncompressed bytes in the whole zip. */
   zipBytes: number;
-  /** Entries read from the zip. */
   entries: number;
-  /** Text characters in the result (the rest is cut). */
   textChars: number;
-  /** Maximum bytes read from the native extractor's stdout before killing it. */
   stdoutBytes?: number;
 }
 
@@ -38,7 +30,6 @@ export class ExtractError extends Error {}
 
 export const EXTRACT_TIMEOUT_MS = 60_000;
 
-/** Reads the chosen entries of the zip, stopping at the limit (counts what comes out of inflate, not the header). */
 export function readZip(
   bytes: Uint8Array,
   want: (name: string) => boolean,
@@ -107,25 +98,15 @@ function concat(parts: Uint8Array[], size: number): Uint8Array {
 
 async function pdf(bytes: Uint8Array): Promise<Page[]> {
   const { extractText, getDocumentProxy } = await import("unpdf");
-  // Runs in the Worker, which is terminated at the end: no need to free the document.
   const { text } = await extractText(await getDocumentProxy(bytes), { mergePages: false });
   return text.map((t, i) => ({ page: i + 1, markdown: t.trim() })).filter((p) => p.markdown);
 }
 
-/**
- * The parts of a zip document that hold text (an EPUB chapter may have no extension). Media, fonts and embedded files
- * are never inflated.
- */
 const TEXT_PART = /(?:\.(?:xml|rels|xhtml|html?|opf|ncx)|(?:^|\/)[^./]+)$/i;
 
-/** Told the process that reads the document, and null when it ended: whoever has the deadline can kill it. */
 export type OnChild = (pid: number | null) => void;
 
-/**
- * Office, OpenDocument and EPUB through Xberg, in a process of its own (see extract-native.ts). Xberg gets a new
- * zip with only the parts that passed the limits: it finds entries through the central directory and `readZip`
- * through the local headers, so the original could show each of them a different file.
- */
+/** Runs Xberg on a repacked zip of vetted entries only (local-header vs central-directory mismatch safety). */
 async function readStdoutCapped(
   stream: ReadableStream<Uint8Array> | number | undefined,
   maxBytes: number,
@@ -162,11 +143,7 @@ const ATTR_ID = /\sId\s*=\s*(["'])(.*?)\1/s;
 const ATTR_TARGET = /\sTarget\s*=\s*(["'])(.*?)\1/s;
 const ATTR_REL_ID = /\s\w+:id\s*=\s*(["'])(.*?)\1/s;
 
-/**
- * Computes the presentation's slide display order as slide file numbers (`slideN.xml` -> `N`), bounded by
- * `maxSlides`, or `null` if this archive is not a PPTX or its slide-order metadata is missing/unparseable.
- * Runs inside the ZIP Worker so raw presentation XML never crosses to or is parsed on the main thread.
- */
+/** Computes PPTX slide display order inside the Worker so raw XML never crosses to main thread. */
 function parseSlideOrder(parts: Map<string, Uint8Array>, maxSlides: number): number[] | null {
   const presentationBytes = parts.get("ppt/presentation.xml");
   const relsBytes = parts.get("ppt/_rels/presentation.xml.rels");
@@ -193,12 +170,7 @@ function parseSlideOrder(parts: Map<string, Uint8Array>, maxSlides: number): num
   return shown.length ? shown : null;
 }
 
-/**
- * Phase A of zip-document extraction (runs inside a terminable Worker off the main thread): validates and
- * inflates only text parts within `limits`, repacks them into a clean uncompressed ZIP for Xberg, and
- * pre-computes any PPTX slide display order as a bounded integer array (never transferring raw XML to the
- * main thread). Spawns no child process.
- */
+/** Phase A (Worker): inflates vetted text parts into a clean zip and computes PPTX slide order. */
 export function prepareZipArchive(
   bytes: Uint8Array,
   limits: ExtractLimits = DEFAULT_LIMITS,
@@ -239,7 +211,6 @@ async function runNativeExtract(
       try {
         child.kill("SIGKILL");
       } catch {
-        // Already exited.
       }
       await child.exited.catch(() => {});
       reaped = true;
@@ -249,7 +220,6 @@ async function runNativeExtract(
     try {
       child.kill("SIGKILL");
     } catch {
-      // Already exited.
     }
   };
   signal?.addEventListener("abort", onAbort, { once: true });
@@ -298,11 +268,7 @@ async function zipDocument(
   return runNativeExtract(prepared.stdin, type, limits, prepared.slideOrder, onChild, signal);
 }
 
-/**
- * Phase B of zip-document extraction (runs directly under the main supervisor): executes ONLY the async
- * native Xberg subprocess on already-sanitized archive bytes with a hard timeout, guaranteeing the child
- * handle is always killed and reaped (`child.exited`) before settling.
- */
+/** Phase B (main): runs Xberg subprocess on vetted zip with hard timeout and guaranteed reap. */
 export async function extractPreparedZipDocument(
   stdin: Uint8Array,
   type: string,
@@ -324,7 +290,6 @@ export async function extractPreparedZipDocument(
   }
 }
 
-/** Xberg numbers the slides by their files (slide1.xml, slide2.xml); reorder into presentation display order in O(n log n). */
 function inSlideOrder(pages: Page[], slideOrder: number[] | null): Page[] {
   if (!slideOrder?.length) return pages;
   const shownPos = new Map<number, number>();
@@ -343,7 +308,6 @@ function inSlideOrder(pages: Page[], slideOrder: number[] | null): Page[] {
     .sort((a, b) => a.page - b.page);
 }
 
-/** The page's main content as markdown, without navigation, scripts and other chrome. Nothing is fetched. */
 async function html(source: string): Promise<Page[]> {
   const [{ Defuddle }, { parseHTML }] = await Promise.all([import("defuddle/node"), import("linkedom")]);
   // linkedom takes the first tag of a fragment as the document.
@@ -358,7 +322,6 @@ async function html(source: string): Promise<Page[]> {
   return markdown ? [{ page: 1, markdown }] : [];
 }
 
-/** Cuts the total text at the cap, page by page. */
 export function capped(pages: Page[], max: number): Page[] {
   const out: Page[] = [];
   let left = max;
@@ -370,7 +333,6 @@ export function capped(pages: Page[], max: number): Page[] {
   return out;
 }
 
-/** Text per page of the file, by the detected type. A type without text (image, video) returns []. */
 export async function extractPages(
   bytes: Uint8Array,
   type: string,
@@ -388,10 +350,7 @@ export async function extractPages(
   return capped(pages, limits.textChars);
 }
 
-/**
- * Worker handler for Phase A zip preparation when `drive-extract-core.ts` is launched directly as a Worker.
- * Ignores messages without `zipPrep`, so importing this module from `extract-worker.ts` has no effect.
- */
+/** Direct Worker entry for Phase A; ignored when imported from extract-worker.ts. */
 if (!Bun.isMainThread) {
   const scope = globalThis as unknown as Pick<Worker, "addEventListener" | "postMessage">;
   scope.addEventListener("message", (e: MessageEvent<unknown>) => {

@@ -1,7 +1,3 @@
-// "Waiting on you" derived from the request, not from the event: the notice waits while the request behind it
-// (approval, question, secret, browser, debate turn, command or assignment) is open in the database.
-// notify checks it on creation, and the tick closes the notice of a request that was resolved by a path that
-// forgot to close it (or that closed it before the notice existed).
 import { type Db, schema } from "@vanr/engine/db";
 import { type RequestRef, requestOf } from "@vanr/engine/notify-rules";
 import { inArray, sql } from "drizzle-orm";
@@ -23,11 +19,6 @@ export interface WaitingKey {
 
 const keyOf = (k: WaitingKey) => `${k.userId}|${k.groupKey}`;
 
-/**
- * State of the request behind each notice: `open`, `closed` (exists and was resolved), `missing` (the row
- * was not found: deleted, or still in an unfinished transaction) or `unknown` (a groupKey with no request
- * we know how to check, which counts as open).
- */
 export type RequestState = "open" | "closed" | "missing" | "unknown";
 
 export async function requestStates(db: Db, keys: readonly WaitingKey[]): Promise<Map<string, RequestState>> {
@@ -87,7 +78,6 @@ export async function requestStates(db: Db, keys: readonly WaitingKey[]): Promis
   }
   const interventionIds = idsOf("intervention", idOf);
   if (interventionIds.length) {
-    // "active": the person already took over the browser; the notice closes (the runner pairing routes do the same).
     const rows = await db
       .select({ id: browserInterventions.id, open: sql<boolean>`${browserInterventions.status} = 'pending'` })
       .from(browserInterventions)
@@ -107,8 +97,6 @@ export async function requestStates(db: Db, keys: readonly WaitingKey[]): Promis
       .from(debates)
       .where(inArray(debates.id, debateIds));
     const seen = new Set(rows.map((r) => r.id));
-    // Debates: the round is parallel, so every person who still has to answer has the turn (the
-    // same rule as `pendingPeople` in the debate module), not only the head of the queue.
     const due = new Map(
       rows
         .filter((r) => r.status === "open" && r.phase !== "concluding")
@@ -140,8 +128,6 @@ export async function requestStates(db: Db, keys: readonly WaitingKey[]): Promis
   }
   const assignmentIds = idsOf("assignment", (r) => (r.type === "assignment" ? r.assignmentId : ""));
   if (assignmentIds.length) {
-    // Question, join request and submission of an assignment: open while the assignment is not over (the end closes
-    // all its notices; the answer to each request closes its own in the assignment routes).
     const rows = await db
       .select({ id: assignments.id, open: sql<boolean>`${assignments.status} not in ('done', 'canceled')` })
       .from(assignments)
@@ -154,10 +140,8 @@ export async function requestStates(db: Db, keys: readonly WaitingKey[]): Promis
 
 export { keyOf as waitingKeyOf };
 
-/** Only a notice request that has existed for this long counts as missing (it may be inside a transaction). */
 export const MISSING_GRACE_MS = 60_000;
 
-/** The request behind the notice ended: resolved, or missing for longer than the grace period. */
 export function requestEnded(state: RequestState | undefined, updatedAt: Date, now: Date): boolean {
   return (
     state === "closed" || (state === "missing" && now.getTime() - updatedAt.getTime() > MISSING_GRACE_MS)

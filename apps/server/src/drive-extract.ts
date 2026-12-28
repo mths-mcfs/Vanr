@@ -1,8 +1,4 @@
-// The Drive's extraction queue: each version of a file with text (PDF, Office, HTML, large text, audio when there
-// is a Whisper server) or an image goes in as `pending`; the tick claims with SKIP LOCKED (two servers don't take
-// the same one), extracts in a Worker with a deadline, saves the markdown per page and the thumbnail, and reindexes
-// the file in the search. A claim that stalled (the server went down in the middle) goes back to the queue after
-// 10 min; after 3 attempts it gives up with an error.
+// Drive extraction queue: claims with SKIP LOCKED, extracts off-thread with deadline, reclaims stale claims after 10 min.
 import { schema } from "@vanr/engine/db";
 import {
   isLegacyOffice,
@@ -28,18 +24,10 @@ import { reindex } from "./search-index";
 
 const { files, fileVersions } = schema;
 
-/** A file larger than this is not read to extract (it stays without text and without a thumbnail). */
 export const MAX_EXTRACT_BYTES = 100 * 1024 * 1024;
 const STALE_MS = 10 * 60_000;
-/** Attempts for a failure OF THE FILE (its content breaks the extractor); storage outages don't count. */
 const MAX_ATTEMPTS = 3;
-/**
- * The storage outage backoff: the first wait is 1 min, doubling up to 1 h per wait. Once the outage has lasted
- * 24 h (time already gone by since its first failure, not counting the wait about to start) the version is
- * marked with STORAGE_GAVE_UP, and once an hour a new pass tries it again (ready once the bucket is back).
- * When the outage began and the count of waits live in the reason (`storage unavailable since <ISO>; wait
- * N`): the schema has no field for them.
- */
+/** Exponential storage backoff (1 min -> 1 h); records start/wait count in reason text. */
 export const STORAGE_BACKOFF = {
   firstMs: 60_000,
   maxMs: 60 * 60_000,
@@ -50,26 +38,21 @@ export const STORAGE_GAVE_UP = "storage unavailable for over 24 h";
 const STORAGE_WAIT = /^storage unavailable since (\S+); wait (\d+)$/;
 const waitOf = (n: number) => Math.min(STORAGE_BACKOFF.firstMs * 2 ** (n - 1), STORAGE_BACKOFF.maxMs);
 
-/** The outage this version is waiting out: when it began and how many waits it had (none: a new one). */
 function outageOf(reason: string | null): { since: number; waits: number } | null {
   const m = STORAGE_WAIT.exec(reason ?? "");
   const since = m ? Date.parse(m[1] ?? "") : Number.NaN;
   return m && Number.isFinite(since) ? { since, waits: Number(m[2]) } : null;
 }
-/** An image with more pixels than this doesn't become a thumbnail (decompression bomb). */
 const MAX_THUMB_PIXELS = 40_000_000;
 const THUMB_TYPES = /^image\/(png|jpeg|gif|webp|avif)$/;
 const AUDIO_TYPES = /^audio\/(mpeg|wav|ogg|mp4|webm)$/;
 export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
-/** With 4 versions per pass, the last one still starts before its claim goes stale. */
 export const WHISPER_TIMEOUT_MS = 2 * 60_000;
 export const WHISPER_TIMEOUT_ERROR = "whisper transcription timed out";
 
-/** The types the extraction Worker reads. */
 const hasText = (type: string) =>
   type === "application/pdf" || type === "text/html" || isTextual(type) || isZipDocument(type);
 
-/** Does this version have something to extract (text or a thumbnail)? */
 export function extractable(type: string, drive: AppDeps["config"]["drive"]): boolean {
   return (
     hasText(type) ||
@@ -86,11 +69,7 @@ type ZipPrepMessage =
   | { ok: true; empty: false; stdin: Uint8Array; slideOrder: number[] | null }
   | { ok: false; error: string };
 
-/**
- * Phase A of zip extraction: runs synchronous `readZip`, `zipSync`, and PPTX slide-order parsing inside a
- * terminable Worker so slow or hostile archives never block the server's main event loop and can be
- * preempted cleanly with zero native child processes spawned inside the Worker.
- */
+/** Phase A in a terminable Worker (no child processes) so hostile zips never block the event loop. */
 function prepareZipInWorker(
   bytes: Uint8Array,
   timeoutMs: number,
@@ -132,14 +111,7 @@ function prepareZipInWorker(
   });
 }
 
-/**
- * Extracts off the request path with a deadline.
- * - Zip documents use a split-phase pipeline: Phase A runs synchronous zip inflation and archive rebuild in
- *   a terminable Worker (never blocking the main event loop, never spawning children); Phase B runs ONLY the
- *   async native extractor subprocess directly under this supervisor so the child handle is always killed
- *   and reaped before settling.
- * - Pure-JS extractors (PDF, HTML, text) run in a Worker with a hard timeout.
- */
+/** Zip docs split Phase A (Worker) and Phase B (supervised Xberg subprocess); pure-JS extractors run in Worker. */
 export async function extractInWorker(
   bytes: Uint8Array,
   type: string,
@@ -161,7 +133,6 @@ export async function extractInWorker(
       try {
         process.kill(pid, "SIGKILL");
       } catch {
-        // It ended by itself just before.
       }
     };
     const cleanup = () => {
@@ -216,7 +187,6 @@ async function thumbnail(bytes: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(out);
 }
 
-/** Office to PDF through Gotenberg (LibreOffice). Only with GOTENBERG_URL; without Docker here, not verified. */
 async function officeToPdf(url: string, bytes: Uint8Array, fileName: string): Promise<Uint8Array> {
   const form = new FormData();
   form.set("files", new Blob([bytes]), fileName);
@@ -232,7 +202,6 @@ async function officeToPdf(url: string, bytes: Uint8Array, fileName: string): Pr
   return pdf;
 }
 
-/** Speech to text through a whisper.cpp server. Only with WHISPER_URL. */
 async function transcribe(
   url: string,
   bytes: Uint8Array,
@@ -265,7 +234,6 @@ async function transcribe(
 
 type VersionRow = typeof fileVersions.$inferSelect;
 
-/** Claims up to `batch` versions (pending, or stalled for more than 10 min). */
 async function claim(deps: AppDeps, batch: number): Promise<VersionRow[]> {
   const now = deps.now();
   return deps.db.transaction(async (tx) => {
@@ -286,7 +254,6 @@ async function claim(deps: AppDeps, batch: number): Promise<VersionRow[]> {
               eq(fileVersions.extractStatus, "working"),
               lt(fileVersions.extractClaimedAt, new Date(now.getTime() - STALE_MS)),
             ),
-            // Marked after a long storage outage: tried again once an hour.
             and(
               eq(fileVersions.extractStatus, "failed"),
               eq(fileVersions.extractError, STORAGE_GAVE_UP),
@@ -313,10 +280,7 @@ async function claim(deps: AppDeps, batch: number): Promise<VersionRow[]> {
   });
 }
 
-/**
- * The row as this pass claimed it: the claim's mark is the `extractClaimedAt` it set. A pass whose claim went
- * stale and was taken by another one matches nothing, so it can't record its result over the winner's.
- */
+/** Fences writes by `extractClaimedAt` so a stale worker cannot overwrite a new claim's result. */
 const ownClaim = (v: VersionRow) =>
   and(
     eq(fileVersions.fileId, v.fileId),
@@ -331,7 +295,7 @@ async function finish(
   set: Partial<VersionRow>,
   written: string[],
 ): Promise<void> {
-  // The thumbnail and the preview sent to a bucket are recorded only if it is still the saved destination.
+  // Record bucket outputs only if destination bucket has not changed.
   const saved = await deps.db.transaction(async (tx) => {
     await confirmBlobs(tx, written);
     return tx
@@ -340,24 +304,18 @@ async function finish(
       .where(ownClaim(v))
       .returning({ id: fileVersions.fileId });
   });
-  // The claim was lost (another pass took it after it went stale) or the version went away (the trash was
-  // emptied): nothing was recorded, so only what this pass wrote, under its own keys, is removed.
+  // Claim lost or version gone: delete only blobs written by this pass.
   if (!saved.length) for (const key of written) await discardBlob(deps.blobs, key);
 }
 
-/**
- * The storage couldn't answer (or changed under the write): not the file's fault. The attempt is given back
- * and the version waits for the next one (1 min, doubling to 1 h); after 24 h of waits it is marked with
- * STORAGE_GAVE_UP, which a pass once an hour undoes when the bucket is back.
- */
+/** Refunds the attempt and backs off on storage outage; marks STORAGE_GAVE_UP after 24 h. */
 async function waitForStorage(deps: AppDeps, v: VersionRow, written: string[]): Promise<void> {
   for (const key of written) await discardBlob(deps.blobs, key);
   const now = deps.now().getTime();
   const outage = outageOf(v.extractError);
   const since = outage?.since ?? now;
   const waits = (outage?.waits ?? 0) + 1;
-  // Only the time already gone by counts. A clock that went back (now before `since`) gives a negative
-  // elapsed time: it keeps waiting, and the outage keeps its start.
+  // Negative elapsed time (clock stepped back) keeps waiting without resetting outage start.
   const gaveUp = v.extractError === STORAGE_GAVE_UP || now - since >= STORAGE_BACKOFF.giveUpMs;
   log.warn("drive.extract_storage_unavailable", { fileId: v.fileId, version: v.version, waits, gaveUp });
   const attempts = Math.max(0, v.extractAttempts - 1);
@@ -374,7 +332,6 @@ async function waitForStorage(deps: AppDeps, v: VersionRow, written: string[]): 
         : {
             extractStatus: "working",
             extractError: `storage unavailable since ${new Date(since).toISOString()}; wait ${waits}`,
-            // The stale-claim rule takes it back once the wait has passed.
             extractClaimedAt: new Date(now - STALE_MS + waitOf(waits)),
             extractAttempts: attempts,
           },
@@ -392,7 +349,6 @@ async function extractOne(
     await finish(deps, v, { extractStatus: "failed", extractError: "gave up after repeated failures" }, []);
     return;
   }
-  // A file trashed right after claim is skipped without opening its blob or spending an attempt.
   const [parent] = await deps.db
     .select({ deletedAt: files.deletedAt })
     .from(files)
@@ -417,7 +373,7 @@ async function extractOne(
     const type = v.detectedType ?? sniffType(bytes.subarray(0, SNIFF_BYTES), v.fileName ?? "") ?? "";
     const set: Partial<VersionRow> = { extractStatus: "ready", extractError: null };
     if (THUMB_TYPES.test(type)) {
-      // A key per attempt: a pass that lost its claim removes only its own thumbnail, never the winner's.
+      // Per-attempt key so a stale pass never deletes the winner's thumbnail.
       const key = `${v.blobKey}.thumb-${randomId(8)}.webp`;
       await deps.blobs.put(key, await thumbnail(bytes), "image/webp");
       written.push(key);
@@ -432,7 +388,6 @@ async function extractOne(
       await deps.blobs.put(key, pdf, "application/pdf");
       written.push(key);
       set.previewKey = key;
-      // The old formats (.doc, .xls, .ppt) only have text through the PDF.
       if (isLegacyOffice(type)) {
         source = pdf;
         sourceType = "application/pdf";
@@ -442,7 +397,7 @@ async function extractOne(
     if (whisper && AUDIO_TYPES.test(type)) {
       set.pages = await transcribe(whisper, bytes, v.fileName ?? "audio", whisperTimeoutMs);
     } else if (hasText(sourceType)) {
-      // The Worker keeps the bytes (transferred): send a copy if the thumbnail still uses them.
+      // Transfer a copy when thumbnail generation still needs `bytes`.
       set.pages = await extractInWorker(source === bytes ? bytes.slice() : source, sourceType, timeoutMs);
     }
     await finish(deps, v, set, written);
@@ -453,12 +408,10 @@ async function extractOne(
     }
     const message = err instanceof Error ? err.message.slice(0, 300) : "extraction failed";
     log.warn("drive.extract_failed", { fileId: v.fileId, version: v.version, err: message });
-    // An error of the file (corrupt, large, deadline) is final; it is the stalled claim that goes back to the queue.
     await finish(deps, v, { extractStatus: "failed", extractError: message }, written);
   }
 }
 
-/** One round of the queue (the runtime's tick). Returns how many versions it handled. */
 export async function extractPending(
   deps: AppDeps,
   opts: { batch?: number; timeoutMs?: number; whisperTimeoutMs?: number } = {},
@@ -477,7 +430,6 @@ export async function extractPending(
       });
     }
   }
-  // Search: only the current version of each live file counts.
   const ids = [...new Set(claimed.map((v) => v.fileId))];
   if (ids.length) {
     const current = await deps.db

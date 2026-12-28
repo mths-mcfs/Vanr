@@ -1,7 +1,4 @@
-// Each person's notification inbox in the workspace. One notice per source (groupKey): new notices from the
-// same source add to the `count` and to the actors. Every notice that changes goes out as notification.shown
-// (or .hidden) and right after it notification.counts_updated goes out with every counter (an event with only
-// unread and waiting left all, mentions and reactions wrong).
+// Per-user notification inbox grouped by `groupKey`; emits shown/hidden followed by counts_updated.
 import type {
   AppNotification,
   NotificationCounts,
@@ -38,14 +35,8 @@ const { notifications, issues } = schema;
 type Row = typeof notifications.$inferSelect;
 type Actor = { type: "person" | "agent"; id: string };
 
-/**
- * Mentions: someone talks to me (mention or DM). An agent's question, a secret and an assignment's requests use
- * `question_for_you`, which is already "waiting on you": counting it as a mention too put the same notice in two
- * tabs and inflated the mentions counter.
- */
 const MENTION_KINDS: readonly NotificationKind[] = ["mention", "dm"];
 const MAX_ACTORS = 5;
-/** The messages a grouped notice already counted (`once`), kept in its source apart from the latest one. */
 const MAX_COUNTED = 50;
 const RECLASSIFY_CHUNK = 1_000;
 const countedOf = (source: Record<string, unknown>): string[] =>
@@ -76,11 +67,9 @@ export function toNotification(row: Row): AppNotification {
   };
 }
 
-/** In the inbox: not done and not snoozed (or the snooze already ended). */
 const visible = (now: Date): SQL =>
   sql`${notifications.doneAt} is null and (${notifications.mutedUntil} is null or ${notifications.mutedUntil} <= ${now.toISOString()}::timestamptz)`;
 
-/** Revalidates issue-backed notices against live visibility so revoked project/channel access hides them immediately. */
 export function accessibleSourceSql(workspaceId: string, userId: string): SQL {
   const issueId = sql`case when jsonb_typeof(${notifications.source} -> 'issueId') = 'string' then ${notifications.source} ->> 'issueId' else null end`;
   return sql`(${issueId} is null or exists (
@@ -120,13 +109,8 @@ export function filterSql(filter: NotificationFilter): SQL | undefined {
   }
 }
 
-/**
- * Notices that already have their own badge in the sidebar: approval (Approvals badge) and an assignment's request
- * (Threads badge). Adding them to the Notifications badge too counted the same request twice.
- */
 const countedElsewhere = sql`(starts_with(${notifications.groupKey}, 'approval:') or starts_with(${notifications.groupKey}, 'assignment:'))`;
 
-/** "Action needed" that asks for action: an open request, or a DM or mention not read yet. */
 const needsAction = sql`(${notifications.tab} = 'action_needed' and (${notifications.waiting} or ${notifications.readAt} is null))`;
 
 export async function countsFor(
@@ -172,10 +156,6 @@ async function publishCounts(deps: AppDeps, workspaceId: string, userId: string)
   deps.hub.toUser(workspaceId, userId, { type: "notification.counts_updated", counts, ...counts });
 }
 
-/**
- * Tells each person that their notices changed (it leaves the inbox when done or snoozed; otherwise it enters or
- * updates) and sends the counters once per person at the end.
- */
 export async function publishNotifications(deps: AppDeps, rows: Row[]) {
   const now = deps.now();
   const people = new Map<string, { workspaceId: string; userId: string }>();
@@ -198,7 +178,6 @@ export async function publishNotifications(deps: AppDeps, rows: Row[]) {
 
 export const publishNotification = (deps: AppDeps, row: Row) => publishNotifications(deps, [row]);
 
-/** The newest wins, but the reaction emojis add up in the group. */
 function mergeLatest(
   old: Record<string, unknown>,
   next: AppNotification["latest"],
@@ -210,30 +189,17 @@ function mergeLatest(
   return { ...next, emojis: [...new Set([...before, ...next.emojis])] };
 }
 
-/**
- * `notify(recipient, kind, reason, priority)`: every feature notifies someone only through here.
- * - `userId`: recipient. `kind`: kind (text and filter). `reason`: reason shown on the row (the kind's default
- *   in REASON_OF_KIND). `priority`: what the notifier asks for (`critical` breaks through quiet hours with an
- *   open request; `action_needed` and `fyi` choose the tab when the person has no rule).
- * - `waiting`: there is an open request behind it (the `groupKey` says which, in notify-rules `requestOf`). The
- *   notice only waits while the request is open in the database.
- */
 interface NotifyInput {
   workspaceId: string;
   userId: string;
   kind: NotificationKind;
   reason?: NotificationReason;
   priority?: NotificationPriority;
-  /** Source: notices with the same key become a single row. */
   groupKey: string;
   actor?: Actor;
   waiting?: boolean;
   source: AppNotification["source"];
   latest: AppNotification["latest"];
-  /**
-   * The message this notice is about counts once: a notice for it again (its post's effects retried) delivers
-   * again but doesn't add to the count or bring a done notice back.
-   */
   once?: boolean;
 }
 
@@ -251,20 +217,11 @@ function classifyFor(input: NotifyInput, waiting: boolean, settings: Notificatio
   );
 }
 
-/**
- * News that cancels the snooze: any new event on the notice except a reaction, which is only noise. Whoever
- * wants to hide it for good marks it done.
- */
 const cancelsSnooze = (kind: NotificationKind) => kind !== "reaction";
 
-/**
- * Creates or adds to a notice. A done notice that gets news comes back to the inbox as new; an open notice adds
- * one to `count`, puts the actor first and becomes unread again. Then it schedules push and email.
- */
 export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
   const { db } = deps;
   const at = deps.now();
-  // The request was already resolved (answered before the notice went out): nothing to wait for.
   if (input.waiting) {
     const key = { userId: input.userId, groupKey: input.groupKey };
     const state = (await requestStates(db, [key])).get(waitingKeyOf(key));
@@ -276,15 +233,11 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
     eq(notifications.userId, input.userId),
     eq(notifications.groupKey, input.groupKey),
   );
-  // The whole read-merge-write runs in one transaction with the group's row locked (FOR UPDATE): the count,
-  // the actors, the latest (with its emojis), the reopening of a done notice and the snooze are all decided on
-  // the row as it is now, so notices for one group at the same time add up instead of overwriting each other.
-  // A first notice that loses the insert to another one waits for it (the unique index) and adds to it.
+  // Lock group row (`FOR UPDATE`) across read-merge-write so concurrent notices accumulate cleanly.
   const once = input.once && input.source.messageId ? input.source.messageId : null;
   const row = await db.transaction(async (tx) => {
     if (once) {
-      // The message locked as it is now: a delete that came first leaves no notice, and one that comes later waits
-      // for this write and then takes the text from it.
+      // Lock message row so concurrent delete either skips notice or strips its text.
       const [live] = await tx
         .select({ deletedAt: schema.messages.deletedAt })
         .from(schema.messages)
@@ -363,22 +316,16 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
         })
         .onConflictDoNothing()
         .returning();
-      // Another notice from the same source went in at the same time: on the second round, add to it.
       if (inserted[0]) return inserted[0];
     }
     return null;
   });
-  // Outside the transaction: the realtime event and the counters read what was committed.
   if (row) {
     await publishNotification(deps, row);
     await scheduleDeliveries(deps, row, { settings });
   }
 }
 
-/**
- * The notice's reason ended (approval decided, question answered, turn passed): closes the open notices of that
- * source. Without `userId`, everyone's.
- */
 export async function closeNotifications(
   deps: AppDeps,
   workspaceId: string,
@@ -399,7 +346,6 @@ export async function closeNotifications(
       and(
         eq(notifications.workspaceId, workspaceId),
         eq(notifications.groupKey, groupKey),
-        // Open, or still marked as waiting (a notice the person took out of the inbox before).
         or(isNull(notifications.doneAt), eq(notifications.waiting, true)),
         userId ? eq(notifications.userId, userId) : undefined,
       ),
@@ -408,7 +354,6 @@ export async function closeNotifications(
   await publishNotifications(deps, rows);
 }
 
-/** Closes every group that starts with the prefix (e.g. everything of an assignment that ended). */
 export async function closeNotificationGroups(deps: AppDeps, workspaceId: string, prefix: string) {
   const at = deps.now();
   const rows = await deps.db
@@ -425,11 +370,6 @@ export async function closeNotificationGroups(deps: AppDeps, workspaceId: string
   await publishNotifications(deps, rows);
 }
 
-/**
- * The group shrank (e.g. someone removed their reaction). The caller says what still exists, counted at the
- * source: how many items and who, from the newest to the oldest. The notice's actor list keeps only the latest
- * ones and can't decide it. With nothing left, the notice goes away.
- */
 export async function shrinkGroup(
   deps: AppDeps,
   workspaceId: string,
@@ -456,7 +396,6 @@ export async function shrinkGroup(
   await publishNotifications(deps, rows);
 }
 
-/** Snoozes that ended come back to the inbox as unread (the client has no clock for that). */
 async function wakeSnoozed(deps: AppDeps) {
   const at = deps.now();
   const rows = await deps.db
@@ -473,10 +412,6 @@ async function wakeSnoozed(deps: AppDeps) {
   await publishNotifications(deps, rows);
 }
 
-/**
- * Reminder (apart from snooze): the notice stays in the inbox and, at the time, comes back to the top as unread
- * and goes out by push, even in "FYI".
- */
 async function wakeReminders(deps: AppDeps) {
   const at = deps.now();
   const rows = await deps.db
@@ -494,11 +429,6 @@ async function wakeReminders(deps: AppDeps) {
 
 const RECONCILE_PAGE = 500;
 
-/**
- * "Waiting on you" derived from the request: closes the notice whose request was resolved or deleted, even if
- * whoever resolved it didn't call closeNotifications. Goes through every waiting notice, in pages by id: a fixed
- * window would get stuck on the requests that stay open.
- */
 async function reconcileWaiting(deps: AppDeps): Promise<number> {
   const at = deps.now();
   let after = "";
@@ -529,7 +459,6 @@ async function reconcileWaiting(deps: AppDeps): Promise<number> {
   return closed;
 }
 
-/** Everything of the inbox that runs on the runtime's tick. */
 export async function notificationTick(deps: AppDeps) {
   await reconcileWaiting(deps);
   await wakeSnoozed(deps);
@@ -619,8 +548,7 @@ async function applyReclassifyPatches(
   const missedIds: string[] = [];
   for (let i = 0; i < patches.length; i += RECLASSIFY_CHUNK) {
     const slice = patches.slice(i, i + RECLASSIFY_CHUNK);
-    // Commit each chunk so row locks release before the next chunk (avoiding cross-chunk deadlocks
-    // with read-all), while holding FOR SHARE on notification_settings for each chunk's lifetime.
+    // Commit per chunk holding FOR SHARE on notification_settings to avoid cross-chunk deadlocks.
     const rows = await deps.db.transaction(async (tx) => {
       const [ns] = await tx
         .select({
@@ -677,8 +605,7 @@ async function applyReclassifyPatches(
       break;
     }
     if (rows.length > 0) {
-      // Publish immediately after each chunk commits so chunk 1 events never trail behind a
-      // later rule change or read-all that runs between chunks.
+      // Publish per chunk so events stay ordered relative to concurrent read-all/rule changes.
       await publishNotifications(deps, rows);
       count += rows.length;
     }
@@ -710,10 +637,6 @@ async function latestSettings(
   return row ? parseSettings(row.settings) : fallback;
 }
 
-/**
- * The person changed their rules: redoes the tab of their notices in the workspace that aren't done. An open
- * request stays in "Action needed" (classify makes sure).
- */
 export async function reclassify(
   deps: AppDeps,
   workspaceId: string,
@@ -770,10 +693,6 @@ export async function reclassify(
 
 const RETENTION_DAYS = 90;
 
-/**
- * Retention: a notice idle for more than 3 months (no news since then) is deleted, except a saved one and one
- * still waiting on the person (an open request doesn't go away). Runs on the tick, in batches.
- */
 async function purgeOldNotifications(deps: AppDeps): Promise<number> {
   const cutoff = new Date(deps.now().getTime() - RETENTION_DAYS * 86_400_000);
   const old = deps.db
@@ -793,7 +712,6 @@ async function purgeOldNotifications(deps: AppDeps): Promise<number> {
     userId: notifications.userId,
     doneAt: notifications.doneAt,
   });
-  // Whoever had the notice in the inbox sees it go away and the counter change.
   const people = new Map<string, { workspaceId: string; userId: string }>();
   for (const row of gone) {
     if (!row.doneAt)
@@ -804,7 +722,6 @@ async function purgeOldNotifications(deps: AppDeps): Promise<number> {
   return gone.length;
 }
 
-/** A page of the inbox: waiting first, then the newest. Opaque cursor "w|updatedAt|id". */
 export async function listNotifications(
   db: Db,
   input: {
@@ -823,8 +740,6 @@ export async function listNotifications(
     const at = new Date(ts ?? "");
     if (id && !Number.isNaN(at.getTime())) {
       const older = sql`(${notifications.updatedAt}, ${notifications.id}) < (${at.toISOString()}::timestamptz, ${id})`;
-      // The order is "waiting first": after the last waiting one come the older waiting ones and then
-      // every one that isn't waiting.
       after = waiting
         ? or(eq(notifications.waiting, false), and(eq(notifications.waiting, true), older))
         : and(eq(notifications.waiting, false), older);

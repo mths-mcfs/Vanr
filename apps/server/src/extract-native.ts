@@ -1,7 +1,4 @@
-// Xberg in a short-lived process: the zip comes in on stdin and the pages go out on stdout. It is native code, so
-// ending the extraction Worker doesn't stop it, and a 2 KB document that cites the same chapter, slide or link
-// thousands of times grows past its own limits. Here the memory and the deadline are ours, and reaching either one
-// ends this process, never the server.
+// Isolated Xberg subprocess so hostile zip-expansion bombs can be killed for memory/deadline without hitting the server.
 import { type ExtractInput, type ExtractionConfig, extract } from "@xberg-io/xberg";
 import { capped, EXTRACT_TIMEOUT_MS, type ExtractLimits, type Page } from "./drive-extract-core";
 
@@ -30,19 +27,13 @@ const config: ExtractionConfig = {
   },
 };
 
-/** Up to this many columns, a sheet keeps the header and the separator of its whole width. */
 const WIDE_SHEET = 50;
 
-/**
- * Xberg fills the sheet's whole rectangle: two distant cells are thousands of empty ones. The empty rows go away, and
- * so do the empty cells after the last value of a row. The other cells keep their column, with a long run of empty
- * ones before them written as bare bars.
- */
+/** Strips empty Excel rows/trailing empty columns while preserving column positions. */
 function withoutEmptyCells(sheet: string): string {
   const lines = sheet.split("\n");
   const top = lines.findIndex((line) => line.startsWith("|"));
   if (top < 0) return sheet;
-  // An empty cell is two spaces between bars; `\|` is a bar of the text.
   const trimmed = (row: string) => {
     let end = row.length;
     while (row.endsWith("|  |", end) && row[end - 5] !== "\\") end -= 3;
@@ -67,7 +58,6 @@ async function read(): Promise<Page[]> {
   const { results, errors } = await extract(input, config);
   const doc = results?.[0];
   if (!doc) throw new Error(errors?.[0]?.message ?? "nothing was read");
-  // Formats without pages of their own (OpenDocument text, EPUB) only have the whole text.
   const pages = doc.pages?.length
     ? doc.pages.map((p) => ({
         page: p.pageNumber,

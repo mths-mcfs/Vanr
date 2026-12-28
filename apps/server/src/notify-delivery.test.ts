@@ -1,6 +1,3 @@
-// A notification email followed from the provider's answer to the delivery row: it only becomes `sent` when
-// the provider accepted it; a rejection worth retrying goes back to the queue with a growing wait and goes out
-// on a later pass, and a final one is recorded as failed with its reason.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { DEFAULT_SETTINGS } from "@vanr/engine/notify-rules";
@@ -13,10 +10,8 @@ import type { RunningServer } from "./server";
 const S = schema;
 let clock = new Date("2026-11-14T12:00:00Z");
 let server: RunningServer;
-/** The provider's next answers, in order (a number is an HTTP status; `silent` never answers). */
 let answers: (number | "silent")[] = [];
 let requests = 0;
-/** The idempotency key each request to the provider carried. */
 let keys: (string | null)[] = [];
 
 const provider: typeof fetch = Object.assign(
@@ -108,7 +103,6 @@ describe("email delivery of a notification", () => {
     const db = server.deps.db;
     const racing = new Proxy(db, {
       get(target, key) {
-        // The old pre-insert lookup read no sent row before the previous delivery finished.
         if (key === "select")
           return (fields: Parameters<typeof db.select>[0]) =>
             fields?.id === S.notificationDeliveries.id
@@ -168,13 +162,11 @@ describe("email delivery of a notification", () => {
         note: `email_${reason}`,
         dueAt: later(2).toISOString(),
       });
-      // Not due yet: the same pass time sends nothing.
       expect(await drainDeliveries(server.deps)).toBe(0);
       clock = later(2);
       expect(await drainDeliveries(server.deps)).toBe(1);
       expect(await row()).toMatchObject({ status: "sent", attempts: 2 });
       expect(requests).toBe(2);
-      // Both attempts are the same delivery to the provider: an accepted first one isn't sent again.
       expect(keys).toEqual([`notification-delivery/${delivery}`, `notification-delivery/${delivery}`]);
     });
   }
@@ -206,11 +198,6 @@ describe("email delivery of a notification", () => {
   });
 });
 
-/**
- * A double of Resend's idempotency contract: an accepted key is kept with its body; the same key and body
- * answer the first response without sending again, the same key with another body answers 409
- * `invalid_idempotent_request`. The first accepted request loses its response on the way back.
- */
 function resendWithKeys() {
   const kept = new Map<string, string>();
   const sentBodies: string[] = [];
@@ -254,7 +241,6 @@ describe("email delivery against the provider's idempotency keys", () => {
     try {
       expect(await drainDeliveries(server.deps)).toBe(0);
       expect(await row()).toMatchObject({ status: "pending", note: "email_timeout" });
-      // The author and the text of the notice change before the retry: the email would be another body.
       const [d] = await server.deps.db
         .select()
         .from(S.notificationDeliveries)

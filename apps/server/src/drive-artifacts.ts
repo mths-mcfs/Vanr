@@ -1,5 +1,3 @@
-// Drive binary artifact generator: structured declarative specs -> real PDF, DOCX, PPTX, and XLSX binaries
-// stored through Vanr Drive's upload validation, blob storage, MIME sniffing, and file versioning.
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -236,7 +234,6 @@ export interface GenerateOptions {
   maxPages?: number;
 }
 
-/** Sanitizes a user-supplied filename and forces the canonical extension for `format`. */
 export function artifactFileName(
   format: ArtifactFormat,
   preferred: string | undefined,
@@ -257,7 +254,6 @@ export function artifactFileName(
   return `${base || "artifact"}${ext}`;
 }
 
-/** Enforces cumulative text and cell budgets before running any writer. */
 function checkSpecBudgets(spec: ArtifactSpec): void {
   let totalText = 0;
   const addText = (s: string | undefined) => {
@@ -290,7 +286,6 @@ function checkSpecBudgets(spec: ArtifactSpec): void {
             );
           }
         }
-        // Count every generated cell (header row + full column width per data row), including empty padded cells.
         totalTableCells += block.headers.length * (1 + block.rows.length);
         if (totalTableCells > ARTIFACT_LIMITS.maxTotalCells) {
           throw new HttpError(400, "artifact.too_many_cells", "Artifact tables exceed maximum cell limit", {
@@ -351,11 +346,10 @@ function checkSpecBudgets(spec: ArtifactSpec): void {
   }
 }
 
-// ---------- PDF writer (Unicode Roboto TTF unwrapped from Apache-2.0 roboto-fontface WOFF1) ----------
+// PDF writer (Unicode Roboto TTF unwrapped from Apache-2.0 roboto-fontface WOFF1)
 
 const moduleRequire = createRequire(fileURLToPath(import.meta.url));
 
-/** Unwraps a WOFF1 container into a standard TrueType (.ttf) buffer so pdf-lib subsetting produces valid FontFile2 streams. */
 function woffToTtf(woff: Uint8Array): Uint8Array {
   const view = new DataView(woff.buffer, woff.byteOffset, woff.byteLength);
   if (woff.byteLength < 44 || view.getUint32(0) !== 0x774f4646) {
@@ -414,7 +408,6 @@ function loadPdfFonts(): { regular: Uint8Array; bold: Uint8Array } {
   return cachedPdfFonts;
 }
 
-/** Replaces only control characters and codepoints absent from the embedded font so pdf-lib never throws. */
 function sanitizeForFont(text: string, charset: ReadonlySet<number>): string {
   const normalized = text.replace(/\r\n?/g, "\n").replace(/\t/g, "  ");
   let out = "";
@@ -464,7 +457,6 @@ function wrapText(
         current = word;
         continue;
       }
-      // Single token wider than line: split by codepoint.
       let chunk = "";
       for (const ch of word) {
         const next = chunk + ch;
@@ -733,8 +725,6 @@ async function generatePdf(spec: z.infer<typeof pdfSpecSchema>, maxPages: number
   return new Uint8Array(await doc.save());
 }
 
-// ---------- DOCX writer ----------
-
 async function generateDocx(spec: z.infer<typeof docxSpecSchema>): Promise<Uint8Array> {
   const children: (Paragraph | Table)[] = [
     new Paragraph({
@@ -832,8 +822,6 @@ async function generateDocx(spec: z.infer<typeof docxSpecSchema>): Promise<Uint8
   return new Uint8Array(await Packer.toBuffer(doc));
 }
 
-// ---------- PPTX writer ----------
-
 const PPTX_SLIDE_BOTTOM_IN = 7.1;
 const PPTX_CONT_TABLE_Y_IN = 1.3;
 const PPTX_TABLE_WIDTH_IN = 12.1;
@@ -852,7 +840,6 @@ function estimatePptxRowHeightIn(cells: readonly string[], colCount: number, isH
   return 0.16 + maxLines * (isHeader ? 0.24 : 0.22);
 }
 
-/** Splits a PPTX slide table across the current slide and continuation slides so rows never clip off-slide. */
 function paginatePptxTable(
   table: NonNullable<z.infer<typeof pptxSlideSchema>["table"]>,
   firstTableY: number,
@@ -938,7 +925,6 @@ function buildPptxTableRows(
 }
 
 async function generatePptx(spec: z.infer<typeof pptxSpecSchema>): Promise<Uint8Array> {
-  // Pre-compute table pagination across all slides and enforce total resulting slides <= maxSlides before writing.
   const planned = spec.slides.map((slideSpec) => {
     let cursorY = 1.25;
     if (slideSpec.subtitle) cursorY += 0.55;
@@ -966,7 +952,6 @@ async function generatePptx(spec: z.infer<typeof pptxSpecSchema>): Promise<Uint8
   pptx.title = spec.title;
   pptx.author = spec.author ?? "Vanr Drive";
 
-  // Cover slide
   const cover = pptx.addSlide();
   cover.background = { color: "F7F8FA" };
   cover.addText(spec.title, {
@@ -1073,9 +1058,6 @@ async function generatePptx(spec: z.infer<typeof pptxSpecSchema>): Promise<Uint8
   return out instanceof Uint8Array ? out : new Uint8Array(out as ArrayBuffer);
 }
 
-// ---------- XLSX writer (formula-injection safe on plain strings) ----------
-
-/** Truncates `value` to at most `maxCodeUnits` UTF-16 code units without splitting surrogate pairs. */
 function truncateUtf16Safe(value: string, maxCodeUnits: number): string {
   if (value.length <= maxCodeUnits) return value;
   let out = "";
@@ -1086,7 +1068,6 @@ function truncateUtf16Safe(value: string, maxCodeUnits: number): string {
   return out;
 }
 
-/** Sanitizes and deduplicates Excel worksheet names (max 31 UTF-16 code units, no surrogate split, no []:*?/\, no edge apostrophes, not reserved "History"). */
 function uniqueSheetName(raw: string, used: Set<string>, index: number): string {
   const trimmed = raw.replace(/[[\]:*?/\\]/g, " ").replace(/^[\s']+|[\s']+$/g, "");
   const cleaned = truncateUtf16Safe(trimmed, 31).replace(/^[\s']+|[\s']+$/g, "");
@@ -1101,10 +1082,7 @@ function uniqueSheetName(raw: string, used: Set<string>, index: number): string 
   return candidate;
 }
 
-/**
- * Neutralizes plain string cells that Excel/Sheets could interpret as active formulas (OWASP CSV/Excel
- * injection). Explicit formula cells use `{ formula: string }` objects and stay separate from plain strings.
- */
+/** Prefixes formula-like plain strings to prevent CSV/Excel injection; explicit formula objects stay separate. */
 export function safeExcelText(text: string): string {
   return protectCell(text);
 }
@@ -1132,7 +1110,6 @@ async function generateXlsx(spec: z.infer<typeof xlsxSpecSchema>): Promise<Uint8
       ws.addRow(values);
     }
 
-    // Readable default column widths bounded to avoid huge layouts.
     sheetSpec.columns.forEach((col, c) => {
       let width = Math.min(48, Math.max(12, col.length + 3));
       for (const row of sheetSpec.rows.slice(0, 100)) {
@@ -1153,9 +1130,6 @@ async function generateXlsx(spec: z.infer<typeof xlsxSpecSchema>): Promise<Uint8
   return new Uint8Array(buffer instanceof ArrayBuffer ? buffer : (buffer as Uint8Array));
 }
 
-// ---------- Public generator + Drive storage path ----------
-
-/** Generates a validated binary artifact (PDF, DOCX, PPTX, or XLSX) from a declarative spec. */
 export async function generateArtifact(
   rawSpec: ArtifactSpecInput,
   options: GenerateOptions = {},
@@ -1200,7 +1174,6 @@ export async function generateArtifact(
     });
   }
 
-  // Verify the generated bytes pass Drive's magic-byte sniffer with the expected MIME type.
   const detected = sniffType(bytes.subarray(0, SNIFF_BYTES), fileName);
   if (detected !== contentType) {
     throw new HttpError(500, "artifact.type_mismatch", `Generated bytes did not match ${spec.format}`);
@@ -1218,12 +1191,10 @@ export interface StoreArtifactInput {
   channelId?: string | null;
   threadId?: string | null;
   note?: string | null;
-  /** When set, saves a new version on this existing binary Drive file instead of creating a new file. */
   existing?: { row: FileRow; parentVersion: number };
   maxBytes?: number;
 }
 
-/** Generates a binary artifact and saves it through Vanr Drive's upload validation, blob store, and versioning. */
 export async function generateAndStoreArtifact(
   deps: AppDeps,
   input: StoreArtifactInput,
@@ -1238,8 +1209,7 @@ export async function generateAndStoreArtifact(
     maxBytes: input.maxBytes,
   });
 
-  // Route bytes through Drive's real multipart upload validator (drive.ts:readFormFile) so filename,
-  // MAX_UPLOAD_BYTES, and payload normalization match human uploads identically.
+  // Route through Drive's multipart upload validator so caps and normalization match human uploads.
   const form = new FormData();
   const copy = new Uint8Array(artifact.bytes.byteLength);
   copy.set(artifact.bytes);

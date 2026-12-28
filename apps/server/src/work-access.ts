@@ -1,24 +1,4 @@
-// Single RBAC-ready access boundary for projects, tasks and project-scoped resources.
-//
-// Policy (workspace role `member < admin < owner`, sector membership, project membership and channel visibility):
-// - Workspace owner/admin (`can(role, "configure")`): full access to every project in the workspace, while still
-//   respecting private channel / DM membership when an issue or file carries a `channelId`.
-// - `workspace` project: workspace members view, create/edit tasks and delegate; creator, sector lead (when
-//   `sectorId` is set) and workspace admins manage the project, statuses, members and task deletion.
-// - `sector` project: only workspace admins or members of `sector_members` for `sectorId` (explicitly checking
-//   `sectorAccess().member`; when `sectorId` is null, fail-closed to admins and creator). Leads, creator and
-//   admins hold management capabilities.
-// - `private` project: only workspace admins or `project_members` (`viewer` read-only, `editor` task writes and
-//   delegation, `manager` full project capabilities).
-//
-// - Agents: editor access on `workspace` projects; on `sector` projects (with non-null `sectorId`), eligible
-//   for delegation by an authorized member (`canDelegateToAgent`) and able to view/edit only tasks currently
-//   delegated to them; blocked on `private` projects and null-sector `sector` projects.
-//
-// Both SQL (`visibleProjectsSql`, `visibleIssuesSql`) and JS (`resolveProjectAccess`, `seesIssue`) resolve
-// workspace roles from `members` so callers without `viewer.role` (such as `routes/issue-fields` and
-// `mcp-server`) get identical results. Invisible resources always answer 404; forbidden actions on visible
-// resources answer 403.
+// Unified RBAC access boundary for projects/tasks (SQL and JS resolve roles from `members` for parity; invisible -> 404, forbidden -> 403).
 import { can, type Role } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, inArray, isNull, type SQL, sql } from "drizzle-orm";
@@ -72,7 +52,6 @@ export interface ProjectAccess {
   canDelegate: boolean;
 }
 
-/** Who reads or acts on work items: a person, an agent, or an agent acting for a person (intersection). */
 export interface WorkViewer {
   workspaceId: string;
   userId?: string;
@@ -153,7 +132,6 @@ async function workspaceMemberOf(
   return row ?? null;
 }
 
-/** SQL predicate on `projects`: projects visible to `viewer` (recognizing workspace admins in SQL). */
 export function visibleProjectsSql(viewer: WorkViewer): SQL {
   const parts: SQL[] = [eq(projects.workspaceId, viewer.workspaceId)];
   if (viewer.agentId) {
@@ -190,7 +168,6 @@ export function visibleProjectsSql(viewer: WorkViewer): SQL {
   return and(...parts) as SQL;
 }
 
-/** Whether a project allows delegating tasks to an agent (`workspace`, or `sector` with a live `sectorId`). */
 export function projectAllowsAgentDelegation(project: Pick<ProjectRow, "visibility" | "sectorId">): boolean {
   if (project.visibility === "workspace") return true;
   if (project.visibility === "sector") return project.sectorId !== null;
@@ -201,7 +178,6 @@ function isIssueDelegatedToAgent(issue: { delegate?: WorkIssueRow["delegate"] },
   return issue.delegate?.type === "agent" && issue.delegate.id === agentId;
 }
 
-/** SQL predicate on `issues`: requires matching workspace, visible project (if any), and visible channel (if any). */
 export function visibleIssuesSql(viewer: WorkViewer): SQL {
   const parts: SQL[] = [eq(issues.workspaceId, viewer.workspaceId)];
   if (viewer.userId) {
@@ -253,7 +229,6 @@ export function visibleIssuesSql(viewer: WorkViewer): SQL {
   return and(...parts) as SQL;
 }
 
-/** Excludes issues sitting in a `done` or `canceled` column across both workspace and project boards. */
 export function openIssueStageSql(workspaceId: string): SQL {
   return sql`not exists (
     select 1 from ${boardColumns}
@@ -272,7 +247,6 @@ async function safeSectorAccess(db: Db, member: WorkspaceMember, sectorId: strin
   }
 }
 
-/** Resolves full capability flags for a loaded project row (JS parity with `visibleProjectsSql`). */
 export async function resolveProjectAccess(
   db: Db,
   viewer: WorkViewer,
@@ -321,7 +295,6 @@ export async function resolveProjectAccess(
   return viewerOnlyAccess(project);
 }
 
-/** Looks up a project in the viewer's workspace and resolves its capabilities, or `null` when missing. */
 export async function projectAccess(
   db: Db,
   viewer: WorkViewer,
@@ -357,10 +330,6 @@ export function allowsProjectAction(access: ProjectAccess, action: ProjectAction
   }
 }
 
-/**
- * Batched project write capability check (`comment`/`edit_task`): returns the subset of `projectIds`
- * where `viewer` holds write access (excludes private `viewer` and non-members), with zero N+1 queries.
- */
 export async function writableProjectIds(
   db: Db,
   viewer: WorkViewer,
@@ -447,7 +416,6 @@ export async function writableProjectIds(
   return out;
 }
 
-/** 404 when the project is missing or invisible; 403 when visible but `action` is denied. */
 export async function requireProjectAccess(
   db: Db,
   viewer: WorkViewer,
@@ -480,7 +448,6 @@ async function seesIssueChannel(
   return true;
 }
 
-/** Single delegation-eligibility boundary: `workspace` or live `sector` (`sectorId !== null`) + channel/member checks. */
 export async function canDelegateToAgent(
   db: Db,
   scope: { workspaceId: string; projectId?: string | null; channelId: string | null },
@@ -543,7 +510,6 @@ async function resolveIssueProjectAccess(
   };
 }
 
-/** JS parity with `visibleIssuesSql`: workspace + project (when set) + channel (when set), for person and agent. */
 export async function seesIssue(
   db: Db,
   issue: Pick<WorkIssueRow, "workspaceId" | "channelId"> & {
@@ -577,7 +543,6 @@ function allowsTaskActionOnProject(access: ProjectAccess, action: TaskAction): b
   }
 }
 
-/** Validates visibility (404) and capability (403) against an already-loaded (or locked) task row. */
 export async function assertTaskAccess(
   db: Db,
   viewer: WorkViewer,
@@ -611,7 +576,6 @@ export async function assertTaskAccess(
   return null;
 }
 
-/** 404 when the task is missing or invisible; 403 when visible but `action` is denied (e.g. private `viewer`). */
 export async function requireTaskAccess(
   db: Db,
   viewer: WorkViewer,
@@ -627,10 +591,6 @@ export async function requireTaskAccess(
   return { issue, project };
 }
 
-/**
- * Exact set of user IDs who can view a project, or `"workspace"` when every workspace member sees it.
- * Used for realtime broadcasts (`publishIssue`) without leaking restricted items.
- */
 export async function projectAudienceUserIds(
   db: Db,
   workspaceId: string,
@@ -672,10 +632,6 @@ export async function projectAudienceUserIds(
   return [...ids].sort();
 }
 
-/**
- * Exact set of user IDs who can view an issue (or project+channel-scoped file), or `"workspace"` ONLY when
- * both project scope (null or `workspace`) and channel scope (null or public channel) are workspace-wide.
- */
 export async function issueAudience(
   db: Db,
   row: Pick<WorkIssueRow, "workspaceId" | "projectId" | "channelId">,

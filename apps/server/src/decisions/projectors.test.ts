@@ -1,5 +1,3 @@
-// What a process step's Business CI gap and `debate_check` objection put in the queue: an item of the step, one
-// per attempt, that names the process so the queue links to the run instead of a debate page.
 import { describe, expect, test } from "bun:test";
 import { fromCrossSectorDebate, fromKnowledgeGap } from "./projectors";
 

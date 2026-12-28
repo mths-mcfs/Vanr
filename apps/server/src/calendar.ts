@@ -1,6 +1,3 @@
-// The workspace calendar: events (single or in a series), time proposals the agents make and the
-// expansion of the series over the requested range. A split series ("this and the following") becomes two
-// rows; an occurrence changed on its own becomes a separate event and leaves the series through `exdates`.
 import type {
   ActorRef,
   CalendarEvent,
@@ -36,31 +33,21 @@ export const localDate = (at: Date, tz: string) => {
 
 export const ruleOf = (row: EventRow) => (row.rule as RecurrenceRule | null) ?? null;
 
-/**
- * The series rule anchored at the event's start. The time of day comes from the event itself, unless the rule
- * keeps one: only the server writes `times`, on a part split off a series, to keep the series' local time when
- * the part's first occurrence fell in a daylight saving gap.
- */
+/** Uses stored `times` only when a split part's first occurrence fell into a DST gap. */
 export function seriesRule(row: EventRow): RecurrenceRule | null {
   const rule = ruleOf(row);
   if (!rule) return null;
   return { ...rule, timezone: rule.timezone || row.timezone, start: row.start.toISOString() };
 }
 
-/** The local clock time of an instant, as `times` holds it ("HH:MM"). */
 export function clockTime(at: Date, tz: string): string {
   const p = localParts(at, tz);
   return `${String(p.hh).padStart(2, "0")}:${String(p.mm).padStart(2, "0")}`;
 }
 
-/** A rule that repeats within a day: its occurrences step from the start, and `times` doesn't apply. */
 export const isSubDaily = (rule: RecurrenceRule) => rule.freq === "minutely" || rule.freq === "hourly";
 
-/**
- * Do kept `times` still describe a rule that starts at `start`? Only for a daily or longer rule, and only when
- * one of them laid on the start's local day lands on the start itself (the case of a daylight saving gap,
- * where 02:30 moves to 03:00): otherwise the start's own clock time is the series' time.
- */
+/** Checks whether kept `times` still match `start` (DST gap fallback). */
 export function timesFit(rule: RecurrenceRule, times: string[], start: Date, tz: string): boolean {
   if (isSubDaily(rule)) return false;
   const day = localParts(start, tz);
@@ -70,7 +57,6 @@ export function timesFit(rule: RecurrenceRule, times: string[], start: Date, tz:
   });
 }
 
-/** The local time of day of the series' occurrences. */
 export function wallTimes(row: EventRow): string[] {
   const rule = seriesRule(row);
   return rule?.times?.length ? rule.times : [clockTime(row.start, rule?.timezone ?? row.timezone)];
@@ -80,11 +66,7 @@ const daySpan = (row: EventRow) =>
   (Date.parse(localDate(row.end, row.timezone)) - Date.parse(localDate(row.start, row.timezone))) /
   86_400_000;
 
-/**
- * The end of an event that starts at `start` and keeps the length of `base`: the same whole local days for an
- * all-day one (a day is 23 or 25 hours across a daylight saving change), the same duration otherwise. The days
- * of `base` are counted in `spanTz` (the zone it was in), the end is laid out in `tz`.
- */
+/** Preserves whole local days for all-day events across DST shifts; duration otherwise. */
 export function endAfterMove(
   base: { start: Date; end: Date },
   start: Date,
@@ -97,7 +79,6 @@ export function endAfterMove(
     (Date.parse(localDate(base.end, spanTz)) - Date.parse(localDate(base.start, spanTz))) / 86_400_000;
   return shiftDays(start, days, tz);
 }
-/** `days` after the local day of `at` in `fromTz`, at midnight in `tz`. */
 export const shiftDays = (at: Date, days: number, tz: string, fromTz = tz) => {
   const p = localParts(at, fromTz);
   return zonedTime({ y: p.y, m: p.m, d: p.d + days }, 0, 0, tz);
@@ -115,7 +96,6 @@ export function toEvent(row: EventRow, occurrence?: Date): CalendarEvent {
     end: end.toISOString(),
     allDay: row.allDay,
     startDate: row.allDay ? localDate(start, row.timezone) : null,
-    // All day: the end is inclusive (the event's last day).
     endDate: row.allDay ? localDate(new Date(end.getTime() - 1), row.timezone) : null,
     timezone: row.timezone,
     rule,
@@ -129,7 +109,6 @@ export function toEvent(row: EventRow, occurrence?: Date): CalendarEvent {
   };
 }
 
-/** Occurrences of the event that touch the range [from, to). */
 export function expand(row: EventRow, from: Date, to: Date): CalendarEvent[] {
   const duration = row.end.getTime() - row.start.getTime();
   const rule = seriesRule(row);
@@ -143,7 +122,6 @@ export function expand(row: EventRow, from: Date, to: Date): CalendarEvent[] {
     .map((at) => toEvent(row, at));
 }
 
-/** Who sees it: the creator and the participants; an event without participants belongs to the whole workspace. */
 export function canSeeEvent(
   row: Pick<EventRow, "createdBy" | "participants">,
   me: Pick<WorkspaceMember, "userId">,
@@ -162,7 +140,6 @@ function visibleEventsSql(me: WorkspaceMember) {
   );
 }
 
-/** Events that may fall in the range: the single ones that touch it and every series already started. */
 export async function eventsInRange(db: Db, me: WorkspaceMember, from: Date, to: Date): Promise<EventRow[]> {
   return db
     .select()
@@ -186,7 +163,6 @@ export async function eventFor(db: Db, me: WorkspaceMember, id: string): Promise
   return row;
 }
 
-/** The proposal's times; an older one, with a single time, has its own interval. */
 export const optionsOf = (row: ProposalRow) =>
   row.options.length ? row.options : [{ start: row.start.toISOString(), end: row.end.toISOString() }];
 
@@ -207,7 +183,6 @@ export function toProposal(row: ProposalRow): CalendarProposal {
   };
 }
 
-/** Who the event changes for: creator and participants (people); without participants, the whole workspace. */
 function audience(row: EventRow): string[] | null {
   const people = row.participants.filter((p) => p.type === "person").map((p) => p.id);
   if (people.length === 0) return null;
@@ -215,7 +190,6 @@ function audience(row: EventRow): string[] | null {
   return [...new Set(people)];
 }
 
-/** Whoever sees the event gets the change live, and the Google Calendar of whoever linked one syncs. */
 export function publishEvent(deps: AppDeps, row: EventRow) {
   const event = { type: "calendar_event.saved", eventId: row.id, event: toEvent(row) };
   const users = audience(row);
@@ -224,7 +198,6 @@ export function publishEvent(deps: AppDeps, row: EventRow) {
   nudgeGoogle(deps, row.workspaceId, row.id, users);
 }
 
-/** The removal goes to everyone who saw `row` or one of the other parts it took with it (`gone`). */
 export function publishDeleted(
   deps: AppDeps,
   row: EventRow,
@@ -244,9 +217,6 @@ export function publishDeleted(
 export const isPersonIn = (list: ActorRef[], userId: string) =>
   list.some((p) => p.type === "person" && p.id === userId);
 
-// ---- who changed what ----
-
-/** What a change swaps on the event: the fields the person sees. */
 export function eventSnapshot(row: EventRow): Partial<CalendarEvent> {
   return {
     title: row.title,
@@ -261,7 +231,6 @@ export function eventSnapshot(row: EventRow): Partial<CalendarEvent> {
   };
 }
 
-/** The domain event of each kind of change (`calendar.event_created`...). */
 const CHANGE_EVENT = {
   created: "calendar.event_created",
   updated: "calendar.event_updated",
@@ -269,14 +238,7 @@ const CHANGE_EVENT = {
   undone: "calendar.event_undone",
 } as const satisfies Record<CalendarEventChange["kind"], string>;
 
-/**
- * Records a change in the event's history; with `emit`, also its domain event. Every write of an event calls it
- * with `deps.db` set to the write's transaction, so both commit (or roll back) with the change. Only a change
- * made in Vanr (a person in the calendar, an agent's tool, an undo) emits: a Google Calendar sync records its
- * history without one, since what it brings came from outside and the event stream would take it as the
- * workspace's own. The domain event carries ids and the kind only: whoever handles it reads the event again,
- * as its reader may see it. The calendar belongs to no sector.
- */
+/** Records change history; emits domain events only for local Vanr writes (not Google sync). */
 export async function recordChange(
   deps: AppDeps,
   input: {
@@ -321,10 +283,7 @@ export async function recordChange(
   });
 }
 
-/**
- * What the history shows of each side: when and what it was called, and only to a reader who saw that version (its
- * creator, one of its people, or anyone when it had no people). Notes, place and people stay out.
- */
+/** Redacts notes/place/people in history; hides timestamp/title from readers who lacked access to that version. */
 function shown(
   side: unknown,
   createdBy: ActorRef,
@@ -336,7 +295,6 @@ function shown(
   return { title, start, end, allDay };
 }
 
-/** The event's history as `reader` may see it, newest first; `undone` comes from the agent's action. */
 export async function changesOf(
   db: Db,
   event: Pick<EventRow, "id" | "createdBy">,
@@ -363,9 +321,6 @@ export async function changesOf(
   }));
 }
 
-// ---- time zone and busy time ----
-
-/** The person's time zone, else the workspace's, else UTC. */
 export async function timezoneOf(db: Db, workspaceId: string, userId: string): Promise<string> {
   const [m] = await db
     .select({ tz: members.timezone, workspaceTz: workspaces.timezone })
@@ -375,8 +330,6 @@ export async function timezoneOf(db: Db, workspaceId: string, userId: string): P
   return m?.tz ?? m?.workspaceTz ?? "UTC";
 }
 
-/** The people's busy times from their outside calendars (incoming ICS), in the range. */
-/** How many outside busy times one read returns at most. */
 export const BUSY_LIMIT = 2000;
 
 export async function busyOf(

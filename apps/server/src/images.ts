@@ -13,7 +13,6 @@ const SIGNATURES: Record<string, (b: Uint8Array) => boolean> = {
     String.fromCharCode(b[8] ?? 0, b[9] ?? 0, b[10] ?? 0, b[11] ?? 0) === "WEBP",
 };
 
-/** Decodes `{imageBase64, contentType}` and checks type and size by the content, not by the label. */
 export function decodeImage(input: { imageBase64: string; contentType: string }): {
   bytes: Uint8Array;
   contentType: string;
@@ -36,21 +35,13 @@ export function decodeImage(input: { imageBase64: string; contentType: string })
 const etagOf = (bytes: Uint8Array) =>
   `"${createHash("sha256").update(bytes).digest("base64url").slice(0, 32)}"`;
 
-/**
- * Whether an `If-None-Match` header names this ETag: `*` alone, or a list of entity-tags, weak ones included. A tag
- * is read whole between its quotes (a comma inside one doesn't split it).
- */
 function matches(ifNoneMatch: string | undefined, etag: string): boolean {
   if (!ifNoneMatch) return false;
   if (ifNoneMatch.trim() === "*") return true;
   return [...ifNoneMatch.matchAll(/(?:W\/)?("[^"]*")/g)].some((m) => m[1] === etag);
 }
 
-/**
- * A protected image (an avatar, the logo). `no-cache`: the browser asks again every time, so whoever lost access
- * (signed out, removed) gets nothing from its cache; an unchanged image costs a 304, never a second download. The
- * route checks access before it gets here, so a 304 also goes only to whoever may still see the image.
- */
+/** Uses `no-cache` so revoked users cannot reuse cached protected images while unchanged reads return 304. */
 export function imageResponse(
   blob: { bytes: Uint8Array; contentType: string },
   ifNoneMatch: string | undefined,

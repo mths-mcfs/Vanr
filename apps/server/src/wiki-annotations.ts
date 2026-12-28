@@ -1,15 +1,3 @@
-// A page's annotations, in `page_annotations`:
-//
-// - Anchored comment: a person comments on a passage, kept as a quote with a little of what comes before
-//   and after (TextQuoteSelector). The anchor is found again on every read; if the passage is gone from the
-//   text, the comment is an "orphan" (it stays on the list, without a place). Asking an agent to act on a
-//   comment validates that the agent is active in the workspace and both the commenter and the agent can read
-//   the page, persists the comment with `agentId`, and then sends the request in the commenter's DM with the
-//   agent after the commit.
-// - Proposal: old/new changes that don't touch the page until a person accepts them. Each change is decided
-//   on its own; an accepted one lands on the current text with the safe edit's rule (the passage must
-//   appear exactly once). If it is gone or ambiguous, the change becomes `stale` and changes nothing.
-//   `createProposal` is what the agent tool `propose_wiki_edit` calls.
 import type { ActorRef, WikiAnnotations, WikiComment, WikiCommentInput, WikiProposal } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -45,9 +33,7 @@ type Anchor = NonNullable<AnnotationRow["anchor"]>;
 type Hunk = AnnotationRow["hunks"][number];
 
 export const MAX_QUOTE = 2000;
-/** Changes in one proposal. */
 export const MAX_HUNKS = 20;
-/** Comments and replies per page: every read looks for the anchor of each one. */
 export const MAX_COMMENTS = 500;
 export { anchorAt, LOCATE_CANDIDATES, locate, MIN_CONTEXT_SHARE, MIN_SIDE };
 
@@ -81,7 +67,6 @@ function toProposal(row: AnnotationRow): WikiProposal {
   };
 }
 
-/** The page's comments (anchors found on the published text) and proposals, oldest first. */
 export async function annotationsOf(db: Db, page: WikiRow): Promise<WikiAnnotations> {
   const rows = await db
     .select()
@@ -94,7 +79,6 @@ export async function annotationsOf(db: Db, page: WikiRow): Promise<WikiAnnotati
   };
 }
 
-/** An annotation of the workspace whose page (outside the trash) the reader reads; the rest is 404. */
 export async function annotationFor(
   db: Db,
   viewer: WikiViewer,
@@ -115,11 +99,7 @@ export async function annotationFor(
   return hit;
 }
 
-/**
- * The annotation's row read for a decision: locked until the transaction ends, so two decisions on the same
- * proposal take turns and the second one decides on what the first wrote. A mutable seam: the Postgres race
- * test swaps it for an unlocked read (VANR_TEST_WIKI_ANNOTATIONS_UNLOCKED).
- */
+/** Locks annotation row until commit; swapped to unlocked read by Postgres race tests. */
 export const annotationLock = {
   row: async (tx: Tx, id: string): Promise<AnnotationRow | null> => {
     const [row] = await tx.select().from(pageAnnotations).where(eq(pageAnnotations.id, id)).for("update");
@@ -127,7 +107,6 @@ export const annotationLock = {
   },
 };
 
-/** Fail-closed check that `agentId` is active in `workspaceId`, accepts `userId`, and can read `page`. */
 async function requireCommentAgent(
   db: Db,
   page: WikiRow,
@@ -169,11 +148,7 @@ function commentAgentMessage(page: WikiRow, comment: AnnotationRow): string {
   return lines.join("\n");
 }
 
-/**
- * Sends a committed comment request to the commenter's DM with the agent. Runs strictly outside the comment
- * transaction; failures are logged and leave `page_annotations.message_id` unset instead of rolling back the
- * comment. Access is re-checked right before posting so a concurrent restriction never leaks page details.
- */
+/** Dispatches DM post-commit; failures log instead of rolling back comment. Re-checks access before posting. */
 async function dispatchCommentToAgent(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -274,11 +249,7 @@ async function dispatchCommentToAgent(
   }
 }
 
-/**
- * A new comment (or reply). The count, agent access check and insert run in one transaction on the page's
- * row, locked: two comments that land together on a page one short of the ceiling don't both get in. Any DM
- * dispatch to `agentId` runs strictly after the transaction commits.
- */
+/** Locks page row across comment cap check, agent access check, and insert. */
 export async function createComment(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -303,7 +274,6 @@ export async function createComment(
         .from(pageAnnotations)
         .where(and(eq(pageAnnotations.id, input.parentId), eq(pageAnnotations.pageId, page.id)));
       if (parent?.kind !== "comment") throw notFound("Comment not found");
-      // A reply to a reply hangs on the thread's first comment.
       const [top] = parent.parentId
         ? await tx.select().from(pageAnnotations).where(eq(pageAnnotations.id, parent.parentId))
         : [parent];
@@ -335,7 +305,6 @@ export async function createComment(
       })
       .returning();
     if (!created) throw new Error("comment insert failed");
-    // A reply on a resolved thread opens it again.
     if (root?.status === "resolved")
       await tx
         .update(pageAnnotations)
@@ -349,18 +318,12 @@ export async function createComment(
   return toComment(row.created, row.page.body);
 }
 
-/**
- * The anchor as stored: where the passage starts in the published text the comment was made on, found by the
- * same rule as every read. The client's position is only the hint `locate` starts from: it counts where the
- * whole context is, and tells apart passages with the same context.
- */
 function anchorOn(body: string, anchor: Anchor): Anchor {
   const { quote, prefix, suffix } = anchor;
   const at = locate(body, anchor);
   return at === null ? { quote, prefix, suffix } : { quote, prefix, suffix, position: at };
 }
 
-/** The comment's page, locked in `tx`, outside the trash and still read by `me` (404 otherwise). */
 async function readableLocked(tx: Tx, page: WikiRow, me: WorkspaceMember): Promise<WikiRow> {
   const locked = await pageLock.row(tx, page.id);
   if (!locked || locked.deletedAt) throw notFound("Page not found");
@@ -368,7 +331,6 @@ async function readableLocked(tx: Tx, page: WikiRow, me: WorkspaceMember): Promi
   return locked;
 }
 
-/** Resolves (or opens again) a thread: who started it or who can edit the page. */
 export async function resolveComment(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -380,7 +342,6 @@ export async function resolveComment(
   const mine = row.author.type === "person" && row.author.id === me.userId;
   if (!mine && !canEditPage(page, me)) throw forbidden("Only who commented or an editor can resolve");
   const at = deps.now();
-  // The read is checked again on the locked page: a restriction that landed after the check above wins.
   const { saved, target } = await writeTx(deps.db, async (tx) => {
     const locked = await readableLocked(tx, page, me);
     const [saved] = await tx
@@ -402,7 +363,6 @@ export async function resolveComment(
   return toComment(saved, target.body);
 }
 
-/** Deletes a comment: who wrote it or an admin. Deleting the thread's first comment takes its replies along. */
 export async function deleteComment(deps: AppDeps, me: WorkspaceMember, id: string): Promise<void> {
   const { row, page } = await annotationFor(deps.db, { workspaceId: me.workspaceId, userId: me.userId }, id);
   if (row.kind !== "comment") throw notFound("Comment not found");
@@ -417,10 +377,6 @@ export async function deleteComment(deps: AppDeps, me: WorkspaceMember, id: stri
   deps.wikiLive.annotationsChanged(target, { action: "comment_deleted", annotationId: row.id });
 }
 
-/**
- * A proposal (what the agent tool `propose_wiki_edit` calls). Each change must hold on its own on the
- * current text (appear exactly once); the whole proposal is rejected if one doesn't, for the agent to fix.
- */
 export async function createProposal(
   deps: AppDeps,
   input: {
@@ -432,7 +388,6 @@ export async function createProposal(
   },
 ): Promise<{ row: AnnotationRow; warnings: string[] }> {
   const { page } = input;
-  // The agent tool's input reaches here without the routes' border check.
   rejectNul([input.edits, input.note]);
   if (input.edits.length === 0 || input.edits.length > MAX_HUNKS)
     throw new HttpError(400, "wiki.proposal.invalid", `A proposal has from 1 to ${MAX_HUNKS} changes`, {
@@ -447,8 +402,7 @@ export async function createProposal(
   }));
   const warnings: string[] = [];
   const created = await writeTx(deps.db, async (tx) => {
-    // Checked on the page's locked row: the changes hold on the text published now, and the version stored
-    // is the one they were checked against.
+    // Validate proposal edits and record version against locked page row.
     const locked = await pageLock.row(tx, page.id);
     if (!locked || locked.deletedAt) throw notFound("Page not found");
     if (locked.locked) throw new HttpError(403, "wiki.page_locked", "This page is locked");
@@ -499,14 +453,7 @@ export async function createProposal(
   return { row: created.row, warnings };
 }
 
-/**
- * A person's decision on changes of a proposal. The accepted ones land on the current text, in order, in a
- * single version (author: the proposal's author, acting for whoever accepted), through `savePage`: the same
- * path an edit through the route takes, so the live editors merge it with what they are typing. A change
- * whose passage is gone or became ambiguous becomes `stale`. The page's row and then the annotation's are
- * locked in one transaction: two decisions on the same change apply it once, and a decision that lands
- * while the page is saved decides on the text that save left.
- */
+/** Locks page then annotation row; applies valid edits via `savePage` (ambiguous/missing hunks become `stale`). */
 export async function decideProposal(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -523,7 +470,6 @@ export async function decideProposal(
   const saved = await savePage(deps, {
     row: page,
     author: { type: row.author.type, id: row.author.id, actingFor: me.userId },
-    // The author is the proposal's: who decides is checked as the writer (inTx) and for the lock.
     attributionOnly: true,
     canBypassLock: can(me.role, "configure"),
     lockBypassBy: person,
