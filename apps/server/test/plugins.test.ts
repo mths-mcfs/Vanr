@@ -10,6 +10,7 @@ import { refreshCustom, saveDiscoveredTools } from "../src/integrations/connecto
 import {
   configureDeskLimitsForTest,
   createDeskBridge,
+  createDeskMessage,
   receiveDeskWebhook,
 } from "../src/integrations/desk-bridges";
 import { toolsFor } from "../src/integrations/tools";
@@ -5494,11 +5495,44 @@ describe("Desk bridge plugin adapter", () => {
     expect(upperConv).not.toBe(lowerConv);
 
     const convs = await call(member, "GET", `${w}/desk/conversations`);
-    const keys = (convs.body.conversations as { id: string; externalKey: string }[]).map(
-      (c) => c.externalKey,
+    const convList = convs.body.conversations as {
+      id: string;
+      externalKey: string;
+      contactHandle: string;
+    }[];
+    const upperConvRow = convList.find((c) => c.id === upperConv);
+    const lowerConvRow = convList.find((c) => c.id === lowerConv);
+    expect(upperConvRow?.externalKey).toBe("plugin:ChatAbc");
+    expect(lowerConvRow?.externalKey).toBe("plugin:chatabc");
+    expect(upperConvRow?.contactHandle).toBe("ChatAbc");
+    expect(lowerConvRow?.contactHandle).toBe("chatabc");
+
+    const persistedMsgs = await server.deps.db
+      .select()
+      .from(schema.externalMessages)
+      .where(eq(schema.externalMessages.bridgeId, bridgeId));
+    const upperMsg = persistedMsgs.find((m) => m.conversationId === upperConv);
+    const lowerMsg = persistedMsgs.find((m) => m.conversationId === lowerConv);
+    expect(upperMsg?.senderId).toBe("ChatAbc");
+    expect(lowerMsg?.senderId).toBe("chatabc");
+    expect(upperMsg?.untrustedMetaJson?.source).toContain(":ChatAbc");
+    expect(lowerMsg?.untrustedMetaJson?.source).toContain(":chatabc");
+
+    const redactedRoutingA = await runPluginDeskInbound(
+      server.deps,
+      { id: bridgeId, workspaceId, pluginInstallationId: idA, baseUrl: null, accountRef: null },
+      Buffer.from(JSON.stringify({ id: "m-red-a", chat: "sk-ChatAbc", text: "hi" })),
+      {},
     );
-    expect(keys).toContain("plugin:ChatAbc");
-    expect(keys).toContain("plugin:chatabc");
+    expect(redactedRoutingA.kind).toBe("invalid");
+
+    const redactedRoutingB = await receiveDeskWebhook(
+      server.deps,
+      bridgeId,
+      { webhookSecret: whSecret, unauthAdmitted: true },
+      Buffer.from(JSON.stringify({ id: "m-red-b", chat: "sk-ChatXYZ", acct: "acct-alpha", text: "hi" })),
+    );
+    expect(redactedRoutingB.status).toBe(400);
 
     const origTx = server.deps.db.transaction.bind(server.deps.db);
     let mutatedManifest = false;
@@ -5531,6 +5565,52 @@ describe("Desk bridge plugin adapter", () => {
       Buffer.from(JSON.stringify({ id: "m-drift", chat: "ChatAbc", acct: "acct-alpha", text: "drift" })),
     );
     expect(driftedIn.status).toBe(409);
+
+    let outboundTxCount = 0;
+    const outboundDriftDeps = {
+      ...server.deps,
+      db: new Proxy(server.deps.db, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return async (...args: Parameters<typeof origTx>) => {
+              outboundTxCount++;
+              if (outboundTxCount === 3) {
+                await origTx(async (tx) => {
+                  await tx
+                    .update(schema.pluginInstallations)
+                    .set({ manifestHash: "drifted-between-step-a-and-b" })
+                    .where(eq(schema.pluginInstallations.id, idA));
+                });
+              }
+              return origTx(...args);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      }),
+    };
+    externalCalls.length = 0;
+    const outMsg = await createDeskMessage(
+      outboundDriftDeps,
+      { workspaceId, userId: member.user.id, role: "member", handle: "member" },
+      upperConv,
+      { direction: "outbound", body: "Blocked before step B" },
+    );
+    await waitFor(async () => {
+      const [row] = await server.deps.db
+        .select()
+        .from(schema.externalMessages)
+        .where(eq(schema.externalMessages.id, outMsg.id));
+      return row?.deliveryStatus === "revoked";
+    });
+    expect(outboundTxCount).toBeGreaterThanOrEqual(3);
+    expect(externalCalls).toHaveLength(0);
+    const [revokedOut] = await server.deps.db
+      .select()
+      .from(schema.externalMessages)
+      .where(eq(schema.externalMessages.id, outMsg.id));
+    expect(revokedOut?.deliveryStatus).toBe("revoked");
+    expect(revokedOut?.deliveryError).toBe("plugin_unavailable");
 
     const reuseTargetSecret = await call(admin, "PATCH", `${w}/desk/bridges/${bridgeId}`, {
       pluginInstallationId: idB,

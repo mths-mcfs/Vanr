@@ -60,6 +60,7 @@ const outboundOutputSchema = z.object({
 });
 
 const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
+const REDACTED_MARKER_RE = /\[redacted\]/i;
 
 function redactDeskText(
   text: string,
@@ -202,6 +203,7 @@ export async function runPluginDeskInbound(
     maxTimeoutMs: PLUGIN_DESK_MAX_TIMEOUT_MS,
     allowWrites: false,
     readOnly: true,
+    redactResult: false,
     expectedManifestHash: row.manifestHash,
     authorizeOp: createPluginOpAuthorizer({
       workspaceId: row.workspaceId,
@@ -225,6 +227,31 @@ export async function runPluginDeskInbound(
   }
   if (res.outcome.value === null || res.outcome.value === undefined) {
     return { kind: "ignore", reason: "adapter_ignored" };
+  }
+  const rawParsed = inboundOutputSchema.safeParse(res.outcome.value);
+  if (!rawParsed.success) {
+    return {
+      kind: "invalid",
+      message: `Desk adapter returned invalid event: ${rawParsed.error.issues[0]?.message ?? "invalid shape"}`,
+    };
+  }
+  const rawV = rawParsed.data;
+  const routingFields = [
+    rawV.externalKey,
+    rawV.externalMessageId,
+    rawV.contactHandle,
+    rawV.senderId,
+    rawV.chatId,
+    rawV.accountRef,
+  ];
+  for (const field of routingFields) {
+    if (typeof field !== "string") continue;
+    if (REDACTED_MARKER_RE.test(field) || redactDeskText(field, res.redactText, secretValues) !== field) {
+      return {
+        kind: "invalid",
+        message: "Desk adapter routing identifier cannot contain secret or redacted values",
+      };
+    }
   }
   const redactedOutput = redactDeskValue(res.outcome.value, res.redactText, secretValues);
   const parsed = inboundOutputSchema.safeParse(redactedOutput);

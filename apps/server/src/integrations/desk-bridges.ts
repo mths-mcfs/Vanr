@@ -1476,7 +1476,7 @@ async function fencedLaunch<R>(
   if (!stepA.ok) return rev(stepA.reason, stepA.deleted);
   onSending();
   const stepB = await deps.db.transaction(async (tx) => {
-    const fg = await evalLiveGate(tx as unknown as Db, msg, p, { url, lock: true });
+    const fg = await evalLiveGate(tx as unknown as Db, msg, p, { url, lock: true, expectedManifestHash });
     if (!fg.ok) return rev(fg.reason, fg.deleted);
     if (sig.aborted) return rev(abortReason(null, sig));
     const pending = launch();
@@ -1977,9 +1977,11 @@ export async function receiveDeskWebhook(
     for (const ev of parsed.events) {
       const externalKey = convKeyOf(bridge.provider, ev);
       const norm =
-        bridge.provider === "instagram_meta" || bridge.provider === "messenger_meta"
-          ? ev.senderId
-          : normSender(ev.senderId) || ev.senderId;
+        bridge.provider === "plugin_adapter"
+          ? ev.senderId.trim()
+          : bridge.provider === "instagram_meta" || bridge.provider === "messenger_meta"
+            ? ev.senderId
+            : normSender(ev.senderId) || ev.senderId;
       const attachmentNames = (ev.attachments ?? []).map((a) => a.name);
       const sigs = injectionSignals(ev.senderName, ev.senderId, ev.text, ...attachmentNames);
       const notice = injectionNotice(
