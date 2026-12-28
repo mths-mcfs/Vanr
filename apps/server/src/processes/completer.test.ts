@@ -1,5 +1,3 @@
-// The drafter's model: the sector the draft is for pays and answers (`completeForSector`, no agent), the person's
-// description reaches it as data, and with no caller or a failed call the drafter falls back to its rules.
 import { describe, expect, test } from "bun:test";
 import type { AppDeps, CompleteResult, SectorCompleteInput } from "../context";
 import { draftProcess } from "./builder";

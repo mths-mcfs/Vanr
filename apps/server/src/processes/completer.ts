@@ -1,6 +1,4 @@
-// The process drafter's model (`BuilderCompleter`): the sector the draft is for writes it, on its own execution
-// profile and budget (`completeForSector`), with no agent. Without a caller there is no sector to pay: it throws, and
-// the drafter falls back to its deterministic reader.
+// The process drafter's model: the sector the draft is for pays and answers (`completeForSector`) on its own execution profile and budget, with no agent; without a caller it throws and the drafter falls back to its rules.
 import { DEFAULT_MODEL } from "@vanr/engine/models/catalog";
 import type { AppDeps } from "../context";
 import { sectorIn } from "../sectors";

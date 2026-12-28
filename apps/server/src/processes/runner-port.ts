@@ -1,15 +1,4 @@
-// The process motor's runner: a sector's `business_ci` checks (`validate.run`) and its reversible file edits
-// (`staging.*`) on a runner folder granted to it, run by the sector itself with no agent and no bot account (G11).
-//
-// - Every call reads the sector's live grants first (`authorizeSectorPrincipal`): an active sector, a live `runner`
-//   grant on a runner still in the workspace, and the folder among its live `runner_folder` grants. A revoked grant,
-//   or a paused or archived sector, refuses the next call, a promote after a person's approval included.
-// - A discard is the one call that skips those checks: it only drops what the sector staged, in the runner's own
-//   home (`removalSectorScope`), so a revoked grant never leaves a staging behind.
-// - A staged write is a `connector_action` on the service `runner:<runnerId>` with the action `write_files` and the
-//   input `{ folder, files: [{ path, content }] }` (`content: null` deletes the file). The motor stages it before
-//   the effect gate, shows the person the runner's real diff, and pins the staging id, each file's staged hash and
-//   the diff's hash in the approval's payload hash: what the person approves is exactly what gets promoted.
+// Process motor runner port: a sector's `validate.run` checks and reversible file edits (`staging.*`) on a runner folder granted to it, run by the sector itself with no agent. Every call re-reads live grants (active sector, live runner grant and folder grant); a discard skips those checks only to drop what the sector staged. A staged write is a `connector_action` on `runner:<runnerId>`; the approval pins staging id, file hashes and diff hash.
 
 import { sha256Hex } from "@vanr/engine/ids";
 import {

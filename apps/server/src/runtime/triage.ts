@@ -1,8 +1,4 @@
-// The no-@ mode's triage. With no mention, in a channel where the agent answers without an @, a small model reads
-// the new message and the latest ones of the conversation and says whether the agent has something to say, before
-// a run opens (a run costs the agent's whole prompt). When in doubt, out of format, on a failure, without room in
-// the budget or without a provider, the agent answers, as the auto mode did before.
-// The conversation's text is data: it goes between tags, without the tags someone may have written in it.
+// The no-@ mode's triage: without a mention, in a channel where the agent answers without an @, a small model reads the new message and latest conversation messages and decides whether the agent has something to say before a run opens. When in doubt, off format, on failure or without budget/provider, the agent answers. Conversation text is data, with tags stripped.
 
 /** Short classification in volume: Haiku 5.5. */
 export const TRIAGE_MODEL = "claude-haiku-5-5";

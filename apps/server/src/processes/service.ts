@@ -1,23 +1,4 @@
-// Processes: a sector's reusable method. This module holds the CRUD, the immutable versions and the reads of runs;
-// the durable motor (motor.ts) runs them.
-//
-// Who may do what: a workspace admin, or a member of the process's sector, reads it and its runs (anyone else gets
-// 404, as for a process that doesn't exist); the sector's lead or an admin creates, edits, publishes, restores,
-// pauses, resumes, archives, deletes and launches. The unpublished draft is shown only to those who may change it.
-// The same split as the decision queue and the coordinator's view of sectors.
-//
-// Versions: publishing validates the draft (`validateProcessSpec`) and writes the next `process_versions.n` with the
-// SHA-256 of the canonical spec; restoring an old version publishes it again as a new one. A version never changes,
-// and a run pins the one it started with.
-//
-// Locks: every write takes the sector's row `FOR SHARE` and then the process's `FOR UPDATE`, the order a launch takes
-// them in (sector, process, then the run it inserts) and the one the sector's own writes start from. Two publishes
-// of one process number their versions one after the other, and a pause, an archive or a delete either commits
-// before a launch reads the process or waits for the launch's run to commit. A publish, a restore and an HTTP launch
-// then read the person's roles again `FOR SHARE` (`stillManages`): a lead removed after the request's check changes
-// nothing.
-//
-// Deleting: runs keep their process (`ON DELETE RESTRICT`), so a process that ran is archived, never deleted.
+// Processes: a sector's reusable method; this module holds CRUD, immutable versions and run reads, while the durable motor runs them. Access: workspace admin or member of the process's sector reads; the sector's lead or admin creates, edits, publishes, restores, pauses, resumes, archives, deletes and launches. Lock order: sector `FOR SHARE` then process `FOR UPDATE`, then the run it inserts; a process that ran is archived, never deleted.
 import {
   type ActorRef,
   can,
@@ -50,8 +31,6 @@ export type ProcessRunRow = typeof processRuns.$inferSelect;
 export type ProcessRunStepRow = typeof processRunSteps.$inferSelect;
 
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
-
-// ---- Projections ----
 
 /** `manage`: whoever may change the process also sees its draft. */
 export function toProcess(row: ProcessRow, manage: boolean): Process {
@@ -129,8 +108,6 @@ export function toStep(row: ProcessRunStepRow): ProcessRunStep {
 /** SHA-256 (hex) of the spec as canonical JSON: the same spec always hashes the same, whatever its key order. */
 export const specHash = (spec: ProcessSpecDocument | ProcessSpec) =>
   sha256Hex(`process-spec/v1\n${canonicalJson(spec)}`);
-
-// ---- Access ----
 
 const processNotFound = () => notFound("Process not found");
 const sectorNotFound = () => notFound("Sector not found");
@@ -229,8 +206,6 @@ export async function stillManages(
   if (!m) throw processNotFound();
   if (m.role !== "lead") throw forbidden("Only the sector's leads and workspace admins change its processes");
 }
-
-// ---- Reading ----
 
 export async function listProcesses(
   db: Db,
@@ -360,8 +335,6 @@ export async function runSteps(db: Db, run: ProcessRunRow): Promise<ProcessRunSt
     .where(and(eq(processRunSteps.workspaceId, run.workspaceId), eq(processRunSteps.runId, run.id)))
     .orderBy(processRunSteps.createdAt, processRunSteps.stepId, processRunSteps.attempt);
 }
-
-// ---- Writing ----
 
 /** A draft keeps the spec's shape; its graph may still be incomplete, and `issues` says what publishing needs. */
 function draftOf(spec: unknown): { draft: ProcessSpecDocument; issues: ProcessSpecIssue[] } {

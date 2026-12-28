@@ -1,12 +1,4 @@
-// Business CI on an agent's call in a sector's channel (`channels.sector_id`): the sector's official policies, its
-// precedents, its budget and the Bases it reads judge a write before the effect gate does. It only makes the gate
-// stricter (P11): a blocked verdict refuses the call, a knowledge gap queues a `knowledge_gap` decision and turns
-// the call into a person's approval, and an approved verdict leaves the gate to decide as always (a K3 still asks).
-// A conversation outside any sector runs no Business CI.
-//
-// The checks read as the agent and, when it acts for a person, as that person too (`actingFor`): a restricted
-// policy shows only to whoever both may read. The model is the reviewer's, named in the cache key (`modelId`), so a
-// workspace that changes provider never reuses another model's verdicts.
+// Business CI on an agent's call in a sector's channel (`channels.sector_id`): the sector's official policies, precedents, budget and readable Bases judge a write before the effect gate and can only make the gate stricter — a blocked verdict refuses, a knowledge gap queues a `knowledge_gap` decision turning the call into a person's approval, and an approved verdict leaves the gate to decide (K3 still asks). A conversation outside any sector runs no Business CI. Checks read as the agent and the acting-for person: a restricted policy shows only if both may read it; the model is named in the cache key (`modelId`).
 import type { GateCall } from "@vanr/engine/effects";
 import { utilityModelFor } from "@vanr/engine/models/catalog";
 import { businessCIPorts, evaluateBusinessCI } from "../ci/evaluator";

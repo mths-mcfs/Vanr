@@ -1,6 +1,4 @@
-// Server workspace Code Mode (`code_run`): runs an async JavaScript script in an
-// isolated QuickJS-ng WASM Bun subprocess with FIFO-serialized access to an explicit
-// allowlist of pure workspace read tools.
+// Server workspace Code Mode (`code_run`): runs async JavaScript in an isolated QuickJS-ng WASM Bun subprocess with FIFO-serialized access to an explicit allowlist of pure workspace read tools.
 
 import type { RiskReason } from "@vanr/contract";
 import type { SearchResultBlock } from "@vanr/engine/models/types";
@@ -34,10 +32,10 @@ export const MAX_CODE_RUN_TIMEOUT_MS = 30_000;
 const MAX_CITATIONS = 50;
 
 /**
- * Explicit v1 pure workspace-read allowlist for Target A (`code_run`).
- * Covers ONLY Search, Wiki, Issues, Bases, Drive, and Calendar read/list/query tools.
- * Explicitly excludes all K1/K2/K3 writes, connectors/MCP, mail/inbox, external SQL,
- * runner/cloud, delegation, `ask_user`, `use_skill`, `plan`, `memory`, and recursive `code_run`.
+ * Explicit v1 pure workspace-read allowlist for `code_run`.
+ * Covers only Search, Wiki, Issues, Bases, Drive and Calendar read/list/query tools.
+ * Excludes all K1/K2/K3 writes, connectors/MCP, mail/inbox, external SQL,
+ * runner/cloud, delegation, `ask_user`, `use_skill`, `plan`, `memory` and recursive `code_run`.
  */
 export const CODE_MODE_ALLOWLIST: ReadonlySet<string> = new Set([
   "search",
@@ -66,7 +64,6 @@ const codeRunInput = z.object({
   timeoutMs: z.number().int().min(100).max(MAX_CODE_RUN_TIMEOUT_MS).optional(),
 });
 
-/** Links the run's AbortSignal and the session's per-call AbortSignal into one signal. */
 function linkSignals(a: AbortSignal, b: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
   if (a.aborted) return { signal: a, cleanup: () => {} };
   if (b.aborted) return { signal: b, cleanup: () => {} };

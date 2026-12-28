@@ -1,7 +1,4 @@
-// What the assignment routes share: closing (done or canceled), answering a submission with changes, telling the
-// executor what a person wants, and the views of the harness, the settings and the people. A transition that
-// reads the assignment's state and writes it (closing, asking for changes) runs in one transaction with the
-// assignment's row locked, so two people at once (or a double click) end in one outcome.
+// Assignment routes: state transitions (closing, asking for changes) run in one transaction with the assignment's row locked, so two people at once (or a double click) end in one outcome.
 import type {
   AssignmentExecutor,
   AssignmentHarness,
@@ -102,7 +99,6 @@ export function requireExecutor(runner: RunnerRow | null, executor: "claude_code
     );
 }
 
-/** The assignment's runner is ready for a job (what starting asks for). */
 export async function environmentReady(deps: AppDeps, row: AssignmentRow) {
   const runner = await runnerOfAssignment(deps.db, row);
   if (!runner) throw conflict("assignment.needs_environment", "Pick a runner for this assignment");

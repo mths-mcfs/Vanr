@@ -1,11 +1,4 @@
-// On-demand tool loading. Measured before turning it on:
-// the definitions of a default agent already weigh thousands of tokens on every call. Above the limit,
-// only the pinned ones go in the prompt; the rest go with `defer_loading` and the API's search finds them when needed.
-//
-// Pinned: the ones the agent used most in the last 30 days (`gate_decisions`), topped up by a default
-// list. Anthropic recommends keeping 3 to 5 pinned. The Principal Agent's control plane goes ahead of its history: its
-// four core tools hold four of the `PINNED_MAX` slots however the history looks, and the history and then `search` and
-// `ask_user` fill the rest.
+// On-demand tool loading: above DEFER_FROM_TOKENS, only pinned tools go in the prompt and the rest use `defer_loading` so the API's search finds them when needed. Pinned tools are those used most in the last 30 days (`gate_decisions`), topped up by a default list; the Principal Agent's four core tools hold four of `PINNED_MAX` slots ahead of history, then history, `search` and `ask_user` fill the rest.
 import type { Db } from "@vanr/engine/db";
 import { schema } from "@vanr/engine/db";
 import { COMPUTER_TOOLSET } from "@vanr/engine/models/computer";

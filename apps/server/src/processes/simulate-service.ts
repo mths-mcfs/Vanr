@@ -1,6 +1,4 @@
-// The dry run of a process as one person asks for it, shared by the HTTP route and the Principal Agent's
-// `simulate_process`: the draft (only for whoever may change the process) or a published version, walked against the
-// policies the person can read. Nothing is written, called or sent.
+// The dry run of a process as one person asks for it (HTTP route and `simulate_process`), reading a draft only for whoever may change it, and writing, calling or sending nothing.
 import type { Db } from "@vanr/engine/db";
 import { validateProcessSpec } from "@vanr/engine/process-spec";
 import type { WorkspaceMember } from "../context";

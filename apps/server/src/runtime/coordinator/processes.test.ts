@@ -1,8 +1,3 @@
-// The Principal Agent's process design tools, called as the runtime calls them (`runTool`, with the gate) on the real
-// server and its process motor. A sector's lead drafts, dry-runs and publishes; a plain member reads and dry-runs the
-// published version only; someone outside the sector, or another workspace, finds nothing. Publishing always asks the
-// person with nothing to remember (S1), inspecting a run marks the run as having read outside content (S9), and each
-// draft shows as a `processDraft` card (G10.2).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { MessageMeta } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -161,7 +156,7 @@ describe("coordinator process tools", () => {
       const w = await world();
       const beto = await w.session(w.beto);
 
-      // Draft: the process exists as a draft and the card carries what the chat's ProcessDraftCard reads (G10.2).
+      // Draft: the process exists as a draft and the card carries what the chat's ProcessDraftCard reads.
       const created = await beto.call("create_process_draft", {
         sector: "sales",
         spec: spec("Refund check"),

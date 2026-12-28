@@ -1,16 +1,4 @@
-// The assignment engine. One loop per assignment with three fixed steps:
-//
-//   next  reads our tables and returns ONE action (decide(), pure);
-//   act   runs the action idempotently (it checks the database before acting);
-//   recv  waits for a wake or the deadline (a decision, the agent's timer, the assignment's due date, 6 h at most).
-//
-// All the behavior lives in the body of the steps: changing the code doesn't change the workflow's shape, so
-// there is no DBOS.patch (rule 3 in durable.ts). On Postgres the loop is a DBOS workflow (`assignment`, ID
-// `asg:<id>`): if the process dies, DBOS resumes from the last recorded step. On PGlite (dev and most tests) the
-// same loop runs in memory and the boot recreates it: the state is in the tables, so it converges.
-//
-// Key of the work: (assignment, item, attempt) in `assignment_work`. A repeated step finds the row and doesn't
-// send again: the effect (the agent's turn, the job on the runner) goes out only after the step claims the row,
+// The assignment engine: one durable loop per assignment with fixed steps (next, act, recv) and idempotent work keys (assignment, item, attempt), so a repeated step never sends the effect twice. On Postgres DBOS runs `asg:<id>`; on PGlite the same loop runs in memory and boot recreates it from the tables.
 // and the job on the runner carries an id derived from the key, which the runner rejects when repeated.
 
 import { DBOS } from "@dbos-inc/dbos-sdk";
@@ -86,8 +74,6 @@ const BEFORE_SEND = new Set([
 /** The cap a limit stops at, as the assignment row and the API name it (`dollars` is the `usd` cap). */
 const ceilingOf = (k: LimitKind): AssignmentLimitKind => (k === "dollars" ? "usd" : k);
 const limitOf = (c: AssignmentLimitKind): LimitKind => (c === "usd" ? "dollars" : c);
-
-// ---- actions ----
 
 export type EngineAction =
   | { type: "end" }
@@ -244,8 +230,6 @@ export function decide(s: Snapshot, now: Date): EngineAction {
   if (!live.some((i) => i.kind !== "fix")) return wait("idle");
   return { type: "submit" };
 }
-
-// ---- reading (the next step) ----
 
 export async function assignmentById(deps: Pick<AppDeps, "db">, id: string): Promise<AssignmentRow | null> {
   const [row] = await deps.db.select().from(assignments).where(eq(assignments.id, id));
@@ -407,8 +391,6 @@ export async function snapshotOf(deps: AppDeps, row: AssignmentRow): Promise<Sna
   };
 }
 
-// ---- running (the act step) ----
-
 /** What a person did unblocks the item: it resets the turns of the open ones (and moves the epoch). */
 export async function resetTurns(deps: AppDeps, assignmentId: string): Promise<void> {
   await deps.db
@@ -438,7 +420,6 @@ async function setWait(deps: AppDeps, row: AssignmentRow, reason: AssignmentWait
   if (next) publishAssignment(deps, next, "status");
 }
 
-/** Stops the assignment (a cap, the agent's budget, a personal plan): pauses, stops what runs and tells. */
 async function ownerSeesSpend(deps: AppDeps, row: AssignmentRow): Promise<boolean> {
   const [owner] = await deps.db
     .select({ role: members.role })
@@ -1044,7 +1025,6 @@ async function itemBrief(
     .join("\n\n");
 }
 
-/** A milestone's validation by a clean-context agent; a failed item becomes a fix item. */
 /** A validation round held this long with no end belongs to a step that died: another step may take it. */
 const ROUND_LEASE_MS = 20 * 60_000;
 /** Another step is judging this round: look again after this. */
@@ -1360,8 +1340,6 @@ async function submit(deps: AppDeps, row: AssignmentRow): Promise<void> {
   });
 }
 
-// ---- steps (the same body in both engines) ----
-
 let inflight = 0;
 
 /** The `next` step. An error becomes a short wait: the workflow never goes to ERROR because of our code. */
@@ -1398,8 +1376,6 @@ export async function stepAct(deps: AppDeps, assignmentId: string, a: EngineActi
     inflight--;
   }
 }
-
-// ---- engines ----
 
 export interface AssignmentEngine {
   readonly kind: "dbos" | "local";
@@ -1576,8 +1552,6 @@ export class LocalEngine implements AssignmentEngine {
     }
   }
 }
-
-// ---- DBOS ----
 
 /** The deps of the process that owns DBOS (one per process: the workflow's step finds the deps here). */
 let durableDeps: (() => AppDeps) | null = null;

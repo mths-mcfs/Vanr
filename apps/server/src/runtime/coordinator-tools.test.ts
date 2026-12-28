@@ -1,8 +1,3 @@
-// The Principal Agent's sector tools, called as the runtime calls them (`runTool`, with the gate) on the real server,
-// over test doubles of the ports the server binds later. The agent reads and starts only what the person who asked
-// may: a sector's member sees that sector and starts its processes, the owner sees every sector and its spend, a
-// member never sees spend or the whole workspace's coverage, and nothing of a paused or archived sector, of another
-// sector or of another workspace gets through. They answer only in the asker's own DM with the agent, only to them.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type {
   CoveragePort,
@@ -342,13 +337,12 @@ describe("coordinator tools: the Principal Agent across sectors", () => {
       await refused({ sector: "sales", process: "Cold calls" }, "it is paused");
       // Another sector's process by its id, under a sector the member does see.
       await refused({ sector: "sales", process: w.process.refund }, "not found in Sales");
-      // Carla belongs to no sector.
       const carla = await (await w.as(w.carla))("trigger_sector_process", {
         sector: "sales",
         process: "Follow up",
       });
       expect(carla.content).toContain("Sector sales not found");
-      // A plain member sees the sector but starts nothing, as over HTTP (D5): only its leads and admins.
+      // A plain member sees the sector but starts nothing, as over HTTP: only its leads and admins.
       await join(w.workspaceId, w.sector.sales, w.carla);
       for (const dryRun of [false, true]) {
         const member = await (await w.as(w.carla))("trigger_sector_process", {

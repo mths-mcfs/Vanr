@@ -1,7 +1,4 @@
-// Memory tool: the six commands of the API's `memory_20250818` with our own handler over Postgres. The model
-// sees /memories with three stores (agent, you, workspace); each file is a memory item. The workspace's store
-// is read only for the agent (it changes by proposal); a write with flag A goes to the review queue; every
-// write becomes an immutable version. The return texts follow the tool's docs.
+// Memory tool: the six commands of the API's `memory_20250818` over Postgres. `/memories` has three stores (agent, you, workspace); the workspace store is read-only for the agent (writes go by proposal), a write with flag A goes to review, and every write becomes an immutable version. Return texts follow the tool's docs.
 
 import type { MemoryScope } from "@vanr/contract";
 import {

@@ -1,5 +1,4 @@
-// The agent's tools in an assignment's thread (plan, report, decision, review, job on the runner, submission)
-// and the one that proposes an assignment outside it.
+// The agent's tools in an assignment's thread and the one that proposes an assignment outside it.
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { eq, sql } from "drizzle-orm";
@@ -78,7 +77,6 @@ async function notifyPeople(ctx: ToolContext, row: AssignmentRow, text: string, 
 const planItem = z.object({
   id: z.string().trim().max(40).optional(),
   title: z.string().trim().min(1).max(300),
-  /** Done criterion: what the verifier checks. */
   criteria: z.string().trim().max(2000).optional(),
   milestone: z.string().trim().max(80).nullable().optional(),
   // Without it, an item that exists keeps its status (and its verdict) and a new one starts as `todo`.
@@ -487,7 +485,6 @@ const ASSIGNMENT_TOOLS: readonly ToolDef<unknown>[] = [
   completeAssignment,
 ];
 
-/** In one of the agent's assignment threads: its tools. Outside: only proposing one. */
 /** Every assignment tool, in its thread or not (the draft allowlist walks them). */
 export const ALL_ASSIGNMENT_TOOLS: readonly ToolDef<unknown>[] = [...ASSIGNMENT_TOOLS, proposeAssignment];
 

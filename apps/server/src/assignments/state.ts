@@ -1,5 +1,4 @@
-// Assignment state that the engine and the UI read the same way: waiting on a person, stuck item, stale
-// and the latest activity. No dependency on the engine (the UI imports it without starting DBOS).
+// Assignment state shared by the engine and UI, with no engine dependency (the UI imports it without starting DBOS).
 import { schema } from "@vanr/engine/db";
 import { eq, max, or } from "drizzle-orm";
 import type { AppDeps } from "../context";

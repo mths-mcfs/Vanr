@@ -1,7 +1,3 @@
-// The Principal Agent's knowledge tools on the real server (PGlite), called as the runtime calls them (`runTool`,
-// with the gate): a Base built in conversation and read back from the database, a column that never overwrites a
-// schema saved meanwhile, Bases and watchers that answer only to who reaches them, and the promotion of a wiki page,
-// which always asks the person who asked, is never remembered, and gets that far only for a governor.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { gate } from "@vanr/engine/effects";
@@ -850,7 +846,7 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       expect(plan.preview.body).toContain("No conflicts found:");
       expect(plan.preview.body).not.toContain("Simulated check");
 
-      // S5: if the workspace falls back to testModel=true between plan and run, commit is refused.
+      // If the workspace falls back to testModel=true between plan and run, commit is refused.
       const switched = await tool.run(ctx(), { page: clean }, { payload: plan.payload, approved: true });
       expect(typeof switched === "string" ? false : switched.isError).toBe(true);
       expect((await pageRow(w.workspaceId, clean)).docStatus).toBe("draft");

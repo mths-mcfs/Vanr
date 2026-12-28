@@ -1,4 +1,4 @@
-// Server runtime integration tests (PGlite) for Target A Server Workspace Code Mode (`code_run`).
+// Server runtime integration tests (PGlite) for Server Workspace Code Mode (`code_run`).
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
@@ -112,7 +112,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const bApi = basesApi(ana.browser);
       const wApi = wikiApi(ana.browser);
 
-      // Seed content across all 6 workspace areas.
       const page = await wApi.createWikiPage(workspaceId, {
         title: "Release Checklist",
         body: "Always verify canary metrics before rollout.",
@@ -201,7 +200,7 @@ describe("code_run: server workspace integration (PGlite)", () => {
 
       // Every nested call + outer code_run logged in gate_decisions under the same runId, with ZERO raw document text.
       const rows = await server.deps.db.select().from(gateDecisions).where(eq(gateDecisions.runId, runId));
-      expect(rows.length).toBe(11); // 1 outer code_run + 10 nested workspace reads
+      expect(rows.length).toBe(11);
       expect(decisions.map((d) => d.tool)).toContain("open_wiki_page");
       expect(decisions.map((d) => d.tool)).toContain("query_base");
       const auditBlob = JSON.stringify(rows);
@@ -397,7 +396,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const { workspaceId, general } = await seedWorkspace(server, ana, "BinaryCheck");
       const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
 
-      // Insert a raw binary Drive file (image/png with no extracted text).
       const fileId = newId("fil");
       const at = server.deps.now();
       await server.deps.db.insert(files).values({
@@ -424,7 +422,6 @@ describe("code_run: server workspace integration (PGlite)", () => {
         createdAt: at,
       });
 
-      // Also inject a synthetic allowlisted override that returns a ToolImage payload.
       const imageSearch: ToolDef<unknown> = define({
         name: "search",
         description: "Search returning image",

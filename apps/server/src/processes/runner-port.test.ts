@@ -1,7 +1,3 @@
-// The runner port's mapping (a check's answer to a Business CI outcome, the staged write a step asks for, the pin a
-// person approves) and the motor's use of it on PGlite with a scripted runner: checks block or wait for a person,
-// and a staged write is promoted once on a yes, discarded on a no, a cancel, a refusal or a conflict, and replayed
-// under its key after an answer that never came back, without writing twice.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { SectorBudgetPort, SectorBudgetStatus } from "@vanr/contract";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
@@ -209,8 +205,6 @@ describe("mapping", () => {
     expect(pinOf({ staging: { ...pin, stagingId: "../../etc" } })).toBeNull();
   });
 });
-
-// ---- the motor with a scripted runner ----
 
 let opened: OpenDb;
 let deps: AppDeps;

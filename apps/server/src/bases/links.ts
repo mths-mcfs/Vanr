@@ -1,20 +1,4 @@
-// Bases: relation and rollup on the server. A relation keeps the ids of the linked rows (`dbr_…`, of a source
-// of the same workspace); a rollup is calculated like a formula, from the value stored in the linked rows, and
-// lives in `computed`.
-//
-// When a row changes, the rows of other sources that point to it (its dependents) go stale. The change writes
-// a notice in `db_calc_dirty` in its own transaction; after the commit, `propagate` marks the dependents
-// (a lower calc_version, as the schema's recalculation does) and deletes the notice.
-//
-// Locks: `propagate` never waits for a lock, so it can't close a deadlock with anyone. It takes the notices,
-// then each dependent source, then its rows, all with `SKIP LOCKED`, in that order (the source before its
-// rows, as every write of the bases). A source or a row some other write holds is skipped and its notice
-// stays for the next round (the caller tries again shortly). A crash between the commit and the marking loses
-// nothing: the server's start runs `propagate` again.
-//
-// No cycle: a rollup only reads a stored value or a formula that depends only on stored values
-// (`rollupReadable`), and a recalculation only notifies when such a value changed, which a recalculation
-// caused by a linked row never does: the propagation stops after one step.
+// Bases relation/rollup: a row change notes dependents in `db_calc_dirty` in its transaction; after commit `propagate` marks dependents stale. Propagate never waits (`SKIP LOCKED`) and locks in order: notices, then dependent source, then its rows, so it can't form a deadlock; a crash before marking is recovered at boot. Rollups read only stored values or readable formulas, so propagation stops after one step.
 import { type LinkedRow, type LinkedTable, rollupReadable, rollupType } from "@vanr/engine/bases/rollup";
 import { type Db, schema } from "@vanr/engine/db";
 import { planFormulas, propFType, resultTypeOf } from "@vanr/engine/formula";
@@ -349,11 +333,6 @@ async function claimSource(tx: Tx, tableId: string): Promise<boolean> {
   return got !== undefined;
 }
 
-/**
- * The seam of the Postgres tests (bases-postgres.test.ts), in the mold of `baseLocks`: a test swaps
- * `claimSource` for a double that doesn't take the source first, and `lockRows` for one that waits for a held
- * row, to prove the tests need them.
- */
 /** Takes the dependent rows that match, skipping the ones another write holds. */
 async function lockRows(tx: Tx, where: SQL | undefined): Promise<{ id: string }[]> {
   return tx.select({ id: dbRows.id }).from(dbRows).where(where).for("update", { skipLocked: true });

@@ -1,7 +1,4 @@
-// The Principal Agent's first tools across sectors: each sector's state, its processes, starting one, and how much of
-// its work decided itself.
-// Starting a process takes the same authority as the HTTP route: a lead of the sector or whoever configures the
-// workspace (a plain member reads and simulates only), read again in the launch's transaction (`authorize`).
+// Principal Agent starter tools across sectors: each sector's state, its processes, starting one, and how much of its work decided itself. Starting a process needs the same authority as the HTTP route (sector lead or workspace configurer), rechecked inside the launch's transaction.
 import { type ActorRef, can, type ProcessLaunchResult, type ProcessRunMode } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { isStorable } from "@vanr/engine/props";
@@ -32,8 +29,6 @@ const { sectors, sectorMembers, processes, processRuns } = schema;
 export const PROCESS_INPUT_MAX_CHARS = 16_000;
 
 const RUNS_IN_FLIGHT = ["queued", "running", "waiting"] as const;
-
-// ---- list_sectors_status ----
 
 export const listSectorsStatus = (ports: CoordinatorPorts) =>
   scoped({
@@ -110,8 +105,6 @@ export const listSectorsStatus = (ports: CoordinatorPorts) =>
     },
   });
 
-// ---- list_sector_processes ----
-
 export const listSectorProcesses = () =>
   scoped({
     name: "list_sector_processes",
@@ -149,8 +142,6 @@ export const listSectorProcesses = () =>
       );
     },
   });
-
-// ---- trigger_sector_process ----
 
 const processInput = z
   .record(z.string().min(1).max(64), z.unknown())
@@ -325,7 +316,7 @@ export const triggerSectorProcess = (ports: CoordinatorPorts) =>
       if ("refused" in payload) throw new ToolInputError(payload.refused);
       const { sector, process, requester } = await recheckStart(ctx, payload);
       // The run is the requester's, as a launch from the route or a routine is: its workspace writes stand on that
-      // person (S7). `trigger: "coordinator"` keeps that the Principal Agent started it.
+      // person. `trigger: "coordinator"` keeps that the Principal Agent started it.
       const startedBy: ActorRef = { type: "person", id: requester.userId };
       let result: ProcessLaunchResult;
       try {
@@ -357,8 +348,6 @@ export const triggerSectorProcess = (ports: CoordinatorPorts) =>
       return launchOutcome(result, process.name, sector.name);
     },
   });
-
-// ---- inspect_knowledge_coverage ----
 
 export const inspectKnowledgeCoverage = (ports: CoordinatorPorts) =>
   scoped({

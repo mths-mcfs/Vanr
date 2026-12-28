@@ -5,7 +5,6 @@
 // - Hardened `writableLength` fallback for Bun's `node:child_process` stdin pipe.
 // - Formatted to match Vanr's Biome rules.
 
-/** The part of a Node/Bun `Writable` that `BoundedWriter` uses. */
 export interface WritableLike {
   write(chunk: Buffer): boolean;
   readonly writableLength: number;
@@ -29,16 +28,7 @@ export interface BoundedWriterOptions {
 }
 
 /**
- * The only writer to a stream that a possibly stalled reader consumes (the
- * sandbox child's stdin). It respects backpressure: once a write returns
- * false, lines wait in a local queue until `drain`. The bytes waiting (stream
- * buffer plus queue) and the bytes written in total are both capped, so a
- * reader that stops reading can never make the writer's process grow without
- * bound; hitting a cap calls `onOverflow` instead.
- *
- * Every byte reaches the stream through `#emit`, which reads the clock right
- * before `stream.write`, after the line is sized, encoded and taken off the
- * queue: past the deadline nothing more is written and `onExpired` is called.
+ * Writer to a possibly stalled stream (sandbox child's stdin) respecting backpressure: once write returns false, lines queue until drain. Bytes waiting and total written are capped so a stalled reader can't grow the process unbounded; hitting a cap calls `onOverflow`. Every byte reaches the stream via `#emit`, which checks the deadline right before `stream.write`.
  */
 export class BoundedWriter {
   readonly #stream: WritableLike;

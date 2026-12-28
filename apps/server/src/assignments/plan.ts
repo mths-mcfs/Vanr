@@ -1,13 +1,4 @@
-// The assignment's plan as a table (`assignment_plan_items`), with a version and an author per edit. Person,
-// agent, verifier and engine write through the same path (`writePlan`), which locks the assignment row: two
-// edits at once lose no item, and whoever sent an old `parentVersion` gets 409.
-//
-// Rules:
-// - `passes` doesn't come in here: only the verifier writes it (verify.ts).
-// - A person doesn't mark done; they drop an item (dropped) or put it back in the plan (todo). Changing the
-//   title or criteria of an item already judged clears the verdict (the verifier looks again) and the turns.
-// - The agent doesn't remove what a person or the verifier added: an item of theirs the agent omits stays.
-// - Dropping an item in progress doesn't stop the work under way (the screen warns).
+// The assignment's plan as a table (`assignment_plan_items`), with a version and an author per edit. Every write goes through `writePlan`, which locks the assignment row: concurrent edits lose no item and an old `parentVersion` gets 409. Only the verifier writes `passes`; a person drops items instead of marking done; the agent neither removes nor rewrites items added by a person or the verifier.
 import type { AssignmentActorRef, AssignmentPlanItem } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { planItemWorkState } from "@vanr/engine/work-state";
@@ -279,7 +270,6 @@ export async function writePlan(
       }
     }
 
-    // The ones left out of the list.
     const removed: string[] = [];
     const keep = (old: PlanItemRow) => input.mode === "append" || (input.mode === "agent" && isLocked(old));
     const order: Draft[] = [];

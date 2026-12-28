@@ -1,30 +1,4 @@
-// The process motor's executors and effect policy, over the server's own modules. Each one answers for the run's
-// sector, never for whoever started the run: a Base the sector may read or write, the sector's own model call
-// (`completeForSector`, on its execution profile, with no agent), the sector's connector credential
-// (`sectorCredentials`, P10) and the sector's spend.
-//
-// - deterministic_code runs a JSON template, or JavaScript in a QuickJS sandbox with no tools (code-executor.ts).
-// - query_base reads one Base the sector may read (`baseReadable`), through a view when the step names one.
-// - agent_task asks the sector's model for a text, on a run row that carries the process run and the sector and no
-//   agent. It gets no tools: the step's effects are the process's own `connector_action` and `mutate_workspace`
-//   steps, which go through the motor's gate, so nothing an agent task does can leave without that gate.
-// - business_ci runs the Business CI evaluator (ci/evaluator.ts) on the official policies the step names, the
-//   semantic stage on the sector's model.
-// - debate_check is the headless verification debate (debates.ts), one seat per sector named, paid by the caller.
-// - connector_action calls a tool of the connection the sector holds for the service, reads included. A tool the
-//   workspace turned off, a missing connection or a session that never opened throws `EffectNotSent`: nothing left.
-//   Two services name a resource granted to the sector instead, used with no agent and on the sector's own daily
-//   quota: `mail:<connectionId>` (folders, search and read are K0; send is K3 by the gate's name rule and always
-//   asks a person, its recipients, subject and text in the step's input; with outside content in the run, only to
-//   workspace domains or the grant's own recipient list) and `data_source:<sourceId>` (tables and a
-//   read-only SQL query, K0). Any other action on them, a reply included, is K3 and refused.
-// - mutate_workspace writes a wiki page, a precedent, an issue, a row of a Base or a calendar event, inside the
-//   motor's transaction (mutations.ts); any other target or operation fails closed.
-// - The runner (runner-port.ts): `business_ci` checks (`validate.run`) and the staged writes of a `connector_action`
-//   on `runner:<runnerId>`, on a folder granted to the sector, run by the sector itself with no agent (G11).
-// The effect policy narrows the gate with the same connection: its tool's class, an `approval` tool asks a person,
-// and a destination is only one the sector holds a credential for. A runner write is K2, always asks a person, and
-// reaches only a folder the sector holds a live `runner_folder` grant of, on a runner it holds a live grant of.
+// Process motor executors and effect policy over the server's modules. Every step acts for the run's sector (its Bases, model, connector credential, spend), never for whoever started the run; connector actions, workspace mutations and runner writes go through the gate, and an unknown target or operation fails closed.
 import type { ActorRef, EffectClass, SectorBudgetPort, SectorGrantMode } from "@vanr/contract";
 import { effectiveFilter } from "@vanr/engine/bases/view";
 import { type BusinessCIFinding, worstOutcome } from "@vanr/engine/business-ci";
@@ -90,8 +64,6 @@ const { connections, credentials, dbTables, dbViews } = schema;
 /** The most rows a `query_base` step hands on; a bigger step output fails the step (MAX_STEP_OUTPUT_BYTES). */
 const QUERY_ROWS_MAX = 200;
 
-// ---- connector credentials ----
-
 /** The connection the sector holds for `service` (its own grant only: a process run has no agent of its own). */
 async function sectorConnection(
   db: Db,
@@ -123,8 +95,6 @@ function splitTool(tool: string): { service: string; action: string } | null {
   if (dot <= 0 || dot === tool.length - 1) return null;
   return { service: tool.slice(0, dot), action: tool.slice(dot + 1) };
 }
-
-// ---- the sector's mailboxes and data sources ----
 
 /** A service that names a resource granted to the sector, `mail:<connectionId>` or `data_source:<sourceId>`. */
 type SectorResource = { kind: "mail" | "data_source"; id: string };
@@ -251,12 +221,7 @@ export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
   };
 }
 
-/**
- * Strict read-only `connector_read` dispatcher for ephemeral sector workers (S7).
- * Enforces live action effective class === "K0" AND raw Effect Gate decision === "allow" (refusing "ask",
- * unknown actions, runner actions, mail sends, confirm-gated mail reads, restricted/non-approved tool policies,
- * and non-read MCP tools) while reusing existing workspace, grant, policy, and quota checks.
- */
+/** Strict read-only `connector_read` dispatcher for ephemeral sector workers: requires effective class `K0` and raw gate decision `allow`, refusing asks, unknown or runner actions, mail sends, confirm-gated mail reads, restricted or non-approved policies and non-read MCP tools. */
 export function createSectorConnectorReader(getDeps: () => AppDeps): SectorConnectorReader {
   const policy = processEffectPolicy(getDeps);
   return async ({ stepCtx, service, action, input, risk, onDispatched }) => {
@@ -389,8 +354,6 @@ function connectorPort(getDeps: () => AppDeps): ConnectorActionPort {
   };
 }
 
-// ---- Bases ----
-
 function queryBasePort(getDeps: () => AppDeps): QueryBasePort {
   return {
     async query(ctx) {
@@ -454,8 +417,6 @@ function queryBasePort(getDeps: () => AppDeps): QueryBasePort {
     },
   };
 }
-
-// ---- the sector's model ----
 
 const personOf = (actor: ActorRef | null) => (actor?.type === "person" ? actor.id : null);
 
@@ -688,8 +649,6 @@ function debatePort(getDeps: () => AppDeps, budget: SectorBudgetPort): DebateChe
   };
 }
 
-// ---- Business CI ----
-
 /** Verdicts by policy hash, shared by this server's process runs: a key names the model, the policies, the action. */
 const ciCache = new BusinessCIReviewCache();
 
@@ -781,7 +740,7 @@ function businessCiPort(getDeps: () => AppDeps, budget: SectorBudgetPort): Busin
         return evaluations;
       };
       if (missing.length > 0) {
-        // Stage 1 only (pause, budget, the rules): no model reads a set with a page missing, and a block still wins.
+        // Deterministic stage only (pause, budget, the rules): no model reads a set with a page missing, and a block still wins.
         const unreviewed = {
           ...ports,
           model: async () => ({ ok: false as const, error: "A policy is missing" }),

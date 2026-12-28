@@ -1,6 +1,4 @@
-// Undo and redo of what an agent wrote in a database (upsert_base_rows). Before touching anything, it checks
-// every row: if someone edited one after the agent, nothing changes (`action.changed_since`). Undo deletes the
-// rows created and gives the edited ones their values from before; redo writes again.
+// Undo and redo of agent writes in a database: if any row was edited after the agent, nothing changes (`action.changed_since`). Undo deletes created rows and restores edited ones; redo writes again.
 import type { ActorRef } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import type { Props } from "@vanr/engine/props";

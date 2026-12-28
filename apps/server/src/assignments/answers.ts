@@ -1,7 +1,4 @@
-// The answers a person writes into a list another person may be writing at the same time: an opinion on a
-// decision, a check on the submission's checklist, the answer to a suggestion and the command rules. Each one
-// reads the row and writes it back in one transaction with that row locked, so two people at once both count
-// (or the second finds it answered) and nothing written meanwhile is lost.
+// Answers read the row and write it back in one transaction with the row locked, so concurrent writers don't lose updates.
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, inArray } from "drizzle-orm";

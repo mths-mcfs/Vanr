@@ -1,6 +1,4 @@
-// Assignment trail (`assignment_events`): append only, the UI reads it and draws the trail. It is not engine state:
-// the engine decides from the plan and the assignment tables. Each event also goes out on the channel
-// (`assignment.trail_event`), and an event with a `key` is not duplicated when the engine step runs again.
+// Assignment trail (`assignment_events`): append-only; the UI reads it and the engine decides from the plan and assignment tables. Each event goes out on the channel, and one with a `key` isn't duplicated.
 import type { AssignmentEvent, AssignmentEventKind } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { and, asc, desc, eq, gt, lt, sql } from "drizzle-orm";
@@ -11,7 +9,6 @@ type AssignmentActor = schema.AssignmentActor;
 
 export type EventRow = typeof assignmentEvents.$inferSelect;
 
-/** Event kinds (the type lives in the contract, which draws the trail). */
 export type { AssignmentEventKind };
 
 export const SYSTEM: AssignmentActor = { type: "system", id: null };

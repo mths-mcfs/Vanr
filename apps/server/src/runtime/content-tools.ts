@@ -1,6 +1,4 @@
-// The agents' content tools: Drive, wiki, issues, calendar, routines and debates. The agent reads only what it
-// sees (the channels it is in, or what belongs to the whole workspace) and, when a person asked, also only what
-// they see. What it creates or changes becomes an action that can be undone.
+// The agents' content tools: Drive, wiki, issues, calendar, routines and debates. The agent reads only what it sees (and what the requester sees); changes become undoable actions.
 import type { ActorRef, CalendarEvent, IssueStage, RoutineTrigger } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -147,8 +145,6 @@ function render(content: ReturnType<typeof contentOf>): string {
     }
   }
 }
-
-// ---- Drive ----
 
 const listFiles = defineStored({
   name: "list_drive_files",
@@ -404,8 +400,6 @@ const generateDriveArtifactTool = defineStored({
     return `Created ${saved.artifact.format.toUpperCase()} "${saved.row.title}" (${saved.row.id}, ${saved.artifact.fileName}, ${saved.artifact.bytes.byteLength} bytes).`;
   },
 });
-
-// ---- Wiki ----
 
 /**
  * Who reads the wiki in the run: the agent and the person who asked, with the intersection of what both read
@@ -665,8 +659,6 @@ const linkToWiki = defineStored({
   },
 });
 
-// ---- Issues ----
-
 // The agent reads and changes an issue only as far as both it and the person it acts for see it (`wikiViewer`):
 // one of a channel either doesn't read answers like a missing number.
 
@@ -870,8 +862,6 @@ const commentIssue = defineStored({
   },
 });
 
-// ---- Calendar ----
-
 /** Whoever asked, as a member (to see their calendar). */
 async function asRequester(ctx: ToolContext): Promise<WorkspaceMember> {
   if (!ctx.trigger) throw new ToolInputError("Nobody asked: there's no calendar to look at");
@@ -977,7 +967,7 @@ const findFreeTime = defineStored({
     for (const userId of people) {
       const view = { ...me, userId };
       const rows = await eventsInRange(ctx.deps.db, view, from, to);
-      // An import marked Free in Google shows on the calendar but leaves its time free, as in Google (E32).
+      // An import marked Free in Google shows on the calendar but leaves its time free, as in Google.
       const free = await freeImports(ctx.deps.db, rows);
       for (const r of rows) {
         if (free.has(r.id)) continue;
@@ -1169,7 +1159,7 @@ const updateEvent = defineStored({
       if (!row || !canSeeEvent(row, me)) throw new ToolInputError("Event not found");
       await domain(Promise.resolve().then(() => requireEditor(row, me)));
       // As in list_events: the receipt and the reply stay in this conversation, so outside the person's own DM an
-      // event that only some people see isn't changed (E29).
+      // event that only some people see isn't changed.
       const ownDm = ctx.channel.kind === "dm" && ctx.trigger?.authorId === me.userId;
       if (!ownDm && row.participants.some((p) => p.type === "person"))
         throw new ToolInputError("This event is private to some people: ask in your own direct conversation");
@@ -1238,8 +1228,6 @@ const updateEvent = defineStored({
     return `Updated "${updated.title}": ${localLabel(updated.start, tz)} → ${localLabel(updated.end, tz)} ${tz}. The person can undo it.`;
   },
 });
-
-// ---- Routines ----
 
 const createRoutineTool = defineStored({
   name: "schedule_routine",
@@ -1429,8 +1417,6 @@ const updateRoutineTool = defineStored({
   },
 });
 
-// ---- Debates ----
-
 async function agentIdsByHandle(ctx: ToolContext, handles: string[]): Promise<string[]> {
   const out: string[] = [];
   for (const h of handles) {
@@ -1592,7 +1578,6 @@ export const CONTENT_TOOLS: readonly ToolDef<unknown>[] = [
   postInDebate,
 ];
 
-/** Everything the agent can call. */
 export const AGENT_TOOLS: readonly ToolDef<unknown>[] = [
   ...BUILTIN_TOOLS,
   ...CODE_MODE_TOOLS,

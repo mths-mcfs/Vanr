@@ -1,14 +1,3 @@
-// Principal Agent ad-hoc parallel subagents (`spawn_subagents`) on the real server (PGlite):
-// - Bounded parallel execution proven via barrier latch (`peakActive === 2`, never `> 2`, with 4 subtasks)
-// - Failure isolation (including settled cost tracking on billed provider failures per S12)
-// - Strict requester read ACLs across Wiki (`canReadPage`), Drive (`canSeeFile`), Bases (`reachesBase`/`findBase`
-//   covering host page, sector membership, and linked sources), enabled skills, and pure-read `queryRows` without
-//   mutating volatile Base cells (S1)
-// - Explicit `workspaceBudgetScope` enforcement blocking provider calls when workspace cap is exhausted even while
-//   the Principal Agent still has agent budget left (S2)
-// - Valid bounded JSON under `runTool`'s 20,000-char `cut()` cap for 12 x 1,800-char outputs preserving all IDs
-//   and statuses (S3)
-// - DM-only, non-Principal, AbortSignal cancellation, schema compliance, and dual-role system prompt
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -425,7 +414,7 @@ describe("Principal Agent spawn_subagents", () => {
               return;
             }
             if (id === "t4_fail") {
-              // Billed provider failure (S12): settles usage and reports positive costUsd while failing cleanly.
+              // Billed provider failure: settles usage and reports positive costUsd while failing cleanly.
               throw new ModelError("overloaded", "Simulated mid-stream provider error", {
                 inputTokens: 150,
                 cachedTokens: 0,
@@ -529,7 +518,7 @@ describe("Principal Agent spawn_subagents", () => {
       expect(allDeniedText).not.toContain("CEO_SALARY_LEAK");
       expect(allDeniedText).not.toContain("Finance Ledger");
 
-      // Billed failure settled cost (S12) and total cost matches usage_lines.
+      // Billed failure settled cost and total cost matches usage_lines.
       const t4 = parsed.results[3];
       expect(t4?.status).toBe("failed");
       expect(t4?.error).toContain("Simulated mid-stream provider error");

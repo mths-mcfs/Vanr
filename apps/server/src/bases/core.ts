@@ -1,9 +1,4 @@
-// Bases: the core. Loads a database, a source and a view always inside the workspace, builds the API shape,
-// resolves names for the formulas, publishes events and gives the search the text of a row.
-//
-// Permission: like the wiki, a database belongs to the whole workspace. Every member reads and writes;
-// deleting the database is for whoever created it or whoever has `configure`. An agent reads and writes with
-// the `bases:read|write` scope.
+// Bases core: loads a database, source and view inside the workspace, builds API shapes, resolves names, publishes events and feeds search. Databases belong to the workspace; deleting one is for its creator or `configure`; agents need `bases:read|write`.
 import {
   type ActorRef,
   type Base,
@@ -106,8 +101,6 @@ function canDeleteDatabase(row: DatabaseRow, me: WorkspaceMember): boolean {
 export function requireDeleter(row: DatabaseRow, me: WorkspaceMember) {
   if (!canDeleteDatabase(row, me)) throw forbidden("Only who created the database or an admin can delete it");
 }
-
-// ---------- API shape ----------
 
 export function toTable(t: TableRow): BaseTable {
   const plan = planFormulas(t.defs);
@@ -306,8 +299,6 @@ export async function linkedTitles(
   return out;
 }
 
-// ---------- names (the `name()` formula, CSV, search) ----------
-
 export type Names = (a: PropActor) => string;
 
 /** The name of each person and agent of the workspace, for formulas and text. */
@@ -326,8 +317,6 @@ export async function namesOf(db: Db | Tx, workspaceId: string): Promise<Names> 
   for (const a of bots) map.set(`agent:${a.id}`, a.name);
   return (a) => map.get(`${a.type}:${a.id}`) ?? a.id;
 }
-
-// ---------- events ----------
 
 /** Something in the database changed (title, views, schema): the client fetches the database again. */
 export function publishBase(deps: AppDeps, workspaceId: string, databaseId: string) {
@@ -350,8 +339,6 @@ export function publishRows(
     ...(change.by ? { by: change.by } : {}),
   });
 }
-
-// ---------- search ----------
 
 const actorKey = (a: ActorRef) => `${a.type === "person" ? "user" : "agent"}:${a.id}`;
 

@@ -1,5 +1,3 @@
-// The dry run and the pieces the motor shares with it: the walk over labeled edges, the template evaluator's
-// bounds, and `wouldDo` with the effect gate's decision for each write.
 import { describe, expect, test } from "bun:test";
 import { type ProcessSpec, validateProcessSpec } from "@vanr/engine/process-spec";
 import { effectCall, evaluateTemplate, inputSummary, simulateProcess, TemplateError, walk } from "./simulate";
@@ -317,8 +315,6 @@ describe("the walk and the evaluator", () => {
     expect(() => evaluateTemplate(wide, {})).toThrow("computes too much");
   });
 });
-
-// ---- Round 3 regressions ----
 
 const spec = (entry: string, steps: unknown[], edges: unknown[]) =>
   valid({ version: 1, name: "P", triggers: [{ kind: "manual" }], entry, steps, edges });

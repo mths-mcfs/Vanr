@@ -1,28 +1,4 @@
-// A process run without effects: the dry run (`mode: "dry_run"`) and the pieces of the interpreter the live motor
-// shares with it.
-//
-// - The walk: which step runs next, given what each step already did. A step runs once every step before it has
-//   settled and at least one of its incoming edges was taken; an edge is taken when its source succeeded and either
-//   carries the outcome the source produced (a verdict, a choice, `timeout`) or has no label and the source went the
-//   main way. Out of a check or a person's decision (`business_ci`, `debate_check`, `wait_decision`) the main way is
-//   only a yes (`approved`, `approve`); a `timeout` never takes an unlabeled edge. A step none of whose incoming
-//   edges were taken is skipped, and so are the steps that only it leads to. After a check's no, whatever its yes
-//   edges lead to is skipped too, even when another edge reaches it, unless the edge the no took leads there.
-// - The step's context: the run's input plus the outputs of the steps it declares it reads (a `business_ci` step
-//   that declares none reads every step before it).
-// - The default `deterministic_code` evaluator: the source is a JSON template, parsed and never run. A string
-//   `"$.input.amount"` reads the context, and an object with one `$`-operator (`{"$gt": [a, b]}`) computes a value.
-//   Every evaluation counts against a fixed budget, and every value it reads or builds against a byte budget, so a
-//   template can't loop or grow without bound.
-// - Effects as the gate sees them: the server classifies a connector call (the stricter of its class and the spec's
-//   wins), the sector's allowlist decides its destination, and the approval card shows tool, destination and input.
-//   A staged write on a runner folder (`runner:<runnerId>`) always goes to a person, as in a live run.
-// - A `business_ci` step's runner checks don't run in a dry run: its output lists them as simulated, and only its
-//   policies decide its outcome. A live run runs them; a failed one blocks and one that can't run is a gap.
-//
-// `simulateProcess` is pure: it takes the spec, the input and the policies' rules as data and returns what each step
-// would do and the writes the run would make (`wouldDo`), each with the effect gate's decision. It holds no
-// database, no port and no clock, so a dry run writes nothing, calls nothing outside and sends nothing.
+// A process run without effects: the dry run (`mode: "dry_run"`) and the interpreter pieces the live motor shares with it. `simulateProcess` is pure (spec, input, policy data): it walks the graph, evaluates JSON templates under fixed eval and byte budgets, classifies effects as the gate sees them, and writes, calls or sends nothing. Runner checks are listed as simulated and never run.
 import type { EffectClass, RiskReason } from "@vanr/contract";
 import {
   type BusinessCIFinding,
@@ -41,8 +17,6 @@ import {
 } from "@vanr/engine/effects";
 import { type ProcessSpec, type ProcessStep, runnerOfService } from "@vanr/engine/process-spec";
 import { SENSITIVE_TOOL } from "../integrations/catalog";
-
-// ---- The walk ----
 
 /** Where a step stands, as the walk reads it. Only the latest attempt of each step counts. */
 export interface StepState {
@@ -238,8 +212,6 @@ export function contextOf(
   return { input, steps };
 }
 
-// ---- The template evaluator ----
-
 export class TemplateError extends Error {}
 
 /** How many values one evaluation may compute. */
@@ -277,7 +249,6 @@ export function sizeWithin(v: unknown, limit: number): number {
   return total;
 }
 
-/** Whether a step's output passes `MAX_STEP_OUTPUT_BYTES`. */
 export const outputTooLarge = (output: unknown) =>
   sizeWithin(output, MAX_STEP_OUTPUT_BYTES) > MAX_STEP_OUTPUT_BYTES;
 const PATH = /^\$\.([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)$/;
@@ -426,10 +397,7 @@ function operate(op: string, raw: unknown, ev: (v: unknown) => unknown): unknown
 export const outcomeOf = (output: Record<string, unknown> | null | undefined): string | null =>
   typeof output?.outcome === "string" ? output.outcome : null;
 
-// ---- Effects ----
-
 const rank = (e: EffectClass) => EFFECT_CLASSES.indexOf(e);
-/** The stricter of two effect classes. */
 export const stricter = (a: EffectClass, b: EffectClass): EffectClass => (rank(a) >= rank(b) ? a : b);
 
 /**
@@ -562,8 +530,6 @@ export function effectCall(
   };
 }
 
-// ---- Risk ----
-
 /** Where a run came from: outside content (a desk customer, a webhook, an email, an untrusted event) or not. */
 export interface Provenance {
   untrusted: boolean;
@@ -595,8 +561,6 @@ export function raiseAfter(risk: RiskTracker, step: ProcessStep, call?: GateCall
   else if (step.kind === "connector_action" || step.kind === "mutate_workspace")
     risk.record(call ?? effectCall(step));
 }
-
-// ---- Business CI ----
 
 /** A policy page with its rules, as a run may use it. */
 export interface ScopedPolicy extends BusinessCIPolicy {
@@ -755,8 +719,6 @@ export function businessCiVerdict(
   }
   return { outcome: worstOutcome(findings.map((f) => f.outcome)), findings };
 }
-
-// ---- The dry run ----
 
 export interface WouldDo {
   decision: string;

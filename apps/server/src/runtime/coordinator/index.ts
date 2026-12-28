@@ -1,16 +1,4 @@
-// The Principal Agent's tools across sectors: each sector's state and configuration, its processes (drafting, dry runs,
-// publishing, starting one), how much of its work decided itself, the workspace's knowledge, the decision queue and the
-// Desk's channels. The agent reads and starts only with the authority of the person who asked, and only what that
-// person may see: a sector's member sees the sector, whoever configures the workspace sees every one, and spend and the
-// workspace's whole coverage need usage access. A sector the person may not see answers as one that doesn't exist.
-// They answer only in the person's own direct message with the agent, to that person alone: every result, refusals
-// included, is requester-scoped, so compacted history never hands it to someone else.
-// Starting a process takes the same authority as the HTTP route: a lead of the sector or whoever configures the
-// workspace (a plain member reads and simulates only), read again in the launch's transaction (`authorize`).
-// The process launcher, the coverage, the sector budget and the drafter's model come in as ports; the server binds the
-// real ones.
-//
-// Each module of this folder holds one group of tools; `coordinatorTools` lists them all.
+// The Principal Agent's tools across sectors: each sector's state, configuration, processes, activity, the workspace's knowledge, the decision queue and the Desk's channels. Every tool reads and starts only with the requester's authority and only what that person may see; a sector they may not see answers as missing. Results are requester-scoped and answer only in the person's own DM with the agent; starting a process rechecks authority in the launch's transaction.
 import type { CoveragePort, ProcessLaunchInput, ProcessLaunchResult, SectorBudgetPort } from "@vanr/contract";
 import type { BuilderCompleter } from "../../processes/builder";
 import type { ToolDef } from "../tools";

@@ -1,8 +1,4 @@
-// The agent thinking with the Claude Code or the Codex of a paired runner (the plan of whoever paired it).
-// For the runtime it is one more provider: a turn becomes a `harness.turn` on the runner, the text arrives bit
-// by bit (`harness.event`) and each tool the CLI calls comes back here and runs down the same path as the
-// model's tools (steps, events, approvals). The CLI runs its own tool loop, so the turn always ends in
-// `end_turn`. The usage doesn't go into the budget: the plan isn't billed here.
+// The agent thinks with Claude Code or Codex on a paired runner (the plan of whoever paired it). For the runtime it is one more provider: a turn becomes `harness.turn` on the runner, text arrives bit by bit via `harness.event`, and each CLI tool call comes back here and runs down the same path as the model's tools. The CLI runs its own tool loop, so the turn always ends `end_turn`; usage isn't billed here.
 import type { MessageMeta } from "@vanr/contract";
 import type { ModelEvent, ModelMessage, ModelProvider, ModelRequest } from "@vanr/engine/models/types";
 import { HARNESS_PROMPT_MAX, HARNESS_SYSTEM_MAX, type HarnessTurnResult } from "@vanr/engine/runner-protocol";

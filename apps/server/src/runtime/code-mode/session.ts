@@ -20,7 +20,6 @@ import {
   type SandboxOutcome,
 } from "./protocol";
 
-/** What a `ChildSession` needs from the outside world. */
 export interface SessionHooks {
   /** Forwards a binding call to the FIFO host dispatcher. Untrusted `tool` and `args`. */
   onCall(tool: string, args: unknown, signal: AbortSignal): Promise<CallReply>;
@@ -50,7 +49,6 @@ const LOG_SLACK_BYTES = 1_024;
 const STDERR_TAIL_CHARS = 2_000;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-/** Builds a `killed` outcome. */
 export function killedOutcome(message: string): SandboxOutcome {
   return { ok: false, kind: "killed", error: { name: "Killed", message } };
 }
@@ -62,17 +60,7 @@ interface QueuedCall {
 }
 
 /**
- * Parent side of one sandbox run. It reads the child's stdout as
- * newline-delimited JSON and treats every message as hostile: an oversize
- * line, invalid JSON, an unknown message type, an unexpected call id, more
- * calls than the cap or invalid argument JSON kills the child with outcome
- * `killed`.
- *
- * Valid `call` frames are executed strictly FIFO (one at a time) through
- * `onCall` so host-side state such as `RiskTracker` updates before the next
- * binding is admitted. On session end (`finish`), all queued calls are dropped
- * immediately, the in-flight call's `AbortSignal` is aborted, and callers can
- * await `settleInFlight()` to wait for the in-flight call to settle.
+ * Parent side of one sandbox run, treating every child message as hostile: oversize lines, invalid JSON/arguments, unknown types, unexpected call ids or excess calls kill the child (`killed`). Valid calls run strictly FIFO so host state such as `RiskTracker` updates before the next binding; on finish queued calls drop, the in-flight signal aborts, and `settleInFlight()` waits for it.
  */
 export class ChildSession {
   readonly outcome: Promise<SandboxOutcome>;
@@ -116,12 +104,10 @@ export class ChildSession {
     return this.#finished;
   }
 
-  /** Number of binding call attempts seen from the child. */
   get callCount(): number {
     return this.#callAttempts;
   }
 
-  /** Feeds raw bytes from the child's stdout. */
   feed(chunk: Buffer): void {
     if (this.#finished) return;
     const remaining = this.#maxTotalBytes - this.#totalBytes;
@@ -169,7 +155,6 @@ export class ChildSession {
     }
   }
 
-  /** Handles one complete line from the child. */
   handleLine(line: string): void {
     if (this.#finished) return;
     let raw: unknown;
@@ -228,7 +213,6 @@ export class ChildSession {
     }
   }
 
-  /** Waits for any currently executing host `onCall` binding to settle. */
   async settleInFlight(): Promise<void> {
     while (this.#inFlightCall) {
       const pending = this.#inFlightCall;

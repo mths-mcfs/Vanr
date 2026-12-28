@@ -193,7 +193,6 @@ describe("deterministic context compaction", () => {
     const res1 = await compactMessages({ entries, budgetTokens: 160 });
     const res2 = await compactMessages({ entries, budgetTokens: 160 });
 
-    // 100% deterministic
     expect(res1).toEqual(res2);
     expect(res1.compacted).toBe(true);
     expect(res1.omittedMessages).toBe(6);
@@ -2139,8 +2138,8 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // 1. In a later run the agent sees the tool results it still reaches and gets their toolScopes back. It is the
-    //    Principal Agent, which holds no mailbox (S8): the mail result stays omitted even with the mailbox row.
+    // In a later run the agent sees the tool results it still reaches and gets their toolScopes back. It is the
+    // Principal Agent, which holds no mailbox, so the mail result stays omitted even with the mailbox row.
     const ownerRecall = await runTool(
       ctxFor({ agent: agentOwner, channel: chan, threadId: "thr_scope", runId: newId("run") }),
       [recallCompactedHistory],
@@ -2625,7 +2624,7 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // The agent is the Principal Agent, which holds no mailbox (S8), so board@acme-example.test doesn't count:
+    // The agent is the Principal Agent, which holds no mailbox, so board@acme-example.test doesn't count:
     // ALL three board-derived text frames are omitted, while the independent open_wiki_page call stays readable!
     const recalled = await runTool(
       ctxFor({ agent, channel: chan, threadId: "thr_private_frames", runId: newId("run") }),
@@ -3179,7 +3178,7 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
       server.deps.now(),
     );
 
-    // The agent is the Principal Agent, which holds no mailbox (S8), so legal@acme-example.test doesn't count:
+    // The agent is the Principal Agent, which holds no mailbox, so legal@acme-example.test doesn't count:
     // `tool_use.input` MUST NOT leak copiedMailArg!
     const recalled = await runTool(
       ctxFor({ agent, channel: chan, threadId: "thr_r3_args", runId: newId("run") }),
@@ -3476,7 +3475,7 @@ describe("lossless compaction archives & recall_compacted_history isolation", ()
     expect(qPage2.isError).toBe(false);
     expect(qPage2.content).not.toContain(archive1Text);
 
-    // Round 4 P2: Legacy 3-part and 4-part cursors (lacking the 5th archiveId pin field) accept an
+    // Legacy 3-part and 4-part cursors (lacking the 5th archiveId pin field) accept an
     // explicit `archiveId`, return the selected archive's remaining passage, and emit an upgraded 5-part
     // `nextCursor` pinning that `archiveId`, while 5-part cursors (pinned OR unpinned) still reject conflicts!
     const legacy3Part = `v1:${t2.toISOString()}|${archive2.id}|200`;

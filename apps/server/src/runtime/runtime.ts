@@ -1,16 +1,4 @@
-// The agents' runtime: routes people's messages, runs at most one run per agent and conversation, streams
-// the work over the channel's WebSocket, records the steps and posts the final answer.
-//
-// Conversation = (agent, channel, thread). A new message in a conversation with a live run goes into it
-// (`run.steered`); a lone "stop" stops the run.
-//
-// Control: every tool call goes through the gate (seam 1) with the run's A/B/C flags; what it asks for puts the
-// run in `paused_for_approval` until the decision (or 24 h); `ask_user` puts it in `paused_for_input` until the
-// asked person answers, on the card or with a message in the conversation. At boot the server cancels the
-// approvals and questions of runs that no longer exist.
-//
-// Cost: every model call through the API reserves its worst case on the agent's cap first (seam 2) and records
-// the real cost in the ledger after; without room for the reservation, the call doesn't go out.
+// The agents' runtime: routes people's messages, runs at most one run per conversation (agent, channel, thread), streams work over the channel WebSocket, records steps and posts the final answer. A message into a live run steers it (`run.steered`); a lone stop stops the run. Every tool call goes through the gate with the run's A/B/C risk flags; approvals pause the run (24 h) and `ask_user` pauses for input, cancelling stale waits at boot. Every API model call reserves its worst case on the budget cap before going out and records real cost after; without room, the call doesn't go out.
 
 import type { ActiveRun, HandledStatus, Message, MessageMeta, RunStatus } from "@vanr/contract";
 import { actionCredential, type CredentialRef } from "@vanr/engine/action-credential";
@@ -329,7 +317,6 @@ function toCompleteResult(res: ModelTurnResult): CompleteResult {
   };
 }
 
-/** A call's tokens and cost, as its run shows them. */
 const runCost = ({ inputTokens, cacheWriteTokens, cachedTokens, outputTokens }: Usage, costUsd: number) => ({
   inputTokens: inputTokens + cacheWriteTokens,
   cachedTokens,
@@ -555,7 +542,7 @@ interface Live {
   done: Promise<void>;
   /** This run's open question: the asked person's next message answers it. */
   waitingQuestion: { id: string } | null;
-  /** The run's A/B/C flags (seam 1): the gate reads them before each tool. */
+  /** The run's A/B/C risk flags: the gate reads them before each tool. */
   risk: RiskTracker;
   /** Extra meta on this run's answers (e.g. `fromRoutine`). */
   replyMeta?: MessageMeta;
@@ -629,10 +616,6 @@ function deferUnheard(live: Pick<Live, "closing" | "inbox" | "handles" | "after"
 
 const personOf = (row: Pick<MessageRow, "authorKind" | "authorId">) =>
   row.authorKind === "person" ? row.authorId : null;
-/**
- * Who asked for the run now: the trigger message's person. A routine (schedule, event, email) posts with its
- * creator as the author, but nobody is waiting; then it is null.
- */
 /**
  * The caps a run's model calls pay into beyond the agent's month: its routine execution's and its assignment's.
  * The run's own turns, its delegations and its reviewer all reserve against them.
@@ -1362,9 +1345,6 @@ export class AgentRuntime implements RuntimePort {
     );
   }
 
-  // ---- control ----
-
-  /** Whether a run waits on this approval. */
   awaitsApproval(approvalId: string): boolean {
     return this.approvalWaiters.has(approvalId);
   }
@@ -1573,7 +1553,6 @@ export class AgentRuntime implements RuntimePort {
     return this.byKey.get(`${agentId}:${channelId}:${threadId ?? "-"}`) ?? null;
   }
 
-  /** Stops the run. False when it had already ended. */
   dropFences(match: { key: string } | { prefix: string }): void {
     if ("key" in match) {
       this.fences.delete(match.key);
@@ -1591,8 +1570,6 @@ export class AgentRuntime implements RuntimePort {
     l.controller.abort(new RunCanceled());
     return true;
   }
-
-  // ---- routing ----
 
   /** Called after a person posts. Doesn't wait for the runs. */
   async onPersonMessage(input: {
@@ -2075,7 +2052,6 @@ export class AgentRuntime implements RuntimePort {
     return reply ? "reply" : "skip";
   }
 
-  /** The triage's call: whether the agent has something to say to this message. */
   /**
    * The triage's input as the conversation is now: the message and the ones before it, minus any deleted or
    * retracted. null once the message itself was deleted or edited.
@@ -2503,8 +2479,6 @@ export class AgentRuntime implements RuntimePort {
     live.inbox.push(now);
     return live.runId;
   }
-
-  // ---- execution ----
 
   private async startRun(input: {
     agent: AgentRow;
@@ -4672,8 +4646,6 @@ export class AgentRuntime implements RuntimePort {
     }
   }
 
-  // ---- context ----
-
   private async personName(live: Live): Promise<string> {
     const [row] = await this.deps.db
       .select({ name: users.name })
@@ -4849,10 +4821,8 @@ export class AgentRuntime implements RuntimePort {
     return parts.filter(Boolean).join("\n\n");
   }
 
-  // ---- cost ----
-
   /**
-   * Reserves the next call's worst case on the agent's monthly cap and the extra scopes, all or none (seam 2).
+   * Reserves the next call's worst case on the agent's monthly cap and the extra scopes, all or none.
    * ok: false = some cap doesn't fit: the call doesn't go out.
    */
   private async reserveCall(
@@ -5001,7 +4971,7 @@ export class AgentRuntime implements RuntimePort {
     },
   ): Promise<void> {
     const { decision, by } = d;
-    // Seam 7: whoever acts is the agent; whoever asked stays as audit only; the asker's credential fails here.
+    // Whoever acts is the agent; whoever asked stays as audit only; the asker's credential fails here.
     const who = actionCredential({
       agentId: live.agent.id,
       requesterId: requesterOf(live.trigger),
@@ -5224,8 +5194,6 @@ export class AgentRuntime implements RuntimePort {
       .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, userId)));
     return !!member && seesSpend(member);
   }
-
-  // ---- sweep ----
 
   /**
    * Posts the reminders that came due, then marks each one sent. The post's client id is the reminder's, so a

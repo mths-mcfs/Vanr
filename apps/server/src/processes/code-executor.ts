@@ -1,7 +1,4 @@
-// The `deterministic_code` executor. A source that parses as JSON is a template (simulate.ts), as before; any other
-// source is JavaScript, run in a fresh QuickJS sandbox (runtime/code-mode) with no tools: `call` fails, so the code
-// reaches nothing outside its own data. It reads `input` and `steps` (the run's input and the outputs of the steps
-// its context names) and returns the step's output, one JSON object. Time, memory and the output's size are capped.
+// The `deterministic_code` executor: a JSON source is a template (simulate.ts); any other source is JavaScript in a fresh QuickJS sandbox (runtime/code-mode) with no tools, reading `input` and `steps` and returning one JSON object. Time, memory and output size are capped.
 import { CodeRunAdmission, MAX_START_BYTES, QuickJsSandbox } from "../runtime/code-mode/quickjs-sandbox";
 import type { CodeExecutor, StepContext, StepResult } from "./motor";
 import { StepError } from "./motor";
@@ -17,7 +14,6 @@ export const CODE_DATA_MAX_BYTES = 256 * 1024;
 /** What the sandbox's start message carries besides the script (its type, limits, time and the engine's path). */
 const START_FRAME_OVERHEAD_BYTES = 8 * 1024;
 
-/** A JSON object: the template the motor ran before this executor existed. */
 function templateOf(source: string): boolean {
   try {
     JSON.parse(source);

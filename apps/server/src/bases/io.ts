@@ -1,4 +1,3 @@
-// Bases: CSV and XLSX in and out, and turning a Drive table into a database.
 import type { ActorRef } from "@vanr/contract";
 import {
   CSV_LIMITS,
@@ -167,7 +166,6 @@ export type ImportGridResult = {
   table: TableRow;
 };
 
-/** Shared tabular import pipeline for CSV and XLSX rows. */
 async function importGrid(
   deps: AppDeps,
   table: TableRow,
@@ -274,8 +272,6 @@ async function createWithRows(
     ...(input.sourceFileId ? { sourceFileId: input.sourceFileId } : {}),
   });
 }
-
-// ---------- Shared export preparation ----------
 
 /** Builds a safe export filename stem, truncating by Unicode code points so UTF-16 surrogate pairs are never split. */
 export function exportBaseName(title: string | null | undefined): string {
@@ -388,8 +384,6 @@ export async function exportCsv(deps: AppDeps, table: TableRow, view: ViewRow | 
   );
   return { fileName: `${baseName}.csv`, csv: toCsv(lines) };
 }
-
-// ---------- XLSX export & guarded import ----------
 
 /** Exact inverse of `protectCell`: strips only the apostrophe added to neutralize formula prefixes. */
 function unprotectExcelText(text: string): string {
@@ -1302,7 +1296,6 @@ function inspectAndRebuildXlsxZip(bytes: Uint8Array, limits: XlsxLimits): Uint8A
         return true;
       }
 
-      // kind === "c"
       sheet.cellsInRow += 1;
       totalWorkbookCells += 1;
       if (totalWorkbookCells > limits.maxTotalCells) {

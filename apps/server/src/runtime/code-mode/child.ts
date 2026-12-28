@@ -7,14 +7,7 @@
 // - Counts every `call(...)` attempt against `maxCalls` before enqueueing/sending (including invalid or refused attempts).
 
 /**
- * Sandbox child process. Started by `QuickJsSandbox` for exactly one run with
- * a minimal env, then killed. It reads newline-delimited JSON from stdin
- * (`start`, then `reply` / `describe_reply`), runs the script in a QuickJS-ng
- * WASM VM (sync build) and writes `call`, `describe`, `log` and `done` messages
- * to stdout.
- *
- * Inside the VM the script sees only standard ECMAScript built-ins, `console`,
- * `listTools()`, `describeTool(name)`, and `call(name, args)`.
+ * Sandbox child process started by `QuickJsSandbox` for one run with a minimal env, then killed. Reads newline-delimited JSON on stdin (`start`, `reply`, `describe_reply`), runs the script in a QuickJS-ng WASM VM, and writes `call`, `describe`, `log` and `done` messages to stdout. The script sees only ECMAScript built-ins, `console`, `listTools()`, `describeTool(name)` and `call(name, args)`.
  */
 import { existsSync, readFileSync, statSync, writeSync } from "node:fs";
 import * as variantModule from "@jitl/quickjs-ng-wasmfile-release-sync";
@@ -61,10 +54,8 @@ const OOM_EXIT_CODE = 86;
  */
 const GROW_ATTEMPTS = 3;
 
-// ---------------------------------------------------------------------------
 // Incoming messages (from the parent). Validated even though the parent is the
 // trusted side: a malformed message ends the process.
-// ---------------------------------------------------------------------------
 
 const int = z.number().int().positive();
 const LimitsSchema = z.strictObject({
@@ -133,7 +124,6 @@ function writeMessage(message: ChildMessage): void {
   }
 }
 
-/** Writes the final message and exits. */
 function exitWith(outcome: DoneOutcome): void {
   writeMessage({ type: "done", outcome });
   process.exit(0);
@@ -144,13 +134,11 @@ function fatal(message: string): never {
   process.exit(70);
 }
 
-// ---------------------------------------------------------------------------
 // In-VM shim. Evaluated before the script; its completion value is a function
 // that receives the host natives (never exposed as globals), installs
 // `console`, `listTools`, `describeTool`, and `call`, and returns the runner.
 // It captures the intrinsics it uses first, so a script that overrides
 // `JSON.stringify` or `Promise.prototype.then` only breaks its own values.
-// ---------------------------------------------------------------------------
 
 const SHIM = `(function (hostCall, hostDescribe, hostLog, hostDone, maxResultChars, maxWireLogChars, toolsJson) {
   'use strict';
@@ -391,9 +379,7 @@ const SHIM = `(function (hostCall, hostDescribe, hostLog, hostDone, maxResultCha
   };
 })`;
 
-// ---------------------------------------------------------------------------
 // One run.
-// ---------------------------------------------------------------------------
 
 type DoneOutcome = Extract<ChildMessage, { type: "done" }>["outcome"];
 
@@ -829,9 +815,7 @@ class VmRun {
   }
 }
 
-// ---------------------------------------------------------------------------
 // Main: read stdin lines, start on the first `start`, route replies.
-// ---------------------------------------------------------------------------
 
 let run: VmRun | undefined;
 let started = false;

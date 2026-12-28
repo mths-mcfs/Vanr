@@ -1,51 +1,4 @@
-// The process motor: runs a process's pinned version step by step, durably, and implements `ProcessLaunchPort`.
-//
-// One loop per run, with a fixed shape (rule 2 in durable.ts):
-//
-//   next  reads our tables and returns ONE action: end, wait for a wake or a deadline, or execute one step;
-//   exec  runs that step on the sector's slot, idempotently (it checks the database before acting);
-//   wait  `DBOS.recv` in the workflow body until a wake or the deadline (a backoff before a retry is `DBOS.sleep`).
-//
-// All the behavior lives inside the steps, so changing the code doesn't change the workflow's shape. On Postgres the
-// loop is the DBOS workflow `proc:<runId>`; on PGlite (dev and most tests) the same loop runs in memory and the boot
-// recreates it from the tables.
-//
-// Active work is bounded per sector, idle waits are not (P6). Each `exec` is a child workflow enqueued on the
-// persisted queue `vanr_process_steps`, partitioned by sector with `partitionConcurrency` slots; the parent waits
-// outside any queue. A run waiting days for a person or an event holds no slot and no database connection (`recv`
-// polls and listens on DBOS's shared listener), so it never starves the sector's other runs at `DURABLE_POOL = 4`.
-// `ProcessMotor.register()` binds the motor and registers the workflows before DBOS launches; `start()` registers the
-// queue once DBOS is up (DBOS stores it in its `queues` table, so a restart dispatches what was left enqueued).
-//
-// What each run guarantees:
-// - It pins `process_runs.version` at launch; publishing or restoring later never changes a run in flight.
-// - A launch with a `dedupeKey` already used for the process returns the first run (`process_runs_dedupe_uq`).
-// - The sector's and the process's kill switch and the sector's budget are checked at launch and again before
-//   every active step, inside the step: a run whose sector or process paused stops as `paused` before its next
-//   active step and goes on once both are active again; an archived process ends its runs canceled.
-// - Side effects run once per step, whatever the attempt: the key is `process:<runId>:<stepId>`. A connector call
-//   claims its `effect_keys` row before going out and records the answer after: a crash in between, a timeout or an
-//   error that may have reached the service leaves the step failed for good (`process.effect_unknown`) instead of
-//   calling twice; only an error the connector marks as never sent (`dispatched: false`) releases the key for a retry.
-//   A workspace write runs in the same transaction as its key and the step's success, and a timed-out one never
-//   retries (its transaction may still commit).
-// - A check or a person's decision goes the main way only on a yes: a refusal, a dismissal or a blocked verdict
-//   fails the step unless an edge is labeled for it (simulate.ts). No person releases a blocked verdict (a paused
-//   sector, a spent budget, a policy that forbids it). A Business CI gap or a sector's non-blocking objection that no
-//   edge routes waits for a person in the queue instead, one item per attempt, and goes on only on their yes: a gap
-//   runs Business CI again first, with the policies the decision brought.
-// - A step's agent run and decision item carry the run's id (`runs.process_run_id`, `decision_items.process_run_id`)
-//   before the step row points at them: the composite FKs refuse anything else.
-// - A step waiting on a decision reads the committed `decision_items` row every time it starts or resumes, so a
-//   decision resolved before the wait or lost in a fork still moves the run.
-// - Effects go through the gate (effects.ts): K3, a deny, a destination the sector may not reach, a workspace `ask`
-//   rule or the rule of two stop at a person, as a `process_ask` decision whose approval is checked against the
-//   payload hash before the effect runs. The class is the strictest of the server's, the spec's and a sensitive
-//   name's K3; the run's risk carries A (outside content started it or a step read from outside), B (it read a Base
-//   or ran an agent) and C (it acted outside). Official policies scoped to the tool (`appliesTo`) are checked there
-//   too.
-// - Its domain events carry `processRunId` (and the routine that launched it), so routines don't fire on what a
-//   process they started did. A dry run emits none.
+// The process motor: runs a process's pinned version step by step as one durable loop per run (next -> exec -> wait) with idempotent steps and effect keys, on DBOS Postgres (`proc:<runId>`) or an in-memory PGlite loop recovered from the tables at boot. Active steps are bounded per sector by persisted queue slots while idle waits hold none. Kill switches and budget are checked at launch and before every active step; effects run once per step through the gate, decisions continue only on yes, and domain events carry `processRunId` (a dry run emits none).
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import type {
   ActorRef,
@@ -211,8 +164,6 @@ export function runIdOfWorkflow(workflowId: string): string | null {
   return m?.[1] ?? null;
 }
 
-// ---- Ports ----
-
 /** What a step's executor gets. `steps`: the outputs of the steps its context names. */
 export interface StepContext {
   workspaceId: string;
@@ -235,7 +186,7 @@ export interface StepContext {
   signal: AbortSignal;
 }
 
-/** Server-owned provenance metadata persisted in `process_run_steps.output._risk` and restored by `riskBefore` (S8). */
+/** Server-owned provenance metadata persisted in `process_run_steps.output._risk` and restored by `riskBefore`. */
 export interface StepRiskProvenance {
   readExternal?: boolean;
   readPrivate?: boolean;
@@ -273,14 +224,14 @@ export interface AgentTaskPort {
       /** The step's model profile; null: the sector's or the product's. */
       model?: ProcessStep["model"] | null;
       idempotencyKey: string;
-      /** Attempt row id & persisted checkpoint output for S10 crash-replay safety. */
+      /** Attempt row id and persisted checkpoint output for crash-replay safety. */
       stepRowId?: string;
       checkpoint?: Record<string, unknown> | null;
     },
   ): Promise<StepResult & { agentRunId: string | null }>;
 }
 
-/** Acquires one sector-wide worker permit up to `cap`, holding it until `fn` settles (S6, S9). */
+/** Acquires one sector-wide worker permit up to `cap`, holding it until `fn` settles. */
 export type WorkerAdmitter = <T>(
   sectorId: string,
   cap: number,
@@ -305,9 +256,9 @@ export interface FanOutPort {
       idempotencyKey: string;
       /** Effective sector-wide concurrency cap (from sector profile clamped to motor hardCap). */
       sectorCap: number;
-      /** Unified sector-wide worker admission limiter shared across runs of the sector (S6). */
+      /** Unified sector-wide worker admission limiter shared across runs of the sector. */
       admitWorker: WorkerAdmitter;
-      /** Attempt row id & persisted checkpoint output for S10 crash-replay safety. */
+      /** Attempt row id and persisted checkpoint output for crash-replay safety. */
       stepRowId: string;
       checkpoint: Record<string, unknown> | null;
     },
@@ -473,7 +424,7 @@ export class StepError extends Error {
   }
 }
 
-/** Raised when a sector or process pauses mid-step after draining in-flight workers (S9). */
+/** Raised when a sector or process pauses mid-step after draining in-flight workers. */
 export class StepPaused extends Error {
   constructor(
     readonly reason: Stop,
@@ -483,14 +434,12 @@ export class StepPaused extends Error {
   }
 }
 
-/** Raised when a run is canceled mid-step after draining in-flight workers (S9). */
+/** Raised when a run is canceled mid-step after draining in-flight workers. */
 export class StepCanceled extends Error {
   constructor(readonly costUsd = 0) {
     super("Step canceled");
   }
 }
-
-// ---- Reading the run ----
 
 type RunRow = ProcessRunRow;
 type StepRow = ProcessRunStepRow;
@@ -572,7 +521,7 @@ function stripInternalOutput(output: Record<string, unknown>): Record<string, un
   return clean;
 }
 
-/** Attaches server-owned `_risk` provenance to a step output, stripping any untrusted `_risk` / `_progress` keys (S8). */
+/** Attaches server-owned `_risk` provenance to a step output, stripping any untrusted `_risk` / `_progress` keys. */
 function withServerRisk(output: Record<string, unknown>, risk?: StepRiskProvenance): Record<string, unknown> {
   const clean = stripInternalOutput(output);
   if (!risk?.readExternal && !risk?.readPrivate) return clean;
@@ -584,7 +533,7 @@ function withServerRisk(output: Record<string, unknown>, risk?: StepRiskProvenan
   return { ...clean, _risk: meta };
 }
 
-/** Reads server-owned `_risk` provenance persisted on a succeeded step row (S8). */
+/** Reads server-owned `_risk` provenance persisted on a succeeded step row. */
 function readStepRisk(output: Record<string, unknown> | null | undefined): StepRiskProvenance | null {
   if (!output || typeof output !== "object" || Array.isArray(output)) return null;
   const raw = output._risk;
@@ -603,15 +552,12 @@ function readStepRisk(output: Record<string, unknown> | null | undefined): StepR
   };
 }
 
-/** The outputs of the steps that succeeded, by step id. */
 function outputsOf(latest: Map<string, StepRow>): Map<string, Record<string, unknown>> {
   const out = new Map<string, Record<string, unknown>>();
   for (const [id, r] of latest)
     if (r.status === "succeeded" && r.output) out.set(id, stripInternalOutput(r.output));
   return out;
 }
-
-// ---- Events and the end of a run ----
 
 const RUN_EVENT = {
   started: "process.run_started",
@@ -693,8 +639,6 @@ async function finishRun(
   });
 }
 
-// ---- Kill switch and budget ----
-
 type Stop = "archived" | "budget" | "process_paused" | "sector_paused";
 
 async function stopReason(
@@ -748,8 +692,6 @@ async function pauseFor(deps: AppDeps, run: RunRow, stop: Stop): Promise<MotorAc
     .where(and(eq(processRuns.id, run.id), notInArray(processRuns.status, [...TERMINAL])));
   return { type: "wait", topic: "wake", ms: PAUSED_RECHECK_MS };
 }
-
-// ---- next ----
 
 export type MotorAction =
   | { type: "end"; status: ProcessRunStatus }
@@ -996,7 +938,6 @@ async function policiesById(
   );
 }
 
-/** The tools of the spec's effect steps. */
 export const effectTools = (spec: ProcessSpec) =>
   spec.steps.flatMap((s) =>
     s.kind === "connector_action"
@@ -1137,7 +1078,7 @@ async function riskBefore(
   const risk = riskOf({ trigger: run.trigger, ...(await provenanceOf(deps.db, run)) }, done, (s) => ({
     serverEffect: classes.get(s.id) ?? null,
   }));
-  // S8: Restore server-owned Flag A / Flag B provenance persisted on completed worker / fan_out steps.
+  // Restores server-owned Flag A / Flag B provenance persisted on completed worker / fan_out steps.
   for (const r of succeededRows) {
     const meta = readStepRisk(r.output);
     if (!meta) continue;
@@ -1151,8 +1092,6 @@ async function riskBefore(
   }
   return risk;
 }
-
-// ---- Waits ----
 
 function waitMs(step: Extract<ProcessStep, { kind: "wait_decision" | "wait_duration" | "wait_event" }>) {
   return step.kind === "wait_duration" ? step.config.durationMs : step.config.timeoutMs;
@@ -1294,7 +1233,7 @@ async function settleWait(
     return null;
   }
 
-  // A check a person settles: a Business CI gap or a sector's objection. Only a yes goes on (S4); a no, a
+  // A check a person settles: a Business CI gap or a sector's objection. Only a yes goes on; a no, a dismissal or a cancel fails the step, whatever edge the spec labels.
   // dismissal or a cancel fails the step, whatever edge the spec labels.
   if (step.kind === "business_ci" || step.kind === "debate_check") {
     const d = await decisionOf(db, run, row.decisionItemId);
@@ -1311,7 +1250,7 @@ async function settleWait(
     // Business CI runs again on `exec`, with the policy the decision brought (`approvedGap`).
     if (step.kind === "business_ci") await reopenStep(deps, run, row);
     else if (await consultedStopped(deps, cfg, run, step))
-      // A sector that paused or spent its budget while the person decided is a block again (S4).
+      // A sector that paused or spent its budget while the person decided is a block again.
       await failStep(
         deps,
         run,
@@ -1513,8 +1452,6 @@ async function failStepIn(
 const failStep = (deps: AppDeps, run: RunRow, row: StepRow, err: unknown, from?: StepRow["status"][]) =>
   deps.db.transaction((tx) => failStepIn(tx, deps, run, row, err, from));
 
-// ---- exec ----
-
 type ExecOutcome = "busy" | "done" | "failed" | "gone" | "paused" | "waiting";
 
 type ClaimResult =
@@ -1681,7 +1618,7 @@ export async function stepExecute(
     try {
       result = await Promise.race([work, timeout]);
     } catch (raceErr) {
-      // S9: When a fan_out attempt aborts on timeout, wait briefly for in-flight workers to settle before returning.
+      // When a fan_out attempt aborts on timeout, wait briefly for in-flight workers to settle before returning.
       if (step.kind === "fan_out") {
         await Promise.race([work.catch(() => {}), Bun.sleep(5_000)]);
       }
@@ -1990,7 +1927,7 @@ function withChecks(verdict: CiVerdict, runs: readonly CheckRun[]): CiVerdict {
 
 /**
  * A `business_ci` step. Its checks run once per execution, before the policies. An outcome the spec routes goes that
- * way. A block it doesn't route fails the step: no person releases one (S4), and a failed check's block names the
+ * way. A block it doesn't route fails the step: no person releases one, and a failed check's block names the
  * check and what it said. A rule's missing fact gets up to `MAX_EVIDENCE_RETRIES` lookups through the port first. A
  * gap still open (a check that could not run is one) asks a person (`knowledge_gap`, one per attempt) and the step
  * waits; on their yes it runs again, checks included, with the policy the yes brought (`approvedGap`), and a gap
@@ -2080,7 +2017,7 @@ async function businessCiStep(
 
 /**
  * A `debate_check` step, its seats on the step's model. An outcome the spec routes goes that way. A block fails the
- * step: a paused or spent sector, or a policy a sector says forbids it, is no objection a person settles (S4). Any
+ * step: a paused or spent sector, or a policy a sector says forbids it, is no objection a person settles. Any
  * other objection asks a person (`cross_sector_debate`, one per attempt) and the step waits for their yes.
  */
 async function debateStep(
@@ -2433,8 +2370,6 @@ async function connectorEffect(
   return "recorded";
 }
 
-// ---- staged writes on a runner folder ----
-
 /** One staging per attempt: a replay of the attempt (a crash, a restart) gets the same staging back from the runner. */
 const stageKeyOf = (run: RunRow, step: ProcessStep, attempt: number) =>
   `process:${run.id}:${step.id}:${attempt}:stage`;
@@ -2786,8 +2721,6 @@ async function writeSuccess(
       .where(eq(processRuns.id, run.id));
 }
 
-// ---- DBOS ----
-
 interface Bound {
   getDeps: () => AppDeps;
   cfg: MotorConfig;
@@ -2863,8 +2796,6 @@ export async function registerProcessQueue(stepsPerSector = MAX_SECTOR_CONCURREN
     onConflict: "always_update",
   });
 }
-
-// ---- The local loop (PGlite) ----
 
 /** A local loop's mailbox: a wake that arrives outside the wait isn't lost. */
 class Mailbox {
@@ -2960,7 +2891,6 @@ class SectorSlots {
     if (q.length === 0) this.queues.delete(sectorId);
   }
 
-  /** Active steps/workers in the sector now. */
   busy(sectorId: string) {
     return this.active.get(sectorId) ?? 0;
   }
@@ -2968,8 +2898,6 @@ class SectorSlots {
 
 /** Fallback worker slot limiter when `stepExecute` is called standalone outside a `ProcessMotor` instance. */
 const defaultWorkerSlots = new SectorSlots();
-
-// ---- The motor ----
 
 /**
  * Starts, wakes, cancels and recovers process runs. On Postgres with DBOS up it drives `proc:<runId>` workflows; on
@@ -3002,7 +2930,6 @@ export class ProcessMotor implements ProcessLaunchPort {
     };
   }
 
-  /** Started and not stopped. */
   get live(): boolean {
     return this.started && !this.stopped;
   }
@@ -3062,8 +2989,6 @@ export class ProcessMotor implements ProcessLaunchPort {
       this.unbind = null;
     }
   }
-
-  // ---- launching ----
 
   /**
    * `authorize`: the person launching from the HTTP route; their role is read again, locked, inside the launch's
@@ -3171,8 +3096,6 @@ export class ProcessMotor implements ProcessLaunchPort {
     this.loop(row.id);
   }
 
-  // ---- waking ----
-
   /**
    * Wakes a run. `event`: a domain event a `wait_event` step may be waiting for (`{ eventType, eventId, payload }`):
    * recorded on the step when it matches, then the run wakes to read it. Anything else only wakes the run to look at
@@ -3267,8 +3190,6 @@ export class ProcessMotor implements ProcessLaunchPort {
     };
   }
 
-  // ---- runs a person controls ----
-
   /** Cancels a run in flight: it ends canceled and its open decisions close. */
   async cancel(run: Pick<RunRow, "id" | "workspaceId">, by: ActorRef | null): Promise<RunRow> {
     const deps = this.getDeps();
@@ -3279,7 +3200,7 @@ export class ProcessMotor implements ProcessLaunchPort {
       errorCode: "process.canceled",
       error: by?.type === "person" ? "Canceled by a person" : "Canceled",
     });
-    // S9: Abort any in-flight step/workers for this run immediately so they drain and release permits.
+    // Abort any in-flight step/workers for this run immediately so they drain and release permits.
     for (const c of this.cfg.controllers?.get(row.id) ?? []) c.abort();
     // The workflow may be in `recv` on either topic (a decision, or a wake for anything else): wake both, so it
     // reads the cancel now instead of at its next deadline.
@@ -3326,8 +3247,6 @@ export class ProcessMotor implements ProcessLaunchPort {
     for (const r of paused)
       await this.poke(r.id).catch((err) => log.error("process.wake_failed", { runId: r.id, err }));
   }
-
-  // ---- recovery ----
 
   /**
    * Makes sure every open run has a live loop. With DBOS: this version's PENDING workflows resume on their own at
@@ -3404,8 +3323,6 @@ export class ProcessMotor implements ProcessLaunchPort {
     return point(id);
   }
 
-  // ---- local loop ----
-
   private loop(runId: string) {
     if (!this.started || this.stopped) return;
     const cur = this.loops.get(runId);
@@ -3445,7 +3362,8 @@ export class ProcessMotor implements ProcessLaunchPort {
       this.inflight++;
       try {
         if (exec.stepKind === "fan_out") {
-          // S6: Parent fan_out orchestration does not occupy a worker permit while waiting on its own workers;
+          // Parent fan_out orchestration does not occupy a worker permit while waiting on its own workers;
+          // each worker (and planner/reducer) acquires permits from `this.slots` under the sector cap.
           // each worker (and planner/reducer) acquires permits from `this.slots` under the sector cap.
           outcome = await stepExecute(this.getDeps(), this.cfg, runId, exec.stepId, exec.attempt);
         } else {
@@ -3466,7 +3384,6 @@ export class ProcessMotor implements ProcessLaunchPort {
     }
   }
 
-  /** Active steps the local loop runs in a sector now. */
   busy(sectorId: string): number {
     return this.slots.busy(sectorId);
   }
@@ -3481,7 +3398,6 @@ export class ProcessMotor implements ProcessLaunchPort {
   }
 }
 
-/** The run a launch's `dedupeKey` already started. */
 async function runByKey(db: Db | Tx, workspaceId: string, processId: string, dedupeKey: string) {
   const [row] = await db
     .select()

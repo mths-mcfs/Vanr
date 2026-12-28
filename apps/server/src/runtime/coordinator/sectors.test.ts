@@ -1,8 +1,3 @@
-// The Principal Agent's sector configuration tools, called as the runtime calls them (`runTool`, with the gate) on
-// the real server. Every production change asks the person who asked, every time, with nothing to remember (S1); only
-// an admin creates a sector, grants it resources and sets its budget, policy, credential and runner (S3); money shows
-// only to whoever may see usage (S10); a member reads only their own sectors; a role lost while the card waited stops
-// the change.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { CoveragePort, SectorBudgetPort } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";

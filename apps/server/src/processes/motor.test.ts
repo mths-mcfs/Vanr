@@ -1,7 +1,3 @@
-// The process motor on PGlite (its in-memory loop): every step kind through test ports, the composite links of agent
-// runs and decision items, version pinning across a publish, the kill switch pausing a run before its next active
-// step, a decision resolved while nobody listened, gated effects, the effect keys' replay, launch idempotency and the
-// sector's active-step slots versus idle waits.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { ProcessLaunchInput, SectorBudgetPort, SectorBudgetStatus } from "@vanr/contract";
 import type { BusinessCIOutcome } from "@vanr/engine/business-ci";
@@ -548,7 +544,6 @@ describe("version pinning, the kill switch and waking", () => {
     await until(async () => (await runOf(id)).status === "paused");
     expect((await runOf(id)).errorCode).toBe("process_paused");
     expect(calls).toEqual([]);
-    // A launch while paused is refused.
     expect(await launch(pid)).toEqual({ ok: false, reason: "process_paused" });
     await deps.db.update(processes).set({ status: "active" }).where(eq(processes.id, pid));
     await motor.resume({ id, workspaceId: ws });
@@ -1088,8 +1083,6 @@ describe("slots", () => {
     expect(await stepExecute(deps, cfg, r3, "work", 1)).toBe("done");
   });
 });
-
-// ---- Round 2 regressions ----
 
 /** A motor with its own executors (and options), replacing the shared one for one test. */
 async function swapMotor(extra: Partial<ProcessMotorOptions>) {
@@ -1735,8 +1728,6 @@ describe("waits: expiry, the kill switch before a wait (G5, G6)", () => {
   });
 });
 
-// ---- Round 3 regressions ----
-
 async function decisionOfStep(runId: string, stepId: string) {
   const [step] = (await stepsOf(runId)).filter((s) => s.stepId === stepId && s.decisionItemId);
   const [item] = await deps.db
@@ -2213,7 +2204,7 @@ describe("Business CI gaps and sector objections wait for a person; blocks never
     const id = runId(await launch(pid));
     await until(async () => (await runOf(id)).status === "waiting");
     const item = await itemOf(id);
-    // An official policy edited meanwhile for something else is not what the person brought (S5).
+    // An official policy edited meanwhile for something else is not what the person brought.
     await policyPage("pg_unrelated", { version: 1, rules: [] });
     await deps.db
       .update(decisionItems)
@@ -2674,7 +2665,7 @@ describe("fan_out & sector worker motor guarantees (S6, S8, S9, S10)", () => {
     });
 
     const id = runId(await launch(pid, { input: { items: ["a"] } }));
-    // Because fan persisted Flag A + Flag B, the downstream K2 slack.post (C) trips rule-of-two and asks a person!
+    // Since fan_out persisted Flag A + Flag B, the downstream K2 slack.post (C) trips rule-of-two and asks a person.
     await until(async () => (await runOf(id)).status === "waiting", 10_000);
     // Downstream context had `_risk` stripped so templates/models only see clean output.
     expect(observedContext[0]).toEqual({ mode: "map", summary: "ok" });

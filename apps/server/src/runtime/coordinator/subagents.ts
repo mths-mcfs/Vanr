@@ -1,7 +1,4 @@
-// Principal Agent ad-hoc parallel subagents (`spawn_subagents`). Runs 1..12 ephemeral read-only subtasks in a
-// bounded concurrent pool strictly scoped to the requester's workspace read ACLs (Wiki, Drive, Bases, and enabled
-// skills) and budget (Principal Agent + workspace monthly cap). Never accesses operational sector connectors,
-// mailboxes, external SQL sources, or runners, and never mutates workspace state.
+// Principal Agent ad-hoc parallel subagents (`spawn_subagents`): 1..12 ephemeral read-only subtasks in a bounded concurrent pool, strictly scoped to the requester's workspace read ACLs (Wiki, Drive, Bases, enabled skills) and budgets (Principal Agent + workspace monthly cap). Never accesses operational connectors, mailboxes, external SQL sources or runners, and never mutates workspace state.
 import type { ActorRef, BaseLinkedRow } from "@vanr/contract";
 import { effectiveFilter, type Filter, type Sort } from "@vanr/engine/bases/view";
 import { schema } from "@vanr/engine/db";
@@ -544,8 +541,6 @@ function toToolSpec(tool: SubagentTool<unknown>): ToolSpec {
   return { name: tool.name, description: tool.description, inputSchema };
 }
 
-// ---- Output bounding (S3) ----
-
 export interface SubagentTaskResult {
   id: string;
   title: string;
@@ -672,8 +667,6 @@ export function serializeSubagentBatch(
 
   return JSON.stringify(buildBatchPayload(bounded));
 }
-
-// ---- Subtask runner ----
 
 const subtaskSchema = z
   .object({

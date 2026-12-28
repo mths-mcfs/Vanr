@@ -1,16 +1,4 @@
-// Bases: writing. Rows carry a version each (409 with the current row when it changed), the schema has a
-// version (409 when someone else saved first), and the formulas are recalculated.
-//
-// Recalculation: saving the schema bumps `calc_version` when a formula, a type or an option changes. Rows
-// with a lower `calc_version` are stale; the recalculation takes batches with `FOR UPDATE SKIP LOCKED`,
-// normalizes the values (a type change), recalculates and saves the version it calculated with. It can stop
-// and start again at any moment (a crash, a deploy, two processes): it converges on its own. A small table
-// recalculates inside the request; a big one goes to the background, with progress in the `base.recalc` event.
-//
-// Relation and rollup: a row's calculation loads the linked rows (`links.ts`) and computes the linked values
-// and the rollups before its own formulas; every row write notes the dependent sources in its transaction
-// and, after the commit, `settleLinks` marks the dependents and recalculates them (inside the request when
-// the source is small, as for the schema).
+// Bases writing: rows and schema carry versions (409 on change); recalculation converges across crashes and processes (stale rows by calc_version, `FOR UPDATE SKIP LOCKED`). Lock order: databases (ascending id) -> sources -> rows, views and search chunks; multi-database writes find and lock the whole set first. Relation/rollup dependents are noted in the write's transaction and settled after commit.
 import type { ActorRef, BaseViewType } from "@vanr/contract";
 import { keyBetween, keysBetween } from "@vanr/engine/bases/position";
 import { linkedValues, rollupReadable } from "@vanr/engine/bases/rollup";
@@ -97,15 +85,12 @@ export const newOptionId = () => `opt_${randomId(8)}`;
 const bad = (code: string, message: string, params?: Record<string, unknown>) =>
   new HttpError(400, code, message, params);
 
-// ---------- locks ----------
-//
 // One lock order for every write of the bases: the rows of the databases the write reaches, in ascending id
 // (lockDatabases); then their sources (db_tables); then the rows, the views and the search chunks under
 // them. A write that can reach more than one database (deleting a source other databases show; any write on
 // a view, which a delete of the view's source also takes by cascade) finds the whole set first and locks it
 // here, before any statement that takes a row of another database, directly or by cascade.
 
-/** Locks the databases' rows in ascending id; returns the ones that still exist. */
 async function lockDatabases(tx: Tx, ids: readonly string[]): Promise<Set<string>> {
   const found = new Set<string>();
   for (const id of [...new Set(ids)].sort()) {
@@ -207,8 +192,6 @@ async function reachOfDatabase(q: Db | Tx, id: string): Promise<string[]> {
     ...shown.map((s) => s.owner),
   ];
 }
-
-// ---------- database ----------
 
 export interface CreateDatabaseInput {
   workspaceId: string;
@@ -365,8 +348,6 @@ export async function touchDatabase(db: Db, id: string, at: Date) {
   await db.update(dbDatabases).set({ updatedAt: at }).where(eq(dbDatabases.id, id));
 }
 
-// ---------- references outside the row (person, file) ----------
-
 /** A person must be a member or an agent of the workspace; a file, the workspace's Drive's and out of the trash. */
 async function checkRefs(
   db: Tx,
@@ -453,8 +434,6 @@ async function validWrite(
   return applied.props;
 }
 
-// ---------- position ----------
-
 async function positionOf(tx: Tx | Db, tableId: string, rowId: string): Promise<string> {
   const [r] = await tx
     .select({ position: dbRows.position })
@@ -504,8 +483,6 @@ async function positionFor(
     .limit(1);
   return keyBetween(last?.p ?? null, null);
 }
-
-// ---------- formulas ----------
 
 function today(deps: AppDeps): string {
   return deps.now().toISOString().slice(0, 10);
@@ -631,8 +608,6 @@ function readableMoved(
   );
 }
 
-// ---------- rows ----------
-
 export interface RowWrite {
   props?: Record<string, unknown>;
   body?: string;
@@ -665,8 +640,6 @@ async function rowTotal(tx: Tx, tableId: string): Promise<number> {
   return Number(r?.n ?? 0);
 }
 
-// ---------- domain events ----------
-//
 // Every row write records its domain event in its own transaction (`base.row_created`, `base.row_updated`,
 // `base.row_deleted`; an import records one `base.rows_imported`), so the event exists exactly when the write
 // committed. The event carries ids, the version and which properties changed, never the values: whoever handles
@@ -939,8 +912,6 @@ export async function deleteRows(deps: AppDeps, table: TableRow, rowIds: string[
   return gone;
 }
 
-// ---------- search ----------
-
 /**
  * Reindexes the rows from the database after the commit (search-index.ts reads each locked row again, so a
  * delete that commits first leaves nothing behind). An index failure stays in the log; the boot's backfill
@@ -1086,8 +1057,6 @@ export async function rewriteRows(
   });
   return finishRowWrites(deps, table, actor, touched, gone);
 }
-
-// ---------- the grid's bulk write ----------
 
 /** Cap of the grid's bulk write (a paste, the fill handle, clearing a range): rows and cells per request. */
 export const MAX_BULK_ROWS = 500;
@@ -1377,8 +1346,6 @@ export async function bulkRows(
   return { rows, skipped };
 }
 
-// ---------- schema ----------
-
 const OPTION_TYPES = new Set(["select", "multi_select", "status"]);
 
 /** What changes a computed or stored value, or the row's searchable text. */
@@ -1602,8 +1569,6 @@ function optionNames(def: PropDef, v: unknown): string[] {
 }
 
 export { normalizeRowProps };
-
-// ---------- recalculation ----------
 
 const running = new WeakMap<AppDeps, Map<string, Promise<void>>>();
 /** The propagations of the relations in progress (a request's, or a retry waiting for a held row). */
@@ -1919,8 +1884,6 @@ async function refreshDependents(deps: AppDeps, table: Pick<TableRow, "id" | "wo
   }
   return touched;
 }
-
-// ---------- views ----------
 
 /** A quick filter the schema accepts: the property exists, the operator fits and so does the value (if any). */
 function quickOk(q: QuickFilter, defs: readonly PropDef[]): boolean {

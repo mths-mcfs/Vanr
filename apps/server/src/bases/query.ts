@@ -1,7 +1,4 @@
-// The rows query: filter, order and grouping become SQL over `props` and `computed`, with the same meaning
-// as the `rowMatches` oracle of packages/engine/src/bases/view.ts (the tests compare both by fuzzing).
-// Nothing from the user goes into the SQL text: a property id, a value and an option go as parameters, and
-// the id only goes in after it was checked against the schema.
+// The rows query: filter, order and grouping become SQL over `props` and `computed`, with the same meaning as the `rowMatches` oracle (tests compare both by fuzzing). User values go as parameters; identifiers enter only after schema validation.
 import type { ActorRef, BaseAggregateResult } from "@vanr/contract";
 import { NOT_FINITE } from "@vanr/engine/bases/rollup";
 import { type ChartAgg, type SummaryFn, summaryFns } from "@vanr/engine/bases/summary";
@@ -721,8 +718,6 @@ async function rowsById(db: Db | Tx, tableId: string, ids: string[]): Promise<Ro
   const byId = new Map(rows.map((r) => [r.id, r]));
   return ids.map((id) => byId.get(id)).filter((r): r is RowRow => Boolean(r));
 }
-
-// ---------- the footer's summary and the chart ----------
 
 const ARRAY_KINDS: ReadonlySet<string> = new Set(["multi", "person", "file", "list"]);
 const ISO_TIME = `'YYYY-MM-DD"T"HH24:MI:SS'`;

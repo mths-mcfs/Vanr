@@ -1,11 +1,4 @@
-// The Principal Agent's tools that configure sectors: create one, change it, pause and resume it, list and manage its
-// grants, and summarize its activity. Each acts with the authority of the person who asked (`coordinatorRequester`),
-// read again when it runs, so a role lost while the approval card waited stops it. The rules are sectors.ts's, the same
-// as over HTTP: an admin creates a sector, sets its budget, policy, credential and runner, and grants it resources; a
-// lead (or an admin) renames it, sets its model and pauses or resumes it.
-// Every change to how a sector runs in production (creating it, its budget, policy, credential or runner, pausing,
-// resuming, its grants) asks the person first, every time: the plan says `policy: "ask"` and names no rule, so the card
-// offers no "always allow" and no remembered rule or reviewer settles it.
+// Principal Agent tools to configure sectors: create, update, pause/resume, list/manage grants and summarize activity. They apply the same rules as the HTTP routes and re-read the caller's authority when running, so a role lost while an approval waited stops the change; every production change asks first and never remembers a rule.
 import {
   can,
   type SectorExecutionProfile,
@@ -119,8 +112,6 @@ async function recheck(ctx: ToolContext, sectorId: string) {
   return { me, access, sector: access.sector };
 }
 
-// ---- create_sector ----
-
 const createInput = z
   .object({
     name: z.string().trim().min(1).max(80),
@@ -169,8 +160,6 @@ export const createSectorTool = () =>
       return `Created sector ${row.id} · "${row.name}" (${row.slug}).`;
     },
   });
-
-// ---- update_sector ----
 
 const updateInput = z
   .object({
@@ -253,8 +242,6 @@ export const updateSectorTool = () =>
     },
   });
 
-// ---- pause_sector / resume_sector ----
-
 type PlannedSwitch = { sectorId: string; reason?: string | null };
 
 const pauseInput = z
@@ -322,8 +309,6 @@ export const resumeSectorTool = () =>
     },
   });
 
-// ---- list_sector_grants ----
-
 export const listSectorGrants = () =>
   scoped<{ sector: string; revoked?: boolean }>({
     name: "list_sector_grants",
@@ -346,8 +331,6 @@ export const listSectorGrants = () =>
         .join("\n");
     },
   });
-
-// ---- manage_sector_grant ----
 
 const GRANT_KINDS = [
   "connection",
@@ -472,8 +455,6 @@ export const manageSectorGrant = () =>
       return `Revoked grant ${row.id} (${row.resourceKind} ${row.resourceId}) from ${sector.name}.`;
     },
   });
-
-// ---- summarize_sector_activity ----
 
 export const summarizeSectorActivityTool = (ports: CoordinatorPorts) =>
   scoped<{ sector?: string; window: "7d" | "30d" }>({

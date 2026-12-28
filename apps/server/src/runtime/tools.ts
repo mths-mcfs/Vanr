@@ -1,12 +1,4 @@
-// The agents' built-in tools. Each one validates its input with zod (the JSON Schema the model sees comes from
-// the same schema), declares its effect class and runs with the run's context. Later modules add the Drive,
-// wiki, issue, calendar, debate and runner tools.
-//
-// Control (seam 1): every call goes through `gate(run, call)` before it runs. The tool declares its class
-// (K0 read, K1 internal write that can be undone, K2 external with a window, K3 irreversible) and, in `plan`,
-// the destination, the flags it raises (A read outside content, B secret), the preview of the exact effect
-// and the payload the hash pins. The gate allows, asks a person (the run waits for the decision) or denies
-// with a reason; an approved call only runs if the effect, planned again, has the same hash.
+// The agents' built-in tools. Each validates its input with zod (the same schema becomes JSON Schema), declares its effect class and runs with the run's context; later modules add Drive, wiki, issue, calendar, debate and runner tools. Every call goes through `gate(run, call)` before running: the tool declares its class (K0 read, K1 internal undoable write, K2 external with a window, K3 irreversible), destination, flags, preview and payload hash; the gate allows, asks a person or denies, and an approved call re-plans with the same hash. `ask_user` asks and waits; actions that change something outside the conversation become undoable `AgentAction`s.
 // `ask_user` asks and waits; actions that change something outside the conversation become `AgentAction` (undo).
 import type {
   AgentAction,
@@ -122,7 +114,7 @@ export interface ToolContext {
    */
   personStore?: () => string | null;
   signal: AbortSignal;
-  /** The run's risk flags (seam 1): the gate reads them; a call that ran adds to them. */
+  /** The run's risk flags: the gate reads them; a call that ran adds to them. */
   risk: RiskTracker;
   /**
    * The routine execution's key (the same on every attempt). With it, an outside effect (K2/K3 or an external
@@ -263,7 +255,7 @@ export interface ToolPlan {
   /** Text fields of the input the person can edit before approving. */
   editable?: string[];
   /**
-   * Seam 7: the credential the action goes out with (the agent's own account, the workspace's). It goes
+   * The credential the action goes out with (the agent's own account, the workspace's). It goes
    * into the audit (`gate_decisions.credential`); it is never the requester's.
    */
   credential?: CredentialRef;
@@ -370,7 +362,6 @@ export interface ToolDef<I = unknown> {
   run(ctx: ToolContext, input: I, planned?: PlannedCall): Promise<ToolResult | string>;
 }
 
-/** The plan a call runs under, as `runTool` hands it to `run`. */
 export interface PlannedCall {
   payload: unknown;
   /** A person approved this call at the gate. */
@@ -1744,7 +1735,7 @@ export const recallCompactedHistory = define({
       ctx.threadId === null
         ? isNull(threadCompactionArchives.threadId)
         : eq(threadCompactionArchives.threadId, ctx.threadId);
-    // Strict audience isolation (Decision D5-2):
+    // Strict audience isolation:
     // - Draft runs see shared archives (audienceUserId IS NULL) and ONLY their own draft user's archives.
     // - Public/non-draft runs NEVER see another run's private draft/personal-memory archives.
     const audienceGuard = ctx.draftFor

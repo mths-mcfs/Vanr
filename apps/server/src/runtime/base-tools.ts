@@ -1,7 +1,4 @@
-// Base tools: the agent reads the schema, queries and writes rows. Everything goes by the names of the
-// properties and of the options (the model doesn't need to learn ids). Writing to a row that exists asks for
-// the version read (`parentVersion`): if someone saved after, the row comes back with the current values and
-// the agent decides again, without overwriting.
+// Base tools: the agent reads the schema, queries and writes rows by property and option names (no ids). Writing an existing row requires the version read (`parentVersion`); if someone saved after, the row comes back with current values and the agent decides again without overwriting.
 import type { ActorRef, BaseLinkedRow } from "@vanr/contract";
 import { effectiveFilter, type Filter, filterSchema, type Sort } from "@vanr/engine/bases/view";
 import { type Db, schema } from "@vanr/engine/db";

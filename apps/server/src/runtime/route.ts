@@ -1,13 +1,4 @@
-// Who answers a person's message. Pure rule, tested without a database.
-//
-// Who speaks is the rule of packages/engine/src/reply-rule.ts (the same as the composer's "who answers" hint):
-// 1. Mentions of agents rule: each mentioned agent answers (if it is in the channel or the DM and isn't silent in
-//    the channel).
-// 2. No mention: in a DM with an agent, it answers; in a thread, the agents that already spoke in it and weren't
-//    muted there answer (the conversation goes on); otherwise, the channel's agents in the auto mode.
-// 3. Visibility filters at the end: whoever is outside it gets the `run.agent_unavailable` notice, for them alone.
-//    An agent whose harness runs on a personal plan (Claude Code/Codex on a paired runner) only talks to
-//    whoever paired the runner, whatever the visibility: the subscription is for personal use.
+// Who answers a person's message. Pure rule, tested without a database. Mentions rule: each mentioned agent answers if in the channel/DM and not silent; without mention, a DM's agent answers, a thread continues with its non-muted agents that already spoke, otherwise the channel's agents in auto mode. Visibility filters at the end (outside it gets `run.agent_unavailable`); an agent on a personal runner plan only talks to whoever paired the runner.
 
 import { type AnswerMode, type AnswerPick, whoAnswers } from "@vanr/engine/reply-rule";
 

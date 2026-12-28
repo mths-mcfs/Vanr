@@ -1,7 +1,4 @@
-// Preview of the exact effect on the approval card: whole text, final recipients,
-// resolved links and diff. "Resolved" here is the real destination of each link, as the browser would open it:
-// the href of `[text](url)` and of `<a href>` shows next to the text the reader sees. Redirects are not
-// followed (no network in the gate).
+// Preview of the exact effect on the approval card: whole text, final recipients, resolved links and diff. Links show the destination the browser would open (`[text](url)` and `<a href>`), never followed over the network.
 import { diffArrays } from "diff";
 
 const MD_LINK = /\[([^\]\n]{0,300})\]\((\S{1,2000}?)(?:\s+"[^"]*")?\)/g;

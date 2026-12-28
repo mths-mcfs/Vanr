@@ -1,10 +1,4 @@
-// Model reviewer of approvals. On a risk request between K1 and K2 (the rule of two,
-// outside content going to a public destination), a small model decides in the person's place whether the action is
-// what they asked for. It is blind to the reasoning: it sees only what the requester wrote in this conversation and the exact
-// effect (the preview), never the agent's text, what the tools returned or outside messages
-// (email, webhook), which is where injection comes in. When in doubt, or off format, the answer is "ask"
-// and the person decides. Breaker: 3 "ask" in a row or 10 in the last 50 (24 h) turn the reviewer off for the
-// agent until the window passes. Turned on per workspace (Settings), off by default.
+// Model reviewer of approvals: on a risk request between K1 and K2 (rule of two), a small model decides in the person's place using only what the requester wrote in this conversation and the exact effect (preview), never agent text, tool output or outside messages. When in doubt or off format the answer is ask. Breaker: 3 asks in a row or 10 in the last 50 over 24 h turns the reviewer off for the agent; enabled per workspace, off by default.
 import type { Precedent } from "@vanr/contract";
 import {
   type BusinessCIAction,
@@ -118,7 +112,6 @@ export async function recentVerdicts(db: Db, agentId: string, at: Date): Promise
   return rows.map((r) => (r.decision === "allow" ? "allow" : "ask"));
 }
 
-// ---- Business CI: the blind semantic reviewer (stage 2) ----
 // It reads only the official policies of the sectors involved, the verified Base figures, the precedents and the
 // exact action (tool, class, destination, payload, preview, facts): never the agent's reasoning, what its tools
 // returned or outside messages. Every field goes in escaped, inside a tag the system prompt calls data, and whole:
@@ -133,7 +126,6 @@ export const BUSINESS_CI_REVIEWER_MAX_TOKENS = 1024;
 export const BUSINESS_CI_FIELD_CHARS = 8000;
 /** An id or a name inside a tag's attribute, after escaping. */
 export const BUSINESS_CI_ATTR_CHARS = 200;
-/** The whole prompt. */
 export const BUSINESS_CI_PROMPT_CHARS = 150_000;
 /** The verdict when the material can't be shown whole: no call, and nothing approved on part of it. */
 export const BUSINESS_CI_TOO_LONG = "Material exceeds review prompt budget and cannot be reviewed completely";

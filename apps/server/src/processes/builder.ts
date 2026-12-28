@@ -1,9 +1,4 @@
-// Drafts a process spec from a description in Portuguese or English. With a model (`BuilderCompleter`) the model
-// writes the spec; without one, or when its answer doesn't parse, a deterministic reader splits the description into
-// clauses and maps each to a step kind by its words. Either way the draft goes through `validateProcessSpec` and
-// comes back with its issues: the builder only drafts, a person reviews and publishes. A model's draft is held to the
-// sector's context too: a Base, an agent or a policy page it doesn't offer is an issue, and every connector action
-// gets the server's effect class when it is stricter than the one written.
+// Drafts a process spec from a description: with a `BuilderCompleter` the model writes it; without one, or when its answer doesn't parse, a deterministic reader maps clauses to step kinds. Every draft goes through `validateProcessSpec` and comes back with its issues; a person reviews and publishes.
 import type { ActorRef } from "@vanr/contract";
 import {
   PROCESS_SPEC_VERSION,
@@ -201,8 +196,6 @@ function readModelSpec(text: string): ProcessSpec | null {
     return null;
   }
 }
-
-// ---- The deterministic reader ----
 
 const strip = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
 

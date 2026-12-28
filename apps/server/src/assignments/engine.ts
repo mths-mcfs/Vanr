@@ -1,5 +1,3 @@
-// What moves an assignment: start and resume (the agent in the thread, or a job on the runner), stop, close,
-// submit, the commands that wait for a person and the end of the jobs.
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -50,8 +48,6 @@ const {
   knowledgePages,
 } = schema;
 
-// ---- waits (the agent's tool holds until a person decides) ----
-
 const waiters = new Map<string, (value: string | null) => void>();
 
 /** Waits for the decision `id` (a choice, a command). null: the run stopped first. */
@@ -78,8 +74,6 @@ export function wake(id: string, value: string | null): boolean {
   return true;
 }
 
-// ---- autonomy stats ----
-
 async function bump(deps: AppDeps, assignmentId: string, field: "auto" | "asked" | "blocked") {
   const col = assignmentCommandStats[field];
   await deps.db
@@ -87,8 +81,6 @@ async function bump(deps: AppDeps, assignmentId: string, field: "auto" | "asked"
     .values({ assignmentId, [field]: 1 })
     .onConflictDoUpdate({ target: assignmentCommandStats.assignmentId, set: { [field]: sql`${col} + 1` } });
 }
-
-// ---- commands: what asks a person ----
 
 const LOW_RISK = [
   /^(ls|pwd|cat|head|tail|wc|echo|grep|rg|find|tree|stat|file|du|df|which|env|date|whoami|uname)(\s|$)/,
@@ -247,8 +239,6 @@ export async function assignmentGate(ctx: ToolContext, tool: string, command: st
       : "Nobody approved this command.",
   );
 }
-
-// ---- jobs on the runner ----
 
 const jobPrompt = async (deps: AppDeps, row: AssignmentRow, extra: string) => {
   const files = await assignmentFiles(deps, row);
@@ -437,8 +427,6 @@ export function stopAgentRun(
   return !!info && mayStopRun(person, info) && deps.runtime.cancel(runId, person.userId);
 }
 
-// ---- submission ----
-
 export async function createSubmission(
   deps: AppDeps,
   row: AssignmentRow,
@@ -504,8 +492,6 @@ export async function announceSubmission(
   return { submission: { ...submission, messageId: card.id }, assignment: next };
 }
 
-// ---- wiki ----
-
 class AudienceChanged extends Error {}
 
 /**
@@ -561,8 +547,6 @@ export async function copyToWiki(deps: AppDeps, row: AssignmentRow, actorUserId:
   await deps.db.update(assignments).set({ wikiPageId: page.id }).where(eq(assignments.id, row.id));
   return page.id;
 }
-
-// ---- end of the jobs ----
 
 /** The assignment's item in progress, or the next to do (a job with no item chosen goes to it). */
 export async function currentItem(deps: AppDeps, assignmentId: string): Promise<string | null> {
@@ -783,8 +767,6 @@ onJobDone((deps, job) =>
     log.error("assignment.job_done_failed", { err, jobId: job.id });
   }),
 );
-
-// ---- create ----
 
 export interface NewAssignment {
   workspaceId: string;

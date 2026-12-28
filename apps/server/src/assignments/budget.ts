@@ -1,6 +1,4 @@
-// Assignment cap in two parts: USD for the harness through the API, reserved in the ledger
-// (scope `assignment`) before each call; job time and steps for the runner, which
-// runs on the pairing person's plan and costs no USD here ("cost not measured", not USD 0).
+// Assignment cap: USD reserved in the ledger before each call (scope `assignment`); job time and steps for the runner, which costs no USD here ("cost not measured", not USD 0).
 import type { AssignmentUsage } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import type { BudgetScope } from "@vanr/engine/usage";
@@ -10,11 +8,7 @@ import type { AppDeps } from "../context";
 const { assignments, assignmentWork, runnerJobs } = schema;
 type AssignmentLimits = schema.AssignmentLimits;
 
-/**
- * Default of each new assignment. It did not come from a measurement: p50 and p90 of `runs.costUsd`
- * with the harness through the API have to be measured before fixing the USD amount (an assignment costs more
- * than a chat). The owner changes it on the assignment.
- */
+/** Default limits of each new assignment; the owner can change them. */
 export const DEFAULT_LIMITS: AssignmentLimits = { dollars: 5, minutes: 480, steps: 30 };
 /** Warns once when usage passes this fraction of the cap. */
 export const WARN_AT = 0.8;

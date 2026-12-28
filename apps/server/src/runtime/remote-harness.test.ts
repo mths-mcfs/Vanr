@@ -1,7 +1,3 @@
-// The provider that thinks on a paired runner, without the runtime that picks it (runtime/runtime, S6): the
-// real runner hub on a real socket, with the test playing the runner (it reads the `harness.turn` request and
-// answers through the hub as the runner socket does). The transcript, the turn's frame, the streamed text, the
-// result checked at the edge, the runner's errors and the notice are what the runtime will see.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { getEventListeners } from "node:events";
 import { schema } from "@vanr/engine/db";
@@ -214,7 +210,6 @@ describe("the transcript", () => {
     expect(huge).toContain("[...]");
     expect(huge).toContain("THE END");
   });
-  // Ported from the origin's provider test (its one scenario that needs no route).
   test("a long conversation fits in the runner's turn", () => {
     const long = "é\n".repeat(10_000);
     const messages = Array.from({ length: 30 }, (_, i) => ({

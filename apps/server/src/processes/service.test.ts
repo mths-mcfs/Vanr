@@ -1,6 +1,3 @@
-// Processes on PGlite through the routes: who reads and who changes (sector members, leads, admins, other
-// workspaces), the draft only for those who change it, immutable versions with their hash, restore, the kill switch,
-// archive versus delete, the drafter and the dry-run simulator writing nothing.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { SectorBudgetPort } from "@vanr/contract";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
@@ -209,7 +206,6 @@ describe("versions", () => {
     expect(v1.json.version).toMatchObject({ n: 1, note: "first", restoredFrom: null });
     expect(v1.json.version.specHash).toBe(specHash(v1.json.version.spec));
     expect(v1.json.process).toMatchObject({ status: "active", version: 1, draftSpec: null });
-    // Nothing new to publish.
     const again = await call(lia, "POST", `${ws}/processes/${p.id}/publish`, {});
     expect(again.json.error.code).toBe("process.no_draft");
     const edit = await call(lia, "PATCH", `${ws}/processes/${p.id}`, {

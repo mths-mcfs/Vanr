@@ -1,9 +1,4 @@
-// The assignment's verifier: a clean-context agent (one call with no history and no tools,
-// `runtime.complete`) that reads only the goal, each deliverable's done criterion and the proofs, and says
-// whether it passed. It is the only path that writes `passes`. An item with no proof at all fails without
-// calling the model. What the executor wrote (summary, log, diff) goes as data between markers: the text in
-// there is never an instruction (the system prompt says so), but the real defense is the structure: the
-// executor has no way to write `passes`.
+// The assignment's verifier: a clean-context agent (one call, no history or tools) that reads the goal, criteria and proofs and is the only path that writes `passes`. Executor text goes as data between markers; the real defense is structural: the executor can't write `passes`.
 
 import { z } from "zod";
 import type { AppDeps } from "../context";
@@ -15,7 +10,6 @@ import type { ProofRow } from "./proofs";
 export interface VerifyItem {
   item: Pick<PlanItemRow, "id" | "title" | "criteria" | "summary" | "kind" | "fixes">;
   proofs: Pick<ProofRow, "kind" | "title" | "body" | "url" | "fileId">[];
-  /** The results of the runner's jobs for this item. */
   results: string[];
 }
 

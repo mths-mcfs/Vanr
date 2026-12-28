@@ -19,7 +19,7 @@ import {
   type ToolDef,
 } from "./tools";
 
-// runTool with the gate (seam 1), without a database: the context is fake and records what the runtime would do.
+// runTool with the gate, without a database: the context is fake and records what the runtime would do.
 // `rules`: remembered rules by `tool|key`; `review`: the model reviewer's verdict.
 function fakeCtx(
   decide: (req: ApprovalRequest) => Promise<ApprovalOutcome> | ApprovalOutcome,

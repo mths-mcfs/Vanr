@@ -1,11 +1,4 @@
-// The Principal Agent's tools that design a sector's processes: read one, draft and change its draft (each draft shows
-// as a card in the conversation), dry-run it, publish it, and inspect a run. Each acts with the authority of the person
-// who asked (`coordinatorRequester`) and goes through the same service as the HTTP routes: the sector's members and
-// workspace admins read and dry-run its published versions; its leads and admins draft, see drafts and publish. A
-// sector or process the person may not see reads as missing.
-// Publishing changes what runs in production, so it asks the person every time: the plan says `policy: "ask"` and names
-// no rule, so the card offers no "always allow" and no remembered rule or reviewer settles it. A run's input and
-// output may carry outside content (a customer's message, a page), so inspecting one raises flag A for the run.
+// Principal Agent process design tools: read, draft, dry-run, publish and inspect a run, going through the same service as the HTTP routes. Access and visibility match HTTP (sector members and workspace admins read and dry-run published versions; leads and admins draft and publish); publishing always asks the person with no remembered rule, and inspecting a run raises flag A.
 import type { MessageMeta, ProcessSpecDocument } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { canonicalJson, type Preview } from "@vanr/engine/effects";
@@ -193,8 +186,6 @@ async function drafted(
   });
 }
 
-// ---- get_process ----
-
 export const getProcessTool = () =>
   scoped({
     name: "get_process",
@@ -228,8 +219,6 @@ export const getProcessTool = () =>
       return lines.join("\n");
     },
   });
-
-// ---- create_process_draft ----
 
 const createInput = z
   .object({ sector: sectorRef, name: z.string().trim().min(1).max(200).optional(), ...draftFields })
@@ -277,8 +266,6 @@ export const createProcessDraftTool = (ports: ProcessToolPorts) =>
       ].join("\n");
     },
   });
-
-// ---- update_process_draft ----
 
 const updateInput = z
   .object({
@@ -336,8 +323,6 @@ export const updateProcessDraftTool = (ports: ProcessToolPorts) =>
     },
   });
 
-// ---- simulate_process ----
-
 const simulateInput = z
   .object({
     sector: sectorRef,
@@ -383,8 +368,6 @@ export const simulateProcessTool = () =>
       ].join("\n");
     },
   });
-
-// ---- publish_process ----
 
 const publishInput = z
   .object({ sector: sectorRef, process: processRef, note: z.string().trim().max(2000).optional() })
@@ -524,8 +507,6 @@ export const publishProcessTool = () =>
       return `Published "${published.row.name}" in ${sector.name} as v${published.version.n}: new runs follow it.`;
     },
   });
-
-// ---- inspect_process_run ----
 
 const inspectInput = z
   .object({ sector: sectorRef, process: processRef, run: z.string().trim().min(1).max(64) })

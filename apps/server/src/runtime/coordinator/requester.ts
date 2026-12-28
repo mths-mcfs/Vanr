@@ -1,8 +1,4 @@
-// Who a Principal Agent tool acts for, and what that person may see. The tools across sectors read and start only with
-// the authority of the person who asked, in their own direct message with the agent, and only what that person may
-// see: a sector's member sees the sector, whoever configures the workspace sees every one, and spend needs usage
-// access. A sector the person may not see answers as one that doesn't exist. Every module under `coordinator/` builds
-// its tools on these helpers.
+// Who a Principal Agent tool acts for and what they may see: tools read and start only with the authority of the person who asked, in their own DM with the agent, limited to their workspace visibility (a sector they may not see answers as missing; spend needs usage access).
 import { can, type MessageMeta, type Role } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { and, count, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";

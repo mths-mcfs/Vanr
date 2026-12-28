@@ -1,5 +1,3 @@
-// The drafter: the deterministic reader of Portuguese and English descriptions, the sector's context it fills in,
-// and the model's answer taken only when it is a spec.
 import { describe, expect, test } from "bun:test";
 import { validateProcessSpec } from "@vanr/engine/process-spec";
 import { clausesOf, detectLanguage, draftProcess } from "./builder";

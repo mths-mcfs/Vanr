@@ -6,15 +6,7 @@
 // - Added `describe` / `describe_reply` frames for on-demand single-tool schema lookup.
 // - Added `maxDescribeCalls` limit and Vanr-specific binding error codes.
 
-/**
- * Wire protocol between the sandbox parent (server process) and the sandbox
- * child process. Messages are newline-delimited JSON: parent -> child on the
- * child's stdin, child -> parent on the child's stdout.
- *
- * Each side validates what it receives. This file holds the parent side: the
- * schemas of child messages (the child is treated as hostile) and the types
- * of the messages the parent sends.
- */
+/** Wire protocol between sandbox parent and child: newline-delimited JSON on stdin/stdout. Each side validates what it receives; this file holds the parent side (child message schemas, child treated as hostile) and the parent message types. */
 import { z } from "zod";
 
 /**
@@ -87,7 +79,6 @@ export type SandboxOutcome =
       readonly error: ScriptError;
     };
 
-/** Limits of one run, sent to the child in the `start` message. */
 export interface SandboxLimits {
   /** Ceiling of the WASM memory of the run, the memory the QuickJS build allocates up front included. */
   readonly memoryBytes: number;
@@ -120,14 +111,12 @@ export interface StartMessage {
   readonly limits: SandboxLimits;
 }
 
-/** Answer to one binding call. */
 export interface ReplyMessage {
   readonly type: "reply";
   readonly id: number;
   readonly reply: CallReply;
 }
 
-/** Answer to one `describeTool(name)` lookup. */
 export interface DescribeReplyMessage {
   readonly type: "describe_reply";
   readonly id: number;
@@ -152,7 +141,6 @@ export function childMessageSchema(limits: SandboxLimits) {
       type: z.literal("call"),
       id: z.number().int().min(1),
       tool: z.string().max(MAX_TOOL_NAME_CHARS),
-      /** JSON text of the arguments. */
       args: z.string().max(limits.maxArgsChars),
     }),
     z.strictObject({

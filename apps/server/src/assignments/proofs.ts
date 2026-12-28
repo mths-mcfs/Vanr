@@ -1,5 +1,3 @@
-// Proofs of the work: the diff and files a job changed (the runner sends them at the end), a test log,
-// a screenshot (a Drive file) and a preview (a link). The reviewer checks what was done, not only the report.
 import type { AssignmentProof } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -109,7 +107,6 @@ export async function addProofs(
     .returning();
 }
 
-/** The diff and file list of a job that ended (the runner sends them in the snapshot). */
 export async function addJobProofs(
   deps: AppDeps,
   assignmentId: string,

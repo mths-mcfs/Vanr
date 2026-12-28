@@ -1,5 +1,4 @@
-// Redacts known run/server secrets and credential patterns BEFORE truncation,
-// IPC serialization, and persistence in `code_run`.
+// Redacts known run/server secrets and credential patterns before truncation, IPC serialization and persistence in `code_run`.
 
 import type { Config } from "../../config";
 

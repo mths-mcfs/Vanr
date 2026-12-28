@@ -1,7 +1,3 @@
-// The Principal Agent's decision and Desk tools, called as the runtime calls them (`runTool`, with the gate) on the
-// real server over PGlite. Decisions read as the person who asked sees them on the queue, and reading one raises flag
-// A (S9). The Desk's channels are for workspace admins only, a change always asks that admin with nothing to remember
-// (S1), and no answer ever carries a bridge's secrets, nor does a change touch them.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { gate, RiskTracker } from "@vanr/engine/effects";

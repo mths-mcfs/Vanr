@@ -1,7 +1,4 @@
-// Assignments: a goal with its own thread, owner, participants, plan, decisions, reviews, commands that need
-// a person, and the submission. The executor is the agent itself (on the server, through the thread) or
-// Claude Code / Codex on the lent runner (one job at a time, resumable by its session).
-// The messages' meta keeps only pointers; the state comes from here and the `assignment.updated` event tells.
+// Assignments: a goal with its own thread, owner, participants, plan, decisions, reviews, commands and submission; the executor is the agent (in the thread) or Claude Code / Codex on the lent runner.
 import type {
   Assignment,
   AssignmentCommand,
@@ -329,8 +326,6 @@ export async function moveAssignment(
   return next ?? null;
 }
 
-// ---- API formats ----
-
 export function toDecision(row: DecisionRow): AssignmentDecision {
   return {
     id: row.id,
@@ -388,8 +383,6 @@ export function toSubmission(row: SubmissionRow): AssignmentSubmission {
     createdAt: row.createdAt.toISOString(),
   };
 }
-
-// ---- the assignment's files ----
 
 const STATUS_MARK: Record<string, string> = {
   todo: " ",
@@ -455,8 +448,6 @@ export async function nameMap(db: Db, ids: string[]): Promise<Map<string, string
     .where(inArray(users.id, [...new Set(ids)]));
   return new Map(rows.map((r) => [r.id, r.name]));
 }
-
-// ---- messages in the thread ----
 
 /**
  * A person's message in the assignment's thread, which the agent receives (start, resume, ask for changes).

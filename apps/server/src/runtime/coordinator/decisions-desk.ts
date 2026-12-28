@@ -1,11 +1,4 @@
-// The Principal Agent's tools over the decision queue and the Desk's channels.
-// Decisions read as the person who asked reads them on the queue's route (`listDecisions`/`getDecision` under their
-// identity): an item of a sector, a channel or a page they may not see reads as missing. A decision may quote a Desk
-// customer, so reading one raises flag A for the rest of the run.
-// The Desk's channels are workspace configuration: only whoever configures the workspace lists or changes them, and
-// a change always asks that person first, with nothing to remember for next time. These tools never read, return or
-// write a bridge's sealed secrets: a list selects only the plain columns, and a change sends `updateDeskBridge` the
-// sector binding, intake process, persona, debounce and the Bases and calendars granted, nothing else.
+// Principal Agent tools over the decision queue and Desk channels. Decisions read as the requester sees them on the queue route; reading one raises flag A for the run. Desk channels are workspace configuration for whoever configures the workspace, always ask first and never remember; these tools never read, return or write a bridge's sealed secrets.
 import {
   can,
   type DecisionItem,
@@ -70,8 +63,6 @@ async function sectorNames(ctx: ToolContext, ids: (string | null | undefined)[])
     .where(and(eq(sectors.workspaceId, ctx.workspaceId), inArray(sectors.id, wanted)));
   return new Map(rows.map((s) => [s.id, s.name]));
 }
-
-// ---- list_decisions ----
 
 const DECISION_KINDS = [
   "action_approval",
@@ -140,8 +131,6 @@ export const listDecisionsTool = () =>
     },
   });
 
-// ---- get_decision ----
-
 export const getDecisionTool = () =>
   scoped({
     name: "get_decision",
@@ -178,8 +167,6 @@ export const getDecisionTool = () =>
       return lines.filter(Boolean).join("\n");
     },
   });
-
-// ---- the Desk's channels ----
 
 /** Only the plain columns of a bridge: the sealed secrets and their hashes are never selected. */
 const plainColumns = {
@@ -276,8 +263,6 @@ export const listDeskBridgesTool = () =>
       return (await describeBridges(ctx, rows)).join("\n");
     },
   });
-
-// ---- configure_desk_bridge ----
 
 const configureInput = z
   .object({

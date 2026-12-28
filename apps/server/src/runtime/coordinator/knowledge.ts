@@ -1,16 +1,4 @@
-// The Principal Agent's knowledge tools: building a Base (the database, its columns and views), making a wiki page
-// official, and the premise watchers that check a page against a Base's rows. Each acts as the person who asked
-// (`coordinatorRequester`), with what that person may do over HTTP and no more:
-// - A Base answers only when the person reads it: its host page is outside the trash and readable to them, and a
-//   sector's Base belongs to that sector's members (and whoever configures the workspace). Any other Base reads as
-//   missing, here stricter than the HTTP routes, which let every member write every Base.
-// - A new column keeps the schema version the call read: a save by someone else in between is a clean refusal,
-//   never an overwrite.
-// - Making a page official changes what Business CI enforces: it always asks the person who asked, with the check's
-//   contradictions in the preview, and is never remembered (no `rule`). Only a governor (a workspace admin, or the
-//   lead of the page's sector) gets as far as the request, and `promotePage` checks that again when it runs.
-// - A watcher is created by `createWatcher` as the person; the Base it reads, and the source Base of a linked view,
-//   pass the same check as above.
+// Principal Agent knowledge tools: building a Base (database, columns, views), making a wiki page official, and premise watchers that check a page against a Base's rows. Tools act as the requester with no more than their HTTP rights: Base access checks host page live and readable plus sector membership; an add-column write pins the schema version read; promoting a page or creating a watcher rechecks authority at commit.
 import { type ActorRef, type BaseViewType, can } from "@vanr/contract";
 import { VIEW_TYPES, type ViewConfig } from "@vanr/engine/bases/view";
 import { schema } from "@vanr/engine/db";
@@ -145,8 +133,6 @@ export async function findBase(
   return { base, table: shown };
 }
 
-// ---- columns ----
-
 /** The column types a conversation builds; formulas, relations and the computed ones stay in the Base's screen. */
 const COLUMN_TYPES = [
   "text",
@@ -199,8 +185,6 @@ function checkSchema(defs: PropDef[]) {
 const describeColumns = (t: TableRow) =>
   t.defs.map((d) => `${d.name} (${d.type}${d.id === t.titlePropId ? ", title" : ""})`).join(", ");
 
-// ---- create_base ----
-
 const createBaseInput = storable(
   z
     .object({
@@ -252,8 +236,6 @@ export const createBase = () =>
     },
   });
 
-// ---- add_base_column ----
-
 const addColumnInput = storable(
   z
     .object({
@@ -296,8 +278,6 @@ export const addBaseColumn = () =>
       return `Added "${input.column.name}" to "${base.title}" · schema version ${saved.schemaVersion} · columns: ${describeColumns(saved)}`;
     },
   });
-
-// ---- create_base_view ----
 
 const createViewInput = storable(
   z
@@ -346,8 +326,6 @@ export const createBaseView = () =>
       return `Created view ${view.id} "${view.name}" (${view.type}) on "${base.title}".`;
     },
   });
-
-// ---- promote_wiki_page ----
 
 const promoteInput = storable(
   z
@@ -559,8 +537,6 @@ export const promoteWikiPage = () =>
       return { content: `"${page.title}" was not promoted.`, isError: true };
     },
   });
-
-// ---- knowledge watchers ----
 
 const AGGS = ["count", "sum", "avg", "min", "max"] as const;
 const OPS = ["lt", "lte", "gt", "gte", "eq", "neq"] as const;

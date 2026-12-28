@@ -1,5 +1,4 @@
-// Workspace mutations of a process step (`mutate_workspace`), in the motor's transaction under the same access,
-// scope and lock rules as the routes: every target/operation the spec allows, an unknown pair fails closed.
+// Workspace mutations of a process step (`mutate_workspace`), in the motor's transaction under the same access, scope and lock rules as the routes; unknown target/operation fails closed.
 import { type ActorRef, can, type MemoryKind, type RecurrenceRule } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";

@@ -1,16 +1,6 @@
-// Sector ephemeral tool-using subagent workers (`agent_task` with tools/skills/maxTurns) and parallel `fan_out`
-// (`map` and `orchestrate` modes).
-//
-// Security & operational guarantees (issue #349 S6-S12):
-// - Strict read-only sector tools (`search_wiki`, `read_wiki_page`, `query_base`, `search_precedents`, `use_skill`,
-//   `connector_read`). Wiki reads strictly require `access == null` and workspace/sector scope. Base reads reuse
-//   `baseReadable`, reject cross-base columns (`readsOtherBases`), and run pure-read `queryRows` without
-//   `refreshVolatile`. `connector_read` requires effective class === "K0" and raw Effect Gate decision === "allow".
-// - Persistent provenance tracking: `connector_read` marks `readExternal = true` (Flag A); workspace reads mark
-//   `readPrivate = true` (Flag B). Flag A flows from inputs & all workers into reduction and downstream steps.
-// - Unified sector-wide worker concurrency via `admitWorker` (parent fan_out holds no worker permit while waiting).
-// - Cancellation, pause draining, incremental checkpoint persistence, fail-closed crash replay (`interrupted_paid_step`),
-//   output bounding under `MAX_STEP_OUTPUT_BYTES` (64 KiB), and settled cost accounting including billed failures.
+// Sector ephemeral tool-using subagent workers (`agent_task` with tools/skills/maxTurns) and parallel `fan_out` (`map` and `orchestrate`).
+// Strict read-only sector tools (`search_wiki`, `read_wiki_page`, `query_base`, `search_precedents`, `use_skill`, `connector_read`): wiki reads require `access == null` and workspace/sector scope, Base reads reject cross-base columns and skip `refreshVolatile`, and `connector_read` requires effective class `K0` and raw gate decision `allow`. `connector_read` marks `readExternal = true` (Flag A) and workspace reads mark `readPrivate = true` (Flag B); Flag A flows from inputs and all workers into reduction and downstream steps.
+// Bounded concurrency via `admitWorker` (parent fan_out holds no permit while waiting), cancellation/pause draining, incremental checkpoints, fail-closed crash replay, output bounding under `MAX_STEP_OUTPUT_BYTES`, and settled cost accounting including billed failures.
 import { effectiveFilter, type Filter, type Sort } from "@vanr/engine/bases/view";
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";
@@ -124,8 +114,6 @@ export function resolveItemsPath(
   return at;
 }
 
-// ---- Read-only sector connector hook (S7) ----
-
 export interface SectorConnectorReadRequest {
   stepCtx: StepContext;
   service: string;
@@ -140,8 +128,6 @@ export type SectorConnectorReader = (req: SectorConnectorReadRequest) => Promise
   text: string;
   source: string;
 }>;
-
-// ---- Output types & bounding (S11) ----
 
 export interface FanOutItemResult {
   id: string;
@@ -189,7 +175,7 @@ export interface WorkerProgress {
   risk?: StepRiskProvenance;
 }
 
-/** True when a running attempt previously persisted `inFlight: true` before crashing (S10). */
+/** True when a running attempt previously persisted `inFlight: true` before crashing. */
 export function isInterruptedPaidStep(checkpoint: Record<string, unknown> | null | undefined): boolean {
   if (!checkpoint || !isPlain(checkpoint)) return false;
   const progress = checkpoint._progress;
@@ -237,11 +223,7 @@ function readFanOutProgress(checkpoint: Record<string, unknown> | null | undefin
   };
 }
 
-/**
- * Bounds a `fan_out` step output so `sizeWithin(out, maxBytes) <= maxBytes` (well under the motor's 64 KiB cap),
- * always retaining every item's `id` and `status` and reserving space for `summary` before distributing remaining
- * bytes fairly across per-item `output`/`error` fields via water-filling (S11).
- */
+/** Bounds a `fan_out` step output so `sizeWithin(out, maxBytes) <= maxBytes`, retaining each item's `id`/`status` and reserving space for `summary` before water-filling per-item `output`/`error`. */
 export function boundFanOutOutput(
   raw: {
     mode: "map" | "orchestrate";
@@ -363,8 +345,6 @@ export function boundFanOutOutput(
   return build(boundedItems, finalSummary, summaryTruncated, anyTruncated);
 }
 
-// ---- Orchestrate planner output validation ----
-
 const FENCE_RE = /^```(?:json)?\s*([\s\S]*?)\s*```$/;
 
 const subtaskSchema = z
@@ -418,8 +398,6 @@ export function parseOrchestratePlan(
   }
   return { ok: true, subtasks };
 }
-
-// ---- Live control & checkpoint persistence (S9 & S10) ----
 
 type ControlState =
   | { kind: "ok" }
@@ -488,8 +466,6 @@ async function persistStepProgress(
     }
   });
 }
-
-// ---- The 6 strict read-only sector lookup tools ----
 
 interface WorkerToolRuntime {
   deps: AppDeps;
@@ -837,8 +813,6 @@ function buildToolSet(
   return { map, specs };
 }
 
-// ---- Bounded Sector Ephemeral Worker Loop ----
-
 export interface SectorWorkerRunInput {
   stepCtx: StepContext;
   signal: AbortSignal;
@@ -929,11 +903,7 @@ function mergeRisk(a: StepRiskProvenance | undefined, b: StepRiskProvenance | un
 
 const personOf = (ctx: StepContext) => (ctx.actor?.type === "person" ? ctx.actor.id : null);
 
-/**
- * Runs one bounded, ephemeral, read-only tool-using worker on the sector's provider/profile and budget.
- * Checks `sectorStopped` and run cancellation before every turn, propagates `signal`, tracks Flag A/B provenance,
- * and accumulates settled `costUsd` across all turns including billed failures (S7, S8, S9, S12).
- */
+/** Runs one bounded, ephemeral, read-only tool-using worker on the sector's provider/profile and budget. Checks `sectorStopped` and cancellation before every turn, propagates `signal`, tracks Flag A/B provenance, and accumulates settled `costUsd` across all turns including billed failures. */
 export async function runSectorWorker(
   deps: AppDeps,
   opts: SectorWorkerRunInput,
@@ -1131,8 +1101,6 @@ export async function runSectorWorker(
   };
 }
 
-// ---- Parallel `fan_out` execution (`map` & `orchestrate`) ----
-
 export interface FanOutExecutionInput {
   stepCtx: StepContext;
   mode: "map" | "orchestrate";
@@ -1280,16 +1248,11 @@ function checkpointItem(item: FanOutItemResult): FanOutItemResult {
   return item;
 }
 
-/**
- * Executes a `fan_out` step (`map` or `orchestrate`) under one sector-wide worker admission cap (S6),
- * strict K0 `connector_read` (S7), persistent Flag A/B provenance (S8), pause/cancel draining (S9),
- * incremental progress + fail-closed interrupted paid step safety (S10), 64 KiB output bounding (S11),
- * and full billed-failure cost tracking (S12).
- */
+/** Executes a `fan_out` step (`map` or `orchestrate`) under one sector-wide worker admission cap, strict K0 `connector_read`, persistent Flag A/B provenance, pause/cancel draining, incremental progress with fail-closed interrupted paid-step safety, 64 KiB output bounding, and full billed-failure cost tracking. */
 export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput): Promise<StepResult> {
   const { stepCtx } = opts;
 
-  // S10: Fail closed when re-entering an attempt that crashed while a paid call was in flight.
+  // Fail closed when re-entering an attempt that crashed while a paid call was in flight.
   if (isInterruptedPaidStep(opts.checkpoint)) {
     throw new StepError(
       "process.interrupted_paid_step",
@@ -1341,7 +1304,6 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
   else stepCtx.signal.addEventListener("abort", onParentAbort, { once: true });
 
   try {
-    // ---- Step 1: Resolve work items (map or orchestrate planner) ----
     let workItems: WorkItem[];
     if (opts.mode === "map") {
       const resolved = resolveItemsPath({ input: stepCtx.input, steps: stepCtx.steps }, opts.itemsPath ?? "");
@@ -1379,7 +1341,7 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
           await enqueueSave(false);
           throw new StepPaused(ctrl.reason, totalCostUsd);
         }
-        // Mark inFlight before making the paid planner turn (S10).
+        // Mark inFlight before making the paid planner turn.
         await enqueueSave(true);
         let planTurn:
           | { control: Exclude<ControlState, { kind: "ok" }> }
@@ -1476,7 +1438,6 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
       });
     }
 
-    // ---- Step 2: Dispatch pending workers under per-step & sector-wide caps (S6, S9, S10, S12) ----
     const pending = workItems.filter((item) => !Object.hasOwn(progress.completed, item.id));
     const liveResults = new Map<string, FanOutItemResult>();
     let nextIndex = 0;
@@ -1605,7 +1566,7 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
 
     const poolSize = Math.min(perStepPool, Math.max(1, pending.length));
     const pool = Array.from({ length: poolSize }, () => runner());
-    // S9: ALWAYS wait for every in-flight worker to settle before releasing permits or returning.
+    // Always wait for every in-flight worker to settle before releasing permits or returning.
     const settled = await Promise.allSettled(pool);
     await saveChain;
 
@@ -1650,7 +1611,6 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
         },
     );
 
-    // ---- Step 3: Optional reduction (S8 carries Flag A from planner inputs & all workers) ----
     let summary: string | undefined;
     if (opts.reduceInstructions) {
       const ctrl = await checkLiveControl(deps, stepCtx, localController.signal);
@@ -1753,10 +1713,7 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
   }
 }
 
-/**
- * Runs a tool-using `agent_task` step via `runSectorWorker` with S10 crash-replay protection
- * (`inFlight: true` persisted before paid turns), S9 pause/cancel handling, S8 provenance, and S12 cost tracking.
- */
+/** Runs a tool-using `agent_task` step via `runSectorWorker` with crash-replay protection (`inFlight: true` persisted before paid turns), pause/cancel handling, provenance, and cost tracking. */
 export async function runSectorAgentTaskWorker(
   deps: AppDeps,
   opts: {
@@ -1858,9 +1815,7 @@ export async function runSectorAgentTaskWorker(
   let json: unknown = null;
   try {
     json = JSON.parse(text);
-  } catch {
-    // Plain text output.
-  }
+  } catch {}
   const output: Record<string, unknown> =
     json !== null && typeof json === "object" && !Array.isArray(json)
       ? { text, json: json as Record<string, unknown>, turns: totalTurns }
