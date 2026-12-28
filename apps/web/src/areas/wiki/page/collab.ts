@@ -37,6 +37,7 @@ export type LiveState = {
   status: LiveStatus;
   unsynced: number;
   peers: LivePeer[];
+  /** True once the current Y.Doc synced with the server; keeps the editor and queued edits in place across disconnects. */
   ready: boolean;
   readOnly: boolean;
   touched: boolean;

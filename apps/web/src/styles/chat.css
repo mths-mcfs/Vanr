@@ -527,6 +527,7 @@
     font-weight: var(--vr-weight-medium);
   }
 
+  /* GFM pipe tables and task lists. */
   .chat-table-wrap {
     max-width: 100%;
     overflow-x: auto;

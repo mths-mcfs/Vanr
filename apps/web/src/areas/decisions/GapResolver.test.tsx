@@ -169,7 +169,7 @@ describe("the gap resolver", () => {
     expect(capture().queryByRole("textbox", { name: "Text" }) === null).toBe(true);
     await app.user.click(screen.getByRole("button", { name: "Decide" }));
     expect(state.resolved.length).toBe(0);
-    // A12: Retry sends a fresh getWikiPage request and recovers once the page is readable.
+    // Retry sends a fresh getWikiPage request and recovers once the page is readable.
     await app.user.click(capture().getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(capture().getByRole("textbox", { name: "Text" })).toBeDefined());
   });

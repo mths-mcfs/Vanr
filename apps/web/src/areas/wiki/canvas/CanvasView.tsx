@@ -204,7 +204,8 @@ export default function CanvasView({
   const attachments = useApiQuery("listWikiAttachments", { workspaceId }, { enabled: parsed.ok });
   const files = useApiQuery("listFiles", { workspaceId }, { enabled: parsed.ok });
 
-  // Ignore stale cached data on error and gate Drive title fallback on listWikiAttachments.
+  // Ignore stale cached data on error, and disable Drive title fallback when `listWikiAttachments`
+  // errors so an inaccessible exact match cannot be substituted by an unrelated file with the same title.
   const accessiblePages = pages.isError ? EMPTY_PAGES : (pages.data ?? EMPTY_PAGES);
   const liveAttachments = attachments.isError ? EMPTY_ATTACHMENTS : (attachments.data ?? EMPTY_ATTACHMENTS);
   const listedFiles = files.isError || attachments.isError ? EMPTY_FILES : (files.data ?? EMPTY_FILES);

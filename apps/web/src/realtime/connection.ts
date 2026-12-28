@@ -6,7 +6,10 @@ export type SocketSource = {
   baseUrl: string;
   createSocket?: (url: string) => SocketLike;
   random?: () => number;
-  wikiSocket?: new (url: string) => WebSocket;
+  /** Separate WebSocket class for wiki live collaboration (Yjs). */
+  wikiSocket?: new (
+    url: string,
+  ) => WebSocket;
   whiteboardSocket?: (url: string) => SocketLike;
 };
 
