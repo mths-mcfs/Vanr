@@ -1,6 +1,3 @@
-// A run of an agent as runtime/tools sees it, for the tests of the integration tools. The runtime (the model loop
-// that builds this context) comes with a later module, so the context is built by hand on the real deps and rows,
-// with recorders for what the runtime would do: approvals (decided by the test), receipts and gate decisions.
 import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import type { AgentRow } from "../src/agents";
@@ -16,18 +13,11 @@ import {
 
 export interface ToolRun {
   ctx: ToolContext;
-  /** The approvals the gate asked for, in order. */
   approvals: ApprovalRequest[];
-  /** The gate decisions recorded (telemetry). */
   decisions: { tool: string; kind: string; reason: string | null }[];
-  /** Calls a tool of `tools` in this run. */
   run(tools: readonly ToolDef<unknown>[], name: string, input: unknown): ReturnType<typeof runTool>;
 }
 
-/**
- * A run of `agent` in `channel`. `decide` answers every approval request (rejected by default); `recordAction`
- * defaults to nothing, so a queued send needs the caller's (the outbox writes the receipt in its transaction).
- */
 export function toolRun(
   deps: AppDeps,
   agent: AgentRow,

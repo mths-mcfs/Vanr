@@ -1,6 +1,3 @@
-// The agent routes follow the channel and runner rules: a live run in a private channel, an
-// agent's spend and a memory's channel don't show to whoever can't see them, the browser on a runner is driven only
-// by whoever may use the runner, and an archived agent takes no writes.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ActiveRun } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -14,10 +11,8 @@ import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 type Runner = { id: string };
 
 let server: RunningServer;
-/** Live runs the fake runtime reports on top of the real ones, with the workspace of each. */
 const live: (ActiveRun & { workspaceId: string })[] = [];
 let completes = 0;
-/** Runners the fake hub reports online; the browser calls on them answer at once. */
 const online = new Set<string>();
 
 beforeAll(async () => {
@@ -68,7 +63,6 @@ async function team() {
 
 type Team = Awaited<ReturnType<typeof team>>;
 
-/** Lia archived in place, as migration 0021 left the other agents: the Principal Agent can't be archived by route. */
 const archived = (t: Team) =>
   server.deps.db
     .update(schema.agents)
@@ -83,7 +77,6 @@ async function insertRun(t: Team, values: Partial<typeof schema.runs.$inferInser
   return id;
 }
 
-/** A runner paired by `who`, online, with the browser on. */
 async function pairedRunner(t: Team, who: Person, name: string): Promise<Runner> {
   const start = await call(who, "POST", "/api/v1/runner-pairings", {
     name,
@@ -105,7 +98,6 @@ async function pairedRunner(t: Team, who: Person, name: string): Promise<Runner>
   return runner.body;
 }
 
-/** A reply of lia in `channelId` and the feedback `who` leaves on it: a lesson in lia's memory, from that channel. */
 async function feedbackIn(t: Team, who: Person, channelId: string, body: string) {
   const id = newId("msg");
   await server.deps.db.insert(schema.messages).values({
@@ -122,10 +114,6 @@ async function feedbackIn(t: Team, who: Person, channelId: string, body: string)
   return memory;
 }
 
-/**
- * A write whose body arrives late: the route reads lia (still active) and waits on the body; lia is archived
- * then, and the body goes. Returns the status and the error code.
- */
 async function archivedWhileSending(t: Team, method: string, path: string, payload: unknown) {
   let send!: (chunk: string) => void;
   const body = new ReadableStream<Uint8Array>({
@@ -216,7 +204,6 @@ describe("an archived agent", () => {
         call(t.ana, "PUT", `${base}/repositories`, { repositories: ["acme/app"] }),
         call(t.ana, "PUT", `${base}/scopes`, { scopes: [] }),
         call(t.ana, "PUT", `${base}/access`, {}),
-        // The owner without manage_agents gets the same answer.
         call(t.beto, "PUT", `${base}/runtime`, { harness: "model", fallback: false }),
       ];
       for (const res of await Promise.all(writes))
@@ -311,7 +298,6 @@ describe("an archived agent", () => {
         .from(schema.agentEnvironments)
         .where(eq(schema.agentEnvironments.agentId, t.lia.id));
       expect(env.filter((e) => e.status === "running")).toEqual([]);
-      // Clearing the runner stays open on the archived agent.
       expect(
         (await call(t.ana, "PUT", `${t.w}/agents/${t.lia.id}/environment/target`, { runnerId: null })).status,
       ).toBe(200);
@@ -410,7 +396,6 @@ describe("an agent's browser on someone's runner", () => {
         await call(davi, "POST", `${base}/browser/stop`, {}),
       ])
         expect(res.status).toBe(403);
-      // Whoever paired the runner takes over and stops.
       expect((await call(t.ana, "POST", `${base}/browser/interventions/start`, {})).status).toBe(200);
       expect((await call(t.ana, "POST", `${base}/browser/stop`, {})).status).toBe(204);
       online.delete(runner.id);
@@ -423,7 +408,6 @@ describe("an agent's browser on someone's runner", () => {
     async () => {
       const t = await team();
       const base = `${t.w}/agents/${t.lia.id}`;
-      // Lia works on Beto's runner; an intervention is still open on Ana's, which Beto can't use.
       const betoBox = await pairedRunner(t, t.beto, `beto-box-${seq}`);
       const anaBox = await pairedRunner(t, t.ana, `ana-box-${seq}`);
       expect((await call(t.beto, "PUT", `${base}/environment/target`, { runnerId: betoBox.id })).status).toBe(
@@ -536,10 +520,8 @@ describe("a memory's origin", () => {
           }[]
         ).map((m) => m.origin?.channel);
       expect(await channels(t.ana)).toEqual([`#payroll${seq}`, `#payroll${seq}`]);
-      // The feedback's lesson stays in #payroll (it doesn't show at all outside it); the run's memory shows unnamed.
       expect(await channels(t.beto)).toEqual([null]);
       expect(await channels(t.carla)).toEqual([null]);
-      // The answer depends on who asks: no shared cache keeps it.
       for (const path of [`${t.w}/agents/${t.lia.id}/memories`, `${t.w}/memories/workspace`])
         expect((await t.beto.browser.fetch(path)).headers.get("cache-control")).toBe("no-store");
     },

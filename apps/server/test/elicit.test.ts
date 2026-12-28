@@ -17,7 +17,6 @@ describe("server questions", () => {
     const forms = formsOf(form("where", { where: { type: "string", enum: [" North ", "South"] } }));
     const out = await askForms(async () => ({ answer: " North " }), "Stock", forms);
     expect(out.where).toEqual({ action: "accept", content: { where: " North " } });
-    // Its trimmed twin earlier in the list doesn't take its place.
     const twins = formsOf(form("c", { c: { type: "string", enum: ["a", " a"] } }));
     expect((await askForms(async () => ({ answer: " a" }), "Stock", twins)).c).toEqual({
       action: "accept",

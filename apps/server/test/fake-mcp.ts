@@ -1,35 +1,18 @@
-// A fake remote MCP server, but a real one: local HTTP with JSON-RPC, a session, the reply in SSE, a 401 with
-// resource metadata, OAuth with dynamic registration and PKCE. The tests point at it.
-//
-// Options: `iss` on the authorization response (RFC 9207: right, absent or from another issuer), an issuer with
-// a path (RFC 8414 §3.1), a different published issuer (mix-up attack), scopes per token with a 403
-// `insufficient_scope`, the 2026-07-28 mode (`server/discover`, `_meta`, `resultType`), short-lived tokens and
-// refresh tokens that only work once (rotation). In the 2026-07-28 mode, `archive_item` asks for a confirmation
-// (MRTR: `input_required` with a `requestState`) and `count_stock` becomes a long task (the Tasks extension),
-// which can stop to ask for the batch.
 import { createHash } from "node:crypto";
 
 export interface FakeMcp {
   url: string;
   origin: string;
-  /** Issuer of the authorization server (with the path, if any). */
   issuer: string;
-  /** Key accepted as Bearer besides the token issued by OAuth. */
   apiKey: string;
   calls: { method: string; auth: string | null; session: string | null; meta?: unknown }[];
   toolCalls: { name: string; args: unknown }[];
-  /** Requests to the token endpoint (to prove a code didn't leave). */
   tokenRequests: URLSearchParams[];
-  /** Authorization requests (scope, resource). */
   authorizeRequests: URLSearchParams[];
   registrations: Record<string, unknown>[];
-  /** Client metadata documents (CIMD) the authorization server fetched. */
   cimdFetches: string[];
-  /** Long tasks (the Tasks extension) and what each one received. */
   tasks: Map<string, FakeTask>;
-  /** The `requestState` that came back on each repeated `tools/call`. */
   retries: { name: string; requestState: unknown; inputResponses: unknown }[];
-  /** Plays the browser: follows the authorize and returns the code, the state and the `iss` of the redirect. */
   authorize(
     consentUrl: string,
   ): Promise<{ code: string; state: string; redirectUri: string; iss: string | null }>;
@@ -38,58 +21,35 @@ export interface FakeMcp {
 
 export interface FakeTask {
   status: "working" | "input_required" | "completed" | "cancelled" | "failed";
-  /** `tasks/get` calls left before the task moves on. */
   pending: number;
   ask: boolean;
   answer: unknown;
   gets: number;
-  /** The open question's key: each new question gets a new one. */
   key: string;
-  /** `tasks/get` calls left that still show the answered question (a server not caught up with `tasks/update`). */
   stale: number;
 }
 
 export interface FakeMcpOptions {
-  /** No key nor OAuth: anyone calls. */
   open?: boolean;
-  /** No OAuth metadata: key only. */
   keyOnly?: boolean;
-  /** `iss` on the response: `send` (default, and announces it), `omit` (neither sends nor announces), `omit_promised` (announces and doesn't send), `wrong` (sends another). */
   iss?: "send" | "omit" | "omit_promised" | "wrong";
-  /** The issuer's path (`/tenant1`): the metadata is at `.well-known/oauth-authorization-server/tenant1`. */
   issuerPath?: string;
-  /** Metadata with another `issuer` (an authorization server passing for another). */
   issuerMismatch?: boolean;
-  /** Tool → the scope it requires; a token without it gets a 403 `insufficient_scope`. */
   toolScopes?: Record<string, string>;
-  /** `scopes_supported` of the resource metadata. */
   scopesSupported?: string[];
-  /** Scope of the 401 challenge. */
   challengeScope?: string;
-  /** Address of the resource metadata in the 401 (to point at the internal network). */
   resourceMetadataUrl?: string;
-  /** Speaks 2026-07-28: answers `server/discover` and puts `resultType` in the results. */
   modern?: boolean;
-  /** 2026-07-28 only: refuses `initialize` and a request without `_meta` with -32022. */
   modernOnly?: boolean;
-  /** Long task: how many `tasks/get` in `working` before it moves on (default 1). */
   taskPolls?: number;
-  /** A slow server: each `tasks/get` answers after this many ms. */
   taskGetDelayMs?: number;
-  /** `tasks/update` takes the answer, then the reply is lost (a 502 from a proxy). */
   updateReplyLost?: boolean;
-  /** The task's question is a form with no fields: the client declines it without asking, and it asks again. */
   emptyQuestion?: boolean;
-  /** After taking an answer, this many `tasks/get` still show the answered question (the extension allows it). */
   staleGets?: number;
-  /** Accepts CIMD (the client_id is the document's URL); `noDcr` removes dynamic registration. */
   cimd?: boolean;
   noDcr?: boolean;
-  /** Lifetime of the issued tokens, in seconds (default 3600). */
   expiresIn?: number;
-  /** A refresh token works once and the refresh returns a new one (rotation, RFC 9700 §4.14.2). */
   rotateRefresh?: boolean;
-  /** Paths of the MCP endpoint (default `/mcp`; `url` is the first), compared exactly, case included. */
   mcpPaths?: string[];
 }
 
@@ -119,7 +79,6 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
   const registrations: Record<string, unknown>[] = [];
   const cimdFetches: string[] = [];
   const apiKey = "mcp-key-123";
-  /** Token → granted scope. */
   const issued = new Map<string, string>();
   const codes = new Map<
     string,
@@ -175,8 +134,6 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
         authorizeRequests.push(url.searchParams);
         const clientId = url.searchParams.get("client_id") ?? "";
         if (opts.cimd && /^https?:\/\//.test(clientId)) {
-          // As a real authorization server does: fetches the document and checks the client_id and the
-          // redirect address against it.
           cimdFetches.push(clientId);
           const doc = (await fetch(clientId)
             .then((r) => (r.ok ? r.json() : null))
@@ -284,7 +241,6 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
           },
           { status: 400 },
         );
-      // A modern request carries its routing headers, checked against the body as the official SDK server does.
       if (modern && meta?.["io.modelcontextprotocol/protocolVersion"]) {
         const field = {
           "tools/call": "name",
@@ -297,7 +253,6 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
           const sentinel = raw && /^=\?base64\?(.*)\?=$/.exec(raw);
           return sentinel ? Buffer.from(sentinel[1] ?? "", "base64").toString("utf8") : raw;
         };
-        // `Mcp-Param-*`: each argument the tool's schema marks with `x-mcp-header` comes in its header too.
         const args = (body.params?.arguments ?? {}) as Record<string, unknown>;
         const params =
           body.method === "tools/call" && body.params?.name === "find_item"
@@ -347,7 +302,6 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
         );
       }
       if (body.method === "tools/list") {
-        // In SSE, as real servers usually answer.
         const list = result({
           tools: STOCK_TOOLS,
           ...(modern
@@ -415,7 +369,6 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
           const state = body.params?.requestState;
           if (state !== undefined || body.params?.inputResponses !== undefined)
             retries.push({ name, requestState: state, inputResponses: body.params?.inputResponses });
-          // The state is "signed" with the name: a state from another call, or tampered with, is refused.
           const expected = `sig:${createHash("sha256").update(`delete:${target}`).digest("hex").slice(0, 16)}`;
           const answer = (
             body.params?.inputResponses as Record<
@@ -423,7 +376,6 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
               { action?: string; content?: { confirm?: unknown } }
             >
           )?.confirm;
-          // A server that asks for what the client didn't declare (sampling), or asks without end.
           if (target === "__sampling__")
             return Response.json({
               jsonrpc: "2.0",
@@ -493,7 +445,6 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
           const taskId = `task-${tasks.size + 1}`;
           const args = body.params?.arguments as { ask?: unknown; done?: unknown } | undefined;
           const ask = args?.ask === true;
-          // `done`: the task comes back already completed.
           const status = args?.done === true ? "completed" : "working";
           tasks.set(taskId, {
             status,
@@ -536,7 +487,6 @@ export function startFakeMcp(opts: FakeMcpOptions = {}): FakeMcp {
           const r = (
             body.params?.inputResponses as Record<string, { action?: string; content?: { batch?: unknown } }>
           )?.[task.key];
-          // The batch "again", or a declined question: a server that answers each answer with another question.
           if (
             task.status === "input_required" &&
             r &&

@@ -1,6 +1,3 @@
-// The cloud environment behind the ComputerProvider, with the fake provider and the test's clock: the machine
-// opens on first use, pauses by itself after the idle time and comes back with its files; the minutes count per
-// day, and the day's limit and the month's budget refuse before anything runs.
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -49,7 +46,6 @@ const cloud = new FakeCloud(() => clock);
 let server: RunningServer;
 let bare: RunningServer;
 
-// The usual fake provider, keeping each request (a copy of the history: the runtime keeps changing it).
 const requests: ModelRequest[] = [];
 const fake = fakeProvider();
 const recording: ModelProvider = {
@@ -72,7 +68,6 @@ afterAll(async () => {
 let n = 0;
 const email = (who: string) => `${who}${++n}@cloud.test`;
 
-/** Ana owns the workspace and Lia and talks to her; Beto is a member who talks to Lia too, without editing her. */
 async function setup(on = server) {
   const ana = await signedIn(on, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(on, ana, "Workshop");
@@ -81,10 +76,6 @@ async function setup(on = server) {
   const lia = await seedAgent(on, workspaceId, ana, { name: "Lia", channels: [general] });
   const env = `${w}/agents/${lia.id}/environment`;
   let seq = 0;
-  /**
-   * Ana (or `who`) posts the text as it is, in general or `channel` (several directives = several calls in the same
-   * turn); the run it opened.
-   */
   const say = async (body: string, wait = true, who: Person = ana, channel = general) => {
     const posted = await call(who, "POST", `${w}/channels/${channel}/messages`, {
       body,
@@ -112,7 +103,6 @@ async function setup(on = server) {
   return { workspaceId, w, env, ana, beto, lia, general, say, eventsOf, ask, settings, toCloud, usage };
 }
 
-/** Waits until the machine's command started, so the clock moves while it runs. */
 const execStarted = (before: number) =>
   waitFor(async () => cloud.log.filter((l) => l.startsWith("exec ")).length > before);
 const execCount = () => cloud.log.filter((l) => l.startsWith("exec ")).length;
@@ -137,8 +127,6 @@ describe("the cloud environment", () => {
           status: 409,
           code: "sandbox.not_set_up",
         });
-        // A row left from before with no provider configured still gives no cloud tools and no cloud computer,
-        // so a member's message joins the owner's run as on an agent with no environment.
         await withoutKey.deps.db
           .insert(agentEnvironments)
           .values({ agentId: t.lia.id, workspaceId: t.workspaceId, cloud: true })
@@ -265,7 +253,6 @@ describe("the cloud environment", () => {
       );
       expect((await t.toCloud()).body).toEqual({ kind: "cloud", runnerId: null, name: null, online: true });
       expect((await call(t.ana, "GET", t.env)).body.target?.kind).toBe("cloud");
-      // No secrets and no browser on the cloud: those tools aren't there.
       expect((await t.ask("request_secret", { name: "TOKEN", purpose: "x" })).result).toContain(
         "Unknown tool request_secret",
       );
@@ -286,13 +273,11 @@ describe("the cloud environment", () => {
           op: "exec",
           args: { command: "true" },
         });
-      // Two calls with no session open: one machine.
       const creates = () => cloud.log.filter((l) => l.startsWith("create")).length;
       const before = creates();
       await Promise.all([exec(), exec()]);
       expect(creates() - before).toBe(1);
 
-      // 30 minutes still: three reads at the same time close the session once (10 minutes, not 30).
       clock += 30 * MIN;
       const reads = await Promise.all(
         [1, 2, 3].map(() => cloudUsageOf(server.deps, t.workspaceId, t.lia.id)),
@@ -346,7 +331,6 @@ describe("the cloud environment, review attacks", () => {
         const op = exec(t, "true");
         await waitFor(async () => cloud.waitingToCreate === 1);
         const stop = call(t.ana, "POST", `${t.env}/stop`);
-        // The stop wrote `stopped` and now waits for the machine's id in the agent's turn.
         await waitFor(
           async () =>
             (
@@ -404,7 +388,6 @@ describe("the cloud environment, review attacks", () => {
       const id = await machineOf(t.lia.id);
       expect(cloud.stateOf(id)).toBe("paused");
       expect((await t.usage()).state).toBe("paused");
-      // The next op starts it again while there is budget.
       expect((await exec(t, "echo again")).stdout).toContain("again");
     },
     SERVER_TEST_MS,
@@ -435,7 +418,6 @@ describe("the cloud environment, review attacks", () => {
       const first = exec(t, "sleep 0.3", 60 * MIN);
       await execStarted(firstBefore);
       const id = await machineOf(t.lia.id);
-      // Asked for an hour with 15 minutes left: the machine pauses at the budget's end.
       expect(cloud.vms.get(id)?.pauseAt).toBe(clock + 15 * MIN);
       await first;
 
@@ -444,7 +426,6 @@ describe("the cloud environment, review attacks", () => {
       const long = exec(t, "sleep 1", 30 * MIN);
       await execStarted(longBefore);
       await exec(t, "true");
-      // The short op that came during the long one didn't move the pause closer.
       expect(cloud.vms.get(id)?.pauseAt).toBeGreaterThanOrEqual(clock + 30 * MIN);
       await long;
     },
@@ -479,7 +460,6 @@ describe("the cloud environment, review attacks", () => {
         tools,
       });
       const seen = new Set<string>();
-      /** The tool waits for the assignment's approval; the admin changes the settings; then a person allows it. */
       const allowedAfter = async (tool: string, input: unknown, change: object) => {
         const before = cloud.log.length;
         const out = run.call(tool, input, { threadId: row.threadId });
@@ -555,7 +535,6 @@ describe("the cloud environment, review attacks", () => {
       await t.settings({ enabled: true });
       await t.toCloud();
       const tools = await cloudToolsFor({ deps: server.deps, agent: t.lia });
-      // A run no person asked for (a routine's), after the agent's own stop.
       const run = await toolRun(server, {
         workspaceId: t.workspaceId,
         agent: t.lia,
@@ -563,7 +542,6 @@ describe("the cloud environment, review attacks", () => {
         tools,
       });
       expect((await run.call("environment_stop", {})).content).toBe("Your environment is stopped.");
-      // The person's stop lands right before the start's transaction, after anything the start read outside it.
       const deps = racing(server, async () =>
         expect((await call(t.ana, "POST", `${t.env}/stop`)).status).toBe(200),
       );
@@ -732,7 +710,6 @@ describe("the cloud environment, review attacks", () => {
       await t.toCloud();
       await exec(t, "true");
       clock += 5 * MIN;
-      // Simulate a stop that already flipped status so closeCloud can pause and bill the open session.
       await server.deps.db
         .update(agentEnvironments)
         .set({ status: "stopped" })
@@ -809,7 +786,6 @@ describe("the cloud environment, review attacks", () => {
   test(
     "PR #185 finding 3: settle bills up to the deadline actually applied to the provider when cloudIdleMinutes changes",
     async () => {
-      // Lowering cloudIdleMinutes from 10 to 2 mid-session: VM stays alive until T0+10m and is billed 10m.
       const lower = await setup();
       await lower.settings({ enabled: true, cloudIdleMinutes: 10 });
       await lower.toCloud();
@@ -828,7 +804,6 @@ describe("the cloud environment, review attacks", () => {
         .where(eq(cloudUsage.agentId, lower.lia.id));
       expect(lowerUsed?.seconds).toBe(600);
 
-      // Raising cloudIdleMinutes from 2 to 10 mid-session: VM paused at T0+2m and is billed 2m.
       const raise = await setup();
       await raise.settings({ enabled: true, cloudIdleMinutes: 2 });
       await raise.toCloud();
@@ -861,8 +836,6 @@ describe("the cloud environment, review attacks", () => {
         }
         return origToChannel(channelId, event, opts);
       };
-      // The Principal Agent does not receive cloudToolsFor in chat turns; invoke the real runtime toolTerminal
-      // callback and tool_result persistence path with NUL-bearing binary output.
       const runSpy = spyOn(runtimeTools, "runTool").mockImplementation(async (ctx) => {
         ctx.toolTerminal("hi\0there");
         ctx.toolTerminal("\0\0");
@@ -911,7 +884,6 @@ describe("the cloud environment, review attacks", () => {
       const spy = spyOn(cloud, "keepAlive").mockImplementation(async (sbxId, idleMs) => {
         if (!blockedOnce) {
           blockedOnce = true;
-          // Apply on provider at T0+9m, then delay the response past T0+10m while `cloudUsageOf` races in.
           const res = await origKeepAlive(sbxId, idleMs);
           entered.resolve();
           await gate.promise;
@@ -922,7 +894,6 @@ describe("the cloud environment, review attacks", () => {
       try {
         const op = exec(t, "echo admitted");
         await entered.promise;
-        // Deadline expires while `keepAlive` is still in flight and `inflight` is still 0.
         clock = t0 + 11 * MIN;
         let usageSettled = false;
         const usagePromise = cloudUsageOf(server.deps, t.workspaceId, t.lia.id).then((res) => {
@@ -930,7 +901,6 @@ describe("the cloud environment, review attacks", () => {
           return res;
         });
         await Bun.sleep(30);
-        // Without `oneAtATime` on `cloudUsageOf`, this settles early and closes the session!
         expect(usageSettled).toBe(false);
         const [midRow] = await server.deps.db
           .select()
@@ -947,7 +917,6 @@ describe("the cloud environment, review attacks", () => {
         expect(view).toMatchObject({ state: "running", usedMonthMinutes: 11 });
         expect(cloud.stateOf(id)).toBe("running");
 
-        // After the session finally idles out past T0 + 11m + 10m = T0 + 21m, exact minutes are billed once.
         clock = t0 + 25 * MIN;
         expect(await t.usage()).toMatchObject({ state: "paused", usedMonthMinutes: 21 });
         const [used] = await server.deps.db.select().from(cloudUsage).where(eq(cloudUsage.agentId, t.lia.id));
@@ -974,7 +943,6 @@ describe("the cloud environment, review attacks", () => {
         .where(eq(agentEnvironments.agentId, t.lia.id));
       expect(afterOpen?.cloudPauseAt?.getTime()).toBe(t0 + 10 * MIN);
 
-      // Lower idle minutes mid-session and read through a brand-new deps object (simulating process restart).
       await t.settings({ cloudIdleMinutes: 2 });
       const restartedDeps = { ...server.deps };
       clock = t0 + 3 * MIN;
@@ -994,7 +962,6 @@ describe("the cloud environment, review attacks", () => {
       expect(afterClose?.cloudPauseAt).toBeNull();
       expect(afterClose?.cloudSince).toBeNull();
 
-      // Legacy row with cloudPauseAt = null falls back to cloudSeenAt + idleMs.
       const legacy = await setup();
       await legacy.settings({ enabled: true, cloudIdleMinutes: 4 });
       await legacy.toCloud();
@@ -1061,18 +1028,15 @@ describe("the cloud environment, review attacks", () => {
         },
       };
 
-      // Fresh provider (simulating restart with empty handle cache) and 1 minute remaining budget.
       const p1 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop", now: () => clock });
       await p1.call("sbx_cap", "exec", { command: "echo hi" }, { connectTimeoutMs: 60_000 });
       expect(connectCalls[0]).toEqual({ id: "sbx_cap", opts: { apiKey: "e2b_cap_key", timeoutMs: 60_000 } });
       expect(setTimeoutCalls[0]).toEqual({ id: "sbx_cap", ms: 60_000 });
 
-      // Direct read without connectTimeoutMs still passes an explicit bounded timeoutMs (never undefined).
       const p2 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop", now: () => clock });
       await p2.call("sbx_cap", "read", { path: "a.txt" }, {});
       expect(connectCalls[1]?.opts.timeoutMs).toBe(60_000);
 
-      // Exhausted budget refuses before calling Sandbox.connect.
       const p3 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop", now: () => clock });
       const beforeExhausted = connectCalls.length;
       await expect(
@@ -1087,7 +1051,6 @@ describe("the cloud environment, review attacks", () => {
       ).rejects.toThrow("no time left");
       expect(connectCalls.length).toBe(beforeExhausted);
 
-      // resume also caps an already-running sandbox via setTimeout.
       const p4 = new E2BProvider(sdk, { apiKey: "e2b_cap_key", template: "desktop", now: () => clock });
       expect(await p4.resume("sbx_cap", 45_000)).toBe(true);
       expect(connectCalls.at(-1)?.opts.timeoutMs).toBe(45_000);
@@ -1099,7 +1062,6 @@ describe("the cloud environment, review attacks", () => {
   test(
     "BLOCKER 4: tightening network reconciles active sandboxes immediately, kills paused sandboxes on resume, and fails closed even while busy",
     async () => {
-      // (a) Running machine in `open` -> workspace switches to `off` -> paused immediately.
       const t = await setup();
       await t.settings({ enabled: true, network: "open" });
       await t.toCloud();
@@ -1110,7 +1072,6 @@ describe("the cloud environment, review attacks", () => {
       expect(cloud.stateOf(firstId)).toBe("paused");
       expect((await t.usage()).state).toBe("paused");
 
-      // (b) Paused machine in `open`, policy is now `off` -> next admission kills & recreates with `off` (never resumes).
       const beforeLog = cloud.log.length;
       const recreated = await exec(t, "echo fresh-off");
       const secondId = await machineOf(t.lia.id);
@@ -1121,7 +1082,6 @@ describe("the cloud environment, review attacks", () => {
       expect(cloud.vms.get(secondId)?.network).toEqual({ mode: "off", domains: [] });
       expect(recreated.stderr).toContain("new network policy");
 
-      // (c) Removing an allowed domain on a running allowlist machine reconciles immediately.
       await t.settings({ network: "allowlist", permittedDomains: [] });
       const nrId = newId("nr");
       await server.deps.db.insert(networkRequests).values({
@@ -1141,7 +1101,6 @@ describe("the cloud environment, review attacks", () => {
       expect((await call(t.ana, "DELETE", `${t.w}/network-requests/${nrId}`)).status).toBe(200);
       expect(cloud.stateOf(allowId)).toBe("paused");
 
-      // (d) setNetwork failure ALWAYS pauses fail-closed even when another op is in flight (`busy === true`).
       await t.settings({ network: "allowlist", permittedDomains: ["ok.example.com"] });
       const slowBefore = execCount();
       const longOp = exec(t, "sleep 0.2");
@@ -1175,7 +1134,6 @@ describe("the cloud environment, review attacks", () => {
         tools,
       });
 
-      // Routine persistence (`settleEffect` -> `effect_keys.output`).
       const effectKey = `routine:${newId("rr")}`;
       const routineOut = await run.call("execute_code", { command: "printf 'ok\\0done'" }, { effectKey });
       expect(routineOut.isError).toBe(false);
@@ -1189,7 +1147,6 @@ describe("the cloud environment, review attacks", () => {
       expect(ek?.output?.content).toContain("okdone");
       expect(ek?.output?.content).not.toContain("\0");
 
-      // Approval persistence (`approvals.result` + `approvals.trail`).
       await t.settings({ requireApproval: true });
       const runWithApproval = async (command: string) => {
         let apvId = "";
@@ -1260,7 +1217,6 @@ describe("the cloud environment, review attacks", () => {
       await t.settings({ enabled: true, cloudIdleMinutes: 10 });
       await t.toCloud();
 
-      // SF1: aborted signal refuses before creating any sandbox.
       const ac = new AbortController();
       ac.abort();
       const beforeCreate = cloud.log.length;
@@ -1275,7 +1231,6 @@ describe("the cloud environment, review attacks", () => {
       ).rejects.toThrow("stopped before");
       expect(cloud.log.length).toBe(beforeCreate);
 
-      // SF1: row removed between initial read and usageSnapshot refuses instead of falling back to stale `found`.
       const realDb = server.deps.db;
       let stoppedBetween = false;
       const racingDb = new Proxy(realDb, {
@@ -1320,7 +1275,6 @@ describe("the cloud environment, review attacks", () => {
         .set({ cloud: true })
         .where(eq(agentEnvironments.agentId, t.lia.id));
 
-      // SF2: failed long create cleans up `deadlines`, so a subsequent shorter op gets idleMinutes (not 30m).
       const createSpy = spyOn(cloud, "create").mockRejectedValueOnce(new Error("create boom"));
       try {
         await expect(exec(t, "echo fail-create", 30 * MIN)).rejects.toThrow("create boom");
@@ -1331,7 +1285,6 @@ describe("the cloud environment, review attacks", () => {
       const id = await machineOf(t.lia.id);
       expect(cloud.vms.get(id)?.pauseAt).toBe(clock + 10 * MIN);
 
-      // SF2: ambiguous resume failure where pause also fails records worst-case billing window.
       await closeCloud(server.deps, t.lia.id, "pause");
       await server.deps.db
         .update(agentEnvironments)
@@ -1351,7 +1304,6 @@ describe("the cloud environment, review attacks", () => {
         .from(agentEnvironments)
         .where(eq(agentEnvironments.agentId, t.lia.id));
       expect(ambigRow?.cloudSince?.getTime()).toBe(tResume);
-      // `cloudCall` adds EXEC_MARGIN_MS (1m) to exec's timeoutMs (15m + 1m = 16m).
       expect(ambigRow?.cloudPauseAt?.getTime()).toBe(tResume + 16 * MIN);
     },
     SERVER_TEST_MS,
@@ -1425,7 +1377,6 @@ describe("the cloud environment, review attacks", () => {
       const createSpy = spyOn(cloud, "create").mockImplementation(async (input) => {
         createCalls++;
         if (createCalls === 1) return origCreate(input);
-        // Only the first create blocks behind the barrier; the replacement under `off` finishes immediately.
         cloud.creating = null;
         return origCreate(input);
       });
@@ -1438,7 +1389,6 @@ describe("the cloud environment, review attacks", () => {
           settingsSettled = true;
           return res;
         });
-        // Wait until the workspace policy update commits to DB before releasing the blocked create.
         await waitFor(async () => {
           const [p] = await server.deps.db
             .select({ network: sandboxPolicies.network })
@@ -1447,7 +1397,6 @@ describe("the cloud environment, review attacks", () => {
           return p?.network === "off";
         });
         await Bun.sleep(30);
-        // reconcileWorkspaceCloudNetwork must include rows with cloudSandboxId IS NULL and wait behind oneAtATime.
         expect(settingsSettled).toBe(false);
         gate.resolve();
         const [opRes, settingsRes] = await Promise.all([opPromise, settingsPromise]);
@@ -1475,7 +1424,6 @@ describe("the cloud environment, review attacks", () => {
   test(
     "R2 BLOCKER 2: ambiguous widening invalidates cloudNetwork and legacy null cloudNetwork forces replacement",
     async () => {
-      // (a) off -> ambiguous widening to open -> workspace reverts to off -> next exec must kill & recreate.
       const t = await setup();
       await t.settings({ enabled: true, network: "off" });
       await t.toCloud();
@@ -1483,7 +1431,6 @@ describe("the cloud environment, review attacks", () => {
       const firstId = await machineOf(t.lia.id);
       const origSetNetwork = cloud.setNetwork.bind(cloud);
       const setNetSpy = spyOn(cloud, "setNetwork").mockImplementationOnce(async (id, net) => {
-        // Simulate the provider applying `open` before the response fails ambiguously.
         await origSetNetwork(id, net);
         throw new Error("network update timed out");
       });
@@ -1500,7 +1447,6 @@ describe("the cloud environment, review attacks", () => {
       expect(cloud.stateOf(firstId)).toBe("paused");
       expect(cloud.vms.get(firstId)?.network).toEqual({ mode: "open", domains: [] });
 
-      // Revert workspace back to `off`: kills the unknown sandbox immediately and never resumes it.
       const beforeReExec = cloud.log.length;
       expect((await t.settings({ network: "off" })).status).toBe(200);
       expect(cloud.stateOf(firstId)).toBe("gone");
@@ -1513,7 +1459,6 @@ describe("the cloud environment, review attacks", () => {
       expect(delta).not.toContain(`exec ${firstId}`);
       expect(cloud.vms.get(secondId)?.network).toEqual({ mode: "off", domains: [] });
 
-      // (b) Running legacy machine with cloudNetwork = null under `off` and `allowlist` is replaced, never reused.
       for (const policy of [
         { network: "off" as const, permittedDomains: [] },
         { network: "allowlist" as const, permittedDomains: ["ok.example.com"] },
@@ -1556,7 +1501,6 @@ describe("the cloud environment, review attacks", () => {
   test(
     "R2 BLOCKER 4: failed DB persist after resume pauses/kills sandbox, and active replacement avoids billing overlap",
     async () => {
-      // (a) DB write failure right after provider.resume pauses sandbox (and falls back to kill if pause fails).
       const seedPaused = async () => {
         const t = await setup();
         await t.settings({ enabled: true, cloudIdleMinutes: 10 });
@@ -1613,8 +1557,6 @@ describe("the cloud environment, review attacks", () => {
       ).rejects.toThrow("db persist failed after resume");
       expect(cloud.stateOf(id)).toBe("paused");
 
-      // Fallback to kill when pause refuses after the post-resume DB failure.
-      // Use a fresh paused sandbox because the failed attempt above already durably invalidated cloudNetwork.
       const { t: tKill, id: idKill } = await seedPaused();
       cloud.refusing.add("pause");
       try {
@@ -1634,8 +1576,6 @@ describe("the cloud environment, review attacks", () => {
       }
       expect(cloud.stateOf(idKill)).toBe("gone");
 
-      // (b) Active replacement when clock advances between admission start (t1) and closeNow (t2): zero overlap
-      // and remaining budget caps the replacement deadline.
       const r = await setup();
       await r.settings({ enabled: true, cloudIdleMinutes: 10, network: "open" });
       await r.toCloud();
@@ -1643,7 +1583,6 @@ describe("the cloud environment, review attacks", () => {
       const t0 = clock;
       await exec(r, "echo open");
       const oldId = await machineOf(r.lia.id);
-      // Advance to t1 = T0 + 5m and flip DB policy directly to `off` so admission replaces the active sandbox.
       clock = t0 + 5 * MIN;
       await server.deps.db
         .update(sandboxPolicies)
@@ -1655,7 +1594,6 @@ describe("the cloud environment, review attacks", () => {
       let midVmPauseAt: number | undefined;
       let midId = "";
       const killSpy = spyOn(cloud, "kill").mockImplementationOnce(async (sbxId) => {
-        // Simulate kill taking 2 minutes: t2 = T0 + 7m.
         clock = t0 + 7 * MIN;
         return origKill(sbxId);
       });
@@ -1666,7 +1604,6 @@ describe("the cloud environment, review attacks", () => {
           .from(agentEnvironments)
           .where(eq(agentEnvironments.agentId, r.lia.id));
         midVmPauseAt = cloud.vms.get(sbxId)?.pauseAt;
-        // Let the replacement run for 1 minute (T0 + 7m -> T0 + 8m) before endOp closes it.
         clock = t0 + 8 * MIN;
         return origCall(sbxId, op, args, opts);
       });
@@ -1683,7 +1620,6 @@ describe("the cloud environment, review attacks", () => {
       expect(midRow?.cloudPauseAt?.getTime()).toBe(t0 + 10 * MIN);
       expect(midVmPauseAt).toBe(t0 + 10 * MIN);
 
-      // Total billed is [T0, T0+7m] + [T0+7m, T0+8m] = 8 minutes (480s), zero overlap.
       expect(await r.usage()).toMatchObject({ state: "paused", usedMonthMinutes: 8 });
       const [finalUsed] = await server.deps.db
         .select()
@@ -1697,14 +1633,11 @@ describe("the cloud environment, review attacks", () => {
   test(
     "R2 Blocker 5: truncating after storableText never leaves a lone surrogate in terminal, approval trail, or cut()",
     async () => {
-      // Check cut() when a 4-byte emoji straddles TOOL_OUTPUT_MAX (19999..20000).
       const cutInput = `${"a".repeat(runtimeTools.TOOL_OUTPUT_MAX - 1)}😀tail`;
       const cutOut = runtimeTools.cut(cutInput);
       expect(isStorable(cutOut)).toBe(true);
       expect(cutOut.endsWith("\n[…cut]")).toBe(true);
 
-      // Check real runtime toolTerminal (at TERMINAL_MAX boundary) and settleApproval (at 200-char boundary)
-      // persisted into PGlite JSONB columns.
       const t = await setup();
       await t.settings({ enabled: true });
       await t.toCloud();
@@ -1732,9 +1665,7 @@ describe("the cloud environment, review attacks", () => {
         trail: [],
       });
       const runSpy = spyOn(runtimeTools, "runTool").mockImplementation(async (ctx) => {
-        // Place emoji at indices [1, 2] so slice(-TERMINAL_MAX) starts right on the low surrogate at index 2.
         ctx.toolTerminal(`x😀${"a".repeat(TERMINAL_MAX - 1)}`);
-        // Place emoji at indices [199, 200] so slice(0, 200) ends right on the high surrogate at index 199.
         await ctx.settleApproval(apvId, { ok: false, text: `${"e".repeat(199)}😀after` });
         return { content: `${"r".repeat(runtimeTools.TOOL_OUTPUT_MAX - 1)}😀end`, isError: false };
       });
@@ -1860,7 +1791,6 @@ describe("the cloud environment, review attacks", () => {
 
       const origSetNet = cloud.setNetwork.bind(cloud);
 
-      // (a) reconcileCloudNetwork: write-ahead DB failure aborts before provider.setNetwork is ever called.
       const t1 = await setup();
       await t1.settings({ enabled: true, network: "off" });
       await t1.toCloud();
@@ -1897,7 +1827,6 @@ describe("the cloud environment, review attacks", () => {
         .where(eq(agentEnvironments.agentId, t1.lia.id));
       expect(row1?.cloudNetwork).toEqual({ mode: "off", domains: [] });
 
-      // (b) withCloud: write-ahead DB failure aborts before provider.setNetwork is ever called.
       const t2 = await setup();
       await t2.settings({ enabled: true, network: "off" });
       await t2.toCloud();
@@ -1927,7 +1856,6 @@ describe("the cloud environment, review attacks", () => {
       expect(cloud.log.slice(before2)).not.toContain(`exec ${id2}`);
       expect(cloud.vms.get(id2)?.network).toEqual({ mode: "off", domains: [] });
 
-      // (c) Final DB write failure after setNetwork succeeds leaves durable cloudNetwork: null and pauses/kills fail-closed.
       const t3 = await setup();
       await t3.settings({ enabled: true, network: "off" });
       await t3.toCloud();
@@ -2073,7 +2001,6 @@ describe("the cloud environment, review attacks", () => {
       await exec(r, "echo open");
       const oldId = await machineOf(r.lia.id);
 
-      // Start replacement at 300.490s (rounds to 300s open); kill finishes at 300.510s (charges 301s, leaving 299s).
       clock = t0 + 300_490;
       await server.deps.db
         .update(sandboxPolicies)
@@ -2094,7 +2021,6 @@ describe("the cloud environment, review attacks", () => {
           .where(eq(agentEnvironments.agentId, r.lia.id));
         midVmPauseAt = cloud.vms.get(sbxId)?.pauseAt;
         const res = await origCall(sbxId, op, args, opts);
-        // Close at the replacement deadline (capped at 599.510s when fixed; 600.400s reproduces the 601s overrun).
         clock = Math.min(midVmPauseAt ?? t0 + 600_400, t0 + 600_400);
         return res;
       });
@@ -2110,7 +2036,6 @@ describe("the cloud environment, review attacks", () => {
       expect(midRow?.cloudPauseAt?.getTime()).toBe(t0 + 599_510);
       expect(midVmPauseAt).toBe(t0 + 599_510);
 
-      // Total billed in cloud_usage must be 301 + 299 = 600s (never 601s).
       const [finalUsed] = await server.deps.db
         .select()
         .from(cloudUsage)
@@ -2125,7 +2050,6 @@ describe("the cloud environment, review attacks", () => {
     async () => {
       const origSetNet = cloud.setNetwork.bind(cloud);
 
-      // (a) reconcileCloudNetwork: off -> ambiguous open + pause & kill refused -> DB durably holds null, never stale off.
       const t1 = await setup();
       await t1.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
       await t1.toCloud();
@@ -2150,7 +2074,6 @@ describe("the cloud environment, review attacks", () => {
         expect(wal1?.cloudNetwork).toBeNull();
         expect(cloud.stateOf(id1)).toBe("running");
         expect(cloud.vms.get(id1)?.network).toEqual({ mode: "open", domains: [] });
-        // Restoring `off` while kill is still refused must NOT return 200.
         expect((await t1.settings({ network: "off" })).status).toBe(502);
         expect(cloud.stateOf(id1)).toBe("running");
       } finally {
@@ -2158,7 +2081,6 @@ describe("the cloud environment, review attacks", () => {
         cloud.refusing.delete("pause");
         cloud.refusing.delete("kill");
       }
-      // Once provider recovers, restoring `off` (even after idle expiry) kills the unsafe sandbox.
       clock += 20 * MIN;
       await t1.usage();
       const beforeRestore1 = cloud.log.length;
@@ -2172,7 +2094,6 @@ describe("the cloud environment, review attacks", () => {
       expect(cloud.log.slice(beforeRe1)).not.toContain(`resume ${id1}`);
       expect(cloud.vms.get(id1Next)?.network).toEqual({ mode: "off", domains: [] });
 
-      // (b) withCloud: off -> ambiguous open + pause & kill refused -> DB durably holds null, never stale off.
       const t2 = await setup();
       await t2.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
       await t2.toCloud();
@@ -2210,7 +2131,6 @@ describe("the cloud environment, review attacks", () => {
         cloud.refusing.delete("pause");
         cloud.refusing.delete("kill");
       }
-      // After recovery and idle expiry, restoring `off` destroys the unsafe sandbox and never resumes it.
       clock += 20 * MIN;
       await t2.usage();
       const beforeRestore2 = cloud.log.length;
@@ -2224,7 +2144,6 @@ describe("the cloud environment, review attacks", () => {
       expect(cloud.log.slice(beforeRe2)).not.toContain(`resume ${id2}`);
       expect(cloud.vms.get(id2Next)?.network).toEqual({ mode: "off", domains: [] });
 
-      // (c) withCloud direct admission after idle expiry (no reconcileCloudNetwork call) also kills the stale sandbox.
       const t3 = await setup();
       await t3.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
       await t3.toCloud();
@@ -2276,9 +2195,6 @@ describe("the cloud environment, review attacks", () => {
     async () => {
       const origSetNet = cloud.setNetwork.bind(cloud);
 
-      // (a) Running under `off` -> ambiguous widening to `open` (write-ahead writes null BEFORE setNetwork) ->
-      // refuse pause & kill -> simulated restart clears in-memory set -> restoring `off` / `allowlist` returns 502
-      // until kill succeeds, then destroys the sandbox (even after idle expiry) and never resumes it.
       const t = await setup();
       await t.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
       await t.toCloud();
@@ -2302,10 +2218,8 @@ describe("the cloud environment, review attacks", () => {
         expect(cloud.stateOf(id)).toBe("running");
         expect(cloud.vms.get(id)?.network).toEqual({ mode: "open", domains: [] });
 
-        // Simulate server restart: wipe in-memory uncertainNetworkSandboxes.
         resetUncertainNetworkSandboxesForTest();
 
-        // Restoring `off` or `allowlist` sees durable `cloudNetwork: null` and refuses 200 while kill fails.
         expect((await t.settings({ network: "off" })).status).toBe(502);
         expect(cloud.stateOf(id)).toBe("running");
         expect(
@@ -2317,7 +2231,6 @@ describe("the cloud environment, review attacks", () => {
         cloud.refusing.delete("pause");
         cloud.refusing.delete("kill");
       }
-      // After idle expiry and provider recovery, restoring `off` kills the unsafe sandbox instead of returning 200.
       clock += 20 * MIN;
       await t.usage();
       const beforeRestore = cloud.log.length;
@@ -2331,7 +2244,6 @@ describe("the cloud environment, review attacks", () => {
       expect(cloud.log.slice(beforeRe)).not.toContain(`resume ${id}`);
       expect(cloud.vms.get(nextId)?.network).toEqual({ mode: "off", domains: [] });
 
-      // (b) Even when pause succeeds (only kill is refused), after restart restoring `off` forces kill (502 until recovered).
       const tPause = await setup();
       await tPause.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
       await tPause.toCloud();
@@ -2355,7 +2267,6 @@ describe("the cloud environment, review attacks", () => {
       expect((await tPause.settings({ network: "off" })).status).toBe(200);
       expect(cloud.stateOf(idPause)).toBe("gone");
 
-      // (c) After restart with durable `cloudNetwork: null` on a running sandbox, `open` safely applies setNetwork and persists `open`.
       const tOpen = await setup();
       await tOpen.settings({ enabled: true, cloudIdleMinutes: 10, network: "open" });
       await tOpen.toCloud();
@@ -2374,7 +2285,6 @@ describe("the cloud environment, review attacks", () => {
         .where(eq(agentEnvironments.agentId, tOpen.lia.id));
       expect(openRow?.cloudNetwork).toEqual({ mode: "open", domains: [] });
 
-      // (d) Write-ahead DB failure aborts immediately before provider.setNetwork (setNetworkCalls === 0).
       const tFail = await setup();
       await tFail.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
       await tFail.toCloud();
@@ -2651,7 +2561,6 @@ describe("the cloud environment, review attacks", () => {
         return origSetNet(sbxId, net);
       });
       try {
-        // (a) Active machine after 5 min: pre-write failure aborts before keepAlive and setNetwork.
         const tActive = await setup();
         await tActive.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
         await tActive.toCloud();
@@ -2690,7 +2599,6 @@ describe("the cloud environment, review attacks", () => {
         expect(activeAfter?.cloudPauseAt?.getTime()).toBe(activeBefore?.cloudPauseAt?.getTime());
         expect(activeAfter?.cloudNetwork).toEqual({ mode: "off", domains: [] });
 
-        // (b) Paused machine after 20 min: pre-write failure aborts before resume and setNetwork.
         const tPaused = await setup();
         await tPaused.settings({ enabled: true, cloudIdleMinutes: 10, network: "off" });
         await tPaused.toCloud();
@@ -2737,17 +2645,14 @@ describe("the cloud environment, review attacks", () => {
   test(
     "R4 SHOULD FIX 4: splitByDay uses largest-remainder rounding so crossing UTC midnight sums to exactly 600s",
     async () => {
-      // Pure helper check on the exact Codex boundary (149.5s + 150.5s = 300.0s -> 150 + 150, never 150 + 151).
       expect(splitByDay(new Date("2026-10-22T23:57:30.500Z"), new Date("2026-10-23T00:02:30.500Z"))).toEqual([
         { day: "2026-10-22", seconds: 150 },
         { day: "2026-10-23", seconds: 150 },
       ]);
-      // Sub-second ties break toward the earlier UTC day.
       expect(splitByDay(new Date("2026-10-22T23:59:59.700Z"), new Date("2026-10-23T00:00:00.300Z"))).toEqual([
         { day: "2026-10-22", seconds: 1 },
       ]);
 
-      // Full flow: 600s budget, start at 23:52:30.500Z, replace after 300s, close at replacement deadline 00:02:30.500Z.
       const r = await setup();
       await r.settings({ enabled: true, cloudIdleMinutes: 10, network: "open" });
       await r.toCloud();
@@ -2757,7 +2662,7 @@ describe("the cloud environment, review attacks", () => {
       await exec(r, "echo day-one");
       const oldId = await machineOf(r.lia.id);
 
-      clock = t0 + 300_000; // 2026-10-22T23:57:30.500Z
+      clock = t0 + 300_000;
       await server.deps.db
         .update(sandboxPolicies)
         .set({ network: "off" })
@@ -2767,7 +2672,7 @@ describe("the cloud environment, review attacks", () => {
       const callSpy = spyOn(cloud, "call").mockImplementationOnce(async (sbxId, op, args, opts) => {
         midVmPauseAt = cloud.vms.get(sbxId)?.pauseAt;
         const res = await origCall(sbxId, op, args, opts);
-        clock = midVmPauseAt ?? t0 + 600_000; // 2026-10-23T00:02:30.500Z
+        clock = midVmPauseAt ?? t0 + 600_000;
         return res;
       });
       try {
@@ -2819,8 +2724,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("cloud concurrency on real Postgr
           .set({ status: "stopped" })
           .where(eq(agentEnvironments.agentId, t.lia.id));
 
-        // 2-connection barrier: open REPEATABLE READ READ ONLY snapshot, read agent_environments,
-        // commit closeCloud on another connection, then finish reading cloud_usage -> zero double-count.
         const realDb = pgServer.deps.db;
         const snapEntered = Promise.withResolvers<void>();
         const releaseSnap = Promise.withResolvers<void>();
@@ -2893,7 +2796,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("cloud concurrency on real Postgr
         const view = await usagePromise;
         expect(view).toMatchObject({ usedTodayMinutes: 5, usedMonthMinutes: 5 });
 
-        // 2-connection barrier: setAgentRunner waits behind archive FOR UPDATE and rejects with 409 agent.archived.
         const t2 = await setup(pgServer);
         await t2.settings({ enabled: true });
         const lockHeld = Promise.withResolvers<void>();

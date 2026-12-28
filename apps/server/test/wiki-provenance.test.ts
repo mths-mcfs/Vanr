@@ -1,4 +1,3 @@
-// Server route, Hocuspocus live-origin, and ACL tests for Human vs Agent Wiki Provenance.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { WikiPageProvenance } from "@vanr/contract";
 import type { BlobStore } from "@vanr/engine/blobs";
@@ -51,7 +50,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
         body: "# Overview\n\nWritten by Ana.\n\n## Notes\n\nInitial note.\n",
       });
 
-      // Agent updates the Notes section directly via server savePage (creating version 2).
       const row = await pageBySlug(server.deps.db, { workspaceId, system: true }, created.slug);
       await savePage(server.deps, {
         row,
@@ -75,7 +73,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
       ]);
       expect(prov.blocks[3]?.author).toEqual({ type: "agent", id: scout.id, actingFor: ana.user.id });
 
-      // Live Hocuspocus edit by Beto overlays as source="live", authorKind="person".
       const docKey = `wiki/${workspaceId}/${created.slug}`;
       const liveBeto = connect(server, beto.browser, workspaceId, docKey);
       try {
@@ -96,14 +93,12 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
           source: "live",
           version: null,
         });
-        // Untouched agent block remains attributed to the agent revision.
         expect(liveProv.blocks[3]).toMatchObject({
           authorKind: "agent",
           version: 2,
           source: "revision",
         });
 
-        // Publish draft -> live edit becomes committed version 3 by Beto.
         await beto.api.wiki.publishWikiPageDraft(workspaceId, created.slug);
         const publishedRes = await call(
           ana,
@@ -136,7 +131,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
     async () => {
       const { workspaceId, ana, beto } = await team();
 
-      // Private page visible only to Ana.
       const secretPage = await ana.api.wiki.createWikiPage(workspaceId, {
         title: "Board Compensation",
         body: "Confidential salary bands.\n",
@@ -158,7 +152,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
       expect(deniedPrivate.status).toBe(404);
       expect(JSON.stringify(deniedPrivate.body)).not.toContain("Confidential");
 
-      // Channel-restricted page visible only to private channel members.
       const privChan = await seedChannel(server, workspaceId, {
         name: "exec-only",
         visibility: "private",
@@ -179,7 +172,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
         (await call(beto, "GET", `${ws(workspaceId)}/wiki/pages/${chanRestricted.slug}/provenance`)).status,
       ).toBe(404);
 
-      // Trashed page returns 404 even to its creator (never exposes deleted revision provenance).
       const doomed = await ana.api.wiki.createWikiPage(workspaceId, {
         title: "Deleted Notes",
         body: "Will be trashed.\n",
@@ -207,13 +199,11 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
       try {
         await Promise.all([liveAna.synced, liveBeto.synced]);
 
-        // Overlapping edits by Ana (Section A) and Beto (Section B).
         await liveAna.edit((md) => md.replace("Section A.", "Section A edited by Ana."));
         await until(async () => (await liveBeto.md()).includes("Section A edited by Ana."));
         await liveBeto.edit((md) => md.replace("Section B.", "Section B edited by Beto."));
         await until(async () => (await liveAna.md()).includes("Section B edited by Beto."));
 
-        // Wait for debounced draft persistence so provenance sidecar is written to storage.
         await until(async () => {
           const r = await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${created.slug}/provenance`);
           const p = r.body as WikiPageProvenance;
@@ -224,7 +214,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
           );
         });
 
-        // External agent save on disjoint Section C triggers live rebase (`reconcile`).
         const row = await pageBySlug(server.deps.db, { workspaceId, system: true }, created.slug);
         await savePage(server.deps, {
           row,
@@ -237,7 +226,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
 
         await until(async () => (await liveAna.md()).includes("Section C authored by Scout."));
 
-        // After rebase, Ana's block stays Ana, Beto's stays Beto, and Section C is Agent!
         const afterRebase = (
           await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${created.slug}/provenance`)
         ).body as WikiPageProvenance;
@@ -260,7 +248,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
           source: "revision",
         });
 
-        // Publish multi-author collaborative draft as Ana -> Beto's block MUST retain Beto's attribution!
         await ana.api.wiki.publishWikiPageDraft(workspaceId, created.slug);
         const afterPublish = (
           await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${created.slug}/provenance`)
@@ -286,8 +273,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
           source: "revision",
         });
 
-        // Now verify offline draft sidecar survives unload when a dirty draft cannot auto-publish (conflict):
-        // Ana edits Section A and Beto edits Section B; Scout saves a conflicting change to Section A.
         await liveAna.edit((md) => md.replace("Section A edited by Ana.", "Section A round 2 by Ana."));
         await until(async () => (await liveBeto.md()).includes("Section A round 2 by Ana."));
         await liveBeto.edit((md) => md.replace("Section B edited by Beto.", "Section B round 2 by Beto."));
@@ -301,10 +286,8 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
           body: "# Spec\n\nSection A conflicting edit by Scout.\n\nSection B edited by Beto.\n\nSection C authored by Scout.\n",
           note: "agent conflict",
         });
-        // Close both sockets: because the draft has a conflict, beforeUnloadDocument leaves it dirty on disk!
         liveAna.close();
         liveBeto.close();
-        // Wait for unload + persisted offline read:
         await Bun.sleep(150);
         const offlineDraft = (
           await call(ana, "GET", `${ws(workspaceId)}/wiki/pages/${created.slug}/provenance`)
@@ -414,7 +397,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
       });
       let row = await pageBySlug(server.deps.db, { workspaceId, system: true }, created.slug);
 
-      // Create 20 revisions, and write sidecars for ONLY 12 of them + a draft sidecar.
       for (let v = 2; v <= 20; v++) {
         row = await savePage(server.deps, {
           row,
@@ -447,8 +429,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
         ],
       });
 
-      // Instrument blobs.get to verify ONLY indexed sidecars are read (13 gets: 1 index + 12 rev sidecars, NOT 20!)
-      // and peak concurrency stays <= 8!
       let inFlight = 0;
       let maxInFlight = 0;
       const requestedKeys: string[] = [];
@@ -468,12 +448,11 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
       };
 
       await provenanceOf(server.deps.db, row, null, instrumentedBlobs);
-      expect(requestedKeys).toHaveLength(13); // 1 index.json + 12 indexed rev-*.json (skipped 8 unindexed revisions!)
+      expect(requestedKeys).toHaveLength(13);
       expect(requestedKeys).not.toContain(wikiProvRevKey(workspaceId, row.id, 14));
       expect(requestedKeys).not.toContain(wikiProvRevKey(workspaceId, row.id, 20));
       expect(maxInFlight).toBeLessThanOrEqual(8);
 
-      // Trash and permanently purge the page -> draft.json, index.json, and EVERY rev-*.json sidecar MUST be deleted!
       const member = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
       const trashed = await trashPage(server.deps, row, member);
       expect(await purgePage(server.deps, trashed, member)).toBe(true);
@@ -556,8 +535,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
       const { workspaceId, ana } = await team();
       const member = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
 
-      // Case A: > 2,000 revision sidecars (2,005 entries in index.json) + draft.json ->
-      // read/write past 2,000 works without failing index validation, and purgePage removes EVERY blob!
       const bigPage = await ana.api.wiki.createWikiPage(workspaceId, {
         title: "Huge History Sidecars",
         body: "Body v1.\n",
@@ -581,7 +558,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
       );
       await server.deps.blobs.put(wikiProvDraftKey(workspaceId, bigRow.id), payload, "application/json");
 
-      // Adding sidecar #2006 via writeProvenanceSidecar MUST preserve all 2,005 prior versions (no 2,000-entry cliff!).
       await writeProvenanceSidecar(server.deps.blobs, wikiProvRevKey(workspaceId, bigRow.id, 2006), {
         steps: [
           {
@@ -596,7 +572,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
       const parsedIndex = JSON.parse(new TextDecoder().decode(indexEntry!.bytes)) as { versions: number[] };
       expect(parsedIndex.versions).toHaveLength(2006);
 
-      // Purge page -> ALL 2,006 rev sidecars, draft.json, and index.json MUST be deleted!
       const bigTrashed = await trashPage(server.deps, bigRow, member);
       expect(await purgePage(server.deps, bigTrashed, member)).toBe(true);
       const remainingBig = (await server.deps.blobs.keys()).filter((k) =>
@@ -604,7 +579,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
       );
       expect(remainingBig).toEqual([]);
 
-      // Case B: Missing / corrupted index.json (partial write) -> purgePage STILL deletes ALL rev-*.json & draft.json!
       const missingIdxPage = await ana.api.wiki.createWikiPage(workspaceId, {
         title: "Missing Index Sidecars",
         body: "Initial.\n",
@@ -629,7 +603,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
           ],
         });
       }
-      // Also write an unindexed orphan rev-99 sidecar AND delete index.json to simulate partial write crash!
       await server.deps.blobs.put(
         wikiProvRevKey(workspaceId, missingRow.id, 99),
         payload,
@@ -654,8 +627,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
       const { workspaceId, ana, beto } = await team();
       const member = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
 
-      // Case A: Pause two-author publish right before `writeProvenanceSidecar` (after `savePage` committed v2),
-      // trash & purge the page, then resume publish -> ZERO blobs (no rev-2.json, draft.json, or index.json)!
       const pageA = await ana.api.wiki.createWikiPage(workspaceId, {
         title: "Purge Race Before Lock",
         body: "# Intro\n\nLine A.\n\nLine B.\n",
@@ -699,13 +670,10 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
         const publishPromise = ana.api.wiki.publishWikiPageDraft(workspaceId, pageA.slug).catch(() => null);
         await beforeWriteReached;
 
-        // Page is now at v2 in DB while publish is paused right before writing rev-2.json.
-        // Trash and permanently purge the page!
         const latestA = await pageBySlug(server.deps.db, { workspaceId, system: true }, pageA.slug);
         const trashedA = await trashPage(server.deps, latestA, member);
         expect(await purgePage(server.deps, trashedA, member)).toBe(true);
 
-        // Resume the delayed publish -> DB existence check inside `withPageSidecarLock` aborts!
         resumeSidecarWrite();
         await publishPromise;
 
@@ -720,8 +688,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
         liveBetoA.close();
       }
 
-      // Case B: Purge starts while two-author publish is ALREADY mid-write inside `blobs.put` (holding
-      // `withPageSidecarLock`) -> purge waits for the lock and deletes both rev-2.json and index.json!
       const pageB = await ana.api.wiki.createWikiPage(workspaceId, {
         title: "Purge Race During Lock",
         body: "# Intro\n\nLine 1.\n\nLine 2.\n",
@@ -768,7 +734,6 @@ describe("wiki provenance route & Hocuspocus live tracking", () => {
 
         const latestB = await pageBySlug(server.deps.db, { workspaceId, system: true }, pageB.slug);
         const trashedB = await trashPage(server.deps, latestB, member);
-        // Start purgePage concurrently while publish holds the per-page sidecar lock.
         const purgePromise = purgePage(server.deps, trashedB, member);
         await Bun.sleep(25);
         resumePut();

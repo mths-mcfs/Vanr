@@ -1,14 +1,4 @@
-// Debates and routines at the same time on a real Postgres. The server's pool runs transactions on several
-// connections, so what keeps a round's queue right when people answer at once, or when an answer meets the stop,
-// is the debate's row lock (FOR NO KEY UPDATE); what keeps one execution per fire, per scheduled time and per
-// queued run is a conditional UPDATE or a unique index (one statement each, no lock to take out).
-//
-// The "forced" tests don't count on the scheduler: the database double of lock-double.ts holds the first
-// transaction right after its first UPDATE (its row lock is held then) until the second one is seen waiting on a
-// lock or done. With VANR_TEST_DROP_LOCKS=1 the same double leaves the FOR NO KEY UPDATE out, so the second one reads
-// the state from before the first and writes over it: the CI postgres job runs that mode too and expects these tests
-// to fail on their outcome (LOCK_OUTCOME_MISMATCH), which proves they catch a missing lock.
-// These run only in the CI postgres job.
+// VANR_TEST_DROP_LOCKS=1 removes FOR NO KEY UPDATE; CI expects LOCK_OUTCOME_MISMATCH.
 import { describe, expect, test } from "bun:test";
 import type { ActorRef } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -83,7 +73,6 @@ const withDb = (deps: AppDeps, hooks: Parameters<typeof instrumented>[1]): AppDe
   db: instrumented(deps.db, hooks),
 });
 
-/** A debate between people only (nothing reaches the runtime), waiting on every one of them. */
 async function peopleDebate(server: RunningServer, ctx: Ctx, speakers: ActorRef[]) {
   const row = await openDebate(server.deps, {
     workspaceId: ctx.workspaceId,
@@ -169,7 +158,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("debates and routines at once on 
           : answerRound(deps, row, a, { kind: "speaker", body: "late", claimData: claim }).then((r) => !!r);
       });
       expect(run.aPids).not.toEqual(run.bPids);
-      // Read before the stop's advance (the synthesis) runs: its outcome isn't what the lock is for.
       const state = await stateOf(server, row.id);
       await server.deps.runtime.settle();
       outcome(
@@ -190,7 +178,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("debates and routines at once on 
       const [a, b] = ctx.people;
       if (!a || !b) throw new Error("no people");
       const row = await peopleDebate(server, ctx, [a]);
-      // A: the cancel, held after its UPDATE. B: a comment that read the debate open before it.
       const run = await forcedPair(
         admin,
         "debate-comment",
@@ -242,7 +229,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("debates and routines at once on 
           }),
         ),
       );
-      // 6 × 15% fit in the cap, the 7th would cross it.
       expect(results.filter((r) => r.ok)).toHaveLength(6);
     });
   }, 120_000);
@@ -339,7 +325,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("accepting a debate suggestion on
       await server.deps.runtime.settle();
       const won = results.filter((r) => r.status < 300);
       expect(won).toHaveLength(1);
-      // Every other click is told the suggestion was settled, not failed.
       expect(results.filter((r) => r.status >= 300).map((r) => [r.status, r.body.error?.code])).toEqual(
         Array.from({ length: results.length - 1 }, () => [409, "debate.suggestion_closed"]),
       );

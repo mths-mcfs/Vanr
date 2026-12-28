@@ -1,8 +1,3 @@
-// The send queue on a real Postgres, where the server's pool runs the passes on several connections at once. Each
-// guard is one statement, not a lock: the claim of an item is one conditional UPDATE (`pending` -> `sending`), and
-// so is the cancel (`pending` -> `canceled`), so the second writer re-reads the row after the first one's commit and
-// finds nothing to take. PGlite runs one statement at a time; outbox.test.ts fails there on the same race without
-// the condition. These run only in the CI postgres job.
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -100,7 +95,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the send queue at once on Postgr
 // biome-ignore lint/suspicious/noExplicitAny: the double wraps drizzle's builders, whatever their type
 type Any = any;
 
-/** The outbox id an `eq(outbox.id, ...)` inside a drizzle condition binds. */
 function outboxIdIn(node: Any): string | null {
   if (!node || typeof node !== "object") return null;
   if (typeof node.value === "string" && node.value.startsWith("out_")) return node.value;
@@ -111,11 +105,7 @@ function outboxIdIn(node: Any): string | null {
   return null;
 }
 
-/**
- * The database as one pass sees it in the forced test: it holds the pass after reading the due list until every
- * pass read it (so they all claim the same items) and, with VANR_TEST_DROP_LOCKS=1, claims an item by its id alone,
- * without `status = 'pending'`, so CI sees the test fail without the condition.
- */
+// Holds passes after due read; VANR_TEST_DROP_LOCKS=1 drops status='pending' guard.
 function forcedDb(deps: AppDeps, read: () => Promise<void>): AppDeps["db"] {
   return new Proxy(deps.db, {
     get(target, prop) {

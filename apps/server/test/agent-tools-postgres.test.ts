@@ -1,6 +1,3 @@
-// The agent's assignment and runner tools on a real Postgres, where calls at once really interleave (PGlite runs
-// one transaction at a time): reports at once all land in the assignment's notes (one statement each), and
-// requests for a person in the browser at once make one (the check and the insert under the agent's row lock).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";

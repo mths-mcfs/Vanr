@@ -1,8 +1,3 @@
-// The threads routes over HTTP: create, read, edit, the state actions, the lists and who may do what.
-//
-// Messages come from `postMessage` (messages.ts), the function the chat route calls when it saves a post:
-// the chat route (S6) comes later. Following and unfollowing a thread are chat routes too, so they wait
-// with it. Ana owns the workspace; Beto and Caio are members; #sales is private with Ana and Beto.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -225,7 +220,6 @@ describe("threads", () => {
       );
       expect((await call(ana, `${W(workspaceId)}/threads/${root.id}`, "DELETE")).status).toBe(204);
       expect((await failure(await call(ana, `${W(workspaceId)}/threads/${root.id}`))).status).toBe(404);
-      // The replies stay: only the thread's state went.
       const [kept] = await server.deps.db
         .select()
         .from(schema.messages)
@@ -389,10 +383,6 @@ describe("threads", () => {
       const moves = await Promise.all(Array.from({ length: 4 }, () => act("move")));
       expect(moves.map((r) => r.status).sort()).toEqual([200, 409, 409, 409]);
 
-      // archive (open or closed -> archived) against close (open -> closed): close then archive is fine, but
-      // once an archive went through nothing closes the thread again.
-      // The winners are counted by the action asked: the body is read after the write and may already
-      // show the other action's state.
       const asked = ["archive", "close", "archive", "close"];
       const mixed = await Promise.all(asked.map(act));
       const won = asked.filter((_, i) => mixed[i]?.status === 200);
@@ -520,7 +510,6 @@ describe("threads: who may see and change them", () => {
       const db = server.deps.db;
       const now = new Date("2030-06-01T12:00:00.000Z");
 
-      // 1. Retracted root + retracted last reply + participant order with same-timestamp tie-breaker
       const root1 = await post(workspaceId, general, ana, "Secret opening text");
       await db
         .update(schema.messages)
@@ -533,8 +522,6 @@ describe("threads: who may see and change them", () => {
       const t1 = new Date("2030-06-01T12:00:01.000Z");
       const t2 = new Date("2030-06-01T12:00:02.000Z");
       const t3 = new Date("2030-06-01T12:00:03.000Z");
-      // Same timestamp t1: Caio has smaller id than Beto, and Beto posts again at t2 with an even smaller id.
-      // First-seen order must still be [Ana (opener), Caio (t1, msg_b), Beto (t1, msg_c)].
       await db.insert(schema.messages).values([
         {
           id: `msg_c_${newId("r")}`,
@@ -579,11 +566,9 @@ describe("threads: who may see and change them", () => {
         },
       ]);
 
-      // 2. Long (>140 chars) last reply excerpt truncation parity
       const root2 = await post(workspaceId, general, beto, "A".repeat(200));
       await post(workspaceId, general, caio, "B".repeat(200), { threadId: root2.id });
 
-      // 3. Multiple threads with assignments covering role/blockedOnYou rules and O(1) SQL
       const agent = await swapPrincipal(db, {
         id: newId("agt"),
         workspaceId,
@@ -711,7 +696,6 @@ describe("threads: who may see and change them", () => {
         ),
       );
 
-      // Count SQL statements for threadInfos across all 7 threads (with 5 assignments)
       const client = (db as unknown as { $client: { query: (...a: unknown[]) => unknown } }).$client;
       const origQuery = client.query.bind(client);
       let sqlCount = 0;
@@ -746,7 +730,6 @@ describe("threads: who may see and change them", () => {
       expect(info2.openingText).toBe(`${"A".repeat(139)}…`);
       expect(info2.lastMessage?.excerpt).toBe(`${"B".repeat(139)}…`);
 
-      // Verify exact parity with roleOf + waitingFor for both owner (Ana) and member (Beto) and outsider (Caio)
       for (const viewer of [
         anaViewer,
         { workspaceId, userId: beto.user.id, role: "member" as const },

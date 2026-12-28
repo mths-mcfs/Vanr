@@ -1,7 +1,3 @@
-// Wiki P1 (T6): per-page access with the SQL against JS fuzz, anchored comments, proposals reviewed change by
-// change, index.md and the change log, the wiki check and the local graph. The agent tools (an agent reading,
-// replying to a comment or proposing through a run) and "act on this comment" come with the agent tools and
-// the chat; until then the proposal is created through the domain function those tools call.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -48,7 +44,6 @@ const email = (who: string) => `${who}${++n}@wiki-p1.test`;
 const withApi = (p: Person) => ({ ...p, api: { wiki: wikiApi(p.browser) } });
 const db = () => server.deps.db;
 
-/** The workspace's Principal Agent, taking over from the one before (the agents routes come later). */
 async function seedAgent(workspaceId: string, owner: Person, name: string, channelIds: string[] = []) {
   const id = newId("agt");
   await swapPrincipal(db(), {
@@ -67,7 +62,6 @@ async function seedAgent(workspaceId: string, owner: Person, name: string, chann
   return id;
 }
 
-/** Ana (owner), Beto (member) and the agent Lia in #general. */
 async function team() {
   const ana = withApi(await signedIn(server, "Ana", email("ana")));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Handbook");
@@ -96,7 +90,6 @@ describe("per-page access", () => {
       const set = await ana.api.wiki.setWikiPageAccess(workspaceId, secret.slug, restrictPrivate);
       expect(set.access).toMatchObject({ kind: "private", people: [{ name: "Ana" }], agents: [] });
       expect(set.restricted).toBe(true);
-      // Restricting draws the slug's end: the old address is gone even for Ana.
       const slug = set.slug;
       expect(slug).toMatch(/^salaries-[a-z]{8}$/);
       expect((await apiError(ana.api.wiki.getWikiPage(workspaceId, secret.slug))).status).toBe(404);
@@ -104,7 +97,6 @@ describe("per-page access", () => {
         true,
       );
 
-      // Every read path of one page answers 404, like a page that doesn't exist.
       const reads: [string, () => Promise<unknown>][] = [
         ["page", () => beto.api.wiki.getWikiPage(workspaceId, slug)],
         [
@@ -132,7 +124,6 @@ describe("per-page access", () => {
       expect((await beto.api.wiki.listWikiPages(workspaceId)).map((p) => p.slug)).toEqual([open.slug]);
       expect(await beto.api.wiki.getWikiSearch(workspaceId, "zebrafish")).toEqual([]);
       expect((await ana.api.wiki.getWikiSearch(workspaceId, "zebrafish")).map((p) => p.slug)).toEqual([slug]);
-      // The search index (seam 5): the chunks carry the page's audience.
       const hits = (who: Person) =>
         server.deps.search.search({ workspaceId, userId: who.user.id }, "zebrafish");
       expect(await hits(beto)).toEqual([]);
@@ -140,7 +131,6 @@ describe("per-page access", () => {
       const graph = await beto.api.wiki.getWikiGraph(workspaceId);
       expect(graph.nodes.map((x) => x.slug)).toEqual([open.slug]);
       expect(graph.edges).toEqual([]);
-      // The open page's panel: the link to the restricted one shows as a page that doesn't exist.
       const panel = await beto.api.wiki.getWikiPagePanel(workspaceId, open.slug);
       expect(panel.outgoing.map((o) => [o.state, o.page])).toEqual([["missing", null]]);
       expect(panel.inboundLinks).toEqual([]);
@@ -159,13 +149,11 @@ describe("per-page access", () => {
       );
       expect(Object.keys(zip).some((k) => k.includes("Salaries"))).toBe(false);
       expect(Object.values(zip).some((v) => strFromU8(v).includes("zebrafish"))).toBe(false);
-      // The trash: gone for whoever doesn't read it, to restore and to purge too.
       await ana.api.wiki.deleteWikiPage(workspaceId, slug);
       expect((await beto.api.wiki.getWikiTrash(workspaceId)).map((p) => p.slug)).toEqual([]);
       expect((await apiError(beto.api.wiki.restoreWikiTrash(workspaceId, slug))).status).toBe(404);
       expect((await apiError(beto.api.wiki.deleteWikiTrash(workspaceId, slug))).status).toBe(404);
       await ana.api.wiki.restoreWikiTrash(workspaceId, slug);
-      // Back to the workspace: Beto reads it again, in the search too.
       await ana.api.wiki.setWikiPageAccess(workspaceId, slug, null);
       expect((await beto.api.wiki.getWikiPage(workspaceId, slug)).title).toBe("Salaries");
       expect((await beto.api.wiki.getWikiSearch(workspaceId, "zebrafish")).map((p) => p.slug)).toEqual([
@@ -186,7 +174,6 @@ describe("per-page access", () => {
       const inline = await anaBases.create(workspaceId, { title: "Targets", pageSlug: secret.slug });
       const { slug } = await ana.api.wiki.setWikiPageAccess(workspaceId, secret.slug, restrictPrivate);
 
-      // The database stays the workspace's; only the page it sits on is hidden, like a page that doesn't exist.
       const pageOf = async (api: typeof anaBases) =>
         (await api.list(workspaceId)).bases.find((b) => b.id === inline.id)?.page;
       expect(await pageOf(betoBases)).toBeNull();
@@ -194,7 +181,6 @@ describe("per-page access", () => {
       expect(await pageOf(anaBases)).toEqual({ slug, title: "Acquisition" });
       expect((await anaBases.get(workspaceId, inline.id)).page).toEqual({ slug, title: "Acquisition" });
 
-      // Attaching a database by the restricted slug answers like a missing page, and writes nothing.
       const before = (await betoBases.list(workspaceId)).bases.length;
       expect(
         (await baseError(betoBases.create(workspaceId, { title: "Probe", pageSlug: slug }))).status,
@@ -221,13 +207,11 @@ describe("per-page access", () => {
       });
       expect(set.access).toEqual({ kind: "channel", channelId: board, channelName: "board" });
       expect((await apiError(beto.api.wiki.getWikiPage(workspaceId, set.slug))).status).toBe(404);
-      // Beto doesn't restrict to a channel he doesn't read (nor learns it exists).
       const other = await beto.api.wiki.createWikiPage(workspaceId, { title: "Mine", body: "x" });
       const rejected = await apiError(
         beto.api.wiki.setWikiPageAccess(workspaceId, other.slug, { kind: "channel", channelId: board }),
       );
       expect([rejected.status, rejected.code]).toEqual([400, "wiki.access.channel"]);
-      // A DM is not a channel to restrict to.
       const dmId = await seedDm(server, workspaceId, ana, beto);
       const dm = await apiError(
         ana.api.wiki.setWikiPageAccess(workspaceId, set.slug, { kind: "channel", channelId: dmId }),
@@ -246,7 +230,6 @@ describe("per-page access", () => {
           ),
         );
       expect((await apiError(beto.api.wiki.getWikiPage(workspaceId, set.slug))).status).toBe(404);
-      // A channel deleted under the page leaves it to nobody, the admin included (the access names it).
       await db().delete(schema.channels).where(eq(schema.channels.id, board));
       expect((await apiError(ana.api.wiki.getWikiPage(workspaceId, set.slug))).status).toBe(404);
       expect((await rowOf(workspaceId, set.slug)).access).toEqual({ kind: "channel", channelId: board });
@@ -281,7 +264,6 @@ describe("per-page access", () => {
       "Ana",
       "Beto",
     ]);
-    // A body that isn't the contract is a 400 before anything is read.
     const bad = await beto.browser.json(
       `/api/v1/workspaces/${workspaceId}/wiki/pages/${set.slug}/access`,
       "PUT",
@@ -305,8 +287,6 @@ describe("per-page access", () => {
         title: "Probe",
         body: "[[Firing Carl]] [[Firing Mary]]",
       });
-      // The check: a link to the restricted page is like a link to nothing, and the link out of the restricted
-      // page doesn't take "Target" off the orphans of whoever doesn't read it.
       const kinds = (report: Awaited<ReturnType<typeof beto.api.wiki.getWikiChecks>>) => ({
         broken: report.findings
           .flatMap((f) => (f.kind === "broken_link" ? [`${f.target}:${f.state}`] : []))
@@ -321,16 +301,12 @@ describe("per-page access", () => {
         broken: ["Firing Mary:missing"],
         orphans: ["Probe"],
       });
-      // The vault import: the note with the restricted page's title and folder goes in (skipping it would
-      // confirm the page).
-      // (A second note at the root keeps "HR" from being taken for the vault's outer folder.)
       const zip = zipSync({ "HR/Firing Carl.md": strToU8("my version"), "Readme.md": strToU8("hi") });
       const imported = await beto.api.wiki.importWikiVault(workspaceId, {
         file: new Blob([zip]),
         fileName: "hr.zip",
       });
       expect([imported.created, imported.skipped]).toEqual([2, 0]);
-      // The slug: Beto's note gets the title's, like a title nobody used.
       const other = await beto.api.wiki.createWikiPage(workspaceId, {
         title: "Firing Mary",
         folder: "HR",
@@ -338,15 +314,12 @@ describe("per-page access", () => {
       });
       const twin = (await beto.api.wiki.listWikiPages(workspaceId)).find((p) => p.title === "Firing Carl");
       expect([twin?.slug, other.slug]).toEqual(["firing-carl", "firing-mary"]);
-      // A link: in a title tie, the workspace's page wins over the restricted one (for Beto and for Ana).
       const probe = (who: typeof ana) => who.api.wiki.getWikiPagePanel(workspaceId, "probe");
       expect((await probe(beto)).outgoing.map((o) => o.page?.slug ?? o.state)).toEqual([
         "firing-carl",
         "firing-mary",
       ]);
       expect((await probe(ana)).outgoing[0]?.page?.slug).toBe("firing-carl");
-      // The tie on the title is won by the workspace's page even when the restricted one has the shorter folder
-      // (a title with a space, so the link's text isn't a slug: the slug step comes first).
       const budget = await ana.api.wiki.createWikiPage(workspaceId, { title: "Team Budget", body: "secret" });
       await ana.api.wiki.setWikiPageAccess(workspaceId, budget.slug, restrictPrivate);
       const open = await beto.api.wiki.createWikiPage(workspaceId, {
@@ -370,11 +343,9 @@ describe("per-page access", () => {
     const { workspaceId, ana, beto } = await team();
     const anas = await ana.api.wiki.createWikiPage(workspaceId, { title: "Policy", body: "rule" });
     expect((await beto.api.wiki.getWikiPage(workspaceId, anas.slug)).accessEditable).toBe(false);
-    // Beto edits Ana's page, but doesn't lock it away for himself (it would vanish even for her).
     const err = await apiError(beto.api.wiki.setWikiPageAccess(workspaceId, anas.slug, restrictPrivate));
     expect([err.status, err.code]).toEqual([403, "wiki.access.owner"]);
     expect((await ana.api.wiki.getWikiPage(workspaceId, anas.slug)).access).toBeNull();
-    // Beto's page (and the one an agent created for him), he restricts.
     const betos = await beto.api.wiki.createWikiPage(workspaceId, { title: "Beto's draft", body: "x" });
     expect((await beto.api.wiki.getWikiPage(workspaceId, betos.slug)).accessEditable).toBe(true);
     const forBeto = await createPage(server.deps, {
@@ -390,14 +361,11 @@ describe("per-page access", () => {
       userIds: [ana.user.id],
       agentIds: [],
     });
-    // An admin (Ana owns the workspace) changes the access of any page she reads.
     expect((await ana.api.wiki.setWikiPageAccess(workspaceId, mine.slug, null)).access).toBeNull();
-    // A locked page: only an admin, even for its creator.
     await ana.api.wiki.lockWikiPage(workspaceId, mine.slug, true);
     expect(
       (await apiError(beto.api.wiki.setWikiPageAccess(workspaceId, mine.slug, restrictPrivate))).code,
     ).toBe("wiki.page_locked");
-    // An admin who didn't create the page and is demoted to member loses it; the creator keeps it.
     const caio = withApi(await memberOf(server, workspaceId, "Caio", email("caio"), "admin"));
     const p = await beto.api.wiki.createWikiPage(workspaceId, { title: "Caio test", body: "z" });
     expect((await caio.api.wiki.getWikiPage(workspaceId, p.slug)).accessEditable).toBe(true);
@@ -415,7 +383,6 @@ describe("per-page access", () => {
     const anas = await ana.api.wiki.createWikiPage(workspaceId, { title: "Management Guide", body: "rule" });
     expect((await ana.api.wiki.getWikiPage(workspaceId, anas.slug)).agentEditsEditable).toBe(true);
     expect((await beto.api.wiki.getWikiPage(workspaceId, anas.slug)).agentEditsEditable).toBe(false);
-    // Plain member cannot change agentEdits (or probe with same value) on a page created by management.
     for (const mode of ["propose", "direct"] as const) {
       const err = await apiError(
         beto.api.wiki.updateWikiPageMeta(workspaceId, anas.slug, { parentVersion: 1, agentEdits: mode }),
@@ -424,7 +391,6 @@ describe("per-page access", () => {
     }
     expect((await rowOf(workspaceId, anas.slug)).agentEdits).toBe("direct");
 
-    // Plain member CAN change agentEdits on their own plain draft (and one created by an agent for them).
     const betos = await beto.api.wiki.createWikiPage(workspaceId, { title: "Beto Notes", body: "draft" });
     expect((await beto.api.wiki.getWikiPage(workspaceId, betos.slug)).agentEditsEditable).toBe(true);
     const tightened = await beto.api.wiki.updateWikiPageMeta(workspaceId, betos.slug, {
@@ -448,7 +414,6 @@ describe("per-page access", () => {
       ).agentEdits,
     ).toBe("propose");
 
-    // Locked page: creator gets wiki.page_locked and agentEditsEditable is false; admin still changes it.
     await ana.api.wiki.lockWikiPage(workspaceId, betos.slug, true);
     expect((await beto.api.wiki.getWikiPage(workspaceId, betos.slug)).agentEditsEditable).toBe(false);
     expect((await ana.api.wiki.getWikiPage(workspaceId, betos.slug)).agentEditsEditable).toBe(true);
@@ -465,7 +430,6 @@ describe("per-page access", () => {
       ).agentEdits,
     ).toBe("direct");
 
-    // Restricted/unreadable page answers 404 (never leaks existence with 403).
     const restricted = await ana.api.wiki.setWikiPageAccess(workspaceId, anas.slug, restrictPrivate);
     const hidden = await apiError(
       beto.api.wiki.updateWikiPageMeta(workspaceId, restricted.slug, {
@@ -491,9 +455,7 @@ describe("per-page access", () => {
       .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)));
     expect((await apiError(beto.api.wiki.getWikiPage(workspaceId, set.slug))).status).toBe(404);
     expect((await apiError(beto.api.wiki.getWikiChecks(workspaceId))).status).toBe(404);
-    // Someone of another workspace, with the page's address in their own workspace's path.
     expect((await apiError(other.ana.api.wiki.getWikiPage(other.workspaceId, set.slug))).status).toBe(404);
-    // Signed out: 401 on every new route.
     const anon = wikiApi(new Browser(server.url));
     for (const call of [
       () => anon.setWikiPageAccess(workspaceId, set.slug, null),
@@ -526,11 +488,8 @@ describe("per-page access", () => {
     expect((await ana.api.wiki.getWikiReads(workspaceId)).map((r) => r.slug).sort()).toEqual(
       [open.slug, slug].sort(),
     );
-    // Beto renames: the answer only names what he reads.
     const renamed = await beto.api.wiki.renameWikiPage(workspaceId, target.slug, "Guidebook");
     expect(renamed.relinked?.rewritten.map((p) => p.slug)).toEqual([open.slug]);
-    // A page Beto doesn't read is never written by his rename: its link keeps the old title, which becomes an
-    // alternate title of the renamed page, so the link keeps leading there for Ana.
     expect((await rowOf(workspaceId, slug)).body).toBe("See [[Handbook]].");
     const panel = await ana.api.wiki.getWikiPagePanel(workspaceId, slug);
     expect(panel.outgoing.map((o) => o.page?.slug)).toEqual([target.slug]);
@@ -568,12 +527,10 @@ describe("per-page access", () => {
     const { slug } = await ana.api.wiki.setWikiPageAccess(workspaceId, page.slug, restrictPrivate);
     const row = await rowOf(workspaceId, slug);
     const reads = (v: Omit<WikiViewer, "workspaceId">) => canReadPage(db(), { workspaceId, ...v }, row);
-    // Ana reads it, but Lia isn't on the list: Lia doesn't read it, not even for Ana.
     expect([
       await reads({ userId: ana.user.id }),
       await reads({ userId: ana.user.id, agentId: lia }),
     ]).toEqual([true, false]);
-    // Already restricted: changing the list doesn't change the slug.
     const again = await ana.api.wiki.setWikiPageAccess(workspaceId, slug, {
       kind: "private",
       userIds: [],
@@ -585,7 +542,6 @@ describe("per-page access", () => {
     expect([
       await after({ userId: ana.user.id, agentId: lia }),
       await after({ agentId: lia }),
-      // Beto asks the same Lia: he doesn't read it, so she doesn't read it for him.
       await after({ userId: beto.user.id, agentId: lia }),
       await after({}),
     ]).toEqual([true, true, false, false]);
@@ -620,7 +576,6 @@ describe("per-page access", () => {
       }
       const agents = [lia];
       for (const name of ["Rui", "Sol"]) agents.push(await seedAgent(workspaceId, ana, name, some(channels)));
-      // Keys of people who left or never existed also show up on real pages.
       const keys = [
         ...people.map((p) => userKey(p.user.id)),
         ...agents.map(agentKey),
@@ -675,7 +630,6 @@ describe("per-page access", () => {
         expect({ viewer, ids: bySql }).toEqual({ viewer, ids: byJs.sort() });
         readable += bySql.length;
       }
-      // The fuzz exercised both sides: not everything readable, nor nothing.
       expect(readable).toBeGreaterThan(viewers.length);
       expect(readable).toBeLessThan(viewers.length * rows.length);
     },
@@ -683,7 +637,6 @@ describe("per-page access", () => {
   );
 });
 
-/** Throws the error of a fetch that must fail (for the routes the test client has no method for). */
 async function fail(res: Response): Promise<never> {
   throw new ApiError(res.status, `http_${res.status}`, await res.text());
 }
@@ -707,7 +660,6 @@ describe("anchored comments", () => {
     const rankedNow = `${"x".repeat(12)}${"a".repeat(20)}2 days${"b".repeat(18)}${"y".repeat(14)}\n${"a".repeat(32)}2 days${"z".repeat(32)}`;
     const first = (t: string, q: string) => t.indexOf(q);
     const last = (t: string, q: string) => t.lastIndexOf(q);
-    // [case, text the comment was made on, quote, which occurrence, the text now, where it must be (null: orphan)]
     const cases: [string, string, string, typeof first, string, typeof first | null][] = [
       [
         "deleted; the words stay elsewhere with no context",
@@ -769,8 +721,6 @@ describe("anchored comments", () => {
         last,
       ],
       ["two identical contexts, the comment on the second", twins, "2 days", last, twins, last],
-      // 501 identical whole contexts on a page under MAX_BODY, the comment on the last, and one character added
-      // at the start: the stored position is stale by one, so every occurrence is scanned, past the 500th.
       [
         "501 identical contexts, the comment on the last, its position stale",
         many,
@@ -779,8 +729,6 @@ describe("anchored comments", () => {
         `x${many}`,
         last,
       ],
-      // The best occurrence keeps 38 of 64 (59%, no whole side); a worse one keeps one whole side (32): the
-      // best one decides, and it isn't enough.
       [
         "the best candidate is short of the floor, a worse one has a whole side",
         ranked,
@@ -815,7 +763,6 @@ describe("anchored comments", () => {
     const positions = Object.fromEntries(comments.map((c) => [c.id, [c.anchor?.position, c.anchorState]]));
     expect(positions[onSecond.id]).toEqual([second, "ok"]);
     expect(positions[wrong.id]).toEqual([body.indexOf("2 days"), "ok"]);
-    // The quote is at the client's position, but under another section's context: the context decides.
     const swapped = "Finance: 2 days.\n\nSupport: 2 days!";
     const other = await ana.api.wiki.createWikiPage(workspaceId, { title: "Swapped", body: swapped });
     const support = await ana.api.wiki.createWikiPageComment(workspaceId, other.slug, {
@@ -831,24 +778,19 @@ describe("anchored comments", () => {
   test("attack: a short quote in a long page doesn't stall the read; special characters, MiBs and blocks", () => {
     const text = "e ".repeat(100_000);
     const hostile = { quote: "e", prefix: `x${" e".repeat(31)} `, suffix: ` ${"e ".repeat(31)}y` };
-    // 100 thousand occurrences of "e": the count stops at the ceiling (proven by the count, not the clock).
     const stats = { checked: 0 };
     expect(locate(text, hostile, stats)).not.toBeNull();
     expect(stats.checked).toBe(LOCATE_CANDIDATES);
-    // With the whole context in the text, the position is exact even among thousands of occurrences.
     const body = `${"e ".repeat(50_000)}target e right${" e".repeat(50_000)}`;
     const at = body.indexOf("e right");
     expect(locate(body, anchorAt(body, at, 1))).toBe(at);
-    // A quote made of regular expression characters is literal.
     const regex = "Costs (.*) [a-z]+ $1 \\d? ^end";
     const page = `Intro.\n\n${regex}\n\nOutro.`;
     expect(locate(page, anchorAt(page, page.indexOf(regex), regex.length))).toBe(page.indexOf(regex));
     expect(locate("Costs anything", { quote: "(.*)", prefix: "", suffix: "" })).toBeNull();
-    // A page of a few MiB, with the quote near the end.
     const big = `${"lorem ipsum ".repeat(300_000)}needle here`;
     expect(big.length).toBeGreaterThan(3 * 1024 * 1024);
     expect(locate(big, anchorAt(big, big.indexOf("needle"), 6))).toBe(big.indexOf("needle"));
-    // A quote that crosses Markdown blocks (a heading and a list).
     const md = "# Title\n\n- one\n- two\n\nEnd.";
     const cross = "Title\n\n- one";
     expect(locate(md, anchorAt(md, md.indexOf(cross), cross.length))).toBe(md.indexOf(cross));
@@ -879,7 +821,6 @@ describe("anchored comments", () => {
       ana.api.wiki.createWikiPageComment(workspaceId, page.slug, { body: "one more" }),
     );
     expect([err.status, err.code, err.params?.max]).toEqual([409, "wiki.comment.too_many", MAX_COMMENTS]);
-    // Comments at once on a page one short of the ceiling: exactly one gets in.
     await db()
       .delete(schema.pageAnnotations)
       .where(eq(schema.pageAnnotations.id, `ann_cap0_${workspaceId}`));
@@ -889,7 +830,6 @@ describe("anchored comments", () => {
       ),
     );
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-    // The other four are the ceiling, not any error.
     expect(
       results.flatMap((r) =>
         r.status === "rejected"
@@ -924,7 +864,6 @@ describe("anchored comments", () => {
       body: "Friday.",
       parentId: root.id,
     });
-    // A reply to a reply hangs on the thread's first comment, and keeps no anchor of its own.
     const deep = await beto.api.wiki.createWikiPageComment(workspaceId, page.slug, {
       body: "Ok.",
       parentId: reply.id,
@@ -932,11 +871,9 @@ describe("anchored comments", () => {
     });
     expect([reply.parentId, deep.parentId, deep.anchor]).toEqual([root.id, root.id, null]);
     expect((await ana.api.wiki.setWikiAnnotationResolution(workspaceId, root.id)).status).toBe("resolved");
-    // Only the thread's first comment is resolved; a reply is not a thread.
     expect((await apiError(ana.api.wiki.setWikiAnnotationResolution(workspaceId, reply.id))).status).toBe(
       404,
     );
-    // Replying on a resolved thread opens it again.
     await beto.api.wiki.createWikiPageComment(workspaceId, page.slug, {
       body: "Changed.",
       parentId: root.id,
@@ -952,11 +889,9 @@ describe("anchored comments", () => {
     });
     notes = await ana.api.wiki.listWikiPageAnnotations(workspaceId, page.slug);
     expect(notes.comments.find((c) => c.id === root.id)?.anchorState).toBe("orphan");
-    // Beto doesn't delete Ana's comment; Ana (admin) deletes Beto's, with its replies.
     expect((await apiError(beto.api.wiki.deleteWikiAnnotation(workspaceId, reply.id))).status).toBe(403);
     await ana.api.wiki.deleteWikiAnnotation(workspaceId, root.id);
     expect((await ana.api.wiki.listWikiPageAnnotations(workspaceId, page.slug)).comments).toEqual([]);
-    // A quote over the limit is a 400.
     const long = await apiError(
       ana.api.wiki.createWikiPageComment(workspaceId, page.slug, {
         body: "x",
@@ -975,7 +910,6 @@ describe("anchored comments", () => {
     });
     const row = await rowOf(workspaceId, page.slug);
 
-    // 1. Agent from another workspace is rejected with 404 and writes nothing.
     const foreignErr = await apiError(
       ana.api.wiki.createWikiPageComment(workspaceId, page.slug, {
         body: "Review this.",
@@ -984,7 +918,6 @@ describe("anchored comments", () => {
     );
     expect(foreignErr.status).toBe(404);
 
-    // 2. Archived agent is rejected with 404 and writes nothing.
     const archived = newId("agt");
     await db()
       .insert(schema.agents)
@@ -1006,7 +939,6 @@ describe("anchored comments", () => {
     );
     expect(archivedErr.status).toBe(404);
 
-    // 3. Restricted private page without the agent: rejected fail-closed (403), nothing written, no DM opened.
     const secret = await ana.api.wiki.createWikiPage(workspaceId, {
       title: "Payroll secret",
       body: "Top secret salary band.",
@@ -1034,7 +966,6 @@ describe("anchored comments", () => {
       .where(and(eq(schema.channels.workspaceId, workspaceId), eq(schema.channels.kind, "dm")));
     expect(dmsBefore).toEqual([]);
 
-    // 4. Restricted channel page where the agent is not a member: rejected fail-closed (403).
     const hiddenChannel = await seedChannel(server, workspaceId, {
       name: `ops-priv-${++n}`,
       visibility: "private",
@@ -1056,7 +987,6 @@ describe("anchored comments", () => {
     );
     expect([chErr.status, chErr.code]).toEqual([403, "wiki.comment.agent_no_access"]);
 
-    // 5. Agent outside the commenter's talk audience: rejected with 403.
     await db().update(schema.agents).set({ visibilityMode: "owner" }).where(eq(schema.agents.id, lia));
     const audienceErr = await apiError(
       beto.api.wiki.createWikiPageComment(workspaceId, page.slug, {
@@ -1067,7 +997,6 @@ describe("anchored comments", () => {
     expect(audienceErr.status).toBe(403);
     await db().update(schema.agents).set({ visibilityMode: "everyone" }).where(eq(schema.agents.id, lia));
 
-    // Nothing was written on `page` by any rejected attempt above.
     expect(
       await db().select().from(schema.pageAnnotations).where(eq(schema.pageAnnotations.pageId, row.id)),
     ).toEqual([]);
@@ -1077,7 +1006,6 @@ describe("anchored comments", () => {
         .map((c) => c.action),
     ).toEqual(["create"]);
 
-    // 6. Happy path: comment persists with `agentId`, DM is opened between `ana` and `lia`, and message links back.
     const routed: { workspaceId: string; channelId: string; body: string }[] = [];
     const origRoute = server.deps.runtime.onPersonMessage.bind(server.deps.runtime);
     server.deps.runtime.onPersonMessage = async (input) => {
@@ -1117,7 +1045,6 @@ describe("anchored comments", () => {
       expect(dmMsg?.clientId).toBe(`wiki-comment:${created.id}`);
       expect(dmMsg?.effectsPending).toBe(false);
 
-      // 7. Private page where agent IS explicitly allowed succeeds too.
       const shared = await ana.api.wiki.createWikiPage(workspaceId, {
         title: "Shared secret",
         body: "For Ana and Lia.",
@@ -1134,7 +1061,6 @@ describe("anchored comments", () => {
       expect(okPrivate.agentId).toBe(lia);
       expect(routed.length).toBe(2);
 
-      // 8. Post-commit revocation between commit and dispatch skips sending the DM message.
       const revoking = await ana.api.wiki.createWikiPage(workspaceId, {
         title: "Revoke mid-flight",
         body: "Sensitive detail.",
@@ -1184,7 +1110,6 @@ describe("anchored comments", () => {
       expect(revStored?.agentId).toBe(lia);
       expect(revStored?.messageId).toBeNull();
 
-      // 8b. Post-commit workspace membership removal on a public page skips sending the DM message.
       let removeMemberAfterTx = true;
       server.deps.db = new Proxy(origDb, {
         get(target, prop, receiver) {
@@ -1224,7 +1149,6 @@ describe("anchored comments", () => {
       expect(removedStored?.agentId).toBe(lia);
       expect(removedStored?.messageId).toBeNull();
 
-      // 9. Post-commit runtime failure does not fail the comment request and leaves messageId linked.
       server.deps.runtime.onPersonMessage = async () => {
         throw new Error("runtime temporarily down");
       };
@@ -1253,7 +1177,6 @@ describe("anchored comments", () => {
     const other = await team();
     const page = await ana.api.wiki.createWikiPage(workspaceId, { title: "Private notes", body: "x" });
     const root = await ana.api.wiki.createWikiPageComment(workspaceId, page.slug, { body: "mine" });
-    // Restricting draws a new slug: every call below uses it, so a 404 is the read, not a missing address.
     const { slug } = await ana.api.wiki.setWikiPageAccess(workspaceId, page.slug, restrictPrivate);
     expect((await ana.api.wiki.getWikiPage(workspaceId, slug)).slug).toBe(slug);
     for (const call of [
@@ -1261,19 +1184,15 @@ describe("anchored comments", () => {
       () => beto.api.wiki.deleteWikiAnnotationResolution(workspaceId, root.id),
       () => beto.api.wiki.deleteWikiAnnotation(workspaceId, root.id),
       () => beto.api.wiki.createWikiPageComment(workspaceId, slug, { body: "x", parentId: root.id }),
-      // Another workspace's admin with this workspace's annotation id in their path.
       () => other.ana.api.wiki.setWikiAnnotationResolution(other.workspaceId, root.id),
       () => other.ana.api.wiki.deleteWikiAnnotation(other.workspaceId, root.id),
     ])
       expect((await apiError(call())).status).toBe(404);
-    // A real pending proposal: another workspace's decision on its id is 404 (asked first, so it isn't a
-    // "decided" refusal), and the same decision in its own workspace applies.
     const { row: proposal } = await propose(workspaceId, slug, lia, ana, [["x", "y"]]);
     const decide = (api: typeof ana.api, ws: string) =>
       api.wiki.decideWikiAnnotation(ws, proposal.id, [{ hunkId: "h1", accept: true }]);
     expect((await apiError(decide(other.ana.api, other.workspaceId))).status).toBe(404);
     expect((await decide(ana.api, workspaceId)).page.body).toBe("y");
-    // A reply that names another page's thread is a 404 too (the parent is looked up on this page).
     const otherPage = await beto.api.wiki.createWikiPage(workspaceId, { title: "Other", body: "y" });
     const elsewhere = await beto.api.wiki.createWikiPageComment(workspaceId, otherPage.slug, {
       body: "first",
@@ -1291,7 +1210,6 @@ describe("anchored comments", () => {
   });
 });
 
-/** A proposal by Lia acting for `who`, as the agent tool will create it. */
 async function propose(
   workspaceId: string,
   slug: string,
@@ -1321,7 +1239,6 @@ describe("proposals", () => {
     });
     const tree = await ana.api.wiki.listWikiPages(workspaceId);
     expect(tree.find((p) => p.slug === page.slug)?.agentEdits).toBe("propose");
-    // A passage that isn't there rejects the whole proposal; so does a proposal of too many changes.
     expect(propose(workspaceId, page.slug, lia, beto, [["Leave: 5 days", "x"]])).rejects.toMatchObject({
       status: 400,
       code: "wiki.proposal.invalid",
@@ -1356,7 +1273,6 @@ describe("proposals", () => {
       ["h3", "pending"],
     ]);
     const id = String(proposal?.id);
-    // The same change twice in one request is rejected.
     const twice = await apiError(
       ana.api.wiki.decideWikiAnnotation(workspaceId, id, [
         { hunkId: "h1", accept: true },
@@ -1374,12 +1290,10 @@ describe("proposals", () => {
     expect(first.proposal.status).toBe("pending");
     const history = await ana.api.wiki.getWikiPage(workspaceId, page.slug);
     expect(history.history[0]?.author).toMatchObject({ type: "agent", id: lia, actingFor: ana.user.id });
-    // Deciding again what was decided: 409.
     expect(
       (await apiError(ana.api.wiki.decideWikiAnnotation(workspaceId, id, [{ hunkId: "h1", accept: true }])))
         .status,
     ).toBe(409);
-    // Someone changes the third change's passage before the decision: it goes stale and the page doesn't change.
     await ana.api.wiki.replaceWikiPage(workspaceId, page.slug, {
       body: first.page.body.replace("Refund: 30 days.", "Refund: 45 days."),
       parentVersion: 2,
@@ -1389,7 +1303,6 @@ describe("proposals", () => {
     expect(last.proposal.hunks.map((h) => h.status)).toEqual(["accepted", "rejected", "stale"]);
     expect(last.page.version).toBe(3);
     expect(last.page.body).toContain("Refund: 45 days.");
-    // Rejecting alone writes no version.
     const { row } = await propose(workspaceId, page.slug, lia, beto, [
       ["Refund: 45 days.", "Refund: 60 days."],
     ]);
@@ -1416,7 +1329,6 @@ describe("proposals", () => {
       ana.api.wiki.decideWikiAnnotation(workspaceId, row.id, [{ hunkId: "h1", accept: true }]),
     ]);
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-    // The other one is the decided-change conflict, not any error.
     const refused = results.flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
     expect(refused.map((e) => (e instanceof ApiError ? [e.status, e.code] : String(e)))).toEqual([
       [409, "wiki.proposal.decided"],
@@ -1424,7 +1336,6 @@ describe("proposals", () => {
     const final = await ana.api.wiki.getWikiPage(workspaceId, page.slug);
     expect(final.body).toBe("Value: 1. Value: 1.\n");
     expect(final.version).toBe(2);
-    // Who may edit the page decides how agents change it; a member on a locked page doesn't.
     const locked = await apiError(
       beto.api.wiki.updateWikiPageMeta(workspaceId, page.slug, { parentVersion: 2, agentEdits: "propose" }),
     );
@@ -1446,7 +1357,6 @@ describe("proposals", () => {
       try {
         await typing.synced;
         await typing.edit((md) => md.replace("One.", "One, typed live."));
-        // The draft reached the server before the decision (the autosave).
         await until(async () => {
           const [d] = await db()
             .select({ dirty: schema.wikiPageDocs.dirty })
@@ -1474,7 +1384,6 @@ describe("proposals", () => {
 describe("index.md and the change log", () => {
   test("the log has create, update, rename, move, trash, restore, comment and proposal, newest first", async () => {
     const { workspaceId, ana, beto, lia } = await team();
-    // A second between actions: the order and the `before` cursor never rest on two entries in one millisecond.
     const base = skew;
     const tick = () => {
       skew += 1000;
@@ -1517,10 +1426,8 @@ describe("index.md and the change log", () => {
         detail: "1 changes",
         author: { type: "agent", id: lia, actingFor: beto.user.id },
       });
-      // Paging by `before`.
       const older = await ana.api.wiki.listWikiChanges(workspaceId, { before: log[3]?.at, limit: 2 });
       expect(older.map((e) => e.action)).toEqual(["move", "rename"]);
-      // Restricting hides the page's lines from whoever doesn't read it.
       await ana.api.wiki.setWikiPageAccess(workspaceId, renamed.slug, restrictPrivate);
       expect(await beto.api.wiki.listWikiChanges(workspaceId)).toEqual([]);
       expect((await apiError(ana.api.wiki.listWikiChanges(workspaceId, { limit: 300 }))).status).toBe(400);
@@ -1546,7 +1453,6 @@ describe("index.md and the change log", () => {
     );
     expect(index.pages).toBe(2);
     expect(summaryLine("a".repeat(300))).toHaveLength(140);
-    // Two pages with one title: each line links by slug, so each opens its own page.
     const twin = await ana.api.wiki.createWikiPage(workspaceId, {
       title: "Database",
       folder: "Old",
@@ -1577,7 +1483,6 @@ describe("index.md and the change log", () => {
   });
 });
 
-/** A provider that answers like the fake one, and records the calls. */
 function countingFake(): { provider: ModelProvider; calls: () => number } {
   const inner = fakeProvider();
   let calls = 0;
@@ -1635,11 +1540,9 @@ describe("the wiki check", () => {
       },
     ]);
     expect(fake.calls()).toBe(1);
-    // "Run now" twice within the minute: the second doesn't run.
     const once = () =>
       checkWorkspace(server.deps, workspaceId, { gapMs: CHECK_NOW_GAP_MS, model: async () => fake.provider });
     expect(await once()).toBe("busy");
-    // The cache: a text changed without a new version isn't asked again; a new version is.
     const b = await rowOf(workspaceId, "deadline-b");
     await db()
       .update(schema.knowledgePages)
@@ -1659,7 +1562,6 @@ describe("the wiki check", () => {
     await run();
     expect(fake.calls()).toBe(2);
     expect(await summary()).toEqual([]);
-    // A finding of a restricted page is gone for whoever doesn't read it.
     await ana.api.wiki.setWikiPageAccess(workspaceId, "loose", restrictPrivate);
     const orphan = (r: Awaited<ReturnType<typeof ana.api.wiki.getWikiChecks>>) =>
       r.findings.some((f) => f.kind === "orphan" && f.page.title === "Loose");
@@ -1698,7 +1600,6 @@ describe("the wiki check", () => {
     );
     expect(runs.filter((r) => r !== "busy")).toHaveLength(1);
     expect(fake.calls()).toBe(1);
-    // A day later the turn is free again.
     skew += 25 * 3600_000;
     try {
       expect(
@@ -1716,7 +1617,6 @@ describe("the wiki check", () => {
     "stopping the server waits for a running check: its write lands before the database closes",
     async () => {
       const own = await startTestServer();
-      // Stopped once whatever happens: the test's own stop when it got there, else here.
       let stopping: Promise<void> | undefined;
       try {
         const ana = withApi(await signedIn(own, "Ana", email("ana")));
@@ -1744,7 +1644,6 @@ describe("the wiki check", () => {
           },
         };
         const checking = checkWorkspace(own.deps, workspaceId, { gapMs: 0, model: async () => held });
-        // A check that ends before it asks the model would leave `asked` pending: either one ends the wait.
         const first = await Promise.race([
           asked.then(() => "asked"),
           checking.then(
@@ -1757,13 +1656,10 @@ describe("the wiki check", () => {
         stopping = own.stop().then(() => {
           stopped = true;
         });
-        // The stop waits for the check (the server's background work): the database is still open while the
-        // check is held, and the check's write lands (a write after the close would reject the check).
         try {
           const [stillOpen] = await own.deps.db.select({ n: count() }).from(schema.knowledgePages);
           expect([stillOpen?.n, stopped]).toEqual([2, false]);
         } finally {
-          // The held check is let go even when the assertion failed, so the stop can end.
           open();
         }
         expect(await checking).toBe("ran");

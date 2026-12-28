@@ -1,7 +1,3 @@
-// Notifications: the inbox routes, Web Push subscriptions and notification delivery from end to end (a notice is created,
-// goes out by push and email, and the final state is saved). No network: push goes out through the fake fetch
-// and the test decrypts the body the way the browser would (push-receiver.ts). The notices are created with
-// `notify`, the function chat, control and the other areas call (those routes come with later slices).
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { NotificationSettings } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -16,7 +12,6 @@ import { Browser, signedIn, startTestServer } from "./harness";
 import { swapPrincipal } from "./principal";
 import { checkVapid, fakeBrowser, type Browser as PushBrowser } from "./push-receiver";
 
-// Many HTTP calls per test against a real server: a loaded host needs more than the default 5 s.
 setDefaultTimeout(30_000);
 
 const MIN = 60_000;
@@ -25,7 +20,6 @@ const DAY = 24 * HOUR;
 let skew = 0;
 let server: RunningServer;
 
-/** What reached the push services. `status` per endpoint (201 by default). */
 const pushed: { endpoint: string; headers: Record<string, string>; body: Uint8Array }[] = [];
 const status = new Map<string, number>();
 const fakeFetch = Object.assign(
@@ -65,7 +59,6 @@ async function call(b: Browser, method: string, path: string, payload?: unknown)
   return { status: res.status, body: json };
 }
 
-/** Ana owns a workspace in UTC; Beto is a member. */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, defaultChannelId } = await createWorkspace(server.deps.db, {
@@ -106,7 +99,6 @@ async function setSettings(t: Team, p: { browser: Browser }, patch: Partial<Noti
   expect(res.status).toBe(200);
 }
 
-/** A mention in #general, as chat notifies it. */
 async function mention(t: Team, to: { id: string }, from: { id: string }, text: string) {
   const messageId = newId("msg");
   await notify(server.deps, {
@@ -121,7 +113,6 @@ async function mention(t: Team, to: { id: string }, from: { id: string }, text: 
   return messageId;
 }
 
-/** A pending approval of the agent Lia, notified to whoever decides, as control does. */
 async function approval(t: Team, to: { id: string }, title: string) {
   const agentId = newId("ag");
   await swapPrincipal(server.deps.db, {
@@ -260,7 +251,6 @@ describe("Web Push with VAPID", () => {
       .where(eq(schema.pushSubscriptions.userId, zoe.user.id));
     expect(subs.length).toBe(20);
     expect(subs.map((s) => s.endpoint)).not.toContain(devices[0]?.endpoint);
-    // Subscribing the same device again updates it instead of adding a row.
     const again = await call(zoe.browser, "POST", "/api/v1/push/subscriptions", {
       endpoint: devices[20]?.endpoint,
       keys: devices[20]?.keys,
@@ -296,7 +286,6 @@ describe("Web Push with VAPID", () => {
       workspaceId: t.workspaceId,
       critical: false,
     });
-    // The final state: the push row sent, no email (a mention doesn't go by email by default).
     expect(await deliveriesOf(item?.id ?? "")).toEqual([{ channel: "push", status: "sent", note: "1/1" }]);
 
     const before = pushesTo(phone).length;
@@ -405,7 +394,6 @@ describe("notification delivery from end to end", () => {
       { channel: "push", status: "sent", note: "1/1" },
     ]);
 
-    // The approval was decided: the next tick closes the notice, which no longer waits.
     await server.deps.db
       .update(schema.approvals)
       .set({ status: "approved" })
@@ -591,7 +579,6 @@ describe("inbox routes", () => {
         404,
       ]);
     }
-    // Ana is a member (and the owner), but the notice is Beto's.
     for (const [method, path, payload] of routes.slice(5)) {
       expect([method, path, (await call(t.ana.browser, method, path, payload)).status]).toEqual([
         method,
@@ -650,39 +637,33 @@ describe("inbox routes", () => {
     const v0 = initial.headers.get("etag")?.replaceAll('"', "") ?? "";
     expect(v0).not.toBe("");
 
-    // Partial PUT preserves email and locale.
     const partialPut = await t.beto.browser.json(path, "PUT", { push: false, expectedVersion: v0 });
     expect(partialPut.status).toBe(200);
     const v1 = partialPut.headers.get("etag")?.replaceAll('"', "") ?? "";
     expect(v1).not.toBe(v0);
     expect(await partialPut.json()).toMatchObject({ push: false, email: false, locale: "pt-BR" });
 
-    // Stale expectedVersion on PATCH and PUT returns 409 without overwriting.
     const stalePatch = await t.beto.browser.json(path, "PATCH", { email: true, expectedVersion: v0 });
     expect(stalePatch.status).toBe(409);
     expect(((await stalePatch.json()) as { error: { code: string } }).error.code).toBe("version.stale");
     const stalePut = await t.beto.browser.json(path, "PUT", { email: true, expectedVersion: v0 });
     expect(stalePut.status).toBe(409);
 
-    // Partial PATCH with fresh version preserves push and locale.
     const freshPatch = await t.beto.browser.json(path, "PATCH", { email: true, expectedVersion: v1 });
     expect(freshPatch.status).toBe(200);
     expect(await freshPatch.json()).toMatchObject({ push: false, email: true, locale: "pt-BR" });
 
-    // Replacing channels, kinds, or rules without expectedVersion fails with 400.
     for (const missingBody of [{ channels: {} }, { kinds: {} }, { rules: [] }]) {
       expect((await t.beto.browser.json(path, "PUT", missingBody)).status).toBe(400);
       expect((await t.beto.browser.json(path, "PATCH", missingBody)).status).toBe(400);
     }
 
-    // Partial update with unknown channel fails with 400 and leaves saved settings untouched.
     const v2 = freshPatch.headers.get("etag")?.replaceAll('"', "") ?? "";
     const bad = await t.beto.browser.json(path, "PATCH", {
       channels: { ch_missing: { push: false } },
       expectedVersion: v2,
     });
     expect(bad.status).toBe(400);
-    // Concurrent scalar updates: tab A changes push, tab B changes dndUntil alone -> both preserved.
     const tabA = await t.beto.browser.json(path, "PATCH", { push: true });
     expect(tabA.status).toBe(200);
     const dnd = new Date(Date.now() + 3_600_000).toISOString();
@@ -741,7 +722,6 @@ describe("one person in two workspaces", () => {
   });
 });
 
-// Notices for one group at the same time add up in one row, without losing any.
 describe("notices at the same time", () => {
   const N = 20;
   const rowsOf = (t: Team, userId: string, groupKey: string) =>
@@ -851,7 +831,6 @@ describe("notices at the same time", () => {
       ),
     );
     await settle();
-    // Each notify publishes the row its own write returned: ordered by count, these are the serial steps.
     type Shown = { count: number; actors: { id: string }[]; latest: { text?: string } };
     const steps = events
       .slice(from)
@@ -864,7 +843,6 @@ describe("notices at the same time", () => {
     const [row, ...rest] = await rowsOf(t, t.beto.user.id, groupKey);
     expect(rest).toEqual([]);
     expect(row?.count).toBe(N);
-    // The serial order: each step puts its author first and keeps the 5 newest.
     expect(row?.actors.map((x) => x.id)).toEqual(order.slice(-5).reverse());
     const last = order[N - 1] ?? "";
     expect(row?.latest.text).toBe(`from ${authors.indexOf(last)}`);

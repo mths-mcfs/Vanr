@@ -1,7 +1,3 @@
-// A run of an agent's tools, built by hand on the real deps: the runtime (the model loop that builds the context)
-// comes with a later module. The receipts are real reversible actions (the undo route reads them) and the cards
-// are real messages in the channel, so what a tool did reads back through the routes.
-
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
@@ -20,10 +16,6 @@ import type { Person } from "./seed";
 
 const { agents, channels, channelMemberships, reversibleActions, runners } = schema;
 
-/**
- * A test runner has no sandbox, and in Auto every command would ask a person: its sandbox is recorded as on, so
- * the agent's commands run alone (deleting still asks, and a workspace that requires approval still asks).
- */
 export async function recordSandboxOn(server: RunningServer, runnerId: string) {
   await server.deps.db
     .update(runners)
@@ -31,7 +23,6 @@ export async function recordSandboxOn(server: RunningServer, runnerId: string) {
     .where(eq(runners.id, runnerId));
 }
 
-/** For a real runner: a sandbox that says "on" and runs the command as it came. */
 export const passThroughSandbox = (): CommandSandbox => ({
   status: () => ({ state: "on", engine: "bubblewrap", reason: null }),
   wrap: async (input) => ({ command: input.command, blocked: () => [], release: () => {} }),
@@ -40,10 +31,6 @@ export const passThroughSandbox = (): CommandSandbox => ({
 
 let n = 0;
 
-/**
- * The workspace's agent (its Principal Agent), in the given channels (an agent reads only the channels it is in),
- * with every built-in tool granted unless `scopes` says otherwise.
- */
 export async function seedAgent(
   server: RunningServer,
   workspaceId: string,
@@ -83,11 +70,6 @@ export async function channelRow(server: RunningServer, id: string): Promise<Cha
   return row;
 }
 
-/**
- * The agent's run in `channelId`, asked by `asker` (none: a routine). `call` runs one tool with the tools the
- * agent's grants allow, as the runtime will (`tools` adds the ones the runtime picks per run, like the
- * assignment's and the runner's); `actions` are the receipts the calls wrote, in order.
- */
 export async function toolRun(
   server: RunningServer,
   opts: {
@@ -152,7 +134,6 @@ export async function toolRun(
       },
       async postCard(body, meta, card) {
         cards.push({ body, meta });
-        // As the runtime posts it: with the tool's client id, when it gives one.
         const { message } = await postMessage(server.deps, {
           workspaceId: opts.workspaceId,
           channel,
@@ -169,7 +150,6 @@ export async function toolRun(
   };
   const call = async (name: string, input: unknown, over: Partial<ToolContext> = {}): Promise<RanTool> => {
     const allow = allowance(await grantsOf(server.deps.db, opts.agent.id));
-    // As `toolsFor` does: a tool given here takes the place of a built-in of the same name (an assignment's plan).
     const given = opts.tools ?? [];
     const names = new Set(given.map((t) => t.name));
     const tools = [...AGENT_TOOLS.filter((t) => !names.has(t.name)), ...given].filter((t) =>
@@ -177,7 +157,6 @@ export async function toolRun(
     );
     return runTool(ctx(over), tools, name, input);
   };
-  /** The id of the latest receipt of `kind`. */
   const action = async (kind: string): Promise<string> => {
     for (const id of [...actions].reverse()) {
       const [row] = await server.deps.db.select().from(reversibleActions).where(eq(reversibleActions.id, id));
@@ -188,7 +167,6 @@ export async function toolRun(
   return { ctx, call, actions, action, cards };
 }
 
-/** Undoes or redoes an action through the route, as the person; the status and the error code, if any. */
 export async function undo(
   who: Person,
   workspaceId: string,
@@ -203,10 +181,6 @@ export async function undo(
   return { status: res.status, code: res.ok ? null : (data?.error?.code ?? `http_${res.status}`) };
 }
 
-/**
- * The server's deps with a concurrent write: `before` runs once, right before the first transaction the tool
- * opens, so the tool's read happened before it and its locked write sees it.
- */
 export function racing(server: RunningServer, before: () => Promise<unknown>): RunningServer["deps"] {
   let fired = false;
   const db = new Proxy(server.deps.db, {

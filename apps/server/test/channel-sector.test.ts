@@ -1,5 +1,3 @@
-// A channel says which sector it belongs to, so a sector's page lists its exception channels by that link
-// instead of guessing from their names.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
@@ -24,7 +22,6 @@ test(
     const sector = await call(ana, "POST", `${w}/sectors`, { name: "Support" });
     expect(sector.status).toBe(201);
     const sectorId: string = sector.body.sector.id;
-    // Named after another sector on purpose: the link is the column, not the name.
     const owned = await seedChannel(server, workspaceId, { name: "urgent-questions", members: [ana] });
     await server.deps.db.update(schema.channels).set({ sectorId }).where(eq(schema.channels.id, owned));
     const loose = await seedChannel(server, workspaceId, { name: "support-queue", members: [ana] });

@@ -1,6 +1,3 @@
-// Runner decisions at the same time on a real Postgres: the server's pool runs the requests on several connections
-// at once, so the agent's lock (pg_advisory_xact_lock) when a person takes over the browser and the single conditional
-// UPDATE of a pairing confirmation and of a delivered secret are what keep one outcome. These run only in the CI postgres job.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -141,7 +138,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("runner decisions at once on Post
           runner.frames.filter((f) => f.type === "request" && f.op === "secret.store").length;
         expect(stores()).toBe(1);
 
-        // Attempts to deliver and to decline at once: one answer wins, and only a delivered secret reaches the runner.
         for (let round = 0; round < 3; round++) {
           const id = newId("sr");
           await server.deps.db.insert(schema.secretPrompts).values({
@@ -189,12 +185,8 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("runner decisions at once on Post
   );
 });
 
-// The forced tests: a double of the database (lock-double.ts) holds the first transaction where the lock matters
-// until the second is seen waiting on it in pg_stat_activity, each with its own pg_backend_pid(). With
-// VANR_TEST_DROP_LOCKS=1 the double leaves the locks out and the CI postgres job expects each of these to fail on
-// its outcome (LOCK_OUTCOME_MISMATCH(<label>)).
+// VANR_TEST_DROP_LOCKS=1 drops locks; CI expects LOCK_OUTCOME_MISMATCH(<label>).
 describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("forced: runner locks on Postgres"), () => {
-  // One server and one runner for the five forced tests; each test makes its own job, agent state or row.
   let server: Awaited<ReturnType<typeof startTestServer>>;
   let admin: postgres.Sql;
   let runner: Awaited<ReturnType<typeof connectProtocolRunner>>;
@@ -303,7 +295,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("forced: runner locks on Postgres
   test(
     "forced: a job's end waits on the row lock of an event in flight, so the end is final",
     async () => {
-      // A line holds after reading the queued job; the job's end waits on the row lock, so it is final.
       const ended = await job();
       await forcedPair(admin, "job-done", "select", (side, hooks) =>
         side === "A"
@@ -329,7 +320,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("forced: runner locks on Postgres
   test(
     "forced: a second line waits on the row lock, so both lines stay on the tail",
     async () => {
-      // Two lines: the second waits on the row lock, so both stay on the tail.
       const lines = await job();
       await forcedPair(admin, "job-tail", "select", (side, hooks) =>
         applyJobEvent(withDb(hooks), runner.runnerId, { jobId: lines, kind: "line", line: side }),
@@ -342,7 +332,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("forced: runner locks on Postgres
   test(
     "forced: a second person taking over waits on the agent's lock, so one intervention opens",
     async () => {
-      // Two people take over the browser: the second waits on the agent's lock, so one intervention opens.
       const starts = await forcedPair(
         admin,
         "intervention-start",
@@ -375,7 +364,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("forced: runner locks on Postgres
   test(
     "forced: a second partial sandbox change waits on the workspace's lock, so both stay",
     async () => {
-      // Two partial sandbox changes: the second waits on the workspace's lock, so both stay.
       await forcedPair(admin, "sandbox", "select", (side, hooks) =>
         call(
           withDb(hooks),
@@ -397,14 +385,12 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("forced: runner locks on Postgres
   test(
     "forced: a second site list waits on the agent's policy lock, so no site stays on the read list",
     async () => {
-      // Two site lists: the second waits on the agent's policy lock, so neither site stays on the read list.
       await server.deps.db.insert(schema.browserPolicies).values({
         agentId,
         workspaceId,
         permittedDomains: [],
         readDomains: ["a.example.com", "b.example.com"],
       });
-      // The hold is the policy's read: the transaction reads the agent's row (the archive check) before it.
       await forcedPair(
         admin,
         "browser-policy",

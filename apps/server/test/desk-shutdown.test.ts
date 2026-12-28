@@ -1,5 +1,3 @@
-// The server's stop with desk turns in flight (S2): a turn already past the generation fence saves and sends before
-// the database closes, and a turn still waiting in the debounce never reaches the model.
 import { describe, expect, test } from "bun:test";
 import { bindDeskRuntime } from "../src/integrations/desk-compiler";
 import type { RealtimeEvent } from "../src/realtime/hub";
@@ -38,7 +36,6 @@ for (const target of TARGETS) {
         const now = await deskWorld(server, model, { debounceMs: 0 });
         const later = await deskWorld(server, model, { debounceMs: 60_000 });
 
-        // Holds the save's transaction: the turn is past its fence there.
         const { db } = server.deps;
         const transaction = db.transaction.bind(db);
         const failures: unknown[] = [];

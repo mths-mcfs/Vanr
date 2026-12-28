@@ -11,12 +11,6 @@ import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { type Called, call, ws } from "./route-calls";
 import { memberOf, seedWorkspace } from "./seed";
 
-// Pure-TS MIT CalDAV busy-time sync: live tests against real Hono + PGlite + local HTTP mock CalDAV servers.
-// Proves full PROPFIND/REPORT discovery with mixed DAV namespace styles, direct calendar URLs, legacy ICS
-// backward compatibility, sealed credential storage (never returned in API responses), SSRF/private-IP denial,
-// byte cap enforcement, and strict same-origin credential binding (cross-origin redirects and cross-origin
-// discovery hrefs NEVER receive Authorization or even a connection).
-
 const BASE = Date.parse("2026-11-02T10:00:00Z");
 const now = () => new Date(BASE);
 
@@ -116,7 +110,6 @@ END:VCALENDAR</cal:calendar-data>
   beforeAll(async () => {
     reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
 
-    // Foreign-origin trap server: must NEVER receive any request or Authorization header.
     trapServer = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
@@ -132,7 +125,6 @@ END:VCALENDAR</cal:calendar-data>
     });
     trapUrl = `http://127.0.0.1:${trapServer.port}`;
 
-    // Local mock CalDAV + ICS server.
     caldavServer = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
@@ -141,7 +133,6 @@ END:VCALENDAR</cal:calendar-data>
         const auth = req.headers.get("authorization");
         caldavRequests.push({ method: req.method, path: u.pathname, auth });
 
-        // Legacy ICS endpoint (no auth).
         if (u.pathname === "/legacy/feed.ics") {
           return new Response(
             [
@@ -158,7 +149,6 @@ END:VCALENDAR</cal:calendar-data>
           );
         }
 
-        // Cross-origin HTTP redirect trap.
         if (u.pathname === "/trap/redirect") {
           return new Response(null, {
             status: 307,
@@ -166,7 +156,6 @@ END:VCALENDAR</cal:calendar-data>
           });
         }
 
-        // Same-origin HTTP redirect (must succeed!).
         if (u.pathname === "/same-origin-redirect") {
           return new Response(null, {
             status: 307,
@@ -174,7 +163,6 @@ END:VCALENDAR</cal:calendar-data>
           });
         }
 
-        // All CalDAV endpoints require valid Basic auth.
         if (auth !== EXPECTED_AUTH) {
           return new Response("Unauthorized", {
             status: 401,
@@ -182,7 +170,6 @@ END:VCALENDAR</cal:calendar-data>
           });
         }
 
-        // Cross-origin principal href trap.
         if (u.pathname === "/trap/principal") {
           return new Response(
             `<?xml version="1.0" encoding="utf-8"?>
@@ -201,7 +188,6 @@ END:VCALENDAR</cal:calendar-data>
           );
         }
 
-        // Cross-origin calendar-home-set href trap.
         if (u.pathname === "/trap/home-set") {
           return new Response(
             `<?xml version="1.0" encoding="utf-8"?>
@@ -220,7 +206,6 @@ END:VCALENDAR</cal:calendar-data>
           );
         }
 
-        // Cross-origin calendar collection href trap (at Depth: 1 calendar listing).
         if (u.pathname === "/trap/calendar-href") {
           if (req.headers.get("depth") === "0") {
             return new Response(
@@ -258,7 +243,6 @@ END:VCALENDAR</cal:calendar-data>
           );
         }
 
-        // Oversized response (> 2 MB byte cap).
         if (u.pathname === "/dav/huge") {
           return new Response(`<multistatus xmlns="DAV:">${"x".repeat(2_100_000)}</multistatus>`, {
             status: 207,
@@ -266,7 +250,6 @@ END:VCALENDAR</cal:calendar-data>
           });
         }
 
-        // Non-multistatus XML response (must reject with outside_not_caldav).
         if (u.pathname === "/dav/not-caldav") {
           return new Response(`<html><body>Not a CalDAV server</body></html>`, {
             status: 200,
@@ -274,7 +257,6 @@ END:VCALENDAR</cal:calendar-data>
           });
         }
 
-        // S2: Depth 1 home listing with HTTP 500 on child resourcetype.
         if (u.pathname === "/dav/broken-home/" && req.method === "PROPFIND") {
           const depth = req.headers.get("depth");
           const body =
@@ -287,7 +269,6 @@ END:VCALENDAR</cal:calendar-data>
           });
         }
 
-        // S3: Multiple calendar-home-set hrefs (two same-origin homes; also one with foreign second home).
         if (u.pathname === "/dav/multi-home/" && req.method === "PROPFIND") {
           return new Response(
             `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/multi-home/</d:href><d:propstat><d:prop><c:calendar-home-set><d:href>/dav/multi-home/one/</d:href><d:href>/dav/multi-home/two/</d:href></c:calendar-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
@@ -321,7 +302,6 @@ END:VCALENDAR</cal:calendar-data>
           );
         }
 
-        // S8: Nested calendar under ordinary collection, cyclic collections, depth/count caps, cross-origin subfolder.
         if (req.method === "PROPFIND") {
           const ms = (inner: string) =>
             new Response(
@@ -402,7 +382,6 @@ END:VCALENDAR</cal:calendar-data>
           );
         }
 
-        // Calendar count cap tests: /dav/many/20/ (20 VEVENT + 1 VTODO) and /dav/many/21/ (21 VEVENT).
         const manyMatch = /^\/dav\/many\/(20|21)\/$/.exec(u.pathname);
         if (manyMatch && req.method === "PROPFIND") {
           const total = Number(manyMatch[1]);
@@ -489,7 +468,6 @@ END:VCALENDAR</c:calendar-data>
           );
         }
 
-        // Step 1: Discovery root -> current-user-principal (uppercase D: prefix).
         if (u.pathname === "/dav/" && req.method === "PROPFIND") {
           return new Response(
             `<?xml version="1.0" encoding="utf-8"?>
@@ -513,7 +491,6 @@ END:VCALENDAR</c:calendar-data>
           );
         }
 
-        // Step 2: Principal -> calendar-home-set (default xmlns="DAV:" with no prefix + cal: prefix).
         if (u.pathname === "/dav/principals/alice/" && req.method === "PROPFIND") {
           return new Response(
             `<?xml version="1.0" encoding="utf-8"?>
@@ -532,7 +509,6 @@ END:VCALENDAR</c:calendar-data>
           );
         }
 
-        // Step 3: Calendar home set -> Depth: 1 lists work (VEVENT), tasks (VTODO only), inbox (schedule-inbox).
         if (u.pathname === "/dav/calendars/alice/" && req.method === "PROPFIND") {
           return new Response(
             `<?xml version="1.0" encoding="utf-8"?>
@@ -582,7 +558,6 @@ END:VCALENDAR</c:calendar-data>
           );
         }
 
-        // Direct calendar URL PROPFIND (Depth: 0) OR Step 4 REPORT on work calendar.
         if (u.pathname === "/dav/calendars/alice/work/") {
           if (req.method === "PROPFIND") {
             return new Response(
@@ -676,9 +651,8 @@ END:VCALENDAR</c:calendar-data>
       host: `127.0.0.1:${caldavServer.port}`,
       kind: "caldav",
       error: null,
-      busyCount: 3, // ev1 (1) + recurring standup (2); transparent & canceled excluded
+      busyCount: 3,
     });
-    // Credentials and URL path never appear in API responses or plaintext DB columns.
     expect(JSON.stringify(created)).not.toContain("s3cr3t-pass!");
     expect(JSON.stringify(created)).not.toContain("alice");
 
@@ -697,12 +671,10 @@ END:VCALENDAR</c:calendar-data>
     expect(JSON.stringify(storedRows)).not.toContain("alice");
     expect(JSON.stringify(storedRows)).not.toContain("/dav/");
 
-    // VTODO-only tasks calendar and schedule-inbox were never queried with REPORT.
     expect(caldavRequests.some((r) => r.path.includes("/tasks/"))).toBe(false);
     expect(caldavRequests.some((r) => r.path.includes("/inbox/"))).toBe(false);
     expect(caldavRequests.filter((r) => r.method === "REPORT")).toHaveLength(1);
 
-    // Calendar range includes exact busy intervals without leaking event titles or locations.
     const range = ok<CalendarRange>(
       await call(
         ana,
@@ -717,7 +689,6 @@ END:VCALENDAR</c:calendar-data>
     ]);
     expect(JSON.stringify(range)).not.toContain("Secret Dentist");
     expect(JSON.stringify(range)).not.toContain("Secret Clinic");
-    // Other member doesn't see Ana's busy times or refresh her calendar.
     const betoRange = ok<CalendarRange>(
       await call(
         beto,
@@ -730,7 +701,6 @@ END:VCALENDAR</c:calendar-data>
       404,
     );
 
-    // Refresh updates busy times when the remote CalDAV server changes.
     reportEventsXml = makeWorkReportXml("Moved Meeting", "20261103T160000Z", "20261103T170000Z");
     const refreshed = ok<OutsideCalendar>(
       await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
@@ -755,7 +725,6 @@ END:VCALENDAR</c:calendar-data>
     const { workspaceId } = await seedWorkspace(server, ana, "Direct");
     const w = ws(workspaceId);
 
-    // Direct calendar URL (skips principal + home-set).
     caldavRequests.length = 0;
     const direct = ok<OutsideCalendar>(
       await call(ana, "POST", `${w}/calendar/outside-calendars`, {
@@ -773,7 +742,6 @@ END:VCALENDAR</c:calendar-data>
       "REPORT /dav/calendars/alice/work/",
     ]);
 
-    // Same-origin HTTP redirect succeeds.
     const sameRedir = ok<OutsideCalendar>(
       await call(ana, "POST", `${w}/calendar/outside-calendars`, {
         name: "Same Origin Redirect",
@@ -786,7 +754,6 @@ END:VCALENDAR</c:calendar-data>
     );
     expect(sameRedir).toMatchObject({ error: null, busyCount: 3, kind: "caldav" });
 
-    // Legacy plain ICS request (no kind/username/password) stays 100% compatible.
     const ics = ok<OutsideCalendar>(
       await call(ana, "POST", `${w}/calendar/outside-calendars`, {
         name: "Legacy ICS",
@@ -796,7 +763,6 @@ END:VCALENDAR</c:calendar-data>
     );
     expect(ics).toMatchObject({ error: null, busyCount: 1, kind: "ics" });
 
-    // Oversized XML response trips the 2 MB cap.
     const huge = ok<OutsideCalendar>(
       await call(ana, "POST", `${w}/calendar/outside-calendars`, {
         name: "Huge CalDAV",
@@ -830,7 +796,6 @@ END:VCALENDAR</c:calendar-data>
         201,
       );
       expect(res).toMatchObject({ error: "calendar.outside_cross_origin", busyCount: 0 });
-      // Foreign trap server must have received ZERO requests and ZERO Authorization headers.
       expect(trapRequests).toEqual([]);
     }
   });
@@ -847,7 +812,6 @@ END:VCALENDAR</c:calendar-data>
         const { workspaceId } = await seedWorkspace(strictServer, ana, "Strict");
         const w = ws(workspaceId);
 
-        // Private / loopback / cloud metadata IPs rejected before storing.
         for (const badUrl of [
           "https://127.0.0.1/dav/",
           "https://169.254.169.254/latest/meta-data",
@@ -865,7 +829,6 @@ END:VCALENDAR</c:calendar-data>
           expect((r.body as { error: { code: string } }).error.code).toBe("blocked_host");
         }
 
-        // Plaintext http and URL-embedded userinfo rejected.
         for (const badUrl of ["http://93.184.215.14/dav/", "https://alice:pw@93.184.215.14/dav/"]) {
           const r = await call(ana, "POST", `${w}/calendar/outside-calendars`, {
             name: "BadURL",
@@ -876,7 +839,6 @@ END:VCALENDAR</c:calendar-data>
           expect((r.body as { error: { code: string } }).error.code).toBe("invalid_url");
         }
 
-        // Input validation: credentials disallowed on ICS; password without username; colon/CRLF in username.
         expect(
           (
             await call(ana, "POST", `${w}/calendar/outside-calendars`, {
@@ -935,14 +897,12 @@ END:VCALENDAR</c:calendar-data>
     expect(created).toMatchObject({ error: null, busyCount: 3 });
 
     try {
-      // Self-closing namespaced empty multistatus clears busy times.
       reportEventsXml = `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"/>`;
       const clearedNs = ok<OutsideCalendar>(
         await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`),
       );
       expect(clearedNs).toMatchObject({ error: null, busyCount: 0 });
 
-      // Restore events, then clear with bare `<multistatus/>` (parsed as `doc.multistatus === ""`).
       reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
       expect(
         ok<OutsideCalendar>(await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`)),
@@ -957,7 +917,6 @@ END:VCALENDAR</c:calendar-data>
         await unreadOutside(server.deps, workspaceId, [ana.user.id], new Date(BASE + 7 * 86_400_000)),
       ).toEqual([]);
 
-      // S1: Restore events, then truncated XML must NOT clear busy times.
       reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
       expect(
         ok<OutsideCalendar>(await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`)),
@@ -972,7 +931,6 @@ END:VCALENDAR</c:calendar-data>
       reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
     }
 
-    // Non-multistatus XML/HTML still fails with calendar.outside_not_caldav.
     const badXml = ok<OutsideCalendar>(
       await call(ana, "POST", `${w}/calendar/outside-calendars`, {
         name: "Not CalDAV",
@@ -1037,14 +995,12 @@ END:VCALENDAR</c:calendar-data>
     expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([]);
 
     try {
-      // S1/S4: Listed event with 200 ETag and missing calendar-data must fail incomplete and clear readAt.
       reportEventsXml = `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/calendars/alice/work/ev1.ics</d:href><d:propstat><d:prop><d:getetag>"e1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
       expect(
         ok<OutsideCalendar>(await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`)),
       ).toMatchObject({ error: "calendar.outside_incomplete", busyCount: 3 });
       expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([ana.user.id]);
 
-      // S1: Empty/attributed response or propstat and malformed optional-prop status must fail incomplete, preserve busy times, and clear readAt.
       const okCalPropstat = `<d:propstat><d:prop><cal:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:bad-status-1\r\nDTSTART:20261103T140000Z\r\nDTEND:20261103T150000Z\r\nEND:VEVENT\r\nEND:VCALENDAR</cal:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>`;
       for (const badXml of [
         `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response/></d:multistatus>`,
@@ -1077,14 +1033,12 @@ END:VCALENDAR</c:calendar-data>
         code: "calendar.outside_incomplete",
       });
 
-      // Restore complete read so readAt is vouched for again.
       reportEventsXml = makeWorkReportXml("Secret Dentist", "20261103T140000Z", "20261103T150000Z");
       expect(
         ok<OutsideCalendar>(await call(ana, "POST", `${w}/calendar/outside-calendars/${created.id}/refresh`)),
       ).toMatchObject({ error: null, busyCount: 3 });
       expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([]);
 
-      // Response-level non-2xx status inside 207 Multi-Status must fail incomplete, preserve old busy, and clear readAt.
       reportEventsXml = `<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
   <d:response>
@@ -1113,7 +1067,6 @@ END:VCALENDAR</cal:calendar-data>
       expect(respErr).toMatchObject({ error: "calendar.outside_incomplete", busyCount: 3 });
       expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([ana.user.id]);
 
-      // Propstat-level non-2xx status on calendar-data must also fail incomplete and preserve previous busy times.
       reportEventsXml = `<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
   <d:response>
@@ -1134,7 +1087,6 @@ END:VCALENDAR</cal:calendar-data>
       expect(propErr).toMatchObject({ error: "calendar.outside_incomplete", busyCount: 3 });
       expect(await unreadOutside(server.deps, workspaceId, [ana.user.id], until)).toEqual([ana.user.id]);
 
-      // Missing optional getetag (404) alongside 200 calendar-data must still succeed.
       reportEventsXml = `<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
   <d:response>
@@ -1268,14 +1220,12 @@ END:VCALENDAR</c:calendar-data>
     expect(busy).toEqual([
       { start: new Date("2026-11-03T14:00:00.000Z"), end: new Date("2026-11-03T15:00:00.000Z") },
     ]);
-    // Verify guardedFetch really pinned the hostname to PUBLIC_IP and preserved Host + Authorization.
     expect(seen).toHaveLength(2);
     expect(
       seen.every((s) => s.url === `https://${PUBLIC_IP}/dav/work/` && s.host === "cal.example.test"),
     ).toBe(true);
     expect(seen.every((s) => s.auth === EXPECTED_AUTH)).toBe(true);
 
-    // A fetchExternal that silently follows a redirect to a foreign origin is still rejected.
     const foreignRedirectFetch = Object.assign(
       async () =>
         withResponseUrl(new Response("<multistatus/>", { status: 207 }), "https://evil.example/dav/", true),
@@ -1301,7 +1251,6 @@ END:VCALENDAR</c:calendar-data>
       ),
     ).rejects.toMatchObject({ code: "calendar.outside_cross_origin" });
 
-    // Even without `redirected = true`, a non-pinned foreign hostname in `res.url` is still rejected.
     const foreignHostFetch = Object.assign(
       async () =>
         withResponseUrl(
@@ -1331,8 +1280,6 @@ END:VCALENDAR</c:calendar-data>
       ),
     ).rejects.toMatchObject({ code: "calendar.outside_cross_origin" });
 
-    // With `allowPrivateNetworks = true`, a hostname pinned to a private IP in `res.url` is accepted,
-    // while an IP-literal URL whose response URL switches to a different IP is still rejected.
     const privatePinnedDeps = {
       config: { integrations: { allowPrivateNetworks: true, allowPlaintext: true } },
       fetchExternal: Object.assign(
@@ -1384,7 +1331,6 @@ END:VCALENDAR</c:calendar-data>
       ),
     ).rejects.toMatchObject({ code: "calendar.outside_cross_origin" });
 
-    // S6: Delayed DNS resolution past the sync deadline aborts before dialing raw fetch.
     let dialed = 0;
     const slowDnsFetch = guardedFetch(
       Object.assign(
@@ -1440,7 +1386,6 @@ END:VCALENDAR</c:calendar-data>
         201,
       );
 
-    // S2: Depth 1 home listing with HTTP 500 on child resourcetype must fail incomplete (not silent empty).
     expect(await addDav("Broken Home", "/dav/broken-home/")).toMatchObject({
       error: "calendar.outside_incomplete",
       busyCount: 0,
@@ -1449,7 +1394,6 @@ END:VCALENDAR</c:calendar-data>
       await unreadOutside(server.deps, workspaceId, [ana.user.id], new Date(BASE + 7 * 86_400_000)),
     ).toEqual([ana.user.id]);
 
-    // S3: Two same-origin calendar-home-set hrefs are both discovered and synced; foreign second href rejected.
     expect(await addDav("Multi Home", "/dav/multi-home/")).toMatchObject({ error: null, busyCount: 2 });
     trapRequests.length = 0;
     expect(await addDav("Multi Home Trap", "/dav/multi-home-trap/")).toMatchObject({
@@ -1478,7 +1422,6 @@ END:VCALENDAR</c:calendar-data>
       return { u, workspaceId, addDav };
     };
 
-    // S2: Two homes sync 2 intervals, then malformed discovery entries in home one must fail incomplete, keep 2 busy, and mark unread.
     const s2 = await makeUser("S2MalformedHome");
     const mh = await s2.addDav("Two Homes", "/dav/multi-home/");
     expect(mh).toMatchObject({ error: null, busyCount: 2 });
@@ -1520,13 +1463,11 @@ END:VCALENDAR</c:calendar-data>
       multiHomeOneOverride = null;
     }
 
-    // S8: Nested calendar under an ordinary collection and cyclic collection links both discover and sync cleanly.
     const nested = await makeUser("S8Nested");
     expect(await nested.addDav("Nested", "/dav/nested/")).toMatchObject({ error: null, busyCount: 1 });
     expect(await nested.addDav("Cycle", "/dav/cycle/")).toMatchObject({ error: null, busyCount: 1 });
     expect(await unreadOutside(server.deps, nested.workspaceId, [nested.u.user.id], until)).toEqual([]);
 
-    // S8: Exceeding nested depth or collection-visit caps fails with outside_too_complex and marks unread.
     for (const [label, path] of [
       ["S8Deep", "/dav/deep/0/"],
       ["S8Wide", "/dav/wide/"],
@@ -1541,7 +1482,6 @@ END:VCALENDAR</c:calendar-data>
       ]);
     }
 
-    // S8: Cross-origin nested subfolder href is rejected before connecting.
     const trap = await makeUser("S8Trap");
     trapRequests.length = 0;
     expect(await trap.addDav("Nested Trap", "/dav/nested-trap/")).toMatchObject({
@@ -1550,8 +1490,6 @@ END:VCALENDAR</c:calendar-data>
     });
     expect(trapRequests).toEqual([]);
 
-    // RFC 3986 §6.2.2.1 & §6.2.2.2: percent-escape hex case and unreserved chars normalize to match self-rows,
-    // while reserved `%2F` is uppercased without being decoded to `/`.
     const pctExpected = [
       { start: new Date("2026-11-05T12:00:00.000Z"), end: new Date("2026-11-05T13:00:00.000Z") },
     ];

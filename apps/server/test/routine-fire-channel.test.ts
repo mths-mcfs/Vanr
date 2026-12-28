@@ -1,5 +1,3 @@
-// The channel a routine's run records on every path that writes one (a scheduled fire, its missed row, a retry), what
-// opening the fire's DM does with an archived agent, and the `running` flag only for a run the person sees.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -144,7 +142,6 @@ describe("a run in progress", () => {
       const reg = await registerFire(server.deps, r.id, { trigger: "webhook", key: newId("k") });
       if (reg.duplicate) throw new Error("duplicate fire");
       expect(reg.run.channelId).toBe(general);
-      // The target moved to #secret before the run started.
       await server.deps.db
         .update(routines)
         .set({ target: { kind: "channel", channelId: priv } })
@@ -178,7 +175,6 @@ describe("a routine's running flag", () => {
           .where(and(eq(channels.workspaceId, workspaceId), eq(channels.name, "general")))
       )[0]?.id;
       if (!general) throw new Error("no #general");
-      // The routine now posts in #general, but the run in progress is from when it pointed at #secret.
       const r = await newRoutine({
         target: { kind: "channel", channelId: general },
         runningSince: new Date(),

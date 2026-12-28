@@ -1,6 +1,3 @@
-// Memory: immutable versions and restore, the three stores, the store cap, and the agent's instruction versions
-// (through the agent routes). The agent's tools (remember, the memory tool, flag A) wait for the runtime (P16). Where the origin had the agent
-// write a memory through a run, the test writes the same row with `createMemory` and the agent as its author.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { InstructionVersion, Memory, MemoryVersion } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -22,7 +19,6 @@ afterAll(() => server.stop(), SERVER_TEST_MS);
 let n = 0;
 const email = (who: string) => `${who}${++n}@memory.test`;
 
-/** Ana (the workspace's owner, responsible for Lia) and Beto (a member). */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Memory");
@@ -49,7 +45,6 @@ class ApiError extends Error {
   }
 }
 
-/** A request of `who` to the workspace's API; non-2xx answers come back as `{ status, code }`. */
 async function call<T>(
   who: Person,
   workspaceId: string,
@@ -83,7 +78,6 @@ const update = (who: Person, workspaceId: string, memoryId: string, data: Record
 const create = (who: Person, workspaceId: string, data: Record<string, unknown>) =>
   call<Memory>(who, workspaceId, "POST", "/memories", data);
 
-/** What `remember` writes in the agent's store (the run comes with S6). */
 async function remembered(t: Awaited<ReturnType<typeof team>>, text: string) {
   const at = new Date();
   return createMemory(
@@ -116,18 +110,16 @@ describe("memory: origin, versions and restore", () => {
       if (!mem) throw new Error("no memory");
       const e1 = await update(ana, workspaceId, mem.id, { text: "v2" });
       await update(ana, workspaceId, mem.id, { text: "v3", expectedSha256: e1.sha256, reason: "adjustment" });
-      // The person opened v2 and someone else already saved v3: it doesn't overwrite.
       expect(
         (await apiError(update(ana, workspaceId, mem.id, { text: "v4", expectedSha256: e1.sha256 }))).code,
       ).toBe("memory.changed");
-      await update(ana, workspaceId, mem.id, { pinned: true }); // pinning is not a version
+      await update(ana, workspaceId, mem.id, { pinned: true });
       const before = await versions(ana, workspaceId, mem.id);
       expect(before.map((v) => [v.seq, v.op, v.text, v.reason])).toEqual([
         [1, "create", "v1", "remember"],
         [2, "update", "v2", ""],
         [3, "update", "v3", "adjustment"],
       ]);
-      // Beto doesn't edit Lia's memory, so he doesn't restore it.
       const restore = (who: Person, versionId: string, reason?: string) =>
         call<Memory>(who, workspaceId, "POST", `/memories/${mem.id}/versions/${versionId}/restore`, {
           reason,
@@ -145,7 +137,6 @@ describe("memory: origin, versions and restore", () => {
         reason: "it was right",
       });
       expect(after[3]?.author).toEqual({ type: "person", id: ana.user.id });
-      // Archiving and unarchiving too.
       await update(ana, workspaceId, mem.id, { archived: true });
       expect((await versions(ana, workspaceId, mem.id)).at(-1)?.op).toBe("archive");
     },
@@ -159,7 +150,6 @@ describe("the three stores", () => {
     async () => {
       const t = await team();
       const { workspaceId, ana, beto, lia } = t;
-      // Beto keeps a preference in his store (the memory tool's create, with the agent as its writer).
       const at = new Date();
       await createMemory(
         server.deps.db,
@@ -180,7 +170,6 @@ describe("the three stores", () => {
         },
         { author: { type: "agent", id: lia.id, runId: null }, reason: "memory create" },
       );
-      // In the API, Beto's store is his alone, and it shows neither in the agent's store nor in the conversation.
       const mine = (who: Person) =>
         call<{ memories: Memory[] }>(who, workspaceId, "GET", "/memories/mine").then((r) => r.memories);
       const [pref] = await mine(beto);
@@ -254,10 +243,6 @@ describe("the three stores", () => {
 });
 
 describe("instruction versions", () => {
-  /**
-   * Lia made through the agents route, so her first version is the one the route writes. The route makes the
-   * Principal Agent only in a workspace with no active agent, so the one the workspace started with is archived first.
-   */
   async function withLia() {
     const ana = await signedIn(server, "Ana", email("ana"));
     const { workspaceId, general } = await seedWorkspace(server, ana, "Memory");
@@ -297,7 +282,6 @@ describe("instruction versions", () => {
         instructions: "Serves customers. Briefly.",
         instructionsReason: "long answers",
       });
-      // The same text is no version.
       await call(ana, workspaceId, "PATCH", `/agents/${lia.id}`, {
         instructions: "Serves customers. Briefly.",
       });
@@ -309,8 +293,6 @@ describe("instruction versions", () => {
         text: "Serves customers. Briefly.",
       });
 
-      // An accepted proposal writes a version with the proposal; undoing it writes another. The proposal is the
-      // row the agent's propose tool writes (the run comes with the runtime, P16).
       const proposalId = newId("prp");
       await server.deps.db.insert(schema.proposals).values({
         id: proposalId,
@@ -335,7 +317,6 @@ describe("instruction versions", () => {
       list = await instructionVersions(ana, workspaceId, lia.id);
       expect(list[0]).toMatchObject({ seq: 4, source: "undo", text: "Serves customers. Briefly." });
 
-      // Going back to the first = writing its text again (nothing old changes).
       const before = JSON.stringify(await instructionVersions(ana, workspaceId, lia.id));
       const first = list.find((v) => v.seq === 1);
       const restore = (who: Person, reason?: string) =>

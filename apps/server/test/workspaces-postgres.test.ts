@@ -1,12 +1,4 @@
-// A workspace's owners on a real Postgres. The server's pool runs transactions on several connections, so what
-// keeps a workspace from losing its last owner, when two owners demote each other or leave at once, is the lock
-// on the workspace row that every role change and removal takes before it reads the roles and counts the owners.
-//
-// The "forced" tests don't count on the scheduler: the database double of lock-double.ts holds the first
-// transaction right after it counted the other owners until the second one is seen waiting on a lock or done.
-// With VANR_TEST_DROP_LOCKS=1 the same double leaves the lock out: the CI postgres job runs that mode too and
-// expects these tests to fail on their outcome (LOCK_OUTCOME_MISMATCH), which proves they catch a missing lock.
-// These run only in the CI postgres job.
+// VANR_TEST_DROP_LOCKS=1 removes lock; CI expects LOCK_OUTCOME_MISMATCH.
 import { describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
@@ -20,7 +12,6 @@ import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 
 const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipped: ${NO_POSTGRES})`);
 
-/** A workspace with two owners, Ana and Bia. */
 async function withTwoOwners(
   prefix: string,
   run: (
@@ -49,7 +40,6 @@ async function withTwoOwners(
   }
 }
 
-/** `A:ok`, or the side and the HTTP status and code it got. */
 const result = (side: string, p: Promise<void>) =>
   p.then(
     () => `${side}:ok`,
@@ -88,8 +78,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("a workspace's last owner on Post
 
   test("forced: the second of two owners demoting each other waits on the workspace's lock and no longer can", async () => {
     await withTwoOwners("own_demote", async (server, admin, { workspaceId, ana, bia }) => {
-      // A holds right after counting the other owners. With the lock B waits for A and then is no owner anymore;
-      // without it, B counts Ana as the other owner too and both demotions go through.
       const run = await forcedPair(
         admin,
         "owner-demote",

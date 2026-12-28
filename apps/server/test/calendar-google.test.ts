@@ -1,6 +1,3 @@
-// Google Calendar both ways against a Google simulated through `fetchExternal`: OAuth (code, refresh,
-// `invalid_grant`), events.list with `syncToken` and pages, the 410, writes (insert, patch, delete) and the push
-// channel (`watch`, `channels/stop`). The server's clock moves to expire a token and a channel without waiting.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { CalendarEvent, CalendarRange, GoogleCalendarStatus } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -38,43 +35,29 @@ const json = (status: number, body: unknown) =>
 const idToken = (email: string) =>
   `x.${Buffer.from(JSON.stringify({ email, email_verified: true })).toString("base64url")}.sig`;
 
-/** The primary calendar of one Google account, with what the server calls on it. */
 class FakeGoogle {
   events = new Map<string, GEvent>();
   seq = 0;
   n = 0;
   email = "ana@gmail.test";
   access = "";
-  /** Every access token given since the reset: two links of one account each keep theirs. */
   tokens = new Set<string>();
   refreshFails = false;
-  /** What the person allowed on the consent screen. */
   granted = "openid email https://www.googleapis.com/auth/calendar.events";
-  /** The next list with a `syncToken` answers 410. */
   gone = false;
   watches: { id: string; token: string; address: string }[] = [];
   stops: string[] = [];
   refreshes = 0;
   inserts = 0;
-  /** A patch on a deleted event: Google brings it back (`status: confirmed`) or answers 404. */
   deletedPatch: "restore" | "gone" = "restore";
-  /** Hold the next inserts, one each, until released (a round that outlives its lease). */
   holds: { reached: () => void; release: Promise<void> }[] = [];
-  /** Deletes answer 503 (an outage while the copies leave). */
   deleteFails = false;
-  /** Hold the next deletes, one each, until released (a removal still on its way). */
   deleteHolds: { reached: () => void; release: Promise<void> }[] = [];
-  /** Hold the next patches, one each, until released (a change still on its way). */
   patchHolds: { reached: () => void; release: Promise<void> }[] = [];
-  /** Hold the answers of the next patches, already saved, one each, until released (a slow answer). */
   patchReplyHolds: { reached: () => void; release: Promise<void> }[] = [];
-  /** Every patch's body, in order. */
   patches: { id: string; body: Record<string, unknown> }[] = [];
-  /** Hold the next reads of one event, one each, until released (Google slow to answer). */
   getHolds: { reached: () => void; release: Promise<void> }[] = [];
-  /** Runs at each code exchange (something that happens while the person is on the consent screen). */
   onExchange: (() => Promise<void>) | null = null;
-  /** Runs at each list (a notice that arrives while a read is under way). */
   onList: (() => Promise<void>) | null = null;
 
   reset(email: string) {
@@ -152,10 +135,8 @@ class FakeGoogle {
           this.gone = false;
           return json(410, { error: "gone" });
         }
-        // An incremental read: everything changed after the token, deletions included. A full one: what exists.
         const since = st ? Number(st.slice(3)) : -1;
         const all = st ? [...this.events.values()].filter((e) => e.seq > since) : this.live();
-        // A span (the days the window added): what overlaps it, as Google answers.
         const [tMin, tMax] = [url.searchParams.get("timeMin"), url.searchParams.get("timeMax")];
         const at = (w: When) => Date.parse(w.dateTime ?? `${w.date}T00:00:00Z`);
         const spanned = all.filter(
@@ -177,7 +158,6 @@ class FakeGoogle {
           await hold.release;
         }
         const e = JSON.parse(body);
-        // An id chosen by the sender: Google refuses one that exists, even deleted.
         if (e.id && (!/^[0-9a-v]{5,1024}$/.test(e.id) || this.events.has(e.id)))
           return json(e.id && this.events.has(e.id) ? 409 : 400, { error: "duplicate" });
         return json(200, { id: this.put(e) });
@@ -256,7 +236,6 @@ beforeAll(async () => {
   });
 }, SERVER_TEST_MS);
 afterAll(() => server.stop(), SERVER_TEST_MS);
-// Each test disconnects what it connected, even when it fails: one test's sweep doesn't reach another's calendar.
 const connected: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   for (const off of connected.splice(0)) await off().catch(() => {});
@@ -314,7 +293,6 @@ async function seen(p: Person, w: string): Promise<CalendarEvent[]> {
 }
 const titles = async (p: Person, w: string) => (await seen(p, w)).map((e) => e.title).sort();
 
-/** Holds the next insert at Google: `atInsert` when it arrives, `release` lets it go on. */
 function holdNextInsert() {
   let reached = () => {};
   let release = () => {};
@@ -360,7 +338,6 @@ function holdNextPatch() {
   return { atPatch, release };
 }
 
-/** Holds the answer of the next patch at Google, the change already saved: `atReply`, then `release`. */
 function holdNextPatchReply() {
   let reached = () => {};
   let release = () => {};
@@ -407,7 +384,6 @@ const cleanups = (workspaceId: string) =>
     .from(schema.googleCalendarCleanups)
     .where(eq(schema.googleCalendarCleanups.workspaceId, workspaceId));
 
-/** Google's notice on the open channel (the latest `watch`), as Google sends it: without a body. */
 async function notify(token?: string) {
   const w = google.watches.at(-1);
   if (!w) throw new Error("no channel");
@@ -456,7 +432,6 @@ describe("Google Calendar both ways", () => {
       `${raw.slice(0, mid)}${raw[mid] === "A" ? "B" : "A"}${raw.slice(mid + 1)}`,
     );
 
-    // Signed in but the calendar left unticked: no connection.
     google.granted = "openid email";
     const partial = await callback(ana, `code=good-code&state=${state}`);
     expect(partial.headers.get("location")).toBe(
@@ -465,7 +440,6 @@ describe("Google Calendar both ways", () => {
     expect(await status(ana, w)).toMatchObject({ email: null });
     google.granted = "openid email https://www.googleapis.com/auth/calendar.events";
 
-    // Attack: Ana's consent link sent to Beto doesn't link Beto's calendar to Ana's account.
     const stolen = await callback(beto, `code=good-code&state=${state}`);
     expect(stolen.status).toBe(400);
     expect(((await stolen.json()) as { error: { code: string } }).error.code).toBe("calendar.google_state");
@@ -488,12 +462,10 @@ describe("Google Calendar both ways", () => {
     });
     expect(google.watches).toHaveLength(1);
     expect(google.watches[0]?.address).toBe("https://hooks.test/api/v1/hooks/google-calendar");
-    // What came from Google is Ana's only: Beto, in the same workspace, doesn't see it.
     expect(await titles(ana, w)).toEqual(["Dentist", "Lunch", "Vacation"]);
     expect(await titles(beto, w)).toEqual([]);
     const vacation = (await seen(ana, w)).find((e) => e.title === "Vacation");
     expect(vacation).toMatchObject({ allDay: true, startDate: "2026-11-10", endDate: "2026-11-11" });
-    // Nothing goes back to Google: what came from there doesn't become a copy.
     expect(google.live()).toHaveLength(3);
 
     await disconnect(ana, w);
@@ -521,7 +493,6 @@ describe("Google Calendar both ways", () => {
       end: hour(11, 3),
       participants: [{ type: "person", id: ana.user.id }],
     });
-    // An event of Beto's only: not on Ana's calendar, so not on her Google.
     await createEvent(beto, w, {
       title: "Beto's only",
       start: hour(8),
@@ -538,24 +509,20 @@ describe("Google Calendar both ways", () => {
     const copy = google.byTitle("All hands")[0];
     expect(copy?.start).toEqual({ dateTime: hour(10) });
     expect(copy?.extendedProperties?.private?.vanrOrigin).toBeTruthy();
-    // The next read recognises the copies: nothing shows twice here.
     expect(await notify()).toBe(204);
     expect(await titles(ana, w)).toEqual(["1:1", "All hands", "Focus"]);
     expect(await status(ana, w)).toMatchObject({ sent: 3, imported: 0 });
 
-    // Changed here: changed there.
     await updateEvent(beto, w, all.id, { title: "All hands (room 2)", location: "Room 2" });
     await settle();
     expect(google.byTitle("All hands (room 2)")[0]?.location).toBe("Room 2");
 
-    // Editing there the copy of an event with someone else doesn't change it here: the copy is redone.
     const copyId = google.byTitle("1:1")[0]?.id ?? "";
     google.edit(copyId, { summary: "changed at Google" });
     expect(await notify()).toBe(204);
     expect((await seen(beto, w)).find((e) => e.id === oneOnOne.id)?.title).toBe("1:1");
     expect(google.events.get(copyId)?.summary).toBe("1:1");
 
-    // On an event of Ana's only, editing the copy there counts here; deleting there deletes here.
     const focusCopy = google.byTitle("Focus")[0]?.id ?? "";
     google.edit(focusCopy, { summary: "Deep focus", end: { dateTime: hour(12, 3) } });
     expect(await notify()).toBe(204);
@@ -567,14 +534,12 @@ describe("Google Calendar both ways", () => {
     expect(await notify()).toBe(204);
     expect((await seen(ana, w)).some((e) => e.id === focus.id)).toBe(false);
 
-    // Deleted here: gone there. Ana stops taking part: gone there too.
     await removeEvent(beto, w, all.id);
     await updateEvent(beto, w, oneOnOne.id, { participants: [{ type: "person", id: beto.user.id }] });
     await settle();
     expect(google.live()).toEqual([]);
     expect(await status(ana, w)).toMatchObject({ sent: 0 });
 
-    // An event Ana made with nobody in it is the workspace's: her edits and deletes there don't change it here.
     const townHall = await createEvent(ana, w, { title: "Town hall", start: hour(13), end: hour(14) });
     await settle();
     const hallCopy = google.byTitle("Town hall")[0]?.id ?? "";
@@ -601,7 +566,6 @@ describe("Google Calendar both ways", () => {
     const [copy] = google.byTitle("Planning");
     expect(copy?.id).toMatch(/^[0-9a-v]{40}$/);
 
-    // Disconnecting deletes the copies sent from here; connecting again sends the copy back, under the new link's id.
     await disconnect(ana, w);
     await settle();
     expect(google.byTitle("Planning")).toEqual([]);
@@ -611,7 +575,6 @@ describe("Google Calendar both ways", () => {
     expect(again?.id).not.toBe(copy?.id);
     expect(await status(ana, w)).toMatchObject({ sent: 1, imported: 0 });
 
-    // Deleted there, and Google won't bring that id back: the copy goes again with an id Google gives.
     google.edit(again?.id ?? "", { status: "cancelled" });
     google.deletedPatch = "gone";
     ok(await call(ana, "POST", `${w}/calendar/google/sync`));
@@ -619,8 +582,6 @@ describe("Google Calendar both ways", () => {
     expect(live).toHaveLength(1);
     expect(live[0]?.id).not.toBe(again?.id);
 
-    // Google refuses the token when she disconnects, so that copy stays there, kept for removal. Linking that account
-    // again removes it: the new link's copy is the only one, each time.
     for (let round = 0; round < 2; round++) {
       const [left] = google.byTitle("Planning");
       google.refreshFails = true;
@@ -649,9 +610,7 @@ describe("Google Calendar both ways", () => {
     const conn = await connection(workspaceId, ana.user.id);
     const first = holdNextInsert();
     const second = holdNextInsert();
-    // Both held inserts go and the clock comes back even when a check fails: the cleanup never waits on them.
     try {
-      // The change wakes the first round, which stops at the insert (a slow Google).
       await createEvent(beto, w, {
         title: "Review",
         start: hour(14, 2),
@@ -662,18 +621,15 @@ describe("Google Calendar both ways", () => {
         ],
       });
       await first.atInsert;
-      // Past the lease (2 min): another round takes the calendar and also reaches the insert.
       skew += 3 * 60_000;
       const late = syncGoogle(server.deps, conn.id);
       await second.atInsert;
       const lease = (await connection(workspaceId, ana.user.id)).syncingUntil;
       expect(lease?.getTime()).toBeGreaterThan(now().getTime());
-      // The first one ends: it writes the copy but doesn't release the lease, which is the second's.
       first.release();
       await new Promise((r) => setTimeout(r, 300));
       expect((await connection(workspaceId, ana.user.id)).syncingUntil?.getTime()).toBe(lease?.getTime());
       expect(google.byTitle("Review")).toHaveLength(1);
-      // The second finds the copy by its id (409) and adopts it; the lease goes at the end.
       second.release();
       await late;
       await settle();
@@ -706,13 +662,11 @@ describe("Google Calendar both ways", () => {
         ],
       });
       await first.atInsert;
-      // Past the first round's lease, the rename wakes another round, which sends the copy with the new title.
       skew += 3 * 60_000;
       await updateEvent(beto, w, event.id, { title: "Review moved" });
       await until(() => google.byTitle("Review moved").length === 1);
       await until(async () => (await connection(workspaceId, ana.user.id)).syncingUntil === null);
       expect(google.byTitle("Review moved")).toHaveLength(1);
-      // The first round's insert answers 409; it has no lease left, so it stops before patching the old title.
       first.release();
       await settle();
       expect(google.byTitle("Review")).toEqual([]);
@@ -732,7 +686,6 @@ describe("Google Calendar both ways", () => {
     expect(blank.status).toBe(404);
     await settle();
     expect(await titles(ana, w)).toEqual([]);
-    // The right notice (no body, no JSON, as Google sends it) brings the event.
     expect(await notify()).toBe(204);
     expect(await titles(ana, w)).toEqual(["New there"]);
   }, 60_000);
@@ -751,7 +704,6 @@ describe("Google Calendar both ways", () => {
     await settle();
     expect(await titles(ana, w)).toEqual(["A", "B", "C", "From here"]);
 
-    // The read token expired (410) and B left the calendar without notice: the full read drops B here.
     const b = google.byTitle("B")[0]?.id ?? "";
     google.events.delete(b);
     google.gone = true;
@@ -762,7 +714,6 @@ describe("Google Calendar both ways", () => {
     });
     expect(await titles(ana, w)).toEqual(["A", "C", "From here"]);
 
-    // Six and a half days later: the channel expires tomorrow and the access token expired. The sweep renews both.
     const first = google.watches[0]?.id;
     skew += 6.5 * DAY;
     expect(await googleSweep(server.deps)).toBe(1);
@@ -772,7 +723,6 @@ describe("Google Calendar both ways", () => {
     expect(google.stops).toEqual([first ?? ""]);
     expect(await notify()).toBe(204);
 
-    // Google revoked access: the screen asks to connect again and the sweep doesn't insist.
     google.refreshFails = true;
     skew += 2 * 3_600_000;
     expect(ok(await call(ana, "POST", `${w}/calendar/google/sync`))).toMatchObject({ error: "reconnect" });
@@ -782,8 +732,6 @@ describe("Google Calendar both ways", () => {
     await settle();
     expect(google.refreshes).toBe(tries);
 
-    // Connecting again clears the error. Disconnecting drops here what came from there, and the copy sent from here
-    // leaves Google Calendar.
     google.refreshFails = false;
     await connect(ana, workspaceId);
     expect(await status(ana, w)).toMatchObject({ error: null, imported: 2, sent: 1 });
@@ -823,7 +771,6 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
       ],
     });
     await settle();
-    // Both copies vanish without a trace (Google drops old deletions) and the read token expires.
     for (const title of ["Dentist", "Review"]) google.events.delete(google.byTitle(title)[0]?.id ?? "");
     google.gone = true;
     ok(await sync(ana, w));
@@ -846,7 +793,6 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
       end: { dateTime: new Date(BASE + 200 * DAY + 3_600_000).toISOString() },
     });
     await connect(ana, workspaceId);
-    // Day 400 is past the year the import reads; day 200 is in it, but past the 180 days sent from here.
     expect((await entries(workspaceId)).map((e) => e.title).sort()).toEqual(["Trip"]);
     const event = await createEvent(ana, w, {
       title: "Offsite",
@@ -855,7 +801,6 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
       participants: [{ type: "person", id: ana.user.id }],
     });
     await settle();
-    // Moved to day 181: the copy moves with it instead of leaving Google.
     const farStart = new Date(BASE + 181 * DAY).toISOString();
     await updateEvent(ana, w, event.id, {
       start: farStart,
@@ -863,12 +808,10 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
     });
     await settle();
     expect(google.byTitle("Offsite").map((e) => e.start.dateTime)).toEqual([farStart]);
-    // The trip from Google, renamed here: Google gets the new name.
     const here = (await entries(workspaceId)).find((e) => e.title === "Trip");
     await updateEvent(ana, w, here?.id ?? "", { title: "Trip to Lisbon" });
     await settle();
     expect(google.events.get(trip)?.summary).toBe("Trip to Lisbon");
-    // Forty days on, day 400 is inside the year: it comes in though nothing changed on it.
     try {
       skew += 40 * DAY;
       ok(await sync(ana, w));
@@ -883,7 +826,6 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
     const { ana, workspaceId } = await team("ana-turns@gmail.test");
     await connect(ana, workspaceId);
     const healthy = await connection(workspaceId, ana.user.id);
-    // Five teammates whose links fail every time (their tokens can't be read), last tried an hour before Ana's.
     const longAgo = new Date(now().getTime() - 3_600_000);
     const failing: string[] = [];
     for (let i = 0; i < 5; i++) {
@@ -934,19 +876,16 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
     const synced = (await connection(workspaceId, ana.user.id)).syncedAt;
     const pages = GOOGLE_LIMITS.pages;
     try {
-      // Two pages of two per round. Item 0 vanished from Google, and the read token expired: a full read.
       GOOGLE_LIMITS.pages = 2;
       google.events.delete(google.byTitle("Item 0")[0]?.id ?? "");
       google.gone = true;
       skew += 60_000;
       ok(await sync(ana, w));
-      // The read stopped at item 5: nothing left here yet, and the read isn't counted as done.
       expect(await titles(ana, w)).toHaveLength(9);
       const capped = await connection(workspaceId, ana.user.id);
       expect(capped.syncedAt?.getTime()).toBe(synced?.getTime());
       expect(capped.pageToken).not.toBe(null);
       expect(capped.dirty).toBe(true);
-      // The next round goes on from item 5 and reaches the end: only then does item 0 leave here.
       ok(await sync(ana, w));
       expect(await titles(ana, w)).toEqual([
         "Item 1",
@@ -971,7 +910,6 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
     const { ana, workspaceId, w } = await team("ana-race@gmail.test");
     await connect(ana, workspaceId);
     const conn = await connection(workspaceId, ana.user.id);
-    // A round's import commits right as the unlinking starts its write.
     const real = server.deps.db;
     let landed = false;
     const land = async () => {
@@ -1042,7 +980,6 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
     const feed = ok(await call(beto, "POST", `${w}/calendar/feed`), 201) as { url: string };
     const path = new URL(feed.url).pathname;
     expect((await beto.browser.fetch(path)).status).toBe(200);
-    // Two shared events to send: the round stops at the first insert, and Beto is removed meanwhile.
     const inserts = google.inserts;
     const held = holdNextInsert();
     for (const title of ["First", "Second"])
@@ -1062,7 +999,6 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
       held.release();
     }
     await settle();
-    // The insert that was already at Google went; the next write didn't, and the copies sent leave Google.
     expect(google.inserts).toBe(inserts + 1);
     expect(google.byTitle("Second")).toEqual([]);
     expect(google.live().filter((e) => e.extendedProperties?.private?.vanrOrigin)).toEqual([]);
@@ -1072,7 +1008,6 @@ describe("Google Calendar: what a full read, the window, the sweep and an unlink
         .from(schema.googleCalendarConnections)
         .where(eq(schema.googleCalendarConnections.workspaceId, workspaceId)),
     ).toEqual([]);
-    // Back in the workspace, the old address stays dead.
     await server.deps.db
       .insert(schema.members)
       .values({ workspaceId, userId: beto.user.id, role: "member", handle: `beto${n}` });
@@ -1087,7 +1022,6 @@ test("a round that ends after its person was removed doesn't clear the mark that
   const conn = await connection(workspaceId, beto.user.id);
   const real = server.deps.db;
   let removed = false;
-  // Beto is removed just as the round writes its ending, after its last step checked he was still in.
   server.deps.db = new Proxy(real, {
     get: (db, key) => {
       if (key !== "update") {
@@ -1132,7 +1066,6 @@ test("a notice that comes during the round's last pass stays pending for the swe
   const { ana, workspaceId } = await team("ana-busy@gmail.test");
   await connect(ana, workspaceId);
   const conn = await connection(workspaceId, ana.user.id);
-  // Every read gets a notice while it runs: each pass has one more to answer, the last one included.
   google.onList = async () => {
     await server.deps.db
       .update(schema.googleCalendarConnections)
@@ -1196,7 +1129,6 @@ test("someone who left the workspace: the sweep no longer reads their Google cal
     .where(and(eq(schema.members.workspaceId, workspaceId), eq(schema.members.userId, beto.user.id)));
   expect(await googleSweep(server.deps)).toBe(0);
   skew = 0;
-  // Beto can't disconnect any more: the connection goes with the test.
   connected.pop();
   await server.deps.db
     .delete(schema.googleCalendarConnections)
@@ -1289,7 +1221,6 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     const gym = await own(ana, w, "Gym");
     await settle();
     const [old] = google.byTitle("Gym");
-    // Google is down for deletes while she disconnects and links the same account again.
     google.deleteFails = true;
     await disconnect(ana, w);
     await settle();
@@ -1297,7 +1228,6 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     await connect(ana, workspaceId);
     expect(google.byTitle("Gym")).toHaveLength(2);
     expect(await status(ana, w)).toMatchObject({ sent: 1, imported: 0 });
-    // Google is back: the next round removes the old copy, and reading its removal deletes nothing here.
     google.deleteFails = false;
     ok(await sync(ana, w));
     ok(await sync(ana, w));
@@ -1317,8 +1247,6 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
       const [old] = google.byTitle("Gym");
       await disconnect(ana, w);
       await held.atDelete;
-      // Linked again while that removal waits at Google (the helper would wait for it to end), and the new link's
-      // own removal of it fails for now: its first read sees the old copy still there.
       google.deleteFails = true;
       const state = (await consentUrl(ana, w)).searchParams.get("state") ?? "";
       expect((await callback(ana, `code=good-code&state=${encodeURIComponent(state)}`)).status).toBe(302);
@@ -1347,7 +1275,6 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     const stateOf = async () => (await consentUrl(ana, w)).searchParams.get("state") ?? "";
     const [second, first] = [await stateOf(), await stateOf()];
     connected.push(() => disconnect(ana, w));
-    // The second account's return pauses right after it read the link, inside its transaction or out of it.
     const real = server.deps.db;
     let armed = true;
     let reached = () => {};
@@ -1358,7 +1285,6 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     const gate = new Promise<void>((r) => {
       open = r;
     });
-    // A query on the link that, once awaited, waits at the gate after it read.
     const gated = <Q extends object>(q: Q): Q =>
       new Proxy(q, {
         get: (target, k) => {
@@ -1410,14 +1336,12 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
       google.reset("ana-second@gmail.test");
       const back = callback(ana, `code=good-code&state=${encodeURIComponent(second)}`);
       await atRead;
-      // The first account's return comes while the second holds its read of the link.
       google.reset("ana-first@gmail.test");
       const front = callback(ana, `code=good-code&state=${encodeURIComponent(first)}`).then((res) => {
         firstDone = true;
         return res;
       });
       await new Promise((r) => setTimeout(r, 300));
-      // It decides only after the second one is written.
       expect(firstDone).toBe(false);
       open();
       expect((await back).status).toBe(302);
@@ -1427,7 +1351,6 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
       open();
       server.deps.db = real;
     }
-    // The fake shows the calendar of the account the link ended on; that account's read token expires.
     const conn = await connection(workspaceId, ana.user.id);
     if (conn.email !== google.email) google.reset(conn.email);
     google.gone = true;
@@ -1477,7 +1400,6 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     try {
       stale = syncGoogle(server.deps, conn.id);
       await atApply;
-      // She brings the copy back on Google; past the lease, a newer round reads it and ends.
       google.edit(copy?.id ?? "", { status: "confirmed" });
       skew += 121_000;
       await syncGoogle(server.deps, conn.id);
@@ -1515,16 +1437,13 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     }
     await settle();
     expect(await titles(beto, w)).toEqual(["Dinner", "Lunch"]);
-    // Renamed on Google: the one here rules, and Vanr doesn't write over the person's own event either (A39).
     google.edit(gid, { summary: "Lunch moved" });
     ok(await sync(ana, w));
     expect(await titles(beto, w)).toEqual(["Dinner", "Lunch"]);
     expect(google.events.get(gid)?.summary).toBe("Lunch moved");
-    // Deleted on Google: it stays here for both.
     google.edit(gid, { status: "cancelled" });
     ok(await sync(ana, w));
     expect(await titles(beto, w)).toEqual(["Dinner", "Lunch"]);
-    // Beto leaves the dinner: it is Ana's alone again, but it stays a Vanr event. Google's rename doesn't reach it.
     const dinner = (await entries(workspaceId)).find((e) => e.title === "Dinner");
     await updateEvent(ana, w, dinner?.id ?? "", { participants: [{ type: "person", id: ana.user.id }] });
     await settle();
@@ -1532,7 +1451,6 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     google.edit(dinnerThere, { summary: "Dinner moved" });
     ok(await sync(ana, w));
     expect(await titles(ana, w)).toEqual(["Dinner", "Lunch"]);
-    // Disconnecting: the dinner, still linked as it came from Google, stays too.
     expect(await status(ana, w)).toMatchObject({ imported: 1 });
     await disconnect(ana, w);
     await settle();
@@ -1555,7 +1473,6 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     const gate = new Promise<void>((r) => {
       open = r;
     });
-    // The stale round stops right before it saves the cursor it read.
     server.deps.db = new Proxy(real, {
       get: (db, key) => {
         if (key !== "update") {
@@ -1594,7 +1511,6 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
     try {
       stale = syncGoogle(server.deps, conn.id);
       await atSave;
-      // Meanwhile something new on Google, and past the lease a newer round reads it and saves its cursor.
       google.put({ summary: "New", start: { dateTime: hour(9, 3) }, end: { dateTime: hour(10, 3) } });
       skew += 121_000;
       await syncGoogle(server.deps, conn.id);
@@ -1631,7 +1547,6 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
         ],
       });
       await insert.atInsert;
-      // A copy of this link already sits at the id (a crash before its pair): the insert answers 409.
       const id = copyIdOf(server.deps.config.authSecret, conn.id, event.id, "");
       google.put({
         id,
@@ -1642,10 +1557,8 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
       });
       insert.release();
       await get.atGet;
-      // Past the lease, the rename wakes another round, which takes the copy and writes the new title.
       skew += 3 * 60_000;
       await updateEvent(beto, w, event.id, { title: "Review moved" });
-      // The rename's own round or this one writes it; the stale round still waits on its GET, so no settle here.
       await syncGoogle(server.deps, conn.id);
       for (let i = 0; i < 100 && google.events.get(id)?.summary !== "Review moved"; i++)
         await new Promise((r) => setTimeout(r, 50));
@@ -1707,7 +1620,6 @@ describe("Google Calendar: copies, consents and stale rounds", () => {
   test("the sweep: overdue calendars first, the longest waiting first, then a pending notice", async () => {
     const { workspaceId } = await team("ana-order@gmail.test");
     const at = now().getTime();
-    // A notice on one tried a minute ago, a notice on one overdue by a minute, and one overdue by 45 minutes.
     const rows = [
       { id: `gcon_recent_${n}`, dirty: true, ago: 60_000 },
       { id: `gcon_dirtylate_${n}`, dirty: true, ago: 16 * 60_000 },
@@ -1802,9 +1714,7 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     });
     await settle();
     const [first] = google.byTitle("Review");
-    // Ana deletes the copy on Google: the shared event stays here, and its copy goes again under an id Google picks.
     google.edit(first?.id ?? "", { status: "cancelled" });
-    // The send at the copy's own id answers 409 at once; the one under Google's id is held past the lease.
     google.holds.push({ reached: () => {}, release: Promise.resolve() });
     const late = holdNextInsert();
     try {
@@ -1816,7 +1726,6 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
       late.release();
       await slow;
       await settle();
-      // The late copy lands too, and nothing pairs it: it is kept for removal.
       expect(google.byTitle("Review")).toHaveLength(2);
       expect(await cleanups(workspaceId)).toHaveLength(1);
       await disconnect(ana, w);
@@ -1848,12 +1757,10 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
         end: copy.end,
         extendedProperties: copy.extendedProperties,
       });
-    // A second copy of the same occurrence (a send that ended after its round lost the calendar).
     stray();
     ok(await sync(ana, w));
     await settle();
     expect(google.byTitle("Review").map((e) => e.id)).toEqual([copy.id]);
-    // After disconnecting, a stray of that link lands: linking the account again takes it off.
     await disconnect(ana, w);
     connected.pop();
     await settle();
@@ -1885,20 +1792,17 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     const lunch = await entry(workspaceId, "Lunch");
     await updateEvent(ana, w, lunch.id, { participants: both(ana, beto) });
     await settle();
-    // Deleted on Google: Lunch stays here, and a copy of it goes back.
     google.edit(lunchThere, { status: "cancelled" });
     ok(await sync(ana, w));
     await settle();
     const [replacement] = google.byTitle("Lunch");
     expect(replacement?.id).not.toBe(lunchThere);
-    // Beto leaves it, then Ana deletes the replacement on Google: it is still a Vanr event.
     await updateEvent(ana, w, lunch.id, { participants: [{ type: "person", id: ana.user.id }] });
     await settle();
     google.edit(replacement?.id ?? "", { status: "cancelled" });
     ok(await sync(ana, w));
     await settle();
     expect(await titles(ana, w)).toContain("Lunch");
-    // An agent invited shares it too: Google's deletion doesn't reach it.
     const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
     const pitch = await entry(workspaceId, "Pitch");
     await updateEvent(ana, w, pitch.id, {
@@ -1927,7 +1831,6 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
       end: { dateTime: hour(15, 2) },
     });
     await connect(ana, workspaceId);
-    // Before it is shared, her own event goes both ways: her rename reaches Google.
     const call = await entry(workspaceId, "Client call");
     await updateEvent(ana, w, call.id, { title: "Client call (draft)" });
     await settle();
@@ -1944,7 +1847,6 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
       timezone: "Asia/Tokyo",
     });
     await settle();
-    // Taking Beto off doesn't hand it back to Google either.
     await updateEvent(ana, w, call.id, { participants: [{ type: "person", id: ana.user.id }] });
     await updateEvent(ana, w, call.id, { location: "Room 2" });
     await settle();
@@ -1955,7 +1857,6 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
       id: call.id,
       location: "Room 2",
     });
-    // Deleted by Ana herself: the original stays, and a full read doesn't bring it back as a new event.
     await removeEvent(ana, w, call.id);
     await settle();
     ok(await sync(ana, w));
@@ -1964,7 +1865,6 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     ok(await sync(ana, w));
     await settle();
     expect(await titles(ana, w)).toEqual(["Memo"]);
-    // Her own event never shared still leaves Google when she deletes it here.
     await removeEvent(ana, w, (await entry(workspaceId, "Memo")).id);
     await settle();
     expect(google.events.get(memo)?.status).toBe("cancelled");
@@ -1974,7 +1874,6 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     const { ana, workspaceId, general, w } = await team("ana-firstread@gmail.test");
     google.put({ summary: "Far 1", start: { dateTime: hour(9, 5) }, end: { dateTime: hour(10, 5) } });
     google.put({ summary: "Far 2", start: { dateTime: hour(11, 5) }, end: { dateTime: hour(12, 5) } });
-    // On the second page: a meeting over today's first free half hour.
     google.put({ summary: "Board", start: { dateTime: hour(12, 0) }, end: { dateTime: hour(14, 0) } });
     const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
     const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
@@ -1988,7 +1887,6 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
       ok(await sync(ana, w));
       const seen = await run.call("find_available_time", { durationMinutes: 30, days: 1 });
       expect(seen.content.split("\n")[0]).toContain("(2026-11-02T14:00:00.000Z)");
-      // An incremental read stopped at the page cap: the meeting on its next page isn't known yet either.
       google.put({ summary: "Far 3", start: { dateTime: hour(9, 6) }, end: { dateTime: hour(10, 6) } });
       google.put({ summary: "Far 4", start: { dateTime: hour(11, 6) }, end: { dateTime: hour(12, 6) } });
       google.put({ summary: "Review", start: { dateTime: hour(14, 0) }, end: { dateTime: hour(16, 0) } });
@@ -2009,7 +1907,6 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     const { workspaceId: other } = await seedWorkspace(server, ana, "Elsewhere");
     await connect(ana, workspaceId);
     await connect(ana, other);
-    // Another app's own marks are ordinary events, whatever their shape: they come in.
     google.put({
       summary: "Client follow-up",
       start: { dateTime: hour(10, 3) },
@@ -2040,7 +1937,6 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
 
   test("A39: an import shared and then deleted while a round is under way keeps its Google original", async () => {
     const { ana, beto, workspaceId, w } = await team("ana-a39race@gmail.test");
-    // Further ahead than the copies' window: the round meets it only in its pairs, read before the share.
     const there = google.put({
       summary: "Offsite",
       start: { dateTime: hour(9, 200) },
@@ -2055,7 +1951,6 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     });
     await settle();
     const offsite = await entry(workspaceId, "Offsite");
-    // The round holds on its copy patch, after it read the pairs; meanwhile Ana shares the import, then deletes it.
     const held = holdNextPatch();
     try {
       await updateEvent(ana, w, notes.id, { title: "Notes (final)" });
@@ -2113,11 +2008,9 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
       [trip]: ["2026-11-03T15:00:00.000Z", "2026-11-04T15:00:00.000Z"],
       [gym]: [hour(18, 1), hour(19, 1)],
     });
-    // Ana stretches her own event here: once the sync is done, its busy time is the one Google saved.
     await updateEvent(ana, w, (await entry(workspaceId, "Board")).id, { end: hour(18, 1) });
     await settle();
     expect((await busy())[board]).toEqual([hour(12, 1), hour(18, 1)]);
-    // Marked Free in Google: it stops blocking time.
     google.edit(gym, { transparency: "transparent" });
     ok(await sync(ana, w));
     expect(Object.keys(await busy()).sort()).toEqual([board, trip].sort());
@@ -2154,7 +2047,6 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     await settle();
     const [copy] = google.byTitle("Notes");
     const meeting = await entry(workspaceId, "Client meeting");
-    // Changes the next round will send, written straight to the events (no round starts for them): the copy's first.
     for (const [id, title] of [
       [notes.id, "Notes (final)"],
       [meeting.id, "Owner edit waiting to sync"],
@@ -2236,7 +2128,6 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     await settle();
     ok(await sync(ana, w));
     expect(await marks(meeting.id)).toMatchObject({ frozen: true, ruledHere: true });
-    // Shared only from its second occurrence on: the part shared and the rest of the series stay off the original.
     const call = await entry(workspaceId, "Client call");
     await updateEvent(ana, w, call.id, { rule: { freq: "daily", count: 5, timezone: "UTC" } });
     const later = await updateEvent(ana, w, call.id, {
@@ -2346,10 +2237,8 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
         .where(eq(schema.googleCalendarBusyTimes.workspaceId, workspaceId));
     const slow = holdNextPatchReply();
     try {
-      // Google saves the rename while the event is busy, and its answer is slow.
       await updateEvent(ana, w, row.id, { title: "Board (agenda)" });
       await slow.atReply;
-      // Meanwhile the person marks it Free in Google, and past the lease another round reads that.
       google.edit(board, { transparency: "transparent" });
       skew += 3 * 60_000;
       await syncGoogle(server.deps, conn.id);
@@ -2385,7 +2274,6 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     const run = await toolRun(server, { workspaceId, agent: lia, channelId: general, asker: ana });
     const here = await run.call("find_available_time", { durationMinutes: 30, days: 1 });
     expect(here.content.split("\n")[0]).toContain("(2026-11-02T14:00:00.000Z)");
-    // The same account linked in another workspace: the meeting's details stay out, its time doesn't.
     const { workspaceId: other, general: otherGeneral } = await seedWorkspace(server, ana, "Elsewhere");
     google.edit(board, { status: "cancelled" });
     await createEvent(beto, w, {
@@ -2427,7 +2315,6 @@ describe("Google Calendar: copies nothing tracks, who rules an import, and whose
     try {
       await updateEvent(beto, w, event.id, { title: "Review moved" });
       await held.atPatch;
-      // Ana disconnects while the rename is on its way: the copy is removed and its record goes.
       await disconnect(ana, w);
       connected.pop();
       await until(

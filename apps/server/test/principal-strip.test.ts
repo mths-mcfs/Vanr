@@ -1,7 +1,3 @@
-// The Principal Agent never acts through a connector, a mailbox, an account of its own, a runner, the cloud or an
-// external database. Whatever is stored for it, it gets none of them: not on the tool list (`toolsFor`), not on a
-// queued connector continuation (`toolAccess`) and not on the readers outside the tools (`mailboxesOf`, `grantsOf`,
-// `agentConnections`). What is stored stays, unused.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -37,7 +33,6 @@ describe("the Principal Agent's credential strip", () => {
       const channel = await channelInWorkspace(db, workspaceId, general);
       if (!channel) throw new Error("no #general");
       const lia = await seedAgent(server, workspaceId, ana, { name: "Lia", channels: [general] });
-      // A workspace account granted by scope, an account of Lia's own, and a mailbox.
       const shared = newId("conn");
       const own = newId("conn");
       await db.insert(connections).values([
@@ -102,7 +97,6 @@ describe("the Principal Agent's credential strip", () => {
       expect(await agentConnections(db, lia.id)).toEqual([]);
       const grants = await grantsOf(db, lia.id);
       expect(grants.every((g) => g.connectionId === "" && g.scope !== "*")).toBe(true);
-      // The workspace's own tools stay, as do the scopes that name a tool.
       expect(grants.map((g) => g.scope)).toContain("wiki:write");
       expect(grants.map((g) => g.scope)).toContain("deny:search");
       const queued = {
@@ -114,7 +108,6 @@ describe("the Principal Agent's credential strip", () => {
         asks: false,
       };
       expect(await toolAccess(server.deps, queued)).toEqual({ ok: false, why: "off" });
-      // What was stored stays in the database, unused.
       expect(
         (await db.select().from(agentMailboxes).where(eq(agentMailboxes.agentId, lia.id))).map(
           (m) => m.accountId,

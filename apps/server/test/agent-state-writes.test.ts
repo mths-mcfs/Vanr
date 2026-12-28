@@ -1,8 +1,3 @@
-// The writes to an agent's own state (its row, its memory and instructions, its environment, its grants, its standing
-// rules, its accounts) in the server and the packages, found by what they write, not by the route they sit under:
-// Drizzle's update/insert/delete on those tables (on one line or several) and raw SQL on them. Each one says how an
-// archived agent is kept from it, so a new one (a helper, a route in any family) fails until it is placed here. It
-// doesn't see a table renamed into another variable or passed to a helper as a parameter; none exists today.
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -20,26 +15,15 @@ const TABLES = [
   "approvalRules",
   "connections",
 ];
-/** The same tables by their SQL names, for a write in raw SQL. */
 const SQL_TABLES = TABLES.map((t) => t.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`));
-/** A Drizzle write, its arguments on one line or several. */
 const WRITE = new RegExp(
   `\\.(update|insert|delete)\\(\\s*(?:schema\\.)?(${TABLES.join("|")})\\s*,?\\s*\\)`,
   "g",
 );
-/**
- * A write in raw SQL: `insert into | update | delete from` on one of the tables, named in the text (bare, quoted or
- * with a schema, as `public.agents`) or interpolated as Drizzle's table (`${agents}`, `${schema.agents}`), followed by
- * a space, `(`, `;` or the end of the template.
- */
 const RAW = new RegExp(
   `\\b(insert\\s+into|update|delete\\s+from)\\s+(?:\\$\\{\\s*(?:schema\\.)?(${TABLES.join("|")})\\s*\\}|(?:"?\\w+"?\\.)?"?(${SQL_TABLES.join("|")})"?)(?=[\\s(;\`]|$)`,
   "gi",
 );
-/**
- * What a write sits in: a top-level function or const, a class method, and inside a `register*` function a route
- * (method and path) or a helper arrow next to the routes (`const setStatus = async (`).
- */
 const TOP: { re: RegExp; name: (m: RegExpExecArray) => string }[] = [
   { re: /^(?:export )?(?:async )?function (\w+)/, name: (m) => m[1] ?? "" },
   { re: /^const (\w+) = /, name: (m) => m[1] ?? "" },
@@ -53,15 +37,8 @@ const IN_REGISTER: { re: RegExp; name: (m: RegExpExecArray) => string }[] = [
   { re: /^ {2}const (\w+) = (?:async )?\(\s*$/, name: (m) => m[1] ?? "" },
 ];
 
-/**
- * The writes in one file's text, as `where owner: op(table)`: Drizzle's `.update|insert|delete(table)` on those tables,
- * whatever the line breaks, and raw SQL on them (`RAW`). Comments are read like code: a write that only a comment
- * mentions gets flagged too, which fails safe, and nothing a lexer could misread (a regex, a string) hides a real one.
- * What it doesn't see: a table renamed into another variable, or passed to a helper as a parameter.
- */
 function writesIn(text: string, where: string): string[] {
   const lines = text.split("\n");
-  // The owner of each line, by the last function, const, method or route above it.
   const owners: string[] = [];
   let top = "(module)";
   let owner = top;
@@ -90,7 +67,6 @@ function writesIn(text: string, where: string): string[] {
   return found;
 }
 
-/** Every `.ts` under apps/server/src and packages/(name)/src but tests, and the writes in each. */
 function writesInSource(): string[] {
   const files: string[] = [];
   const walk = (dir: string) => {
@@ -114,11 +90,6 @@ function writesInSource(): string[] {
   return [...found].sort();
 }
 
-/**
- * `locked`: under the agent's row lock, refusing an archived agent (`lockActiveAgent`, or the archive itself).
- * `guarded`: under `/agents/:agentId`, which refuses an archived agent before the route runs (agent-guards).
- * `ends`: only takes away or stops, open on purpose. `creates`: a new agent. `books`: counters and bookkeeping.
- */
 type How =
   | { locked: string }
   | { guarded: string }
@@ -264,7 +235,6 @@ describe("writes to an agent's own state", () => {
     expect(Object.keys(WRITES).filter((k) => !found.includes(k))).toEqual([]);
   });
 
-  // Each form the scan claims to catch, in a file of its own: dropping a form from `WRITE` or `RAW` fails its line.
   const forms: [string, string][] = [
     ["a call on one line", "await db.update(agents).set({ name });"],
     ["a call over several lines", "await db\n  .update(\n    agents,\n  )\n  .set({ name });"],

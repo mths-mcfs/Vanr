@@ -1,8 +1,3 @@
-// The connectors' OAuth round trip and their credential, called as the connector routes will call them (the
-// routes come with a later slice): the state is spent on first use and only counts for the same person, in the
-// same session, before it expires and while that person can still configure the workspace; a refresh that two
-// runs need at once is one exchange; and two servers whose paths differ only in case keep separate credentials.
-// The OAuth server is the local fake MCP; nothing goes out to the network.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
@@ -60,7 +55,6 @@ afterAll(async () => {
   mcp.stop();
 }, SERVER_TEST_MS);
 
-/** Starts the OAuth of an own MCP server and follows the browser to the authorization server. */
 async function begin(url = mcp.url, starter: Starter = me) {
   const start = await connectCustom(server.deps, starter, { serverUrl: url, nextPath: "/back" });
   if (start.status !== "oauth") throw new Error(`expected an OAuth start, got ${start.status}`);
@@ -81,7 +75,6 @@ const connection = async (id: string) => {
 const codeExchanges = () => mcp.tokenRequests.filter((f) => f.get("grant_type") === "authorization_code");
 const refreshes = () => mcp.tokenRequests.filter((f) => f.get("grant_type") === "refresh_token");
 
-/** Hold a real network reply while another workspace operation completes. */
 async function during(
   method: string,
   run: (deps: typeof server.deps) => Promise<unknown>,
@@ -147,7 +140,6 @@ describe("the OAuth state", () => {
       expect(row.status).toBe("active");
       expect(row.tools.map((t) => t.name)).toEqual(["list_items", "create_item"]);
       expect(codeExchanges().length).toBe(exchanged + 1);
-      // Neither the code, the state nor the token goes back in the redirect; the token rests sealed.
       expect(to).not.toContain(back.code);
       expect(to).not.toContain(back.state);
       expect(row.secret).not.toContain("token-");
@@ -169,7 +161,6 @@ describe("the OAuth state", () => {
         const back = await begin();
         const exchanged = codeExchanges().length;
         expect(await finish(back, viewer)).toBe("/back?connector_error=state");
-        // Spent: the right session can't use it afterwards either.
         expect(await finish(back)).toBe("/?connector_error=state");
         expect(codeExchanges().length).toBe(exchanged);
         expect((await connection(back.serverId)).secret).toBeNull();
@@ -216,7 +207,6 @@ describe("the OAuth state", () => {
       await server.deps.db.delete(members).where(where);
       expect(await finish(removed, viewer)).toBe("/back?connector_error=state");
 
-      // The connection of Bob's workspace never became active and Ana's workspace got nothing from it.
       expect((await connection(removed.serverId)).workspaceId).toBe(other.workspaceId);
       expect((await connection(removed.serverId)).status).toBe("pending");
     },
@@ -246,7 +236,6 @@ describe("the OAuth credential", () => {
       const back = await begin();
       await finish(back);
       const before = refreshes().length;
-      // 90 s tokens: 40 s later, 50 s are left, inside the one-minute margin.
       advance(90_000 - REFRESH_MARGIN_MS + 10_000);
       const row = await connection(back.serverId);
       const clients = await Promise.all(Array.from({ length: 5 }, () => mcpFor(server.deps, row)));
@@ -265,7 +254,6 @@ describe("the OAuth credential", () => {
       const back = await begin();
       await finish(back);
       const before = refreshes().length;
-      // 90 s tokens: one millisecond before the margin nothing is exchanged; at the margin it is.
       advance(90_000 - REFRESH_MARGIN_MS - 1);
       await mcpFor(server.deps, await connection(back.serverId));
       expect(refreshes().length).toBe(before);
@@ -293,7 +281,6 @@ describe("the OAuth credential", () => {
       const open = (sealed: string | null) => JSON.parse(integrationSealer(server.deps).open(sealed ?? ""));
       expect(open(a.secret).tokens.accessToken).not.toBe(open(b.secret).tokens.accessToken);
 
-      // Both near expiry at once: one exchange each, each with its own refresh token.
       const before = refreshes().length;
       advance(90_000 - REFRESH_MARGIN_MS + 10_000);
       await Promise.all([mcpFor(server.deps, a), mcpFor(server.deps, b)]);

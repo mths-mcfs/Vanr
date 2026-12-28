@@ -1,6 +1,3 @@
-// The token response's lifetime read at the boundary, and the one door outside text goes through before it
-// reaches an error or a log line.
-
 import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { guardedFetch } from "../src/integrations/net";
@@ -15,7 +12,6 @@ import {
 } from "../src/integrations/oauth";
 import { OUTSIDE_TEXT_MAX, outsideText } from "../src/integrations/outside-text";
 
-/** The default of a production installation. */
 const CLOSED = { allowPrivate: false, allowPlaintext: false };
 const NOW = new Date("2026-11-14T12:00:00Z");
 const input = {
@@ -92,14 +88,12 @@ describe("outside text", () => {
     expect(outsideText(`bad key ${form} and ${form.toLowerCase()}`, [secret])).toBe(
       "bad key [redacted] and [redacted]",
     );
-    // URLSearchParams also escapes what encodeURIComponent leaves as is.
     const marks = "key!(it's)~123";
     const escaped = new URLSearchParams({ key: marks }).toString().slice("key=".length);
     expect(escaped).toBe("key%21%28it%27s%29%7E123");
     expect(outsideText(`bad key ${escaped} and ${escaped.toLowerCase()}`, [marks])).toBe(
       "bad key [redacted] and [redacted]",
     );
-    // A service may write the hex digits of its escapes in any case, even mixed in one secret.
     expect(outsideText("bad key key%21%c3%A9%7e123 (key%21%C3%a9%7E123)", ["key!é~123"])).toBe(
       "bad key [redacted] ([redacted])",
     );
@@ -176,7 +170,6 @@ test("with the local network allowed and plain text off, a plain http OAuth endp
 });
 
 describe("every OAuth request goes through the caller's guarded fetch", () => {
-  /** Each request the module makes, to `origin`. */
   const requests = (fetcher: typeof fetch, origin: string, net: typeof CLOSED) => [
     discoverAuthServer(fetcher, `${origin}/mcp`, null, net),
     discoverAuthServer(fetcher, "https://93.184.216.34/mcp", `${origin}/meta`, net),

@@ -1,5 +1,3 @@
-// A fake runner for the agent's runner tools: paired over HTTP through its owner's browser, it answers the
-// server's requests as the test says (by default it does what it is asked and `exec` echoes the command).
 import { schema } from "@vanr/engine/db";
 import type { ServerFrame } from "@vanr/engine/runner-protocol";
 import { eq } from "drizzle-orm";
@@ -30,10 +28,6 @@ export const doing: Answerer = (req) => {
   return { ok: true, data: {} };
 };
 
-/**
- * Pairs a fake runner through `owner`'s browser and connects it; the owner's switches turn on commands and
- * Claude Code (and the browser, with `browser`). Every connection goes into `open`, for the test to close.
- */
 export async function pairFake(
   server: RunningServer,
   owner: Person,
@@ -78,7 +72,6 @@ export async function pairFake(
     });
     self = runner;
     opts.open.push(runner);
-    // The hello says what the runner has; the owner's switches say what the agents may use.
     await server.deps.db
       .update(schema.runners)
       .set({
@@ -91,6 +84,5 @@ export async function pairFake(
   return { ...paired, runner: await connect(), connect };
 }
 
-/** The requests for `op` the server sent this runner (the ones the test didn't consume with `next`). */
 export const requests = (runner: ProtocolRunner, op: string) =>
   runner.frames.filter((f): f is Request => f.type === "request" && f.op === op);

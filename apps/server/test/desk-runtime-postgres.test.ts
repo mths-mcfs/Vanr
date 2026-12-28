@@ -1,6 +1,4 @@
-// The desk runtime scenarios (desk-runtime-scenarios.ts) on a real Postgres, where the save's fence takes row
-// locks on separate connections: the sector and the bridge `FOR SHARE`, the conversation `FOR NO KEY UPDATE`, in the
-// order a sector's delete takes them. These run only where VANR_TEST_POSTGRES_URL points to a throwaway Postgres.
+// Save fence locks sector/bridge FOR SHARE and conversation FOR NO KEY UPDATE.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq, sql } from "drizzle-orm";
@@ -18,7 +16,6 @@ import {
 import { SERVER_TEST_MS, settle, startTestServer } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 
-/** The bodies sent to the provider, in order. */
 const sent: string[] = [];
 const okFetch: typeof fetch = Object.assign(
   async (_url: string | URL | Request, init?: RequestInit) => {
@@ -52,7 +49,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
 
     registerDeskScenarios(() => ({ server, model, sent }));
 
-    /** Waits until a backend of the test database waits on a lock over `sectors` (the signal, not a timer). */
     async function waitForSectorLockWait() {
       for (let i = 0; i < 400; i++) {
         const rows = await server.deps.db.execute(
@@ -64,7 +60,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
       throw new Error("nothing ever waited on the sector's lock");
     }
 
-    /** A sector's delete held between its two steps: the row locked `FOR UPDATE`, then the delete (bridges SET NULL). */
     async function heldDelete(sectorId: string) {
       let go!: () => void;
       let locked!: () => void;

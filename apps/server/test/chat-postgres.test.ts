@@ -1,7 +1,3 @@
-// The chat route on a real Postgres, where the server's pool runs the requests on several connections: a whole
-// sign-up, workspace and message, and N sends of one clientId at once through the route give one message that the
-// runtime gets once (the unique index on (channel, author, clientId) picks it; the losers answer it with 200).
-// PGlite runs one statement at a time, so only this file shows it under real concurrency. CI postgres job only.
 import { describe, expect, test } from "bun:test";
 import { type ChatRuntime, chatRuntime } from "./chat-runtime";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";

@@ -13,20 +13,17 @@ afterAll(() => server.stop(), SERVER_TEST_MS);
 let n = 0;
 const email = (who: string) => `${who}${++n}@chat.test`;
 
-/** The body of a 2xx answer; any other status throws with its status and code. */
 async function ok(who: Person, method: string, path: string, payload?: unknown) {
   const res = await call(who, method, path, payload);
   if (res.status >= 300) throw Object.assign(new Error(`${method} ${path}: ${res.status}`), res);
   return res.body;
 }
-/** The status and code of an answer that must fail. */
 async function apiError(who: Person, method: string, path: string, payload?: unknown) {
   const res = await call(who, method, path, payload);
   expect(res.status).toBeGreaterThanOrEqual(400);
   return { status: res.status, code: res.body?.error?.code as string | undefined };
 }
 
-/** A workspace with its owner (Ana) and a member (Beto). */
 async function team() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspace, defaultChannelId } = await ok(ana, "POST", "/api/v1/workspaces", { name: "Team" });
@@ -64,7 +61,6 @@ describe("channels", () => {
           [created.id, false],
         ]),
       );
-      // Only #general comes marked: the screen hides "Leave" and its name field.
       expect(seen.filter((c) => c.isGeneral).map((c) => c.id)).toEqual([general]);
       await ok(beto, "POST", `${w}/channels/${created.id}/join`);
       expect((await channels(beto, w)).find((c: { id: string }) => c.id === created.id)?.isMember).toBe(true);
@@ -104,7 +100,6 @@ describe("channels", () => {
         ["Beto", "beto"],
       ]);
 
-      // Beto subscribes to the channel and loses the subscription when he leaves.
       const socket = await TestSocket.open(beto.browser, workspaceId);
       expect((await socket.subscribe(secret.id)).type).toBe("subscribed");
       await ok(beto, "DELETE", `${w}/channels/${secret.id}/members/people/${beto.user.id}`);
@@ -113,7 +108,6 @@ describe("channels", () => {
       expect((await socket.subscribe(secret.id)).type).toBe("error");
       socket.close();
 
-      // A plain member doesn't remove the others; an unknown agent answers 404.
       await ok(ana, "POST", `${w}/channels/${secret.id}/members`, { userId: beto.user.id });
       expect(
         (await apiError(beto, "DELETE", `${w}/channels/${secret.id}/members/people/${ana.user.id}`)).status,
@@ -277,13 +271,10 @@ describe("DMs and reading", () => {
       expect((await ok(beto, "GET", `${w}/dms`)).dms[0]?.unread).toBe(0);
       expect((await channels(beto, w)).find((c: { id: string }) => c.id === channelId)?.unreadCount).toBe(0);
 
-      // Changing the topic returns the real unread count of whoever changed it, not zero (the web app replaces
-      // the channel in its cache).
       const general = (await channels(ana, w)).find((c: { name: string }) => c.name === "general")?.id ?? "";
       await ok(ana, "POST", `${w}/channels/${general}/messages`, { body: "news", clientId: "g1" });
       expect((await ok(beto, "PATCH", `${w}/channels/${general}`, { topic: "notices" })).unreadCount).toBe(1);
 
-      // A third person neither sees nor reads the DM.
       const caio = await memberOf(server, workspaceId, "Caio", email("caio"));
       expect((await apiError(caio, "GET", `${w}/channels/${channelId}/messages`)).status).toBe(404);
       expect((await apiError(ana, "POST", `${w}/dms`, { agentId: "agt_x" })).status).toBe(404);
@@ -476,14 +467,12 @@ describe("WebSocket", () => {
       const anaWs = await TestSocket.open(ana.browser, workspaceId);
       const betoWs = await TestSocket.open(beto.browser, workspaceId);
       try {
-        // 1. Public channel notifies every connected member in the workspace.
         const pub = await ok(ana, "POST", `${w}/channels`, { name: "launch-live", visibility: "public" });
         const anaPub = await anaWs.event("channel.created");
         const betoPub = await betoWs.event("channel.created");
         expect(anaPub.event).toEqual({ type: "channel.created", channelId: pub.id });
         expect(betoPub.event).toEqual({ type: "channel.created", channelId: pub.id });
 
-        // Subscribing immediately receives the very first channel-scoped run.status_changed event.
         expect((await betoWs.subscribe(pub.id)).type).toBe("subscribed");
         server.deps.hub.toChannel(pub.id, {
           type: "run.status_changed",
@@ -500,7 +489,6 @@ describe("WebSocket", () => {
           status: "running",
         });
 
-        // 2. Private channel notifies ONLY its creator; non-members receive nothing and cannot subscribe.
         const priv = await ok(ana, "POST", `${w}/channels`, { name: "secret-ops", visibility: "private" });
         const anaPriv = await anaWs.event("channel.created");
         expect(anaPriv.event).toEqual({ type: "channel.created", channelId: priv.id });
@@ -511,7 +499,6 @@ describe("WebSocket", () => {
           channelId: priv.id,
         });
 
-        // 3. Adding Beto to the private channel notifies Beto so they can subscribe right away.
         await ok(ana, "POST", `${w}/channels/${priv.id}/members`, { userId: beto.user.id });
         const betoAdded = await betoWs.event("channel.created");
         expect(betoAdded.event).toEqual({ type: "channel.created", channelId: priv.id });

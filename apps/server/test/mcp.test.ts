@@ -17,7 +17,6 @@ import {
 } from "../src/integrations/oauth";
 import { startFakeMcp } from "./fake-mcp";
 
-/** The fake MCP server listens on loopback over plain HTTP. */
 const LOCAL = { allowPrivate: true, allowPlaintext: true };
 
 const mcp = startFakeMcp();
@@ -49,8 +48,6 @@ test("lists tools in SSE, keeps the session and calls a tool", async () => {
     text: "created: washer",
     isError: false,
   });
-  // An older server: the discover answers 404 and the client falls back to initialize without a session; the
-  // rest goes with the session the server gave.
   expect(client.protocol).toBe("legacy");
   expect(mcp.calls.map((c) => [c.method, c.session])).toEqual([
     ["server/discover", null],
@@ -88,7 +85,6 @@ test("OAuth with discovery, dynamic registration and PKCE gives a token the serv
   const back = await mcp.authorize(url);
   expect(back.state).toBe("st-1");
   const now = new Date("2026-10-20T12:00:00Z");
-  // Wrong verifier: the server rejects it.
   await expect(
     exchangeCode(
       fetch,
@@ -153,14 +149,12 @@ describe("the 2026-07-28 mode", () => {
     const tools = await client.listTools();
     const inputSchema = tools.find((t) => t.name === "find_item")?.inputSchema;
     if (!inputSchema) throw new Error("find_item not listed");
-    // Without the schema the headers are missing: the server refuses the call (400, -32020), as the SDK does.
     await expect(client.callTool("find_item", { sku: "A-1" })).rejects.toMatchObject({ code: -32020 });
     expect(
       await client.callTool("find_item", { sku: "A-1", place: { region: 7 } }, { inputSchema }),
     ).toMatchObject({
       text: "found: A-1",
     });
-    // A plain value shaped like the sentinel would be decoded by the server: it goes encoded.
     const lookalike = "=?base64?QUJD?=";
     expect(await client.callTool("find_item", { sku: lookalike }, { inputSchema })).toMatchObject({
       text: `found: ${lookalike}`,
@@ -197,7 +191,6 @@ describe("the 2026-07-28 mode", () => {
     const client = clientOf(modernOnly.url, { headers: key(modernOnly) });
     expect(await client.callTool("list_items", {})).toMatchObject({ text: "bolt, nut" });
     expect(modernOnly.calls.map((c) => c.method)).not.toContain("initialize");
-    // Forced into the older mode, the server refuses with -32022.
     const legacy = clientOf(modernOnly.url, { headers: key(modernOnly), mode: "legacy" });
     const err = await legacy.listTools().catch((e: unknown) => e);
     expect(err).toBeInstanceOf(McpError);
@@ -231,11 +224,9 @@ describe("the 2026-07-28 mode", () => {
         const client = clientOf(url);
         expect(await client.listTools()).toEqual([]);
         expect(client.protocol).toBe("legacy");
-        // The legacy handshake ran before the call.
         expect(methods.indexOf("initialize")).toBeGreaterThan(-1);
         expect(methods.indexOf("initialize")).toBeLessThan(methods.indexOf("tools/list"));
       }
-      // A server that speaks both versions and can't match the headers (-32020) still takes `initialize`.
       resetMcpModes();
       answers["server/discover"] = () =>
         Response.json(
@@ -245,7 +236,6 @@ describe("the 2026-07-28 mode", () => {
       const dual = clientOf(url);
       expect(await dual.listTools()).toEqual([]);
       expect(dual.protocol).toBe("legacy");
-      // A missing client capability (-32021) is the modern server's answer: no fallback.
       resetMcpModes();
       answers["server/discover"] = () =>
         Response.json(
@@ -280,7 +270,6 @@ describe("the 2026-07-28 mode", () => {
     );
     expect(done).toEqual({ kind: "complete", text: "archived: washer", isError: false });
     expect(modern.retries.at(-1)?.requestState).toBe(asked.requestState);
-    // A decline comes back as a result too (the server decides what to do).
     const declined = await client.callTool(
       "archive_item",
       { name: "washer" },
@@ -341,7 +330,6 @@ describe("the 2026-07-28 mode", () => {
 });
 
 test("the request's timeout landing while the body is read is a missed answer, not a failure", async () => {
-  // Headers came; the body stops until the request's own timeout aborts it.
   const stalls = (async () =>
     new Response(
       new ReadableStream({

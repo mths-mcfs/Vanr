@@ -2,7 +2,6 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { memoryPostgres } from "@vanr/engine/sqlconn";
 import { checkPlan, guardStatement, relationKey } from "../src/integrations/sql-guard";
 
-/** The statement the guard accepts, or null. */
 const accepted = (sql: string) => {
   const out = guardStatement(sql);
   return "statement" in out ? out.statement : null;
@@ -38,7 +37,6 @@ test("allows reading the allowed tables without the hidden column", async () => 
   expect(await check("select * from sales.targets where month = 3")).toBeNull();
   expect(await check("select name from customers where name = 'ssn'")).toBeNull();
   expect(await check("select count(*) from orders")).toBeNull();
-  // Under the join the scan returns the whole row ("physical tlist"); that is not a read.
   expect(await check("select name from customers where id in (select customer_id from orders)")).toBeNull();
   expect(await check("select name from customers where id in (select 1 from orders)")).toBeNull();
   expect(await check("select name from customers order by name limit 5")).toBeNull();
@@ -94,7 +92,6 @@ test("a single statement, ignoring ; inside a string, identifier and comment", (
 });
 
 test("a function that runs SQL from text or reads the system does not pass; a plain set-returning function passes", async () => {
-  // The text passed to ts_stat is a whole query; as a literal, it drops out of the column check.
   for (const sql of [
     "select * from ts_stat('select to_tsvector(secret_key) from secrets')",
     "select word from ts_stat($$select to_tsvector('simple', ssn) from customers$$)",

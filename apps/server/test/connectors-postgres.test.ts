@@ -1,9 +1,4 @@
-// The connection's row lock on a real Postgres, where the server's pool runs two transactions at once. The
-// refresh of an expiring OAuth token and the step-up's attempt counter read, decide and write under that lock, and
-// so does a save of an agent's access under the agent's row lock.
-// The forced tests hold the first transaction right after its locked select until the second one is seen
-// waiting on the lock (lock-double.ts); with VANR_TEST_DROP_LOCKS=1 the double leaves FOR UPDATE out and the
-// CI postgres job expects them to fail on their outcome. These run only in that job.
+// VANR_TEST_DROP_LOCKS=1 removes FOR UPDATE; CI expects forced tests to fail.
 import { afterAll, beforeAll, describe, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
@@ -59,7 +54,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the connection's row lock on Pos
     mcp?.stop();
   }, SERVER_TEST_MS);
 
-  /** A custom server connected by OAuth, as the callback leaves it. */
   async function connected(): Promise<ConnectionRow> {
     const start = await connectCustom(server.deps, me, { serverUrl: mcp.url, nextPath: "/back" });
     if (start.status !== "oauth") throw new Error("expected an OAuth start");
@@ -155,11 +149,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the connection's row lock on Pos
     SERVER_TEST_MS,
   );
 
-  /**
-   * A holds right after its read of `match` under the agent's lock; B then either waits on that lock or, without
-   * it, reads the same rows and ends before A writes. Either way A goes on only after that, so the outcome tells
-   * whether the read was under the lock.
-   */
   async function heldPair(
     label: string,
     match: string,
@@ -187,7 +176,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the connection's row lock on Pos
     let b: Promise<unknown> | null = null;
     let watcher: Promise<void> | null = null;
     try {
-      // A failure of A before its hold point shows as itself, not as a wait.
       const reached = await Promise.race([
         held.opened.then(() => true),
         a.then(() => false),
@@ -222,7 +210,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("the connection's row lock on Pos
     "forced: two partial saves of one agent's access keep both changes",
     async () => {
       const agent = await seedAgent(server, me.workspaceId, ana, "lia");
-      // The agent is the Principal: a save of its list keeps scopes as they are, and drops `*` (principalGrants).
       const deny = { connectionId: "", scope: "deny:list_items" };
       const wiki = { connectionId: "", scope: "wiki:read" };
       await heldPair("access", '"agent_grants"', (side, db) =>

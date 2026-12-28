@@ -1,7 +1,3 @@
-// The workspace's storage through its routes, on a real fake S3 (local HTTP): testing the bucket, saving, new Drive
-// files in the bucket, reading the old ones from the server, the migration and going back. Only `configure` may see
-// or change it. The restart of a migration left running waits for the runtime's start (the ledger lists it);
-// storage-routing.test.ts covers the module's resume.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { migrationDone } from "../src/integrations/storage";
 import type { RunningServer } from "../src/server";
@@ -97,11 +93,9 @@ describe("storage", () => {
         },
       });
       expect(JSON.stringify(saved)).not.toContain(input.secretAccessKey);
-      // The form again without the keys: the saved ones are used.
       expect((await call(ana, "POST", url("/storage/test"), keyless)).body.ok).toBe(true);
       expect(s3.unsigned).toBe(0);
 
-      // A new file goes to the bucket (with the prefix); the old one stays readable from the server.
       const after = await upload(ana, url, "after");
       const keys = [...s3.objects.keys()].filter((k) => k.startsWith(`vanr/files/${workspaceId}/`));
       expect(keys).toHaveLength(1);
@@ -127,7 +121,6 @@ describe("storage", () => {
       ).toBe(true);
       expect((await call(ana, "GET", url("/storage"))).body.transfer?.status).toBe("done");
 
-      // Back to the server's storage: what was written in the bucket stays readable.
       expect((await call(ana, "PUT", url("/storage"), { kind: "builtin" })).body.kind).toBe("builtin");
       expect(await read(ana, url, after.id)).toBe("after");
       expect((await call(ana, "POST", url("/storage/migrate"))).body.error.code).toBe("storage.not_s3");

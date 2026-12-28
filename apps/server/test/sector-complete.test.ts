@@ -1,7 +1,3 @@
-// A sector's own model call (`RuntimePort.completeForSector`): no agent on the run or the ledger lines, the model from
-// the step, then the sector's execution profile, then the default, and the reservation on the workspace's month and the
-// sector's cap. A credential the profile names runs only while the sector holds a live grant on it: missing or revoked,
-// the call fails before anything goes out and leaves no run and no spend.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -107,7 +103,6 @@ describe("a sector's own model call", () => {
       await server.deps.db.delete(sectorGrants).where(eq(sectorGrants.id, read));
       const use = await w.grant("use");
       expect(await w.ask()).toMatchObject({ ok: true });
-      // A purged key (its row gone, the grant left) fails closed too, never onto the platform key.
       const [key] = await server.deps.db
         .delete(credentials)
         .where(eq(credentials.id, w.credentialId))
@@ -119,7 +114,6 @@ describe("a sector's own model call", () => {
         .set({ revokedAt: new Date() })
         .where(eq(sectorGrants.id, use));
       await refused();
-      // Only the granted call ran or spent.
       expect((await w.runsOf()).length).toBe(1);
       expect(new Set((await w.linesOf()).map((l) => l.runId)).size).toBe(1);
     },

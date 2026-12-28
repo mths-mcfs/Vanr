@@ -1,5 +1,3 @@
-// Ported from the origin's debate v1 tests: the shuffled order and the challenge's context. Part B of the harness and
-// the comment out of turn seated several agents, a multi-bot debate retired with them (sectors debate now, #287).
 import { describe, expect, test } from "bun:test";
 import { challengeContext, type DebatePostRow } from "../src/debates";
 

@@ -1,7 +1,3 @@
-// One whole agent turn through the chat route and the agent runtime, with the engine's fake model behind a recorder:
-// what the model is given (the agent's instructions, the workspace's context, the agent's memory and skills, the
-// conversation and the tools), the tool it calls, the reservation on the agent's budget and the usage ledger, the
-// streamed reply and the run's record. Sending the same post again (the same clientId) runs nothing a second time.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -18,7 +14,6 @@ import { seedWorkspace } from "./seed";
 const { runs, runEvents, messages, usageLines, messageDispatches, skills, skillGrants, workspaces, agents } =
   schema;
 
-/** Every request the model got, in order. */
 const seen: ModelRequest[] = [];
 let server: RunningServer;
 beforeAll(async () => {
@@ -27,7 +22,6 @@ beforeAll(async () => {
     modelProvider: {
       kind: "fake",
       stream: (req) => {
-        // A copy of the history as it went: the runtime keeps adding to the same array after the call.
         seen.push({ ...req, messages: [...req.messages] });
         return fake.stream(req);
       },
@@ -87,7 +81,6 @@ describe("one agent turn", () => {
       expect(posted.status).toBe(201);
       await settle(server);
 
-      // What the model got: the agent, the workspace, the memory, the skills, the conversation and the tools.
       const turn = seen.slice(before);
       expect(turn.length).toBe(2);
       const [first] = turn;
@@ -100,14 +93,12 @@ describe("one agent turn", () => {
       expect(textOf(first)).toContain(`Ana (@ana): ${body}`);
       expect(first.tools.map((t) => t.name)).toContain("react");
 
-      // The run: running, the tool call and its result, the reply streamed and posted, the run done.
       const [run] = await server.deps.db.select().from(runs).where(eq(runs.sourceMessageId, posted.body.id));
       if (!run) throw new Error("no run");
       expect([run.status, run.agentId, run.channelId]).toEqual(["done", lia.id, general]);
       const steps = await server.deps.db.select().from(runEvents).where(eq(runEvents.runId, run.id));
       expect(steps.map((s) => s.kind)).toEqual(["tool_call", "tool_result", "text"]);
       expect(steps[0]?.data).toMatchObject({ name: "react" });
-      // The tool did its effect: the agent's reaction on Ana's message.
       const [reaction] = await server.deps.db
         .select()
         .from(schema.emojiReactions)
@@ -137,7 +128,6 @@ describe("one agent turn", () => {
         runId: run.id,
       });
 
-      // Each model call is a line in the ledger, reserved on the agent's month first; the run carries the total.
       const lines = await server.deps.db.select().from(usageLines).where(eq(usageLines.runId, run.id));
       expect(lines).toHaveLength(2);
       expect(lines.every((l) => l.source === "chat" && l.agentId === lia.id && l.costMicros > 0)).toBe(true);
@@ -147,14 +137,12 @@ describe("one agent turn", () => {
       if (!agent) throw new Error("no agent");
       const spent = await server.deps.ledger.spent(await agentBudgetScope(server.deps.db, agent), new Date());
       expect(spent).toBeCloseTo(total, 6);
-      // No reservation is left open: each was settled by its line.
       const reserved = await server.deps.db
         .select()
         .from(schema.usageReservations)
         .where(eq(schema.usageReservations.workspaceId, workspaceId));
       expect(reserved.map((r) => r.status)).toEqual(["settled", "settled"]);
 
-      // The same post again: the same message back, and nothing runs, posts or is charged a second time.
       const again = await call(ana, "POST", path, { body, clientId: "turn-1" });
       expect([again.status, again.body.id]).toEqual([200, posted.body.id]);
       await settle(server);

@@ -1,11 +1,3 @@
-// Real Postgres + DBOS recovery tests for #241 durability hardening:
-// 1. Recoverable `start-intent` (`debates.durable_start_intent_at`) when DBOS fails/crashes before creating `deb:<id>`,
-//    covering both `debateDeadlines` sweep and `resumeDebates` boot recovery while preserving legacy local-owner cutover.
-// 2. Atomic final reply insert + `runs.status = 'done'` (`final_message_id`) + dry-run `would_do` persistence across
-//    real DBOS crash/restart recovery with zero duplicate replies and zero extra LLM calls.
-// 3. Routine version-upgrade crash window right after `DBOS.cancelWorkflow` (before `:f1` starts), resumed via
-//    `routine_executions.durable_handoff_at` on both `drainQueues` sweep and `resumeRoutineHandoffs` boot recovery.
-// 4. Absolute `deadlineAt` passed from routines into `runtime.runFor()` deducting admission latency on DBOS recovery.
 import { describe, expect, test } from "bun:test";
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import { schema } from "@vanr/engine/db";
@@ -58,11 +50,6 @@ function makeDebateProvider(onCall: (agent: string, isSynthesis: boolean) => str
   };
 }
 
-/**
- * The fake provider, except that the agent `@handle` fails as a Codex agent with no runner did before the Principal
- * always ran on the model (`runHarnessFor`): the same `HarnessError`, thrown on the model path, so the run ends
- * `harness.no_environment` with its notice exactly as before.
- */
 function noRunnerFor(
   inner: ReturnType<typeof fakeProvider>,
   handle: string,
@@ -124,8 +111,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
         });
         if (!agt) throw new Error("agent insert failed");
 
-        // Inject forced DBOS.startWorkflow failures so two newly opened debates commit their DB row
-        // (with `durable_start_intent_at`) and fail BEFORE DBOS creates `deb:<id>`.
         const blockedWorkflowIds = new Set<string>();
         const sweepDebId = newId("deb");
         const restartDebId = newId("deb");
@@ -169,7 +154,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
         });
         await s1.deps.runtime.settle();
 
-        // Both debates persisted `durableStartIntentAt` atomically, and NEITHER has a DBOS workflow row yet.
         expect(debSweep.durableStartIntentAt).not.toBeNull();
         expect(debRestart.durableStartIntentAt).not.toBeNull();
         const wfsBefore = await admin<{ workflow_uuid: string }[]>`
@@ -178,7 +162,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
         `;
         expect([...wfsBefore]).toEqual([]);
 
-        // Seed a legacy pre-upgrade open debate (`durableStartIntentAt = null`, zero DBOS workflows).
         const legacyDebId = newId("deb");
         const at = new Date();
         await s1.deps.db.insert(debates).values({
@@ -211,8 +194,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           updatedAt: at,
         });
 
-        // Path A: Unblock `debSweep` only and run ONE `debateDeadlines` sweep -> MUST dispatch `deb:<sweepDebId>` onto DBOS,
-        // clear `durableStartIntentAt`, and leave `legacyDebId` untouched (zero forced DBOS cutover)!
         blockedWorkflowIds.delete(debateWorkflowId(debSweep.id));
         await debateDeadlines(s1.deps);
         await waitFor(async () => {
@@ -241,7 +222,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           `,
         ).toHaveLength(0);
 
-        // `debRestart` still has `durableStartIntentAt !== null` and zero DBOS workflows when Server #1 shuts down.
         const [restartBeforeBoot] = await s1.deps.db
           .select()
           .from(debates)
@@ -255,8 +235,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           `,
         ).toHaveLength(0);
 
-        // Path B: Restore DBOS.startWorkflow, stop Server #1, and boot Server #2 -> `resumeDebates` MUST dispatch
-        // `debRestart` onto DBOS (`deb:<restartDebId>`) AND recover `legacyDebId` via legacy local loop (0 DBOS rows)!
         DBOS.startWorkflow = origStartWorkflow;
         await server1.stop();
         server1 = null;
@@ -424,8 +402,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           expect.objectContaining({ tool: "create_issue", decision: "allow" }),
         ]);
 
-        // Simulate crash right after the atomic reply + `runs.status = 'done'` + `would_do` commit
-        // and BEFORE `stepCompleteRoutine` wrote `routine_executions`!
         const startedAt = new Date(Date.now() - 3_000);
         const deadlineAt = new Date(Date.now() + 30 * 60_000);
         for (const [execId, rtnId] of [
@@ -465,7 +441,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           where workflow_uuid in (${liveWfId}, ${dryWfId})
         `;
 
-        // Boot Server #2 with a strict model call counter -> DBOS recovers BOTH workflows with ZERO model calls!
         let server2ModelCalls = 0;
         const fake2 = fakeProvider();
         server2 = await startTestServer({
@@ -655,7 +630,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
         await seedOldPending(regBootLive.run.id, bootLiveRtn.id, liveStart, liveDeadline);
         await seedOldPending(regBootExp.run.id, bootExpiredRtn.id, expStart, expDeadline);
 
-        // Force a crash right AFTER `DBOS.cancelWorkflow(oldWf)` by rejecting `:f1` creation for all three!
         const blockedForks = new Set([
           routineWorkflowId(regSweep.run.id, 1),
           routineWorkflowId(regBootLive.run.id, 1),
@@ -677,8 +651,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
         await drainQueues(s1.deps);
         await s1.deps.runtime.settle();
 
-        // All 3 old-version workflows are now `CANCELLED`, ZERO `:f1` workflows exist, and ALL 3 rows hold
-        // `durable_handoff_at IS NOT NULL` while staying `running` (including the expired one — NOT `interrupted`!).
         for (const execId of [regSweep.run.id, regBootLive.run.id, regBootExp.run.id]) {
           const [oldWf] = await admin<{ status: string }[]>`
             select status from ${admin(DURABLE_SCHEMA)}.workflow_status
@@ -698,8 +670,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           expect(row?.durableHandoffAt).not.toBeNull();
         }
 
-        // Path A (sweep): Unblock `regSweep` only and run `drainQueues` -> MUST immediately start `:f1`,
-        // complete `regSweep` to `ok`, clear `durableHandoffAt`, and STILL protect `regBootExp` from `recoverInterrupted`!
         blockedForks.delete(routineWorkflowId(regSweep.run.id, 1));
         await drainQueues(s1.deps);
         await waitFor(async () => {
@@ -723,16 +693,12 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
         `;
         expect(sweepF1?.status).toBe("SUCCESS");
 
-        // `regBootExp` was STILL protected from `recoverInterrupted` (still `running` awaiting its handoff fork).
         const [expStillProtected] = await s1.deps.db
           .select()
           .from(routineExecutions)
           .where(eq(routineExecutions.id, regBootExp.run.id));
         expect(expStillProtected?.status).toBe("running");
 
-        // Path B (restart): Restore `DBOS.startWorkflow`, stop Server #1, boot Server #2 on `DURABLE_VERSION = "2"`.
-        // WITHOUT manually calling `drainQueues`, `resumeRoutineHandoffs` on boot MUST start `:f1` for BOTH
-        // `regBootLive` (finishing `ok`) and `regBootExp` (closing cleanly as `time_limit`, NOT `interrupted`!).
         DBOS.startWorkflow = origStartWorkflow;
         await server1.stop();
         server1 = null;
@@ -871,7 +837,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
         const reg = await registerFire(s1.deps, rtn.id, { trigger: "webhook", key: "dl-admit-1" });
         if (reg.duplicate) throw new Error("unexpected duplicate");
 
-        // Pre-claim execution as `running` with 29m59s already elapsed (only 1s left before `deadlineAt`).
         const startedAt = new Date(nowMs - (30 * 60_000 - 1_000));
         const deadlineAt = new Date(nowMs + 1_000);
         await s1.deps.db
@@ -883,7 +848,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           .set({ runningSince: startedAt, runningUntil: deadlineAt })
           .where(eq(routines.id, rtn.id));
 
-        // Simulate 1.5s of queueing/admission delay inside `runtime.runFor()`'s admission check!
         const origSpent = s1.deps.ledger.spent;
         let delayed = false;
         s1.deps.ledger.spent = async (...args) => {
@@ -954,11 +918,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           memberId: agt.id,
         });
 
-        // 1. P2 regression (routines.ts): 52 expired routine handoffs (past the old 50 cap), each with a
-        //    cancelled old workflow and `durable_handoff_at IS NOT NULL`. Block `:f1` only on #52 during
-        //    drain #1 so we prove BOTH: (a) drain #1 paginates and recovers all 51 unblocked handoffs
-        //    as `time_limit` (0 `interrupted`), AND (b) #52 stays protected from `recoverInterrupted`
-        //    and recovers cleanly on drain #2!
         const expPolicy = {
           missed: "once" as const,
           missedWindowMin: 60,
@@ -1040,13 +999,11 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           expect(row?.reason).toBe("time_limit");
           expect(row?.durableHandoffAt).toBeNull();
         }
-        // #52 failed to start `:f1`, yet `recoverInterrupted` MUST NOT mark it `interrupted`!
         const row52AfterDrain1 = byExecId1.get(blocked52Id);
         expect(row52AfterDrain1?.status).toBe("running");
         expect(row52AfterDrain1?.reason).toBeNull();
         expect(row52AfterDrain1?.durableHandoffAt).not.toBeNull();
 
-        // Unblock #52 and run drain #2 -> #52 completes through `:f1` as `time_limit`.
         blockedWorkflowIds.clear();
         await drainQueues(s1.deps);
         await s1.deps.runtime.settle();
@@ -1058,10 +1015,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
         expect(row52AfterDrain2?.reason).toBe("time_limit");
         expect(row52AfterDrain2?.durableHandoffAt).toBeNull();
 
-        // 2. P2 regression (debates.ts): 21 debate start-intents where the first 20 permanently fail
-        //    pre-insert DBOS dispatch, plus 1 already-recorded ERROR workflow (`deb_wf_recorded`).
-        //    Tick 1 MUST still recover `deb_wf_recorded` (separate quota), and Tick 2 MUST rotate
-        //    past the 20 failing intents to recover the 21st (`deb_si_21`)!
         const failingIntentIds = Array.from(
           { length: 20 },
           (_, i) => `deb_si_${String(i + 1).padStart(2, "0")}`,
@@ -1084,10 +1037,8 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           });
         }
         await s1.deps.runtime.settle();
-        // Now unblock ONLY the 21st intent so ticks keep failing on the first 20.
         blockedWorkflowIds.delete(debateWorkflowId(deb21Id));
 
-        // Seed 1 already-recorded debate with `durable_start_intent_at IS NULL` and an `ERROR` workflow.
         const recordedDebId = "deb_wf_recorded";
         await openDebate(s1.deps, {
           id: recordedDebId,
@@ -1114,7 +1065,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           on conflict (workflow_uuid) do nothing
         `;
 
-        // Tick 1: tries first 20 failing intents, AND recovers `deb_wf_recorded` in the SAME tick!
         await debateDeadlines(s1.deps);
         await waitFor(async () => {
           const [rec] = await s1.deps.db.select().from(debates).where(eq(debates.id, recordedDebId));
@@ -1122,7 +1072,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
         });
         await s1.deps.runtime.settle();
 
-        // Tick 2: rotates startIntentCursor past `deb_si_20` and recovers `deb_si_21`!
         await debateDeadlines(s1.deps);
         await waitFor(async () => {
           const [d21] = await s1.deps.db.select().from(debates).where(eq(debates.id, deb21Id));
@@ -1138,9 +1087,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
         `;
         expect(wf21?.status).toBe("SUCCESS");
 
-        // 3. P2 regression (runtime.ts) on real PostgreSQL 18: lost commit acknowledgment after the
-        //    reply + `runs.status = 'done'` transaction commits leaves `runs.status = 'done'`,
-        //    valid `final_message_id`, and EXACTLY 1 message row (zero bogus `run.failed` notice).
         DBOS.startWorkflow = origStartWorkflow;
         const ackRtn = await insertRoutine(s1.deps, {
           workspaceId,
@@ -1255,10 +1201,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           .where(eq(schema.channels.id, general));
         if (!chanRow) throw new Error("missing channel");
 
-        // 1. P2 deadlock regression: threaded failure notice (`guard(tx)` locking `runs` + `countReply` locking starter)
-        //    vs concurrent HTTP `DELETE /messages/:starterId` (locking starter -> `forgetMessageText` updating `runs`).
-        //    Hold the failure notice transaction right after its `runs` lock so DELETE genuinely blocks on it (`pg_blocking_pids`),
-        //    then release: consistent lock order (`messages(starter) -> runs(run)`) avoids SQLSTATE 40P01 / HTTP 500!
+        // Hold failure-notice runs lock so DELETE blocks (pg_blocking_pids) without 40P01.
         const [starter] = await s1.deps.db
           .insert(messages)
           .values({
@@ -1354,22 +1297,19 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
             agent: agt,
             channel: chanRow,
             trigger: starter,
-            deadlineAt: Date.now() - 1_000, // Immediately aborts and posts a threaded `time_limit` failure notice!
+            deadlineAt: Date.now() - 1_000,
           });
           expect(started.ok).toBe(true);
           if (!started.ok) throw new Error("expected runFor ok");
           runDone = started.done;
 
-          // Wait until the failure-notice tx has acquired its `runs` lock (and starter lock after fix).
           await noticeAtBarrier;
           expect(noticePid).not.toBeNull();
 
-          // Issue real HTTP DELETE on the thread starter while the failure-notice tx holds its locks.
           const deleteReq = ana.browser.json(
             `/api/v1/workspaces/${workspaceId}/messages/${starter.id}`,
             "DELETE",
           );
-          // Deterministically confirm via `pg_blocking_pids` that DELETE is blocked by the notice tx!
           await waitFor(async () => {
             const blocked = await admin<{ pid: number }[]>`
               select pid from pg_stat_activity
@@ -1386,7 +1326,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           releaseNotice();
           s1.deps.db = origDb;
         }
-        // Must succeed with 204 (ZERO 40P01 deadlock / HTTP 500)!
         expect(deleteStatus).toBe(204);
         const [starterAfter] = await s1.deps.db
           .select({ deletedAt: messages.deletedAt, replyCount: messages.replyCount })
@@ -1395,7 +1334,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
         expect(starterAfter?.deletedAt).not.toBeNull();
         expect(starterAfter?.replyCount).toBe(1);
 
-        // 2. P2 lost-ACK + 2 failed receipt reads regression on real PostgreSQL 18:
         const completedEvents: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
         const off = s1.deps.hub.onPublish((_target, ev) => {
           if (ev.type === "run.completed") {
@@ -1513,9 +1451,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           off();
         }
 
-        // 3. Round-3 P2 regression on real PostgreSQL 18: committed public reply + lost ACK + ALL
-        //    subsequent `runs` reads fail (including guard tx + finish()'s zero-row fallback) MUST NOT
-        //    emit `run.completed: failed` or mark `messageDispatches` as `failed`!
         {
           const completedEvents3: Array<{ runId?: string; status?: string; messageId?: string | null }> = [];
           const off3 = s1.deps.hub.onPublish((_t, ev) => {
@@ -1716,8 +1651,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           });
 
         try {
-          // 1. P2 on real PostgreSQL 18: unresolved zero-row finish defers `onRunEnd` until reads recover,
-          //    then `tick()` finalizes dispatch, 👀 reaction, issue session, `run.completed`, and `onRunEnd` once.
           const createIssueRes = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
             title: "PG R4 Unresolved Finish",
           });
@@ -1842,8 +1775,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           expect(session1After?.state).toBe("complete");
           expect(await origDb.select().from(messages).where(eq(messages.runId, runId1))).toHaveLength(1);
 
-          // 1b. Boot `cleanupInterruptedRuns()` on real PostgreSQL 18 also reconciles a terminal `done` run's
-          //     lingering `claimed` dispatch to `handled/answered` (while keeping a truly interrupted active run `claimed`).
           const [bootDoneTrigger] = await origDb
             .insert(messages)
             .values({
@@ -1875,8 +1806,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           expect(bootDoneDispatch?.state).toBe("handled");
           expect(bootDoneDispatch?.status).toBe("answered");
 
-          // 2. P3 on real PostgreSQL 18: boot cleanup finalizing the run right before `post()`'s transaction
-          //    causes `linked(tx, inserted)` to roll back the reply insert and reconcile against `failed/interrupted`.
           let injectedCleanup = false;
           let overlapRunId: string | null = null;
           s1.deps.db = new Proxy(origDb, {
@@ -2182,7 +2111,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
         };
 
         try {
-          // 1. P2: Failed top-level `finish()` update after acknowledged reply commit.
           {
             await reinstatePrincipal(origDb, pubBot.id);
             const createRes = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
@@ -2268,7 +2196,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
             expect(disp1?.status).toBe("answered");
           }
 
-          // 2. P3: Lost-ACK committed failed private draft recovers `draft.created` once.
           {
             await reinstatePrincipal(origDb, codexDraftBot.id);
             const { runId, triggerMessageId } = await triggerLostAckAllReadsDown({
@@ -2312,7 +2239,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
             expect(disp2?.status).toBe("failed");
           }
 
-          // 3. P3: Failed reaction delete keeps 👀 retryable across Tick 2 AND boot `cleanupInterruptedRuns()`.
           {
             await reinstatePrincipal(origDb, pubBot.id);
             const part3 = await triggerLostAckAllReadsDown({
@@ -2361,7 +2287,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
             ]);
           }
 
-          // 4. P3: Failed `effectsPending = false` mark after `message.posted` finishes on Tick 2 with ZERO duplicate `message.posted`.
           {
             await reinstatePrincipal(origDb, pubBot.id);
             const part4 = await triggerLostAckAllReadsDown({
@@ -2539,7 +2464,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
           });
 
         try {
-          // 1a. Error-handler failed `finish()` UPDATE runs after public harness notice lost ACK + failed reads.
           {
             const createA = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
               title: "PG R6 Error Finish Update Fail",
@@ -2667,7 +2591,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
             expect(sessAAfter?.state).toBe("error");
           }
 
-          // 1b. Cancel-handler failed `finish()` UPDATE runs before any output.
           {
             const createB = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {
               title: "PG R6 Cancel Finish Update Fail",
@@ -2749,7 +2672,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
             ]);
           }
 
-          // 2. Multi-turn private draft cancel with ZERO DB faults emits `draft.created` only once.
           {
             await reinstatePrincipal(origDb, draftBot.id);
             let turnCount = 0;
@@ -2822,7 +2744,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
             }
           }
 
-          // 3. Turn-1 ordinary reply + Turn-2 HarnessError("offline") with rolled-back notice keeps `messageId: null`.
           {
             await reinstatePrincipal(origDb, pubBot.id);
             let turnCount = 0;
@@ -2920,8 +2841,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("DBOS durability hardening on rea
             }
           }
 
-          // 4. Round 7 P2 on real PostgreSQL 18: overlapping tick() retry write rejecting while original
-          //    `closeWaits()` / `ended()` finishes preserves explicit `canceled` outcome instead of `failed/internal`.
           {
             await reinstatePrincipal(origDb, pubBot.id);
             const createR7 = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/issues`, "POST", {

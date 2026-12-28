@@ -1,9 +1,3 @@
-// A sector's process on a real runner (G11), end to end on PGlite: the server's motor and executors, the hub, and a
-// paired `RunnerClient` with a folder the person opened. No agent is granted to any sector and none runs: the sector
-// itself is the runner's principal. Business CI checks go through `validate.run` (a scripted validator stands in for
-// the sandbox, which the runner's own tests cover): a pass goes on, a failure blocks, a check that can't run is a
-// gap. A staged write shows a person the runner's real diff; a no, a cancel or a revoked grant discards the staging
-// and leaves the folder as it was; a yes promotes it once, under `process:<run>:<step>`.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   existsSync,
@@ -57,7 +51,6 @@ let folder = "";
 let policyId = "";
 let n = 0;
 
-/** What each check asks the sandbox, and the answer its first argument scripts. */
 const validations: ValidateRunInput[] = [];
 const answer = (argv0: string): ValidateRunResult => {
   const base: ValidateRunResult = {
@@ -85,7 +78,6 @@ const validator = Object.assign(Object.create(Validator.prototype) as Validator,
   },
 });
 
-/** Every runner call the server makes, by op. */
 const sent: string[] = [];
 
 beforeAll(async () => {
@@ -114,7 +106,6 @@ beforeAll(async () => {
     },
   });
   runnerId = config.runnerId;
-  // The person opens the project folder to every agent of the runner, and turns commands on.
   const current = readConfig(home);
   if (!current) throw new Error("no runner config");
   writeConfig(home, {
@@ -144,7 +135,6 @@ beforeAll(async () => {
     sent.push(args[1]);
     return call(...args);
   }) as typeof hub.call;
-  // A workspace-wide official policy the checks' steps name; its semantic stage approves: only the checks decide.
   policyId = newId("wiki");
   await server.deps.db.insert(knowledgePages).values({
     id: policyId,
@@ -189,7 +179,6 @@ afterAll(async () => {
 const by = () => ({ type: "person" as const, id: ana.user.id });
 const me = () => ({ workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" });
 
-/** A sector holding the runner and the project folder, and nothing else: no agent, no connection. */
 async function grantedSector(grants: { runner?: boolean; folder?: string | null } = {}) {
   const id = newId("sec");
   await server.deps.db.insert(sectors).values({ id, workspaceId, name: `S${++n}`, slug: `s-${n}` });
@@ -213,7 +202,6 @@ async function grantedSector(grants: { runner?: boolean; folder?: string | null 
   return { id, runner, folderGrant };
 }
 
-/** Publishes and launches a process of `sectorId` with `steps` in a line, and lets the motor run it as far as it goes. */
 async function launch(sectorId: string, steps: Record<string, unknown>[]) {
   const { db } = server.deps;
   const processId = newId("proc");
@@ -283,7 +271,6 @@ describe("business_ci checks on the sector's runner", () => {
       const ok = await launch(s.id, [ci([check("pass")]), after]);
       expect(await settled(ok, "succeeded")).toMatchObject({ status: "succeeded" });
       expect(validations.length).toBe(before + 1);
-      // The check ran on the granted folder itself, from the sector's own partition of the runner.
       expect(validations.at(-1)?.root).toBe(realpathSync(folder));
       expect(validations.at(-1)?.workDir).toContain(
         join("validate", ".sectors", workspaceId, s.id, "sector"),
@@ -298,7 +285,6 @@ describe("business_ci checks on the sector's runner", () => {
       expect(run?.errorCode).toBe("business_ci.blocked");
       expect(run?.error).toContain('Check "unit" failed: exit code 1');
       expect(run?.error).toContain("3 tests failed");
-      // No person releases a block: nothing is queued, and the next step never ran.
       expect(await itemsOf(blocked)).toEqual([]);
       expect(await stepOf(blocked, "done")).toBeUndefined();
     },
@@ -379,7 +365,6 @@ const write = (file: string, content: string | null = "new\n") => ({
   },
 });
 
-/** Runs a staged write up to the person's card: the run waits, the staging is on the runner, the folder untouched. */
 async function staged(sectorId: string, file: string) {
   writeFileSync(join(folder, file), "old\n");
   const id = await launch(sectorId, [write(file)]);
@@ -421,7 +406,6 @@ describe("staged writes on the sector's runner folder", () => {
       expect(String((payload.preview as { diff?: string }).diff)).toContain("+new");
       expect(String((payload.preview as { body?: string }).body)).toContain(pin.stagingId);
       expect(payload.payloadHash).toMatch(/^[0-9a-f]{64}$/);
-      // Another sector granted the same folder can't read, promote or discard this staging.
       const b = await grantedSector();
       const scope = await authorizeSectorPrincipal(server.deps.db, {
         workspaceId,
@@ -481,8 +465,6 @@ describe("staged writes on the sector's runner folder", () => {
       });
       expect(await gone(join(stagingRoot(s.id), pin.stagingId))).toBe(true);
 
-      // A retry under the same key (a crash after the promote, before its answer was kept) gets the first answer
-      // from the runner's ledger and writes nothing again, even after the person edited the file.
       writeFileSync(join(folder, "approved.txt"), "edited by a person\n");
       const scope = await authorizeSectorPrincipal(server.deps.db, {
         workspaceId,
@@ -499,7 +481,6 @@ describe("staged writes on the sector's runner folder", () => {
       );
       expect(replay).toMatchObject({ status: "promoted", promoted: ["approved.txt"] });
       expect(readFileSync(join(folder, "approved.txt"), "utf8")).toBe("edited by a person\n");
-      // The key for another staging is refused.
       const reused = await server.deps.runners
         .call(
           runnerId,

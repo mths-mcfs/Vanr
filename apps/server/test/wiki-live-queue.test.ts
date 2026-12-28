@@ -1,8 +1,3 @@
-// The live wiki's page queue and its automatic retries: an update that arrives while a discard or a publish
-// holds the page waits and is applied after it (acknowledged only then), a publish cleans the draft only if
-// nothing came in since its snapshot, the queue has a cap, a deadlock in a write answers wiki.busy, the
-// automatic publish and draft save try again and say so when they give up, a slow stop warns on its own
-// timer, and every write changes the shared document only after its transaction committed.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
@@ -26,7 +21,6 @@ import {
   updateMessage,
 } from "./wiki-live";
 
-/** The idle publish's delay in this file: unique, so a test can find its timer. */
 const IDLE_MS = 137_777;
 let server: RunningServer;
 beforeAll(async () => {
@@ -59,10 +53,6 @@ async function storedDraft(srv: RunningServer, workspaceId: string, slug: string
   return { ...d, text: md.serialize(md.fromYDoc(doc)) };
 }
 
-/**
- * The wiki's next `count` transactions fail the way Postgres aborts a deadlock (SQLSTATE 40P01). Only the wiki's:
- * the domain event bus claims the events the wiki records in transactions of its own.
- */
 function deadlockNext(srv: RunningServer, count: number, code = "40P01") {
   const { db } = srv.deps;
   const original = db.transaction.bind(db);
@@ -78,10 +68,6 @@ function deadlockNext(srv: RunningServer, count: number, code = "40P01") {
   return () => (db.transaction = original);
 }
 
-/**
- * Captures the live wiki's timers with these delays (they don't run on their own): `fire` runs the latest one.
- * Only wiki-collab's: other services schedule the same delays (the domain event bus polls every second).
- */
 function captureTimers(delays: readonly number[]) {
   const real = globalThis.setTimeout;
   const caught: { ms: number; run: () => void }[] = [];
@@ -134,7 +120,6 @@ describe("the page's queue", () => {
           ? `${md.trimEnd()}\n\nNEW EDIT DURING THE DISCARD.\n`
           : md.replace("Old shared draft.", "NEW EDIT DURING THE DISCARD."),
       );
-      // Not acknowledged while the discard holds the page: it isn't applied yet.
       expect(b.syncStatus.length).toBe(acks);
       hold.release();
       await discarding;
@@ -205,7 +190,6 @@ describe("the page's queue", () => {
     const page = await ana.api.wiki.createWikiPage(workspaceId, { title: "Clean race", body: "Original.\n" });
     const a = connect(server, ana.browser, workspaceId, docName(workspaceId, page.slug));
     await a.synced;
-    // A draft equal to the page: the publish only saves it clean.
     await a.edit(() => "Temporary.\n");
     await until(() => !a.provider.hasUnsyncedChanges);
     await a.edit(() => "Original.\n");
@@ -239,7 +223,6 @@ describe("the page's queue", () => {
     const hold = holdNextTransaction(server, "before");
     try {
       LIVE_LIMITS.pendingUpdates = 2;
-      // The discard holds the queue (1); the first update waits behind it (2); the second finds it full.
       const discarding = ana.api.wiki.deleteWikiPageDraft(workspaceId, page.slug);
       await hold.started;
       first.ws.send(updateMessage(name, paragraphUpdate("FIRST")));
@@ -315,7 +298,6 @@ describe("deadlocks and the automatic retries", () => {
       await a.edit(() => "Never published.\n");
       await until(() => !a.provider.hasUnsyncedChanges);
       await until(() => timers.caught.some((t) => t.ms === IDLE_MS));
-      // Every try fails: the first and one per RETRY_MS step.
       const restore = deadlockNext(server, RETRY_MS.length + 1);
       try {
         timers.fire(IDLE_MS);
@@ -406,7 +388,6 @@ describe("deadlocks and the automatic retries", () => {
         const gate = new Promise<void>((r) => {
           release = r;
         });
-        // The socket's first right read is held after it ran, before its rows come back.
         db.select = ((...args: Parameters<typeof select>) => {
           const query = select(...args);
           const from = query.from.bind(query);
@@ -471,7 +452,6 @@ describe("a write changes the shared document only after its transaction committ
       parentVersion: 1,
     });
     await hold.started;
-    // Given time to (a bounded wait for something that must not happen), the open document didn't change.
     await until(async () => (await a.md()).includes("Saved."), 2000).catch(() => undefined);
     expect(await a.md()).not.toContain("Saved.");
     hold.release();
@@ -494,7 +474,6 @@ describe("a write changes the shared document only after its transaction committ
   test(
     "a clean publish the lock rejects in its transaction leaves the session dirty: the end-of-session publish, by the admin who typed, saves it clean",
     async () => {
-      // A quick autosave: the dirty draft is in the database before the publish.
       const quick = await startTestServer({ wikiDebounceMs: 20, wikiIdlePublishMs: IDLE_MS });
       try {
         const { workspaceId, ana, beto } = await team(quick);
@@ -517,8 +496,6 @@ describe("a write changes the shared document only after its transaction committ
         hold.release();
         expect((await publishing).code).toBe("wiki.page_locked");
         expect((await storedDraft(quick, workspaceId, page.slug))?.dirty).toBe(true);
-        // Still dirty in memory: closing the session publishes on behalf of the admin who typed, which saves
-        // the draft clean. A session wrongly marked clean would skip that publish and leave it dirty.
         a.close();
         await until(async () => (await storedDraft(quick, workspaceId, page.slug))?.dirty === false);
       } finally {
@@ -601,7 +578,6 @@ describe("a write changes the shared document only after its transaction committ
           await quick.deps.wikiLive.settled();
 
           if (last === "demoted" || last === "removed") {
-            // Change the last editor's role after publishing starts, before its write transaction reads it.
             const hold = holdNextTransaction(quick, "before");
             try {
               timers.fire(IDLE_MS);
@@ -632,7 +608,6 @@ describe("a write changes the shared document only after its transaction committ
           b.close();
           await unloaded(quick);
           if (!allowed) {
-            // Session end and a later session without edits must keep the same saved draft and last editor.
             const again = connect(quick, ana.browser, workspaceId, name);
             try {
               await again.synced;
@@ -648,7 +623,6 @@ describe("a write changes the shared document only after its transaction committ
               text: target,
               editors,
             });
-            // The explicit publisher's role still decides an explicit publication.
             expect(await ana.api.wiki.publishWikiPageDraft(workspaceId, page.slug)).toMatchObject({
               version: text === "different" ? 2 : 1,
               body: target,

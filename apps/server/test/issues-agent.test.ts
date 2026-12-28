@@ -1,8 +1,3 @@
-// Issues with an agent: a delegate apart from the assignee, the agent's session tied to the issue and moving with
-// the run, the delegation triggers (create, edit, column, @mention, ask, the agent's own tool), "My sessions",
-// the delegation limit, `issue.updated`, sub-issues and blocking without cycles, editable criteria, the order in
-// a column and the spending cap per session. The attacks: delegating without talking to the agent, and a
-// private channel's issue reaching someone outside it (an event, a sub-issue, a blocker, a session).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Issue, IssueActivity, IssueColumn, IssueSession } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -106,7 +101,6 @@ async function team() {
 
 const updated = (f: RealtimeFrame, id: string) => isEvent(f, "issue.updated") && f.event.issueId === id;
 
-/** Holds the request whose issue write matches right after that write commits, outside its transaction. */
 function holdAfterWrite(match: (row: { id: string; delegate: { id: string } | null }) => boolean) {
   const db = server.deps.db as unknown as { transaction: (...args: unknown[]) => Promise<unknown> };
   const original = db.transaction.bind(db);
@@ -147,7 +141,6 @@ describe("issues with an agent", () => {
         assignee: { type: "person", id: beto.user.id },
         delegate: { type: "agent", id: lia },
       });
-      // An agent's id isn't a member's: the assignee only takes a person.
       expect(
         (
           await failed(
@@ -157,7 +150,6 @@ describe("issues with an agent", () => {
           )
         ).status,
       ).toBe(404);
-      // A delegate with no assignee: whoever delegated becomes the assignee.
       const solo = await api(ana).create({ title: "[[slow:300]] Alone" });
       const delegated = await api(ana).update(solo.id, { delegate: { type: "agent", id: lia } });
       expect(delegated.assignee).toEqual({ type: "person", id: ana.user.id });
@@ -192,8 +184,6 @@ describe("issues with an agent", () => {
         hold.release();
         await first;
         const sessions = await api(ana).sessions(issue.id);
-        // The newer one stands (open or already done). The older one opened with its edit, so the newer one
-        // replaced it, and its stale brief was never posted.
         expect(
           sessions.filter((s) => s.state !== "canceled").map((s) => [s.agentId, s.brief?.objective]),
         ).toEqual([[lia, "newer instructions"]]);
@@ -281,7 +271,6 @@ describe("issues with an agent", () => {
       const asked = await api(ana).ask(issue.id, lia);
       expect(["pending", "active", "awaiting_input"]).toContain(asked.session?.state ?? "");
       await waitFor(async () => (await api(ana).get(issue.number)).session?.state === "awaiting_input");
-      // The question is the run's: answering it moves the session to its end.
       const [question] = await server.deps.db
         .select()
         .from(schema.questions)
@@ -297,7 +286,6 @@ describe("issues with an agent", () => {
       const kinds = mine?.activities?.map((a) => a.kind) ?? [];
       expect(kinds).toContain("elicitation");
       expect(kinds.at(-1)).toBe("response");
-      // Beto sees the issue, but doesn't read Ana's DM with the agent: the state, not the content.
       const [theirs] = await api(beto).sessions(issue.id);
       expect(theirs?.state).toBe("complete");
       expect(theirs?.activities === null).toBe(true);
@@ -313,7 +301,6 @@ describe("issues with an agent", () => {
       await api(ana).ask(issue.id, lia);
       await settle(server);
       const session = (await api(ana).get(issue.number)).session;
-      // Another instance ran it and fell without coming back: the session stayed open and nothing more was heard.
       const old = new Date(Date.now() - 40 * 60_000);
       await server.deps.db
         .update(schema.issueSessions)
@@ -330,7 +317,6 @@ describe("issues with an agent", () => {
       const stale = await api(ana).get(issue.number);
       expect(stale.session?.state).toBe("stale");
       expect(stale.work).toMatchObject({ state: "blocked", reason: "stale" });
-      // With recent news it is active again.
       await server.deps.db
         .update(schema.runs)
         .set({ lastPingAt: new Date() })
@@ -352,7 +338,6 @@ describe("issues with an agent", () => {
       await api(ana).update(b.id, { delegate: { type: "agent", id: lia } });
       expect(await triggerOf(b.number)).toBe("assign");
 
-      // A column with an agent: only an admin sets it; whoever moves an issue into it starts the work.
       const reviewing = (await api(ana).columns()).find((c) => c.stage === "reviewing");
       const path = `/issue-columns/${reviewing?.id}`;
       expect((await failed(call(beto, workspaceId, "PATCH", path, { agentId: lia }))).status).toBe(403);
@@ -373,14 +358,12 @@ describe("issues with an agent", () => {
       await api(ana).comment(d.id, `@${liaHandle} take a look here`);
       const mentioned = await api(ana).get(d.number);
       expect(mentioned.session).toMatchObject({ trigger: "mention", agentId: lia });
-      // A mention opens a session without changing the delegate.
       expect(mentioned.delegate).toBeNull();
 
       const e = await api(ana).create({ title: "E" });
       expect((await api(ana).ask(e.id, lia)).session?.trigger).toBe("ask");
       await settle(server);
 
-      // The agent creates the issue and takes it in the middle of a run: the session is that run's.
       const dm = (
         await server.deps.db
           .select({ id: schema.channels.id })
@@ -436,7 +419,6 @@ describe("issues with an agent", () => {
         (await failed(call(beto, workspaceId, "POST", `/issues/${issue.id}/ask-agent`, { agentId: own })))
           .status,
       ).toBe(403);
-      // A column with that agent: Beto can't move an issue into it (the agent would start working).
       const cols = await api(ana).columns();
       const reviewing = cols.find((c) => c.stage === "reviewing");
       await ok(call(ana, workspaceId, "PATCH", `/issue-columns/${reviewing?.id}`, { agentId: own }));
@@ -444,7 +426,6 @@ describe("issues with an agent", () => {
         (await failed(call(beto, workspaceId, "PATCH", `/issues/${issue.id}`, { columnId: reviewing?.id })))
           .status,
       ).toBe(403);
-      // @mention: the comment stays, but no session is born.
       await api(beto).comment(issue.id, `@own${n} do it`);
       expect(await api(beto).get(issue.number)).toMatchObject({
         delegate: null,
@@ -478,7 +459,6 @@ describe("issues with an agent", () => {
       expect((await api(beto).mine()).map((s) => [s.issueNumber, s.issueTitle, s.state])).toEqual([
         [forBeto.number, "Beto's", "complete"],
       ]);
-      // Another workspace sees nothing.
       const other = await team();
       expect(await other.api(other.ana).mine()).toEqual([]);
     },
@@ -529,7 +509,6 @@ describe("issues with an agent", () => {
           )
         ).status,
       ).toBe(400);
-      // Empty fields drop out; all empty clears the limit.
       expect((await api(ana).update(issue.id, { delegation: { objective: "  " } })).delegation).toBeNull();
     },
     SERVER_TEST_MS,
@@ -549,10 +528,8 @@ describe("issues with an agent", () => {
         seen.push(await ws.next((f) => updated(f, issue.id)));
         await api(ana).ask(issue.id, lia);
         await settle(server);
-        // Pending, active and complete: at least one event each time the session moved.
         seen.push(await ws.next((f) => updated(f, issue.id)));
         seen.push(await ws.next((f) => updated(f, issue.id)));
-        // The event carries the id, never the issue's title or the work's content.
         expect(JSON.stringify([...seen, ...ws.frames])).not.toContain("Live 2");
       } finally {
         ws.close();
@@ -579,14 +556,12 @@ describe("issues with an agent", () => {
       const a = await api(ana).create({ title: "A" });
       const b = await api(ana).create({ title: "B" });
       const c = await api(ana).create({ title: "C" });
-      await ok(api(ana).block(b.id, a.id)); // A blocks B
-      const withB = await ok<Issue>(api(beto).block(c.id, b.id)); // B blocks C
+      await ok(api(ana).block(b.id, a.id));
+      const withB = await ok<Issue>(api(beto).block(c.id, b.id));
       expect(withB.blockedBy.map((x) => x.number)).toEqual([b.number]);
       expect((await api(ana).get(a.number)).blocks.map((x) => x.number)).toEqual([b.number]);
-      // C blocking A would close the loop A → B → C → A.
       expect((await failed(api(ana).block(a.id, c.id))).code).toBe("issue.block_cycle");
       expect((await failed(api(ana).block(a.id, a.id))).code).toBe("issue.block_cycle");
-      // The two halves of a loop at once: only one goes in.
       const x = await api(ana).create({ title: "X" });
       const y = await api(ana).create({ title: "Y" });
       const both = await Promise.all([api(ana).block(y.id, x.id), api(ana).block(x.id, y.id)]);
@@ -595,7 +570,6 @@ describe("issues with an agent", () => {
         call(ana, workspaceId, "DELETE", `/issues/${c.id}/blocked-by/${b.id}`),
       );
       expect(unblocked.blockedBy).toEqual([]);
-      // Another workspace's issue is neither a blocker nor a parent.
       const other = await team();
       const foreign = await other.api(other.ana).create({ title: "Outside" });
       expect((await failed(api(ana).block(a.id, foreign.id))).status).toBe(404);
@@ -603,7 +577,6 @@ describe("issues with an agent", () => {
         (await failed(call(ana, workspaceId, "PATCH", `/issues/${a.id}`, { parentId: foreign.id }))).status,
       ).toBe(404);
 
-      // The title, the description and the criteria are editable; a checked one stays checked.
       const t = await api(ana).create({ title: "Old", criteria: ["one", "two"] });
       const first = t.criteria[0]?.id ?? "";
       await ok(call(ana, workspaceId, "PUT", `/issues/${t.id}/criteria/${first}`, { done: true }));
@@ -650,7 +623,7 @@ describe("issues with an agent", () => {
       const { workspaceId, ana, api } = await team();
       const c = await api(ana).create({ title: "c" });
       const b = await api(ana).create({ title: "b" });
-      const a = await api(ana).create({ title: "a" }); // a new one goes on top: a, b, c
+      const a = await api(ana).create({ title: "a" });
       const order = async () => (await api(ana).list()).map((i) => i.title);
       expect(await order()).toEqual(["a", "b", "c"]);
       await api(ana).update(c.id, { after: a.id });
@@ -659,7 +632,6 @@ describe("issues with an agent", () => {
       expect(await order()).toEqual(["b", "a", "c"]);
       const doing = (await api(ana).columns()).find((x) => x.stage === "in_progress")?.id ?? "";
       const z = await api(ana).create({ title: "z", columnId: doing });
-      // After an issue of another column: not found in that column.
       expect((await failed(call(ana, workspaceId, "PATCH", `/issues/${a.id}`, { after: z.id }))).status).toBe(
         404,
       );
@@ -689,7 +661,6 @@ describe("issues with an agent", () => {
             .from(schema.budgetCounters)
             .where(eq(schema.budgetCounters.scope, scope))
         ).reduce((sum, r) => sum + Number(r.spent), 0) / 1e6;
-      // A cap that doesn't fit even the first call: the run stops before the model, the session ends in error.
       const tight = await api(ana).create({
         title: "A big report",
         delegate: { type: "agent", id: lia },
@@ -710,7 +681,6 @@ describe("issues with an agent", () => {
           .where(eq(schema.messages.channelId, stopped.channelId ?? ""))
       ).find((m) => m.meta.bodyTemplate === "run.sessionBudgetExhausted");
       expect(said?.authorKind).toBe("agent");
-      // With room, the session ends and its cost is the ledger's, also added to the agent's month.
       const before = await counter(`agent:${lia}`);
       const roomy = await api(ana).create({
         title: "A short summary",
@@ -723,10 +693,8 @@ describe("issues with an agent", () => {
       expect(cost).toBeGreaterThan(0);
       expect(cost).toBeCloseTo(await counter(`issue_session:${done.id}`), 6);
       expect((await counter(`agent:${lia}`)) - before).toBeCloseTo(cost, 6);
-      // A member without view_usage reads the session, but not what it spent (on the issue nor in My sessions).
       expect((await api(beto).sessions(roomy.id))[0]?.costUsd === null).toBe(true);
       expect((await api(beto).get(roomy.number)).session?.costUsd === null).toBe(true);
-      // Changing the issue's cap applies to the open session, goes on the timeline, and a value out of range is 400.
       const open = await api(ana).create({
         title: 'Sheet [[tool:ask_user {"question":"Which tab?","choices":["A","B"]}]]',
         delegate: { type: "agent", id: lia },
@@ -765,7 +733,6 @@ describe("an issue of a private channel and its sessions", () => {
       });
       const hidden = await api(ana).create({ title: "Layoffs plan", channelId: secret });
       const open = await api(ana).create({ title: "Open one" });
-      // Cross-channel reparenting is refused by S6; seed the legacy parent link directly to verify read-side filtering.
       expect(
         (await failed(call(ana, workspaceId, "PATCH", `/issues/${hidden.id}`, { parentId: open.id }))).status,
       ).toBe(400);
@@ -774,9 +741,7 @@ describe("an issue of a private channel and its sessions", () => {
         .set({ parentId: open.id })
         .where(eq(schema.issues.id, hidden.id));
       await ok(api(ana).block(open.id, hidden.id));
-      // Sent again: the block is already there, so no second event.
       await ok(api(ana).block(open.id, hidden.id));
-      // Lia isn't in the channel: no path hands her the issue's text (asked, edited, created or mentioned).
       const refused = await Promise.all([
         failed(call(ana, workspaceId, "POST", `/issues/${hidden.id}/ask-agent`, { agentId: lia })),
         failed(
@@ -806,11 +771,9 @@ describe("an issue of a private channel and its sessions", () => {
       try {
         await api(ana).update(hidden.id, { title: "Layoffs plan 2" });
         await insider.next((f) => updated(f, hidden.id));
-        // Beto sees the open issue with nothing of the private one.
         const seen = await api(beto).get(open.number);
         expect([seen.subIssues, seen.blockedBy]).toEqual([[], []]);
         expect(JSON.stringify(seen)).not.toContain("Layoffs");
-        // The open issue's timeline doesn't name the private blocker either.
         const said = (await api(beto).activity(open.id)).filter((a) => a.event === "blocked_by");
         expect(said.map((a) => [a.text, a.textVars])).toEqual([
           ["marked as blocked by a private issue", null],
@@ -823,10 +786,8 @@ describe("an issue of a private channel and its sessions", () => {
           (await failed(call(beto, workspaceId, "POST", "/issues", { title: "kid", parentId: hidden.id })))
             .status,
         ).toBe(404);
-        // Caio reads the channel: he sees it under the open issue.
         expect((await api(caio).get(open.number)).subIssues.map((s) => s.id)).toEqual([hidden.id]);
 
-        // Caio leaves the channel: from then on, no event and no sessions of it reach him.
         await server.deps.db
           .delete(schema.channelMemberships)
           .where(
@@ -933,7 +894,6 @@ describe("an issue of a private channel and its sessions", () => {
         .returning();
       if (!privIssue) throw new Error("missing private issue");
 
-      // S1: list_issues (both list and by-number) resolves the project column stage instead of undefined.
       const listed = (await runTool("list_issues", {})).content;
       expect(listed).toContain("#1 Project card · in_progress");
       expect(listed).not.toContain("undefined");
@@ -942,7 +902,6 @@ describe("an issue of a private channel and its sessions", () => {
       expect(byNum).toContain("#1 Project card · in_progress · priority none");
       expect((await runTool("list_issues", { number: 2 })).content).toBe("Issue not found");
 
-      // S2: update_issue moves the project card to its own project's todo column.
       const moved = await runTool("update_issue", { number: 1, status: "todo" });
       expect(moved.isError).toBeFalsy();
       expect(moved.content).toBe("Updated issue #1.");
@@ -952,7 +911,6 @@ describe("an issue of a private channel and its sessions", () => {
       expect((await runTool("list_issues", { number: 1 })).content).toContain("#1 Project card · todo");
       expect((await runTool("update_issue", { number: 2, status: "todo" })).content).toBe("Issue not found");
 
-      // D4: sector project allows agent delegation; only delegated tasks are visible until delegate=null.
       const secId = newId("sec");
       const pid = newId("prj");
       await db.insert(schema.sectors).values({ workspaceId, id: secId, name: "Ops", slug: `ops-${n}` });
@@ -985,7 +943,6 @@ describe("an issue of a private channel and its sessions", () => {
       expect((await api(ana).get(3)).columnId).toBe(secTodo.id);
       await api(ana).update(secDel.id, { delegate: null });
       expect(await t("list_issues", { number: 3 })).toBe("Issue not found");
-      // D4: private project rejects agent delegation with 403.
       const deny = (m: string, p: string, b: unknown) =>
         failed(call(ana, workspaceId, m, p, b)).then((r) => r.status);
       expect(

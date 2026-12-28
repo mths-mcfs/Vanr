@@ -1,7 +1,3 @@
-// Workspaces and invitations: creating a workspace, its settings, overview, usage, logo, people and roles; and
-// invitations by email, in bulk, by link, expired, on a closed sign-up, and who may invite with which role. The
-// invitation tests create the workspace with members.createWorkspace, the workspace tests through its route;
-// every route is called over HTTP.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId, sha256Hex } from "@vanr/engine/ids";
@@ -15,11 +11,9 @@ import type { RunningServer } from "../src/server";
 import { Browser, body as read, signedIn, startTestServer } from "./harness";
 import { reinstatePrincipal, swapPrincipal } from "./principal";
 
-// Many HTTP calls per test against a real server: a loaded host needs more than the default 5 s.
 setDefaultTimeout(30_000);
 
 let server: RunningServer;
-/** A test that needs the clock at a given time freezes it here (and puts back the real one at the end). */
 let frozen: Date | null = null;
 beforeAll(async () => {
   server = await startTestServer({ now: () => frozen ?? new Date() });
@@ -28,7 +22,6 @@ afterAll(() => server.stop());
 
 const tokenOf = (url: string) => url.split("/invite/")[1] ?? "";
 
-/** Calls a route and returns the status and the JSON body (null without a body). */
 async function call(b: Browser, method: string, path: string, payload?: unknown) {
   const res = await b.json(path, method, payload);
   const text = await res.text();
@@ -37,7 +30,6 @@ async function call(b: Browser, method: string, path: string, payload?: unknown)
   return { status: res.status, body: json };
 }
 
-/** Signs up and creates a workspace with the person as owner. */
 async function owner(local: RunningServer, name: string, email: string, workspaceName: string) {
   const p = await signedIn(local, name, email);
   const { workspaceId } = await createWorkspace(local.deps.db, {
@@ -67,7 +59,6 @@ const PNG = Buffer.from(
   "base64",
 ).toString("base64");
 
-/** Creates a workspace through its route, as the web app does after sign-up. */
 async function create(b: Browser, input: { name: string; context?: string; timezone?: string }) {
   const res = await call(b, "POST", "/api/v1/workspaces", input);
   if (res.status !== 201) throw new Error(`create failed: ${res.status} ${JSON.stringify(res.body)}`);
@@ -133,10 +124,8 @@ describe("workspaces", () => {
       myApprovalQueue: 0,
       budgetSpentPct: 0,
       people: 1,
-      // The workspace's own Principal Agent.
       agents: 1,
     });
-    // The overview counts the viewer's own approval queue: no cache keeps it.
     expect((await browser.fetch(`${ws(id)}/overview`)).headers.get("cache-control")).toBe("no-store");
     const report = (await call(browser, "GET", `${ws(id)}/usage/report?since=2026-10-01`)).body;
     expect(report).toEqual({
@@ -214,17 +203,13 @@ describe("workspaces", () => {
       expect(again.headers.get("etag")).toBe(etag);
       expect(again.headers.get("cache-control")).toBe("private, no-cache");
       expect(await again.text()).toBe("");
-      // A list of validators, and a weak one, match too; another ETag gets the image.
       expect((await browser.fetch(url, { headers: { "if-none-match": `"x", W/${etag}` } })).status).toBe(304);
       expect((await browser.fetch(url, { headers: { "if-none-match": '"other"' } })).status).toBe(200);
-      // A comma inside a quoted tag is part of it: `"a,*,b"` is one tag, not a wildcard.
       expect((await browser.fetch(url, { headers: { "if-none-match": '"a,*,b"' } })).status).toBe(200);
       expect((await browser.fetch(url, { headers: { "if-none-match": "*" } })).status).toBe(304);
-      // Revalidating isn't a way in: whoever isn't a member gets a 404, ETag or not.
       const outsider = await signedIn(server, "Peek", `peek${url.length}@space.test`);
       expect((await outsider.browser.fetch(url, { headers: { "if-none-match": etag } })).status).toBe(404);
     }
-    // A new image: the old ETag no longer matches, so the browser gets the new one at once.
     const before = (await browser.fetch(avatarUrl)).headers.get("etag") ?? "";
     const other = Buffer.concat([Buffer.from(PNG, "base64"), Buffer.from([0])]).toString("base64");
     const next = (
@@ -307,8 +292,6 @@ describe("invitations", () => {
     const me = await call(joana.browser, "GET", "/api/v1/me");
     expect(me.body.workspaces.map((w: { role: string }) => w.role)).toEqual(["admin"]);
     expect((await accept(joana.browser, tokenOf(url))).body).toEqual({ workspaceId: ivo.workspaceId });
-    // Invitation already accepted: a member still sees the preview (and reaches the workspace); everyone else
-    // gets `invitation.used` (410), not the 404 of an expired invitation, because asking for a new one doesn't apply.
     const memberPreview = await joana.browser.fetch(`/api/v1/invitations/${tokenOf(url)}`);
     expect(memberPreview.status).toBe(200);
     expect(memberPreview.headers.get("cache-control")).toBe("no-store");
@@ -443,7 +426,6 @@ describe("asking for a new invitation", () => {
           await call(new Browser(server.url), "POST", `/api/v1/invitations/${tokenOf(url)}/request-new`)
         ).status;
       };
-      // The invitation expired 8 days in; the first request tells the inviter.
       const t0 = start.getTime() + 8 * 24 * 3600_000;
       expect(await ask(t0)).toBe(204);
       expect(asks().length).toBe(1);
@@ -451,7 +433,6 @@ describe("asking for a new invitation", () => {
       expect(asks().length).toBe(1);
       expect(await ask(t0 + 3600_000)).toBe(204);
       expect(asks().length).toBe(2);
-      // The window now counts from the exact hour: one millisecond later is still inside it.
       expect(await ask(t0 + 3600_000 + 1)).toBe(204);
       expect(asks().length).toBe(2);
     } finally {
@@ -507,7 +488,6 @@ describe("roles", () => {
   });
 });
 
-// Rules of the invitation routes the origin didn't test, one test each.
 describe("invitation rules", () => {
   test("every workspace route of invitations: 401 without a session, 404 outside, 403 for a member", async () => {
     const vera = await owner(server, "Vera", "vera@ws.test", "Fences");
@@ -543,9 +523,7 @@ describe("invitation rules", () => {
         403,
       ]);
     }
-    // Nothing changed: the invitation is still pending and its link still works.
     expect((await preview(new Browser(server.url), tokenOf(url))).status).toBe(200);
-    // Accepting needs a session.
     expect((await accept(new Browser(server.url), tokenOf(url))).status).toBe(401);
   });
 
@@ -553,7 +531,6 @@ describe("invitation rules", () => {
     const a = await owner(server, "Ada", "ada@ws.test", "A");
     const b = await owner(server, "Bea", "bea@ws.test", "B");
     const { invitation, url } = await invite(a.browser, a.workspaceId, "cal@ws.test", "member");
-    // B's admin uses B's path with A's invitation id.
     expect(
       (await call(b.browser, "POST", `${ws(b.workspaceId)}/invitations/${invitation.id}/resend`)).status,
     ).toBe(404);
@@ -596,7 +573,6 @@ describe("invitation rules", () => {
       role: "member",
     });
     expect(replace.status).toBe(403);
-    // The owner's invitation was left as it was.
     expect((await preview(new Browser(server.url), tokenOf(ownerInvite.url))).body).toMatchObject({
       role: "owner",
     });
@@ -608,7 +584,6 @@ describe("invitation rules", () => {
       (await call(olga.browser, "DELETE", `${ws(id)}/invitations/${revocable.invitation.id}`)).status,
     ).toBe(204);
 
-    // Bulk skips a live invitation, but must also protect an expired owner invitation it would replace.
     const expired = await invite(olga.browser, id, "expired-owner@ws.test", "owner");
     await server.deps.db
       .update(schema.invitations)
@@ -687,12 +662,10 @@ describe("invitation rules", () => {
     expect(cookie).toContain("Path=/api/auth");
     expect(cookie).toContain("HttpOnly");
     expect(cookie).toContain("SameSite=Lax");
-    // http in the tests: not Secure. 7 days, in seconds.
     expect(cookie).not.toContain("Secure");
     expect(Number(/Max-Age=(\d+)/.exec(cookie ?? "")?.[1])).toBeGreaterThan(7 * 24 * 3600 - 60);
     const ck = await signedIn(server, "Ck", "ck@ws.test");
     await accept(ck.browser, tokenOf(url));
-    // A member opening the used invitation still sees the preview, without a new cookie.
     const again = await ck.browser.fetch(`/api/v1/invitations/${tokenOf(url)}`);
     expect(again.status).toBe(200);
     expect(again.headers.getSetCookie().some((c) => c.startsWith("vanr.invite="))).toBe(false);
@@ -717,7 +690,6 @@ describe("invitation rules", () => {
       const bogus = new Browser(closed.url);
       bogus.cookies.set("vanr.invite", "made-up-token");
       expect((await bogus.signUp("Bogus", "bogus@ws.test")).status).toBe(403);
-      // The invited email in another case gets in.
       expect((await new Browser(closed.url).signUp("Only", "ONLY@ws.test")).ok).toBe(true);
     });
 
@@ -743,10 +715,8 @@ describe("invitation rules", () => {
       try {
         const malformed = new Browser(closed.url);
         malformed.cookies.set("vanr.invite", "%E0%A4%A");
-        // The email has a pending invitation: the broken cookie doesn't get in the way.
         expect((await malformed.signUp("Pending", "pending@ws.test")).status).toBe(200);
         const link = (await call(una.browser, "POST", `${ws(una.workspaceId)}/invite-links`)).body;
-        // A valid token padded past the limit is not read: the link doesn't let this email in.
         const long = new Browser(closed.url);
         long.cookies.set("vanr.invite", tokenOf(link.url) + "A".repeat(300));
         expect((await long.signUp("Long", "long@ws.test")).status).toBe(403);
@@ -801,9 +771,7 @@ describe("invitation rules", () => {
   });
 });
 
-// Rules of the workspace routes the origin didn't test, one test each.
 describe("workspace route rules", () => {
-  /** Every route under the workspace, with a body that would pass its schema. */
   const ROUTES = (id: string, userId: string): [string, string, unknown?][] => [
     ["GET", ws(id)],
     ["PATCH", ws(id), { name: "Renamed" }],
@@ -880,7 +848,6 @@ describe("workspace route rules", () => {
       approvalReviewer: false,
       agentBudgetDefaultUsd: null,
     });
-    // An explicit $0 budget stays distinguishable from a redacted (null) budget.
     await call(xavi.browser, "PATCH", `${ws(id)}/settings`, { agentBudgetDefaultUsd: 0 });
     expect(await (await xavi.browser.fetch(`${ws(id)}/settings`)).json()).toMatchObject({
       agentBudgetDefaultUsd: 0,
@@ -888,7 +855,6 @@ describe("workspace route rules", () => {
     expect(await (await yara.browser.fetch(`${ws(id)}/settings`)).json()).toMatchObject({
       agentBudgetDefaultUsd: null,
     });
-    // Anyone can leave on their own.
     expect((await call(yara.browser, "DELETE", `${ws(id)}/members/${yara.user.id}`)).status).toBe(204);
     expect((await call(yara.browser, "GET", ws(id))).status).toBe(404);
   });
@@ -903,7 +869,6 @@ describe("workspace route rules", () => {
       contentType: "image/png",
     });
 
-    // Abel is no member of Mine: as Zoe, his id is unknown there.
     expect(
       (await call(zoe.browser, "PATCH", `${ws(mine)}/members/${abel.user.id}`, { role: "admin" })).status,
     ).toBe(404);
@@ -956,14 +921,12 @@ describe("workspace route rules", () => {
         server.deps.db
           .insert(schema.runs)
           .values({ id: newId("run"), workspaceId, agentId, model: "claude-haiku-5-5", costUsd, createdAt });
-      // Cleo is the workspace's own Principal Agent, renamed and with a budget of its own.
       const [cleoRow] = await server.deps.db
         .update(schema.agents)
         .set({ name: "Cleo", budgetPerMonthUsd: 10 })
         .where(and(eq(schema.agents.workspaceId, id), eq(schema.agents.isPrimary, true)))
         .returning({ id: schema.agents.id });
       const cleo = cleoRow?.id ?? "";
-      // Gone held the workspace for a while and is archived now: Cleo is the only active agent again.
       await agent(id, "Gone", 10);
       await reinstatePrincipal(server.deps.db, cleo);
       const far = await agent(other, "Far", 10);
@@ -972,7 +935,6 @@ describe("workspace route rules", () => {
       await run(id, cleo, 100, new Date("2026-10-31T23:59:59Z"));
       await run(other, far, 50, new Date("2026-11-10T00:00:00Z"));
 
-      // Budget 10 (Cleo's own); spent this month 3 + 2 = 5.
       expect((await call(bento.browser, "GET", `${ws(id)}/overview`)).body).toEqual({
         myApprovalQueue: 0,
         budgetSpentPct: 50,
@@ -1049,14 +1011,8 @@ describe("workspace route rules", () => {
   });
 });
 
-// The pair (workspace, email) has at most one pending invitation, whatever runs at the same time.
 describe("invitations at the same time", () => {
   const N = 20;
-  /**
-   * The invitation routes in the process with the session already resolved: Better Auth's session lookup runs
-   * the requests of one person one after the other, so through the whole app they rarely overlap on PGlite.
-   * Here every request's queries interleave on the database, as they do on Postgres with a pool.
-   */
   const callNow = async (b: Browser, method: string, path: string, payload?: unknown) => {
     const me = await call(b, "GET", "/api/v1/me");
     const app = new Hono<AppEnv>();
@@ -1096,7 +1052,6 @@ describe("invitations at the same time", () => {
       return { status: res.status, body: json };
     };
   };
-  /** Prepares every request first (the session lookups), then fires them all at once. */
   const together = async <R>(calls: Promise<() => Promise<R>>[]) => {
     const ready = await Promise.all(calls);
     return Promise.all(ready.map((go) => go()));
@@ -1112,7 +1067,6 @@ describe("invitations at the same time", () => {
           eq(schema.invitations.status, "pending"),
         ),
       );
-  /** How many of the links still open a preview. */
   const working = async (urls: string[]) => {
     const anon = new Browser(server.url);
     const statuses = await Promise.all(urls.map(async (u) => (await preview(anon, tokenOf(u))).status));
@@ -1183,7 +1137,6 @@ describe("invitations at the same time", () => {
     const member = (await memberRows(server.deps.db, o.workspaceId)).some((m) => m.userId === both.user.id);
     const pending = await pendingOf(o.workspaceId, "both@ws.test");
     expect([member, pending.length]).toEqual(member ? [true, 0] : [false, 1]);
-    // Either the accept came first (member, the new invitation rejected) or the renewal did (old link gone).
     expect([accepted?.status, again?.status]).toEqual(member ? [200, 409] : [404, 201]);
   });
 

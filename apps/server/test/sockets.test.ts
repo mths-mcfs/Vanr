@@ -1,6 +1,3 @@
-// The server's three WebSockets on one listener: the browser's real time, a paired runner and the live wiki.
-// A sign-out closes the browser's and the wiki's sockets of that session at once (one session hook for both),
-// and the stop closes all three and frees the port.
 import { describe, expect, test } from "bun:test";
 import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";
 import type { RunningServer } from "../src/server";
@@ -8,7 +5,6 @@ import { COLLAB_PATH } from "../src/wiki-collab";
 import { type Browser, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
 import { seedWorkspace } from "./seed";
 
-/** A raw socket and the promises of its open and its close code. */
 function raw(url: string, headers: Record<string, string> = {}) {
   const ws = new WebSocket(url, { headers } as never);
   const opened = new Promise<void>((resolve, reject) => {
@@ -46,7 +42,6 @@ describe("the three sockets on one server", () => {
       try {
         const { ana, browser, runner, wiki } = await threeSockets(srv, "signout");
         expect((await ana.browser.json("/api/auth/sign-out", "POST", {})).status).toBe(200);
-        // Cut by the session hook itself: both are closing when the sign-out answers.
         expect(await browser.closed).toBe(4401);
         expect(await wiki.closed).toBe(4401);
         expect(runner.ws.readyState).toBe(WebSocket.OPEN);

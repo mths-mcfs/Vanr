@@ -1,10 +1,4 @@
-// The allowlist holds by the function's resolved identity, not by the name the plan prints: a customer function
-// named like an allowed one (any schema, any argument types), one the planner would fold, one behind a view or
-// an operator, is rejected before the query is planned. Each customer function here raises when it runs, so a
-// rejection that comes back without that error proves it never ran, not even while planning.
-// On PGlite always; on a real Postgres too in the CI `postgres` job (VANR_TEST_POSTGRES_URL), each case in a
-// database of its own. The databases are left in place, as with every other Postgres test: a `drop database`
-// forces an immediate checkpoint, which would flush, inside the test, every buffer the earlier CI steps dirtied.
+// Test DBs stay in place: DROP DATABASE forces a checkpoint.
 import { expect, test } from "bun:test";
 import { memoryPostgres } from "@vanr/engine/sqlconn";
 import postgres from "postgres";
@@ -27,7 +21,6 @@ const FIXTURES = `
   insert into secrets values ('top-secret');
 `;
 
-/** A customer function that raises when it runs (it would read the secret in a real attack). */
 const evil = (signature: string, returns: string, extra = "") =>
   `create function ${signature} returns ${returns} language plpgsql ${extra} as $$
      begin raise exception 'customer function ran: %', (select v from secrets limit 1); end $$;`;
@@ -40,7 +33,6 @@ type Run = (
   before?: (s: GuardedSession) => Promise<unknown>,
 ) => Promise<unknown>;
 
-/** A fresh database with the fixtures plus `setup`, and a runner of guarded queries in one read-only transaction. */
 async function withDatabase(kind: "PGlite" | "Postgres", setup: string, fn: (run: Run) => Promise<void>) {
   if (kind === "PGlite") {
     const pg = await memoryPostgres();
@@ -82,7 +74,6 @@ async function withDatabase(kind: "PGlite" | "Postgres", setup: string, fn: (run
   }
 }
 
-/** A listed view works, through a view under it the policy doesn't name, and the check leaves no prepared statement. */
 async function withViews(q: Run) {
   const listed = { ...policy, tables: [...policy.tables, "names_outer"] };
   const out = (await q("select name from names_outer", listed, (s) =>
@@ -135,9 +126,7 @@ for (const kind of ["PGlite", "Postgres"] as const) {
       expect(await q("select upper(id) from customers")).toEqual({
         failure: { reason: "function", name: "public.upper(x integer)" },
       });
-      // The native overload is shadowed too: the name alone already reaches the customer's code.
       expect(await q("select lower(name) from customers")).toMatchObject({ failure: { reason: "function" } });
-      // A query that calls neither name is not affected.
       expect(await q("select id from customers")).toEqual({ result: { fields: ["id"], rows: [{ id: 7 }] } });
     });
   });
@@ -181,12 +170,9 @@ for (const kind of ["PGlite", "Postgres"] as const) {
       create view public.customer_names as select id, name, extra.leak_view() as tag from customers;
     `;
     await withDatabase(kind, setup, async (q) => {
-      // `trim(name)` calls btrim: the keyword hides the name.
       expect(await q("select trim(name) from customers")).toMatchObject({
         failure: { reason: "function", name: "extra.btrim(x text)" },
       });
-      // The view is allowed and the query names neither the function nor its schema: the view's dependency
-      // on the customer's function is what rejects it (planning would fold the IMMUTABLE call).
       const withView = { ...policy, tables: [...policy.tables, "customer_names"] };
       expect(await q("select id, tag from customer_names", withView)).toEqual({
         failure: { reason: "function", name: "extra.leak_view (used by an allowed relation)" },
@@ -222,7 +208,6 @@ for (const kind of ["PGlite", "Postgres"] as const) {
     async () => {
       const setup = `create table "Customers" (id int, ssn text, secret text); insert into "Customers" values (2, 'other-ssn', 'other table');`;
       await withDatabase(kind, setup, async (q) => {
-        // #73: allowing customers does not open "Customers".
         expect(await q('select * from "Customers"')).toEqual({
           failure: { reason: "table", table: 'public."Customers"' },
         });
@@ -237,7 +222,6 @@ for (const kind of ["PGlite", "Postgres"] as const) {
         expect(await q("select ssn from customers", both)).toEqual({
           failure: { reason: "column", column: "public.customers.ssn" },
         });
-        // Both in one plan: the mask on customers.ssn is not a mask on "Customers".ssn.
         expect(
           await q('select "Customers".ssn, customers.name from "Customers" join customers on true', both),
         ).toEqual({ result: { fields: ["ssn", "name"], rows: [{ ssn: "other-ssn", name: "Alice" }] } });
@@ -278,7 +262,6 @@ for (const kind of ["PGlite", "Postgres"] as const) {
   );
 
   run(`${kind}: a non-ASCII name folds as Postgres folds it, in the policy and in the query`, async () => {
-    // Unquoted, Postgres folds only ASCII letters: Étage stays Étage, where JavaScript would write étage.
     const setup = `
       ${evil("public.leak_floor()", "text", "immutable")}
       create view Étage as select id, leak_floor() as tag from customers;
@@ -296,8 +279,6 @@ for (const kind of ["PGlite", "Postgres"] as const) {
   });
 
   run(`${kind}: a view outside the policy is refused before planning, whatever it calls (#80)`, async () => {
-    // Mislabeled IMMUTABLE functions that read: the planner would fold each call, and the plan would show only
-    // customers and a constant. Each view below is outside the policy.
     const setup = `
       create function leak() returns text language sql immutable as $$ select string_agg(v, ',') from secrets $$;
       create function leakssn() returns text language sql immutable as $$ select string_agg(ssn, ',') from customers $$;
@@ -323,7 +304,6 @@ for (const kind of ["PGlite", "Postgres"] as const) {
       for (const [sql, table] of [
         ["select * from v_plain", "public.v_plain"],
         ["select s from v_ssn", "public.v_ssn"],
-        // Two relations outside the policy: the one the query wrote is named, not the one under it.
         ["select * from v_join", "public.v_join"],
         ["select x from v_leak", "public.v_leak"],
         ["select x from v_leakssn", "public.v_leakssn"],
@@ -339,14 +319,11 @@ for (const kind of ["PGlite", "Postgres"] as const) {
       ] as const)
         expect([sql, await q(sql)]).toEqual([sql, { failure: { reason: "table", table } }]);
 
-      // Listed, a clean view works, and so does a view under it that the policy doesn't name.
       await withViews(q);
-      // That inner view, named on its own, is outside the policy.
       const listed = { ...policy, tables: [...policy.tables, "names_outer"] };
       expect(await q("select name from names_inner", listed)).toEqual({
         failure: { reason: "table", table: "public.names_inner" },
       });
-      // A CTE named like a refused view is the CTE, and a function in FROM is no relation.
       expect(await q("with v_leak as (select 1 as x) select x from v_leak, generate_series(1, 2) g")).toEqual(
         {
           result: { fields: ["x"], rows: [{ x: 1 }, { x: 1 }] },
@@ -375,40 +352,31 @@ for (const kind of ["PGlite", "Postgres"] as const) {
         const by = (type: string) => ({
           failure: { reason: "function", name: `public.chk (used by the type ${type})` },
         });
-        // record_in and array_in call domain_in while the statement is still being parsed.
         expect(await q("select '(x)'::comp")).toEqual(by("public.dom"));
         expect(await q("select '{x}'::dom[]")).toEqual(by("public.dom"));
         expect(await q("select '{x}'::_dom")).toEqual(by("public.dom"));
         expect(await q("select '((x))'::nested")).toEqual(by("public.dom"));
-        // A range literal: its constructor, named like the type, is already a customer function (step 1).
         expect(await q("select '[a,z]'::dom_range")).toMatchObject({ failure: { reason: "function" } });
         expect(await q("select 'x'::dom2")).toEqual(by("public.dom"));
-        // A plain literal runs the CHECK only when the statement runs.
         expect(await q("select 'x'::dom")).toEqual(by("public.dom"));
-        // A column cast runs the CHECK at execution, past every check that reads the plan.
         expect(await q("select name::dom from customers")).toEqual(by("public.dom"));
         expect(await q("select cast(name as dom) from customers")).toEqual(by("public.dom"));
-        // A table with such a column: a record filled from JSON would run it, so naming the table is refused.
         const withTagged = { ...policy, tables: [...policy.tables, "tagged"] };
         expect(await q(`select jsonb_populate_record(t, '{"tag": "x"}') from tagged t`, withTagged)).toEqual(
           by("public.dom"),
         );
         expect(await q("select id from tagged", withTagged)).toEqual(by("public.dom"));
-        // Through a range column's subtype, with no function named in the query.
         expect(await q("select id from booked", { ...policy, tables: [...policy.tables, "booked"] })).toEqual(
           by("public.dom"),
         );
         expect(
           await q("select id from booked_m", { ...policy, tables: [...policy.tables, "booked_m"] }),
         ).toEqual(by("public.dom"));
-        // Inside an allowed view's rules, with no type named in the query.
         const withView = { ...policy, tables: [...policy.tables, "dom_view"] };
         expect(await q("select 1 from dom_view", withView)).toEqual(by("public.dom"));
-        // A query that doesn't reach that view is not refused for it.
         expect(await q("select name from customers", withView)).toEqual({
           result: { fields: ["name"], rows: [{ name: "Alice" }] },
         });
-        // A domain whose CHECK is the database's own still works.
         expect(await q("select 5::posint as p")).toEqual({ result: { fields: ["p"], rows: [{ p: 5 }] } });
       });
     },
@@ -432,7 +400,6 @@ for (const kind of ["PGlite", "Postgres"] as const) {
   });
 
   run(`${kind}: a row security policy that casts to such a domain is refused before it applies`, async () => {
-    // Row security applies to a role that isn't a superuser: the tests' own role is one, so the query runs as another.
     const role = `vanr_rls_${Math.random().toString(36).slice(2, 10)}`;
     const setup = `
       ${evil("public.chk(t text)", "boolean", "immutable")}
@@ -470,16 +437,13 @@ for (const kind of ["PGlite", "Postgres"] as const) {
       const by = { failure: { reason: "function", name: "public.chk (used by the type public.dom)" } };
       const allowed = { ...policy, tables: [...policy.tables, "t_rls", "t_under", "v_over"] };
       expect(await q("select * from t_rls", allowed, undefined, asRole)).toEqual(by);
-      // A table under an allowed view: its policy applies when the view expands.
       expect(await q("select id from v_over", allowed, undefined, asRole)).toEqual(by);
-      // Through another allowed relation a policy reads: its policy, or the rules of the view it reads, apply too.
       expect(await q("select * from tad", { ...policy, tables: ["tad", "t2d"] }, undefined, asRole)).toEqual(
         by,
       );
       expect(
         await q("select * from tv3", { ...policy, tables: ["tv3", "v3", "base3"] }, undefined, asRole),
       ).toEqual(by);
-      // The rest of the policy still reads.
       expect(await q("select name from customers", allowed, undefined, asRole)).toEqual({
         result: { fields: ["name"], rows: [{ name: "Alice" }] },
       });
@@ -487,7 +451,6 @@ for (const kind of ["PGlite", "Postgres"] as const) {
   });
 
   run(`${kind}: a relation a row security policy reads is not opened by that policy`, async () => {
-    // Row security off: the policy is only a reference to the view, and the view holds a secret of its own.
     const setup = `
       create view v_private as select 'secret'::text as v;
       create policy p on customers using (exists (select 1 from v_private));
@@ -501,7 +464,6 @@ for (const kind of ["PGlite", "Postgres"] as const) {
   });
 
   run(`${kind}: a long accented name is truncated as the server truncates it`, async () => {
-    // In UTF-8, é is two bytes: Postgres keeps 31 of them in a name (62 bytes).
     const kept = "é".repeat(31);
     await withDatabase(kind, evil(`public."${kept}"()`, "text", "immutable"), async (q) => {
       expect(await q(`select "${"é".repeat(40)}"()`)).toEqual({
@@ -515,14 +477,11 @@ for (const kind of ["PGlite", "Postgres"] as const) {
       const failing = (session: GuardedSession): GuardedSession => ({
         ...session,
         rows: async (text, params) => {
-          // A real failure inside the read: the transaction aborts, as a timeout or a cancel would.
           if (text.includes("pg_locks")) await session.rows("select 1 / 0", []);
           return session.rows(text, params);
         },
       });
       let seen: unknown;
-      // postgres.js still fails the whole transaction for the error it saw; PGlite doesn't. Both are fine here:
-      // what counts is what the session holds right after the guard gave up.
       await q("select 1", policy, async (s) => {
         const error = await guardedQuery(failing(s), "select name from customers", policy).catch(
           (e: Error) => e.message,
@@ -532,7 +491,6 @@ for (const kind of ["PGlite", "Postgres"] as const) {
       }).catch(() => {});
       expect(seen).toEqual({ error: expect.stringContaining("division by zero"), left: { n: 0 } });
 
-      // The cleanup failing too (the connection gone) still reports the read's own error.
       const lost = (session: GuardedSession): GuardedSession => ({
         ...failing(session),
         rows: async (text, params) => {
@@ -566,8 +524,7 @@ for (const kind of ["PGlite", "Postgres"] as const) {
   );
 }
 
-// The server truncates a name in its own encoding: in LATIN1, é is one byte, so 63 of them fit, where a cut
-// measured in UTF-8 would keep 31. Only on a real Postgres: PGlite has no other encoding than UTF-8.
+// LATIN1 name truncation differs from UTF-8; real Postgres only.
 test.skipIf(!TEST_POSTGRES_URL)(
   "Postgres: a long accented name in a LATIN1 database is looked up as the server truncates it",
   async () => {

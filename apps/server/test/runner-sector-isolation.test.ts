@@ -1,7 +1,3 @@
-// Two sectors on one runner, over raw HTTP on PGlite: each sector's secrets, allowed domains, browser requests,
-// browser steps and rules stay its own. A member of one sector neither lists, decides nor deletes the other's, the
-// agent's own (outside any sector) never shows a sector's, and the runner is told which vault a secret goes to or
-// leaves (a sector's vault, or the agent's own).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -48,10 +44,6 @@ async function post(path: string, payload: unknown) {
   return { status: res.status, body };
 }
 
-/**
- * Ana is the workspace's owner (an admin, a member of every sector) and paired the runner. Carla is a plain member
- * of sector A; Beto leads sector B. Lia is Ana's agent, on the runner, granted with the runner to both sectors.
- */
 async function setup() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId } = await createWorkspace(server.deps.db, { name: "Two", context: "", user: ana.user });
@@ -120,7 +112,6 @@ async function setup() {
 }
 type Setup = Awaited<ReturnType<typeof setup>>;
 
-/** The runner's request for `op` whose args match. */
 const requestTo = (runner: ProtocolRunner, op: string, match: (args: Record<string, unknown>) => boolean) =>
   runner.next(
     (f: ServerFrame) =>
@@ -191,7 +182,6 @@ describe("two sectors on one runner", () => {
       const del = (sectorId: string | null) =>
         `${secrets}/API_TOKEN?runnerId=${t.runnerId}${sectorId ? `&sectorId=${sectorId}` : ""}`;
 
-      // The same name in sector A, in sector B and on the agent itself: three rows, three vaults.
       const inA = await askSecret(t, t.A, "API_TOKEN");
       const inB = await askSecret(t, t.B, "API_TOKEN");
       const own = await askSecret(t, null, "API_TOKEN");
@@ -210,7 +200,6 @@ describe("two sectors on one runner", () => {
       expect(await stored(inB)).toBe(t.B);
       expect(await stored(own)).toBeNull();
 
-      // Listing: the agent's own by default, a sector's only for its members.
       const who = async (b: Browser, sectorId?: string) => {
         const res = await api(b, "GET", sectorId ? `${secrets}?sectorId=${sectorId}` : secrets);
         return res.status === 200
@@ -235,23 +224,17 @@ describe("two sectors on one runner", () => {
           .sort();
       const all = [t.A, t.B, "own"].sort();
 
-      // Sector B's lead can't reach sector A's secret; a plain member of A who neither edits the agent nor paired
-      // the runner can't delete it either.
       expect((await api(t.beto.browser, "DELETE", del(t.A))).status).toBe(404);
       expect((await api(t.carla.browser, "DELETE", del(t.A))).status).toBe(403);
       expect(await rows()).toEqual(all);
 
-      // B's lead deletes B's: only B's row goes, and the runner removes it from B's vault only.
       expect((await api(t.beto.browser, "DELETE", del(t.B))).status).toBe(204);
       expect((await requestTo(t.runner, "secret.remove", () => true)).scope?.sectorId).toBe(t.B);
       expect(await rows()).toEqual([t.A, "own"].sort());
 
-      // The agent's own can't go while a sector keeps the same name: without a scope the runner would empty every
-      // vault of the agent.
       const blocked = await api(t.ana.browser, "DELETE", del(null));
       expect([blocked.status, blocked.body.error.code]).toEqual([409, "secret.in_sectors"]);
       expect(await rows()).toEqual([t.A, "own"].sort());
-      // (B's remove was read off the runner above.)
       const removes = () => t.runner.frames.filter((f) => f.type === "request" && f.op === "secret.remove");
       expect(removes()).toEqual([]);
 
@@ -289,7 +272,6 @@ describe("two sectors on one runner", () => {
       expect(await list(t.beto.browser, t.B)).toEqual([]);
       expect(await list(t.ana.browser)).toEqual([]);
 
-      // Another sector's lead doesn't find it; A's plain member may not decide it; an admin does.
       expect((await api(t.beto.browser, "POST", `${t.ws}/network-requests/${id}/allow`)).status).toBe(404);
       expect((await api(t.carla.browser, "POST", `${t.ws}/network-requests/${id}/allow`)).status).toBe(403);
       expect((await api(t.ana.browser, "POST", `${t.ws}/network-requests/${id}/allow`)).body.status).toBe(
@@ -368,7 +350,6 @@ describe("two sectors on one runner", () => {
       expect(await openOf(t.beto.browser, t.B)).toBeNull();
       expect(await openOf(t.ana.browser)).toBeNull();
       expect(await openOf(t.beto.browser, t.A)).toBe(404);
-      // Stopping the agent's own browser leaves the sector's request open.
       expect((await api(t.ana.browser, "POST", `${t.ws}/agents/${t.agentId}/browser/stop`)).status).toBe(204);
       const [still] = await server.deps.db
         .select({ status: schema.browserInterventions.status })

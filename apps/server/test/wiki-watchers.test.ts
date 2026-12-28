@@ -1,5 +1,3 @@
-// A knowledge watcher on a linked view reads rows of another Base: whoever creates, changes, checks or lists it
-// must read that source Base's host page too, and a host page in the trash reads as no access.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { type Db, schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
@@ -24,7 +22,6 @@ test("a linked-view watcher takes the source Base's host page ACL on create, pat
   const W = `/api/v1/workspaces/${workspaceId}/wiki/watchers`;
   const wiki = wikiApi(ana.browser);
 
-  // The source Base lives inside a page; a linked Base and Beto's own Base show its table through a view.
   const host = await wiki.createWikiPage(workspaceId, { title: "Board deals", body: "x" });
   const source = await basesApi(ana.browser).create(workspaceId, { title: "Deals", pageSlug: host.slug });
   const table = source.tables[0];
@@ -53,7 +50,6 @@ test("a linked-view watcher takes the source Base's host page ACL on create, pat
   const watch = (who: Person, databaseId: string, query: Record<string, unknown>) =>
     call(who, "POST", W, { name: "Margin", databaseId, query, assertion: { op: "gte", value: 30 } });
 
-  // While Beto reads the host page, both of them watch the source through a view.
   const anas = await watch(ana, linked.id, onSource);
   expect(anas.status).toBe(201);
   const betos = await watch(beto, linked.id, onSource);
@@ -61,31 +57,24 @@ test("a linked-view watcher takes the source Base's host page ACL on create, pat
   const betosOwn = await watch(beto, mine.id, { agg: "count" });
   expect(betosOwn.status).toBe(201);
 
-  // The host page becomes Ana's alone: Beto still reads both Bases with views, never the source's page.
   await wiki.setWikiPageAccess(workspaceId, host.slug, { kind: "private", userIds: [], agentIds: [] });
 
-  // create
   expect((await watch(beto, mine.id, onSource)).status).toBe(404);
-  // patch: his own watcher can't be pointed at the source
   const patched = await call(beto, "PATCH", `${W}/${betosOwn.body.id}`, {
     query: { agg: "count", tableId: table.id },
   });
   expect(patched.status).toBe(404);
-  // check and list, as Beto: the watchers on the source are gone for him
   expect((await call(beto, "POST", `${W}/${anas.body.id}/check`, {})).status).toBe(404);
   expect((await call(beto, "POST", `${W}/${betos.body.id}/check`, {})).status).toBe(404);
   expect((await call(beto, "GET", W)).body.watchers.map((w: { id: string }) => w.id)).toEqual([
     betosOwn.body.id,
   ]);
-  // the check a row write runs, as each watcher's creator: Beto's no longer reads the source
   const checks = await checkWatchersForDatabase(server.deps, workspaceId, source.id);
   const byId = new Map(checks.map((c) => [c.row.id, c]));
   expect(byId.get(anas.body.id)).toMatchObject({ value: 40, holds: true });
   expect(byId.get(betos.body.id)?.skipped).toBe("no_access");
   expect((await call(ana, "POST", `${W}/${anas.body.id}/check`, {})).status).toBe(200);
 
-  // The host page goes to the trash: not even Ana reads the source through the view any more.
-  // A restricted page has a slug of its own.
   const hostSlug = (await wiki.listWikiPages(workspaceId)).find((p) => p.title === "Board deals")?.slug ?? "";
   await wiki.deleteWikiPage(workspaceId, hostSlug);
   expect((await call(ana, "POST", `${W}/${anas.body.id}/check`, {})).status).toBe(404);
@@ -146,7 +135,6 @@ test(
     const wiki = wikiApi(ana.browser);
     const bases = basesApi(ana.browser);
 
-    // Three distinct pages: watcher.pageId, linkedBase.pageId, and sourceBase.pageId.
     const watcherPage = await wiki.createWikiPage(workspaceId, { title: "Watcher Premise", body: "p1" });
     const hostBasePage = await wiki.createWikiPage(workspaceId, { title: "Linked Host", body: "p2" });
     const sourceBasePage = await wiki.createWikiPage(workspaceId, { title: "Source Host", body: "p3" });
@@ -177,11 +165,9 @@ test(
     const listIds = async (who: Person) =>
       ((await call(who, "GET", W)).body.watchers as { id: string }[]).map((w) => w.id);
 
-    // Initially readable by both Ana and Beto.
     expect(await listIds(ana)).toContain(wid);
     expect(await listIds(beto)).toContain(wid);
 
-    // 1. Restrict the 3rd page (source Base's host page): denied for Beto, still readable by Ana.
     const restrictedSource = await wiki.setWikiPageAccess(workspaceId, sourceBasePage.slug, {
       kind: "private",
       userIds: [],
@@ -192,7 +178,6 @@ test(
     await wiki.setWikiPageAccess(workspaceId, restrictedSource.slug, null);
     expect(await listIds(beto)).toContain(wid);
 
-    // 2. Restrict the 2nd page (linked Base's host page): denied for Beto, still readable by Ana.
     const restrictedHost = await wiki.setWikiPageAccess(workspaceId, hostBasePage.slug, {
       kind: "private",
       userIds: [],
@@ -203,7 +188,6 @@ test(
     await wiki.setWikiPageAccess(workspaceId, restrictedHost.slug, null);
     expect(await listIds(beto)).toContain(wid);
 
-    // 3. Restrict the 1st page (watcher's own page): denied for Beto, still readable by Ana.
     const restrictedWatcher = await wiki.setWikiPageAccess(workspaceId, watcherPage.slug, {
       kind: "private",
       userIds: [],
@@ -214,7 +198,6 @@ test(
     await wiki.setWikiPageAccess(workspaceId, restrictedWatcher.slug, null);
     expect(await listIds(beto)).toContain(wid);
 
-    // 4. Trash each of the three pages in turn: denied even for Ana (deletedAt IS NULL guard).
     for (const slug of [restrictedSource.slug, restrictedHost.slug, restrictedWatcher.slug]) {
       await wiki.deleteWikiPage(workspaceId, slug);
       expect(await listIds(ana)).not.toContain(wid);
@@ -222,8 +205,6 @@ test(
       expect(await listIds(ana)).toContain(wid);
     }
 
-    // 5. Wrong-workspace host page: point a base's pageId at an open page in another workspace.
-    // readablePagesSql alone allows `access is null`, so workspaceId must be enforced explicitly.
     const foreignPage = await wiki.createWikiPage(other.workspaceId, { title: "Foreign Open", body: "open" });
     const localBase = await bases.create(workspaceId, { title: "LocalBase" });
     const localWatcher = await call(ana, "POST", W, {
@@ -279,7 +260,6 @@ test(
       listWatchers(server.deps, { workspaceId, userId: ana.user.id, role: "owner", handle: "anabatch" }),
     );
     expect(result).toHaveLength(40);
-    // 1 watchers + 1 db_tables + 1 db_databases + 1 knowledge_pages (+ BEGIN/COMMIT = at most 6)
     expect(queries).toBeGreaterThanOrEqual(4);
     expect(queries).toBeLessThanOrEqual(6);
   },

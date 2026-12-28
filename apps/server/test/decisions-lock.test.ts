@@ -1,15 +1,4 @@
-// Resolving decision items at the same time on a real Postgres. The server's pool runs transactions on several
-// connections, so what keeps one item resolved once (its wiki page, its precedent and its wake intent written
-// once, the second caller answered 409) is the item's row lock (`select ... for update`), taken before any
-// write.
-//
-// The "forced" tests don't count on the scheduler: the database double of lock-double.ts holds the first
-// transaction at the point where the lock matters, until the second one is seen waiting on that lock or done.
-// With VANR_TEST_DROP_LOCKS=1 the same double leaves the locks out: the CI postgres job runs that mode too and
-// expects each to fail on its outcome, which proves it catches a missing lock: the item's row lock
-// (LOCK_OUTCOME_MISMATCH(decision-resolve)), the agent's under an approval's decision (decision-owner) and the
-// workspace's against a role change (decision-role) and against the owner rejoining (decision-rejoin). These run
-// only in the CI postgres job.
+// VANR_TEST_DROP_LOCKS=1 removes locks; CI expects LOCK_OUTCOME_MISMATCH.
 import { describe, expect, test } from "bun:test";
 import type { ActorRef } from "@vanr/contract";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
@@ -46,13 +35,11 @@ interface Ctx {
   runId: string;
 }
 
-/** A server on its own database, with a process run whose ask step waits on a queued item. */
 async function withServer(
   prefix: string,
   run: (server: RunningServer, admin: postgres.Sql, ctx: Ctx) => Promise<void>,
 ) {
   const url = await testDatabaseUrl(prefix);
-  // Every approval has a run waiting on it.
   const server = await startTestServer({
     env: { DATABASE_URL: url },
     runtime: (port) => ({ ...port, awaitsApproval: () => true, resolveApproval: () => true }),
@@ -111,7 +98,6 @@ async function withServer(
   }
 }
 
-/** Writers that write a test event through the transaction they get, and count what ran after the commit. */
 function recordingPorts(opts: { failAfterCommit?: boolean } = {}) {
   const afterCommits: string[] = [];
   const ports: DecisionPorts = {
@@ -145,7 +131,6 @@ const resolution: ResolveInput = {
   precedent: { text: "Refunded 80", kind: "decision", scope: "process" },
 };
 
-/** How many events of each kind the workspace has: the test writers' and the wake intents. */
 async function written(server: RunningServer, workspaceId: string) {
   const rows = await server.deps.db
     .select({ type: schema.domainEvents.type })
@@ -168,7 +153,6 @@ const settled = (side: string, p: Promise<unknown>) =>
     },
   );
 
-/** A pending approval of an agent `me` owns, with its queue item. */
 async function approvalOf(server: RunningServer, me: WorkspaceMember, requesterUserId = me.userId) {
   const { db } = server.deps;
   const agentId = newId("agt");
@@ -187,7 +171,6 @@ async function approvalOf(server: RunningServer, me: WorkspaceMember, requesterU
       id: newId("apr"),
       workspaceId: me.workspaceId,
       agentId,
-      // The agent is the Principal: the person who asked decides its approval.
       requesterUserId,
       tool: "mail_send",
       scope: "mail",
@@ -213,8 +196,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
   test("forced: the second resolution of one item waits on its row lock, so its writes happen once and it gets 409", async () => {
     await withServer("dec_lock", async (server, admin, { me, itemId }) => {
       const { ports, afterCommits } = recordingPorts();
-      // A holds right after locking the item. With the lock B waits for A, then reads it resolved and answers
-      // 409 before writing anything; without it, B reads it pending too and both write the page and precedent.
       const run = await forcedPair(
         admin,
         "decision-resolve",
@@ -254,7 +235,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
     await withServer("dec_crash", async (server, admin, { me, itemId, runId, sectorId }) => {
       const dying = recordingPorts({ failAfterCommit: true });
       await resolveDecision(server.deps, dying.ports, me, itemId, resolution);
-      // From another connection, as a relay that starts after the crash sees it.
       const pending = await admin<{ id: string; payload_json: Record<string, unknown>; sector_id: string }[]>`
         select id, payload_json, sector_id from domain_events
         where workspace_id = ${me.workspaceId} and type = ${DECISION_RESOLVED} and status = 'pending'
@@ -269,7 +249,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
           stepId: "ask",
         },
       });
-      // The retried resolution answers 409 and records no second intent.
       const retry = recordingPorts();
       expect(await settled("retry", resolveDecision(server.deps, retry.ports, me, itemId, resolution))).toBe(
         "retry:409",
@@ -290,7 +269,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
 
   test("forced: a Principal's decision waits on the workspace's row lock, so a requester removed first can't approve", async () => {
     await withServer("dec_requester", async (server, admin, { me }) => {
-      // The Principal Agent's approval is its requester's to decide (S3); Bia asked, and is removed as she decides.
       const bia = await memberOf(server, me.workspaceId, "Bia", "bia@dec-requester.test");
       const biaMember: WorkspaceMember = {
         workspaceId: me.workspaceId,
@@ -300,8 +278,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
       };
       const { approval, item } = await approvalOf(server, me, bia.user.id);
       const { ports } = recordingPorts();
-      // A holds right after locking the workspace to remove Bia. With the lock B waits for A, then finds Bia no
-      // longer a member and refuses her; without it, B reads her membership from before A and approves.
       const run = await forcedPair(
         admin,
         "decision-requester",
@@ -336,7 +312,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
     await withServer("dec_order", async (server, admin, { me }) => {
       const { approval, item } = await approvalOf(server, me);
       const { ports } = recordingPorts();
-      // The approval's own route as the server binds it: the agent, the conditional decision, then the item.
       const onCard = (db: Db) =>
         db.transaction(async (tx) => {
           await lockActiveAgent(tx, approval.agentId);
@@ -352,10 +327,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("decision items resolved at once 
           if (!next) throw conflict("approval.already_resolved", "Already decided");
           await settleApprovalItem(tx, next, at);
         });
-      // A (the card) holds right after deciding the approval, before it writes the item; B (the queue) runs until
-      // it decides the approval too. In the same order B waits on A's approval and then reads it decided; if the
-      // queue took the item before the approval, A would wait on B's item while B waits on A's approval: a
-      // deadlock.
       const run = await forcedPair(
         admin,
         "approval-order",

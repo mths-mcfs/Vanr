@@ -1,7 +1,3 @@
-// Wiki Notion metadata API (#392 PR 2a): parent_id FK ON DELETE SET NULL (parent_id),
-// optional untitled creation with 23505 slug collision retry, template ACL inheritance &
-// apply-template guards, icon/cover validation with Drive ACL, and per-reader favorites &
-// readable parentId projection across list, search and detail.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type Api, ApiError, createClient } from "@vanr/client";
 import { schema } from "@vanr/engine/db";
@@ -66,7 +62,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(child.parentId).toBe(parent.id);
     expect(child.sortOrder).toBe(1.5);
 
-    // Cross-workspace parent is rejected at API border (404) and by composite FK (23503) at DB level.
     const foreignParent = await ana.api.createWikiPage({
       workspaceId: otherWs,
       body: { title: "Foreign Parent" },
@@ -92,7 +87,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     }
     expect(pgCode(crossWsErr)).toBe("23503");
 
-    // Trashing the parent hides parentId in list, search and detail without mutating the stored FK yet.
     await ana.api.deleteWikiPage({ workspaceId, pageId: parent.slug });
     const childWhileTrashed = await ana.api.getWikiPage({ workspaceId, pageId: child.slug });
     expect(childWhileTrashed.parentId).toBeNull();
@@ -101,11 +95,9 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     const searchWhileTrashed = await ana.api.getWikiSearch({ workspaceId, query: { q: "Child Page" } });
     expect(searchWhileTrashed.find((p) => p.slug === child.slug)?.parentId).toBeNull();
 
-    // Restoring brings parentId back.
     await ana.api.restoreWikiTrash({ workspaceId, trashId: parent.slug });
     expect((await ana.api.getWikiPage({ workspaceId, pageId: child.slug })).parentId).toBe(parent.id);
 
-    // Permanent purge deletes the parent row: ON DELETE SET NULL (parent_id) clears only parent_id (never workspace_id).
     await ana.api.deleteWikiPage({ workspaceId, pageId: parent.slug });
     await ana.api.deleteWikiTrash({ workspaceId, trashId: parent.slug });
 
@@ -132,7 +124,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(first.title).toBe("Untitled");
     expect(first.slug).toBe("untitled");
 
-    // Rename still rejects empty / whitespace titles.
     const emptyRename = await ana.browser.json(
       `/api/v1/workspaces/${workspaceId}/wiki/pages/${first.slug}/rename`,
       "POST",
@@ -140,14 +131,12 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     );
     expect(emptyRename.status).toBe(400);
 
-    // Concurrent untitled creations produce distinct slugs without 23505 failures.
     const concurrent = await Promise.all(
       Array.from({ length: 5 }, () => ana.api.createWikiPage({ workspaceId, body: {} })),
     );
     const slugs = new Set([first.slug, ...concurrent.map((p) => p.slug)]);
     expect(slugs.size).toBe(6);
 
-    // Deterministic 23505 race: force the first freeSlug call to return an already-taken slug.
     const realFree = wikiSlug.free;
     let injected = false;
     wikiSlug.free = async (db, ws, t) => {
@@ -170,7 +159,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
   test("fromTemplateId and apply-template enforce isTemplate, active/readable checks, access inheritance and empty-page guards (F3)", async () => {
     const { workspaceId, ana, beto } = await team();
 
-    // Non-template readable page cannot be used as a template.
     const regular = await ana.api.createWikiPage({
       workspaceId,
       body: { title: "Regular Page", body: "Not a template" },
@@ -181,7 +169,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(notTemplateErr.status).toBe(400);
     expect(notTemplateErr.rawCode).toBe("wiki.template.invalid");
 
-    // Restricted template (private to Ana only).
     const secretTemplate = await ana.api.createWikiPage({
       workspaceId,
       body: {
@@ -196,7 +183,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(secretTemplate.isTemplate).toBe(true);
     expect(secretTemplate.restricted).toBe(true);
 
-    // Creating from restricted template without access inherits the template's restricted access.
     const inherited = await ana.api.createWikiPage({
       workspaceId,
       body: { title: "Q1 Brief", fromTemplateId: secretTemplate.id },
@@ -210,7 +196,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       404,
     );
 
-    // Trying to widen audience to workspace-open (access: null) or adding Beto is blocked with 403.
     const widenOpen = await clientError(
       ana.api.createWikiPage({
         workspaceId,
@@ -233,7 +218,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(widenUser.status).toBe(403);
     expect(widenUser.rawCode).toBe("wiki.template.access");
 
-    // Narrowing a multi-user private template is allowed.
     const sharedTemplate = await ana.api.createWikiPage({
       workspaceId,
       body: {
@@ -256,7 +240,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       404,
     );
 
-    // Beto cannot use Ana's unreadable template (404, never leaks existence).
     expect(
       (
         await clientError(
@@ -265,7 +248,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       ).status,
     ).toBe(404);
 
-    // apply-template: open empty page cannot apply a restricted template (403).
     const openEmpty = await ana.api.createWikiPage({ workspaceId, body: {} });
     const applyLeak = await clientError(
       ana.api.applyWikiTemplate({
@@ -277,7 +259,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(applyLeak.status).toBe(403);
     expect(applyLeak.rawCode).toBe("wiki.template.access");
 
-    // apply-template: private empty page matching template audience succeeds.
     const privateEmpty = await ana.api.createWikiPage({
       workspaceId,
       body: { access: { kind: "private", userIds: [], agentIds: [] } },
@@ -292,7 +273,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(applied.icon).toBe("🔒");
     expect(applied.cover).toEqual({ kind: "preset", value: "obsidian-dark", positionY: 25 });
 
-    // apply-template on non-empty page fails with 409 wiki.not_empty.
     const notEmptyErr = await clientError(
       ana.api.applyWikiTemplate({
         workspaceId,
@@ -303,7 +283,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(notEmptyErr.status).toBe(409);
     expect(notEmptyErr.rawCode).toBe("wiki.not_empty");
 
-    // apply-template on empty page with a concurrent dirty live draft fails with 409 wiki.dirty_draft.
     const openTemplate = await ana.api.createWikiPage({
       workspaceId,
       body: { title: "Open Template", body: "Template text", isTemplate: true },
@@ -326,7 +305,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(dirtyErr.status).toBe(409);
     expect(dirtyErr.rawCode).toBe("wiki.dirty_draft");
 
-    // Trashed template returns 404.
     await ana.api.deleteWikiPage({ workspaceId, pageId: openTemplate.slug });
     expect(
       (await clientError(ana.api.createWikiPage({ workspaceId, body: { fromTemplateId: openTemplate.id } })))
@@ -337,7 +315,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
   test("cover and icon validation rejects external URLs and unreadable/deleted Drive files, and PATCH /meta enforces lock/version (F5, F7)", async () => {
     const { workspaceId, ana, beto } = await team();
 
-    // Workspace-open Drive file vs private-channel Drive file.
     const openFile = await ana.api.createFile({
       workspaceId,
       body: { title: "Cover Open", content: { kind: "document", markdown: "img" } },
@@ -360,7 +337,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     });
     await ana.api.deleteFile({ workspaceId, fileId: trashedFile.id });
 
-    // External URL cover is rejected (both unknown kind and URL inside preset).
     const badKind = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/wiki/pages`, "POST", {
       title: "Bad Cover Kind",
       cover: { kind: "url", url: "https://evil.example/banner.png" },
@@ -373,7 +349,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     });
     expect(badPreset.status).toBe(400);
 
-    // Oversized icon (> 64 chars) and NUL icon are rejected.
     const longIcon = await ana.browser.json(`/api/v1/workspaces/${workspaceId}/wiki/pages`, "POST", {
       title: "Bad Icon",
       icon: "a".repeat(65),
@@ -385,7 +360,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     });
     expect(nulIcon.status).toBe(400);
 
-    // Deleted Drive fileId is rejected.
     const deletedCoverErr = await clientError(
       ana.api.createWikiPage({
         workspaceId,
@@ -395,7 +369,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(deletedCoverErr.status).toBe(400);
     expect(deletedCoverErr.rawCode).toBe("wiki.cover.file");
 
-    // Beto cannot set a cover referencing Ana's private channel fileId.
     const unreadableCoverErr = await clientError(
       beto.api.createWikiPage({
         workspaceId,
@@ -405,7 +378,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(unreadableCoverErr.status).toBe(400);
     expect(unreadableCoverErr.rawCode).toBe("wiki.cover.file");
 
-    // Valid Drive fileId and preset work on create and PATCH /meta.
     const page = await beto.api.createWikiPage({
       workspaceId,
       body: {
@@ -431,7 +403,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(patched.cover).toEqual({ kind: "preset", value: "sunrise_1", positionY: 80 });
     expect(patched.isTemplate).toBe(true);
 
-    // PATCH /meta rejects unreadable fileId.
     expect(
       (
         await clientError(
@@ -444,7 +415,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       ).status,
     ).toBe(400);
 
-    // Locked page blocks regular member on PATCH /meta, but admin succeeds.
     await ana.api.lockWikiPage({ workspaceId, pageId: page.slug, body: { locked: true } });
     const lockedErr = await clientError(
       beto.api.updateWikiPageMeta({
@@ -491,12 +461,10 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       body: { title: "Team Notes", body: "Public notes" },
     });
 
-    // Ana favorites publicChild (twice to verify idempotency); Beto favorites otherPage.
     await ana.api.favoriteWikiPage({ workspaceId, pageId: publicChild.slug });
     await ana.api.favoriteWikiPage({ workspaceId, pageId: publicChild.slug });
     await beto.api.favoriteWikiPage({ workspaceId, pageId: otherPage.slug });
 
-    // Beto cannot favorite or unfavorite Ana's restricted page (404, no existence leak).
     expect(
       (await clientError(beto.api.favoriteWikiPage({ workspaceId, pageId: secretParent.slug }))).status,
     ).toBe(404);
@@ -504,7 +472,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       (await clientError(beto.api.unfavoriteWikiPage({ workspaceId, pageId: secretParent.slug }))).status,
     ).toBe(404);
 
-    // Detail projection: Ana sees parentId and favorited=true; Beto sees parentId=null and favorited=false.
     const anaDetail = await ana.api.getWikiPage({ workspaceId, pageId: publicChild.slug });
     const betoDetail = await beto.api.getWikiPage({ workspaceId, pageId: publicChild.slug });
     expect(anaDetail.parentId).toBe(secretParent.id);
@@ -512,7 +479,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(betoDetail.parentId).toBeNull();
     expect(betoDetail.favorited).toBe(false);
 
-    // List projection: independent per reader.
     const [anaList, betoList] = await Promise.all([
       ana.api.listWikiPages({ workspaceId }),
       beto.api.listWikiPages({ workspaceId }),
@@ -526,7 +492,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(anaList.find((p) => p.slug === otherPage.slug)?.favorited).toBe(false);
     expect(betoList.find((p) => p.slug === otherPage.slug)?.favorited).toBe(true);
 
-    // Search projection: independent per reader.
     const [anaSearch, betoSearch] = await Promise.all([
       ana.api.getWikiSearch({ workspaceId, query: { q: "Public Handbook" } }),
       beto.api.getWikiSearch({ workspaceId, query: { q: "Public Handbook" } }),
@@ -536,7 +501,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(betoSearch[0]?.parentId).toBeNull();
     expect(betoSearch[0]?.favorited).toBe(false);
 
-    // Unfavorite is idempotent and leaves other user's favorites untouched.
     await ana.api.unfavoriteWikiPage({ workspaceId, pageId: publicChild.slug });
     await ana.api.unfavoriteWikiPage({ workspaceId, pageId: publicChild.slug });
     expect((await ana.api.getWikiPage({ workspaceId, pageId: publicChild.slug })).favorited).toBe(false);
@@ -557,7 +521,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       body: { title: "Live Template", body: "Template body", icon: "⚡", isTemplate: true },
     });
 
-    // Order A: WebSocket edit arrives first (before DB debounce) -> apply-template returns 409 wiki.dirty_draft.
     const p1 = await ana.api.createWikiPage({ workspaceId, body: {} });
     const ed1 = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${p1.slug}`);
     try {
@@ -581,7 +544,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       await server.deps.wikiLive.settled();
     }
 
-    // Order B: apply-template holds the page queue while paused in writeTx -> WS edit waits, no conflict.
     const p2 = await ana.api.createWikiPage({ workspaceId, body: {} });
     const ed2 = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${p2.slug}`);
     const origRow = pageLock.row;
@@ -662,7 +624,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect((await beto.api.getWikiPage({ workspaceId, pageId: tmpl.slug })).cover).toBeNull();
     expect(await readCovers(beto)).toEqual([null, null, null]);
 
-    // Person + agent intersection: both must see the private channel file.
     const { id: agentId } = await ana.api.getPrincipalAgent({ workspaceId });
     const coverFor = async (userId: string) =>
       (await listPageSummaries(server.deps.db, { workspaceId, userId, agentId })).find(
@@ -675,7 +636,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(await coverFor(ana.user.id)).toEqual({ kind: "file", fileId: privFile.id });
     expect(await coverFor(beto.user.id)).toBeNull();
 
-    // Trashing the file hides cover even from Ana across detail, list, and search.
     await ana.api.deleteFile({ workspaceId, fileId: privFile.id });
     expect(await readCovers(ana)).toEqual([null, null, null]);
   });
@@ -710,7 +670,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
         body: { templateId: styleTmpl.id as string, parentVersion },
       });
 
-    // Non-governor is rejected on both official and archived empty policies.
     const officialErr = await clientError(tryApply(beto, promoted.page.version));
     expect([officialErr.status, officialErr.rawCode]).toEqual([403, "wiki.official.governor"]);
     const archived = await ana.api.updateWikiPageMeta({
@@ -723,7 +682,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     const unchanged = await ana.api.getWikiPage({ workspaceId, pageId: policy.slug });
     expect([unchanged.icon, unchanged.cover]).toEqual([null, null]);
 
-    // Governor can apply the style template.
     const governed = await tryApply(ana, archived.version);
     expect([governed.icon, governed.cover]).toEqual(["💡", { kind: "preset", value: "sky" }]);
   });
@@ -755,7 +713,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
         body: { templateId: tmpl.id as string, parentVersion: 1 },
       });
       await hit.promise;
-      // Open the page's very first WebSocket while runOnClean holds serial(p.id).
       const socket = connect(server, beto.browser, workspaceId, `wiki/${workspaceId}/${p.slug}`);
       ed = socket;
       await Bun.sleep(60);
@@ -797,14 +754,12 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       body: { title: "Roadmap", body: "Initial" },
     });
 
-    // Restrict parent to the private channel after initial creation.
     const restrictedParent = await ana.api.setWikiPageAccess({
       workspaceId,
       pageId: parent.slug,
       body: { access: { kind: "channel", channelId: privCh.id } },
     });
 
-    // Subpage with inheritParentAccess copies the live channel access atomically.
     const channelChild = await ana.api.createWikiPage({
       workspaceId,
       body: { title: "Q4 Plan", parentId: restrictedParent.id, inheritParentAccess: true },
@@ -822,7 +777,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       false,
     );
 
-    // Restrict parent to private (Ana only) and verify private access inheritance.
     const privateParent = await ana.api.setWikiPageAccess({
       workspaceId,
       pageId: restrictedParent.slug,
@@ -838,7 +792,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       404,
     );
 
-    // Callers that omit inheritParentAccess keep the default workspace-wide behavior.
     const defaultChild = await ana.api.createWikiPage({
       workspaceId,
       body: { title: "Public Subpage", parentId: privateParent.id },
@@ -849,7 +802,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       "Public Subpage",
     );
 
-    // A1 with templates: open workspace template + private parent + inheritParentAccess -> private child.
     const openTemplate = await ana.api.createWikiPage({
       workspaceId,
       body: { title: "Open Template", body: "Template text", isTemplate: true },
@@ -870,7 +822,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
       (await clientError(beto.api.getWikiPage({ workspaceId, pageId: privateFromOpenTmpl.slug }))).status,
     ).toBe(404);
 
-    // Without inheritParentAccess, open template keeps its default workspace-wide access.
     const openFromOpenTmpl = await ana.api.createWikiPage({
       workspaceId,
       body: {
@@ -882,7 +833,6 @@ describe("wiki notion metadata (#392 PR 2a)", () => {
     expect(openFromOpenTmpl.restricted).toBe(false);
     expect(openFromOpenTmpl.access).toBeNull();
 
-    // Restricted template + open parent + inheritParentAccess -> rejected by audienceWithin (403).
     const restrictedTemplate = await ana.api.createWikiPage({
       workspaceId,
       body: {

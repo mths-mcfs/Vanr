@@ -1,5 +1,3 @@
-// Regression and parity tests for batched `summarizeSectorActivity`, `countOpenDecisionsBySector`,
-// `coverageFor().coverageBatch()`, and `sectorBudget().statuses()` on PGlite.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { CoveragePort, KnowledgeCoverage, SectorBudgetPort, SectorBudgetStatus } from "@vanr/contract";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
@@ -128,13 +126,9 @@ describe("summarizeSectorActivity batching and parity", () => {
         { workspaceId: ws, sectorId: secB, userId: bia.id, role: "member" },
       ]);
 
-      // Approval 1: decision_items.status='pending' BUT approvals.status='approved' -> NOT open
       const appSettled = newId("apr");
-      // Approval 2: decision_items.status='resolved' BUT approvals.status='pending' -> STILL open (effectiveStatus)
       const appStillPending = newId("apr");
-      // Approval 3: pending in private channel (ana sees it, bia does NOT because not member of private channel and not owner)
       const appPrivate = newId("apr");
-      // Approval 4: pending in public channel, owned by ana, sector secA -> bia sees it (secA member), caio sees approval via channel but seesWorkSql=false
       const appPublic = newId("apr");
 
       const expiresAt = new Date(at.getTime() + 3_600_000);
@@ -264,14 +258,9 @@ describe("summarizeSectorActivity batching and parity", () => {
         }
       }
 
-      // Explicit counts:
-      // Ana (owner, reads private channel): appStillPending + appPrivate + appPublic + Open gap A = 4
       expect((await countOpenDecisionsBySector(db, meAna, [secA, secB])).get(secA)).toBe(4);
-      // Bia (member of secA, owns memberAgentId, cannot read private channel): appStillPending + appPublic + Open gap A = 3
       expect((await countOpenDecisionsBySector(db, meBia, [secA, secB])).get(secA)).toBe(3);
-      // Caio (not in secA, not decider -> seesWorkSql=false for secA approvals, not inSector for gaps): 0
       expect((await countOpenDecisionsBySector(db, meCaio, [secA, secB])).get(secA) ?? 0).toBe(0);
-      // Empty input returns empty map with 0 SQL
       const empty = await countSql(() => countOpenDecisionsBySector(db, meAna, []));
       expect(empty.queries).toBe(0);
       expect(empty.result.size).toBe(0);
@@ -323,7 +312,6 @@ describe("summarizeSectorActivity batching and parity", () => {
       expect(over?.pendingDecisions).toBe(100);
       expect(over?.pendingDecisionsMore).toBe(true);
 
-      // Cross-check with listDecisions
       const exactList = await listDecisions(db, meAna, { status: "open", sectorId: secExact, limit: 100 });
       const overList = await listDecisions(db, meAna, { status: "open", sectorId: secOver, limit: 100 });
       expect(exact?.pendingDecisions).toBe(exactList.decisions.length);
@@ -356,7 +344,6 @@ describe("summarizeSectorActivity batching and parity", () => {
         { id: secOtherWs, workspaceId: otherWs, name: "Foreign", slug: "foreign", budgetPerMonthUsd: 999 },
       ]);
 
-      // Usage lines: current month + previous month (must be excluded) + foreign workspace
       await db.insert(schema.usageLines).values([
         {
           id: newId("use"),
@@ -387,7 +374,6 @@ describe("summarizeSectorActivity batching and parity", () => {
         },
       ]);
 
-      // Open reservation (still valid at `at`) + expired reservation (must be excluded) + cross-month open hold (must be included)
       const openRes = await ledger.reserve({
         workspaceId: ws,
         scopes: [{ kind: "sector", id: sec1, limitUsd: 25, period: "month" }],
@@ -404,7 +390,6 @@ describe("summarizeSectorActivity batching and parity", () => {
         sectorId: sec1,
       });
       expect(expiredRes.ok).toBe(true);
-      // Open hold started before month boundary with expiresAt after `at`
       const crossMonthResId = newId("res");
       await db.insert(schema.usageReservations).values({
         id: crossMonthResId,
@@ -428,7 +413,6 @@ describe("summarizeSectorActivity batching and parity", () => {
         at,
       });
       expect(batchedBudgets).toBeDefined();
-      // Foreign workspace sector is never leaked
       expect(batchedBudgets?.has(secOtherWs)).toBe(false);
       for (const sid of [sec1, sec2]) {
         const single = await budgetPort.status({ workspaceId: ws, sectorId: sid, at });
@@ -440,14 +424,12 @@ describe("summarizeSectorActivity batching and parity", () => {
       expect(batchedBudgets?.get(sec2)?.paused).toBe(true);
       expect(batchedBudgets?.get(sec2)?.limitUsd).toBeNull();
 
-      // Empty statuses executes 0 SQL
       const emptyBudgets = await countSql(
         () => budgetPort.statuses?.({ workspaceId: ws, sectorIds: [], at }) ?? Promise.resolve(new Map()),
       );
       expect(emptyBudgets.queries).toBe(0);
       expect(emptyBudgets.result.size).toBe(0);
 
-      // Coverage: gate decisions on readable + private + null channels, inside + outside 7d window, plus gaps
       const privApproval = newId("apr");
       await db.insert(schema.approvals).values({
         id: privApproval,
@@ -535,7 +517,6 @@ describe("summarizeSectorActivity batching and parity", () => {
           }
         }
       }
-      // Empty coverageBatch executes 0 SQL
       const emptyCov = await countSql(
         () =>
           coverageFor(db, { workspaceId: ws, userId: ana.id }).coverageBatch?.({
@@ -577,7 +558,6 @@ describe("summarizeSectorActivity batching and parity", () => {
         .insert(schema.sectorMembers)
         .values({ workspaceId: ws, sectorId: secVisible, userId: caio.id, role: "member" });
 
-      // Non-member requesting an explicit sector gets 404
       const err = await summarizeSectorActivity(db, realPorts(), meCaio, {
         sectorId: secHidden,
         window: "7d",
@@ -586,7 +566,6 @@ describe("summarizeSectorActivity batching and parity", () => {
       expect(err).toBeInstanceOf(HttpError);
       expect((err as HttpError).status).toBe(404);
 
-      // Mock ports implementing ONLY status/check and coverage (no statuses / coverageBatch)
       const statusCalls: string[] = [];
       const coverageCalls: string[] = [];
       const mockBudget: SectorBudgetPort = {
@@ -617,7 +596,6 @@ describe("summarizeSectorActivity batching and parity", () => {
         coverage: () => mockCoverage,
       };
 
-      // Plain member (no view_usage): redacts money and NEVER calls budget port
       const memberRes = await summarizeSectorActivity(db, mockPorts, meCaio, {
         sectorId: secVisible,
         window: "7d",
@@ -639,7 +617,6 @@ describe("summarizeSectorActivity batching and parity", () => {
         total: 10,
       });
 
-      // Owner (has view_usage): falls back to per-sector mock budget.status and coverage.coverage
       statusCalls.length = 0;
       coverageCalls.length = 0;
       const ownerRes = await summarizeSectorActivity(db, mockPorts, meAna, {
@@ -653,7 +630,6 @@ describe("summarizeSectorActivity batching and parity", () => {
       expect(ownerRes[0]?.spendUsd).toBe(11.25);
       expect(ownerRes[0]?.capUsd).toBe(40);
 
-      // Real budget port with statuses is also NOT called for non-usage member
       let statusesCalled = false;
       const realBudget = sectorBudget(db);
       const spyingPorts: SectorActivityPorts = {
@@ -676,7 +652,6 @@ describe("summarizeSectorActivity batching and parity", () => {
     "O(1) SQL count stays constant regardless of sector count and matches per-sector totals",
     async () => {
       const { db } = opened;
-      // Create a fresh workspace with 30 sectors to verify constant query count vs 1 sector
       const owner = { id: "u_sum_scale", name: "Scale" };
       const member = { id: "u_sum_scale_m", name: "ScaleMember" };
       await db.insert(schema.users).values([
@@ -808,7 +783,6 @@ describe("summarizeSectorActivity batching and parity", () => {
       expect(thirtySectors.result).toHaveLength(countSectors);
       expect(oneSector.queries).toBe(7);
       expect(thirtySectors.queries).toBe(7);
-      // Without view_usage, budget query is skipped -> 6 SQL regardless of sector count
       expect(thirtyMember.queries).toBe(6);
       expect(thirtySectors.result[0]?.activeRuns).toBe(1);
       expect(thirtySectors.result[0]?.succeeded).toBe(1);

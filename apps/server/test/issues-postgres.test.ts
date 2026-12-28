@@ -1,13 +1,4 @@
-// Issues and memory consolidations at the same time on a real Postgres. The server's pool runs transactions on
-// several connections, so what keeps the workspace's issue numbers one after another is the workspace's lock
-// (pg_advisory_xact_lock), what keeps each change of an issue compared with the one before is the issue's row
-// lock, and what keeps a consolidation applied once is its row lock.
-//
-// The "forced" tests don't count on the scheduler: the database double of lock-double.ts holds the first
-// transaction at the point where the lock matters until the second one is seen waiting on a lock or done. With
-// VANR_TEST_DROP_LOCKS=1 the same double leaves the locks out: the CI postgres job runs that mode too and expects
-// these tests to fail on their outcome (LOCK_OUTCOME_MISMATCH), which proves they catch a missing lock.
-// These run only in the CI postgres job.
+// VANR_TEST_DROP_LOCKS=1 removes locks; CI expects LOCK_OUTCOME_MISMATCH.
 import { describe, expect, spyOn, test } from "bun:test";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -50,7 +41,6 @@ async function withServer(
   try {
     const ana = await signedIn(server, "Ana", `ana@${prefix.replaceAll("_", "-")}.test`);
     const { workspaceId } = await seedWorkspace(server, ana, "Board");
-    // The board's columns exist before the race: only the transaction under test runs inside it.
     await columnsOf(server.deps.db, workspaceId);
     await run(server, admin, { workspaceId, userId: ana.user.id });
   } finally {
@@ -138,9 +128,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
       const held = gate();
       const release = gate();
       let paused = false;
-      // Pause before the first store lock, including one requested inside createMemory's savepoint.
-      // With the old order the merge already holds its sources, so the approval waits on a source while
-      // holding the store lock. Releasing the merge then produces the deadlock.
+      // Pause before first store lock; old order deadlocks approval vs merge.
       const pauseAtStore = (source: Db): Db =>
         new Proxy(source, {
           get(target, prop) {
@@ -258,8 +246,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
       const release = gate();
       const pending: Promise<unknown>[] = [];
       try {
-        // Restore holds the archived source before requesting the store. Applying must skip that source,
-        // which already invalidates the proposal, rather than wait for it while holding the store.
         const restoring = restoreMemory(
           instrumented(db, {
             pids: new Set(),
@@ -344,8 +330,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
 
   test("forced: the second creation waits on the workspace's number lock, so the numbers follow each other", async () => {
     await withServer("iss_num", async (server, admin, { workspaceId, userId }) => {
-      // A holds right after reading the highest number. With the lock B waits for A; without it, B reads the
-      // same number, inserts first, and A's insert hits the unique index.
       const run = await forcedPair(admin, "issue-number", "select", (side, hooks) =>
         createIssue(withDb(server.deps, hooks), {
           workspaceId,
@@ -371,8 +355,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
       const stage = (s: string) => cols.find((c) => c.stage === s)?.id ?? "";
       const by = { type: "person" as const, id: userId };
       const row = await createIssue(server.deps, { workspaceId, title: "Moved twice", author: by });
-      // A holds right after reading the issue under its lock. With the lock B reads it after A's move; without
-      // it, B reads it still in "todo" and logs a move from there.
       const run = await forcedPair(admin, "issue-move", "select", (side, hooks) =>
         updateIssue(
           withDb(server.deps, hooks),
@@ -387,7 +369,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         .from(schema.issueTimeline)
         .where(and(eq(schema.issueTimeline.issueId, row.id), eq(schema.issueTimeline.event, "status")))
         .orderBy(asc(schema.issueTimeline.seq));
-      // Postgres keeps jsonb keys in its own order: the moves are compared as text.
       const got = moves.map((m) => `${m.textVars?.from}->${m.textVars?.to}`);
       const want = ["todo->in_progress", "in_progress->done"];
       outcome("issue-move", got, want);
@@ -403,8 +384,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
       await createIssue(server.deps, { workspaceId, title: "Already there", columnId: done, author: by });
       const p = await createIssue(server.deps, { workspaceId, title: "P", author: by });
       const q = await createIssue(server.deps, { workspaceId, title: "Q", author: by });
-      // A holds right after writing its issue's new position. With the lock B waits for A and goes above it;
-      // without it, B reads the column without A's card and takes the same position.
       const run = await forcedPair(admin, "issue-place", "update", (side, hooks) =>
         updateIssue(withDb(server.deps, hooks), side === "A" ? p : q, { columnId: done }, by),
       );
@@ -431,8 +410,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         author: by,
       });
       const [a, b] = row.criteria;
-      // A holds right after reading the issue under its lock. With the lock B reads the list after A's check;
-      // without it, B writes the list it read before A's change and A's check is lost.
       const run = await forcedPair(admin, "issue-criterion", "select", (side, hooks) =>
         setCriterion(withDb(server.deps, hooks), row, (side === "A" ? a : b)?.id ?? "", true, by),
       );
@@ -446,8 +423,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
 
   test("forced: the second column added waits on the columns' lock, so positions don't repeat", async () => {
     await withServer("iss_cols", async (server, admin, { workspaceId }) => {
-      // A holds right after reading the column list under the lock. With it B reads the list with A's column;
-      // without it, both lay out the same five columns and their new ones take the same position.
       const run = await forcedPair(admin, "issue-column-add", "select", (side, hooks) =>
         addColumn(instrumented(server.deps.db, hooks), workspaceId, { name: side, stage: "in_progress" }),
       );
@@ -462,8 +437,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
   test("forced: the same run's draft saved twice waits on the run's lock and makes one skill", async () => {
     await withServer("skl_run", async (server, admin, { workspaceId, userId }) => {
       const runId = "run_forced";
-      // A holds right after looking for a skill of the run. With the lock B looks after A's insert and gets it
-      // back; without it, B finds none either and a second skill is made.
       const run = await forcedPair(admin, "skill-from-run", "select", (side, hooks) =>
         saveSkill(instrumented(server.deps.db, hooks), {
           workspaceId,
@@ -542,9 +515,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         .returning();
       if (!row) throw new Error("no consolidation");
       const me = { workspaceId, userId, role: "owner" as const, handle: "ana" };
-      // A holds right after its first update (the items it read are archived and the merged one is written).
-      // With the lock B waits for the consolidation and finds it applied; without it, B reads it still ready,
-      // waits only on the items' row locks and merges them a second time.
       const run = await forcedPair(admin, "consolidation-apply", "update", (_side, hooks) =>
         applyConsolidation(withDb(server.deps, hooks), me, agent, row.id).then(
           (r) => r.status,
@@ -618,7 +588,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
       const errSpy = spyOn(log, "error");
       const warnSpy = spyOn(log, "warn");
       try {
-        // Interleaving 1a: updateProject holds projects FOR NO KEY UPDATE; concurrent single reindex waits on projects FOR SHARE.
         const { project: p1 } = await createProject(server.deps, me, {
           name: "Reindex race 1",
           visibility: "workspace",
@@ -671,8 +640,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
           await Promise.allSettled(pending1);
         }
 
-        // Interleaving 1b: updateProject holds projects FOR NO KEY UPDATE; concurrent reindexMany with a public
-        // sibling waits on projects FOR SHARE and commits both cleanup (restricted) and indexing (public) without abort.
         const { project: p1b } = await createProject(server.deps, me, {
           name: "Reindex race 1b",
           visibility: "workspace",
@@ -736,8 +703,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
           await Promise.allSettled(pending1b);
         }
 
-        // Interleaving 2: reindexMany holds projects FOR SHARE then issues FOR SHARE; concurrent updateProject waits
-        // on projects FOR NO KEY UPDATE, then cleans up the restricted issue while the public sibling stays indexed.
         const { project: p2 } = await createProject(server.deps, me, {
           name: "Reindex race 2",
           visibility: "workspace",
@@ -828,7 +793,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         visibility: "workspace",
       });
 
-      // Order 1: updateProject commits private first while delegated transfer + delegated create wait on projects lock.
       const { project: dst1 } = await createProject(server.deps, me, {
         name: "Dest order 1",
         visibility: "workspace",
@@ -926,7 +890,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         await Promise.allSettled(pending1);
       }
 
-      // Order 2a: delegated transfer acquires projects FOR SHARE first, updateProject waits then cleans up the moved task.
       const { project: dst2 } = await createProject(server.deps, me, {
         name: "Dest order 2a",
         visibility: "workspace",
@@ -999,7 +962,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         await Promise.allSettled(pending2);
       }
 
-      // Order 2b: delegated create acquires projects FOR SHARE first, updateProject waits then cleans up the created task.
       const { project: dst3 } = await createProject(server.deps, me, {
         name: "Dest order 2b",
         visibility: "workspace",
@@ -1059,8 +1021,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
       const me = { workspaceId, userId, role: "owner" as const, handle: "ana" };
       const by = { type: "person" as const, id: userId };
 
-      // Interleaving 1: deleteProjectStatus holds projects FOR SHARE -> lockBoard -> lockColumns and deletes
-      // `extra1` (remapping t1a to defaultTodo) while bulkUpdateIssues tries to move [t1a, t1b] into `extra1`.
       const { project: p1, statuses: st1 } = await createProject(server.deps, me, {
         name: "Bulk status race 1",
         visibility: "workspace",
@@ -1150,9 +1110,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         await Promise.allSettled(pending1);
       }
 
-      // Interleaving 2: bulkUpdateIssues acquires projects FOR SHARE -> lockBoard -> lockColumns -> issues
-      // FOR NO KEY UPDATE first and moves [t2a, t2b] into `extra2`; concurrent deleteProjectStatus waits,
-      // then remaps BOTH moved tasks into `defaultTodo2` and deletes `extra2`.
       const { project: p2, statuses: st2 } = await createProject(server.deps, me, {
         name: "Bulk status race 2",
         visibility: "workspace",
@@ -1237,9 +1194,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         await Promise.allSettled(pending2);
       }
 
-      // Interleaving 3 (S3): non-column bulk edits (priority/dueDate, which skip `lockBoard`) running
-      // concurrently with `deleteProjectStatus(..., moveTo)` when `board_position` order is the reverse of
-      // ascending `id` order. Both transactions pre-lock `issues` in ascending `id` order so neither deadlocks.
       const { project: p3, statuses: st3 } = await createProject(server.deps, me, {
         name: "Bulk non-column status race 3",
         visibility: "workspace",
@@ -1266,7 +1220,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         author: by,
         viewer: me,
       });
-      // Force board_position order to be strictly opposite to ascending id order.
       const [idLow3a, idHigh3a] = [t3a.id, t3b.id].sort();
       if (!idLow3a || !idHigh3a) throw new Error("missing issue ids");
       await db.update(schema.issues).set({ boardPosition: 200 }).where(eq(schema.issues.id, idLow3a));
@@ -1327,8 +1280,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         await Promise.allSettled(pending3a);
       }
 
-      // Reverse order (3b): non-column bulk holds `issues asc id FOR NO KEY UPDATE` first,
-      // `deleteProjectStatus` waits on the same ordered issue lock and remaps cleanly afterward.
       const { status: extra3b } = await createProjectStatus(server.deps, me, p3.id, {
         name: "Queue B",
         stage: "todo",
@@ -1426,12 +1377,9 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
       const [idLow, idHigh] = [g1.id, g2.id].sort();
       if (!idLow || !idHigh) throw new Error("missing global issue ids");
 
-      // Force board_position order to be strictly opposite to ascending id order.
       await db.update(schema.issues).set({ boardPosition: 200 }).where(eq(schema.issues.id, idLow));
       await db.update(schema.issues).set({ boardPosition: 100 }).where(eq(schema.issues.id, idHigh));
 
-      // Direction A (S11): deleteColumn pre-locks global issues asc id FOR NO KEY UPDATE first;
-      // concurrent non-column bulk edit (which skips lockBoard) waits on the same ordered issue lock.
       const heldA = gate();
       const releaseA = gate();
       const pendingA: Promise<unknown>[] = [];
@@ -1491,8 +1439,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("issues and consolidations at onc
         await Promise.allSettled(pendingA);
       }
 
-      // Direction B (S11): non-column bulk holds global issues asc id FOR NO KEY UPDATE first;
-      // concurrent deleteColumn waits on the same ordered issue lock and remaps cleanly afterward.
       const afterAddB = await addColumn(db, workspaceId, { name: "Global Queue B", stage: "todo" });
       const extraB = afterAddB.find((c) => c.name === "Global Queue B");
       if (!extraB) throw new Error("missing extra global column B");

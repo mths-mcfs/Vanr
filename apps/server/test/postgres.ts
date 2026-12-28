@@ -1,8 +1,4 @@
-// A real Postgres for the tests that don't fit in PGlite (the single-instance lock, the ledger on Postgres).
-// They run only where a disposable Postgres is available: the CI `postgres` job starts one and passes its
-// URL in VANR_TEST_POSTGRES_URL. Never point it at a database you care about: each call creates a database
-// there, cloning a shared migrated template database (built once per migration hash under a cross-process
-// advisory lock) unless the caller requests an empty database or passes custom `create database` options.
+// Disposable Postgres (VANR_TEST_POSTGRES_URL); clones migrated template by default.
 import { createHash, randomBytes } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -11,16 +7,12 @@ import postgres from "postgres";
 
 export const TEST_POSTGRES_URL = process.env.VANR_TEST_POSTGRES_URL;
 
-/** Why the real Postgres tests are skipped here, for the test names. */
 export const NO_POSTGRES = "needs VANR_TEST_POSTGRES_URL (the CI postgres job)";
 
-/** Session advisory lock serializing template builds across processes sharing VANR_TEST_POSTGRES_URL. */
 const TEMPLATE_LOCK_KEY = 7_310_099;
 
 export interface TestDatabaseOptions {
-  /** Create a fresh empty database instead of cloning the migrated template. */
   empty?: boolean;
-  /** Raw clauses appended after `create database` (automatically bypasses the migrated template). */
   options?: string;
 }
 
@@ -143,12 +135,6 @@ async function ensureTemplate(): Promise<string> {
   return buildingTemplate;
 }
 
-/**
- * A new database on the server of VANR_TEST_POSTGRES_URL: tests never see each other's rows.
- * By default it clones a migrated template database (using PG's default WAL_LOG strategy) so `openDb`
- * does not rerun migrations per test. Passing `{ empty: true }` or any non-empty `options` string
- * (`encoding 'LATIN1' template template0 …`) bypasses the template and creates a blank database.
- */
 export async function testDatabaseUrl(
   prefix = "t",
   options: string | TestDatabaseOptions = "",
