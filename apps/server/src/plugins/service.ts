@@ -291,7 +291,8 @@ async function provisionSkills(
   now: Date,
 ): Promise<string[]> {
   const skillIds: string[] = [];
-  for (const item of manifest.skills ?? []) {
+  const orderedSkills = [...(manifest.skills ?? [])].sort((a, b) => a.name.localeCompare(b.name));
+  for (const item of orderedSkills) {
     const candidates = [
       item.name,
       `${item.name}-${manifest.slug}`.slice(0, 120),

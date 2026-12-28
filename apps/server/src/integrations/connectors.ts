@@ -935,11 +935,11 @@ export async function startScopeStepUp(
 
 export async function refreshCustom(deps: AppDeps, row: ConnectionRow): Promise<ConnectionRow> {
   const pluginMeta = await pluginConnectorMeta(deps.db, row.workspaceId, row.id);
-  if (pluginMeta?.inactive) {
+  if (pluginMeta?.inactive || (pluginMeta?.requiresSecret && !row.secret)) {
     throw new HttpError(
       409,
       "plugin.unavailable",
-      "The owning plugin is paused, uninstalled, or no longer defines this connector",
+      "The owning plugin is paused, uninstalled, missing credentials, or no longer defines this connector",
     );
   }
   const tools = await listToolsOf(deps, row);
@@ -953,7 +953,7 @@ async function pluginConnectorMeta(
   workspaceId: string,
   connectionId: string,
   opts?: { lock?: "share" },
-): Promise<{ defaultToolAccess?: ToolAccessLevel; inactive: boolean } | null> {
+): Promise<{ defaultToolAccess?: ToolAccessLevel; inactive: boolean; requiresSecret: boolean } | null> {
   const query = db
     .select({
       status: pluginInstallations.status,
@@ -985,6 +985,7 @@ async function pluginConnectorMeta(
   return {
     defaultToolAccess: mapped?.defaultToolAccess ?? def?.defaultToolAccess,
     inactive: inst.status !== "active" || inst.uninstalledAt !== null || !def,
+    requiresSecret: def?.auth === "api_key",
   };
 }
 
@@ -997,7 +998,7 @@ export async function saveDiscoveredTools(
     const pluginMeta = await pluginConnectorMeta(tx, row.workspaceId, row.id, { lock: "share" });
     const [current] = await tx.select().from(connections).where(eq(connections.id, row.id)).for("update");
     if (!current || current.revokedAt) throw notFound("Connection not found");
-    if (pluginMeta?.inactive) {
+    if (pluginMeta?.inactive || (pluginMeta?.requiresSecret && !current.secret)) {
       const [paused] = await tx
         .update(connections)
         .set({

@@ -15,7 +15,14 @@ import type {
 } from "@vanr/contract";
 import { type BusinessCIOutcome, worstOutcome } from "@vanr/engine/business-ci";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
-import { type GateCall, gate, type Preview, type RiskFlag, type RiskTracker } from "@vanr/engine/effects";
+import {
+  type GateCall,
+  gate,
+  type Preview,
+  payloadHash,
+  type RiskFlag,
+  type RiskTracker,
+} from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import {
   type ProcessSpec,
@@ -2075,20 +2082,21 @@ async function gateEffect(
     if (verdict.outcome !== "approved") call = { ...call, policy: "ask" };
   }
   const decision = gate(risk, call);
-  if (decision.kind === "allow") return call;
   if (decision.kind === "deny")
     throw new StepError("process.effect_denied", `The effect gate denies this action: ${decision.reason}`);
   if (row.decisionItemId) {
     const d = await decisionOf(deps.db, run, row.decisionItemId);
+    const currentHash = decision.kind === "ask" ? decision.payloadHash : payloadHash(call.tool, call.input);
     if (
       d?.status === "resolved" &&
       d.resolution?.choice === "approve" &&
-      d.payload.payloadHash === decision.payloadHash
+      d.payload.payloadHash === currentHash
     )
       return call;
     if (d?.status === "pending") return null;
     throw new StepError("process.effect_rejected", "A person did not approve the action");
   }
+  if (decision.kind === "allow") return call;
   const destination = call.destination.kind === "external" ? call.destination.target : call.destination.kind;
   await suspendStep(
     deps,
@@ -2210,16 +2218,26 @@ async function connectorEffect(
       `The action failed after it may have gone out: ${errorText(err)}`.slice(0, 2_000),
     );
   }
-  const big = outputTooLarge(result.output);
+  const readSources = (call.raises ?? []).filter((r) => r.flag === "A").map((r) => r.source);
+  const persistedOutput =
+    readSources.length > 0
+      ? withServerRisk(result.output, {
+          ...result.risk,
+          readExternal: true,
+          sources: [...(result.risk?.sources ?? []), ...readSources],
+        })
+      : result.output;
+  const persistedResult: StepResult = { ...result, output: persistedOutput };
+  const big = outputTooLarge(persistedOutput);
   await db.transaction(async (tx) => {
     await tx
       .update(effectKeys)
-      .set({ status: "done", output: keyOutput(big ? { truncated: true } : result.output) })
+      .set({ status: "done", output: keyOutput(big ? { truncated: true } : persistedOutput) })
       .where(eq(effectKeys.key, key));
-    if (!big) await writeSuccess(tx, deps, run, row, result);
+    if (!big) await writeSuccess(tx, deps, run, row, persistedResult);
   });
   // Call already fired; oversize output must fail non-retryably to avoid double-send.
-  if (big) tooLarge(result.output);
+  if (big) tooLarge(persistedOutput);
   return "recorded";
 }
 

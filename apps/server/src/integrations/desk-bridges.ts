@@ -535,11 +535,18 @@ export async function createDeskBridge(
   } else if (isPlugin) {
     if (input.mailConnectionId)
       throw badRequest("mailConnectionId is only supported for email_imap", { field: "mailConnectionId" });
-    pluginInstallationId = (
-      await requireActiveDeskPlugin(deps.db, me.workspaceId, input.pluginInstallationId)
-    ).id;
+    const pluginRow = await requireActiveDeskPlugin(deps.db, me.workspaceId, input.pluginInstallationId);
+    pluginInstallationId = pluginRow.id;
     const rawUrl = input.baseUrl?.trim();
-    if (rawUrl) baseUrl = await validateUrl(deps, input.provider, rawUrl, opts);
+    if (rawUrl) {
+      baseUrl = await validateUrl(deps, input.provider, rawUrl, opts);
+      if (!input.apiToken?.trim() && pluginRow.sealedSecrets !== null) {
+        throw badRequest(
+          "A bridge apiToken is required when setting a custom baseUrl on a plugin with configured secrets",
+          { field: "apiToken" },
+        );
+      }
+    }
     webhookSecret = nextSecret(input.webhookSecret, null, false, "webhookSecret", "whsec");
     secrets = {
       apiToken: input.apiToken?.trim() ?? "",

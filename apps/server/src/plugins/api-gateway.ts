@@ -11,7 +11,7 @@ import { PRIORITIES } from "../issue-ai";
 import { createIssueTx } from "../issues";
 import { postMessage } from "../messages";
 import { deletePluginKv, getPluginKv, listPluginKv, type PluginTx, putPluginKvValue } from "./sandbox";
-import { PLUGIN_TOKEN_PREFIX } from "./service";
+import { openPluginSecrets, PLUGIN_TOKEN_PREFIX } from "./service";
 
 const { channels, dbDatabases, issues, knowledgePages, pluginInstallations, pluginTokens, projects } = schema;
 
@@ -31,7 +31,7 @@ const postMessageBody = z
   .object({ body: z.string().trim().min(1).max(20_000), card: z.unknown().optional() })
   .strict();
 
-interface PluginApiAuth {
+export interface PluginApiAuth {
   tokenId: string;
   installationId: string;
   workspaceId: string;
@@ -41,13 +41,13 @@ interface PluginApiAuth {
   scopes: PluginScope[];
 }
 
-async function revalidatePluginTokenTx(
+export async function revalidatePluginTokenTx(
   tx: PluginTx,
-  auth: PluginApiAuth,
+  auth: Pick<PluginApiAuth, "tokenId" | "installationId" | "workspaceId">,
   getNow: () => Date,
-  requiredScope: PluginScope,
+  requiredScope: PluginScope | undefined,
   lockMode: "share" | "update",
-): Promise<void> {
+): Promise<PluginScope[]> {
   const instQuery = tx
     .select({
       grantedScopes: pluginInstallations.grantedScopes,
@@ -64,7 +64,7 @@ async function revalidatePluginTokenTx(
     .limit(1);
   const [inst] = await (lockMode === "update" ? instQuery.for("update") : instQuery.for("share"));
   if (!inst) throw unauthorized();
-  if (!inst.grantedScopes.includes(requiredScope)) {
+  if (requiredScope && !inst.grantedScopes.includes(requiredScope)) {
     throw forbidden(`Plugin lacks ${requiredScope} scope`);
   }
   const [tok] = await tx
@@ -81,9 +81,34 @@ async function revalidatePluginTokenTx(
     .limit(1)
     .for("share");
   if (!tok || tok.expiresAt.getTime() <= getNow().getTime()) throw unauthorized();
-  if (!tok.scopes.includes(requiredScope)) {
+  const granted = new Set<PluginScope>(inst.grantedScopes);
+  const liveScopes = tok.scopes.filter((s) => granted.has(s));
+  if (requiredScope && !liveScopes.includes(requiredScope)) {
     throw forbidden(`Plugin token lacks ${requiredScope} scope`);
   }
+  return liveScopes;
+}
+
+function touchPluginTokenUsage(deps: AppDeps, tokenId: string, at: Date): void {
+  void deps.db
+    .update(pluginTokens)
+    .set({ lastUsedAt: at })
+    .where(and(eq(pluginTokens.id, tokenId), isNull(pluginTokens.revokedAt)))
+    .catch(() => {});
+}
+
+async function withVerifiedPluginReadTx<T>(
+  deps: AppDeps,
+  auth: PluginApiAuth,
+  requiredScope: PluginScope | undefined,
+  fn: (tx: PluginTx, liveScopes: PluginScope[]) => Promise<T>,
+): Promise<T> {
+  const result = await deps.db.transaction(async (tx) => {
+    const liveScopes = await revalidatePluginTokenTx(tx, auth, deps.now, requiredScope, "share");
+    return fn(tx, liveScopes);
+  });
+  touchPluginTokenUsage(deps, auth.tokenId, deps.now());
+  return result;
 }
 
 function bearerToken(c: Ctx): string | null {
@@ -134,11 +159,6 @@ async function authenticate(deps: AppDeps, c: Ctx, requiredScope?: PluginScope):
   if (requiredScope && !scopes.includes(requiredScope)) {
     throw forbidden(`Plugin token lacks ${requiredScope} scope`);
   }
-  await deps.db
-    .update(pluginTokens)
-    .set({ lastUsedAt: now })
-    .where(and(eq(pluginTokens.id, row.tokenId), isNull(pluginTokens.revokedAt)))
-    .catch(() => {});
   return {
     tokenId: row.tokenId,
     installationId: row.installationId,
@@ -152,27 +172,40 @@ async function authenticate(deps: AppDeps, c: Ctx, requiredScope?: PluginScope):
 
 export function registerPluginApi(app: Hono<AppEnv>) {
   app.get(`${PLUGIN_API_PREFIX}/me`, async (c) => {
-    const auth = await authenticate(c.get("deps"), c);
+    const deps = c.get("deps");
+    const auth = await authenticate(deps, c);
+    const liveScopes = await withVerifiedPluginReadTx(deps, auth, undefined, async (_tx, scopes) => scopes);
     return c.json({
       installationId: auth.installationId,
       workspaceId: auth.workspaceId,
       slug: auth.slug,
       name: auth.name,
       version: auth.version,
-      scopes: auth.scopes,
+      scopes: liveScopes,
     });
   });
 
   app.get(`${PLUGIN_API_PREFIX}/kv`, async (c) => {
     const deps = c.get("deps");
     const auth = await authenticate(deps, c, "kv:read");
-    return c.json({ entries: await listPluginKv(deps.db, auth.workspaceId, auth.installationId) });
+    const entries = await listPluginKv(deps.db, auth.workspaceId, auth.installationId, {
+      authorizeOp: async (tx) => {
+        await revalidatePluginTokenTx(tx, auth, deps.now, "kv:read", "share");
+      },
+    });
+    touchPluginTokenUsage(deps, auth.tokenId, deps.now());
+    return c.json({ entries });
   });
 
   app.get(`${PLUGIN_API_PREFIX}/kv/:kvKey`, async (c) => {
     const deps = c.get("deps");
     const auth = await authenticate(deps, c, "kv:read");
-    const entry = await getPluginKv(deps.db, auth.workspaceId, auth.installationId, param(c, "kvKey"));
+    const entry = await getPluginKv(deps.db, auth.workspaceId, auth.installationId, param(c, "kvKey"), {
+      authorizeOp: async (tx) => {
+        await revalidatePluginTokenTx(tx, auth, deps.now, "kv:read", "share");
+      },
+    });
+    touchPluginTokenUsage(deps, auth.tokenId, deps.now());
     if (!entry) throw notFound("KV key not found");
     return c.json(entry);
   });
@@ -189,8 +222,12 @@ export function registerPluginApi(app: Hono<AppEnv>) {
       now: deps.now(),
       requireActive: true,
       requireWriteScope: true,
-      authorizeOp: (tx) => revalidatePluginTokenTx(tx, auth, deps.now, "kv:write", "update"),
+      openSecrets: (sealed) => Object.values(openPluginSecrets(deps, sealed)).filter(Boolean),
+      authorizeOp: async (tx) => {
+        await revalidatePluginTokenTx(tx, auth, deps.now, "kv:write", "update");
+      },
     });
+    touchPluginTokenUsage(deps, auth.tokenId, deps.now());
     return c.json(entry);
   });
 
@@ -200,8 +237,11 @@ export function registerPluginApi(app: Hono<AppEnv>) {
     await deletePluginKv(deps.db, auth.workspaceId, auth.installationId, param(c, "kvKey"), {
       requireActive: true,
       requireWriteScope: true,
-      authorizeOp: (tx) => revalidatePluginTokenTx(tx, auth, deps.now, "kv:write", "update"),
+      authorizeOp: async (tx) => {
+        await revalidatePluginTokenTx(tx, auth, deps.now, "kv:write", "update");
+      },
     });
+    touchPluginTokenUsage(deps, auth.tokenId, deps.now());
     return c.body(null, 204);
   });
 
@@ -215,29 +255,31 @@ export function registerPluginApi(app: Hono<AppEnv>) {
         and ${channels.visibility} = 'public'
         and ${channels.archivedAt} is null
     )`;
-    const rows = await deps.db
-      .select({
-        id: issues.id,
-        number: issues.number,
-        title: issues.title,
-        description: issues.description,
-        priority: issues.priority,
-        columnId: issues.columnId,
-        labels: issues.labels,
-        createdAt: issues.createdAt,
-        updatedAt: issues.updatedAt,
-      })
-      .from(issues)
-      .where(
-        and(
-          eq(issues.workspaceId, auth.workspaceId),
-          isNull(issues.archivedAt),
-          isNull(issues.projectId),
-          or(isNull(issues.channelId), sql`${issues.channelId} in ${publicChannels}`),
-        ),
-      )
-      .orderBy(desc(issues.number))
-      .limit(200);
+    const rows = await withVerifiedPluginReadTx(deps, auth, "issues:read", (tx) =>
+      tx
+        .select({
+          id: issues.id,
+          number: issues.number,
+          title: issues.title,
+          description: issues.description,
+          priority: issues.priority,
+          columnId: issues.columnId,
+          labels: issues.labels,
+          createdAt: issues.createdAt,
+          updatedAt: issues.updatedAt,
+        })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.workspaceId, auth.workspaceId),
+            isNull(issues.archivedAt),
+            isNull(issues.projectId),
+            or(isNull(issues.channelId), sql`${issues.channelId} in ${publicChannels}`),
+          ),
+        )
+        .orderBy(desc(issues.number))
+        .limit(200),
+    );
     return c.json({
       issues: rows.map((r) => ({
         ...r,
@@ -309,6 +351,7 @@ export function registerPluginApi(app: Hono<AppEnv>) {
       return created.row;
     });
     await afterCommit();
+    touchPluginTokenUsage(deps, auth.tokenId, deps.now());
     return c.json(
       {
         id: row.id,
@@ -328,24 +371,26 @@ export function registerPluginApi(app: Hono<AppEnv>) {
   app.get(`${PLUGIN_API_PREFIX}/bases`, async (c) => {
     const deps = c.get("deps");
     const auth = await authenticate(deps, c, "bases:read");
-    const rows = await deps.db
-      .select({
-        id: dbDatabases.id,
-        title: dbDatabases.title,
-        icon: dbDatabases.icon,
-        kind: dbDatabases.kind,
-        updatedAt: dbDatabases.updatedAt,
-      })
-      .from(dbDatabases)
-      .where(
-        and(
-          eq(dbDatabases.workspaceId, auth.workspaceId),
-          isNull(dbDatabases.pageId),
-          isNull(dbDatabases.sectorId),
-        ),
-      )
-      .orderBy(desc(dbDatabases.updatedAt))
-      .limit(200);
+    const rows = await withVerifiedPluginReadTx(deps, auth, "bases:read", (tx) =>
+      tx
+        .select({
+          id: dbDatabases.id,
+          title: dbDatabases.title,
+          icon: dbDatabases.icon,
+          kind: dbDatabases.kind,
+          updatedAt: dbDatabases.updatedAt,
+        })
+        .from(dbDatabases)
+        .where(
+          and(
+            eq(dbDatabases.workspaceId, auth.workspaceId),
+            isNull(dbDatabases.pageId),
+            isNull(dbDatabases.sectorId),
+          ),
+        )
+        .orderBy(desc(dbDatabases.updatedAt))
+        .limit(200),
+    );
     return c.json({
       bases: rows.map((r) => ({ ...r, updatedAt: r.updatedAt.toISOString() })),
     });
@@ -354,26 +399,28 @@ export function registerPluginApi(app: Hono<AppEnv>) {
   app.get(`${PLUGIN_API_PREFIX}/wiki`, async (c) => {
     const deps = c.get("deps");
     const auth = await authenticate(deps, c, "wiki:read");
-    const rows = await deps.db
-      .select({
-        id: knowledgePages.id,
-        slug: knowledgePages.slug,
-        title: knowledgePages.title,
-        folder: knowledgePages.folder,
-        tags: knowledgePages.tags,
-        updatedAt: knowledgePages.updatedAt,
-      })
-      .from(knowledgePages)
-      .where(
-        and(
-          eq(knowledgePages.workspaceId, auth.workspaceId),
-          isNull(knowledgePages.deletedAt),
-          isNull(knowledgePages.access),
-          isNull(knowledgePages.sectorId),
-        ),
-      )
-      .orderBy(desc(knowledgePages.updatedAt))
-      .limit(200);
+    const rows = await withVerifiedPluginReadTx(deps, auth, "wiki:read", (tx) =>
+      tx
+        .select({
+          id: knowledgePages.id,
+          slug: knowledgePages.slug,
+          title: knowledgePages.title,
+          folder: knowledgePages.folder,
+          tags: knowledgePages.tags,
+          updatedAt: knowledgePages.updatedAt,
+        })
+        .from(knowledgePages)
+        .where(
+          and(
+            eq(knowledgePages.workspaceId, auth.workspaceId),
+            isNull(knowledgePages.deletedAt),
+            isNull(knowledgePages.access),
+            isNull(knowledgePages.sectorId),
+          ),
+        )
+        .orderBy(desc(knowledgePages.updatedAt))
+        .limit(200),
+    );
     return c.json({
       pages: rows.map((r) => ({ ...r, updatedAt: r.updatedAt.toISOString() })),
     });
@@ -438,6 +485,7 @@ export function registerPluginApi(app: Hono<AppEnv>) {
         if (!liveChannel) throw notFound("Channel not found");
       },
     });
+    touchPluginTokenUsage(deps, auth.tokenId, deps.now());
     return c.json(posted.message, 201);
   });
 }

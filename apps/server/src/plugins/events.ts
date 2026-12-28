@@ -16,7 +16,7 @@ import {
 } from "../integrations/net";
 import { log } from "../logger";
 import { createPluginOpAuthorizer } from "./agent-tools";
-import { applyStagedKvOpsTx, pluginRedactor, runPluginScript } from "./sandbox";
+import { applyStagedKvOpsTx, type PluginTx, pluginRedactor, runPluginScript } from "./sandbox";
 import { deriveWebhookSecret, openPluginSecrets, type PluginRow } from "./service";
 
 const {
@@ -53,8 +53,13 @@ function allowsEvent(
   return eventPatternMatches(entry.events, event.type);
 }
 
-async function isPublicChannelRow(db: Db, workspaceId: string, channelId: string): Promise<boolean> {
-  const [ch] = await db
+async function isPublicChannelRow(
+  db: Db | PluginTx,
+  workspaceId: string,
+  channelId: string,
+  lock?: "share",
+): Promise<boolean> {
+  const query = db
     .select({ id: channels.id })
     .from(channels)
     .where(
@@ -67,11 +72,17 @@ async function isPublicChannelRow(db: Db, workspaceId: string, channelId: string
       ),
     )
     .limit(1);
+  const [ch] = await (lock === "share" ? query.for("share") : query);
   return Boolean(ch);
 }
 
-async function isPublicWikiPage(db: Db, workspaceId: string, pageId: string): Promise<boolean> {
-  const [page] = await db
+async function isPublicWikiPage(
+  db: Db | PluginTx,
+  workspaceId: string,
+  pageId: string,
+  lock?: "share",
+): Promise<boolean> {
+  const query = db
     .select({ id: knowledgePages.id })
     .from(knowledgePages)
     .where(
@@ -84,16 +95,22 @@ async function isPublicWikiPage(db: Db, workspaceId: string, pageId: string): Pr
       ),
     )
     .limit(1);
+  const [page] = await (lock === "share" ? query.for("share") : query);
   return Boolean(page);
 }
 
-async function canPluginSeeEvent(db: Db, row: PluginRow, event: BusEvent): Promise<boolean> {
+async function canPluginSeeEvent(
+  db: Db | PluginTx,
+  row: PluginRow,
+  event: BusEvent,
+  lock?: "share",
+): Promise<boolean> {
   if (!row.grantedScopes.includes("events:subscribe")) return false;
   const family = event.type.split(".")[0] ?? "";
   if (family === "issue") {
     if (!row.grantedScopes.includes("issues:read")) return false;
     if (!event.subjectId) return false;
-    const [issue] = await db
+    const issueQuery = db
       .select({ channelId: issues.channelId, projectId: issues.projectId })
       .from(issues)
       .where(
@@ -104,12 +121,16 @@ async function canPluginSeeEvent(db: Db, row: PluginRow, event: BusEvent): Promi
         ),
       )
       .limit(1);
+    const [issue] = await (lock === "share" ? issueQuery.for("share") : issueQuery);
     if (!issue) return false;
-    if (issue.channelId !== null && !(await isPublicChannelRow(db, event.workspaceId, issue.channelId))) {
+    if (
+      issue.channelId !== null &&
+      !(await isPublicChannelRow(db, event.workspaceId, issue.channelId, lock))
+    ) {
       return false;
     }
     if (issue.projectId !== null) {
-      const [proj] = await db
+      const projQuery = db
         .select({ id: projects.id })
         .from(projects)
         .where(
@@ -121,6 +142,7 @@ async function canPluginSeeEvent(db: Db, row: PluginRow, event: BusEvent): Promi
           ),
         )
         .limit(1);
+      const [proj] = await (lock === "share" ? projQuery.for("share") : projQuery);
       if (!proj) return false;
     }
     return true;
@@ -134,13 +156,14 @@ async function canPluginSeeEvent(db: Db, row: PluginRow, event: BusEvent): Promi
           ? event.subjectId
           : null;
     if (!dbId) return false;
-    const [base] = await db
+    const baseQuery = db
       .select({ pageId: dbDatabases.pageId, sectorId: dbDatabases.sectorId })
       .from(dbDatabases)
       .where(and(eq(dbDatabases.workspaceId, event.workspaceId), eq(dbDatabases.id, dbId)))
       .limit(1);
+    const [base] = await (lock === "share" ? baseQuery.for("share") : baseQuery);
     if (!base || base.sectorId !== null) return false;
-    if (base.pageId !== null && !(await isPublicWikiPage(db, event.workspaceId, base.pageId))) {
+    if (base.pageId !== null && !(await isPublicWikiPage(db, event.workspaceId, base.pageId, lock))) {
       return false;
     }
     return true;
@@ -154,7 +177,7 @@ async function canPluginSeeEvent(db: Db, row: PluginRow, event: BusEvent): Promi
           ? event.payload.pageId
           : null;
     if (!pageId) return false;
-    return isPublicWikiPage(db, event.workspaceId, pageId);
+    return isPublicWikiPage(db, event.workspaceId, pageId, lock);
   }
   if (family === "message" || family === "chat") {
     let channelId =
@@ -164,15 +187,16 @@ async function canPluginSeeEvent(db: Db, row: PluginRow, event: BusEvent): Promi
           ? event.subjectId
           : null;
     if (!channelId && event.subjectKind === "message" && event.subjectId) {
-      const [msg] = await db
+      const msgQuery = db
         .select({ channelId: messages.channelId })
         .from(messages)
         .where(and(eq(messages.workspaceId, event.workspaceId), eq(messages.id, event.subjectId)))
         .limit(1);
+      const [msg] = await (lock === "share" ? msgQuery.for("share") : msgQuery);
       channelId = msg?.channelId ?? null;
     }
     if (!channelId) return false;
-    return isPublicChannelRow(db, event.workspaceId, channelId);
+    return isPublicChannelRow(db, event.workspaceId, channelId, lock);
   }
   return false;
 }
@@ -198,13 +222,13 @@ class SubscriberUnavailableError extends Error {
 }
 
 async function loadLiveSubscriber<K extends "webhook" | "hook">(
-  db: Db,
+  db: Db | PluginTx,
   workspaceId: string,
   installationId: string,
   kind: K,
   name: string,
   event: BusEvent,
-  opts?: { expectedManifestHash?: string },
+  opts?: { expectedManifestHash?: string; lock?: "share" },
 ): Promise<
   | {
       ok: true;
@@ -213,7 +237,7 @@ async function loadLiveSubscriber<K extends "webhook" | "hook">(
     }
   | { ok: false; reason: string; retryable: boolean }
 > {
-  const [row] = await db
+  const rowQuery = db
     .select()
     .from(pluginInstallations)
     .where(
@@ -225,6 +249,7 @@ async function loadLiveSubscriber<K extends "webhook" | "hook">(
       ),
     )
     .limit(1);
+  const [row] = await (opts?.lock === "share" ? rowQuery.for("share") : rowQuery);
   if (!row?.grantedScopes.includes("events:subscribe")) {
     return { ok: false, reason: "plugin_unavailable", retryable: false };
   }
@@ -238,7 +263,7 @@ async function loadLiveSubscriber<K extends "webhook" | "hook">(
   if (!entry || !allowsEvent(entry, event)) {
     return { ok: false, reason: "subscription_removed", retryable: false };
   }
-  if (!(await canPluginSeeEvent(db, row, event))) {
+  if (!(await canPluginSeeEvent(db, row, event, opts?.lock))) {
     return { ok: false, reason: "event_not_visible", retryable: false };
   }
   return {
@@ -417,64 +442,84 @@ async function deliverWebhook(
       resolveHost(checked.hostname, policy.allowPrivate, "blocked_host", resolve),
       signal,
     );
-    const finalLive = await loadLiveSubscriber(
-      deps.db,
-      event.workspaceId,
-      target.installationId,
-      "webhook",
-      target.name,
-      event,
-      { expectedManifestHash: live.row.manifestHash },
-    );
-    if (!finalLive.ok) {
+    const launch = await deps.db.transaction(async (tx) => {
+      const finalLive = await loadLiveSubscriber(
+        tx,
+        event.workspaceId,
+        target.installationId,
+        "webhook",
+        target.name,
+        event,
+        { expectedManifestHash: live.row.manifestHash, lock: "share" },
+      );
+      if (!finalLive.ok) {
+        return { kind: "aborted" as const, reason: finalLive.reason, retryable: finalLive.retryable };
+      }
+      if (
+        parseServerUrl(finalLive.entry.url, policy.allowPrivate, policy.allowPlaintext).toString() !==
+        checked.toString()
+      ) {
+        return { kind: "aborted" as const, reason: "manifest_changed", retryable: true };
+      }
+      const [claimRow] = await tx
+        .select({
+          status: pluginWebhookDeliveries.status,
+          attempts: pluginWebhookDeliveries.attempts,
+        })
+        .from(pluginWebhookDeliveries)
+        .where(eq(pluginWebhookDeliveries.id, claim.id))
+        .for("share");
+      if (claimRow?.status !== "pending" || claimRow.attempts !== claim.attempt) {
+        return { kind: "superseded" as const };
+      }
+      if (signal.aborted) {
+        return { kind: "aborted" as const, reason: "aborted", retryable: true };
+      }
+      const secrets = finalLive.row.sealedSecrets ? openPluginSecrets(deps, finalLive.row.sealedSecrets) : {};
+      const signingSecret =
+        secrets.webhook_secret || deriveWebhookSecret(deps, finalLive.row.id, finalLive.entry.name);
+      redact = pluginRedactor(deps, [signingSecret, ...Object.values(secrets)]);
+      const body = JSON.stringify({
+        id: event.id,
+        type: event.type,
+        workspaceId: event.workspaceId,
+        sectorId: event.sectorId,
+        subjectKind: event.subjectKind,
+        subjectId: event.subjectId,
+        payload: event.payload,
+        untrusted: event.untrusted,
+        occurredAt: event.occurredAt,
+      });
+      const signature = `sha256=${createHmac("sha256", signingSecret).update(body, "utf8").digest("hex")}`;
+      const [pinnedUrl, pinnedInit] = pinned(checked, ip, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          "content-type": "application/json",
+          "x-vanr-signature-256": signature,
+          "x-vanr-event": event.type,
+          "x-vanr-event-id": event.id,
+          "idempotency-key": `vanr:${finalLive.row.id}:${finalLive.entry.name}:${event.id}`,
+        },
+        body,
+        signal,
+      });
+      const pending = rawFetch(pinnedUrl, pinnedInit);
+      pending.catch(() => {});
+      return { kind: "launched" as const, pending, slug: finalLive.row.slug };
+    });
+    if (launch.kind === "superseded") {
+      return `webhook ${live.row.slug}:${target.name}: delivery_claim_superseded`;
+    }
+    if (launch.kind === "aborted") {
       await finishDelivery(deps, claim, {
         status: "failed",
         httpStatus: null,
-        error: finalLive.reason,
+        error: launch.reason,
       });
-      return finalLive.retryable ? `webhook ${live.row.slug}:${target.name}: ${finalLive.reason}` : null;
+      return launch.retryable ? `webhook ${live.row.slug}:${target.name}: ${launch.reason}` : null;
     }
-    if (
-      parseServerUrl(finalLive.entry.url, policy.allowPrivate, policy.allowPlaintext).toString() !==
-      checked.toString()
-    ) {
-      await finishDelivery(deps, claim, {
-        status: "failed",
-        httpStatus: null,
-        error: "manifest_changed",
-      });
-      return `webhook ${finalLive.row.slug}:${target.name}: manifest_changed`;
-    }
-    const secrets = finalLive.row.sealedSecrets ? openPluginSecrets(deps, finalLive.row.sealedSecrets) : {};
-    const signingSecret =
-      secrets.webhook_secret || deriveWebhookSecret(deps, finalLive.row.id, finalLive.entry.name);
-    redact = pluginRedactor(deps, [signingSecret, ...Object.values(secrets)]);
-    const body = JSON.stringify({
-      id: event.id,
-      type: event.type,
-      workspaceId: event.workspaceId,
-      sectorId: event.sectorId,
-      subjectKind: event.subjectKind,
-      subjectId: event.subjectId,
-      payload: event.payload,
-      untrusted: event.untrusted,
-      occurredAt: event.occurredAt,
-    });
-    const signature = `sha256=${createHmac("sha256", signingSecret).update(body, "utf8").digest("hex")}`;
-    const [pinnedUrl, pinnedInit] = pinned(checked, ip, {
-      method: "POST",
-      redirect: "manual",
-      headers: {
-        "content-type": "application/json",
-        "x-vanr-signature-256": signature,
-        "x-vanr-event": event.type,
-        "x-vanr-event-id": event.id,
-        "idempotency-key": `vanr:${finalLive.row.id}:${finalLive.entry.name}:${event.id}`,
-      },
-      body,
-      signal,
-    });
-    const res = await rawFetch(pinnedUrl, pinnedInit);
+    const res = await launch.pending;
     httpStatus = res.status;
     res.body?.cancel().catch(() => {});
     if (res.ok) {
@@ -630,7 +675,7 @@ async function deliverHook(
       if (stagedOps.length > 0 && !inst.grantedScopes.includes("kv:write")) {
         throw new SubscriberUnavailableError("kv_write_revoked", false);
       }
-      if (!(await canPluginSeeEvent(tx as unknown as Db, inst, event))) {
+      if (!(await canPluginSeeEvent(tx, inst, event, "share"))) {
         throw new SubscriberUnavailableError("event_not_visible", false);
       }
       const [completed] = await tx

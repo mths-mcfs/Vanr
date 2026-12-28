@@ -265,7 +265,6 @@ const WORKSPACE_PULSE_HTML = `<!doctype html>
               { label: "Total", value: counters.total || 0 },
               { label: "Issues", value: counters.issue || 0 },
               { label: "Bases", value: counters.base || 0 },
-              { label: "Processos", value: counters.process || 0 },
             ]);
           }
           renderEvents(card && card.table && Array.isArray(card.table.rows) ? card.table.rows : recent);
@@ -404,7 +403,7 @@ export const PLUGIN_CATALOG: readonly PluginCatalogEntry[] = [
           name: "workspace-pulse-guide",
           description: "Explica quando consultar o resumo de atividade e registrar notas no Workspace Pulse.",
           body: [
-            "Use a ferramenta `pulse_summary` sempre que alguem pedir um panorama recente de atividade em issues, bases ou processos.",
+            "Use a ferramenta `pulse_summary` sempre que alguem pedir um panorama recente de atividade em issues e bases.",
             "Use a ferramenta `pulse_record_note` para registrar marcos operacionais, decisoes rapidas ou observacoes de turno.",
           ].join("\n\n"),
         },

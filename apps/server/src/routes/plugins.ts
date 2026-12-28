@@ -27,6 +27,7 @@ import {
   listPluginDeliveries,
   listPlugins,
   listPluginTokens,
+  openPluginSecrets,
   patchPlugin,
   pluginRowById,
   revokePluginToken,
@@ -224,6 +225,7 @@ export function registerPlugins(app: Hono<AppEnv>) {
       now: deps.now(),
       requireActive: true,
       requireWriteScope: true,
+      openSecrets: (sealed) => Object.values(openPluginSecrets(deps, sealed)).filter(Boolean),
       expectedManifestHash: caller.kind === "ui" ? caller.session.manifestHash : undefined,
       authorizeOp: caller.kind === "ui" ? uiKvAuthorizer(deps, caller.session, "kv:write") : undefined,
     });

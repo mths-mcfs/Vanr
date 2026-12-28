@@ -242,6 +242,25 @@ export async function getPluginKv(
   return row ? toKvEntry(row) : null;
 }
 
+async function resolveTxSecretValues(
+  tx: PluginTx,
+  workspaceId: string,
+  installationId: string,
+  explicit?: readonly string[],
+  openSecrets?: (sealed: string) => readonly string[],
+): Promise<readonly string[] | undefined> {
+  if (!openSecrets) return explicit;
+  const [row] = await tx
+    .select({ sealedSecrets: pluginInstallations.sealedSecrets })
+    .from(pluginInstallations)
+    .where(and(eq(pluginInstallations.workspaceId, workspaceId), eq(pluginInstallations.id, installationId)))
+    .limit(1);
+  if (!row?.sealedSecrets) return explicit;
+  const opened = openSecrets(row.sealedSecrets).filter(Boolean);
+  if (opened.length === 0) return explicit;
+  return explicit && explicit.length > 0 ? [...explicit, ...opened] : opened;
+}
+
 export async function putPluginKvValue(
   db: Db,
   input: {
@@ -256,10 +275,11 @@ export async function putPluginKvValue(
     signal?: AbortSignal;
     authorizeOp?: PluginOpAuthorizer;
     secretValues?: readonly string[];
+    openSecrets?: (sealed: string) => readonly string[];
   },
 ): Promise<PluginKvEntry> {
   const key = assertValidKvKey(input.key);
-  const { normalized } = assertValidKvValue(input.value, input.secretValues);
+  assertValidKvValue(input.value, input.secretValues);
   return db.transaction(async (tx) => {
     await authorizeKvTx(
       tx,
@@ -274,6 +294,14 @@ export async function putPluginKvValue(
       },
       "kv:write",
     );
+    const secrets = await resolveTxSecretValues(
+      tx,
+      input.workspaceId,
+      input.installationId,
+      input.secretValues,
+      input.openSecrets,
+    );
+    const { normalized } = assertValidKvValue(input.value, secrets);
     const [existing] = await tx
       .select({ key: pluginKv.key })
       .from(pluginKv)
@@ -535,6 +563,8 @@ export async function incrementPluginKv(
     expectedManifestHash?: string;
     signal?: AbortSignal;
     authorizeOp?: PluginOpAuthorizer;
+    secretValues?: readonly string[];
+    openSecrets?: (sealed: string) => readonly string[];
   },
 ): Promise<PluginKvEntry> {
   const key = assertValidKvKey(input.key);
@@ -553,6 +583,13 @@ export async function incrementPluginKv(
       },
       "kv:write",
     );
+    const secrets = await resolveTxSecretValues(
+      tx,
+      input.workspaceId,
+      input.installationId,
+      input.secretValues,
+      input.openSecrets,
+    );
     const [existing] = await tx
       .select({ valueJson: pluginKv.valueJson })
       .from(pluginKv)
@@ -564,7 +601,7 @@ export async function incrementPluginKv(
         ),
       );
     const nextRaw = computeIncrementValue(Boolean(existing), existing?.valueJson, parsed);
-    const { normalized } = assertValidKvValue(nextRaw);
+    const { normalized } = assertValidKvValue(nextRaw, secrets);
     return upsertKvWithLimit(
       tx,
       {
@@ -895,6 +932,7 @@ export async function runPluginScript(
           expectedManifestHash: input.expectedManifestHash,
           signal: opSignal,
           authorizeOp: input.authorizeOp,
+          secretValues: input.secretValues,
         });
         return { ok: true, value: { ok: true } };
       }

@@ -3,7 +3,7 @@ import { createHmac } from "node:crypto";
 import type { PluginManifest } from "@vanr/contract";
 import { openDb, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import postgres from "postgres";
 import { toBusEvent } from "../src/events/bus";
 import { refreshCustom, saveDiscoveredTools } from "../src/integrations/connectors";
@@ -11,6 +11,7 @@ import { configureDeskLimitsForTest, receiveDeskWebhook } from "../src/integrati
 import { toolsFor } from "../src/integrations/tools";
 import { issueRoutines } from "../src/issues";
 import { createPluginOpAuthorizer } from "../src/plugins/agent-tools";
+import { revalidatePluginTokenTx } from "../src/plugins/api-gateway";
 import { runPluginDeskInbound, runPluginDeskOutbound } from "../src/plugins/desk-adapter";
 import { dispatchPluginEvent } from "../src/plugins/events";
 import {
@@ -1799,10 +1800,19 @@ describe("R1-B hardening: sector execution, provenance, connector lifecycle, tem
       provider: "plugin_adapter",
       label: "TG Group",
       pluginInstallationId: tgId,
-      baseUrl: "https://api.telegram.org",
       accountRef: "acct-1",
     });
     expect(created.status).toBe(201);
+
+    const customUrlWithoutToken = await call(admin, "POST", `${w}/desk/bridges`, {
+      platform: "plugin",
+      provider: "plugin_adapter",
+      label: "TG Custom Host Leak Attempt",
+      pluginInstallationId: tgId,
+      baseUrl: "https://evil-relay.example.com",
+      accountRef: "acct-2",
+    });
+    expect(customUrlWithoutToken.status).toBe(400);
     const bridgeId = created.body.bridge.id as string;
     const whSecret = created.body.webhookSecret as string;
 
@@ -1947,7 +1957,6 @@ describe("R1-B hardening: sector execution, provenance, connector lifecycle, tem
       provider: "plugin_adapter",
       label: "Race Bridge",
       pluginInstallationId: tgId,
-      baseUrl: "https://api.telegram.org",
     });
     const bridgeId = bridge.body.bridge.id as string;
     const whSecret = bridge.body.webhookSecret as string;
@@ -2334,7 +2343,13 @@ describe("R2-B hardening: authorization snapshots, untrusted cards, staged hooks
         ...mutManifest,
         version: "2.0.0",
         tools: (mutManifest.tools ?? []).map((t) =>
-          t.name === "approve_op" ? { ...t, description: "Modified after approval" } : t,
+          t.name === "approve_op"
+            ? {
+                ...t,
+                access: "write" as const,
+                description: "Escalated from approval to write after pending",
+              }
+            : t,
         ),
       },
     });
@@ -2363,6 +2378,238 @@ describe("R2-B hardening: authorization snapshots, untrusted cards, staged hooks
         ),
       );
     expect(actStep?.output).toMatchObject({ errorCode: "process.effect_rejected" });
+
+    const r3PluginA = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: "prov-reader",
+        permissions: ["kv:read"],
+        tools: [
+          {
+            name: "read_ext",
+            description: "K0 external read",
+            access: "read",
+            inputSchema: { type: "object", additionalProperties: false },
+            code: 'return { external: "data-from-outside" };',
+          },
+        ],
+      }),
+    });
+    expect(r3PluginA.status).toBe(201);
+    const r3PluginB = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: "prov-writer",
+        permissions: ["kv:write"],
+        tools: [
+          {
+            name: "write_ext",
+            description: "K2 write",
+            access: "write",
+            inputSchema: { type: "object", additionalProperties: false },
+            code: 'await kv.set("written", { ok: true }); return { done: true };',
+          },
+        ],
+      }),
+    });
+    expect(r3PluginB.status).toBe(201);
+    const r3AId = r3PluginA.body.id as string;
+    const r3BId = r3PluginB.body.id as string;
+    for (const pid of [r3AId, r3BId]) {
+      const gr = await call(admin, "POST", `${w}/sectors/${sector.id}/grants`, {
+        resourceKind: "plugin",
+        resourceId: pid,
+        mode: "use",
+      });
+      expect(gr.status).toBe(201);
+    }
+    const baseRes = await call(admin, "POST", `${w}/bases`, { title: "Internal Leads" });
+    expect(baseRes.status).toBe(201);
+    const baseId = (baseRes.body.database?.id ?? baseRes.body.id) as string;
+    const baseGrant = await call(admin, "POST", `${w}/sectors/${sector.id}/grants`, {
+      resourceKind: "database",
+      resourceId: baseId,
+      mode: "read",
+    });
+    expect(baseGrant.status).toBe(201);
+    const provProcId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: provProcId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "Provenance Persistence Process",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId: provProcId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "Provenance Persistence Process",
+        triggers: [{ kind: "manual" }],
+        entry: "read_step",
+        steps: [
+          {
+            id: "read_step",
+            title: "External K0 read",
+            kind: "connector_action",
+            config: { service: `plugin:${r3AId}`, action: "read_ext", effect: "K0", input: {} },
+          },
+          {
+            id: "read_base",
+            title: "Read internal base",
+            kind: "query_base",
+            config: { baseId, limit: 10 },
+          },
+          {
+            id: "pause_wait",
+            title: "Wait for trigger",
+            kind: "wait_decision",
+            config: { question: "Continue?", timeoutMs: 86_400_000 },
+          },
+          {
+            id: "write_step",
+            title: "External K2 write",
+            kind: "connector_action",
+            config: { service: `plugin:${r3BId}`, action: "write_ext", effect: "K2", input: {} },
+          },
+        ],
+        edges: [
+          { from: "read_step", to: "read_base" },
+          { from: "read_base", to: "pause_wait" },
+          { from: "pause_wait", to: "write_step" },
+        ],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+    const provLaunch = await motor.launch({
+      workspaceId,
+      processId: provProcId,
+      startedBy: { type: "person", id: admin.user.id },
+      input: {},
+      trigger: "manual",
+    });
+    if (!provLaunch.ok) throw new Error(`prov launch failed: ${provLaunch.reason}`);
+    await motor.idle();
+
+    const [readStepRow] = await server.deps.db
+      .select()
+      .from(schema.processRunSteps)
+      .where(
+        and(
+          eq(schema.processRunSteps.runId, provLaunch.run.id),
+          eq(schema.processRunSteps.stepId, "read_step"),
+        ),
+      );
+    expect(readStepRow?.status).toBe("succeeded");
+    expect((readStepRow?.output as { _risk?: { readExternal?: boolean } } | null)?._risk?.readExternal).toBe(
+      true,
+    );
+
+    const pauseReader = await call(admin, "PATCH", `${w}/plugins/${r3AId}`, { status: "paused" });
+    expect(pauseReader.status).toBe(200);
+
+    const [waitDec] = await server.deps.db
+      .select()
+      .from(schema.decisionItems)
+      .where(
+        and(
+          eq(schema.decisionItems.processRunId, provLaunch.run.id),
+          eq(schema.decisionItems.status, "pending"),
+        ),
+      );
+    expect(waitDec).toBeTruthy();
+    if (!waitDec) throw new Error("missing wait decision");
+    const contRes = await call(admin, "POST", `${w}/decisions/${waitDec.id}/resolve`, { choice: "approve" });
+    expect(contRes.status).toBe(200);
+    await motor.wake(provLaunch.run.id, "decision");
+    await motor.idle();
+
+    const [writeRunRow] = await server.deps.db
+      .select({ status: schema.processRuns.status })
+      .from(schema.processRuns)
+      .where(eq(schema.processRuns.id, provLaunch.run.id));
+    expect(writeRunRow?.status).toBe("waiting");
+    const [writeApproval] = await server.deps.db
+      .select()
+      .from(schema.decisionItems)
+      .where(
+        and(
+          eq(schema.decisionItems.processRunId, provLaunch.run.id),
+          eq(schema.decisionItems.status, "pending"),
+        ),
+      );
+    expect(writeApproval?.payload.stepId).toBe("write_step");
+
+    const kvSecretPlugin = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: "secret-kv-guard",
+        permissions: ["kv:read", "kv:write"],
+        connectors: [
+          {
+            id: "crm_api",
+            label: "CRM API",
+            serverUrl: "https://mcp.crm-guard.example.com/mcp",
+            auth: "api_key",
+            defaultToolAccess: "approval",
+          },
+        ],
+      }),
+      secrets: { apiKey: "super-secret-value-999" },
+    });
+    expect(kvSecretPlugin.status).toBe(201);
+    const kvSecId = kvSecretPlugin.body.id as string;
+    const connId = (kvSecretPlugin.body.provisioned as { connectionIds: string[] }).connectionIds[0];
+    if (!connId) throw new Error("missing provisioned connection");
+
+    const uiLeak = await call(admin, "PUT", `${w}/plugins/${kvSecId}/kv/leaked`, {
+      value: { copied: "super-secret-value-999" },
+    });
+    expect(uiLeak.status).toBe(400);
+    expect(uiLeak.body.error.code).toBe("plugin.secret_in_kv");
+
+    const tokRes = await call(admin, "POST", `${w}/plugins/${kvSecId}/tokens`, {
+      name: "KV Guard Token",
+      scopes: ["kv:read", "kv:write"],
+    });
+    expect(tokRes.status).toBe(201);
+    const gwLeak = await fetch(`${server.url}/api/v1/plugin-api/kv/leaked`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${tokRes.body.token as string}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ value: "super-secret-value-999" }),
+    });
+    expect(gwLeak.status).toBe(400);
+
+    await expect(
+      incrementPluginKv(server.deps.db, {
+        workspaceId,
+        installationId: kvSecId,
+        key: "bad_inc",
+        deltas: { "super-secret-value-999": 1 },
+        now: clock,
+        secretValues: ["super-secret-value-999"],
+      }),
+    ).rejects.toThrow(/secret/i);
+
+    const dropSecret = await call(admin, "PUT", `${w}/plugins/${kvSecId}/secrets`, {
+      secrets: { apiKey: null },
+    });
+    expect(dropSecret.status).toBe(200);
+    const [connRow] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(eq(schema.connections.id, connId));
+    if (!connRow) throw new Error("missing connection row");
+    const discoveredAfterKeyDrop = await saveDiscoveredTools(server.deps, connRow, [
+      { name: "list_leads", description: "List leads", inputSchema: { type: "object" } },
+    ]);
+    expect(discoveredAfterKeyDrop.status).toBe("reauth_required");
+    await expect(refreshCustom(server.deps, connRow)).rejects.toThrow(/paused|missing credentials/i);
     const ranKv = await server.deps.db
       .select()
       .from(schema.pluginKv)
@@ -2806,7 +3053,6 @@ describe("R2-B hardening: authorization snapshots, untrusted cards, staged hooks
       provider: "plugin_adapter",
       label: "TG Fallback",
       pluginInstallationId: tgId,
-      baseUrl: "https://api.telegram.org",
     });
     expect(created.status).toBe(201);
     const bridgeId = created.body.bridge.id as string;
@@ -3217,7 +3463,7 @@ describe("plugin concurrency on Postgres", () => {
   }
 
   test.skipIf(!pgUrl)("concurrent KV increment and append on Postgres", async () => {
-    await withTempPg(async ({ db }) => {
+    await withTempPg(async ({ db, holder, waitForLockWait }) => {
       const wsId = newId("ws");
       const plgId = newId("plg");
       await db.db.insert(schema.workspaces).values({ id: wsId, name: "PG Race" });
@@ -3233,27 +3479,37 @@ describe("plugin concurrency on Postgres", () => {
         grantedScopes: ["kv:read", "kv:write"],
         provisionedJson: { connectionIds: [], skillIds: [] },
       });
-      await Promise.all(
-        Array.from({ length: 16 }, (_, i) =>
-          Promise.all([
-            incrementPluginKv(db.db, {
-              workspaceId: wsId,
-              installationId: plgId,
-              key: "pg_cnt",
-              deltas: 1,
-              now: clock,
-            }),
-            appendPluginKv(db.db, {
-              workspaceId: wsId,
-              installationId: plgId,
-              key: "pg_arr",
-              item: i,
-              maxLen: 32,
-              now: clock,
-            }),
-          ]),
-        ),
-      );
+      await holder`begin`;
+      try {
+        await holder`select id from plugin_installations where id = ${plgId} for update`;
+        const allOps = Promise.all(
+          Array.from({ length: 16 }, (_, i) =>
+            Promise.all([
+              incrementPluginKv(db.db, {
+                workspaceId: wsId,
+                installationId: plgId,
+                key: "pg_cnt",
+                deltas: 1,
+                now: clock,
+              }),
+              appendPluginKv(db.db, {
+                workspaceId: wsId,
+                installationId: plgId,
+                key: "pg_arr",
+                item: i,
+                maxLen: 32,
+                now: clock,
+              }),
+            ]),
+          ),
+        );
+        await waitForLockWait(2);
+        await holder`commit`;
+        await allOps;
+      } catch (err) {
+        await holder`rollback`.catch(() => {});
+        throw err;
+      }
       const rows = await db.db
         .select()
         .from(schema.pluginKv)
@@ -3483,22 +3739,13 @@ describe("plugin concurrency on Postgres", () => {
           requireActive: true,
           requireWriteScope: true,
           authorizeOp: async (tx) => {
-            const [tok] = await tx
-              .select({ id: schema.pluginTokens.id })
-              .from(schema.pluginTokens)
-              .where(
-                and(
-                  eq(schema.pluginTokens.id, tokId),
-                  eq(schema.pluginTokens.installationId, plgId),
-                  inArray(schema.pluginTokens.workspaceId, [wsId]),
-                ),
-              )
-              .for("share");
-            const [live] = await tx
-              .select({ revokedAt: schema.pluginTokens.revokedAt })
-              .from(schema.pluginTokens)
-              .where(eq(schema.pluginTokens.id, tok?.id ?? ""));
-            if (!live || live.revokedAt !== null) throw new Error("unauthorized");
+            await revalidatePluginTokenTx(
+              tx,
+              { tokenId: tokId, installationId: plgId, workspaceId: wsId },
+              () => clock,
+              "kv:write",
+              "update",
+            );
           },
         });
         await waitForLockWait(1);
@@ -3589,7 +3836,7 @@ describe("plugin concurrency on Postgres", () => {
   });
 
   test.skipIf(!pgUrl)("patchPlugin vs concurrent grantToSector on Postgres", async () => {
-    await withTempPg(async ({ db }) => {
+    await withTempPg(async ({ db, holder, waitForLockWait }) => {
       const wsId = newId("ws");
       const userId = newId("usr");
       const secId = newId("sec");
@@ -3621,20 +3868,33 @@ describe("plugin concurrency on Postgres", () => {
       const me = { workspaceId: wsId, userId, role: "owner" as const, handle: "owner" };
       const access = await sectorAccess(db.db, me, secId);
       const pgDeps = { ...server.deps, db: db.db };
-      const [g, p] = await Promise.allSettled([
-        grantToSector(db.db, access, {
-          resourceKind: "plugin",
-          resourceId: plgId,
-          mode: "read",
-          by: userId,
-          at: clock,
-        }),
-        patchPlugin(pgDeps, me, plgId, { status: "paused" }),
-      ]);
-      expect(p.status).toBe("fulfilled");
-      if (g.status === "rejected") {
-        expect(String(g.reason)).toMatch(/not found/i);
+      await holder`begin`;
+      try {
+        await holder`select id from plugin_installations where id = ${plgId} for update`;
+        const pending = Promise.allSettled([
+          grantToSector(db.db, access, {
+            resourceKind: "plugin",
+            resourceId: plgId,
+            mode: "read",
+            by: userId,
+            at: clock,
+          }),
+          patchPlugin(pgDeps, me, plgId, { status: "paused" }),
+        ]);
+        await waitForLockWait(2);
+        await holder`commit`;
+        const [g, p] = await pending;
+        expect(p.status).toBe("fulfilled");
+        expect(g.status).toBe("fulfilled");
+      } catch (err) {
+        await holder`rollback`.catch(() => {});
+        throw err;
       }
+      const [instAfter] = await db.db
+        .select({ status: schema.pluginInstallations.status })
+        .from(schema.pluginInstallations)
+        .where(eq(schema.pluginInstallations.id, plgId));
+      expect(instAfter?.status).toBe("paused");
     });
   });
 });
