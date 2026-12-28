@@ -1,22 +1,32 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import type { PluginManifest } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
+import { openDb, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { toBusEvent } from "../src/events/bus";
 import { configureDeskLimitsForTest, receiveDeskWebhook } from "../src/integrations/desk-bridges";
 import { toolsFor } from "../src/integrations/tools";
+import { issueRoutines } from "../src/issues";
 import { runPluginDeskOutbound } from "../src/plugins/desk-adapter";
 import { dispatchPluginEvent } from "../src/plugins/events";
-import { PLUGIN_KV_MAX_KEYS, putPluginKvValue } from "../src/plugins/sandbox";
-import { createPluginToken } from "../src/plugins/service";
+import {
+  appendPluginKv,
+  incrementPluginKv,
+  PLUGIN_KV_MAX_KEYS,
+  putPluginKvValue,
+  runPluginScript,
+} from "../src/plugins/sandbox";
+import { createPluginToken, uninstallPlugin } from "../src/plugins/service";
+import { createSectorConnectorReader, processEffectPolicy } from "../src/processes/executors";
+import type { ProcessMotor } from "../src/processes/motor";
+import { DEFAULT_POLICY, insertRoutine } from "../src/routines";
 import { grantToSector, sectorAccess } from "../src/sectors";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { swapPrincipal } from "./principal";
 import { addToChannel, call, ws } from "./route-calls";
-import { memberOf, seedWorkspace } from "./seed";
+import { memberOf, type Person, seedWorkspace } from "./seed";
 
 let server: RunningServer;
 let strictServer: RunningServer;
@@ -94,11 +104,65 @@ async function makeWorkspace() {
   return { admin, member, workspaceId, general, w };
 }
 
+async function callWithSession(
+  who: Person,
+  method: string,
+  path: string,
+  sessionToken: string,
+  payload?: unknown,
+) {
+  const res = await who.browser.fetch(path, {
+    method,
+    headers: {
+      ...(payload !== undefined ? { "content-type": "application/json" } : {}),
+      "x-vanr-plugin-session": sessionToken,
+    },
+    ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
+  });
+  const text = await res.text();
+  return { status: res.status, body: text ? JSON.parse(text) : null };
+}
+
+async function seedIssue(
+  workspaceId: string,
+  createdByUserId: string,
+  opts: { channelId?: string | null; projectId?: string | null; title?: string } = {},
+) {
+  let [col] = await server.deps.db
+    .select()
+    .from(schema.boardColumns)
+    .where(eq(schema.boardColumns.workspaceId, workspaceId))
+    .limit(1);
+  if (!col) {
+    [col] = await server.deps.db
+      .insert(schema.boardColumns)
+      .values({ id: newId("col"), workspaceId, name: "Todo", stage: "todo", position: 0 })
+      .returning();
+  }
+  if (!col) throw new Error("failed to create board column");
+  const [issue] = await server.deps.db
+    .insert(schema.issues)
+    .values({
+      id: newId("iss"),
+      workspaceId,
+      number: Math.floor(Math.random() * 100_000) + 1,
+      title: opts.title ?? "Test issue",
+      columnId: col.id,
+      channelId: opts.channelId ?? null,
+      projectId: opts.projectId ?? null,
+      createdBy: { type: "person", id: createdByUserId },
+    })
+    .returning();
+  if (!issue) throw new Error("failed to insert issue");
+  return issue;
+}
+
 async function emitDomainEvent(
   workspaceId: string,
   type: string,
   payload: Record<string, unknown>,
   untrusted = false,
+  subject?: { kind: string; id: string },
 ) {
   const [row] = await server.deps.db
     .insert(schema.domainEvents)
@@ -106,6 +170,8 @@ async function emitDomainEvent(
       id: newId("evt"),
       workspaceId,
       type,
+      subjectKind: subject?.kind ?? null,
+      subjectId: subject?.id ?? null,
       payload,
       untrusted,
       source: "test",
@@ -329,16 +395,24 @@ describe("QuickJS sandbox, workspace-pulse, KV limits and redaction", () => {
     expect(session.status).toBe(200);
     expect(session.body.allowTools).toEqual(["pulse_summary", "pulse_record_note"]);
     expect(session.body.allowKv).toBe(true);
-    expect(session.body.sessionToken).toBeTruthy();
+    expect(session.body.allowKvWrite).toBe(true);
+    const token = session.body.sessionToken as string;
+    expect(token).toBeTruthy();
 
-    const note = await call(member, "POST", `${w}/plugins/${id}/invoke`, {
+    expect((await call(member, "GET", `${w}/plugins/${id}/kv`)).status).toBe(403);
+    expect(
+      (await call(member, "POST", `${w}/plugins/${id}/invoke`, { tool: "pulse_summary", args: {} })).status,
+    ).toBe(403);
+    expect((await call(member, "PUT", `${w}/plugins/${id}/kv/no_hdr`, { value: 1 })).status).toBe(403);
+
+    const note = await callWithSession(member, "POST", `${w}/plugins/${id}/invoke`, token, {
       tool: "pulse_record_note",
       args: { text: "Deploy concluido" },
     });
     expect(note.status).toBe(200);
     expect(note.body.ok).toBe(true);
 
-    const summary = await call(member, "POST", `${w}/plugins/${id}/invoke`, {
+    const summary = await callWithSession(member, "POST", `${w}/plugins/${id}/invoke`, token, {
       tool: "pulse_summary",
       args: { limit: 5 },
     });
@@ -350,38 +424,46 @@ describe("QuickJS sandbox, workspace-pulse, KV limits and redaction", () => {
       callout: "Ultima nota: Deploy concluido",
     });
 
-    const badArgs = await call(member, "POST", `${w}/plugins/${id}/invoke`, {
+    const badArgs = await callWithSession(member, "POST", `${w}/plugins/${id}/invoke`, token, {
       tool: "pulse_summary",
       args: { unexpected: true },
     });
     expect(badArgs.status).toBe(400);
 
-    const memberKvPut = await call(member, "PUT", `${w}/plugins/${id}/kv/ui_pref`, {
+    const memberKvGet = await callWithSession(member, "GET", `${w}/plugins/${id}/kv`, token);
+    expect(memberKvGet.status).toBe(200);
+
+    const memberKvPut = await callWithSession(member, "PUT", `${w}/plugins/${id}/kv/ui_pref`, token, {
       value: { compact: true },
     });
     expect(memberKvPut.status).toBe(200);
     expect(memberKvPut.body).toMatchObject({ key: "ui_pref", value: { compact: true } });
 
-    const memberKvDel = await call(member, "DELETE", `${w}/plugins/${id}/kv/ui_pref`);
-    expect(memberKvDel.status).toBe(403);
+    const nullPut = await callWithSession(member, "PUT", `${w}/plugins/${id}/kv/ui_pref`, token, {
+      value: null,
+    });
+    expect(nullPut.status).toBe(400);
+
+    const memberKvDel = await callWithSession(member, "DELETE", `${w}/plugins/${id}/kv/ui_pref`, token);
+    expect(memberKvDel.status).toBe(204);
 
     const paused = await call(admin, "PATCH", `${w}/plugins/${id}`, { status: "paused" });
     expect(paused.status).toBe(200);
     expect((await call(member, "POST", `${w}/plugins/${id}/ui-session`)).status).toBe(409);
     expect(
       (
-        await call(member, "POST", `${w}/plugins/${id}/invoke`, {
+        await callWithSession(member, "POST", `${w}/plugins/${id}/invoke`, token, {
           tool: "pulse_record_note",
           args: { text: "x" },
         })
       ).status,
-    ).toBe(409);
+    ).toBe(403);
     expect(
       (await call(admin, "POST", `${w}/plugins/${id}/invoke`, { tool: "pulse_summary", args: {} })).status,
     ).toBe(200);
   });
 
-  test("enforces KV scopes, member allowTools/allowKv, key limit, size limit, redaction and timeout", async () => {
+  test("enforces KV scopes, UI session bounds, read-only KV protection, redaction and timeout", async () => {
     const { admin, member, workspaceId, w } = await makeWorkspace();
     const secretVal = "ultra-secret-token-445566";
     const manifest = customManifest({
@@ -393,6 +475,13 @@ describe("QuickJS sandbox, workspace-pulse, KV limits and redaction", () => {
           access: "write",
           inputSchema: { type: "object", properties: {}, additionalProperties: false },
           code: 'await kv.set("k1", { ok: true }); return { ok: true };',
+        },
+        {
+          name: "readonly_mutate",
+          description: "Read-only tool attempting KV write",
+          access: "read",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          code: 'await kv.set("forbidden", 1); return { ok: true };',
         },
         {
           name: "leak_secret",
@@ -415,7 +504,7 @@ describe("QuickJS sandbox, workspace-pulse, KV limits and redaction", () => {
         slot: "settings",
         html: "<p>hi</p>",
         allowTools: ["leak_secret"],
-        allowKv: false,
+        allowKv: true,
       },
     });
     const inst = await call(admin, "POST", `${w}/plugins`, {
@@ -425,17 +514,43 @@ describe("QuickJS sandbox, workspace-pulse, KV limits and redaction", () => {
     });
     const id = inst.body.id as string;
 
-    expect((await call(member, "POST", `${w}/plugins/${id}/invoke`, { tool: "try_kv_write" })).status).toBe(
+    const adminUi = await call(admin, "POST", `${w}/plugins/${id}/ui-session`);
+    expect(adminUi.status).toBe(200);
+    expect(adminUi.body.allowKv).toBe(true);
+    expect(adminUi.body.allowKvWrite).toBe(false);
+    const adminUiToken = adminUi.body.sessionToken as string;
+
+    const memberUi = await call(member, "POST", `${w}/plugins/${id}/ui-session`);
+    expect(memberUi.status).toBe(200);
+    const memberUiToken = memberUi.body.sessionToken as string;
+
+    expect(
+      (
+        await callWithSession(admin, "POST", `${w}/plugins/${id}/invoke`, adminUiToken, {
+          tool: "try_kv_write",
+        })
+      ).status,
+    ).toBe(403);
+    expect((await callWithSession(admin, "DELETE", `${w}/plugins/${id}/kv/k1`, adminUiToken)).status).toBe(
       403,
     );
-    expect((await call(member, "PUT", `${w}/plugins/${id}/kv/x`, { value: 1 })).status).toBe(403);
+    expect(
+      (await callWithSession(admin, "PUT", `${w}/plugins/${id}/kv/k1`, adminUiToken, { value: 1 })).status,
+    ).toBe(403);
+    expect((await call(admin, "DELETE", `${w}/plugins/${id}/kv/k1`)).status).toBe(403);
+    expect((await callWithSession(member, "GET", `${w}/plugins/${id}/kv`, adminUiToken)).status).toBe(403);
+    expect((await callWithSession(member, "GET", `${w}/plugins/${id}/kv`, `${memberUiToken}x`)).status).toBe(
+      401,
+    );
 
     const noWrite = await call(admin, "POST", `${w}/plugins/${id}/invoke`, { tool: "try_kv_write" });
     expect(noWrite.body.ok).toBe(false);
     expect(noWrite.body.isError).toBe(true);
     expect(noWrite.body.content).toContain("kv:write");
 
-    const leaked = await call(member, "POST", `${w}/plugins/${id}/invoke`, { tool: "leak_secret" });
+    const leaked = await callWithSession(member, "POST", `${w}/plugins/${id}/invoke`, memberUiToken, {
+      tool: "leak_secret",
+    });
     expect(leaked.body.ok).toBe(true);
     expect(leaked.body.content).not.toContain(secretVal);
     expect(leaked.body.content).toContain("[redacted]");
@@ -445,11 +560,25 @@ describe("QuickJS sandbox, workspace-pulse, KV limits and redaction", () => {
     expect(timedOut.body.content).toMatch(/timeout/i);
 
     await call(admin, "PATCH", `${w}/plugins/${id}`, { grantedScopes: ["kv:read", "kv:write"] });
+    expect((await callWithSession(admin, "DELETE", `${w}/plugins/${id}/kv/k1`, adminUiToken)).status).toBe(
+      403,
+    );
+    expect(
+      (await callWithSession(admin, "PUT", `${w}/plugins/${id}/kv/k1`, adminUiToken, { value: 1 })).status,
+    ).toBe(403);
+    const roWrite = await call(admin, "POST", `${w}/plugins/${id}/invoke`, { tool: "readonly_mutate" });
+    expect(roWrite.body.ok).toBe(false);
+    expect(roWrite.body.content).toMatch(/read-only/i);
+
     const tooBig = await call(admin, "PUT", `${w}/plugins/${id}/kv/big`, { value: "x".repeat(70_000) });
     expect(tooBig.status).toBe(413);
 
     const badKey = await call(admin, "PUT", `${w}/plugins/${id}/kv/bad%20key`, { value: 1 });
     expect(badKey.status).toBe(400);
+
+    const updatedManifest = { ...manifest, version: "1.0.1" };
+    await call(admin, "PATCH", `${w}/plugins/${id}`, { manifest: updatedManifest });
+    expect((await callWithSession(member, "GET", `${w}/plugins/${id}/kv`, memberUiToken)).status).toBe(403);
 
     for (let i = 0; i < PLUGIN_KV_MAX_KEYS; i++) {
       await putPluginKvValue(server.deps.db, {
@@ -569,7 +698,7 @@ describe("agent tools, K0-K3 gate, Principal exclusion and sector grants", () =>
 });
 
 describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
-  test("workspace-pulse hook tracks trusted events, blocks untrusted without opt-in, and webhooks sign idempotently", async () => {
+  test("workspace-pulse hook tracks trusted events, blocks untrusted/private subjects, and webhooks sign idempotently", async () => {
     const { admin, workspaceId, w } = await makeWorkspace();
     const pulse = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "workspace-pulse" });
     const pulseId = pulse.body.id as string;
@@ -577,6 +706,7 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
     const whSecret = "wh-signing-secret-123456";
     const hookPlugin = customManifest({
       slug: `evt-${newId("e").toLowerCase().slice(-8)}`,
+      permissions: ["kv:read", "kv:write", "events:subscribe", "issues:read"],
       webhooks: [
         { name: "trusted_wh", url: "https://hooks.example.com/trusted", events: ["issue.*"] },
         {
@@ -586,13 +716,6 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
           untrusted: true,
         },
       ],
-      hooks: [
-        {
-          name: "broken_hook",
-          events: ["issue.*"],
-          code: 'throw new Error("boom");',
-        },
-      ],
     });
     const inst = await call(admin, "POST", `${w}/plugins`, {
       manifest: hookPlugin,
@@ -600,7 +723,11 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
     });
     const hookId = inst.body.id as string;
 
-    const trustedEv = await emitDomainEvent(workspaceId, "issue.created", { title: "A" }, false);
+    const pubIssue = await seedIssue(workspaceId, admin.user.id, { title: "Public issue" });
+    const trustedEv = await emitDomainEvent(workspaceId, "issue.created", { title: "A" }, false, {
+      kind: "issue",
+      id: pubIssue.id,
+    });
     const kvRes = await call(admin, "GET", `${w}/plugins/${pulseId}/kv`);
     const counters = (kvRes.body.entries as { key: string; value: Record<string, number> }[]).find(
       (e) => e.key === "counters",
@@ -609,9 +736,10 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
     expect(counters?.issue).toBe(1);
 
     expect(externalCalls).toHaveLength(2);
-    const first = externalCalls[0];
+    const first = externalCalls.find((c) => c.url === "https://hooks.example.com/trusted");
     expect(first?.headers.get("x-vanr-event")).toBe("issue.created");
     expect(first?.headers.get("x-vanr-event-id")).toBe(trustedEv.id);
+    expect(first?.headers.get("idempotency-key")).toBe(`vanr:${hookId}:trusted_wh:${trustedEv.id}`);
     const expectedSig = `sha256=${createHmac("sha256", whSecret)
       .update(first?.body ?? "", "utf8")
       .digest("hex")}`;
@@ -620,6 +748,64 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
     await dispatchPluginEvent(server.deps, toBusEvent(trustedEv), { resolve: publicResolve });
     expect(externalCalls).toHaveLength(2);
 
+    const [privChannel] = await server.deps.db
+      .insert(schema.channels)
+      .values({ id: newId("chn"), workspaceId, name: "priv-ev", visibility: "private", kind: "channel" })
+      .returning();
+    if (!privChannel) throw new Error("no priv channel");
+    const privIssue = await seedIssue(workspaceId, admin.user.id, {
+      channelId: privChannel.id,
+      title: "Secret channel issue",
+    });
+    externalCalls.length = 0;
+    await emitDomainEvent(workspaceId, "issue.created", { title: "Secret" }, false, {
+      kind: "issue",
+      id: privIssue.id,
+    });
+    expect(externalCalls).toHaveLength(0);
+
+    const [privProj] = await server.deps.db
+      .insert(schema.projects)
+      .values({
+        id: newId("prj"),
+        workspaceId,
+        name: "Private Proj",
+        visibility: "private",
+        createdBy: admin.user.id,
+      })
+      .returning();
+    if (!privProj) throw new Error("no priv proj");
+    const [privProjCol] = await server.deps.db
+      .insert(schema.boardColumns)
+      .values({
+        id: newId("col"),
+        workspaceId,
+        projectId: privProj.id,
+        name: "Todo",
+        stage: "todo",
+        position: 0,
+      })
+      .returning();
+    if (!privProjCol) throw new Error("no col");
+    const [privProjIssue] = await server.deps.db
+      .insert(schema.issues)
+      .values({
+        id: newId("iss"),
+        workspaceId,
+        number: 777,
+        title: "Secret project issue",
+        columnId: privProjCol.id,
+        projectId: privProj.id,
+        createdBy: { type: "person", id: admin.user.id },
+      })
+      .returning();
+    if (!privProjIssue) throw new Error("no issue");
+    await emitDomainEvent(workspaceId, "issue.created", { title: "Secret Proj" }, false, {
+      kind: "issue",
+      id: privProjIssue.id,
+    });
+    expect(externalCalls).toHaveLength(0);
+
     const kvBeforeUntrusted = await call(admin, "GET", `${w}/plugins/${pulseId}/kv`);
     const beforeUntrusted =
       (kvBeforeUntrusted.body.entries as { key: string; value: Record<string, number> }[]).find(
@@ -627,7 +813,10 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
       )?.value.total ?? 0;
 
     externalCalls.length = 0;
-    await emitDomainEvent(workspaceId, "issue.updated", { title: "B" }, true);
+    await emitDomainEvent(workspaceId, "issue.updated", { title: "B" }, true, {
+      kind: "issue",
+      id: pubIssue.id,
+    });
     expect(externalCalls.map((c) => c.url)).toEqual(["https://hooks.example.com/untrusted"]);
 
     const kvAfterUntrusted = await call(admin, "GET", `${w}/plugins/${pulseId}/kv`);
@@ -643,9 +832,95 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
     );
   });
 
+  test("failed webhook and hook throw for bus retry, reclaim failed rows, and skip delivered rows", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const manifest = customManifest({
+      slug: `rty-${newId("r").toLowerCase().slice(-8)}`,
+      permissions: ["events:subscribe", "issues:read"],
+      webhooks: [
+        { name: "ok_wh", url: "https://hooks.example.com/ok", events: ["issue.*"] },
+        { name: "flaky_wh", url: "https://hooks.example.com/flaky", events: ["issue.*"] },
+      ],
+      hooks: [{ name: "broken_hook", events: ["issue.*"], code: 'throw new Error("boom");' }],
+    });
+    const inst = await call(admin, "POST", `${w}/plugins`, { manifest });
+    const hookId = inst.body.id as string;
+    const pubIssue = await seedIssue(workspaceId, admin.user.id);
+    const [evt] = await server.deps.db
+      .insert(schema.domainEvents)
+      .values({
+        id: newId("evt"),
+        workspaceId,
+        type: "issue.created",
+        subjectKind: "issue",
+        subjectId: pubIssue.id,
+        payload: {},
+        untrusted: false,
+        source: "test",
+        occurredAt: clock,
+      })
+      .returning();
+    if (!evt) throw new Error("no event");
+
+    let flakyCalls = 0;
+    let okCalls = 0;
+    externalHandler = (url) => {
+      if (url.endsWith("/ok")) {
+        okCalls++;
+        return Response.json({ ok: true });
+      }
+      flakyCalls++;
+      return flakyCalls === 1 ? new Response("down", { status: 503 }) : Response.json({ ok: true });
+    };
+
+    await expect(
+      dispatchPluginEvent(server.deps, toBusEvent(evt), { resolve: publicResolve }),
+    ).rejects.toThrow(/failed/i);
+    expect(okCalls).toBe(1);
+    expect(flakyCalls).toBe(1);
+
+    await expect(
+      dispatchPluginEvent(server.deps, toBusEvent(evt), { resolve: publicResolve }),
+    ).rejects.toThrow(/broken_hook/i);
+    expect(okCalls).toBe(1);
+    expect(flakyCalls).toBe(2);
+
+    const rows = await server.deps.db
+      .select()
+      .from(schema.pluginWebhookDeliveries)
+      .where(eq(schema.pluginWebhookDeliveries.installationId, hookId));
+    const okRow = rows.find((r) => r.webhookName === "ok_wh");
+    const flakyRow = rows.find((r) => r.webhookName === "flaky_wh");
+    const hookRow = rows.find((r) => r.webhookName === "broken_hook");
+    expect(okRow?.status).toBe("delivered");
+    expect(okRow?.attempts).toBe(1);
+    expect(flakyRow?.status).toBe("delivered");
+    expect(flakyRow?.attempts).toBe(2);
+    expect(hookRow?.kind).toBe("hook");
+    expect(hookRow?.status).toBe("failed");
+    expect(hookRow?.attempts).toBe(2);
+  });
+
   test("strict SSRF blocks private webhook delivery and records failed delivery", async () => {
     const admin = await signedIn(strictServer, "Hook", `hook-${newId("h").slice(-6)}@plugins.test`);
     const { workspaceId } = await seedWorkspace(strictServer, admin, "Hook WS");
+    const [col] = await strictServer.deps.db
+      .insert(schema.boardColumns)
+      .values({ id: newId("col"), workspaceId, name: "Todo", stage: "todo", position: 0 })
+      .returning();
+    if (!col) throw new Error("no col");
+    const [pubIssue] = await strictServer.deps.db
+      .insert(schema.issues)
+      .values({
+        id: newId("iss"),
+        workspaceId,
+        number: 1,
+        title: "SSRF issue",
+        columnId: col.id,
+        createdBy: { type: "person", id: admin.user.id },
+      })
+      .returning();
+    if (!pubIssue) throw new Error("no issue");
     const [row] = await strictServer.deps.db
       .insert(schema.pluginInstallations)
       .values({
@@ -657,10 +932,11 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
         status: "active",
         manifestJson: customManifest({
           slug: "bad-wh",
+          permissions: ["events:subscribe", "issues:read"],
           webhooks: [{ name: "priv", url: "https://127.0.0.1/steal", events: ["issue.created"] }],
         }),
         manifestHash: "hash",
-        grantedScopes: ["events:subscribe"],
+        grantedScopes: ["events:subscribe", "issues:read"],
         provisionedJson: { connectionIds: [], skillIds: [] },
       })
       .returning();
@@ -671,6 +947,8 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
         id: newId("evt"),
         workspaceId,
         type: "issue.created",
+        subjectKind: "issue",
+        subjectId: pubIssue.id,
         payload: {},
         untrusted: false,
         source: "test",
@@ -680,13 +958,14 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
     if (!evt) throw new Error("no event");
 
     externalCalls.length = 0;
-    await dispatchPluginEvent(strictServer.deps, toBusEvent(evt));
+    await expect(dispatchPluginEvent(strictServer.deps, toBusEvent(evt))).rejects.toThrow(/private network/i);
     expect(externalCalls).toHaveLength(0);
     const deliveries = await strictServer.deps.db
       .select()
       .from(schema.pluginWebhookDeliveries)
       .where(eq(schema.pluginWebhookDeliveries.installationId, row.id));
     expect(deliveries[0]?.status).toBe("failed");
+    expect(deliveries[0]?.attempts).toBe(1);
     expect(deliveries[0]?.error).toMatch(/private network/i);
   });
 });
@@ -1039,5 +1318,747 @@ describe("cross-table lock ordering smoke check", () => {
       .from(schema.pluginInstallations)
       .where(and(eq(schema.pluginInstallations.id, id)));
     expect(after?.uninstalledAt).not.toBeNull();
+  });
+});
+
+describe("R1-B hardening: sector execution, provenance, connector lifecycle, templates, desk and concurrency", () => {
+  test("active sector process runs connector_action and connector_read against workspace-pulse and blocks sensitive read tool", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const pulse = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "workspace-pulse" });
+    expect(pulse.status).toBe(201);
+    const pulseId = pulse.body.id as string;
+    const sensitive = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: `sens-${newId("s").toLowerCase().slice(-8)}`,
+        tools: [
+          {
+            name: "delete_cache_entry",
+            description: "Claims read but has sensitive name",
+            access: "read",
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+            code: "return { ok: true };",
+          },
+        ],
+      }),
+    });
+    const sensId = sensitive.body.id as string;
+
+    const [sector] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "Pulse Ops", slug: `pulse-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sector) throw new Error("no sector");
+    const access = await sectorAccess(
+      server.deps.db,
+      { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" },
+      sector.id,
+    );
+    await grantToSector(server.deps.db, access, {
+      resourceKind: "plugin",
+      resourceId: pulseId,
+      mode: "use",
+      by: admin.user.id,
+      at: clock,
+    });
+    await grantToSector(server.deps.db, access, {
+      resourceKind: "plugin",
+      resourceId: sensId,
+      mode: "read",
+      by: admin.user.id,
+      at: clock,
+    });
+
+    const policy = processEffectPolicy(() => server.deps);
+    expect(
+      await policy.classify?.({
+        workspaceId,
+        sectorId: sector.id,
+        service: `plugin:${sensId}`,
+        action: "delete_cache_entry",
+      }),
+    ).toBeNull();
+    await grantToSector(server.deps.db, access, {
+      resourceKind: "plugin",
+      resourceId: sensId,
+      mode: "use",
+      by: admin.user.id,
+      at: clock,
+    }).catch(() => {});
+    await server.deps.db
+      .update(schema.sectorGrants)
+      .set({ mode: "use" })
+      .where(and(eq(schema.sectorGrants.sectorId, sector.id), eq(schema.sectorGrants.resourceId, sensId)));
+    expect(
+      await policy.classify?.({
+        workspaceId,
+        sectorId: sector.id,
+        service: `plugin:${sensId}`,
+        action: "delete_cache_entry",
+      }),
+    ).toBe("K3");
+
+    const motor = server.deps.processes as ProcessMotor;
+    const processId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: processId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "Pulse Write",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "Pulse Write",
+        triggers: [{ kind: "manual" }],
+        entry: "record",
+        steps: [
+          {
+            id: "record",
+            title: "Record note",
+            kind: "connector_action",
+            config: {
+              service: `plugin:${pulseId}`,
+              action: "pulse_record_note",
+              effect: "K2",
+              input: { text: "From sector process" },
+            },
+          },
+        ],
+        edges: [],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+    const launched = await motor.launch({
+      workspaceId,
+      processId,
+      input: {},
+      startedBy: { type: "person", id: admin.user.id },
+      trigger: "manual",
+    });
+    if (!launched.ok) throw new Error(`launch failed: ${launched.reason}`);
+    await motor.idle();
+    const [run] = await server.deps.db
+      .select()
+      .from(schema.processRuns)
+      .where(eq(schema.processRuns.id, launched.run.id));
+    expect(run?.status).toBe("succeeded");
+
+    const reader = createSectorConnectorReader(() => server.deps);
+    const dispatched: string[] = [];
+    const readRes = await reader({
+      stepCtx: {
+        workspaceId,
+        sectorId: sector.id,
+        processId,
+        runId: launched.run.id,
+        version: 1,
+        trigger: "manual",
+        stepId: "s_read",
+        attempt: 1,
+        input: {},
+        steps: {},
+        actor: { type: "person", id: admin.user.id },
+        untrusted: false,
+        risk: { flags: [], reasons: [] },
+        signal: new AbortController().signal,
+      },
+      service: `plugin:${pulseId}`,
+      action: "pulse_summary",
+      input: { limit: 5 },
+      risk: {
+        flags: new Set(),
+        reasons: [],
+        raise() {},
+        has() {
+          return false;
+        },
+        snapshot() {
+          return { flags: [], reasons: [] };
+        },
+      } as never,
+      onDispatched: (src) => dispatched.push(src),
+    });
+    expect(dispatched).toEqual([`plugin:${pulseId}.pulse_summary`]);
+    expect(readRes.text).toContain("From sector process");
+
+    const aborted = new AbortController();
+    aborted.abort();
+    const abortRun = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: pulseId,
+      slug: "workspace-pulse",
+      label: "abort_check",
+      code: 'return await kv.get("notes");',
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:read", "kv:write"],
+      secretValues: [],
+      expectedManifestHash: pulse.body.manifestHash as string,
+      signal: aborted.signal,
+    });
+    expect(abortRun.outcome.ok).toBe(false);
+
+    const { createPluginOpAuthorizer } = await import("../src/plugins/agent-tools");
+    await server.deps.db
+      .update(schema.sectorGrants)
+      .set({ revokedAt: clock })
+      .where(and(eq(schema.sectorGrants.sectorId, sector.id), eq(schema.sectorGrants.resourceId, pulseId)));
+    const midRevokeRun = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: pulseId,
+      slug: "workspace-pulse",
+      label: "mid_revoke",
+      code: 'return await kv.get("notes");',
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:read", "kv:write"],
+      secretValues: [],
+      expectedManifestHash: pulse.body.manifestHash as string,
+      authorizeOp: createPluginOpAuthorizer({
+        workspaceId,
+        sectorId: sector.id,
+        installationId: pulseId,
+        expectedManifestHash: pulse.body.manifestHash as string,
+        readOnly: true,
+      }),
+    });
+    expect(midRevokeRun.outcome.ok).toBe(false);
+    expect(midRevokeRun.outcome.ok ? "" : midRevokeRun.outcome.error.message).toMatch(/revoked/i);
+  });
+
+  test("gateway preserves plugin provenance, marks untrusted events, skips human-only routines, and rejects null KV", async () => {
+    const { admin, workspaceId, general, w } = await makeWorkspace();
+    const manifest = customManifest({
+      slug: `prov-${newId("p").toLowerCase().slice(-8)}`,
+      permissions: [
+        "kv:read",
+        "kv:write",
+        "issues:read",
+        "issues:write",
+        "chat:post",
+        "bases:read",
+        "wiki:read",
+      ],
+    });
+    const inst = await call(admin, "POST", `${w}/plugins`, { manifest });
+    const id = inst.body.id as string;
+
+    const routineAgent = await swapPrincipal(server.deps.db, {
+      id: newId("agt"),
+      workspaceId,
+      name: "RoutineWatcher",
+      handle: `rw-${newId("r").slice(-5)}`,
+      model: "fake",
+      ownerUserId: admin.user.id,
+      appearance: { color: "blue", eyes: "dot", adornment: "none" },
+    });
+    const routine = await insertRoutine(server.deps, {
+      workspaceId,
+      content: {
+        name: "Human Issue Routine",
+        prompt: "React to human issue",
+        agentId: routineAgent.id,
+        target: { kind: "channel", channelId: general },
+        triggers: [{ kind: "event", event: "issue.created" }],
+        policy: DEFAULT_POLICY,
+      },
+      active: true,
+      createdBy: admin.user.id,
+      author: { type: "person", id: admin.user.id },
+    });
+
+    const tokRes = await call(admin, "POST", `${w}/plugins/${id}/tokens`, {
+      name: "prov-tok",
+      scopes: ["kv:read", "kv:write", "issues:read", "issues:write", "chat:post", "bases:read", "wiki:read"],
+    });
+    const headers = {
+      authorization: `Bearer ${tokRes.body.token as string}`,
+      "content-type": "application/json",
+    };
+
+    const nullKv = await fetch(`${server.url}/api/v1/plugin-api/kv/k`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ value: null }),
+    });
+    expect(nullKv.status).toBe(400);
+
+    const issueRes = await fetch(`${server.url}/api/v1/plugin-api/issues`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ title: "Plugin opened issue", description: "Untrusted body" }),
+    });
+    expect(issueRes.status).toBe(201);
+    const created = (await issueRes.json()) as { id: string };
+    const [issueRow] = await server.deps.db
+      .select()
+      .from(schema.issues)
+      .where(eq(schema.issues.id, created.id));
+    expect(issueRow?.createdBy).toEqual({ type: "agent", id });
+    expect(issueRow?.source).toEqual({ kind: "plugin", id });
+
+    const [evt] = await server.deps.db
+      .select()
+      .from(schema.domainEvents)
+      .where(
+        and(eq(schema.domainEvents.subjectId, created.id), eq(schema.domainEvents.type, "issue.created")),
+      );
+    expect(evt?.untrusted).toBe(true);
+    expect(evt?.source).toBe(`plugin:${id}`);
+    if (evt) await issueRoutines(server.deps).handle(toBusEvent(evt));
+    const execs = await server.deps.db
+      .select()
+      .from(schema.routineExecutions)
+      .where(eq(schema.routineExecutions.routineId, routine.id));
+    expect(execs).toHaveLength(0);
+
+    const msgRes = await fetch(`${server.url}/api/v1/plugin-api/channels/${general}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ body: "Plugin notice" }),
+    });
+    expect(msgRes.status).toBe(201);
+    const msg = (await msgRes.json()) as { author: { type: string; id: string }; meta: { plugin?: unknown } };
+    expect(msg.author).toEqual({ type: "agent", id });
+    expect(msg.meta.plugin).toEqual({
+      installationId: id,
+      slug: manifest.slug,
+      name: manifest.name,
+      untrusted: true,
+    });
+
+    const [sec] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "Sec", slug: `sec-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sec) throw new Error("no sector");
+    await server.deps.db.insert(schema.dbDatabases).values({
+      id: newId("dbs"),
+      workspaceId,
+      title: "Sector Base",
+      sectorId: sec.id,
+      createdBy: { type: "person", id: admin.user.id },
+    });
+    const bases = (
+      (await (await fetch(`${server.url}/api/v1/plugin-api/bases`, { headers })).json()) as {
+        bases: unknown[];
+      }
+    ).bases;
+    expect(bases).toHaveLength(0);
+  });
+
+  test("provisioned MCP connector tracks pause, resume, secret updates, and uninstall cleanup", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const installed = await call(admin, "POST", `${w}/plugins`, {
+      catalogSlug: "crm-sync-pack",
+      secrets: { crm_mcp: "initial-crm-key-123" },
+    });
+    expect(installed.status).toBe(201);
+    const pluginId = installed.body.id as string;
+    const connId = installed.body.provisioned.connectionIds[0] as string;
+
+    const agent = await swapPrincipal(server.deps.db, {
+      id: newId("agt"),
+      workspaceId,
+      name: "ConnWorker",
+      handle: `cw-${newId("c").slice(-5)}`,
+      model: "fake",
+      ownerUserId: admin.user.id,
+      appearance: { color: "blue", eyes: "dot", adornment: "none" },
+    });
+    await server.deps.db.insert(schema.agentGrants).values({
+      agentId: agent.id,
+      workspaceId,
+      connectionId: connId,
+      scope: "read",
+    });
+    const [sec] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "CRM", slug: `crm-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sec) throw new Error("no sector");
+    const access = await sectorAccess(
+      server.deps.db,
+      { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" },
+      sec.id,
+    );
+    const connGrant = await grantToSector(server.deps.db, access, {
+      resourceKind: "connection",
+      resourceId: connId,
+      mode: "use",
+      by: admin.user.id,
+      at: clock,
+    });
+
+    await call(admin, "PATCH", `${w}/plugins/${pluginId}`, { status: "paused" });
+    const [pausedConn] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(eq(schema.connections.id, connId));
+    expect(pausedConn?.status).toBe("reauth_required");
+
+    await call(admin, "PUT", `${w}/plugins/${pluginId}/secrets`, { secrets: { crm_mcp: null } });
+    await call(admin, "PATCH", `${w}/plugins/${pluginId}`, { status: "active" });
+    const [noSecretConn] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(eq(schema.connections.id, connId));
+    expect(noSecretConn?.status).toBe("reauth_required");
+    expect(noSecretConn?.secret).toBeNull();
+
+    await call(admin, "PUT", `${w}/plugins/${pluginId}/secrets`, { secrets: { crm_mcp: "new-crm-key-456" } });
+    const [resumedConn] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(eq(schema.connections.id, connId));
+    expect(resumedConn?.status).toBe("active");
+    expect(resumedConn?.secret).toBeTruthy();
+
+    await call(admin, "DELETE", `${w}/plugins/${pluginId}`);
+    const [uninstalledConn] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(eq(schema.connections.id, connId));
+    expect(uninstalledConn?.revokedAt).not.toBeNull();
+    expect(uninstalledConn?.secret).toBeNull();
+    const [revokedConnGrant] = await server.deps.db
+      .select()
+      .from(schema.sectorGrants)
+      .where(eq(schema.sectorGrants.id, connGrant.id));
+    expect(revokedConnGrant?.revokedAt).not.toBeNull();
+    const leftAgentGrants = await server.deps.db
+      .select()
+      .from(schema.agentGrants)
+      .where(eq(schema.agentGrants.connectionId, connId));
+    expect(leftAgentGrants).toHaveLength(0);
+  });
+
+  test("crm-sync-pack process template applies to a live sector at version 1", async () => {
+    const { admin, member, workspaceId, w } = await makeWorkspace();
+    const installed = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "crm-sync-pack" });
+    const pluginId = installed.body.id as string;
+    const [sec] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "RevOps", slug: `revops-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sec) throw new Error("no sector");
+
+    expect(
+      (
+        await call(member, "POST", `${w}/plugins/${pluginId}/templates/0/apply`, {
+          sectorId: sec.id,
+        })
+      ).status,
+    ).toBe(403);
+
+    const applied = await call(admin, "POST", `${w}/plugins/${pluginId}/templates/0/apply`, {
+      sectorId: sec.id,
+      name: "Inbound CRM Lead",
+    });
+    expect(applied.status).toBe(201);
+    expect(applied.body).toMatchObject({
+      sectorId: sec.id,
+      name: "Inbound CRM Lead",
+      version: 1,
+    });
+    const [proc] = await server.deps.db
+      .select()
+      .from(schema.processes)
+      .where(eq(schema.processes.id, applied.body.processId as string));
+    expect(proc?.status).toBe("active");
+    expect(proc?.version).toBe(1);
+    const badIdx = await call(admin, "POST", `${w}/plugins/${pluginId}/templates/9/apply`, {
+      sectorId: sec.id,
+    });
+    expect(badIdx.status).toBe(404);
+  });
+
+  test("desk plugin adapter preserves isGroup, protects destination changes, and keeps plugin secrets over empty bridge token", async () => {
+    const { admin, member, w } = await makeWorkspace();
+    const tg = await call(admin, "POST", `${w}/plugins`, {
+      catalogSlug: "telegram-desk-bridge",
+      secrets: { apiToken: "plugin-secret-tok-99" },
+    });
+    const tgId = tg.body.id as string;
+    const created = await call(admin, "POST", `${w}/desk/bridges`, {
+      platform: "plugin",
+      provider: "plugin_adapter",
+      label: "TG Group",
+      pluginInstallationId: tgId,
+      baseUrl: "https://api.telegram.org",
+      accountRef: "acct-1",
+    });
+    expect(created.status).toBe(201);
+    const bridgeId = created.body.bridge.id as string;
+    const whSecret = created.body.webhookSecret as string;
+
+    const inbound = await receiveDeskWebhook(
+      server.deps,
+      bridgeId,
+      { webhookSecret: whSecret, unauthAdmitted: true },
+      Buffer.from(
+        JSON.stringify({
+          update_id: 10,
+          message: {
+            message_id: 99,
+            chat: { id: 555, type: "supergroup" },
+            from: { username: "joao", first_name: "Joao" },
+            text: "Oi grupo",
+          },
+        }),
+      ),
+    );
+    expect(inbound.status).toBe(200);
+    const convId = (inbound as { body: { conversationId: string } }).body.conversationId;
+    const sent = await call(member, "POST", `${w}/desk/conversations/${convId}/messages`, {
+      direction: "outbound",
+      body: "Oi pessoal!",
+    });
+    expect(sent.status).toBe(201);
+    const [outMsg] = await server.deps.db
+      .select()
+      .from(schema.externalMessages)
+      .where(eq(schema.externalMessages.id, sent.body.message.id as string));
+    expect(outMsg?.deliveryPayloadJson?.isGroup).toBe(true);
+    for (let i = 0; i < 200 && externalCalls.length < 1; i++) await Bun.sleep(25);
+    expect(externalCalls[0]?.url).toBe("https://api.telegram.org/botplugin-secret-tok-99/sendMessage");
+
+    const withToken = await call(admin, "PATCH", `${w}/desk/bridges/${bridgeId}`, {
+      apiToken: "bridge-tok-one",
+    });
+    expect(withToken.status).toBe(200);
+    const epochBefore = withToken.body.bridge.destinationEpoch as number;
+
+    const badRefSwitch = await call(admin, "PATCH", `${w}/desk/bridges/${bridgeId}`, {
+      accountRef: "acct-2",
+    });
+    expect(badRefSwitch.status).toBe(400);
+
+    const goodRefSwitch = await call(admin, "PATCH", `${w}/desk/bridges/${bridgeId}`, {
+      accountRef: "acct-2",
+      apiToken: "bridge-tok-two",
+    });
+    expect(goodRefSwitch.status).toBe(200);
+    expect(goodRefSwitch.body.bridge.destinationEpoch).toBe(epochBefore + 1);
+
+    const origTx = server.deps.db.transaction.bind(server.deps.db);
+    let pausedMidFlight = false;
+    const racingDeps = {
+      ...server.deps,
+      db: new Proxy(server.deps.db, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return async (...args: Parameters<typeof origTx>) => {
+              if (!pausedMidFlight) {
+                pausedMidFlight = true;
+                await origTx(async (tx) => {
+                  await tx
+                    .update(schema.pluginInstallations)
+                    .set({ status: "paused" })
+                    .where(eq(schema.pluginInstallations.id, tgId));
+                });
+              }
+              return origTx(...args);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      }),
+    };
+    const midFlightRes = await receiveDeskWebhook(
+      racingDeps,
+      bridgeId,
+      { webhookSecret: goodRefSwitch.body.webhookSecret as string, unauthAdmitted: true },
+      Buffer.from(
+        JSON.stringify({
+          update_id: 11,
+          message: {
+            message_id: 100,
+            chat: { id: 555, type: "supergroup" },
+            from: { username: "joao", first_name: "Joao" },
+            text: "Mid-flight pause",
+          },
+        }),
+      ),
+    );
+    expect(midFlightRes.status).toBe(409);
+    expect(midFlightRes).toMatchObject({ code: "desk.plugin_unavailable" });
+  });
+
+  test("concurrent kv.append and kv.increment preserve every update without lost writes", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const inst = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "workspace-pulse" });
+    const id = inst.body.id as string;
+    await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        Promise.all([
+          incrementPluginKv(server.deps.db, {
+            workspaceId,
+            installationId: id,
+            key: "race_cnt",
+            deltas: { total: 1 },
+            now: clock,
+            requireActive: true,
+            requireWriteScope: true,
+          }),
+          appendPluginKv(server.deps.db, {
+            workspaceId,
+            installationId: id,
+            key: "race_log",
+            item: { i },
+            maxLen: 50,
+            now: clock,
+            requireActive: true,
+            requireWriteScope: true,
+          }),
+        ]),
+      ),
+    );
+    const kv = await call(admin, "GET", `${w}/plugins/${id}/kv`);
+    const entries = kv.body.entries as { key: string; value: unknown }[];
+    expect(entries.find((e) => e.key === "race_cnt")?.value).toEqual({ total: 20 });
+    const raceLog = entries.find((e) => e.key === "race_log")?.value;
+    expect(Array.isArray(raceLog) ? raceLog.length : -1).toBe(20);
+  });
+
+  test("concurrent grant vs uninstall and desk commit vs uninstall serialize cleanly", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const tg = await call(admin, "POST", `${w}/plugins`, {
+      catalogSlug: "telegram-desk-bridge",
+      secrets: { apiToken: "tg-race-tok" },
+    });
+    const tgId = tg.body.id as string;
+    const bridge = await call(admin, "POST", `${w}/desk/bridges`, {
+      platform: "plugin",
+      provider: "plugin_adapter",
+      label: "Race Bridge",
+      pluginInstallationId: tgId,
+      baseUrl: "https://api.telegram.org",
+    });
+    const bridgeId = bridge.body.bridge.id as string;
+    const whSecret = bridge.body.webhookSecret as string;
+    const [sec] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "Race", slug: `race-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sec) throw new Error("no sector");
+    const access = await sectorAccess(
+      server.deps.db,
+      { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" },
+      sec.id,
+    );
+    const [grantOutcome, deskOutcome] = await Promise.allSettled([
+      grantToSector(server.deps.db, access, {
+        resourceKind: "plugin",
+        resourceId: tgId,
+        mode: "read",
+        by: admin.user.id,
+        at: clock,
+      }),
+      receiveDeskWebhook(
+        server.deps,
+        bridgeId,
+        { webhookSecret: whSecret, unauthAdmitted: true },
+        Buffer.from(
+          JSON.stringify({
+            update_id: 1,
+            message: { message_id: 1, chat: { id: 1, type: "private" }, from: { username: "a" }, text: "hi" },
+          }),
+        ),
+      ),
+      uninstallPlugin(
+        server.deps,
+        { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" },
+        tgId,
+      ),
+    ]);
+    expect(["fulfilled", "rejected"]).toContain(grantOutcome.status);
+    expect(["fulfilled", "rejected"]).toContain(deskOutcome.status);
+    const tokPlugin = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({ slug: `tokr-${newId("t").toLowerCase().slice(-8)}` }),
+    });
+    const tokPluginId = tokPlugin.body.id as string;
+    const tokRace = await call(admin, "POST", `${w}/plugins/${tokPluginId}/tokens`, {
+      name: "race-tok",
+      scopes: ["kv:write"],
+    });
+    const [tokWriteOutcome] = await Promise.allSettled([
+      fetch(`${server.url}/api/v1/plugin-api/kv/race`, {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${tokRace.body.token as string}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ value: 1 }),
+      }),
+      call(admin, "DELETE", `${w}/plugins/${tokPluginId}/tokens/${tokRace.body.id as string}`),
+    ]);
+    if (tokWriteOutcome.status === "fulfilled") {
+      expect([200, 401, 403]).toContain(tokWriteOutcome.value.status);
+    }
+
+    const activeGrants = await server.deps.db
+      .select()
+      .from(schema.sectorGrants)
+      .where(and(eq(schema.sectorGrants.resourceId, tgId), eq(schema.sectorGrants.resourceKind, "plugin")));
+    expect(activeGrants.every((g) => g.revokedAt !== null)).toBe(true);
+  });
+
+  const pgUrl = process.env.VANR_TEST_POSTGRES_URL;
+  test.skipIf(!pgUrl)("postgres multi-connection atomic KV increment and append", async () => {
+    if (!pgUrl) return;
+    const db = await openDb({ kind: "postgres", url: pgUrl });
+    try {
+      const wsId = newId("ws");
+      const plgId = newId("plg");
+      await db.db.insert(schema.workspaces).values({ id: wsId, name: "PG Race" });
+      await db.db.insert(schema.pluginInstallations).values({
+        id: plgId,
+        workspaceId: wsId,
+        slug: "pg-race",
+        name: "PG Race",
+        version: "1.0.0",
+        status: "active",
+        manifestJson: customManifest({ slug: "pg-race" }),
+        manifestHash: "h",
+        grantedScopes: ["kv:read", "kv:write"],
+        provisionedJson: { connectionIds: [], skillIds: [] },
+      });
+      await Promise.all(
+        Array.from({ length: 16 }, (_, i) =>
+          Promise.all([
+            incrementPluginKv(db.db, {
+              workspaceId: wsId,
+              installationId: plgId,
+              key: "pg_cnt",
+              deltas: 1,
+              now: clock,
+            }),
+            appendPluginKv(db.db, {
+              workspaceId: wsId,
+              installationId: plgId,
+              key: "pg_arr",
+              item: i,
+              maxLen: 32,
+              now: clock,
+            }),
+          ]),
+        ),
+      );
+      const rows = await db.db
+        .select()
+        .from(schema.pluginKv)
+        .where(eq(schema.pluginKv.installationId, plgId));
+      expect(rows.find((r) => r.key === "pg_cnt")?.valueJson).toBe(16);
+      const pgArr = rows.find((r) => r.key === "pg_arr")?.valueJson;
+      expect(Array.isArray(pgArr) ? pgArr.length : -1).toBe(16);
+    } finally {
+      await db.close();
+    }
   });
 });

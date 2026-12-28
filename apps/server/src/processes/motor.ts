@@ -107,6 +107,7 @@ const {
   sectorGrants,
   connections,
   mailConnections,
+  pluginInstallations,
   issues,
   projects,
   debates,
@@ -886,7 +887,7 @@ export async function toolPoliciesFor(
 
 /** `use`/`write` grants allow writes; `read` allows reads only. Runners narrow to granted folders. */
 export async function allowedServicesFor(db: Db, scope: Scope): Promise<string[]> {
-  const live = (kind: "connection" | "mail_connection" | "runner") =>
+  const live = (kind: "connection" | "mail_connection" | "runner" | "plugin") =>
     and(
       eq(sectorGrants.workspaceId, scope.workspaceId),
       eq(sectorGrants.sectorId, scope.sectorId),
@@ -921,11 +922,29 @@ export async function allowedServicesFor(db: Db, scope: Scope): Promise<string[]
       and(eq(runnerRows.id, sectorGrants.resourceId), eq(runnerRows.workspaceId, sectorGrants.workspaceId)),
     )
     .where(and(live("runner"), isNull(runnerRows.revokedAt), isNull(runnerRows.removedAt)));
+  const plugins = await db
+    .select({ id: pluginInstallations.id })
+    .from(sectorGrants)
+    .innerJoin(
+      pluginInstallations,
+      and(
+        eq(pluginInstallations.id, sectorGrants.resourceId),
+        eq(pluginInstallations.workspaceId, sectorGrants.workspaceId),
+      ),
+    )
+    .where(
+      and(
+        live("plugin"),
+        eq(pluginInstallations.status, "active"),
+        isNull(pluginInstallations.uninstalledAt),
+      ),
+    );
   return [
     ...new Set([
       ...rows.map((r) => r.connector),
       ...mailboxes.map((m) => `mail:${m.id}`),
       ...machines.map((m) => `runner:${m.id}`),
+      ...plugins.map((p) => `plugin:${p.id}`),
     ]),
   ];
 }

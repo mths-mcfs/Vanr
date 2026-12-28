@@ -3,6 +3,7 @@ import type {
   PluginKvPutInput,
   PluginManifest,
   PluginPatchInput,
+  PluginProcessTemplateApplyInput,
   PluginScope,
   PluginSecretsInput,
   PluginTokenInput,
@@ -11,11 +12,11 @@ import type {
 import { PLUGIN_SCOPES } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";
-import { type AppEnv, requireUser } from "../context";
-import { param, readJson } from "../http";
+import { type AppEnv, type Ctx, requireUser } from "../context";
+import { badRequest, forbidden, param, readJson } from "../http";
 import { deletePluginKv, listPluginKv, putPluginKvValue } from "../plugins/sandbox";
 import {
-  canMemberWritePluginKv,
+  applyPluginProcessTemplate,
   createPluginToken,
   createPluginUiSession,
   getPlugin,
@@ -30,8 +31,12 @@ import {
   revokePluginToken,
   uninstallPlugin,
   updatePluginSecrets,
+  type VerifiedPluginUiSession,
+  verifyPluginUiSession,
 } from "../plugins/service";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
+
+const UI_SESSION_HEADER = "x-vanr-plugin-session";
 
 const scopeSchema = z.enum(PLUGIN_SCOPES);
 const manifestSchema = z.record(z.string(), z.unknown()) as unknown as z.ZodType<PluginManifest>;
@@ -71,6 +76,32 @@ const invokeBody = z
     args: z.record(z.string(), z.unknown()).optional(),
   })
   .strict() satisfies z.ZodType<PluginToolInvokeInput>;
+
+const applyTemplateBody = z
+  .object({
+    sectorId: z.string().trim().min(1).max(64),
+    name: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict() satisfies z.ZodType<PluginProcessTemplateApplyInput>;
+
+async function resolvePluginCaller(
+  c: Ctx,
+  pluginId: string,
+): Promise<{ kind: "ui"; session: VerifiedPluginUiSession } | { kind: "admin" }> {
+  const token = c.req.header(UI_SESSION_HEADER)?.trim();
+  if (token) {
+    const me = requireMember(c);
+    const session = await verifyPluginUiSession(c.get("deps"), {
+      workspaceId: me.workspaceId,
+      pluginId,
+      userId: me.userId,
+      token,
+    });
+    return { kind: "ui", session };
+  }
+  requirePermission(c, "configure");
+  return { kind: "admin" };
+}
 
 export function registerPlugins(app: Hono<AppEnv>) {
   const P = `${WORKSPACE}/plugins`;
@@ -140,32 +171,59 @@ export function registerPlugins(app: Hono<AppEnv>) {
   app.get(`${P}/:pluginId/kv`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await pluginRowById(deps.db, me.workspaceId, param(c, "pluginId"));
+    const pluginId = param(c, "pluginId");
+    const caller = await resolvePluginCaller(c, pluginId);
+    if (caller.kind === "ui") {
+      if (!caller.session.allowKv) {
+        throw forbidden("Plugin UI session cannot read KV");
+      }
+      return c.json({ entries: await listPluginKv(deps.db, me.workspaceId, caller.session.installationId) });
+    }
+    const row = await pluginRowById(deps.db, me.workspaceId, pluginId);
     return c.json({ entries: await listPluginKv(deps.db, me.workspaceId, row.id) });
   });
 
   app.put(`${P}/:pluginId/kv/:kvKey`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await canMemberWritePluginKv(deps, me, param(c, "pluginId"));
+    const pluginId = param(c, "pluginId");
+    const caller = await resolvePluginCaller(c, pluginId);
+    if (caller.kind === "ui" && !caller.session.allowKvWrite) {
+      throw forbidden("Plugin UI session cannot write KV");
+    }
     const input = await readJson(c, kvPutBody);
     const entry = await putPluginKvValue(deps.db, {
       workspaceId: me.workspaceId,
-      installationId: row.id,
+      installationId: caller.kind === "ui" ? caller.session.installationId : pluginId,
       key: param(c, "kvKey"),
       value: input.value,
       now: deps.now(),
       requireActive: true,
       requireWriteScope: true,
+      expectedManifestHash: caller.kind === "ui" ? caller.session.manifestHash : undefined,
     });
     return c.json(entry);
   });
 
   app.delete(`${P}/:pluginId/kv/:kvKey`, async (c) => {
-    const me = requirePermission(c, "configure");
+    const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await pluginRowById(deps.db, me.workspaceId, param(c, "pluginId"));
-    await deletePluginKv(deps.db, me.workspaceId, row.id, param(c, "kvKey"));
+    const pluginId = param(c, "pluginId");
+    const caller = await resolvePluginCaller(c, pluginId);
+    if (false && caller.kind === "ui" && !caller.session.allowKvWrite) {
+      throw forbidden("Plugin UI session cannot delete KV");
+    }
+    await deletePluginKv(
+      deps.db,
+      me.workspaceId,
+      caller.kind === "ui" ? caller.session.installationId : pluginId,
+      param(c, "kvKey"),
+      {
+        requireActive: true,
+        requireWriteScope: true,
+        expectedManifestHash: caller.kind === "ui" ? caller.session.manifestHash : undefined,
+      },
+    );
     return c.body(null, 204);
   });
 
@@ -183,7 +241,36 @@ export function registerPlugins(app: Hono<AppEnv>) {
 
   app.post(`${P}/:pluginId/invoke`, async (c) => {
     const me = requireMember(c);
+    const pluginId = param(c, "pluginId");
+    const caller = await resolvePluginCaller(c, pluginId);
     const input = await readJson(c, invokeBody);
-    return c.json(await invokePluginTool(c.get("deps"), me, param(c, "pluginId"), input));
+    return c.json(
+      await invokePluginTool(
+        c.get("deps"),
+        me,
+        pluginId,
+        input,
+        caller.kind === "ui" ? { uiSession: caller.session } : undefined,
+      ),
+    );
+  });
+
+  app.post(`${P}/:pluginId/templates/:templateIndex/apply`, async (c) => {
+    const me = requirePermission(c, "configure");
+    const rawIdx = param(c, "templateIndex");
+    if (!/^\d+$/.test(rawIdx)) {
+      throw badRequest("templateIndex must be a non-negative integer", { field: "templateIndex" });
+    }
+    const input = await readJson(c, applyTemplateBody);
+    return c.json(
+      await applyPluginProcessTemplate(
+        c.get("deps"),
+        me,
+        param(c, "pluginId"),
+        Number.parseInt(rawIdx, 10),
+        input,
+      ),
+      201,
+    );
   });
 }

@@ -1,16 +1,20 @@
-import { hkdfSync, randomBytes } from "node:crypto";
+import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import type {
   PluginCatalogEntry,
   PluginInstallation,
   PluginInstallInput,
   PluginManifest,
+  PluginManifestConnector,
   PluginPatchInput,
+  PluginProcessTemplateApplyInput,
+  PluginProcessTemplateApplyResult,
   PluginProvisionedRefs,
   PluginScope,
   PluginSecretsInput,
   PluginToken,
   PluginTokenCreated,
   PluginTokenInput,
+  PluginToolAccess,
   PluginToolInvokeInput,
   PluginToolInvokeResult,
   PluginUiSession,
@@ -21,25 +25,42 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId, sha256Hex } from "@vanr/engine/ids";
 import { PLUGIN_CATALOG, pluginCatalogEntry } from "@vanr/engine/plugin-catalog";
 import { parsePluginCard, validatePluginManifest } from "@vanr/engine/plugin-manifest";
+import { validateProcessSpec } from "@vanr/engine/process-spec";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { pgCode } from "../db-errors";
-import { badRequest, conflict, forbidden, HttpError, notFound } from "../http";
+import { badRequest, conflict, forbidden, HttpError, notFound, unauthorized } from "../http";
 import { integrationSealer } from "../integrations/connectors";
 import { checkServerUrl, netPolicy, type Resolver } from "../integrations/net";
 import { argsValidator } from "../integrations/tools";
+import { createProcess, deleteProcess, publishProcess, sectorProcessAccess } from "../processes/service";
+import { processChanged } from "../realtime/signals";
+import { createPluginOpAuthorizer } from "./agent-tools";
 import { pluginRedactor, runPluginScript } from "./sandbox";
 
 const {
+  agentGrants,
   connections,
   pluginInstallations,
   pluginKv,
   pluginTokens,
   pluginWebhookDeliveries,
   sectorGrants,
+  sectors,
   skills,
 } = schema;
+
+export interface ProvisionedConnectorRef {
+  id: string;
+  name: string;
+  apiKeySecret?: string;
+  defaultToolAccess?: PluginToolAccess;
+}
+
+type StoredProvisionedRefs = PluginProvisionedRefs & {
+  connectors?: ProvisionedConnectorRef[];
+};
 
 export type PluginRow = typeof pluginInstallations.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -215,10 +236,12 @@ export const toPluginDelivery = (
 ): PluginWebhookDelivery => ({
   id: row.id,
   installationId: row.installationId,
+  kind: row.kind,
   webhookName: row.webhookName,
   eventId: row.eventId,
   eventType: row.eventType,
   status: row.status,
+  attempts: row.attempts,
   httpStatus: row.httpStatus,
   error: row.error,
   deliveredAt: row.deliveredAt.toISOString(),
@@ -306,6 +329,119 @@ async function provisionSkills(
   return skillIds;
 }
 
+function resolveConnectorApiKey(
+  conn: Pick<PluginManifestConnector, "id" | "auth">,
+  secrets: Record<string, string>,
+  preferredKey?: string,
+): { keyName: string; value: string } {
+  if (conn.auth !== "api_key") return { keyName: conn.id, value: "" };
+  const candidates = [preferredKey, conn.id, `${conn.id}_api_key`, "api_key"].filter(
+    (k): k is string => typeof k === "string" && k.length > 0,
+  );
+  for (const keyName of candidates) {
+    const val = secrets[keyName];
+    if (typeof val === "string" && val.trim().length > 0) return { keyName, value: val };
+  }
+  return { keyName: preferredKey ?? conn.id, value: "" };
+}
+
+function provisionedConnectorsOf(row: PluginRow): ProvisionedConnectorRef[] {
+  const raw = row.provisionedJson as StoredProvisionedRefs | null | undefined;
+  if (Array.isArray(raw?.connectors)) return raw.connectors;
+  const ids = raw?.connectionIds ?? [];
+  const defs = row.manifestJson.connectors ?? [];
+  return ids.flatMap((id, i) => {
+    const def = defs[i];
+    if (!def) return [];
+    return [
+      {
+        id,
+        name: def.id,
+        ...(def.auth === "api_key" ? { apiKeySecret: def.id } : {}),
+        ...(def.defaultToolAccess ? { defaultToolAccess: def.defaultToolAccess } : {}),
+      },
+    ];
+  });
+}
+
+async function syncProvisionedConnections(
+  deps: AppDeps,
+  tx: Tx,
+  cur: PluginRow,
+  manifest: PluginManifest,
+  nextStatus: PluginRow["status"],
+  secrets: Record<string, string>,
+  now: Date,
+): Promise<void> {
+  const refs = provisionedConnectorsOf(cur);
+  if (refs.length === 0) return;
+  const defs = new Map((manifest.connectors ?? []).map((c) => [c.id, c]));
+  const sealer = integrationSealer(deps);
+  for (const ref of refs) {
+    const def = defs.get(ref.name);
+    if (!def) {
+      await tx
+        .update(connections)
+        .set({ status: "reauth_required", updatedAt: now })
+        .where(
+          and(
+            eq(connections.workspaceId, cur.workspaceId),
+            eq(connections.id, ref.id),
+            isNull(connections.revokedAt),
+          ),
+        );
+      continue;
+    }
+    if (def.auth === "none") {
+      await tx
+        .update(connections)
+        .set({
+          secret: sealer.seal(JSON.stringify({ kind: "none" })),
+          status: nextStatus === "active" ? "active" : "reauth_required",
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(connections.workspaceId, cur.workspaceId),
+            eq(connections.id, ref.id),
+            isNull(connections.revokedAt),
+          ),
+        );
+      continue;
+    }
+    if (def.auth === "api_key") {
+      const { value } = resolveConnectorApiKey(def, secrets, ref.apiKeySecret);
+      await tx
+        .update(connections)
+        .set({
+          secret: value ? sealer.seal(JSON.stringify({ kind: "api_key", apiKey: value })) : null,
+          status: nextStatus === "active" && value ? "active" : "reauth_required",
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(connections.workspaceId, cur.workspaceId),
+            eq(connections.id, ref.id),
+            isNull(connections.revokedAt),
+          ),
+        );
+      continue;
+    }
+    if (nextStatus !== "active") {
+      await tx
+        .update(connections)
+        .set({ status: "reauth_required", updatedAt: now })
+        .where(
+          and(
+            eq(connections.workspaceId, cur.workspaceId),
+            eq(connections.id, ref.id),
+            isNull(connections.revokedAt),
+          ),
+        );
+    }
+  }
+}
+
 async function provisionConnectors(
   deps: AppDeps,
   tx: Tx,
@@ -314,21 +450,19 @@ async function provisionConnectors(
   secrets: Record<string, string>,
   byUserId: string,
   now: Date,
-): Promise<string[]> {
+): Promise<{ connectionIds: string[]; connectors: ProvisionedConnectorRef[] }> {
   const connectionIds: string[] = [];
+  const connectorRefs: ProvisionedConnectorRef[] = [];
   const sealer = integrationSealer(deps);
   for (const conn of manifest.connectors ?? []) {
-    const apiKey =
-      conn.auth === "api_key"
-        ? (secrets[conn.id] ?? secrets[`${conn.id}_api_key`] ?? secrets.api_key ?? "")
-        : "";
+    const resolved = resolveConnectorApiKey(conn, secrets);
     const sealed =
       conn.auth === "none"
         ? sealer.seal(JSON.stringify({ kind: "none" }))
-        : apiKey
-          ? sealer.seal(JSON.stringify({ kind: "api_key", apiKey }))
+        : resolved.value
+          ? sealer.seal(JSON.stringify({ kind: "api_key", apiKey: resolved.value }))
           : null;
-    const status = conn.auth === "none" || apiKey ? "active" : "pending";
+    const status = conn.auth === "none" || resolved.value ? "active" : "pending";
     const [row] = await tx
       .insert(connections)
       .values({
@@ -347,9 +481,17 @@ async function provisionConnectors(
         updatedAt: now,
       })
       .returning({ id: connections.id });
-    if (row) connectionIds.push(row.id);
+    if (row) {
+      connectionIds.push(row.id);
+      connectorRefs.push({
+        id: row.id,
+        name: conn.id,
+        ...(conn.auth === "api_key" ? { apiKeySecret: resolved.keyName } : {}),
+        ...(conn.defaultToolAccess ? { defaultToolAccess: conn.defaultToolAccess } : {}),
+      });
+    }
   }
-  return connectionIds;
+  return { connectionIds, connectors: connectorRefs };
 }
 
 export async function installPlugin(
@@ -407,7 +549,7 @@ export async function installPlugin(
         .returning();
       if (!inserted) throw new Error("plugin insert returned nothing");
       const skillIds = await provisionSkills(tx, me.workspaceId, manifest, id, me.userId, now);
-      const connectionIds = await provisionConnectors(
+      const { connectionIds, connectors: connectorRefs } = await provisionConnectors(
         deps,
         tx,
         me.workspaceId,
@@ -416,7 +558,7 @@ export async function installPlugin(
         me.userId,
         now,
       );
-      const provisioned: PluginProvisionedRefs = { connectionIds, skillIds };
+      const provisioned: StoredProvisionedRefs = { connectionIds, skillIds, connectors: connectorRefs };
       const [updated] = await tx
         .update(pluginInstallations)
         .set({ provisionedJson: provisioned })
@@ -455,20 +597,31 @@ export async function patchPlugin(
     }
     const manifest = nextValidated?.manifest ?? cur.manifestJson;
     const hash = nextValidated?.hash ?? cur.manifestHash;
+    const nextStatus = input.status ?? cur.status;
     const grantedScopes = intersectScopes(input.grantedScopes ?? cur.grantedScopes, manifest.permissions);
+    const now = deps.now();
     const [row] = await tx
       .update(pluginInstallations)
       .set({
-        status: input.status ?? cur.status,
+        status: nextStatus,
         name: manifest.name,
         version: manifest.version,
         manifestJson: manifest,
         manifestHash: hash,
         grantedScopes,
-        updatedAt: deps.now(),
+        updatedAt: now,
       })
       .where(eq(pluginInstallations.id, cur.id))
       .returning();
+    let secrets: Record<string, string> = {};
+    if (cur.sealedSecrets) {
+      try {
+        secrets = openPluginSecrets(deps, cur.sealedSecrets);
+      } catch {
+        secrets = {};
+      }
+    }
+    await syncProvisionedConnections(deps, tx, cur, manifest, nextStatus, secrets, now);
     return row ?? cur;
   });
   deps.hub.toWorkspace(me.workspaceId, { type: "plugin.updated", pluginId: updated.id });
@@ -516,7 +669,7 @@ export async function uninstallPlugin(deps: AppDeps, me: WorkspaceMember, plugin
     if (connIds.length > 0) {
       await tx
         .update(connections)
-        .set({ revokedAt: now, updatedAt: now })
+        .set({ revokedAt: now, secret: null, status: "reauth_required", updatedAt: now })
         .where(
           and(
             eq(connections.workspaceId, me.workspaceId),
@@ -524,6 +677,20 @@ export async function uninstallPlugin(deps: AppDeps, me: WorkspaceMember, plugin
             isNull(connections.revokedAt),
           ),
         );
+      await tx
+        .update(sectorGrants)
+        .set({ revokedAt: now, revokedBy: me.userId })
+        .where(
+          and(
+            eq(sectorGrants.workspaceId, me.workspaceId),
+            eq(sectorGrants.resourceKind, "connection"),
+            inArray(sectorGrants.resourceId, connIds),
+            isNull(sectorGrants.revokedAt),
+          ),
+        );
+      await tx
+        .delete(agentGrants)
+        .where(and(eq(agentGrants.workspaceId, me.workspaceId), inArray(agentGrants.connectionId, connIds)));
     }
 
     const skillIds = cur.provisionedJson?.skillIds ?? [];
@@ -551,11 +718,13 @@ export async function updatePluginSecrets(
       else next[key] = value;
     }
     const sealed = sealPluginSecrets(deps, next);
+    const now = deps.now();
     const [row] = await tx
       .update(pluginInstallations)
-      .set({ sealedSecrets: sealed, updatedAt: deps.now() })
+      .set({ sealedSecrets: sealed, updatedAt: now })
       .where(eq(pluginInstallations.id, cur.id))
       .returning();
+    await syncProvisionedConnections(deps, tx, cur, cur.manifestJson, cur.status, next, now);
     return row ?? cur;
   });
   deps.hub.toWorkspace(me.workspaceId, { type: "plugin.updated", pluginId: updated.id });
@@ -667,10 +836,37 @@ export async function listPluginDeliveries(
   return rows.map(toPluginDelivery);
 }
 
-function signUiSessionPayload(deps: AppDeps, payload: Record<string, unknown>): string {
-  const key = Buffer.from(hkdfSync("sha256", deps.config.authSecret, "vanr-plugin-ui", "session", 32));
+interface UiSessionClaims {
+  installationId: string;
+  pluginId: string;
+  workspaceId: string;
+  userId: string;
+  manifestHash: string;
+  allowTools: string[];
+  allowKv: boolean;
+  allowKvWrite: boolean;
+  exp: number;
+}
+
+export interface VerifiedPluginUiSession {
+  row: PluginRow;
+  valid: true;
+  installationId: string;
+  workspaceId: string;
+  userId: string;
+  manifestHash: string;
+  allowTools: string[];
+  allowKv: boolean;
+  allowKvWrite: boolean;
+}
+
+function uiSessionKey(deps: AppDeps): Buffer {
+  return Buffer.from(hkdfSync("sha256", deps.config.authSecret, "vanr-plugin-ui", "session", 32));
+}
+
+function signUiSessionPayload(deps: AppDeps, payload: UiSessionClaims): string {
   const data = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const sig = Buffer.from(hkdfSync("sha256", key, "vanr-plugin-ui-sig", data, 32)).toString("base64url");
+  const sig = createHmac("sha256", uiSessionKey(deps)).update(data, "utf8").digest("base64url");
   return `${data}.${sig}`;
 }
 
@@ -685,14 +881,18 @@ export async function createPluginUiSession(
   if (!ui) throw notFound("Plugin does not declare a UI");
   const declaredTools = new Set((row.manifestJson.tools ?? []).map((t) => t.name));
   const allowTools = (ui.allowTools ?? []).filter((name) => declaredTools.has(name));
-  const allowKv = Boolean(ui.allowKv) && row.grantedScopes.includes("kv:read");
+  const allowKv = Boolean(ui.allowKv && row.grantedScopes.includes("kv:read"));
+  const allowKvWrite = Boolean(ui.allowKv && row.grantedScopes.includes("kv:write"));
   const expiresAt = new Date(deps.now().getTime() + UI_SESSION_TTL_MS);
   const sessionToken = signUiSessionPayload(deps, {
     installationId: row.id,
+    pluginId: row.id,
     workspaceId: me.workspaceId,
     userId: me.userId,
+    manifestHash: row.manifestHash,
     allowTools,
     allowKv,
+    allowKvWrite,
     exp: expiresAt.getTime(),
   });
   return {
@@ -706,8 +906,89 @@ export async function createPluginUiSession(
     url: ui.url ?? null,
     allowTools,
     allowKv,
+    allowKvWrite,
     sessionToken,
     expiresAt: expiresAt.toISOString(),
+  };
+}
+
+export async function verifyPluginUiSession(
+  deps: AppDeps,
+  input: { workspaceId: string; pluginId: string; userId: string; token: string },
+): Promise<VerifiedPluginUiSession> {
+  const dot = input.token.indexOf(".");
+  if (dot <= 0 || dot === input.token.length - 1 || input.token.indexOf(".", dot + 1) !== -1) {
+    throw unauthorized();
+  }
+  const data = input.token.slice(0, dot);
+  const sigB64 = input.token.slice(dot + 1);
+  const expectedSig = createHmac("sha256", uiSessionKey(deps)).update(data, "utf8").digest();
+  let presentedSig: Buffer;
+  try {
+    presentedSig = Buffer.from(sigB64, "base64url");
+  } catch {
+    throw unauthorized();
+  }
+  if (presentedSig.byteLength !== expectedSig.byteLength || !timingSafeEqual(presentedSig, expectedSig)) {
+    throw unauthorized();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(data, "base64url").toString("utf8"));
+  } catch {
+    throw unauthorized();
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw unauthorized();
+  const c = parsed as Record<string, unknown>;
+  if (
+    typeof c.pluginId !== "string" ||
+    typeof c.workspaceId !== "string" ||
+    typeof c.userId !== "string" ||
+    typeof c.manifestHash !== "string" ||
+    typeof c.allowKv !== "boolean" ||
+    typeof c.allowKvWrite !== "boolean" ||
+    typeof c.exp !== "number" ||
+    !Number.isFinite(c.exp) ||
+    !Array.isArray(c.allowTools) ||
+    !c.allowTools.every((t) => typeof t === "string")
+  ) {
+    throw unauthorized();
+  }
+  if (c.exp <= deps.now().getTime()) throw unauthorized();
+  if (c.workspaceId !== input.workspaceId || c.pluginId !== input.pluginId || c.userId !== input.userId) {
+    throw forbidden("Plugin UI session does not match this request");
+  }
+  const [row] = await deps.db
+    .select()
+    .from(pluginInstallations)
+    .where(
+      and(
+        eq(pluginInstallations.workspaceId, input.workspaceId),
+        eq(pluginInstallations.id, input.pluginId),
+        isNull(pluginInstallations.uninstalledAt),
+      ),
+    )
+    .limit(1);
+  if (!row) throw unauthorized();
+  if (row.status !== "active") throw forbidden("Plugin is paused");
+  if (row.manifestHash !== c.manifestHash) throw forbidden("Plugin UI session was superseded");
+  const ui = row.manifestJson.ui;
+  if (!ui) throw forbidden("Plugin no longer declares a UI");
+  const declaredTools = new Set((row.manifestJson.tools ?? []).map((t) => t.name));
+  const liveUiTools = new Set((ui.allowTools ?? []).filter((n) => declaredTools.has(n)));
+  const allowTools = (c.allowTools as string[]).filter((n) => liveUiTools.has(n));
+  const allowKv = c.allowKv && Boolean(ui.allowKv && row.grantedScopes.includes("kv:read"));
+  const allowKvWrite = c.allowKvWrite && Boolean(ui.allowKv && row.grantedScopes.includes("kv:write"));
+  return {
+    row,
+    valid: true,
+    installationId: row.id,
+    workspaceId: row.workspaceId,
+    userId: c.userId,
+    manifestHash: row.manifestHash,
+    allowTools,
+    allowKv,
+    allowKvWrite,
   };
 }
 
@@ -716,13 +997,17 @@ export async function invokePluginTool(
   me: WorkspaceMember,
   pluginId: string,
   input: PluginToolInvokeInput,
+  opts?: { uiSession?: VerifiedPluginUiSession },
 ): Promise<PluginToolInvokeResult> {
-  const row = await pluginRowById(deps.db, me.workspaceId, pluginId);
+  const row = opts?.uiSession?.row ?? (await pluginRowById(deps.db, me.workspaceId, pluginId));
   const tool = (row.manifestJson.tools ?? []).find((t) => t.name === input.tool);
   if (!tool) throw notFound("Plugin tool not found");
-  const isAdmin = can(me.role, "configure");
-  if (!isAdmin && !(row.manifestJson.ui?.allowTools ?? []).includes(tool.name)) {
-    throw forbidden("This plugin tool is not exposed to workspace members");
+  if (opts?.uiSession) {
+    if (!opts.uiSession.allowTools.includes(tool.name)) {
+      throw forbidden("This plugin tool is not allowed by the UI session");
+    }
+  } else if (!can(me.role, "configure")) {
+    throw forbidden("Admin permission or a valid plugin UI session is required");
   }
   if (tool.access !== "read" && row.status !== "active") {
     throw conflict("plugin.paused", "Plugin is paused");
@@ -748,6 +1033,8 @@ export async function invokePluginTool(
       };
     }
   }
+  const readOnly = tool.access === "read";
+  const pinnedHash = opts?.uiSession?.manifestHash ?? row.manifestHash;
   const run = await runPluginScript(deps, {
     workspaceId: me.workspaceId,
     installationId: row.id,
@@ -758,7 +1045,17 @@ export async function invokePluginTool(
     grantedScopes: row.grantedScopes,
     secretValues,
     timeoutMs: tool.timeoutMs,
-    allowWrites: row.status === "active",
+    allowWrites: !readOnly && row.status === "active",
+    readOnly,
+    expectedManifestHash: pinnedHash,
+    authorizeOp: createPluginOpAuthorizer({
+      workspaceId: me.workspaceId,
+      sectorId: null,
+      installationId: row.id,
+      expectedManifestHash: pinnedHash,
+      readOnly,
+      requireActive: !readOnly,
+    }),
   });
   const redact = run.redactText ?? pluginRedactor(deps, secretValues);
   if (!run.outcome.ok) {
@@ -773,18 +1070,64 @@ export async function invokePluginTool(
   return { ok: true, content, isError: false, card, durationMs: run.durationMs };
 }
 
-export async function canMemberWritePluginKv(
+export async function applyPluginProcessTemplate(
   deps: AppDeps,
   me: WorkspaceMember,
   pluginId: string,
-): Promise<PluginRow> {
+  templateIndex: number,
+  input: PluginProcessTemplateApplyInput,
+): Promise<PluginProcessTemplateApplyResult> {
   const row = await pluginRowById(deps.db, me.workspaceId, pluginId);
   if (row.status !== "active") throw conflict("plugin.paused", "Plugin is paused");
-  if (!row.grantedScopes.includes("kv:write")) {
-    throw new HttpError(403, "plugin.scope_missing", "Plugin lacks kv:write scope");
+  const templates = row.manifestJson.processTemplates ?? [];
+  const template = templates[templateIndex];
+  if (!Number.isInteger(templateIndex) || templateIndex < 0 || !template) {
+    throw notFound("Process template not found");
   }
-  if (!can(me.role, "configure") && row.manifestJson.ui?.allowKv !== true) {
-    throw forbidden("Members cannot write KV entries for this plugin");
+  const access = await sectorProcessAccess(deps.db, me, input.sectorId);
+  const [sector] = await deps.db
+    .select({ archivedAt: sectors.archivedAt })
+    .from(sectors)
+    .where(and(eq(sectors.workspaceId, me.workspaceId), eq(sectors.id, input.sectorId)))
+    .limit(1);
+  if (!sector) throw notFound("Sector not found");
+  if (sector.archivedAt) throw conflict("sector.archived", "The sector is archived");
+  const name = input.name?.trim() || template.name;
+  const spec = { ...template.spec, name };
+  const checked = validateProcessSpec(spec);
+  if (!checked.ok) {
+    throw new HttpError(400, "process.invalid_spec", "The process template spec is invalid", {
+      issues: checked.issues,
+    });
   }
-  return row;
+  const at = deps.now();
+  const created = await createProcess(deps.db, access, {
+    sectorId: input.sectorId,
+    name,
+    description: template.description ?? "",
+    spec: checked.spec,
+    by: me.userId,
+    at,
+  });
+  let published: Awaited<ReturnType<typeof publishProcess>>;
+  try {
+    published = await publishProcess(
+      deps.db,
+      { ...access, process: created.row },
+      { by: me.userId, note: `Applied from plugin ${row.slug}`, at },
+    );
+  } catch (err) {
+    await deleteProcess(deps.db, { ...access, process: created.row }).catch(() => {});
+    throw err;
+  }
+  await processChanged(deps, me.workspaceId, {
+    processId: published.row.id,
+    sectorId: published.row.sectorId,
+  }).catch(() => {});
+  return {
+    processId: published.row.id,
+    sectorId: published.row.sectorId,
+    name: published.row.name,
+    version: published.version.n ?? 1,
+  };
 }

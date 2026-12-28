@@ -6,7 +6,8 @@ import type { AppDeps } from "../context";
 import { badRequest, HttpError } from "../http";
 import { type InboundEvent, type InboundParse, MAX_TEXT, safeHttpUrl } from "../integrations/desk-media";
 import { checkServerUrl, netPolicy, type Resolver } from "../integrations/net";
-import { PLUGIN_DESK_MAX_TIMEOUT_MS, runPluginScript } from "./sandbox";
+import { createPluginOpAuthorizer } from "./agent-tools";
+import { PLUGIN_DESK_MAX_TIMEOUT_MS, type PluginTx, runPluginScript } from "./sandbox";
 import { openPluginSecrets, type PluginRow } from "./service";
 
 const { pluginInstallations } = schema;
@@ -55,17 +56,29 @@ const outboundOutputSchema = z.object({
 
 const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
 
+function mergeDeskSecrets(
+  pluginSecrets: Record<string, string>,
+  bridgeSecrets: Record<string, string>,
+): Record<string, string> {
+  const merged = { ...pluginSecrets };
+  for (const [k, v] of Object.entries(bridgeSecrets)) {
+    if (typeof v === "string" && v.trim().length > 0) merged[k] = v;
+  }
+  return merged;
+}
+
 export async function requireActiveDeskPlugin(
-  db: Db,
+  db: Db | PluginTx,
   workspaceId: string,
   pluginInstallationId: string | null | undefined,
+  opts?: { lock?: "share" },
 ): Promise<PluginRow> {
   if (!pluginInstallationId?.trim()) {
     throw badRequest("pluginInstallationId is required for plugin_adapter bridges", {
       field: "pluginInstallationId",
     });
   }
-  const [row] = await db
+  const query = db
     .select()
     .from(pluginInstallations)
     .where(
@@ -77,6 +90,7 @@ export async function requireActiveDeskPlugin(
       ),
     )
     .limit(1);
+  const [row] = await (opts?.lock === "share" ? query.for("share") : query);
   if (!row) {
     throw badRequest("Plugin installation is not active in this workspace", {
       field: "pluginInstallationId",
@@ -122,7 +136,7 @@ export async function runPluginDeskInbound(
   const adapter = row.manifestJson.deskAdapter;
   if (!adapter) return { kind: "unavailable", message: "Plugin does not declare a deskAdapter" };
   const pluginSecrets = row.sealedSecrets ? openPluginSecrets(deps, row.sealedSecrets) : {};
-  const mergedSecrets = { ...pluginSecrets, ...bridgeSecrets };
+  const mergedSecrets = mergeDeskSecrets(pluginSecrets, bridgeSecrets);
   const res = await runPluginScript(deps, {
     workspaceId: row.workspaceId,
     installationId: row.id,
@@ -140,6 +154,15 @@ export async function runPluginDeskInbound(
     timeoutMs: adapter.timeoutMs ?? PLUGIN_DESK_MAX_TIMEOUT_MS,
     maxTimeoutMs: PLUGIN_DESK_MAX_TIMEOUT_MS,
     allowWrites: true,
+    expectedManifestHash: row.manifestHash,
+    authorizeOp: createPluginOpAuthorizer({
+      workspaceId: row.workspaceId,
+      sectorId: null,
+      installationId: row.id,
+      expectedManifestHash: row.manifestHash,
+      readOnly: false,
+      requireActive: true,
+    }),
   });
   if (!res.outcome.ok) {
     return {
@@ -205,7 +228,7 @@ export async function runPluginDeskOutbound(
   const adapter = row.manifestJson.deskAdapter;
   if (!adapter) throw badRequest("Plugin does not declare a deskAdapter");
   const pluginSecrets = row.sealedSecrets ? openPluginSecrets(deps, row.sealedSecrets) : {};
-  const mergedSecrets = { ...pluginSecrets, ...bridgeSecrets };
+  const mergedSecrets = mergeDeskSecrets(pluginSecrets, bridgeSecrets);
   const secretValues = Object.values(mergedSecrets).filter(Boolean);
   const res = await runPluginScript(deps, {
     workspaceId: row.workspaceId,
@@ -225,6 +248,15 @@ export async function runPluginDeskOutbound(
     maxTimeoutMs: PLUGIN_DESK_MAX_TIMEOUT_MS,
     allowWrites: true,
     redactResult: false,
+    expectedManifestHash: row.manifestHash,
+    authorizeOp: createPluginOpAuthorizer({
+      workspaceId: row.workspaceId,
+      sectorId: null,
+      installationId: row.id,
+      expectedManifestHash: row.manifestHash,
+      readOnly: false,
+      requireActive: true,
+    }),
   });
   if (!res.outcome.ok) {
     throw new HttpError(

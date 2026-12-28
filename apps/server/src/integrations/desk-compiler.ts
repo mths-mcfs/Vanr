@@ -57,6 +57,7 @@ const {
   domainEvents,
   members,
   outsideCalendars,
+  pluginInstallations,
   processes,
   sectorGrants,
   sectorMembers,
@@ -809,6 +810,32 @@ export async function saveDeskOutcome(
       if (b.version !== snap.version || b.destinationEpoch !== snap.epoch || b.sectorId !== snap.sectorId)
         return fenced("bridge_config_changed");
       if (!sector || sectorStopped(sector)) return fenced("sector_paused");
+      if (b.provider === "plugin_adapter") {
+        if (!b.pluginInstallationId) return fenced("bridge_paused");
+        const [plugin] = await tx
+          .select({
+            status: pluginInstallations.status,
+            uninstalledAt: pluginInstallations.uninstalledAt,
+            grantedScopes: pluginInstallations.grantedScopes,
+            manifestJson: pluginInstallations.manifestJson,
+          })
+          .from(pluginInstallations)
+          .where(
+            and(
+              eq(pluginInstallations.workspaceId, snap.workspaceId),
+              eq(pluginInstallations.id, b.pluginInstallationId),
+            ),
+          )
+          .for("share");
+        if (
+          plugin?.status !== "active" ||
+          plugin.uninstalledAt !== null ||
+          !plugin.grantedScopes.includes("desk:bridge") ||
+          !plugin.manifestJson.deskAdapter
+        ) {
+          return fenced("bridge_paused");
+        }
+      }
       const [c] = await tx
         .select()
         .from(convs)
