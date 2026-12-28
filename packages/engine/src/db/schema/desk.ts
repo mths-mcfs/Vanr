@@ -15,6 +15,7 @@ import {
 import { users } from "./auth";
 import { createdAt, ts, updatedAt } from "./columns";
 import { mailConnections } from "./integrations";
+import { pluginInstallations } from "./plugins";
 import { processes } from "./processes";
 import { sectors } from "./sectors";
 import { workspaces } from "./workspaces";
@@ -23,8 +24,16 @@ const wsCol = () =>
   text("workspace_id")
     .notNull()
     .references(() => workspaces.id, { onDelete: "cascade" });
-const PLAT = ["whatsapp", "instagram", "facebook", "email"] as const;
-const PROV = ["uazapi", "zapi", "whatsapp_cloud", "instagram_meta", "messenger_meta", "email_imap"] as const;
+const PLAT = ["whatsapp", "instagram", "facebook", "email", "plugin"] as const;
+const PROV = [
+  "uazapi",
+  "zapi",
+  "whatsapp_cloud",
+  "instagram_meta",
+  "messenger_meta",
+  "email_imap",
+  "plugin_adapter",
+] as const;
 const STAT = ["open", "pending", "resolved"] as const;
 const OVER = ["inherit", "on", "off"] as const;
 const DIR = ["inbound", "outbound", "internal_note"] as const;
@@ -57,6 +66,7 @@ export const externalBridges = pgTable(
     provider: text("provider", { enum: PROV }).$type<T.DeskProvider>().notNull(),
     label: text("label").notNull(),
     mailConnectionId: text("mail_connection_id"),
+    pluginInstallationId: text("plugin_installation_id"),
     baseUrl: text("base_url"),
     accountRef: text("account_ref"),
     sealedSecrets: text("sealed_secrets").notNull(),
@@ -97,20 +107,25 @@ export const externalBridges = pgTable(
     }).onDelete("set null"),
     check(
       "external_bridges_platform_chk",
-      sql`${t.platform} in ('whatsapp', 'instagram', 'facebook', 'email')`,
+      sql`${t.platform} in ('whatsapp', 'instagram', 'facebook', 'email', 'plugin')`,
     ),
     check(
       "external_bridges_provider_chk",
-      sql`${t.provider} in ('uazapi', 'zapi', 'whatsapp_cloud', 'instagram_meta', 'messenger_meta', 'email_imap')`,
+      sql`${t.provider} in ('uazapi', 'zapi', 'whatsapp_cloud', 'instagram_meta', 'messenger_meta', 'email_imap', 'plugin_adapter')`,
     ),
     check(
       "external_bridges_platform_provider_chk",
-      sql`(${t.platform} = 'whatsapp' and ${t.provider} in ('uazapi', 'zapi', 'whatsapp_cloud')) or (${t.platform} = 'instagram' and ${t.provider} = 'instagram_meta') or (${t.platform} = 'facebook' and ${t.provider} = 'messenger_meta') or (${t.platform} = 'email' and ${t.provider} = 'email_imap')`,
+      sql`(${t.platform} = 'whatsapp' and ${t.provider} in ('uazapi', 'zapi', 'whatsapp_cloud')) or (${t.platform} = 'instagram' and ${t.provider} = 'instagram_meta') or (${t.platform} = 'facebook' and ${t.provider} = 'messenger_meta') or (${t.platform} = 'email' and ${t.provider} = 'email_imap') or (${t.platform} = 'plugin' and ${t.provider} = 'plugin_adapter')`,
     ),
     foreignKey({
       name: "external_bridges_mail_conn_tenant_fk",
       columns: [t.workspaceId, t.mailConnectionId],
       foreignColumns: [mailConnections.workspaceId, mailConnections.id],
+    }).onDelete("set null"),
+    foreignKey({
+      name: "external_bridges_plugin_tenant_fk",
+      columns: [t.workspaceId, t.pluginInstallationId],
+      foreignColumns: [pluginInstallations.workspaceId, pluginInstallations.id],
     }).onDelete("set null"),
     index("external_bridges_workspace_idx").on(t.workspaceId),
   ],
@@ -151,7 +166,7 @@ export const externalConversations = pgTable(
     ),
     check(
       "external_conversations_platform_chk",
-      sql`${t.platform} in ('whatsapp', 'instagram', 'facebook', 'email')`,
+      sql`${t.platform} in ('whatsapp', 'instagram', 'facebook', 'email', 'plugin')`,
     ),
     check("external_conversations_status_chk", sql`${t.status} in ('open', 'pending', 'resolved')`),
     check(

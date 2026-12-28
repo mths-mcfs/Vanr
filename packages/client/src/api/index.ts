@@ -11,6 +11,7 @@ import { decisions } from "./decisions.ts";
 import { desk } from "./desk.ts";
 import { files } from "./files.ts";
 import { integrations } from "./integrations.ts";
+import { plugins } from "./plugins.ts";
 import { processes } from "./processes.ts";
 import { projects } from "./projects.ts";
 import { runners } from "./runners.ts";
@@ -27,6 +28,7 @@ export const AREAS = {
   agentLab,
   control,
   integrations,
+  plugins,
   runners,
   files,
   wiki,
@@ -51,6 +53,7 @@ export const endpoints = {
   ...agentLab,
   ...control,
   ...integrations,
+  ...plugins,
   ...runners,
   ...files,
   ...wiki,
