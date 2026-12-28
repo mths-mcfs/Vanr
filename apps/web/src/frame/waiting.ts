@@ -1,14 +1,9 @@
-// What waits on the person in the decision queue. An approval counts only for whoever may answer it, which
-// the overview already says (`myApprovalQueue`); every other open item counts only when the person may
-// resolve it (a workspace admin, or a lead of the item's sector, matching the server's `mayResolve`). The
-// frame's badges and the home share the same queries, so they never disagree.
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { isApiError, type VanrClient } from "@vanr/client";
 import { queryKey, shouldRetry, useVanrClient } from "@vanr/client/react";
 import { can, type DecisionItem, type Role } from "@vanr/contract";
 import { useMemo } from "react";
 
-/** The first page of the open queue; paging stops once enough resolvable items are counted. */
 export const OPEN_DECISIONS = { status: "open", limit: 100 } as const;
 
 const WAITING_FRESH_MS = 15_000;
@@ -16,7 +11,6 @@ const WAITING_CAP = OPEN_DECISIONS.limit;
 const MAX_PAGES = 10;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** A count shown on the rail or sidebar: exact, or a lower bound when older queue pages were not scanned. */
 export type NavCount = number | { readonly count: number; readonly atLeast: true };
 
 export function navCountState(value: NavCount | undefined): {
@@ -36,18 +30,12 @@ export type WaitingState =
 
 type CandidateScan = {
   readonly items: readonly DecisionItem[];
-  /** True when open queue pages remain beyond the scan cutoff (so counts and urgency are lower bounds). */
   readonly truncated: boolean;
 };
 
 const isForbidden = (error: unknown) => isApiError(error) && error.status === 403;
 
-/**
- * Collects open non-approval items the viewer may be able to resolve across queue pages. Approvals are
- * counted from `myApprovalQueue` and skipped here without triggering overflow, so a page full of read-only
- * approvals never invents a "99+" badge. If scanning stops while `nextCursor` is still present, `truncated`
- * stays true so callers never mistake an incomplete scan for an exact count or empty queue.
- */
+/** Skips approvals (counted via myApprovalQueue); sets truncated if nextCursor remains. */
 async function fetchCandidateDecisions(
   client: VanrClient,
   workspaceId: string,
@@ -87,13 +75,11 @@ async function fetchCandidateDecisions(
   return { items, truncated };
 }
 
-/** A debate that names a sector besides the item's: only an admin settles it, as the server decides. */
 export const namesOtherSector = (item: Pick<DecisionItem, "kind" | "payload" | "sectorId">) =>
   item.kind === "cross_sector_debate" &&
   Array.isArray(item.payload.sectors) &&
   item.payload.sectors.some((id) => id !== item.sectorId);
 
-/** Keeps only the open non-approval items this viewer may actually resolve. */
 export function resolvableDecisions(
   items: readonly DecisionItem[],
   admin: boolean,
@@ -106,15 +92,10 @@ export function resolvableDecisions(
   );
 }
 
-/** How many decisions wait on the person. */
 export function waitingDecisions(myApprovalQueue: number, resolvable: readonly DecisionItem[]): number {
   return myApprovalQueue + resolvable.length;
 }
 
-/**
- * How many waiting decisions are late or due within a day. Every pending approval expires in 24 hours
- * (`DECISION_TTL_MS`), so every approval in `myApprovalQueue` counts toward this deadline.
- */
 export function urgentDecisions(
   myApprovalQueue: number,
   resolvable: readonly DecisionItem[],
@@ -127,7 +108,6 @@ export function urgentDecisions(
   return myApprovalQueue + urgentOthers;
 }
 
-/** Shared open-decision count and urgency for the frame badges and Home card. */
 export function useWaitingDecisions(
   workspaceId: string,
   role: Role,

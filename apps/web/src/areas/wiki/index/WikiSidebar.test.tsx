@@ -1,8 +1,3 @@
-// The wiki sidebar tree in the Knowledge column: quick filter, deduplicated favorites and pinned
-// pages, nested parentId tree with workspace-scoped persistence and active-page auto-expansion,
-// instant `+` creation (including restricted parent access inheritance and lock gating),
-// `@dnd-kit/react` drag-and-drop with cycle guard, optimistic update and rollback on error, and
-// bundle isolation from the wiki editor.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -126,7 +121,6 @@ describe("WikiSidebar", () => {
     const slot = await wikiSlot();
     const favRegion = await within(slot).findByRole("region", { name: "Favorites & pinned" });
     const favLinks = within(favRegion).getAllByRole("link");
-    // Handbook is both favorited AND pinned: appears once, before pinned-only Policies.
     expect(favLinks.map((link) => link.textContent)).toEqual(["📘Handbook", "Policies"]);
 
     await app.user.click(within(favRegion).getByRole("link", { name: /Handbook/ }));
@@ -151,7 +145,6 @@ describe("WikiSidebar", () => {
     expect(stored).not.toBeNull();
     expect(JSON.parse(stored ?? "[]")).toEqual(expect.arrayContaining(["pg_handbook", "pg_onboarding"]));
 
-    // Manually collapsing Onboarding persists across remounts when opening the wiki index.
     await first.user.click(within(pagesRegion).getByRole("button", { name: "Collapse Onboarding" }));
     expect(within(pagesRegion).queryByRole("link", { name: "Laptop setup" })).toBeNull();
     const store = first.runtime.store;
@@ -168,7 +161,6 @@ describe("WikiSidebar", () => {
     const app = await renderApp({ path: WIKI, signedInAs: "usr_ana", server });
     const slot = await wikiSlot();
     const pagesRegion = await within(slot).findByRole("region", { name: "Pages" });
-    // Collapsed initially on /wiki: deeply nested Laptop setup is hidden.
     expect(within(pagesRegion).queryByRole("link", { name: "Laptop setup" })).toBeNull();
 
     const filter = within(slot).getByRole("searchbox", { name: "Filter pages" });
@@ -188,7 +180,6 @@ describe("WikiSidebar", () => {
 
   test("creates root pages and subpages instantly, guards double-clicks, inherits restricted access, and hides locked controls for non-admins", async () => {
     const server = serverWithHierarchy();
-    // Non-admin (usr_iris) sees Policies (locked) without subpage `+` or drag handle.
     const memberApp = await renderApp({ path: WIKI, signedInAs: "usr_iris", server });
     const memberPages = await within(await wikiSlot()).findByRole("region", { name: "Pages" });
     await within(memberPages).findByRole("link", { name: "Policies" });
@@ -197,7 +188,6 @@ describe("WikiSidebar", () => {
     expect(within(memberPages).getByRole("button", { name: "Add subpage to Handbook" })).toBeDefined();
     memberApp.unmount();
 
-    // Admin (usr_ana) creates root page with double-click guard.
     const adminApp = await renderApp({ path: WIKI, signedInAs: "usr_ana", server });
     const adminPages = await within(await wikiSlot()).findByRole("region", { name: "Pages" });
     const held = server.hold("createWikiPage");
@@ -208,7 +198,6 @@ describe("WikiSidebar", () => {
     held.release();
     await waitFor(() => expect(adminApp.address()).toBe(`${WIKI}/untitled?mode=edit`));
 
-    // Creating a subpage under a restricted page inherits folder and private access.
     await adminApp.user.click(within(adminPages).getByRole("button", { name: "Expand Private" }));
     await adminApp.user.click(
       await within(adminPages).findByRole("button", { name: "Add subpage to Founder notes" }),
@@ -226,19 +215,16 @@ describe("WikiSidebar", () => {
     const pagesRegion = await within(await wikiSlot()).findByRole("region", { name: "Pages" });
     await within(pagesRegion).findByRole("link", { name: /Handbook/ });
 
-    // Root + dblClick (no hold)
     await app.user.dblClick(within(pagesRegion).getByRole("button", { name: "New wiki page" }));
     await waitFor(() => expect(app.address()).toBe(`${WIKI}/untitled?mode=edit`));
     expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(1);
 
-    // Folder + dblClick (no hold)
     await act(() => app.runtime.router.navigate({ to: WIKI as "/" }));
     const folderBtn = await within(pagesRegion).findByRole("button", { name: "Add page in Private" });
     await app.user.dblClick(folderBtn);
     await waitFor(() => expect(app.address()).toBe(`${WIKI}/untitled-2?mode=edit`));
     expect(server.calls.filter((call) => call.method === "createWikiPage")).toHaveLength(2);
 
-    // Subpage + dblClick (no hold)
     await act(() => app.runtime.router.navigate({ to: WIKI as "/" }));
     const subBtn = await within(pagesRegion).findByRole("button", { name: "Add subpage to Handbook" });
     await app.user.dblClick(subBtn);
@@ -252,7 +238,6 @@ describe("WikiSidebar", () => {
     const pagesRegion = await within(await wikiSlot()).findByRole("region", { name: "Pages" });
     await within(pagesRegion).findByRole("link", { name: /Handbook/ });
 
-    // User clicks + then navigates to Files while createWikiPage is still pending.
     const heldCreate = server.hold("createWikiPage");
     await app.user.click(within(pagesRegion).getByRole("button", { name: "New wiki page" }));
     await act(() => app.runtime.router.navigate({ to: `${HOME}/files` as "/" }));
@@ -262,7 +247,6 @@ describe("WikiSidebar", () => {
     expect(server.wiki.pages.some((page) => page.slug === "untitled")).toBe(true);
     expect(app.address()).toBe(`${HOME}/files`);
 
-    // Holding listWikiPages refetch after createWikiPage does NOT delay navigation to the new page.
     await act(() => app.runtime.router.navigate({ to: WIKI as "/" }));
     await waitFor(() => expect(app.address()).toBe(WIKI));
     const heldList = server.hold("listWikiPages");
@@ -277,7 +261,6 @@ describe("WikiSidebar", () => {
     const pagesRegion = await within(await wikiSlot()).findByRole("region", { name: "Pages" });
     await within(pagesRegion).findByRole("link", { name: /Handbook/ });
 
-    // Parent changes from workspace-wide to channel-restricted on the server after initial list load.
     const handbook = server.wiki.pages.find((page) => page.id === "pg_handbook");
     expect(handbook).toBeDefined();
     if (handbook !== undefined) handbook.access = { kind: "channel", channelId: "ch_founders" };
@@ -308,7 +291,6 @@ describe("WikiSidebar", () => {
     expect(mounted.length).toBeGreaterThan(0);
     expect(mounted.length).toBeLessThan(80);
 
-    // Quick filter finds the 999th page immediately even when it was outside the virtual window.
     await app.user.type(within(slot).getByRole("searchbox", { name: "Filter pages" }), "0999");
     expect(await within(pagesRegion).findByRole("link", { name: "Bulk page 0999" })).toBeDefined();
     expect(within(pagesRegion).getAllByRole("link")).toHaveLength(1);
@@ -352,7 +334,6 @@ describe("WikiSidebar drag and drop", () => {
     const pagesRegion = await within(await wikiSlot()).findByRole("region", { name: "Pages" });
     await within(pagesRegion).findByRole("link", { name: /Handbook/ });
 
-    // 1. Nest Policies inside Handbook (middle of target row).
     const policiesGrip = within(pagesRegion).getByRole("button", { name: "Move Policies" });
     const handbookRow = pagesRegion.querySelector<HTMLElement>('[data-wiki-page-id="pg_handbook"]');
     expect(handbookRow).not.toBeNull();
@@ -365,7 +346,6 @@ describe("WikiSidebar drag and drop", () => {
       expect(server.wiki.pages.find((page) => page.slug === "policies")?.parentId).toBe("pg_handbook"),
     );
 
-    // 2. Cyclic drop: dragging Handbook onto its own child Onboarding is blocked with 0 move calls.
     const callsBeforeCycle = server.calls.filter((call) => call.method === "moveWikiPage").length;
     const handbookGrip = within(pagesRegion).getByRole("button", { name: "Move Handbook" });
     const onboardingRow = pagesRegion.querySelector<HTMLElement>('[data-wiki-page-id="pg_onboarding"]');
@@ -373,7 +353,6 @@ describe("WikiSidebar drag and drop", () => {
     await dragGripTo(handbookGrip, onboardingRow as HTMLElement, { x: 50, y: 40 });
     expect(server.calls.filter((call) => call.method === "moveWikiPage")).toHaveLength(callsBeforeCycle);
 
-    // 3. Unnest Policies back to root via the root drop zone.
     const nestedPoliciesGrip = await within(pagesRegion).findByRole("button", { name: "Move Policies" });
     await dragGripTo(
       nestedPoliciesGrip,
@@ -384,7 +363,6 @@ describe("WikiSidebar drag and drop", () => {
       expect(server.wiki.pages.find((page) => page.slug === "policies")?.parentId).toBeNull(),
     );
 
-    // 4. Reorder Policies before Handbook (pointer in top 25% of Handbook row).
     const rootPoliciesGrip = await within(pagesRegion).findByRole("button", { name: "Move Policies" });
     const freshHandbookRow = pagesRegion.querySelector<HTMLElement>('[data-wiki-page-id="pg_handbook"]');
     HTMLElement.prototype.getBoundingClientRect = function () {
@@ -419,7 +397,6 @@ describe("WikiSidebar drag and drop", () => {
     await dragGripTo(policiesGrip, handbookRow as HTMLElement, { x: 50, y: 40 });
     const alert = await within(slot).findByRole("alert");
     expect(alert.textContent).toContain("This page is locked");
-    // Policies remains at root after rollback.
     expect(server.wiki.pages.find((page) => page.slug === "policies")?.parentId).toBeNull();
     await app.user.click(within(alert).getByRole("button", { name: "Dismiss error" }));
     expect(within(slot).queryByRole("alert")).toBeNull();
@@ -449,7 +426,6 @@ describe("WikiSidebar drag and drop", () => {
       }),
     ];
 
-    // Iris cannot see Secret parent, so Public child is projected with parentId: null at root.
     await renderApp({ path: WIKI, signedInAs: "usr_iris", server });
     const pagesRegion = await within(await wikiSlot()).findByRole("region", { name: "Pages" });
     await within(pagesRegion).findByRole("link", { name: "Public child" });
@@ -462,7 +438,6 @@ describe("WikiSidebar drag and drop", () => {
       return origRect.call(this);
     };
 
-    // Drop Public child before Alpha (top 25% of Alpha row).
     await dragGripTo(childGrip, alphaRow as HTMLElement, { x: 50, y: 22 });
     await waitFor(() =>
       expect(server.calls.filter((call) => call.method === "moveWikiPage")).toHaveLength(1),
@@ -472,7 +447,6 @@ describe("WikiSidebar drag and drop", () => {
     expect(moveCall?.params.parentId).toBeUndefined();
     expect(moveCall?.params.folder).toBeUndefined();
     expect(typeof moveCall?.params.sortOrder).toBe("number");
-    // The hidden parentId on the server was never cleared.
     expect(server.wiki.pages.find((page) => page.slug === "public-child")?.parentId).toBe("pg_secret_parent");
   });
 
@@ -497,7 +471,6 @@ describe("WikiSidebar drag and drop", () => {
       return origRect.call(this);
     };
 
-    // Drop Alpha after locked Beta (bottom 25% of Beta row): needs to number Beta, so rejected upfront.
     await dragGripTo(alphaGrip, betaRow as HTMLElement, { x: 50, y: 58 });
     const alert = await within(slot).findByRole("alert");
     expect(alert.textContent).toContain("This page is locked");
@@ -513,7 +486,6 @@ describe("WikiSidebar drag and drop", () => {
       makePage({ id: "pg_c", slug: "gamma", title: "Gamma", sortOrder: null }),
     ];
 
-    // Intercept moveWikiPage to fail with 403 ONLY for beta while alpha succeeds.
     const origFetch = server.fetch.bind(server);
     server.fetch = (jar) => {
       const send = origFetch(jar);
@@ -541,7 +513,6 @@ describe("WikiSidebar drag and drop", () => {
       return origRect.call(this);
     };
 
-    // Drag Alpha after Beta -> writes Alpha=2000 and Beta=1000; Beta 403 triggers best-effort rollback of Alpha.
     await dragGripTo(alphaGrip, betaRow as HTMLElement, { x: 50, y: 58 });
     const alert = await within(slot).findByRole("alert");
     expect(alert.textContent).toContain("This page is locked");
@@ -582,12 +553,10 @@ describe("WikiSidebar drag and drop", () => {
     const at = (x: number, y: number) => ({ ...pointer, clientX: x, clientY: y });
     document.elementsFromPoint = () => [];
 
-    // Start dragging Bulk page 0000.
     await act(async () => void fireEvent.pointerDown(grip0, at(10, 10)));
     await act(async () => void fireEvent.pointerMove(document, at(30, 30)));
     await act(() => Bun.sleep(20));
 
-    // Scroll far past Bulk page 0000 so index 0 leaves the virtual window and index ~100 enters.
     if (scroller !== null) {
       scroller.scrollTop = 3100;
       await act(async () => void fireEvent.scroll(scroller));
@@ -600,7 +569,6 @@ describe("WikiSidebar drag and drop", () => {
       return el as HTMLElement;
     });
 
-    // The dragged row kept the exact same DOM node inside the same keyed list at full width (not vr-visually-hidden).
     const row0After = pagesRegion.querySelector<HTMLElement>('[data-wiki-page-id="pg_bulk_0000"]');
     expect(row0After).toBe(row0);
     expect(row0After?.closest("li")).toBe(li0);
@@ -610,7 +578,6 @@ describe("WikiSidebar drag and drop", () => {
     expect(li0?.style.top).toBe("0px");
     expect(row0After?.textContent).toContain("Bulk page 0000");
 
-    // Dropping on the distant visible row succeeds and nests Bulk page 0000 under Bulk page 0100.
     HTMLElement.prototype.getBoundingClientRect = function () {
       if (this === targetRow) return new DOMRect(0, 20, 240, 40);
       return origRect.call(this);
@@ -654,7 +621,6 @@ describe("WikiSidebar drag and drop", () => {
     const pagesRegion = await within(await wikiSlot()).findByRole("region", { name: "Pages" });
     await app.user.click(await within(pagesRegion).findByRole("button", { name: "Expand Old" }));
 
-    // 1. Drag from folder Old onto folder New drop zone -> sends { parentId: null, folder: "New" }.
     const movedGrip = await within(pagesRegion).findByRole("button", { name: "Move Moved page" });
     const newFolderRow = pagesRegion.querySelector<HTMLElement>('[data-wiki-folder="New"]');
     expect(newFolderRow).not.toBeNull();
@@ -668,7 +634,6 @@ describe("WikiSidebar drag and drop", () => {
       folder: "New",
     });
 
-    // Re-attach hidden parent on server while page is in New, then drag to root drop zone -> sends { parentId: null, folder: "" }.
     const movedOnServer = server.wiki.pages.find((page) => page.slug === "moved-page");
     if (movedOnServer !== undefined) movedOnServer.parentId = "pg_hidden_parent";
     const movedGripInNew = await within(pagesRegion).findByRole("button", { name: "Move Moved page" });
@@ -748,12 +713,10 @@ describe("WikiSidebar drag and drop", () => {
       return origRect.call(this);
     };
 
-    // Drag Alpha (in Old, with hidden parent) after Beta (in New): Beta's sortOrder write fails first.
     await dragGripTo(alphaGrip, betaRow as HTMLElement, { x: 50, y: 58 });
     const alert = await within(slot).findByRole("alert");
     expect(alert.textContent).toContain("This page is locked");
 
-    // Alpha never received a moveWikiPage call, so its hidden parent and folder stayed untouched.
     expect(
       server.calls.filter((call) => call.method === "moveWikiPage" && call.params.pageId === "alpha"),
     ).toHaveLength(0);

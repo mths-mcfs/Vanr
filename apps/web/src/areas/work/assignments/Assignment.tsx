@@ -1,6 +1,3 @@
-// One assignment's page: its panel at reading width, with the open sub-view (trail, people, files, how it
-// runs, the map of its steps) in the address, so the browser's back closes it. One the person can't see (a
-// private channel they don't read, or none at all) reads as an assignment that isn't here.
 import { isApiError } from "@vanr/client";
 import { useApiQuery } from "@vanr/client/react";
 import { Screen } from "@vanr/ui";
@@ -31,7 +28,6 @@ function AssignmentView({ workspaceId, assignmentId }: { workspaceId: string; as
   const { view } = useSearch(SEARCH, NO_VIEW);
   const assignment = useApiQuery("getAssignment", { workspaceId, assignmentId });
   useDocumentTitle(assignment.data?.title ?? shell("route.assignment"));
-  // Until the identity row names it, the page's one level-1 heading is out of sight.
   const heading = <h1 className="vr-visually-hidden">{shell("route.assignment")}</h1>;
   if (assignment.isPending)
     return (

@@ -1,6 +1,3 @@
-// A page's links, from its published version: the outline (when there is more than one heading), the pages
-// that link here with a readable snippet, the pages that name it without a link, and the links that leave it
-// (marked when the page is missing, in the trash or the anchor is gone). A view of the page's drawer.
 import { useApiQuery } from "@vanr/client/react";
 import type { WikiPage } from "@vanr/contract";
 import { Button, Callout, Group, Row, Skeleton } from "@vanr/ui";
@@ -8,7 +5,6 @@ import { AppLink } from "../../../app/navigation.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
 import { plainSnippet } from "../shared.tsx";
 
-/** Two heading texts the editor treats as the same one (it matches ignoring case and outer spaces). */
 const sameHeading = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 export function Links({
@@ -19,15 +15,12 @@ export function Links({
 }: {
   workspaceId: string;
   page: WikiPage;
-  /** Scrolls the editor to the heading with this text. */
   onHeading: (text: string, nth: number) => void;
   onCreate: (target: string) => void;
 }) {
   const t = useMessages("wiki");
   const common = useMessages("common");
-  // The panel follows the published version: asked again when a new one is out.
   const panel = useApiQuery("getWikiPagePanel", { workspaceId, pageId: page.slug });
-  // The server lists a link once per time it appears: here each destination and anchor shows once.
   const outgoing = [
     ...new Map(
       (panel.data?.outgoing ?? []).map((link) => [`${link.target}#${link.anchor ?? ""}`, link]),
@@ -78,7 +71,6 @@ export function Links({
                   </span>
                 }
                 onClick={() =>
-                  // Which of the headings with this text: the second "Notes" goes to the second one.
                   onHeading(
                     heading.text,
                     all.slice(0, index).filter((each) => sameHeading(each.text, heading.text)).length,

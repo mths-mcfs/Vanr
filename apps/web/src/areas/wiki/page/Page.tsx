@@ -1,10 +1,3 @@
-// A wiki page: the document itself in a reading column, its title as the first line. Reading is the default;
-// "Edit" (`?mode=edit`) makes the same live document writable. Editing changes the page's shared draft, kept
-// in sync with everyone on the page and saved by the server on its own; "Publish" makes it a version. A change
-// an agent proposes stands by its passage in the text, to accept or reject there, and a passage selected
-// offers a comment by it. The bar above says where the page is, who is here and where the draft stands.
-// Everything else about the page (its facts, where it stands as knowledge, its properties, comments,
-// watched premises, links, history and who reads it) is one drawer opened from the "more" menu (About.tsx).
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -104,12 +97,8 @@ import { type MetaWrite, PropsBar } from "./Props.tsx";
 import { Watchers } from "./Watchers.tsx";
 
 const IMAGE = /\.(png|jpe?g|gif|webp|svg|avif)$/i;
-/** A target with a file extension other than Markdown names an attachment. */
 const ATTACHMENT = /\.[a-z0-9]{2,12}$/i;
-/**
- * `?at=Heading`: the heading a link to this page points at, scrolled to once the editor is ready.
- * `?mode=edit`: the page is being edited. `?about=`: the drawer is open, on this view.
- */
+/** Query params: ?at= heading anchor, ?mode=edit, ?about= drawer view. */
 const PageAddress = z.object({
   at: z.string().max(400).optional(),
   mode: z.enum(["edit"]).optional(),
@@ -135,7 +124,6 @@ function readWidePreference(): boolean {
   }
 }
 
-/** The writes to the page's fields: queued one after another, never dropped as duplicates. */
 const QUEUED: ReadonlySet<string> = new Set(["meta", "move", "rename"]);
 
 type Busy =
@@ -182,18 +170,15 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const agents = useApiQuery("listAgents", { workspaceId });
   const [conflict, setConflict] = useState<number | null>(null);
   const [failure, setFailure] = useState<unknown>(null);
-  // The actions on their way, each on its own: one ending never clears another's progress.
   const [busy, setBusy] = useState<ReadonlySet<Exclude<Busy, null>>>(new Set());
   const [title, setTitle] = useState<string | null>(null);
   const [openWhiteboardId, setOpenWhiteboardId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [confirmingDirectEdits, setConfirmingDirectEdits] = useState(false);
-  // Who reads the page is being saved: restricting moves it to a new address and closes this live document.
   const [restricting, setRestricting] = useState(false);
   const restrictingNow = useRef(false);
   restrictingNow.current = restricting;
-  // Restricted by this person, the page is on its way to its new address: the old one answering
-  // "not found" meanwhile is expected, not a loss.
+  // Expected "not found" on old slug while this user's own restriction moves the page.
   const [moving, setMoving] = useState(false);
   const [anchor, setAnchor] = useState<WikiAnchor | null>(null);
   const [selectedCommentId, setSelectedCommentId] = useState<string | null>(null);
@@ -224,7 +209,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const editing = address.mode === "edit";
   const addressNow = useRef(address);
   addressNow.current = address;
-  /** Changes the page's address: the drawer's view, or reading and editing. */
   const goTo = useCallback(
     (change: Partial<Address>) => {
       const next: Record<string, string | undefined> = {};
@@ -258,12 +242,8 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     },
     [openAbout],
   );
-  /** The `?at=` heading the live editor reached: a new one in the address is sought again. */
   const reachedAnchor = useRef<string | null>(null);
-  // Not found or not readable any more (a restriction, a trash): what was read of it before leaves the
-  // screen and the cache, so no title, text, comment or button of it stays for who lost it.
-  // Once lost, it stays lost until the server gives the page again: a later failed read (a dropped
-  // connection, a 500) is no reason to show what was read before.
+  // Latch lost state so a later transient error never restores cached page content.
   const lostSince = useRef<number | null>(null);
   if (
     !restricting &&
@@ -285,7 +265,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         queryKey: prefixKey(client, { method, args: { workspaceId, pageId: slug } } as KeyPrefix),
       });
   }, [client, gone, queries, slug, workspaceId]);
-  // The page's own read goes when this view does, so coming back never shows it again first.
   const goneNow = useRef(gone);
   goneNow.current = gone;
   useEffect(
@@ -367,7 +346,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         setSyncedDirty(false);
       }
       if (event.type === "rights") {
-        // A1/A4: revoke editability and uploads synchronously in the same tick as 4409/4403 before React flushes effects.
+        // Revoke editability and uploads synchronously on 4409/4403 before React flushes.
         mayWrite.current = false;
         editableRef.current = false;
         editorEditableRef.current = false;
@@ -375,8 +354,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         setConflict(null);
         setDeleting(false);
         setConfirmingDirectEdits(false);
-        // Who reads the page is the creator's or an admin's: a lock or a lost read takes it away. The
-        // close this person's own restriction causes leaves their save to finish.
+        // Close access view on lock/loss, except during this user's own restriction save.
         if (!restrictingNow.current && addressNow.current.about === "access") openAbout("page");
       }
       if (event.type === "publish_failed" || event.type === "draft_save_failed")
@@ -392,7 +370,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   const review = useReview(
     { workspaceId, pageId: slug, enabled: p !== undefined },
     ({ page: saved, applied, rejected, stale }) => {
-      // Only a change that landed made a version; a stale one is said not to have.
       if (applied > 0)
         toast.push({ tone: "success", title: t("proposals.decided", { version: saved.version }) });
       if (stale > 0) toast.push({ tone: "warning", title: t("proposals.staleCount", { count: stale }) });
@@ -513,7 +490,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
             image: (hit.contentType ?? "").startsWith("image/") || IMAGE.test(hit.path),
           };
       }
-      // `[[#Heading]]` points inside this page.
       const found = clean === "" ? slug : resolveSlug(clean);
       return found === null ? { kind: "missing" } : { kind: "page", slug: found };
     },
@@ -541,7 +517,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     async (subpageTitle: string): Promise<{ slug: string; title: string } | null> => {
       const current = page.data;
       const parentId = current?.id?.trim() ?? "";
-      // A5 & A1: require a verified parent id and active write access; never create an open root page.
+      // Require verified parent id and active write access; never create an open root page.
       if (current === undefined || parentId === "" || !mayWrite.current || !editorEditableRef.current) {
         return null;
       }
@@ -570,7 +546,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
       resolve,
       create,
       open: (to: string, anchor: string | null) => {
-        // A heading of this page is a scroll; of another page, it waits for that page's editor.
         if (to === slug && anchor !== null && editor.current?.scrollToHeading(anchor) === true) return;
         void go("wikiPage", { workspaceId, pageId: to }, anchor === null ? {} : { search: { at: anchor } });
       },
@@ -599,8 +574,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     }),
     [api, attachments.data, create, go, resolve, slug, workspaceId],
   );
-  // Each source keeps its identity while its document is the same: a new object would make the editor
-  // again, losing the cursor and the undo history (a pin or a status change gives a new page object).
+  // Preserve source identity across metadata changes to avoid remounting the editor.
   const liveSource = useMemo<EditorSource | null>(
     () => (live.live === null ? null : { kind: "live", live: live.live }),
     [live.live],
@@ -624,10 +598,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
       ? liveSource
       : staticSource;
 
-  // Scrolls to the `?at=` heading in the editor on screen. The published text is scrolled while it is
-  // there, but the live editor that replaces it starts at the top, so only the live one counts as arrived;
-  // its document fills in just after it is made, so it is tried until the heading is there.
-  // The address's heading now: a search for an earlier one stops instead of scrolling there late.
   const wantedAnchor = useRef(at);
   wantedAnchor.current = at;
   const seekAnchor = useCallback(
@@ -702,15 +672,13 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   useEffect(() => {
     if (kind !== undefined) seekAnchor(kind);
   }, [kind, seekAnchor]);
-  // Reset live-editor readiness whenever the live document source changes or falls back to static.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `source` identity changes on static/live switch or Y.Doc regeneration.
   useEffect(() => {
     liveEditorReadyRef.current = false;
     setLiveEditorReady(false);
     setLiveHeadings(null);
   }, [source]);
-  // Clear an initial-sync mismatch once the published HTTP body catches up, without flagging a clean live editor
-  // as dirty merely because HTTP advanced to a newer published version before the Yjs update arrived.
+  // Clear initial-sync mismatch once HTTP catches up without flagging clean editors dirty.
   useEffect(() => {
     if (!syncedDirty || body === undefined || source?.kind !== "live" || editor.current === null) return;
     if (!editor.current.liveDiffers(body)) setSyncedDirty(false);
@@ -750,7 +718,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     if (input.value === "Untitled") input.select();
   }, [canFocusNewTitle, p, slug, workspaceId]);
 
-  // A read the live document revoked counts at once, even before (or if never) the page reads again.
   const denied = live.status === "denied";
   const outdated = live.status === "outdated";
   useEffect(() => {
@@ -762,10 +729,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
       } as KeyPrefix),
     });
   }, [client, denied, gone, queries, slug, workspaceId]);
-  // Offline, the live document still takes edits: they wait in it and sync on reconnect.
-  // One rule for every write control: the page says this person may edit it, and the live document has
-  // not said otherwise since (a lock seen live, a revoked read, an outdated editor schema). While who reads
-  // it is being saved the controls rest too, but the writes already waiting their turn still go: they are finished first.
   const mayEdit = p?.editable === true && !denied && !outdated && !live.readOnly;
   const canWrite = mayEdit && !restricting;
   const canChangeAgentEdits = canWrite && p?.agentEditsEditable === true;
@@ -798,8 +761,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
 
   const admin = can(role, "configure");
   const firstAuthor = p.history.at(-1)?.author;
-  // The trash is for who wrote the first version, or an admin: the server's rule (an agent's version
-  // made for someone doesn't count).
   const createdIt = firstAuthor?.type === "person" && firstAuthor.id === userId;
   const pageGoverned = hasActiveOfficial(p) || docStatusOf(p) === "archived";
   const mayDelete =
@@ -829,17 +790,14 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
   };
   mayWrite.current = mayEdit;
   const dirty = live.touched || syncedDirty || p.draft?.dirty === true;
-  // Changes in the shared draft not published yet, or still on their way: the page's status waits for them.
   const unpublished = dirty || live.unsynced > 0;
   unpublishedNow.current = unpublished;
   const agentName = (id: string) => agents.data?.find((agent) => agent.id === id)?.name;
   const mayPublish = canWrite && dirty && conflict === null && live.status === "synced";
 
-  /** Runs one action of the page at a time, shows its failure, and reads the wiki again after it. */
   const run = async (what: Exclude<Busy, null>, action: () => Promise<void>): Promise<boolean> => {
     if (QUEUED.has(what)) {
-      // Each change of the page's fields is its own write: they wait their turn, none is dropped.
-      // A write waiting its turn when the right to edit goes away (a lock, a revoked read) is dropped.
+      // Serialize field writes; drop queued writes if edit access is lost.
       const turn = queue.current.then(() => (mayWrite.current ? execute(what, action) : false));
       queue.current = turn.then(
         () => undefined,
@@ -847,7 +805,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
       );
       return turn;
     }
-    // The same action twice at once (a second Publish click) would send it twice.
     if (pending.current.has(what)) return false;
     return execute(what, action);
   };
@@ -871,7 +828,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
 
   const publish = (force = false) =>
     run("publish", async () => {
-      // What is still on its way to the server goes in first.
       if (!(await settle(live.live))) throw new Error(t("draft.stillSyncing"));
       try {
         const saved = await api.publishWikiPageDraft({
@@ -930,11 +886,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     });
   };
 
-  /**
-   * Right before a write after which the server keeps only the published text (a promotion, archiving, a policy's
-   * kind or scope), the page is read again: someone's text may have reached the shared draft since it was read,
-   * and the page may be on a newer version than the one decided on.
-   */
   const confirmPublished = async (version: number) => {
     const fresh = await api.getWikiPage({ workspaceId, pageId: slug });
     if (fresh.draft?.dirty === true) throw new Error(t("governance.publishFirst"));
@@ -943,7 +894,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
       throw new Error(t("governance.publishFirst"));
   };
 
-  /** Writes the page's fields over `decidedOn`, the version on screen when the change was decided. */
   const writeMeta = (write: MetaWrite, decidedOn = p.version) =>
     run("meta", async () => {
       if (waitsForDraft(p, write)) await confirmPublished(decidedOn);
@@ -955,12 +905,10 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         });
       } catch (error) {
         if (!(isApiError(error) && error.status === 409)) throw error;
-        // Someone saved in between: once more, on the version that is current now. A list is sent whole,
-        // so what this person added and removed is applied to the fresh list, never the old one.
+        // On conflict, retry once against the fresh list version.
         const fresh = (await page.refetch()).data;
         if (fresh === undefined) throw error;
-        // Where the page stands (its status, kind or sector) was decided on what this person saw: on a newer
-        // version they look again at where it stands now and choose again, never sent over it unseen.
+        // Never retry status, kind, or sector writes unseen over a newer version.
         if (write.docStatus !== undefined || write.docKind !== undefined || write.sectorId !== undefined)
           throw new Error(t("governance.changed"));
         const rebase = (
@@ -1063,8 +1011,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         return t("promotion.title", { title: p.title });
     }
   };
-  // A tool this person may not use now (who reads it, the promotion) shows the drawer's first view instead.
-  // Their own restriction closes the live document: the access view stays until its save finishes.
+  // Keep access view open during this user's own restriction save even after collab closes.
   const view: AboutView | undefined =
     about === "access" && !(p.accessEditable && (!denied || restricting))
       ? "page"
@@ -1088,11 +1035,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
     />
   );
   const comment = (selected: Picked) => {
-    // A comment holds to the published text. A passage written since isn't there yet (nor should it hold
-    // to the same words elsewhere), and one across Markdown marks (bold, a link) has no exact place in it:
-    // the person is told instead of making an orphan. Unpublished changes make the editor's text differ
-    // from the published one: the passage is sought in the published text read the editor's way, so
-    // formatting nearby is no difference.
+    // Compare against published editor text so nearby formatting never creates orphan comments.
     const published = dirty ? editor.current?.textOf(p.body) : undefined;
     const found = anchorFor(p.body, selected);
     if (dirty && (published == null || !inPublished(published, selected)))
@@ -1433,7 +1376,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
               />
               {canWrite && editing ? (
                 <>
-                  {/* The field is the visible title: the page keeps its one level-1 heading for who reads by headings. */}
                   <h1 className="vr-visually-hidden">{p.title}</h1>
                   <input
                     ref={titleRef}
@@ -1482,7 +1424,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
               ) : (
                 source !== null && (
                   <Editor
-                    // A new published text, while the live document is away, is a new read-only document.
                     key={source.kind}
                     ref={editor}
                     workspaceId={workspaceId}
@@ -1655,8 +1596,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
               onClose={() => openAbout("page")}
               onSaved={(saved) => {
                 void refresh();
-                // Restricting gives the page a new address, so the old one no longer tells it exists. This
-                // view stays as it is until the new address opens its own.
+                // Keep this view until the new restricted slug mounts.
                 if (saved.slug !== slug) {
                   setMoving(true);
                   void go("wikiPage", { workspaceId, pageId: saved.slug }, { replace: true });
@@ -1697,7 +1637,6 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
         }}
       />
       <ConfirmDialog
-        // A confirmation open when the right to delete goes away closes with it.
         open={deleting && mayDelete}
         onOpenChange={setDeleting}
         tone="danger"

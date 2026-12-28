@@ -1,5 +1,3 @@
-// Notion-style page chrome: clickable ancestor/folder breadcrumbs, optional top cover banner,
-// curated icon picker, and discrete edit-mode controls for icon, cover and page width.
 import type { WikiCover, WikiPage, WikiPageSummary } from "@vanr/contract";
 import { Button, Icon, Popover, PopoverContent, PopoverTrigger } from "@vanr/ui";
 import { ImagePlus, Maximize2, Minimize2, SmilePlus, Trash2 } from "lucide-react";

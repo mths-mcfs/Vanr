@@ -1,6 +1,3 @@
-// Readable History diffs, bounded real-path rendering (150k lines, 700+ changed lines,
-// 2200-char lines with server parts), Human vs Agent revision badges, and safe version
-// restoration (double-click, same-tick 4409 lock, unmount invalidation, and stale-response guards).
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { WikiDiff } from "@vanr/contract";
@@ -49,7 +46,7 @@ describe("bounded real-path diff preparation", () => {
   });
 
   test("degrades server-provided parts on 2,200-char dense lines and caps inline marks across 700+ lines", () => {
-    const longText = "a ".repeat(1_100); // 2,200 chars > MAX_INLINE_LINE_CHARS (2,000)
+    const longText = "a ".repeat(1_100);
     expect(longText.length).toBeGreaterThan(MAX_INLINE_LINE_CHARS);
     expect(computeSafeWordDiff(longText, `${longText}b`)).toBeNull();
 
@@ -62,7 +59,6 @@ describe("bounded real-path diff preparation", () => {
     const row = preparedLong.rows[0];
     expect(row !== undefined && row.kind === "add" ? row.parts : "unexpected").toBeUndefined();
 
-    // 700 server-provided highlighted lines cap inline highlights at MAX_INLINE_HIGHLIGHTED_LINES.
     const manyServerRows: WikiDiff["lines"] = Array.from({ length: 700 }, (_, i) => ({
       kind: i % 2 === 0 ? ("del" as const) : ("add" as const),
       text: `Line ${i} changed`,
@@ -130,7 +126,7 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
   test("S3/A4 & S5/A8: renders 150k removed lines and 700+ lines with 2,200-char server parts without overflowing or rendering dense marks", async () => {
     const server = newServer();
     const origFetch = server.fetch.bind(server);
-    const longLine = "word ".repeat(440); // 2,200 chars
+    const longLine = "word ".repeat(440);
     const denseParts = Array.from({ length: 880 }, (_, i) => ({
       kind: i % 2 === 0 ? ("same" as const) : ("add" as const),
       text: "w ",
@@ -166,9 +162,7 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
     const lines = await within(dialog).findByRole("list", { name: "Changed lines" });
     expect(lines.querySelectorAll("li").length).toBe(MAX_RENDERED_DIFF_LINES);
     expect(within(dialog).getByText("Large comparison: simplified line view.")).toBeDefined();
-    // First row (2,200 chars with 880 parts) degraded to plain text with 0 <mark> elements.
     expect(lines.querySelector("li")?.querySelectorAll("mark").length).toBe(0);
-    // Total inline highlighted lines stay capped at MAX_INLINE_HIGHLIGHTED_LINES.
     expect(lines.querySelectorAll("mark").length).toBeLessThanOrEqual(MAX_INLINE_HIGHLIGHTED_LINES);
 
     await app.user.click(within(dialog).getByRole("button", { name: /Show 121 remaining lines/ }));
@@ -180,7 +174,6 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
     const after = Array.from({ length: 700 }, (_, i) => `${"aa c ".repeat(63)}${i}`).join("\n");
     const computed = diffText(before, after);
 
-    // Direct check on prepareVisibleDiffRows: total inline marks never exceed MAX_TOTAL_INLINE_MARKS.
     const prepared = prepareVisibleDiffRows(computed.rows, MAX_RENDERED_DIFF_LINES);
     const preparedMarks = prepared.rows.reduce((sum, row) => {
       if (row.kind === "gap" || row.parts === undefined) return sum;
@@ -191,7 +184,6 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
     expect(preparedMarks).toBeGreaterThan(0);
     expect(preparedMarks).toBeLessThanOrEqual(MAX_TOTAL_INLINE_MARKS);
 
-    // End-to-end HistoryView check: rendered DOM stays bounded at <= MAX_TOTAL_INLINE_MARKS (not 25,200).
     const server = newServer();
     const origFetch = server.fetch.bind(server);
     server.fetch = (jar) => {
@@ -263,7 +255,6 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
     expect(within(roDialog).getByText("Read-only: restoring versions is disabled.")).toBeDefined();
     roApp.unmount();
 
-    // Same-tick 4409 close + click on Restore must send zero restore requests.
     const liveServer = newServer();
     const app = await renderApp({
       path: `${PAGE}?about=history`,
@@ -301,7 +292,6 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
     await app.user.click(within(dialog).getByRole("button", { name: "Restore version 1" }));
     const getCallsBefore = server.calls.filter((call) => call.method === "getWikiPage").length;
 
-    // Close History (unmounts HistoryView) while restore is still in flight.
     await app.user.keyboard("{Escape}");
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "History of Press checklist" }) === null).toBe(true),
@@ -332,7 +322,6 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
 
     await act(async () => heldRestore.release());
     expect(await screen.findByText("Version 1 is back as version 3.")).toBeDefined();
-    // History stays open on the v2 comparison instead of closing out from under the user.
     expect(screen.getByRole("dialog", { name: "History of Press checklist" })).toBeDefined();
     expect(
       within(dialog)
@@ -355,7 +344,6 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
       server,
     });
     const dialog = await screen.findByRole("dialog", { name: "History of Press checklist" });
-    // Initially opens on v1 full text (via initialVersion=1).
     expect(await within(dialog).findByText("Version 1, full text:")).toBeDefined();
     expect(
       within(dialog)
@@ -366,14 +354,12 @@ describe("HistoryView readable diff, metadata and safe restore", () => {
       "true",
     );
 
-    // Hold restore of v1, then manually switch to v2 and "The version before".
     const heldRestore = server.hold("restoreWikiPageVersion");
     await app.user.click(within(dialog).getByRole("button", { name: "Restore version 1" }));
     await app.user.click(within(dialog).getByRole("button", { name: /Version 2/ }));
     await app.user.click(within(dialog).getByRole("radio", { name: "The version before" }));
     expect(await within(dialog).findByText(/Version 1 → 2/)).toBeDefined();
 
-    // Release restore: v3 arrives and page.history changes, but v2 diff must stay intact.
     await act(async () => heldRestore.release());
     expect(await screen.findByText("Version 1 is back as version 3.")).toBeDefined();
     await waitFor(() => expect(within(dialog).getByRole("button", { name: /Version 3/ })).toBeDefined());

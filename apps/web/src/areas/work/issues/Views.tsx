@@ -1,7 +1,3 @@
-// Saved views and their AND/OR filter, in one compact menu with who the issues are with and the canceled
-// ones: picking a view applies its filter; "Edit the filter" opens the builder (rules and, at the first
-// level, groups inside: "(A and B) or C"), which saves as a new view (personal or the workspace's) or
-// updates the open one when the person made it. How a filter is judged is in filter.ts.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type {
   IssueColumn,
@@ -57,20 +53,16 @@ import {
 
 const VIEW_NAME_MAX = 60;
 const FIELD_TEXT_MAX = 2000;
-/** The picker's "All issues": no saved view. */
 export const ALL_ISSUES = "all";
 
-/** Who the issues shown are with. */
 export const OWNERS = ["all", "mine", "people", "agents", "unassigned"] as const;
 export type Owner = (typeof OWNERS)[number];
 
-/** The number a value box holds, or null while it holds none (empty, or half typed like "-" or "1e"). */
 const numberIn = (text: string): number | null => {
   const number = Number(text.replace(",", "."));
   return text.trim() === "" || !Number.isFinite(number) ? null : number;
 };
 
-/** A number typed as text: "-" and "1." stay as typed while the rule gets the number they hold so far. */
 function NumberValue({
   label,
   value,
@@ -199,7 +191,6 @@ function RuleRow({
         aria-label={t("filter.key")}
         value={rule.key}
         onValueChange={(key) => {
-          // Each kind starts on its most common operation: "contains" for text, "is" for the rest.
           onChange({ key, op: opsFor(valueKindOf(key, ctx.fields))[0] ?? "is", value: null });
         }}
       >
@@ -248,7 +239,6 @@ function RuleRow({
   );
 }
 
-/** An AND/OR group: rules and, at the first level, groups inside. */
 export function FilterBuilder({
   filter,
   onChange,
@@ -260,7 +250,6 @@ export function FilterBuilder({
   onChange: (filter: IssueFilter) => void;
   ctx: Ctx;
   depth?: number;
-  /** The rules of the whole filter, groups counted in: the cap is on all of them, not on one group. */
   total?: number;
 }) {
   const t = useMessages("work");
@@ -352,10 +341,6 @@ export function FilterBuilder({
   );
 }
 
-/**
- * The one control that narrows the issues: the saved view, who they are with, the canceled ones, and the
- * filter's builder. Its label says what is applied.
- */
 export function ViewMenu({
   workspaceId,
   viewId,
@@ -369,7 +354,6 @@ export function ViewMenu({
   ctx,
 }: {
   workspaceId: string;
-  /** The saved view picked (or ALL_ISSUES); kept by the screen, so it outlives the menu. */
   viewId: string;
   onView: (viewId: string) => void;
   filter: IssueFilter;

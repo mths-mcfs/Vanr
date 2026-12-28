@@ -1,5 +1,3 @@
-// What the shell adds around every screen: the command palette, the column's shortcut, how the
-// interface looks, the floating run panel and the top bar's slots for a screen's actions.
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { type App, newServer, renderApp, setViewportWidth } from "../../test/app.tsx";
@@ -14,7 +12,6 @@ const open = (path = HOME, options: Partial<Parameters<typeof renderApp>[0]> = {
   renderApp({ path, signedInAs: "usr_ana", ...options });
 const visit = (app: App, path: string) =>
   act(() => app.runtime.router.navigate({ to: `${HOME}${path}` as "/" }));
-/** The context column beside the sheet, or null while it is collapsed. */
 const list = () => screen.queryByRole("complementary", { name: "Workspace sidebar" });
 
 afterEach(() => setViewportWidth(1024));
@@ -152,7 +149,6 @@ describe("the command palette", () => {
         expect(screen.queryByRole("dialog", { name: "Workspace sidebar" }) === null).toBe(true),
       );
 
-      // Resolve the chunk and press Mod+K before the Suspense reveal mounts the real combobox.
       await act(async () => {
         loader.resolveNow();
         await Promise.resolve();
@@ -382,7 +378,6 @@ describe("the command palette", () => {
       createdAt: new Date(0).toISOString(),
       updatedAt: new Date(0).toISOString(),
     });
-    // usr_iris is a workspace member who is not a member of private prj_roadmap.
     const app = await open(HOME, { server, signedInAs: "usr_iris" });
     await palette();
     await waitFor(() => expect(options()).toContain("Spring catalogue"));
@@ -402,7 +397,6 @@ describe("the command palette", () => {
 
   test("hides stale cached projects after revocation while listProjects is revalidating or failing", async () => {
     const server = newServer();
-    // Grant usr_iris temporary access to private prj_roadmap so it lands in the query cache.
     server.work.projectMembers.push({
       workspaceId: WS,
       projectId: "prj_roadmap",
@@ -415,7 +409,6 @@ describe("the command palette", () => {
     await waitFor(() => expect(options()).toContain("Q4 roadmap"));
     expect(options()).toContain("Spring catalogue");
 
-    // Revoke access and hold listProjects: stale Q4 roadmap must vanish immediately while revalidating.
     const index = server.work.projectMembers.findIndex(
       (member) => member.projectId === "prj_roadmap" && member.userId === "usr_iris",
     );
@@ -428,7 +421,6 @@ describe("the command palette", () => {
     await waitFor(() => expect(options()).not.toContain("Q4 roadmap"));
     expect(screen.queryByRole("group", { name: "Projects" }) === null).toBe(true);
 
-    // If revalidation fails (503), stale cached projects must remain hidden even after fetching settles.
     server.force("listProjects", { kind: "error", status: 503, code: "unavailable" }, 9);
     held.release();
     await act(async () => {
@@ -446,7 +438,6 @@ describe("the command palette", () => {
     expect(options()).not.toContain("Q4 roadmap");
     expect(screen.queryByRole("group", { name: "Projects" }) === null).toBe(true);
 
-    // Once listProjects succeeds again, only the still-authorized project reappears.
     server.unforce("listProjects");
     await act(async () => {
       await app.runtime.queryClient.invalidateQueries({
@@ -526,7 +517,6 @@ describe("global navigation chords and shortcuts dialog", () => {
   };
 
   test("g h, g c, g w, g f, and g a jump to the workspace routes", async () => {
-    // The conversations' column lists the channel g c leads to: by then the frame knows it too.
     const app = await open(`${HOME}/threads`);
     await screen.findByRole("link", { name: /general/ });
 
@@ -672,14 +662,12 @@ describe("global navigation chords and shortcuts dialog", () => {
       document.body.append(root);
       target.focus();
 
-      // First chord key `g` MUST NOT be prevented (swallowed) before dispatch.
       const gEvent = sendKey(target, "g");
       expect(gEvent.defaultPrevented, `${name}: first chord key g`).toBe(false);
       const hEvent = sendKey(target, "h");
       expect(hEvent.defaultPrevented, `${name}: second chord key h`).toBe(false);
       expect(app.address(), `${name}: g h must not navigate`).toBe(`${HOME}/wiki`);
 
-      // `?` MUST NOT open the shortcuts dialog or prevent default.
       const qEvent = sendKey(target, "?", { shiftKey: true });
       expect(qEvent.defaultPrevented, `${name}: ?`).toBe(false);
       expect(
@@ -687,7 +675,6 @@ describe("global navigation chords and shortcuts dialog", () => {
         `${name}: no dialog`,
       ).toBe(true);
 
-      // `Mod+B` MUST NOT be prevented or collapse the sidebar.
       const bEvent = sendKey(target, "b", { ctrlKey: true });
       expect(bEvent.defaultPrevented, `${name}: Mod+B`).toBe(false);
       expect(list() === null, `${name}: sidebar unchanged`).toBe(false);
@@ -696,7 +683,6 @@ describe("global navigation chords and shortcuts dialog", () => {
       root.remove();
     }
 
-    // defaultPrevented passthrough: a handler that already handled g or ? stops frame shortcuts.
     const taken = document.createElement("div");
     taken.tabIndex = 0;
     taken.addEventListener("keydown", (event) => event.preventDefault());
@@ -758,14 +744,12 @@ describe("global navigation chords and shortcuts dialog", () => {
       sendKey(taken, "h");
       expect(app.address()).toBe(`${HOME}/wiki`);
 
-      // Also when the target stops propagation so the event never reaches document/window bubble.
       sendKey(taken, "g");
       const zEvent = sendKey(taken, "z");
       expect(zEvent.defaultPrevented).toBe(true);
       sendKey(taken, "h");
       expect(app.address()).toBe(`${HOME}/wiki`);
 
-      // Normal g -> h still works right after.
       sendKey(taken, "g");
       sendKey(taken, "h");
       await waitFor(() => expect(app.address()).toBe(HOME));
@@ -844,13 +828,11 @@ describe("global navigation chords and shortcuts dialog", () => {
     const app = await open(`${HOME}/wiki`);
     await screen.findByRole("heading", { level: 1, name: "Wiki" });
 
-    // happy-dom does not compute Element.assignedSlot; attach the slot link when absent.
     const assignSlot = (el: Element, slot: HTMLSlotElement) => {
       if (el.assignedSlot !== slot)
         Object.defineProperty(el, "assignedSlot", { value: slot, configurable: true });
     };
 
-    // Direct slotted button and nested light-DOM wrapper inside shadow <dialog><slot></slot></dialog>.
     const host = document.createElement("div");
     const shadow = host.attachShadow({ mode: "open" });
     const dialog = document.createElement("dialog");
@@ -867,7 +849,6 @@ describe("global navigation chords and shortcuts dialog", () => {
     assignSlot(wrap, dialogSlot);
     document.body.append(host, outsideBtn);
 
-    // Sol R2 repro: external button focused; window keydown opens shadow dialog & focuses slotted button.
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "?") return;
       dialog.setAttribute("open", "");
@@ -894,7 +875,6 @@ describe("global navigation chords and shortcuts dialog", () => {
       outsideBtn.remove();
     }
 
-    // Slotted light-DOM content inside a shadow editor surface and slotted <input> block via isTextSurface.
     const editorHost = document.createElement("div");
     const editorShadow = editorHost.attachShadow({ mode: "open" });
     const milkdown = document.createElement("div");
@@ -924,7 +904,6 @@ describe("global navigation chords and shortcuts dialog", () => {
 });
 
 describe("Personalize", () => {
-  /** It opens from the settings column, as its "Appearance" item. */
   const panel = async (app: App) => {
     if (!app.address().includes("/settings/")) await visit(app, "/settings/general");
     await app.user.click(await screen.findByRole("button", { name: "Appearance" }));
@@ -1018,7 +997,6 @@ describe("the run panel", () => {
     server.chat.startRun({ workspaceId: WS, ...RUN, initiatedBy });
     return server;
   };
-  // The runs going on are listed in the Principal Agent's column, "In progress": one press opens one.
   const inProgress = () => screen.findByRole("region", { name: "In progress" });
   const working = async () => {
     const [first] = await within(await inProgress()).findAllByRole("button");
@@ -1093,11 +1071,9 @@ describe("the run panel", () => {
       const app = await open(HOME, { server });
       await screen.findByRole("region", { name: "Conversations" });
       expect(screen.queryByRole("region", { name: "In progress" }) === null).toBe(true);
-      // Nothing else is on its way that would read the list again.
       await waitFor(() => expect(app.runtime.queryClient.isFetching()).toBe(0));
       const asked = () => server.calls.filter((call) => call.method === "listActiveRuns").length;
       const before = asked();
-      // The server tells only who follows the channel: no event reaches this page.
       server.chat.startRun({ workspaceId: WS, ...RUN, channelId: "ch_print", initiatedBy: "usr_iris" });
       await act(async () => new Promise((done) => setTimeout(done, 50)));
       expect(asked()).toBe(before);
@@ -1182,7 +1158,6 @@ describe("the run panel", () => {
     await openPanel(app);
     await act(() => app.runtime.router.navigate({ to: "/workspace/workspace_nightshift" as "/" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Run" }) === null).toBe(true));
-    // It was closed, not only out of sight: coming back does not bring it again.
     await visit(app, "");
     await working();
     expect(screen.queryByRole("dialog", { name: "Run" }) === null).toBe(true);
@@ -1213,7 +1188,6 @@ describe("the run panel", () => {
     const app = await open(HOME, { server });
     await app.user.click(await working());
     const panel = await screen.findByRole("dialog", { name: "Run" });
-    // The agents of the panel are the ones at work, and one press changes to another.
     await app.user.click(await within(panel).findByRole("button", { name: "Ledger" }));
     expect(await within(panel).findByRole("heading", { name: "Ledger" })).toBeDefined();
     const failed = await within(panel).findByRole("alert");

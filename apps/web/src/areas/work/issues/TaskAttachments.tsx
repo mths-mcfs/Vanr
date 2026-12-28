@@ -1,7 +1,3 @@
-// Task and comment attachments: displays visible Drive files attached to a task (omitting any
-// unreadable or missing file ID), uploads new files with the task's projectId/channelId so private
-// project attachments inherit project ACL in Drive, links existing Drive files, and unlinks task or
-// comment attachments without deleting the underlying Drive file.
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { prefixKey, queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -42,12 +38,6 @@ function AttachmentIcon({ kind }: { kind: FileKind }) {
   return <Paperclip size={15} className="work-attachments__icon" aria-hidden="true" />;
 }
 
-/**
- * Hydrates a list of Drive file IDs against live reader visibility. Files found in `listFiles` or
- * `known` resolve immediately; older or unlisted IDs are probed independently with `useQueries` per
- * `(workspaceId, fileId)` so staggered 404/200 responses never cancel each other and hidden files
- * are omitted silently.
- */
 export function useVisibleFiles(
   workspaceId: string,
   fileIds: readonly string[],
@@ -70,9 +60,7 @@ export function useVisibleFiles(
     return uniqueIds.filter((id) => !known?.has(id) && !listedById.has(id));
   }, [filesQuery.isError, filesQuery.isPending, known, listedById, uniqueIds]);
 
-  // S5: probe older/unlisted IDs on a dedicated summary key so truncated `{ id, title, kind }` or
-  // 403/404 `null` never overwrites the SDK's `getFile` cache entry expected by Drive's Preview; on
-  // 200 we seed the full `FileDetail` onto `getFile` so opening Preview works even during refetch.
+  // Probe older/unlisted IDs on a dedicated key so 403/404 null never overwrites getFile cache.
   const probeQueries = useQueries({
     queries: missingIds.map((fileId) => ({
       queryKey: ["vanr-attachment-summary", ...queryKey(client, "getFile", { workspaceId, fileId })],
@@ -207,7 +195,7 @@ export function TaskAttachments({
 
   const { visible } = useVisibleFiles(workspaceId, issue.files, { known: uploadedMap });
 
-  // S13: separate Drive picker query forwarding `q` to the server so files outside the latest 500 can be found.
+  // Dedicated Drive search query forwarding q so files outside the latest 500 are reachable.
   const trimmedSearch = driveSearch.trim();
   const pickerFilesQuery = useApiQuery(
     "listFiles",
@@ -244,9 +232,7 @@ export function TaskAttachments({
     [onPatchFiles, outcome],
   );
 
-  // S2/S3: keep completed uploads in `pendingLinks` so a background `getIssueBySeq` refetch
-  // (`scopeBusy`) or brief permission revalidation never silently drops a finished Drive file; the
-  // effect below applies `addFileIds` once scope and permissions settle, or reports drift/failure.
+  // Keep completed uploads in pendingLinks so background refetches never drop finished files.
   const onUploadDone = useCallback(
     (detail: FileDetail, item: UploadItem) => {
       void queryClient.invalidateQueries({
@@ -274,8 +260,7 @@ export function TaskAttachments({
     [client, queryClient, t, workspaceId],
   );
 
-  // S2/S3: flush pending post-upload attachments once `scopeBusy` clears and write permission is
-  // confirmed, pruning entries whose scope drifted (with warning) or that are already linked.
+  // Flush pending links once scopeBusy clears and write permission is confirmed.
   useEffect(() => {
     if (pendingLinks.length === 0) return;
     const attached = new Set(issue.files);
@@ -371,7 +356,7 @@ export function TaskAttachments({
 
   const uploads = useUploadQueue(workspaceId, onUploadDone);
 
-  // S3: pause active/queued uploads whenever write permission drops or is revalidating.
+  // Pause active/queued uploads while write permission drops or revalidates.
   useEffect(() => {
     if (canEdit) return;
     for (const item of uploads.items) {
@@ -381,7 +366,7 @@ export function TaskAttachments({
     }
   }, [canEdit, uploads.items, uploads.pause]);
 
-  // S2: discard/cancel uploads bound to a stale task scope when projectId/channelId or task changes.
+  // Cancel uploads bound to a stale scope when task, project, or channel changes.
   useEffect(() => {
     const scope = { issueId: issue.id, projectId: taskProjectId, channelId: taskChannelId };
     let droppedForCurrentIssue = false;
@@ -453,7 +438,7 @@ export function TaskAttachments({
   };
 
   const attachedSet = useMemo(() => new Set(issue.files), [issue.files]);
-  // S4: hide Drive files whose projectId or channelId conflicts with the current task scope.
+  // Hide Drive files whose projectId or channelId conflicts with the current task.
   const pickableFiles = useMemo(() => {
     const needle = trimmedSearch.toLowerCase();
     return (pickerFilesQuery.data ?? []).filter((file) => {
@@ -720,11 +705,6 @@ export function TaskAttachments({
   );
 }
 
-/**
- * Visible Drive attachments rendered under a published comment, with safe Drive links and
- * permission-gated unlinking (`DELETE /issues/:issueId/activity/:activityId/attachments/:fileId`)
- * that leaves the underlying Drive file intact.
- */
 export function CommentAttachments({
   workspaceId,
   issueId,

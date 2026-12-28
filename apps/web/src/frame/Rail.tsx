@@ -1,7 +1,3 @@
-// The rail, on the frame and apart from the card: the workspace, the six places, and at its foot the
-// settings and the person. Always on screen beside the card; on a narrow window it opens with the
-// column, in the drawer. The Decisions place carries the one count of what waits for the person; the
-// Conversations place a dot while something is unread.
 import type { Agent, Me, WorkspaceSummary } from "@vanr/contract";
 import {
   AgentSigil,
@@ -31,26 +27,16 @@ import { type NavCount, navCountState } from "./waiting.ts";
 type MenuProps = {
   me: Me;
   workspace: WorkspaceSummary;
-  /** Moves focus to the open screen: where it goes after a menu sent the person somewhere. */
   focusContent: () => void;
 };
 
 export type RailProps = MenuProps & {
-  /** The workspace's Principal Agent, once known: its face is the first place. */
   principal: Agent | undefined;
-  /** What waits for the person's decision; nothing while it is not known. */
   decisions: NavCount | undefined;
-  /** Some conversation has something unread. */
   unread: boolean;
-  /** Called when a click on a place is about to open another place (in the drawer, which stays open). */
   onPlace?: () => void;
 };
 
-/**
- * Where focus goes when a menu closes. Dismissed, it returns to the button that opened it (the
- * menu's own rule). Closed by an item that goes somewhere, it moves to the content instead:
- * wrap that item's action in `leave`.
- */
 function useMenuFocus(focusContent: () => void) {
   const leaving = useRef(false);
   return {
@@ -186,7 +172,6 @@ function PersonMenu({ me, workspace, focusContent }: MenuProps) {
   );
 }
 
-/** The number on the Decisions place: exact, capped, or a lower bound when older items were not checked. */
 function badgeOf(value: NavCount | undefined): string | null {
   const { count, atLeast, active } = navCountState(value);
   if (!active) return null;
@@ -224,7 +209,6 @@ export function Rail({ me, workspace, principal, decisions, unread, focusContent
       className: "rail__place",
       "aria-label": labelOf(place),
       current,
-      // A plain click elsewhere navigates; a modified one opens a new window and leaves this one as it is.
       onClick: (event: MouseEvent) => {
         const plain =
           event.button === 0 && !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);

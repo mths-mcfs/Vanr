@@ -1,5 +1,3 @@
-// The editor on a live document shared by two people: what it shows around the text (the changes agents
-// proposed, a table's controls, a diagram) never changes the document, and never keeps the other's out.
 import { beforeAll, describe, expect, mock, test } from "bun:test";
 import { editorViewCtx, Editor as Milkdown, parserCtx, rootCtx, serializerCtx } from "@milkdown/kit/core";
 import type { Node } from "@milkdown/kit/prose/model";
@@ -55,7 +53,6 @@ const textOf = (doc: Y.Doc) => doc.getXmlFragment("prosemirror");
 const markdownOf = (doc: Y.Doc) =>
   serialize(yXmlFragmentToProseMirrorRootNode(textOf(doc), parse("").type.schema));
 
-/** A page's live document with this text, and the same one on another person's machine. */
 function shared(body: string): { mine: Y.Doc; theirs: Y.Doc } {
   const mine = new Y.Doc();
   prosemirrorToYXmlFragment(parse(body), textOf(mine));
@@ -86,7 +83,6 @@ const asksOn = (body: string, ...changes: [oldStr: string, newStr: string][]): P
   changes: changes.map(([oldStr, newStr], n) => ({ key: `p/${n}`, oldStr, newStr })),
 });
 
-/** One person's editor, with the changes proposed to the page. */
 async function open(doc: Y.Doc, proposed: Proposed) {
   const source = { kind: "live" as const, live: { doc, provider: { awareness: null } } as unknown as Live };
   const screenOf = (now: Proposed) => (
@@ -108,13 +104,10 @@ async function open(doc: Y.Doc, proposed: Proposed) {
   return {
     text,
     show: (now: Proposed) => act(async () => view.rerender(screenOf(now))),
-    /** The text right before a change's frame. */
     before: (key: string) =>
       within(text).getByText(`change ${key}`).parentElement?.previousElementSibling?.textContent,
     struck: () => [...text.querySelectorAll(".wiki-proposed__old")].map((each) => each.textContent),
-    /** The blocks with the rail of a passage being replaced. */
     railed: () => [...text.querySelectorAll(".wiki-proposed__passage")].map((each) => each.textContent),
-    /** The changes by a text that is no longer the published one. */
     edited: () => [...text.querySelectorAll("[data-edited=true]")].map((each) => each.textContent),
     shown: () =>
       within(text)
@@ -123,7 +116,6 @@ async function open(doc: Y.Doc, proposed: Proposed) {
   };
 }
 
-/** The person with this document types at the start of one of its blocks, or over all of its text. */
 function typeAtBlock(doc: Y.Doc, index: number, typed: string, over = false) {
   const block = textOf(doc).get(index);
   const text = block instanceof Y.XmlElement ? block.get(0) : undefined;
@@ -145,7 +137,6 @@ describe("proposed changes in the live text", () => {
       expect(text.textContent).toContain("First, Cover the oven. Then leave.");
       expect(text.textContent).toContain("Really. The end.");
     }
-    // Its passage is no longer there: the change is by the page alone.
     expect(editor.shown()).toEqual([]);
 
     await editor.show(none());
@@ -198,25 +189,19 @@ describe("proposed changes in the live text", () => {
     const first = { struck: ["Wash."], railed: ["Wash."], marked: [1], card: 2 };
     expect(await takesOut("Prepare.\n\nWash.", "Prepare.")).toEqual(first);
     expect(await takesOut("Wash.\n\nPack.", "Pack.")).toEqual({ ...first, marked: [2], card: 3 });
-    // What has no letters, or is one thing to the editor, is told apart as well.
     for (const same of ["[[Checklist]]", "…", "![](vanr:a)", "#tag", "***"]) {
       const page = body.replaceAll("Wash.", same);
-      // A divider has no text to strike: its rail and the card say which one.
       const struck = same !== "***";
       const one = await takesOut(`Prepare.\n\n${same}`, "Prepare.", page);
       expect([same, one.marked, one.railed.length, one.card]).toEqual([same, struck ? [1] : [], 1, 2]);
       const two = await takesOut(`${same}\n\nPack.`, "Pack.", page);
       expect([same, two.marked, two.railed.length, two.card]).toEqual([same, struck ? [2] : [], 1, 3]);
     }
-    // The next paragraph starts with the same letters, and a page has snippets of the wiki's own.
     const alike = "> [!note] #tag Wash.\n\nWash.\n\nWater.\n\n[[Wash]] ^end\n\nThe end.\n";
     expect(await takesOut("Wash.\n\nWater.", "Water.", alike)).toEqual(first);
-    // A new paragraph like the one after it goes before that one.
     expect(await takesOut("Prepare.", "Prepare.\n\nWash.")).toMatchObject({ railed: [], card: 1 });
-    // A change of the Markdown alone, which reads the same, is also where it would be.
     const apart = await takesOut("Prepare.\n\nWash.", "Prepare.\n\n\nWash.");
     expect(apart).toEqual({ struck: [], railed: [], marked: [], card: 1 });
-    // Two lists become one when what is between them goes: only that is marked.
     const lists = "- Wash.\n\nThen.\n\n- Dry.\n\nThe end.\n";
     expect(await takesOut("Then.", "", lists)).toEqual({ ...first, struck: ["Then."], railed: ["Then."] });
   });
@@ -249,7 +234,6 @@ describe("proposed changes in the live text", () => {
     expect(await struck("a\\_b &amp; 1\\. go go", "&amp; 1\\. go", "&amp; 1\\. run")).toBe(
       "a_b & 1. <go> go",
     );
-    // A tag, a link and a line break split the text around them, which is read past its entities and escapes.
     const dry = ["dry. Wash.", "dry. Mop."] as const;
     for (const [page, shown] of [
       ["Rinse &amp; dry. Wash. Wash. #tag", "Rinse & dry. <Wash>. Wash. #tag"],
@@ -265,10 +249,8 @@ describe("proposed changes in the live text", () => {
     );
     expect(await struck("Go &amp; go &amp; go.", "Go &amp;", "Go &lt;")).toBe("Go <&> go & go.");
     expect(await struck("Go &nope; now.", "&nope;", "&nXpe;")).toBe("Go &n<o>pe; now.");
-    // The language of a code block is not its code, also when it says the same.
     expect(await struck("```banana\nana\n```", "\nana", "\naxa")).toBe("a<n>a");
     expect(await struck("```go now\ngo now\n```", "\ngo now", "\ngo on")).toBe("go <now>");
-    // What a quote or an item puts before each line of a code is not in it.
     const quoted = "> ```banana\n> ana\n>\n> tail\n> ```";
     for (const edited of [false, true])
       for (const [page, oldStr, newStr, shown] of [
@@ -279,14 +261,11 @@ describe("proposed changes in the live text", () => {
         ["> > ~~~\n> >  ana\n> > tail\n> > ~~~", "\n> > tail", "\n> > tall", " ana\nta<i>l"],
         ["- ```ana\n  ana\n    tail\n  ```", "\n  ana", "\n  axa", "a<n>a\n  tail"],
         [">     ana\n>     tail", "tail", "tall", "ana\nta<i>l"],
-        // Nor in a code among words, which may go on in the next line.
         ["Run `go on\nana now` and ana.", "\nana", "\naxa", "Run go on\na<n>a now and ana."],
         ["> Run `go on\n> ana now` and ana.", "\n> ana", "\n> axa", "Run go on\na<n>a now and ana."],
-        // CRLF inside blockquote-nested fenced code blocks strikes only the changed character.
         ["> ```\r\n> ana\r\n> tail\r\n> ```", "> ana", "> axa", "a<n>a\r\ntail"],
         ["> ```\r\n> ana\r\n> tail\r\n> ```", "> tail", "> tall", "ana\r\nta<i>l"],
         ["> ```banana\r\n> ana\r\n>\r\n> tail\r\n> ```", "> tail", "> tall", "ana\r\n\r\nta<i>l"],
-        // Double-backtick inline code skips its opening delimiter and optional padding space.
         ["> ``\n> `\n> ``", "\n> `\n", "\n> x\n", "<`>"],
         ["> ``\r\n> `\r\n> ``", "\r\n> `\r\n", "\r\n> x\r\n", "<`>"],
         ["> `` `\n> x ``", "`` `", "`` y", "<`>\nx"],
@@ -299,7 +278,6 @@ describe("proposed changes in the live text", () => {
   test("a character is struck whole, also one written in many parts", async () => {
     for (const [was, now] of [
       ["🍏", "🍎"],
-      // The same first half and the same last one, so nothing would be left to strike.
       ["😀", "🙀🈀"],
       ["🇧🇷", "🇧🇪"],
       ["👍🏽", "👍🏿"],
@@ -342,7 +320,6 @@ describe("proposed changes in the live text", () => {
       [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 1, "Wash."), true],
       [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 2, "Wash."), true],
       [twins, "Prepare.\n\nWash.", "Prepare.", (doc: Y.Doc) => textOf(doc).delete(1, 1), true],
-      // Also away from the passage a twin may be what it is now; another block says nothing of it.
       [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 3, "Wash."), true],
       [page, "Wash.", "Scrub.", (doc: Y.Doc) => put(doc, 0, "Note."), false],
     ] as const) {
@@ -351,7 +328,6 @@ describe("proposed changes in the live text", () => {
       expect(editor.edited()).toEqual([]);
       await act(async () => change(theirs));
       expect([editor.shown(), editor.edited()]).toEqual([["change p/0"], edited ? ["change p/0"] : []]);
-      // Which of two twins it is can't be told, so neither is struck.
       if (oldStr !== "Wash.\n\nPack.") expect(editor.struck()).toEqual(edited ? [] : ["Wash"]);
     }
   });
@@ -381,7 +357,6 @@ describe("proposed changes in the live text", () => {
         [["write", 0, "Ready."], "Ready. Wash. ! Wash. Pack. Updated. The end."],
         [["cut", 1], "Ready. <Wash>. | Pack. Updated. The end."],
       ],
-      // Two blocks are copied before themselves, and then only one of the copied ones has no equal.
       [
         one,
         ["Wash.", "Scrub."],
@@ -389,7 +364,6 @@ describe("proposed changes in the live text", () => {
         [["write", 4, "Pack. Updated."], "Prepare. Wash. ! Pack. Wash. Pack. Updated. The end."],
         [["write", 4, "Pack."], "Prepare. Wash. ! Pack. Wash. Pack. The end."],
       ],
-      // A section longer than the passage, with a twin in it, is moved to before it.
       [
         long,
         ["Prepare.\n\nWash.", "Prepare."],
@@ -401,10 +375,8 @@ describe("proposed changes in the live text", () => {
           ["put", 0, "Pack."],
           "Pack. Inventory. Milk. Wash. Prepare. Wash. ! Stop. The end.",
         ],
-        // Both twins are there and nothing tells which is its own: the card is by one, and none is struck.
         [["cut", 4], "Pack. Inventory. Milk. Wash. ! Wash. Stop. The end."],
       ],
-      // It is taken out, and the twin left stands by others.
       [
         long,
         ["Prepare.\n\nWash.", "Prepare."],
@@ -420,13 +392,11 @@ describe("proposed changes in the live text", () => {
         ],
         [["write", 1, "Rinse."], "Ready. Rinse. Pack. Inventory. Milk. Dry. Stop. The end."],
       ],
-      // As many twins as there were: the passage's is still there, whatever is around it.
       [
         long,
         ["Prepare.\n\nWash.", "Prepare."],
         [["cut", 0], ["write", 1, "Go."], "Wash. ! Go. Inventory. Milk. Wash. Stop. The end."],
       ],
-      // New text before a passage goes before it, also where it was moved to.
       [
         one,
         ["Pack.", "Note.\n\nPack."],
@@ -440,7 +410,6 @@ describe("proposed changes in the live text", () => {
         [["cut", 1], "Prepare. Wash. ! Pack. The end."],
         [["write", 2, "Pack it."], "Prepare. Wash. ! Pack it. The end."],
       ],
-      // What is put between the two blocks of a passage is in it.
       [two, ["Wash.\n\nPack.", "Go."], [["put", 3, "Note."], "Prepare. Wash. Wash. Note. Pack. ! The end."]],
       [
         two,
@@ -448,7 +417,6 @@ describe("proposed changes in the live text", () => {
         [["write", 3, "Pack it."], "Prepare. Wash. ! Wash. Pack it. The end."],
         [["write", 0, "Ready."], "Ready. Wash. ! Wash. Pack it. The end."],
       ],
-      // Once the twins are gone the rest of the passage has the card, and it goes with the last of it.
       [
         three,
         ["Prepare.\n\nWash.\n\nWash.", "Prepare.\n\nWash.\n\nScrub."],
@@ -457,7 +425,6 @@ describe("proposed changes in the live text", () => {
         [["cut", 1], "Prepare. ! Pack. The end."],
         [["cut", 0], "Pack. The end."],
       ],
-      // A passage written over has no card, whatever comes by it, until it says the same again.
       [
         one,
         ["Wash.", "Scrub."],
@@ -471,21 +438,18 @@ describe("proposed changes in the live text", () => {
         ],
         [["write", 1, "Wash."], "Pack. <Wash>. | Prepare. The end."],
       ],
-      // Not by new text either when only a part of it is.
       [
         one,
         ["Wash.\n\nPack.", "Go."],
         [["write", 2, "Pack it."], ["put", 2, "Note."], "Prepare. Wash. ! Note. Pack it. The end."],
         [["write", 1, "Rinse."], "Prepare. Rinse. Note. Pack it. The end."],
       ],
-      // A passage whose blocks changed places has its card after all of them.
       [
         one,
         ["Wash.\n\nPack.", "Go."],
         [["cut", 1], "Prepare. Pack. ! The end."],
         [["put", 2, "Wash."], "Prepare. Pack. Wash. ! The end."],
       ],
-      // Part of the passage is still there.
       [one, ["Wash.\n\nPack.", "Go."], [["cut", 2], "Prepare. Wash. ! The end."]],
     ] as [string, readonly [string, string], ...[...Step[], string][]][]) {
       const { mine, theirs } = shared(body);
@@ -721,7 +685,6 @@ describe("schema v2 blocks and marks in the live editor (toggle, highlight, wiki
     await waitFor(() =>
       expect(text.querySelector("mark.wiki-highlight")?.textContent).toBe("important clause"),
     );
-    // Verify text inside highlight is selectable ProseMirror text and anchors cleanly in the published Markdown.
     const parsed = parse(body);
     const from = 6;
     const to = 15;
@@ -819,13 +782,10 @@ describe("schema v2 blocks and marks in the live editor (toggle, highlight, wiki
       expect(strong).toBeDefined();
       if (!strong) return;
 
-      // 1. Applying strong directly onto `@(vanr:person:usr_1)` leaves both tabs unchanged and identical.
       viewA.dispatch(viewA.state.tr.addMark(6, 7, strong.create()));
       expect(viewA.state.doc.toJSON()).toEqual(viewB.state.doc.toJSON());
       expect(markdownOf(mine)).toBe(body);
 
-      // 2. Selecting from "Ping " through "@(vanr:person:usr_1) and [[Guide]] now." strips marks from atoms
-      // while syncing strong on surrounding text identically across both tabs.
       const paraEnd = viewA.state.doc.firstChild?.nodeSize ?? 1;
       const tr = viewA.state.tr
         .setSelection(TextSelection.create(viewA.state.doc, 1, paraEnd - 1))
@@ -879,7 +839,6 @@ describe("schema v2 blocks and marks in the live editor (toggle, highlight, wiki
   });
 });
 
-/** Mounts an interactive editor with ref access for selection and block-menu tests. */
 async function openInteractive(
   body: string,
   options: { editable?: boolean; onComment?: (picked: Picked) => void; doc?: Y.Doc } = {},
@@ -978,7 +937,6 @@ describe("bubble menu", () => {
       onComment: (picked) => commented.push(picked),
     });
     try {
-      // Bold
       await ed.selectSubstring("Alpha");
       const toolbar = within(ed.container).getByRole("toolbar", { name: "Formatting" });
       const boldBtn = within(toolbar).getByRole("button", { name: "Bold" });
@@ -987,32 +945,27 @@ describe("bubble menu", () => {
       expect(ed.markdown()).toContain("**Alpha**");
       expect(within(toolbar).getByRole("button", { name: "Bold" }).getAttribute("aria-pressed")).toBe("true");
 
-      // Italic
       await ed.selectSubstring("beta");
       await act(async () => fireEvent.click(within(ed.container).getByRole("button", { name: "Italic" })));
       expect(ed.markdown()).toContain("*beta*");
 
-      // Strikethrough
       await ed.selectSubstring("gamma");
       await act(async () =>
         fireEvent.click(within(ed.container).getByRole("button", { name: "Strikethrough" })),
       );
       expect(ed.markdown()).toContain("~~gamma~~");
 
-      // Inline code
       await ed.selectSubstring("delta");
       await act(async () =>
         fireEvent.click(within(ed.container).getByRole("button", { name: "Inline code" })),
       );
       expect(ed.markdown()).toContain("`delta`");
 
-      // Highlight (==...==)
       await ed.selectSubstring("epsilon");
       await act(async () => fireEvent.click(within(ed.container).getByRole("button", { name: "Highlight" })));
       expect(ed.markdown()).toContain("==epsilon==");
       expect(ed.text.querySelector("mark.wiki-highlight")?.textContent).toBe("epsilon");
 
-      // Link: reject dangerous scheme, then insert safe URL, edit it, and remove it.
       await ed.selectSubstring("zeta");
       await act(async () => fireEvent.click(within(ed.container).getByRole("button", { name: "Link" })));
       const urlInput = within(ed.container).getByRole("textbox", { name: "Link URL" });
@@ -1029,7 +982,6 @@ describe("bubble menu", () => {
       });
       expect(ed.markdown()).toContain("[zeta](https://example.com)");
 
-      // Edit existing link
       await ed.selectSubstring("zeta");
       await act(async () => fireEvent.click(within(ed.container).getByRole("button", { name: "Link" })));
       const editInput = within(ed.container).getByRole("textbox", { name: "Link URL" }) as HTMLInputElement;
@@ -1040,7 +992,6 @@ describe("bubble menu", () => {
       });
       expect(ed.markdown()).toContain("[zeta](/docs/page)");
 
-      // Remove existing link
       await ed.selectSubstring("zeta");
       await act(async () => fireEvent.click(within(ed.container).getByRole("button", { name: "Link" })));
       await act(async () =>
@@ -1048,14 +999,12 @@ describe("bubble menu", () => {
       );
       expect(ed.markdown()).not.toContain("[zeta]");
 
-      // Turn into from bubble menu
       await ed.selectSubstring("Second paragraph");
       await act(async () => fireEvent.click(within(ed.container).getByRole("button", { name: "Turn into" })));
       const turnMenu = within(ed.container).getByRole("menu", { name: "Turn into" });
       await act(async () => fireEvent.click(within(turnMenu).getByRole("menuitem", { name: "Heading 2" })));
       expect(ed.markdown()).toContain("## Second paragraph.");
 
-      // Comment on selection from bubble menu
       await ed.selectSubstring("Second paragraph");
       await act(async () =>
         fireEvent.click(within(ed.container).getByRole("button", { name: "Comment on the selection" })),
@@ -1078,7 +1027,6 @@ describe("bubble menu", () => {
       await act(async () => fireEvent.keyDown(toolbar, { key: "Escape" }));
       expect(within(ed.container).queryByRole("toolbar", { name: "Formatting" })).toBeNull();
 
-      // Selecting a different word reopens it, collapsing selection closes it.
       await ed.selectSubstring("line");
       expect(within(ed.container).getByRole("toolbar", { name: "Formatting" })).toBeDefined();
       await act(async () => {
@@ -1117,7 +1065,6 @@ describe("lateral block handle and BlockMenu", () => {
   test("+ button inserts an empty paragraph below, opens the / menu, and Escape leaves zero residual text", async () => {
     const ed = await openInteractive("First block.\n\nSecond block.\n", { editable: true });
     try {
-      // Place cursor in the first block, then click "+".
       await act(async () => {
         ed.ref.current?.selectRange(2, 2);
       });
@@ -1127,7 +1074,6 @@ describe("lateral block handle and BlockMenu", () => {
       const slashMenu = within(ed.container).getByRole("listbox", { name: "Turn into" });
       expect(slashMenu).toBeDefined();
 
-      // Pressing Escape dismisses the `/` menu without leaving `/` or any stray text.
       await act(async () => fireEvent.keyDown(ed.text, { key: "Escape" }));
       expect(within(ed.container).queryByRole("listbox")).toBeNull();
       const paragraphs = ed.text.querySelectorAll("p");
@@ -1135,7 +1081,6 @@ describe("lateral block handle and BlockMenu", () => {
       expect(paragraphs[1]?.textContent).toBe("");
       expect(ed.text.textContent).not.toContain("/");
 
-      // Clicking `+` again and picking Heading 1 turns the inserted paragraph into a heading.
       await act(async () => {
         ed.ref.current?.selectRange(2, 2);
       });
@@ -1155,7 +1100,6 @@ describe("lateral block handle and BlockMenu", () => {
     try {
       const grip = () => within(ed.container).getByRole("button", { name: "Block actions" });
 
-      // Open on first block: Move up disabled, Move down enabled.
       await act(async () => {
         ed.ref.current?.selectRange(2, 2);
       });
@@ -1168,7 +1112,6 @@ describe("lateral block handle and BlockMenu", () => {
         (within(menu()).getByRole("menuitem", { name: "Move down" }) as HTMLButtonElement).disabled,
       ).toBe(false);
 
-      // Move first block down -> now it is last, so Move down becomes disabled and Move up enabled.
       await act(async () => fireEvent.click(within(menu()).getByRole("menuitem", { name: "Move down" })));
       expect(ed.markdown()).toBe("Second block.\n\nFirst block.\n");
       expect(
@@ -1178,15 +1121,12 @@ describe("lateral block handle and BlockMenu", () => {
         false,
       );
 
-      // Move it back up -> order restored.
       await act(async () => fireEvent.click(within(menu()).getByRole("menuitem", { name: "Move up" })));
       expect(ed.markdown()).toBe("First block.\n\nSecond block.\n");
 
-      // Escape closes BlockMenu cleanly.
       await act(async () => fireEvent.keyDown(menu(), { key: "Escape" }));
       expect(within(ed.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
 
-      // Turn into Heading 2, then Checklist, then Toggle.
       await act(async () => {
         ed.ref.current?.selectRange(2, 2);
       });
@@ -1209,7 +1149,6 @@ describe("lateral block handle and BlockMenu", () => {
       expect(ed.markdown()).toBe("<details><summary>First block.</summary>\n\n</details>\n\nSecond block.\n");
       expect(ed.text.querySelector("details.wiki-toggle")).not.toBeNull();
 
-      // Duplicate the toggle block.
       await act(async () => {
         ed.ref.current?.selectRange(3, 3);
       });
@@ -1217,7 +1156,6 @@ describe("lateral block handle and BlockMenu", () => {
       await act(async () => fireEvent.click(within(menu()).getByRole("menuitem", { name: "Duplicate" })));
       expect(ed.text.querySelectorAll("details.wiki-toggle")).toHaveLength(2);
 
-      // Delete blocks until only one remains, then delete the last block: leaves a valid empty paragraph.
       for (let i = 0; i < 3; i++) {
         await act(async () => {
           ed.ref.current?.selectRange(2, 2);
@@ -1261,7 +1199,6 @@ describe("lateral block handle and BlockMenu", () => {
       );
       expect(within(ed.container).getByRole("menu", { name: "Block actions" })).toBeDefined();
 
-      // Remote peer prefixes Alpha while BlockMenu is open on Beta -> menu closes cleanly.
       await act(async () => typeAtBlock(ed.peer, 0, "Extended "));
       expect(within(ed.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
       expect(ed.markdown()).toBe("Extended Alpha\n\nBeta\n\nGamma\n");
@@ -1283,7 +1220,6 @@ describe("lateral block handle and BlockMenu", () => {
       );
       expect(within(ed.container).getByRole("menu", { name: "Block actions" })).toBeDefined();
 
-      // Remote peer deletes Beta (index 1).
       await act(async () => textOf(ed.peer).delete(1, 1));
       expect(within(ed.container).queryByRole("menu", { name: "Block actions" })).toBeNull();
       expect(ed.markdown()).toBe("Alpha\n\nGamma\n");
@@ -1306,7 +1242,6 @@ describe("lateral block handle and BlockMenu", () => {
       const written: Uint8Array[] = [];
       ed.doc.on("update", (u: Uint8Array) => written.push(u));
 
-      // Page drops to read-only (e.g. lock / 4409).
       await ed.setEditable(false);
       expect(within(ed.container).queryByRole("listbox")).toBeNull();
       await act(async () => {
@@ -1326,7 +1261,6 @@ describe("lateral block handle and BlockMenu", () => {
       expect(md2).toBe(md1);
     };
 
-    // 1. Paragraph with wiki_link, wiki_mention, wiki_raw -> Code block & Toggle preserve all atoms.
     const atomsBody = "See [[Plan]] with @(vanr:person:usr_1) and #tag.\n";
     const edCode = await openInteractive(atomsBody, { editable: true });
     try {
@@ -1368,7 +1302,6 @@ describe("lateral block handle and BlockMenu", () => {
       edToggle.unmount();
     }
 
-    // 2. Quoted list, quoted divider, and empty-summary toggle disable destructive heading/list conversions.
     const quotedList = "> - one\n> - two\n";
     const edQuotedList = await openInteractive(quotedList, { editable: true });
     try {
@@ -1433,8 +1366,6 @@ describe("lateral block handle and BlockMenu", () => {
       edEmptyToggle.unmount();
     }
 
-    // 3. A6: Quoted heading `> # Plan` -> Task list emits `- [ ] Plan` with md1 === md2;
-    // code block with blank line filters blank lines and whitespace-only code block disables Task list.
     const edQuotedHeading = await openInteractive("> # Plan\n", { editable: true });
     try {
       await act(async () => {
@@ -1485,7 +1416,6 @@ describe("lateral block handle and BlockMenu", () => {
       edWhitespaceCode.unmount();
     }
 
-    // 4. A7: Multiline code blocks (including #tag and URLs) -> Heading 3 and Toggle keep md1 === md2.
     for (const [source, expectedH3, expectedToggle] of [
       [
         "```\nAlpha\nBravo\n```\n",
@@ -1588,7 +1518,6 @@ describe("lateral block handle and BlockMenu", () => {
       );
       expect(within(ed.container).getByRole("listbox", { name: "Turn into" })).toBeDefined();
 
-      // Type "Heading into town" character/chunk by chunk: space clears the forced trigger permanently.
       await act(async () => {
         ed.ref.current?.insertText("Heading");
       });
@@ -1599,7 +1528,6 @@ describe("lateral block handle and BlockMenu", () => {
       });
       expect(within(ed.container).queryByRole("listbox")).toBeNull();
 
-      // Move cursor right after "Heading": the slash menu must stay closed.
       const range = await ed.selectSubstring("Heading");
       await act(async () => {
         ed.ref.current?.selectRange(range.to, range.to);
@@ -1622,7 +1550,6 @@ describe("lateral block handle and BlockMenu", () => {
         fireEvent.mouseUp(grip);
         fireEvent.click(grip);
       });
-      // Advance animation frames to verify Milkdown's mouseup handler does not steal focus.
       await act(async () => {
         await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       });
@@ -1665,7 +1592,6 @@ describe("lateral block handle and BlockMenu", () => {
       });
       expect(within(ed.container).queryByRole("toolbar", { name: "Formatting" })).toBeNull();
 
-      // Code block starts right after "Alpha" paragraph (nodeSize = 7).
       await act(async () => {
         ed.ref.current?.selectNode(7);
       });
@@ -1694,7 +1620,6 @@ describe("lateral block handle and BlockMenu", () => {
   });
 
   test("S1/A2 (round 4): remote move, synced two-editor identical duplicate delete, and local move + remote prefix close BlockMenu safely", async () => {
-    // (a) Peer moves Beta down by rewriting Yjs element text at indices 1 and 2 (as y-prosemirror does).
     const edMove = await openInteractive("Alpha\n\nBeta\n\nGamma\n", { editable: true });
     try {
       await edMove.selectSubstring("Beta");
@@ -1707,7 +1632,6 @@ describe("lateral block handle and BlockMenu", () => {
       );
       expect(within(edMove.container).getByRole("menu", { name: "Block actions" })).toBeDefined();
 
-      // Peer swaps Beta and Gamma in-place on the existing Y.XmlElements.
       await act(async () => {
         edMove.peer.transact(() => {
           typeAtBlock(edMove.peer, 1, "Gamma", true);
@@ -1720,8 +1644,6 @@ describe("lateral block handle and BlockMenu", () => {
       edMove.unmount();
     }
 
-    // (b) Two synced editors with Alpha, Beta, Beta, Gamma: both open BlockMenu on the first Beta;
-    // deleting in the second editor closes the first editor's BlockMenu immediately and keeps one Beta.
     const dupBody = "Alpha\n\nBeta\n\nBeta\n\nGamma\n";
     const { mine, theirs } = shared(dupBody);
     const first = await openInteractive(dupBody, { editable: true, doc: mine });
@@ -1751,7 +1673,6 @@ describe("lateral block handle and BlockMenu", () => {
       first.unmount();
     }
 
-    // (c) Local Move down keeps BlockMenu open on Beta, then a remote prefix in Alpha closes it immediately.
     const edLocalThenRemote = await openInteractive("Alpha\n\nBeta\n\nGamma\n", { editable: true });
     try {
       await edLocalThenRemote.selectSubstring("Beta");
@@ -2029,15 +1950,12 @@ describe("inline comment highlights and heading updates", () => {
     expect(mark.closest("p")?.textContent).toContain("valve on the right carefully");
     expect(mark.hasAttribute("data-active")).toBe(false);
 
-    // Proposals coexist cleanly without interference.
     expect(text.querySelectorAll(".wiki-proposed__old")).toHaveLength(1);
     expect(text.querySelector(".wiki-proposed__old")?.textContent).toBe("oven");
 
-    // Clicking the highlight notifies onSelectComment.
     fireEvent.click(mark);
     expect(selected).toEqual(["ann_second"]);
 
-    // Activating the comment updates its active class/attribute without touching Y.Doc.
     await act(async () => {
       view.rerender(screenOf({ body, comments, activeId: "ann_second" }));
     });
@@ -2047,13 +1965,11 @@ describe("inline comment highlights and heading updates", () => {
       expect(activeMark?.classList.contains("wiki-comment-mark--active")).toBe(true);
     });
 
-    // Initial headings emitted for PageToc.
     expect(headingSnapshots.at(-1)?.map((h) => [h.level, h.text])).toEqual([
       [1, "Overview"],
       [2, "Details"],
     ]);
 
-    // Zero Yjs updates emitted by rendering, updating, activating, or clicking highlights.
     expect(yUpdates).toBe(0);
     view.unmount();
   });
@@ -2093,7 +2009,6 @@ describe("inline comment highlights and heading updates", () => {
     const text = await within(view.container).findByRole("textbox", { name: "Text" });
     await waitFor(() => expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
 
-    // Edit the live document to add a prefix in the commented paragraph AND add a third heading.
     await act(async () => {
       editorRef.current?.setMarkdown(
         "# First\n\nPlease check the valve now.\n\n## Second\n\nDone.\n\n### Third\n",
@@ -2113,8 +2028,6 @@ describe("inline comment highlights and heading updates", () => {
   });
 
   test("S1/A2: never migrates highlight across formatting mismatch on Yjs peer edit and drops highlight when inline atoms are inserted or altered", async () => {
-    // (a) Left has **valve**, Right has plain valve. Replacing Right's valve with pump via a peer Y.Doc
-    // must leave zero highlights (never jump to Left's **valve**).
     const bodyFormatting =
       "## Left\n\nCheck the **valve** before closing.\n\n## Right\n\nCheck the valve before closing.\n";
     const { mine, theirs } = shared(bodyFormatting);
@@ -2148,7 +2061,6 @@ describe("inline comment highlights and heading updates", () => {
       text1.querySelector('[data-annotation-id="ann_right"]')?.closest("p")?.querySelector("strong"),
     ).toBeNull();
 
-    // Second Y.Doc peer replaces Right's "valve" with "pump" while keeping Left's "**valve**".
     const peerHost = document.createElement("div");
     document.body.appendChild(peerHost);
     const peerEditor = await Milkdown.make()
@@ -2189,7 +2101,6 @@ describe("inline comment highlights and heading updates", () => {
       view1.unmount();
     }
 
-    // (b1) target -> tar[[Wiki]]get drops highlight instead of matching across wiki_link atom.
     const bodyAtom = "Check target carefully.\n";
     const { mine: atomDoc } = shared(bodyAtom);
     const atomRef = createRef<EditorHandle>();
@@ -2227,7 +2138,6 @@ describe("inline comment highlights and heading updates", () => {
     await waitFor(() => expect(atomText.querySelectorAll(".wiki-comment-mark")).toHaveLength(0));
     atomView.unmount();
 
-    // (b2) Changing mention usr_1 -> usr_2 drops highlight instead of matching the altered atom.
     const bodyMention = "Ping @(vanr:person:usr_1) now.\n";
     const { mine: mentionDoc } = shared(bodyMention);
     const mentionRef = createRef<EditorHandle>();
@@ -2315,13 +2225,11 @@ describe("inline comment highlights and heading updates", () => {
         expect(text.querySelectorAll(".wiki-comment-mark").length).toBeGreaterThanOrEqual(3),
       );
 
-      // Both exact-same-span comments and the outer comment scroll cleanly.
       expect(editorRef.current?.scrollToComment("ann_outer")).toBe(true);
       expect(editorRef.current?.scrollToComment("ann_inner_1")).toBe(true);
       expect(editorRef.current?.scrollToComment("ann_inner_2")).toBe(true);
       expect(scrolled.length).toBe(3);
 
-      // Clicking "valve" opens the innermost (shortest) comment, not the outer span.
       const valveMark = [...text.querySelectorAll<HTMLElement>(".wiki-comment-mark")].find(
         (el) => el.textContent === "valve",
       );
@@ -2339,7 +2247,7 @@ describe("inline comment highlights and heading updates", () => {
     const body = "word\n\n".repeat(3000);
     const comments: WikiComment[] = [];
     for (let i = 0; i < 500; i++) {
-      const offset = (i * 5 + 2) * 6; // "word\n\n" is 6 chars; spread across 3000 blocks
+      const offset = (i * 5 + 2) * 6;
       comments.push(makeComment(`ann_perf_${i}`, anchorAt(body, offset, 4), "open"));
     }
 
@@ -2366,7 +2274,6 @@ describe("inline comment highlights and heading updates", () => {
         );
         expect(commentHighlightsKey.getState(withHighlights)?.resolved.size).toBe(500);
 
-        // Warm up once, then measure character insertion in EditorState.apply.
         const warm = withHighlights.apply(withHighlights.tr.insertText("a", 1));
         const start = performance.now();
         const afterType = warm.apply(warm.tr.insertText("b", 2));
@@ -2450,7 +2357,6 @@ describe("inline comment highlights and heading updates", () => {
       await waitFor(() => expect(text.textContent).toContain("Check the pump before closing."));
       expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(0);
       expect(editorRef.current?.scrollToComment("ann_right_ext")).toBe(false);
-      // Matches server locate() returning null on the serialized live draft.
       expect(locate(markdownOf(mine), rightAnchor)).toBeNull();
     } finally {
       peerEditor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
@@ -2492,7 +2398,6 @@ describe("inline comment highlights and heading updates", () => {
       const text = await within(view.container).findByRole("textbox", { name: "Text" });
       await waitFor(() => expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(1));
 
-      // Replacing plain `target` with `[[target|Other]]` must not highlight "Other".
       await act(async () => {
         editorRef.current?.setMarkdown("[[target|Other]]\n");
       });
@@ -2500,7 +2405,6 @@ describe("inline comment highlights and heading updates", () => {
       expect(text.querySelectorAll(".wiki-comment-mark")).toHaveLength(0);
       expect(editorRef.current?.scrollToComment("ann_plain")).toBe(false);
 
-      // Replacing with `![dog](target.png)` must not highlight the image atom.
       await act(async () => {
         editorRef.current?.setMarkdown("![dog](target.png)\n");
       });
@@ -2547,7 +2451,6 @@ describe("inline comment highlights and heading updates", () => {
         expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_mark")).not.toBeNull();
         expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_multi")).not.toBeNull();
 
-        // 1) Mark steps: edit `Spare.` -> `Spare!` so doc !== published, then toggle strong ON and OFF on `arg`.
         let spareDotPos = -1;
         let argPos = -1;
         view.state.doc.descendants((node, pos) => {
@@ -2570,7 +2473,6 @@ describe("inline comment highlights and heading updates", () => {
         view.dispatch(view.state.tr.removeMark(argPos, argPos + 3, strong));
         expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_mark")).not.toBeNull();
 
-        // 2) Multiline quote: insert and delete 1 character inside `target` (only touching block 0).
         view.dispatch(view.state.tr.insertText("x", argPos, argPos));
         expect(commentHighlightsKey.getState(view.state)?.resolved.get("ann_multi")).toBeNull();
 
@@ -2637,7 +2539,6 @@ describe("inline comment highlights and heading updates", () => {
           }
         };
 
-        // 1 missing highlight (edit inside quoted block at pos 7515), then type at pos 1.
         const oneMissing = base.apply(base.tr.insertText("x", 7515));
         expect(countNulls(oneMissing)).toBe(1);
         const res1 = measureKeystroke(oneMissing, 1);
@@ -2645,7 +2546,6 @@ describe("inline comment highlights and heading updates", () => {
         expect(res1.topDocCalls).toBeLessThanOrEqual(10);
         expect(res1.elapsed).toBeLessThan(100);
 
-        // 2 missing highlights (also edit at pos 3765), then type at pos 1.
         const twoMissing = oneMissing.apply(oneMissing.tr.insertText("x", 3765));
         expect(countNulls(twoMissing)).toBe(2);
         const res2 = measureKeystroke(twoMissing, 1);
@@ -2653,14 +2553,11 @@ describe("inline comment highlights and heading updates", () => {
         expect(res2.topDocCalls).toBeLessThanOrEqual(12);
         expect(res2.elapsed).toBeLessThan(100);
 
-        // Editing block 0 so it no longer contains "word" (pos 2) must not expand into neighbor block 1
-        // for single-block missing quotes, avoiding any full-doc canonical index scan.
         const resNoMatch = measureKeystroke(twoMissing, 2);
         expect(countNulls(resNoMatch.next)).toBe(2);
         expect(resNoMatch.topDocCalls).toBeLessThanOrEqual(4);
         expect(resNoMatch.elapsed).toBeLessThan(100);
 
-        // Continued typing inside the broken quote at pos 7515 also avoids full-doc scans.
         const resInside = measureKeystroke(oneMissing, 7515);
         expect(countNulls(resInside.next)).toBe(1);
         expect(resInside.topDocCalls).toBeLessThanOrEqual(4);
@@ -2727,7 +2624,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       expect(ed.text.querySelector('blockquote.wiki-callout[data-callout="tip"]')).not.toBeNull();
       expect(ed.text.querySelector('blockquote.wiki-callout[data-callout="warning"]')).not.toBeNull();
       expect(ed.text.querySelector('blockquote.wiki-callout[data-callout="note"]')).not.toBeNull();
-      // Plain blockquote stays a regular quote, never upgraded to a callout.
       expect(ed.text.querySelectorAll("blockquote:not(.wiki-callout)")).toHaveLength(1);
       expect(ed.text.querySelector(".wiki-diagram")).not.toBeNull();
       expect(ed.text.querySelector('details.wiki-toggle[data-open="true"]')).not.toBeNull();
@@ -2757,7 +2653,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
         }
       }
 
-      // Read-only shows language badge and hides/disables selector.
       const select = ed.text.querySelector<HTMLSelectElement>(".wiki-code__select");
       const badge = ed.text.querySelector<HTMLElement>(".wiki-code__lang");
       expect(select?.hidden).toBe(true);
@@ -2765,7 +2660,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       expect(badge?.hidden).toBe(false);
       expect(badge?.textContent).toBe("TypeScript");
 
-      // Copy button works in read-only mode and handles clipboard rejection cleanly.
       Object.defineProperty(navigator, "clipboard", {
         configurable: true,
         value: {
@@ -2796,7 +2690,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
         document.execCommand = origExec;
       }
 
-      // Switch to edit mode: selector becomes visible and switches language `ts` -> `python` -> `mermaid`.
       await ed.setEditable(true);
       expect(select?.hidden).toBe(false);
       expect(select?.disabled).toBe(false);
@@ -2823,7 +2716,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       ed.unmount();
     }
 
-    // Proposal decoration on a highlighted TypeScript code block stays intact alongside Shiki tokens.
     const propBody = "```ts\nconst answer = 42;\n```\n\nThe end.\n";
     const { mine } = shared(propBody);
     const propEditor = await open(mine, asksOn(propBody, ["const answer = 42;", "const answer = 99;"]));
@@ -2849,7 +2741,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       expect(title?.textContent).toBe("Info");
       expect(written).toEqual([]);
 
-      // Edit mode reveals the compact callout type selector and updates only the wiki_raw atom.
       await ed.setEditable(true);
       expect(select?.hidden).toBe(false);
       expect(title?.hidden).toBe(true);
@@ -2862,7 +2753,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       expect(md1).toBe("> [!warning] Check the pressure.\n>\n> Second line.\n\n> Regular quote.\n");
       expect(serialize(parse(md1))).toBe(md1);
 
-      // Plain blockquote stays untouched.
       expect(ed.text.querySelectorAll("blockquote:not(.wiki-callout)")).toHaveLength(1);
     } finally {
       ed.unmount();
@@ -2881,7 +2771,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       expect(details?.dataset.open).toBe("true");
       expect(trigger.getAttribute("aria-expanded")).toBe("true");
 
-      // Read-only: click collapses, Enter expands, Space collapses — all with ZERO Yjs writes.
       await act(async () => fireEvent.click(trigger));
       expect(details?.dataset.open).toBe("false");
       expect(trigger.getAttribute("aria-expanded")).toBe("false");
@@ -2895,13 +2784,11 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       expect(trigger.getAttribute("aria-expanded")).toBe("false");
       expect(written).toEqual([]);
 
-      // Switch to edit mode: collapsing/expanding still emits zero Yjs updates.
       await ed.setEditable(true);
       await act(async () => fireEvent.click(trigger));
       expect(details?.dataset.open).toBe("true");
       expect(written).toEqual([]);
 
-      // Editing inside toggle_summary and pressing Enter into body works cleanly.
       await ed.selectSubstring("steps");
       await act(async () => {
         const sel = ed.ref.current?.readSelection();
@@ -2939,14 +2826,12 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       expect(boxes()[1]?.checked).toBe(true);
       expect(boxes()[1]?.disabled).toBe(true);
 
-      // Clicking a read-only checkbox emits zero Yjs updates and never mutates the document.
       await act(async () => {
         fireEvent.click(boxes()[0] as HTMLInputElement);
       });
       expect(written).toEqual([]);
       expect(ed.markdown()).toBe(body);
 
-      // Switching to edit mode enables checkboxes and toggling updates Markdown.
       await ed.setEditable(true);
       expect(boxes()[0]?.disabled).toBe(false);
       await act(async () => {
@@ -2976,13 +2861,11 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       expect(within(listbox).getByRole("option", { name: "Image" })).toBeDefined();
       expect(within(listbox).getByRole("option", { name: "Attachment" })).toBeDefined();
 
-      // Insert a Warning callout from the slash menu.
       const warningOpt = within(listbox).getByRole("option", { name: "Warning callout" });
       await act(async () => fireEvent.mouseDown(warningOpt));
       expect(ed.text.querySelector('blockquote.wiki-callout[data-callout="warning"]')).not.toBeNull();
       expect(ed.markdown()).toContain("> [!warning]");
 
-      // Insert a Toggle from the slash menu.
       await act(async () =>
         fireEvent.click(within(ed.container).getByRole("button", { name: "Add block below" })),
       );
@@ -3014,12 +2897,10 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       expect(mermaidSelect.value).toBe("mermaid");
       expect(mermaidSelect.hidden).toBe(false);
 
-      // Read-only hides and disables the Mermaid language picker.
       await ed.setEditable(false);
       expect(mermaidSelect.hidden).toBe(true);
       expect(mermaidSelect.disabled).toBe(true);
 
-      // Edit mode restores it and lets the user switch back to typescript via UI.
       await ed.setEditable(true);
       expect(mermaidSelect.hidden).toBe(false);
       await act(async () => fireEvent.change(mermaidSelect, { target: { value: "typescript" } }));
@@ -3084,7 +2965,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       ed.unmount();
     }
 
-    // Invoking /toggle inside an existing toggle_summary keeps the toggle body intact.
     const existing = "<details><summary>Keep</summary>\n\nBody paragraph.\n\n</details>\n";
     const edToggle = await openInteractive(existing, { editable: true });
     try {
@@ -3103,7 +2983,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       edToggle.unmount();
     }
 
-    // Invoking /toggle on a paragraph with link, mention, tag, and image preserves all of them.
     const atomsBody = "[[Plan]] and @(vanr:person:usr_1) #tag ![pic](https://example.com/p.png)\n";
     const edAtoms = await openInteractive(atomsBody, { editable: true });
     try {
@@ -3214,7 +3093,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
         }
       };
 
-      // 1) Via typing `/toggle` at the start of the line and pressing Enter across synced Y.Docs.
       const { mine, theirs } = shared(body);
       const ed = await openInteractive(body, { editable: true, doc: mine });
       try {
@@ -3246,7 +3124,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
         ed.unmount();
       }
 
-      // 2) Via `turnBlockInto(..., "toggle")` directly through BlockMenu across synced Y.Docs.
       const pair = shared(body);
       const edTurn = await openInteractive(body, { editable: true, doc: pair.mine });
       try {
@@ -3290,7 +3167,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       const host = ed.text.querySelector<HTMLElement>(".wiki-base-embed__host");
       expect(host?.textContent).toContain("Base embeds are unavailable outside a workspace.");
 
-      // In read-only mode, language selector and source toggle are hidden and disabled.
       const select = ed.text.querySelector<HTMLSelectElement>(".wiki-base-embed__bar select");
       const sourceBtn = ed.text.querySelector<HTMLButtonElement>(".wiki-base-embed__bar button");
       expect(select?.hidden).toBe(true);
@@ -3299,7 +3175,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       expect(sourceBtn?.disabled).toBe(true);
       expect(written).toHaveLength(0);
 
-      // Entering edit mode exposes controls without writing to Yjs.
       await ed.setEditable(true);
       expect(select?.hidden).toBe(false);
       expect(select?.disabled).toBe(false);
@@ -3308,12 +3183,10 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       expect(sourceBtn?.disabled).toBe(false);
       expect(written).toHaveLength(0);
 
-      // Toggling source visibility is local UI state and emits zero Yjs updates.
       await act(async () => fireEvent.click(sourceBtn as HTMLButtonElement));
       expect(ed.text.querySelector<HTMLElement>(".wiki-base-embed")?.dataset.source).toBe("open");
       expect(written).toHaveLength(0);
 
-      // Simulate 4409 lock (editable drops to false): controls hide, source collapses, stale events write nothing.
       await ed.setEditable(false);
       expect(ed.text.querySelector<HTMLElement>(".wiki-base-embed")?.dataset.source).toBe("closed");
       expect(select?.hidden).toBe(true);
@@ -3324,7 +3197,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       expect(written).toHaveLength(0);
       expect(markdownOf(mine)).toBe(body);
 
-      // Back in edit mode, switching language `base` -> `typescript` unmounts the portal cleanly.
       await ed.setEditable(true);
       await act(async () => {
         if (select) fireEvent.change(select, { target: { value: "typescript" } });
@@ -3333,7 +3205,6 @@ describe("rich blocks: shiki code blocks, callouts, toggles, checkboxes, and cat
       expect(ed.text.querySelectorAll(".wiki-code")).toHaveLength(1);
       expect(ed.markdown()).toContain("```typescript\n");
 
-      // Switching `typescript` -> `base` remounts the base embed portal.
       const codeSelect = within(ed.text).getByRole("combobox", {
         name: "Code language",
       }) as HTMLSelectElement;
@@ -3468,7 +3339,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
 
     const ed = await openMentionEditor("Hello.\n\n`code`\n\n```\nfence\n```\n", { searchMentions });
     try {
-      // Mid-email never triggers `@`.
       await act(async () => {
         ed.ref.current?.selectRange(7, 7);
         ed.ref.current?.insertText(" a@b.com");
@@ -3476,16 +3346,13 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       await new Promise((r) => setTimeout(r, 150));
       expect(within(ed.container).queryByRole("listbox", { name: "Mention or link" })).toBeNull();
 
-      // Inside inlineCode never triggers `@`.
       await act(async () => {
-        // Position inside `code`
         ed.ref.current?.selectRange(19, 19);
         ed.ref.current?.insertText(" @ana");
       });
       await new Promise((r) => setTimeout(r, 150));
       expect(within(ed.container).queryByRole("listbox", { name: "Mention or link" })).toBeNull();
 
-      // Inside code block never triggers `@`.
       const mdBeforeFence = ed.ref.current?.readMarkdown() ?? "";
       expect(mdBeforeFence).toContain("fence");
       await act(async () => {
@@ -3495,7 +3362,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       await new Promise((r) => setTimeout(r, 150));
       expect(within(ed.container).queryByRole("listbox", { name: "Mention or link" })).toBeNull();
 
-      // After opening parenthesis `(` in normal text triggers `@` and inserts opaque entity mention.
       await act(async () => {
         ed.ref.current?.selectRange(1, 1);
         ed.ref.current?.insertText("(@conf");
@@ -3508,7 +3374,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
 
       const savedMd = markdownOf(ed.mine);
       expect(savedMd).toContain("(@(vanr:person:usr_secret)");
-      // Sensitive entity label is NEVER persisted in Markdown.
       expect(savedMd).not.toContain("Confidential Person Name");
     } finally {
       ed.unmount();
@@ -3537,7 +3402,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       });
       await waitFor(() => expect(searchMentions).toHaveBeenCalledTimes(2));
 
-      // Resolve the NEWER query first, then the OLDER query late.
       await act(async () => {
         resolvers[1]?.([
           {
@@ -3565,7 +3429,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       expect(within(ed.container).queryByRole("option", { name: /Stale Agent/ })).toBeNull();
       expect(within(ed.container).getByRole("option", { name: /Fresh Agent/ })).toBeDefined();
 
-      // Transitioning to read-only (e.g. lock 4409) immediately closes the menu without Yjs updates.
       const writes: Uint8Array[] = [];
       ed.mine.on("update", (u: Uint8Array) => writes.push(u));
       await ed.setEditable(false);
@@ -3587,7 +3450,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
 
     const ed = await openMentionEditor("See \n", { onCreateSubpage });
     try {
-      // Duplicate title "Notes" inserts [[notes-ops|Notes]].
       await act(async () => {
         ed.ref.current?.selectRange(5, 5);
         ed.ref.current?.insertText("[[Notes");
@@ -3599,7 +3461,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       });
       expect(markdownOf(ed.mine)).toContain("[[notes-ops|Notes]]");
 
-      // Create subpage via `[[Brand New`, then lock editor before creation completes -> zero Yjs writes after lock.
       await act(async () => {
         ed.ref.current?.insertText(" [[Brand New");
       });
@@ -3662,7 +3523,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
     });
     const openAddress = mock(() => {});
 
-    // 205 unique refs + duplicates to prove deduplication and <=200 chunking.
     const extraRefs = Array.from({ length: 204 }, (_, i) => `@(vanr:issue:iss_${i})`).join(" ");
     const body = `Ping @(vanr:person:usr_ana) again @(vanr:person:usr_ana) and @(vanr:sector:sec_hidden) ${extraRefs}\n`;
     const { mine, theirs } = shared(body);
@@ -3686,17 +3546,14 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       const chipLink = chipLinks[0];
       expect(chipLink?.getAttribute("href")).toBe("/workspace/w/dm/person/usr_ana");
 
-      // Redacted mention renders neutral span without link or leaked id/title.
       const redacted = ed.text.querySelector('[data-mention-id="sec_hidden"] [data-restricted="true"]');
       expect(redacted?.textContent).toBe("Restricted item");
       expect(redacted?.tagName).toBe("SPAN");
 
-      // Clicking a resolved chip navigates and emits zero Yjs updates.
       if (chipLink) fireEvent.click(chipLink);
       expect(openAddress).toHaveBeenCalledWith("/workspace/w/dm/person/usr_ana");
       expect(writes).toEqual([]);
 
-      // Remote Yjs edit introducing a new wiki_mention triggers incremental resolution with zero local Yjs updates.
       await act(async () => {
         prosemirrorToYXmlFragment(parse("Remote @(vanr:agent:agt_live).\n"), textOf(theirs));
       });
@@ -3725,7 +3582,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       fireEvent.mouseLeave(link);
       expect(within(ed.container).queryByRole("tooltip", { name: "Page preview" })).toBeNull();
 
-      // Keyboard focus opens preview and Escape dismisses it.
       fireEvent.focus(link);
       expect(await within(ed.container).findByRole("tooltip", { name: "Page preview" })).toBeDefined();
       fireEvent.keyDown(document, { key: "Escape" });
@@ -3751,7 +3607,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
 
     const ed = await openMentionEditor("Hello \n", { searchMentions, onCreateSubpage });
     try {
-      // 1) Type `@a` and resolve with Ana.
       await act(async () => {
         ed.ref.current?.selectRange(7, 7);
         ed.ref.current?.insertText("@a");
@@ -3770,7 +3625,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       });
       expect(await within(ed.container).findByRole("option", { name: /Ana/ })).toBeDefined();
 
-      // 2) Type `l` (`@al`) and immediately press Enter while debouncing/pending -> must NOT insert Ana or create subpage.
       await act(async () => {
         ed.ref.current?.insertText("l");
         fireEvent.keyDown(ed.text, { key: "Enter" });
@@ -3778,7 +3632,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       expect(markdownOf(ed.mine)).not.toContain("@(vanr:person:usr_ana)");
       expect(onCreateSubpage).not.toHaveBeenCalled();
 
-      // Even after the debounce fires and `searchMentions("al")` is still in flight, Enter must NOT select or create.
       await waitFor(() => expect(pending.get("al")?.length).toBe(1));
       expect(within(ed.container).queryByRole("option", { name: /Create subpage/ })).toBeNull();
       await act(async () => {
@@ -3787,7 +3640,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       expect(markdownOf(ed.mine)).not.toContain("@(vanr:person:usr_ana)");
       expect(onCreateSubpage).not.toHaveBeenCalled();
 
-      // Once `al` resolves with Alan, Enter inserts Alan cleanly.
       await act(async () => {
         pending.get("al")?.[0]?.([
           {
@@ -3820,7 +3672,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
     );
     const searchMentions = mock(async () => []);
 
-    // Case 1: remote peer prepends "B. @Child care. " -> tracked span shifts and replaces only original A. @Child.
     const edShift = await openMentionEditor("A.\n", { searchMentions, onCreateSubpage });
     try {
       await act(async () => {
@@ -3835,7 +3686,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       });
       expect(onCreateSubpage).toHaveBeenCalledTimes(1);
 
-      // Remote peer inserts "B. @Child care. " at the start of paragraph 0 via synced `theirs` Y.Doc.
       await act(async () => {
         typeAtBlock(edShift.theirs, 0, "B. @Child care. ");
       });
@@ -3850,7 +3700,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       edShift.unmount();
     }
 
-    // Case 2: remote peer overwrites the trigger span -> insertion is cancelled with zero local Yjs writes.
     let resolveSecond: ((page: { slug: string; title: string } | null) => void) | null = null;
     const onCreateSecond = mock(
       (_title: string) =>
@@ -3874,7 +3723,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
         fireEvent.mouseDown(createOpt);
       });
 
-      // Remote peer deletes/overwrites the paragraph containing @Child.
       await act(async () => {
         typeAtBlock(edCancel.theirs, 0, "Rewritten remotely.", true);
       });
@@ -3908,7 +3756,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
     );
     const ed = await openMentionEditor("`@foo` tail\n", { searchMentions });
     try {
-      // Place cursor right after `@foo` (outside inlineCode, before " tail") and type "bar".
       await act(async () => {
         ed.ref.current?.selectRange(6, 6);
         ed.ref.current?.insertText("bar");
@@ -3944,7 +3791,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       });
       expect(onCreateSubpage).toHaveBeenCalledTimes(1);
 
-      // Exit editing, then re-enter editing before the create request finishes.
       await ed.setEditable(false);
       await ed.setEditable(true);
 
@@ -3973,7 +3819,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
         },
       ],
     );
-    // Server ACL omits / denies usr_revoked on resolve.
     const resolveMentions = mock(async (): Promise<WikiResolvedMention[]> => []);
 
     const ed = await openMentionEditor("Ask \n", { searchMentions, resolveMentions });
@@ -4021,13 +3866,11 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
       expect(await within(ed.text).findByRole("link", { name: "@Alice" })).toBeDefined();
       expect(resolveMentions).toHaveBeenCalledTimes(1);
 
-      // Remove the only occurrence of usr_alice from the document.
       await act(async () => {
         ed.ref.current?.setMarkdown("Cleared.\n");
       });
       await waitFor(() => expect(within(ed.text).queryByRole("link", { name: "@Alice" })).toBeNull());
 
-      // Access is revoked, then the same mention ID is re-inserted.
       allowed = false;
       await act(async () => {
         ed.ref.current?.setMarkdown("Again @(vanr:person:usr_alice).\n");
@@ -4071,7 +3914,6 @@ describe("@ mentions, [[ links, batch resolution and hover preview (PR 9b)", () 
         ).toBe("Restricted item"),
       );
 
-      // Network recovers -> online event retries failed refs without writing to Yjs.
       fail = false;
       await act(async () => {
         window.dispatchEvent(new Event("online"));

@@ -1,6 +1,3 @@
-// Floating autocomplete menu for `@` entity mentions and `[[` wiki links: groups results by kind,
-// supports keyboard selection without stealing editor focus, disambiguates duplicate page titles
-// with `[[slug|title]]`, and offers quick subpage creation.
 import {
   WIKI_MENTION_SEARCH_KINDS,
   type WikiMentionCandidate,
@@ -105,11 +102,7 @@ const KIND_LABEL_KEY: Record<
   issue: "mention.kind.issue",
 };
 
-/**
- * Formats a `[[...]]` wiki link for a chosen page. Always emits `[[slug|title]]` when the title
- * is ambiguous across readable pages (duplicate titles, alias/slug collisions, or special chars)
- * so backlinks and rename rewriting stay unambiguous (F9).
- */
+/** Formats a [[slug|title]] link when titles are ambiguous or contain special chars. */
 export function formatPageWikiLink(
   target: { slug: string; title: string },
   pages: readonly PageSummaryCandidate[],
@@ -177,7 +170,6 @@ export function formatPageWikiLink(
   return `${prefix}[[${target.title}${rest}]]`;
 }
 
-/** Builds ranked page items plus an optional "Create subpage" option for the `[[` trigger. */
 export function buildLinkMenuItems(
   query: string,
   pages: readonly PageSummaryCandidate[],
@@ -215,7 +207,6 @@ export function buildLinkMenuItems(
   return items;
 }
 
-/** Groups `@` search candidates by entity kind and appends "Create subpage" when no page matches exactly. */
 export function buildMentionMenuItems(
   query: string,
   candidates: readonly WikiMentionCandidate[],

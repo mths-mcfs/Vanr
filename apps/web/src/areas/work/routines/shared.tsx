@@ -1,5 +1,3 @@
-// What the routines' views share: the address of each view in the query string, the way back from a sub-view, the
-// switch that turns a routine on and off, and how its last result reads.
 import { useApiMutation } from "@vanr/client/react";
 import type { Routine } from "@vanr/contract";
 import { Switch } from "@vanr/ui";
@@ -11,10 +9,6 @@ import { useMessages } from "../../../i18n/react.tsx";
 import { useRelativeTime } from "../../../i18n/relative-time.tsx";
 import { useOutcome } from "../issues/shared.tsx";
 
-/**
- * Where the screen is: the list (nothing), a new routine (`view=new`), one routine (`routine`), and that routine's
- * editor, test, graph or versions (`view`) or one of its runs (`run`).
- */
 export const RoutineAddress = z.object({
   routine: z.string().min(1).optional(),
   view: z.enum(["new", "edit", "test", "graph", "versions"]).optional(),
@@ -23,11 +17,9 @@ export const RoutineAddress = z.object({
 export type RoutineAddress = z.infer<typeof RoutineAddress>;
 export const LIST: RoutineAddress = {};
 
-/** An address as the query string carries it: only the parts that are set. */
 const searchOf = (address: RoutineAddress): Record<string, string> =>
   Object.fromEntries(Object.entries(address).filter(([, value]) => value !== undefined));
 
-/** Moves the screen to another of its views. */
 export function useRoutineGo(workspaceId: string) {
   const go = useGo();
   return useCallback(
@@ -37,7 +29,6 @@ export function useRoutineGo(workspaceId: string) {
   );
 }
 
-/** The element a row is a link with: the screen at another of its views. */
 export function routineLink(workspaceId: string, address: RoutineAddress, className?: string) {
   return (
     <AppLink
@@ -49,7 +40,6 @@ export function routineLink(workspaceId: string, address: RoutineAddress, classN
   );
 }
 
-/** The quiet way back from a view to the one it opened from. */
 export function BackLink({
   workspaceId,
   to,
@@ -67,10 +57,6 @@ export function BackLink({
   );
 }
 
-/**
- * Turns a routine on or off. In a list row its name is only heard; on a routine's own view it shows a caption at
- * its start.
- */
 export function RoutineSwitch({
   workspaceId,
   routine,
@@ -111,7 +97,6 @@ export function RoutineSwitch({
   );
 }
 
-/** How a routine's last run went, in a few words: running now, never ran, or its result and when. */
 export function useLastResult(): (routine: Routine) => string {
   const t = useMessages("work");
   const ago = useRelativeTime();

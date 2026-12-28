@@ -1,8 +1,3 @@
-// Interactive collapsible toggle blocks (`<details><summary>...</summary>...</details>`).
-// Collapse state is purely visual (local to the mounted DOM): collapsing or expanding never
-// dispatches a ProseMirror transaction and never mutates the Y.Doc. Both `toggle_summary` and
-// the body `block*` stay inline-editable in edit mode, while the chevron button works with
-// pointer and keyboard (Enter / Space) in both edit and read-only modes.
 import type { MilkdownPlugin } from "@milkdown/kit/ctx";
 import type { Node as ProseMirrorNode } from "@milkdown/kit/prose/model";
 import { Plugin, PluginKey, TextSelection } from "@milkdown/kit/prose/state";
@@ -55,8 +50,7 @@ class ToggleView implements NodeView {
     private readonly text: () => ToggleText,
   ) {
     this.dom.className = "wiki-toggle";
-    // Keep native `<details>` open so the browser never hides `<summary>` or hijacks Space while
-    // editing; visual collapse is driven cleanly by `data-open`.
+    // Keep <details> open so Space never toggles it while editing; data-open drives collapse.
     this.dom.open = true;
     this.dom.dataset.open = "true";
     this.dom.addEventListener("toggle", this.#keepNativeOpen);
@@ -153,7 +147,6 @@ class ToggleSummaryView implements NodeView {
       ctrl.toggle();
       return;
     }
-    // Fallback if mounted without ToggleView.
     const next = this.#button.getAttribute("aria-expanded") !== "true";
     this.#button.setAttribute("aria-expanded", String(next));
     const labels = this.text();
@@ -209,10 +202,6 @@ class ToggleSummaryView implements NodeView {
 
 const toggleKeymapKey = new PluginKey("wiki-toggle-keymap");
 
-/**
- * Pressing Enter inside `toggle_summary` moves into (or creates) the first body paragraph inside
- * the toggle and expands the toggle locally so the user sees what they are editing.
- */
 function handleSummaryEnter(view: EditorView, event: KeyboardEvent): boolean {
   if (
     !view.editable ||
@@ -270,7 +259,6 @@ function handleSummaryEnter(view: EditorView, event: KeyboardEvent): boolean {
   return true;
 }
 
-/** Registers interactive toggle NodeViews (`toggle` + `toggle_summary`) and Enter key handling. */
 export function toggles(text: () => ToggleText): MilkdownPlugin[] {
   return [
     $view(toggleNode.node, () => (node) => new ToggleView(node, text)),

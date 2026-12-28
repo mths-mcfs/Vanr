@@ -1,6 +1,3 @@
-// Wiki whiteboard launcher & editor dialog: lists workspace `.excalidraw` files / wiki attachments,
-// lets members create new `.excalidraw` boards synced to workspace files, and lazy-loads
-// Excalidraw strictly on demand inside Suspense.
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { type KeyPrefix, prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";

@@ -1,8 +1,3 @@
-// ClickUp-style project task list view: grouping (status/assignee/priority/dueDate/none) with
-// collapsible groups, deduplicated subtask nesting up to 3 levels (keeping orphan subtasks visible
-// with a subtle parent indicator when filtered), inline editable cells, archived badge + restore,
-// quick-add at the end of each group inheriting the group's field, multi-select checkboxes (100 max)
-// with floating BulkActionBar, and fail-closed read-only mode when !canEdit or list sync fails.
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
@@ -113,14 +108,6 @@ type TreeRow = {
   readonly isOrphanSubtask: boolean;
 };
 
-/**
- * Builds deduplicated tree rows for one group:
- * - Subtasks whose parent is in the same group nest beneath their parent (ordered by subtaskPosition,
- *   then number, then id) and never duplicate at the group root.
- * - Subtasks whose parent is filtered out or in another group stay visible at root with
- *   `isOrphanSubtask: true`.
- * - Collapsing a parent hides its nested subtree while keeping the parent row and its count visible.
- */
 function buildGroupRows(
   groupIssues: readonly Issue[],
   sortBy: ProjectSortBy,
@@ -229,9 +216,7 @@ export function ProjectListView({
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set());
   const [collapsedParents, setCollapsedParents] = useState<ReadonlySet<string>>(() => new Set());
   const [restoringIds, setRestoringIds] = useState<ReadonlySet<string>>(() => new Set());
-  // S2: keep confirmed PATCH results in a local overlay (never calling setQueriesData on listIssues,
-  // which would erase listIssues's error state) and serialize PATCHes per issueId so out-of-order
-  // responses can never overwrite newer confirmed fields.
+  // Keep confirmed PATCH results in a local overlay to avoid erasing listIssues error state.
   const [confirmedIssues, setConfirmedIssues] = useState<
     ReadonlyMap<string, { issue: Issue; confirmedAfterSeq: number }>
   >(() => new Map());
@@ -241,7 +226,6 @@ export function ProjectListView({
   const pendingPatchCountsRef = useRef<Map<string, number>>(new Map());
   const [syncLockSeq, setSyncLockSeq] = useState<number | null>(null);
 
-  // Reset selection and local confirmed overlays when switching projects.
   const prevProjectIdRef = useRef(project.id);
   useEffect(() => {
     if (prevProjectIdRef.current !== project.id) {
@@ -252,8 +236,7 @@ export function ProjectListView({
     }
   }, [project.id]);
 
-  // S2: explicit sync lock engages on listIssues error and clears ONLY when a real successful
-  // fetch of the active listIssues variant completes (`issuesError === null` and `issuesVariantSyncSeq` advances).
+  // Engage sync lock on listIssues error; clear only after a successful active variant fetch.
   useEffect(() => {
     if (issuesError !== null) {
       setSyncLockSeq((current) => current ?? issuesVariantSyncSeq);
@@ -281,9 +264,7 @@ export function ProjectListView({
     [confirmedIssues.size, issues, resolveIssue],
   );
 
-  // S1: intersect selection with current project & includeArchived scope (`allProjectIssues`),
-  // dropping tasks that left the project or were hidden when Archived was turned off, while
-  // preserving selection across local search and FilterBuilder narrowing.
+  // Intersect selection with current project/archived scope, keeping it across local filters.
   const validProjectIssueIds = useMemo(
     () => new Set(effectiveAllProjectIssues.map((issue) => issue.id)),
     [effectiveAllProjectIssues],
@@ -321,7 +302,6 @@ export function ProjectListView({
     [effectiveAllProjectIssues, effectiveSelectedIds],
   );
 
-  // Fetch work tags once at list level so rows don't open N subscriptions.
   const tagsQuery = useApiQuery("listWorkTags", {
     workspaceId,
     query: { projectId: project.id },
@@ -333,8 +313,7 @@ export function ProjectListView({
     [project.id, tagsQuery.data],
   );
 
-  // S2: never call setQueriesData on listIssues (so a mutation never clears listIssues's error state).
-  // Instead store the confirmed response in `confirmedIssues` and invalidate queries afterward.
+  // Never call setQueriesData on listIssues; store confirmed responses locally and invalidate.
   const updateIssue = useApiMutation("updateIssue", {
     onSuccess: (updated) => {
       const confirmedAfterSeq = latestSyncSeqRef.current;
@@ -367,7 +346,7 @@ export function ProjectListView({
     ],
   });
 
-  // S2: serialize PATCHes per issueId so two edits on the same task never race or settle out of order.
+  // Serialize PATCHes per issueId so concurrent edits never settle out of order.
   const patchIssue: PatchIssueFn = useCallback(
     (issueId: string, body: IssuePatch) => {
       const prev = issuePatchQueuesRef.current.get(issueId) ?? Promise.resolve();
@@ -395,8 +374,7 @@ export function ProjectListView({
     [updateIssue, workspaceId],
   );
 
-  // S2: block stale writes when listIssues sync failed or when a stale listIssues variant
-  // (e.g. toggling includeArchived) is refreshing its cached data.
+  // Block stale writes on sync error or stale-variant refetch.
   const syncLocked = issuesError !== null || syncLockSeq !== null || issuesStaleFetching;
   const effectiveCanEdit = canEdit && !syncLocked;
 
@@ -492,7 +470,7 @@ export function ProjectListView({
         return a.label.localeCompare(b.label);
       });
       return entries.map((entry) => {
-        // S5: never allow quick-add to assign a new task to a former private-project member.
+        // Never let quick-add assign a task to a former private-project member.
         const isAssignableMember =
           entry.personId === null || (assignablePeopleReady && assignableIds.has(entry.personId));
         return {
@@ -531,7 +509,6 @@ export function ProjectListView({
       })).filter((group) => group.items.length > 0);
     }
 
-    // groupBy === "dueDate"
     const buckets: Record<"overdue" | "today" | "upcoming" | "noDate", Issue[]> = {
       overdue: [],
       today: [],
@@ -656,8 +633,7 @@ export function ProjectListView({
     });
   }, []);
 
-  // S6: use per-issue queued mutateAsync + try/finally so concurrent edits on other rows never
-  // hijack the observer callback and leave a row stuck in restoring state.
+  // Per-issue queued mutateAsync + try/finally prevents concurrent rows sticking in restoring state.
   const handleRestore = async (issue: Issue) => {
     if (!effectiveCanEdit || restoringIds.has(issue.id)) return;
     setRestoringIds((current) => new Set(current).add(issue.id));
@@ -677,7 +653,7 @@ export function ProjectListView({
   };
 
   const handleQuickCreate = async (title: string, defaults: Partial<IssueInput>) => {
-    // S5 defense-in-depth: never send an assignee outside assignablePeople on private projects.
+    // Defense-in-depth: omit assignees outside assignablePeople on private projects.
     const safeDefaults: Partial<IssueInput> =
       project.visibility === "private" &&
       defaults.assignee !== undefined &&
@@ -1040,10 +1016,7 @@ function ProjectListTaskRow({
   );
 }
 
-/**
- * Inline quick-add footer at the end of a group: Enter creates a task inheriting the group's field.
- * Stays mounted while open so typed drafts survive transient permission revalidation locks (S3).
- */
+/** Keeps open quick-add drafts mounted across transient revalidation locks. */
 function QuickAddFooter({
   groupLabel,
   canQuickAdd,

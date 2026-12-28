@@ -1,7 +1,3 @@
-// Embedded Base views in wiki pages: safe parsing/serialization, Markdown round-trip, cold-open
-// rendering across view types, explicit unavailable/missing-view states (never silently falling back
-// to the first view), `/base` picker with stale-request and double-click guards, and zero-Yjs-write
-// isolation in read-only and 4409-locked states.
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { Editor as Milkdown, parserCtx, serializerCtx } from "@milkdown/kit/core";
 import type { Node } from "@milkdown/kit/prose/model";
@@ -137,7 +133,6 @@ describe("embedded Base views on cold-opened wiki pages", () => {
     expect(within(table).getByDisplayValue("Dry")).toBeDefined();
     const openLink = within(embed).getByRole("link", { name: "Open Base" });
     expect(openLink.getAttribute("href")).toContain(`/bases/${tasks.id}`);
-    // Read-only page hides change-view and language-picker controls.
     expect(within(embed).queryByRole("button", { name: "Change view" })).toBeNull();
     expect(screen.queryByRole("combobox", { name: "Code language" })).toBeNull();
   });
@@ -286,7 +281,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       config: {},
     });
 
-    // Hold only Tasks' getBase response so Projects resolves first and Tasks arrives late (stale).
     let releaseTasks = () => {};
     const tasksGate = new Promise<void>((resolve) => {
       releaseTasks = resolve;
@@ -317,11 +311,9 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       const baseSelect = within(dialog).getByRole("combobox", { name: /Base/ }) as HTMLSelectElement;
       const submitBtn = within(dialog).getByRole("button", { name: "Embed view" }) as HTMLButtonElement;
 
-      // While Tasks' getBase is still pending, submit stays disabled.
       await waitFor(() => expect(baseSelect.value).toBe(tasks.id));
       expect(submitBtn.disabled).toBe(true);
 
-      // Switch to Projects while Tasks is still in flight.
       await act(async () => {
         fireEvent.change(baseSelect, { target: { value: projects.id } });
       });
@@ -330,7 +322,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       await waitFor(() => expect(viewSelect.disabled).toBe(false));
       expect([...viewSelect.options].map((o) => o.value)).toContain("bv_projects_list");
 
-      // Now release the stale Tasks response: Projects' view list and selection stay intact.
       await act(async () => {
         releaseTasks();
         await Promise.resolve();
@@ -343,7 +334,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       });
       expect(submitBtn.disabled).toBe(false);
 
-      // Double-click submit rapidly: only one ```base block is inserted.
       await act(async () => {
         fireEvent.click(submitBtn);
         fireEvent.click(submitBtn);
@@ -355,7 +345,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       expect(md).toContain(`"baseId": "${projects.id}"`);
       expect(md).toContain('"viewId": "bv_projects_list"');
 
-      // The inserted block mounts and renders the chosen Projects list view.
       const embed = await screen.findByRole("region", { name: "Projects: Project list" });
       expect(embed.getAttribute("data-view-type")).toBe("list");
     } finally {
@@ -374,21 +363,18 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       expect(await screen.findByText("The configured view is no longer available in “Tasks”.")).toBeDefined();
       expect(ed.written).toHaveLength(0);
 
-      // Open reconfigure picker in edit mode.
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: "Change view" }));
       });
       await screen.findByRole("dialog", { name: "Embed a Base view" });
       expect(ed.written).toHaveLength(0);
 
-      // Lock 4409 drops editable to false: picker closes immediately, edit controls vanish, zero Yjs writes.
       await ed.rerenderEditable(false);
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "Embed a Base view" })).toBeNull());
       expect(screen.queryByRole("button", { name: "Change view" })).toBeNull();
       expect(ed.written).toHaveLength(0);
       expect(markdownOf(ed.doc)).toBe(body);
 
-      // Re-enable edit mode and explicitly select the replacement Grid view (A3: never silent fallback).
       await ed.rerenderEditable(true);
       await act(async () => {
         fireEvent.click(await screen.findByRole("button", { name: "Change view" }));
@@ -451,7 +437,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       const socket = FakeCollabSocket.instances.at(-1);
       if (socket === undefined) throw new Error("expected live collab socket");
 
-      // Open source editor AND open Change view dialog before 4409 arrives.
       const langSelect = screen.getByRole("combobox", { name: "Code language" }) as HTMLSelectElement;
       const showCodeBtn = screen.getByRole("button", { name: "Show code" });
       await act(async () => {
@@ -473,7 +458,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       const updateBtn = within(dialog).getByRole("button", { name: "Update view" }) as HTMLButtonElement;
       expect(updateBtn.disabled).toBe(false);
 
-      // Spy on any outgoing Yjs frames after 4409.
       const sentAfter4409: Uint8Array[] = [];
       const origSend = socket.send.bind(socket);
       socket.send = (data) => {
@@ -484,8 +468,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
 
       const codeEl = document.querySelector<HTMLElement>(".wiki-base-embed__source code");
 
-      // In the VERY SAME synchronous act tick as serverClose(4409), attempt:
-      // 1) changing language to typescript, 2) clicking Update view, 3) pasting into source code.
       await act(async () => {
         socket.serverClose(4409, "page-locked");
         fireEvent.change(langSelect, { target: { value: "typescript" } });
@@ -523,7 +505,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       const embed = await screen.findByRole("region", { name: "Tasks: Grid" });
       await within(embed).findByRole("table", { name: "Grid" });
 
-      // Open Change view dialog on mine.
       await act(async () => {
         fireEvent.click(within(embed).getByRole("button", { name: "Change view" }));
       });
@@ -531,8 +512,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       const saveBtn = within(dialog).getByRole("button", { name: "Update view" }) as HTMLButtonElement;
       await waitFor(() => expect(saveBtn.disabled).toBe(false));
 
-      // Remote peer modifies the base block JSON to point to Projects; in the same tick, clicking
-      // Update view must not overwrite the peer's edit, and the dialog must close.
       const peerJson = serializeBaseEmbed({ baseId: projects.id, viewId: projectsView.id });
       await act(async () => {
         const block = textOf(pair.theirs).get(0);
@@ -547,7 +526,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       expect(markdownOf(pair.mine)).toContain(`"baseId": "${projects.id}"`);
       expect(markdownOf(pair.theirs)).toContain(`"baseId": "${projects.id}"`);
 
-      // Now open Change view again on the updated Projects embed and let remote peer delete the block.
       const updatedEmbed = await screen.findByRole("region", { name: "Projects: Grid" });
       await act(async () => {
         fireEvent.click(within(updatedEmbed).getByRole("button", { name: "Change view" }));
@@ -576,13 +554,11 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
     const tasksView = tasks?.views[0];
     if (tasks === undefined || tasksView === undefined) throw new Error("seeded Tasks base missing");
 
-    // Case 1: remote peer deletes the targeted paragraph -> picker cancels, never inserts after another paragraph.
     const body1 = "Alpha\n\nTarget\n\nOmega\n";
     const pair1 = sharedDocs(body1);
     const ed1 = await mountLiveEditor(server, body1, true, pair1.mine);
     try {
       await act(async () => {
-        // Doc positions: <p>Alpha</p> (0..7), <p>Target</p> (7..15) -> inner 8..14
         ed1.ref.current?.selectRange(8, 14);
         ed1.ref.current?.insertText("/base");
       });
@@ -594,7 +570,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       const embedBtn = within(dialog).getByRole("button", { name: "Embed view" }) as HTMLButtonElement;
       await waitFor(() => expect(embedBtn.disabled).toBe(false));
 
-      // Remote peer deletes that middle empty paragraph.
       await act(async () => {
         textOf(pair1.theirs).delete(1, 1);
       });
@@ -606,7 +581,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       ed1.unmount();
     }
 
-    // Case 2: selection moves to Omega before confirming -> still inserts at the original middle paragraph.
     const body2 = "Alpha\n\nTarget\n\nOmega\n";
     const pair2 = sharedDocs(body2);
     const ed2 = await mountLiveEditor(server, body2, true, pair2.mine);
@@ -623,7 +597,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       const embedBtn = within(dialog).getByRole("button", { name: "Embed view" }) as HTMLButtonElement;
       await waitFor(() => expect(embedBtn.disabled).toBe(false));
 
-      // Move selection into "Omega" before confirming.
       await act(async () => {
         ed2.ref.current?.selectRange(12, 12);
       });
@@ -646,12 +619,10 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
     const projectsView = projects?.views[0];
     if (projects === undefined || projectsView === undefined) throw new Error("seeded Projects base missing");
 
-    // Case 1: remote peer appends "!" to "Three" while /base is open on the middle paragraph.
     const body1 = "One\n\nMiddle\n\nThree\n";
     const pair1 = sharedDocs(body1);
     const ed1 = await mountLiveEditor(server, body1, true, pair1.mine);
     try {
-      // <p>One</p> (0..5), <p>Middle</p> (5..13 -> inner 6..12), <p>Three</p> (13..20)
       await act(async () => {
         ed1.ref.current?.selectRange(6, 12);
         ed1.ref.current?.insertText("/base");
@@ -673,7 +644,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
         expect(embedBtn.disabled).toBe(false);
       });
 
-      // Remote peer appends "!" to "Three".
       await act(async () => {
         const three = textOf(pair1.theirs).get(2);
         const yText = three instanceof Y.XmlElement ? three.get(0) : undefined;
@@ -681,7 +651,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
         yText.insert(yText.length, "!");
       });
 
-      // Dialog stays open with Projects / Grid still selected.
       expect(screen.getByRole("dialog", { name: "Embed a Base view" })).toBeDefined();
       expect(baseSelect.value).toBe(projects.id);
       expect(viewSelect.value).toBe(projectsView.id);
@@ -700,7 +669,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       ed1.unmount();
     }
 
-    // Case 2: remote peer inserts a new paragraph before "One" AND local selection moves to "Three".
     const body2 = "One\n\nMiddle\n\nThree\n";
     const pair2 = sharedDocs(body2);
     const ed2 = await mountLiveEditor(server, body2, true, pair2.mine);
@@ -726,14 +694,12 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
         expect(embedBtn.disabled).toBe(false);
       });
 
-      // Remote peer inserts "Zero" before "One".
       await act(async () => {
         const zero = new Y.XmlElement("paragraph");
         zero.insert(0, [new Y.XmlText("Zero")]);
         textOf(pair2.theirs).insert(0, [zero]);
       });
 
-      // Also move local selection into "Three".
       await act(async () => {
         ed2.ref.current?.selectRange(16, 16);
       });
@@ -762,7 +728,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
     const tasksView = tasks?.views[0];
     if (tasks === undefined || tasksView === undefined) throw new Error("seeded Tasks base missing");
 
-    // (a) Inserting /base into an empty doc creates a visible trailing paragraph and places caret there.
     const ed = await mountLiveEditor(server, "\n", true);
     try {
       await act(async () => {
@@ -781,7 +746,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       });
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "Embed a Base view" })).toBeNull());
 
-      // Typing/pasting immediately after /base lands in the visible trailing paragraph, NOT in the JSON!
       await act(async () => {
         ed.ref.current?.insertText("My note");
       });
@@ -793,7 +757,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
         ref: { baseId: tasks.id, viewId: tasksView.id },
       });
 
-      // (b) Selecting inside the folded ```base code block and trying to insert text is blocked while closed.
       await act(async () => {
         ed.ref.current?.selectRange(1, 1);
         ed.ref.current?.insertText("XYZ");
@@ -802,7 +765,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       expect(mdAfterBlocked).not.toContain("XYZ");
       expect(mdAfterBlocked).toBe(md);
 
-      // Explicitly clicking "Show code" opens the source and allows editing.
       await act(async () => {
         fireEvent.click(within(ed.container).getByRole("button", { name: "Show code" }));
       });
@@ -815,7 +777,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       ed.unmount();
     }
 
-    // (c) Page with ONLY a ```base block: pressing Enter in title never corrupts the folded JSON.
     const onlyBase = `\`\`\`base\n${serializeBaseEmbed({ baseId: tasks.id, viewId: tasksView.id })}\n\`\`\`\n`;
     setPageBody(server, onlyBase);
     FakeCollabSocket.seed = (doc) => prosemirrorToYXmlFragment(parse(onlyBase), textOf(doc));
@@ -857,11 +818,9 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       const body = `\`\`\`base\n${serializeBaseEmbed({ baseId: tasks.id, viewId: tasksView.id })}\n\`\`\`\n`;
       const ed = await mountLiveEditor(server, body, true);
       try {
-        // Warm the cache by letting the embed load Tasks.
         const embed = await screen.findByRole("region", { name: "Tasks: Grid" });
         await within(embed).findByRole("table", { name: "Grid" });
 
-        // Force getBase failure while cached Tasks data still exists.
         server.force("getBase", { kind: "error", status, code: "failed" }, 1 + QUERY_RETRIES);
         await act(async () => {
           fireEvent.click(within(embed).getByRole("button", { name: "Change view" }));
@@ -878,7 +837,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
           fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
         });
 
-        // Also force listBases failure while cached bases list still exists.
         server.unforce("getBase");
         server.force("listBases", { kind: "error", status, code: "failed" }, 1 + QUERY_RETRIES);
         await act(async () => {
@@ -923,7 +881,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       await waitFor(() => expect(viewSelect.value).toBe(extraView.id));
       expect(saveBtn.disabled).toBe(false);
 
-      // Remove `bv_temp_list` on the server and refresh getBase while the dialog is open.
       tasks.views = tasks.views.filter((each) => each.id !== extraView.id);
       await act(async () => {
         await ed.runtime.queryClient.invalidateQueries();
@@ -936,7 +893,6 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
           "The previously selected view is no longer available. Choose a replacement view.",
         ),
       ).toBeDefined();
-      // Must NOT silently write views[0].
       await act(async () => {
         fireEvent.click(saveBtn);
       });

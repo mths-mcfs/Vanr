@@ -1,9 +1,3 @@
-// Project calendar view (loaded on demand by ProjectShell): monthly and weekly grid synchronized
-// with ProjectShell's search, filters, archived toggle and TaskPeek. Distributes startDate..dueDate
-// spans across visible days with start/continuation/end markers, supports clicking a day to create
-// a dated task inline, accessible rescheduling (direct edit with startDate <= dueDate validation,
-// duration-preserving shifts, and drag-to-day), a discreet undated tasks tray, and fail-closed
-// write locking on !canEdit, listIssues sync errors, stale fetches, or 403/404 permission errors.
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { prefixKey, queryKey, useApiMutation, useVanrClient } from "@vanr/client/react";
@@ -167,8 +161,7 @@ export function ProjectCalendarView({
   const [dragOverDay, setDragOverDay] = useState<string | null>(null);
   const dragRef = useRef<DragPayload | null>(null);
 
-  // S2: keep confirmed PATCH responses in a local overlay without calling setQueriesData on
-  // listIssues (which would wipe listIssues's error state) and block concurrent/locked PATCHes per issue.
+  // Keep confirmed PATCHes in a local overlay so setQueriesData never clears listIssues error state.
   const [confirmedIssues, setConfirmedIssues] = useState<
     ReadonlyMap<string, { issue: Issue; confirmedAfterSeq: number }>
   >(() => new Map());
@@ -907,7 +900,6 @@ function TaskReschedulePopover({
   const inverted = hasInvertedDates(issue);
   const busy = saving || pending;
 
-  // Preserve an already-open draft across transient revalidation locks; hide trigger when closed & read-only.
   if (!canEdit && !open) return null;
 
   const handleOpenChange = (next: boolean) => {

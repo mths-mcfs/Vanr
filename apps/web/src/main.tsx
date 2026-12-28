@@ -13,7 +13,6 @@ const root = document.getElementById("root");
 if (root === null) throw new Error("web: #root is missing from index.html");
 
 const runtime = createRuntime({
-  // The one place the wire is chosen (see src/api/index.ts).
   transport: (locale) => createFetchTransport({ locale }),
   history: createBrowserHistory(),
   store: browserStore("localStorage"),

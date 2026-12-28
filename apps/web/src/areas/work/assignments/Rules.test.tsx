@@ -25,7 +25,6 @@ const room = (id: string, name: string, visibility: "public" | "private", member
   createdAt: "2026-11-01T00:00:00.000Z",
   memberIds,
 });
-/** A call to the fake server as a person, the way the browser makes it. */
 const call = (server: Server, userId: string, method: string, path: string, body?: unknown) =>
   server.fetch({ session: server.sessionFor(userId) })(`${API}${path}`, {
     method,
@@ -164,8 +163,6 @@ describe("who sees an assignment and what waits on them", () => {
       },
     ];
     const app = await renderApp({ path: LIST, signedInAs: "usr_jonas", server });
-    // They let people in (configure), as the server's waitingFor: the request waits on them, and the assignment is
-    // in their "Waiting for you" group.
     const waiting = within(await screen.findByRole("list", { name: "Waiting for you" }));
     const row = waiting.getByRole("link", { name: /Restock the paper room/ });
     expect(within(row).getByText("1 request to join")).toBeDefined();
@@ -176,7 +173,6 @@ describe("who sees an assignment and what waits on them", () => {
     expect(
       within(people.getByText("Ana Beatriz Souza").closest("li") as HTMLElement).getByText("Owner"),
     ).toBeDefined();
-    // They manage it (configure), as the server's managesAssignment: the request is theirs to answer.
     expect(await panel.findByText("Íris Valença")).toBeDefined();
     expect(panel.queryByText("The requests to take part could not be loaded") === null).toBe(true);
     expect(app.server.calls.some((each) => each.method === "listAssignmentJoinRequests")).toBe(true);
@@ -215,7 +211,6 @@ describe("who sees an assignment and what waits on them", () => {
     };
     paper.plan = { ...paper.plan, items: paper.plan.items.map((item) => ({ ...item, stallReason: null })) };
     expect([await blocked("usr_ana"), await blocked("usr_jonas")]).toEqual([0, 0]);
-    // Jonas decides and is an admin: he may let people in, so a request waits on him too.
     paper.pending = { ...paper.pending, provisional: 0, joinRequests: 1 };
     expect([await blocked("usr_ana"), await blocked("usr_jonas")]).toEqual([1, 1]);
     paper.pending = { ...paper.pending, joinRequests: 0 };
@@ -249,7 +244,6 @@ describe("who sees an assignment and what waits on them", () => {
 describe("what an assignment cost", () => {
   test("a member who may not view usage sees no amount, even if one came", async () => {
     const server = newServer();
-    // The server sends the amount today: the page still keeps it to who may view usage.
     await renderApp({ path: `${PAGE("asg_paper")}?view=settings`, signedInAs: "usr_iris", server });
     const panel = within(await screen.findByRole("region", { name: "Assignment" }));
     expect(await panel.findByText("Steps")).toBeDefined();
@@ -262,7 +256,6 @@ describe("what an assignment cost", () => {
     const shown = (await (
       await call(test.server, "usr_ana", "GET", "/assignments/asg_paper")
     ).json()) as Assignment;
-    // As X10's server sends it to who may not view usage: the amount and the runner's tokens are null.
     const assignment = {
       ...shown,
       usage: { ...shown.usage, dollars: null, jobTokens: null } as unknown as Assignment["usage"],
@@ -307,7 +300,6 @@ describe("the trail of an assignment", () => {
     await app.user.click(panel.getByRole("button", { name: /^Activity/ }));
     const timeline = () => panel.queryByRole("list", { name: "Activity" });
     await waitFor(() => expect(timeline()?.children.length).toBe(50));
-    // Pausing adds an event: the latest page now starts one later, and the one it left stays.
     expect((await call(server, "usr_ana", "POST", "/assignments/asg_paper/pause")).status).toBe(200);
     await act(async () => app.runtime.queryClient.invalidateQueries());
     await waitFor(() => expect(timeline()?.children.length).toBe(51));
@@ -323,7 +315,6 @@ describe("the trail of an assignment", () => {
     await app.user.click(panel.getByRole("button", { name: /^Activity/ }));
     const timeline = () => panel.queryByRole("list", { name: "Activity" });
     await waitFor(() => expect(timeline()?.children.length).toBe(50));
-    // As after a reconnect: everything is read again, and 60 came in the meantime.
     paperOf(server).events.push(...Array.from({ length: 60 }, (_, at) => event(56 + at)));
     await act(async () => app.runtime.queryClient.invalidateQueries());
     for (const shown of [50, 100, 115]) {
@@ -468,7 +459,6 @@ describe("the pieces the chat mounts", () => {
         <AssignmentPanel workspaceId={WS} assignmentId={assignmentId} />
       </AppProviders>
     );
-    // The other assignment is already loaded, as in a chat that showed it before: no loading in between.
     const view = await act(async () => render(tree("asg_old")));
     await screen.findByRole("button", { name: "How it runs" });
     await act(async () => view.rerender(tree("asg_paper")));
@@ -481,7 +471,6 @@ describe("the pieces the chat mounts", () => {
     await user.click(await screen.findByRole("button", { name: "How it runs" }));
     await user.type(await panel().findByRole("textbox", { name: "Step limit" }), "7");
     await act(async () => view.rerender(tree("asg_old")));
-    // The other assignment opens on itself, not on the view the one before had open.
     await waitFor(() => expect(screen.queryByRole("textbox", { name: "Step limit" }) === null).toBe(true));
     await user.click(await screen.findByRole("button", { name: "How it runs" }));
     expect(((await panel().findByRole("textbox", { name: "Step limit" })) as HTMLInputElement).value).toBe(

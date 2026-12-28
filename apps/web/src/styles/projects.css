@@ -1,9 +1,4 @@
-/*
- * Projects: sidebar hierarchy (Spaces -> Projects) and ProjectShell layout.
- * Tokens only, no literal colors, font faces/sizes, or animations/transitions (styles.test.ts checks this).
- */
 @layer vanr.app {
-  /* ---------- Work sidebar: Spaces & Projects ---------- */
 
   .work-col__spaces {
     display: flex;
@@ -69,8 +64,6 @@
     padding-top: var(--vr-space-3);
     border-top: var(--vr-border) solid var(--vr-line);
   }
-
-  /* ---------- ProjectShell ---------- */
 
   .project-screen {
     display: flex;
@@ -220,8 +213,6 @@
     background-color: var(--vr-warning-wash);
     color: var(--vr-warning-fg);
   }
-
-  /* ---------- Project dialogs: color swatches, settings, members & statuses ---------- */
 
   .project-form {
     display: flex;
@@ -539,8 +530,6 @@
     min-width: 0;
   }
 
-  /* ---------- Project toolbar ---------- */
-
   .project-toolbar {
     display: flex;
     flex-wrap: wrap;
@@ -585,8 +574,6 @@
     justify-content: flex-end;
     gap: var(--vr-space-2);
   }
-
-  /* ---------- Project list view (ClickUp-style grouped list) ---------- */
 
   .project-list {
     display: flex;
@@ -875,8 +862,6 @@
     min-width: 0;
   }
 
-  /* ---------- Floating bulk action bar ---------- */
-
   .project-bulk {
     position: sticky;
     bottom: var(--vr-space-4);
@@ -966,8 +951,6 @@
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
   }
-
-  /* ---------- My Work ---------- */
 
   .my-work {
     display: flex;
@@ -1102,8 +1085,6 @@
     width: 7.75rem;
   }
 
-  /* ---------- Templates dialog ---------- */
-
   .templates-dialog__list {
     display: flex;
     flex-direction: column;
@@ -1199,8 +1180,6 @@
     align-items: center;
     gap: var(--vr-space-2);
   }
-
-  /* ---------- narrow screens ---------- */
 
   @media (max-width: 720px) {
     .project-head__count {

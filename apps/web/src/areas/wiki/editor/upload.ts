@@ -1,8 +1,3 @@
-// Inline image and attachment upload helpers for the wiki editor: ACL scope resolution,
-// client-side validation, canonical fileId blob URLs, tracked ProseMirror insertion anchors
-// (surviving remote Yjs edits without corrupting selections or Markdown round-trip), and the
-// drop/paste plugin.
-
 import { type EditorState, Plugin, PluginKey, TextSelection } from "@milkdown/kit/prose/state";
 import type { EditorView } from "@milkdown/kit/prose/view";
 import { $prose } from "@milkdown/kit/utils";
@@ -15,10 +10,8 @@ import {
 } from "y-prosemirror";
 import * as Y from "yjs";
 
-/** Matches the server's multipart upload cap (`POST /files/files`). */
 export const MAX_INLINE_UPLOAD_BYTES = 50 * 1024 * 1024;
 
-/** Safe raster image MIME types served inline without a sandboxed CSP. */
 export const INLINE_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
   "image/png",
   "image/jpeg",
@@ -78,7 +71,6 @@ export type UploadDropRequest = {
   anchorId?: string;
 };
 
-/** Resolves upload ACL scope from `page.access`: channel pages inherit `channelId`, private pages require confirmation. */
 export function resolveUploadScope(access: WikiUploadAccess): UploadAclScope {
   if (access?.kind === "channel") {
     return { kind: "channel", channelId: access.channelId, requiresPrivateConfirm: false };
@@ -89,13 +81,11 @@ export function resolveUploadScope(access: WikiUploadAccess): UploadAclScope {
   return { kind: "workspace", requiresPrivateConfirm: false };
 }
 
-/** Canonical comparable key for a page's upload ACL scope. */
 export function uploadAccessKey(access: WikiUploadAccess): string {
   const scope = resolveUploadScope(access);
   return scope.kind === "channel" ? `channel:${scope.channelId}` : scope.kind;
 }
 
-/** Builds the canonical stable blob URL by `fileId`, matching `CoverPicker.tsx` and the Drive blob route. */
 export function inlineFileBlobUrl(workspaceId: string, fileId: string): string {
   const path = endpoints.getFileBlob.path
     .replace(":workspaceId", encodeURIComponent(workspaceId))
@@ -103,12 +93,10 @@ export function inlineFileBlobUrl(workspaceId: string, fileId: string): string {
   return `${path}?format=inline`;
 }
 
-/** Whether an href points to a workspace Drive blob route. */
 export function isInlineFileBlobUrl(href: string): boolean {
   return /^\/api\/v1\/workspaces\/[^/]+\/files\/[^/]+\/blob(?:\?.*)?$/.test(href);
 }
 
-/** Wraps `api.uploadFile` (`POST /files/files`) as a `WikiFileUploader`. */
 export function createWikiFileUploader(api: Pick<Api, "uploadFile">): WikiFileUploader {
   return ({ workspaceId, file, fileName, channelId, signal }) =>
     api.uploadFile(
@@ -129,7 +117,6 @@ function extensionOf(name: string): string {
   return name.slice(dot).toLowerCase();
 }
 
-/** Whether a browser `File` looks like a supported inline image (MIME first, extension fallback when MIME is empty). */
 export function isSupportedImageFile(file: Pick<File, "name" | "type">): boolean {
   const mime = file.type.trim().toLowerCase();
   if (mime !== "") return INLINE_IMAGE_MIME_TYPES.has(mime);
@@ -137,7 +124,6 @@ export function isSupportedImageFile(file: Pick<File, "name" | "type">): boolean
   return inferred !== undefined && INLINE_IMAGE_MIME_TYPES.has(inferred);
 }
 
-/** Validates a picked/dropped/pasted file before any network call or confirmation dialog. */
 export function validateUploadFile(
   file: Pick<File, "name" | "type" | "size">,
   mode: UploadMode,
@@ -147,7 +133,6 @@ export function validateUploadFile(
   return null;
 }
 
-/** Produces a non-empty file name safe for multipart uploads (handles unnamed clipboard images). */
 export function normalizeUploadFileName(file: Pick<File, "name" | "type">): string {
   const trimmed = file.name.trim();
   if (trimmed !== "") return trimmed.slice(0, 255);
@@ -155,7 +140,6 @@ export function normalizeUploadFileName(file: Pick<File, "name" | "type">): stri
   return MIME_TO_FALLBACK_NAME[mime] ?? "attachment";
 }
 
-/** Sanitizes a file name for Markdown image alt text or link label without control chars or line breaks. */
 export function sanitizeInlineLabel(name: string, fallback: string): string {
   const cleaned = name
     .replace(/\p{Cc}+/gu, " ")
@@ -164,12 +148,7 @@ export function sanitizeInlineLabel(name: string, fallback: string): string {
   return cleaned === "" ? fallback : cleaned;
 }
 
-/**
- * Classifies a completed Drive upload strictly from the server-sniffed `detectedType`.
- * Never falls back to browser MIME when `detectedType` is `null` or unsupported: `/image`
- * rejects non-image or unrecognized bytes (`null`), while `auto`/drop/paste downgrades them
- * to a safe attachment link instead of persisting a broken `![...]` image tag.
- */
+/** Classifies uploads strictly by server-sniffed detectedType; never falls back to browser MIME. */
 export function resolveUploadedAsset(
   workspaceId: string,
   uploaded: FileDetail,
@@ -200,7 +179,6 @@ export function resolveUploadedAsset(
   };
 }
 
-/** Extracts real files from a drag/drop `DataTransfer` (empty for internal ProseMirror/BlockProvider drags). */
 export function extractTransferFiles(dataTransfer: DataTransfer | null): File[] {
   if (dataTransfer === null) return [];
   if (dataTransfer.files && dataTransfer.files.length > 0) {
@@ -209,7 +187,6 @@ export function extractTransferFiles(dataTransfer: DataTransfer | null): File[] 
   return [];
 }
 
-/** Extracts real files from a `paste` event's `clipboardData` (empty for plain text/HTML/Markdown paste). */
 export function extractClipboardFiles(clipboardData: DataTransfer | null): File[] {
   if (clipboardData === null) return [];
   if (clipboardData.files && clipboardData.files.length > 0) {
@@ -225,7 +202,6 @@ export function extractClipboardFiles(clipboardData: DataTransfer | null): File[
   return files;
 }
 
-/** Whether a drag event carries external files (as opposed to a ProseMirror block handle drag). */
 export function isFileDragEvent(dataTransfer: DataTransfer | null): boolean {
   if (dataTransfer === null) return false;
   if (dataTransfer.files && dataTransfer.files.length > 0) return true;
@@ -278,11 +254,7 @@ function isYRelativePositionAlive(doc: Y.Doc, root: Y.XmlFragment, relPos: Y.Rel
   return current === root;
 }
 
-/**
- * Registers a tracked ProseMirror/Yjs insertion anchor that maps across local and remote Yjs
- * transactions (and disappears if its surrounding span/block is deleted). Uses a meta-only
- * transaction (`docChanged === false`), producing zero Yjs updates.
- */
+/** Meta-only ProseMirror/Yjs anchor (zero Yjs updates) that tracks across remote edits. */
 export function registerUploadAnchor(view: EditorView, pos: number, existingId?: string): string {
   const id = existingId ?? `wiki-upload-anchor-${++anchorSequence}`;
   const normalized = normalizeAnchorPos(view.state, pos);
@@ -297,7 +269,6 @@ export function registerUploadAnchor(view: EditorView, pos: number, existingId?:
   return id;
 }
 
-/** Resolves a tracked insertion anchor's current position, or `null` if removed/invalidated. */
 export function resolveUploadAnchor(state: EditorState, id: string): number | null {
   const entry = uploadPluginKey.getState(state)?.get(id);
   if (entry === undefined) return null;
@@ -312,31 +283,22 @@ export function resolveUploadAnchor(state: EditorState, id: string): number | nu
   return entry.pos;
 }
 
-/** Releases a tracked insertion anchor with a meta-only transaction (zero Yjs updates). */
 export function releaseUploadAnchor(view: EditorView, id: string): void {
   if (uploadPluginKey.getState(view.state)?.has(id) !== true) return;
   view.dispatch(view.state.tr.setMeta(uploadPluginKey, { type: "release", id } satisfies UploadAnchorMeta));
 }
 
-/** Clears all tracked insertion anchors with a meta-only transaction (zero Yjs updates). */
 export function clearUploadAnchors(view: EditorView): void {
   if ((uploadPluginKey.getState(view.state)?.size ?? 0) === 0) return;
   view.dispatch(view.state.tr.setMeta(uploadPluginKey, { type: "clear" } satisfies UploadAnchorMeta));
 }
 
 export type InsertUploadTarget = {
-  /** Tracked anchor registered via `registerUploadAnchor`; returns `false` if deleted/invalidated. */
   anchorId?: string;
-  /** Explicit fallback position (never replaces a selection). */
   pos?: number;
 };
 
-/**
- * Inserts uploaded images (standard CommonMark `image` node) and attachments (standard CommonMark
- * `link` mark) at a point without ever replacing a later selection, mutating schema v2, or
- * breaking Markdown round-trip. When the target position sits inside a code block or toggle
- * summary that disallows images/links, inserts a new paragraph right after the enclosing block.
- */
+/** Inserts uploaded image/link at an anchor; places a new paragraph after code blocks or toggle summaries. */
 export function insertUploadedAssets(
   view: EditorView,
   assets: readonly UploadedInlineAsset[],
@@ -371,8 +333,7 @@ export function insertUploadedAssets(
         : $pos.parent.type.allowsMarkType(linkMarkType),
     );
 
-  // Separate consecutive uploaded assets (such as sequential inserts in a multi-file batch) with
-  // a single space only when immediately preceded by an inline image or link inside the paragraph.
+  // Add a single space between consecutive uploaded assets in the same paragraph.
   const prevNode = canInsertInline ? $pos.nodeBefore : null;
   const needsLeadingSpace =
     prevNode !== null &&
@@ -421,8 +382,7 @@ export function insertUploadedAssets(
   }
 
   view.dispatch(tr);
-  // Advance the tracked anchor (including its Y.RelativePosition) right after the inserted asset
-  // so subsequent files in a multi-file batch land immediately after it.
+  // Advance anchor past inserted asset so later files in a batch stay in order.
   if (opts.anchorId !== undefined) {
     registerUploadAnchor(view, nextAnchorPos, opts.anchorId);
   }
@@ -435,11 +395,7 @@ export type UploadPluginCallbacks = {
   onDragActive?: (active: boolean) => void;
 };
 
-/**
- * ProseMirror plugin that tracks pending upload insertion anchors across local/remote transactions
- * and intercepts file drop and file paste only when real files are present, leaving native
- * ProseMirror/BlockProvider block dragging and plain text/Markdown/HTML paste untouched.
- */
+/** Tracks upload anchors and intercepts external file drops/pastes only. */
 export const inlineUploadPlugin = (callbacks: UploadPluginCallbacks) =>
   $prose(
     () =>

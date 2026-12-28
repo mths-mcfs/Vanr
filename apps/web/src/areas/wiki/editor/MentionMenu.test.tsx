@@ -149,7 +149,6 @@ describe("MentionMenu component", () => {
     expect(downEvent.defaultPrevented).toBe(true);
     expect(onSelect).toHaveBeenCalledTimes(1);
 
-    // While creating=true, subpage option is disabled and ignores repeat clicks.
     view.rerender(
       <LocaleProvider initial="en" store={memoryStore()}>
         <div ref={containerRef}>

@@ -1,9 +1,3 @@
-// A new issue: its title, a Markdown description (kept as plain Markdown for human creation; only AI spec
-// drafts split list lines into acceptance criteria), then one group of its settings: the column it starts in
-// (never a finished one), its priority, the person it belongs to and whether the workspace's Principal Agent
-// takes it, with the limit the agent works inside. The agent is offered only when the person may set it to
-// work, because the server starts its session as soon as the issue is created. It can be born under another
-// issue, or from a draft the AI wrote (with the sub-issues to create along with it).
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { DelegationLimit, IssueColumn, IssuePriority } from "@vanr/contract";
 import {
@@ -42,10 +36,8 @@ import {
   useSeesUsage,
 } from "./shared.tsx";
 
-/** The one agent an issue is handed to. */
 export type Principal = { id: string; name: string; handle: string };
 
-/** The workspace's Principal Agent, while the signed-in person may set it to work; null otherwise. */
 export function usePrincipal(workspaceId: string): Principal | null {
   const agents = useApiQuery("listAgents", { workspaceId });
   const agent = agents.data?.find((each) => each.isPrimary && each.archivedAt === null);
@@ -58,7 +50,6 @@ type Draft = {
   title: string;
   text: string;
   subIssues?: { title: string; criteria: string[] }[];
-  /** The conversation's channel: the issue (and its sub-issues) is born in it, and a private one stays private. */
   channelId?: string;
 };
 
@@ -74,11 +65,8 @@ export function NewIssueDialog({
   workspaceId: string;
   columns: IssueColumn[];
   actors: Actors;
-  /** A sub-issue: it is born under this one. */
   parent?: { id: string; number: number; title: string };
-  /** A draft (the spec the AI wrote): the title, the text with its criteria and the sub-issues to make. */
   initial?: Draft;
-  /** Go to the issue once it is made. */
   openCreated?: boolean;
   onClose: () => void;
 }) {
@@ -108,7 +96,6 @@ export function NewIssueDialog({
   const madeSubs = useRef(new Set<number>());
   // Once the issue is made its fields lock: sending again only makes the sub-issues left, never edits it.
   const [madeNumber, setMadeNumber] = useState<number | null>(null);
-  // Sending locks them too: what is being made is what was sent.
   const locked = madeNumber !== null || making;
   const channel = initial?.channelId === undefined ? {} : { channelId: initial.channelId };
   const create = useApiMutation("createIssue", {
@@ -172,14 +159,12 @@ export function NewIssueDialog({
       onClose();
       if (openCreated) await go("issue", { workspaceId, issueSeq: String(issue.number) });
     } catch {
-      // The error shows in the dialog, from the mutation.
     } finally {
       setMaking(false);
     }
   };
 
   return (
-    // While sending, the dialog stays: closing it would leave the rest being made out of sight.
     <Dialog open onOpenChange={(next) => !next && !making && onClose()}>
       <DialogContent
         size="lg"
@@ -210,7 +195,6 @@ export function NewIssueDialog({
           <Field
             label={t("new.issueTitle")}
             required
-            // The count shows only near the limit, where it helps.
             {...(title.length >= TITLE_MAX * 0.8 && {
               hint: t("new.chars", { count: title.length, max: TITLE_MAX }),
             })}
@@ -250,7 +234,6 @@ export function NewIssueDialog({
                   key={at}
                   label={`${sub.title} · ${t("new.subCriteria", { count: sub.criteria.length })}`}
                   checked={sub.keep}
-                  // Locked while sending, and once made: sending again only makes the ones left.
                   disabled={making || madeSubs.current.has(at)}
                   onCheckedChange={(keep) =>
                     setSubs(

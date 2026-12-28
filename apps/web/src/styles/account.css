@@ -1,8 +1,3 @@
-/*
- * The account screens: everything before the workspace (sign in, sign up, password, email,
- * invitation, the first workspace). They live outside the frame's card: the page is the frame,
- * with its grain, and the one raised thing on it is a group under the product's mark.
- */
 @layer vanr.app {
   .account {
     position: relative;
@@ -11,7 +6,6 @@
     background-image: var(--vr-grain-desk);
   }
 
-  /* Each control is as wide as its own text, so a choice is never cut. */
   .account__controls {
     position: absolute;
     top: var(--vr-space-3);
@@ -39,7 +33,6 @@
     display: flex;
     flex-direction: column;
     gap: var(--vr-space-5);
-    /* Text starts where a row's does, 18px in, so the left edge is one line through the group. */
     padding: var(--vr-space-6) 1.125rem;
   }
 
@@ -76,7 +69,6 @@
     gap: var(--vr-space-4);
   }
 
-  /* A field the step's sentence names, with its hint under it. */
   .account__field {
     display: flex;
     flex-direction: column;
@@ -91,7 +83,6 @@
     align-self: center;
   }
 
-  /* On the raised group a field takes the sheet's color, so it still reads as a field. */
   .account__group .vr-control:not(:disabled) {
     background-color: var(--vr-bg-canvas);
     box-shadow: var(--vr-shadow-well);
@@ -102,7 +93,6 @@
     margin-top: var(--vr-space-1);
   }
 
-  /* A failed submit: one calm sentence under the fields, not a box. */
   .account__problem {
     color: var(--vr-danger-fg);
     overflow-wrap: break-word;
@@ -117,7 +107,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* A link that sits inside the group, under the primary action. */
   .account__aside {
     align-self: center;
     color: var(--vr-fg-muted);
@@ -130,7 +119,6 @@
     text-underline-offset: 0.2em;
   }
 
-  /* The quiet line under the group: the way to the other path. */
   .account__after {
     margin-top: var(--vr-space-5);
     text-align: center;

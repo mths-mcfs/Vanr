@@ -1,15 +1,11 @@
-// "Personalize": how the interface looks, changed while it is on screen. Every choice applies at once
-// and is kept in the browser (see src/app/theme.tsx). It opens from the settings column, in a popover.
 import { Button, Icon, PopoverClose, Switch } from "@vanr/ui";
 import { X } from "lucide-react";
 import { useId } from "react";
 import { APPEARANCE, choiceOf, useAppearance } from "../app/theme.tsx";
 import { useMessages } from "../i18n/react.tsx";
 
-/** From the quietest to the loudest, where the default is in the middle. */
 const ORDER = { ...APPEARANCE, depth: ["flat", "subtle", "rich"] as const };
 
-/** One choice among a few, side by side. */
 function Choice({ name }: { name: "theme" | "accent" | "depth" | "grain" | "faces" | "shape" }) {
   const t = useMessages("shell");
   const { appearance, change } = useAppearance();
@@ -41,7 +37,6 @@ function Choice({ name }: { name: "theme" | "accent" | "depth" | "grain" | "face
   );
 }
 
-/** The body of the popover: the choices, and a button that closes it. */
 export function Personalize() {
   const t = useMessages("shell");
   const common = useMessages("common");

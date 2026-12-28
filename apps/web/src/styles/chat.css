@@ -1,13 +1,4 @@
-/*
- * Chat: the conversations in the sidebar, a channel or a direct message, and the agents at work in
- * it. Loaded with the area's chunk. Tokens only, as in app.css (styles.test.ts reads this file).
- *
- * A conversation is one column for reading, with who spoke beside the text. What the person wrote
- * themselves sits on a quiet block; everything else is plain text on the sheet. The agents at work share
- * one card, a row each, that opens into their latest steps. Surfaces separate things here, not lines.
- */
 @layer vanr.app {
-  /* ---------- Sidebar groups ---------- */
 
   .chat-side {
     display: flex;
@@ -90,10 +81,7 @@
     background-color: var(--vr-success-fg);
   }
 
-  /* ---------- The conversation ---------- */
-
   .chat {
-    /* The column everything of a conversation stands in. */
     --_measure: 43.5rem;
     --_gutter: var(--vr-space-6);
     display: flex;
@@ -131,7 +119,6 @@
     white-space: nowrap;
   }
 
-  /* The sector a channel belongs to, beside its topic; a paused one adds a line under the head. */
   .chat__sector {
     display: inline-flex;
     color: inherit;
@@ -147,14 +134,11 @@
     line-height: var(--vr-text-sm-lh);
   }
 
-  /* ---------- A direct message with an agent: who it is ---------- */
-
   .chat-agent {
     flex-shrink: 0;
     padding-block: var(--vr-space-6) var(--vr-space-2);
   }
 
-  /* Who looks after it, what it runs on, what it keeps: one quiet line under the identity. */
   .chat-agent__facts {
     display: flex;
     flex-wrap: wrap;
@@ -219,9 +203,6 @@
     font-weight: var(--vr-weight-medium);
   }
 
-  /* ---------- One message ---------- */
-
-  /* A calm log: who and when once per run of messages, the text at reading size, no box around it. */
   .chat-message {
     position: relative;
     display: grid;
@@ -285,7 +266,6 @@
     box-shadow: var(--vr-shadow-control);
   }
 
-  /* Hidden until wanted, but never out of the tab order: tabbing onto them shows them. */
   .chat-message:not(:hover, :focus-within) .chat-message__actions {
     opacity: 0;
     pointer-events: none;
@@ -320,7 +300,6 @@
     outline-offset: var(--vr-border);
   }
 
-  /* The text of a message. */
   .chat-body {
     display: flex;
     flex-direction: column;
@@ -377,7 +356,6 @@
     background: none;
   }
 
-  /* Editorial code blocks: tokenized syntax highlighting, unified diffs, and copy button. */
   .chat-code {
     --chat-shiki-foreground: var(--vr-fg);
     --chat-shiki-background: var(--vr-bg-raised);
@@ -550,7 +528,6 @@
     font-weight: var(--vr-weight-medium);
   }
 
-  /* GFM pipe tables and task lists. */
   .chat-table-wrap {
     max-width: 100%;
     overflow-x: auto;
@@ -651,8 +628,6 @@
     color: var(--vr-accent-fg);
   }
 
-  /* What the person themselves wrote, in the conversation with the Principal Agent. Between people
-     every message is plain text on the sheet. */
   .chat--principal .chat-message[data-mine] .chat-body {
     width: fit-content;
     max-width: 100%;
@@ -823,8 +798,6 @@
     font-size: var(--vr-text-lg);
   }
 
-  /* ---------- The agent at work: one quiet line a run ---------- */
-
   .chat-live-list,
   .chat-live-runs {
     display: flex;
@@ -832,7 +805,6 @@
     gap: var(--vr-space-1);
   }
 
-  /* In line with the text of the messages. */
   .chat-live-list {
     padding-block: var(--vr-space-2);
     padding-inline-start: calc(var(--vr-control-md) + var(--vr-space-3));
@@ -922,7 +894,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* A run in short: its latest steps, set small and in mono, and the way to all of it. */
   .chat-run-preview {
     display: flex;
     flex-direction: column;
@@ -949,7 +920,6 @@
     font-family: var(--vr-font-mono);
   }
 
-  /* The running step's own terminal, once open, has it all; an earlier step's does not. */
   .chat-run-preview:has(.chat-step:last-child .chat-terminal-box) .chat-run-preview__tail {
     display: none;
   }
@@ -1044,7 +1014,6 @@
     white-space: pre-wrap;
   }
 
-  /* The command's terminal (xterm.js, 120 columns): it scrolls sideways on a narrow screen. */
   .chat-terminal-box {
     display: grid;
     gap: var(--vr-space-1);
@@ -1059,7 +1028,6 @@
     background-color: var(--vr-bg-sunken);
   }
 
-  /* What the agent did before its answer: one quiet line with a check mark. */
   .chat-saved-steps__toggle {
     color: var(--vr-fg-subtle);
     font-size: var(--vr-text-md);
@@ -1069,8 +1037,6 @@
   .chat-saved-steps__toggle:hover {
     color: var(--vr-fg);
   }
-
-  /* ---------- Below the history ---------- */
 
   .chat-typing {
     min-height: var(--vr-text-md-lh);
@@ -1101,8 +1067,6 @@
     margin: 0;
   }
 
-  /* ---------- Composer ---------- */
-
   .chat-composer {
     position: relative;
     display: flex;
@@ -1129,7 +1093,6 @@
     gap: var(--vr-space-2);
   }
 
-  /* Messages to begin with: quiet pills under the box, on the sheet's own darker fill. */
   .chat-starters {
     display: flex;
     flex-wrap: wrap;
@@ -1141,7 +1104,6 @@
 
   .chat-starter {
     min-height: var(--vr-control-md);
-    /* Narrow enough for three suggestions on one line under the composer. */
     padding: 0 0.5625rem;
     border: 0;
     border-radius: 10px;
@@ -1159,7 +1121,6 @@
     color: var(--vr-fg);
   }
 
-  /* A raised fill with a soft shadow, no outline: the field on top, its tools under it. */
   .chat-composer__box {
     position: relative;
     display: flex;
@@ -1198,7 +1159,6 @@
   .chat-composer__field {
     display: block;
     width: 100%;
-    /* On a short screen it leaves room for the history and what stands above it. */
     max-height: clamp(3.5rem, 100dvh - 22rem, 14rem);
     min-height: 3.25rem;
     padding: 1.125rem var(--vr-space-5) var(--vr-space-1);
@@ -1227,7 +1187,6 @@
     color: var(--vr-fg-subtle);
   }
 
-  /* Round and dark, at the end of the tools. */
   .chat-composer__send {
     display: inline-flex;
     flex-shrink: 0;
@@ -1324,8 +1283,6 @@
     background-color: var(--vr-bg-sunken);
   }
 
-  /* ---------- Threads ---------- */
-
   .chat__main {
     display: flex;
     flex: 1;
@@ -1360,7 +1317,6 @@
     outline-offset: var(--vr-border);
   }
 
-  /* A thread: one quiet line on top, then the root message and its replies, with no box around them. */
   .chat-thread {
     display: flex;
     flex: 1;
@@ -1423,7 +1379,6 @@
     padding: var(--vr-space-3) var(--vr-space-4);
   }
 
-  /* Between the root and its replies: how many there are, said quietly. */
   .chat-thread__count {
     margin: 0;
     padding-block: var(--vr-space-4) var(--vr-space-2);
@@ -1436,7 +1391,6 @@
     padding-inline: var(--vr-space-4);
   }
 
-  /* On its own page the thread is the conversation column: 680px, centered, the composer under it. */
   .chat-thread[data-page] {
     box-sizing: border-box;
     width: 100%;
@@ -1457,7 +1411,6 @@
     padding-inline: 0;
   }
 
-  /* A thread that is gone or didn't load: one sentence and the way on. */
   .chat-thread-gone__title {
     margin: 0;
     font-size: var(--vr-text-lg);
@@ -1481,7 +1434,6 @@
     font-size: var(--vr-text-md);
   }
 
-  /* The list of threads: a search and the one choice of which threads, then a group per day. */
   .chat-threads__tools {
     display: flex;
     align-items: center;
@@ -1501,7 +1453,6 @@
     margin-inline-start: var(--vr-space-2);
   }
 
-  /* Nothing to list: one sentence on the sheet, and the way back to every thread when narrowed. */
   .chat-threads__empty {
     display: flex;
     flex-direction: column;
@@ -1516,7 +1467,6 @@
     margin: 0;
   }
 
-  /* A thread an agent is working in: a lit dot where the chevron would be, as in the sidebar. */
   .chat-threads__working {
     display: inline-grid;
     place-items: center;
@@ -1537,8 +1487,6 @@
     justify-content: center;
     margin-top: 1.125rem;
   }
-
-  /* ---------- Channels: making, finding, people, settings, pins ---------- */
 
   .chat-side__head {
     display: flex;
@@ -1570,7 +1518,6 @@
     gap: var(--vr-space-4);
   }
 
-  /* Presence beside a person's name, in words and a dot: seen, not only read out. */
   .chat-presence {
     display: inline-flex;
     align-items: center;
@@ -1590,7 +1537,6 @@
     background-color: var(--vr-success-fg);
   }
 
-  /* The drawer of a channel's people, pins or settings: the sheet's surface, with groups on it. */
   .chat-drawer.vr-drawer--floating[data-side] {
     border: 0;
     border-radius: 18px;
@@ -1635,7 +1581,6 @@
     padding: var(--vr-space-4) 1.125rem;
   }
 
-  /* A topic grows with its text instead of offering the browser's resize handle. */
   .chat-drawer__fields textarea,
   .chat-form textarea {
     field-sizing: content;
@@ -1664,7 +1609,6 @@
     -webkit-line-clamp: 3;
   }
 
-  /* An empty conversation: one sentence on the sheet; the composer below is the way in. */
   .chat-empty {
     margin: 0;
     padding-block: 2.5rem;
@@ -1690,7 +1634,6 @@
       --_gutter: var(--vr-space-4);
     }
 
-    /* The tools go under the topic; they and the messages to begin with scroll in one line. */
     .chat__topic {
       flex-basis: 80%;
     }
@@ -1708,7 +1651,6 @@
       overflow-x: auto;
     }
 
-    /* Every bit of the width is for the run and its text. */
     .chat-live-list {
       padding-inline-start: 0;
     }
@@ -1721,7 +1663,6 @@
       flex: 1;
     }
 
-    /* On a narrow screen the thread takes the whole width over its channel. */
     .chat[data-thread] > .chat__main {
       display: none;
     }
@@ -1732,7 +1673,6 @@
     }
   }
 
-  /* Short screens: what is told of an agent takes one line, which scrolls. */
   @media (max-height: 36rem) {
     .chat-agent {
       padding-block: var(--vr-space-2) 0;
@@ -1745,9 +1685,6 @@
     }
   }
 
-  /* ---------- Conversation layer: plan, queue, edit, attachments, drafts, recap, "New" ---------- */
-
-  /* The agent's plan: a short list, the current step in the accent. */
   .chat-plan {
     display: flex;
     flex-direction: column;
@@ -1826,12 +1763,10 @@
     color: var(--vr-fg-subtle);
   }
 
-  /* A message the person was taken to (a recap's source) is marked for a moment. */
   [data-flash] > .chat-message {
     background-color: var(--vr-accent-wash);
   }
 
-  /* The "New" line: a rule in the accent with its word at the end, above the first unread message. */
   .chat-new {
     display: flex;
     align-items: center;
@@ -1871,7 +1806,6 @@
     outline: var(--vr-ring) solid var(--vr-focus);
   }
 
-  /* Composer: files dropped, the warnings, and when a busy agent reads the message. */
   .chat-composer[data-dragging] .chat-composer__box {
     border-style: dashed;
     border-color: var(--vr-accent);
@@ -2025,7 +1959,6 @@
     background-color: var(--vr-accent);
   }
 
-  /* A private draft: a raised group apart from the conversation, with who alone sees it. */
   .chat-drafts {
     display: flex;
     flex-direction: column;
@@ -2133,8 +2066,6 @@
     font-weight: var(--vr-weight-medium);
   }
 
-  /* ---------- Generative UI: inline decision wrappers & structured tool output cards ---------- */
-
   .chat-decision[data-state="loading"],
   .chat-decision[data-state="error"] {
     padding: var(--vr-space-3) var(--vr-space-4);
@@ -2181,7 +2112,6 @@
     line-height: var(--vr-text-md-lh);
   }
 
-  /* What the tool found, as quiet text after its name. */
   .chat-tool-card__facts {
     color: var(--vr-fg-muted);
   }
@@ -2408,9 +2338,6 @@
     box-sizing: border-box;
   }
 
-  /* ---------- The Principal Agent's place ---------- */
-
-  /* A thread at work in the sidebar's list: a lit dot at the end of its row. */
   .chat-side__working {
     flex: none;
     width: var(--vr-space-2);
@@ -2419,8 +2346,6 @@
     background-color: var(--vr-accent);
   }
 
-  /* The start (the agent's page and the workspace's home): the composer and three things to ask, a little
-     above the middle of the sheet, in the conversation's column. */
   .chat-start {
     display: flex;
     flex-direction: column;
@@ -2436,12 +2361,10 @@
     padding-block: 0;
   }
 
-  /* On the start the field has room for a few lines before the tools. */
   .chat-start .chat-composer__field {
     min-height: 4.25rem;
   }
 
-  /* With the agent, the tools are attach and mention: formatting and emoji stay in what is typed. */
   .chat--principal .chat-composer__extra {
     display: none;
   }
@@ -2452,8 +2375,6 @@
     padding: var(--vr-space-6);
   }
 
-  /* A thread with the agent: a conversation in a 680px column, with no header. The title stays for
-     screen readers; the thread's own controls sit quietly at the top right. */
   .chat--principal .chat-thread[data-page] {
     max-width: none;
   }
@@ -2496,8 +2417,6 @@
     padding-inline: 0;
   }
 
-  /* No face and no name on each message: the person's words are a bubble on the right, the agent's are
-     plain text. Who wrote and when stays for screen readers. */
   .chat--principal .chat-message {
     display: flex;
     flex-direction: column;
@@ -2547,7 +2466,6 @@
     padding-block-start: 0;
   }
 
-  /* What the agent did comes first, above what it says. */
   .chat--principal .chat-message[data-author="agent"] .chat-saved-steps {
     order: -1;
   }
@@ -2566,7 +2484,6 @@
     line-height: var(--vr-text-lg-lh);
   }
 
-  /* A process draft, in place in the conversation: a group about the process, its steps as rows. */
   .chat-process {
     min-width: 0;
     margin-block: var(--vr-space-1);

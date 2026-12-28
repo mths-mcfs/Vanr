@@ -1,14 +1,3 @@
-/*
- * The work area: the issues' board and list and one issue's page. Loaded with the area's chunk. Tokens
- * only, as in app.css (styles.test.ts reads this file too).
- *
- * Depth does the work of lines. A column of the board, a day of the calendar and a list of rows are trays
- * sunk into the sheet, and what can be picked up or opened is a card raised from them. Where an issue stands
- * is a dot in its stage's tone, beside its words everywhere. A card counts its acceptance criteria as notches
- * that fill as they are met, and its priority as four rising ticks.
- *
- * The amber rail (--vr-decision) marks one thing: an agent waits on a person's decision.
- */
 @layer vanr.app {
   .work__head {
     display: flex;
@@ -31,8 +20,6 @@
     max-width: 28rem;
   }
 
-  /* The bar over the issues: the search, then the one menu that narrows them, the view switch, the "more"
-     menu and the screen's one primary action. */
   .work-bar {
     display: flex;
     flex-wrap: wrap;
@@ -64,7 +51,6 @@
     white-space: nowrap;
   }
 
-  /* An issue's number before its title, in the subtle color. */
   .work-row__number {
     margin-inline-end: var(--vr-space-1);
     color: var(--vr-fg-subtle);
@@ -79,8 +65,6 @@
   .work-back {
     margin-inline-start: calc(var(--vr-space-2) * -1);
   }
-
-  /* ---------- the stage's tone ---------- */
 
   .work-stage {
     display: inline-block;
@@ -109,8 +93,6 @@
   .work-stage--canceled {
     background-color: var(--vr-fg-subtle);
   }
-
-  /* ---------- the board ---------- */
 
   .work-board {
     display: grid;
@@ -217,7 +199,6 @@
     opacity: 0;
   }
 
-  /* The peek button sits right after the grip, both at the head's end. */
   .work-card__grab + .work-card__grab {
     margin-inline-start: 0;
   }
@@ -237,8 +218,6 @@
     color: var(--vr-on-accent);
   }
 
-  /* The grip and the peek show on the card's hover and while focus is in it; a carried card keeps them.
-     The whole card stays draggable and its title opens it. */
   .work-card:hover .work-card__grab,
   .work-card:focus-within .work-card__grab,
   .work-card.is-lifted .work-card__grab {
@@ -284,14 +263,11 @@
     gap: var(--vr-space-1);
   }
 
-  /* The agent's session state, after its name. */
   .work-card__state::before {
     content: "·";
     margin-inline: var(--vr-space-1);
     color: var(--vr-fg-subtle);
   }
-
-  /* ---------- the marks ---------- */
 
   .work-priority {
     display: inline-flex;
@@ -352,8 +328,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* ---------- the new-issue form ---------- */
-
   .work-form {
     display: flex;
     flex-direction: column;
@@ -366,7 +340,6 @@
     gap: var(--vr-space-4);
   }
 
-  /* The new issue's settings: one group of rows, each with its control on the right. */
   .work-form__group .vr-row__value {
     flex: 0 1 15rem;
     min-width: 0;
@@ -375,8 +348,6 @@
   .work-form__select {
     width: 100%;
   }
-
-  /* ---------- one issue ---------- */
 
   .work-issue__back {
     display: inline-flex;
@@ -428,7 +399,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* The identity: the title wraps instead of being cut, the column's control sits quiet beside "more". */
   .work-issue__identity .vr-identity__name {
     overflow-wrap: anywhere;
   }
@@ -443,7 +413,6 @@
     font-size: var(--vr-text-md);
   }
 
-  /* The issue that isn't here: one sentence on the sheet, then the way back as a row. */
   .work-issue__missing {
     display: flex;
     flex-direction: column;
@@ -458,7 +427,6 @@
     font-weight: var(--vr-weight-strong);
   }
 
-  /* The description is text on the sheet, at reading width, between the identity and the groups. */
   .work-issue__description {
     margin: var(--vr-space-6) 4px 0;
     max-width: 38rem;
@@ -476,7 +444,6 @@
     color: var(--vr-fg-subtle);
   }
 
-  /* A value edited in place reads as the value until it is pointed at or focused. */
   .work-issue__edit .vr-row__value .vr-control {
     width: auto;
     max-width: 14rem;
@@ -498,7 +465,6 @@
     min-width: 7rem;
   }
 
-  /* Session cap row: keep the label readable and never clipped on narrow (390px) viewports. */
   .work-issue__cap {
     flex-wrap: wrap;
     row-gap: var(--vr-space-1);
@@ -531,7 +497,6 @@
     max-width: 100%;
   }
 
-  /* A row whose words are a sentence: it wraps instead of being cut. */
   .work-issue__note .vr-row__title {
     overflow: visible;
     white-space: normal;
@@ -565,7 +530,6 @@
     text-decoration: underline;
   }
 
-  /* The activity: events as quiet lines, comments as conversation, the person's own on the right. */
   .work-log {
     display: flex;
     flex-direction: column;
@@ -641,7 +605,6 @@
     line-height: var(--vr-text-md-lh);
   }
 
-  /* The comment box: one raised field with the send button inside it, as in a conversation. */
   .work-composer {
     position: relative;
     margin-top: var(--vr-space-6);
@@ -667,8 +630,6 @@
     bottom: var(--vr-space-3);
     border-radius: var(--vr-radius-pill);
   }
-
-  /* ---------- written text ---------- */
 
   .work-rich {
     display: flex;
@@ -715,12 +676,6 @@
     font-size: 0.92em;
   }
 
-  /* ---------- the calendar ---------- */
-
-  /* The calendar is a real grid on the sheet: hairlines in the line color instead of boxes, the days' names and
-     numbers in the subtle color, today's number raised. What a day holds are small raised rows, each with a
-     marker of who does it (a sector's tone, or the agent's face). */
-
   .work-cal__bar {
     display: flex;
     flex-wrap: wrap;
@@ -763,7 +718,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* The agent's proposals: one group as wide as the grid, a row each, opened in place. */
   .work-cal__bar + .vr-group-label {
     margin-top: 0;
   }
@@ -792,14 +746,11 @@
     gap: var(--vr-space-2);
   }
 
-  /* When, and the agent's reason, can be long: they wrap instead of running out of the group. */
   .work-cal-proposal .vr-row__value {
     flex: 0 1 auto;
     white-space: normal;
     text-align: end;
   }
-
-  /* A week: seven columns split by hairlines, each with its name, its number and its rows. */
 
   .work-cal-week {
     display: grid;
@@ -867,7 +818,6 @@
     color: var(--vr-fg);
   }
 
-  /* A day's "+" shows while the pointer or the focus is on the day. */
   .work-cal-add {
     margin-inline-start: auto;
     color: var(--vr-fg-subtle);
@@ -878,8 +828,6 @@
   .work-cal-col:focus-within .work-cal-add {
     opacity: 1;
   }
-
-  /* What a day holds: small raised rows. Busy time from another calendar has nothing to open, so it lies flat. */
 
   .work-cal-entries {
     display: flex;
@@ -1008,8 +956,6 @@
     background-color: var(--vr-agent-ink-tile);
   }
 
-  /* A month: six weeks of cells under the weekdays' names; a day's number opens that day. */
-
   .work-cal-month {
     display: grid;
     grid-template-columns: repeat(7, minmax(0, 1fr));
@@ -1080,12 +1026,9 @@
     color: var(--vr-fg);
   }
 
-  /* On a phone the cell shows a dot for a day with something in it, instead of its rows. */
   .work-cal-cell__dot {
     display: none;
   }
-
-  /* A day by the hour: one line an hour, its time a button that opens a new event there. */
 
   .work-cal-dayview__head {
     display: flex;
@@ -1133,14 +1076,10 @@
     color: var(--vr-fg);
   }
 
-  /* The agenda and the routines that run on an event are lists: groups of rows. */
-
   .work-cal-agenda,
   .work-cal-onevent {
     max-width: 47.5rem;
   }
-
-  /* The calendar's dialogs are made of a group: the dialog is the raised box, and its groups are its rows. */
 
   .work-cal-dialog {
     gap: 0;
@@ -1173,7 +1112,6 @@
     margin-top: 0;
   }
 
-  /* Today's day in the agenda: its label reads as the text color, stronger and underlined. */
   .work-cal-agenda > section[data-today] > .vr-group-label {
     color: var(--vr-fg);
     font-weight: var(--vr-weight-strong);
@@ -1181,7 +1119,6 @@
     text-underline-offset: 3px;
   }
 
-  /* A row of a group that holds a sentence or a control instead of a key and its value. */
   .work-cal-free {
     padding: var(--vr-space-3) 1.125rem;
     overflow-wrap: anywhere;
@@ -1221,8 +1158,6 @@
     align-items: start;
     gap: var(--vr-space-3);
   }
-
-  /* Connecting calendars: a sub-view of groups, each followed by what it does in a quiet line. */
 
   .work-cal-back {
     display: inline-flex;
@@ -1330,8 +1265,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* ---------- routines ---------- */
-
   .work-routines__bar {
     display: flex;
     justify-content: flex-end;
@@ -1341,7 +1274,6 @@
     margin-top: var(--vr-space-2);
   }
 
-  /* A routine's name covers its whole row, so the row opens it; the switch sits above that link. */
   .work-routine-row__link {
     color: inherit;
     text-decoration: none;
@@ -1371,7 +1303,6 @@
     z-index: 2;
   }
 
-  /* The quiet way back from one of the screen's views; the first group still starts 40px from the top. */
   .work-routine-back {
     display: inline-flex;
     align-items: center;
@@ -1394,7 +1325,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* A row whose value is a sentence wraps it instead of cutting it. */
   .work-routine-row--text .vr-row__value {
     flex: 0 1 65%;
     padding-block: var(--vr-space-2);
@@ -1408,7 +1338,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* A paragraph in a group: the instruction, what a run said. */
   .work-routine-text {
     display: grid;
     gap: var(--vr-space-1);
@@ -1425,7 +1354,6 @@
     overflow-wrap: anywhere;
   }
 
-  /* The editor and the test: fields in groups, one field (or a set that goes together) per line. */
   .work-routine-form > .vr-callout:first-child {
     margin-bottom: 1.125rem;
   }
@@ -1474,14 +1402,11 @@
     overflow-wrap: anywhere;
   }
 
-  /* A routine's graph sits on the sheet itself: no frame, no fill. */
   .work-routine-graph .work-graph__frame {
     border: 0;
     border-radius: 0;
     background-color: transparent;
   }
-
-  /* ---------- a routine's triggers ---------- */
 
   .work-triggers {
     display: flex;
@@ -1516,8 +1441,6 @@
     flex: 1;
     min-width: 0;
   }
-
-  /* ---------- the process a routine starts ---------- */
 
   .work-process-target {
     display: flex;
@@ -1564,7 +1487,6 @@
     }
   }
 
-  /* A status that is not work under way, done or waiting: the badge's shape, without a tone. */
   .work-pill {
     min-height: 1.25rem;
     border-color: transparent;
@@ -1573,9 +1495,6 @@
     font-weight: var(--vr-weight-medium);
   }
 
-  /* ---------- assignments ---------- */
-
-  /* The list's search and its one action, above the first group. */
   .work-asg__bar {
     display: flex;
     flex-wrap: wrap;
@@ -1588,7 +1507,6 @@
     flex: 1 1 16rem;
   }
 
-  /* An empty list or a search with no match: one sentence on the sheet. */
   .work-asg__note {
     margin: var(--vr-space-8) 4px 0;
     font-size: var(--vr-text-md);
@@ -1596,7 +1514,6 @@
     color: var(--vr-fg-muted);
   }
 
-  /* A sentence under a group: who may act, the agent's question, a plan not written yet. */
   .work-asg__aside {
     margin: var(--vr-space-3) 4px 0;
     font-size: var(--vr-text-sm);
@@ -1608,7 +1525,6 @@
     margin: 0;
   }
 
-  /* Back from a sub-view to the assignment. */
   .work-asg__back {
     display: inline-flex;
     align-items: center;
@@ -1634,7 +1550,6 @@
     border-radius: var(--vr-radius-1);
   }
 
-  /* What was asked and what it produced: text at reading width, straight on the sheet, on the labels' edge. */
   .work-asg__text {
     font-size: var(--vr-text-md);
     line-height: var(--vr-text-md-lh);
@@ -1645,7 +1560,6 @@
     margin: 0 4px var(--vr-space-3);
   }
 
-  /* A command inside a row reads as text in the mono face, not as a sunken block. */
   .work-code.work-asg__code {
     display: inline;
     padding: 0;
@@ -1664,7 +1578,6 @@
     margin-top: var(--vr-space-3);
   }
 
-  /* The limit fields, inside their group. */
   .work-asg__fields {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
@@ -1672,7 +1585,6 @@
     padding: var(--vr-space-4) 1.125rem;
   }
 
-  /* A file the agent wrote: its name as a row, its text below once opened. */
   .work-asg__file-name {
     display: flex;
     align-items: center;
@@ -1695,13 +1607,10 @@
     gap: var(--vr-space-2);
   }
 
-  /* ---------- an assignment's cards ---------- */
-
   .work-asg-card + .work-asg-card {
     margin-top: var(--vr-space-4);
   }
 
-  /* Something answered: one quiet line, like the agent's tool use in a conversation. */
   .work-asg-card__line {
     display: flex;
     flex-wrap: wrap;
@@ -1751,7 +1660,6 @@
       border-inline-start: 0;
     }
 
-    /* No pointer to rest on a day: its "+" stays. */
     .work-cal-add {
       opacity: 1;
     }
@@ -1778,8 +1686,6 @@
       grid-template-columns: minmax(0, 1fr);
     }
 
-    /* A proposal's row: the face, the title and the action on the first line, who suggests it and
-       when on their own lines under them, wrapped rather than cut. */
     .work-cal-proposal > .vr-row:first-child {
       flex-wrap: wrap;
       row-gap: var(--vr-space-1);
@@ -1806,11 +1712,6 @@
   }
 }
 
-/*
- * The issue's agent and how issues are organised: the delegate's limit, the session tied to the issue,
- * sub-issues and blockers, evidence and checks, triage, typed fields, the AND/OR filter, the board's peek,
- * its commands and shortcuts. Everything here is the quiet parts of the page above.
- */
 @layer vanr.app {
   .work-actions {
     display: flex;
@@ -1830,8 +1731,6 @@
     font-size: var(--vr-text-sm);
     line-height: var(--vr-text-sm-lh);
   }
-
-  /* ---------- the delegation limit ---------- */
 
   .work-delegation {
     display: flex;
@@ -1855,8 +1754,6 @@
     margin: 0;
   }
 
-  /* ---------- relations, criteria, evidence ---------- */
-
   .work-evidence,
   .work-fields-admin,
   .work-filter__rules {
@@ -1868,7 +1765,6 @@
     list-style: none;
   }
 
-  /* Adding a blocker: the picker takes the room the buttons leave. */
   .work-relations__actions {
     flex-wrap: wrap;
   }
@@ -1886,7 +1782,6 @@
     min-width: 0;
   }
 
-  /* A criterion: its box and words wrap; what the agent said of it sits under them, quiet. */
   .work-criterion .vr-row__title {
     display: flex;
     flex-direction: column;
@@ -1947,8 +1842,6 @@
     line-height: var(--vr-text-sm-lh);
   }
 
-  /* ---------- typed fields ---------- */
-
   .work-fields-admin li {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.4fr) auto;
@@ -1973,8 +1866,6 @@
     padding: 0;
     border: 0;
   }
-
-  /* ---------- the AND/OR filter and saved views ---------- */
 
   .work-views {
     min-width: 14rem;
@@ -2012,8 +1903,6 @@
     display: flex;
     align-items: flex-start;
   }
-
-  /* ---------- the board: selection, the column's agent, the peek ---------- */
 
   .work-card.is-selected {
     background-color: var(--vr-bg-hover);
@@ -2057,7 +1946,6 @@
     outline-offset: 1px;
   }
 
-  /* A column with no agent offers the action only on its header's hover and on focus. */
   .work-lane__agent--button.is-idle {
     opacity: 0;
   }
@@ -2100,7 +1988,6 @@
     box-shadow: var(--vr-shadow-float);
   }
 
-  /* The peek is raised already: its groups sit in it as wells, not as boxes on a box. */
   .work-detail--peek .vr-group {
     background-color: var(--vr-bg-sunken);
     box-shadow: none;
@@ -2155,7 +2042,6 @@
   }
 
   @media (max-width: 64rem) {
-    /* No room for a peek beside the board: it takes the width under it. */
     .work-split.is-peeking {
       grid-template-columns: minmax(0, 1fr);
     }
@@ -2177,8 +2063,6 @@
       grid-column: auto;
     }
   }
-
-  /* ---------- graph views & .canvas preview ---------- */
 
   .work-issue__head-bar {
     display: flex;
@@ -2253,7 +2137,7 @@
     background-color: var(--vr-bg-canvas);
   }
 
-  /* Strict #193 rule: --vr-decision amber rail ONLY on nodes awaiting a human decision. */
+  /* --vr-decision amber rail marks only nodes awaiting a human decision. */
   .work-graph__node[data-decision="true"]::before,
   .work-graph__inspector[data-decision="true"]::before {
     content: "";
@@ -2623,8 +2507,6 @@
     pointer-events: auto;
   }
 
-  /* ---------- PR-13: human task detail (inline edits, checklists, tags, subtasks, delegation drawer) ---------- */
-
   .work-issue__title-btn {
     display: inline;
     padding: 0;
@@ -2698,7 +2580,6 @@
     gap: var(--vr-space-2);
   }
 
-  /* Tags row & structured color chips */
   .work-issue__tags-row .vr-row__value {
     flex: 1 1 auto;
     min-width: 0;
@@ -2866,7 +2747,6 @@
     border-top: var(--vr-border) solid var(--vr-line);
   }
 
-  /* Named checklists */
   .work-checklists {
     display: flex;
     flex-direction: column;
@@ -3000,7 +2880,6 @@
     justify-content: flex-start;
   }
 
-  /* Inline subtasks & dependencies */
   .work-relations__sub.is-done .work-issue__link {
     color: var(--vr-fg-muted);
     text-decoration: line-through;
@@ -3019,7 +2898,6 @@
     min-width: 0;
   }
 
-  /* Optional Delegation & AI drawer */
   .work-delegation-section {
     display: flex;
     flex-direction: column;
@@ -3056,7 +2934,6 @@
     justify-content: flex-start;
   }
 
-  /* Task attachments, comment attachments, and Drive picker */
   .work-attachments {
     display: flex;
     flex-direction: column;
@@ -3194,7 +3071,6 @@
     text-decoration: underline;
   }
 
-  /* Task links panel (Wiki pages, Bases, Base records, External URLs) */
   .work-links {
     display: flex;
     flex-direction: column;
@@ -3279,7 +3155,6 @@
     gap: var(--vr-space-2);
   }
 
-  /* Comment composer with mentions, typed pageRefs, and attachments */
   .work-composer-wrap {
     position: relative;
     display: flex;
@@ -3412,7 +3287,6 @@
     line-height: var(--vr-text-xs-lh);
   }
 
-  /* Mentions and typed pageRefs rendered inside activity comments */
   .work-mention {
     padding: 0 var(--vr-space-1);
     border-radius: var(--vr-radius-1);
@@ -3456,7 +3330,7 @@
   }
 }
 
-/* Outside @layer vanr.app: overrides @layer xyflow shipped by @xyflow/react/dist/base.css with 100% #193 tokens. */
+/* Outside @layer vanr.app to override @layer xyflow from @xyflow/react/dist/base.css. */
 .work-graph .react-flow {
   --xy-background-color: var(--vr-bg-sunken);
   --xy-background-pattern-color: var(--vr-line-control);
@@ -3486,7 +3360,7 @@
   font-family: var(--vr-font-ui);
 }
 
-/* A routine's graph sits on the sheet itself: no fill and no dot grid (unlayered, like the rule above). */
+/* Unlayered to match the @xyflow override above. */
 .work-routine-graph .react-flow {
   --xy-background-color: transparent;
   --xy-background-pattern-color: transparent;

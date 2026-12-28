@@ -1,7 +1,3 @@
-// The wiki's index as a person uses it: the pages changed lately and the tree of every page, with who
-// owns each and the marks that set it apart, folders that close, the search on the server and the tag
-// filter, a new page (also from a link with no page), the import of notes, the trash and the Git sync
-// as sub-views with their own address, and the loading, failed and empty states.
 import { describe, expect, test } from "bun:test";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
@@ -9,7 +5,6 @@ import { newServer, renderApp } from "../../../../test/app.tsx";
 const PATH = "/workspace/workspace_birchwood/wiki";
 const TITLES = ["Press checklist", "Ink suppliers", "Holidays", "Salaries", "Guillotine"];
 const tree = () => screen.findByRole("navigation", { name: "Pages by folder" });
-/** The pages in the tree, top to bottom, by title: a row also reads its owner and when it changed. */
 const treePages = async () =>
   within(await tree())
     .queryAllByRole("link")
@@ -19,7 +14,6 @@ const openMenu = async (app: Awaited<ReturnType<typeof renderApp>>, item: string
   await app.user.click(await screen.findByRole("menuitem", { name: item }));
 };
 
-/** A server whose wiki has `count` more pages, each changed an hour after the one before it. */
 function withMorePages(count: number) {
   const server = newServer();
   const latest = Math.max(...server.wiki.pages.map((page) => Date.parse(page.versions.at(-1)?.at ?? "")));
@@ -272,7 +266,6 @@ describe("the wiki index", () => {
     await renderApp({ path: PATH, signedInAs: "usr_ana" });
     await tree();
     const picker = screen.getByTestId("wiki-import");
-    // The picker suggests Markdown and zips, but a person can still pick anything.
     fireEvent.change(picker, {
       target: { files: [new File(["just a picture"], "photo.png", { type: "image/png" })] },
     });
@@ -357,7 +350,6 @@ describe("the wiki index", () => {
     expect(await within(dialog).findByText("Not connected")).toBeDefined();
     await app.user.click(within(dialog).getByRole("button", { name: "Close" }));
     await waitFor(() => expect(app.address()).toBe(PATH));
-    // The open dialog hides the index from assistive tech; once it closes, the index's heading is back.
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Wiki Git sync" }) === null).toBe(true));
     expect(screen.getByRole("heading", { level: 1, name: "Wiki" })).toBeDefined();
   });
@@ -478,15 +470,13 @@ describe("the wiki index", () => {
       return server;
     };
 
-    // clientHeight === 0 (default Happy DOM): every page and folder mounts unchanged, sharing one clock timer.
     const unvirtualized = await renderApp({ path: PATH, signedInAs: "usr_ana", server: buildServer() });
     const fullNav = await tree();
     expect(within(fullNav).getAllByRole("link")).toHaveLength(84);
-    expect(within(fullNav).getAllByRole("button")).toHaveLength(3); // Alpha, Beta, Print
+    expect(within(fullNav).getAllByRole("button")).toHaveLength(3);
     expect(unvirtualized.clock.pending().filter((ms) => ms === 60_000)).toHaveLength(1);
     unvirtualized.unmount();
 
-    // Measurable scroller height: mounts only a bounded slice and updates cleanly when collapsing a folder.
     const origDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
     Object.defineProperty(HTMLElement.prototype, "clientHeight", {
       configurable: true,
@@ -503,7 +493,6 @@ describe("the wiki index", () => {
       expect(within(nav).getByRole("button", { name: /Alpha/ })).toBeDefined();
       expect(app.clock.pending().filter((ms) => ms === 60_000)).toHaveLength(1);
 
-      // Collapsing Alpha removes its 40 child pages and immediately reveals Beta in the visible window.
       await app.user.click(within(nav).getByRole("button", { name: /Alpha/ }));
       expect(within(nav).getByRole("button", { name: /Beta/ })).toBeDefined();
       expect(within(nav).queryByRole("link", { name: /Bulk page 01/ })).toBeNull();

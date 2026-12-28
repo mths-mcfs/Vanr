@@ -1,5 +1,3 @@
-// A routine's versions, newest first: who published each and when, which one runs, which one it was restored from,
-// and a way back to an older one (published again as the next version, after confirming).
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Routine, RoutineVersion } from "@vanr/contract";
 import { Button, ConfirmDialog, Group, Row } from "@vanr/ui";
@@ -66,7 +64,6 @@ function VersionRow({
   const common = useMessages("common");
   const ago = useRelativeTime();
   const outcome = useOutcome();
-  // The current version the confirmation opened over is the one the restore goes over.
   const [confirming, setConfirming] = useState<number | null>(null);
   const restore = useApiMutation("restoreRoutineVersion", {
     invalidates: () => [

@@ -1,5 +1,3 @@
-// Project custom statuses manager: list, create, rename/recolor/change stage, reorder within a stage
-// (preventing concurrent reorder mutations), and delete with inline moveTo reassignment.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { IssueStage, ProjectStatus, ProjectTone } from "@vanr/contract";
 import {
@@ -41,9 +39,7 @@ export type StatusManagerDialogProps = {
   projectId: string;
   initialStatuses?: readonly ProjectStatus[];
   onClose: () => void;
-  /** Restores focus to the trigger button when the dialog closes. */
   returnFocus?: () => void;
-  /** Disables write actions while preserving open drafts (e.g. during transient project revalidation errors). */
   readOnly?: boolean;
 };
 

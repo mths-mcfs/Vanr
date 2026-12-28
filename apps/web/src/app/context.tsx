@@ -1,5 +1,3 @@
-// The providers every screen sits under, and access to the runtime they were built from.
-
 import { QueryClientProvider } from "@tanstack/react-query";
 import { ToastProvider } from "@vanr/ui";
 import { createContext, type ReactNode, Suspense, useContext } from "react";

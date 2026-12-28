@@ -1,6 +1,3 @@
-// Live co-editing hook for `.excalidraw` whiteboards over `/api/v1/wiki/whiteboard/collab`.
-// Connects through `@vanr/client` (`whiteboardCollabUrl` + `openWhiteboardSocket`), synchronizes
-// validated scenes between peers on the same Drive file, and tracks persisted Drive version bumps.
 import { openWhiteboardSocket, type SocketLike, whiteboardCollabUrl } from "@vanr/client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRuntime } from "../../../app/context.tsx";
@@ -142,7 +139,6 @@ export function useWhiteboardCollab({
       try {
         sock.close(1000, "closed");
       } catch {
-        // ignore close errors during unmount
       }
     };
   }, [enabled, fileId, openSocket, workspaceId]);
@@ -156,7 +152,6 @@ export function useWhiteboardCollab({
     try {
       sock.send(JSON.stringify({ type: "scene", scene }));
     } catch {
-      // ignore send errors on closing socket
     }
   }, []);
 

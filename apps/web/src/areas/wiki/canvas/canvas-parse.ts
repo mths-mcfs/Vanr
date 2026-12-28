@@ -1,10 +1,4 @@
-// Strict Zod parser and sanitizer for Obsidian JSON Canvas 1.0 (.canvas) documents.
-// Spec: https://jsoncanvas.org/spec/1.0/
-// Enforces:
-// - Strict node/edge schemas with bounded sizes
-// - Semantic #193 tone mapping for preset ("1"-"6") and hex colors (never emits raw hex!)
-// - Strict http(s): URL allowlist for link nodes (rejects javascript:, data:, HTML, etc.)
-// - Safe path normalization and viewer-scoped workspace resource resolution for file nodes
+// Strict JSON Canvas 1.0 parser and viewer-scoped resolver (https://jsoncanvas.org/spec/1.0/).
 import type { File as DriveFile, WikiAttachment, WikiPageSummary } from "@vanr/contract";
 import { resolveTarget } from "@vanr/engine/wiki/links";
 import { z } from "zod";
@@ -87,7 +81,7 @@ const PRESET_TONES: Record<string, GraphNodeTone> = {
   "6": "violet", // Purple
 };
 
-/** Maps a JSON Canvas preset ("1"-"6") or hex color to a #193 semantic tone. Never returns raw hex. */
+/** Maps a JSON Canvas preset ("1"-"6") or hex color to a semantic tone (never raw hex). */
 export function canvasColorToTone(color?: string): GraphNodeTone {
   if (color === undefined) return "neutral";
   const trimmed = color.trim();
@@ -132,9 +126,6 @@ export function canvasColorToTone(color?: string): GraphNodeTone {
   return "violet";
 }
 
-/**
- * Strictly allows only http: and https: URLs and rejects javascript:, data:, HTML tags, and control chars.
- */
 export function sanitizeCanvasUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (trimmed === "" || /[<>]/.test(trimmed)) return null;
@@ -151,7 +142,6 @@ export function sanitizeCanvasUrl(raw: string): string | null {
   }
 }
 
-/** Normalizes a vault-relative file path, rejecting absolute paths, drive letters, NUL, and `..`. */
 export function normalizeCanvasFilePath(raw: string): string | null {
   const replaced = raw.replace(/\\/g, "/").trim();
   if (replaced === "" || replaced.startsWith("/") || /^[a-zA-Z]:/.test(replaced) || replaced.includes("\0")) {
@@ -178,13 +168,7 @@ type AttachmentMatchResult =
   | { status: "blocked" }
   | { status: "none" };
 
-/**
- * Finds the attachment entry matching a normalized canvas file path.
- * Checks for an exact path match across ALL attachments before filtering by `allowed`: if an exact
- * match exists but is not allowed, returns `"blocked"` so basename/title fallbacks never substitute
- * a different file. Unique basename fallback applies strictly when no exact match exists and the
- * reference has no directory segment.
- */
+/** Checks exact path across all attachments first; returns "blocked" if disallowed so fallbacks never substitute another file. */
 function matchAttachment(
   normalized: string,
   attachments: readonly WikiAttachment[],
@@ -196,7 +180,6 @@ function matchAttachment(
     if (allowed !== undefined && !allowed.has(exactAll.fileId)) return { status: "blocked" };
     return { status: "match", attachment: exactAll };
   }
-  // Only unqualified references (no directory segment) may fall back to a unique basename match.
   if (normalized.includes("/")) return { status: "none" };
   const eligible = allowed === undefined ? attachments : attachments.filter((att) => allowed.has(att.fileId));
   const baseMatches = eligible.filter((att) => {
@@ -237,10 +220,6 @@ function matchQualifiedWikiPage(
   return undefined;
 }
 
-/**
- * Resolves a JSON Canvas `file` node strictly against viewer-accessible workspace resources.
- * Missing or inaccessible targets resolve to `{ status: "unavailable" }` without leaking titles.
- */
 export function resolveCanvasFileNode(
   filePath: string,
   resources: CanvasWorkspaceResources,
@@ -248,7 +227,6 @@ export function resolveCanvasFileNode(
   const normalized = normalizeCanvasFilePath(filePath);
   if (normalized === null) return { status: "unavailable" };
 
-  // 1. Check accessible wiki pages (for .md files or extensionless Obsidian note refs).
   const isMarkdownRef = /\.md$/i.test(normalized) || !normalized.split("/").pop()?.includes(".");
   const withoutExt = isMarkdownRef ? normalized.replace(/\.md$/i, "") : null;
   if (withoutExt?.includes("/")) {
@@ -271,7 +249,6 @@ export function resolveCanvasFileNode(
     }
   }
 
-  // 2. Check accessible Drive files (cross-checking wiki attachments against accessible listFiles).
   const accessibleFiles = new Map(resources.files.map((file) => [file.id, file]));
   const accessibleIds = new Set(accessibleFiles.keys());
   const attachmentMatch = matchAttachment(normalized, resources.attachments, accessibleIds);
@@ -287,7 +264,6 @@ export function resolveCanvasFileNode(
     }
   }
 
-  // 3. Direct title match against accessible Drive files (strictly for unqualified references with a unique match).
   if (!normalized.includes("/")) {
     const lower = normalized.toLowerCase();
     const directMatches = resources.files.filter((file) => file.title.toLowerCase() === lower);
@@ -299,10 +275,6 @@ export function resolveCanvasFileNode(
   return { status: "unavailable" };
 }
 
-/**
- * Returns unique attachment `fileId`s referenced by file nodes in `canvas` that were not present in
- * `knownFileIds` (e.g. when `listFiles` truncated past 500 items), bounded to `limit` lookups.
- */
 export function missingCanvasAttachmentFileIds(
   canvas: CanvasDocument,
   attachments: readonly WikiAttachment[],
@@ -330,7 +302,6 @@ export function missingCanvasAttachmentFileIds(
   return missing;
 }
 
-/** Parses and validates raw JSON Canvas 1.0 text, preserving node array order and dropping dangling edges. */
 export function parseCanvas(raw: string): CanvasParseResult {
   let json: unknown;
   try {
@@ -352,7 +323,6 @@ export function parseCanvas(raw: string): CanvasParseResult {
     uniqueNodes.push(node);
   }
 
-  // Drop edges referencing missing nodes.
   const validEdges = parsed.data.edges.filter((edge) => seen.has(edge.fromNode) && seen.has(edge.toNode));
 
   return {

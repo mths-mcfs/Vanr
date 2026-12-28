@@ -1,8 +1,3 @@
-// A page's properties, a view of its drawer: its folder, tags, other titles and the properties the workspace defines. Whoever
-// may edit the page changes them in place (Enter or leaving the field saves, Escape goes back);
-// everyone else reads them. A value goes through `updateWikiPageMeta` on the page's version, tried
-// once more on the fresh version when someone saved in between. A new property is a new definition
-// of the workspace's set (`setWikiProps`), then a value on the page.
 import { useApiQuery } from "@vanr/client/react";
 import type { WikiCover, WikiDocKind, WikiPage, WikiPropDef } from "@vanr/contract";
 import {
@@ -26,7 +21,6 @@ import { type ReactNode, useRef, useState } from "react";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { ActorFace, FOLDER_MAX, parseList, TAG_LENGTH, TAGS_MAX, useActorName } from "../shared.tsx";
 
-/** The types a new property may take here. */
 const NEW_TYPES = [
   "text",
   "number",
@@ -50,7 +44,6 @@ export type MetaWrite = {
   altTitles?: string[];
   agentEdits?: "direct" | "propose";
   docKind?: WikiDocKind;
-  /** Official only through the promotion. */
   docStatus?: "draft" | "archived";
   sectorId?: string | null;
   icon?: string | null;
@@ -66,11 +59,9 @@ type Props = {
   busy: boolean;
   onMeta: (write: MetaWrite) => Promise<unknown>;
   onMove: (folder: string) => Promise<unknown>;
-  /** Saves the workspace's definitions; false when that failed (the failure is already shown). */
   onDefs: (defs: WikiPropDef[]) => Promise<boolean>;
 };
 
-/** A text field that saves on Enter or on leaving it, and goes back on Escape. */
 function InlineText({
   label,
   value,
@@ -114,7 +105,6 @@ function InlineText({
   );
 }
 
-/** A list of short words (tags, other titles): Enter or a comma adds, Backspace on an empty field removes the last. */
 function WordList({
   label,
   words,
@@ -183,7 +173,6 @@ function WordList({
 }
 
 export function PropsBar({ workspaceId, page, defs, editable, busy, onMeta, onMove, onDefs }: Props) {
-  // A write that waits on another (a definition, then the value) asks again whether editing is still allowed.
   const mayEdit = useRef(editable);
   mayEdit.current = editable;
   const t = useMessages("wiki");
@@ -191,7 +180,6 @@ export function PropsBar({ workspaceId, page, defs, editable, busy, onMeta, onMo
   const name = useActorName(workspaceId);
   const members = useApiQuery("listMembers", { workspaceId });
   const agents = useApiQuery("listAgents", { workspaceId });
-  // Properties without a value stay in the menu until someone adds them.
   const [added, setAdded] = useState<string[]>([]);
   const [creating, setCreating] = useState<{ name: string; type: NewType } | null>(null);
   const shown = defs.filter(
@@ -294,7 +282,6 @@ export function PropsBar({ workspaceId, page, defs, editable, busy, onMeta, onMo
                     setValue(def, known.id);
                     return;
                   }
-                  // A new option is saved on the definition first, then picked.
                   const option = { id: newId("opt"), name: optionName };
                   const options = [...(def.options ?? []), option];
                   void onDefs(defs.map((each) => (each.id === def.id ? { ...def, options } : each))).then(
@@ -318,7 +305,6 @@ export function PropsBar({ workspaceId, page, defs, editable, busy, onMeta, onMo
             words={names}
             editable={editable}
             onChange={(next) => {
-              // A new name is a new option of the definition, saved before the value.
               const fresh = next.filter((each) => !byName.has(each));
               const options = [
                 ...(def.options ?? []),

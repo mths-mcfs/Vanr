@@ -1,6 +1,3 @@
-// Task comment composer with @person mention autocomplete, @page / [[page]] typed Wiki page
-// references (sent in `pageRefs` without ever inserting `@agent-handle` into plain text so pages
-// named after an agent never trigger an agent session), and project-scoped file attachments.
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type {
@@ -162,7 +159,7 @@ export function TaskCommentComposer({
   const uploadsRef = useRef(uploads);
   uploadsRef.current = uploads;
 
-  // S3: pause queued/sending uploads whenever write permission drops, keeping drafts & chips intact.
+  // Pause uploads when write permission drops, keeping drafts and chips intact.
   useEffect(() => {
     if (canComment) return;
     for (const item of uploads.items) {
@@ -172,7 +169,7 @@ export function TaskCommentComposer({
     }
   }, [canComment, uploads.items, uploads.pause]);
 
-  // S2: discard/cancel uploads bound to a stale task scope when projectId/channelId or task changes.
+  // Cancel uploads bound to a stale scope when task, project, or channel changes.
   useEffect(() => {
     const scope = { issueId: issue.id, projectId: taskProjectId, channelId: taskChannelId };
     let droppedForCurrentIssue = false;
@@ -221,10 +218,7 @@ export function TaskCommentComposer({
 
   const isPrivateProject = projectVisibility === "private" && issue.projectId != null;
 
-  // Query workspace members and (for private projects where the parent does not already observe
-  // `listProjectMembers`) project members on demand while @ menu is open. Reusing the parent's
-  // `privateProjectMembers` avoids mounting a second observer on the same query key for non-admin
-  // editors, which would otherwise trigger a refetch -> `canComment` drop -> unmount loop.
+  // Reuse parent privateProjectMembers to avoid a second observer triggering refetch/unmount loops.
   const membersQuery = useApiQuery(
     "listMembers",
     { workspaceId },
@@ -239,7 +233,6 @@ export function TaskCommentComposer({
     },
   );
 
-  // Query readable Wiki pages only when the @ or [[ autocomplete is open.
   const wikiPagesQuery = useApiQuery(
     "listWikiPages",
     { workspaceId },
@@ -286,7 +279,7 @@ export function TaskCommentComposer({
             .slice(0, 8)
         : [];
 
-    // S6: an error on `listWikiPages` hides cached Wiki suggestions and blocks keyboard selection.
+    // Hide cached Wiki suggestions and block selection when listWikiPages errors.
     const selectedPageIds = new Set(pageRefs.map((ref) => ref.pageId));
     const matchedPages = wikiPagesQuery.isError
       ? []
@@ -320,8 +313,7 @@ export function TaskCommentComposer({
     setActiveIndex(0);
   }
 
-  // S12: clear stored draft at the hook-level `onSuccess` (which still runs after unmount A -> B -> A),
-  // matching the submitted issueId and text so newer drafts typed afterwards are never overwritten.
+  // Clear draft in hook-level onSuccess only if it still matches the submitted text.
   const comment = useApiMutation("createIssueComment", {
     invalidates: (args) => [
       { method: "getIssueActivity", args: { workspaceId: args.workspaceId, issueId: args.issueId } },
@@ -374,8 +366,7 @@ export function TaskCommentComposer({
       return;
     }
 
-    // Typed Wiki page reference: strip the `@query` or `[[query` trigger from text so a page named
-    // after an agent (e.g. `scout-roadmap`) NEVER inserts `@handle` into comment text.
+    // Strip @/[[ trigger so pages named after an agent never insert @handle into text.
     const { nextText, nextCaret } = removeTrigger(text, trigger);
     setText(nextText);
     setCaret(nextCaret);
@@ -656,7 +647,6 @@ export function TaskCommentComposer({
           value={text}
           maxLength={COMMENT_MAX}
           placeholder={t("issue.commentPlaceholder")}
-          // What is typed while it goes out would be emptied with what went out.
           disabled={!canComment || comment.isPending}
           onChange={(event) => {
             setText(event.target.value);

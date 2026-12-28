@@ -1,5 +1,3 @@
-// Which open decisions the badge counts: a lead counts its sector's items, but never a debate that names another
-// sector, which only an admin settles (the server's rule).
 import { describe, expect, test } from "bun:test";
 import { item } from "../areas/decisions/fixtures.ts";
 import { resolvableDecisions } from "./waiting.ts";

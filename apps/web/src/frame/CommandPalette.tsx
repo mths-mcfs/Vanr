@@ -1,6 +1,3 @@
-// Mod+K, or the "search or ask" field of the top bar: accent-folded fuzzy search across channels,
-// projects, the Principal Agent, workspace areas and frame actions via MiniSearch, always falling
-// back to full workspace search.
 import { useApiQuery } from "@vanr/client/react";
 import type { Role } from "@vanr/contract";
 import { AgentSigil, Dialog, DialogContent, Icon } from "@vanr/ui";
@@ -32,7 +29,6 @@ type Item = {
   label: string;
   icon: ReactNode;
   run: () => void;
-  /** Where focus goes once the palette closes. */
   focusAfter: FocusTarget;
 };
 
@@ -41,13 +37,10 @@ type Group = { id: GroupId; items: readonly Item[] };
 const GROUP_ORDER: readonly GroupId[] = ["channels", "projects", "agents", "areas", "actions"];
 const LIMITED_GROUPS: ReadonlySet<GroupId> = new Set(["channels", "projects", "agents"]);
 
-/** How many of each group show: the field is the way to the others. */
 const SHOWN = 6;
 
-/** What the search address takes (see areas/files/search). */
 const QUERY_MAX = 200;
 
-/** NFD accent folding + lowercasing: "acoes" matches "Ações", "reuniao" matches "Reunião". */
 export function foldText(text: string): string {
   return text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 }
@@ -64,7 +57,6 @@ export type PaletteIndex<T extends { id: string; label: string }> = {
   rank: (query: string) => readonly { item: T; score: number }[];
 };
 
-/** Builds a reusable MiniSearch index over `items` for accent-folded exact, prefix and fuzzy ranking. */
 export function createPaletteIndex<T extends { id: string; label: string }>(
   items: readonly T[],
 ): PaletteIndex<T> {
@@ -109,7 +101,6 @@ export function createPaletteIndex<T extends { id: string; label: string }>(
   };
 }
 
-/** Indexes items with MiniSearch and ranks matches by accent-folded exact, prefix and fuzzy relevance. */
 export function rankPaletteItems<T extends { id: string; label: string }>(
   items: readonly T[],
   query: string,
@@ -128,7 +119,6 @@ type PaletteProps = {
   listCollapsed: boolean;
   onToggleList: () => void;
   onOpenShortcuts: () => void;
-  /** Where focus goes once it closes: the screen it led to, or what it was opened from. */
   focusContent: () => void;
   focusOpener: () => void;
 };
@@ -219,7 +209,6 @@ function Commands({
         run: () => void go("project", { workspaceId, projectId: project.id }),
       }));
 
-    // The workspace's one agent, talked to in its own place.
     const agentItems: Item[] = (agents ?? [])
       .filter((agent) => agent.isPrimary === true && agent.archivedAt === null)
       .map((agent) => ({
@@ -312,7 +301,6 @@ function Commands({
     });
   }, [paletteIndex, typed]);
 
-  // Always there, always last: what was typed may be something someone wrote.
   const search: Item = {
     id: "search",
     group: "actions",

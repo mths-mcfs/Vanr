@@ -1,6 +1,3 @@
-// Discrete metadata strip under the document title: governance status pill,
-// subtle watchers / Knowledge CI indicator (hidden when none are active or access is revoked),
-// and an authorship provenance toggle that emits zero Yjs updates.
 import { useQueryClient } from "@tanstack/react-query";
 import { queryKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { WikiPage } from "@vanr/contract";

@@ -1,6 +1,3 @@
-// One project's screen: owns the project's shared query-string state (view, search, grouping,
-// sorting, archived toggle and side-peek task), filter + saved view state, fail-closed project
-// permissions, and mount slots for header actions, toolbar and views loaded on demand.
 import { hashKey, useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { queryKey, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -146,7 +143,6 @@ export type ProjectViewEntry = {
 };
 
 export type ProjectShellSlots = {
-  /** Header actions mounted beside the project identity. */
   readonly headerActions?: ComponentType<{
     workspaceId: string;
     project: Project;
@@ -154,9 +150,7 @@ export type ProjectShellSlots = {
     onLeavingPrivateChange?: (leaving: boolean) => void;
     writeLocked?: boolean;
   }>;
-  /** Toolbar mounted between the view switcher and the active view. */
   readonly toolbar?: ComponentType<ProjectViewProps>;
-  /** Mounted project views, in tab order. Only mounted views appear in the view switcher. */
   readonly views?: readonly ProjectViewEntry[];
 };
 
@@ -256,10 +250,7 @@ export function ProjectShell({
   useInvalidateOn("issue.created", { method: "getProject", args: { workspaceId, projectId } });
   useInvalidateOn("issue.updated", { method: "getProject", args: { workspaceId, projectId } });
 
-  // S3: track 403/404 revocation on the QueryClient (surviving unmount/remount across navigation)
-  // keyed to the cached `dataUpdatedAt`, so navigating away and returning during a subsequent 5xx
-  // never resurrects revoked cached project data, while transient 5xx on a valid loaded project
-  // keeps the tree mounted in read-only mode so open drafts survive Retry.
+  // Track 403/404 revocation on QueryClient keyed by dataUpdatedAt so 5xx never resurrects revoked data.
   const currentScopeKey = `${workspaceId}/${projectId}`;
   const revokedMap = revokedProjectsFor(queryClient);
 
@@ -320,8 +311,7 @@ export function ProjectShell({
     placeholderData: (previous) => previous,
   });
 
-  // S2: monotonic counter incremented ONLY when a real (non-manual) listIssues fetch resolves cleanly,
-  // tracked globally and per listIssues query variant (normal vs includeArchived).
+  // Monotonic counter incremented only when a non-manual listIssues fetch succeeds.
   const globalSyncSeqRef = useRef(0);
   const variantSyncMapRef = useRef(new Map<string, number>());
   const [issuesSyncSeq, setIssuesSyncSeq] = useState(0);
@@ -364,8 +354,7 @@ export function ProjectShell({
     [issuesQuery.data, projectId, showArchived],
   );
 
-  // D6 & S2: never query project members on workspace/sector projects or while leaving private.
-  // For admins on an empty private project, defer fetching until tasks exist or settings open.
+  // Never query project members on workspace/sector projects or while leaving private.
   const privateMembersEnabled =
     ready &&
     project.data.visibility === "private" &&
@@ -377,7 +366,7 @@ export function ProjectShell({
     { enabled: privateMembersEnabled },
   );
 
-  // S9: mirror work-access.ts — sector leads can manage shared views on non-private sector-linked projects.
+  // Sector leads can manage shared views on non-private sector-linked projects.
   const isProjectCreator = ready && project.data.createdBy !== null && project.data.createdBy === myId;
   const sectorMembersEnabled =
     ready &&
@@ -510,9 +499,7 @@ export function ProjectShell({
     ready,
   ]);
 
-  // S3 fail closed: separate cached reads from write authorization. Require getMe, getProject, and
-  // (when enabled) listProjectMembers to be resolved cleanly without error or in-flight revalidation,
-  // checked BEFORE the admin shortcut.
+  // Fail closed: require settled, error-free session, project, and active member queries before admin shortcut.
   const { canEdit, canManage } = useMemo(() => {
     if (!ready || !meReady || !projectFresh) return { canEdit: false, canManage: false };
     if (project.data.visibility === "private") {
@@ -738,7 +725,6 @@ export function ProjectShell({
   );
 }
 
-/** Default header actions for managing a project's statuses, settings (D3), and templates (D7). */
 export function DefaultProjectHeaderActions({
   workspaceId,
   project,
@@ -786,7 +772,7 @@ export function DefaultProjectHeaderActions({
     if (project.visibility !== "private") setLocalLeavingPrivate(false);
   }, [project.visibility]);
 
-  // D6 & S2: never query project members on workspace/sector projects or while leaving private.
+  // Never query members on workspace/sector projects or while leaving private.
   const needsPrivateMembers = project.visibility === "private" && !isAdmin && !leavingPrivate;
   const members = useApiQuery(
     "listProjectMembers",
@@ -826,13 +812,11 @@ export function DefaultProjectHeaderActions({
       ? (members.data?.find((member) => member.userId === myLiveId)?.role ?? null)
       : null;
 
-  // For private projects, non-admins see management actions only when their explicit role is manager.
-  // For workspace/sector projects, the Project contract does not expose a canManage flag (sector leads
-  // can also manage), so we show the buttons and surface 403 clearly inside the dialogs if denied.
+  // Contract lacks canManage on workspace/sector projects; show actions and handle 403 in dialogs.
   const canManage =
     isAdmin || leavingPrivate || project.visibility !== "private" || privateRole === "manager";
 
-  // S1 & S2: live fail-closed template permissions requiring settled, error-free session & queries.
+  // Live fail-closed template permissions requiring settled, error-free queries.
   const canEditLive =
     sessionLive &&
     projectFresh &&
@@ -849,7 +833,7 @@ export function DefaultProjectHeaderActions({
         ? privateMembersFresh && privateRoleLive === "manager"
         : isProjectCreatorLive || isSectorLeadLive));
 
-  // S1 & S2: close save/apply-task dialogs automatically if session errors or source edit permission is lost.
+  // Close save/apply-task dialogs if session errors or source edit permission is lost.
   const prevProjectIdRef = useRef(project.id);
   useEffect(() => {
     if (prevProjectIdRef.current !== project.id) {

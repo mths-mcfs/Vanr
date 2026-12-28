@@ -1,10 +1,3 @@
-// Unified `code_block` dispatcher for the wiki editor:
-// - `mermaid` delegates directly to the Mermaid diagram NodeView in `mermaid.ts`;
-// - future specialized fences (such as `base`) plug into `extensions` by language key;
-// - every other code block gets a compact top bar (language picker in edit mode, badge in read-only,
-//   accessible copy button with error handling) and lazy Shiki / unified-diff syntax highlighting via
-//   ProseMirror inline decorations so editing, cursor, selection, proposals, and zero-write Yjs open
-//   invariants stay intact.
 import type { MilkdownPlugin } from "@milkdown/kit/ctx";
 import { codeBlockSchema } from "@milkdown/kit/preset/commonmark";
 import type { Node as ProseMirrorNode } from "@milkdown/kit/prose/model";
@@ -68,9 +61,7 @@ export type CodeBlocksOptions = {
   code: () => CodeBlockText;
   diagram: () => DiagramText;
   drawDiagram?: typeof drawDiagram;
-  /** Optional grammar loader override (primarily for deterministic tests). */
   loadGrammar?: (lang: string) => Promise<boolean>;
-  /** Additional specialized code-block renderers keyed by lowercase language tag (e.g. `base`). */
   extensions?: Readonly<Record<string, CodeBlockRenderer>>;
 };
 
@@ -437,10 +428,6 @@ function buildHighlights(
   };
 }
 
-/**
- * Registers the unified `code_block` NodeView dispatcher and lazy Shiki syntax highlighting plugin.
- * Replaces direct `diagrams(...)` registration in `Editor.tsx`.
- */
 export function codeBlocks(options: CodeBlocksOptions): MilkdownPlugin[] {
   const editableListeners = new Set<() => void>();
   const extensions = options.extensions ?? {};

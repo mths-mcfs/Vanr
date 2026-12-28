@@ -1,7 +1,3 @@
-// The changes agents proposed, shown in the page's own text: a mark on the passage each one replaces and,
-// after it, a frame where the screen draws the new text and its Accept and Reject. All of it is
-// decoration. The document never holds a proposal and no transaction is refused, so what others type
-// keeps arriving, and a decision is the server's to make.
 import { parserCtx, remarkCtx } from "@milkdown/kit/core";
 import type { Node, ResolvedPos } from "@milkdown/kit/prose/model";
 import { Plugin, PluginKey } from "@milkdown/kit/prose/state";
@@ -10,10 +6,8 @@ import { $prose } from "@milkdown/kit/utils";
 import { applyEdits } from "@vanr/engine/wiki-edit";
 
 export type ProposedChange = { key: string; oldStr: string; newStr: string };
-/** The published Markdown the changes are on, and the ones still waiting. */
 export type Proposed = { body: string; changes: readonly ProposedChange[] };
 
-/** What a change replaces, from `from` to `to`, and the blocks all the text it names is in. */
 type Place = { key: string; from: number; to: number; first: number; last: number };
 type Placed = { published: Node; places: readonly Place[] } | null;
 
@@ -27,13 +21,8 @@ export type Markdown = {
   children?: Markdown[];
   position?: { start: { offset?: number }; end: { offset?: number } };
 };
-/**
- * A piece of the page: where it is in the Markdown (`start`, `end`) and in the document (`from`, `to`). One
- * of text also has where each of its characters ends in the Markdown.
- */
 type Piece = { start: number; end: number; from: number; to: number; children: Piece[]; ends?: number[] };
 
-/** A page's Markdown, what each entity in it says, and where the part being read ends. */
 type Source = { body: string; entities: ReadonlyMap<string, string>; limit: number; summary?: boolean };
 
 const characters = new Intl.Segmenter();
@@ -43,11 +32,7 @@ const SUMMARY_ENTITIES = new Map<string, string>([
   ["&amp;", "&"],
 ]);
 
-/**
- * Where each UTF-16 unit of `text` ends in the Markdown from `at` on; null when that says something else.
- * Without `entities` the Markdown is read as it is written. The units of what reads as one character all end
- * where it does, so no place is inside it.
- */
+/** UTF-16 unit end offsets in Markdown from `at`; null if text diverges. */
 function endsOf(
   text: string,
   body: string,
@@ -81,11 +66,7 @@ function endsOf(
   return ends;
 }
 
-/**
- * The pieces of a Markdown node the document has as `node` from `from` on (inline ones are in no node of
- * their own). The wiki's plugins split a text without saying where its parts are, so a part with no
- * position is the first Markdown after `cursor`, the end of the one before it, that says the same.
- */
+/** Maps a Markdown node onto ProseMirror positions, matching split text by next occurrence after `cursor`. */
 function pieceOf(md: Markdown, source: Source, cursor: number, from: number, node: Node | null): Piece {
   const { body, entities, summary = false } = source;
   const limit = md.position?.end.offset ?? source.limit;
@@ -97,8 +78,7 @@ function pieceOf(md: Markdown, source: Source, cursor: number, from: number, nod
   if (text || (md.children === undefined && md.position === undefined)) {
     for (let at = start; ends === null && at < limit; at++) {
       if (body[at] !== raw[0] && (summary || body[at] !== "\\") && body[at] !== "&") continue;
-      // A toggle summary uses only HTML `<`/`>`/`&` decoding (no backslash unescaping or other entities).
-      // A snippet of the wiki's own has its Markdown as its value.
+      // Toggle summaries decode only <, >, &; wiki_raw holds its Markdown verbatim.
       ends = summary
         ? endsOf(raw, body, at, undefined, true)
         : ((text ? null : endsOf(raw, body, at)) ?? endsOf(raw, body, at, entities));
@@ -121,9 +101,7 @@ function pieceOf(md: Markdown, source: Source, cursor: number, from: number, nod
   }
   if (md.position === undefined && children[0] !== undefined) [start, end] = [children[0].start, at];
   if (md.type === "code" || md.type === "inlineCode") {
-    // Each of its lines comes after what a quote, an item or an indent puts before it, and one of a block ends
-    // the Markdown's. A block's first is the one after the fence, which may name the same. An inline code span
-    // starts after its opening backticks and any stripped padding space.
+    // Code lines skip quote/list/indent prefixes; fenced blocks skip the opening fence and inline code skips backticks/padding.
     const block = md.type === "code";
     const fenced = block && /^(```|~~~)/.test(body.slice(start, start + 3));
     const ticks = block ? 0 : (/^`+/.exec(body.slice(start, end))?.[0].length ?? 0);
@@ -165,7 +143,6 @@ function pieceOf(md: Markdown, source: Source, cursor: number, from: number, nod
   return { start, end, from, to: from + node.nodeSize, children: alike ? children : [] };
 }
 
-/** The document's position of the first thing in `piece` the Markdown from `start` to `end` takes. */
 function firstOf(piece: Piece, start: number, end: number): number {
   if (start <= piece.start) return piece.from;
   if (start >= piece.end) return piece.to;
@@ -176,7 +153,6 @@ function firstOf(piece: Piece, start: number, end: number): number {
   return piece.from + Math.max(piece.ends?.findIndex((each) => each > start) ?? 0, 0);
 }
 
-/** The position after the last thing in `piece` it takes. */
 function lastOf(piece: Piece, start: number, end: number): number {
   if (end >= piece.end) return piece.to;
   if (end <= piece.start) return piece.from;
@@ -188,10 +164,7 @@ function lastOf(piece: Piece, start: number, end: number): number {
   return till === undefined ? piece.to : piece.from + (piece.ends?.lastIndexOf(till) ?? 0) + 1;
 }
 
-/**
- * What a change takes out of the Markdown and puts there, without what both texts have at their ends. Where
- * that could be told in more than one way, as with two equal lines, it is whole lines or else whole words.
- */
+/** Diff trimmed of shared ends; prefers whole lines or words when ambiguous. */
 function narrowed(body: string, at: number, { oldStr, newStr }: ProposedChange) {
   const least = Math.min(oldStr.length, newStr.length);
   let [head, tail] = [0, 0];
@@ -215,7 +188,6 @@ function narrowed(body: string, at: number, { oldStr, newStr }: ProposedChange) 
   };
 }
 
-/** The block a position is in; between two, the one before it. */
 export const blockBefore = ($at: ResolvedPos) => ($at.depth === 0 ? $at.index(0) - 1 : $at.index(0));
 
 export type MarkdownDocMap = {
@@ -223,10 +195,6 @@ export type MarkdownDocMap = {
   rangeOf: (start: number, end: number) => { from: number; to: number; first: number; last: number } | null;
 };
 
-/**
- * Parses published Markdown into a ProseMirror document paired with a pure offset-to-position mapper
- * so inline annotations (proposals and anchored comments) map Markdown ranges without mutating the doc.
- */
 export function mapPublishedMarkdown(
   parse: (markdown: string) => Node,
   read: (markdown: string) => Markdown,
@@ -258,11 +226,7 @@ export function mapPublishedMarkdown(
   };
 }
 
-/**
- * The part of the published document each change replaces, from where the Markdown it names is: the same
- * text elsewhere in the page is never it. A change the server would not apply (its passage is gone or
- * repeated) has no place.
- */
+/** Published doc range per change; omits missing or repeated passages. */
 function place(
   parse: (markdown: string) => Node,
   read: (markdown: string) => Markdown,
@@ -302,7 +266,6 @@ function place(
   return { published, places };
 }
 
-/** What each block says, to tell equal ones. A node never changes, so it is read once. */
 const sayings = new WeakMap<Node, string>();
 function sayingOf(block: Node): string {
   const saying = sayings.get(block) ?? JSON.stringify(block);
@@ -310,15 +273,9 @@ function sayingOf(block: Node): string {
   return saying;
 }
 
-/** The most pairs of equal blocks to look at for a passage, on each change to the document. */
 const MOST_PAIRS = 200_000;
 
-/**
- * Finds a passage of the published document, its blocks `first` to `last`, in the one being edited: `at` is
- * the block its change goes after, `target` in the published one. It is `sure` on a page nobody edited, and
- * on an edited one when none of its blocks has an equal and they are still together. Else it is a block of
- * it that is still there, for the card alone. Null when none is: what it became is never guessed.
- */
+/** Finds published blocks [first..last] in the live doc; returns sure=false for single-block fallback, null if gone. */
 export function finder(published: Node, live: Node) {
   if (published.eq(live))
     return (_first: number, _last: number, target: number) => ({ at: target, sure: true });
@@ -352,8 +309,7 @@ export function finder(published: Node, live: Node) {
     if (passage.every((each, n) => single(each) && now[start + n] === each))
       return { at: start - 1 + target - first, sure: true };
 
-    // What is left of it, by where it would start: which of its blocks, whether one is surely there (as many
-    // of it are as were) and whether one is the same of its equals, counted from the top.
+    // Surviving candidate placements keyed by start offset: kept blocks, surety, and duplicate-rank match.
     const left = new Map<number, { kept: number[]; known: boolean; same: boolean }>();
     let pairs = 0;
     for (const [n, each] of passage.entries()) {
@@ -395,10 +351,6 @@ export const startOf = (doc: Node, index: number) => {
   return at;
 };
 
-/**
- * The marks of one change, where its frame goes, and whether the text there may be another than the one the
- * change replaces: that has no marks. Null when the passage is gone.
- */
 function locate(live: Node, published: Node, place: Place, find: ReturnType<typeof finder>) {
   const { from, to, first, last } = place;
   const $from = published.resolve(from);
@@ -449,11 +401,6 @@ function decorate(live: Node, placed: Placed, host: (key: string) => HTMLElement
   return { placed, marks, edited };
 }
 
-/**
- * Shows the changes a transaction carries as its `proposedKey` meta, until another one does. `host` gives
- * the element a change is drawn in, always the same one. `onEdited` hears which of the changes in view are
- * on a passage the document no longer has as it was published.
- */
 export const proposedChanges = (
   host: (key: string) => HTMLElement,
   onEdited: (keys: readonly string[]) => void,

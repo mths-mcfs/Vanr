@@ -1,10 +1,3 @@
-// The frame of a workspace. The page and the rail are one darker plane; everything else is one card on
-// it, holding the context column of the open place, the top bar and the sheet where the open screen
-// renders. There are no tabs: a person moves with the rail, the column, the links of a screen, the
-// command palette and the browser's own back and forward. The frame owns the one real-time connection
-// and the data the rail, the column and the top bar show; a screen reaches the frame with
-// `useFrameLayout` and puts its actions in the top bar with `TopBarAction` and `TopBarMore`.
-
 import { Outlet, useParams } from "@tanstack/react-router";
 import { useApiQuery } from "@vanr/client/react";
 import type { Me, WorkspaceSummary } from "@vanr/contract";
@@ -56,12 +49,10 @@ const defaultCommandPaletteLoader = () =>
   import("./CommandPalette.tsx").then((module) => ({ default: module.CommandPalette }));
 let CommandPalette = lazy(defaultCommandPaletteLoader);
 
-/** Replaces the lazy CommandPalette loader so tests can hold the chunk pending. */
 export function setCommandPaletteLoaderForTest(loader = defaultCommandPaletteLoader) {
   CommandPalette = lazy(loader);
 }
 
-/** How long the frame's own answers are reused before asking again. */
 const AGENTS_FRESH_MS = 30_000;
 const OVERVIEW_FRESH_MS = 15_000;
 const RUN_PANEL = "run-panel";
@@ -104,7 +95,6 @@ export function Frame() {
   const params: Record<string, unknown> = useParams({ strict: false });
   const workspaceId = typeof params.workspaceId === "string" ? params.workspaceId : "";
   const { me } = useSession();
-  // The guard already sent a visitor to sign in; while the session is being dropped there is nothing to draw.
   if (me === undefined || me === null) return null;
   const workspace = me.workspaces.find((candidate) => candidate.id === workspaceId);
   if (workspace === undefined) return <NoAccess />;
@@ -117,7 +107,6 @@ export function Frame() {
   );
 }
 
-/** Every sigil in the workspace draws an agent's stored look, as the person chose to see agents. */
 function AgentLooks({ workspaceId, children }: { workspaceId: string; children: ReactNode }) {
   const agents = useApiQuery("listAgents", { workspaceId }, { staleTime: AGENTS_FRESH_MS });
   const agentOf = useMemo(() => {
@@ -196,17 +185,13 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   }, []);
   const [run, setRun] = useState<{ workspaceId: string; runId: string } | null>(null);
   const runId = run?.workspaceId === workspaceId ? run.runId : undefined;
-  // Where a screen's actions go in the top bar (see TopBar.tsx).
   const [actionSlot, setActionSlot] = useState<HTMLDivElement | null>(null);
   const [moreSlot, setMoreSlot] = useState<HTMLDivElement | null>(null);
   const slots = useMemo(() => ({ action: actionSlot, more: moreSlot }), [actionSlot, moreSlot]);
   const content = useRef<HTMLElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
-  // What opened the drawer or the palette, and whether a navigation is what closed the drawer: where
-  // focus goes after.
   const opener = useRef<Element | null>(null);
   const drawerLeft = useRef(false);
-  // A place picked on the drawer's rail opens with the drawer still open, to choose from its column.
   const placePicked = useRef(false);
   const focusContent = useCallback(() => content.current?.focus(), []);
   const focusOpener = useCallback(() => {
@@ -217,7 +202,6 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
 
   const agents = useApiQuery("listAgents", scope, { staleTime: AGENTS_FRESH_MS });
   const principal = agents.data?.find((agent) => agent.isPrimary === true && agent.archivedAt === null);
-  // A run in a channel this browser does not follow announces itself to no one here: it is asked for.
   const runs = useApiQuery("listActiveRuns", scope, {
     staleTime: OVERVIEW_FRESH_MS,
     refetchInterval: OVERVIEW_FRESH_MS,
@@ -225,21 +209,18 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   });
   const overview = useApiQuery("getOverview", scope, { staleTime: OVERVIEW_FRESH_MS });
   const notices = useApiQuery("listNotificationCounts", scope, { staleTime: OVERVIEW_FRESH_MS });
-  // The decision events refetch the queue on their own (the client's table).
   const waiting = useWaitingDecisions(
     workspaceId,
     workspace.role,
     me.user.id,
     overview.data?.myApprovalQueue,
   );
-  // The client's table leaves these overview updates to the shell.
   useInvalidateOn("approval.requested", { method: "getOverview", args: scope });
   useInvalidateOn("approval.resolved", { method: "getOverview", args: scope });
   useInvalidateOn("budget.threshold_reached", { method: "getOverview", args: scope });
   useInvalidateOn("budget.cap_reached", { method: "getOverview", args: scope });
   useInvalidateOn("run.completed", { method: "getOverview", args: scope });
 
-  // Something unread in a conversation lights a dot on the Conversations place, never a number.
   const channels = useApiQuery("listChannels", scope).data;
   const dms = useApiQuery("getDms", scope).data ?? [];
   const deskConversations =
@@ -253,7 +234,6 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
     ) ||
     deskConversations.some((conversation) => conversation.unreadCount > 0);
   const news = notices.data !== undefined && notices.data.badge + notices.data.fyi > 0;
-  // A count shows only once it is known; while it loads, or once a refresh failed, the place shows none.
   const decisions: NavCount | undefined =
     overview.data === undefined || overview.isError || waiting.state !== "ready"
       ? undefined
@@ -268,13 +248,10 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
       placePicked.current = false;
       return;
     }
-    // Opening the drawer clears this, so it only ever speaks for the drawer that is open now.
     drawerLeft.current = true;
     setDrawerOpen(false);
   });
 
-  // Following a link closes the drawer even when it leads where the person already is, which is
-  // no navigation. A place picked on the drawer's rail is the exception.
   const leaveDrawer = (event: MouseEvent) => {
     if (!(event.target instanceof Element) || event.target.closest("a[href]") === null) return;
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -297,8 +274,6 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
     setDrawerOpen(!drawerOpen);
   }, [docked, hidden, drawerOpen, store]);
   const togglePalette = useCallback(() => {
-    // Opened from the drawer or shortcuts dialog, it takes their place: closed, focus returns to
-    // what opened the first overlay.
     if (!paletteOpen && !drawerOpen && !shortcutsOpen) opener.current = document.activeElement;
     setDrawerOpen(false);
     setShortcutsOpenState(false);
@@ -330,7 +305,6 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
 
   const openRunPanel = useCallback(
     (next: string) => {
-      // The panel opens on the page, behind the drawer: opening a run from the drawer leaves it.
       drawerLeft.current = true;
       setDrawerOpen(false);
       setRun({ workspaceId, runId: next });
@@ -391,8 +365,6 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
               <DrawerContent
                 title={t("sidebar.label")}
                 onCloseAutoFocus={(event) => {
-                  // Dismissed (Escape, a press outside): back to what opened it. Closed by going
-                  // somewhere: to the content of where the person went. Never left on the page itself.
                   event.preventDefault();
                   if (paletteOpenRef.current) return;
                   if (drawerLeft.current) focusContent();
@@ -400,7 +372,6 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
                   drawerLeft.current = false;
                 }}
               >
-                {/* What the column still has to load never takes the screen behind it away. */}
                 {/* biome-ignore lint/a11y/useKeyWithClickEvents: a link answers Enter with a click, so keys reach this too. */}
                 {/* biome-ignore lint/a11y/noStaticElementInteractions: it only listens for the links inside it. */}
                 <div className="frame__drawer" onClick={leaveDrawer}>
@@ -448,7 +419,6 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
                     onOpen={openRunPanel}
                     onClose={() => {
                       closeRunPanel();
-                      // The run ended with the panel open: the item that opened it is gone.
                       requestAnimationFrame(() => {
                         if (document.activeElement === document.body) focusContent();
                       });
@@ -496,7 +466,6 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
   );
 }
 
-/** Modal placeholder while the first CommandPalette chunk loads: traps focus and allows cancel. */
 function PendingCommandPalette({
   open,
   paletteOpenRef,

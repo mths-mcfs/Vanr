@@ -1,5 +1,3 @@
-// Project settings dialog: edit metadata (name, description, sector, color, visibility, default view),
-// manage explicit members for private projects (D2/D5/D6), archive/restore, and delete with confirmation.
 import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { prefixKey, queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -68,11 +66,8 @@ export type ProjectSettingsDialogProps = {
   workspaceId: string;
   project: Project;
   onClose: () => void;
-  /** Called while a visibility transition away from private is in flight, so the parent can suspend member queries. */
   onLeavingPrivateChange?: (leaving: boolean) => void;
-  /** Restores focus to the trigger button when closed without deleting the project. */
   returnFocus?: () => void;
-  /** Disables write actions while preserving open drafts (e.g. during transient project revalidation errors). */
   readOnly?: boolean;
 };
 
@@ -95,8 +90,7 @@ export function ProjectSettingsDialog({
   const lifecycleHeadingId = useId();
 
   const [saved, setSaved] = useState<Project>(project);
-  // S3 & S8: per-field draft preserves only edited fields across background `project.updated` events
-  // while letting untouched fields reflect remote changes immediately.
+  // Per-field draft keeps edited fields while untouched fields track remote updates.
   const [draft, setDraft] = useState<Partial<MetadataForm>>({});
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [leavingPrivate, setLeavingPrivate] = useState(false);
@@ -160,8 +154,7 @@ export function ProjectSettingsDialog({
 
   const updateMeta = useApiMutation("updateProject", {
     onSuccess: (updated) => {
-      // S2: update getProject cache synchronously before invalidations so ProjectShell drops
-      // private member queries immediately even if the background getProject refetch is slow.
+      // Sync getProject cache immediately so ProjectShell drops private member queries before refetch.
       syncProjectCache(updated);
       if (updated.visibility !== "private") {
         queryClient.removeQueries({
@@ -213,9 +206,7 @@ export function ProjectSettingsDialog({
     },
   });
 
-  // S4: live on the mutation definition so cleanup and navigation survive dialog unmount when
-  // `project.deleted` arrives over realtime before the 204 response resolves, and never stall
-  // behind a delayed `listProjects` refetch.
+  // Live on mutation definition so cleanup and navigation survive realtime-driven unmount.
   const removeProject = useApiMutation("deleteProject", {
     onSuccess: (_result, { workspaceId: wsId, projectId }) => {
       deletedRef.current = true;
@@ -480,7 +471,6 @@ export function ProjectSettingsDialog({
             </form>
           </section>
 
-          {/* D6: member endpoints are mounted and called only when the saved project is private. */}
           {saved.visibility === "private" && (
             <ProjectMembersSection
               workspaceId={workspaceId}
@@ -599,7 +589,6 @@ function ProjectMembersSection({
   const peopleQuery = useApiQuery("listMembers", { workspaceId }, { enabled: !suspended });
 
   const [selectedUserId, setSelectedUserId] = useState("");
-  // D2: adding a member defaults to "editor".
   const [selectedRole, setSelectedRole] = useState<ProjectMemberRole>("editor");
   const [actionError, setActionError] = useState<unknown>(null);
 
@@ -646,8 +635,7 @@ function ProjectMembersSection({
     }
   }, [memberIds, selectedUserId]);
 
-  // S1: require fresh (non-fetching) success for both queries so cached stale lists during
-  // revalidation can never offer or overwrite an already-enrolled member.
+  // Require non-fetching success for both queries so stale lists never offer enrolled members.
   const membersFresh = membersQuery.isSuccess && !membersQuery.isFetching;
   const peopleFresh = peopleQuery.isSuccess && !peopleQuery.isFetching;
   const readyToAdd = !suspended && !readOnly && membersFresh && peopleFresh;

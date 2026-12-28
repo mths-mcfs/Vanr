@@ -1,11 +1,3 @@
-// The calendar people share with the Principal Agent: a day by the hour, a week of day columns, a month, or a
-// two-week agenda, switched by one compact control beside previous, today and next. Each day lists events, busy
-// time from the person's other calendars, issues due, routine runs and the agent's open sessions; a marker says
-// who does an entry (a sector's tone, or the agent's face). The agent's proposals wait above as decisions. In the
-// day view an empty hour opens a new event at that hour. An event moves to another day, or in the day view to
-// another hour, by dragging it (with an Undo); its dialog sets the exact time and keeps its history. Connecting
-// other calendars is a sub-view with its own address. The calendar is read on opening, on every change pushed to
-// the page, and every minute.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { CalendarEvent, CalendarRange, CalendarRoutineRun } from "@vanr/contract";
 import {
@@ -51,12 +43,9 @@ import { EventFormDialog } from "./NewEvent.tsx";
 import { ProposalRow } from "./Proposal.tsx";
 import { RunDialog } from "./RunDialog.tsx";
 
-/** How often the calendar is read again, for the proposals and routine times that have no event of their own. */
 const CALENDAR_REFRESH_MS = 60_000;
-/** Lines a month's cell shows before "more". */
 const CELL_LINES = 3;
 
-/** `connect=1` opens the sub-view that connects other calendars; `google` is the mark Google's consent sends back. */
 const SEARCH = z.object({
   connect: z.literal("1").optional(),
   google: z.enum(["connected", "denied", "failed"]).optional(),
@@ -81,7 +70,6 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
   const [creating, setCreating] = useState<{ day: Date; at?: Date } | null>(null);
   const [open, setOpen] = useState<CalendarEvent | null>(null);
   const [run, setRun] = useState<CalendarRoutineRun | null>(null);
-  // The button that opened the new-event form gets the focus back when it closes.
   const opener = useRef<HTMLElement | null>(null);
   const create = (day: Date, at?: Date) => {
     opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -232,7 +220,6 @@ function CalendarView({ workspaceId }: { workspaceId: string }) {
   );
 }
 
-/** The views of the calendar, in one menu button that shows the open one. */
 function ViewMenu({ value, onChange }: { value: View; onChange: (next: View) => void }) {
   const t = useMessages("work");
   return (
@@ -259,7 +246,6 @@ function ViewMenu({ value, onChange }: { value: View; onChange: (next: View) => 
   );
 }
 
-/** Back from Google's consent screen: say how it went once, and drop the mark from the address. */
 function useGoogleReturn(workspaceId: string) {
   const t = useMessages("work");
   const toast = useToast();
@@ -272,7 +258,6 @@ function useGoogleReturn(workspaceId: string) {
   }, [google, go, t, toast, workspaceId]);
 }
 
-/** Moving an occurrence to another day or hour, with an Undo that puts it back. */
 function useMove(workspaceId: string) {
   const t = useMessages("work");
   const { locale } = useLocale();
@@ -287,8 +272,7 @@ function useMove(workspaceId: string) {
     if (to.start === event.start) return;
     const back = { start: event.start, end: event.end };
     update.mutate(
-      // Only while it is still single and where this screen shows it: a move someone made meanwhile stays, and one
-      // that became a series meanwhile isn't moved whole.
+      // Move only while the event remains single and unmoved.
       {
         workspaceId,
         eventId: event.id,
@@ -312,7 +296,7 @@ function useMove(workspaceId: string) {
               altText: t("cal.undoMove"),
               onAction: () =>
                 update.mutate(
-                  // Only while it is still where this move put it: a later move by someone else stays.
+                  // Undo only while the event stays where this move put it.
                   {
                     workspaceId,
                     eventId: event.id,
@@ -335,7 +319,6 @@ interface ViewProps {
   today: string;
   onOpen: (event: CalendarEvent) => void;
   onRun: (run: CalendarRoutineRun) => void;
-  /** A new event on a day, or at an hour of it. */
   onCreate: (day: Date, at?: Date) => void;
   onMove: (event: CalendarEvent, day: Date, hour?: number) => void;
 }
@@ -346,7 +329,6 @@ type Drag = {
   end: () => void;
 };
 
-/** Whether the person may move this event: who added it, who takes part, or whoever sets the workspace up. */
 function useMayEdit(workspaceId: string) {
   const me = useMyId();
   const configures = useConfigures(workspaceId);
@@ -356,7 +338,6 @@ function useMayEdit(workspaceId: string) {
     event.participants.some((each) => each.type === "person" && each.id === me);
 }
 
-/** What is being dragged and where it would land: the same moves in every view, for whoever may change it. */
 function useDrag<Over>(workspaceId: string) {
   const mayEdit = useMayEdit(workspaceId);
   const dragged = useRef<CalendarEvent | null>(null);
@@ -371,7 +352,6 @@ function useDrag<Over>(workspaceId: string) {
       setOver(null);
     },
   };
-  /** The handlers of a place an event lands on. */
   const target = (place: Over, land: (event: CalendarEvent) => void) => ({
     onDragOver: (event: DragEvent) => {
       if (dragged.current === null) return;
@@ -444,7 +424,6 @@ function Week({ workspaceId, days, parts, sectorOf, today, onOpen, onRun, onCrea
 
 const HOURS = Array.from({ length: 24 }, (_, hour) => hour);
 
-/** One day by the hour: an event dropped on an hour starts on it, keeping its length. */
 function DayView({ workspaceId, days, parts, sectorOf, today, onOpen, onRun, onCreate, onMove }: ViewProps) {
   const t = useMessages("work");
   const { locale } = useLocale();
@@ -607,7 +586,6 @@ function Month({
   );
 }
 
-/** Two weeks as a list: each day with something in it is a group of rows under its name. */
 function Agenda({ workspaceId, days, parts, sectorOf, today, onOpen, onRun }: ViewProps) {
   const { locale } = useLocale();
   const dayName = new Intl.DateTimeFormat(locale, { weekday: "long", day: "numeric", month: "long" });
@@ -639,7 +617,6 @@ function Agenda({ workspaceId, days, parts, sectorOf, today, onOpen, onRun }: Vi
   );
 }
 
-/** One entry of the agenda as a row: what it is, and its time on the right. */
 function AgendaRow({
   workspaceId,
   entry,
@@ -726,7 +703,6 @@ function AgendaRow({
   }
 }
 
-/** The routines with no time: they run when an email, a workspace event or a webhook call comes. */
 function OnEvent({ workspaceId, range }: { workspaceId: string; range: CalendarRange }) {
   const t = useMessages("work");
   const actors = useActors(workspaceId);

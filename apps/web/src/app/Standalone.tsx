@@ -1,5 +1,3 @@
-// The one layout of every screen outside the frame: a card on the desk, with the language and theme
-// controls in the corner.
 import { Select, SelectItem, Surface, Wordmark } from "@vanr/ui";
 import { type ReactNode, useEffect, useRef } from "react";
 import { LOCALES } from "../i18n/locales.ts";
@@ -47,11 +45,7 @@ function Controls() {
   );
 }
 
-/**
- * A page outside the frame: wordmark, a title that says what happens, the reason, then whatever
- * the screen needs. Account screens use it, and so does every dead end (no access, no such page). The title takes focus when the screen changes, so a keyboard or a
- * screen reader starts at the top of the new one.
- */
+/** Standalone page outside the frame; focuses the title on screen change. */
 export function StandalonePage({
   title,
   why,
@@ -61,7 +55,6 @@ export function StandalonePage({
   title: string;
   why?: ReactNode;
   children?: ReactNode;
-  /** A line under a rule at the end: the way to the neighbouring screen. */
   footer?: ReactNode;
 }) {
   useDocumentTitle(title);

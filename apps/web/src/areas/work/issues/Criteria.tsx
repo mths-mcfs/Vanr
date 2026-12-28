@@ -1,7 +1,3 @@
-// An issue's acceptance criteria as rows with a check: checked one by one, or the whole list edited (the
-// ones kept keep their mark). Each criterion carries its evidence (a link, a test's output, a screenshot from
-// the Drive), and the workspace's agent checks every criterion against that evidence alone; what it said
-// stays under the criterion until the text or the evidence changes.
 import { type KeyPrefix, useApiMutation } from "@vanr/client/react";
 import type { CriterionEvidence, Issue, IssueCriterion } from "@vanr/contract";
 import {
@@ -60,7 +56,6 @@ function EvidenceDialog({
   const set = (at: number, patch: Partial<Draft>) =>
     setItems((now) => now.map((item, index) => (index === at ? { ...item, ...patch } : item)));
   const invalid = items.some(invalidEvidence);
-  // While the save is on its way the rows hold still: what it sends is what the dialog closes on.
   const saving = save.isPending;
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
@@ -190,7 +185,6 @@ function EvidenceDialog({
   );
 }
 
-/** One criterion: its check box, what the agent said of it, and its evidence. */
 function CriterionRow({
   workspaceId,
   issue,
@@ -302,7 +296,6 @@ export function Criteria({
 
   if (draft !== null) {
     const tooLong = draft.some((each) => each.text.trim().length > CRITERION_MAX);
-    // While the save is on its way the draft holds still: what it sends is what the editor closes on.
     const saving = replace.isPending;
     return (
       <Part label={t("issue.criteria")}>

@@ -1,7 +1,3 @@
-/*
- * Project Kanban board view: columns per custom project status, human-first cards, drag/keyboard states,
- * and column quick-add footers. Tokens only: no literal colors, font faces/sizes, or animations/transitions.
- */
 @layer vanr.app {
   .project-board-wrap {
     display: flex;
@@ -357,8 +353,6 @@
     align-items: center;
     gap: var(--vr-space-2);
   }
-
-  /* ---------- narrow screens ---------- */
 
   @media (max-width: 720px) {
     .project-board {

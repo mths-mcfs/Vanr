@@ -1,5 +1,3 @@
-// Contextual action menu opened from the lateral drag handle of a wiki block: convert block
-// type (including toggle), duplicate, move up/down among siblings, or safely delete.
 import { Icon } from "@vanr/ui";
 import {
   ArrowDown,

@@ -1,6 +1,3 @@
-// Create a new project: name, optional description, sector (or General), color tone,
-// visibility (defaulting to sector when a sector is chosen, workspace otherwise — D1)
-// and default view. Navigates to the new project on success unless onCreated overrides it.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Project, ProjectTone, ProjectViewType, ProjectVisibility } from "@vanr/contract";
 import {
@@ -83,7 +80,6 @@ export type NewProjectDialogProps = {
   initialSectorId?: string | null;
   onClose: () => void;
   onCreated?: (project: Project) => void;
-  /** Restores focus to the trigger button when closed without creating a project. */
   returnFocus?: () => void;
 };
 
@@ -132,8 +128,7 @@ export function NewProjectDialog({
   const handleSectorChange = (nextValue: string) => {
     const nextSectorId = nextValue === NO_SECTOR ? null : nextValue;
     setSectorId(nextSectorId);
-    // D1: visibility tracks sector selection automatically until explicitly overridden;
-    // clearing the sector always drops an invalid "sector" visibility back to "workspace".
+    // Track sector visibility until overridden; clearing sector drops "sector" back to "workspace".
     if (!visibilityTouched) {
       setVisibility(nextSectorId !== null ? "sector" : "workspace");
     } else if (nextSectorId === null && visibility === "sector") {

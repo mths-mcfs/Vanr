@@ -1,6 +1,3 @@
-// One future run of a routine, as a group: its name and when (the agent's face, or its sector's tone), where it
-// answers, what a run costs, the routines, and "skip this run". Whoever may change the routine skips a time (or
-// takes the skip back); the routine keeps its other times.
 import { useApiMutation } from "@vanr/client/react";
 import type { CalendarRoutineRun } from "@vanr/contract";
 import { AgentSigil, Button, Group, GroupActions, IdentityRow, Row, Tile } from "@vanr/ui";
@@ -11,7 +8,6 @@ import { type Actors, useOutcome } from "../issues/shared.tsx";
 import type { SectorOf } from "./Entry.tsx";
 import { CloseButton, FreeRow, GroupDialog } from "./GroupDialog.tsx";
 
-/** A run's cost in a line: the ceiling and what the latest runs measured, when there are any. */
 export function useCostLine(): (estimate: CalendarRoutineRun["estimate"]) => string {
   const t = useMessages("work");
   const { locale } = useLocale();

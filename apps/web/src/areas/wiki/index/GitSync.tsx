@@ -1,8 +1,3 @@
-// The wiki's Git sync, a dialog over the index for admins (`?view=git`): manual, ACL-bound and
-// SSRF-guarded on the server. An identity row says where the wiki syncs to; once connected it carries
-// a switch, and turning it off removes the repository. Then the settings as key-value rows, the last
-// sync, and the actions. Before a repository is set, and while the settings are edited, a form in a
-// group of its own takes the rows' place.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { WikiGitConfig, WikiGitSyncSummary } from "@vanr/contract";
 import {
@@ -40,7 +35,6 @@ const draftOf = (cfg: WikiGitConfig): Draft => ({
   token: "",
 });
 
-/** What the last sync did, in one sentence of counts. */
 function useOutcome(): (summary: WikiGitSyncSummary) => ReactNode {
   const t = useMessages("wiki");
   return (summary) =>
@@ -84,7 +78,6 @@ function GitSync({ workspaceId }: { workspaceId: string }) {
   const refreshWiki = useWikiRefresh(workspaceId);
 
   const configQuery = useApiQuery("getWikiGitConfig", { workspaceId }, { refetchOnMount: "always" });
-  /** The settings being written, or null while they are only shown. */
   const [draft, setDraft] = useState<Draft | null>(null);
 
   const save = useApiMutation("setWikiGitConfig", {
@@ -126,7 +119,6 @@ function GitSync({ workspaceId }: { workspaceId: string }) {
         namespace="wiki"
       />
     );
-  // With no repository yet, the form is all there is to do.
   const form = draft ?? (cfg.configured ? null : draftOf(cfg));
   const edit = (field: keyof Draft) => (event: React.ChangeEvent<HTMLInputElement>) => {
     const value = event.target.value;

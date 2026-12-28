@@ -1,11 +1,3 @@
-// The workspace's issues, as a list grouped by stage (the first view) or as a board by column: two views
-// of the same issues, switched by one compact control and kept in the address (`?view=board`). "My sessions"
-// (the agent's sessions of the issues the person delegated or owns) is a sub-view of its own
-// (`?show=sessions`), opened from the "more" menu. The search runs on the server; who the issue is with,
-// the canceled ones and the AND/OR filter of a saved view are applied here, from one menu. A card moved on
-// the board shows in its new place at once and stays there if the server agrees; if not, it goes back and a
-// toast says so. Keyboard: c new, / search, j/k select, Enter open, Space peek, . commands, Esc close, ? the
-// shortcuts.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { Issue, IssueFilter, IssuePatch, IssueStage } from "@vanr/contract";
 import {
@@ -40,7 +32,6 @@ import { sessionOpen, step } from "./rules.ts";
 import { type Actors, ISSUES_REFRESH_MS, SEARCH_MAX, useActors, useMyId, useOutcome } from "./shared.tsx";
 import { ALL_ISSUES, type Owner, ViewMenu } from "./Views.tsx";
 
-/** The address's part of the screen: the view, and the sub-view open over it. */
 const IssuesSearch = z.object({
   view: z.enum(["list", "board"]).catch("list"),
   show: z.enum(["sessions"]).optional().catch(undefined),
@@ -48,7 +39,6 @@ const IssuesSearch = z.object({
 type IssuesSearchValue = z.infer<typeof IssuesSearch>;
 const DEFAULT_SEARCH: IssuesSearchValue = { view: "list" };
 
-/** The list's groups, in reading order: what is moving first, what is finished last and folded. */
 const LIST_STAGES = [
   "in_progress",
   "reviewing",
@@ -59,7 +49,6 @@ const LIST_STAGES = [
 const FOLDED: ReadonlySet<IssueStage> = new Set(["done", "canceled"]);
 const newestFirst = (a: Issue, b: Issue) => b.number - a.number;
 
-/** The search waits for the typing to pause before it asks the server. */
 const SEARCH_PAUSE_MS = 250;
 
 export function IssuesScreen() {
@@ -103,7 +92,6 @@ const SHORTCUT_NAME = {
   "?": "help",
 } as const;
 
-/** A key typed in a field is the field's, never a shortcut. */
 const typing = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   (target.isContentEditable || target.closest("input, textarea, select, [role='combobox']") !== null);
@@ -121,9 +109,7 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
   const view = address.view;
   const showsSessions = address.show === "sessions";
   const [filter, setFilter] = useState<IssueFilter>(EMPTY_FILTER);
-  // The saved view lives with its filter, here: the menu goes away on "My sessions" and comes back.
   const [viewId, setViewId] = useState(ALL_ISSUES);
-  // The folded groups of the list (done, canceled) the person opened.
   const [unfolded, setUnfolded] = useState<ReadonlySet<IssueStage>>(new Set());
   const principal = usePrincipal(workspaceId);
   const [selected, setSelected] = useState<string | null>(null);
@@ -135,7 +121,6 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
   const [owner, setOwner] = useState<Owner>("all");
   const [showCanceled, setShowCanceled] = useState(false);
   const [creating, setCreating] = useState(false);
-  // Moves the server has not answered yet, drawn over what it last said.
   const [moves, setMoves] = useState<ReadonlyMap<string, Move>>(new Map());
   useDocumentTitle(shell("route.issues"));
   const keys = useRef<{
@@ -156,7 +141,6 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
         return;
       }
       if (live.busy || typing(event.target)) return;
-      // Enter on a button or link and Space on a button already do their own thing.
       const on = (what: string) => event.target instanceof Element && event.target.closest(what) !== null;
       switch (event.key) {
         case "c":
@@ -196,12 +180,10 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [go, workspaceId]);
-  // The selection carries the focus (and the scroll) along, unless the focus is already on the card (its grip
-  // or peek button): taking it from the grip would drop a card being moved from the keyboard.
+  // Do not steal focus from a card grip or peek button.
   useEffect(() => {
     if (selected === null) return;
     if (document.activeElement?.closest(`[data-issue="${selected}"]`)) return;
-    // A board card holds its link; a list row is the link.
     const link = document.querySelector<HTMLElement>(
       `[data-issue="${selected}"] a, a[data-issue="${selected}"]`,
     );
@@ -262,7 +244,6 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
     [issues.data, moves],
   );
 
-  // The screen's name, for assistive tech, in every state: the shell names the place, so it shows no title.
   const heading = <h1 className="vr-visually-hidden">{shell("route.issues")}</h1>;
   if (issues.isPending || columns.isPending)
     return (
@@ -294,13 +275,11 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
     (issue) =>
       (showCanceled || stage(issue) !== "canceled") && keeps(owner, issue, me) && matches(issue, active),
   );
-  // The list's groups, each newest first; a folded one shows none of its issues until it is opened.
   const groups = LIST_STAGES.map((each) => ({
     stage: each,
     issues: shown.filter((issue) => stage(issue) === each).sort(newestFirst),
     folded: FOLDED.has(each) && !unfolded.has(each),
   })).filter((group) => group.issues.length > 0);
-  // The keyboard's order is the reading one: column by column on the board, group by group in the list.
   const order = showsSessions
     ? []
     : view === "board"
@@ -557,7 +536,6 @@ function IssuesView({ workspaceId }: { workspaceId: string }) {
   );
 }
 
-/** One issue of the list: its number and title, who it is with, and a quiet due date or priority. */
 function IssueRow({
   workspaceId,
   issue,
@@ -594,7 +572,6 @@ function IssueRow({
         </>
       }
       detail={withWhom.length === 0 ? t("nobody") : withWhom.join(" · ")}
-      // Always a value, even an empty one, so the details line up down the group.
       value={
         due !== null
           ? t("list.due", { date: due })
@@ -615,7 +592,6 @@ function IssueRow({
   );
 }
 
-/** "My sessions": the open ones on top, the ended ones after, each a row that opens its issue. */
 function MySessions({
   workspaceId,
   actors,

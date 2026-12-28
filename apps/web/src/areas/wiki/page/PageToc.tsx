@@ -1,7 +1,3 @@
-// Automatic table of contents for a wiki page.
-// Shown beside the reading column on wide viewports when the page has at least two headings and the
-// About side panel is closed. Tracks the active section via IntersectionObserver (with safe fallback
-// when unavailable) and lets readers jump smoothly to any heading or collapse the index.
 import { headings as extractMarkdownHeadings } from "@vanr/engine/wiki/links";
 import { Button, Icon } from "@vanr/ui";
 import { ChevronRight, List } from "lucide-react";
@@ -11,18 +7,14 @@ import { useMessages } from "../../../i18n/react.tsx";
 export interface TocHeading {
   level: number;
   text: string;
-  /** 0-based occurrence among H1–H4 headings sharing the same normalized text. */
   nth: number;
-  /** 0-based position among all H1–H4 headings in the document (stable DOM/ProseMirror identity). */
   index: number;
-  /** Stable identifier for React keys and active-section tracking. */
   id: string;
 }
 
 export const TOC_MIN_HEADINGS = 2;
 const TOC_MAX_LEVEL = 4;
 
-/** Extracts H1–H4 headings from Markdown using the engine's `cleanHeading` / code-skipping parser. */
 export function extractTocHeadingsFromMarkdown(markdown: string): TocHeading[] {
   const seen = new Map<string, number>();
   const items: TocHeading[] = [];
@@ -81,7 +73,6 @@ export function PageToc({
   headings: readonly TocHeading[];
   scrollContainerRef: RefObject<HTMLElement | null>;
   contentRef: RefObject<HTMLElement | null>;
-  /** Increments when the editor mounts or swaps sources so heading DOM elements are re-observed. */
   readyKey?: number;
   onSelect: (heading: TocHeading) => void;
 }) {

@@ -1,13 +1,9 @@
-// How a routine's triggers and target read: "Every weekday at 09:00 (Europe/Lisbon)" when the rule's zone isn't the
-// viewer's, "when an issue is opened, filtered",
-// "In #ops", "Starts Onboarding". A channel the person can't open is named as such, never by its id.
 import type { RoutineTarget, RoutineTrigger } from "@vanr/contract";
 import { useLocale, useMessages } from "../../../i18n/react.tsx";
 import { useRuleWords } from "../calendar/EventDialog.tsx";
 import { browserTimezone, describeRule } from "../time.ts";
 
 export const ROUTINE_EVENTS = ["issue.created", "debate.concluded"] as const;
-/** The domain events the workspace records that a routine may wait for; any other `<area>.<what>` is typed in. */
 export const DOMAIN_EVENTS = [
   "base.row_created",
   "base.row_updated",
@@ -19,7 +15,6 @@ export const DOMAIN_EVENTS = [
   "process.run_canceled",
   "knowledge.premise_challenged",
 ] as const;
-/** A domain event's type as the server takes it (`<area>.<what happened>`). */
 export const EVENT_TYPE = /^[a-z][a-z0-9_]{0,39}(\.[a-z][a-z0-9_]{0,39}){1,3}$/;
 
 export function useTriggerText(): (trigger: RoutineTrigger) => string {
@@ -30,8 +25,7 @@ export function useTriggerText(): (trigger: RoutineTrigger) => string {
   return (trigger) => {
     switch (trigger.kind) {
       case "schedule": {
-        // A rule reads its hours in its own zone; one written in another zone than the viewer's names it, so the
-        // hours aren't taken for the viewer's (the next run is always shown in the viewer's).
+        // Include rule timezone when it differs from the viewer's.
         const text = describeRule(trigger.rule, words, locale);
         return trigger.rule.timezone === browserTimezone()
           ? text
@@ -66,7 +60,6 @@ export function useTriggerText(): (trigger: RoutineTrigger) => string {
   };
 }
 
-/** All of a routine's triggers in one line; an event with a filter says so. */
 export function useTriggersText(): (triggers: RoutineTrigger[]) => string {
   const t = useMessages("work");
   const one = useTriggerText();

@@ -1,5 +1,3 @@
-// Testing a routine: the agent really runs on the draft or on what's published, but every write is only
-// recorded as what it would do. An example of what the trigger would bring stands in for the email or the call.
 import { useApiMutation } from "@vanr/client/react";
 import type { Routine } from "@vanr/contract";
 import { Button, Callout, Field, Group, GroupActions, Radio, RadioGroup, Textarea } from "@vanr/ui";
@@ -17,7 +15,6 @@ export function RoutineTest({
 }: {
   workspaceId: string;
   routine: Routine;
-  /** Back to the routine: after a test started (its run shows there), or to cancel. */
   onClose: () => void;
 }) {
   const t = useMessages("work");
@@ -26,7 +23,6 @@ export function RoutineTest({
   const outcome = useOutcome();
   const [sample, setSample] = useState("");
   const [which, setWhich] = useState<"draft" | "published">(routine.draft === null ? "published" : "draft");
-  // One key per intent, as with running it now: a repeated click starts one test.
   const key = useRef(crypto.randomUUID());
   const test = useApiMutation("testRoutine", {
     invalidates: () => [

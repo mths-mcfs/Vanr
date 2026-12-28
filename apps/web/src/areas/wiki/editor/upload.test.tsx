@@ -1,5 +1,3 @@
-// Inline image and attachment uploads in the wiki editor: ACL scoping, private-page confirmation,
-// read-only/4409 blocking, drag-drop/paste/slash entrypoints, race safety, and Markdown round-trip.
 import { beforeAll, describe, expect, test } from "bun:test";
 import {
   defaultValueCtx,
@@ -241,7 +239,6 @@ describe("wiki editor upload helpers", () => {
     expect(resolveUploadedAsset("ws_1", pngDetail, png, "auto")?.kind).toBe("image");
     expect(resolveUploadedAsset("ws_1", pngDetail, png, "attachment")?.kind).toBe("attachment");
 
-    // S3/A6: server detectedType === null must NOT fall back to browser image/png.
     const brokenPng = new File([new Uint8Array([0, 1, 2, 3])], "broken.png", { type: "image/png" });
     const nullDetail = fakeFileDetail("fil_3", "broken.png", null);
     expect(resolveUploadedAsset("ws_1", nullDetail, brokenPng, "image")).toBeNull();
@@ -291,7 +288,6 @@ describe("wiki editor upload helpers", () => {
         const view = ctx.get(editorViewCtx);
         const p = ctx.get(parserCtx);
         const s = ctx.get(serializerCtx);
-        // Insert image with brackets/parens into paragraph.
         view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, 7)));
         insertUploadedAssets(view, [
           {
@@ -301,7 +297,6 @@ describe("wiki editor upload helpers", () => {
             label: "photo [Q1] (final).png",
           },
         ]);
-        // Now move inside the code block and insert an attachment: must append a paragraph after the code block.
         let codePos = -1;
         view.state.doc.descendants((node, pos) => {
           if (node.type.name === "code_block") codePos = pos + 2;
@@ -354,13 +349,11 @@ describe("wiki editor inline upload flows", () => {
       onUploadFile: uploader,
     });
     try {
-      // Hidden image input has accept="image/*"; attachment input has no accept restriction.
       const imgInput = within(ed.container).getByTestId("wiki-upload-image") as HTMLInputElement;
       const attInput = within(ed.container).getByTestId("wiki-upload-attachment") as HTMLInputElement;
       expect(imgInput.getAttribute("accept")).toBe("image/*");
       expect(attInput.getAttribute("accept")).toBeNull();
 
-      // Trigger /image from slash menu.
       let clickedImageInput = false;
       imgInput.click = () => {
         clickedImageInput = true;
@@ -388,7 +381,6 @@ describe("wiki editor inline upload flows", () => {
         ed.textbox.querySelector('img[src="/api/v1/workspaces/ws_1/files/fil_img1/blob?format=inline"]'),
       ).not.toBeNull();
 
-      // Trigger /attachment from slash menu.
       let clickedAttInput = false;
       attInput.click = () => {
         clickedAttInput = true;
@@ -435,7 +427,6 @@ describe("wiki editor inline upload flows", () => {
       onUploadFile: uploader,
     });
     try {
-      // Zero Yjs updates on open.
       expect(updates).toEqual([]);
 
       const file = new File(["png"], "salary.png", { type: "image/png" });
@@ -450,7 +441,6 @@ describe("wiki editor inline upload flows", () => {
       expect(calls).toHaveLength(0);
       expect(updates).toEqual([]);
 
-      // Cancel: zero API calls, zero Yjs updates.
       await act(async () => {
         fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
       });
@@ -458,7 +448,6 @@ describe("wiki editor inline upload flows", () => {
       expect(calls).toHaveLength(0);
       expect(updates).toEqual([]);
 
-      // Trigger again and confirm: uploads in workspace scope (no channelId) and inserts image.
       await act(async () => {
         fireEvent.drop(ed.textbox, {
           dataTransfer: { files: [file], types: ["Files"] },
@@ -544,16 +533,13 @@ describe("wiki editor inline upload flows", () => {
         fireEvent.paste(ed.textbox, { clipboardData: { files: [file], items: [] } });
       });
 
-      // Progress status appears while upload is in flight.
       const status = await within(ed.container).findByRole("status");
       expect(status.textContent).toContain("Uploading slow.png");
 
-      // Simulate 4409 lock arriving while upload is still in flight.
       await ed.rerenderWith({ editable: false });
       expect(aborted).toBe(true);
       expect(within(ed.container).queryByRole("status")).toBeNull();
 
-      // Even if the underlying promise resolves late, it must NEVER mutate the locked Y.Doc.
       await act(async () => {
         resolveUpload?.(fakeFileDetail("fil_late", "slow.png", "image/png"));
         await Promise.resolve();
@@ -589,7 +575,6 @@ describe("wiki editor inline upload flows", () => {
       });
       await within(ed.container).findByRole("status");
 
-      // Navigate to another page before upload settles.
       await ed.rerenderWith({ pageId: "page-b" });
       await act(async () => {
         resolveUpload?.(fakeFileDetail("fil_nav", "guide.pdf", "application/pdf"));
@@ -617,7 +602,6 @@ describe("wiki editor inline upload flows", () => {
       },
     });
     try {
-      // Client-side oversized rejection: zero API calls.
       const huge = new File(["x"], "huge.bin", { type: "application/octet-stream" });
       Object.defineProperty(huge, "size", { value: MAX_INLINE_UPLOAD_BYTES + 1 });
       await act(async () => {
@@ -627,7 +611,6 @@ describe("wiki editor inline upload flows", () => {
       const alert1 = await within(ed.container).findByRole("alert");
       expect(alert1.textContent).toContain("50 MB");
 
-      // Client-side unsupported image rejection via /image input: zero API calls.
       const pdf = new File(["pdf"], "doc.pdf", { type: "application/pdf" });
       await act(async () => {
         fireEvent.change(within(ed.container).getByTestId("wiki-upload-image"), {
@@ -638,7 +621,6 @@ describe("wiki editor inline upload flows", () => {
       const alert2 = await within(ed.container).findByRole("alert");
       expect(alert2.textContent).toContain("PNG, JPEG, WebP, GIF, or AVIF");
 
-      // Server error surfaced and dismissible.
       const smallPng = new File(["png"], "ok.png", { type: "image/png" });
       await act(async () => {
         fireEvent.paste(ed.textbox, { clipboardData: { files: [smallPng], items: [] } });
@@ -696,7 +678,6 @@ describe("wiki editor inline upload flows", () => {
         }),
     });
     try {
-      // Place caret at end of "Alpha." (pos 7) and paste an image.
       await act(async () => {
         ed.ref.current?.selectRange(7, 7);
       });
@@ -707,13 +688,11 @@ describe("wiki editor inline upload flows", () => {
       });
       await within(ed.container).findByRole("status");
 
-      // While the upload is in flight, select "Keep this text." in paragraph 2.
       await act(async () => {
         ed.ref.current?.selectRange(9, 24);
       });
       expect(ed.ref.current?.readSelection()?.text).toBe("Keep this text.");
 
-      // Resolve upload: image inserts at original pos 7; "Keep this text." survives untouched on both peers.
       await act(async () => {
         resolveUpload?.(fakeFileDetail("fil_s1", "snap.png", "image/png"));
         await Promise.resolve();
@@ -743,7 +722,6 @@ describe("wiki editor inline upload flows", () => {
         }),
     });
     try {
-      // Paste at end of "Start here." (pos 12).
       await act(async () => {
         ed.ref.current?.selectRange(12, 12);
       });
@@ -754,7 +732,6 @@ describe("wiki editor inline upload flows", () => {
       });
       await within(ed.container).findByRole("status");
 
-      // Remote peer prepends "REMOTE: " before "Start here." while upload is in flight.
       await act(async () => {
         const block = textOf(theirs).get(0);
         const xmlText = block instanceof Y.XmlElement ? block.get(0) : undefined;
@@ -763,7 +740,6 @@ describe("wiki editor inline upload flows", () => {
       });
       expect(markdownOf(mine)).toBe("REMOTE: Start here.\n");
 
-      // Resolve upload: must land after "Start here." (NOT splitting "Start"!) and round-trip idempotently.
       await act(async () => {
         resolveUpload?.(fakeFileDetail("fil_s2", "a.png", "image/png"));
         await Promise.resolve();
@@ -781,7 +757,6 @@ describe("wiki editor inline upload flows", () => {
       ed.unmount();
     }
 
-    // Deleted anchor case: remote peer removes the entire paragraph containing the anchor.
     const pair2 = makeSyncedYDocs("Remove me.\n\nKeep me.\n");
     let resolveDeleted: ((detail: FileDetail) => void) | null = null;
     const ed2 = await mountEditor({
@@ -803,7 +778,6 @@ describe("wiki editor inline upload flows", () => {
       });
       await within(ed2.container).findByRole("status");
 
-      // Remote peer deletes paragraph 0 ("Remove me.").
       await act(async () => {
         textOf(pair2.theirs).delete(0, 1);
       });
@@ -836,7 +810,6 @@ describe("wiki editor inline upload flows", () => {
       expect(alert.textContent).toContain("broken.png");
       expect(ed.markdown()).toBe("Doc.\n");
 
-      // Paste/drop (auto mode) inserts a safe attachment link instead of broken ![broken.png](...).
       await act(async () => {
         fireEvent.paste(ed.textbox, { clipboardData: { files: [broken], items: [] } });
       });
@@ -910,7 +883,6 @@ describe("wiki editor inline upload flows", () => {
         },
         onUploadFile: async (req) => {
           if (req.fileName === "a.png") {
-            // Connection drops right after a.png succeeds, failing b.pdf POST and c.txt access re-check.
             return fakeFileDetail("fil_a_net", req.fileName, "image/png");
           }
           offline = true;
@@ -950,7 +922,6 @@ describe("wiki editor inline upload flows", () => {
   );
 
   test("S4: preflight access check failure and failure-then-scope-change both list every not-uploaded file", async () => {
-    // 1) Preflight access check fails before 1st file: names every unattempted file.
     const ed1 = await mountEditor({
       body: "Preflight:\n",
       onResolveAccess: async () => {
@@ -975,7 +946,6 @@ describe("wiki editor inline upload flows", () => {
       ed1.unmount();
     }
 
-    // 2) b.pdf fails, then page scope changes before c.txt: alert names BOTH b.pdf and c.txt.
     let currentAccess: WikiUploadAccess = { kind: "channel", channelId: "chn_print", channelName: "Print" };
     const ed2 = await mountEditor({
       body: "Mixed:\n",
@@ -1019,7 +989,6 @@ describe("wiki editor inline upload flows", () => {
 
     const ed = await mountEditor({
       body: "Stale cache.\n",
-      // Cached prop still says channel, but server switched the page to private!
       access: { kind: "channel", channelId: "chn_old", channelName: "Old" },
       onResolveAccess: async () => {
         if (failAccessCheck) throw new ApiError({ status: 403, code: "forbidden", message: "Forbidden" });
@@ -1036,7 +1005,6 @@ describe("wiki editor inline upload flows", () => {
         fireEvent.paste(ed.textbox, { clipboardData: { files: [file], items: [] } });
       });
 
-      // Must NOT silently upload to chn_old; must open private ConfirmDialog first!
       const dialog = await screen.findByRole("alertdialog", { name: "Upload to workspace Drive?" });
       expect(calls).toHaveLength(0);
       await act(async () => {
@@ -1045,7 +1013,6 @@ describe("wiki editor inline upload flows", () => {
       await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
       expect(calls).toHaveLength(0);
 
-      // If access check fails, abort with zero uploads and show alert.
       failAccessCheck = true;
       await act(async () => {
         fireEvent.paste(ed.textbox, { clipboardData: { files: [file], items: [] } });
@@ -1053,7 +1020,6 @@ describe("wiki editor inline upload flows", () => {
       await within(ed.container).findByRole("alert");
       expect(calls).toHaveLength(0);
 
-      // If server returns a new channelId, upload uses the fresh channelId.
       failAccessCheck = false;
       freshAccess = { kind: "channel", channelId: "chn_new", channelName: "New" };
       await act(async () => {
@@ -1076,7 +1042,6 @@ describe("wiki editor inline upload flows", () => {
       onResolveAccess: async () => serverAccess,
       onUploadFile: async (req) => {
         calls.push(req);
-        // Right after file 1 uploads, page becomes private on the server.
         serverAccess = { kind: "private", people: [{ id: "usr_ana", name: "Ana" }], agents: [] };
         return fakeFileDetail("fil_first", req.fileName, "image/png", req.channelId ?? null);
       },
@@ -1092,7 +1057,6 @@ describe("wiki editor inline upload flows", () => {
 
       const alert = await within(ed.container).findByRole("alert");
       expect(alert.textContent).toContain("second.pdf");
-      // Only file 1 was posted; file 2 was blocked before POSTing to the stale channel.
       expect(calls).toHaveLength(1);
       expect(calls[0]?.fileName).toBe("first.png");
       expect(calls[0]?.channelId).toBe("chn_print");
@@ -1120,7 +1084,6 @@ describe("wiki editor inline upload flows", () => {
       });
       await screen.findByRole("alertdialog", { name: "Upload to workspace Drive?" });
 
-      // Access changes from private -> channel while dialog is open.
       await ed.rerenderWith({
         access: { kind: "channel", channelId: "chn_print", channelName: "Print" },
       });
@@ -1148,7 +1111,6 @@ describe("wiki editor inline upload flows", () => {
     });
     try {
       const file = new File(["png"], "raced.png", { type: "image/png" });
-      // Invoke revokeWrite() and fire paste/drop/change in the SAME synchronous turn (no rerender yet).
       await act(async () => {
         ed.ref.current?.revokeWrite();
         fireEvent.paste(ed.textbox, { clipboardData: { files: [file], items: [] } });
@@ -1176,7 +1138,6 @@ describe("wiki editor inline upload flows", () => {
         }),
     });
     try {
-      // Transition read-only -> editable and immediately paste a file so progress mounts beside BlockProvider.
       await ed.rerenderWith({ editable: true });
       await act(async () => {
         fireEvent.paste(ed.textbox, {
@@ -1186,7 +1147,6 @@ describe("wiki editor inline upload flows", () => {
 
       const status = await within(ed.container).findByRole("status");
       expect(status.textContent).toContain("Uploading fast.png");
-      // Upload bar is outside the Milkdown BlockProvider container (.wiki-editor).
       const milkdownContainer = ed.container.querySelector(".wiki-editor");
       expect(milkdownContainer?.contains(status)).toBe(false);
 

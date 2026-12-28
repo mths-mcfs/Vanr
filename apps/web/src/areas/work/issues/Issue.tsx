@@ -1,9 +1,3 @@
-// One task, as a calm human-first column of groups: its identity (project/sector tile, inline-editable title,
-// its number and who opened it, status control and actions menu), an archived banner if archived, inline-editable
-// Markdown description, human properties (project, human assignee, priority, start/due dates with range check,
-// structured tags, sector, custom typed fields), named checklists, inline subtasks & bidirectional dependencies,
-// an optional Delegation & AI drawer (closed by default so technical AI controls stay out of the way), and the
-// activity log with the comment box. The same detail opens in the board/project side-peek.
 import { useIsFetching } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { queryKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
@@ -99,7 +93,6 @@ export function IssueScreen() {
   return <IssueView key={`${workspaceId}/${issueSeq}`} workspaceId={workspaceId} issueSeq={issueSeq} />;
 }
 
-/** No issue at this number for this person: what that means, in one sentence, and the way back. */
 function Missing({ workspaceId }: { workspaceId: string }) {
   const t = useMessages("work");
   const shell = useMessages("shell");
@@ -156,17 +149,12 @@ function IssueView({ workspaceId, issueSeq }: { workspaceId: string; issueSeq: s
   );
 }
 
-/** A sector's tone, the same on every screen: picked from its id. */
 function sectorTone(sectorId: string): SectorTone {
   let hash = 0;
   for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
   return SECTOR_TONES[hash % SECTOR_TONES.length] ?? "ink";
 }
 
-/**
- * The sector a task belongs to: derived from its project's sector when linked to a sector project,
- * otherwise from the channel it was opened in. Null for none or unknown.
- */
 function useIssueSector(
   workspaceId: string,
   projectSectorId: string | null,
@@ -184,7 +172,6 @@ function useIssueSector(
   return sectors.data?.find((sector) => sector.id === sectorId) ?? null;
 }
 
-/** An issue as a whole, on its page and in the board/project peek (where it also has "open" and "close"). */
 export function IssueDetail({
   workspaceId,
   issue,
@@ -219,8 +206,7 @@ export function IssueDetail({
   const isAdmin = useConfigures(workspaceId);
   const myId = useMyId();
 
-  // S2: only reuse caller-provided columns when they actually contain this task's columnId;
-  // otherwise fetch the task's own project statuses or workspace columns.
+  // Reuse caller columns only when they contain this task's columnId.
   const providedMatches = providedColumns?.some((column) => column.id === issue.columnId) ?? false;
   const projectId = issue.projectId ?? null;
   const workspaceColumns = useApiQuery(
@@ -244,7 +230,7 @@ export function IssueDetail({
     { enabled: projectId !== null },
   );
   const projectsQuery = useApiQuery("listProjects", { workspaceId, query: { includeArchived: true } });
-  // S1: an error on getProject takes precedence over stale cached project data on revalidation.
+  // Project refetch errors take precedence over stale cached project data.
   const currentProject =
     projectId === null || currentProjectQuery.isError ? null : (currentProjectQuery.data ?? null);
   const selectableProjects = useMemo(() => {
@@ -256,7 +242,7 @@ export function IssueDetail({
     return list;
   }, [currentProject, projectId, projectsQuery.data]);
 
-  // D6: only query project members when the task belongs to a private project and the user isn't admin.
+  // Only query project members for private projects when the user is not admin.
   const privateMembers = useApiQuery(
     "listProjectMembers",
     { workspaceId, projectId: projectId ?? "" },
@@ -264,7 +250,7 @@ export function IssueDetail({
   );
   const isProjectCreator =
     currentProject !== null && currentProject.createdBy !== null && currentProject.createdBy === myId;
-  // S4 / D7: sector leads manage tags on their sector's projects alongside admins and project creators.
+  // Sector leads manage tags on their sector's projects.
   const sectorMembers = useApiQuery(
     "listSectorMembers",
     { workspaceId, sectorId: currentProject?.sectorId ?? "" },
@@ -280,9 +266,7 @@ export function IssueDetail({
   const isSectorLead =
     sectorMembers.data?.some((member) => member.userId === myId && member.role === "lead") ?? false;
 
-  // S1 / S3: fail closed whenever permission-bearing queries (`getMe`, `getProject`, or private
-  // `listProjectMembers`) are loading, revalidating (`isFetching`), or errored — errors always take
-  // precedence over stale cached data on revalidation.
+  // Fail closed while permission queries are loading, revalidating, or errored.
   const sessionStable = session.isSuccess && !session.failed && !session.isFetching && session.me != null;
   let canEdit = false;
   let canComment = false;
@@ -342,8 +326,7 @@ export function IssueDetail({
   const [editingDesc, setEditingDesc] = useState(false);
   const [descDraft, setDescDraft] = useState(issue.description);
 
-  // S1: require live, settled session + source issue + project/member queries before allowing Save as template
-  // (cached admin role cannot unlock saving during getMe or getIssueBySeq revalidation or error).
+  // Require live settled session, issue, and project/member queries before Save as template.
   const permissionsChecking =
     liveSession.isFetching ||
     sourceFetching ||
@@ -370,7 +353,7 @@ export function IssueDetail({
     }
   }, [canEdit]);
 
-  // S1: close Save as template dialog if session, source issue, or source edit permission is lost or errored.
+  // Close Save as template dialog if session, issue, or edit permission is lost.
   useEffect(() => {
     if (!savingTemplate) return;
     if (
@@ -425,8 +408,7 @@ export function IssueDetail({
       { onSuccess: () => outcome.done(toastMessage ?? t("issue.saved")) },
     );
 
-  // S3: rely on useApiMutation's awaited invalidation/refetch of getIssueBySeq instead of
-  // overwriting the cache with the older PATCH response, which could clobber concurrent remote edits.
+  // Let invalidated getIssueBySeq refetch win instead of overwriting cache with older PATCH response.
   const patchLabelsAsync = async (labels: string[]): Promise<Issue> => {
     const updated = await update.mutateAsync({ workspaceId, issueId: issue.id, body: { labels } });
     outcome.done(t("issue.saved"));
@@ -488,7 +470,7 @@ export function IssueDetail({
       setEditingDesc(false);
       return;
     }
-    // Keep human Markdown descriptions intact: never split bullet lines into AI verification criteria.
+    // Keep Markdown descriptions intact; never split bullets into AI criteria.
     update.mutate(
       { workspaceId, issueId: issue.id, body: { description: descDraft } },
       {
@@ -588,7 +570,6 @@ export function IssueDetail({
               )
             }
             nameAs={peek ? "h2" : "h1"}
-            // The stage is the column control's; the sentence says what the page says nowhere else.
             description={t("issue.sentence", {
               number: issue.number,
               name: actors.name(issue.createdBy),
@@ -921,7 +902,6 @@ export function IssueDetail({
   );
 }
 
-/** Start and due dates, saved on blur with inline range validation (startDate <= dueDate). */
 function IssueDates({
   savedStart,
   savedDue,
@@ -1000,7 +980,6 @@ function IssueDates({
   );
 }
 
-/** What happened on the issue as a calm log: events as quiet lines, comments as conversation, then the box. */
 function Activity({
   workspaceId,
   issue,
@@ -1123,7 +1102,6 @@ function Activity({
   );
 }
 
-/** A timeline event in the reader's language: the stages, priorities and people named, not coded. */
 function useActivityLine(actors: Actors) {
   const t = useMessages("work");
   const stage = (value: unknown) => {
@@ -1148,7 +1126,6 @@ function useActivityLine(actors: Actors) {
       case "status":
         return t("event.status", { who, from: stage(vars.from), to: stage(vars.to) });
       case "column":
-        // A column with no name of its own is saved under its stage.
         return t("event.column", { who, column: stage(vars.column) });
       case "assigned": {
         const type = vars.type === "agent" ? "agent" : "person";
@@ -1196,7 +1173,6 @@ function useActivityLine(actors: Actors) {
         return t("event.parent", { who });
       case "unparent":
         return t("event.unparent", { who });
-      // A blocker kept to a channel this issue isn't comes without its number.
       case "blocked_by":
         return text("number") === ""
           ? t("event.blocked_by_private", { who })

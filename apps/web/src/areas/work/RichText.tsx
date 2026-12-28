@@ -1,9 +1,5 @@
-// Text people and agents write in an issue (the description, a comment), drawn with the little
-// formatting they use: paragraphs, headings, lists, quotes, code, bold, italics and links. Everything
-// becomes React elements, never HTML, and only an http or https address becomes a link.
 import type { ReactNode } from "react";
 
-/** The address, if it is one a link may open: http or https, nothing else. */
 export function safeHref(raw: string): string | undefined {
   try {
     const url = new URL(raw.trim());
@@ -13,7 +9,6 @@ export function safeHref(raw: string): string | undefined {
   }
 }
 
-/** A block and the line it starts on, which is also its key. */
 type Block = { line: number } & (
   | { kind: "heading"; text: string }
   | { kind: "paragraph"; text: string }
@@ -27,7 +22,6 @@ const NUMBERED = /^\s*\d+[.)]\s+(.*)$/;
 const HEADING = /^#{1,6}\s+(.*)$/;
 const QUOTE = /^>\s?(.*)$/;
 
-/** The blocks of a text, line by line. */
 export function blocksOf(text: string): Block[] {
   const blocks: Block[] = [];
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
@@ -78,9 +72,7 @@ export function blocksOf(text: string): Block[] {
   return blocks;
 }
 
-// `code`, [label](address), bare http(s) URL, bare email (kept verbatim so underscores/at-signs inside
-// emails are neither italicized nor highlighted as mentions), @handle mentions (matched BEFORE _italic_
-// so `@ana_da_silva` stays a single handle), **bold**, *italic*, and word-bounded _italic_.
+// Order matters: emails stay verbatim and @mentions match before _italic_.
 const INLINE =
   /`([^`]+)`|\[([^\]]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+)|([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})|(?<![\p{L}\p{N}_@.-])(@[a-z0-9][a-z0-9_-]{1,31})(?![a-z0-9_-])|\*\*([^*]+)\*\*|\*([^*\s][^*]*)\*|(?<![\p{L}\p{N}])_([^_\s][^_]*)_(?![\p{L}\p{N}])/giu;
 
@@ -127,7 +119,6 @@ function inline(text: string, key: string, highlightMentions: boolean): ReactNod
   return out;
 }
 
-/** A line break inside a paragraph stays a line break. */
 function lines(text: string, key: string, highlightMentions: boolean): ReactNode[] {
   const out: ReactNode[] = [];
   let at = 0;

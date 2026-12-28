@@ -1,6 +1,3 @@
-// The agent's side of an issue and the organising of many: delegating starts a session, who reads it and
-// what they don't (the spend), sub-issues and blockers, criteria with evidence and a check, triage, a saved
-// view whose filter is an OR, the peek from the keyboard and "My sessions".
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { Message } from "@vanr/contract";
@@ -54,7 +51,6 @@ describe("an issue's agent", () => {
     const session = await screen.findByRole("region", { name: "Agent session" });
     expect(within(session).getByText("Working")).toBeDefined();
     expect(within(session).queryByText(/spent/) === null).toBe(true);
-    // The session ran in Ana's DM with the agent: Iris sees that it works, not what it did.
     expect(within(session).queryByText("Reading last month's changes.") === null).toBe(true);
     expect(
       within(session).getByText("What the agent did is in a conversation you don't read."),
@@ -78,7 +74,6 @@ describe("an issue's agent", () => {
   });
 
   test("session cap is hidden without view_usage or when un-delegated and unset, and visible when delegated or set for admins", async () => {
-    // Plain member (Íris) never sees Session cap, even inside Delegation & AI on a delegated issue with a cap set.
     const memberServer = newServer();
     if (memberServer.work.issues[1] !== undefined) memberServer.work.issues[1].sessionCapUsd = 5;
     const memberApp = await renderApp({ path: issuePage("2"), signedInAs: "usr_iris", server: memberServer });
@@ -88,7 +83,6 @@ describe("an issue's agent", () => {
     expect(screen.queryByRole("textbox", { name: "Cap per session (US$)" }) === null).toBe(true);
     memberApp.unmount();
 
-    // Admin (Ana) on un-delegated issue #1 with sessionCapUsd === null: hidden inside Delegation & AI.
     const unsetApp = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana" });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
     await unsetApp.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
@@ -96,14 +90,12 @@ describe("an issue's agent", () => {
     expect(screen.queryByRole("textbox", { name: "Cap per session (US$)" }) === null).toBe(true);
     unsetApp.unmount();
 
-    // Admin (Ana) on delegated issue #2 (even with sessionCapUsd === null): visible inside Delegation & AI.
     const delegatedApp = await renderApp({ path: issuePage("2"), signedInAs: "usr_ana" });
     await screen.findByRole("heading", { level: 1, name: "Draft the release notes" });
     await delegatedApp.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
     expect(await screen.findByRole("textbox", { name: "Cap per session (US$)" })).toBeDefined();
     delegatedApp.unmount();
 
-    // Admin (Ana) on un-delegated issue #1 when sessionCapUsd is already set: visible inside Delegation & AI.
     const presetServer = newServer();
     if (presetServer.work.issues[0] !== undefined) presetServer.work.issues[0].sessionCapUsd = 12;
     const presetApp = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana", server: presetServer });
@@ -164,7 +156,6 @@ describe("related issues and criteria", () => {
     await app.user.type(second, "Paper ordered and paid");
     await app.user.click(within(criteria).getByRole("button", { name: "Save" }));
     expect(await within(criteria).findByRole("checkbox", { name: "Paper ordered and paid" })).toBeDefined();
-    // The one kept keeps its mark.
     expect(
       within(criteria).getByRole("checkbox", { name: "Proofs approved" }).getAttribute("aria-checked"),
     ).toBe("true");
@@ -199,7 +190,6 @@ describe("related issues and criteria", () => {
     const panel = await screen.findByRole("region", { name: "Agent session" });
     expect(await within(panel).findByText("The sessions could not be loaded")).toBeDefined();
     await app.user.click(within(panel).getByRole("button", { name: "Retry" }));
-    // The retry came back with no sessions (not still on its way): only then is the panel gone for good.
     await waitFor(() => {
       const sessions = app.runtime.queryClient
         .getQueryCache()
@@ -238,7 +228,6 @@ describe("related issues and criteria", () => {
   test("triage: the suggestion with its reason, applied without the part unpicked", async () => {
     const app = await renderApp({ path: issuePage("1"), signedInAs: "usr_ana" });
     await screen.findByRole("heading", { level: 1, name: "Reprint the spring catalogue" });
-    // Nothing waits, so no triage shows until Delegation & AI is opened and triage is requested.
     expect(screen.queryByRole("region", { name: "Triage" }) === null).toBe(true);
     await app.user.click(screen.getByRole("button", { name: "Delegation & AI" }));
     await app.user.click(await screen.findByRole("button", { name: "Suggest a triage" }));
@@ -257,10 +246,8 @@ describe("related issues and criteria", () => {
 
 describe("organising many issues", () => {
   const lane = (name: RegExp) => screen.getByRole("region", { name });
-  /** Opens the one menu that narrows the issues, by what its button says is applied. */
   const narrow = async (app: App, applied: string, item: string) => {
     await app.user.click(await screen.findByRole("button", { name: applied }));
-    // The menu's actions are items; the views and who the issues are with are its choices.
     const role = /^(Edit|Clear|Show|Hide)/.test(item) ? "menuitem" : "menuitemradio";
     await app.user.click(await screen.findByRole(role, { name: item }));
   };
@@ -285,7 +272,6 @@ describe("organising many issues", () => {
       within(dialog).getAllByRole("combobox", { name: "What" })[1] as HTMLElement,
       "Title",
     );
-    // A text key starts on "contains".
     expect(within(dialog).getAllByRole("combobox", { name: "How" })[1]?.textContent).toContain("contains");
     await app.user.type(within(dialog).getByRole("textbox", { name: "Value" }), "release");
     await app.user.type(within(dialog).getByRole("textbox", { name: "Save as a view" }), "Hot or notes");
@@ -295,7 +281,6 @@ describe("organising many issues", () => {
     expect(app.server.work.extras.views.map((view) => [view.name, view.filter.match])).toEqual([
       ["Hot or notes", "any"],
     ]);
-    // The menu's button names the view applied.
     await narrow(app, "Hot or notes", "Clear");
     expect(within(lane(/^Done/)).getAllByRole("listitem")).toHaveLength(1);
   });
@@ -313,7 +298,6 @@ describe("organising many issues", () => {
     expect(
       await within(peek).findByRole("heading", { level: 2, name: "Reprint the spring catalogue" }),
     ).toBeDefined();
-    // Beside the board the title is the panel's one h2, and the issue's parts are its h3 sections.
     expect(within(peek).getAllByRole("heading", { level: 2 })).toHaveLength(1);
     expect(within(peek).getByRole("heading", { level: 3, name: "Details" })).toBeDefined();
     expect(within(peek).getByRole("heading", { level: 3, name: "Activity" })).toBeDefined();
@@ -626,7 +610,6 @@ describe("an issue from a conversation", () => {
       ["Renegotiate the paper contract", "ch_board"],
       ["Ask two suppliers", "ch_board"],
     ]);
-    // Iris is in the workspace but not in #board: neither issue reaches her.
     const iris = newJar();
     iris.session = app.server.sessionFor("usr_iris");
     const seen = await Promise.all(
@@ -696,7 +679,6 @@ describe("an issue from a conversation", () => {
     const review = await screen.findByRole("dialog", { name: "New issue" });
     const sending = app.server.hold("createIssue");
     await app.user.click(within(review).getByRole("button", { name: "Create issue" }));
-    // While it is being made, what was sent can't change under it.
     await waitFor(() =>
       expect(within(review).getByRole("textbox", { name: /Title/ }).hasAttribute("disabled")).toBe(true),
     );
@@ -708,9 +690,7 @@ describe("an issue from a conversation", () => {
     ).toEqual([true, true]);
     sending.release();
     expect(await within(review).findByRole("alert")).toBeDefined();
-    // The sub-issue wasn't made: it can still be left out before sending again.
     expect(sub.hasAttribute("disabled")).toBe(false);
-    // The issue is made: its details lock, since sending again only makes the sub-issues left.
     expect(within(review).getByText(/#4 is made and keeps these details/)).toBeDefined();
     expect(
       ["Title", "Description"].map((name) =>
@@ -858,10 +838,8 @@ describe("the fake server's rules for issues", () => {
     issue.delegate = null;
     const here = column(issue.status);
     here.agentId = "agt_scout";
-    // Reordering in place is no entrance.
     expect(await call("PATCH", `/issues/${issue.id}`, { columnId: here.id, boardPosition: 7 })).toBe(200);
     expect(issue.delegate).toBeNull();
-    // Entering with `delegate: null` keeps it with nobody.
     const next = column(issue.status === "todo" ? "in_progress" : "todo");
     next.agentId = "agt_scout";
     expect(await call("PATCH", `/issues/${issue.id}`, { columnId: next.id, delegate: null })).toBe(200);
@@ -1006,7 +984,6 @@ describe("the fake server's rules for issues", () => {
       await call("PATCH", "/issue-fields/ifld_kind", { options: [{ id: "opt_a", label: "Renamed" }] }),
     ).toBe(200);
     expect(issue.fields).toEqual({ ifld_kind: "opt_a", ifld_note: "kept" });
-    // Taken off the list, the option retires: the issue keeps it, and it can't be picked again.
     expect(await call("PATCH", "/issue-fields/ifld_kind", { options: [{ label: "B" }] })).toBe(200);
     expect(issue.fields).toEqual({ ifld_kind: "opt_a", ifld_note: "kept" });
     expect(await call("PATCH", `/issues/${issue.id}`, { fields: { ifld_kind: "opt_a" } })).toBe(400);
@@ -1058,11 +1035,9 @@ describe("the fake server's rules for issues", () => {
       return { status: res.status, body: res.status === 204 ? null : await res.json() };
     };
 
-    // Private channel for Ana only
     const chRes = await post("usr_ana", "/channels", { name: "ana-vault", visibility: "private" });
     const vaultId = (chRes.body as { id: string }).id;
 
-    // S11: private project task cannot open workspace debate without channel (403); with vault channel preserves projectId + compatible parent
     const privTaskRes = await post("usr_ana", "/issues", {
       title: "Roadmap secret",
       projectId: "prj_roadmap",
@@ -1101,7 +1076,6 @@ describe("the fake server's rules for issues", () => {
     expect(derivedFull.projectId).toBe("prj_roadmap");
     expect(derivedFull.parent?.id).toBe(privTask.id);
 
-    // S12: viewer on private project is rejected (403) on addIssueBlocker, and checklist issue.updated crosses project & channel audience
     await post("usr_ana", "/projects/prj_roadmap/members", { userId: "usr_iris", role: "viewer" });
     const blockerAttempt = await post("usr_iris", `/issues/${privNoChan.id}/blocked-by`, {
       issueId: privNoChan.id,
@@ -1140,7 +1114,6 @@ describe("the fake server's rules for issues", () => {
       }),
     ).toBe(false);
 
-    // S14: checklist item title > 300 chars rejected on create & PATCH
     const tooLong = "a".repeat(301);
     expect(
       (await post("usr_ana", `/issues/${privTask.id}/checklists/${clId}/items`, { title: tooLong })).status,
@@ -1159,7 +1132,6 @@ describe("the fake server's rules for issues", () => {
       ).status,
     ).toBe(400);
 
-    // S13: moving across columns without boardPosition/after places card at top before `after` reorder
     const a = (await post("usr_ana", "/issues", { title: "A", projectId: "prj_catalogue" })).body as {
       id: string;
     };
@@ -1176,7 +1148,6 @@ describe("the fake server's rules for issues", () => {
     };
     expect(listed.issues.map((i) => i.title)).toEqual(["B", "C", "A"]);
 
-    // S21: after source task's project turns private, outsiders lose origin.issueSeq and createDebateIssue returns 403
     const openProj = (await post("usr_ana", "/projects", { name: "Will restrict", visibility: "workspace" }))
       .body as { project: { id: string } };
     const srcTask = (
@@ -1211,7 +1182,6 @@ describe("the fake server's rules for issues", () => {
     });
     expect(blockedConvert.status).toBe(403);
 
-    // S22: explicit delegate: null overrides legacy agent assignee on create in both private and workspace projects
     const privNoDel = await post("usr_ana", "/issues", {
       title: "Private explicit null delegate",
       projectId: "prj_roadmap",

@@ -1,4 +1,3 @@
-// Navigating by route id: a component may only move the person while it is on screen.
 import { describe, expect, test } from "bun:test";
 import { RouterContextProvider } from "@tanstack/react-router";
 import { act, render } from "@testing-library/react";

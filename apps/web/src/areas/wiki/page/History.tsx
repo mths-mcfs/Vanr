@@ -1,8 +1,3 @@
-// A page's versions: who wrote each one (a person, an agent, or an agent for a person), when, and the
-// note. The newest is picked at first; the picked one is compared with the one before it or with the
-// current one, with accessible +/- prefixes and bounded inline word diffs (window-sliced before
-// enrichment and capped per line, including server-provided parts). Whoever may edit the page restores
-// an older version, guarded against double clicks, synchronous 4409/read-only locks, and stale responses.
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { WikiDiff, WikiDiffLine, WikiPage, WikiVersion } from "@vanr/contract";
 import { Button, Callout, Icon, Radio, RadioGroup, Spinner } from "@vanr/ui";
@@ -17,7 +12,6 @@ type Against = "previous" | "current" | "full";
 type DiffPart = NonNullable<WikiDiffLine["parts"]>[number];
 type DiffRow = WikiDiff["lines"][number];
 
-/** Bounds applied on the real History diff path to prevent quadratic work or DOM stalls. */
 export const MAX_RENDERED_DIFF_LINES = 600;
 export const MAX_INLINE_LINE_CHARS = 2_000;
 export const MAX_INLINE_MARKS_PER_LINE = 64;
@@ -27,7 +21,6 @@ export const MAX_TOTAL_INLINE_MARKS = 1_000;
 const MAX_WORD_DIFF_CELLS = 10_000;
 const LINEAR_LOOKAHEAD = 32;
 
-/** Matches equal tokens via exact LCS within `maxCells`, or O(n) lookahead fallback above it. */
 export function boundedLcsMatches(
   a: readonly string[],
   b: readonly string[],
@@ -96,7 +89,6 @@ function pushPart(parts: DiffPart[], kind: DiffPart["kind"], text: string) {
   else parts.push({ kind, text });
 }
 
-/** Bounded word-level diff for one replaced line pair; returns null if line exceeds budget. */
 export function computeSafeWordDiff(
   beforeLine: string,
   afterLine: string,
@@ -131,7 +123,6 @@ function stripParts(line: WikiDiffLine): WikiDiffLine {
   return line.parts === undefined ? line : { kind: line.kind, text: line.text };
 }
 
-/** Degrades long or mark-dense lines (including server-provided `parts`) to plain line text. */
 function sanitizeLineParts(line: WikiDiffLine): {
   line: WikiDiffLine;
   degraded: boolean;
@@ -154,11 +145,7 @@ function sanitizeLineParts(line: WikiDiffLine): {
   return { line, degraded: false, markCount: marks };
 }
 
-/**
- * Slices the visible diff window BEFORE enriching or sanitizing inline word highlights.
- * Enforces both per-line and global inline `<mark>` budgets across the visible window.
- * Uses iterative loops only (no array spread) so 150k+ line diffs never overflow the stack.
- */
+/** Slices visible rows before inline enrichment; iterative only so 150k+ line diffs never overflow the stack. */
 export function prepareVisibleDiffRows(
   rows: readonly DiffRow[],
   visibleLimit = MAX_RENDERED_DIFF_LINES,
@@ -437,9 +424,7 @@ export function HistoryView({
 }: {
   workspaceId: string;
   page: WikiPage;
-  /** Opens directly on this version with its full text (e.g. the pinned official version `vM`). */
   initialVersion?: number;
-  /** Synchronous read-only check updated immediately on 4409/4403/4401 before React flushes. */
   isLiveReadOnly?: () => boolean;
   onRestored: (page: WikiPage, from: number, options: { close: boolean }) => void;
 }) {
@@ -498,8 +483,7 @@ export function HistoryView({
     restoringRef.current = false;
   }, [pageKey]);
 
-  // Apply `initialVersion` only when entering or when `(pageKey, initialVersion)` changes,
-  // never overriding a manual revision selection when `versions` refreshes (e.g. after a restore).
+  // Apply initialVersion only when page/initialVersion changes so refetches never override manual selection.
   useEffect(() => {
     if (initialVersion === undefined) {
       appliedInitialRef.current = null;
@@ -534,8 +518,7 @@ export function HistoryView({
     { workspaceId, pageId: page.slug, versionId: String(picked) },
     { enabled: showFull },
   );
-  // Invalidate on the mutation definition itself so closing the drawer (unmounting HistoryView)
-  // while a restore is in flight still refreshes the original page and its history.
+  // Invalidate on the mutation definition so unmounting mid-restore still refreshes the page.
   const restore = useApiMutation("restoreWikiPageVersion", {
     invalidates: (args) => [
       { method: "getWikiPage", args: { workspaceId: args.workspaceId, pageId: args.pageId } },

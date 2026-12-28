@@ -1,6 +1,3 @@
-// Floating selection toolbar for the wiki editor. In edit mode, offers inline formatting (bold,
-// italic, strikethrough, inline code, highlight), a safe URL link editor, compact block conversion
-// ("Turn into"), and commenting on the selection. In read-only mode, shows only the comment button.
 import { Button, Icon } from "@vanr/ui";
 import {
   Bold,
@@ -152,7 +149,6 @@ export function BubbleMenu({
     ),
   );
 
-  // Reset open sub-controls if the user moves the selection to a different range.
   useEffect(() => {
     setTurnIntoOpen(false);
     if (linkOpen && (linkRange.from !== selection.from || linkRange.to !== selection.to)) {
@@ -181,7 +177,6 @@ export function BubbleMenu({
     return () => window.removeEventListener("resize", updatePosition);
   }, [anchorRect, bubbleRef, containerRef, editable, linkOpen, linkError, turnIntoOpen]);
 
-  // Read-only mode: render only the comment trigger when available.
   if (!editable) {
     if (!canComment || onComment === undefined) return null;
     return (

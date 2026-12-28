@@ -1,5 +1,3 @@
-// Workspace-wide keyboard shortcuts on @tanstack/react-hotkeys, gated before sequence matching so
-// typing in inputs, rich-text editors, terminals or open overlays is never swallowed.
 import {
   getHotkeyManager,
   type Hotkey,
@@ -10,7 +8,6 @@ import {
 } from "@tanstack/react-hotkeys";
 import { useLayoutEffect, useMemo, useRef } from "react";
 
-/** Elements where typing or editor shortcuts own the keyboard. */
 export const TEXT_SURFACE_SELECTOR = [
   "input",
   "textarea",
@@ -24,7 +21,6 @@ export const TEXT_SURFACE_SELECTOR = [
   ".xterm",
 ].join(", ");
 
-/** Open modals, dialogs, drawers and menus that suspend frame navigation chords. */
 export const OPEN_OVERLAY_SELECTOR = [
   '[role="dialog"]:not([hidden]):not([data-state="closed"])',
   '[role="alertdialog"]:not([hidden]):not([data-state="closed"])',
@@ -50,7 +46,6 @@ export type FrameShortcutItem = {
   readonly hotkeys: readonly Hotkey[];
 };
 
-/** Single source of truth for the frame shortcuts shown in ShortcutsDialog. */
 export const FRAME_SHORTCUTS: readonly FrameShortcutItem[] = [
   { id: "palette", group: "general", labelKey: "palette.title", hotkeys: ["Mod+K"] },
   { id: "sidebar", group: "general", labelKey: "shortcuts.toggleSidebar", hotkeys: ["Mod+B", "Mod+\\"] },
@@ -62,7 +57,6 @@ export const FRAME_SHORTCUTS: readonly FrameShortcutItem[] = [
   { id: "assignments", group: "navigation", labelKey: "route.assignments", hotkeys: [["G", "A"]] },
 ];
 
-/** Steps one level up the composed DOM tree, traversing assigned `<slot>`s and shadow roots. */
 function nextComposedParent(node: Node): Node | null {
   if ("assignedSlot" in node) {
     const slot = (node as Element | Text).assignedSlot;
@@ -83,7 +77,6 @@ function someComposedAncestor(node: EventTarget | null, test: (element: Element)
   return false;
 }
 
-/** Whether a node or any of its composed ancestors (across `<slot>` and shadow roots) is a text/editor surface. */
 export function isTextSurface(node: EventTarget | null): boolean {
   return someComposedAncestor(
     node,
@@ -92,7 +85,6 @@ export function isTextSurface(node: EventTarget | null): boolean {
   );
 }
 
-/** Whether a node or any of its composed ancestors (across `<slot>` and shadow roots) is an open overlay. */
 export function isOverlaySurface(node: EventTarget | null): boolean {
   return someComposedAncestor(node, (element) => {
     if (element.matches(OPEN_OVERLAY_SELECTOR)) return true;
@@ -104,7 +96,6 @@ export function isOverlaySurface(node: EventTarget | null): boolean {
   });
 }
 
-/** Resolves the deepest focused element across nested open shadow roots. */
 function getDeepActiveElement(doc: Document): Element | null {
   let active = doc.activeElement;
   while (active?.shadowRoot?.activeElement) {
@@ -113,17 +104,10 @@ function getDeepActiveElement(doc: Document): Element | null {
   return active;
 }
 
-/** Whether a modal dialog, drawer, alertdialog or menu is currently open in the document. */
 export function hasOpenOverlay(doc: Document): boolean {
   return doc.querySelector(OPEN_OVERLAY_SELECTOR) !== null;
 }
 
-/**
- * Pre-dispatch gate for guarded frame shortcuts (chords, `?`, sidebar toggle).
- * Returns true whenever the event or focus belongs to a text surface, rich editor, terminal, open
- * overlay (including inside shadow DOM), IME composition, key repeat or an already-handled
- * (`defaultPrevented`) event.
- */
 export function shouldBlockFrameShortcut(event: KeyboardEvent | null, doc: Document = document): boolean {
   if (event !== null) {
     if (event.defaultPrevented || event.isComposing || event.repeat) return true;
@@ -152,11 +136,6 @@ export type FrameHotkeyActions = {
   goWork: () => void;
 };
 
-/**
- * Registers all workspace-frame shortcuts through one centralized @tanstack/react-hotkeys call.
- * Guarded shortcuts evaluate `shouldBlockFrameShortcut` before sequence/chord matching runs so the
- * first key of a sequence (`g`) is never swallowed inside editors, inputs, terminals or modals.
- */
 export function useFrameHotkeys(actions: FrameHotkeyActions): void {
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
@@ -176,8 +155,7 @@ export function useFrameHotkeys(actions: FrameHotkeyActions): void {
     const onCapture = (event: KeyboardEvent) => {
       activeKeydown.current = event;
       if (isModifierKey(normalizeKeyName(event.key))) return;
-      // If the prior non-modifier bubbling keydown never reached window bubble (stopPropagation),
-      // clear any pending chord prefix before the matcher sees this key.
+      // Clear stale chord prefix if prior keydown was stopped before window bubble.
       const prev = pendingBubbleKeydown.current;
       if (prev !== null && prev !== event) {
         pendingBubbleKeydown.current = null;
@@ -259,8 +237,7 @@ export function useFrameHotkeys(actions: FrameHotkeyActions): void {
         options: guardedOptions,
       },
       {
-        // Defer past the full DOM bubble chain (including window listeners like Issues board's `?`)
-        // using a macrotask; microtasks drain between document and window listeners in browsers.
+        // Defer past full bubble chain via macrotask; microtasks run between document and window listeners.
         hotkey: "?",
         callback: (event) => {
           if (pendingShortcutsTimer.current !== null) clearTimeout(pendingShortcutsTimer.current);

@@ -1,5 +1,3 @@
-// Parser, serializer, ProseMirror NodeView, source/target guards, React portal wrapper, and `/base`
-// picker for embedded Base views written as fenced ```base code blocks inside wiki pages.
 import type { Node as ProseMirrorNode } from "@milkdown/kit/prose/model";
 import { Plugin, PluginKey, TextSelection } from "@milkdown/kit/prose/state";
 import type { EditorView, NodeView } from "@milkdown/kit/prose/view";
@@ -31,7 +29,6 @@ const MAX_ID_CHARS = 200;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: reject C0/DEL control chars and whitespace in IDs
 const VALID_ID = /^[^\s\u0000-\u001f\u007f]+$/;
 
-/** Marks explicit programmatic Base embed transactions so `baseSourceGuardPlugin` lets them through. */
 export const baseEmbedInternalMeta = "wiki-base-embed-internal";
 
 function cleanId(raw: unknown): string | null {
@@ -52,11 +49,7 @@ function unquoteScalar(raw: string): string {
   return trimmed;
 }
 
-/**
- * Parses the body of a ```base code block into `{ baseId, viewId }`.
- * Accepts canonical JSON (`{ "baseId": "...", "viewId": "..." }`) as well as simple `key: value` lines.
- * Never throws on malformed, truncated, or adversarial input.
- */
+/** Parses a ```base block (JSON or key: value lines) without throwing. */
 export function parseBaseEmbed(source: string): ParsedBaseEmbed {
   const trimmed = source.trim();
   if (trimmed === "") return { ok: false, reason: "empty" };
@@ -102,12 +95,10 @@ export function parseBaseEmbed(source: string): ParsedBaseEmbed {
   return { ok: true, ref: { baseId, viewId } };
 }
 
-/** Canonical deterministic serialization for a ```base fenced code block. */
 export function serializeBaseEmbed(ref: BaseEmbedRef): string {
   return JSON.stringify({ baseId: ref.baseId.trim(), viewId: ref.viewId.trim() }, null, 2);
 }
 
-/** Tracked insertion target for an open `/base` picker; mapped through remote/local edits. */
 export type BaseInsertTarget = {
   pos: number;
   end: number;
@@ -122,7 +113,6 @@ export type BaseInsertTarget = {
 
 export const baseInsertTargetKey = new PluginKey<BaseInsertTarget | null>("wiki-base-insert-target");
 
-/** Captures the block currently holding the caret when `/base` opens its picker. */
 export function captureBaseInsertTarget(view: EditorView): BaseInsertTarget | null {
   const { $from } = view.state.selection;
   if ($from.depth < 1) return null;
@@ -163,12 +153,7 @@ export function captureBaseInsertTarget(view: EditorView): BaseInsertTarget | nu
   };
 }
 
-/**
- * Tracks the original block targeted by `/base` across ProseMirror/Yjs transactions.
- * Selection changes never retarget it. Remote Yjs edits on sibling blocks preserve the target via
- * its `Y.XmlElement` identity and `Y.RelativePosition`; deleting the target block itself clears it
- * to `null` and fires `onLost` so the open picker cancels instead of inserting elsewhere.
- */
+/** Maps the /base target via Y.RelativePosition; clears it and calls onLost if deleted. */
 export const baseInsertTargetPlugin = (onLost: () => void) =>
   $prose(
     () =>
@@ -246,10 +231,6 @@ export const baseInsertTargetPlugin = (onLost: () => void) =>
       }),
   );
 
-/**
- * Inserts a ```base block at the tracked `/base` target (never following a later selection change),
- * ensures a visible paragraph follows it, and moves selection into that visible paragraph.
- */
 export function insertBaseEmbedAtTarget(
   view: EditorView,
   target: BaseInsertTarget,
@@ -297,8 +278,7 @@ export function insertBaseEmbedAtTarget(
     afterBasePos = insertedAt + baseNode.nodeSize;
   }
 
-  // Ensure a visible paragraph immediately after the embed and move caret into it so typing/pasting
-  // never lands inside the hidden ```base code source.
+  // Keep caret in a trailing paragraph so typing never lands in hidden ```base source.
   const nextSibling = tr.doc.nodeAt(afterBasePos);
   if (paragraphType !== undefined && (nextSibling === null || nextSibling.type.name !== "paragraph")) {
     const $after = tr.doc.resolve(afterBasePos);
@@ -324,7 +304,6 @@ function isBaseCodeBlock(node: ProseMirrorNode | null): boolean {
   );
 }
 
-/** Whether the ```base block at `blockPos` currently has its raw source folded closed. */
 export function isClosedBaseEmbedAt(view: EditorView, blockPos: number): boolean {
   if (!isBaseCodeBlock(view.state.doc.nodeAt(blockPos))) return false;
   const dom = view.nodeDOM(blockPos);
@@ -345,10 +324,6 @@ function closedBaseBlockContaining(view: EditorView, pos: number): number | null
   return null;
 }
 
-/**
- * Focuses the editor while keeping the caret out of any closed ```base source.
- * Never mutates the document (zero Yjs updates).
- */
 export function focusOutsideClosedBaseEmbed(view: EditorView): void {
   const { from, to } = view.state.selection;
   if (closedBaseBlockContaining(view, from) !== null || closedBaseBlockContaining(view, to) !== null) {
@@ -368,11 +343,7 @@ export function focusOutsideClosedBaseEmbed(view: EditorView): void {
   view.focus();
 }
 
-/**
- * Prevents accidental typing or pasting into the hidden `<code>` of a folded ```base block
- * (`data-source="closed"`), while allowing whole-block ops, remote Yjs sync, and explicit edits
- * once the user opens "Show code" (`data-source="open"`).
- */
+/** Blocks accidental edits inside folded ```base blocks (data-source="closed"). */
 export const baseSourceGuardPlugin = () =>
   $prose(() => {
     let viewRef: EditorView | null = null;
@@ -631,7 +602,6 @@ export function createBaseEmbedRenderer(options: {
     new BaseEmbedView(node, view, getPos, context, options.text, options.registry, options.isEditable);
 }
 
-/** Content rendered inside each ```base NodeView host via `createPortal` from `Editor.tsx`. */
 export function BaseEmbedPortal({
   workspaceId,
   source,
@@ -687,7 +657,6 @@ export function BaseEmbedPortal({
   );
 }
 
-/** Modal picker for `/base` insertion and re-selecting a view on an existing ```base block. */
 export function BasePickerDialog({
   workspaceId,
   mode,
@@ -756,8 +725,7 @@ export function BasePickerDialog({
       : undefined;
   const views = loadedBase?.views ?? [];
 
-  // Separate insert defaults from edit mode: in edit mode, a removed view clears to "" and warns
-  // instead of silently falling back to `views[0]`.
+  // In edit mode, a removed view clears to "" instead of silently falling back to views[0].
   useEffect(() => {
     if (loadedBase === undefined) return;
     if (selectedViewId !== "" && loadedBase.views.some((each) => each.id === selectedViewId)) return;

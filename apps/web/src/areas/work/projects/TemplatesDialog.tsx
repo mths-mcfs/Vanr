@@ -1,12 +1,3 @@
-// Work templates gallery and save/apply flows:
-// - Save project as template (fetches full paginated project issues + checklists independent of
-//   ProjectShell filters, validates unique normalized status names and server task/checklist limits)
-// - Save task as template (captures title, description, priority, labels, subtasks, and checklists;
-//   blocks save with Retry if checklists fail to load)
-// - Create project from template (gallery + D1 sector/visibility selection + navigation)
-// - Create task from template (gallery + title & initial status selection inside a project)
-// Enforces live fail-closed D7 permissions: never freezes access flags in modal state and never
-// silently widens a selected project scope to global (`projectId: null`).
 import { useQuery } from "@tanstack/react-query";
 import { shouldRetry, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import {
@@ -95,9 +86,9 @@ export type TemplatesDialogMode =
 export type TemplatesDialogProps = {
   workspaceId: string;
   mode: TemplatesDialogMode;
-  /** Live write permission on the source project/task (S1/S2 — never frozen inside mode). */
+  /** Live write permission on the source project/task. */
   canEditSource?: boolean;
-  /** Live D7 project-template management permission on the current project (S2). */
+  /** Live project-template management permission on the current project. */
   canManageProject?: boolean;
   onClose: () => void;
   onProjectCreated?: (projectId: string) => void;
@@ -106,7 +97,7 @@ export type TemplatesDialogProps = {
 
 type TemplateScope = "workspace" | "project";
 
-/** S1 & S2: live fail-closed session snapshot — never trusts cached admin during getMe revalidation or error. */
+/** Live fail-closed session snapshot; never trusts cached admin during revalidation/error. */
 function useLiveTemplateSession(workspaceId: string) {
   const liveSession = useLiveSession();
   const sessionLive =
@@ -280,8 +271,6 @@ export function TemplatesDialog({
   );
 }
 
-/* ---------- Save Project as Template ---------- */
-
 function SaveProjectTemplateDialog({
   workspaceId,
   project,
@@ -307,8 +296,7 @@ function SaveProjectTemplateDialog({
   const formId = useId();
   const effectiveCanEdit = canEditSource && sessionLive;
 
-  // S4: fetch the full project task list independently of ProjectShell's ?q= / active filters,
-  // paginating cleanly across listIssues pages and probing past PROJECT_ISSUES_MAX_SCAN to detect truncation.
+  // Fetch full project tasks independently of toolbar filters and detect truncation past max scan.
   const projectIssuesQuery = useQuery({
     queryKey: ["workTemplateSourceIssues", workspaceId, project.id],
     queryFn: async ({ signal }) => {
@@ -403,8 +391,7 @@ function SaveProjectTemplateDialog({
   const issuesError = projectIssuesQuery.isError;
   const issuesReady = projectIssuesQuery.isSuccess && !issuesPending && !issuesError;
 
-  // S4: never treat loading or failed listIssues as "no tasks" — only skip task verification when
-  // the user explicitly unchecks including tasks.
+  // Never treat loading or failed listIssues as empty unless the user unchecks including tasks.
   const [includeTasksChoice, setIncludeTasksChoice] = useState<boolean | null>(null);
   const userOptedOut = includeTasksChoice === false;
   const includeTasks = userOptedOut
@@ -413,7 +400,7 @@ function SaveProjectTemplateDialog({
       ? rootCount > 0 || hasIncompleteScan || hasDeepSubtasks
       : true;
 
-  // S3: load checklists for every included root task so project templates preserve checklists round-trip.
+  // Load checklists for included root tasks so templates preserve them.
   const rootIssueIds = useMemo(() => rootIssues.map((issue) => issue.id), [rootIssues]);
   const shouldLoadChecklists = includeTasks && issuesReady && tasksRepresentable && rootIssueIds.length > 0;
 
@@ -474,7 +461,7 @@ function SaveProjectTemplateDialog({
     invalidates: () => [{ method: "listWorkTemplates", args: { workspaceId } }],
   });
 
-  // S6: reject duplicate normalized status names matching work-templates.ts case-insensitive lookup.
+  // Reject duplicate normalized status names matching server case-insensitive lookup.
   const duplicateStatusKeys = useMemo(() => findDuplicateStatusKeys(statusDrafts), [statusDrafts]);
   const hasDuplicateStatuses = duplicateStatusKeys.size > 0;
   const statusesValid = statusDrafts.every((st) => st.name.trim() !== "") && !hasDuplicateStatuses;
@@ -491,7 +478,7 @@ function SaveProjectTemplateDialog({
 
   const submit = () => {
     if (!ready) return;
-    // S1: never widen a selected project scope to global (`projectId: null`).
+    // Never widen a selected project scope to global.
     if (scope === "project" && !effectiveCanEdit) return;
     const targetProjectId = scope === "project" ? project.id : null;
 
@@ -782,8 +769,6 @@ function SaveProjectTemplateDialog({
   );
 }
 
-/* ---------- Save Task as Template ---------- */
-
 function SaveTaskTemplateDialog({
   workspaceId,
   issue,
@@ -819,7 +804,7 @@ function SaveTaskTemplateDialog({
     invalidates: () => [{ method: "listWorkTemplates", args: { workspaceId } }],
   });
 
-  // S3: block saving when checklists fail to load instead of silently saving an empty list.
+  // Block saving when checklists fail to load instead of saving an empty list.
   const checklistsError = checklistsQuery.isError;
   const checklistsLoading =
     checklistsQuery.isPending || checklistsQuery.isFetching || checklistsQuery.data === undefined;
@@ -846,7 +831,7 @@ function SaveTaskTemplateDialog({
 
   const submit = () => {
     if (!ready) return;
-    // S1: never convert a selected project scope into global (`projectId: null`).
+    // Never widen a selected project scope to global.
     if (scope === "project" && (project === null || !effectiveCanEdit)) return;
     const targetProjectId = scope === "project" && project !== null ? project.id : null;
 
@@ -1018,8 +1003,6 @@ function SaveTaskTemplateDialog({
   );
 }
 
-/* ---------- Shared Gallery Row with Live D7 Edit & Delete ---------- */
-
 function TemplateGalleryItem({
   template,
   summary,
@@ -1045,7 +1028,7 @@ function TemplateGalleryItem({
   const [nameDraft, setNameDraft] = useState(template.name);
   const [descDraft, setDescDraft] = useState(template.description ?? "");
 
-  // S2: close any open inline editor immediately if live D7 permission drops or revalidates.
+  // Close open inline editor if live management permission drops or revalidates.
   useEffect(() => {
     if (editing && !canManage) setEditing(false);
   }, [canManage, editing]);
@@ -1173,8 +1156,6 @@ function TemplateGalleryItem({
   );
 }
 
-/* ---------- Apply Project Template ---------- */
-
 function ApplyProjectTemplateDialog({
   workspaceId,
   initialSectorId,
@@ -1247,7 +1228,7 @@ function ApplyProjectTemplateDialog({
 
   const busy = apply.isPending || update.isPending || remove.isPending;
 
-  // S2: derive D7 management permissions live on every render, fail-closed during errors or refetches.
+  // Derive management permissions live on every render, fail-closed during errors or refetches.
   const projectsFresh =
     !projectsQuery.isPending &&
     !projectsQuery.isError &&
@@ -1482,8 +1463,6 @@ function ApplyProjectTemplateDialog({
   );
 }
 
-/* ---------- Apply Task Template ---------- */
-
 function ApplyTaskTemplateDialog({
   workspaceId,
   project,
@@ -1538,7 +1517,7 @@ function ApplyTaskTemplateDialog({
 
   const busy = apply.isPending || update.isPending || remove.isPending;
 
-  // S2: live D7 check derived from settled, error-free session & live project management access.
+  // Live management check from settled, error-free session and project access.
   const canManageTemplate = (tpl: WorkTemplate): boolean => {
     if (!sessionLive) return false;
     return tpl.projectId === null ? isAdminLive : isAdminLive || canManageProject;

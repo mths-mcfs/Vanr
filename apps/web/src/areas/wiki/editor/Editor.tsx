@@ -1,9 +1,3 @@
-// The wiki's block editor: Milkdown (ProseMirror) with the engine's Markdown schema, the same one the
-// server reads and writes, bound to the page's live Y.Doc. `/` changes the block, `[[` links a page,
-// a handle drags a block, and the cursors of the others on the page show where they are; the block an
-// agent just changed is lit for a few seconds. The changes agents proposed stand by their passage
-// (proposals.ts), a table has its controls (tables.ts) and a diagram is drawn (mermaid.ts). Without a live
-// document (it is still connecting, or the server refused it), the published text is shown read only.
 import {
   defaultValueCtx,
   editorViewCtx,
@@ -146,54 +140,32 @@ import {
 export type LinkCandidate = PageSummaryCandidate;
 
 export type EditorHandle = {
-  /**
-   * Scrolls to the heading with this text in the open document, the `nth` one (from 0) when several
-   * share it; false when there is none.
-   */
   scrollToHeading: (text: string, nth?: number) => boolean;
-  /** Scrolls to the `index`-th H1–H4 heading in document order (used by PageToc); false when absent. */
   scrollToTocHeading: (index: number) => boolean;
-  /** Scrolls to an inline comment highlight matching `annotationId`; false when not found. */
   scrollToComment: (annotationId: string) => boolean;
   focus: () => void;
-  /** Whether the mounted editor serializes to empty Markdown; null while Milkdown is still mounting. */
   isEmpty: () => boolean | null;
-  /** Replaces the open document with parsed Markdown and focuses it; false when not applied. */
   setMarkdown: (markdown: string, options?: { onlyIfEmpty?: boolean }) => boolean;
-  /**
-   * Markdown as the editor's text, read with the editor's own parser and its blocks apart by a blank
-   * line, as a picked passage is reported; null while there is no editor.
-   */
+  /** Markdown text using the editor's parser with blank-line block separators. */
   textOf: (markdown: string) => string | null;
-  /**
-   * Whether the synced live document currently differs from the published Markdown (for edits that
-   * arrived in the initial Yjs sync before the server flushed its draft flag).
-   */
+  /** Whether the live Y.Doc differs from published Markdown. */
   liveDiffers: (markdown: string) => boolean;
-  /** Serializes the open document to Markdown, or null while there is no editor. */
   readMarkdown: () => string | null;
-  /** Selects a ProseMirror text range inside the editor and focuses it when editable. */
   selectRange: (from: number, to: number) => boolean;
-  /** Selects a ProseMirror node at `pos` with NodeSelection. */
   selectNode: (pos: number) => boolean;
-  /** Inserts text at the current selection (no-op when read-only). */
   insertText: (text: string) => boolean;
-  /** Returns the current ProseMirror selection offsets and selected text, or null while unmounted. */
   readSelection: () => { from: number; to: number; text: string } | null;
-  /** Synchronously revokes write/upload permission and cancels in-flight uploads (e.g., on 4409/4403 lock). */
   revokeWrite: () => void;
-  /** Synchronously revokes editability (e.g. on collab close 4409/4403 before React re-renders). */
+  /** Synchronously revokes editability before React re-renders (e.g. collab close 4409/4403). */
   lockEditing: () => void;
 };
 
 export type EditorSource = { kind: "live"; live: Live } | { kind: "static"; body: string };
 
 type Props = {
-  /** Workspace ID for base embeds and inline image/attachment uploads. */
   workspaceId?: string;
   source: EditorSource;
   editable: boolean;
-  /** The editor's accessible name. */
   label: string;
   pages: readonly LinkCandidate[];
   hooks: Omit<
@@ -210,52 +182,30 @@ type Props = {
     | "mentions"
     | "onMentionsChange"
   >;
-  /** Searches active, reader-visible `@` mention candidates (`GET /wiki/mentions`). */
   searchMentions?: (query: string) => Promise<readonly WikiMentionCandidate[]>;
-  /** Resolves a batch of opaque `@(vanr:<kind>:<id>)` mentions (`POST /wiki/mentions/resolve`). */
   resolveMentions?: (refs: readonly WikiMentionRef[]) => Promise<readonly WikiResolvedMention[]>;
-  /** Navigates to an internal workspace href returned by mention resolution. */
   openAddress?: (href: string) => void;
-  /** Creates a subpage under the current page inheriting its access, returning its slug and title. */
   onCreateSubpage?: (title: string) => Promise<{ slug: string; title: string } | null>;
-  /** Whether quick subpage creation is allowed (false when parent page id is unavailable). */
   allowCreateSubpage?: boolean;
-  /** Optional synchronous write-permission check (e.g. before React flushes a 4409 lock). */
   canEditNow?: () => boolean;
-  /** The changes waiting for a decision, shown by the passage each one replaces. */
   proposed: Proposed;
-  /** Optional inline highlights for open anchored comments. */
   commentHighlights?: CommentHighlights | null;
-  /** Optional discrete per-block Human vs Agent provenance overlay. */
   provenance?: ProvenanceOverlay | null;
-  /** Page slug/ID used to drop in-flight uploads after navigation. */
   pageId?: string;
-  /** Page ACL scope: channel pages send `channelId`; private pages ask for confirmation first. */
+  /** Page ACL scope: channel pages send channelId; private pages confirm first. */
   access?: WikiUploadAccess;
-  /** Uploads a file to the workspace Drive (`POST /files/files`). */
   onUploadFile?: WikiFileUploader;
-  /** Re-reads current page ACL access from the server before uploading. */
   onResolveAccess?: (signal?: AbortSignal) => Promise<WikiUploadAccess>;
-  /** One of them, as the person reads and decides it; `edited` when the text by it is not the published one. */
   renderChange: (key: string, edited: boolean) => ReactNode;
-  /** The passage selected now, with a little of the text around it (null: nothing selected). */
   onPick?: (picked: Picked | null) => void;
-  /** Triggered when the person asks to comment on the currently selected passage. */
   onComment?: (picked: Picked) => void;
-  /** Triggered when a person clicks an inline comment highlight in the document. */
   onSelectComment?: (annotationId: string) => void;
-  /** Triggered when the document's H1–H4 headings change (initial mount and live edits). */
   onHeadingsChange?: (headings: TocHeading[]) => void;
-  /** The editor is made and holds its document: the live one, or the published text read only. */
   onReady?: (kind: EditorSource["kind"]) => void;
 };
 
 export type Picked = { quote: string; before: string; after: string };
 
-/**
- * A selection without the spaces at its ends, which go to the text around it so that the quote and its
- * context still meet; null when only spaces were selected.
- */
 export function trimPicked(raw: string, before: string, after: string): Picked | null {
   const quote = raw.trim();
   if (quote === "") return null;
@@ -318,7 +268,6 @@ function extractDocHeadings(doc: ProseNode): TocHeading[] {
   return items;
 }
 
-/** Emits the document's headings on mount and whenever the ProseMirror document changes. */
 const headingsPlugin = (onHeadings: () => ((headings: TocHeading[]) => void) | undefined) =>
   $prose(
     () =>
@@ -372,10 +321,6 @@ function measureSelectionRect(view: EditorView, from: number, to: number): Selec
   }
 }
 
-/**
- * Tracks the editor's selection for both passage commenting (`onPick`) and the floating BubbleMenu,
- * without ever mutating the document.
- */
 const selectionPlugin = (callbacks: {
   onPick: () => ((picked: Picked | null) => void) | undefined;
   onSelection: (snapshot: SelectionSnapshot | null) => void;
@@ -401,8 +346,7 @@ const selectionPlugin = (callbacks: {
               return;
             }
             const { from, to } = selection;
-            // Blocks are apart by a blank line, as in the Markdown, so a passage over two paragraphs is
-            // found in the published text.
+            // Blank-line block separator matches published Markdown.
             const raw = view.state.doc.textBetween(from, to, BLOCKS);
             const size = view.state.doc.content.size;
             const picked = trimPicked(
@@ -441,7 +385,6 @@ type SlashMenuItem = {
 const MENTION_DEBOUNCE_MS = 100;
 const MENTION_RESOLVE_BATCH = 200;
 
-/** Blocks local document mutations immediately when the editor is read-only or locked (e.g. 4409). */
 const lockGuardPlugin = (isEditable: () => boolean) =>
   $prose(
     () =>
@@ -454,7 +397,6 @@ const lockGuardPlugin = (isEditable: () => boolean) =>
       }),
   );
 
-/** Lights the block an agent just changed: its presence holds a cursor there for a few seconds. */
 const agentBlocks = (awareness: () => Live["provider"]["awareness"]) =>
   $prose(
     () =>
@@ -484,7 +426,6 @@ const agentBlocks = (awareness: () => Live["provider"]["awareness"]) =>
       }),
   );
 
-/** The caret of someone else on the page, with their name. */
 function caret(user: { name?: string; color?: string; kind?: string }): HTMLElement {
   const mark = document.createElement("span");
   const agent = user.kind === "agent";
@@ -658,7 +599,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     (refs: readonly WikiMentionRef[]) => {
       docMentionRefsRef.current = refs;
       const nextKeys = new Set(refs.map((ref) => `${ref.kind}:${ref.id}`));
-      // A3: evict removed mentions and bump their per-key generation so stale in-flight replies are dropped.
+      // Evict removed mentions and bump their generation so stale in-flight replies are dropped.
       for (const oldKey of activeMentionKeysRef.current) {
         if (!nextKeys.has(oldKey)) {
           resolvedMentionsRef.current.delete(oldKey);
@@ -720,7 +661,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
             if (changed) refreshMentionViews();
           })
           .catch(() => {
-            // S5: transport/network failure is never cached as an ACL decision; mark failed so it retries later.
+            // Never cache transport failures as ACL decisions; mark failed for retry.
             if (resolveEpochRef.current !== epoch) return;
             let changed = false;
             for (const ref of chunk) {
@@ -791,7 +732,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         (liveTrigger?.kind === "mention" &&
           latest.current.searchMentions !== undefined &&
           resolvedMentionQueryRef.current !== liveTrigger.query);
-      // S1/A4: block Enter/Tab selection while `@` search is debouncing, in flight, or stale.
+      // Block Enter/Tab while @ search is debouncing, in flight, or stale.
       if (syncPending) return key === "Enter" || key === "Tab";
       if (open.count === 0) return false;
       if (key === "ArrowDown") {
@@ -807,7 +748,6 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     },
   });
 
-  // The element each proposed change is drawn in: the editor places it, React fills it.
   const frames = useRef(new Map<string, HTMLElement>());
   const frame = useCallback((key: string) => {
     const made = frames.current.get(key) ?? document.createElement("div");
@@ -1109,7 +1049,6 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         }
       }
 
-      // Ensure we always have a tracked ProseMirror anchor (even when file input changes directly).
       let anchorId = request.anchorId;
       if (anchorId === undefined) {
         editorRef.current?.action((ctx) => {
@@ -1259,8 +1198,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   };
 
   const source = props.source;
-  // The editor is made once per document; everything else reaches it through the refs, since making it
-  // again would lose the cursor and the undo history.
+  // Built once per document; updates arrive via refs to keep cursor and undo history.
   useEffect(() => {
     const container = containerRef.current;
     const element = root.current;
@@ -1322,13 +1260,11 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         ctx.update(editorViewOptionsCtx, (options) => ({
           ...options,
           editable: () => isEditableNow(),
-          // Read on every update, so a renamed page's editor carries the new title.
           attributes: () => ({
             class: "wiki-prose",
             role: "textbox",
             "aria-multiline": "true",
             "aria-label": latest.current.label,
-            // Read, not edited: the text box says so, as its contenteditable does.
             ...(!isEditableNow() && { "aria-readonly": "true" }),
             spellcheck: "true",
           }),
@@ -1505,8 +1441,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       setBaseEmbeds([]);
       setBasePicker(null);
       if (editor.status !== "Created") return;
-      // The Yjs binding goes first: destroyed under it, the editor's state is gone while the binding
-      // still answers the document's updates.
+      // Disconnect Yjs binding before destroying editor state.
       if (live !== null) editor.action((ctx) => ctx.get(collabServiceCtx).disconnect());
       void editor.destroy();
     };
@@ -1523,7 +1458,6 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     canWriteSync,
   ]);
 
-  // Cancel any in-flight uploads or pending private confirmation if the page identity changes.
   // biome-ignore lint/correctness/useExhaustiveDependencies: page identity changes abort stale uploads.
   useEffect(() => {
     cancelInFlightUploads();
@@ -1591,8 +1525,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     });
   }, [props.editable, props.label, cancelInFlightUploads]);
 
-  // Close an open Change-view dialog automatically if another peer removes the block, changes its
-  // language, or edits its JSON source while the dialog is open.
+  // Close Change-view dialog if a peer removes or mutates the block.
   useEffect(() => {
     if (basePicker === null || basePicker.mode !== "edit") return;
     const liveEntry = baseEmbeds.find((each) => each.id === basePicker.entryId);
@@ -1601,8 +1534,6 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     }
   }, [baseEmbeds, basePicker]);
 
-  // Track native drag on the handle, block Milkdown's native mouseup focus-steal on non-drag clicks,
-  // capture pre-grip TextSelection before Milkdown replaces it with NodeSelection, and close BubbleMenu on focusout.
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-attach native listeners when editable mounts/unmounts handle buttons.
   useEffect(() => {
     const container = containerRef.current;
@@ -1657,8 +1588,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       });
     };
     const onGripMouseUp = (event: MouseEvent) => {
-      // Stop native mouseup before it reaches Milkdown's BlockService listener on `handle` so
-      // Milkdown does not schedule requestAnimationFrame(() => view.focus()) and steal BlockMenu focus.
+      // Stop mouseup before Milkdown's BlockService listener steals BlockMenu focus.
       if (!draggedRef.current) event.stopPropagation();
     };
     container.addEventListener("focusout", onFocusOut);
@@ -1681,7 +1611,6 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     };
   }, [props.editable]);
 
-  // Close floating menus on outside pointer clicks.
   useEffect(() => {
     if (blockMenu === null && selectionUi === null) return;
     const onPointerDown = (event: MouseEvent) => {
@@ -1708,13 +1637,11 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     return () => document.removeEventListener("mousedown", onPointerDown);
   }, [blockMenu, selectionUi]);
 
-  // The pages changed: the [[links]] on screen resolve again (only what changed touches the DOM).
   // biome-ignore lint/correctness/useExhaustiveDependencies: the new list is the signal; `resolve` arrives through the ref.
   useEffect(() => {
     for (const refresh of hooks.current.links) refresh();
   }, [props.pages, props.hooks.resolve]);
 
-  // Reset mention resolution cache and preview when the document source or resolver changes.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `props.resolveMentions` identity signals a new ACL/workspace resolver.
   useEffect(() => {
     const sourceChanged = prevSourceRef.current !== props.source;
@@ -1739,7 +1666,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     };
   }, [props.source, props.resolveMentions, resolveMissingMentions, refreshMentionViews]);
 
-  // S5: retry mention refs that failed due to transport errors when connectivity returns.
+  // Retry mention refs that failed due to transport errors when back online.
   useEffect(() => {
     const retryFailed = () => {
       if (failedMentionsRef.current.size > 0 && docMentionRefsRef.current.length > 0) {
@@ -1750,7 +1677,6 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     return () => window.removeEventListener("online", retryFailed);
   }, [resolveMissingMentions]);
 
-  // Debounced, sequenced `@` mention lookup; cancels immediately on query change, close, or lock/read-only.
   const triggerKind = trigger?.kind;
   const triggerQuery = trigger?.query;
   const searchMentionsFn = props.searchMentions;
@@ -1915,8 +1841,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       editorRef.current?.action((ctx) => {
         const view = ctx.get(editorViewCtx);
         const parsed = ctx.get(parserCtx)(markdown);
-        // Round-trip the published Markdown through a scratch Yjs fragment just like the server does so
-        // formatting y-prosemirror normalizes (bold wiki links, linked images, wrapped marks) never looks dirty.
+        // Round-trip through scratch Yjs fragment so y-prosemirror normalization never looks dirty.
         const scratch = new Y.Doc();
         try {
           const fragment = scratch.getXmlFragment("prosemirror");
@@ -2041,7 +1966,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     if (trigger.kind === "link") {
       return buildLinkMenuItems(trigger.query, props.pages, canCreateSubpage);
     }
-    // S1/A4: expose zero selectable items (including Create subpage) while `@` search is pending/stale.
+    // Expose no selectable items while @ search is pending or stale.
     if (mentionPending) return [];
     return buildMentionMenuItems(trigger.query, activeMentionCandidates, props.pages, canCreateSubpage);
   }, [trigger, props.pages, canCreateSubpage, mentionPending, activeMentionCandidates]);
@@ -2049,13 +1974,11 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   // biome-ignore lint/correctness/useExhaustiveDependencies: the menu goes back to its first item when it changes.
   useEffect(() => setActive(0), [trigger?.kind, trigger?.from, trigger?.query]);
 
-  // Keep active index within bounds if async `@` search results shrink.
   useEffect(() => {
     const count = trigger?.kind === "slash" ? slashItems.length : mentionItems.length;
     setActive((index) => (count === 0 ? 0 : Math.min(index, count - 1)));
   }, [trigger?.kind, slashItems.length, mentionItems.length]);
 
-  // Keep the keyboard-selected `/`, `[[`, or `@` menu item scrolled into view without moving focus off the editor.
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll whenever keyboard navigation updates `active`.
   useEffect(() => {
     if (!keyboardMenuNavRef.current) return;
@@ -2152,8 +2075,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     }
 
     if (item.kind === "entity") {
-      // A2: never pre-populate `accessible: true` from search; let `POST /wiki/mentions/resolve`
-      // evaluate ACL and determine the chip label and route.
+      // Never pre-populate accessible: true; let resolve evaluate ACL.
       const { candidate } = item;
       editor.action((ctx) => {
         const view = ctx.get(editorViewCtx);
@@ -2171,8 +2093,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       return;
     }
 
-    // Create subpage (from `[[` or `@`): guarded against double click, missing parent id, lock 4409,
-    // editing session switches (S4), and shifted/overwritten Yjs ranges (S2).
+    // Guard subpage creation against double click, locks, session switches, and stale Yjs ranges.
     if (creatingSubpageRef.current || !(latest.current.allowCreateSubpage ?? true)) return;
     const createSubpage = latest.current.onCreateSubpage;
     if (createSubpage === undefined) {
@@ -2251,8 +2172,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
           let replaceTo: number | null = null;
           const sync = ySyncPluginKey.getState(view.state);
           if (yjsSpan !== null && sync?.binding) {
-            // S2: resolve Y.RelativePosition anchors back to current ProseMirror offsets so remote
-            // Yjs edits shifting the paragraph still target the exact original trigger span.
+            // Resolve Y.RelativePosition anchors so concurrent edits keep the original trigger span.
             const absFrom = relativePositionToAbsolutePosition(
               sync.doc,
               sync.type,
@@ -2572,7 +2492,6 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
           mentionAnchor = { left: coords.left, top: coords.top, bottom: coords.bottom };
         }
       } catch {
-        // Guard against transient coordinates while the editor is re-measuring.
       }
     });
   }
