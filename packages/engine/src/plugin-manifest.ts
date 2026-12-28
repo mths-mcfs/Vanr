@@ -37,7 +37,7 @@ const timeoutSchema = z.number().int().min(100).max(10_000);
 const codeSchema = z.string().min(1).max(MAX_CODE_CHARS);
 const eventPatternSchema = z.string().min(1).max(80).regex(EVENT_PATTERN_RE, "invalid event pattern");
 const toolAccessSchema = z.enum(["read", "write", "approval"]);
-const authKindSchema = z.enum(["oauth", "api_key", "none"]);
+const authKindSchema = z.enum(["api_key", "none"]);
 const uiSlotSchema = z.enum(["app", "settings"]);
 const cardToneSchema = z.enum(["neutral", "info", "success", "warning", "danger"]);
 

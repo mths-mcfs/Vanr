@@ -29,7 +29,7 @@ export type PluginStatus = "active" | "paused" | "error";
 
 export type PluginToolAccess = "read" | "write" | "approval";
 
-export type PluginAuthKind = "oauth" | "api_key" | "none";
+export type PluginAuthKind = "api_key" | "none";
 
 export type PluginUiSlot = "app" | "settings";
 

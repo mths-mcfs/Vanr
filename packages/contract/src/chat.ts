@@ -5,6 +5,7 @@ import type { AgentQuestion } from "./approvals.ts";
 import type { ThreadAssignmentInfo } from "./assignments.ts";
 import type { ActorRef, ActorType } from "./common.ts";
 import type { FileRef } from "./files.ts";
+import type { PluginCard } from "./plugins.ts";
 import type { NetworkRequest } from "./runners.ts";
 import type { SecretRequest } from "./secrets.ts";
 
@@ -229,6 +230,7 @@ export interface MessageMeta {
   assignmentSuggestion?: { assignmentId: string; status?: "accepted" | "declined" | "pending"; text: string };
   assignmentLink?: { assignmentId: string };
   plugin?: {
+    card?: PluginCard;
     installationId: string;
     name: string;
     slug: string;

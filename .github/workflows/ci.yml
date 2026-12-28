@@ -242,6 +242,7 @@ jobs:
           apps/server/test/wiki.test.ts
           apps/server/test/wiki-annotations-postgres.test.ts
           apps/server/test/agent-primary.test.ts
+          apps/server/test/plugins.test.ts
           apps/server/src/ci/evaluator.test.ts
           --test-name-pattern "on Postgres"
         env:

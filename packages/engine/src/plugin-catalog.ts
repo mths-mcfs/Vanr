@@ -113,6 +113,8 @@ const WORKSPACE_PULSE_HTML = `<!doctype html>
     (function () {
       const PROTOCOL = "vanr.plugin.bridge.v1";
       const pending = new Map();
+      const queued = [];
+      let bridgePort = null;
       let seq = 0;
 
       function applyTheme(vars) {
@@ -131,20 +133,7 @@ const WORKSPACE_PULSE_HTML = `<!doctype html>
         if (vars["--primary-foreground"]) root.setProperty("--accent-fg", vars["--primary-foreground"]);
       }
 
-      function request(type, payload) {
-        return new Promise((resolve, reject) => {
-          const id = "req_" + (++seq);
-          const timer = setTimeout(() => {
-            pending.delete(id);
-            reject(new Error("Tempo esgotado na ponte do plugin."));
-          }, 10000);
-          pending.set(id, { resolve, reject, timer });
-          window.parent.postMessage({ protocol: PROTOCOL, id, type, payload }, "*");
-        });
-      }
-
-      window.addEventListener("message", (event) => {
-        const msg = event.data;
+      function handleBridgeMessage(msg) {
         if (!msg || msg.protocol !== PROTOCOL) return;
         if (msg.type === "theme.sync") {
           applyTheme(msg.payload && msg.payload.vars ? msg.payload.vars : msg.payload);
@@ -156,6 +145,39 @@ const WORKSPACE_PULSE_HTML = `<!doctype html>
         clearTimeout(entry.timer);
         if (msg.error) entry.reject(new Error(String(msg.error)));
         else entry.resolve(msg.result);
+      }
+
+      function flushQueue() {
+        if (!bridgePort) return;
+        while (queued.length > 0) {
+          bridgePort.postMessage(queued.shift());
+        }
+      }
+
+      function request(type, payload) {
+        return new Promise((resolve, reject) => {
+          const id = "req_" + (++seq);
+          const timer = setTimeout(() => {
+            pending.delete(id);
+            reject(new Error("Tempo esgotado na ponte do plugin."));
+          }, 10000);
+          pending.set(id, { resolve, reject, timer });
+          const message = { protocol: PROTOCOL, id, type, payload };
+          if (bridgePort) bridgePort.postMessage(message);
+          else queued.push(message);
+        });
+      }
+
+      window.addEventListener("message", (event) => {
+        const msg = event.data;
+        if (!msg || msg.protocol !== PROTOCOL) return;
+        if (msg.type === "bridge.init" && !bridgePort && event.ports && event.ports[0]) {
+          bridgePort = event.ports[0];
+          bridgePort.onmessage = (portEvent) => handleBridgeMessage(portEvent.data);
+          bridgePort.start();
+          if (msg.payload && msg.payload.vars) applyTheme(msg.payload.vars);
+          flushQueue();
+        }
       });
 
       function setStatus(text) {
@@ -270,7 +292,6 @@ const WORKSPACE_PULSE_HTML = `<!doctype html>
         }
       });
 
-      window.parent.postMessage({ protocol: PROTOCOL, type: "bridge.ready" }, "*");
       load();
     })();
   </script>
@@ -278,13 +299,13 @@ const WORKSPACE_PULSE_HTML = `<!doctype html>
 </html>`;
 
 const PULSE_SUMMARY_CODE = `
-const counters = (await kv.get("counters")) || { total: 0, issue: 0, base: 0, process: 0 };
+const counters = (await kv.get("counters")) || { total: 0, issue: 0, base: 0 };
 const recent = (await kv.get("recent_events")) || [];
 const notes = (await kv.get("notes")) || [];
 const entries = (await kv.list()) || [];
 const limit = typeof args.limit === "number" && args.limit > 0 ? Math.min(20, Math.floor(args.limit)) : 10;
-const rows = recent.slice(0, limit).map((item) => [String(item.type || "event"), String(item.at || "")]);
-const lastNote = notes.length > 0 ? String(notes[0].text || "") : "Nenhuma nota registrada.";
+const rows = recent.slice(-limit).reverse().map((item) => [String(item.type || "event"), String(item.at || "")]);
+const lastNote = notes.length > 0 ? String(notes[notes.length - 1].text || "") : "Nenhuma nota registrada.";
 return {
   $schema: "vanr.card.v1",
   title: "Workspace Pulse",
@@ -294,7 +315,6 @@ return {
     { label: "Eventos", value: String(counters.total || 0), tone: "info" },
     { label: "Issues", value: String(counters.issue || 0) },
     { label: "Bases", value: String(counters.base || 0) },
-    { label: "Processos", value: String(counters.process || 0) },
     { label: "Notas", value: String(notes.length) },
   ],
   table: {
@@ -311,20 +331,20 @@ if (!text) {
   return { ok: false, error: "text is required" };
 }
 const note = { text: text.slice(0, 280), at: new Date().toISOString() };
-const next = await kv.append("notes", note, 20);
-return { ok: true, count: Array.isArray(next) ? next.length : 1, note };
+await kv.append("notes", note, 20);
+return { ok: true, note };
 `.trim();
 
 const PULSE_HOOK_CODE = `
 const eventType = String(event && event.type ? event.type : "unknown");
 const family = eventType.split(".")[0] || "other";
 const deltas = { total: 1 };
-if (family === "issue" || family === "base" || family === "process") {
+if (family === "issue" || family === "base") {
   deltas[family] = 1;
 }
-const counters = await kv.increment("counters", deltas);
+await kv.increment("counters", deltas);
 await kv.append("recent_events", { type: eventType, at: new Date().toISOString() }, 10);
-return { ok: true, total: counters && typeof counters.total === "number" ? counters.total : 1 };
+return { ok: true };
 `.trim();
 
 const TELEGRAM_INBOUND_CODE = `
@@ -423,7 +443,7 @@ export const PLUGIN_CATALOG: readonly PluginCatalogEntry[] = [
       hooks: [
         {
           name: "track_activity",
-          events: ["issue.*", "base.*", "process.*"],
+          events: ["issue.*", "base.*"],
           code: PULSE_HOOK_CODE,
           timeoutMs: 3000,
         },
@@ -455,7 +475,7 @@ export const PLUGIN_CATALOG: readonly PluginCatalogEntry[] = [
       author: "Vanr",
       icon: "users",
       accentColor: "#0f766e",
-      permissions: ["events:subscribe"],
+      permissions: ["events:subscribe", "issues:read"],
       connectors: [
         {
           id: "crm_mcp",
@@ -515,7 +535,7 @@ export const PLUGIN_CATALOG: readonly PluginCatalogEntry[] = [
         {
           name: "crm_events",
           url: "https://hooks.crm.example.com/vanr",
-          events: ["issue.created", "decision.resolved"],
+          events: ["issue.created"],
         },
       ],
     },

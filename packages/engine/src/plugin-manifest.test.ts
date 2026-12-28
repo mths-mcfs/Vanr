@@ -225,6 +225,20 @@ describe("validatePluginManifest", () => {
     );
     expect(tooManyConnectors.ok).toBe(false);
 
+    const oauthConnector = validatePluginManifest(
+      baseManifest({
+        connectors: [
+          {
+            id: "oauth_conn",
+            label: "OAuth Conn",
+            serverUrl: "https://example.com/mcp",
+            auth: "oauth" as unknown as "api_key",
+          },
+        ],
+      }),
+    );
+    expect(oauthConnector.ok).toBe(false);
+
     const duplicateHooks = validatePluginManifest(
       baseManifest({
         permissions: ["events:subscribe"],
