@@ -1,7 +1,4 @@
-// YAML front matter at the edges: it comes in on import and when an external agent writes markdown, and
-// goes out on export. Inside the product the body has no front matter and the properties live in `props`.
-// The YAML comes from outside: YAML aliases are capped (against the "billion laughs" alias bomb), keys
-// that touch the prototype are dropped and the result holds only JSON types.
+// Safe YAML front matter parser/formatter (alias-capped, drops prototype keys, JSON values only).
 import { parseDocument, stringify } from "yaml";
 
 export type FrontmatterData = Record<string, unknown>;

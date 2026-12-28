@@ -1,8 +1,4 @@
-// Formulas, part 3: the function library. Each function knows how to infer its type (checked while
-// typing) and how to run. The "lazy" ones (if, ifs, let, lets, map, filter, find, findIndex, some, every,
-// sort, and, or) receive the argument trees: they evaluate only the branch that counts and bind `current`
-// and `index` per item. Empty (`null`) comes in as the neutral value of the expected type (0, "", false,
-// []); an empty date gives empty.
+// Formula function library (type inference and runtime; lazy functions receive raw AST nodes).
 import { FORMULA_LIMITS, type FormulaErrorCode, type Node, type Span } from "./syntax";
 import {
   type FDate,
@@ -66,8 +62,6 @@ export interface FnSpec {
   /** Changes with the clock (now, today): the stored result goes stale. */
   volatile?: boolean;
 }
-
-// ---------- runtime helpers ----------
 
 function num(v: FValue, e: Evaluator, at: Span): number {
   if (v === null) return 0;
@@ -228,8 +222,6 @@ export function show(v: FValue, e: Evaluator, at: Span): string {
     .replace(/:00Z$|Z$/, "")}`;
 }
 
-// ---------- builders ----------
-
 interface Overload {
   params: FType[];
   /** How many of the last params are optional. */
@@ -322,8 +314,6 @@ const aggregate = (fn: (ns: number[]) => FValue): FnSpec =>
     const r = fn(ns);
     return typeof r === "number" ? finite(r, e, at) : r;
   });
-
-// ---------- dates ----------
 
 const UNITS = lookup<string>({
   year: "years",
@@ -445,8 +435,6 @@ const datePart = (fn: (x: Date) => number): FnSpec =>
     const d = date(v as FValue, e, at);
     return d ? fn(new Date(d.start)) : null;
   });
-
-// ---------- lazy ----------
 
 function lambdaInfer(args: Node[], c: Checker, scope: TScope, itemType: FType): FType {
   const inner = new Map(scope);
@@ -703,8 +691,6 @@ function boolArgs(args: Node[], c: Checker, scope: TScope): FType {
   }
   return B;
 }
-
-// ---------- plain ----------
 
 const firstType = (ts: FType[]) => ts[0] ?? T.any;
 

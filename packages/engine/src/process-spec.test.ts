@@ -562,7 +562,6 @@ describe("runner checks and staged writes", () => {
   test("a business_ci step takes up to ten checks shaped like validate.run's arguments", () => {
     expect(codes({ ...discount, steps: withCi({ checks: [check] }) })).toEqual([]);
     expect(codes({ ...discount, steps: withCi({ checks: [] }) })).toEqual([]);
-    // Every accepted check is a valid validate.run request for its folder.
     const parsed = validateProcessSpec({ ...discount, steps: withCi({ checks: [check] }) });
     const ci = parsed.ok ? parsed.spec.steps.find((s) => s.kind === "business_ci") : null;
     const c = ci?.kind === "business_ci" ? ci.config.checks?.[0] : undefined;
@@ -639,7 +638,6 @@ describe("runner checks and staged writes", () => {
       },
     ])
       expect([...new Set(codes(write(bad)))]).toEqual(["schema"]);
-    // Another service keeps its free-form input.
     expect(codes(write({ service: "shop", action: "exec", input: { anything: 1 } }))).toEqual([]);
   });
 });
@@ -744,17 +742,13 @@ describe("sector worker agent_task and fan_out", () => {
       steps: [{ id: "f1", kind: "fan_out", title: "Fan out", config }],
       edges: [],
     });
-    // Default mode is "map", so omitting mode with itemsPath succeeds and parses mode: "map".
     const defaulted = validateProcessSpec(baseSpec({ itemsPath: "$.input.items", instructions: "Do it" }));
     expect(defaulted.ok).toBe(true);
     if (defaulted.ok && defaulted.spec.steps[0]?.kind === "fan_out") {
       expect(defaulted.spec.steps[0].config.mode).toBe("map");
     }
-    // Map mode without itemsPath fails validation.
     expect(codes(baseSpec({ mode: "map", instructions: "Do it" }))).toEqual(["schema"]);
-    // Orchestrate mode without itemsPath is valid.
     expect(codes(baseSpec({ mode: "orchestrate", instructions: "Split work" }))).toEqual([]);
-    // Out-of-bounds configs fail validation.
     for (const bad of [
       { mode: "map", itemsPath: "$.input.items", instructions: "x", maxTurns: 0 },
       { mode: "map", itemsPath: "$.input.items", instructions: "x", maxTurns: 9 },

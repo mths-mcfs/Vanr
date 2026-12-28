@@ -1,5 +1,3 @@
-// The client against the in-memory server: the sample data comes back through the real schemas, writes
-// show up on the next read, and failures arrive as the server's error envelope.
 import { describe, expect, test } from "bun:test";
 import { createClient } from "../src/client.ts";
 import { ApiError } from "../src/errors.ts";
@@ -123,7 +121,6 @@ describe("fake server", () => {
     ]);
     expect(initial[0]?.statuses).toHaveLength(5);
 
-    // S9: unknown sectorId returns 404; D6: non-private project rejects member writes with 409
     const badSector = await api
       .createProject({ workspaceId, body: { name: "Missing", sectorId: "sector_missing" } })
       .catch((e) => e);
@@ -133,13 +130,11 @@ describe("fake server", () => {
       .catch((e) => e);
     expect(nonPrivMember).toMatchObject({ status: 409, code: "project.not_private" });
 
-    // Sam (member) sees only the workspace project, not the private project
     server.signIn("user_sam");
     expect((await api.listProjects({ workspaceId })).map((p) => p.name)).toEqual(["Harbor firmware"]);
     const hidden = await api.getProject({ workspaceId, projectId: "prj_board" }).catch((e) => e);
     expect(hidden).toMatchObject({ status: 404, code: "not_found" });
 
-    // Ada creates a private project, adds Sam (defaults to editor), manages statuses, and protects last manager
     server.signIn("user_ada");
     const created = await api.createProject({
       workspaceId,
@@ -169,7 +164,6 @@ describe("fake server", () => {
       .catch((e) => e);
     expect(lastMgr).toMatchObject({ status: 409, code: "project.last_manager" });
 
-    // S8: moving a status right within its stage and across stages without index
     const withSecond = await api.createProjectStatus({
       workspaceId,
       projectId: created.id,
@@ -194,7 +188,6 @@ describe("fake server", () => {
     });
     expect(movedToDone.filter((st) => st.stage === "done").map((st) => st.name)).toEqual(["Done", "Second"]);
 
-    // S10: D4 rejects agentId on private project status, allows and persists on workspace project status
     const privAgentErr = await api
       .updateProjectStatus({
         workspaceId,
@@ -235,7 +228,6 @@ describe("fake server", () => {
       { id: "file_sec", workspaceId, channelId: secret.id, deletedAt: null },
     );
 
-    // Date range validation
     const badDates = await api
       .createIssue({
         workspaceId,
@@ -244,7 +236,6 @@ describe("fake server", () => {
       .catch((e) => e);
     expect(badDates).toMatchObject({ status: 400, code: "issue.date_range" });
 
-    // S4: cross-channel file cannot be attached to a non-channel task
     const badFileScope = await api
       .createIssue({
         workspaceId,
@@ -253,7 +244,6 @@ describe("fake server", () => {
       .catch((e) => e);
     expect(badFileScope).toMatchObject({ status: 400, code: "invalid_request" });
 
-    // Create task in private project with human fields and compatible files (global + same project)
     const parent = await api.createIssue({
       workspaceId,
       body: {
@@ -270,7 +260,6 @@ describe("fake server", () => {
     expect(parent.completedAt).toBeNull();
     expect(parent.files).toEqual(["file_pub", "file_board"]);
 
-    // Subtask inherits parent's private project; mismatched projectId rejected with 400
     const child = await api.createIssue({
       workspaceId,
       body: { title: "Charts", parentId: parent.id, subtaskPosition: 1 },
@@ -284,7 +273,6 @@ describe("fake server", () => {
       .catch((e) => e);
     expect(badSub).toMatchObject({ status: 400, code: "issue.parent_scope" });
 
-    // Moving to done sets completedAt; archiving excludes from default listIssues
     const doneChild = await api.updateIssue({
       workspaceId,
       issueId: child.id,
@@ -301,7 +289,6 @@ describe("fake server", () => {
       ),
     ).toEqual([child.id, parent.id]);
 
-    // Checklists and items CRUD
     const cl = await api.createIssueChecklist({
       workspaceId,
       issueId: parent.id,
@@ -325,7 +312,6 @@ describe("fake server", () => {
     expect(lists).toHaveLength(1);
     expect(lists[0]?.items[0]?.done).toBe(true);
 
-    // Work tags CRUD + duplicate 409 + visibility filtering
     const wsTag = await api.createWorkTag({ workspaceId, body: { name: "Urgent", color: "rose" } });
     const privTag = await api.createWorkTag({
       workspaceId,
@@ -334,7 +320,6 @@ describe("fake server", () => {
     const dupTag = await api.createWorkTag({ workspaceId, body: { name: "urgent" } }).catch((e) => e);
     expect(dupTag).toMatchObject({ status: 409, code: "work_tag.duplicate" });
 
-    // Sam cannot see private project tasks, checklists, private tags, or private file carried over on a moved task
     const movedTask = await api.createIssue({
       workspaceId,
       body: { title: "Public doc", projectId: "prj_board", fileIds: ["file_pub", "file_board"] },
@@ -349,7 +334,6 @@ describe("fake server", () => {
     expect((await api.getIssueBySeq({ workspaceId, issueSeq: String(pubTask.number) })).files).toEqual([
       "file_pub",
     ]);
-    // S1: additive patch preserves invisible file_board while removing/adding visible files
     await api.updateIssue({
       workspaceId,
       issueId: pubTask.id,
@@ -392,7 +376,6 @@ describe("fake server", () => {
     const { api, workspaceId } = setup();
     const secret = await api.createChannel({ workspaceId, body: { name: "sec-s6", visibility: "private" } });
 
-    // S6: parent with channelId: null rejects child with private channel
     const openParent = await api.createIssue({
       workspaceId,
       body: { title: "Open parent", projectId: "prj_firmware" },
@@ -411,7 +394,6 @@ describe("fake server", () => {
         .catch((e) => e),
     ).toMatchObject({ status: 400, code: "issue.parent_scope" });
 
-    // S10: D4 rejects explicit agent delegation in private project and clears implicit delegation on move
     expect(
       await api
         .createIssue({
@@ -449,7 +431,6 @@ describe("fake server", () => {
     });
     expect(privatized.delegate).toBeNull();
 
-    // S13: moving across columns without boardPosition/after places card at top so subsequent `after` keeps exact order
     const p1 = await api.createProject({ workspaceId, body: { name: "Order A" } });
     const p2 = await api.createProject({ workspaceId, body: { name: "Order B" } });
     const a = await api.createIssue({ workspaceId, body: { title: "A", projectId: p1.id } });
@@ -460,7 +441,6 @@ describe("fake server", () => {
     const ordered = await api.listIssues({ workspaceId, query: { projectId: p1.id } });
     expect(ordered.map((x) => x.title)).toEqual(["B", "C", "A"]);
 
-    // S14: checklist item title > 300 chars rejected on both create and update
     const cl = await api.createIssueChecklist({ workspaceId, issueId: a.id, body: { title: "Limits" } });
     const tooLong = "x".repeat(301);
     expect(
@@ -491,7 +471,6 @@ describe("fake server", () => {
         .catch((e) => e),
     ).toMatchObject({ status: 400, code: "invalid_request" });
 
-    // S22: explicit delegate: null overrides legacy agent assignee on create in both private and workspace projects
     const privExplicitNull = await api.createIssue({
       workspaceId,
       body: {
@@ -554,7 +533,6 @@ describe("fake server", () => {
       { id: "row_priv", workspaceId, databaseId: "db_priv", tableId: "tbl_priv", title: "Secret" },
     );
 
-    // Upload private project file via multipart & resumable upload
     const privUpload = await api.uploadFile({
       workspaceId,
       body: {
@@ -584,7 +562,6 @@ describe("fake server", () => {
     const completed = await api.completeFileUpload({ workspaceId, uploadId: sess.id });
     expect(completed.projectId).toBe("prj_board");
 
-    // Task comment with public + private attachments (created while task was in prj_board, then moved to prj_firmware)
     const boardTask = await api.createIssue({
       workspaceId,
       body: { title: "Review docs", projectId: "prj_board" },
@@ -611,7 +588,6 @@ describe("fake server", () => {
       issueId: boardTask.id,
       body: { projectId: "prj_firmware" },
     });
-    // S4: cross-project attachment on a prj_firmware comment is rejected at write time
     expect(
       await api
         .createIssueComment({
@@ -621,7 +597,6 @@ describe("fake server", () => {
         })
         .catch((e) => e),
     ).toMatchObject({ status: 400, code: "invalid_request" });
-    // S2: upload bound to issueId fails with 409 issue.scope_changed if projectId doesn't match live task scope
     expect(
       await api
         .createFileUpload({
@@ -643,7 +618,6 @@ describe("fake server", () => {
         .catch((e) => e),
     ).toMatchObject({ status: 409, code: "issue.scope_changed" });
 
-    // S2 (Round 2): upload started on unscoped task -> part uploaded -> task moved to prj_board -> /complete rejects 409 with zero file created
     const unscopedTask = await api.createIssue({
       workspaceId,
       body: { title: "Unscoped drift" },
@@ -670,7 +644,6 @@ describe("fake server", () => {
     expect(server.state.files.length).toBe(filesCountBefore);
     expect(server.state.files.some((f) => f.title === "drift.txt")).toBe(false);
 
-    // Links CRUD + URL validation + dedupe
     const badUrl = await api
       .createIssueLink({
         workspaceId,
@@ -716,7 +689,6 @@ describe("fake server", () => {
     });
     expect((await api.listIssueLinks({ workspaceId, issueId: task.id })).length).toBe(7);
 
-    // Sam cannot see private files, private pageRefs, or private links, and cannot upload to prj_board
     server.signIn("user_sam");
     expect((await api.listFiles({ workspaceId })).map((f) => f.id)).toEqual([pubUpload.id]);
     expect(await api.getFile({ workspaceId, fileId: privUpload.id }).catch((e) => e)).toMatchObject({
@@ -753,7 +725,6 @@ describe("fake server", () => {
     expect(samLinks.map((l) => l.id)).toEqual([lWikiPub.id, lBasePub.id, lRowPub.id, lUrl.id]);
     expect(lWikiPriv.id && lBasePriv.id && lRowPriv.id).toBeTruthy();
 
-    // Ada unlinks pubUpload from comment: removed from comment, file stays in Drive; deletes link
     server.signIn("user_ada");
     const unlinked = await api.removeCommentAttachment({
       workspaceId,
@@ -774,7 +745,6 @@ describe("fake server", () => {
     const { api } = createClient({ fetch: server.fetch });
     const { workspaceId } = server.sample;
 
-    // createFile (structured document) on private project
     const doc = await api.createFile({
       workspaceId,
       body: {
@@ -790,7 +760,6 @@ describe("fake server", () => {
     expect(doc.deletable).toBe(true);
     expect(doc.content).toEqual({ kind: "document", markdown: "# Board Memo" });
 
-    // Resumable upload v1 with getFileUpload
     const v1Sess = await api.createFileUpload({
       workspaceId,
       body: {
@@ -813,7 +782,6 @@ describe("fake server", () => {
     expect(v1.projectId).toBe("prj_board");
     const filesCountAfterV1 = server.state.files.length;
 
-    // Kind mismatch on document target and mismatched projectId are rejected
     expect(
       await api
         .createFileUpload({
@@ -831,7 +799,6 @@ describe("fake server", () => {
         .catch((e) => e),
     ).toMatchObject({ status: 400, code: "invalid_request" });
 
-    // Two concurrent resumable v2 uploads targeting v1.id with parentVersion: 1
     const v2Sess = await api.createFileUpload({
       workspaceId,
       body: { fileName: "spec-v2.bin", size: 5, fileId: v1.id, parentVersion: 1 },
@@ -860,19 +827,16 @@ describe("fake server", () => {
     expect(v2.projectId).toBe("prj_board");
     expect(server.state.files.length).toBe(filesCountAfterV1);
 
-    // Repeating completeFileUpload returns the exact same file & version 2 idempotently
     const v2Replay = await api.completeFileUpload({ workspaceId, uploadId: v2Sess.id });
     expect(v2Replay.id).toBe(v1.id);
     expect(v2Replay.version).toBe(2);
     expect(v2Replay.viewVersion).toBe(2);
     expect(server.state.files.length).toBe(filesCountAfterV1);
 
-    // Completing staleSess with parentVersion 1 fails with 409 file.version_conflict
     expect(
       await api.completeFileUpload({ workspaceId, uploadId: staleSess.id }).catch((e) => e),
     ).toMatchObject({ status: 409, code: "file.version_conflict" });
 
-    // Viewer on prj_board sees editable=false and deletable=false on list and detail
     await api.addProjectMember({
       workspaceId,
       projectId: "prj_board",
@@ -939,7 +903,6 @@ describe("fake server", () => {
       body: { title: "Limits test", projectId: "prj_firmware" },
     });
 
-    // 11 attachedFileIds (even all duplicates of 1 valid file!) rejected BEFORE dedupe with 400
     expect(
       await api
         .createIssueComment({
@@ -950,7 +913,6 @@ describe("fake server", () => {
         .catch((e) => e),
     ).toMatchObject({ status: 400, code: "invalid_request" });
 
-    // 21 pageRefs (even all duplicates of 1 valid page!) rejected BEFORE dedupe with 400
     expect(
       await api
         .createIssueComment({
@@ -964,7 +926,6 @@ describe("fake server", () => {
         .catch((e) => e),
     ).toMatchObject({ status: 400, code: "invalid_request" });
 
-    // Fill 100 links: 1 base_row + 1 private wiki page + 98 URLs
     await api.createIssueLink({
       workspaceId,
       issueId: task.id,
@@ -983,7 +944,6 @@ describe("fake server", () => {
       });
     }
 
-    // At 100 links: duplicate returns HTTP 200; new URL returns 409 issue.too_many_links
     const dupRes = await server.fetch(`/api/v1/workspaces/${workspaceId}/issues/${task.id}/links`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -1001,7 +961,6 @@ describe("fake server", () => {
         .catch((e) => e),
     ).toMatchObject({ status: 409, code: "issue.too_many_links" });
 
-    // Permanently deleting db_s6 frees 1 slot -> new URL succeeds with 201 (while private wiki page stays preserved!)
     server.state.bases = server.state.bases.filter((b) => b.id !== "db_s6");
     server.state.baseRows = server.state.baseRows.filter((r) => r.databaseId !== "db_s6");
     const afterPruneRes = await server.fetch(`/api/v1/workspaces/${workspaceId}/issues/${task.id}/links`, {
@@ -1010,7 +969,6 @@ describe("fake server", () => {
       body: JSON.stringify({ targetKind: "url", url: "https://vanr.dev/item/101" }),
     });
     expect(afterPruneRes.status).toBe(201);
-    // Back at 100 links (private page NOT pruned), so 102nd fails with 409
     expect(
       await api
         .createIssueLink({
@@ -1028,7 +986,6 @@ describe("fake server", () => {
     const { api } = createClient({ fetch: server.fetch });
     const { workspaceId } = server.sample;
 
-    // S8: blank or >64-char projectId rejected with 400 invalid_request before converting to null
     for (const badProjectId of ["", "   ", "p".repeat(65)]) {
       expect(
         await api
@@ -1065,7 +1022,6 @@ describe("fake server", () => {
         .catch((e) => e),
     ).toMatchObject({ status: 400, code: "invalid_request" });
 
-    // S9: expiresAt persists across GET (never renewed on GET) and expires after 25h without parts (404 on GET & complete)
     const zeroSess = await api.createFileUpload({
       workspaceId,
       body: { fileName: "expire-me.bin", size: 0 },
@@ -1073,12 +1029,10 @@ describe("fake server", () => {
     const initialExpires = zeroSess.expiresAt;
     expect(Date.parse(initialExpires)).toBe(nowMs + 24 * 60 * 60_000);
 
-    // Advance 2h: GET returns the exact persisted expiresAt (does NOT renew)
     nowMs += 2 * 60 * 60_000;
     const afterGet = await api.getFileUpload({ workspaceId, uploadId: zeroSess.id });
     expect(afterGet.expiresAt).toBe(initialExpires);
 
-    // Advance another 23h (25h total without parts): GET, PUT and complete all return 404
     nowMs += 23 * 60 * 60_000;
     expect(await api.getFileUpload({ workspaceId, uploadId: zeroSess.id }).catch((e) => e)).toMatchObject({
       status: 404,
@@ -1098,7 +1052,6 @@ describe("fake server", () => {
       await api.completeFileUpload({ workspaceId, uploadId: zeroSess.id }).catch((e) => e),
     ).toMatchObject({ status: 404, code: "not_found" });
 
-    // Accepting a part renews expiresAt so completing >24h after creation (but <24h after the part) succeeds
     const renewedSess = await api.createFileUpload({
       workspaceId,
       body: { fileName: "renew.bin", size: 4 },
@@ -1113,7 +1066,6 @@ describe("fake server", () => {
     const renewedExpires = afterPart1.expiresAt;
     expect(Date.parse(renewedExpires)).toBe(nowMs + 24 * 60 * 60_000);
 
-    // Advance 20h (32h after creation, 20h after part 1): GET keeps renewedExpires, part 2 + complete succeed
     nowMs += 20 * 60 * 60_000;
     expect((await api.getFileUpload({ workspaceId, uploadId: renewedSess.id })).expiresAt).toBe(
       renewedExpires,
@@ -1127,7 +1079,6 @@ describe("fake server", () => {
     const completed = await api.completeFileUpload({ workspaceId, uploadId: renewedSess.id });
     expect(completed.version).toBe(1);
 
-    // Rejected parts (0 bytes -> 400 upload.empty_part; >remaining -> 413 upload.part_too_large) must NOT renew expiresAt
     const emptyPartSess = await api.createFileUpload({
       workspaceId,
       body: { fileName: "empty-part.bin", size: 4 },
@@ -1161,7 +1112,6 @@ describe("fake server", () => {
         .catch((e) => e),
     ).toMatchObject({ status: 413, code: "upload.part_too_large" });
 
-    // Both sessions still have original offset=0 and original expiresAt at hour 23
     expect(await api.getFileUpload({ workspaceId, uploadId: emptyPartSess.id })).toMatchObject({
       offset: 0,
       expiresAt: emptyInitialExpires,
@@ -1171,7 +1121,6 @@ describe("fake server", () => {
       expiresAt: oversizeInitialExpires,
     });
 
-    // At hour 25 (2h later), both sessions have expired and return 404 on GET and complete
     nowMs += 2 * 60 * 60_000;
     for (const id of [emptyPartSess.id, oversizePartSess.id]) {
       expect(await api.getFileUpload({ workspaceId, uploadId: id }).catch((e) => e)).toMatchObject({
@@ -1188,11 +1137,9 @@ describe("fake server", () => {
   test("my-work, atomic bulk updates, templates, and project-scoped issue views work against the fake server", async () => {
     const { api, workspaceId, server } = setup();
 
-    // Seeded templates include both a project template and a task template.
     const seededTemplates = await api.listWorkTemplates({ workspaceId });
     expect(seededTemplates.map((t) => t.kind).sort()).toEqual(["project", "task"]);
 
-    // Apply project template -> creates project + custom statuses + starter tasks + subtasks + checklists.
     const projectTpl = seededTemplates.find((t) => t.kind === "project");
     const taskTpl = seededTemplates.find((t) => t.kind === "task");
     if (!projectTpl || !taskTpl) throw new Error("Expected seeded project and task templates");
@@ -1223,7 +1170,6 @@ describe("fake server", () => {
     expect(scopeTask?.subIssues).toHaveLength(2);
     expect(await api.listIssueChecklists({ workspaceId, issueId: scopeTask?.id ?? "" })).toHaveLength(1);
 
-    // Apply task template into the new project.
     const appliedTask = await api.applyWorkTemplate({
       workspaceId,
       templateId: taskTpl.id,
@@ -1239,7 +1185,6 @@ describe("fake server", () => {
       "Verify fix on staging",
     ]);
 
-    // My Work buckets (overdue, today, upcoming, noDate) + ACL exclusion.
     const tOver = await api.createIssue({
       workspaceId,
       body: {
@@ -1281,7 +1226,6 @@ describe("fake server", () => {
     expect(myWork.upcoming.map((i) => i.id)).toEqual([tUpcoming.id]);
     expect(myWork.noDate.map((i) => i.id)).toEqual([tNoDate.id]);
 
-    // Bulk update succeeds atomically, and rolls back completely when one ID is invisible to Sam.
     const bulkRes = await api.bulkUpdateIssues({
       workspaceId,
       body: {
@@ -1303,12 +1247,10 @@ describe("fake server", () => {
       })
       .catch((e) => e);
     expect(bulkHiddenErr).toMatchObject({ status: 404, code: "not_found" });
-    // tOver stayed urgent (atomic rollback).
     expect((await api.getIssueBySeq({ workspaceId, issueSeq: String(tOver.number) })).priority).toBe(
       "urgent",
     );
 
-    // Project-scoped layout-only saved views (no filter predicates required) + ACL.
     server.signIn("user_ada");
     const privView = await api.createIssueView({
       workspaceId,
@@ -1332,7 +1274,6 @@ describe("fake server", () => {
       await api.listIssueViews({ workspaceId, query: { projectId: "prj_board" } }).catch((e) => e),
     ).toMatchObject({ status: 404, code: "not_found" });
 
-    // S8: bulk auto-delegation sets delegate + assignee atomically and rolls back completely on error.
     server.signIn("user_ada");
     const createdInProg = createdProj.statuses?.find((s) => s.stage === "in_progress");
     if (!createdInProg) throw new Error("Expected in_progress status");
@@ -1372,8 +1313,6 @@ describe("fake server", () => {
     expect(autoBAfterOk.delegate).toEqual({ type: "agent", id: "agt_fake_auto" });
     expect(autoBAfterOk.assignee).toEqual({ type: "person", id: "user_ada" });
 
-    // S9 + S6: invalid template PATCH (including malformed inner task fields) rejects with 400 and
-    // preserves the original template intact so subsequent listWorkTemplates decodes cleanly.
     const originalTaskName = taskTpl.name;
     const badTplPatch = await api
       .updateWorkTemplate({
@@ -1477,7 +1416,6 @@ describe("fake server", () => {
       .catch((e) => e);
     expect(badStageTpl).toMatchObject({ status: 400, code: "invalid_request" });
 
-    // S10: GET /calendar dueItems interval overlap, closed/archived exclusion, fields, and private ACL.
     const calLeftOverlap = await api.createIssue({
       workspaceId,
       body: {
@@ -1563,7 +1501,6 @@ describe("fake server", () => {
     expect(samCal.dueItems.map((d) => d.issueId)).toContain(calLeftOverlap.id);
     expect(samCal.dueItems.map((d) => d.issueId)).not.toContain(calPrivate.id);
 
-    // S13: GET /calendar requires ISO datetimes with timezone offset and enforces to > from within 400 days.
     const calOffsetOk = await api.getCalendar({
       workspaceId,
       query: { from: "2026-11-10T00:00:00-03:00", to: "2026-11-15T23:59:59-03:00" },

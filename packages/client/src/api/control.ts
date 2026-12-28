@@ -1,4 +1,3 @@
-// Human in the loop: approvals, proposals, questions, secret requests and the agent's browser.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { DOWNLOAD, endpoint as e, NOTHING } from "../endpoint.ts";

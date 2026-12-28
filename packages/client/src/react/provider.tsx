@@ -1,6 +1,3 @@
-// Puts a client (and, optionally, a realtime connection) in reach of the hooks, and wires realtime events
-// to cache invalidation: each event refetches what the invalidation table says it made stale, and a
-// ready connection refetches what this client cached (events sent before it was ready were lost).
 import { type QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { createContext, type ReactNode, useContext, useEffect, useMemo } from "react";
 import type { VanrClient } from "../client.ts";

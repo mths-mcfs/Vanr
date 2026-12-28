@@ -1,4 +1,3 @@
-// Workspaces, the people in them, invitations and settings.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";

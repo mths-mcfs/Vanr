@@ -1,10 +1,4 @@
-// Typed properties. One format for wiki page properties, database rows and issue fields: the
-// definition (PropDef), the value stored in `props jsonb` keyed by the property id (so a rename does
-// not break anything), validation on write and formatting on read.
-//
-// Formulas are a property type here; their engine lives in `formula/`. Relation and rollup only make sense
-// in a database (the wiki and the issues don't offer them): a relation keeps the ids of rows of another
-// source, and a rollup is computed from them, like a formula.
+// Shared typed property definitions, validation, and formatting for wiki, bases, and issues.
 import { z } from "zod";
 
 export const PROP_TYPES = [
@@ -338,8 +332,6 @@ export function parsePropText(def: PropDef, text: string): PropValue | undefined
       return undefined;
   }
 }
-
-// ---------- property definitions (the schema of a table) ----------
 
 export const MAX_PROPS = 200;
 export const MAX_OPTIONS = 200;

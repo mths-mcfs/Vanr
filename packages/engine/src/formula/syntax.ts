@@ -1,7 +1,4 @@
-// Formulas, part 1: text → tree. Syntax in the style of Notion Formulas 2.0: literals, `prop("Name")`,
-// operators, function calls, dot notation (`x.f(a)` is `f(x, a)`), lists `[a, b]` and `/* … */` and
-// `// …` comments. The parser is recursive descent with limits on length, depth and nodes: a user's
-// formula is data, never code (no eval, no access to the host).
+// Recursive-descent formula parser with length, depth, and node limits (no eval).
 
 export const FORMULA_LIMITS = {
   /** Characters of the expression. */

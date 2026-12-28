@@ -1,6 +1,4 @@
-// IP addresses: what kind each one is (public, loopback, private network...) and whether it falls in a CIDR
-// range. The proxy of the agent's browser decides with this after resolving the name, on the runner; the
-// server uses it in its checks before sending the action. No Node dependency: the web app imports it too.
+// IP classification and CIDR checks for browser proxy enforcement and server validation.
 
 export type AddressKind =
   | "public"

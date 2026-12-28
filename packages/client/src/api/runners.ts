@@ -1,4 +1,3 @@
-// Runners (the paired hosts agents work on), their pairing, the agent's environment and its network requests.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { DOWNLOAD, endpoint as e, NOTHING } from "../endpoint.ts";

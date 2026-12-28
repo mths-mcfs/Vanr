@@ -1,12 +1,4 @@
-// Prompt-injection detector for what an agent reads from outside: browser pages, emails, Drive files and the
-// tool descriptions of MCP servers. It is a second layer, not the defense: the site list, the browser policy and
-// the effect gate hold the line. It looks for text that talks to an AI instead of to the person reading: orders
-// to forget the instructions, attempts to change the agent's role, orders addressed to an "AI" or "assistant",
-// requests to send a password or token somewhere, and prompt markup. An adaptive attack gets past any list; what
-// this catches is enough to warn the model (and, in the browser, to flag the run and review its next actions).
-//
-// A warning on ordinary text teaches everyone to ignore it, so a rule asks for the order itself, not for a word
-// that technical docs also use ("system requirements", "developer mode", "send the token in the header").
+// Prompt-injection heuristic detector for untrusted external text (defense-in-depth warning layer).
 
 import type { InjectionKind, InjectionSignal } from "@vanr/contract";
 import { storableText } from "./props";

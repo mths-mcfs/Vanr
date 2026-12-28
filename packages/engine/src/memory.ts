@@ -1,11 +1,4 @@
-// Agent memory: memory tool paths, limits and when a write goes to the review queue. Pure: no database
-// dependency; the server keeps the items in Postgres.
-//
-// The tree the model sees lives under /memories, with three stores:
-//   /memories/agent/…      the agent's (read and write)
-//   /memories/you/…        the person who started the run (read and write; only they see it on screen)
-//   /memories/workspace/…  the workspace's (read only; changes by proposal or by an admin)
-// Sector and process precedents are stored memories too, but the model never sees them as a folder.
+// Pure agent memory virtual paths (/memories/agent, /memories/you, /memories/workspace) and review-queue rules.
 import type { MemoryScope } from "@vanr/contract";
 import type { RiskTracker, RunRisk } from "./effects";
 
@@ -92,11 +85,7 @@ export function contentSha256(text: string): string {
   return hasher.digest("hex");
 }
 
-/**
- * A memory write by a run with flag A (it read an email, page, connector or outside message) is not valid on
- * its own: it goes to the review queue. Memory is what the next sessions read as trusted, and the attack
- * (MemGhost, Jul 2026) is exactly an email that makes the agent store a lie.
- */
+/** Flag-A writes route to the review queue so untrusted reads cannot poison trusted memory. */
 export function memoryWriteNeedsReview(risk: RunRisk): boolean {
   return risk.flags.has("A");
 }

@@ -39,7 +39,6 @@ describe("draw", () => {
       expect(Object.values(a).sort()).toEqual(["A", "B", "C", "D", "E"]);
       firsts.add(a.ag_1 as string);
     }
-    // In 40 draws, the first agent does not always get "A".
     expect(firsts.size).toBeGreaterThan(2);
   });
 
@@ -111,7 +110,6 @@ describe("claim", () => {
     expect(normalizeAnswer("42.0")).toBe("42");
     expect(normalizeAnswer(" 1,000 ")).toBe("1000");
     expect(normalizeAnswer("1,000,000.5")).toBe("1000000.5");
-    // A decimal comma does not glue the digits: 1,5 is not 15.
     expect(normalizeAnswer("1,5")).toBe("1.5");
     expect(normalizeAnswer("3,14")).toBe("3.14");
     expect(normalizeAnswer("-0,25")).toBe("-0.25");
@@ -125,7 +123,6 @@ describe("claim", () => {
     expect(answerKey("b)", opts)).toBe("option:1");
     expect(answerKey("Eu iria de Mongo pelo esquema", opts)).toBe("option:2");
     expect(answerKey("Postgres ou SQLite", opts)).toBe("other:postgres ou sqlite");
-    // No answer, no vote: the key stays empty, with or without options.
     expect(answerKey("  ", opts)).toBe("");
     expect(answerKey("", [])).toBe("");
   });
@@ -159,7 +156,6 @@ describe("simple majority", () => {
   });
 
   test("counts one vote per participant; confidence does not weigh", () => {
-    // Two weak votes beat one vote with confidence 1.
     const m = majority([v("A", "x", 0.1), v("B", "x", 0.2), v("C", "y", 1)]);
     expect(m.winner).toBe("x");
     expect(m.groups.map((g) => [g.key, g.count, g.meanConfidence])).toEqual([
@@ -319,7 +315,6 @@ describe("benchmark: paired accuracy", () => {
       benchmarkDefault({ n: 300, accA: 0.8, accB: 0.7, diff: 0.1, ci95: [0.05, 0.15], discordant: 30 }),
     ).toBe("debate");
     expect(benchmarkDefault(pairedComparison([], []))).toBe("vote");
-    // Two equal items give zero variance and the interval [1, 1]: a sample too small to decide.
     expect(pairedComparison([true, true], [false, false]).ci95).toEqual([1, 1]);
     expect(benchmarkDefault(pairedComparison([true, true], [false, false]))).toBe("vote");
     const many = Array.from({ length: 30 }, () => true);

@@ -1,13 +1,4 @@
-// iCalendar (RFC 5545) at both ends of the calendar: each person's outgoing feed (writing) and the outside
-// calendar that comes in as busy time only (reading). All pure: text goes in, text or intervals come out.
-//
-// Reading: VEVENT with DTSTART/DTEND/DURATION (UTC, TZID or date), RRULE in the subset our engine knows
-// (`recurrence.ts`), RDATE, EXDATE, RECURRENCE-ID (the changed occurrence replaces the series' one), and
-// TRANSP:TRANSPARENT and STATUS:CANCELLED left out. Title, location and description never leave the parser:
-// only the time matters. A whole-day event lasts whole local days in its zone, across clock changes. A repeat the
-// engine can't follow (BYWEEKNO, BYYEARDAY, BYSECOND..., or a series longer than its walk) throws
-// `IcsIncompleteError` in strict mode (`busyFromIcs` default) or is reported in `skipped` while the rest of the
-// calendar still imports (`readBusyFromIcs` or `busyFromIcs` with `strict: false`).
+// Pure RFC 5545 reader (busy times only; drops title/location/description) and outgoing feed writer.
 import type { RecurrenceRule, Weekday } from "@vanr/contract";
 import { isTimezone, localParts, occurrences, RecurrenceTruncatedError, zonedTime } from "./recurrence";
 
@@ -531,8 +522,6 @@ export function mergeIntervals(list: readonly Interval[]): Interval[] {
   }
   return out;
 }
-
-// ---- writing (outgoing feed) ----
 
 export interface IcsEvent {
   uid: string;

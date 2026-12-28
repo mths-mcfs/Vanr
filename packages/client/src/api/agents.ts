@@ -1,5 +1,3 @@
-// Agents and what belongs to them: harness, channels, runs, credentials, memories, undoable actions,
-// skills and reminders.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";

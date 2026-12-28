@@ -1,5 +1,3 @@
-// Typed Web Push helpers over the canonical push endpoints defined in `./work.ts`
-// (`getPushKey`, `createPushSubscription`, `clearPushSubscriptions`).
 import type { VanrClient } from "../client.ts";
 import type { CallOptions } from "../endpoint.ts";
 

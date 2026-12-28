@@ -1,9 +1,4 @@
-// Formulas per column: our own engine, with the semantics of Notion Formulas 2.0. The same code runs on
-// the server (recalculation, stored in `computed`) and in the browser (type and error while typing).
-//
-// planFormulas(defs) compiles every formula of the table: resolves `prop("…")` by id or name, builds the
-// dependency graph, finds cycles and checks types in topological order. evaluateRow runs the plan on a
-// row, with a step limit; an error in one formula becomes `{ err }` only there and in what depends on it.
+// Formula planner (dependency graph, cycle detection, type checking) and bounded row evaluator.
 import type { FormulaResultType, PropActor, PropDef, Props } from "../props";
 import {
   type Checker,
@@ -452,8 +447,6 @@ export function planFormulas(defs: readonly PropDef[]): FormulaPlan {
   }
   return { order, errors, types, volatile };
 }
-
-// ---------- execution ----------
 
 export class FormulaRuntimeError extends Error {
   constructor(

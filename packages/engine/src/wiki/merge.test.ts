@@ -30,13 +30,11 @@ describe("merge3", () => {
   test("touching changes go in order: editing the last line and appending after it", () => {
     const short = "# Closing\n\nClose at 6 pm.\n";
     const ours = short.replace("6 pm.", "6 pm. Saturday until noon.");
-    // The agent appends without a trailing newline (update_wiki_page in append mode).
     const theirs = `${short}\n## Holidays\n\nClosed on holidays.`;
     expect(merge3(short, ours, theirs)).toEqual({
       ok: true,
       text: "# Closing\n\nClose at 6 pm. Saturday until noon.\n\n## Holidays\n\nClosed on holidays.\n",
     });
-    // An insertion touching the start of a changed range comes before it.
     const before = merge3(
       base,
       base.replace("Two.", "2."),

@@ -1,11 +1,4 @@
-// Shared parser, security sanitizer, serializer, and deterministic CRDT-style element/file reconciler
-// for Excalidraw (.excalidraw) whiteboard documents across server co-editing rooms and web UI.
-// Enforces:
-// - Bounded payload size (2 MiB max), bounded element count (5,000), bounded embedded files (50), bounded depth (12)
-// - Prototype-pollution defense (strips __proto__, constructor, prototype at every depth)
-// - XSS defense: blocks iframe/embeddable/magicframe element types, restricts element links to http(s): only,
-//   and restricts embedded file dataURLs to raster image types (png/jpeg/gif/webp — never svg or html)
-// - Deterministic, commutative element-level reconciliation by (id, version, versionNonce, updated, isDeleted)
+// Excalidraw parser, sanitizer (size/depth/XSS/prototype bounds), and deterministic element reconciler.
 import { z } from "zod";
 
 export const EXCALIDRAW_MAX_BYTES = 2 * 1024 * 1024;

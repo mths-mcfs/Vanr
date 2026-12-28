@@ -1,14 +1,4 @@
-// Rules for the agent's browser. The server builds each agent's policy and sends it with every action; the
-// runner applies it before every load (the CDP Fetch domain, before the request leaves) and before every
-// action on the page. The private network is left to the runner's proxy (net-address.ts), which checks the
-// IP it actually connects to.
-//
-// - Origins: each allowed site is read only (read, scroll, wait, capture) or read and write (click, type,
-//   select, upload). Outside the list, the agent's level decides: strict blocks, balanced allows reading,
-//   free allows acting.
-// - Sensitive sites (bank, email, health, identity): only with the person driving. The agent does not open,
-//   read or act on them, even with the site on the list.
-// - A person who took control may go to any public site; the private network stays closed.
+// Agent browser origin, sensitive-site, and consequential-action policy (private IPs enforced by runner proxy).
 import type { BlockedReason, BrowserLevel, SecretBrowserBinding, SiteAccess, SiteRule } from "@vanr/contract";
 import { z } from "zod";
 import { addressAllowed, addressKind, rangeOpenable } from "./net-address";
@@ -236,8 +226,6 @@ export function actionAllowed(site: SiteVerdict, action: BrowserAction): ActionV
   if (need === "write" && site.kind === "read") return { ok: false, reason: "read_only" };
   return { ok: true };
 }
-
-// ---- consequential actions ----
 
 /** What the runner reports about the element the action will hit (`browser.inspect`). */
 export interface ElementFacts {

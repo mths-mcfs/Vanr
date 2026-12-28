@@ -1,6 +1,4 @@
-// The file's real type from its first bytes. The type the browser sends is the sender's guess: an HTML
-// named .png with `image/png` would run script if the server trusted it. The Drive stores the detected type
-// and serves with it.
+// Magic-byte MIME sniffing so served content types never trust client-supplied MIME headers.
 
 /** How many leading bytes are enough to decide. */
 export const SNIFF_BYTES = 4096;

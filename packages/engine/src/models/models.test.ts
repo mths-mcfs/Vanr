@@ -50,7 +50,6 @@ describe("fake provider", () => {
       ["p1", true],
       ["p1-fix1", false],
     ]);
-    // Outside the verifier role, the same text is only an echo.
     const plain = (await collect(fakeProvider().stream(req(prompt)))).at(-1);
     if (plain?.type !== "turn" || plain.content[0]?.type !== "text") throw new Error("no text");
     expect(plain.content[0].text).not.toContain("verdicts");
@@ -119,13 +118,10 @@ describe("cost", () => {
     const u = { inputTokens: 1_000_000, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 1_000_000 };
     expect(callCostUsd("claude-opus-5-5", u)).toBeCloseTo(24);
     expect(callCostUsd("claude-sonnet-5-5", u)).toBeCloseTo(12);
-    // Sonnet cache reads at the official 0.10/M: 1M read + 1M written (2 × 1.25) = 0.10 + 2.50.
     const cache = { inputTokens: 0, cachedTokens: 1_000_000, cacheWriteTokens: 1_000_000, outputTokens: 0 };
     expect(callCostUsd("claude-sonnet-5-5", cache)).toBeCloseTo(2.6, 6);
-    // A 1M prompt is over 100k: the upper tier.
     expect(callCostUsd("claude-haiku-5-5", u)).toBeCloseTo(3);
     const small = { inputTokens: 50_000, cachedTokens: 40_000, cacheWriteTokens: 8_000, outputTokens: 1_000 };
-    // 50k*0.10 + 8k*0.10*1.25 + 40k*0.01 + 1k*0.50 = 5000+1000+400+500 = 6900 / 1e6
     expect(callCostUsd("claude-haiku-5-5", small)).toBeCloseTo(0.0069, 6);
   });
 });
@@ -272,7 +268,6 @@ describe("advisor", () => {
     });
     const turn = events.find((e) => e.type === "turn");
     if (turn?.type !== "turn") throw new Error("no turn");
-    // The encrypted block comes back in raw (repeated unchanged in the next turn) and the cost comes in the iterations.
     expect((turn.raw as { type: string }[]).map((b) => b.type)).toEqual([
       "server_tool_use",
       "advisor_tool_result",
@@ -308,7 +303,6 @@ describe("advisor", () => {
     });
     const capped = await turnOf(req("[[advise]] [[advise]] [[advise]]", { advisor }));
     expect(capped.usage.iterations?.filter((i) => i.type === "advisor_message")).toHaveLength(2);
-    // The directive does not show up in the speech.
     expect(once.content).toEqual([{ type: "text", text: expect.not.stringContaining("advise") }]);
   });
 });
@@ -391,7 +385,6 @@ describe("the cloud screen", () => {
       { type: "tool_use", id: "toolu_b", name: "screenshot", input: {}, toolset: "computer" },
     ]);
 
-    // Back: the assistant untouched (raw) and one result per action, each with the family.
     await collect(
       provider.stream(
         req("open the site", {

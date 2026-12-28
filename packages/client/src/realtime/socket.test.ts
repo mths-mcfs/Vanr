@@ -26,7 +26,6 @@ describe("RealtimeClient resumable stream cursors", () => {
     expect(rt.channelCursor("ch_1")).toBe(0);
     expect(rt.channelStreamEpoch("ch_1")).toBe("gen_1");
 
-    // Receive seq 1 (channel) and seq 2 (user-scoped private draft on same channel)
     sockets.last.push({
       type: "event",
       channelId: "ch_1",
@@ -47,7 +46,6 @@ describe("RealtimeClient resumable stream cursors", () => {
         seq: 0,
       },
     });
-    // Duplicate seq 2 is ignored
     sockets.last.push({
       type: "event",
       scope: "user",
@@ -68,7 +66,6 @@ describe("RealtimeClient resumable stream cursors", () => {
     expect(received[0]?.scope).toEqual({ kind: "channel", channelId: "ch_1" });
     expect(received[1]?.scope).toEqual({ kind: "user" });
 
-    // Drop and reconnect -> client sends afterSeq: 2 AND epoch: "gen_1"
     sockets.last.drop();
     clock.advance(500);
     sockets.last.open();
@@ -76,7 +73,6 @@ describe("RealtimeClient resumable stream cursors", () => {
       { type: "subscribe", channelId: "ch_1", afterSeq: 2, epoch: "gen_1" },
     ]);
 
-    // Server sends subscribed ack with replayed: 2, then replayed frames 3 and 4, then live frame 5
     sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 4, replayed: 2 });
     sockets.last.push({
       type: "event",
@@ -141,7 +137,6 @@ describe("RealtimeClient resumable stream cursors", () => {
     sockets.last.open();
     expect(sockets.last.sent).toEqual([{ type: "subscribe", channelId: "ch_1", afterSeq: 50 }]);
 
-    // Server restarted -> seq reset to 1, resync: true, reason: cursor_ahead
     sockets.last.push({
       type: "subscribed",
       channelId: "ch_1",
@@ -152,7 +147,6 @@ describe("RealtimeClient resumable stream cursors", () => {
     expect(resyncs).toEqual([["ch_1", "cursor_ahead"]]);
     expect(rt.channelCursor("ch_1")).toBe(1);
 
-    // Next live event seq 2 is accepted (NOT dropped by old cursor 50!)
     sockets.last.push({
       type: "event",
       channelId: "ch_1",
@@ -162,7 +156,6 @@ describe("RealtimeClient resumable stream cursors", () => {
     expect(received).toHaveLength(1);
     expect(rt.channelCursor("ch_1")).toBe(2);
 
-    // Forbidden clears channel cursor and epoch
     sockets.last.push({ type: "error", code: "forbidden", channelId: "ch_1" });
     expect(rt.channelCursor("ch_1")).toBeUndefined();
     expect(rt.channelStreamEpoch("ch_1")).toBeUndefined();
@@ -192,7 +185,6 @@ describe("RealtimeClient resumable stream cursors", () => {
       { type: "subscribe", channelId: "ch_1", afterSeq: 10, epoch: "gen_old" },
     ]);
 
-    // Restarted server emitted 12 events on new epoch "gen_new"
     sockets.last.push({
       type: "subscribed",
       channelId: "ch_1",
@@ -223,7 +215,6 @@ describe("RealtimeClient resumable stream cursors", () => {
     rt.subscribe("ch_1");
     sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 1 });
 
-    // Disconnect at cursor 1 and reconnect
     sockets.last.drop();
     clock.advance(500);
     sockets.last.open();
@@ -231,7 +222,6 @@ describe("RealtimeClient resumable stream cursors", () => {
       { type: "subscribe", channelId: "ch_1", afterSeq: 1, epoch: "gen_1" },
     ]);
 
-    // While server awaits canReadChannel, same-run delta seq 3 (textSeq 1, "B") arrives BEFORE subscribed ack!
     sockets.last.push({
       type: "event",
       scope: "user",
@@ -246,11 +236,9 @@ describe("RealtimeClient resumable stream cursors", () => {
         seq: 1,
       },
     });
-    // Buffered until replay completes: cursor stays 1 and nothing emitted out of order yet!
     expect(rt.channelCursor("ch_1")).toBe(1);
     expect(received).toHaveLength(0);
 
-    // Server finishes auth, acks seq 3 with replayed: 1 (seq 2 only; seq 3 already sent via noteSent)
     sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 3, replayed: 1 });
     sockets.last.push({
       type: "event",
@@ -259,9 +247,7 @@ describe("RealtimeClient resumable stream cursors", () => {
       replay: true,
       event: { type: "run.text_delta", runId: "r_same", agentId: "a1", text: "A", seq: 0 },
     });
-    // Replaying seq 2 finishes replay and flushes buffered seq 3 in strict ascending order [2, 3]!
     expect(rt.channelCursor("ch_1")).toBe(3);
-    // Duplicate seq 3 is still suppressed
     sockets.last.push({
       type: "event",
       scope: "user",
@@ -276,7 +262,6 @@ describe("RealtimeClient resumable stream cursors", () => {
         seq: 1,
       },
     });
-    // Next live seq 4 delivers normally
     sockets.last.push({
       type: "event",
       channelId: "ch_1",
@@ -309,11 +294,9 @@ describe("RealtimeClient resumable stream cursors", () => {
     rt.subscribe("ch_1");
     sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 1 });
 
-    // Disconnect #1 and reconnect
     sockets.last.drop();
     clock.advance(500);
     sockets.last.open();
-    // Early `toUser` seq 3 arrives BEFORE `subscribed` ack -> buffered (NOT emitted yet)
     sockets.last.push({
       type: "event",
       scope: "user",
@@ -331,7 +314,6 @@ describe("RealtimeClient resumable stream cursors", () => {
     expect(rt.channelCursor("ch_1")).toBe(1);
     expect(received).toHaveLength(0);
 
-    // Socket drops AGAIN BEFORE `subscribed` ack -> unconfirmed buffer discarded, next reconnect replays [2, 3]
     sockets.last.drop();
     clock.advance(2000);
     sockets.last.open();
@@ -339,7 +321,6 @@ describe("RealtimeClient resumable stream cursors", () => {
       { type: "subscribe", channelId: "ch_1", afterSeq: 1, epoch: "gen_1" },
     ]);
 
-    // Server acks same epoch with replayed: 2 (both seq 2 and seq 3)
     sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 3, replayed: 2 });
     sockets.last.push({
       type: "event",
@@ -365,7 +346,6 @@ describe("RealtimeClient resumable stream cursors", () => {
     });
     expect(rt.channelCursor("ch_1")).toBe(3);
 
-    // Subsequent live seq 4 delivers normally
     sockets.last.push({
       type: "event",
       channelId: "ch_1",
@@ -392,7 +372,6 @@ describe("RealtimeClient resumable stream cursors", () => {
     });
     rt.start();
     sockets.last.open();
-    // User is NOT subscribed to `ch_unsub`, yet receives a `toUser` event carrying `channelId` + `seq`.
     sockets.last.push({
       type: "event",
       scope: "user",
@@ -408,7 +387,6 @@ describe("RealtimeClient resumable stream cursors", () => {
       },
     });
     expect(rt.channelCursor("ch_unsub")).toBeUndefined();
-    // Later initial subscribe sends clean `{ type: "subscribe", channelId }` without stale `afterSeq`
     rt.subscribe("ch_unsub");
     expect(sockets.last.sent).toEqual([{ type: "subscribe", channelId: "ch_unsub" }]);
   });
@@ -430,11 +408,9 @@ describe("RealtimeClient resumable stream cursors", () => {
     rt.subscribe("ch_1");
     sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 1 });
 
-    // Disconnect at cursor 1 and reconnect
     sockets.last.drop();
     clock.advance(500);
     sockets.last.open();
-    // Requester-only live frame seq 2 arrives pre-ack -> buffered
     sockets.last.push({
       type: "event",
       scope: "user",
@@ -450,7 +426,6 @@ describe("RealtimeClient resumable stream cursors", () => {
       },
     });
     expect(received).toHaveLength(0);
-    // Server finishes auth, skips already-sent seq 2 via noteSent, and replays channel seq 3 only
     sockets.last.push({ type: "subscribed", channelId: "ch_1", epoch: "gen_1", seq: 3, replayed: 1 });
     sockets.last.push({
       type: "event",
@@ -459,7 +434,6 @@ describe("RealtimeClient resumable stream cursors", () => {
       replay: true,
       event: { type: "run.text_delta", runId: "r_pub", agentId: "a1", text: "pub-3", seq: 0 },
     });
-    // Both seq 2 and seq 3 MUST be emitted in strict ascending order [2, 3] and cursor ends at 3!
     expect(rt.channelCursor("ch_1")).toBe(3);
     expect(received.map((e) => [e.seq, (e.payload as { text?: string }).text])).toEqual([
       [2, "draft-2"],

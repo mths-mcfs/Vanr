@@ -187,8 +187,7 @@ describe("filter (oracle)", () => {
   });
 
   test("a value with the wrong shape is rejected before reaching SQL", () => {
-    // adversarial review: eq with a list on a status was true in SQL and false here; a person with a list
-    // became invalid SQL (500) and stayed saved in the view
+    // eq with a list on select/status or person is rejected (matches SQL validation).
     const bad: [string, string, unknown][] = [
       ["s", "eq", ["done"]],
       ["s", "neq", ["done"]],
@@ -418,8 +417,7 @@ describe("CSV", () => {
   });
 
   test("round trip: what toCsv writes, parseCsv reads back the same (also with ; and tab in names)", () => {
-    // adversarial review: the column "x;y;z;w;v" came back as 5 columns, because the reader took ; for
-    // the separator
+    // Quoted separator inside a header must not switch delimiter detection.
     const pieces = ["a", "x;y;z;w;v", "tab\there", 'quotes "q"', "line\nnew", ",", ";", "=1+1", "", "café"];
     let seed = 7;
     const pick = () => {
@@ -522,7 +520,6 @@ describe("CSV", () => {
   });
 
   test("inferColumns preserves precedence, 25-option select boundary, and first-seen order", () => {
-    // Precedence: repeated numbers/checkboxes/dates/urls stay their specific type instead of select.
     let n = 0;
     const typed = inferColumns(
       ["Title", "Num", "Chk", "Dat", "Url"],
@@ -536,7 +533,6 @@ describe("CSV", () => {
     );
     expect(typed.map((c) => c.type)).toEqual(["text", "number", "checkbox", "date", "url"]);
 
-    // Exactly 25 distinct repeated values -> select in first-seen order; 26 -> text.
     const rows25: string[][] = [];
     const rows26: string[][] = [];
     for (let rep = 0; rep < 2; rep++) {
@@ -549,7 +545,6 @@ describe("CSV", () => {
     expect(col25?.options?.map((o) => o.name)).toEqual(Array.from({ length: 25 }, (_, k) => `Opt_${24 - k}`));
     expect(inferColumns(["Title", "Tag"], rows26, () => `o${++id}`)[1]?.type).toBe("text");
 
-    // Numeric prefix followed by repeated non-numeric text must retain the numeric values in select options.
     let mid = 0;
     const mixed = inferColumns(
       ["Title", "Mix"],

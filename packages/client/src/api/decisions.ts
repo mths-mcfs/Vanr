@@ -1,4 +1,3 @@
-// Decisions: one queue for what waits on a person (approvals, knowledge gaps, process asks, handoffs).
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e } from "../endpoint.ts";

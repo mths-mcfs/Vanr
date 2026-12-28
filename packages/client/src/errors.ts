@@ -1,5 +1,3 @@
-// The one error every client call rejects with, whatever went wrong: the server said no, the network
-// dropped, the deadline passed, the caller canceled, or the answer wasn't what the contract promises.
 import { SERVER_ERROR_CODES } from "./error-codes.ts";
 
 export type ServerErrorCode = (typeof SERVER_ERROR_CODES)[number];

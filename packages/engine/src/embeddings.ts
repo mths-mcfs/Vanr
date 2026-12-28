@@ -1,7 +1,4 @@
-// Search vectors and local reranking. Voyage (voyage-4, 1024 dimensions) runs with VOYAGE_API_KEY for
-// public/workspace chunks; localEmbedder() and localReranker() talk exclusively to loopback endpoints
-// (127.0.0.1, ::1, localhost) with manual redirect validation so private channels and DMs never leave the host.
-// Without an external service (tests, dev), fakeEmbedder gives deterministic vectors from letter trigrams.
+// Search embeddings and local reranking; localEmbedder/localReranker enforce loopback-only URLs with manual redirect checks.
 import { z } from "zod";
 import { fold } from "./text";
 

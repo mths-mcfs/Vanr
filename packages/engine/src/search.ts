@@ -1,11 +1,4 @@
-// Search. Every searchable piece of content becomes chunks (`search_chunks`) carrying the scope of who
-// may read them; whoever saves the source calls upsert, whoever deletes or hides it calls remove (or
-// upsert with the new scope). search(viewer, query) applies the permission inside the query itself (in
-// Postgres, in the WHERE), never by filtering after the cut.
-//
-// The Postgres implementation (FTS + pg_trgm + pgvector, fused by RRF) lives in search-pg.ts and passes
-// search-contract.ts. Wiki pages, database rows, issues, events, debates and messages feed it.
-// memorySearch() is the reference and the test double.
+// Search interface, permission oracle (canRead), and in-memory reference (Postgres impl in search-pg.ts).
 
 import type { HasFacet, IsFacet } from "./search-query";
 import { matchesText, parseText, snippetFor } from "./search-query";

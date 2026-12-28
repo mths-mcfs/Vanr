@@ -1,4 +1,3 @@
-// Sectors: the parts of the business that own processes, a budget, members and the resources granted to them.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";

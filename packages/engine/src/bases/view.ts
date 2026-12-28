@@ -1,7 +1,4 @@
-// Database views: type, filters, sorting, grouping, columns and quick filters, in the shape of the Notion
-// Views API. The server translates the filter to SQL over `props`/`computed`; `rowMatches` here is the
-// oracle of the same rule (the server test compares the two by fuzzing) and lets the front end update the
-// screen before the response arrives.
+// Database view config and filters; rowMatches is the client oracle matching server SQL filtering.
 import { z } from "zod";
 import { parseIso, utcMs } from "../formula/values";
 import { isCalendarIso, type PropActor, type PropDef } from "../props";
@@ -320,8 +317,6 @@ function defaultOp(def: PropDef | undefined, value: unknown): string {
   if (Array.isArray(value)) return kind === "date" ? "between" : "in";
   return "eq";
 }
-
-// ---------- oracle ----------
 
 /**
  * Upper case the text filter ignores: ASCII and Latin-1 (all of Portuguese, for one). SQL does the same

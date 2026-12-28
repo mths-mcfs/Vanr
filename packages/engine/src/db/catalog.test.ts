@@ -36,11 +36,7 @@ import wikiAnnotations from "./fixtures/catalog-wiki-annotations.json";
 import wikiNotionMeta from "./fixtures/catalog-wiki-notion-meta.json";
 import { MIGRATIONS_DIR, openDb } from "./index";
 
-// The fixture is the catalog of the database the product ran on before the port, with every name
-// translated to the Vanr vocabulary. The initial migration alone has to rebuild it exactly; each later
-// migration adds what its own fixture lists, redefines an object of the same table and name (an index whose
-// condition changed), or drops what its fixture lists under `removed`, and changes nothing else, so the whole
-// chain builds the historical catalog plus those.
+// Verifies initial and subsequent migrations reproduce the expected catalog fixture.
 const fixture: Catalog = expected;
 
 type Section = (typeof sections)[number];
@@ -511,7 +507,6 @@ describe("the migrations", () => {
           conflicting_base_sha256: null,
         },
       ]);
-      // Old-binary insert omitting all 0016 columns succeeds cleanly during rolling upgrades.
       await pg.exec(`
         insert into memories (id, workspace_id, agent_id, scope, path, text)
           values ('mem_rolling', 'w', 'ag', 'agent', 'notes/b.md', 'Old binary write');
@@ -520,12 +515,10 @@ describe("the migrations", () => {
         insert into memory_reviews (id, workspace_id, agent_id, scope, op, text, origin, tool)
           values ('mrv_rolling', 'w', 'ag', 'agent', 'create', 'Old binary review', '{}', 'remember');
       `);
-      // Archived canceled-before-start empty window (valid_until = valid_from, archived = true) is allowed.
       await pg.exec(`
         insert into memories (id, workspace_id, agent_id, scope, text, archived, valid_from, valid_until)
           values ('mem_canceled', 'w', 'ag', 'agent', 'Canceled future', true, '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z');
       `);
-      // Invalid reason fails the checked constraint.
       let rejected = false;
       try {
         await pg.exec(`
@@ -536,7 +529,6 @@ describe("the migrations", () => {
         rejected = true;
       }
       expect(rejected).toBe(true);
-      // Inverted temporal window (valid_until < valid_from) and active empty window (archived = false, valid_until = valid_from) fail.
       for (const badSql of [
         `insert into memories (id, workspace_id, agent_id, scope, text, archived, valid_from, valid_until)
            values ('mem_bad_win', 'w', 'ag', 'agent', 'Bad window', false, '2026-06-01T00:00:00Z', '2026-05-01T00:00:00Z')`,
@@ -636,7 +628,6 @@ describe("the migrations", () => {
       const target = tags.find((t) => t.startsWith("0018_")) ?? "";
       expect(target).toStartWith("0018_");
       for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
-      // Seed pre-0018 rows in debates, runs, and routine_executions before applying 0018.
       await pg.exec(`
         insert into workspaces (id, name) values ('w1', 'W1');
         insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance) values
@@ -661,7 +652,6 @@ describe("the migrations", () => {
         (await pg.query("select id, durable_handoff_at from routine_executions where id = 'rrun_legacy'"))
           .rows,
       ).toEqual([{ id: "rrun_legacy", durable_handoff_at: null }]);
-      // Old-binary inserts omitting all 0018 columns succeed cleanly during rolling upgrades.
       await pg.exec(`
         insert into debates (id, workspace_id, title, goal, created_by) values
           ('deb_rolling', 'w1', 'Rolling debate', 'Goal', '{"type":"person","id":"u1"}');
@@ -670,7 +660,6 @@ describe("the migrations", () => {
         insert into routine_executions (id, routine_id, at, status) values
           ('rrun_rolling', 'rtn_1', now(), 'pending');
       `);
-      // New-binary writes populate all 0018 columns cleanly.
       await pg.exec(`
         insert into debates (id, workspace_id, title, goal, created_by, durable_start_intent_at) values
           ('deb_durable', 'w1', 'Durable debate', 'Goal', '{"type":"person","id":"u1"}', now());
@@ -721,7 +710,6 @@ describe("the migrations", () => {
         insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash) values
           ('eb_old', 'w1', 'whatsapp', 'uazapi', 'Old', 's', 'h');`);
       await run(target);
-      // Rows from before 0019 keep working with the new columns at their defaults.
       expect((await pg.query("select is_primary from agents where id = 'ag1'")).rows).toEqual([
         { is_primary: false },
       ]);
@@ -1048,7 +1036,6 @@ describe("the migrations", () => {
         insert into sector_grants (id, workspace_id, sector_id, resource_kind, resource_id) values
           ('sg_old', 'w1', 'sec_a', 'connection', 'conn1');`);
       await run(target);
-      // Rows from before 0020 keep working: a stable id for the old secret, empty policies and profiles.
       expect((await pg.query("select id, sector_id from runner_secrets")).rows).toEqual([
         { id: new Bun.CryptoHasher("md5").update("ag1:rn1:TOKEN").digest("hex"), sector_id: null },
       ]);
@@ -1589,7 +1576,6 @@ describe("the migrations", () => {
         { scope: "workspace:w1", period: "2026-11", spent_micros: 0 },
       ]);
 
-      // S5: Deleting the negative line from a zero-sum pre-migration month appends +500000 deltas for both scopes.
       await pg.exec("delete from usage_lines where id = 'ul_zero_neg'");
       expect(
         (
@@ -1609,7 +1595,6 @@ describe("the migrations", () => {
         { scope: "workspace:w1", total: 500000 },
       ]);
 
-      // S9: Direct insert with counted = true inserts 0 delta rows; omitting counted defaults to false and emits deltas.
       const deltasBefore = (
         await pg.query<{ n: number }>("select count(*)::int as n from usage_counter_deltas")
       ).rows[0]?.n;
@@ -1621,7 +1606,6 @@ describe("the migrations", () => {
         (await pg.query<{ n: number }>("select count(*)::int as n from usage_counter_deltas")).rows[0]?.n,
       ).toBe(deltasBefore);
 
-      // Direct post-0025 insert (counted defaults to false) appends counter deltas; deleting appends negative deltas and enqueues run_id recheck.
       await pg.exec(`
         insert into usage_lines (id, workspace_id, user_id, run_id, sector_id, source, model, cost_micros, at) values
           ('ul_late', 'w1', 'u1', 'run_same', 'sec1', 'search', 'm', 300000, '2026-10-10T00:00:00Z');
@@ -1631,7 +1615,6 @@ describe("the migrations", () => {
         { run_id: "run_same" },
       ]);
 
-      // S10: Deleting a workspace cleans up its usage_counter_deltas and budget_counters, while still recording run_id rechecks.
       await pg.exec("delete from workspaces where id = 'w1'");
       expect((await pg.query("select 1 from budget_counters")).rows).toHaveLength(0);
       expect(
@@ -1766,7 +1749,6 @@ describe("the migrations", () => {
         { id: "pg_unproven", doc_status: "draft", version: 2, official_version: null, locked: true },
       ]);
 
-      // S2: diverged policy never copies tip policy_spec_json onto older revisions; clean tip keeps its spec.
       expect(
         (
           await pg.query(
@@ -1787,7 +1769,6 @@ describe("the migrations", () => {
         { version: 1, doc_kind: "policy", sector_id: "sec_a", policy_spec_json: null },
         { version: 2, doc_kind: "policy", sector_id: "sec_a", policy_spec_json: { hours: 48 } },
       ]);
-      // S3: official page missing page_revisions had its tip revision materialized before updating knowledge_pages.
       expect(
         (
           await pg.query(
@@ -1797,7 +1778,6 @@ describe("the migrations", () => {
       ).toEqual([
         { version: 2, title: "Legacy FAQ", body: "48h", doc_kind: "faq_external", sector_id: null },
       ]);
-      // S2 + S4: audit trail recorded in domain_events for every revalidation-required page.
       expect(
         (
           await pg.query(
@@ -1851,7 +1831,6 @@ describe("the migrations", () => {
         },
       ]);
 
-      // page_revisions recovered per-version doc_kind and sector_id from domain_events.
       expect(
         (
           await pg.query(
@@ -1863,7 +1842,6 @@ describe("the migrations", () => {
         { version: 2, doc_kind: "faq_external", sector_id: "sec_a", policy_spec_json: null },
         { version: 3, doc_kind: "doc", sector_id: "sec_b", policy_spec_json: null },
       ]);
-      // S14: faq_external -> policy preserves v2 as active FAQ (join on official_version yields v2 body/kind).
       expect(
         (
           await pg.query(
@@ -1875,7 +1853,6 @@ describe("the migrations", () => {
         ).rows,
       ).toEqual([{ id: "pg_faq_to_policy", version: 2, doc_kind: "faq_external", body: "48h" }]);
 
-      // Strict CHECK rejects every illegal combination of (doc_status, version, official_version).
       for (const bad of [
         "update knowledge_pages set doc_status = 'official', official_version = null where id = 'pg_diverged'",
         "update knowledge_pages set doc_status = 'official', official_version = 2 where id = 'pg_diverged'",
@@ -1924,7 +1901,6 @@ describe("the migrations", () => {
       expect(
         (await pg.query("select id, issue_id from upload_sessions where id = 'upl_legacy'")).rows,
       ).toEqual([{ id: "upl_legacy", issue_id: null }]);
-      // Old-binary insert omitting issue_id succeeds during rolling upgrade; new-binary write stores issue_id.
       await pg.exec(`
         insert into upload_sessions (id, workspace_id, user_id, file_name, content_type, size, expires_at)
           values ('upl_rolling', 'w1', 'u1', 'roll.bin', 'application/octet-stream', 10, now() + interval '1 day');

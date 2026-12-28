@@ -1,5 +1,3 @@
-// The product's name in one place: the web app, the server, the runner and the emails read it from here.
-
 export const PRODUCT = {
   name: "Vanr",
   slug: "vanr",

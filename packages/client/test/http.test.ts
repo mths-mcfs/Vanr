@@ -1,5 +1,3 @@
-// The transport's failure modes: every way a call can go wrong ends in one ApiError with the right code,
-// status and retryable flag, and a good answer comes back validated and stripped to the contract.
 import { describe, expect, test } from "bun:test";
 import { createClient } from "../src/client.ts";
 import { ManualClock } from "../src/clock.ts";

@@ -1,5 +1,4 @@
-// Answers whose shape @vanr/contract doesn't declare yet: pages, counts and small results that only one
-// route returns. Their types come from these schemas (Infer), so the type and the check can't drift.
+// Response schemas not yet declared in @vanr/contract; types derive via Infer so schema and type cannot drift.
 import * as C from "../contract-schemas.ts";
 import type { Infer } from "../schema.ts";
 import * as s from "../schema.ts";

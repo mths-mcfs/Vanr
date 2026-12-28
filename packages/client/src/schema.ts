@@ -1,9 +1,4 @@
-// Runtime validators for data that comes from outside the process: HTTP responses, socket frames and
-// anything read back from storage. Each validator returns a fresh value holding only what it declares,
-// so an extra field the server adds never leaks into the app as an untyped property.
-//
-// `Schema<T>` is invariant in T: `const x: Schema<Channel> = object({...})` only compiles when the object
-// describes exactly the Channel type, which is how the generated schemas are held to @vanr/contract.
+// Runtime validators stripping unknown fields; Schema<T> is invariant so generated schemas match @vanr/contract.
 
 export interface Issue {
   /** Where in the value it failed, as a JSON path (`$.messages[3].author.id`). */

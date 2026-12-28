@@ -1,6 +1,4 @@
-// One desk turn: the model answers a batch of customer messages, calling at most a few lookups on the
-// way, and the turn ends in a structured outcome. Each model call is reserved against the caller's
-// budget before it is sent and settled with what it cost.
+// Single desk turn loop: reserves budget per model call before sending and settles actual cost.
 import {
   addUsage,
   billedUsage,

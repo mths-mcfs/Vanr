@@ -28,7 +28,6 @@ describe("front matter ↔ properties", () => {
     expect(r.created).toHaveLength(7);
     const authors = r.defs.find((d) => d.name === "authors") as PropDef;
     expect(authors.options?.map((o) => o.name)).toEqual(["Ana", "Beto"]);
-    // The result passes the typed properties validation.
     expect(applyProps(r.defs, {}, r.write).ok).toBe(true);
   });
 
@@ -42,7 +41,6 @@ describe("front matter ↔ properties", () => {
     expect(r.write).toEqual({ p2: "o1", [r.defs[3]?.id ?? ""]: 1 });
     expect(r.rejected).toEqual(["score"]);
     expect(r.created).toEqual(["SCORE2"]);
-    // A new option becomes an option of the definition.
     const r2 = frontmatterToProps(defs, { status: "Paused" });
     expect(r2.defs[1]?.options?.map((o) => o.name)).toEqual(["Active", "Paused"]);
     expect(defs[1]?.options).toHaveLength(1);

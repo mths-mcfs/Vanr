@@ -1,4 +1,3 @@
-// Account, sign-up waitlist and server health: the calls that come before (or without) a workspace.
 import * as C from "../contract-schemas.ts";
 import { endpoint as e } from "../endpoint.ts";
 import { AuthConfig, Health, Ok } from "./shapes.ts";

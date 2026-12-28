@@ -1,7 +1,4 @@
-// Contextual TextQuoteSelector anchor resolution shared between the server and the web editor.
-// Locates a quoted passage by its surrounding prefix and suffix (and optional stored position hint),
-// resolving unique matches directly, disambiguating repeated occurrences deterministically, and
-// returning null when the passage is gone or ambiguous.
+// Contextual TextQuoteSelector anchor resolution shared by server and editor.
 import type { WikiAnchor } from "@vanr/contract";
 
 export const CONTEXT = 32;

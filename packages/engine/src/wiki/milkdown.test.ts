@@ -22,7 +22,6 @@ import {
   wikiMarkdownPlugins,
 } from "./milkdown";
 
-// The expression isBlockRaw replaced: the oracle for what it accepts.
 const OLD = /^(?:\$\$[\s\S]*?\$\$|%%[\s\S]*?%%)\s*$|<[A-Za-z][\w-]*\s[^<>]*\n[^<>]*>/;
 
 let schema: Schema;
@@ -125,34 +124,27 @@ describe("wiki Milkdown schema v2 (highlight, toggle, wiki_mention)", () => {
     expect(json).not.toContain('"raw":"==important');
     expect(json).toContain('"type":"wiki_raw","attrs":{"raw":"[!note]"}');
 
-    // Text inside highlight is selectable plain text (usable for comment anchoring).
     const firstPara = doc.child(0);
     expect(firstPara.textBetween(0, firstPara.content.size)).toContain("important bold and italic");
 
-    // Round-trip is idempotent.
     const serialized = serializeMd(doc);
     expect(serialized).toBe(md);
     expect(parseMd(serialized).eq(doc)).toBe(true);
 
-    // Partial removal of highlight mark trims cleanly and round-trips.
     const simple = parseMd("==hello world==\n");
     const highlightType = schema.marks.highlight;
     if (!highlightType) throw new Error("missing highlight mark");
-    // Remove highlight from " world" (positions 6..12 inside paragraph starting at 1).
     const cleanTrim = new Transform(simple).removeMark(6, 12, highlightType).doc;
     expect(serializeMd(cleanTrim)).toBe("==hello== world\n");
     expect(parseMd(serializeMd(cleanTrim)).eq(cleanTrim)).toBe(true);
-    // Removing only "world" (leaving trailing space highlighted) still serializes cleanly without broken delimiters.
     const trailingSpace = new Transform(simple).removeMark(7, 12, highlightType).doc;
     expect(serializeMd(trailingSpace)).toBe("==hello== world\n");
     expect(parseMd(serializeMd(trailingSpace)).eq(cleanTrim)).toBe(true);
 
-    // Mid-word partial removal round-trips too.
     const splitMid = new Transform(simple).removeMark(3, 8, highlightType).doc;
     expect(serializeMd(splitMid)).toBe("==he==llo w==orld==\n");
     expect(parseMd(serializeMd(splitMid)).eq(splitMid)).toBe(true);
 
-    // Bold wrapping highlight parses to the same PM marks and round-trips deterministically.
     const nested = parseMd("**==bold highlight==**\n");
     const nestedOut = serializeMd(nested);
     expect(nestedOut).toBe("==**bold highlight**==\n");
@@ -257,7 +249,6 @@ describe("wiki Milkdown schema v2 (highlight, toggle, wiki_mention)", () => {
     expect(serializeMd(docHtml)).toBe(withHtml);
     expect(parseMd(serializeMd(docHtml)).eq(docHtml)).toBe(true);
 
-    // Non-canonical inner `<details open>` or `<summary class="fold">` never closes the outer canonical toggle.
     for (const innerOpen of [
       "<details open><summary>B</summary>",
       '<details><summary class="fold">B</summary>',
@@ -283,7 +274,6 @@ describe("wiki Milkdown schema v2 (highlight, toggle, wiki_mention)", () => {
       expect(parseMd(serializeMd(docNested)).eq(docNested)).toBe(true);
     }
 
-    // Nesting deeper than MAX_TOGGLE_DEPTH (16) stays structured up to 16 and keeps excess literal without loss.
     const depth = 24;
     const deep = `${"<details><summary>A</summary>\n\n".repeat(depth)}X\n\n${"</details>\n\n".repeat(depth)}`;
     const docDeep = parseMd(deep);
@@ -329,7 +319,6 @@ describe("wiki Milkdown schema v2 (highlight, toggle, wiki_mention)", () => {
       expect(parseMd(serializeMd(docUrl)).eq(docUrl)).toBe(true);
     }
 
-    // Standalone URL ending in `==` (no highlight opener) keeps its `==`.
     const standalone = parseMd("https://example.com/base64==\n");
     const standaloneHrefs: string[] = [];
     standalone.descendants((node) => {
@@ -338,7 +327,6 @@ describe("wiki Milkdown schema v2 (highlight, toggle, wiki_mention)", () => {
     });
     expect(standaloneHrefs).toEqual(["https://example.com/base64=="]);
 
-    // Many unmatched closing `==` delimiters stay linear (O(N)).
     const t0 = performance.now();
     const unmatched = parseMd("item== ".repeat(4000));
     expect(performance.now() - t0).toBeLessThan(500);
@@ -358,7 +346,7 @@ describe("wiki Milkdown schema v2 (highlight, toggle, wiki_mention)", () => {
       expect(parseMd(serializeMd(doc)).eq(doc)).toBe(true);
     }
 
-    // S6: toggle opening a list item stays inside the list item on round-trip.
+    // Toggle opening inside a list item stays inside the list item on round-trip.
     const listToggle = "- <details><summary>A</summary>\n\n  B\n\n  </details>\n";
     const docList = parseMd(listToggle);
     expect(docList.childCount).toBe(1);
@@ -366,7 +354,7 @@ describe("wiki Milkdown schema v2 (highlight, toggle, wiki_mention)", () => {
     expect(serializeMd(docList)).toBe(listToggle);
     expect(parseMd(serializeMd(docList)).eq(docList)).toBe(true);
 
-    // S8: Unicode case-expanding characters like `İ` do not corrupt `<summary>`/`</summary>` offsets.
+    // Unicode case-expanding characters like İ do not corrupt summary offsets.
     const istanbul = "<details><summary>İstanbul</summary>\n\n- [x] B\n\n</details>\n";
     const doc1 = parseMd(istanbul);
     expect(doc1.firstChild?.firstChild?.textContent).toBe("İstanbul");

@@ -1,12 +1,4 @@
-// Wiki editor schema on Milkdown 7 (ProseMirror + remark), the same in the browser and on the server.
-// The markdown is the source of truth and the round trip md → editor → md must not change the text.
-// What plain markdown does not know becomes a first-class node/mark or an atom that comes out identical:
-// - `highlight` mark: ==highlighted text==;
-// - `toggle` / `toggle_summary`: <details><summary>...</summary>\n\n...\n\n</details>;
-// - `wiki_mention`: opaque entity reference @(vanr:<kind>:<id>);
-// - `wiki_link`: [[target]], [[target|text]], [[target#Heading]], [[target#^block]], ![[embed]];
-// - `wiki_raw`: %%comment%%, [!callout], $math$, #tag, ^block id, link reference and
-//   definition (`[x][ref]`, `[ref]: url`), a lone `<br>`, $$ and %% blocks.
+// Milkdown 7 schema for wiki Markdown round-trips (highlight, toggle, wiki_mention, wiki_link, wiki_raw).
 import { remarkStringifyOptionsCtx } from "@milkdown/kit/core";
 import type { Ctx, MilkdownPlugin } from "@milkdown/kit/ctx";
 import { commonmark, syncHeadingIdPlugin } from "@milkdown/kit/preset/commonmark";
@@ -98,8 +90,6 @@ type MdNode = {
 
 const atom = (raw: string): MdNode =>
   rawKind(raw) === "link" ? { type: "wikiLink", value: raw } : { type: "wikiRaw", value: raw };
-
-// ---- Micromark highlight (`==text==`) helpers (O(N) resolver + GFM autolink boundary reservation).
 
 const UNICODE_WS = /\s/;
 

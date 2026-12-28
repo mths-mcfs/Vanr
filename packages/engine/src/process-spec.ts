@@ -1,12 +1,4 @@
-// Process spec: the canonical, versioned description of a process (how the work is done), shared by the
-// server's durable motor and the web editor. A process is a directed acyclic graph of steps with a single
-// entry. Each step declares what it reads (its context slice), which model profile runs it, its budget and
-// timeout caps, and optionally where it sits on the canvas (`ui`).
-//
-// The editor shows the same spec three ways: a document outline, a flow graph and a code stub. Each view
-// carries the whole step, so going spec -> view -> spec gives back the same spec, positions included.
-//
-// Pure: depends only on zod, so the server and the browser import it.
+// Canonical process DAG spec (zod-only, shared by server and web) with lossless Flow/Document/Code views.
 import { z } from "zod";
 
 export const PROCESS_SPEC_VERSION = 1;
@@ -644,8 +636,6 @@ function check(draft: ProcessSpec): { spec: ProcessSpec; issues: ProcessSpecIssu
   return result.ok ? { spec: result.spec, issues: [] } : { spec: draft, issues: result.issues };
 }
 
-// ---- Flow view ----
-
 export interface FlowNode {
   id: string;
   /** Canvas position: the step's `ui`. Absent until the step is placed. */
@@ -712,8 +702,6 @@ export function applyFlowEditToSpec(
   return rebuild(entryBase, steps, edges);
 }
 
-// ---- Document view ----
-
 export interface DocSection {
   step: ProcessStep;
   /** Depth from the entry along the longest path: steps on the same level can run side by side. */
@@ -777,8 +765,6 @@ export function applyDocEditToSpec(
     edges,
   );
 }
-
-// ---- Code view ----
 
 const CODE_HEAD = 'import type { ProcessSpec } from "@vanr/engine/process-spec";\n\nexport default ';
 const CODE_TAIL = " satisfies ProcessSpec;\n";

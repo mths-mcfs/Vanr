@@ -1,7 +1,3 @@
-// The Voyage response is outside data: exactly one vector per text, unique indices covering 0..n-1, the
-// right dimension, finite numbers and a non-negative token count, or the call fails and nothing is stored.
-// Local embedder and reranker enforce strict loopback URLs (127.0.0.1, ::1, localhost), refuse redirects
-// off loopback, and project arbitrary dimensions onto EMBED_DIMS (1024).
 import { describe, expect, test } from "bun:test";
 import {
   assertLoopbackUrl,
@@ -132,7 +128,6 @@ describe("localEmbedder and localReranker", () => {
     expect(pa).toHaveLength(EMBED_DIMS);
     expect(pb).toHaveLength(EMBED_DIMS);
     const dot = (x: number[], y: number[]) => x.reduce((s, v, i) => s + v * (y[i] as number), 0);
-    // Exact cosine similarity preserved after zero-padding normalized vectors: (12+12)/(5*5) = 0.96.
     expect(dot(pa, pb)).toBeCloseTo(0.96, 10);
     expect(pa.slice(3).every((x) => x === 0)).toBe(true);
 
@@ -147,7 +142,7 @@ describe("localEmbedder and localReranker", () => {
     expect(pe).toHaveLength(EMBED_DIMS);
     expect(pe[0]).toBeCloseTo(1 / Math.sqrt(EMBED_DIMS), 10);
 
-    // S9: large values (> halfvec max 65504 and huge overflow-prone values) normalize safely into [-1, 1]; all-zero rejected.
+    // Values exceeding halfvec max (65504) normalize into [-1, 1]; all-zero vectors are rejected.
     const huge = [70_000, ...new Array<number>(EMBED_DIMS - 1).fill(0)];
     const ph = projectEmbedding(huge);
     expect(ph[0]).toBeCloseTo(1, 10);
@@ -157,7 +152,6 @@ describe("localEmbedder and localReranker", () => {
     expect(projectEmbedding(overflow)[0]).toBeCloseTo(1, 10);
     expect(() => projectEmbedding(new Array<number>(EMBED_DIMS).fill(0))).toThrow("zero embedding");
 
-    // Voyage parser rejects all-zero and normalizes out-of-halfvec-range vectors.
     await expect(
       embedWith({
         data: [

@@ -1,6 +1,4 @@
-// Resumable upload: opens (or resumes) an upload session, sends the file in parts in order, and after a
-// dropped connection asks the server where it stopped and goes on from there. A 409 with another offset
-// (another tab sent the same part) is reconciled with the server; other request errors are not retried.
+// Resumable upload: sends parts sequentially and reconciles 409 upload.offset_mismatch with the server.
 import type * as T from "@vanr/contract";
 import type { StartUploadBody } from "./api/files.ts";
 import type { Api } from "./client.ts";

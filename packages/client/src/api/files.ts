@@ -1,4 +1,3 @@
-// The workspace's files: versions, text extraction, uploads (simple and resumable), downloads and trash.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { DOWNLOAD, endpoint as e, NOTHING } from "../endpoint.ts";

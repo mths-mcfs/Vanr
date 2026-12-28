@@ -293,7 +293,6 @@ export interface AssignmentProof {
   url: string | null;
 }
 
-/** The six work states. */
 export type WorkStateName = "blocked_on_you" | "done" | "due" | "failed" | "running" | "stopped";
 
 /** Body of `createAssignment`. */

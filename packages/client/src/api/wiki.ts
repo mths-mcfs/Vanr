@@ -1,4 +1,3 @@
-// The wiki: pages with versions, drafts, metadata, the link graph, trash, import and export.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { DOWNLOAD, endpoint as e, NOTHING } from "../endpoint.ts";

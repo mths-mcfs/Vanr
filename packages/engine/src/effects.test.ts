@@ -70,7 +70,6 @@ describe("gate: class × flags × destination table", () => {
   }
 
   test("browser: an outside read that closes the rule of two asks a person", () => {
-    // It already has a login (B) and already acted outside (C); reading external content now would join all three.
     const r = run(B, { flag: "C", source: "browser_click" });
     const d = gate(r, call("K0", NONE, [A]));
     expect(d.kind).toBe("ask");
@@ -83,7 +82,6 @@ describe("gate: class × flags × destination table", () => {
       [A, B, C],
       [A, B],
     ]) {
-      // Without the policy, the same call belongs to the rule of two (the model reviewer may decide).
       expect(reviewable(gate(run(...flags), call("K2", ALLOWED)))).toBe(true);
       const d = gate(run(...flags), { ...call("K2", ALLOWED), policy: "ask" });
       expect(d).toMatchObject({ kind: "ask", reason: "policy" });
@@ -146,7 +144,6 @@ describe("payload hash", () => {
 });
 
 describe("request shortcuts: always allow and reviewer", () => {
-  // Every combination of class × run flags × destination × workspace rule.
   const flagSets: RiskReason[][] = [[], [A], [B], [A, B]];
   const dests = [NONE, INTERNAL, PUBLIC, ALLOWED, STRANGER];
   const all = EFFECT_CLASSES.flatMap((effect) =>
@@ -183,10 +180,8 @@ describe("request shortcuts: always allow and reviewer", () => {
         expect(["rule_of_two", "untrusted_public"]).toContain((c.decision as { reason: string }).reason);
         expect(["K1", "K2"]).toContain(c.effect);
       }
-      // The two shortcuts never both apply to the same request.
       expect(rememberable(c.decision) && reviewable(c.decision)).toBe(false);
     }
-    // There are cases of each (the sweep is not empty).
     expect(all.some((c) => rememberable(c.decision))).toBe(true);
     expect(all.some((c) => reviewable(c.decision))).toBe(true);
   });
@@ -198,7 +193,6 @@ describe("request shortcuts: always allow and reviewer", () => {
     const spread = Array.from({ length: 50 }, (_, i) => (i % 5 === 0 ? "ask" : "allow") as "ask" | "allow");
     expect(breakerOpen(spread)).toBe(true);
     expect(breakerOpen(spread.slice(0, 45))).toBe(false);
-    // A request older than 50 verdicts does not count.
     expect(breakerOpen([...Array(50).fill("allow"), ...Array(20).fill("ask")])).toBe(false);
   });
 });

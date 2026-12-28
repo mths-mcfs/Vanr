@@ -1,7 +1,4 @@
-// CSV round trip. Reading follows RFC 4180 (quotes, doubled quotes, line breaks inside a field, BOM, a
-// `,` `;` or tab separator detected on the first line) and writing neutralizes formulas: a cell that starts
-// with = + - @ tab or CR gets an apostrophe in front, so Excel and Sheets do not run it (CSV injection,
-// OWASP). A negative number stays as it is. On the way back, the apostrophe is removed.
+// RFC 4180 CSV round trip with formula-injection neutralization (apostrophe prefix on = + - @ tab CR).
 import { isCalendarIso, isCheckboxWord, type PropDef, type PropOption } from "../props";
 
 export interface CsvLimits {
@@ -205,8 +202,6 @@ function quote(cell: string): string {
 export function toCsv(rows: readonly (readonly string[])[]): string {
   return rows.map((r) => r.map((c) => quote(protectCell(c))).join(",")).join("\r\n");
 }
-
-// ---------- schema inference on import ----------
 
 const URL_RE = /^https?:\/\/\S+$/i;
 

@@ -1,6 +1,3 @@
-// The invalidation table: it covers every event of the server's table (or says why the event changes
-// nothing cached), its keys name real methods inside the event's workspace, and an event refetches only
-// the queries under its keys.
 import { describe, expect, test } from "bun:test";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { Message } from "@vanr/contract";
@@ -316,7 +313,6 @@ describe("invalidation table", () => {
         for (const k of Object.keys(hits)) hits[k] = 0;
       };
 
-      // Base events refetch listIssueLinks in workspace "w" only.
       for (const event of [
         { type: "base.rows", payload: { baseId: "db_1", tableId: "t_1" }, scope: { kind: "workspace" } },
         { type: "base.updated", payload: { baseId: "db_1" }, scope: { kind: "workspace" } },
@@ -328,7 +324,6 @@ describe("invalidation table", () => {
         expect(hits["w2:links"], event.type).toBe(0);
       }
 
-      // File events (create/restore, update, delete) refetch getIssueActivity and listIssueLinks in "w" only.
       for (const event of [
         { type: "file.created", payload: { fileId: "f_1", channelId: null }, scope: { kind: "workspace" } },
         { type: "file.updated", payload: { fileId: "f_1", channelId: null }, scope: { kind: "workspace" } },
@@ -342,7 +337,6 @@ describe("invalidation table", () => {
         expect(hits["w2:links"], event.type).toBe(0);
       }
 
-      // Project and sector events refetch activity, files, notifications, counts, and links in "w" only.
       for (const event of [
         { type: "project.updated", payload: { projectId: "prj_1" }, scope: { kind: "workspace" } },
         { type: "project.deleted", payload: { projectId: "prj_1" }, scope: { kind: "workspace" } },
@@ -430,7 +424,6 @@ describe("incremental message cache patching", () => {
     const getThreadKey = queryKey(client, "getThread", { workspaceId: "w", threadId: "msg_root" });
     const listThreadsKey = queryKey(client, "listThreads", { workspaceId: "w" });
 
-    // Mount an active observer on liveKey so any invalidation would trigger a real fetch.
     const liveObserver = new QueryObserver(qc, {
       queryKey: liveKey,
       queryFn: () =>
@@ -450,7 +443,6 @@ describe("incremental message cache patching", () => {
     qc.setQueryData(listThreadsKey, { threads: [], nextCursor: null });
     const off = liveObserver.subscribe(() => {});
 
-    // 1. Main feed message arrives: appended to live page (trimmed to limit: 2), zero refetch.
     const m3 = makeMessage({ id: "msg_3", body: "brand new", createdAt: "2026-11-03T10:05:00.000Z" });
     await invalidateForEvent(
       qc,
@@ -461,19 +453,16 @@ describe("incremental message cache patching", () => {
     expect(fetches).toBe(0);
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
     expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_2", "msg_3"]);
-    // Historical cursor page, threads, other channels/workspaces/clients are untouched.
     expect((qc.getQueryData(cursorKey) as Message[]).map((m) => m.id)).toEqual(["msg_1"]);
     expect(qc.getQueryState(cursorKey)?.isInvalidated).toBe(false);
     expect((qc.getQueryData(threadKey) as Message[]).map((m) => m.id)).toEqual(["msg_root", "msg_r1"]);
     expect((qc.getQueryData(otherChannelKey) as Message[]).map((m) => m.id)).toEqual(["msg_1"]);
     expect((qc.getQueryData(otherWsKey) as Message[]).map((m) => m.id)).toEqual(["msg_1"]);
     expect((qc.getQueryData(otherClientKey) as Message[]).map((m) => m.id)).toEqual(["msg_1"]);
-    // Derived unread/list invalidations are preserved.
     expect(qc.getQueryState(channelsKey)?.isInvalidated).toBe(true);
     expect(qc.getQueryState(dmsKey)?.isInvalidated).toBe(true);
     expect(qc.getQueryState(getThreadKey)?.isInvalidated).toBe(false);
 
-    // 2. Duplicate message.posted with same id deduplicates in place.
     const m3Dup = makeMessage({
       id: "msg_3",
       body: "brand new",
@@ -491,7 +480,6 @@ describe("incremental message cache patching", () => {
       ["msg_3", 1],
     ]);
 
-    // 3. Routine test opener stays out of the main feed.
     const routineTest = makeMessage({
       id: "msg_rt",
       body: "routine test",
@@ -510,7 +498,6 @@ describe("incremental message cache patching", () => {
     );
     expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_2", "msg_3"]);
 
-    // 4. Thread reply patches ONLY its thread page (preserving root + limit cap) and invalidates thread summaries.
     const reply2 = makeMessage({
       id: "msg_r2",
       body: "second reply",
@@ -590,7 +577,6 @@ describe("incremental message cache patching", () => {
     qc.setQueryData(threadKey, {});
     qc.setQueryData(threadsKey, { threads: [], nextCursor: null });
 
-    // Edit existing message: updated in both live and cursor pages without invalidating message lists.
     const edited = { ...m1, body: "v2", editedAt: "2026-11-03T10:02:00.000Z" };
     await invalidateForEvent(
       qc,
@@ -607,7 +593,6 @@ describe("incremental message cache patching", () => {
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
     expect(qc.getQueryState(cursorKey)?.isInvalidated).toBe(false);
 
-    // Edit for a message not present in cache never inserts it.
     await invalidateForEvent(
       qc,
       {
@@ -620,7 +605,6 @@ describe("incremental message cache patching", () => {
     );
     expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_1", "msg_2"]);
 
-    // Delete marks msg_1 as tombstone, scrubs quoting excerpt on msg_2, and invalidates pins/thread lists.
     await invalidateForEvent(
       qc,
       {
@@ -641,7 +625,6 @@ describe("incremental message cache patching", () => {
     expect(qc.getQueryState(threadKey)?.isInvalidated).toBe(true);
     expect(qc.getQueryState(threadsKey)?.isInvalidated).toBe(true);
 
-    // Late post echo cannot resurrect the deleted tombstone.
     await invalidateForEvent(
       qc,
       { type: "message.posted", payload: { message: edited }, scope: { kind: "channel", channelId: "ch_1" } },
@@ -704,7 +687,6 @@ describe("incremental message cache patching", () => {
     );
     expect(qc.getQueryState(issuesKey)?.isInvalidated).toBe(true);
 
-    // Channel resync invalidates ch_1's message cache while leaving ch_2 intact.
     await invalidateForChannelResync(qc, "w", "ch_1", client);
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
     expect(qc.getQueryState(otherChannelKey)?.isInvalidated).toBe(false);
@@ -738,7 +720,6 @@ describe("incremental message cache patching", () => {
     });
     qc.setQueryData(cursorKey, [m1, m2]);
 
-    // Retracted message republished via message.posted updates in place in the cursor page.
     const retractedM1 = makeMessage({
       ...m1,
       body: "",
@@ -760,7 +741,6 @@ describe("incremental message cache patching", () => {
     expect(afterRetract[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
     expect(qc.getQueryState(cursorKey)?.isInvalidated).toBe(true);
 
-    // Reset cursor page to clean state; a brand-new message.posted still does not append or invalidate it.
     qc.setQueryData(cursorKey, afterRetract);
     const m4 = makeMessage({ id: "msg_4", body: "brand new", createdAt: "2026-11-03T10:10:00.000Z" });
     await invalidateForEvent(
@@ -798,7 +778,6 @@ describe("incremental message cache patching", () => {
     });
 
     const recovered = makeMessage({ id: "msg_recovered", body: "back online" });
-    // Mount active observer while server fails so the active query settles into status="error", fetchStatus="idle".
     const observer = new QueryObserver<Message[]>(qc, {
       queryKey: errorKey,
       queryFn: async () => {
@@ -819,7 +798,6 @@ describe("incremental message cache patching", () => {
     const off = observer.subscribe(() => {});
     await settledError;
 
-    // Stale-data error query: had data previously, then a refetch failed.
     qc.setQueryData(staleErrorKey, [makeMessage({ id: "msg_old", body: "stale" })]);
     await qc
       .fetchQuery({
@@ -835,7 +813,6 @@ describe("incremental message cache patching", () => {
     expect(qc.getQueryState(staleErrorKey)?.status).toBe("error");
     expect(qc.getQueryState(errorKey)?.fetchStatus).toBe("idle");
 
-    // Flip server back online and emit a realtime message event: error query recovers via invalidation.
     shouldFail = false;
     const fetchesBeforeEvent = fetches;
 
@@ -854,7 +831,6 @@ describe("incremental message cache patching", () => {
     expect(qc.getQueryState(errorKey)?.status).toBe("success");
     expect((qc.getQueryData(errorKey) as Message[]).map((m) => m.id)).toEqual(["msg_recovered"]);
     expect(qc.getQueryState(staleErrorKey)?.isInvalidated).toBe(true);
-    // Healthy page still patched directly without invalidation.
     expect(qc.getQueryState(healthyKey)?.isInvalidated).toBe(false);
     expect((qc.getQueryData(healthyKey) as Message[]).map((m) => m.id)).toEqual(["msg_ok", "msg_recovered"]);
 
@@ -944,7 +920,6 @@ describe("incremental message cache patching", () => {
       scope: { kind: "channel" as const, channelId: "ch_1" },
     };
 
-    // Emit twice to verify absolute idempotent assignment (4, never incremented to 8).
     await invalidateForEvent(qc, infoEvent, "w", client);
     const refAfterFirst = qc.getQueryData(liveKey);
     await invalidateForEvent(qc, infoEvent, "w", client);
@@ -957,7 +932,6 @@ describe("incremental message cache patching", () => {
     expect(qc.getQueryState(listThreadsKey)?.isInvalidated).toBe(true);
     expect(qc.getQueryState(channelThreadsKey)?.isInvalidated).toBe(true);
 
-    // Subsequent channel message.posted keeps root's patched replyCount intact.
     const nextPost = makeMessage({
       id: "msg_next",
       body: "follow-up in channel",
@@ -1022,7 +996,6 @@ describe("incremental message cache patching", () => {
     expect(qc.getQueryState(liveKey)?.status).toBe("pending");
     expect(qc.getQueryState(liveKey)?.fetchStatus).toBe("fetching");
 
-    // Post arrives while the very first fetch has no cached data yet.
     await invalidateForEvent(
       qc,
       { type: "message.posted", payload: { message: posted }, scope: { kind: "channel", channelId: "ch_1" } },
@@ -1030,7 +1003,6 @@ describe("incremental message cache patching", () => {
       client,
     );
 
-    // Now release the stale pre-event empty response; it must not overwrite the restarted fetch.
     releaseFirst?.([]);
     await Promise.resolve();
     await Promise.resolve();
@@ -1071,11 +1043,9 @@ describe("incremental message cache patching", () => {
     });
     qc.setQueryData(liveKey, [root]);
 
-    // Simulate reconnect/resync invalidating an inactive channel page.
     await invalidateForChannelResync(qc, "w", "ch_1", client);
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
 
-    // Partial realtime events while inactive must NOT clear isInvalidated.
     await invalidateForEvent(
       qc,
       {
@@ -1100,7 +1070,6 @@ describe("incremental message cache patching", () => {
     );
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
 
-    // Remounting with staleTime: Infinity must still trigger the resync refetch and recover missed history.
     let fetches = 0;
     const serverSnapshot = [{ ...root, replyCount: 2 }, missed, afterReconnect];
     const observer = new QueryObserver<Message[]>(qc, {
@@ -1172,8 +1141,6 @@ describe("incremental message cache patching", () => {
       },
     });
 
-    // 1. Cached moved thread root republished via message.posted: never inserted (m1 is NOT evicted),
-    // and routes to fallback reconciliation in case `return` cleared `source_channel_id` on the server.
     const cachedMovedRoot = makeMessage({
       id: "msg_moved_cached",
       body: "moved out earlier",
@@ -1193,12 +1160,9 @@ describe("incremental message cache patching", () => {
     expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_1", "msg_2"]);
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
 
-    // Reset liveKey to clean non-invalidated state before testing ambiguous uncached moved thread roots.
     qc.setQueryData(liveKey, [m1, m2]);
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
 
-    // 2. Moved thread root with replies (not in getThread cache) republished via message.posted:
-    // never blindly inserted (m1 is NOT evicted); falls back to invalidation to verify with server.
     const movedWithReplies = makeMessage({
       id: "msg_moved_root",
       body: "moved thread root",
@@ -1219,7 +1183,6 @@ describe("incremental message cache patching", () => {
     expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_1", "msg_2"]);
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
 
-    // 3. In-place replacement for a message already present on a cursor page still works directly.
     const retractedM0 = makeMessage({
       ...m0,
       body: "",
@@ -1288,7 +1251,6 @@ describe("incremental message cache patching", () => {
     });
     qc.setQueryData(liveKey, [hydratedReply]);
 
-    // Shared republishMessage event scrubs the quoted excerpt while omitting reader-hydrated runId/usage/extras.
     const sharedRepublish = makeMessage({
       id: "msg_agent",
       author: { type: "agent", id: "agt_1" },
@@ -1331,12 +1293,9 @@ describe("incremental message cache patching", () => {
     ]);
     expect(afterQuoteScrub?.memories).toEqual([{ id: "mem_1", agentId: "agt_1", text: "saved fact" }]);
     expect(afterQuoteScrub?.receipts).toEqual({ viewedBy: ["agt_1"], claimedBy: [], handled: [] });
-    // Quote scrub masks immediately AND schedules fallback reconciliation against the server.
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
 
-    // Reset clean state before testing retraction republish.
     if (afterQuoteScrub !== undefined) qc.setQueryData(liveKey, [afterQuoteScrub]);
-    // Retraction republish clears body & memories and applies reverted actions while still keeping runId/usage.
     const revertedAction = { ...action, revertedAt: "2026-11-03T10:05:00.000Z", reverterUserId: "usr_ada" };
     const retractedRepublish = makeMessage({
       id: "msg_agent",
@@ -1421,7 +1380,6 @@ describe("incremental message cache patching", () => {
     });
     const off = observer.subscribe(() => {});
 
-    // 1. Trigger in-flight refetch on [mA]; message.updated for unseen msg_b arrives mid-fetch.
     const firstStarted = new Promise<void>((resolve) => {
       onNextFetchStart = resolve;
     });
@@ -1452,7 +1410,6 @@ describe("incremental message cache patching", () => {
     ]);
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
 
-    // 2. Same race for message.deleted on unseen msg_c during an in-flight refetch.
     freshSnapshot = [mA, mBv2, mCDeleted];
     const thirdStarted = new Promise<void>((resolve) => {
       onNextFetchStart = resolve;
@@ -1483,7 +1440,6 @@ describe("incremental message cache patching", () => {
       ["msg_c", "2026-11-03T09:11:00.000Z"],
     ]);
 
-    // 3. Once idle, message.updated for an unseen ID must NOT insert it or trigger a refetch.
     expect(qc.getQueryState(liveKey)?.fetchStatus).toBe("idle");
     await invalidateForEvent(
       qc,
@@ -1534,7 +1490,6 @@ describe("incremental message cache patching", () => {
       createdAt: "2026-11-03T08:00:00.000Z",
     });
 
-    // Seed an inactive query that must remain invalidated (no refetch) until remounted.
     qc.setQueryData(inactiveCursorKey, [oldCursorMsg]);
 
     let activeFetches = 0;
@@ -1564,10 +1519,8 @@ describe("incremental message cache patching", () => {
     expect(qc.getQueryState(liveKey)?.fetchStatus).toBe("fetching");
     expect(qc.getQueryData(liveKey)).toBeUndefined();
 
-    // Resync arrives while the active query is still on its initial pending fetch.
     await invalidateForChannelResync(qc, "w", "ch_1", client);
 
-    // Releasing the stale pre-resync fetch must not clobber the restarted fetch.
     releaseFirst?.([preResync]);
     await Promise.resolve();
     await Promise.resolve();
@@ -1577,7 +1530,6 @@ describe("incremental message cache patching", () => {
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
     expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_post_resync"]);
 
-    // Inactive query stayed invalidated without fetching until remount.
     expect(qc.getQueryState(inactiveCursorKey)?.isInvalidated).toBe(true);
     let inactiveFetches = 0;
     const remountObserver = new QueryObserver<Message[]>(qc, {
@@ -1623,7 +1575,6 @@ describe("incremental message cache patching", () => {
     });
     qc.setQueryData(liveKey, [m1]);
 
-    // Moved thread root with 0 replies and no getThread cache entry, republished with a scrubbed quote.
     const movedRootScrubbed = makeMessage({
       id: "msg_moved_quote_only",
       body: "moved root quoting deleted message",
@@ -1651,11 +1602,9 @@ describe("incremental message cache patching", () => {
       client,
     );
 
-    // Must not insert the ambiguous scrubbed-quote republish or evict m1; routes to fallback invalidation.
     expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_1"]);
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
 
-    // A normal brand-new post with an active (non-empty) quote still patches directly without invalidation.
     qc.setQueryData(liveKey, [m1]);
     const normalQuotePost = makeMessage({
       id: "msg_normal_quote",
@@ -1704,7 +1653,6 @@ describe("incremental message cache patching", () => {
     });
     qc.setQueryData(liveKey, [initial]);
 
-    // Edit #2 arrives first.
     const edit2 = makeMessage({
       ...initial,
       body: "edit #2 (latest)",
@@ -1719,7 +1667,6 @@ describe("incremental message cache patching", () => {
     expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("edit #2 (latest)");
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
 
-    // Edit #1 (strictly older editedAt) arrives late: ignored without invalidation.
     const edit1Older = makeMessage({
       ...initial,
       body: "edit #1 (stale)",
@@ -1738,7 +1685,6 @@ describe("incremental message cache patching", () => {
     expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("edit #2 (latest)");
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
 
-    // Late unedited message.posted echo (editedAt: null) cannot regress edit #2 either.
     await invalidateForEvent(
       qc,
       {
@@ -1752,7 +1698,6 @@ describe("incremental message cache patching", () => {
     expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("edit #2 (latest)");
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
 
-    // Same-millisecond tie with a different body: never overwrites edit #2; routes to fallback reconciliation.
     const edit1SameMs = makeMessage({
       ...initial,
       body: "edit #1 (same ms)",
@@ -1787,7 +1732,6 @@ describe("incremental message cache patching", () => {
     });
     qc.setQueryData(liveKey, [m1, m2]);
 
-    // New message with identical millisecond createdAt as the newest boundary row at limit: fallback, no eviction.
     const sameNewestMs = makeMessage({
       id: "msg_b",
       body: "same ms as newest",
@@ -1806,7 +1750,6 @@ describe("incremental message cache patching", () => {
     expect((qc.getQueryData(liveKey) as Message[]).map((m) => m.id)).toEqual(["msg_a", "msg_c"]);
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
 
-    // Same-millisecond eviction cut tie (two oldest rows share createdAt when a newer message pushes over limit).
     const t1 = makeMessage({ id: "msg_t1", body: "tie 1", createdAt: "2026-11-03T10:00:00.000Z" });
     const t2 = makeMessage({ id: "msg_t2", body: "tie 2", createdAt: "2026-11-03T10:00:00.000Z" });
     qc.setQueryData(liveKey, [t1, t2]);
@@ -1844,7 +1787,6 @@ describe("incremental message cache patching", () => {
     });
     qc.setQueryData(liveKey, [root]);
 
-    // Concurrent edit carrying stale lower replyCount (2) must not regress cached replyCount (4).
     const editedRoot = makeMessage({
       ...root,
       body: "v2 edited",
@@ -1865,7 +1807,6 @@ describe("incremental message cache patching", () => {
     expect(afterEdit?.body).toBe("v2 edited");
     expect(afterEdit?.replyCount).toBe(4);
 
-    // Authoritative thread.info_changed can still lower replyCount (e.g. after a reply deletion).
     await invalidateForEvent(
       qc,
       {
@@ -1891,7 +1832,6 @@ describe("incremental message cache patching", () => {
       query: { limit: 50 },
     });
 
-    // 1. Entering retraction (un-retracted -> retracted) still patches cleanly in place with editedAt: null.
     const original = makeMessage({
       id: "msg_ret",
       author: { type: "agent", id: "agt_1" },
@@ -1920,12 +1860,9 @@ describe("incremental message cache patching", () => {
     expect((qc.getQueryData(liveKey) as Message[])[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
 
-    // Reset to clean retracted state so step 2 tests delayed original echo directly.
     qc.setQueryData(liveKey, [retracted]);
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(false);
 
-    // 2. Delayed original message.posted arriving after retraction must NOT restore body or clear meta.retracted;
-    //    it routes to fallback invalidation instead.
     await invalidateForEvent(
       qc,
       {
@@ -1940,8 +1877,6 @@ describe("incremental message cache patching", () => {
     expect((qc.getQueryData(liveKey) as Message[])[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
 
-    // 3. After message.deleted scrubs Q's replyTo.excerpt to "", a delayed message.posted for Q
-    //    (editedAt: null, original non-empty excerpt) must NOT resurrect the deleted excerpt.
     const target = makeMessage({
       id: "msg_target",
       body: "Secret target",
@@ -1991,7 +1926,6 @@ describe("incremental message cache patching", () => {
     expect((qc.getQueryData(liveKey) as Message[])[1]?.meta.replyTo?.excerpt).toBe("");
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
 
-    // 4. Delayed message.posted echo cannot un-delete a file attachment's deleted flag.
     const withDeletedFile = makeMessage({
       id: "msg_file",
       body: "Attachment",
@@ -2075,8 +2009,6 @@ describe("incremental message cache patching", () => {
     });
     const off = observer.subscribe(() => {});
 
-    // 1. Delayed undo snapshot of the retracted post arrives after redo:
-    //    masks immediately before refetch resolves, then server reconciliation restores the redone post.
     const delayedUndoPost = makeMessage({
       ...redonePost,
       body: "",
@@ -2097,19 +2029,15 @@ describe("incremental message cache patching", () => {
     );
     await firstFetchStarted;
 
-    // Immediately masked while reconciliation fetch is in flight.
     expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("");
     expect((qc.getQueryData(liveKey) as Message[])[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
     expect(fetches).toBe(1);
 
-    // Server returns canonical redone state -> post is restored.
     releaseFetch?.([redonePost, redoneQuote]);
     await postPromise;
     expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("Restored agent answer");
     expect((qc.getQueryData(liveKey) as Message[])[0]?.meta.retracted).toBeUndefined();
 
-    // 2. Delayed undo snapshot of the quoting message (editedAt: null, excerpt: "") arrives after redo:
-    //    scrubs quote immediately before refetch resolves, then server reconciliation restores the quote excerpt.
     const delayedUndoQuote = makeMessage({
       ...redoneQuote,
       meta: {
@@ -2175,8 +2103,6 @@ describe("incremental message cache patching", () => {
     qc.setQueryData(liveKey, [newerWithLiveFile]);
     qc.setQueryData(otherChannelKey, []);
 
-    // Older editedAt snapshot hydrated after the attachment was deleted arrives via message.updated:
-    // must NOT overwrite the newer body, and must trigger fallback reconciliation instead of dropping deleted: true.
     const staleWithDeletedFile = makeMessage({
       ...newerWithLiveFile,
       body: "older v1 body",
@@ -2198,7 +2124,6 @@ describe("incremental message cache patching", () => {
     expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("edited v2 body");
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
 
-    // Same for stale message.posted snapshot carrying newly deleted attachment.
     qc.setQueryData(liveKey, [newerWithLiveFile]);
     await invalidateForEvent(
       qc,
@@ -2213,7 +2138,6 @@ describe("incremental message cache patching", () => {
     expect((qc.getQueryData(liveKey) as Message[])[0]?.body).toBe("edited v2 body");
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
 
-    // Direct file.deleted event invalidates the file's channel messages without touching other channels.
     qc.setQueryData(liveKey, [newerWithLiveFile]);
     await invalidateForEvent(
       qc,
@@ -2305,7 +2229,6 @@ describe("incremental message cache patching", () => {
       },
     });
 
-    // Dispatch BOTH undo events back-to-back BEFORE the first refetch resolves (matching server republish loop).
     const firstStarted = nextFetch();
     const firstPromise = invalidateForEvent(
       qc,
@@ -2334,7 +2257,6 @@ describe("incremental message cache patching", () => {
     );
     await secondStarted;
 
-    // BOTH the post body AND the quote excerpt must be masked immediately while refetch is still pending!
     const whileFetching = qc.getQueryData(liveKey) as Message[];
     expect(whileFetching[0]?.body).toBe("");
     expect(whileFetching[0]?.meta.retracted?.actorUserId).toBe("usr_ada");
@@ -2342,7 +2264,6 @@ describe("incremental message cache patching", () => {
     expect(qc.getQueryState(liveKey)?.isInvalidated).toBe(true);
     expect(fetches).toBe(2);
 
-    // Resolve the replacement fetch with canonical redone state (and release stale fetch #1 afterwards).
     resolvers[1]?.([redonePost, redoneQuote]);
     await secondPromise;
     resolvers[0]?.([delayedUndoPost, delayedUndoQuote]);
@@ -2411,7 +2332,6 @@ describe("incremental message cache patching", () => {
     expect(qc.getQueryState(liveKey)?.fetchStatus).toBe("fetching");
     expect(qc.getQueryData(liveKey)).toBeUndefined();
 
-    // Deliver file.deleted while the initial empty-cache fetch is in flight.
     await invalidateForEvent(
       qc,
       {
@@ -2423,7 +2343,6 @@ describe("incremental message cache patching", () => {
       client,
     );
 
-    // Release the stale pre-deletion response (deleted: false); it must not win.
     releaseFirst?.([staleWithLiveFile]);
     await Promise.resolve();
     await Promise.resolve();
@@ -2529,7 +2448,6 @@ describe("incremental message cache patching", () => {
       expect(qc.getQueryData(conv)).toBeUndefined();
 
       await invalidateForEvent(qc, ev, "w", client);
-      // Stale initial fetch resolves after the event; the reconciled second fetch must win.
       releaseFirst?.({ id: "ecv_1", runtime: { autoReplyStop: null } });
       await Promise.resolve();
       await Promise.resolve();

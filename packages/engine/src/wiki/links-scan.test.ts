@@ -1,8 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { parseWikiLinks } from "./links";
 
-// The link parser on the worst texts at a page's maximum size: one pass, no backtracking. What it finds is
-// fixed by links.test.ts.
 describe("the link parser's scans", () => {
   test("the worst inputs at the page's maximum size finish in a few milliseconds", () => {
     const N = 500_000;

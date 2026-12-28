@@ -85,10 +85,8 @@ describe("incoming ICS: busy time only", () => {
       "UID:o\r\nDTSTART:20261103T090000Z\r\nDTEND:20261103T100000Z\r\nRRULE:FREQ=WEEKLY;BYWEEKNO=45",
       "UID:good2\r\nDTSTART:20261104T140000Z\r\nDTEND:20261104T150000Z",
     );
-    // Strict mode (default) rejects the whole file so busy times aren't shown as free.
     expect(() => busyFromIcs(odd, range)).toThrow(IcsIncompleteError);
     expect(() => readBusyFromIcs(odd, range, { strict: true })).toThrow(IcsIncompleteError);
-    // Resilient mode keeps valid events and reports the skipped one.
     const resilient = readBusyFromIcs(odd, range);
     expect(iso(resilient.intervals)).toEqual([
       ["2026-11-02T14:00:00.000Z", "2026-11-02T15:00:00.000Z"],
@@ -118,7 +116,6 @@ describe("incoming ICS: busy time only", () => {
   });
 
   test("BYHOUR, BYMINUTE, multi-positional BYDAY and DTSTART with non-zero seconds", () => {
-    // BYHOUR and BYMINUTE expand into local times and skip times before DTSTART on the first day.
     const hm = cal(
       "UID:hm\r\nDTSTART:20261102T093000Z\r\nDTEND:20261102T100000Z\r\nRRULE:FREQ=DAILY;BYHOUR=9,14;BYMINUTE=15,45;COUNT=4",
     );
@@ -128,7 +125,6 @@ describe("incoming ICS: busy time only", () => {
       "2026-11-02T14:45:00.000Z",
       "2026-11-03T09:15:00.000Z",
     ]);
-    // BYHOUR alone inherits DTSTART's minute; BYMINUTE alone inherits DTSTART's hour; invalid values stay null.
     expect(ruleFromRrule("FREQ=DAILY;BYHOUR=0,9", new Date("2026-11-02T09:20:00Z"), "UTC")).toMatchObject({
       freq: "daily",
       times: ["00:20", "09:20"],
@@ -140,8 +136,6 @@ describe("incoming ICS: busy time only", () => {
     expect(ruleFromRrule("FREQ=DAILY;BYHOUR=24", new Date("2026-11-02T09:00:00Z"), "UTC")).toBeNull();
     expect(ruleFromRrule("FREQ=DAILY;BYMINUTE=-1", new Date("2026-11-02T09:00:00Z"), "UTC")).toBeNull();
     expect(ruleFromRrule("FREQ=DAILY;BYHOUR=", new Date("2026-11-02T09:00:00Z"), "UTC")).toBeNull();
-    // Multi-positional BYDAY across distinct weekdays (1MO, 2TU) and COUNT across the merged stream.
-    // Nov 2026: 1st MO = Nov 2, 2nd TU = Nov 10. Dec 2026: 1st MO = Dec 7, 2nd TU = Dec 8.
     const multi = cal(
       "UID:mp\r\nDTSTART:20261102T100000Z\r\nDTEND:20261102T110000Z\r\nRRULE:FREQ=MONTHLY;BYDAY=1MO,2TU;COUNT=3",
     );
@@ -151,7 +145,6 @@ describe("incoming ICS: busy time only", () => {
       "2026-11-10T10:00:00.000Z",
       "2026-12-07T10:00:00.000Z",
     ]);
-    // Same-weekday multi-positional BYDAY (1MO,3MO) works in both ruleFromRrule and busyFromIcs.
     const sameWd = cal(
       "UID:sw\r\nDTSTART:20261102T100000Z\r\nDTEND:20261102T110000Z\r\nRRULE:FREQ=MONTHLY;BYDAY=1MO,3MO",
     );
@@ -159,7 +152,6 @@ describe("incoming ICS: busy time only", () => {
       "2026-11-02T10:00:00.000Z",
       "2026-11-16T10:00:00.000Z",
     ]);
-    // Yearly without BYMONTH stays unsupported for positional BYDAY (single and multi-day), as do weekly/daily.
     for (const [uid, rule] of [
       ["yp", "FREQ=YEARLY;BYDAY=1MO,2TU"],
       ["ys", "FREQ=YEARLY;BYDAY=1MO"],
@@ -173,7 +165,6 @@ describe("incoming ICS: busy time only", () => {
       expect(() => busyFromIcs(ev, wide)).toThrow(IcsIncompleteError);
       expect(readBusyFromIcs(ev, wide).skipped).toEqual([{ uid, reason: "unsupported_rrule" }]);
     }
-    // Yearly WITH BYMONTH and positional BYDAY is accepted (Nov 2026: 1st Monday = Nov 2).
     const yearlyWithMonth = "FREQ=YEARLY;BYMONTH=11;BYDAY=1MO";
     expect(ruleFromRrule(yearlyWithMonth, new Date("2026-11-02T10:00:00Z"), "UTC")).toMatchObject({
       freq: "yearly",
@@ -189,7 +180,6 @@ describe("incoming ICS: busy time only", () => {
         ),
       ).map(([s]) => s),
     ).toEqual(["2026-11-02T10:00:00.000Z"]);
-    // BYSETPOS combined with BYHOUR/BYMINUTE or daily/weekly is rejected in strict mode and skipped when resilient.
     for (const [uid, rule] of [
       ["bsp-h", "FREQ=MONTHLY;BYDAY=MO;BYHOUR=9;BYSETPOS=1"],
       ["bsp-m", "FREQ=MONTHLY;BYDAY=MO;BYMINUTE=30;BYSETPOS=1"],
@@ -202,7 +192,6 @@ describe("incoming ICS: busy time only", () => {
       expect(() => busyFromIcs(ev, wide)).toThrow(IcsIncompleteError);
       expect(readBusyFromIcs(ev, wide).skipped).toEqual([{ uid, reason: "unsupported_rrule" }]);
     }
-    // DTSTART with non-zero seconds preserves the exact second offset and respects UNTIL.
     const secs = cal(
       "UID:s\r\nDTSTART:20261102T090030Z\r\nDTEND:20261102T090050Z\r\nRRULE:FREQ=DAILY;UNTIL=20261104T090029Z",
     );
@@ -235,23 +224,18 @@ describe("incoming ICS: busy time only", () => {
       }
       return { n, threw, incomplete, spent: ICS_EXPAND_STEPS - budget.steps };
     };
-    // The review's series: 999,999 minutes since 1990 end in 1991. Before, each one walked 200,000 steps
-    // (21,000 series would pass 4 billion); now each one leaves in a few steps, without touching the cap.
+    // Long-ago series (999,999 min since 1990) exits quickly without exhausting the step budget.
     const ended = run(
       "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:19900101T000000Z\r\nRRULE:FREQ=MINUTELY;COUNT=999999\r\nEND:VEVENT\r\n",
     );
     expect(ended.threw).toBe(false);
     expect(ended.n).toBeGreaterThan(20_000);
     expect(ended.spent).toBeLessThanOrEqual(ended.n * 10);
-    // A daily one with COUNT since 1990 can't be counted to today within the walk: the first one makes the file
-    // incomplete, after one walk.
     const old = run(
       "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:19900101T090000Z\r\nRRULE:FREQ=DAILY;COUNT=99999\r\nEND:VEVENT\r\n",
     );
     expect([old.threw, old.incomplete]).toEqual([false, true]);
     expect(old.spent).toBeLessThan(10_000);
-    // A large COUNT that reaches today and an endless daily one inside the window: both stop at the file's cap.
-    // They spend the whole budget and barely a step more.
     for (const ev of [
       "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:19900101T000000Z\r\nRRULE:FREQ=MINUTELY;COUNT=99999999\r\nEND:VEVENT\r\n",
       "BEGIN:VEVENT\r\nUID:x\r\nDTSTART:20261001T090000Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n",
@@ -264,7 +248,6 @@ describe("incoming ICS: busy time only", () => {
   }, 30_000);
 
   test("a series with COUNT from years ago still shows in the window, with the right count", () => {
-    // Every Monday at 10:00 since 2025-01-06, 98 times: the last one is on 2026-11-16 (6 + 97 weeks).
     const text = cal(
       "UID:w\r\nDTSTART:20250106T100000Z\r\nDTEND:20250106T110000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=98",
     );
@@ -317,7 +300,6 @@ describe("incoming ICS: busy time only", () => {
     ).toEqual([
       ["2026-03-06T05:00:00.000Z", "2026-03-07T05:00:00.000Z"],
       ["2026-03-07T05:00:00.000Z", "2026-03-08T05:00:00.000Z"],
-      // 8 March has 23 hours: it ends at 04:00Z, as the next day starts.
       ["2026-03-08T05:00:00.000Z", "2026-03-09T04:00:00.000Z"],
       ["2026-03-09T04:00:00.000Z", "2026-03-10T04:00:00.000Z"],
     ]);
@@ -328,7 +310,6 @@ describe("incoming ICS: busy time only", () => {
       "UID:c\r\nDTSTART:20100104T090000Z\r\nDTEND:20100104T100000Z\r\nRRULE:FREQ=DAILY;COUNT=7300",
     );
     expect(() => busyFromIcs(text, range)).toThrow(IcsIncompleteError);
-    // One that ended within the walk is fine: nothing in the window, and nothing missing.
     const ended = cal(
       "UID:e\r\nDTSTART:20100104T090000Z\r\nDTEND:20100104T100000Z\r\nRRULE:FREQ=DAILY;COUNT=30",
     );
@@ -376,9 +357,7 @@ describe("incoming ICS: busy time only", () => {
       "UID:n\r\nDTSTART;TZID=America/New_York:20261020T120000\r\nDURATION:PT1H\r\nRDATE;TZID=America/New_York;VALUE=PERIOD:20261031T120000/P1D,20261102T120000/PT24H",
     );
     expect(iso(busyFromIcs(text, range)).slice(-2)).toEqual([
-      // Noon to noon local: 25 hours, as New York leaves daylight saving time on November 1.
       ["2026-10-31T16:00:00.000Z", "2026-11-01T17:00:00.000Z"],
-      // Exact hours stay exact.
       ["2026-11-02T17:00:00.000Z", "2026-11-03T17:00:00.000Z"],
     ]);
   });

@@ -1,5 +1,3 @@
-// Usage ledger contract test. Every UsageLedger implementation runs it: the in-memory one
-// (usage.test.ts) and the Postgres one in the server.
 import { describe, expect, test } from "bun:test";
 import type { Usage } from "./models/types";
 import {

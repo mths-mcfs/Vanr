@@ -1,14 +1,4 @@
-// Business CI: checks an action against the workspace's official policies before it runs. A verdict has four
-// outcomes: approved, blocked, gap_evidence (a fact the policy needs is missing) and gap_criterion (no usable
-// policy covers the action).
-//
-// This module holds the parts with no model and no database: the deterministic stage over a policy's
-// machine-readable rules (`policy_spec_json`) and Base numbers, the cache key for the semantic reviewer and the
-// fail-closed reader of that reviewer's answer.
-//
-// The effect gate always wins. A verdict carries the gate's decision for the same call, and "approved" never
-// turns an "ask" into "allow": K3 stays with a person and the rule of two still asks. Business CI can only
-// add a reason to stop.
+// Business CI: deterministic policy check and semantic reviewer parsing; the effect gate always wins.
 import type { EffectClass } from "@vanr/contract";
 import { z } from "zod";
 import { filterSchema } from "./bases/view";

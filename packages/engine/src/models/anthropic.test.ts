@@ -1,6 +1,3 @@
-// The Anthropic response is outside data: what does not have the expected shape never reaches the ledger
-// or the tool runner. Usage with a broken iteration falls back to the top-level usage; a token count that
-// is not a non-negative integer, or a tool block without an id, fails the turn.
 import { describe, expect, test } from "bun:test";
 import type Anthropic from "@anthropic-ai/sdk";
 import { costUsd } from "../usage";

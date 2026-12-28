@@ -185,7 +185,7 @@ describe("the debounce queue", () => {
     expect(queue.pending("conv")).toEqual([]);
   });
 
-  /** Sol's probe: `a` fences at 10 and its save holds; `b` arrives during the save. */
+  /** Batch `a` fences at 10 and holds its save while `b` arrives. */
   function overlap(saveFails: boolean) {
     const { clock, advance } = manualClock();
     const runs: { at: number; ids: string[] }[] = [];

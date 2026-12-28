@@ -1,5 +1,3 @@
-// Connectors, the agent's own identity, GitHub, mail accounts, databases and the workspace's storage.
-
 import type * as T from "@vanr/contract";
 import { DEFAULT_MCP_SCOPES } from "@vanr/contract";
 import * as C from "../contract-schemas.ts";

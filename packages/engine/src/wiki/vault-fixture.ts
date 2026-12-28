@@ -1,8 +1,4 @@
-// A test vault in the Obsidian format: notes with the syntax the import has to understand (front matter
-// with properties, aliases, #tags, [[links]] with link text, heading and block, ![[embeds]], ^block ids,
-// callouts, %% comments, == highlights, tasks, tables, footnotes, math) and two binary attachments. It
-// serves the editor round trip (md → editor → md) and the zip import and export tests. Text written for
-// the test; it does not come from a real vault.
+// Synthetic Obsidian-format test vault fixture.
 
 export interface VaultFile {
   path: string;

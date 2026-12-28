@@ -1,9 +1,4 @@
-// Usage ledger, caps and telemetry of effect decisions.
-//
-// usage_lines: one row per model call (or per iteration of it: the advisor gets its own row).
-// usage_reservations + usage_reservation_scopes: reservations opened before each call.
-// budget_counters: recorded spend per scope and period; a reservation locks the counter row
-// (`FOR UPDATE`), so parallel reservations on the same scope go through one at a time.
+// Usage ledger, atomic scope-locked budget counters (FOR UPDATE), and effect-gate telemetry.
 import { sql } from "drizzle-orm";
 import {
   bigint,

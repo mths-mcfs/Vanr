@@ -1,4 +1,3 @@
-// Debates: rounds between agents and people that end in a synthesis and a verdict.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e } from "../endpoint.ts";

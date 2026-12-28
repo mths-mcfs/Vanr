@@ -1,4 +1,3 @@
-// The desk runtime talks to customers: it must never reach the internal agent runtime or the runner.
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";

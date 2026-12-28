@@ -1,7 +1,4 @@
-// The Anthropic stream is checked event by event, before anything is accumulated or handed on: the
-// sequences the review found (usage that shrinks or goes negative, a text delta that is not text, two
-// message starts, a repeated tool id, a delta for a block never opened) fail the turn with
-// invalid_response and are not retried; the valid sequences of the SDK's event types keep working.
+// Verifies event-by-event validation of Anthropic SSE streams (invalid sequences fail without retry).
 import { describe, expect, test } from "bun:test";
 import { costUsd, usageLines } from "../usage";
 import { anthropicProvider, usageOf } from "./anthropic";

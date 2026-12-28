@@ -1,11 +1,4 @@
-// Coalesces a burst of inbound messages per conversation into one turn. Every arrival bumps the
-// conversation's generation; an arrival while a turn is generating aborts that turn, and its messages
-// go into the next batch. A turn persists nothing until `fence` accepts its batch: the fence passes only
-// for the current generation, and from then on the batch is frozen. Newer messages queue for the next
-// batch, with their own deadline. A fenced turn that fails runs again as the same batch, under the same
-// key, before anything newer; an unfenced one leaves its messages queued. A deadline that passed during
-// the failed turn buys one more run; after that the lane waits for `retry` or the next deadline, so a
-// failure never retries itself in a loop.
+// Per-conversation burst coalescer: generation fencing freezes accepted batches and retries only fenced failures.
 import { createHash } from "node:crypto";
 
 export interface DebounceClock {

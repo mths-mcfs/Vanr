@@ -1,6 +1,4 @@
-// Rollup: a function over the value of a property in the rows a relation links. The server gathers the values
-// (one per linked row, as a formula sees them) and calls `rollupValue`; the result type comes from
-// `rollupType` when the schema is saved, for the filter, the order and the grid.
+// Rollups over related rows; rollupType infers the stored schema type.
 import {
   FORMULA_LIMITS,
   type FormulaPlan,

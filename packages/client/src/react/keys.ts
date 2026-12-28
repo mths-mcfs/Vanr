@@ -1,6 +1,4 @@
-// Cache keys, scoped to a client: ["vanr", clientScope, "listChannelMessages", { workspaceId,
-// channelId, query }]. A prefix (the method and part of the arguments) matches every query under it, which
-// is how an event invalidates "every page of this channel's messages" at once.
+// Client-scoped React Query cache keys; prefixes match all queries for a method and partial args.
 import type { MethodName } from "../api/index.ts";
 import type { ArgsOf, VanrClient } from "../client.ts";
 

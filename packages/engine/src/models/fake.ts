@@ -1,33 +1,4 @@
-// Fake provider: deterministic answers for development and tests, with no network and no key.
-//
-// Reads the last message of the conversation:
-//   - if it carries tool results, says what it did with each one (fake-speech.ts);
-//   - otherwise, looks for directives in the person's text:
-//       [[tool:name {"field":"value"}]]  calls the tool (several directives = parallel calls); with the
-//                                       screen toolset in the request, an action (`left_click`,
-//                                       `screenshot`...) comes with `toolset: "computer"`, as in the API
-//       [[slow:300]]                    waits 300 ms between pieces of the text (to test stopping)
-//       [[fail]]                        fails the turn with ModelError("fake_failure") (also works in
-//                                       the system prompt, to simulate an agent that always fails)
-//       [[silent]]                      ends without text (the agent decides not to answer)
-//       [[reply:TEXT]]                  in a call without tools (a debate turn, a synthesis, the
-//                                       approvals reviewer), answers exactly TEXT; ignored in a run
-//                                       with tools
-//       [[advise]]                      with an advisor in the request, consults it once per directive
-//                                       (up to `maxUses`): the usage comes back in `iterations`, as in
-//                                       the API
-//   - if the person sent search results (ask mode), answers with the first sentence of each one (up to
-//     3), each sentence citing the result it came from (native citation).
-//   - without a directive, answers by repeating the request.
-// When the request comes from the assignment verifier (the system prompt asks for the JSON with
-// "verdicts"), answers the JSON: passes every deliverable and fails the ones with [[reject]] in the
-// evidence. Without this an assignment never closes without a key (development and E2E). [[fail]] and
-// [[silent]] in the evidence work as anywhere else.
-// The check of an issue's criteria ({"checks":), the spec ({"spec":) and the triage ({"triage":) also
-// answer JSON, with the rules of `checksFor`, `specFor` and `triageFor`.
-// The speech has no ids or directives: without an Anthropic key, this provider is the one answering the
-// people who use the product.
-// Token usage is estimated at 4 characters per token.
+// Deterministic offline model provider for dev and tests (supports [[tool:...]], [[slow:ms]], [[fail]], [[silent]], [[reply:...]], [[advise]]).
 import { COMPUTER_TOOL, COMPUTER_TOOLSET, isComputerAction } from "./computer";
 import { aboutToUse, afterTool, echo } from "./fake-speech";
 import { toolPromptChars, usedTools } from "./tool-tokens";

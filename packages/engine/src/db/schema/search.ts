@@ -1,7 +1,4 @@
-// Search: all searchable content becomes chunks scoped to who may read them. Permission is
-// computed at query time (channels the reader can read now), so a channel made private disappears at once.
-// The vector column (`embedding halfvec(1024)`) is not declared here: it is added at boot, only when Postgres
-// has pgvector. Without it, search is lexical and by name only.
+// Permission-scoped search chunks; embedding halfvec(1024) is added at boot when pgvector is available.
 import { sql } from "drizzle-orm";
 import { bigserial, customType, index, integer, pgTable, text, uniqueIndex } from "drizzle-orm/pg-core";
 import { ts } from "./columns";

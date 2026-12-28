@@ -1,5 +1,3 @@
-// createClient: one object with every API method, built over its own transport (no global state).
-
 import { type Endpoints, endpoints, type MethodName } from "./api/index.ts";
 import type { CallArgs, Caller, CallOptions, CallResult } from "./endpoint.ts";
 import { createTransport, type Transport, type TransportOptions } from "./http.ts";

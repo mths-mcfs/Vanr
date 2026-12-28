@@ -1,5 +1,3 @@
-// Every endpoint of the API, by area. The method names come from the route table (`test/route-table.json`):
-// verb plus resource, as the route's operationId.
 import type { AnyEndpoint } from "../endpoint.ts";
 import { account } from "./account.ts";
 import { agentLab } from "./agent-lab.ts";

@@ -1,9 +1,4 @@
-// Debate protocol: the part that does not depend on the database. A blind, parallel round 0; claims
-// anonymized and shuffled in the following rounds; a structured claim per round; simple majority as the
-// baseline (confidence is stored and shown, it does not weigh the vote); stop when no claim changes;
-// divergence synthesis; and the benchmark statistic (paired accuracy).
-//
-// No Bun or database dependency: the server, the benchmark and the web app import from here.
+// Pure debate protocol: blind round 0, anonymized shuffled claims, plurality vote, stopping, synthesis, and paired stats.
 import type {
   DebateCalibration,
   DebateClaim,
@@ -15,8 +10,6 @@ import type {
   DebateRole,
   DebateSynthesis,
 } from "@vanr/contract";
-
-// ---- reproducible draw ----
 
 /** Deterministic generator from a text (mulberry32 over an FNV-1a hash). */
 export function seededRng(seed: string): () => number {
@@ -60,8 +53,6 @@ export function assignPseudonyms(ids: readonly string[], rng: () => number): Rec
   const order = shuffled(labels, rng);
   return Object.fromEntries(unique.map((id, i) => [id, order[i] as string]));
 }
-
-// ---- claim (`DebateClaim`: what each participant states in each round) ----
 
 export const ANSWER_MAX = 200;
 export const REASON_MAX = 500;
@@ -189,8 +180,6 @@ export function parsePosition(
   };
 }
 
-// ---- simple majority ----
-
 /** Simple majority (plurality): one vote per participant, no confidence weight. */
 export function majority(
   votes: readonly { member: string; key: string; answer: string; confidence: number | null }[],
@@ -234,8 +223,6 @@ export function majority(
   };
 }
 
-// ---- stopping ----
-
 /**
  * After a round closes: go on to another one or to the synthesis. An extra round only with divergence; in a
  * challenge round, if nobody changed their claim, stop (more rounds do not pay off).
@@ -268,8 +255,6 @@ export function afterRound(input: {
   if (input.round >= input.roundLimit) return { next: false, reason: "max_rounds" };
   return { next: true };
 }
-
-// ---- divergence synthesis ----
 
 /** The structured part of a debate synthesis (`DebateSynthesis.structured`). */
 export type DivergenceSynthesis = DebateSynthesis["structured"];
@@ -399,8 +384,6 @@ export function voteSynthesis(final: DebateMajority): DivergenceSynthesis {
   };
 }
 
-// ---- benchmark: paired accuracy ----
-
 export interface PairedComparison {
   n: number;
   /** Accuracy of each method (0 to 1). */
@@ -437,11 +420,7 @@ export function pairedComparison(a: readonly boolean[], b: readonly boolean[]): 
 /** Minimum items for the normal interval to mean anything (with 2 equal items it gives [1, 1]). */
 export const BENCHMARK_MIN_ITEMS = 30;
 
-/**
- * Owner's rule: a debate with rounds only stays the default if it beats the simple majority with the whole
- * interval above zero, on at least `BENCHMARK_MIN_ITEMS` items; otherwise the default becomes a vote
- * (round 0 + synthesis).
- */
+/** A debate with rounds stays default only if its 95% CI beats vote above zero on >= `BENCHMARK_MIN_ITEMS` items. */
 export function benchmarkDefault(debateVsVote: PairedComparison): "debate" | "vote" {
   return debateVsVote.n >= BENCHMARK_MIN_ITEMS && debateVsVote.ci95[0] > 0 ? "debate" : "vote";
 }

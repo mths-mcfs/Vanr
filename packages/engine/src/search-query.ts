@@ -215,8 +215,6 @@ export function matchesText(
   return match === "any" ? all.some(Boolean) : all.every(Boolean);
 }
 
-// ---- Chunks ----
-
 /** Target size of a chunk (~800 tokens of Portuguese). */
 const CHUNK_CHARS = 3000;
 const CHUNK_OVERLAP = 200;

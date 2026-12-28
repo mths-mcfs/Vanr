@@ -1,7 +1,4 @@
-// Signed runner updates. The server signs the bundle manifest (version, sha256, size) with Ed25519; the
-// runner checks it with the public key pinned in its own code and rejects a manifest without a signature, with
-// a wrong signature or with an equal or older version. Keys travel raw in base64 (32 bytes): the private one
-// is the seed, the public one is the point.
+// Ed25519-signed runner update manifests (version, sha256, size); rejects unsigned or older versions.
 import {
   createPrivateKey,
   createPublicKey,

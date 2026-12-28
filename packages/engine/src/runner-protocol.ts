@@ -1,7 +1,4 @@
-// Protocol of the runners' WebSocket (`/api/v1/runners/connect`). The runner authenticates in the first
-// frame (`hello`); the server answers `welcome` or `rejected`. Runner tools are RPC: `request` with `op` and
-// `args`, answered by `result` (and streamed `output`, when asked). Used by the server and by the runner,
-// which validates every incoming frame with these schemas.
+// Runner WebSocket protocol schemas (/api/v1/runners/connect), shared by server and runner.
 import {
   type BlockedReason,
   COMMAND_APPROVAL_MODES,
@@ -287,8 +284,6 @@ export const HARNESS_PROMPT_MAX = 400_000;
 const harnessEvent = z.object({ kind: z.literal("text"), text: z.string().max(100_000) });
 export type HarnessEvent = z.infer<typeof harnessEvent>;
 
-// ---- runner → server ----
-
 const helloFrame = z.object({
   type: z.literal("hello"),
   /** Single-use session (protocol 2). */
@@ -398,8 +393,6 @@ export const runnerFrame = z.discriminatedUnion("type", [
 ]);
 export type RunnerFrame = z.infer<typeof runnerFrame>;
 
-// ---- server → runner ----
-
 const agentRef = z.object({ id: z.string().max(64), handle: z.string().max(64) });
 export type AgentRef = z.infer<typeof agentRef>;
 
@@ -508,8 +501,6 @@ export const serverFrame = z.discriminatedUnion("type", [
   }),
 ]);
 export type ServerFrame = z.infer<typeof serverFrame>;
-
-// ---- ops ----
 
 /** `validate.run`'s time limit when the request names none, and the most it may name. */
 export const VALIDATE_RUN_DEFAULT_SECONDS = 120;
@@ -728,8 +719,6 @@ export function featureFor(op: RunnerOp): string | null {
   return null;
 }
 export type OpArgs<O extends RunnerOp> = z.input<(typeof opArgs)[O]>;
-
-// ---- results ----
 
 export interface ExecResult {
   exitCode: number | null;

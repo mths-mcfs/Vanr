@@ -1,27 +1,4 @@
-// When an agent's commands and file writes on its runner wait for a person, apart from the sandbox: the
-// sandbox (on the runner) limits what the process reaches; this policy (the agent's, in its settings) decides
-// when a person looks first. Two modes:
-//   manual  every action asks, except the ones an "allow" rule covers;
-//   auto    runs on its own inside the sandbox; asks for what deletes, what can't be read without running
-//           and what a rule says to ask about; without a sandbox on the runner, asks as in manual.
-// A delete the reader recognizes asks, in every mode and even with an "allow" rule, except behind a program
-// it doesn't know (`eatmydata git clean -fdx`, `bundle exec git clean -fdx`), a family tracked in #180. A
-// "deny" rule by prefix refuses without running, also inside `sh -c`, `sudo`, `xargs`, `find -exec`.
-//
-// The reader takes as read only what fits a closed grammar: simple commands whose program is named literally
-// (with the wrappers it knows, each read by its table of options), pipelines, lists (`&&`, `||`, `;`), the
-// shell's `if`/`for`/`while`/`case` and groups, redirections to files, plain variable assignments, `$(…)` whose
-// text is read the same way, and a shell's literal `-c` text. Everything else is unread: it asks in every mode,
-// and a deny rule refuses it. That covers a program name from a variable or a pattern, process
-// substitution, the builtins that run text or change what a name runs (`eval`, `trap`, `alias`, `source`,
-// `hash`, `exec`...), a function definition, an assignment the shell runs as code (`PS4`, `BASH_ENV`...), a
-// shell whose code comes from a file, its input or a substitution, an unknown wrapper option and a command too
-// long or too nested. A shell running a script file (`bash x.sh`, `source x`) is unread too, while `./x.sh` is a
-// program. A backstop then looks at every word, inside quotes too: the name of a program that deletes (`rm`) or
-// that a deny rule names never lets the command run. Not read, and so not caught: a name built at run time
-// behind a program the reader doesn't know (`setarch x86_64 ${y}m -rf x`), and text bash evaluates as
-// arithmetic (`(( x ))`, `let`, `printf -v`). Code passed inline to an interpreter (`python -c`) is opaque
-// (Auto asks), and a script the agent wrote and runs (`python wipe.py`) is not read: the sandbox limits it.
+// Runner command/path approval policy (separate from sandbox): manual asks unless allowed; auto allows inside sandbox except deletes, opaque/unread commands, and ask rules.
 
 import type { CommandApprovalMode, CommandRule, CommandRuleAction, CommandRuleKind } from "@vanr/contract";
 

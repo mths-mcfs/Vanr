@@ -1,5 +1,3 @@
-// Resumable upload against a scripted server: parts in order, recovery after a dropped part, a moved
-// offset after a 409, and no retry for an error the request itself caused.
 import { describe, expect, test } from "bun:test";
 import type * as T from "@vanr/contract";
 import type { Clock } from "../src/clock.ts";
@@ -84,7 +82,6 @@ describe("uploadInParts", () => {
   test("a 409 with another offset reconciles with the server", async () => {
     const file = new Blob(["0123456789"]);
     const { api, parts } = fakeApi(file, () => null);
-    // Resuming from a stale session: the server already has 4 bytes.
     await api.replaceFileUpload({ query: { offset: 0 }, body: file.slice(0, 4) });
     parts.length = 0;
     const options = { resume: session(0, file.size), clock: instantClock };

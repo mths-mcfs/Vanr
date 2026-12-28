@@ -71,11 +71,9 @@ test("the first element decides between SVG and HTML, past the declarations and 
   ])
     for (const name of ["drawing.html", "drawing.svg", "photo.png"])
       expect(sniffType(b(drawing), name)).toBe("image/svg+xml");
-  // A drawing inside the page, or only named in a comment, doesn't make the page a drawing.
   const page = `<?xml version="1.0"?><!DOCTYPE html><html><body>${svg}</body></html>`;
   expect(sniffType(b(page), "page.xhtml")).toBe("text/html");
   expect(sniffType(b(`<!-- <svg> --><article>${svg}</article>`), "page.html")).toBe("text/html");
-  // Nor does a custom element whose name only starts with "svg".
   const chart = "<!-- export -->\n<svg-chart><p>Quarterly sales grew.</p></svg-chart>";
   expect(sniffType(b(chart), "report.html")).toBe("text/html");
   expect(sniffType(b(`<!-- logo -->\n${svg}\n# Title`), "README.md")).toBe("text/markdown");
@@ -120,15 +118,11 @@ test("a WebM is audio only when every one of its tracks is", () => {
   const [video, audio] = [1, 2];
   expect(sniffType(webm(track(audio)), "voice.webm")).toBe("audio/webm");
   expect(sniffType(webm(track(audio), track(audio)), "voice.webm")).toBe("audio/webm");
-  // The type is a number of any length.
   expect(sniffType(webm(track(audio, 0, [0])), "voice.webm")).toBe("audio/webm");
   expect(sniffType(webm(track(video)), "clip.webm")).toBe("video/webm");
   expect(sniffType(webm(track(audio), track(video)), "clip.webm")).toBe("video/webm");
-  // A Vorbis track carries kilobytes of codebooks: alone, it may end past the bytes read; followed by a track that
-  // isn't seen, it doesn't decide.
   expect(sniffType(webm(track(audio, 5000)), "voice.webm")).toBe("audio/webm");
   expect(sniffType(webm(track(audio, 5000), track(video)), "clip.webm")).toBe("video/webm");
-  // Cut anywhere, it never becomes audio by accident.
   const both = webm(track(audio), track(video));
   for (let at = 4; at < both.length; at++)
     expect(sniffType(both.subarray(0, at), "x.webm")).not.toBe("audio/webm");

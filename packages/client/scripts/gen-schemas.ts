@@ -1,12 +1,4 @@
-// Generates src/contract-schemas.ts: one runtime validator per type declared in @vanr/contract.
-//
-//   bun run --cwd packages/client schemas
-//
-// The contract is plain TypeScript types, so this reads its source with a small parser for the subset it
-// uses (interfaces with `extends`, literal unions, arrays, tuples, inline objects, `Record`, `Partial`,
-// intersections, one index signature). Each schema is annotated with its contract type and `Schema<T>` is
-// invariant, so the typechecker rejects a schema that doesn't describe exactly its type; a test regenerates
-// the file and fails when the committed copy is stale.
+// Generates src/contract-schemas.ts from @vanr/contract types (bun run --cwd packages/client schemas).
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -157,7 +149,7 @@ class Parser {
     while (!this.eat("}")) {
       this.eat("readonly");
       if (this.eat("[")) {
-        this.next(); // key name
+        this.next();
         this.expect(":");
         this.expect("string");
         this.expect("]");

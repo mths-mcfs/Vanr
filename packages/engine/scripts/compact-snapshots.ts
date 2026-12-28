@@ -1,5 +1,3 @@
-// Minifies Drizzle's generated meta/*_snapshot.json files to a single line so migration PRs
-// don't add ~19k lines of indented JSON to GitHub's line counter.
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 

@@ -1,9 +1,4 @@
-// The realtime events a browser receives, each with the schema of its payload. The event names are the
-// ones in the server's event table; the names in that table that never reach a browser (the runner's
-// protocol and the browser's own frames) are listed apart, each with why.
-//
-// A payload declares what the client relies on. Ids the event is scoped by are required; the rest is
-// optional, because the event only signals and the client reads the source of truth again over HTTP.
+// Browser realtime event payload schemas; server events never sent to browsers are listed in NOT_BROWSER_EVENTS.
 import * as C from "../contract-schemas.ts";
 import type { Infer } from "../schema.ts";
 import * as s from "../schema.ts";
@@ -17,7 +12,6 @@ const run = <S extends Record<string, s.AnySchema>>(extra: S) =>
 const runnerId = { runnerId: id };
 
 export const BROWSER_EVENTS = {
-  // Runs and agents at work.
   "run.status_changed": run({
     status: opt(s.string),
     sourceMessageId: opt(s.nullable(id)),
@@ -74,7 +68,6 @@ export const BROWSER_EVENTS = {
   }),
   "memory.recorded": s.object({ agentId: id, memoryId: opt(id) }),
 
-  // Channels and messages.
   "message.posted": s.object({ message: C.Message }),
   "message.reactions_updated": s.object({ messageId: id, reactions: s.array(C.ReactionCount) }),
   "message.routed": s.object({
@@ -108,7 +101,6 @@ export const BROWSER_EVENTS = {
   }),
   "person.typing": s.object({ userId: id, ttlMs: s.number }),
 
-  // Human in the loop.
   "approval.requested": s.object({ approvalId: opt(id), agentId: opt(id) }),
   "approval.resolved": s.object({ approvalId: opt(id), agentId: opt(id) }),
   "proposal.created": s.object({ proposalId: opt(id), agentId: opt(id) }),
@@ -155,7 +147,6 @@ export const BROWSER_EVENTS = {
   "live_view.ended": s.object({ agentId: id, reason: opt(s.string) }),
   "live_view.unavailable": s.object({ agentId: id, reason: opt(s.string) }),
 
-  // Runners, jobs and environments.
   "runner.paired": s.object(runnerId),
   "runner.updated": s.object({ ...runnerId, name: opt(s.string) }),
   "runner.deleted": s.object(runnerId),
@@ -168,7 +159,6 @@ export const BROWSER_EVENTS = {
   "job.updated": s.object({ job: C.Job }),
   "environment.updated": s.object({ agentId: id, environment: opt(C.AgentEnvironment) }),
 
-  // Work.
   "assignment.updated": s.object({ assignmentId: id, threadId: opt(id), messageId: opt(id) }),
   "assignment.trail_event": s.object({ assignmentId: id, threadId: opt(id) }),
   "debate.updated": s.object({ debateId: id }),
@@ -200,7 +190,6 @@ export const BROWSER_EVENTS = {
   "notification.hidden": s.object({ id }),
   "notification.counts_updated": s.object({ counts: C.NotificationCounts }),
 
-  // Content.
   "file.created": s.object({ fileId: opt(id), channelId: opt(s.nullable(id)) }),
   "file.updated": s.object({ fileId: opt(id), channelId: opt(s.nullable(id)) }),
   "file.deleted": s.object({ fileId: opt(id), channelId: opt(s.nullable(id)) }),
@@ -210,7 +199,6 @@ export const BROWSER_EVENTS = {
   "base.rows": s.object({ baseId: id, tableId: opt(id) }),
   "base.recalc": s.object({ baseId: id, tableId: id, processed: s.number, done: s.boolean }),
 
-  // Atendimento (Desk).
   "desk.bridge_updated": s.object({ bridgeId: id }),
   "desk.conversation_updated": s.object({ conversationId: id, bridgeId: opt(id) }),
   "desk.message_created": s.object({ conversationId: id, messageId: id, bridgeId: opt(id) }),

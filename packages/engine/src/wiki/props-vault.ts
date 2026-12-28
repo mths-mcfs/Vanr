@@ -1,6 +1,4 @@
-// Page properties ↔ Obsidian front matter, on top of the typed properties (props.ts). On export the key
-// is the property name and the value goes out in YAML's natural type; on import the key finds the
-// definition by name (without case) or creates one, with the type inferred from the value, as Obsidian does.
+// Bidirectional mapping between typed wiki properties and Obsidian YAML front matter.
 import { newId } from "../ids";
 import {
   applyProps,

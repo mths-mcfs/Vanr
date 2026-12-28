@@ -1,5 +1,3 @@
-// A WebSocket stand-in driven by the test: it records what the client sent and lets the test open it,
-// push frames and close it with any code.
 import type { SocketLike } from "../realtime/socket.ts";
 
 export class FakeSocket implements SocketLike {

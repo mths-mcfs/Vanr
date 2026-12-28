@@ -19,7 +19,6 @@ describe("rollup", () => {
     expect(rollupValue("percent_not_empty", vals)).toBeCloseTo(0.6);
     expect(rollupValue("show_original", vals)).toEqual(["a", "b", "a"]);
     expect(rollupValue("show_unique", vals)).toEqual(["a", "b"]);
-    // multi: each option counts as a value
     expect(rollupValue("count_values", [["x", "y"], ["y"], []])).toBe(3);
     expect(rollupValue("count_unique", [["x", "y"], ["y"], []])).toBe(2);
   });
@@ -44,7 +43,6 @@ describe("rollup", () => {
     expect(rollupValue("checked", [true, false, null, true])).toBe(2);
     expect(rollupValue("unchecked", [true, false, null, true])).toBe(2);
     expect(rollupValue("percent_checked", [true, false, null, true])).toBe(0.5);
-    // nothing linked: the count and the sum give 0, the average and the dates stay empty
     expect(rollupValue("count", [])).toBe(0);
     expect(rollupValue("sum", [])).toBe(0);
     expect(rollupValue("average", [])).toBeNull();
@@ -61,7 +59,6 @@ describe("rollup", () => {
     expect(rollupType("checked", T.text)).toBeNull();
     expect(rollupType("show_original", T.list(T.text))).toEqual(T.list(T.text));
     expect(rollupType("count", T.person)).toEqual(T.number);
-    // every function has a type for a loose target (a formula of type any)
     for (const fn of ROLLUP_FNS) expect(rollupType(fn, T.any)).not.toBeNull();
   });
 
@@ -104,7 +101,6 @@ describe("rollup", () => {
       Array.from({ length: MAX_RELATED + 1 }, (_, i) => `dbr_${i}`),
     ])
       expect(applyProps(defs, {}, { rel: bad }).ok).toBe(false);
-    // the cap is the constant: exactly MAX_RELATED ids pass
     const full = Array.from({ length: MAX_RELATED }, (_, i) => `dbr_${i}`);
     expect(applyProps(defs, {}, { rel: full }).ok).toBe(true);
     expect(applyProps(defs, {}, { r: 3 })).toEqual({
@@ -272,7 +268,6 @@ describe("rollup", () => {
     );
     expect(out.extra.rel).toEqual(["Wash", "Dry"]);
     expect(out.computed).toEqual({ s: 5.5, c: 2, bad: { err: "bad_rollup" }, gone: { err: "bad_rollup" } });
-    // nothing linked: sum 0, count 0
     expect(linkedValues(defs, {}, { tables: new Map([["dbt_y", y]]), rows }).computed).toMatchObject({
       s: 0,
       c: 0,
@@ -296,7 +291,6 @@ describe("rollup", () => {
       [{ start: "2026-09-20", end: "2026-09-30" }, false],
       [{ start: "2026-10-31", end: "2026-12-01" }, true],
       [{ start: "2026-11-01" }, false],
-      // an end before the start counts as the start alone
       [{ start: "2026-11-02", end: "2026-09-01" }, false],
       [undefined, false],
     ];
@@ -315,11 +309,9 @@ describe("rollup", () => {
     expect(exactSum(overflowVec)).toBe(9006199254740993);
     expect(rollupValue("sum", overflowVec)).toBe(9006199254740993);
 
-    // Negative mirror of the partial-sum overflow vector.
     const negOverflowVec = [...Array.from({ length: 9007 }, () => -1e12), -199254740993, 1e12];
     expect(exactSum(negOverflowVec)).toBe(-9006199254740993);
 
-    // Exact decimal arithmetic, mixed integer->decimal transition, extremes, and division.
     expect(exactSum([0.1, 0.2])).toBe(0.3);
     expect(exactSum([10, 20, 0.1, 0.2])).toBe(30.3);
     expect(exactSum([1e308, 1e308, -1e308])).toBe(1e308);
@@ -388,7 +380,6 @@ describe("rollup", () => {
     const linked = { tables: new Map([["dbt_y", table]]), rows };
     expect(linkedValues(defs, { rel: ["dbr_a"] }, linked).computed).toEqual({ r: 4 });
 
-    // Mutate targetDefs in place to a forbidden rollup type: next call must immediately see bad_rollup.
     targetDefs[1] = {
       id: "yh",
       name: "Hours",

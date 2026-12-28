@@ -26,13 +26,13 @@ export function isWikiMentionKind(value: string): value is WikiMentionKind {
 
 function isMentionIdChar(code: number): boolean {
   return (
-    (code >= 48 && code <= 57) || // 0-9
-    (code >= 65 && code <= 90) || // A-Z
-    (code >= 97 && code <= 122) || // a-z
-    code === 95 || // _
-    code === 46 || // .
-    code === 58 || // :
-    code === 45 // -
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 46 ||
+    code === 58 ||
+    code === 45
   );
 }
 
@@ -67,7 +67,7 @@ export function matchWikiMentionAt(text: string, pos: number): WikiMentionMatch 
   let i = idStart;
   const maxEnd = Math.min(text.length, idStart + MAX_MENTION_ID_LEN);
   while (i < maxEnd && isMentionIdChar(text.charCodeAt(i))) i++;
-  if (i === idStart || i >= text.length || text.charCodeAt(i) !== 41) return null; // ')'
+  if (i === idStart || i >= text.length || text.charCodeAt(i) !== 41) return null;
   const id = text.slice(idStart, i);
   const end = i + 1;
   return { kind, id, raw: text.slice(pos, end), start: pos, end };

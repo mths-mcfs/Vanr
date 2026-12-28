@@ -1,10 +1,4 @@
-// Usage ledger and caps. Every model call reserves budget first (reserve) and writes a ledger line
-// afterwards (settle). The cap blocks: the reservation is atomic across every scope (agent in the month,
-// channel, assignment, routine run), so two runs in parallel never cross the limit together.
-//
-// The Postgres ledger lives in the server; the dated price table is models/prices.ts. Routines, search,
-// assignments, debates and the team and cost pages use it. Every implementation passes the same contract
-// test (usage-contract.ts); memoryLedger() is the reference one.
+// Usage ledger and atomic multi-scope budget reservations (memoryLedger is the contract reference).
 import { ModelError, type Usage, type UsageIteration } from "./models/types";
 
 /** Where the call came from: splits the cost by feature in the ledger. */

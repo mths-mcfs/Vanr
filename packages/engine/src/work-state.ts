@@ -1,10 +1,4 @@
-// Work states and activities. One work state enum for chat, team, assignment, inbox, issue, routine and
-// debate; the activity kinds of a run; and the table of tone, icon and text.
-//
-// The state comes from the server's event (the stored status), never from guessing in the web app. Each
-// screen converts its status with the functions below and draws it with WORK_STATE_VISUAL.
-//
-// No database or Bun dependency: the web app imports this file. The status types are the contract's.
+// Shared work state enum, run activity mapping, and chip visuals (status types live in @vanr/contract).
 import type {
   AssignmentStatus,
   DebateStatus,
@@ -50,8 +44,6 @@ export const WORK_STATE_VISUAL: Record<WorkStateName, WorkStateVisual> = {
   failed: { tone: "danger", icon: "warning", labelKey: "workState.failed", announce: true },
   done: { tone: "done", icon: "check", labelKey: "workState.done", announce: true },
 };
-
-// ---- stored statuses → work state ----
 
 export function runWorkState(status: RunStatus): WorkStateName {
   switch (status) {
@@ -157,8 +149,6 @@ export function debateWorkState(status: DebateStatus, o: { waitingPerson: boolea
   if (status === "canceled" || status === "stalled") return "stopped";
   return o.waitingPerson ? "blocked_on_you" : "running";
 }
-
-// ---- activities of a run ----
 
 const ACTIVITY_KINDS = ["thought", "action", "elicitation", "response", "error"] as const;
 /**

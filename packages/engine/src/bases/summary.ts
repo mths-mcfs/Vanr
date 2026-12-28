@@ -1,6 +1,4 @@
-// The per-column summary (the grid's footer) and the chart's sums. The summary's functions are the rollup's,
-// over the rows of the view instead of the linked rows: the server computes them in SQL, and `rollupValue`
-// is the test's oracle. Each family of property offers only what makes sense for it.
+// Per-column grid summaries and chart aggregations (matching rollupValue semantics).
 import type { PropDef, RollupFn } from "../props";
 import { filterKind } from "./view";
 

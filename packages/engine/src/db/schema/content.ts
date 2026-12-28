@@ -75,8 +75,6 @@ const workspace = () =>
     .notNull()
     .references(() => workspaces.id, { onDelete: "cascade" });
 
-// ---- Files ----
-
 export const files = pgTable(
   "files",
   {
@@ -195,8 +193,6 @@ export const uploadSessions = pgTable(
   },
   (t) => [index("upload_sessions_expires_idx").on(t.expiresAt)],
 );
-
-// ---- Wiki ----
 
 export const knowledgePages = pgTable(
   "knowledge_pages",
@@ -555,8 +551,6 @@ export const wikiPageFavorites = pgTable(
     }).onDelete("cascade"),
   ],
 );
-
-// ---- Debates ----
 
 export const debates = pgTable(
   "debates",

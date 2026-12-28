@@ -1,15 +1,4 @@
-// Action credential. Whoever acts outside Vanr is always the agent, with a credential that is its own or
-// the workspace's; in a sector's work, a workspace account granted to the sector comes first. The
-// requester's credential never gets in, except the environment plan, which belongs to the person who
-// paired the runner and only serves them (the server's runner plans). The requester is kept only in the
-// audit trail.
-//
-// Permission in two levels: the workspace gives the agent a level for each connection (`agent_grants`:
-// read or write); a channel only restricts that level for what the agent does in that channel (off, read
-// only, or ask for approval on every write). A channel never widens it.
-//
-// Used by integrations (connectors, email), the harness (gate audit) and anything else that acts outside
-// with a stored credential. No database or Bun dependency: the web app imports the types.
+// Action credential resolution: sector grants -> agent own -> workspace (requester acts only via runner plans).
 import type { ChannelAccessLevel, ChannelAccessRule } from "@vanr/contract";
 
 /** Whose credential the action uses. */

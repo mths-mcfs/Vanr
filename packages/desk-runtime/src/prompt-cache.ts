@@ -1,6 +1,4 @@
-// The static prefix of every desk call: who the business is, its FAQ and its policies. It changes only
-// when the operator changes them, so it is cached for an hour; anything per conversation (the stage, the
-// transcript) goes in the messages after it.
+// Static cacheable prefix for desk calls; per-conversation data belongs after it.
 
 export interface DeskPrefixInput {
   business: string;

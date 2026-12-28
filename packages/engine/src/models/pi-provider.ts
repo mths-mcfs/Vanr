@@ -1,6 +1,4 @@
-// Non-Anthropic API providers through `pi-ai`, each on the workspace's own key. Anthropic has its own provider
-// (anthropic.ts): prompt caching, the advisor, the API's memory and computer tools and the native citations are only
-// there. Here a tool goes with its whole definition and a search result goes as text.
+// Non-Anthropic API providers via pi-ai (no prompt caching, advisor, or Anthropic built-in tools).
 
 import type {
   Api,

@@ -1,5 +1,4 @@
-// Time as the client sees it: deadlines, reconnection waits and the socket's keep-alive all go through a
-// Clock, so tests drive time by hand instead of waiting for it.
+// Clock abstraction for deadlines, reconnect waits, and keep-alive (inject ManualClock in tests).
 
 export interface Clock {
   now(): number;

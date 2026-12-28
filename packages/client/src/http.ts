@@ -1,5 +1,3 @@
-// The transport: turns an endpoint and its arguments into a fetch, and the response into either the
-// validated value or an ApiError. Nothing here is global; every client carries its own options.
 import type { Clock } from "./clock.ts";
 import { systemClock } from "./clock.ts";
 import type { AnyEndpoint, CallOptions, Download, QueryParams } from "./endpoint.ts";

@@ -1,12 +1,4 @@
-// Price table versioned by date (USD per million tokens). A new price comes in as a new row with the date
-// it takes effect; the old row stays, and the ledger keeps the version used for each call, so the past
-// can be recomputed. Reference: Anthropic's pricing page (October 2026).
-//
-// Cache: a 5 min write = 1.25x the input, a 1 h write = 2x; a read = `cacheRead`. Batch: half. Fast mode
-// (Opus 5.5): 2x. US-only inference (`inference_geo: us`): 1.1x.
-//
-// Non-Anthropic models are priced by the list bundled in `@pydantic/genai-prices` when present, or by dated rows
-// in `PRICE_TABLE` above. A model in neither has no price, and a call on it is refused (usage.ts).
+// Date-versioned USD/1M token price table (falls back to @pydantic/genai-prices; unpriced models are refused).
 import { calcPrice, type ModelPrice } from "@pydantic/genai-prices";
 import type { CustomModelSpec } from "@vanr/contract";
 import { type DatedPrice, datedPriceBook, type Price, type PriceBook, type TokenPrice } from "../usage";

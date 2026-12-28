@@ -247,8 +247,6 @@ export function usageOf(raw: unknown): Usage {
   };
 }
 
-// ---- The stream, one event at a time ----
-
 /** A content block as it arrived (fields the SDK may add are kept: the block goes back unchanged). */
 type Block = { type: string } & Record<string, unknown>;
 const AnyBlock = z.looseObject({ type: z.string() });

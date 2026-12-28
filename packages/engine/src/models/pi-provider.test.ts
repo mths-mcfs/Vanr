@@ -1,5 +1,3 @@
-// The OpenAI, Google and OpenRouter provider against a local server that speaks each API's stream: what goes over the
-// wire (the key, the headers, the tools, the caps) and what comes back as the runtime's events.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { callCostUsd, MODELS } from "./catalog";
 import { type PiProviderKind, piProvider } from "./pi-provider";
@@ -171,7 +169,6 @@ describe("the key", () => {
       "Bearer sk-or-workspace",
     ]);
     expect(JSON.stringify(sent)).not.toMatch(/server/i);
-    // The Gemini API's path, not Vertex's (`/publishers/google/models/...`).
     expect(sent[1]?.path).toBe("/models/gemini-3.8-flash:streamGenerateContent");
   });
 });
@@ -186,7 +183,6 @@ describe("a turn", () => {
       content: [{ type: "text", text: "hello" }],
       usage: { inputTokens: 100, cachedTokens: 1000, cacheWriteTokens: 100, outputTokens: 50 },
     });
-    // 100 at 2 + 1000 at 0.10 + 100 at 2.50 + 50 at 10, per million.
     expect(callCostUsd("gpt-6.2-sol", turn.usage)).toBeCloseTo(0.00105, 12);
     expect(sent[0]?.body).toMatchObject({
       model: "gpt-6.2-sol",
@@ -206,7 +202,6 @@ describe("a turn", () => {
     if (call?.type !== "tool_use") throw new Error("no tool call");
     expect(turn.stop).toBe("tool_use");
     expect(call).toMatchObject({ name: "search", input: { q: "rent" } });
-    // The API's id may repeat in another turn: the runtime never sees it.
     expect(call.id).toMatch(/^call_[0-9a-f-]{36}$/);
     await run("openai", {
       ...first,
@@ -352,7 +347,6 @@ describe("failures", () => {
     expect([err.code, err.message]).toEqual(["invalid_response", "Provider finish_reason: content_filter"]);
     expect(err.usage).toMatchObject({ inputTokens: 1000, outputTokens: 100, reportedCostUsd: 0.0013 });
     expect((await failure("openrouter", request("x-ai/grok-4.7"))).usage).toBeUndefined();
-    // A tool call without the provider's id doesn't run.
     const call = { index: 0, type: "function", function: { name: "search", arguments: "{}" } };
     answers = [() => sse(routed({ tool_calls: [call] }, "tool_calls"))];
     const unnamed = await failure("openrouter", request("x-ai/grok-4.7"));

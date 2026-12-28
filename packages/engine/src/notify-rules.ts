@@ -1,13 +1,4 @@
-// Notification rules, the pure part: which tab a notice goes to, why, whether it breaks through the quiet and
-// when it goes out by push and email. No database or Bun: the server decides with this and the web app shows
-// the same reason.
-//
-// Deterministic rules, in this order:
-// 1. An open request (`waiting`) always stays in "Action needed": an approval never disappears or gets demoted.
-// 2. The person's first matching rule (kind, channel, agent) picks the tab.
-// 3. Without a rule: the priority the notifier asked for, or the kind's default (DM and mention need you).
-//
-// Used by everything that notifies someone (through the server's `notify`).
+// Pure notification routing: open requests stay in Action needed, then user rules, then kind defaults.
 import type {
   NotificationKind,
   NotificationPriority,
@@ -91,8 +82,6 @@ export function classify(input: ClassifyInput, rules: readonly NotificationRule[
   return { tab, critical, reason, ruleId: null };
 }
 
-// ---- preferences ----
-
 export const DEFAULT_SETTINGS: NotificationSettings = {
   push: true,
   email: true,
@@ -126,8 +115,6 @@ export function wantsChannel(
   if (byChannel === true) return true;
   return channel === "push" ? true : n.waiting;
 }
-
-// ---- quiet ----
 
 /** "HH:MM" → minutes of the day; null if invalid. */
 function parseClock(v: string): number | null {
@@ -240,8 +227,6 @@ export function dueAt(
   return quiet && quiet > base ? quiet : base;
 }
 
-// ---- the request behind the notice (derived waiting) ----
-
 /**
  * The request the notice stands for, read from the `groupKey`. The notice is "waiting on you" while the
  * request is open; the server checks the state in the database on create and on each tick, and closes what
@@ -277,8 +262,6 @@ export function requestOf(groupKey: string): RequestRef | null {
       return null;
   }
 }
-
-// ---- state shown in the inbox ----
 
 export function notificationWorkState(n: { kind: NotificationKind; waiting: boolean }): WorkStateName | null {
   if (n.waiting) return "blocked_on_you";

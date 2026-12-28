@@ -1,8 +1,4 @@
-// Safe text editing by snippet replacement (old_str/new_str), the format the agent uses on the wiki and
-// in proposals: each snippet must appear exactly once in the current text (unless the request says "all").
-// That way the replacement does not depend on line numbers or on the text being unchanged since it was
-// read: if the snippet is still there, the replacement lands in the right place; if it is gone or became
-// ambiguous, the edit is rejected.
+// Unique snippet replacement (old_str/new_str), all-or-nothing unless replaceAll is set.
 
 export interface TextEdit {
   oldStr: string;

@@ -1,10 +1,4 @@
-// The browser's realtime connection (/api/v1/realtime?workspaceId=). It reconnects on its own with a
-// growing wait and a ceiling, subscribes again to every channel (and live view) it had after each
-// reconnect, and hands each event over already validated against its payload schema. Two close codes end
-// it for good: 4401 (the session ended) and 4003 (the person left the workspace).
-//
-// Events only signal: after a reconnect the app refetches over HTTP (`onReconnect`), since anything that
-// happened while the socket was down was not delivered.
+// Browser realtime WebSocket: reconnects with backoff, replays cursors, and stops permanently on 4401/4003.
 import { decodeLiveFrame } from "@vanr/contract";
 import { type Clock, systemClock } from "../clock.ts";
 import * as C from "../contract-schemas.ts";

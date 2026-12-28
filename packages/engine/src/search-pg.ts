@@ -1,7 +1,4 @@
-// Search on Postgres: `search_chunks` with FTS (portuguese + simple), pg_trgm on the title and, when the
-// database has pgvector, a halfvec(1024) vector with HNSW. All three legs carry the permission in the
-// WHERE (the channels the viewer reads right now, computed in the query) and only then are fused by RRF.
-// Passes search-contract.ts on PGlite (no vector) and on a real Postgres (with vector).
+// Postgres search (FTS + pg_trgm + optional pgvector halfvec(1024), RRF-fused) with viewer ACL enforced in every leg.
 import { createHash } from "node:crypto";
 import { type SQL, sql } from "drizzle-orm";
 import type { Db } from "./db";

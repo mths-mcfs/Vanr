@@ -1,8 +1,4 @@
-// Three-way merge by line, to reconcile a draft with a version published after it.
-// base = version the draft started from; ours = the draft; theirs = the new version. Changes on
-// different lines are combined, even when they touch (one ends where the other starts: they go in
-// text order). A conflict is a change that crosses the other one, or both sides inserting at the same
-// point, unless the two are identical.
+// Line-based three-way merge; non-overlapping changes combine, crossing/same-point edits conflict unless identical.
 import { diffLines } from "diff";
 
 interface Hunk {

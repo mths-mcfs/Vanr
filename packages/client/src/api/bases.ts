@@ -1,4 +1,3 @@
-// Bases (databases inside the workspace): tables, schema, rows, views, CSV/XLSX import and export.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { DOWNLOAD, endpoint as e, NOTHING } from "../endpoint.ts";

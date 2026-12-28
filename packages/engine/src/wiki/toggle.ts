@@ -127,12 +127,12 @@ function isHorizontalWsOnly(s: string, from: number): boolean {
 function isHtmlTagBoundary(code: number): boolean {
   return (
     Number.isNaN(code) ||
-    code === 62 || // '>'
-    code === 32 || // ' '
-    code === 9 || // '\t'
-    code === 10 || // '\n'
-    code === 13 || // '\r'
-    code === 12 // '\f'
+    code === 62 ||
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 12
   );
 }
 

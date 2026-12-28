@@ -1,5 +1,3 @@
-// Assignments: a goal handed to an executor agent, with its plan, decisions, commands, submissions,
-// reviews, participants and the jobs it sends to runners.
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";

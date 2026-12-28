@@ -1,10 +1,4 @@
-// SKILL.md in the open Agent Skills standard: read the frontmatter, validate it by the reference validator's
-// rules (`skills-ref validate`, agentskills/agentskills@69ef37e) and write it back, so the same skill works
-// in the Claude Code or Codex of the customer's environment.
-//
-// Rules (validator.py): allowed fields name, description, license, allowed-tools, metadata, compatibility;
-// any other field is an error. name: 1 to 64 characters, lowercase letters, digits and hyphens, no hyphen at
-// either end nor doubled, equal to the folder name. description: 1 to 1024. compatibility: up to 500.
+// Agent Skills SKILL.md frontmatter parser, validator, and writer.
 
 const SKILL_FIELDS = [
   "name",

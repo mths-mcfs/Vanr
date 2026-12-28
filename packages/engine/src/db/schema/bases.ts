@@ -1,7 +1,4 @@
-// Databases. A database (`db_databases`, id `dbs_`) is the container with a title, views and a
-// placement (standalone, embedded in a wiki page or linked to another database); the data source
-// (`db_tables`, id `dbt_`) holds the property schema and the rows. Today each database has one source;
-// keeping the ids apart means adding a second source later needs no migration.
+// Databases (db_databases, dbs_) and their data sources (db_tables, dbt_).
 
 import type { BasePropDef, BaseViewConfig } from "@vanr/contract";
 import { sql } from "drizzle-orm";

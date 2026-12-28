@@ -1,7 +1,4 @@
-// The only tools a desk model can reach. Which ones a channel gets comes from its trusted configuration;
-// a call to anything else, or with input that fails its schema, never runs. Lookups are read-only ports
-// the caller scopes to the bridge's grants; saving a field, handing off and starting a process are
-// returned to the caller, which persists them only after the batch's fence passes.
+// Desk tool allowlist: lookups are grant-scoped reads; mutations wait for the caller's batch fence.
 import type { ToolSpec } from "@vanr/engine/models/types";
 import { z } from "zod";
 import { HANDOFF_REASONS, type HandoffReason } from "./types";

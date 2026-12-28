@@ -1,9 +1,4 @@
-// Tokens of the tool definitions: what goes over the wire to the API and how much it weighs in the
-// prompt. The measurement uses the fake provider, which counts the way the API does: a deferred tool
-// (`defer_loading`) stays out of the prompt until search finds it; the search tool is always in.
-//
-// The weight is counted with OpenAI's o200k tokenizer. Claude's and Gemini's are not public: for them it is an
-// estimate, and the real number comes from the API's `count_tokens`, which needs a key.
+// Tool definition wire payloads and prompt token estimation (o200k_base approximation).
 import type { ModelMessage, ToolSpec } from "./types";
 
 /** Anthropic's tool search tool (BM25: a natural-language query). Never deferred. */

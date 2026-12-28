@@ -163,8 +163,6 @@ export function describeRule(rule: RecurrenceRule, locale: TextLocale): string {
   return capital(text);
 }
 
-// ---- Phrases ----
-
 const normalize = (s: string) =>
   s
     .toLowerCase()

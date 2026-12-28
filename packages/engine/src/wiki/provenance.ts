@@ -60,10 +60,7 @@ function isBlank(line: string): boolean {
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// Pure-JS, synchronous, browser-safe CommonMark + GFM + wikiSyntax parser
-// matching Milkdown's block boundaries, types, and normalized text hashes.
-// ---------------------------------------------------------------------------
+// Pure-JS CommonMark + GFM + wikiSyntax parser matching Milkdown block boundaries and hashes.
 
 interface LineCursor {
   text: string;
@@ -247,7 +244,7 @@ const HTML_TYPE7_OPEN = new RegExp(`^<[A-Za-z][A-Za-z0-9-]*${HTML_ATTR_RE}*[ \\t
 const HTML_TYPE7_CLOSE = /^<\/[A-Za-z][A-Za-z0-9-]*[ \t]*>[ \t]*$/;
 
 function detectHtmlBlockStart(s: string, canInterruptParagraph: boolean): 1 | 2 | 3 | 4 | 5 | 6 | 7 | 0 {
-  if (s.charCodeAt(0) !== 60) return 0; // '<'
+  if (s.charCodeAt(0) !== 60) return 0;
   if (HTML_TYPE1_START.test(s)) return 1;
   if (s.startsWith("<!--")) return 2;
   if (s.startsWith("<?")) return 3;
@@ -278,7 +275,7 @@ function htmlBlockEndsOnLine(htmlType: 1 | 2 | 3 | 4 | 5 | 6 | 7, s: string): bo
 
 function isThematicBreak(s: string): boolean {
   const first = s.charCodeAt(0);
-  if (first !== 45 && first !== 42 && first !== 95) return false; // '-', '*', '_'
+  if (first !== 45 && first !== 42 && first !== 95) return false;
   let count = 0;
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
@@ -289,7 +286,7 @@ function isThematicBreak(s: string): boolean {
 }
 
 function parseAtxHeading(s: string): string | null {
-  if (s.charCodeAt(0) !== 35) return null; // '#'
+  if (s.charCodeAt(0) !== 35) return null;
   let hashes = 0;
   while (hashes < s.length && s.charCodeAt(hashes) === 35) hashes++;
   if (hashes < 1 || hashes > 6) return null;
@@ -316,7 +313,7 @@ function parseAtxHeading(s: string): string | null {
 
 function parseFencedCodeStart(s: string): { fenceChar: "`" | "~"; fenceLen: number } | null {
   const ch = s.charCodeAt(0);
-  if (ch !== 96 && ch !== 126) return null; // '`' or '~'
+  if (ch !== 96 && ch !== 126) return null;
   let len = 0;
   while (len < s.length && s.charCodeAt(len) === ch) len++;
   if (len < 3) return null;
@@ -338,7 +335,7 @@ function isFencedCodeClose(s: string, fenceChar: "`" | "~", fenceLen: number): b
 
 function isSetextUnderline(s: string): boolean {
   const ch = s.charCodeAt(0);
-  if (ch !== 61 && ch !== 45) return false; // '=' or '-'
+  if (ch !== 61 && ch !== 45) return false;
   let i = 0;
   while (i < s.length && s.charCodeAt(i) === ch) i++;
   while (i < s.length) {
@@ -354,7 +351,6 @@ function parseListMarker(
 ): { ordered: boolean; delimiter: string; markerLen: number; startNum: number } | null {
   const c0 = s.charCodeAt(0);
   if (c0 === 45 || c0 === 42 || c0 === 43) {
-    // '-', '*', '+'
     if (s.length === 1 || s.charCodeAt(1) === 32 || s.charCodeAt(1) === 9) {
       return { ordered: false, delimiter: s[0] as string, markerLen: 1, startNum: 1 };
     }
@@ -365,7 +361,7 @@ function parseListMarker(
     while (i < s.length && i < 9 && s.charCodeAt(i) >= 48 && s.charCodeAt(i) <= 57) i++;
     if (i === 0 || i >= s.length) return null;
     const delim = s.charCodeAt(i);
-    if (delim !== 46 && delim !== 41) return null; // '.' or ')'
+    if (delim !== 46 && delim !== 41) return null;
     if (i + 1 < s.length && s.charCodeAt(i + 1) !== 32 && s.charCodeAt(i + 1) !== 9) return null;
     return {
       ordered: true,
@@ -378,11 +374,11 @@ function parseListMarker(
 }
 
 function parseFootnoteDefStart(s: string): { label: string; afterPos: number } | null {
-  if (s.charCodeAt(0) !== 91 || s.charCodeAt(1) !== 94) return null; // "[^"
+  if (s.charCodeAt(0) !== 91 || s.charCodeAt(1) !== 94) return null;
   let i = 2;
   while (i < s.length) {
     const c = s.charCodeAt(i);
-    if (c === 93) break; // ']'
+    if (c === 93) break;
     if (c === 91 || c === 32 || c === 9 || c === 10 || c === 13) return null;
     i++;
   }
@@ -534,14 +530,12 @@ function tryParseLinkDefinitionAt(
   startOffset: number,
 ): { label: string; raw: string; lineBreaks: number; nextOffset: number } | null {
   const n = joined.length;
-  // Leading 0..3 spaces on the starting line
   let lead = startOffset;
   while (lead < n && lead - startOffset < 4 && joined.charCodeAt(lead) === 32) lead++;
-  if (lead - startOffset >= 4 || lead >= n || joined.charCodeAt(lead) !== 91) return null; // '['
+  if (lead - startOffset >= 4 || lead >= n || joined.charCodeAt(lead) !== 91) return null;
 
   let pos = lead + 1;
 
-  // 1. Parse link label (1..999 chars, at least one non-whitespace, no unescaped `[` or `]`).
   const labelStart = pos;
   let hasNonWs = false;
   let labelLen = 0;
@@ -554,8 +548,8 @@ function tryParseLinkDefinitionAt(
       if (labelLen > 999) return null;
       continue;
     }
-    if (c === 91) return null; // unescaped '['
-    if (c === 93) break; // ']'
+    if (c === 91) return null;
+    if (c === 93) break;
     if (c !== 32 && c !== 9 && c !== 10) hasNonWs = true;
     pos++;
     labelLen++;
@@ -565,15 +559,12 @@ function tryParseLinkDefinitionAt(
     return null;
   }
   const rawLabel = joined.slice(labelStart, pos);
-  pos += 2; // past ']:'
+  pos += 2;
 
-  // 2. Skip optional whitespace (at most one newline).
   pos = skipDefWs(joined, pos);
   if (pos >= n || joined.charCodeAt(pos) === 10) return null;
 
-  // 3. Parse link destination.
   if (joined.charCodeAt(pos) === 60) {
-    // '<...>'
     pos++;
     while (pos < n) {
       const c = joined.charCodeAt(pos);
@@ -612,7 +603,6 @@ function tryParseLinkDefinitionAt(
   const destEnd = pos;
   const destEol = scanDefToEol(joined, destEnd);
 
-  // 4. Optional title (must be preceded by at least one whitespace char).
   const beforeTitlePos = skipDefWs(joined, destEnd);
   let defEnd = -1;
   let endEol = -1;
@@ -785,8 +775,8 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
     const lineNum = lineIdx + 1;
     const cur = makeCursor(rawLines[lineIdx] ?? "");
 
-    // Phase 1a: Match open blocks from root down the stack.
-    let matched = 1; // doc always matches
+    // Match open blocks from root down the stack.
+    let matched = 1;
     let lineConsumed = false;
 
     for (let i = 1; i < stack.length; i++) {
@@ -795,7 +785,7 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
       if (node.kind === "blockquote") {
         if (!cur.blank && cur.indent <= 3 && cur.text.charCodeAt(cur.nextPos) === 62) {
           advanceCols(cur, cur.indent);
-          cur.pos++; // '>'
+          cur.pos++;
           cur.col++;
           scanIndent(cur);
           if (cur.indent > 0) advanceCols(cur, 1);
@@ -919,7 +909,6 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
     // Check setext heading underline or GFM table delimiter row if tip is an open matched paragraph.
     if (allMatched && tip.kind === "paragraph" && cur.indent <= 3) {
       const rem = cur.nextPos === 0 ? cur.text : cur.text.slice(cur.nextPos);
-      // 1. Setext heading underline (`===` or `---`)
       if (isSetextUnderline(rem)) {
         const parent = stack[stack.length - 2] as ContainerNode;
         const peeled = peelLinkDefinitions(tip.lines, tip.startLine, refDefs);
@@ -968,7 +957,6 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
         allMatched = true;
         tip = stack[stack.length - 1] as BlockNode;
       } else {
-        // 2. GFM table delimiter row
         const delimCols = parseTableDelimiterRow(rem);
         if (delimCols > 0) {
           const headerLine = tip.lines[tip.lines.length - 1] ?? "";
@@ -1000,7 +988,7 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
       }
     }
 
-    // Phase 1b: Try to open new blocks on the remaining line.
+    // Try to open new blocks on the remaining line.
     let closedUnmatched = false;
     const ensureClosedUnmatched = () => {
       if (!closedUnmatched) {
@@ -1034,7 +1022,6 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
       const activePara = !closedUnmatched && currentTip.kind === "paragraph";
       const activeTable = !closedUnmatched && allMatched && currentTip.kind === "table";
 
-      // 1. Indented code (cannot interrupt paragraph or table)
       if (cur.indent >= 4 && !activePara && !activeTable) {
         ensureClosedUnmatched();
         advanceCols(cur, 4);
@@ -1052,12 +1039,11 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
       if (cur.indent <= 3) {
         const c0 = cur.text.charCodeAt(cur.nextPos);
 
-        // 2. Blockquote (handled before slicing so deep `>>>>...` stays O(N))
         if (c0 === 62) {
           ensureClosedUnmatched();
           closeOpenLeaf();
           advanceCols(cur, cur.indent);
-          cur.pos++; // '>'
+          cur.pos++;
           cur.col++;
           scanIndent(cur);
           if (cur.indent > 0) advanceCols(cur, 1);
@@ -1080,7 +1066,6 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
         ) {
           const s = cur.nextPos === 0 ? cur.text : cur.text.slice(cur.nextPos);
 
-          // 3. ATX Heading
           if (c0 === 35) {
             const atx = parseAtxHeading(s);
             if (atx !== null) {
@@ -1093,7 +1078,6 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
             }
           }
 
-          // 4. Fenced code
           if (c0 === 96 || c0 === 126) {
             const fence = parseFencedCodeStart(s);
             if (fence !== null) {
@@ -1113,7 +1097,6 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
             }
           }
 
-          // 5. HTML block types 1..7 (type 7 cannot interrupt a paragraph or table)
           if (c0 === 60) {
             const htmlType = detectHtmlBlockStart(s, activePara || activeTable);
             if (htmlType !== 0) {
@@ -1147,7 +1130,6 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
             break;
           }
 
-          // 7. GFM Footnote definition (`[^label]:`)
           if (c0 === 91) {
             const fnDef = parseFootnoteDefStart(s);
             if (fnDef !== null) {
@@ -1173,7 +1155,6 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
             }
           }
 
-          // 8. List item
           if (c0 === 45 || c0 === 42 || c0 === 43 || (c0 >= 48 && c0 <= 57)) {
             const listMarker = parseListMarker(s);
             if (listMarker !== null) {
@@ -1254,7 +1235,7 @@ function parseDocumentBlocks(rawLines: readonly string[]): {
 
     if (openedLeaf) continue;
 
-    // Phase 1c: Continuation of open table (only when enclosing containers matched) or paragraph, or new paragraph.
+    // Continue open table (when enclosing containers matched) or paragraph, or start a new paragraph.
     if (!closedUnmatched && allMatched && tip.kind === "table") {
       const row = splitTableRow(restOfLine(cur));
       tip.rows.push(row.cells);
@@ -1331,9 +1312,7 @@ function groupTogglesInContainer(root: ContainerNode): void {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Phase 2: Inline text extractor (CommonMark 6.2 emphasis + GFM + wikiSyntax)
-// ---------------------------------------------------------------------------
+// Inline text extractor (CommonMark 6.2 emphasis + GFM + wikiSyntax).
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: "&",
@@ -1474,12 +1453,12 @@ function matchAutolinkUri(s: string, pos: number): number {
     }
   }
   const schemeLen = i - (pos + 1);
-  if (schemeLen < 2 || schemeLen > 32 || i >= n || s.charCodeAt(i) !== 58) return -1; // ':'
+  if (schemeLen < 2 || schemeLen > 32 || i >= n || s.charCodeAt(i) !== 58) return -1;
   i++;
   while (i < n) {
     const c = s.charCodeAt(i);
     if (c === 62) return i + 1; // '>'
-    if (c <= 32 || c === 60) return -1; // control, space, or '<'
+    if (c <= 32 || c === 60) return -1;
     i++;
   }
   return -1;
@@ -1488,7 +1467,6 @@ function matchAutolinkUri(s: string, pos: number): number {
 function matchInlineHtml(s: string, pos: number): number {
   const c1 = s.charCodeAt(pos + 1);
   if (c1 === 33) {
-    // '<!'
     if (s.startsWith("<!--", pos)) {
       if (s.startsWith("<!-->", pos) || s.startsWith("<!--->", pos)) return -1;
       const end = s.indexOf("-->", pos + 4);
@@ -1506,12 +1484,10 @@ function matchInlineHtml(s: string, pos: number): number {
     return -1;
   }
   if (c1 === 63) {
-    // '<?'
     const end = s.indexOf("?>", pos + 2);
     return end >= 0 ? end + 2 : -1;
   }
   if (c1 === 47) {
-    // '</'
     INLINE_HTML_CLOSE_RE.lastIndex = pos;
     const close = INLINE_HTML_CLOSE_RE.exec(s);
     return close ? pos + close[0].length : -1;
@@ -1555,13 +1531,9 @@ function matchWikiInlineAtom(s: string, pos: number): { text: string; end: numbe
       if (ch === 10) return null;
       if (ch === 91 && i > bodyStart && s.charCodeAt(i - 1) === 91) return null;
       if (ch === 93 && s.charCodeAt(i + 1) === 93) {
-        if (i === bodyStart) return null; // `[[]]` or `![[]]`
+        if (i === bodyStart) return null;
         const inner = s.slice(bodyStart, i);
-        // Must match `[^\]\n]+?` (no `]` before `]]`, except `[[a[b]]]` where `i` stops at first `]]` — wait: `a[b]` has single `]` before `]]`!).
-        // Check `INLINE_RAW` regex: `!?\[\[[^\]\n]+?\]\]` forbids `]` inside `inner` unless `]` is followed by `]]`!
-        // Actually in `[[a[b]]]`: `a[b` ends at first `]`, followed by `]]`! So `inner` = `a[b`, then trailing `]` stays outside!
-        // Let's match exact `remarkWikiSyntax` behavior: stop at FIRST `]]`, then check `!inner.includes("]")`?
-        // Wait: earlier probe showed `[[a[b]]]` -> `a[b]`! Why? Because `a[b` + `]` + `]]`: `inner` was `a[b` (no `]`), closing was `]]` at `b]]`, leaving final `]` as literal text -> `a[b` + `]` = `a[b]`!!
+        // Stops at the first `]]` with no `]` inside (matching INLINE_RAW), so `[[a[b]]]` leaves the final `]` literal.
         if (inner.includes("]")) return null;
         const pipe = inner.indexOf("|");
         const label = pipe >= 0 ? inner.slice(pipe + 1) : inner;
@@ -1628,9 +1600,8 @@ function matchInlineLinkTail(s: string, start: number): number {
   const n = s.length;
   let pos = start;
   while (pos < n && (s.charCodeAt(pos) === 32 || s.charCodeAt(pos) === 9 || s.charCodeAt(pos) === 10)) pos++;
-  if (pos < n && s.charCodeAt(pos) === 41) return pos + 1; // empty `()`
+  if (pos < n && s.charCodeAt(pos) === 41) return pos + 1;
 
-  // Destination
   if (s.charCodeAt(pos) === 60) {
     pos++;
     while (pos < n) {
@@ -2043,7 +2014,6 @@ function extractInlineText(
   while (pos < n) {
     const c = s.charCodeAt(pos);
 
-    // 1. Backtick code span
     if (c === 96) {
       let tickLen = 0;
       while (pos + tickLen < n && s.charCodeAt(pos + tickLen) === 96) tickLen++;
@@ -2083,7 +2053,6 @@ function extractInlineText(
       continue;
     }
 
-    // 2. Wiki inline atoms (`\[[...]]`, `![[...]]`, `[[...]]`, `[!callout]`, `%%...%%`, `$...$`) and `@(vanr:...)` mentions
     if (c === 64) {
       const mention = matchWikiMentionAt(s, pos);
       if (mention !== null) {
@@ -2103,7 +2072,6 @@ function extractInlineText(
       }
     }
 
-    // 3. Backslash escape or hard line break (`\\\n`)
     if (c === 92) {
       if (pos + 1 < n) {
         const next = s.charCodeAt(pos + 1);
@@ -2124,7 +2092,6 @@ function extractInlineText(
       continue;
     }
 
-    // 4. Autolinks & inline HTML (`<...`)
     if (c === 60) {
       const uriEnd = matchAutolinkUri(s, pos);
       if (uriEnd > pos) {
@@ -2153,7 +2120,6 @@ function extractInlineText(
       continue;
     }
 
-    // 5. HTML character references (`&...;`)
     if (c === 38) {
       const ent = decodeEntity(s, pos);
       if (ent !== null) {
@@ -2166,7 +2132,6 @@ function extractInlineText(
       continue;
     }
 
-    // 6. GFM Footnote reference (`[^label]`)
     if (c === 91 && s.charCodeAt(pos + 1) === 94 && footnoteDefs.size > 0) {
       let i = pos + 2;
       let valid = true;
@@ -2188,7 +2153,6 @@ function extractInlineText(
       }
     }
 
-    // 7. Image opener `![`
     if (c === 33 && s.charCodeAt(pos + 1) === 91) {
       brackets.push({
         tokenIdx: tokens.length,
@@ -2202,7 +2166,6 @@ function extractInlineText(
       continue;
     }
 
-    // 8. Link opener `[`
     if (c === 91) {
       brackets.push({
         tokenIdx: tokens.length,
@@ -2216,7 +2179,6 @@ function extractInlineText(
       continue;
     }
 
-    // 9. Link / image closer `]`
     if (c === 93) {
       const opener = brackets.pop();
       if (!opener?.active) {
@@ -2330,7 +2292,6 @@ function extractInlineText(
       continue;
     }
 
-    // 10. Emphasis (`*`, `_`), GFM strikethrough (`~`), and wiki highlight (`==`) delimiter runs
     if (c === 42 || c === 95 || c === 126 || c === 61) {
       const ch = c === 42 ? "*" : c === 95 ? "_" : c === 126 ? "~" : "=";
       let runLen = 0;
@@ -2381,14 +2342,12 @@ function extractInlineText(
       continue;
     }
 
-    // 11. Hard/soft line break (`\n`)
     if (c === 10) {
       tokens.push(" ");
       pos++;
       continue;
     }
 
-    // 12. Plain text run
     const textStart = pos;
     pos++;
     while (pos < n) {
@@ -2645,8 +2604,6 @@ function advanceLineStamps(
 
   const changes = diffLines(prevBody, nextBody);
 
-  // Pass 1: collect all removed non-blank runs & individual lines with their original stamps,
-  // and build initial output slots with placeholders for added lines.
   const out: (LineStamp | null)[] = [];
   const addedSegments: { startOut: number; lines: string[] }[] = [];
   const removedRuns: RemovedBlockRun[] = [];
@@ -2685,7 +2642,6 @@ function advanceLineStamps(
     }
   }
 
-  // Pass 2: match moved unchanged multi-line or single-line blocks first, then remaining moved non-blank lines.
   const consumeLineFromPool = (text: string, expected: LineStamp) => {
     const queue = removedLinePool.get(text);
     if (!queue || queue.length === 0) return;
@@ -2719,7 +2675,6 @@ function advanceLineStamps(
           consumeLineFromPool(runLines[k] ?? "", orig);
         }
       } else {
-        // Fallback: line-by-line move matching within the run for moved unchanged lines.
         for (let k = 0; k < runLines.length; k++) {
           const text = runLines[k] ?? "";
           const queue = removedLinePool.get(text);

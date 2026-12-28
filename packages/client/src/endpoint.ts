@@ -1,6 +1,4 @@
-// How a client method is declared: verb, path, what it sends and what it answers. The parameters of a
-// call come from the path itself (`:workspaceId` becomes `{ workspaceId: string }`), plus `body` and
-// `query` when the endpoint takes them, so every method has the same named-arguments shape.
+// Endpoint declaration: derives named call arguments from path params, body, and query.
 import type { AnySchema, Schema } from "./schema.ts";
 import * as s from "./schema.ts";
 

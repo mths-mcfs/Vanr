@@ -1,8 +1,4 @@
-// What each realtime event makes stale, as a table: event -> the cache keys to refetch. An event that
-// changes nothing cached says why instead. High-frequency message events (`message.posted`,
-// `message.updated`, `message.deleted`) surgically patch existing matching message pages in place
-// while still invalidating derived lists (unread counts, pins, threads, filtered views). A test walks
-// the server's event table and fails if an event is in neither place.
+// Realtime event -> cache invalidation table; message events patch cached pages in place while invalidating derived lists.
 import type { QueryClient } from "@tanstack/react-query";
 import type { Message } from "@vanr/contract";
 import type { MethodName } from "../api/index.ts";

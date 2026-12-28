@@ -1,9 +1,4 @@
-// Who answers a message in a conversation. A pure rule, so the server's routing and the composer's
-// "who answers" hint can share it; it has no database or runtime dependency.
-//
-// An agent's mode in each channel: `mention` (the default) answers an @mention, in a DM and in a thread it
-// already spoke in; `auto` also answers without a mention; `silent` does not speak in the channel, even when
-// mentioned. In a thread, an agent muted there does not carry on without a mention (a mention still calls it).
+// Pure channel/thread reply routing rules (mention, auto, silent, and thread mute).
 
 export const ANSWER_MODES = ["mention", "auto", "silent"] as const;
 export type AnswerMode = (typeof ANSWER_MODES)[number];

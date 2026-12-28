@@ -1,6 +1,3 @@
-// Search contract test. Every SearchIndex implementation runs it: the in-memory one (search.test.ts)
-// and the Postgres one (search-pg.test.ts). The fuzz builds a random world (public and private channels,
-// people, agents, DMs, chunks) and checks that no result leaks to someone who cannot read it.
 import { describe, expect, test } from "bun:test";
 import type {
   AccessWorld,

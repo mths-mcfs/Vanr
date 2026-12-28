@@ -1,11 +1,4 @@
-// An in-memory Vanr server behind a fetch function: account, workspaces, channels and messages, with the
-// real error envelope. For the client's own tests and for building the web app before the server lands.
-//
-//   const server = createFakeServer();
-//   const client = createClient({ fetch: server.fetch });
-//
-// Routes the table knows but this fake doesn't implement answer 501; unknown paths answer 404
-// `route_not_found`, like the server.
+// In-memory Vanr server for tests (501 for unimplemented known routes, 404 route_not_found otherwise).
 import type * as T from "@vanr/contract";
 import { endpoints, type MethodName } from "../api/index.ts";
 import * as C from "../contract-schemas.ts";
@@ -301,10 +294,7 @@ function parseTemplateTask(raw: unknown, label: string): T.WorkTemplateTask {
   return out;
 }
 
-/**
- * Validates and normalizes every internal field and limit of a template payload, mirroring
- * `apps/server/src/routes/work-productivity.ts` and `apps/server/src/work-templates.ts` (S9).
- */
+/** Validates and normalizes a work template payload to match server rules. */
 function parseTemplatePayload(kind: T.WorkTemplateKind, raw: unknown): T.WorkTemplatePayload {
   const obj = asPlainRecord(raw, "payload");
   rejectUnknownKeys(obj, ["color", "icon", "defaultView", "statuses", "tasks", "task"], "payload");
@@ -3433,7 +3423,7 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
       } else if (!isAdmin(m.role)) {
         throw new Fail(403, "forbidden", "Only an admin can edit a workspace template");
       }
-      // Validate the entire patch before mutating the stored template (S9).
+      // Validate the entire patch before mutating the stored template.
       let nextName: string | undefined;
       if (input.name !== undefined) {
         const trimmed = input.name.trim();

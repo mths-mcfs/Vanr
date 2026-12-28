@@ -1,4 +1,3 @@
-// Queries and mutations over the client, keyed by method and arguments.
 import {
   type UseMutationOptions,
   type UseQueryOptions,

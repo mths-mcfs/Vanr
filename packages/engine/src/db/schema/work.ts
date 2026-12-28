@@ -42,8 +42,6 @@ const workspace = () =>
     .notNull()
     .references(() => workspaces.id, { onDelete: "cascade" });
 
-// ---- Projects & Issues ----
-
 const PROJECT_TONE_ENUM = ["teal", "cobalt", "amber", "rose", "violet", "moss", "clay", "ink"] as const;
 
 export const projects = pgTable(
@@ -209,7 +207,7 @@ export const issues = pgTable(
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
-    /** Short number within the workspace (#12); unique per workspace. */
+    /** Short number within the workspace; unique per workspace. */
     number: integer("number").notNull(),
     title: text("title").notNull(),
     description: text("description").notNull().default(""),
@@ -516,8 +514,6 @@ export const workTemplates = pgTable(
   ],
 );
 
-// ---- Routines ----
-
 export const routines = pgTable(
   "routines",
   {
@@ -705,8 +701,6 @@ export const effectKeys = pgTable(
       .where(sql`tool = 'debate.concluded' and status = 'pending'`),
   ],
 );
-
-// ---- Calendar ----
 
 export const calendarEntries = pgTable(
   "calendar_entries",
@@ -912,11 +906,9 @@ export const googleCalendarPairs = pgTable(
     start: ts("start").notNull(),
     /** The full read that last saw the copy on Google (its `fullScanAt`). */
     seenAt: ts("seen_at"),
-    /**
-     * On an import shared in Vanr (A39): Vanr never writes to its Google original again, not even to delete it.
-     */
+    /** On an import shared in Vanr: never writes back to its Google original, not even to delete it. */
     frozen: boolean("frozen").notNull().default(false),
-    /** On an import: marked Free in Google, so the time search doesn't count it as busy (E32). */
+    /** On an import: marked Free in Google, so the time search doesn't count it as busy. */
     free: boolean("free").notNull().default(false),
   },
   (t) => [
@@ -965,8 +957,6 @@ export const googleCalendarBusyTimes = pgTable(
     index("google_calendar_busy_times_user_idx").on(t.workspaceId, t.userId, t.start),
   ],
 );
-
-// ---- Notifications ----
 
 export const notifications = pgTable(
   "notifications",

@@ -1,11 +1,4 @@
-// Recurrence rule (RecurrenceRule) of routines and the calendar: a subset of iCalendar RRULE, with local
-// times in a time zone. All pure: takes dates and returns dates.
-//
-// - minutely/hourly step by `interval` from `start` (`times` does not apply).
-// - daily/weekly/monthly/yearly walk day by day in the zone's local calendar; a day is in if it matches the
-//   filters (weekdays, byMonthDay, byMonth, bySetPos) and the `interval` counted from `start`. Each day in
-//   yields one occurrence per time in `times` (default: the time of `start`, or 09:00).
-// - `until` and `count` bound the series; `count` counts from the beginning.
+// Pure timezone-aware RecurrenceRule expander (RRULE subset).
 import type { RecurrenceRule, Weekday } from "@vanr/contract";
 
 export const WEEKDAYS: readonly Weekday[] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
