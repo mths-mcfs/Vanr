@@ -698,15 +698,26 @@ export async function updateDeskBridge(
     const destChanged = isEmail
       ? nextMail !== curRow.mailConnectionId
       : isPlugin
-        ? nextPlugin !== curRow.pluginInstallationId || nextUrl !== curRow.baseUrl
+        ? nextPlugin !== curRow.pluginInstallationId ||
+          nextUrl !== curRow.baseUrl ||
+          nextRef !== curRow.accountRef
         : nextUrl !== curRow.baseUrl ||
           nextRef !== curRow.accountRef ||
           (curRow.provider === "uazapi" && input.apiToken !== undefined && !hashEq(nextTok, curTokHash));
-    if (destChanged && !isEmail && !isPlugin) {
-      if (input.apiToken === undefined || !nextTok || hashEq(nextTok, curTokHash))
-        throw badRequest("Changing destination requires a new, different API token", { field: "apiToken" });
-      if (cur.clientToken && input.clientToken === undefined)
-        throw badRequest("Update or clear clientToken on destination switch", { field: "clientToken" });
+    if (destChanged && !isEmail) {
+      if (isPlugin) {
+        if (input.apiToken === undefined && cur.apiToken) {
+          throw badRequest("Changing destination requires a new, different API token", { field: "apiToken" });
+        }
+        if (input.apiToken !== undefined && nextTok && cur.apiToken && hashEq(nextTok, curTokHash)) {
+          throw badRequest("Changing destination requires a new, different API token", { field: "apiToken" });
+        }
+      } else {
+        if (input.apiToken === undefined || !nextTok || hashEq(nextTok, curTokHash))
+          throw badRequest("Changing destination requires a new, different API token", { field: "apiToken" });
+        if (cur.clientToken && input.clientToken === undefined)
+          throw badRequest("Update or clear clientToken on destination switch", { field: "clientToken" });
+      }
     }
 
     const nextSec: Secrets = { ...cur };
@@ -735,11 +746,11 @@ export async function updateDeskBridge(
     let dirty = false;
     let rotWh: string | undefined;
     let rotVer: string | null | undefined;
-    if (!isEmail && input.apiToken !== undefined) {
-      nextSec.apiToken = nextTok;
+    if (!isEmail && (input.apiToken !== undefined || (isPlugin && destChanged))) {
+      nextSec.apiToken = isPlugin && destChanged && input.apiToken === undefined ? "" : nextTok;
       dirty = true;
     }
-    if (!isEmail && input.clientToken !== undefined) {
+    if (!isEmail && (input.clientToken !== undefined || (isPlugin && destChanged && cur.clientToken))) {
       if (input.clientToken?.trim()) nextSec.clientToken = input.clientToken.trim();
       else delete nextSec.clientToken;
       dirty = true;
@@ -1051,6 +1062,18 @@ const convKeyOf = (provider: T.DeskProvider, ev: PluginInboundEvent) =>
         : ev.isGroup
           ? `group:${(ev.chatId || ev.senderId).trim().toLowerCase()}`
           : `chat:${normSender(ev.chatId || ev.senderId) || (ev.chatId || ev.senderId).trim().toLowerCase()}`;
+async function pluginConvIsGroup(db: Db, workspaceId: string, convId: string): Promise<boolean> {
+  const [last] = await db
+    .select({ meta: msgs.untrustedMetaJson })
+    .from(msgs)
+    .where(
+      and(eq(msgs.workspaceId, workspaceId), eq(msgs.conversationId, convId), eq(msgs.direction, "inbound")),
+    )
+    .orderBy(desc(msgs.createdAt), desc(msgs.id))
+    .limit(1);
+  return last?.meta?.isGroup === true;
+}
+
 const targetOf = (c: Pick<ConvRow, "platform" | "externalKey" | "contactHandle">) =>
   c.platform === "plugin"
     ? { target: c.externalKey, isGroup: false }
@@ -1063,6 +1086,15 @@ const targetOf = (c: Pick<ConvRow, "platform" | "externalKey" | "contactHandle">
           : c.externalKey.startsWith("ig:") || c.externalKey.startsWith("fb:")
             ? { target: c.externalKey.slice(3), isGroup: false }
             : { target: normSender(c.contactHandle) || c.contactHandle, isGroup: false };
+
+async function resolveTargetOf(
+  db: Db,
+  c: Pick<ConvRow, "id" | "workspaceId" | "platform" | "externalKey" | "contactHandle">,
+) {
+  const base = targetOf(c);
+  if (c.platform !== "plugin") return base;
+  return { ...base, isGroup: await pluginConvIsGroup(db, c.workspaceId, c.id) };
+}
 
 type SendRes = {
   ok: boolean;
@@ -1091,6 +1123,7 @@ async function sendProviderMessage(
   opts?: RuntimeOpts,
   h?: {
     messageId: string;
+    isGroup?: boolean;
     signal?: AbortSignal;
     runFenced?: (launch: () => Promise<Response>) => Promise<FencedResult>;
   },
@@ -1113,7 +1146,7 @@ async function sendProviderMessage(
           target,
           text,
           attachments,
-          isGroup: bridge.platform === "plugin" && target.includes("group"),
+          isGroup: h?.isGroup === true,
         },
         opts,
       );
@@ -1271,7 +1304,9 @@ async function evalLiveGate(
   }
   if (b.provider === "plugin_adapter") {
     try {
-      await requireActiveDeskPlugin(db, b.workspaceId, b.pluginInstallationId);
+      await requireActiveDeskPlugin(db, b.workspaceId, b.pluginInstallationId, {
+        lock: opts?.lock === true ? "share" : undefined,
+      });
     } catch {
       return { ok: false as const, reason: "plugin_unavailable", deleted: false };
     }
@@ -1468,6 +1503,7 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
                 opts,
                 {
                   messageId: claimed.id,
+                  isGroup: p.isGroup === true,
                   signal: sig,
                   runFenced: (launch) =>
                     fencedLaunch(deps, claimed, p, pre.bridge.baseUrl, prev, sig, launch, () => {
@@ -1734,10 +1770,29 @@ async function runDeskDraft(
 function turnHooks(deps: AppDeps, opts?: RuntimeOpts): DeskTurnHooks {
   return {
     async admit(b, c) {
-      const { target, isGroup } = targetOf(c);
+      const { target, isGroup } = await resolveTargetOf(deps.db, c);
       if (!allowed(b.allowlistJson, target)) return null;
       if (b.provider === "email_imap" && !(await activeImapConn(deps.db, b.workspaceId, b.mailConnectionId)))
         return null;
+      if (b.provider === "plugin_adapter") {
+        const ok = await deps.db.transaction(async (tx) => {
+          const [locked] = await tx
+            .select({ enabled: bridges.enabled, pluginInstallationId: bridges.pluginInstallationId })
+            .from(bridges)
+            .where(byBridge(b.workspaceId, b.id))
+            .for("share");
+          if (!locked?.enabled) return false;
+          try {
+            await requireActiveDeskPlugin(tx as unknown as Db, b.workspaceId, locked.pluginInstallationId, {
+              lock: "share",
+            });
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        if (!ok) return null;
+      }
       if (await creatorRevoked(deps.db, b, false)) return null;
       return { target, isGroup };
     },
@@ -1866,6 +1921,20 @@ export async function receiveDeskWebhook(
           if (!locked?.enabled) return { kind: "paused" as const };
           if (locked.version !== bridge.version || locked.destinationEpoch !== bridge.destinationEpoch)
             return { kind: "revoked" as const };
+          if (locked.provider === "plugin_adapter") {
+            try {
+              await requireActiveDeskPlugin(
+                tx as unknown as Db,
+                locked.workspaceId,
+                locked.pluginInstallationId,
+                {
+                  lock: "share",
+                },
+              );
+            } catch {
+              return { kind: "plugin_unavailable" as const };
+            }
+          }
           const [dup] = await tx
             .select({ id: msgs.id, cid: msgs.conversationId })
             .from(msgs)
@@ -1937,6 +2006,8 @@ export async function receiveDeskWebhook(
         }),
       );
       if (out.kind === "paused") return rej(409 as const, "desk.bridge_paused", "This bridge is paused");
+      if (out.kind === "plugin_unavailable")
+        return rej(409 as const, "desk.plugin_unavailable", "The linked plugin is unavailable");
       if (out.kind === "revoked")
         return rej(403 as const, "desk.bridge_changed", "Bridge configuration changed during receipt");
       if (out.kind === "duplicate") {
@@ -2195,7 +2266,7 @@ export async function createDeskMessage(
     throw badRequest("Email bridges do not support outbound URL attachments yet", {
       field: "attachments",
     });
-  const { target, isGroup } = targetOf(conv);
+  const { target, isGroup } = await resolveTargetOf(deps.db, conv);
   const msg = await saveMsg(
     deps,
     conv,
@@ -2227,7 +2298,7 @@ export async function retryDeskMessage(
   if (!existing) throw notFound("Message not found");
   if (existing.direction !== "outbound" || existing.deliveryStatus !== "failed")
     throw new HttpError(409, "desk.retry_not_allowed", "Only failed outbound messages can be retried");
-  const { target, isGroup } = targetOf(conv);
+  const { target, isGroup } = await resolveTargetOf(deps.db, conv);
   const payload: DeliveryPayload = {
     expectedVersion: bridge.version,
     target: existing.deliveryPayloadJson?.target ?? target,

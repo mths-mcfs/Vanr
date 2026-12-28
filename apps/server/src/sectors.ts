@@ -521,19 +521,14 @@ async function grantable(
     }
     case "plugin": {
       const t = schema.pluginInstallations;
-      return one(
-        db
-          .select({ id: t.id })
-          .from(t)
-          .where(
-            and(
-              eq(t.workspaceId, workspaceId),
-              eq(t.id, id),
-              eq(t.status, "active"),
-              isNull(t.uninstalledAt),
-            ),
-          ),
-      );
+      const rows = await db
+        .select({ id: t.id })
+        .from(t)
+        .where(
+          and(eq(t.workspaceId, workspaceId), eq(t.id, id), eq(t.status, "active"), isNull(t.uninstalledAt)),
+        )
+        .for("share");
+      return rows.length > 0;
     }
     case "runner":
     case "runner_folder": {

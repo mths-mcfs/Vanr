@@ -7,12 +7,12 @@ import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx } from "../context";
 import { forbidden, notFound, param, readJson, unauthorized } from "../http";
 import { PRIORITIES } from "../issue-ai";
-import { createIssue } from "../issues";
+import { createIssueTx } from "../issues";
 import { postMessage } from "../messages";
-import { deletePluginKv, getPluginKv, listPluginKv, putPluginKvValue } from "./sandbox";
+import { deletePluginKv, getPluginKv, listPluginKv, type PluginTx, putPluginKvValue } from "./sandbox";
 import { PLUGIN_TOKEN_PREFIX } from "./service";
 
-const { channels, dbDatabases, issues, knowledgePages, pluginInstallations, pluginTokens } = schema;
+const { channels, dbDatabases, issues, knowledgePages, pluginInstallations, pluginTokens, projects } = schema;
 
 export const PLUGIN_API_PREFIX = "/api/v1/plugin-api";
 
@@ -22,20 +22,66 @@ const createIssueBody = z
     title: z.string().trim().min(1).max(300),
     description: z.string().max(50_000).optional(),
     priority: z.enum(PRIORITIES).optional(),
+    channelId: z.string().trim().min(1).max(80).optional(),
+    projectId: z.string().trim().min(1).max(80).optional(),
   })
   .strict();
 const postMessageBody = z.object({ body: z.string().trim().min(1).max(20_000) }).strict();
 
 interface PluginApiAuth {
   tokenId: string;
-  tokenCreatedBy: string | null;
   installationId: string;
   workspaceId: string;
   slug: string;
   name: string;
   version: string;
-  installedBy: string | null;
   scopes: PluginScope[];
+}
+
+async function revalidatePluginTokenTx(
+  tx: PluginTx,
+  auth: PluginApiAuth,
+  now: Date,
+  requiredScope: PluginScope,
+  lockMode: "share" | "update",
+): Promise<void> {
+  const instQuery = tx
+    .select({
+      grantedScopes: pluginInstallations.grantedScopes,
+    })
+    .from(pluginInstallations)
+    .where(
+      and(
+        eq(pluginInstallations.workspaceId, auth.workspaceId),
+        eq(pluginInstallations.id, auth.installationId),
+        eq(pluginInstallations.status, "active"),
+        isNull(pluginInstallations.uninstalledAt),
+      ),
+    )
+    .limit(1);
+  const [inst] = await (lockMode === "update" ? instQuery.for("update") : instQuery.for("share"));
+  if (!inst) throw unauthorized();
+  if (!inst.grantedScopes.includes(requiredScope)) {
+    throw forbidden(`Plugin lacks ${requiredScope} scope`);
+  }
+  const [tok] = await tx
+    .select({ scopes: pluginTokens.scopes })
+    .from(pluginTokens)
+    .where(
+      and(
+        eq(pluginTokens.id, auth.tokenId),
+        eq(pluginTokens.workspaceId, auth.workspaceId),
+        eq(pluginTokens.installationId, auth.installationId),
+        isNull(pluginTokens.revokedAt),
+        gt(pluginTokens.expiresAt, now),
+      ),
+    )
+    .limit(1)
+    .for("share");
+  if (!tok) throw unauthorized();
+  if (!tok.scopes.includes(requiredScope)) {
+    throw forbidden(`Plugin token lacks ${requiredScope} scope`);
+  }
 }
 
 function bearerToken(c: Ctx): string | null {
@@ -55,14 +101,12 @@ async function authenticate(deps: AppDeps, c: Ctx, requiredScope?: PluginScope):
     .select({
       tokenId: pluginTokens.id,
       tokenScopes: pluginTokens.scopes,
-      tokenCreatedBy: pluginTokens.createdBy,
       installationId: pluginInstallations.id,
       workspaceId: pluginInstallations.workspaceId,
       slug: pluginInstallations.slug,
       name: pluginInstallations.name,
       version: pluginInstallations.version,
       grantedScopes: pluginInstallations.grantedScopes,
-      installedBy: pluginInstallations.installedBy,
     })
     .from(pluginTokens)
     .innerJoin(
@@ -91,17 +135,15 @@ async function authenticate(deps: AppDeps, c: Ctx, requiredScope?: PluginScope):
   await deps.db
     .update(pluginTokens)
     .set({ lastUsedAt: now })
-    .where(eq(pluginTokens.id, row.tokenId))
+    .where(and(eq(pluginTokens.id, row.tokenId), isNull(pluginTokens.revokedAt)))
     .catch(() => {});
   return {
     tokenId: row.tokenId,
-    tokenCreatedBy: row.tokenCreatedBy,
     installationId: row.installationId,
     workspaceId: row.workspaceId,
     slug: row.slug,
     name: row.name,
     version: row.version,
-    installedBy: row.installedBy,
     scopes,
   };
 }
@@ -137,14 +179,16 @@ export function registerPluginApi(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const auth = await authenticate(deps, c, "kv:write");
     const input = await readJson(c, kvPutBody);
+    const now = deps.now();
     const entry = await putPluginKvValue(deps.db, {
       workspaceId: auth.workspaceId,
       installationId: auth.installationId,
       key: param(c, "kvKey"),
       value: input.value,
-      now: deps.now(),
+      now,
       requireActive: true,
       requireWriteScope: true,
+      authorizeOp: (tx) => revalidatePluginTokenTx(tx, auth, now, "kv:write", "update"),
     });
     return c.json(entry);
   });
@@ -152,9 +196,11 @@ export function registerPluginApi(app: Hono<AppEnv>) {
   app.delete(`${PLUGIN_API_PREFIX}/kv/:kvKey`, async (c) => {
     const deps = c.get("deps");
     const auth = await authenticate(deps, c, "kv:write");
+    const now = deps.now();
     await deletePluginKv(deps.db, auth.workspaceId, auth.installationId, param(c, "kvKey"), {
       requireActive: true,
       requireWriteScope: true,
+      authorizeOp: (tx) => revalidatePluginTokenTx(tx, auth, now, "kv:write", "update"),
     });
     return c.body(null, 204);
   });
@@ -205,15 +251,65 @@ export function registerPluginApi(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const auth = await authenticate(deps, c, "issues:write");
     const input = await readJson(c, createIssueBody);
-    const actorId = auth.tokenCreatedBy ?? auth.installedBy ?? `plugin:${auth.installationId}`;
-    const row = await createIssue(deps, {
-      workspaceId: auth.workspaceId,
-      title: input.title,
-      description: input.description,
-      priority: input.priority,
-      source: { kind: "manual", id: auth.installationId },
-      author: { type: "person", id: actorId },
+    const now = deps.now();
+    let afterCommit: () => Promise<void> = async () => {};
+    const row = await deps.db.transaction(async (tx) => {
+      await revalidatePluginTokenTx(tx, auth, now, "issues:write", "share");
+      if (input.channelId) {
+        const [ch] = await tx
+          .select({ id: channels.id })
+          .from(channels)
+          .where(
+            and(
+              eq(channels.workspaceId, auth.workspaceId),
+              eq(channels.id, input.channelId),
+              eq(channels.kind, "channel"),
+              eq(channels.visibility, "public"),
+              isNull(channels.archivedAt),
+            ),
+          )
+          .limit(1)
+          .for("share");
+        if (!ch) throw notFound("Channel not found");
+      }
+      const lockedProjectIds = new Set<string>();
+      if (input.projectId) {
+        const [proj] = await tx
+          .select({ id: projects.id })
+          .from(projects)
+          .where(
+            and(
+              eq(projects.workspaceId, auth.workspaceId),
+              eq(projects.id, input.projectId),
+              eq(projects.visibility, "workspace"),
+              isNull(projects.archivedAt),
+            ),
+          )
+          .limit(1)
+          .for("share");
+        if (!proj) throw notFound("Project not found");
+        lockedProjectIds.add(proj.id);
+      }
+      const created = await createIssueTx(
+        deps,
+        tx,
+        {
+          workspaceId: auth.workspaceId,
+          title: input.title,
+          description: input.description,
+          priority: input.priority,
+          channelId: input.channelId ?? null,
+          projectId: input.projectId ?? null,
+          source: { kind: "plugin", id: auth.installationId },
+          author: { type: "agent", id: auth.installationId },
+          viewer: { workspaceId: auth.workspaceId, agentId: auth.installationId },
+        },
+        { lockedProjectIds },
+      );
+      afterCommit = created.afterCommit;
+      return created.row;
     });
+    await afterCommit();
     return c.json(
       {
         id: row.id,
@@ -242,7 +338,13 @@ export function registerPluginApi(app: Hono<AppEnv>) {
         updatedAt: dbDatabases.updatedAt,
       })
       .from(dbDatabases)
-      .where(and(eq(dbDatabases.workspaceId, auth.workspaceId), isNull(dbDatabases.pageId)))
+      .where(
+        and(
+          eq(dbDatabases.workspaceId, auth.workspaceId),
+          isNull(dbDatabases.pageId),
+          isNull(dbDatabases.sectorId),
+        ),
+      )
       .orderBy(desc(dbDatabases.updatedAt))
       .limit(200);
     return c.json({
@@ -268,6 +370,7 @@ export function registerPluginApi(app: Hono<AppEnv>) {
           eq(knowledgePages.workspaceId, auth.workspaceId),
           isNull(knowledgePages.deletedAt),
           isNull(knowledgePages.access),
+          isNull(knowledgePages.sectorId),
         ),
       )
       .orderBy(desc(knowledgePages.updatedAt))
@@ -296,14 +399,40 @@ export function registerPluginApi(app: Hono<AppEnv>) {
       )
       .limit(1);
     if (!channel) throw notFound("Channel not found");
-    const actorId = auth.tokenCreatedBy ?? auth.installedBy ?? `plugin:${auth.installationId}`;
+    const now = deps.now();
     const posted = await postMessage(deps, {
       workspaceId: auth.workspaceId,
       channel,
-      author: { type: "person", id: actorId },
+      author: { type: "agent", id: auth.installationId },
       body: input.body,
       clientId: null,
       mentions: false,
+      meta: {
+        plugin: {
+          installationId: auth.installationId,
+          slug: auth.slug,
+          name: auth.name,
+          untrusted: true,
+        },
+      },
+      guard: async (tx) => {
+        await revalidatePluginTokenTx(tx, auth, now, "chat:post", "share");
+        const [liveChannel] = await tx
+          .select({ id: channels.id })
+          .from(channels)
+          .where(
+            and(
+              eq(channels.workspaceId, auth.workspaceId),
+              eq(channels.id, channelId),
+              eq(channels.kind, "channel"),
+              eq(channels.visibility, "public"),
+              isNull(channels.archivedAt),
+            ),
+          )
+          .limit(1)
+          .for("share");
+        if (!liveChannel) throw notFound("Channel not found");
+      },
     });
     return c.json(posted.message, 201);
   });

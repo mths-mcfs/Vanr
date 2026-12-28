@@ -377,7 +377,7 @@ export function issueNumberSeenBy(db: Db, viewer: IssueReader, number: number): 
 }
 
 const issueSource = z.object({
-  kind: z.enum(["agent", "debate", "manual", "message"]),
+  kind: z.enum(["agent", "debate", "manual", "message", "plugin"]),
   id: z.string().optional(),
 });
 const debateOrigin = z.object({ issueId: z.string() });
@@ -865,6 +865,7 @@ function issueEvent(
   type: "issue.created" | "issue.updated" | "issue.commented",
   payload: Record<string, unknown>,
   dedupeKey: string | null = null,
+  meta?: { untrusted?: boolean; source?: string },
 ) {
   return insertDomainEvent(tx, {
     workspaceId: row.workspaceId,
@@ -874,6 +875,8 @@ function issueEvent(
     actor: by,
     payload: { number: row.number, ...payload },
     dedupeKey,
+    ...(meta?.untrusted ? { untrusted: true } : {}),
+    ...(meta?.source ? { source: meta.source } : {}),
   });
 }
 
@@ -1326,6 +1329,10 @@ export async function createIssueTx(
       text: "created the issue",
     }),
   );
+  const eventMeta =
+    input.source?.kind === "plugin"
+      ? { untrusted: true, source: `plugin:${input.source.id ?? input.author.id}` }
+      : undefined;
   const eventId = await issueEvent(
     tx,
     row,
@@ -1339,6 +1346,7 @@ export async function createIssueTx(
       ...(input.processRunId ? { processRunId: input.processRunId } : {}),
     },
     `issue.created:${row.id}`,
+    eventMeta,
   );
   const afterCommit = async () => {
     if (row.assignee) await notifyAssigned(deps, row, input.author);
