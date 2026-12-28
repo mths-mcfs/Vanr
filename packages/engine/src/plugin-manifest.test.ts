@@ -86,11 +86,46 @@ describe("validatePluginManifest", () => {
     if (validated.ok) {
       (nested.properties as Record<string, unknown>).limit = { type: "string" };
       expect(pluginManifestHash(validated.manifest)).toBe(validated.hash);
+      expect(pluginManifestHash(JSON.parse(JSON.stringify(validated.manifest)) as PluginManifest)).toBe(
+        validated.hash,
+      );
       const props = validated.manifest.tools?.[0]?.inputSchema.properties as
         | Record<string, Record<string, unknown>>
         | undefined;
       expect(props?.limit?.type).toBe("number");
     }
+
+    const sparse = validatePluginManifest(
+      baseManifest({
+        tools: [
+          {
+            name: "sparse_arr",
+            description: "Sparse",
+            access: "read",
+            inputSchema: { enum: new Array(1) },
+            code: "return 1;",
+          },
+        ],
+      }),
+    );
+    expect(sparse.ok).toBe(false);
+    if (!sparse.ok) expect(sparse.problems.join(" | ")).toContain("sparse array");
+
+    const multibyteOversized = validatePluginManifest(
+      baseManifest({
+        tools: [
+          {
+            name: "multibyte",
+            description: "Multibyte",
+            access: "read",
+            inputSchema: { description: "界".repeat(6_000) },
+            code: "return 1;",
+          },
+        ],
+      }),
+    );
+    expect(multibyteOversized.ok).toBe(false);
+    if (!multibyteOversized.ok) expect(multibyteOversized.problems.join(" | ")).toContain("16384 bytes");
 
     let deep: Record<string, unknown> = { leaf: true };
     for (let i = 0; i < 15; i++) deep = { child: deep };

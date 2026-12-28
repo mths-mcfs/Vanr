@@ -534,6 +534,37 @@ describe("plugin client response validation", () => {
     });
   });
 
+  test("putPluginKv rejects missing or undefined values before fetch and preserves explicit null", async () => {
+    const { client, calls } = clientAnswering(() => Response.json({ ...kvEntry, value: null }));
+    await expect(
+      client.api.putPluginKv({
+        workspaceId: "ws_1",
+        pluginId: "plg_1",
+        kvKey: "latest",
+        body: { value: undefined },
+      }),
+    ).rejects.toThrow("$.value");
+    await expect(
+      client.api.putPluginKv({
+        workspaceId: "ws_1",
+        pluginId: "plg_1",
+        kvKey: "latest",
+        body: {} as T.PluginKvPutInput,
+      }),
+    ).rejects.toThrow("$.value");
+    expect(calls).toHaveLength(0);
+
+    const saved = await client.api.putPluginKv({
+      workspaceId: "ws_1",
+      pluginId: "plg_1",
+      kvKey: "latest",
+      body: { value: null },
+    });
+    expect(saved.value).toBeNull();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.init.body).toBe('{"value":null}');
+  });
+
   test("a catalog response with an invalid tier item is rejected", async () => {
     const { client } = clientAnswering(() =>
       Response.json({ entries: [{ ...catalogEntry, tiers: ["two"] }] }),

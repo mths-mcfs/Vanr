@@ -18,7 +18,9 @@ export const plugins = {
   createPluginToken: e("POST", `${P}/tokens`, C.PluginTokenCreated).body<T.PluginTokenInput>(),
   revokePluginToken: e("DELETE", `${P}/tokens/:tokenId`, NOTHING),
   listPluginKv: e("GET", `${P}/kv`, s.field("entries", s.array(C.PluginKvEntry))),
-  putPluginKv: e("PUT", `${P}/kv/:kvKey`, C.PluginKvEntry).body<T.PluginKvPutInput>(),
+  putPluginKv: e("PUT", `${P}/kv/:kvKey`, C.PluginKvEntry).body<T.PluginKvPutInput>((body) => {
+    s.parse(C.PluginKvPutInput, body);
+  }),
   deletePluginKv: e("DELETE", `${P}/kv/:kvKey`, NOTHING),
   listPluginWebhookDeliveries: e(
     "GET",

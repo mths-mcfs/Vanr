@@ -21,6 +21,7 @@ const MAX_URL_CHARS = 2_048;
 const MAX_JSON_DEPTH = 12;
 const MAX_JSON_NODES = 512;
 const MAX_JSON_BYTES = 16_384;
+const UTF8_ENCODER = new TextEncoder();
 
 function hasControlChar(raw: string): boolean {
   for (let i = 0; i < raw.length; i++) {
@@ -64,7 +65,11 @@ function cloneBoundedJsonObject(
     if (Array.isArray(value)) {
       if (seen.has(value)) throw new Error("contains circular reference");
       seen.add(value);
-      const out = value.map((item) => walk(item, depth + 1));
+      const out: unknown[] = [];
+      for (let i = 0; i < value.length; i++) {
+        if (!Object.hasOwn(value, i)) throw new Error("contains sparse array");
+        out.push(walk(value[i], depth + 1));
+      }
       seen.delete(value);
       return out;
     }
@@ -90,7 +95,7 @@ function cloneBoundedJsonObject(
     if (!isPlainRecord(raw)) return { ok: false, reason: "must be a plain JSON object" };
     const cloned = walk(raw, 0) as Record<string, unknown>;
     const serialized = JSON.stringify(cloned);
-    if (serialized.length > MAX_JSON_BYTES) {
+    if (UTF8_ENCODER.encode(serialized).byteLength > MAX_JSON_BYTES) {
       return { ok: false, reason: `exceeds ${MAX_JSON_BYTES} bytes` };
     }
     return { ok: true, value: cloned };
@@ -111,7 +116,6 @@ const eventPatternSchema = z.string().min(1).max(80).regex(EVENT_PATTERN_RE, "in
 const toolAccessSchema = z.enum(["read", "write", "approval"]);
 const authKindSchema = z.enum(["api_key", "none"]);
 const uiSlotSchema = z.enum(["app", "settings"]);
-const cardToneSchema = z.enum(["neutral", "info", "success", "warning", "danger"]);
 
 const connectorSchema = z.strictObject({
   id: identifierSchema,

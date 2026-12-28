@@ -65,6 +65,7 @@ describe("route table", () => {
       const args: Record<string, unknown> = {};
       for (const p of pathParamNames(ep.path)) args[p] = `${p}-1`;
       if (ep.send === "bytes") args.body = new Blob(["x"]);
+      if (name === "putPluginKv") args.body = { value: null };
       seen.length = 0;
       await client.call(name as keyof typeof endpoints, args as never).catch(() => {});
       const expected = ep.path.split("?")[0]?.replace(/:(\w+)/g, (_, p: string) => `${p}-1`);
