@@ -22,8 +22,8 @@ type RetireReason = "expired" | "revoked" | "navigated";
 
 function isSessionRejection(err: unknown): boolean {
   if (!(err instanceof ApiError)) return false;
-  if (err.status === 401 || err.status === 404) return true;
-  return err.status === 403 && /session|paused|no longer declares a ui/i.test(err.message);
+  if (err.code === "unauthorized" || err.code === "not_found") return true;
+  return err.code === "forbidden" && /session|paused|no longer declares a ui/i.test(err.message);
 }
 
 export function PluginHostScreen() {
