@@ -5,6 +5,7 @@ export const PROVIDERS_BY_PLATFORM: Record<DeskPlatform, readonly DeskProvider[]
   instagram: ["instagram_meta"],
   facebook: ["messenger_meta"],
   email: ["email_imap"],
+  plugin: ["plugin_adapter"],
 };
 
 export function PlatformIcon({ platform }: { platform: DeskPlatform }) {
@@ -67,6 +68,14 @@ export function PlatformIcon({ platform }: { platform: DeskPlatform }) {
             strokeLinejoin="round"
           />
         </>
+      )}
+      {platform === "plugin" && (
+        <path
+          d="M6.2 2.25a1.55 1.55 0 0 1 3.1 0v.95h2.2a1.25 1.25 0 0 1 1.25 1.25v2.2h.95a1.55 1.55 0 0 1 0 3.1h-.95v2.75a1.25 1.25 0 0 1-1.25 1.25H4.5a1.25 1.25 0 0 1-1.25-1.25V9.75h.95a1.55 1.55 0 0 0 0-3.1h-.95v-2.2A1.25 1.25 0 0 1 4.5 3.2h1.7v-.95Z"
+          stroke="currentColor"
+          strokeWidth="1.35"
+          strokeLinejoin="round"
+        />
       )}
     </svg>
   );

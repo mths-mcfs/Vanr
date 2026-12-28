@@ -635,11 +635,16 @@ function BridgeDialog({
     webhookSecret: "",
     verifyToken: "",
     mailConnectionId: bridge?.mailConnectionId ?? "",
+    pluginInstallationId: bridge?.pluginInstallationId ?? "",
     allowlist: (bridge?.allowlist ?? []).join("\n"),
   });
   const set = (patch: Partial<typeof f>) => setF((cur) => ({ ...cur, ...patch }));
   const mailQuery = useApiQuery("listMailAccounts", { workspaceId }, { enabled: platform === "email" });
   const activeImap = (mailQuery.data ?? []).filter((a) => a.via === "imap" && a.status === "active");
+  const pluginsQuery = useApiQuery("listPlugins", { workspaceId }, { enabled: platform === "plugin" });
+  const deskPlugins = (pluginsQuery.data ?? []).filter(
+    (p) => p.status === "active" && p.hasDeskAdapter && p.grantedScopes.includes("desk:bridge"),
+  );
   const inv = () => [{ method: "listDeskBridges" as const, args: { workspaceId } }];
   const createMut = useApiMutation("createDeskBridge", { invalidates: inv, ...SECRET_OPT });
   const updateMut = useApiMutation("updateDeskBridge", { invalidates: inv, ...SECRET_OPT });
@@ -651,17 +656,24 @@ function BridgeDialog({
   const urlChanged =
     bridge !== null &&
     f.provider !== "email_imap" &&
-    f.baseUrl.trim() !== "" &&
-    f.baseUrl.trim() !== (bridge.baseUrl ?? "");
+    (f.provider === "plugin_adapter"
+      ? norm(f.baseUrl) !== norm(bridge.baseUrl)
+      : f.baseUrl.trim() !== "" && f.baseUrl.trim() !== (bridge.baseUrl ?? ""));
   const refChanged =
     bridge !== null && f.provider !== "email_imap" && norm(f.accountRef) !== norm(bridge.accountRef);
   const mailChanged =
     bridge !== null &&
     f.provider === "email_imap" &&
     norm(f.mailConnectionId) !== norm(bridge.mailConnectionId);
-  const destChanged = urlChanged || refChanged || mailChanged;
+  const pluginChanged =
+    bridge !== null &&
+    f.provider === "plugin_adapter" &&
+    norm(f.pluginInstallationId) !== norm(bridge.pluginInstallationId);
+  const destChanged = urlChanged || refChanged || mailChanged || pluginChanged;
 
   const hasValidImap = f.provider !== "email_imap" || activeImap.some((a) => a.id === f.mailConnectionId);
+  const hasValidPlugin =
+    f.provider !== "plugin_adapter" || deskPlugins.some((p) => p.id === f.pluginInstallationId);
   const staleImap =
     f.provider === "email_imap" &&
     bridge !== null &&
@@ -669,7 +681,21 @@ function BridgeDialog({
     activeImap.length > 0 &&
     !hasValidImap;
 
-  const apiTokenRequired = f.provider !== "email_imap" && (bridge === null || destChanged);
+  const selectedPlugin = deskPlugins.find((p) => p.id === f.pluginInstallationId);
+  const prevPlugin = (pluginsQuery.data ?? []).find((p) => p.id === bridge?.pluginInstallationId);
+  const pluginApiTokenRequired =
+    bridge === null
+      ? f.baseUrl.trim() !== "" && (selectedPlugin?.secretKeys.length ?? 0) > 0
+      : destChanged &&
+        (bridge.apiTokenConfigured ||
+          (selectedPlugin?.secretKeys.length ?? 0) > 0 ||
+          (prevPlugin?.secretKeys.length ?? 0) > 0);
+  const apiTokenRequired =
+    f.provider === "email_imap"
+      ? false
+      : f.provider === "plugin_adapter"
+        ? pluginApiTokenRequired
+        : bridge === null || destChanged;
   const webhookSecretTrim = f.webhookSecret.trim();
   const verifyTokenTrim = f.verifyToken.trim();
   const webhookSecretRequired = isMeta && (bridge === null || destChanged);
@@ -688,6 +714,7 @@ function BridgeDialog({
     platform !== null &&
     f.label.trim() !== "" &&
     hasValidImap &&
+    hasValidPlugin &&
     (!needsBaseUrl || f.baseUrl.trim() !== "") &&
     (!refKey || f.accountRef.trim() !== "") &&
     (!apiTokenRequired || f.apiToken.trim() !== "") &&
@@ -706,9 +733,18 @@ function BridgeDialog({
       ...(f.provider === "email_imap" && (bridge === null || mailChanged)
         ? { mailConnectionId: f.mailConnectionId || null }
         : {}),
-      ...(f.provider !== "email_imap" && f.baseUrl.trim() && (bridge === null || urlChanged)
-        ? { baseUrl: f.baseUrl.trim() }
+      ...(f.provider === "plugin_adapter" && (bridge === null || pluginChanged)
+        ? { pluginInstallationId: f.pluginInstallationId || null }
         : {}),
+      ...(f.provider === "plugin_adapter" && (bridge === null || urlChanged)
+        ? f.baseUrl.trim()
+          ? { baseUrl: f.baseUrl.trim() }
+          : bridge !== null
+            ? { baseUrl: null }
+            : {}
+        : f.provider !== "email_imap" && f.baseUrl.trim() && (bridge === null || urlChanged)
+          ? { baseUrl: f.baseUrl.trim() }
+          : {}),
       ...(f.provider !== "email_imap" && f.accountRef.trim() && (bridge === null || refChanged)
         ? { accountRef: f.accountRef.trim() }
         : {}),
@@ -899,6 +935,56 @@ function BridgeDialog({
                     </AppLink>
                   </div>
                 )
+              ) : f.provider === "plugin_adapter" ? (
+                <>
+                  {deskPlugins.length > 0 ? (
+                    <UI.Field label={t("bridges.dialog.plugin")} required>
+                      <UI.Select
+                        value={hasValidPlugin ? f.pluginInstallationId : ""}
+                        placeholder={t("bridges.dialog.pluginPlaceholder")}
+                        onValueChange={(v) => set({ pluginInstallationId: v })}
+                      >
+                        {deskPlugins.map((p) => (
+                          <UI.SelectItem key={p.id} value={p.id}>
+                            {p.name}
+                          </UI.SelectItem>
+                        ))}
+                      </UI.Select>
+                    </UI.Field>
+                  ) : (
+                    <div className="bridges-field">
+                      <p className="bridges-field__text">{t("bridges.dialog.pluginNone")}</p>
+                      <AppLink
+                        className="app-link"
+                        route="settings"
+                        params={{ workspaceId, section: "plugins" }}
+                        onClick={onClose}
+                      >
+                        {t("bridges.dialog.pluginLink")}
+                      </AppLink>
+                    </div>
+                  )}
+                  <TextField
+                    type="url"
+                    label={t("bridges.dialog.pluginBaseUrlOptional")}
+                    value={f.baseUrl}
+                    placeholder={t("bridges.dialog.baseUrlPlaceholder")}
+                    onChange={(v) => set({ baseUrl: v })}
+                  />
+                  <TextField
+                    type="password"
+                    label={t("bridges.dialog.apiToken")}
+                    required={apiTokenRequired}
+                    value={f.apiToken}
+                    placeholder={bridge && !apiTokenRequired ? t("bridges.dialog.apiTokenKeep") : undefined}
+                    hint={
+                      bridge !== null && destChanged && apiTokenRequired
+                        ? t("bridges.dialog.apiTokenDestHint")
+                        : undefined
+                    }
+                    onChange={(v) => set({ apiToken: v })}
+                  />
+                </>
               ) : (
                 <>
                   <TextField

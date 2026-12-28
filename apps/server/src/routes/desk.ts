@@ -28,6 +28,7 @@ const attach = z
 const bridgeBase = {
   label: s(120),
   mailConnectionId: s(80).nullable(),
+  pluginInstallationId: s(80).nullable(),
   baseUrl: s(500).nullable(),
   accountRef: s(200).nullable(),
   apiToken: s(500),
