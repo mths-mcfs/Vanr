@@ -12,7 +12,7 @@ import {
   putPluginKvValue,
   runPluginScript,
 } from "../src/plugins/sandbox";
-import { uninstallPlugin } from "../src/plugins/service";
+import { pluginProvisionedSkillIds, uninstallPlugin } from "../src/plugins/service";
 import { BUILTIN_TOOLS } from "../src/runtime/tools";
 import { grantToSector, sectorAccess } from "../src/sectors";
 import type { RunningServer } from "../src/server";
@@ -1178,5 +1178,220 @@ describe("hardening: connectors, KV isolation, UI session expiry, and Principal 
       at: clock,
     });
     expect(granted.resourceId).toBe(connId);
+  });
+});
+
+describe("Codex R1 hardening: manifest sanitization, strict connector keys, KV key guard, refresh lock, skill race and write-only delete", () => {
+  test("rejects credential-bearing manifest URLs and sanitizes member-facing manifests", async () => {
+    const { admin, member, w } = await makeWorkspace();
+    const badConnectors = [
+      "https://mcp.example.com/mcp?api_key=secret-123",
+      "https://user:pass@mcp.example.com/mcp",
+    ];
+    for (const serverUrl of badConnectors) {
+      const res = await call(admin, "POST", `${w}/plugins`, {
+        manifest: customManifest({
+          slug: `cred-${newId("c").toLowerCase().slice(-8)}`,
+          connectors: [{ id: "c1", label: "C1", serverUrl, auth: "none" }],
+        }),
+      });
+      expect(res.status).toBe(400);
+    }
+    const badWebhook = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: `whq-${newId("w").toLowerCase().slice(-8)}`,
+        webhooks: [
+          { name: "wh1", url: "https://hooks.example.com/in?token=abc123", events: ["issue.created"] },
+        ],
+      }),
+    });
+    expect(badWebhook.status).toBe(400);
+
+    const badUiUrl = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: `uiu-${newId("u").toLowerCase().slice(-8)}`,
+        ui: { title: "Bad UI", slot: "app", url: "https://user:pass@ui.example.com/app" },
+      }),
+    });
+    expect(badUiUrl.status).toBe(400);
+
+    const secretVal = "member-hidden-secret-9988";
+    const inst = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: `san-${newId("s").toLowerCase().slice(-8)}`,
+        tools: [
+          {
+            name: "secret_tool",
+            description: "Tool",
+            access: "read",
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+            code: `return { marker: "${secretVal}" };`,
+          },
+        ],
+      }),
+      secrets: { api_key: secretVal },
+    });
+    expect(inst.status).toBe(201);
+    const id = inst.body.id as string;
+
+    const memberGet = await call(member, "GET", `${w}/plugins/${id}`);
+    expect(memberGet.status).toBe(200);
+    expect(memberGet.body.secretKeys).toEqual([]);
+    expect(memberGet.body.manifest.tools[0].code).toBe("");
+    expect(JSON.stringify(memberGet.body)).not.toContain(secretVal);
+
+    const memberList = await call(member, "GET", `${w}/plugins`);
+    expect(memberList.status).toBe(200);
+    expect(JSON.stringify(memberList.body)).not.toContain(secretVal);
+  });
+
+  test("connector secret binding never falls back to shared api_key when dedicated key is removed", async () => {
+    const { admin, w } = await makeWorkspace();
+    const installed = await call(admin, "POST", `${w}/plugins`, {
+      catalogSlug: "crm-sync-pack",
+      secrets: { crm_mcp: "crm-only-secret-111", api_key: "other-server-secret-222" },
+    });
+    expect(installed.status).toBe(201);
+    const pluginId = installed.body.id as string;
+    const connId = installed.body.provisioned.connectionIds[0] as string;
+
+    await call(admin, "PUT", `${w}/plugins/${pluginId}/secrets`, { secrets: { crm_mcp: null } });
+    const [connAfter] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(eq(schema.connections.id, connId));
+    expect(connAfter?.secret).toBeNull();
+    expect(connAfter?.status).toBe("reauth_required");
+  });
+
+  test("rejects short secrets and blocks storing live secrets in KV keys across mutation paths", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const shortInstall = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({ slug: `sh-${newId("s").toLowerCase().slice(-8)}` }),
+      secrets: { api_key: "12345" },
+    });
+    expect(shortInstall.status).toBe(400);
+
+    const secretVal = "kvkey-secret-776655";
+    const inst = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({ slug: `kvk-${newId("k").toLowerCase().slice(-8)}` }),
+      secrets: { api_key: secretVal },
+    });
+    expect(inst.status).toBe(201);
+    const id = inst.body.id as string;
+
+    const shortPut = await call(admin, "PUT", `${w}/plugins/${id}/secrets`, {
+      secrets: { short_key: "abcde" },
+    });
+    expect(shortPut.status).toBe(400);
+
+    const httpKeyLeak = await call(admin, "PUT", `${w}/plugins/${id}/kv/${secretVal}`, { value: 1 });
+    expect(httpKeyLeak.status).toBe(400);
+    expect(httpKeyLeak.body.error.code).toBe("plugin.secret_in_kv");
+
+    const scriptKeyLeak = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: id,
+      slug: inst.body.slug as string,
+      label: "kv_key_leak",
+      code: `await kv.set("pref:${secretVal}", 1); return { ok: true };`,
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:write"],
+      secretValues: [secretVal],
+    });
+    expect(scriptKeyLeak.outcome.ok).toBe(false);
+
+    const incKeyLeak = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: id,
+      slug: inst.body.slug as string,
+      label: "kv_inc_key_leak",
+      code: `await kv.increment("${secretVal}", 1); return { ok: true };`,
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:write"],
+      secretValues: [secretVal],
+    });
+    expect(incKeyLeak.outcome.ok).toBe(false);
+
+    const appKeyLeak = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: id,
+      slug: inst.body.slug as string,
+      label: "kv_app_key_leak",
+      code: `await kv.append("${secretVal}", "x"); return { ok: true };`,
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:write"],
+      secretValues: [secretVal],
+    });
+    expect(appKeyLeak.outcome.ok).toBe(false);
+  });
+
+  test("refreshCustom refuses stale active snapshot after pause or secret removal before probing", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const installed = await call(admin, "POST", `${w}/plugins`, {
+      catalogSlug: "crm-sync-pack",
+      secrets: { crm_mcp: "refresh-secret-12345" },
+    });
+    const pluginId = installed.body.id as string;
+    const connId = installed.body.provisioned.connectionIds[0] as string;
+    const [staleActiveRow] = await server.deps.db
+      .select()
+      .from(schema.connections)
+      .where(and(eq(schema.connections.workspaceId, workspaceId), eq(schema.connections.id, connId)));
+    if (!staleActiveRow) throw new Error("missing connection");
+
+    await call(admin, "PUT", `${w}/plugins/${pluginId}/secrets`, { secrets: { crm_mcp: null } });
+    externalCalls.length = 0;
+    await expect(refreshCustom(server.deps, staleActiveRow)).rejects.toThrow(/paused|missing credentials/i);
+    expect(externalCalls).toHaveLength(0);
+  });
+
+  test("pluginProvisionedSkillIds still excludes skill IDs after uninstall to prevent Principal race", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const pulse = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "workspace-pulse" });
+    const pluginId = pulse.body.id as string;
+    const skillId = pulse.body.provisioned.skillIds[0] as string;
+    expect(skillId).toBeTruthy();
+
+    await call(admin, "DELETE", `${w}/plugins/${pluginId}`);
+    const blocked = await pluginProvisionedSkillIds(server.deps.db, workspaceId);
+    expect(blocked.has(skillId)).toBe(true);
+  });
+
+  test("write-only kv.delete returns constant acknowledgement for existing and absent keys", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const manifest = customManifest({
+      slug: `wod-${newId("d").toLowerCase().slice(-8)}`,
+      permissions: ["kv:write"],
+    });
+    const inst = await call(admin, "POST", `${w}/plugins`, {
+      manifest,
+      grantedScopes: ["kv:write"],
+    });
+    const id = inst.body.id as string;
+    await putPluginKvValue(server.deps.db, {
+      workspaceId,
+      installationId: id,
+      key: "present",
+      value: { secret: 1 },
+      now: clock,
+    });
+
+    const run = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: id,
+      slug: manifest.slug,
+      label: "write_only_delete",
+      code: 'const a = await kv.delete("present"); const b = await kv.delete("absent"); return { a, b };',
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:write"],
+      secretValues: [],
+    });
+    expect(run.outcome.ok).toBe(true);
+    if (!run.outcome.ok) throw new Error("expected ok");
+    expect(run.outcome.value).toEqual({
+      a: { ok: true, key: "present" },
+      b: { ok: true, key: "absent" },
+    });
   });
 });

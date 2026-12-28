@@ -69,6 +69,7 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const PLUGIN_TOKEN_TTL_DAYS = 90;
 const UI_SESSION_TTL_MS = 60 * 60_000;
 const MAX_SECRET_KEYS = 32;
+const MIN_SECRET_VALUE_LEN = 6;
 const MAX_SECRET_VALUE_BYTES = 8 * 1024;
 const SECRET_KEY_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 const MAX_TOOL_CONTENT_CHARS = 20_000;
@@ -85,8 +86,15 @@ function validateSecretsRecord(input: Record<string, string | null>): void {
     if (!SECRET_KEY_RE.test(key)) {
       throw badRequest(`Invalid secret key "${key}"`, { field: "secrets" });
     }
-    if (value !== null && Buffer.byteLength(value, "utf8") > MAX_SECRET_VALUE_BYTES) {
-      throw badRequest(`Secret "${key}" exceeds ${MAX_SECRET_VALUE_BYTES} bytes`, { field: "secrets" });
+    if (value !== null) {
+      if (value.length < MIN_SECRET_VALUE_LEN) {
+        throw badRequest(`Secret "${key}" must be at least ${MIN_SECRET_VALUE_LEN} characters`, {
+          field: "secrets",
+        });
+      }
+      if (Buffer.byteLength(value, "utf8") > MAX_SECRET_VALUE_BYTES) {
+        throw badRequest(`Secret "${key}" exceeds ${MAX_SECRET_VALUE_BYTES} bytes`, { field: "secrets" });
+      }
     }
   }
 }
@@ -109,6 +117,61 @@ export function intersectScopes(
   return PLUGIN_SCOPES.filter((scope) => allowed.has(scope) && picked.has(scope));
 }
 
+function stripUrlCredentials(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return raw;
+  }
+}
+
+function sanitizeManifestForMember(
+  manifest: PluginManifest,
+  redact: (text: string) => string,
+): PluginManifest {
+  return {
+    ...manifest,
+    ...(manifest.connectors
+      ? {
+          connectors: manifest.connectors.map((c) => ({
+            ...c,
+            serverUrl: stripUrlCredentials(c.serverUrl),
+          })),
+        }
+      : {}),
+    ...(manifest.webhooks
+      ? {
+          webhooks: manifest.webhooks.map((w) => ({
+            ...w,
+            url: stripUrlCredentials(w.url),
+          })),
+        }
+      : {}),
+    ...(manifest.tools ? { tools: manifest.tools.map((t) => ({ ...t, code: "" })) } : {}),
+    ...(manifest.hooks ? { hooks: manifest.hooks.map((h) => ({ ...h, code: "" })) } : {}),
+    ...(manifest.deskAdapter
+      ? {
+          deskAdapter: {
+            ...manifest.deskAdapter,
+            inboundCode: "",
+            outboundCode: "",
+          },
+        }
+      : {}),
+    ...(manifest.skills ? { skills: manifest.skills.map((s) => ({ ...s, body: redact(s.body) })) } : {}),
+    ...(manifest.ui
+      ? {
+          ui: {
+            ...manifest.ui,
+            ...(manifest.ui.html !== undefined ? { html: redact(manifest.ui.html) } : {}),
+            ...(manifest.ui.url !== undefined ? { url: stripUrlCredentials(manifest.ui.url) } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
 export async function validateManifestUrls(
   deps: AppDeps,
   manifest: PluginManifest,
@@ -116,25 +179,41 @@ export async function validateManifestUrls(
 ): Promise<void> {
   const policy = netPolicy(deps.config.integrations);
   const resolve = opts?.resolve ?? policy.resolve;
-  const urls: string[] = [];
-  for (const c of manifest.connectors ?? []) urls.push(c.serverUrl);
-  for (const w of manifest.webhooks ?? []) urls.push(w.url);
-  if (manifest.ui?.url) urls.push(manifest.ui.url);
-  for (const raw of urls) {
+  const checkCleanUrl = async (raw: string, forbidQuery: boolean) => {
     await checkServerUrl(raw, policy.allowPrivate, resolve, policy.allowPlaintext);
-  }
+    const parsed = new URL(raw);
+    if (parsed.username || parsed.password) {
+      throw badRequest("Plugin manifest URLs cannot include embedded credentials", { field: "manifest" });
+    }
+    if (forbidQuery && parsed.search.length > 0) {
+      throw badRequest("Plugin connector and webhook URLs cannot include query parameters", {
+        field: "manifest",
+      });
+    }
+  };
+  for (const c of manifest.connectors ?? []) await checkCleanUrl(c.serverUrl, true);
+  for (const w of manifest.webhooks ?? []) await checkCleanUrl(w.url, true);
+  if (manifest.ui?.url) await checkCleanUrl(manifest.ui.url, false);
 }
 
-export function toPluginInstallation(deps: AppDeps, row: PluginRow): PluginInstallation {
-  let secretKeys: string[] = [];
+export function toPluginInstallation(
+  deps: AppDeps,
+  row: PluginRow,
+  opts?: { memberView?: boolean },
+): PluginInstallation {
+  let secretMap: Record<string, string> = {};
   if (row.sealedSecrets) {
     try {
-      secretKeys = Object.keys(openPluginSecrets(deps, row.sealedSecrets)).sort();
+      secretMap = openPluginSecrets(deps, row.sealedSecrets);
     } catch {
-      secretKeys = [];
+      secretMap = {};
     }
   }
-  const m = row.manifestJson;
+  const secretKeys = opts?.memberView ? [] : Object.keys(secretMap).sort();
+  const rawManifest = row.manifestJson;
+  const m = opts?.memberView
+    ? sanitizeManifestForMember(rawManifest, pluginRedactor(deps, Object.values(secretMap).filter(Boolean)))
+    : rawManifest;
   const provisioned: PluginProvisionedRefs = {
     connectionIds: row.provisionedJson?.connectionIds ?? [],
     skillIds: row.provisionedJson?.skillIds ?? [],
@@ -235,21 +314,26 @@ export async function pluginRowById(db: Db | Tx, workspaceId: string, pluginId: 
 
 export { pluginProvisionedSkillIds } from "./skills";
 
-export async function listPlugins(deps: AppDeps, workspaceId: string): Promise<PluginInstallation[]> {
+export async function listPlugins(
+  deps: AppDeps,
+  workspaceId: string,
+  opts?: { memberView?: boolean },
+): Promise<PluginInstallation[]> {
   const rows = await deps.db
     .select()
     .from(pluginInstallations)
     .where(and(eq(pluginInstallations.workspaceId, workspaceId), isNull(pluginInstallations.uninstalledAt)))
     .orderBy(desc(pluginInstallations.createdAt));
-  return rows.map((row) => toPluginInstallation(deps, row));
+  return rows.map((row) => toPluginInstallation(deps, row, opts));
 }
 
 export async function getPlugin(
   deps: AppDeps,
   workspaceId: string,
   pluginId: string,
+  opts?: { memberView?: boolean },
 ): Promise<PluginInstallation> {
-  return toPluginInstallation(deps, await pluginRowById(deps.db, workspaceId, pluginId));
+  return toPluginInstallation(deps, await pluginRowById(deps.db, workspaceId, pluginId), opts);
 }
 
 async function provisionSkills(
@@ -313,15 +397,13 @@ function resolveConnectorApiKey(
   secrets: Record<string, string>,
   preferredKey?: string,
 ): { keyName: string; value: string } {
-  if (conn.auth !== "api_key") return { keyName: conn.id, value: "" };
-  const candidates = [preferredKey, conn.id, `${conn.id}_api_key`, "api_key"].filter(
-    (k): k is string => typeof k === "string" && k.length > 0,
-  );
-  for (const keyName of candidates) {
-    const val = secrets[keyName];
-    if (typeof val === "string" && val.trim().length > 0) return { keyName, value: val };
-  }
-  return { keyName: preferredKey ?? conn.id, value: "" };
+  const keyName = preferredKey && preferredKey !== "api_key" ? preferredKey : conn.id;
+  if (conn.auth !== "api_key") return { keyName, value: "" };
+  const val = secrets[keyName];
+  return {
+    keyName,
+    value: typeof val === "string" && val.trim().length > 0 ? val : "",
+  };
 }
 
 function provisionedConnectorsOf(row: PluginRow): ProvisionedConnectorRef[] {

@@ -132,12 +132,12 @@ export function throwIfPluginAborted(signal?: AbortSignal): void {
   }
 }
 
-export function assertNoSecretInKv(serialized: string, secretValues: readonly string[] | undefined): void {
+export function assertNoSecretInKv(text: string, secretValues: readonly string[] | undefined): void {
   if (!secretValues || secretValues.length === 0) return;
   for (const secret of secretValues) {
-    if (secret.length < 6) continue;
+    if (secret.length === 0) continue;
     const escaped = JSON.stringify(secret).slice(1, -1);
-    if (serialized.includes(secret) || serialized.includes(escaped)) {
+    if (text.includes(secret) || text.includes(escaped)) {
       throw new HttpError(400, "plugin.secret_in_kv", "Plugin KV cannot store secret values");
     }
   }
@@ -360,6 +360,7 @@ export async function putPluginKvValue(
   },
 ): Promise<PluginKvEntry> {
   const key = assertValidKvKey(input.key);
+  assertNoSecretInKv(key, input.secretValues);
   assertValidKvValue(input.value, input.secretValues);
   return db.transaction(async (tx) => {
     await authorizeKvTx(
@@ -382,6 +383,7 @@ export async function putPluginKvValue(
       input.secretValues,
       input.openSecrets,
     );
+    assertNoSecretInKv(key, secrets);
     const { normalized } = assertValidKvValue(input.value, secrets);
     const [existing] = await tx
       .select({ key: pluginKv.key })
@@ -566,6 +568,7 @@ export async function applyStagedKvOpsTx(
 ): Promise<void> {
   for (const op of input.ops) {
     if (op.kind === "set") {
+      assertNoSecretInKv(op.key, input.secretValues);
       const { normalized } = assertValidKvValue(op.value, input.secretValues);
       const [existing] = await tx
         .select({ key: pluginKv.key })
@@ -602,6 +605,7 @@ export async function applyStagedKvOpsTx(
         );
       continue;
     }
+    assertNoSecretInKv(op.key, input.secretValues);
     const [existing] = await tx
       .select({ valueJson: pluginKv.valueJson })
       .from(pluginKv)
@@ -649,6 +653,7 @@ export async function incrementPluginKv(
   },
 ): Promise<PluginKvEntry> {
   const key = assertValidKvKey(input.key);
+  assertNoSecretInKv(key, input.secretValues);
   const parsed = parseIncrementDeltas(input.deltas);
   return db.transaction(async (tx) => {
     await authorizeKvTx(
@@ -671,6 +676,7 @@ export async function incrementPluginKv(
       input.secretValues,
       input.openSecrets,
     );
+    assertNoSecretInKv(key, secrets);
     const [existing] = await tx
       .select({ valueJson: pluginKv.valueJson })
       .from(pluginKv)
@@ -716,6 +722,7 @@ export async function appendPluginKv(
   },
 ): Promise<PluginKvEntry> {
   const key = assertValidKvKey(input.key);
+  assertNoSecretInKv(key, input.secretValues);
   const { normalized: item } = assertValidKvValue(input.item, input.secretValues);
   const limit = parseAppendLimit(input.maxLen);
   return db.transaction(async (tx) => {
@@ -739,6 +746,7 @@ export async function appendPluginKv(
       input.secretValues,
       input.openSecrets,
     );
+    assertNoSecretInKv(key, secrets);
     const [existing] = await tx
       .select({ valueJson: pluginKv.valueJson })
       .from(pluginKv)
@@ -962,6 +970,7 @@ export async function runPluginScript(
         if (!key) return toolErr("KV key must match ^[a-zA-Z0-9._:-]{1,120}$");
         const value = isPlainRecord(args) ? args.value : undefined;
         if (stageWrites) {
+          assertNoSecretInKv(key, input.secretValues);
           const { normalized } = assertValidKvValue(value, input.secretValues);
           stagedOps.push({ kind: "set", key, value: normalized });
           return { ok: true, value: { ok: true, key } };
@@ -991,14 +1000,14 @@ export async function runPluginScript(
           stagedOps.push({ kind: "delete", key });
           return { ok: true, value: { ok: true, key } };
         }
-        const deleted = await deletePluginKv(deps.db, input.workspaceId, input.installationId, key, {
+        await deletePluginKv(deps.db, input.workspaceId, input.installationId, key, {
           requireActive: true,
           requireWriteScope: true,
           expectedManifestHash: input.expectedManifestHash,
           signal: opSignal,
           authorizeOp: input.authorizeOp,
         });
-        return { ok: true, value: { ok: deleted, key } };
+        return { ok: true, value: { ok: true, key } };
       }
       if (name === "kv.increment") {
         const blocked = requireWriteAllowed();
@@ -1007,6 +1016,7 @@ export async function runPluginScript(
         if (!key) return toolErr("KV key must match ^[a-zA-Z0-9._:-]{1,120}$");
         const deltas = isPlainRecord(args) ? args.deltas : undefined;
         if (stageWrites) {
+          assertNoSecretInKv(key, input.secretValues);
           const parsed = parseIncrementDeltas(deltas);
           stagedOps.push({ kind: "increment", key, parsed });
           return { ok: true, value: { ok: true } };
@@ -1035,6 +1045,7 @@ export async function runPluginScript(
         const item = isPlainRecord(args) ? args.item : undefined;
         const maxLen = isPlainRecord(args) ? args.maxLen : undefined;
         if (stageWrites) {
+          assertNoSecretInKv(key, input.secretValues);
           const { normalized } = assertValidKvValue(item, input.secretValues);
           const limit = parseAppendLimit(maxLen);
           stagedOps.push({ kind: "append", key, item: normalized, limit });

@@ -436,6 +436,19 @@ export async function markNeedsReconnect(deps: AppDeps, connectionId: string): P
     .where(and(eq(connections.id, connectionId), isNull(connections.revokedAt)));
 }
 
+async function listToolsWithSecret(deps: AppDeps, row: ConnectionRow, used: ConnSecret): Promise<McpTool[]> {
+  try {
+    if (!row.serverUrl) throw new McpError("Connection has no server address");
+    return await probe(deps, row.serverUrl, used);
+  } catch (err) {
+    if (err instanceof McpAuthRequired) {
+      await markNeedsReconnect(deps, row.id);
+      throw new HttpError(400, "connector.auth", "The server rejected the credential");
+    }
+    throw unreachable(err, [...rowSecrets(deps, row), ...secretsOf(used)]);
+  }
+}
+
 async function listToolsOf(deps: AppDeps, row: ConnectionRow): Promise<McpTool[]> {
   let used: ConnSecret | null = null;
   try {
@@ -934,16 +947,49 @@ export async function startScopeStepUp(
 }
 
 export async function refreshCustom(deps: AppDeps, row: ConnectionRow): Promise<ConnectionRow> {
-  const pluginMeta = await pluginConnectorMeta(deps.db, row.workspaceId, row.id);
-  if (pluginMeta?.inactive || (pluginMeta?.requiresSecret && !row.secret)) {
-    throw new HttpError(
-      409,
-      "plugin.unavailable",
-      "The owning plugin is paused, uninstalled, missing credentials, or no longer defines this connector",
-    );
+  const authorized = await deps.db.transaction(async (tx) => {
+    const pluginMeta = await pluginConnectorMeta(tx, row.workspaceId, row.id, { lock: "share" });
+    const [current] = await tx
+      .select()
+      .from(connections)
+      .where(and(eq(connections.id, row.id), eq(connections.workspaceId, row.workspaceId)))
+      .for("share");
+    if (!current || current.revokedAt) throw notFound("Connection not found");
+    if (pluginMeta?.inactive || (pluginMeta?.requiresSecret && !current.secret)) {
+      throw new HttpError(
+        409,
+        "plugin.unavailable",
+        "The owning plugin is paused, uninstalled, missing credentials, or no longer defines this connector",
+      );
+    }
+    if (!current.secret) {
+      if (current.authKind !== "none") {
+        return { current, secret: null as ConnSecret | null, needsOAuth: false, missingSecret: true };
+      }
+      return {
+        current,
+        secret: { kind: "none" } as ConnSecret,
+        needsOAuth: false,
+        missingSecret: false,
+      };
+    }
+    const opened = openSecret(deps, current.secret);
+    return {
+      current,
+      secret: opened,
+      needsOAuth: pluginMeta === null && opened.kind === "oauth",
+      missingSecret: false,
+    };
+  });
+  if (authorized.missingSecret) {
+    await markNeedsReconnect(deps, authorized.current.id);
+    throw new HttpError(400, "connector.auth", "The server rejected the credential");
   }
-  const tools = await listToolsOf(deps, row);
-  return saveDiscoveredTools(deps, row, tools);
+  const tools =
+    authorized.needsOAuth || !authorized.secret
+      ? await listToolsOf(deps, authorized.current)
+      : await listToolsWithSecret(deps, authorized.current, authorized.secret);
+  return saveDiscoveredTools(deps, authorized.current, tools);
 }
 
 type ConnTx = Parameters<Parameters<Db["transaction"]>[0]>[0];

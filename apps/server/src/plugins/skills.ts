@@ -1,5 +1,5 @@
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq, isNull } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 
 const { pluginInstallations } = schema;
 
@@ -9,7 +9,7 @@ export async function pluginProvisionedSkillIds(db: DbOrTx, workspaceId: string)
   const rows = await db
     .select({ provisionedJson: pluginInstallations.provisionedJson })
     .from(pluginInstallations)
-    .where(and(eq(pluginInstallations.workspaceId, workspaceId), isNull(pluginInstallations.uninstalledAt)));
+    .where(eq(pluginInstallations.workspaceId, workspaceId));
   const ids = new Set<string>();
   for (const row of rows) {
     for (const id of row.provisionedJson?.skillIds ?? []) {

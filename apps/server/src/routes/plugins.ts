@@ -8,7 +8,7 @@ import type {
   PluginTokenInput,
   PluginToolInvokeInput,
 } from "@vanr/contract";
-import { PLUGIN_SCOPES } from "@vanr/contract";
+import { can, PLUGIN_SCOPES } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { type AppDeps, type AppEnv, type Ctx, requireUser } from "../context";
@@ -122,12 +122,20 @@ export function registerPlugins(app: Hono<AppEnv>) {
 
   app.get(P, async (c) => {
     const me = requireMember(c);
-    return c.json({ plugins: await listPlugins(c.get("deps"), me.workspaceId) });
+    return c.json({
+      plugins: await listPlugins(c.get("deps"), me.workspaceId, {
+        memberView: !can(me.role, "configure"),
+      }),
+    });
   });
 
   app.get(`${P}/:pluginId`, async (c) => {
     const me = requireMember(c);
-    return c.json(await getPlugin(c.get("deps"), me.workspaceId, param(c, "pluginId")));
+    return c.json(
+      await getPlugin(c.get("deps"), me.workspaceId, param(c, "pluginId"), {
+        memberView: !can(me.role, "configure"),
+      }),
+    );
   });
 
   app.post(P, async (c) => {
