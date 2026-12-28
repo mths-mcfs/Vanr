@@ -3,6 +3,7 @@ import type {
   PluginKvPutInput,
   PluginManifest,
   PluginPatchInput,
+  PluginProcessTemplateApplyInput,
   PluginScope,
   PluginSecretsInput,
   PluginTokenInput,
@@ -12,10 +13,11 @@ import { can, PLUGIN_SCOPES } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { type AppDeps, type AppEnv, type Ctx, requireUser } from "../context";
-import { forbidden, param, readJson, unauthorized } from "../http";
+import { badRequest, forbidden, param, readJson, unauthorized } from "../http";
 import { createPluginOpAuthorizer } from "../plugins/agent-tools";
 import { deletePluginKv, type KvOp, listPluginKv, type PluginTx, putPluginKvValue } from "../plugins/sandbox";
 import {
+  applyPluginProcessTemplate,
   createPluginToken,
   createPluginUiSession,
   getPlugin,
@@ -76,6 +78,13 @@ const invokeBody = z
     args: z.record(z.string(), z.unknown()).optional(),
   })
   .strict() satisfies z.ZodType<PluginToolInvokeInput>;
+
+const applyTemplateBody = z
+  .object({
+    sectorId: z.string().trim().min(1).max(64),
+    name: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict() satisfies z.ZodType<PluginProcessTemplateApplyInput>;
 
 async function resolvePluginCaller(
   c: Ctx,
@@ -279,6 +288,25 @@ export function registerPlugins(app: Hono<AppEnv>) {
         input,
         caller.kind === "ui" ? { uiSession: caller.session } : undefined,
       ),
+    );
+  });
+
+  app.post(`${P}/:pluginId/templates/:templateIndex/apply`, async (c) => {
+    const me = requirePermission(c, "configure");
+    const rawIdx = param(c, "templateIndex");
+    if (!/^\d+$/.test(rawIdx)) {
+      throw badRequest("templateIndex must be a non-negative integer", { field: "templateIndex" });
+    }
+    const input = await readJson(c, applyTemplateBody);
+    return c.json(
+      await applyPluginProcessTemplate(
+        c.get("deps"),
+        me,
+        param(c, "pluginId"),
+        Number.parseInt(rawIdx, 10),
+        input,
+      ),
+      201,
     );
   });
 }

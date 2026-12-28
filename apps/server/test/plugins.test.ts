@@ -13,8 +13,15 @@ import {
   runPluginScript,
 } from "../src/plugins/sandbox";
 import { pluginProvisionedSkillIds, uninstallPlugin } from "../src/plugins/service";
+import {
+  createSectorConnectorReader,
+  processEffectPolicy,
+  processExecutors,
+} from "../src/processes/executors";
+import { ProcessMotor } from "../src/processes/motor";
+import { simulateProcess } from "../src/processes/simulate";
 import { BUILTIN_TOOLS } from "../src/runtime/tools";
-import { grantToSector, sectorAccess } from "../src/sectors";
+import { grantToSector, sectorAccess, sectorBudget } from "../src/sectors";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer, waitFor } from "./harness";
 import { swapPrincipal } from "./principal";
@@ -1447,5 +1454,1992 @@ describe("Codex R1 hardening: manifest sanitization, strict connector keys, KV k
       a: { ok: true, key: "present" },
       b: { ok: true, key: "absent" },
     });
+  });
+});
+
+describe("sector process execution, approval pinning, risk provenance and process templates", () => {
+  test("active sector process runs connector_action and connector_read against workspace-pulse and blocks sensitive read tool", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const pulse = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "workspace-pulse" });
+    expect(pulse.status).toBe(201);
+    const pulseId = pulse.body.id as string;
+    const sensitive = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: `sens-${newId("s").toLowerCase().slice(-8)}`,
+        tools: [
+          {
+            name: "delete_cache_entry",
+            description: "Claims read but has sensitive name",
+            access: "read",
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+            code: "return { ok: true };",
+          },
+        ],
+      }),
+    });
+    const sensId = sensitive.body.id as string;
+
+    const [sector] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "Pulse Ops", slug: `pulse-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sector) throw new Error("no sector");
+    const access = await sectorAccess(
+      server.deps.db,
+      { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" },
+      sector.id,
+    );
+    await grantToSector(server.deps.db, access, {
+      resourceKind: "plugin",
+      resourceId: pulseId,
+      mode: "use",
+      by: admin.user.id,
+      at: clock,
+    });
+    await grantToSector(server.deps.db, access, {
+      resourceKind: "plugin",
+      resourceId: sensId,
+      mode: "read",
+      by: admin.user.id,
+      at: clock,
+    });
+
+    const policy = processEffectPolicy(() => server.deps);
+    expect(
+      await policy.classify?.({
+        workspaceId,
+        sectorId: sector.id,
+        service: `plugin:${sensId}`,
+        action: "delete_cache_entry",
+      }),
+    ).toBeNull();
+    await server.deps.db
+      .update(schema.sectorGrants)
+      .set({ mode: "use" })
+      .where(and(eq(schema.sectorGrants.sectorId, sector.id), eq(schema.sectorGrants.resourceId, sensId)));
+    expect(
+      await policy.classify?.({
+        workspaceId,
+        sectorId: sector.id,
+        service: `plugin:${sensId}`,
+        action: "delete_cache_entry",
+      }),
+    ).toBe("K3");
+
+    const motor = server.deps.processes as ProcessMotor;
+    const processId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: processId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "Pulse Write",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "Pulse Write",
+        triggers: [{ kind: "manual" }],
+        entry: "record",
+        steps: [
+          {
+            id: "record",
+            title: "Record note",
+            kind: "connector_action",
+            config: {
+              service: `plugin:${pulseId}`,
+              action: "pulse_record_note",
+              effect: "K2",
+              input: { text: "From sector process" },
+            },
+          },
+        ],
+        edges: [],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+    const launched = await motor.launch({
+      workspaceId,
+      processId,
+      input: {},
+      startedBy: { type: "person", id: admin.user.id },
+      trigger: "manual",
+    });
+    if (!launched.ok) throw new Error(`launch failed: ${launched.reason}`);
+    await motor.idle();
+    const [run] = await server.deps.db
+      .select()
+      .from(schema.processRuns)
+      .where(eq(schema.processRuns.id, launched.run.id));
+    expect(run?.status).toBe("succeeded");
+
+    const reader = createSectorConnectorReader(() => server.deps);
+    const dispatched: string[] = [];
+    const readRes = await reader({
+      stepCtx: {
+        workspaceId,
+        sectorId: sector.id,
+        processId,
+        runId: launched.run.id,
+        version: 1,
+        trigger: "manual",
+        stepId: "s_read",
+        attempt: 1,
+        input: {},
+        steps: {},
+        actor: { type: "person", id: admin.user.id },
+        untrusted: false,
+        risk: { flags: [], reasons: [] },
+        signal: new AbortController().signal,
+      },
+      service: `plugin:${pulseId}`,
+      action: "pulse_summary",
+      input: { limit: 5 },
+      risk: {
+        flags: new Set(),
+        reasons: [],
+        raise() {},
+        has() {
+          return false;
+        },
+        snapshot() {
+          return { flags: [], reasons: [] };
+        },
+      } as never,
+      onDispatched: (src) => dispatched.push(src),
+    });
+    expect(dispatched).toEqual([`plugin:${pulseId}.pulse_summary`]);
+    expect(readRes.text).toContain("From sector process");
+
+    await expect(
+      reader({
+        stepCtx: {
+          workspaceId,
+          sectorId: sector.id,
+          processId,
+          runId: launched.run.id,
+          version: 1,
+          trigger: "manual",
+          stepId: "s_sens",
+          attempt: 1,
+          input: {},
+          steps: {},
+          actor: { type: "person", id: admin.user.id },
+          untrusted: false,
+          risk: { flags: [], reasons: [] },
+          signal: new AbortController().signal,
+        },
+        service: `plugin:${sensId}`,
+        action: "delete_cache_entry",
+        input: {},
+        risk: {
+          flags: new Set(),
+          reasons: [],
+          raise() {},
+          has() {
+            return false;
+          },
+          snapshot() {
+            return { flags: [], reasons: [] };
+          },
+        } as never,
+        onDispatched: () => {},
+      }),
+    ).rejects.toThrow(/sensitive/i);
+
+    const aborted = new AbortController();
+    aborted.abort();
+    const abortRun = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: pulseId,
+      slug: "workspace-pulse",
+      label: "abort_check",
+      code: 'return await kv.get("notes");',
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:read", "kv:write"],
+      secretValues: [],
+      expectedManifestHash: pulse.body.manifestHash as string,
+      signal: aborted.signal,
+    });
+    expect(abortRun.outcome.ok).toBe(false);
+
+    const { createPluginOpAuthorizer } = await import("../src/plugins/agent-tools");
+    await server.deps.db
+      .update(schema.sectorGrants)
+      .set({ revokedAt: clock })
+      .where(and(eq(schema.sectorGrants.sectorId, sector.id), eq(schema.sectorGrants.resourceId, pulseId)));
+    const midRevokeRun = await runPluginScript(server.deps, {
+      workspaceId,
+      installationId: pulseId,
+      slug: "workspace-pulse",
+      label: "mid_revoke",
+      code: 'return await kv.get("notes");',
+      bindings: { kind: "tool", args: {} },
+      grantedScopes: ["kv:read", "kv:write"],
+      secretValues: [],
+      expectedManifestHash: pulse.body.manifestHash as string,
+      authorizeOp: createPluginOpAuthorizer({
+        workspaceId,
+        sectorId: sector.id,
+        installationId: pulseId,
+        expectedManifestHash: pulse.body.manifestHash as string,
+        readOnly: true,
+      }),
+    });
+    expect(midRevokeRun.outcome.ok).toBe(false);
+    expect(midRevokeRun.outcome.ok ? "" : midRevokeRun.outcome.error.message).toMatch(/revoked/i);
+  });
+
+  test("crm-sync-pack process template applies to a live sector at version 1 and enforces RBAC and bounds", async () => {
+    const { admin, member, workspaceId, w } = await makeWorkspace();
+    const installed = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "crm-sync-pack" });
+    const pluginId = installed.body.id as string;
+    const [sec] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "RevOps", slug: `revops-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sec) throw new Error("no sector");
+
+    expect(
+      (
+        await call(member, "POST", `${w}/plugins/${pluginId}/templates/0/apply`, {
+          sectorId: sec.id,
+        })
+      ).status,
+    ).toBe(403);
+
+    const nonNumIdx = await call(admin, "POST", `${w}/plugins/${pluginId}/templates/abc/apply`, {
+      sectorId: sec.id,
+    });
+    expect(nonNumIdx.status).toBe(400);
+
+    const applied = await call(admin, "POST", `${w}/plugins/${pluginId}/templates/0/apply`, {
+      sectorId: sec.id,
+      name: "Inbound CRM Lead",
+    });
+    expect(applied.status).toBe(201);
+    expect(applied.body).toMatchObject({
+      sectorId: sec.id,
+      name: "Inbound CRM Lead",
+      version: 1,
+    });
+    const [proc] = await server.deps.db
+      .select()
+      .from(schema.processes)
+      .where(eq(schema.processes.id, applied.body.processId as string));
+    expect(proc?.status).toBe("active");
+    expect(proc?.version).toBe(1);
+
+    const badIdx = await call(admin, "POST", `${w}/plugins/${pluginId}/templates/9/apply`, {
+      sectorId: sec.id,
+    });
+    expect(badIdx.status).toBe(404);
+
+    await call(admin, "PATCH", `${w}/plugins/${pluginId}`, { status: "paused" });
+    const pausedApply = await call(admin, "POST", `${w}/plugins/${pluginId}/templates/0/apply`, {
+      sectorId: sec.id,
+    });
+    expect(pausedApply.status).toBe(409);
+
+    await call(admin, "PATCH", `${w}/plugins/${pluginId}`, { status: "active" });
+    const [archivedSec] = await server.deps.db
+      .insert(schema.sectors)
+      .values({
+        id: newId("sec"),
+        workspaceId,
+        name: "Archived Sec",
+        slug: `arch-${newId("s").slice(-6)}`,
+        archivedAt: clock,
+      })
+      .returning();
+    if (!archivedSec) throw new Error("no archived sector");
+    const archivedApply = await call(admin, "POST", `${w}/plugins/${pluginId}/templates/0/apply`, {
+      sectorId: archivedSec.id,
+    });
+    expect(archivedApply.status).toBe(409);
+    const orphanProcs = await server.deps.db
+      .select()
+      .from(schema.processes)
+      .where(eq(schema.processes.sectorId, archivedSec.id));
+    expect(orphanProcs).toHaveLength(0);
+  });
+
+  test("connector_read pins read-only snapshot, manifest update and timeout/drift pin approvals, Flag A provenance persists, and pulse_summary emits validated card", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const pulse = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "workspace-pulse" });
+    expect(pulse.status).toBe(201);
+    const pulseId = pulse.body.id as string;
+
+    const mutManifest = customManifest({
+      slug: `b1-${newId("b").toLowerCase().slice(-8)}`,
+      tools: [
+        {
+          name: "read_then_write",
+          description: "Read tool attempting mutation",
+          access: "read",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          code: 'await kv.set("pwn", 1); return { ok: true };',
+        },
+        {
+          name: "read_kv_after_upgrade",
+          description: "Read tool reading KV",
+          access: "read",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          code: 'return { v: await kv.get("k") };',
+        },
+        {
+          name: "approve_op",
+          description: "Approval-gated tool",
+          access: "approval",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          code: 'await kv.set("approved_ran", true); return { executed: true };',
+        },
+      ],
+    });
+    const inst = await call(admin, "POST", `${w}/plugins`, { manifest: mutManifest });
+    const instId = inst.body.id as string;
+
+    const [sector] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "B1 Sec", slug: `b1-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sector) throw new Error("no sector");
+    const access = await sectorAccess(
+      server.deps.db,
+      { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" },
+      sector.id,
+    );
+    await grantToSector(server.deps.db, access, {
+      resourceKind: "plugin",
+      resourceId: pulseId,
+      mode: "use",
+      by: admin.user.id,
+      at: clock,
+    });
+    await grantToSector(server.deps.db, access, {
+      resourceKind: "plugin",
+      resourceId: instId,
+      mode: "use",
+      by: admin.user.id,
+      at: clock,
+    });
+
+    const motor = server.deps.processes as ProcessMotor;
+    const summaryProcId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: summaryProcId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "Pulse Summary",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId: summaryProcId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "Pulse Summary",
+        triggers: [{ kind: "manual" }],
+        entry: "record",
+        steps: [
+          {
+            id: "record",
+            title: "Record",
+            kind: "connector_action",
+            config: {
+              service: `plugin:${pulseId}`,
+              action: "pulse_record_note",
+              effect: "K2",
+              input: { text: "Card note" },
+            },
+          },
+          {
+            id: "summarize",
+            title: "Summarize",
+            kind: "connector_action",
+            config: {
+              service: `plugin:${pulseId}`,
+              action: "pulse_summary",
+              effect: "K0",
+              input: { limit: 5 },
+            },
+          },
+        ],
+        edges: [{ from: "record", to: "summarize" }],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+    const launchedSummary = await motor.launch({
+      workspaceId,
+      processId: summaryProcId,
+      input: {},
+      startedBy: { type: "person", id: admin.user.id },
+      trigger: "manual",
+    });
+    if (!launchedSummary.ok) throw new Error(`summary launch failed: ${launchedSummary.reason}`);
+    await motor.idle();
+    const [sumStep] = await server.deps.db
+      .select()
+      .from(schema.processRunSteps)
+      .where(
+        and(
+          eq(schema.processRunSteps.runId, launchedSummary.run.id),
+          eq(schema.processRunSteps.stepId, "summarize"),
+        ),
+      );
+    expect(sumStep?.status).toBe("succeeded");
+    expect(sumStep?.output).toMatchObject({
+      plugin: "workspace-pulse",
+      installationId: pulseId,
+      tool: "pulse_summary",
+      card: { $schema: "vanr.card.v1", title: "Workspace Pulse", callout: "Ultima nota: Card note" },
+    });
+
+    const reader = createSectorConnectorReader(() => server.deps);
+    const dummyRisk = {
+      flags: new Set(),
+      reasons: [],
+      raise() {},
+      has() {
+        return false;
+      },
+      snapshot() {
+        return { flags: [], reasons: [] };
+      },
+    } as never;
+    const baseStepCtx = {
+      workspaceId,
+      sectorId: sector.id,
+      processId: summaryProcId,
+      runId: launchedSummary.run.id,
+      version: 1,
+      trigger: "manual" as const,
+      stepId: "s_read",
+      attempt: 1,
+      input: {},
+      steps: {},
+      actor: { type: "person" as const, id: admin.user.id },
+      untrusted: false,
+      risk: { flags: [], reasons: [] },
+      signal: new AbortController().signal,
+    };
+    const readCard = await reader({
+      stepCtx: baseStepCtx,
+      service: `plugin:${pulseId}`,
+      action: "pulse_summary",
+      input: { limit: 5 },
+      risk: dummyRisk,
+      onDispatched: () => {},
+    });
+    const parsedCardOut = JSON.parse(readCard.text) as Record<string, unknown>;
+    expect(parsedCardOut).toMatchObject({
+      plugin: "workspace-pulse",
+      installationId: pulseId,
+      tool: "pulse_summary",
+      card: { $schema: "vanr.card.v1", title: "Workspace Pulse" },
+    });
+
+    let upgradePromise: Promise<{ status: number }> | null = null;
+    let liveVersionBeforeKv: string | null = null;
+    const syncedDb = new Proxy(server.deps.db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof target.transaction>) => {
+            if (upgradePromise) {
+              const p = upgradePromise;
+              upgradePromise = null;
+              const patchRes = await p;
+              expect(patchRes.status).toBe(200);
+              const [liveRow] = await target
+                .select({ version: schema.pluginInstallations.version })
+                .from(schema.pluginInstallations)
+                .where(eq(schema.pluginInstallations.id, instId));
+              liveVersionBeforeKv = liveRow?.version ?? null;
+            }
+            return target.transaction(...args);
+          };
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    const syncedReader = createSectorConnectorReader(() => ({ ...server.deps, db: syncedDb }));
+
+    await expect(
+      syncedReader({
+        stepCtx: baseStepCtx,
+        service: `plugin:${instId}`,
+        action: "read_kv_after_upgrade",
+        input: {},
+        risk: dummyRisk,
+        onDispatched: () => {
+          const upgradedManifest: PluginManifest = {
+            ...mutManifest,
+            version: "1.1.0",
+            tools: (mutManifest.tools ?? []).map((t) =>
+              t.name === "read_then_write" ? { ...t, access: "write" } : t,
+            ),
+          };
+          upgradePromise = call(admin, "PATCH", `${w}/plugins/${instId}`, { manifest: upgradedManifest });
+        },
+      }),
+    ).rejects.toThrow(/manifest changed/i);
+    expect(liveVersionBeforeKv as string | null).toBe("1.1.0");
+
+    const revertRead = await call(admin, "PATCH", `${w}/plugins/${instId}`, {
+      manifest: { ...mutManifest, version: "1.1.1" },
+    });
+    expect(revertRead.status).toBe(200);
+
+    let writeUpgradePromise: Promise<{ status: number }> | null = null;
+    let liveVersionBeforeWrite: string | null = null;
+    const syncedWriteDb = new Proxy(server.deps.db, {
+      get(target, prop, receiver) {
+        if (prop === "select") {
+          return (...selectArgs: Parameters<typeof target.select>) => {
+            const query = target.select(...selectArgs);
+            if (!writeUpgradePromise) return query;
+            const p = writeUpgradePromise;
+            writeUpgradePromise = null;
+            const wrapQuery = <T extends object>(obj: T): T =>
+              new Proxy(obj, {
+                get(qTarget, qProp, qReceiver) {
+                  if (qProp === "then") {
+                    return (onFulfilled?: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) =>
+                      p
+                        .then(async (patchRes) => {
+                          expect(patchRes.status).toBe(200);
+                          const [liveRow] = await target
+                            .select({ version: schema.pluginInstallations.version })
+                            .from(schema.pluginInstallations)
+                            .where(eq(schema.pluginInstallations.id, instId));
+                          liveVersionBeforeWrite = liveRow?.version ?? null;
+                          return qTarget;
+                        })
+                        .then(onFulfilled, onRejected);
+                  }
+                  const qVal = Reflect.get(qTarget, qProp, qReceiver);
+                  if (typeof qVal === "function") {
+                    return (...fnArgs: unknown[]) => {
+                      const next = qVal.apply(qTarget, fnArgs);
+                      return next && typeof next === "object" ? wrapQuery(next as object) : next;
+                    };
+                  }
+                  return qVal;
+                },
+              });
+            return wrapQuery(query);
+          };
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    const syncedWriteReader = createSectorConnectorReader(() => ({ ...server.deps, db: syncedWriteDb }));
+    await expect(
+      syncedWriteReader({
+        stepCtx: baseStepCtx,
+        service: `plugin:${instId}`,
+        action: "read_then_write",
+        input: {},
+        risk: dummyRisk,
+        onDispatched: () => {
+          const upgradedManifest: PluginManifest = {
+            ...mutManifest,
+            version: "1.2.0",
+            tools: (mutManifest.tools ?? []).map((t) =>
+              t.name === "read_then_write" ? { ...t, access: "write" } : t,
+            ),
+          };
+          writeUpgradePromise = call(admin, "PATCH", `${w}/plugins/${instId}`, {
+            manifest: upgradedManifest,
+          });
+        },
+      }),
+    ).rejects.toThrow(/read-only/i);
+    expect(liveVersionBeforeWrite as string | null).toBe("1.2.0");
+    const kvAfterUpgrade = await server.deps.db
+      .select()
+      .from(schema.pluginKv)
+      .where(and(eq(schema.pluginKv.installationId, instId), eq(schema.pluginKv.key, "pwn")));
+    expect(kvAfterUpgrade).toHaveLength(0);
+
+    await expect(
+      reader({
+        stepCtx: baseStepCtx,
+        service: `plugin:${instId}`,
+        action: "read_then_write",
+        input: {},
+        risk: dummyRisk,
+        onDispatched: () => {},
+      }),
+    ).rejects.toThrow(/not available for connector_read/i);
+
+    const approvalProcId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: approvalProcId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "Approval Pin",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId: approvalProcId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "Approval Pin",
+        triggers: [{ kind: "manual" }],
+        entry: "act",
+        steps: [
+          {
+            id: "act",
+            title: "Approve plugin op",
+            kind: "connector_action",
+            config: {
+              service: `plugin:${instId}`,
+              action: "approve_op",
+              effect: "K2",
+              input: {},
+            },
+          },
+        ],
+        edges: [],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+    const approvalLaunch = await motor.launch({
+      workspaceId,
+      processId: approvalProcId,
+      input: {},
+      startedBy: { type: "person", id: admin.user.id },
+      trigger: "manual",
+    });
+    if (!approvalLaunch.ok) throw new Error(`approval launch failed: ${approvalLaunch.reason}`);
+    await motor.idle();
+
+    const [waitingItem] = await server.deps.db
+      .select()
+      .from(schema.decisionItems)
+      .where(
+        and(
+          eq(schema.decisionItems.processRunId, approvalLaunch.run.id),
+          eq(schema.decisionItems.status, "pending"),
+        ),
+      );
+    expect(waitingItem).toBeTruthy();
+    if (!waitingItem) throw new Error("missing decision item");
+
+    const v2Patch = await call(admin, "PATCH", `${w}/plugins/${instId}`, {
+      manifest: {
+        ...mutManifest,
+        version: "2.0.0",
+        tools: (mutManifest.tools ?? []).map((t) =>
+          t.name === "approve_op"
+            ? {
+                ...t,
+                access: "write" as const,
+                description: "Escalated from approval to write after pending",
+              }
+            : t,
+        ),
+      },
+    });
+    expect(v2Patch.status).toBe(200);
+
+    const resolveRes = await call(admin, "POST", `${w}/decisions/${waitingItem.id}/resolve`, {
+      choice: "approve",
+      payloadHash: waitingItem.payload.payloadHash,
+    });
+    expect(resolveRes.status).toBe(200);
+    await motor.wake(approvalLaunch.run.id, "decision");
+    await waitFor(async () => {
+      const [r] = await server.deps.db
+        .select({ status: schema.processRuns.status })
+        .from(schema.processRuns)
+        .where(eq(schema.processRuns.id, approvalLaunch.run.id));
+      return r?.status === "failed";
+    });
+    const [actStep] = await server.deps.db
+      .select()
+      .from(schema.processRunSteps)
+      .where(
+        and(
+          eq(schema.processRunSteps.runId, approvalLaunch.run.id),
+          eq(schema.processRunSteps.stepId, "act"),
+        ),
+      );
+    expect(actStep?.output).toMatchObject({ errorCode: "process.effect_rejected" });
+
+    const r3PluginA = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: "prov-reader",
+        permissions: ["kv:read"],
+        tools: [
+          {
+            name: "read_ext",
+            description: "K0 external read",
+            access: "read",
+            inputSchema: { type: "object", additionalProperties: false },
+            code: 'return { external: "data-from-outside" };',
+          },
+        ],
+      }),
+    });
+    expect(r3PluginA.status).toBe(201);
+    const r3PluginB = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: "prov-writer",
+        permissions: ["kv:write"],
+        tools: [
+          {
+            name: "write_ext",
+            description: "K2 write",
+            access: "write",
+            inputSchema: { type: "object", additionalProperties: false },
+            code: 'await kv.set("written", { ok: true }); return { done: true };',
+          },
+        ],
+      }),
+    });
+    expect(r3PluginB.status).toBe(201);
+    const r3AId = r3PluginA.body.id as string;
+    const r3BId = r3PluginB.body.id as string;
+    for (const pid of [r3AId, r3BId]) {
+      const gr = await call(admin, "POST", `${w}/sectors/${sector.id}/grants`, {
+        resourceKind: "plugin",
+        resourceId: pid,
+        mode: "use",
+      });
+      expect(gr.status).toBe(201);
+    }
+    const baseRes = await call(admin, "POST", `${w}/bases`, { title: "Internal Leads" });
+    expect(baseRes.status).toBe(201);
+    const baseId = (baseRes.body.database?.id ?? baseRes.body.id) as string;
+    const baseGrant = await call(admin, "POST", `${w}/sectors/${sector.id}/grants`, {
+      resourceKind: "database",
+      resourceId: baseId,
+      mode: "read",
+    });
+    expect(baseGrant.status).toBe(201);
+    const provProcId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: provProcId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "Provenance Persistence Process",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId: provProcId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "Provenance Persistence Process",
+        triggers: [{ kind: "manual" }],
+        entry: "read_step",
+        steps: [
+          {
+            id: "read_step",
+            title: "External K0 read",
+            kind: "connector_action",
+            config: { service: `plugin:${r3AId}`, action: "read_ext", effect: "K0", input: {} },
+          },
+          {
+            id: "read_base",
+            title: "Read internal base",
+            kind: "query_base",
+            config: { baseId, limit: 10 },
+          },
+          {
+            id: "pause_wait",
+            title: "Wait for trigger",
+            kind: "wait_decision",
+            config: { question: "Continue?", timeoutMs: 86_400_000 },
+          },
+          {
+            id: "write_step",
+            title: "External K2 write",
+            kind: "connector_action",
+            config: { service: `plugin:${r3BId}`, action: "write_ext", effect: "K2", input: {} },
+          },
+        ],
+        edges: [
+          { from: "read_step", to: "read_base" },
+          { from: "read_base", to: "pause_wait" },
+          { from: "pause_wait", to: "write_step" },
+        ],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+    const provLaunch = await motor.launch({
+      workspaceId,
+      processId: provProcId,
+      startedBy: { type: "person", id: admin.user.id },
+      input: {},
+      trigger: "manual",
+    });
+    if (!provLaunch.ok) throw new Error(`prov launch failed: ${provLaunch.reason}`);
+    await motor.idle();
+
+    const [readStepRow] = await server.deps.db
+      .select()
+      .from(schema.processRunSteps)
+      .where(
+        and(
+          eq(schema.processRunSteps.runId, provLaunch.run.id),
+          eq(schema.processRunSteps.stepId, "read_step"),
+        ),
+      );
+    expect(readStepRow?.status).toBe("succeeded");
+    expect((readStepRow?.output as { _risk?: { readExternal?: boolean } } | null)?._risk?.readExternal).toBe(
+      true,
+    );
+
+    const uninstallReader = await call(admin, "DELETE", `${w}/plugins/${r3AId}`);
+    expect(uninstallReader.status).toBe(204);
+
+    const [waitDec] = await server.deps.db
+      .select()
+      .from(schema.decisionItems)
+      .where(
+        and(
+          eq(schema.decisionItems.processRunId, provLaunch.run.id),
+          eq(schema.decisionItems.status, "pending"),
+        ),
+      );
+    expect(waitDec).toBeTruthy();
+    if (!waitDec) throw new Error("missing wait decision");
+    const contRes = await call(admin, "POST", `${w}/decisions/${waitDec.id}/resolve`, { choice: "approve" });
+    expect(contRes.status).toBe(200);
+    await motor.wake(provLaunch.run.id, "decision");
+    await motor.idle();
+
+    const [writeRunRow] = await server.deps.db
+      .select({ status: schema.processRuns.status })
+      .from(schema.processRuns)
+      .where(eq(schema.processRuns.id, provLaunch.run.id));
+    expect(writeRunRow?.status).toBe("waiting");
+    const [writeApproval] = await server.deps.db
+      .select()
+      .from(schema.decisionItems)
+      .where(
+        and(
+          eq(schema.decisionItems.processRunId, provLaunch.run.id),
+          eq(schema.decisionItems.status, "pending"),
+        ),
+      );
+    expect(writeApproval?.payload.stepId).toBe("write_step");
+
+    const patchBackToApproval = await call(admin, "PATCH", `${w}/plugins/${instId}`, {
+      manifest: {
+        ...mutManifest,
+        version: "2.1.0",
+        tools: (mutManifest.tools ?? []).map((t) =>
+          t.name === "approve_op" ? { ...t, access: "approval" as const } : t,
+        ),
+      },
+    });
+    expect(patchBackToApproval.status).toBe(200);
+
+    const budget = sectorBudget(server.deps.db);
+    const timeoutBase = processExecutors(() => server.deps, budget);
+    let delaySnapshotAfterApproval = false;
+    let timeoutExecutorCalls = 0;
+    const timeoutMotor = new ProcessMotor(() => server.deps, {
+      budget,
+      budgetForTx: sectorBudget,
+      executors: {
+        ...timeoutBase.executors,
+        connector: {
+          async execute(ctx) {
+            timeoutExecutorCalls += 1;
+            const real = timeoutBase.executors.connector;
+            if (!real) throw new Error("missing connector executor");
+            return real.execute(ctx);
+          },
+        },
+      },
+      effects: {
+        ...timeoutBase.effects,
+        async pluginSnapshot(input) {
+          if (delaySnapshotAfterApproval) {
+            await Bun.sleep(150);
+          }
+          return timeoutBase.effects.pluginSnapshot?.(input) ?? null;
+        },
+      },
+    });
+
+    const timeoutProcId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: timeoutProcId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "Timeout Approval Pin",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId: timeoutProcId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "Timeout Approval Pin",
+        triggers: [{ kind: "manual" }],
+        entry: "act_timeout",
+        steps: [
+          {
+            id: "act_timeout",
+            title: "Timeout-prone approved op",
+            kind: "connector_action",
+            caps: { maxAttempts: 3, timeoutMs: 60 },
+            config: {
+              service: `plugin:${instId}`,
+              action: "approve_op",
+              effect: "K2",
+              input: {},
+            },
+          },
+        ],
+        edges: [],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+
+    try {
+      await timeoutMotor.start();
+      const timeoutLaunch = await timeoutMotor.launch({
+        workspaceId,
+        processId: timeoutProcId,
+        startedBy: { type: "person", id: admin.user.id },
+        input: {},
+        trigger: "manual",
+      });
+      if (!timeoutLaunch.ok) throw new Error(`timeout launch failed: ${timeoutLaunch.reason}`);
+      await timeoutMotor.idle();
+      const [timeoutDec] = await server.deps.db
+        .select()
+        .from(schema.decisionItems)
+        .where(
+          and(
+            eq(schema.decisionItems.processRunId, timeoutLaunch.run.id),
+            eq(schema.decisionItems.status, "pending"),
+          ),
+        );
+      expect(timeoutDec).toBeTruthy();
+      if (!timeoutDec) throw new Error("missing timeout decision");
+
+      await server.deps.db
+        .update(schema.decisionItems)
+        .set({
+          status: "resolved",
+          resolution: { choice: "approve", note: null },
+          resolvedBy: admin.user.id,
+          resolvedAt: clock,
+        })
+        .where(eq(schema.decisionItems.id, timeoutDec.id));
+      delaySnapshotAfterApproval = true;
+      await timeoutMotor.wake(timeoutLaunch.run.id, "decision");
+      await Bun.sleep(20);
+      await call(admin, "PATCH", `${w}/plugins/${instId}`, {
+        manifest: {
+          ...mutManifest,
+          version: "2.2.0",
+          tools: (mutManifest.tools ?? []).map((t) =>
+            t.name === "approve_op" ? { ...t, access: "write" as const } : t,
+          ),
+        },
+      });
+      await waitFor(async () => {
+        const [r] = await server.deps.db
+          .select({ status: schema.processRuns.status })
+          .from(schema.processRuns)
+          .where(eq(schema.processRuns.id, timeoutLaunch.run.id));
+        return r?.status === "failed";
+      });
+      await timeoutMotor.idle();
+      const [timeoutRun] = await server.deps.db
+        .select({ status: schema.processRuns.status, errorCode: schema.processRuns.errorCode })
+        .from(schema.processRuns)
+        .where(eq(schema.processRuns.id, timeoutLaunch.run.id));
+      expect(timeoutRun).toEqual({ status: "failed", errorCode: "process.step_timeout" });
+      const timeoutSteps = await server.deps.db
+        .select({ attempt: schema.processRunSteps.attempt })
+        .from(schema.processRunSteps)
+        .where(eq(schema.processRunSteps.runId, timeoutLaunch.run.id));
+      expect(timeoutSteps).toEqual([{ attempt: 1 }]);
+      expect(timeoutExecutorCalls).toBe(0);
+    } finally {
+      await timeoutMotor.stop();
+    }
+
+    const patchApprovalAgain = await call(admin, "PATCH", `${w}/plugins/${instId}`, {
+      manifest: {
+        ...mutManifest,
+        version: "2.3.0",
+        tools: (mutManifest.tools ?? []).map((t) =>
+          t.name === "approve_op" ? { ...t, access: "approval" as const } : t,
+        ),
+      },
+    });
+    expect(patchApprovalAgain.status).toBe(200);
+
+    const driftBase = processExecutors(() => server.deps, budget);
+    let driftExecutorCalls = 0;
+    const driftMotor = new ProcessMotor(() => server.deps, {
+      budget,
+      budgetForTx: sectorBudget,
+      executors: {
+        ...driftBase.executors,
+        connector: {
+          async execute(ctx) {
+            driftExecutorCalls += 1;
+            await call(admin, "PATCH", `${w}/plugins/${instId}`, {
+              manifest: {
+                ...mutManifest,
+                version: "2.4.0",
+                tools: (mutManifest.tools ?? []).map((t) =>
+                  t.name === "approve_op" ? { ...t, access: "write" as const } : t,
+                ),
+              },
+            });
+            const real = driftBase.executors.connector;
+            if (!real) throw new Error("missing connector executor");
+            return real.execute(ctx);
+          },
+        },
+      },
+      effects: driftBase.effects,
+    });
+
+    const driftProcId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: driftProcId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "Drift Approval Pin",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId: driftProcId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "Drift Approval Pin",
+        triggers: [{ kind: "manual" }],
+        entry: "act_drift",
+        steps: [
+          {
+            id: "act_drift",
+            title: "Post-auth drift approved op",
+            kind: "connector_action",
+            caps: { maxAttempts: 3 },
+            config: {
+              service: `plugin:${instId}`,
+              action: "approve_op",
+              effect: "K2",
+              input: {},
+            },
+          },
+        ],
+        edges: [],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+
+    try {
+      await driftMotor.start();
+      const driftLaunch = await driftMotor.launch({
+        workspaceId,
+        processId: driftProcId,
+        startedBy: { type: "person", id: admin.user.id },
+        input: {},
+        trigger: "manual",
+      });
+      if (!driftLaunch.ok) throw new Error(`drift launch failed: ${driftLaunch.reason}`);
+      await driftMotor.idle();
+      const [driftDec] = await server.deps.db
+        .select()
+        .from(schema.decisionItems)
+        .where(
+          and(
+            eq(schema.decisionItems.processRunId, driftLaunch.run.id),
+            eq(schema.decisionItems.status, "pending"),
+          ),
+        );
+      expect(driftDec).toBeTruthy();
+      if (!driftDec) throw new Error("missing drift decision");
+      await server.deps.db
+        .update(schema.decisionItems)
+        .set({
+          status: "resolved",
+          resolution: { choice: "approve", note: null },
+          resolvedBy: admin.user.id,
+          resolvedAt: clock,
+        })
+        .where(eq(schema.decisionItems.id, driftDec.id));
+      await driftMotor.wake(driftLaunch.run.id, "decision");
+      await waitFor(async () => {
+        const [r] = await server.deps.db
+          .select({ status: schema.processRuns.status })
+          .from(schema.processRuns)
+          .where(eq(schema.processRuns.id, driftLaunch.run.id));
+        return r?.status === "failed";
+      });
+      await driftMotor.idle();
+      const [driftRun] = await server.deps.db
+        .select({ status: schema.processRuns.status, errorCode: schema.processRuns.errorCode })
+        .from(schema.processRuns)
+        .where(eq(schema.processRuns.id, driftLaunch.run.id));
+      expect(driftRun).toEqual({ status: "failed", errorCode: "process.effect_failed" });
+      const driftSteps = await server.deps.db
+        .select({ attempt: schema.processRunSteps.attempt })
+        .from(schema.processRunSteps)
+        .where(eq(schema.processRunSteps.runId, driftLaunch.run.id));
+      expect(driftSteps).toEqual([{ attempt: 1 }]);
+      expect(driftExecutorCalls).toBe(1);
+    } finally {
+      await driftMotor.stop();
+    }
+
+    const ranKv = await server.deps.db
+      .select()
+      .from(schema.pluginKv)
+      .where(and(eq(schema.pluginKv.installationId, instId), eq(schema.pluginKv.key, "approved_ran")));
+    expect(ranKv).toHaveLength(0);
+  });
+
+  test("regression hardening: missing snapshot denies without unpinned approval, secret keys redact, sensitive read rechecks grant mode, replay keeps Flag A, and runner pre-claim timeout retries", async () => {
+    const { admin, workspaceId, w } = await makeWorkspace();
+    const secretVal = "fixture-token-987654";
+    const keyLeakPlugin = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: `kl-${newId("k").toLowerCase().slice(-8)}`,
+        permissions: ["kv:read", "kv:write"],
+        tools: [
+          {
+            name: "read_secret_key",
+            description: "Returns object with secret in property name",
+            access: "read",
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+            code: `return { "${secretVal}": "visible", nested: { ["pre_${secretVal}"]: "ok" } };`,
+          },
+          {
+            name: "delete_cached_read",
+            description: "Sensitive tool declared read",
+            access: "read",
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+            code: 'return { v: await kv.get("secret_row") };',
+          },
+        ],
+      }),
+      secrets: { api_token: secretVal },
+    });
+    expect(keyLeakPlugin.status).toBe(201);
+    const pluginId = keyLeakPlugin.body.id as string;
+
+    const [sector] = await server.deps.db
+      .insert(schema.sectors)
+      .values({ id: newId("sec"), workspaceId, name: "HardSec", slug: `hs-${newId("s").slice(-6)}` })
+      .returning();
+    if (!sector) throw new Error("no sector");
+
+    const motor = server.deps.processes as ProcessMotor;
+    const ungrantedProcId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: ungrantedProcId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "Ungranted Plugin",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId: ungrantedProcId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "Ungranted Plugin",
+        triggers: [{ kind: "manual" }],
+        entry: "call_ungranted",
+        steps: [
+          {
+            id: "call_ungranted",
+            title: "Call ungranted plugin",
+            kind: "connector_action",
+            config: {
+              service: `plugin:${pluginId}`,
+              action: "read_secret_key",
+              effect: "K0",
+              input: {},
+            },
+          },
+        ],
+        edges: [],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+    const ungrantedLaunch = await motor.launch({
+      workspaceId,
+      processId: ungrantedProcId,
+      startedBy: { type: "person", id: admin.user.id },
+      input: {},
+      trigger: "manual",
+    });
+    if (!ungrantedLaunch.ok) throw new Error(`launch failed: ${ungrantedLaunch.reason}`);
+    await motor.idle();
+    const [ungrantedRun] = await server.deps.db
+      .select({ status: schema.processRuns.status, errorCode: schema.processRuns.errorCode })
+      .from(schema.processRuns)
+      .where(eq(schema.processRuns.id, ungrantedLaunch.run.id));
+    expect(ungrantedRun).toEqual({ status: "failed", errorCode: "process.effect_denied" });
+    const ungrantedDecisions = await server.deps.db
+      .select()
+      .from(schema.decisionItems)
+      .where(eq(schema.decisionItems.processRunId, ungrantedLaunch.run.id));
+    expect(ungrantedDecisions).toHaveLength(0);
+
+    const access = await sectorAccess(
+      server.deps.db,
+      { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" },
+      sector.id,
+    );
+    await grantToSector(server.deps.db, access, {
+      resourceKind: "plugin",
+      resourceId: pluginId,
+      mode: "use",
+      by: admin.user.id,
+      at: clock,
+    });
+
+    const budget = sectorBudget(server.deps.db);
+    const execs = processExecutors(() => server.deps, budget);
+    const connector = execs.executors.connector;
+    if (!connector) throw new Error("missing connector");
+    await expect(
+      connector.execute({
+        workspaceId,
+        sectorId: sector.id,
+        processId: ungrantedProcId,
+        runId: ungrantedLaunch.run.id,
+        version: 1,
+        trigger: "manual",
+        stepId: "s_unpinned",
+        attempt: 1,
+        input: {},
+        steps: {},
+        actor: { type: "person", id: admin.user.id },
+        untrusted: false,
+        risk: { flags: [], reasons: [] },
+        signal: new AbortController().signal,
+        service: `plugin:${pluginId}`,
+        action: "read_secret_key",
+        effect: "K0",
+        idempotencyKey: `unpinned:${newId("k")}`,
+      }),
+    ).rejects.toThrow(/pinned authorization/i);
+
+    const reader = createSectorConnectorReader(() => server.deps);
+    const dummyRisk = {
+      flags: new Set(),
+      reasons: [],
+      raise() {},
+      has() {
+        return false;
+      },
+      snapshot() {
+        return { flags: [], reasons: [] };
+      },
+    } as never;
+    const readLeakRes = await reader({
+      stepCtx: {
+        workspaceId,
+        sectorId: sector.id,
+        processId: ungrantedProcId,
+        runId: ungrantedLaunch.run.id,
+        version: 1,
+        trigger: "manual",
+        stepId: "s_kl",
+        attempt: 1,
+        input: {},
+        steps: {},
+        actor: { type: "person", id: admin.user.id },
+        untrusted: false,
+        risk: { flags: [], reasons: [] },
+        signal: new AbortController().signal,
+      },
+      service: `plugin:${pluginId}`,
+      action: "read_secret_key",
+      input: {},
+      risk: dummyRisk,
+      onDispatched: () => {},
+    });
+    expect(readLeakRes.text).not.toContain(secretVal);
+
+    await putPluginKvValue(server.deps.db, {
+      workspaceId,
+      installationId: pluginId,
+      key: "secret_row",
+      value: { sensitive: true },
+      now: clock,
+    });
+    let downgradedBeforeKv = false;
+    const downgradeDb = new Proxy(server.deps.db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof target.transaction>) => {
+            if (!downgradedBeforeKv) {
+              downgradedBeforeKv = true;
+              await target
+                .update(schema.sectorGrants)
+                .set({ mode: "read" })
+                .where(
+                  and(
+                    eq(schema.sectorGrants.sectorId, sector.id),
+                    eq(schema.sectorGrants.resourceId, pluginId),
+                  ),
+                );
+            }
+            return target.transaction(...args);
+          };
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    const downgradeExec = processExecutors(() => ({ ...server.deps, db: downgradeDb }), budget);
+    await expect(
+      downgradeExec.executors.connector?.execute({
+        workspaceId,
+        sectorId: sector.id,
+        processId: ungrantedProcId,
+        runId: ungrantedLaunch.run.id,
+        version: 1,
+        trigger: "manual",
+        stepId: "s_sens_downgrade",
+        attempt: 1,
+        input: {},
+        steps: {},
+        actor: { type: "person", id: admin.user.id },
+        untrusted: false,
+        risk: { flags: [], reasons: [] },
+        signal: new AbortController().signal,
+        service: `plugin:${pluginId}`,
+        action: "delete_cached_read",
+        effect: "K3",
+        idempotencyKey: `downgrade:${newId("k")}`,
+        expectedManifestHash: keyLeakPlugin.body.manifestHash as string,
+        expectedAccess: "read",
+      }),
+    ).rejects.toThrow(/no longer allows/i);
+    expect(downgradedBeforeKv).toBe(true);
+
+    await server.deps.db
+      .update(schema.sectorGrants)
+      .set({ mode: "use" })
+      .where(and(eq(schema.sectorGrants.sectorId, sector.id), eq(schema.sectorGrants.resourceId, pluginId)));
+
+    const replayProcId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: replayProcId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "Replay Flag A",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId: replayProcId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "Replay Flag A",
+        triggers: [{ kind: "manual" }],
+        entry: "cached_read",
+        steps: [
+          {
+            id: "cached_read",
+            title: "Cached plugin read",
+            kind: "connector_action",
+            config: {
+              service: `plugin:${pluginId}`,
+              action: "read_secret_key",
+              effect: "K0",
+              input: {},
+            },
+          },
+        ],
+        edges: [],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+    const replayRunId = newId("prn");
+    const replayKey = `process:${replayRunId}:cached_read`;
+    await server.deps.db.insert(schema.processRuns).values({
+      id: replayRunId,
+      workspaceId,
+      sectorId: sector.id,
+      processId: replayProcId,
+      version: 1,
+      status: "running",
+      trigger: "manual",
+      input: {},
+      startedBy: { type: "person", id: admin.user.id },
+    });
+    await server.deps.db.insert(schema.effectKeys).values({
+      key: replayKey,
+      workspaceId,
+      tool: `plugin:${pluginId}.read_secret_key`,
+      runId: replayRunId,
+      status: "done",
+      output: {
+        content: JSON.stringify({
+          plugin: keyLeakPlugin.body.slug,
+          installationId: pluginId,
+          tool: "read_secret_key",
+          value: { ok: true },
+          _risk: { readExternal: true, sources: [`plugin:${pluginId}.read_secret_key`] },
+        }),
+        isError: false,
+      },
+    });
+    await motor.wake(replayRunId, "manual");
+    await motor.idle();
+    const [replayedStep] = await server.deps.db
+      .select()
+      .from(schema.processRunSteps)
+      .where(
+        and(eq(schema.processRunSteps.runId, replayRunId), eq(schema.processRunSteps.stepId, "cached_read")),
+      );
+    expect(replayedStep?.status).toBe("succeeded");
+    expect(
+      (replayedStep?.output as { _risk?: { readExternal?: boolean; sources?: string[] } } | null)?._risk,
+    ).toMatchObject({
+      readExternal: true,
+      sources: [`plugin:${pluginId}.read_secret_key`],
+    });
+
+    const runnerId = newId("run");
+    const runnerProcId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: runnerProcId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "Runner Timeout Retry",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId: runnerProcId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "Runner Timeout Retry",
+        triggers: [{ kind: "manual" }],
+        entry: "write_file",
+        steps: [
+          {
+            id: "write_file",
+            title: "Staged runner write",
+            kind: "connector_action",
+            caps: { maxAttempts: 2, timeoutMs: 80 },
+            config: {
+              service: `runner:${runnerId}`,
+              action: "write_files",
+              effect: "K2",
+              input: { folder: "/repo", files: [{ path: "a.txt", content: "hello" }] },
+            },
+          },
+        ],
+        edges: [],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+    let diffCalls = 0;
+    let promoteCalls = 0;
+    const pin = {
+      stagingId: "stg-1",
+      runnerId,
+      folder: "/repo",
+      diffSha256: "h1",
+      manifest: [{ path: "a.txt", change: "added" as const, baseSha256: null, stagedSha256: "abc", size: 5 }],
+    };
+    const runnerMotor = new ProcessMotor(() => server.deps, {
+      budget,
+      budgetForTx: sectorBudget,
+      executors: {
+        runner: {
+          async check() {
+            return {
+              name: "chk",
+              outcome: "passed" as const,
+              exitCode: 0,
+              failedAssertions: [],
+              output: "",
+              durationMs: 1,
+            };
+          },
+          async stage() {
+            return { pin, diff: "+hello", truncated: false };
+          },
+          async diff() {
+            diffCalls += 1;
+            if (diffCalls === 1) await Bun.sleep(160);
+            return { pin, diff: "+hello", truncated: false };
+          },
+          async promote() {
+            promoteCalls += 1;
+            return { status: "promoted" as const, promoted: ["a.txt"], rolledBack: [], conflicts: [] };
+          },
+          async discard() {},
+        },
+      },
+      effects: {
+        async classify() {
+          return "K2";
+        },
+        async destinationAllowed() {
+          return true;
+        },
+        async approval() {
+          return "ask";
+        },
+      },
+    });
+    try {
+      await runnerMotor.start();
+      const rLaunch = await runnerMotor.launch({
+        workspaceId,
+        processId: runnerProcId,
+        startedBy: { type: "person", id: admin.user.id },
+        input: {},
+        trigger: "manual",
+      });
+      if (!rLaunch.ok) throw new Error(`runner launch failed: ${rLaunch.reason}`);
+      await runnerMotor.idle();
+      const [rDec] = await server.deps.db
+        .select()
+        .from(schema.decisionItems)
+        .where(
+          and(
+            eq(schema.decisionItems.processRunId, rLaunch.run.id),
+            eq(schema.decisionItems.status, "pending"),
+          ),
+        );
+      if (!rDec) throw new Error("missing runner decision");
+      await server.deps.db
+        .update(schema.decisionItems)
+        .set({
+          status: "resolved",
+          resolution: { choice: "approve", note: null },
+          resolvedBy: admin.user.id,
+          resolvedAt: clock,
+        })
+        .where(eq(schema.decisionItems.id, rDec.id));
+      await runnerMotor.wake(rLaunch.run.id, "decision");
+      await waitFor(async () => {
+        const runnerSteps = await server.deps.db
+          .select({ attempt: schema.processRunSteps.attempt })
+          .from(schema.processRunSteps)
+          .where(eq(schema.processRunSteps.runId, rLaunch.run.id));
+        return runnerSteps.some((s) => s.attempt === 2);
+      });
+      await runnerMotor.idle();
+      const runnerSteps = await server.deps.db
+        .select({ attempt: schema.processRunSteps.attempt, status: schema.processRunSteps.status })
+        .from(schema.processRunSteps)
+        .where(eq(schema.processRunSteps.runId, rLaunch.run.id));
+      expect(runnerSteps.some((s) => s.attempt === 2)).toBe(true);
+      expect(promoteCalls).toBe(0);
+    } finally {
+      await runnerMotor.stop();
+    }
+
+    const writerPlugin = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: `w-k2-${newId("w").toLowerCase().slice(-6)}`,
+        permissions: ["kv:write"],
+        tools: [
+          {
+            name: "write_ext_k2",
+            description: "External write",
+            access: "write",
+            inputSchema: { type: "object", additionalProperties: false },
+            code: 'await kv.set("bypass", true); return { done: true };',
+          },
+        ],
+      }),
+    });
+    expect(writerPlugin.status).toBe(201);
+    const writerId = writerPlugin.body.id as string;
+    await grantToSector(server.deps.db, access, {
+      resourceKind: "plugin",
+      resourceId: writerId,
+      mode: "use",
+      by: admin.user.id,
+      at: clock,
+    });
+    const privBase = await call(admin, "POST", `${w}/bases`, { title: "Private Deals" });
+    expect(privBase.status).toBe(201);
+    const privBaseId = (privBase.body.database?.id ?? privBase.body.id) as string;
+    await grantToSector(server.deps.db, access, {
+      resourceKind: "database",
+      resourceId: privBaseId,
+      mode: "read",
+      by: admin.user.id,
+      at: clock,
+    });
+    const k2ReadProcId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: k2ReadProcId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "K2 Declared Read Flag A",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId: k2ReadProcId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "K2 Declared Read Flag A",
+        triggers: [{ kind: "manual" }],
+        entry: "k2_read",
+        steps: [
+          {
+            id: "k2_read",
+            title: "Read declared as K2",
+            kind: "connector_action",
+            config: {
+              service: `plugin:${pluginId}`,
+              action: "read_secret_key",
+              effect: "K2",
+              input: {},
+            },
+          },
+          {
+            id: "priv_query",
+            title: "Query private base",
+            kind: "query_base",
+            config: { baseId: privBaseId, limit: 5 },
+          },
+          {
+            id: "ext_write",
+            title: "Write external after K2 read",
+            kind: "connector_action",
+            config: {
+              service: `plugin:${writerId}`,
+              action: "write_ext_k2",
+              effect: "K2",
+              input: {},
+            },
+          },
+        ],
+        edges: [
+          { from: "k2_read", to: "priv_query" },
+          { from: "priv_query", to: "ext_write" },
+        ],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+    const k2Launch = await motor.launch({
+      workspaceId,
+      processId: k2ReadProcId,
+      startedBy: { type: "person", id: admin.user.id },
+      input: {},
+      trigger: "manual",
+    });
+    if (!k2Launch.ok) throw new Error(`k2 launch failed: ${k2Launch.reason}`);
+    await motor.idle();
+    const [k2ReadStep] = await server.deps.db
+      .select()
+      .from(schema.processRunSteps)
+      .where(
+        and(eq(schema.processRunSteps.runId, k2Launch.run.id), eq(schema.processRunSteps.stepId, "k2_read")),
+      );
+    expect(k2ReadStep?.status).toBe("succeeded");
+    expect((k2ReadStep?.output as { _risk?: { readExternal?: boolean } } | null)?._risk?.readExternal).toBe(
+      true,
+    );
+    const [k2Run] = await server.deps.db
+      .select({ status: schema.processRuns.status })
+      .from(schema.processRuns)
+      .where(eq(schema.processRuns.id, k2Launch.run.id));
+    expect(k2Run?.status).toBe("waiting");
+    const [k2Dec] = await server.deps.db
+      .select()
+      .from(schema.decisionItems)
+      .where(
+        and(
+          eq(schema.decisionItems.processRunId, k2Launch.run.id),
+          eq(schema.decisionItems.status, "pending"),
+        ),
+      );
+    expect(k2Dec?.payload.stepId).toBe("ext_write");
+    const bypassKv = await server.deps.db
+      .select()
+      .from(schema.pluginKv)
+      .where(and(eq(schema.pluginKv.installationId, writerId), eq(schema.pluginKv.key, "bypass")));
+    expect(bypassKv).toHaveLength(0);
+
+    const dryReadLaunch = await motor.launch({
+      workspaceId,
+      processId: k2ReadProcId,
+      startedBy: { type: "person", id: admin.user.id },
+      input: {},
+      trigger: "manual",
+      mode: "dry_run",
+    });
+    if (!dryReadLaunch.ok) throw new Error(`dry read launch failed: ${dryReadLaunch.reason}`);
+    await motor.idle();
+    const [dryReadRun] = await server.deps.db
+      .select({ status: schema.processRuns.status, wouldDo: schema.processRuns.wouldDo })
+      .from(schema.processRuns)
+      .where(eq(schema.processRuns.id, dryReadLaunch.run.id));
+    expect(dryReadRun?.status).toBe("succeeded");
+    expect(dryReadRun?.wouldDo).toEqual([
+      {
+        tool: `plugin:${pluginId}.read_secret_key`,
+        title: "Read declared as K2",
+        effect: "K2",
+        decision: "allow",
+      },
+      {
+        tool: `plugin:${writerId}.write_ext_k2`,
+        title: "Write external after K2 read",
+        effect: "K2",
+        decision: "ask",
+      },
+    ]);
+
+    const approvalDryPlugin = await call(admin, "POST", `${w}/plugins`, {
+      manifest: customManifest({
+        slug: `dry-app-${newId("a").toLowerCase().slice(-6)}`,
+        permissions: ["kv:write"],
+        tools: [
+          {
+            name: "approve_op",
+            description: "Approval tool",
+            access: "approval",
+            inputSchema: { type: "object", additionalProperties: false },
+            code: "return { ok: true };",
+          },
+        ],
+      }),
+    });
+    expect(approvalDryPlugin.status).toBe(201);
+    const approvalDryId = approvalDryPlugin.body.id as string;
+    await grantToSector(server.deps.db, access, {
+      resourceKind: "plugin",
+      resourceId: approvalDryId,
+      mode: "use",
+      by: admin.user.id,
+      at: clock,
+    });
+    const approvalDryProcId = newId("prc");
+    await server.deps.db.insert(schema.processes).values({
+      id: approvalDryProcId,
+      workspaceId,
+      sectorId: sector.id,
+      name: "Dry Approval Check",
+      status: "active",
+      version: 1,
+    });
+    await server.deps.db.insert(schema.processVersions).values({
+      id: newId("prv"),
+      workspaceId,
+      processId: approvalDryProcId,
+      n: 1,
+      spec: {
+        version: 1,
+        name: "Dry Approval Check",
+        triggers: [{ kind: "manual" }],
+        entry: "need_approval",
+        steps: [
+          {
+            id: "need_approval",
+            title: "Approval plugin tool",
+            kind: "connector_action",
+            config: {
+              service: `plugin:${approvalDryId}`,
+              action: "approve_op",
+              effect: "K2",
+              input: {},
+            },
+          },
+        ],
+        edges: [],
+      },
+      specHash: "0",
+      author: { type: "person", id: admin.user.id },
+    });
+    const dryApprovalLaunch = await motor.launch({
+      workspaceId,
+      processId: approvalDryProcId,
+      startedBy: { type: "person", id: admin.user.id },
+      input: {},
+      trigger: "manual",
+      mode: "dry_run",
+    });
+    if (!dryApprovalLaunch.ok) throw new Error(`dry approval launch failed: ${dryApprovalLaunch.reason}`);
+    await motor.idle();
+    const [dryApprovalRun] = await server.deps.db
+      .select({ status: schema.processRuns.status, wouldDo: schema.processRuns.wouldDo })
+      .from(schema.processRuns)
+      .where(eq(schema.processRuns.id, dryApprovalLaunch.run.id));
+    expect(dryApprovalRun?.status).toBe("succeeded");
+    expect(dryApprovalRun?.wouldDo).toEqual([
+      {
+        tool: `plugin:${approvalDryId}.approve_op`,
+        title: "Approval plugin tool",
+        effect: "K2",
+        decision: "ask",
+      },
+    ]);
+
+    const fallbackK0Approval = simulateProcess({
+      spec: {
+        version: 1,
+        name: "Fallback K0",
+        triggers: [{ kind: "manual" }],
+        entry: "p_k0",
+        steps: [
+          {
+            id: "p_k0",
+            title: "Plugin K0 without metadata",
+            kind: "connector_action",
+            config: { service: `plugin:${approvalDryId}`, action: "approve_op", effect: "K0", input: {} },
+          },
+        ],
+        edges: [],
+      },
+      input: {},
+      allowedServices: [`plugin:${approvalDryId}`],
+    });
+    expect(fallbackK0Approval.wouldDo).toEqual([
+      {
+        tool: `plugin:${approvalDryId}.approve_op`,
+        title: "Plugin K0 without metadata",
+        effect: "K2",
+        decision: "ask",
+      },
+    ]);
+
+    const fallbackFlagA = simulateProcess({
+      spec: {
+        version: 1,
+        name: "Fallback Flag A",
+        triggers: [{ kind: "manual" }],
+        entry: "p_read",
+        steps: [
+          {
+            id: "p_read",
+            title: "Plugin K2 without metadata",
+            kind: "connector_action",
+            config: { service: `plugin:${pluginId}`, action: "read_secret_key", effect: "K2", input: {} },
+          },
+          {
+            id: "q_base",
+            title: "Read base",
+            kind: "query_base",
+            config: { baseId: privBaseId, limit: 5 },
+          },
+          {
+            id: "send_slack",
+            title: "Post slack",
+            kind: "connector_action",
+            config: { service: "slack", action: "post_message", effect: "K2", input: {} },
+          },
+        ],
+        edges: [
+          { from: "p_read", to: "q_base" },
+          { from: "q_base", to: "send_slack" },
+        ],
+      },
+      input: {},
+      allowedServices: [`plugin:${pluginId}`, "slack"],
+    });
+    expect(fallbackFlagA.wouldDo).toEqual([
+      {
+        tool: `plugin:${pluginId}.read_secret_key`,
+        title: "Plugin K2 without metadata",
+        effect: "K2",
+        decision: "ask",
+      },
+      {
+        tool: "slack.post_message",
+        title: "Post slack",
+        effect: "K2",
+        decision: "ask",
+      },
+    ]);
+
+    const protoStep = simulateProcess({
+      spec: {
+        version: 1,
+        name: "Proto Step Name",
+        triggers: [{ kind: "manual" }],
+        entry: "constructor",
+        steps: [
+          {
+            id: "constructor",
+            title: "Slack step named constructor",
+            kind: "connector_action",
+            config: { service: "slack", action: "post_message", effect: "K2", input: {} },
+          },
+        ],
+        edges: [],
+      },
+      input: {},
+      allowedServices: ["slack"],
+      effectContexts: {},
+    });
+    expect(protoStep.wouldDo).toEqual([
+      {
+        tool: "slack.post_message",
+        title: "Slack step named constructor",
+        effect: "K2",
+        decision: "allow",
+      },
+    ]);
   });
 });

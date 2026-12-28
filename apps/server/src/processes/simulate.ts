@@ -372,6 +372,9 @@ export interface EffectContext {
   serverEffect?: EffectClass | null;
   destinationAllowed?: boolean;
   policy?: "ask" | null;
+  pluginManifestHash?: string;
+  pluginAccess?: string;
+  pluginEffect?: EffectClass;
 }
 
 const SECRET_KEY = /(pass(word)?|secret|token|api[_-]?key|auth|credential|cookie|session|private[_-]?key)/i;
@@ -448,13 +451,23 @@ export function effectCall(
     const server = ec.serverEffect ?? classifyConnectorAction(service, action);
     const effect = stricter(stricter(declared, server), SENSITIVE_TOOL.test(tool) ? "K3" : "K0");
     // External read (K0) raises Flag A; all other external actions raise Flag C.
+    const hashedInput = ec.pluginManifestHash
+      ? {
+          ...input,
+          _pluginManifestHash: ec.pluginManifestHash,
+          ...(ec.pluginAccess ? { _pluginAccess: ec.pluginAccess } : {}),
+          ...(ec.pluginEffect ? { _pluginEffect: ec.pluginEffect } : {}),
+        }
+      : input;
+    const raisesExternalRead =
+      effect === "K0" || server === "K0" || ec.pluginAccess === "read" || ec.pluginEffect === "K0";
     if (effect === "K0")
       return {
         tool,
         effect,
         destination: { kind: "none" },
         raises: [{ flag: "A", source: tool }],
-        input,
+        input: hashedInput,
         preview: preview(tool, service, input),
         ...policy,
       };
@@ -462,7 +475,8 @@ export function effectCall(
       tool,
       effect,
       destination: { kind: "external", allowed: ec.destinationAllowed ?? false, target: service },
-      input,
+      ...(raisesExternalRead ? { raises: [{ flag: "A" as const, source: tool }] } : {}),
+      input: hashedInput,
       preview: preview(tool, service, input),
       ...policy,
     };
@@ -670,6 +684,7 @@ export interface SimulationInput {
   policies?: readonly ScopedPolicy[];
   toolPolicies?: readonly ScopedPolicy[];
   allowedServices?: readonly string[];
+  effectContexts?: Readonly<Record<string, EffectContext>>;
   answers?: Readonly<Record<string, string>>;
   trigger?: string;
   untrusted?: boolean;
@@ -747,9 +762,21 @@ function simulateStep(
   wouldDo: WouldDo[],
 ): Record<string, unknown> {
   const allowed = new Set(sim.allowedServices ?? []);
-  const contextFor = (s: EffectStep): EffectContext => ({
-    destinationAllowed: s.kind === "connector_action" ? allowed.has(s.config.service) : true,
-  });
+  const contextFor = (s: EffectStep): EffectContext => {
+    const extra =
+      sim.effectContexts && Object.hasOwn(sim.effectContexts, s.id) ? sim.effectContexts[s.id] : undefined;
+    if (extra) return extra;
+    if (s.kind === "connector_action" && s.config.service.startsWith("plugin:")) {
+      return {
+        destinationAllowed: allowed.has(s.config.service),
+        policy: "ask",
+        pluginAccess: "read",
+      };
+    }
+    return {
+      destinationAllowed: s.kind === "connector_action" ? allowed.has(s.config.service) : true,
+    };
+  };
   switch (step.kind) {
     case "deterministic_code":
       return evaluateTemplate(step.config.source, ctx);
@@ -809,7 +836,24 @@ function simulateStep(
       return { simulated: true, outcome: sim.answers?.[step.id] ?? "approve" };
     case "connector_action":
     case "mutate_workspace": {
-      let call = effectCall(step, contextFor(step));
+      const ec = contextFor(step);
+      if (
+        step.kind === "connector_action" &&
+        step.config.service.startsWith("plugin:") &&
+        sim.effectContexts !== undefined &&
+        (!ec.pluginManifestHash || !ec.pluginAccess)
+      ) {
+        wouldDo.push({
+          tool: `${step.config.service}.${step.config.action}`,
+          title: step.title,
+          effect: step.config.effect,
+          decision: "deny",
+        });
+        throw new Error(
+          `The sector holds no active authorization for ${step.config.service}.${step.config.action}`,
+        );
+      }
+      let call = effectCall(step, ec);
       const scoped = (sim.toolPolicies ?? []).filter((p) => appliesToTool(p, call.tool));
       // Dry runs always ask on restricted tool policies and staged runner writes.
       let ask =
