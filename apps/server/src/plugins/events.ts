@@ -15,10 +15,14 @@ import {
   resolveHost,
 } from "../integrations/net";
 import { log } from "../logger";
-import { createPluginOpAuthorizer } from "./agent-tools";
-import { applyStagedKvOpsTx, type PluginTx, pluginRedactor, runPluginScript } from "./sandbox";
-import { openPluginSecretValues } from "./secrets";
-import { deriveWebhookSecret, openPluginSecrets, type PluginRow } from "./service";
+import {
+  applyStagedKvOpsTx,
+  createPluginOpAuthorizer,
+  type PluginTx,
+  pluginRedactor,
+  runPluginScript,
+} from "./sandbox";
+import { deriveWebhookSecret, openPluginSecrets, openPluginSecretValues, type PluginRow } from "./secrets";
 
 const {
   channels,

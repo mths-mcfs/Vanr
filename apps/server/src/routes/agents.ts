@@ -77,7 +77,7 @@ import {
   type TestModelCheck,
   validateCustomBaseUrl,
 } from "../models";
-import { pluginProvisionedSkillIds } from "../plugins/service";
+import { pluginProvisionedSkillIds } from "../plugins/skills";
 import { mayStopRun, readableRun, readableRuns } from "../run-access";
 import { recheckLiveViews } from "../runners/browser-live";
 import {

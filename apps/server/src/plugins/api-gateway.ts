@@ -11,7 +11,7 @@ import { PRIORITIES } from "../issue-ai";
 import { createIssueTx } from "../issues";
 import { postMessage } from "../messages";
 import { deletePluginKv, getPluginKv, listPluginKv, type PluginTx, putPluginKvValue } from "./sandbox";
-import { openPluginSecrets, PLUGIN_TOKEN_PREFIX } from "./service";
+import { openPluginSecrets, PLUGIN_TOKEN_PREFIX } from "./secrets";
 
 const { channels, dbDatabases, issues, knowledgePages, pluginInstallations, pluginTokens, projects } = schema;
 

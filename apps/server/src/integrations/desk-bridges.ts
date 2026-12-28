@@ -17,7 +17,7 @@ import {
   runPluginDeskInbound,
   runPluginDeskOutbound,
 } from "../plugins/desk-adapter";
-import { openPluginSecrets } from "../plugins/service";
+import { openPluginSecrets } from "../plugins/secrets";
 import { sectorStopped } from "../sectors";
 import {
   autoReplyOn,

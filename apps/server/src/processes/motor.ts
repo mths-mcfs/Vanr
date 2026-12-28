@@ -719,7 +719,11 @@ export async function stepNext(deps: AppDeps, cfg: MotorConfig, runId: string): 
       const step = stepOf(spec, failed.stepId);
       if (
         step &&
-        !(failed.decisionItemId !== null && step.kind === "connector_action") &&
+        !(
+          failed.decisionItemId !== null &&
+          step.kind === "connector_action" &&
+          step.config.service.startsWith("plugin:")
+        ) &&
         failed.output?.retryable === true &&
         failed.attempt < maxAttempts(spec, step)
       ) {
@@ -2221,7 +2225,9 @@ async function connectorEffect(
   } catch (err) {
     if (notSent(err)) {
       await db.delete(effectKeys).where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
-      const retryable = (err instanceof EffectNotSent ? err.retryable : true) && !row.decisionItemId;
+      const retryable =
+        (err instanceof EffectNotSent ? err.retryable : true) &&
+        !(row.decisionItemId && step.config.service.startsWith("plugin:"));
       throw new StepError("process.effect_failed", errorText(err), retryable);
     }
     await db
@@ -2235,7 +2241,7 @@ async function connectorEffect(
   }
   const readSources = (call.raises ?? []).filter((r) => r.flag === "A").map((r) => r.source);
   const persistedOutput =
-    readSources.length > 0
+    readSources.length > 0 && step.config.service.startsWith("plugin:")
       ? withServerRisk(result.output, {
           ...result.risk,
           readExternal: true,

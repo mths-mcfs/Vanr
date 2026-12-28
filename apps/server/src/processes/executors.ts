@@ -42,9 +42,9 @@ import {
   unknownMailAction,
 } from "../integrations/sector-mail";
 import { argsValidator, redactToolOutput } from "../integrations/tools";
-import { classifyPluginTool, createPluginOpAuthorizer, pluginModeAllows } from "../plugins/agent-tools";
-import { runPluginScript } from "../plugins/sandbox";
-import { openPluginSecrets, type PluginRow } from "../plugins/service";
+import { classifyPluginTool, pluginModeAllows } from "../plugins/agent-tools";
+import { createPluginOpAuthorizer, runPluginScript } from "../plugins/sandbox";
+import { openPluginSecrets, type PluginRow } from "../plugins/secrets";
 import { authorizeSectorPrincipal } from "../runners/sector-scope";
 import { BusinessCIReviewCache, REVIEWER_MODEL } from "../runtime/reviewer";
 import { type SectorRow, sectorCredentials, sectorIn, sectorStopped } from "../sectors";

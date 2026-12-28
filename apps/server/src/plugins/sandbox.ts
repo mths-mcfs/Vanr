@@ -8,13 +8,93 @@ import { log } from "../logger";
 import type { CallReply, SandboxOutcome } from "../runtime/code-mode/protocol";
 import { CodeRunAdmission, QuickJsSandbox } from "../runtime/code-mode/quickjs-sandbox";
 import { configSecrets, createRedactor } from "../runtime/code-mode/redact";
+import { sectorStopped } from "../sectors";
 import { openPluginSecretValues } from "./secrets";
 
-const { pluginInstallations, pluginKv } = schema;
+const { pluginInstallations, pluginKv, sectorGrants, sectors } = schema;
 
 export type PluginTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type KvOp = "kv:read" | "kv:write";
 export type PluginOpAuthorizer = (tx: PluginTx, op: KvOp) => Promise<void>;
+
+export function createPluginOpAuthorizer(input: {
+  workspaceId: string;
+  sectorId: string | null;
+  installationId: string;
+  expectedManifestHash: string;
+  readOnly: boolean;
+  requireActive?: boolean;
+  requiredScope?: PluginScope;
+  signal?: AbortSignal;
+}): PluginOpAuthorizer {
+  return async (tx, op) => {
+    throwIfPluginAborted(input.signal);
+    if (op === "kv:write" && input.readOnly) {
+      throw new HttpError(403, "read_only_tool", "Read-only tools cannot mutate KV");
+    }
+    if (input.sectorId !== null) {
+      const [sector] = await tx
+        .select({ status: sectors.status, archivedAt: sectors.archivedAt })
+        .from(sectors)
+        .where(and(eq(sectors.workspaceId, input.workspaceId), eq(sectors.id, input.sectorId)))
+        .for("share");
+      if (!sector || sectorStopped(sector)) {
+        throw new HttpError(409, "sector.paused", "The sector is paused or archived");
+      }
+    }
+    const instQuery = tx
+      .select({
+        id: pluginInstallations.id,
+        status: pluginInstallations.status,
+        manifestHash: pluginInstallations.manifestHash,
+        grantedScopes: pluginInstallations.grantedScopes,
+      })
+      .from(pluginInstallations)
+      .where(
+        and(
+          eq(pluginInstallations.workspaceId, input.workspaceId),
+          eq(pluginInstallations.id, input.installationId),
+          isNull(pluginInstallations.uninstalledAt),
+        ),
+      );
+    const [inst] = await (op === "kv:write" ? instQuery.for("update") : instQuery.for("share"));
+    if (!inst) throw new HttpError(404, "not_found", "Plugin not found");
+    if ((input.requireActive !== false || op === "kv:write") && inst.status !== "active") {
+      throw new HttpError(409, "plugin.paused", "Plugin is paused");
+    }
+    if (inst.manifestHash !== input.expectedManifestHash) {
+      throw new HttpError(409, "plugin.manifest_changed", "Plugin manifest changed during execution");
+    }
+    if (input.requiredScope && !inst.grantedScopes.includes(input.requiredScope)) {
+      throw new HttpError(403, "plugin.scope_missing", `Plugin lacks ${input.requiredScope} scope`);
+    }
+    if (!inst.grantedScopes.includes(op)) {
+      throw new HttpError(403, "plugin.scope_missing", `Plugin lacks ${op} scope`);
+    }
+    if (input.sectorId !== null) {
+      const [grant] = await tx
+        .select({ mode: sectorGrants.mode })
+        .from(sectorGrants)
+        .where(
+          and(
+            eq(sectorGrants.workspaceId, input.workspaceId),
+            eq(sectorGrants.sectorId, input.sectorId),
+            eq(sectorGrants.resourceKind, "plugin"),
+            eq(sectorGrants.resourceId, input.installationId),
+            isNull(sectorGrants.revokedAt),
+          ),
+        )
+        .for("share");
+      if (!grant) {
+        throw new HttpError(403, "plugin.grant_revoked", "Sector grant for this plugin was revoked");
+      }
+      if (op === "kv:write" && grant.mode === "read") {
+        throw new HttpError(403, "plugin.grant_read_only", "Sector grant only allows reads");
+      }
+    }
+    throwIfPluginAborted(input.signal);
+  };
+}
 
 export const PLUGIN_SANDBOX_MEMORY_BYTES = 32 * 1024 * 1024;
 export const PLUGIN_SANDBOX_MAX_TIMEOUT_MS = 10_000;

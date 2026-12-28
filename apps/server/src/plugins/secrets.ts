@@ -1,5 +1,10 @@
+import { hkdfSync } from "node:crypto";
+import type { schema } from "@vanr/engine/db";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
 import type { AppDeps } from "../context";
+
+export type PluginRow = typeof schema.pluginInstallations.$inferSelect;
+export const PLUGIN_TOKEN_PREFIX = "vanrplg_";
 
 const sealers = new Map<string, Sealer>();
 
@@ -10,6 +15,12 @@ export function sealerOf(deps: AppDeps): Sealer {
     sealers.set(deps.config.authSecret, s);
   }
   return s;
+}
+
+export function deriveWebhookSecret(deps: AppDeps, installationId: string, webhookName: string): string {
+  return Buffer.from(
+    hkdfSync("sha256", deps.config.authSecret, "vanr-plugin-webhook", `${installationId}:${webhookName}`, 32),
+  ).toString("base64url");
 }
 
 export function openPluginSecrets(deps: AppDeps, sealed: string | null): Record<string, string> {

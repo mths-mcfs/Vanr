@@ -6,9 +6,13 @@ import type { AppDeps } from "../context";
 import { badRequest, HttpError } from "../http";
 import { type InboundEvent, type InboundParse, MAX_TEXT, safeHttpUrl } from "../integrations/desk-media";
 import { checkServerUrl, netPolicy, type Resolver } from "../integrations/net";
-import { createPluginOpAuthorizer } from "./agent-tools";
-import { PLUGIN_DESK_MAX_TIMEOUT_MS, type PluginTx, runPluginScript } from "./sandbox";
-import { openPluginSecrets, type PluginRow } from "./service";
+import {
+  createPluginOpAuthorizer,
+  PLUGIN_DESK_MAX_TIMEOUT_MS,
+  type PluginTx,
+  runPluginScript,
+} from "./sandbox";
+import { openPluginSecrets, type PluginRow } from "./secrets";
 
 const { pluginInstallations } = schema;
 

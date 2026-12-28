@@ -36,8 +36,16 @@ import { checkServerUrl, netPolicy, type Resolver } from "../integrations/net";
 import { argsValidator } from "../integrations/tools";
 import { createProcess, deleteProcess, publishProcess, sectorProcessAccess } from "../processes/service";
 import { processChanged } from "../realtime/signals";
-import { createPluginOpAuthorizer } from "./agent-tools";
-import { type KvOp, type PluginTx, pluginRedactor, runPluginScript } from "./sandbox";
+import {
+  createPluginOpAuthorizer,
+  type KvOp,
+  type PluginTx,
+  pluginRedactor,
+  runPluginScript,
+} from "./sandbox";
+import { openPluginSecrets, PLUGIN_TOKEN_PREFIX, type PluginRow, sealerOf } from "./secrets";
+
+export { deriveWebhookSecret, openPluginSecrets, PLUGIN_TOKEN_PREFIX, type PluginRow } from "./secrets";
 
 const {
   agentGrants,
@@ -62,10 +70,8 @@ type StoredProvisionedRefs = PluginProvisionedRefs & {
   connectors?: ProvisionedConnectorRef[];
 };
 
-export type PluginRow = typeof pluginInstallations.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-export const PLUGIN_TOKEN_PREFIX = "vanrplg_";
 const PLUGIN_TOKEN_TTL_DAYS = 90;
 const UI_SESSION_TTL_MS = 60 * 60_000;
 const MAX_SECRET_KEYS = 32;
@@ -74,17 +80,7 @@ const SECRET_KEY_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 const MAX_TOOL_CONTENT_CHARS = 20_000;
 const MAX_DELIVERIES_LIMIT = 100;
 
-import { openPluginSecrets, sealerOf } from "./secrets";
-
-export { openPluginSecrets } from "./secrets";
-
 export const listPluginCatalog = (): PluginCatalogEntry[] => [...PLUGIN_CATALOG];
-
-export function deriveWebhookSecret(deps: AppDeps, installationId: string, webhookName: string): string {
-  return Buffer.from(
-    hkdfSync("sha256", deps.config.authSecret, "vanr-plugin-webhook", `${installationId}:${webhookName}`, 32),
-  ).toString("base64url");
-}
 
 function validateSecretsRecord(input: Record<string, string | null>): void {
   const entries = Object.entries(input);

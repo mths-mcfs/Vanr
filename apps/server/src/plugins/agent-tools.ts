@@ -1,19 +1,20 @@
-import type { EffectClass, PluginManifestTool, PluginScope, SectorGrantMode } from "@vanr/contract";
+import type { EffectClass, PluginManifestTool, SectorGrantMode } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { injectionNotice } from "@vanr/engine/injection";
 import { and, eq, isNull } from "drizzle-orm";
 import type { AgentRow } from "../agents";
 import type { ChannelRow } from "../channels";
 import type { AppDeps } from "../context";
-import { HttpError } from "../http";
 import { SENSITIVE_TOOL } from "../integrations/catalog";
 import { argsValidator } from "../integrations/tools";
 import { define, type ToolDef, ToolInputError } from "../runtime/tools";
 import { sectorIn, sectorStopped } from "../sectors";
-import { type PluginOpAuthorizer, runPluginScript, throwIfPluginAborted } from "./sandbox";
-import { openPluginSecrets, type PluginRow } from "./service";
+import { createPluginOpAuthorizer, runPluginScript } from "./sandbox";
+import { openPluginSecrets, type PluginRow } from "./secrets";
 
-const { pluginInstallations, sectorGrants, sectors } = schema;
+export { createPluginOpAuthorizer } from "./sandbox";
+
+const { pluginInstallations, sectorGrants } = schema;
 
 const NAME_MAX = 64;
 const sanitizeSlug = (s: string) =>
@@ -37,85 +38,6 @@ export function classifyPluginTool(tool: PluginManifestTool): EffectClass {
 export function pluginModeAllows(mode: SectorGrantMode, tool: PluginManifestTool): boolean {
   if (mode === "read") return tool.access === "read" && !SENSITIVE_TOOL.test(tool.name);
   return true;
-}
-
-export function createPluginOpAuthorizer(input: {
-  workspaceId: string;
-  sectorId: string | null;
-  installationId: string;
-  expectedManifestHash: string;
-  readOnly: boolean;
-  requireActive?: boolean;
-  requiredScope?: PluginScope;
-  signal?: AbortSignal;
-}): PluginOpAuthorizer {
-  return async (tx, op) => {
-    throwIfPluginAborted(input.signal);
-    if (op === "kv:write" && input.readOnly) {
-      throw new HttpError(403, "read_only_tool", "Read-only tools cannot mutate KV");
-    }
-    if (input.sectorId !== null) {
-      const [sector] = await tx
-        .select({ status: sectors.status, archivedAt: sectors.archivedAt })
-        .from(sectors)
-        .where(and(eq(sectors.workspaceId, input.workspaceId), eq(sectors.id, input.sectorId)))
-        .for("share");
-      if (!sector || sectorStopped(sector)) {
-        throw new HttpError(409, "sector.paused", "The sector is paused or archived");
-      }
-    }
-    const instQuery = tx
-      .select({
-        id: pluginInstallations.id,
-        status: pluginInstallations.status,
-        manifestHash: pluginInstallations.manifestHash,
-        grantedScopes: pluginInstallations.grantedScopes,
-      })
-      .from(pluginInstallations)
-      .where(
-        and(
-          eq(pluginInstallations.workspaceId, input.workspaceId),
-          eq(pluginInstallations.id, input.installationId),
-          isNull(pluginInstallations.uninstalledAt),
-        ),
-      );
-    const [inst] = await (op === "kv:write" ? instQuery.for("update") : instQuery.for("share"));
-    if (!inst) throw new HttpError(404, "not_found", "Plugin not found");
-    if ((input.requireActive !== false || op === "kv:write") && inst.status !== "active") {
-      throw new HttpError(409, "plugin.paused", "Plugin is paused");
-    }
-    if (inst.manifestHash !== input.expectedManifestHash) {
-      throw new HttpError(409, "plugin.manifest_changed", "Plugin manifest changed during execution");
-    }
-    if (input.requiredScope && !inst.grantedScopes.includes(input.requiredScope)) {
-      throw new HttpError(403, "plugin.scope_missing", `Plugin lacks ${input.requiredScope} scope`);
-    }
-    if (!inst.grantedScopes.includes(op)) {
-      throw new HttpError(403, "plugin.scope_missing", `Plugin lacks ${op} scope`);
-    }
-    if (input.sectorId !== null) {
-      const [grant] = await tx
-        .select({ mode: sectorGrants.mode })
-        .from(sectorGrants)
-        .where(
-          and(
-            eq(sectorGrants.workspaceId, input.workspaceId),
-            eq(sectorGrants.sectorId, input.sectorId),
-            eq(sectorGrants.resourceKind, "plugin"),
-            eq(sectorGrants.resourceId, input.installationId),
-            isNull(sectorGrants.revokedAt),
-          ),
-        )
-        .for("share");
-      if (!grant) {
-        throw new HttpError(403, "plugin.grant_revoked", "Sector grant for this plugin was revoked");
-      }
-      if (op === "kv:write" && grant.mode === "read") {
-        throw new HttpError(403, "plugin.grant_read_only", "Sector grant only allows reads");
-      }
-    }
-    throwIfPluginAborted(input.signal);
-  };
 }
 
 async function livePluginToolAccess(

@@ -713,7 +713,7 @@ describe("EventBus hooks and HMAC-SHA256 webhooks", () => {
     const pulse = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "workspace-pulse" });
     const pulseId = pulse.body.id as string;
 
-    const whSecret = "wh-signing-secret-123456";
+    const whSecret = "test-webhook-signing-key";
     const hookPlugin = customManifest({
       slug: `evt-${newId("e").toLowerCase().slice(-8)}`,
       permissions: ["kv:read", "kv:write", "events:subscribe", "issues:read"],

@@ -365,7 +365,7 @@
     width: 100%;
     min-height: 36rem;
     border: 0;
-    background-color: var(--vr-bg);
+    background-color: var(--vr-bg-canvas);
   }
 
   @media (max-width: 40rem) {

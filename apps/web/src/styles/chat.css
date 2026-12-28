@@ -2362,7 +2362,7 @@
   .chat-tool-card__metric-value {
     color: var(--vr-fg);
     font-size: var(--vr-text-lg);
-    line-height: 1.25;
+    line-height: var(--vr-text-lg-lh);
     font-weight: var(--vr-weight-strong);
     font-variant-numeric: tabular-nums;
   }
