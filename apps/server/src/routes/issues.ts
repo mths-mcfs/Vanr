@@ -1,7 +1,3 @@
-// Issues: list, open by number, create, edit (with the parent, the delegate and its limit), criteria,
-// blocking, timeline, comment (an @agent starts its session), ask an agent, the agent's sessions and the
-// board's columns (issue_column.list_updated tells the workspace when they change; issue.updated, whoever
-// sees the issue).
 import type {
   ActorRef,
   IssueActivity,
@@ -79,18 +75,14 @@ import { requireMember, WORKSPACE } from "../workspace-scope";
 const { issues, issueTimeline, issueBlocks, agents } = schema;
 const me$ = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 
-/** Longest issue list one request answers. */
 export const ISSUE_LIST_LIMIT = 1000;
-/** Files one comment attaches at most. */
 export const COMMENT_FILES_MAX = 10;
-/** Typed Wiki page references one comment attaches at most. */
 export const COMMENT_PAGE_REFS_MAX = 20;
 
 const actorSchema = z.object({ type: z.enum(["person", "agent"]), id: z.string().min(1).max(64) }).strict();
 const agentRef = z.object({ type: z.literal("agent"), id: z.string().min(1).max(64) }).strict();
 const id64 = z.string().min(1).max(64);
 const limitField = z.string().trim().max(2000).optional();
-/** The delegation limit in 5 fields: objective, scope, allowed actions, constraints, when to escalate. */
 const delegationSchema = z
   .object({
     objective: limitField,
@@ -101,17 +93,13 @@ const delegationSchema = z
   })
   .strict()
   .nullable();
-/** The spending cap per agent session on the issue (US$); `null` takes it away. */
 const sessionCap = z.number().finite().positive().max(1000).nullable();
-/** The largest board position a client may write. */
 export const BOARD_POSITION_MAX = 2 ** 40;
 const positionNumber = z.number().finite().min(-BOARD_POSITION_MAX).max(BOARD_POSITION_MAX);
 const isoDate = z.iso.date().nullable();
 const labels = z.array(z.string().trim().min(1).max(40)).max(20);
 const fileIdsSchema = z.array(id64).max(50);
-/** A short number as the URL carries it: digits only, no sign, no leading zero. */
 export const issueSeq = /^[1-9][0-9]{0,9}$/;
-/** The issue number is a Postgres integer: anything above it can't be one. */
 export const ISSUE_SEQ_MAX = 2_147_483_647;
 
 export const createIssueBody = z
@@ -213,15 +201,10 @@ const columnPatch = z
   })
   .strict() satisfies z.ZodType<IssueColumnPatch>;
 
-/**
- * The delegate: an active agent of the workspace the person can talk to (it starts working right away). The
- * agent's workspace is checked again in the transaction that writes (`checkLinks` in issues.ts).
- */
 async function checkDelegate(
   deps: AppDeps,
   me: WorkspaceMember,
   agentId: string,
-  /** The issue's channel/project: the agent has to be allowed in its scope, checked before writing. */
   scope?: { channelId: string | null; projectId?: string | null },
 ): Promise<AgentRow> {
   const agent = await agentInWorkspace(deps.db, me.workspaceId, agentId);
@@ -241,7 +224,6 @@ async function checkDelegate(
 const closedStage = (stage: string) => stage === "done" || stage === "canceled";
 const closedForAgent = () => conflict("issue.closed", "This issue is closed: reopen it before delegating");
 
-/** The older field took an agent as the `assignee`: an agent there becomes the delegate. */
 function splitPeople(input: { assignee?: ActorRef | null; delegate?: ActorRef | null }) {
   const legacy = input.assignee?.type === "agent" ? input.assignee : undefined;
   return {
@@ -250,7 +232,6 @@ function splitPeople(input: { assignee?: ActorRef | null; delegate?: ActorRef | 
   };
 }
 
-/** The issue in the path, checked for visibility (404) and capability for `action` (403). */
 async function issueOf(c: Ctx, me: WorkspaceMember, action: TaskAction = "view") {
   return (await requireTaskAccess(c.get("deps").db, me, param(c, "issueId"), action)).issue;
 }
@@ -260,7 +241,6 @@ function columnsReply(c: Ctx, workspaceId: string, cols: Awaited<ReturnType<type
   return c.json({ columns: cols.map(toColumn) });
 }
 
-/** The issue as the person sees it, read again (a session may have changed it meanwhile). */
 const reply = async (c: Ctx, me: WorkspaceMember, row: IssueRow, status: 200 | 201 = 200) => {
   const deps = c.get("deps");
   return c.json(await toIssue(deps, me, await issueSeenBy(deps.db, me, row.id)), status);
@@ -301,7 +281,6 @@ export function registerIssues(app: Hono<AppEnv>) {
     return c.json({ issues: await toIssues(deps, me, rows) });
   });
 
-  // A number of another workspace, one that doesn't exist and one that isn't a number answer the same 404.
   app.get(`${WORKSPACE}/issues/seq/:issueSeq`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -335,7 +314,6 @@ export function registerIssues(app: Hono<AppEnv>) {
         userId: me.userId,
         channelId: effectiveChannelId,
       });
-    // Before creating: if the agent can't start, the issue isn't left halfway.
     const agent = delegate
       ? await checkDelegate(deps, me, delegate.id, {
           channelId: effectiveChannelId,
@@ -354,7 +332,6 @@ export function registerIssues(app: Hono<AppEnv>) {
       workspaceId: me.workspaceId,
       ...input,
       fields,
-      // Whoever delegates stays the owner of the result: with no assignee, the creator is.
       assignee: assignee ?? (agent ? me$(me) : null),
       delegate: agent ? { type: "agent", id: agent.id } : null,
       delegation,
@@ -362,7 +339,6 @@ export function registerIssues(app: Hono<AppEnv>) {
       author: me$(me),
       viewer: me,
     });
-    // An agent delegate starts working right away.
     if (agent) await startSession(deps, { issue: row, agent, trigger: "create", by: me });
     return reply(c, me, row, 201);
   });
@@ -385,7 +361,7 @@ export function registerIssues(app: Hono<AppEnv>) {
       rawFields !== undefined ? await checkFieldPatch(deps.db, me.workspaceId, rawFields) : undefined;
     const { assignee: _legacy, delegate: _asked, ...plain } = rest;
 
-    // S19: re-plan if the destination column's auto-delegation agent changes between pre-tx read and `lockColumns`.
+    // Retry if the destination column's auto-delegation agent changes between pre-tx read and `lockColumns`.
     for (let attempt = 0; attempt < 4; attempt++) {
       const { issue: row, project } =
         attempt === 0 ? initial : await requireTaskAccess(deps.db, me, issueId, "edit");
@@ -421,9 +397,7 @@ export function registerIssues(app: Hono<AppEnv>) {
       const targetAllowsAgents =
         targetProject === null || projectAllowsAgentDelegation(targetProject.project);
       const nextArchived = input.archived === undefined ? row.archivedAt !== null : input.archived;
-      // The column's trigger: entering another open column with an agent delegates to it (including stage-remapped
-      // columns on project move), unless the edit picked another delegate, the task is archived, or the destination
-      // forbids agents (D4).
+      // Entering an open column with an auto-delegate assigns it unless overridden, archived, or forbidden by destination policy.
       const fromColumn =
         asked === undefined &&
         !nextArchived &&
@@ -439,7 +413,6 @@ export function registerIssues(app: Hono<AppEnv>) {
         throw forbidden("You don't have permission to delegate tasks in this project");
       }
       const changesAgent = delegate !== undefined && (delegate?.id ?? null) !== (current?.id ?? null);
-      // Asking again for the agent already delegated starts its session if it has none open.
       const agent =
         delegate && (changesAgent || fromColumn || asked !== undefined)
           ? await checkDelegate(deps, me, delegate.id, {
@@ -447,7 +420,6 @@ export function registerIssues(app: Hono<AppEnv>) {
               projectId: targetProjectId,
             })
           : null;
-      // Before writing: an agent can't start on a closed issue, and the edit isn't left half done.
       if (agent && closedStage(target.stage)) throw closedForAgent();
       const change: IssueChange = {
         ...plain,
@@ -457,21 +429,17 @@ export function registerIssues(app: Hono<AppEnv>) {
         ...(fieldPatch !== undefined ? { fieldPatch } : {}),
       };
       if (closeTriage && row.triage) change.triage = { ...row.triage, state: closeTriage };
-      // Delegated with no assignee: whoever delegated becomes the assignee.
       if (agent && !peopleOf(row).assignee && change.assignee === undefined) change.assignee = me$(me);
-      // An issue from before the delegate keeps its agent in the assignee's place: taking the delegate off takes
-      // that agent off too, or it would read as the delegate again.
+      // Clear legacy agent stored in `assignee` when undelegating so it is not read as delegate again.
       if (delegate === null && change.assignee === undefined && row.assignee?.type === "agent")
         change.assignee = null;
-      // S19: validate destination column auto-delegation for any PATCH without an explicit delegate that names
-      // `projectId` or `columnId`, even when `input.projectId === row.projectId` on the initial read.
+      // Validate destination column auto-delegation whenever `projectId` or `columnId` is sent without an explicit delegate.
       const expectedColumnAgentId =
         asked === undefined && (input.projectId !== undefined || input.columnId !== undefined)
           ? (fromColumn?.id ?? null)
           : undefined;
       try {
-        // A delegation commits with its session, in the edit's transaction: refused there (closed), nothing is saved.
-        // The same agent already working on it (moved to the column again) keeps its session.
+        // Delegation and session commit atomically; re-entering with the same active agent keeps its session.
         const updated = agent
           ? await updateAndStartSession(
               deps,
@@ -491,7 +459,6 @@ export function registerIssues(app: Hono<AppEnv>) {
               expectedColumnAgentId,
             });
         // Ending the old sessions happens under the issue's lock: an edit that lost a race to a newer delegation ends
-        // nothing of it.
         if (delegate === null) await endSessionsIfUndelegated(deps, updated);
         return reply(c, me, updated);
       } catch (err) {
@@ -511,7 +478,6 @@ export function registerIssues(app: Hono<AppEnv>) {
     return reply(c, me, updated);
   });
 
-  // The whole list of criteria: one with an `id` keeps its check mark; one without is born unchecked.
   app.put(`${WORKSPACE}/issues/:issueId/criteria`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -534,7 +500,6 @@ export function registerIssues(app: Hono<AppEnv>) {
       ? { text: `${said} a private issue` }
       : { text: `${said} #${blocker.number}`, vars: { number: blocker.number } };
 
-  // Blocking: the issue of the body blocks this one. Both have to be issues the person sees.
   app.post(`${WORKSPACE}/issues/:issueId/blocked-by`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -628,9 +593,7 @@ export function registerIssues(app: Hono<AppEnv>) {
       { text: input.text, attachments: input.attachedFileIds ?? [], pageRefs: input.pageRefs },
       me$(me),
     );
-    // An @agent in the comment text opens its session on the issue (without changing the delegate). Typed
-    // `pageRefs` stay completely outside `parseMentions` so referencing a page named after an agent never
-    // starts an agent session. An agent the person can't talk to, or a closed issue, starts nothing.
+    // Keep typed `pageRefs` out of `parseMentions` so page titles matching agent handles never trigger sessions.
     const handles = parseMentions(input.text);
     if (handles.length) {
       const named = await deps.db
@@ -647,8 +610,7 @@ export function registerIssues(app: Hono<AppEnv>) {
         try {
           await startSession(deps, { issue: row, agent, trigger: "mention", by: me });
         } catch (err) {
-          // The comment is saved either way; posting it again would repeat it. A refusal (the agent outside the
-          // issue's channel, one the person can't talk to) is logged too, as a refusal.
+          // Keep the saved comment even if mention dispatch fails.
           if (err instanceof HttpError)
             log.info("issue.mention_session_refused", { issueId: row.id, agentId: agent.id, code: err.code });
           else log.error("issue.mention_session_failed", { issueId: row.id, agentId: agent.id, err });
@@ -669,8 +631,6 @@ export function registerIssues(app: Hono<AppEnv>) {
     return reply(c, me, await askAgent(deps, me, row, input.agentId, input.delegation));
   });
 
-  // ---- columns ----
-
   app.get(`${WORKSPACE}/issue-columns`, async (c) => {
     const me = requireMember(c);
     const cols = await columnsOf(c.get("deps").db, me.workspaceId);
@@ -689,7 +649,6 @@ export function registerIssues(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const input = await readJson(c, columnPatch);
     if (input.agentId !== undefined) {
-      // A column that delegates starts work for whoever moves an issue into it: only an admin turns it on.
       if (!can(me.role, "configure")) throw forbidden("Only an admin sets the agent of a column");
       if (input.agentId) await checkDelegate(deps, me, input.agentId);
     }
@@ -779,10 +738,6 @@ async function redactBlockerActivity(
   });
 }
 
-/**
- * "Ask an agent": it becomes the delegate (the person stays the assignee, or becomes it if there was nobody),
- * the issue goes to "in progress" and the session starts in the person's DM with the agent.
- */
 async function askAgent(
   deps: AppDeps,
   me: WorkspaceMember,

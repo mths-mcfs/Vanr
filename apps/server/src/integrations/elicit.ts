@@ -1,15 +1,10 @@
-// An MCP server's questions: the MRTR `input_required`, or a long task stopped in `input_required`, brings
-// `inputRequests`. Each form `elicitation/create` becomes a question in the conversation; the answer goes back to the
-// server under the same key. Only a flat form is fulfilled (text, number, integer, yes/no, a list of up to 6
-// options, at most 5 fields): the rest is declined without asking. A request of another kind (sampling, roots) was
-// not declared in the client's capabilities and the server may not send it; if it does, the call fails.
+// MCP elicitation forms: only flat forms (up to 5 fields, 6 options) are prompted; other schemas decline and unsupported request kinds fail.
 import type { schema } from "@vanr/engine/db";
 import type { McpInputRequests, McpInputResponses } from "./mcp";
 
 const MAX_FIELDS = 5;
 const MAX_CHOICES = 6;
 const MAX_TEXT = 2000;
-/** The server doesn't speak the reader's language: the yes/no options are the product's default. */
 const YES = "Yes";
 const NO = "No";
 const YES_WORDS = new Set(["yes", "y", "true", "confirm", "sim", "s"]);
@@ -17,14 +12,11 @@ const NO_WORDS = new Set(["no", "n", "false", "decline", "não", "nao"]);
 
 type FormField = schema.StoredFormField;
 type FieldKind = FormField["kind"];
-/** A form `elicitation/create`, as the screen and the card show it. */
 export type InputForm = schema.StoredInputForm;
 
 export interface Forms {
   forms: InputForm[];
-  /** Form keys that can't be fulfilled (a schema outside the flat shape): they are declined. */
   declined: string[];
-  /** Requests of another kind (sampling, roots, elicitation by URL): the call fails. */
   unsupported: string[];
 }
 
@@ -51,7 +43,6 @@ function fieldOf(key: string, raw: unknown, required: boolean): FormField | null
   return kind ? { key, title, kind, choices: [], required } : null;
 }
 
-/** Reads the server's requests. Nothing here trusts the server: size and shape are checked. */
 export function formsOf(requests: McpInputRequests): Forms {
   const out: Forms = { forms: [], declined: [], unsupported: [] };
   for (const [key, req] of Object.entries(requests)) {
@@ -77,7 +68,6 @@ export function formsOf(requests: McpInputRequests): Forms {
   return out;
 }
 
-/** Turns a text answer into the field's value; undefined when it doesn't fit. */
 function parseValue(field: FormField, raw: unknown): unknown {
   if (field.kind === "boolean") {
     if (typeof raw === "boolean") return raw;
@@ -102,10 +92,7 @@ function parseValue(field: FormField, raw: unknown): unknown {
   return text;
 }
 
-/**
- * The form's content from the answers per field. A required field left empty, or a value that doesn't fit: null
- * (the whole answer is refused, so no half-filled data is sent).
- */
+/** Returns null if any required field is empty or invalid so no partial data is sent. */
 export function contentOf(form: InputForm, values: Record<string, unknown>): Record<string, unknown> | null {
   const content: Record<string, unknown> = {};
   for (const field of form.fields) {
@@ -127,10 +114,6 @@ export function declinedResponses(keys: readonly string[]): McpInputResponses {
 
 type Ask = (text: string, choices: string[]) => Promise<{ answer: string } | null>;
 
-/**
- * Asks each field in the conversation (one card per field) and builds the answers. No answer in time: `cancel`;
- * an answer that doesn't fit: `decline`.
- */
 export async function askForms(ask: Ask, label: string, forms: Forms): Promise<McpInputResponses> {
   const out: McpInputResponses = declinedResponses(forms.declined);
   for (const form of forms.forms) {
@@ -140,7 +123,6 @@ export async function askForms(ask: Ask, label: string, forms: Forms): Promise<M
         form.fields.length === 1 ? `${label}: ${form.message}` : `${label}: ${form.message}\n${field.title}`;
       const choices = field.kind === "boolean" ? [YES, NO] : field.kind === "choice" ? field.choices : [];
       const res = await ask(text, choices);
-      // No answer in time ends the call: the next form isn't asked.
       if (!res) return { ...out, [form.key]: { action: "cancel" } };
       values[field.key] = res.answer;
     }

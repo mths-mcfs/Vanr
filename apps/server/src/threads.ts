@@ -1,4 +1,3 @@
-// Threads: the state row (threads table) plus the root and the replies become the API's ThreadInfo.
 import type { ActorRef, AssignmentRole, ThreadInfo } from "@vanr/contract";
 import { can, type Role } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -33,16 +32,10 @@ const {
 const THREAD_ID = sql.raw('"threads"."id"');
 const ASSIGNMENT_ID = sql.raw('"assignments"."id"');
 
-/** A thread with an active agent run ("working" tab). Valid in queries over the threads table. */
 export const workingSql = () => sql`exists (
   select 1 from ${runs} r where r.thread_id = ${THREAD_ID}
     and r.status in ('queued','running','paused_for_input','paused_for_approval'))`;
 
-/**
- * A thread waiting on the person: an approval they decide (they own the agent, or an admin when the owner
- * left), an agent question asked to them, an open assignment's request to take part for whoever lets people in, or
- * an open assignment they decide with something pending.
- */
 export const actionNeededSql = (viewer: Viewer) => sql`(
   exists (
     select 1 from ${approvals} a join ${agents} g on g.id = a.agent_id
@@ -74,7 +67,6 @@ export const actionNeededSql = (viewer: Viewer) => sql`(
             or (i.status not in ('done','dropped') and i.turns >= ${MAX_TURNS})
             or (i.status = 'done' and i.kind <> 'fix' and i.passes is not true and i.checks >= ${MAX_ROUNDS}))))))`;
 
-/** An assignment's thread ("assignments" tab). */
 export const assignmentSql = () =>
   sql`exists (select 1 from ${assignments} mi where mi.thread_id = ${THREAD_ID})`;
 
@@ -86,7 +78,6 @@ export interface Viewer {
   role: Role;
 }
 
-/** Builds the ThreadInfo of several rows at once (root, last reply, participants, follow). */
 export async function threadInfos(db: Db, viewer: Viewer, rows: ThreadRow[]): Promise<ThreadInfo[]> {
   if (rows.length === 0) return [];
   const ids = rows.map((r) => r.id);
@@ -379,7 +370,6 @@ export async function threadInfos(db: Db, viewer: Viewer, rows: ThreadRow[]): Pr
   });
 }
 
-/** Tells the channel the thread changed. The client applies what came and fetches the rest. */
 export async function publishThread(deps: AppDeps, threadId: string) {
   const [row] = await deps.db
     .select({

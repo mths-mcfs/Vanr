@@ -1,5 +1,3 @@
-// Proofs of the work: the diff and files a job changed (the runner sends them at the end), a test log,
-// a screenshot (a Drive file) and a preview (a link). The reviewer checks what was done, not only the report.
 import type { AssignmentProof } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -13,7 +11,6 @@ const { assignmentProofs } = schema;
 type AssignmentActor = schema.AssignmentActor;
 
 export type ProofRow = typeof assignmentProofs.$inferSelect;
-/** Text cap per proof (a large diff or log keeps its start and its end). */
 export const PROOF_TEXT_MAX = 200_000;
 
 export const proofInput = z
@@ -21,7 +18,7 @@ export const proofInput = z
     kind: z.enum(["diff", "test_log", "screenshot", "preview"]),
     title: z.string().trim().min(1).max(200),
     text: z.string().max(PROOF_TEXT_MAX).optional(),
-    // Only http(s): the preview becomes a link on screen, and z.url() alone accepts javascript: and data:.
+    // http(s) only: z.url() accepts javascript: and data:.
     url: z
       .url({ protocol: /^https?$/ })
       .max(2000)
@@ -38,7 +35,6 @@ export const proofInput = z
   });
 export type ProofInput = z.infer<typeof proofInput>;
 
-/** Cuts the middle, keeping the start and the end (the end of a log usually has the error). */
 export function clip(text: string, max = PROOF_TEXT_MAX): string {
   if (text.length <= max) return text;
   const half = Math.floor((max - 40) / 2);
@@ -60,11 +56,7 @@ export function toProof(row: ProofRow): AssignmentProof {
   };
 }
 
-/**
- * Saves proofs of the assignment. A screenshot is a Drive file the agent sees and that whoever reads the
- * assignment also sees (the whole workspace's, the assignment channel's or its thread's): another channel's file doesn't leak.
- * The whole batch is checked before anything is written and saved in one statement: a rejected batch leaves no row.
- */
+/** Checks Drive file audience against assignment readers; validates batch before single insert. */
 export async function addProofs(
   deps: AppDeps,
   assignment: { id: string; workspaceId: string; channelId: string; threadId: string; agentId: string },
@@ -109,7 +101,6 @@ export async function addProofs(
     .returning();
 }
 
-/** The diff and file list of a job that ended (the runner sends them in the snapshot). */
 export async function addJobProofs(
   deps: AppDeps,
   assignmentId: string,
@@ -141,7 +132,6 @@ export async function addJobProofs(
       by,
       createdAt: deps.now(),
     });
-  // A fixed id per job: an end that arrives again (the runner reconnected) doesn't duplicate.
   if (rows.length) await deps.db.insert(assignmentProofs).values(rows).onConflictDoNothing();
 }
 

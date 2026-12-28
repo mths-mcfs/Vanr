@@ -1,4 +1,3 @@
-// Channel access. Public channel of the workspace: any member reads it. Private channel and DM: members only.
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import type { BudgetScope } from "@vanr/engine/usage";
@@ -12,14 +11,9 @@ const { channels, channelMemberships } = schema;
 
 export type ChannelRow = typeof channels.$inferSelect;
 
-/** Limit of a channel without a cap: it never hits, but the reservation goes through it and the spend is counted. */
 const UNCAPPED_USD = 1_000_000_000;
 
-/**
- * The channel's scope for every call with a channel: the cap when there is one, otherwise a limit that
- * never hits. The counter always moves, so turning the cap on or raising it mid-month already sees what
- * the channel spent.
- */
+/** Uses a non-hitting cap when unset so monthly spend is still tracked if a cap is added mid-month. */
 export async function channelSpendScope(db: Db, channelId: string): Promise<BudgetScope> {
   return (
     (await channelBudgetScope(db, channelId)) ?? {
@@ -71,19 +65,13 @@ export async function isChannelMember(
   return !!row;
 }
 
-/**
- * The agent may post in the channel: a workspace channel (not a DM), not archived and, if private, with the
- * agent in it. Checked when asked and again when it goes out (undo window).
- */
+/** Checks posting rights (workspace channel, not DM, unarchived, agent member if private). */
 export async function agentCanPost(db: Db, channel: ChannelRow, agentId: string): Promise<boolean> {
   if (channel.kind !== "channel" || channel.archivedAt) return false;
   return channel.visibility !== "private" || isChannelMember(db, channel.id, { type: "agent", id: agentId });
 }
 
-/**
- * Subquery with the channels the person reads (the workspace's public ones and the private ones and DMs they
- * belong to), to filter in SQL before the `limit`: filtering after the cut loses what they see.
- */
+/** SQL subquery for readable channels so callers filter before LIMIT. */
 export function readableChannelsSql(viewer: { workspaceId: string; userId: string }): SQL {
   return sql`(
     select ${channels.id} from ${channels}
@@ -95,7 +83,6 @@ export function readableChannelsSql(viewer: { workspaceId: string; userId: strin
   )`;
 }
 
-/** Subquery with the channels the agent belongs to. */
 export function agentChannelsSql(agentId: string): SQL {
   return sql`(
     select ${channelMemberships.channelId} from ${channelMemberships}
@@ -105,7 +92,6 @@ export function agentChannelsSql(agentId: string): SQL {
 
 const isOpen = (c: ChannelRow) => c.kind === "channel" && c.visibility === "public";
 
-/** A public channel of the workspace: whoever is in the workspace reads it. */
 export async function isPublicChannel(db: Db, workspaceId: string, channelId: string): Promise<boolean> {
   const channel = await channelInWorkspace(db, workspaceId, channelId);
   return channel !== null && isOpen(channel);
@@ -121,10 +107,6 @@ export async function canReadChannel(
   return isChannelMember(db, channel.id, { type: "person", id: input.userId });
 }
 
-/**
- * Channel the person can read, with whether they are a member.
- * A private channel they don't belong to answers 404, like a channel that doesn't exist.
- */
 export async function readableChannel(
   db: Db,
   input: { workspaceId: string; userId: string; channelId: string },
@@ -136,7 +118,6 @@ export async function readableChannel(
   return { channel, isMember };
 }
 
-/** The person joins the channel (already in: nothing changes). */
 export async function joinChannel(db: Db | Tx, channelId: string, userId: string): Promise<void> {
   await db
     .insert(channelMemberships)
@@ -144,7 +125,6 @@ export async function joinChannel(db: Db | Tx, channelId: string, userId: string
     .onConflictDoNothing();
 }
 
-/** To write: a channel member. In a public channel, someone who hasn't joined yet joins by writing. */
 export async function writableChannel(
   db: Db,
   input: { workspaceId: string; userId: string; channelId: string },
@@ -154,7 +134,6 @@ export async function writableChannel(
   return channel;
 }
 
-/** Whether the agent is a member of the channel; `share` holds its row until the transaction ends. */
 export async function agentInChannel(db: Db | Tx, channelId: string, agentId: string, share = false) {
   const q = db
     .select({ id: channelMemberships.memberId })
@@ -174,7 +153,6 @@ type DmOf = { workspaceId: string; userId: string; other: { type: ActorType; id:
 const dmKeyOf = ({ userId, other }: DmOf) =>
   [`person:${userId}`, `${other.type}:${other.id}`].sort().join("|");
 
-/** The person's DM with another person or an agent, if it was ever opened. */
 export async function existingDm(db: Db | Tx, input: DmOf): Promise<string | null> {
   const [row] = await db
     .select({ id: channels.id })
@@ -183,10 +161,7 @@ export async function existingDm(db: Db | Tx, input: DmOf): Promise<string | nul
   return row?.id ?? null;
 }
 
-/**
- * Opens (or finds) the person's DM inside an existing transaction so a rollback of that transaction leaves
- * zero DM channels and zero channel memberships behind (S1).
- */
+/** Opens or finds a DM inside the caller's transaction so rollback leaves no channel or membership. */
 export async function openDmTx(tx: Tx, input: DmOf): Promise<string> {
   const { workspaceId, userId, other } = input;
   const dmKey = dmKeyOf(input);
@@ -214,7 +189,6 @@ export async function openDmTx(tx: Tx, input: DmOf): Promise<string> {
   const rows: (typeof channelMemberships.$inferInsert)[] = [
     { channelId: id, memberType: "person", memberId: userId },
   ];
-  // In a DM with an agent it answers without a mention; a DM with oneself has a single row.
   if (other.type === "agent")
     rows.push({ channelId: id, memberType: "agent", memberId: other.id, replyMode: "auto" });
   else if (other.id !== userId) rows.push({ channelId: id, memberType: "person", memberId: other.id });
@@ -222,7 +196,6 @@ export async function openDmTx(tx: Tx, input: DmOf): Promise<string> {
   return id;
 }
 
-/** Opens (or finds) the person's DM with another person or with an agent. Two opens at once give the same DM. */
 export async function openDm(db: Db, input: DmOf): Promise<string> {
   const { workspaceId, userId, other } = input;
   const dmKey = dmKeyOf(input);
@@ -243,7 +216,6 @@ export async function openDm(db: Db, input: DmOf): Promise<string> {
       const rows: (typeof channelMemberships.$inferInsert)[] = [
         { channelId: id, memberType: "person", memberId: userId },
       ];
-      // In a DM with an agent it answers without a mention; a DM with oneself has a single row.
       if (other.type === "agent")
         rows.push({ channelId: id, memberType: "agent", memberId: other.id, replyMode: "auto" });
       else if (other.id !== userId) rows.push({ channelId: id, memberType: "person", memberId: other.id });
@@ -258,10 +230,7 @@ export async function openDm(db: Db, input: DmOf): Promise<string> {
   return id;
 }
 
-/**
- * Locks the private channels (DMs aside) among `ids` until the transaction ends, so two people who leave together
- * see each other's leave: the second one to go finds the channel empty and archives it.
- */
+/** Locks non-DM private channels until commit so concurrent last leaves archive orphans deterministically. */
 export async function lockPrivateChannels(tx: Tx, ids: readonly string[]): Promise<void> {
   if (ids.length === 0) return;
   await tx
@@ -274,11 +243,7 @@ export async function lockPrivateChannels(tx: Tx, ids: readonly string[]): Promi
     .for("update");
 }
 
-/**
- * A private channel nobody is left in is archived, and so lets go of its name: no one could read it anymore, and a
- * new channel may take the name. Its agents stay members and its history stays; the workspace's owner can bring it
- * back (`POST /archived-channels/:id/restore`). Call it under `lockPrivateChannels`, after the leave.
- */
+/** Archives private channels with no remaining people. Call under `lockPrivateChannels` after leave. */
 export async function archiveOrphans(tx: Tx, ids: readonly string[], at: Date): Promise<string[]> {
   if (ids.length === 0) return [];
   const archived = await tx
@@ -304,11 +269,7 @@ export async function archiveOrphans(tx: Tx, ids: readonly string[], at: Date): 
   return archived.map((r) => r.id);
 }
 
-/**
- * Adds a person or an agent to the channel, by someone in it. Checked under the channel's lock, which the last leave
- * also takes: the add lands before the leave (and the channel isn't empty), or it finds the channel archived (409
- * channel.archived) or the adder gone (403), never an archived channel with someone in it.
- */
+/** Adds member under channel lock so it serializes with concurrent last leave/archive. */
 export async function addChannelMember(
   db: Db,
   input: { channelId: string; adderId: string; member: { type: "person" | "agent"; id: string } },
@@ -329,10 +290,6 @@ export async function addChannelMember(
   });
 }
 
-/**
- * Takes a person or an agent out of the channel; the last person out of a private channel archives it, in the same
- * transaction. False when they weren't in it.
- */
 export async function removeChannelMember(
   db: Db,
   input: { channelId: string; member: { type: "person" | "agent"; id: string }; at: Date },

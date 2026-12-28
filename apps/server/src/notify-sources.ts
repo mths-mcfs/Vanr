@@ -1,5 +1,3 @@
-// Where the conversation's notices come from: a mention, a DM, a reply in a thread the person follows and a
-// reaction to their message. Whoever wrote never gets a notice of what they did themselves.
 import { type Db, schema } from "@vanr/engine/db";
 import { and, desc, eq } from "drizzle-orm";
 import { type ChannelRow, canReadChannel } from "./channels";
@@ -22,7 +20,6 @@ async function dmPartners(db: Db, channelId: string): Promise<string[]> {
   return rows.map((r) => r.id);
 }
 
-/** Notices of a new message. */
 export async function notifyForMessage(
   deps: AppDeps,
   input: { row: MessageRow; channel: ChannelRow; author: Actor },
@@ -60,7 +57,6 @@ export async function notifyForMessage(
   for (const userId of row.mentionedUserIds) {
     if (notified.has(userId)) continue;
     notified.add(userId);
-    // A mention in a private channel of someone who isn't in it doesn't become a notice (they couldn't open it).
     if (!(await canReadChannel(db, { workspaceId: row.workspaceId, userId, channelId: channel.id })))
       continue;
     await notify(deps, {
@@ -83,7 +79,6 @@ export async function notifyForMessage(
     for (const { userId } of followers) {
       if (notified.has(userId)) continue;
       notified.add(userId);
-      // Whoever followed and left the private channel no longer gets the replies' text.
       if (!(await canReadChannel(db, { workspaceId: row.workspaceId, userId, channelId: channel.id })))
         continue;
       await notify(deps, {
@@ -100,7 +95,6 @@ export async function notifyForMessage(
   }
 }
 
-/** A reaction to a person's message: tells the author (reactions to the same message become a single row). */
 export async function notifyReaction(
   deps: AppDeps,
   input: { message: MessageRow; actor: Actor; reaction: string; added: boolean },
@@ -109,7 +103,6 @@ export async function notifyReaction(
   if (message.authorKind !== "person") return;
   if (actor.type === "person" && actor.id === message.authorId) return;
   const groupKey = `reaction:${message.id}`;
-  // An author who lost access to the channel (left the private one) gets no notice with the message's excerpt.
   if (
     !(await canReadChannel(deps.db, {
       workspaceId: message.workspaceId,
@@ -119,7 +112,6 @@ export async function notifyReaction(
   )
     return;
   if (!input.added) {
-    // The notice now counts what is left on the message (without the author's own reactions).
     const rows = await deps.db
       .select({
         type: emojiReactions.actorType,

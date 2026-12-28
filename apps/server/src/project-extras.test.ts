@@ -1,6 +1,3 @@
-// HTTP + DB integration tests for PR-4: updateIssueTx transactional core, human task fields,
-// subtask mandatory scope inheritance, invisible `after` anchor, blocker/debate/session hardening,
-// named checklists/items, and structured work tags.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type {
   Issue,
@@ -116,7 +113,6 @@ beforeAll(async () => {
   privProj = await readJson(
     await api(ana, "/projects", jsonInit("POST", { name: "Secret Roadmap", visibility: "private" })),
   );
-  // Caio is a viewer on privProj; Bia is not a member at all.
   const addCaio = await api(
     ana,
     `/projects/${privProj.project.id}/members`,
@@ -158,7 +154,6 @@ describe("updateIssueTx and human task fields", () => {
       author: { type: "person", id: ana.user.id },
     });
 
-    // startDate > dueDate rejected on create with 400 issue.date_range
     const badRange = await api(
       ana,
       "/issues",
@@ -172,7 +167,6 @@ describe("updateIssueTx and human task fields", () => {
     expect(badRange.status).toBe(400);
     expect(await readJson(badRange)).toMatchObject({ error: { code: "issue.date_range" } });
 
-    // Non-member of sector cannot set delegatedSectorId -> 404
     const badSector = await api(
       bia,
       "/issues",
@@ -180,7 +174,6 @@ describe("updateIssueTx and human task fields", () => {
     );
     expect(badSector.status).toBe(404);
 
-    // Archived sector -> 409 sector.archived
     const archSector = await api(
       ana,
       "/issues",
@@ -189,7 +182,6 @@ describe("updateIssueTx and human task fields", () => {
     expect(archSector.status).toBe(409);
     expect(await readJson(archSector)).toMatchObject({ error: { code: "sector.archived" } });
 
-    // Bia cannot attach secretFile -> 404
     const secretAttach = await api(
       bia,
       "/issues",
@@ -197,7 +189,6 @@ describe("updateIssueTx and human task fields", () => {
     );
     expect(secretAttach.status).toBe(404);
 
-    // S4: attaching a channel-scoped file when creating a task outside that channel is rejected -> 400
     const wsDone = statusOf(wsProj.statuses, "done");
     const wsInProgress = statusOf(wsProj.statuses, "in_progress");
     const crossScopeCreate = await api(
@@ -212,8 +203,6 @@ describe("updateIssueTx and human task fields", () => {
     );
     expect(crossScopeCreate.status).toBe(400);
 
-    // Create in wsProj's done status with all human fields + publicFile, then seed secretFile as a
-    // historical attachment on the task to verify read-side ACL filtering in Issue.files.
     const createRes = await api(
       ana,
       "/issues",
@@ -248,13 +237,11 @@ describe("updateIssueTx and human task fields", () => {
     expect(anaRead.status).toBe(200);
     expect((await readJson<Issue>(anaRead)).files).toEqual([publicFile.id, secretFile.id]);
 
-    // Bia sees the workspace task, but secretFile is filtered out of Issue.files
     const biaRead = await api(bia, `/issues/seq/${created.number}`);
     expect(biaRead.status).toBe(200);
     const biaIssue = await readJson<Issue>(biaRead);
     expect(biaIssue.files).toEqual([publicFile.id]);
 
-    // PATCH cross-field date range check (moving dueDate before existing startDate) -> 400
     const badPatchDate = await api(
       ana,
       `/issues/${created.id}`,
@@ -263,7 +250,6 @@ describe("updateIssueTx and human task fields", () => {
     expect(badPatchDate.status).toBe(400);
     expect(await readJson(badPatchDate)).toMatchObject({ error: { code: "issue.date_range" } });
 
-    // Leaving done clears completedAt
     const reopenRes = await api(
       ana,
       `/issues/${created.id}`,
@@ -274,7 +260,6 @@ describe("updateIssueTx and human task fields", () => {
     expect(reopened.status).toBe("in_progress");
     expect(reopened.completedAt).toBeNull();
 
-    // Explicit mismatched columnId when switching project -> 404
     const badMoveCol = await api(
       ana,
       `/issues/${created.id}`,
@@ -282,7 +267,6 @@ describe("updateIssueTx and human task fields", () => {
     );
     expect(badMoveCol.status).toBe(404);
 
-    // Moving projectId without columnId auto-remaps to same stage in destination project
     const privInProgress = statusOf(privProj.statuses, "in_progress");
     const privDone = statusOf(privProj.statuses, "done");
     const movedRes = await api(
@@ -296,7 +280,6 @@ describe("updateIssueTx and human task fields", () => {
     expect(moved.columnId).toBe(privInProgress.id);
     expect(moved.completedAt).toBeNull();
 
-    // Bia immediately loses access (404); Caio (viewer) can read (200) but cannot edit (403)
     expect((await api(bia, `/issues/seq/${created.number}`)).status).toBe(404);
     expect((await api(caio, `/issues/seq/${created.number}`)).status).toBe(200);
     expect((await api(caio, `/issues/${created.id}`, jsonInit("PATCH", { title: "Edit" }))).status).toBe(403);
@@ -305,7 +288,6 @@ describe("updateIssueTx and human task fields", () => {
         .status,
     ).toBe(403);
 
-    // Entering done via PATCH sets completedAt; archiving excludes from default GET /issues
     const doneAgain = await readJson<Issue>(
       await api(ana, `/issues/${created.id}`, jsonInit("PATCH", { columnId: privDone.id })),
     );
@@ -326,13 +308,11 @@ describe("updateIssueTx and human task fields", () => {
     );
     expect(withArchived.issues.some((i) => i.id === created.id)).toBe(true);
 
-    // Bia querying private projectId gets an empty list (no leak)
     const biaList = await readJson<{ issues: Issue[] }>(
       await api(bia, `/issues?projectId=${privProj.project.id}&includeArchived=true`),
     );
     expect(biaList.issues).toEqual([]);
 
-    // Restore from archive and verify pagination + projectId=none
     const restored = await readJson<Issue>(
       await api(ana, `/issues/${created.id}`, jsonInit("PATCH", { archived: false })),
     );
@@ -405,7 +385,6 @@ describe("Subtask scope inheritance, reparenting, and subIssues ordering", () =>
     expect(parentRes.status).toBe(201);
     const parent = await readJson<Issue>(parentRes);
 
-    // Omitting projectId and channelId inherits both from parent
     const childARes = await api(
       ana,
       "/issues",
@@ -416,12 +395,10 @@ describe("Subtask scope inheritance, reparenting, and subIssues ordering", () =>
     expect(childA.projectId).toBe(privProj.project.id);
     expect(childA.channelId).toBe(secretChannelId);
 
-    // Bia cannot see the inherited subtask -> 404
     expect((await api(bia, `/issues/seq/${childA.number}`)).status).toBe(404);
     const biaAll = await readJson<{ issues: Issue[] }>(await api(bia, "/issues"));
     expect(biaAll.issues.some((i) => i.id === childA.id)).toBe(false);
 
-    // Explicit wider/mismatched projectId or channelId -> 400 issue.parent_scope
     const badProj = await api(
       ana,
       "/issues",
@@ -443,7 +420,6 @@ describe("Subtask scope inheritance, reparenting, and subIssues ordering", () =>
     expect(badChan.status).toBe(400);
     expect(await readJson(badChan)).toMatchObject({ error: { code: "issue.parent_scope" } });
 
-    // Create two more subtasks to verify ordering: pos 5, pos 20, pos null
     const childNull = await readJson<Issue>(
       await api(ana, "/issues", jsonInit("POST", { title: "Sub Null", parentId: parent.id })),
     );
@@ -457,7 +433,6 @@ describe("Subtask scope inheritance, reparenting, and subIssues ordering", () =>
     const refreshedParent = await readJson<Issue>(await api(ana, `/issues/seq/${parent.number}`));
     expect(refreshedParent.subIssues.map((s) => s.id)).toEqual([childFirst.id, childA.id, childNull.id]);
 
-    // Reparenting a wsProj issue under a privProj parent -> 400 issue.parent_scope
     const wsTask = await readJson<Issue>(
       await api(ana, "/issues", jsonInit("POST", { title: "WS Task", projectId: wsProj.project.id })),
     );
@@ -465,7 +440,6 @@ describe("Subtask scope inheritance, reparenting, and subIssues ordering", () =>
     expect(reparentRes.status).toBe(400);
     expect(await readJson(reparentRes)).toMatchObject({ error: { code: "issue.parent_scope" } });
 
-    // Moving parent to another project while it still has subtasks -> 409 issue.has_subtasks
     const moveParent = await api(
       ana,
       `/issues/${parent.id}`,
@@ -512,7 +486,6 @@ describe("Invisible after anchor, blocker masking, debates, and D4 sessions", ()
     expect(missingRes.status).toBe(404);
     expect(await invisibleRes.text()).toBe(await missingRes.text());
 
-    // Ana can reorder right after hiddenAnchor
     const okRes = await api(ana, `/issues/${pubTask.id}`, jsonInit("PATCH", { after: hiddenAnchor.id }));
     expect(okRes.status).toBe(200);
   });
@@ -529,7 +502,6 @@ describe("Invisible after anchor, blocker masking, debates, and D4 sessions", ()
       ),
     );
 
-    // Cross-project blocker logs neutral text without leaking privTask's number
     const blockRes = await api(
       ana,
       `/issues/${pubTask.id}/blocked-by`,
@@ -543,11 +515,9 @@ describe("Invisible after anchor, blocker masking, debates, and D4 sessions", ()
     expect(blockEntry?.text).toBe("marked as blocked by a private issue");
     expect(blockEntry?.text).not.toContain(`#${privTask.number}`);
 
-    // Bia does not see privTask in pubTask.blockedBy
     const biaPub = await readJson<Issue>(await api(bia, `/issues/seq/${pubTask.number}`));
     expect(biaPub.blockedBy).toEqual([]);
 
-    // Debate over privTask with no channel, public channel, or mixed private channel (includes Bia) -> 403
     const baseDebate = {
       title: "Discuss secret",
       goal: "What should we do?",
@@ -564,7 +534,6 @@ describe("Invisible after anchor, blocker masking, debates, and D4 sessions", ()
       expect(await readJson(res)).toMatchObject({ error: { code: "debate.issue_scope" } });
     }
 
-    // Debate inside secretChannel (only Ana, who is in privProj) is allowed and derived issue inherits privProj
     const okDebateRes = await api(
       ana,
       "/debates",
@@ -586,7 +555,6 @@ describe("Invisible after anchor, blocker masking, debates, and D4 sessions", ()
     expect(derivedFull.projectId).toBe(privProj.project.id);
     expect((await api(bia, `/issues/seq/${derivedRef.number}`)).status).toBe(404);
 
-    // D4: delegating agent to private-project issue is refused with 403 on create, PATCH, and ask-agent
     const createDeleg = await api(
       owner,
       "/issues",
@@ -601,7 +569,6 @@ describe("Invisible after anchor, blocker masking, debates, and D4 sessions", ()
     const askPriv = await api(owner, `/issues/${privTask.id}/ask-agent`, jsonInit("POST", { agentId }));
     expect(askPriv.status).toBe(403);
 
-    // Moving a delegated workspace task into a private project clears delegate and cancels its open session
     const wsDelegated = await readJson<Issue>(
       await api(
         owner,
@@ -659,7 +626,6 @@ describe("Named checklists and items CRUD + ACL + realtime", () => {
     expect(cl2Res.status).toBe(201);
     const { checklist: cl2 } = await readJson<{ checklist: IssueChecklist }>(cl2Res);
 
-    // Items on cl2 with position ordering, assigneeId & dueDate validation
     const badAssignee = await api(
       ana,
       `/issues/${task.id}/checklists/${cl2.id}/items`,
@@ -690,7 +656,6 @@ describe("Named checklists and items CRUD + ACL + realtime", () => {
     );
     const { item: itA } = await readJson<{ item: IssueChecklistItem }>(itARes);
 
-    // Patch item and checklist
     const toggleRes = await api(
       ana,
       `/issues/${task.id}/checklists/${cl2.id}/items/${itA.id}`,
@@ -706,14 +671,12 @@ describe("Named checklists and items CRUD + ACL + realtime", () => {
     );
     expect(renameCl.status).toBe(200);
 
-    // GET orders checklists by position ASC and items by position ASC
     const listed = await readJson<{ checklists: IssueChecklist[] }>(
       await api(ana, `/issues/${task.id}/checklists`),
     );
     expect(listed.checklists.map((c) => c.title)).toEqual(["Pre-flight", "Post-release QA"]);
     expect(listed.checklists[0]?.items.map((i) => i.title)).toEqual(["Smoke test passed", "Check logs"]);
 
-    // ACL: Bia (outsider) -> 404 everywhere; Caio (viewer) -> 200 GET, 403 write
     expect((await api(bia, `/issues/${task.id}/checklists`)).status).toBe(404);
     expect(
       (await api(bia, `/issues/${task.id}/checklists`, jsonInit("POST", { title: "Nope" }))).status,
@@ -732,7 +695,6 @@ describe("Named checklists and items CRUD + ACL + realtime", () => {
       ).status,
     ).toBe(403);
 
-    // Delete item and checklist
     expect(
       (await api(ana, `/issues/${task.id}/checklists/${cl2.id}/items/${itB.id}`, { method: "DELETE" }))
         .status,
@@ -742,7 +704,6 @@ describe("Named checklists and items CRUD + ACL + realtime", () => {
     );
     off();
 
-    // Private project task emits issue.updated via user-scoped realtime, never workspace broadcast
     expect(events.length).toBeGreaterThan(0);
     expect(events.some((e) => e.target.startsWith("workspace:"))).toBe(false);
     expect(events.some((e) => e.target === `user:${workspaceId}:${ana.user.id}`)).toBe(true);
@@ -757,12 +718,10 @@ describe("Structured work tags CRUD + ACL + uniqueness", () => {
     expect(wsTag.id.startsWith("wtag_")).toBe(true);
     expect(wsTag.projectId).toBeNull();
 
-    // Case-insensitive duplicate in workspace scope -> 409
     const dupWs = await api(ana, "/work-tags", jsonInit("POST", { name: "  urgent  ", color: "amber" }));
     expect(dupWs.status).toBe(409);
     expect(await readJson(dupWs)).toMatchObject({ error: { code: "work_tag.duplicate" } });
 
-    // Same name allowed inside a project, but duplicate inside same project -> 409
     const privTagRes = await api(
       ana,
       "/work-tags",
@@ -778,7 +737,6 @@ describe("Structured work tags CRUD + ACL + uniqueness", () => {
     );
     expect(dupPriv.status).toBe(409);
 
-    // Viewer (Caio) -> 403; Outsider (Bia) -> 404
     expect(
       (await api(caio, "/work-tags", jsonInit("POST", { name: "ViewerTag", projectId: privProj.project.id })))
         .status,
@@ -793,7 +751,6 @@ describe("Structured work tags CRUD + ACL + uniqueness", () => {
       ).status,
     ).toBe(404);
 
-    // GET /work-tags without projectId filters out invisible project tags
     const anaAll = await readJson<{ tags: WorkTag[] }>(await api(ana, "/work-tags"));
     expect(anaAll.tags.map((t) => t.id)).toContain(wsTag.id);
     expect(anaAll.tags.map((t) => t.id)).toContain(privTag.id);
@@ -802,14 +759,12 @@ describe("Structured work tags CRUD + ACL + uniqueness", () => {
     expect(biaAll.tags.map((t) => t.id)).toContain(wsTag.id);
     expect(biaAll.tags.map((t) => t.id)).not.toContain(privTag.id);
 
-    // GET /work-tags?projectId= returns workspace + that project for viewer/member, 404 for outsider
     const caioPriv = await readJson<{ tags: WorkTag[] }>(
       await api(caio, `/work-tags?projectId=${privProj.project.id}`),
     );
     expect(caioPriv.tags.map((t) => t.id)).toEqual(expect.arrayContaining([wsTag.id, privTag.id]));
     expect((await api(bia, `/work-tags?projectId=${privProj.project.id}`)).status).toBe(404);
 
-    // DELETE: outsider -> 404, viewer -> 403, manager -> 204; workspace tag: member -> 403, owner -> 204
     expect((await api(bia, `/work-tags/${privTag.id}`, { method: "DELETE" })).status).toBe(404);
     expect((await api(caio, `/work-tags/${privTag.id}`, { method: "DELETE" })).status).toBe(403);
     expect((await api(ana, `/work-tags/${privTag.id}`, { method: "DELETE" })).status).toBe(204);
@@ -850,7 +805,6 @@ describe("Round 1 review hardening (S2-S7)", () => {
     expect((await api(ana, `/issues/${taskA.id}/blocked-by/${taskB.id}`, { method: "DELETE" })).status).toBe(
       200,
     );
-    // Re-add blocker and move only A out to workspace project.
     expect(
       (await api(ana, `/issues/${taskA.id}/blocked-by`, jsonInit("POST", { issueId: taskB.id }))).status,
     ).toBe(200);
@@ -876,7 +830,6 @@ describe("Round 1 review hardening (S2-S7)", () => {
           : "no longer blocked by a private issue",
       );
     }
-    // Ana still sees taskB and gets the real number.
     const anaAct = await readJson<{ activity: IssueActivity[] }>(
       await api(ana, `/issues/${taskA.id}/activity`),
     );
@@ -908,7 +861,6 @@ describe("Round 1 review hardening (S2-S7)", () => {
     });
 
     const at = server.deps.now();
-    // Case 1: active mention session with delegate === null moved into private project -> canceled.
     const mentionOnly = await readJson<Issue>(
       await api(owner, "/issues", jsonInit("POST", { title: "Mention only", projectId: wsProj.project.id })),
     );
@@ -933,7 +885,6 @@ describe("Round 1 review hardening (S2-S7)", () => {
       .where(eq(issueSessions.issueId, mentionOnly.id));
     expect(privSessions.map((s) => s.state)).toEqual(["canceled"]);
 
-    // Case 2: active mention session with delegate === null moved into sector project -> canceled.
     const mentionForSector = await readJson<Issue>(
       await api(
         owner,
@@ -967,7 +918,6 @@ describe("Round 1 review hardening (S2-S7)", () => {
       .where(eq(issueSessions.issueId, mentionForSector.id));
     expect(secOnlyMention.map((s) => s.state)).toEqual(["canceled"]);
 
-    // Case 3: delegated to agentId + mention session for secondAgentId moved into sector -> keeps agentId, cancels secondAgentId.
     const mixedTask = await readJson<Issue>(
       await api(
         owner,
@@ -1058,7 +1008,6 @@ describe("Round 1 review hardening (S2-S7)", () => {
     const privSess = await server.deps.db.select().from(issueSessions).where(eq(issueSessions.id, activeId));
     expect(privSess[0]?.state).toBe("canceled");
 
-    // Workspace -> sector cancels non-delegated mention sessions.
     const pSec = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
       await api(
         owner,
@@ -1178,7 +1127,6 @@ describe("Round 1 review hardening (S2-S7)", () => {
     );
     expect(openParent.channelId).toBeNull();
 
-    // POST with parentId + mismatched private channel -> 400 issue.parent_scope
     const badCreate = await api(
       ana,
       "/issues",
@@ -1192,7 +1140,6 @@ describe("Round 1 review hardening (S2-S7)", () => {
     expect(badCreate.status).toBe(400);
     expect(await readJson(badCreate)).toMatchObject({ error: { code: "issue.parent_scope" } });
 
-    // PATCH reparenting a private-channel task under a channelId: null parent -> 400 issue.parent_scope
     const chanTask = await readJson<Issue>(
       await api(
         ana,
@@ -1208,7 +1155,6 @@ describe("Round 1 review hardening (S2-S7)", () => {
     expect(badPatch.status).toBe(400);
     expect(await readJson(badPatch)).toMatchObject({ error: { code: "issue.parent_scope" } });
 
-    // Debate in secretChannel opened from openParent (channelId: null) converts keeping secretChannel & projectId without parentId
     const debRes = await api(
       ana,
       "/debates",
@@ -1282,7 +1228,6 @@ describe("Round 2 review hardening (S15, S16, S19)", () => {
     const origDb = server.deps.db;
     let modelCalls = 0;
 
-    // 1a. Triage: task moves to private project during labels query (before runtime.complete) -> 403, 0 model calls.
     const triageBeforeTask = await readJson<Issue>(
       await api(
         ana,
@@ -1334,7 +1279,6 @@ describe("Round 2 review hardening (S15, S16, S19)", () => {
       server.deps.runtime.complete = origComplete;
     }
 
-    // 1b. Criteria check: task moves to private project while loading screenshot (before runtime.complete) -> 403, 0 model calls.
     const { row: imgFile } = await createFile(server.deps, {
       workspaceId,
       title: "Proof",
@@ -1409,7 +1353,6 @@ describe("Round 2 review hardening (S15, S16, S19)", () => {
       server.deps.runtime.complete = origComplete;
     }
 
-    // 2. Both triage and criteria/check: task moves to private project DURING runtime.complete -> 403, nothing saved, no criteria_checked.
     const triageDuring = await readJson<Issue>(
       await api(
         ana,
@@ -1492,7 +1435,6 @@ describe("Round 2 review hardening (S15, S16, S19)", () => {
     );
     const at = server.deps.now();
 
-    // Case 1: task with legacy assignee={type:"agent"} + delegate=null + active mention session -> moved into sector project.
     const movedTask = await readJson<Issue>(
       await api(
         owner,
@@ -1532,7 +1474,6 @@ describe("Round 2 review hardening (S15, S16, S19)", () => {
       .where(eq(issueSessions.issueId, movedTask.id));
     expect(movedSessions.map((s) => s.state)).toEqual(["canceled"]);
 
-    // Case 2: workspace project restricted to sector with legacy agent assignee + delegate=null + active mention session.
     const restrictingProj = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
       await api(
         owner,
@@ -1610,7 +1551,6 @@ describe("Round 2 review hardening (S15, S16, S19)", () => {
           return async (fn: unknown, ...rest: unknown[]) => {
             if (!intercepted && String(fn).includes("updateIssueTx")) {
               intercepted = true;
-              // Restore DB before running the concurrent HTTP status update so it commits normally.
               server.deps.db = origDb;
               await onPaused();
             }
@@ -1620,7 +1560,6 @@ describe("Round 2 review hardening (S15, S16, S19)", () => {
       });
     };
 
-    // Sub-case 1: destination todo has agent -> removed via HTTP right before updateIssueTx -> no delegate, no session.
     expect(
       (
         await api(
@@ -1660,7 +1599,6 @@ describe("Round 2 review hardening (S15, S16, S19)", () => {
       server.deps.db = origDb;
     }
 
-    // Sub-case 2: destination todo has no agent -> added via HTTP right before updateIssueTx -> delegates & opens column session.
     const taskAdd = await readJson<Issue>(
       await api(owner, "/issues", jsonInit("POST", { title: "S19 add agent race" })),
     );
@@ -1719,7 +1657,6 @@ describe("Round 3 review hardening (S15, S16, S19, S24, S25)", () => {
       return () => triggered;
     };
 
-    // 1. Triage: task moves to private project during the final consultable lookup -> 403, 0 model calls.
     const triageTask = await readJson<Issue>(
       await api(
         ana,
@@ -1756,7 +1693,6 @@ describe("Round 3 review hardening (S15, S16, S19, S24, S25)", () => {
       server.deps.runtime.complete = origComplete;
     }
 
-    // 2. Criteria check: task moves to private project during the final consultable lookup -> 403, 0 model calls.
     const critTask = await readJson<Issue>(
       await api(
         ana,
@@ -1989,7 +1925,6 @@ describe("Round 3 review hardening (S15, S16, S19, S24, S25)", () => {
       ).status,
     ).toBe(200);
 
-    // Bia is outside activeSectorId and cannot see Task A.
     expect((await api(bia, `/issues/seq/${taskA.number}`)).status).toBe(404);
 
     const origComplete = server.deps.runtime.complete;
@@ -2027,7 +1962,6 @@ describe("Round 3 review hardening (S15, S16, S19, S24, S25)", () => {
       expect(await readJson(triageRes)).toMatchObject({ error: { code: "version.stale" } });
       expect(sawSecretLabelInPrompt).toBe(true);
 
-      // Bia can now view Task B in wsProj, must see no leaked triage labels, and still gets 404 on Task A.
       expect((await api(bia, `/issues/seq/${taskA.number}`)).status).toBe(404);
       const biaTaskBRes = await api(bia, `/issues/seq/${taskB.number}`);
       expect(biaTaskBRes.status).toBe(200);
@@ -2055,7 +1989,6 @@ describe("Round 3 review hardening (S15, S16, S19, S24, S25)", () => {
     const origDb = server.deps.db;
     const origComplete = server.deps.runtime.complete;
 
-    // 1. Toggle destination column agent on all 4 attempts of PATCH /issues/:id -> 409 version.stale, no write/session.
     const destProj = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
       await api(owner, "/projects", jsonInit("POST", { name: "S25 Column Race", visibility: "workspace" })),
     );
@@ -2106,7 +2039,6 @@ describe("Round 3 review hardening (S15, S16, S19, S24, S25)", () => {
       server.deps.db = origDb;
     }
 
-    // 2. Alternate projectId between probe/hint and lock across all 5 attempts of withLockedAiIssue -> 409 version.stale.
     const aiProj1 = await readJson<{ project: Project; statuses: ProjectStatus[] }>(
       await api(owner, "/projects", jsonInit("POST", { name: "S25 AI Proj 1", visibility: "workspace" })),
     );

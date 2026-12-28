@@ -1,14 +1,8 @@
-// The drafter's model: the sector the draft is for pays and answers (`completeForSector`, no agent), the person's
-// description reaches it as data, and with no caller or a failed call the drafter falls back to its rules.
 import { describe, expect, test } from "bun:test";
 import type { AppDeps, CompleteResult, SectorCompleteInput } from "../context";
 import { draftProcess } from "./builder";
 import { BUILDER_MAX_TOKENS, builderCompleter } from "./completer";
 
-/**
- * The sector the draft is for (with `profileModel` on its profile), answered by a workspace on `providerKind`. The
- * database only answers the sector's lookup.
- */
 function depsAnswering(answer: CompleteResult, opts: { providerKind?: string; profileModel?: string } = {}) {
   const calls: SectorCompleteInput[] = [];
   const sector = {
@@ -93,7 +87,6 @@ describe("builderCompleter", () => {
       model: "claude-haiku-5-5",
     });
     expect(call?.system).toContain("Vanr process spec");
-    // The description is data: its `</data>` can't close the block.
     expect(call?.prompt.match(/<\/data/gi)).toHaveLength(1);
     expect(call?.prompt.trimEnd().endsWith("</data>")).toBe(true);
   });

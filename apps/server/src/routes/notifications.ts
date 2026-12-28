@@ -1,4 +1,3 @@
-// The signed-in person's notification inbox: list by filter, count, mark read, done, snooze and read everything.
 import type { NotificationFilter, NotificationSettings } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -32,7 +31,6 @@ const FILTERS = [
   "fyi",
 ] as const satisfies readonly NotificationFilter[];
 
-/** The channel and agent named in the settings must be of this workspace (otherwise the rule would never match). */
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 async function checkRefs(db: Db | Tx, workspaceId: string, s: NotificationSettings) {
   const channelIds = [
@@ -106,8 +104,6 @@ export function registerNotifications(app: Hono<AppEnv>) {
     return c.json({ ...page, counts });
   });
 
-  // Settings: push, email, per kind and channel, quiet hours and tab rules. Changing the rules redoes the tab
-  // of the notices in the inbox.
   app.get(`${WORKSPACE}/notifications/settings`, async (c) => {
     const me = requireMember(c);
     const settings = await settingsFor(c.get("deps").db, me.workspaceId, me.userId);
@@ -165,15 +161,12 @@ export function registerNotifications(app: Hono<AppEnv>) {
     return c.json(toNotification(updated));
   });
 
-  // Done takes it out of the inbox; undoing brings it back. Done also counts as read.
   app.post(`${WORKSPACE}/notifications/:notificationId/complete`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await mine(deps, me, param(c, "notificationId"));
     const { done } = await readJson(c, z.object({ done: z.boolean() }).strict());
-    // An open request (approval, question, secret, debate turn) doesn't leave the inbox by "done": the notice
-    // would disappear while the request stayed pending, counted in another badge. It closes by itself when the
-    // request is resolved, on any screen.
+    // Open waiting requests cannot be marked done manually; they close automatically when resolved.
     if (done && row.waiting)
       throw new HttpError(
         409,
@@ -189,7 +182,6 @@ export function registerNotifications(app: Hono<AppEnv>) {
     return c.json(toNotification(updated));
   });
 
-  // Saving takes the notice out of the 3-month retention; it doesn't change read, done or snoozed.
   app.post(`${WORKSPACE}/notifications/:notificationId/save`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -199,7 +191,6 @@ export function registerNotifications(app: Hono<AppEnv>) {
     return c.json(toNotification(updated));
   });
 
-  // Snoozing hides the notice until the set time; `null` brings it back at once. The return happens on the runtime's tick.
   app.post(`${WORKSPACE}/notifications/:notificationId/snooze`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -215,7 +206,6 @@ export function registerNotifications(app: Hono<AppEnv>) {
     return c.json(toNotification(updated));
   });
 
-  // Reminder: unlike snoozing, the notice stays in the inbox; at the time it comes back to the top and goes out by push.
   app.post(`${WORKSPACE}/notifications/:notificationId/remind`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -229,7 +219,6 @@ export function registerNotifications(app: Hono<AppEnv>) {
     return c.json(toNotification(updated));
   });
 
-  // Reads everything in the inbox of that filter (snoozed and done ones stay as they are).
   app.post(`${WORKSPACE}/notifications/read-all`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");

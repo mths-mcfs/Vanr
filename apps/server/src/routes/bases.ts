@@ -1,6 +1,3 @@
-// Bases: the routes under /bases (/databases is the workspace's external databases). Everything is inside
-// the workspace; a source and a row only show through the database that owns them or a view linked to them
-// (core.tableIn). Every member reads and writes a base; deleting one is for its creator or an admin.
 import type {
   ActorRef,
   BaseAggregateResult,
@@ -75,9 +72,7 @@ const me$ = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId 
 const title = z.string().trim().min(1).max(200);
 const icon = z.string().max(40).nullable();
 const id = z.string().min(1).max(100);
-/** A CSV in the JSON body: up to 10 MB of text (the reader rejects more than that). */
 const csv = z.string().min(1).max(10_000_000);
-/** The body that carries a CSV: up to 10 MB of text and JSON wrapper, past the default JSON limit. */
 export const CSV_BODY_LIMIT = 10 * 1024 * 1024 + 64 * 1024;
 
 const isXlsxBinaryContentType = (type: string | undefined) =>
@@ -85,7 +80,6 @@ const isXlsxBinaryContentType = (type: string | undefined) =>
     type ?? "",
   );
 
-/** Reads a raw binary `.xlsx` request body with a hard streaming byte cap (no base64 JSON wrapper). */
 async function readXlsxBinaryBody(c: Context, limit = XLSX_LIMITS.maxBytes): Promise<Uint8Array> {
   if (!isXlsxBinaryContentType(c.req.header("content-type"))) {
     throw new HttpError(
@@ -152,7 +146,6 @@ async function database(c: Ctx, me: WorkspaceMember) {
   return databaseById(c.get("deps").db, me.workspaceId, idOf(c, "baseId"));
 }
 
-/** The settings of the view `viewId` of the database (none: an empty one); the view has to show this source. */
 async function viewConfigOf(c: Ctx, row: DatabaseRow, tableId: string, viewId?: string): Promise<ViewConfig> {
   if (!viewId) return {};
   const view = await viewIn(c.get("deps").db, row, viewId);
@@ -312,7 +305,6 @@ export function registerBases(app: Hono<AppEnv>) {
     } satisfies BaseQueryResult);
   });
 
-  /** The narrowing the footer's summary and the chart share with the query. */
   const narrowing = {
     viewId: id.optional(),
     filter: filterSchema.nullable().optional(),
@@ -479,7 +471,6 @@ export function registerBases(app: Hono<AppEnv>) {
         })
         .strict(),
     );
-    // a source of this database or of another one of the workspace (a linked view)
     const [table] = await deps.db
       .select()
       .from(dbTables)

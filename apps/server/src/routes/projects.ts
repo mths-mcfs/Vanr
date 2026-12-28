@@ -1,4 +1,3 @@
-// Projects over HTTP: CRUD, members of restricted projects, and custom per-project statuses.
 import {
   type IssueColumnInput,
   type IssueColumnPatch,
@@ -148,8 +147,6 @@ export function registerProjects(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // ---- Members ----
-
   app.get(`${PROJECT}/members`, async (c) => {
     const me = requireMember(c);
     const members = await listProjectMembers(c.get("deps").db, me, param(c, "projectId"));
@@ -181,8 +178,6 @@ export function registerProjects(app: Hono<AppEnv>) {
     await removeProjectMember(c.get("deps"), me, param(c, "projectId"), param(c, "userId"));
     return c.body(null, 204);
   });
-
-  // ---- Statuses ----
 
   app.get(`${PROJECT}/statuses`, async (c) => {
     const me = requireMember(c);

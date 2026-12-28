@@ -1,7 +1,3 @@
-// The decision queue: list, read, resolve and dismiss items, and the knowledge coverage of a sector.
-//
-// Who sees and who resolves is decided in decisions/service.ts. An approval's item resolves through the
-// approval's own path (owner authority, payload hash, waking the run).
 import { can, type DecisionItem, type KnowledgeCoverage } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";
@@ -74,7 +70,6 @@ const resolveBody = z
 
 const dismissBody = z.object({ note: z.string().trim().max(2000).optional() }).strict();
 
-/** The server binds the wiki's and memory's writers (`ports`) when it mounts these routes. */
 async function notifyDecision(
   c: Ctx,
   workspaceId: string,
@@ -104,7 +99,6 @@ export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
     const me = requireMember(c);
     const { db, now } = c.get("deps");
     const { window, sectorId } = readQuery(c, coverageQuery);
-    // A sector's numbers: its members and whoever sees the workspace's usage. The whole workspace's: the latter.
     const allowed = sectorId ? await seesSector(db, me, sectorId) : false;
     if (!allowed && !can(me.role, "view_usage")) throw forbidden();
     const out = await coverageFor(db, me).coverage({

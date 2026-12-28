@@ -1,4 +1,3 @@
-// Gmail and Microsoft Graph schemas, normalized message mappers, and canonical folder resolution for Composio.
 import { z } from "zod";
 import type { AppDeps } from "../context";
 import { HttpError } from "../http";
@@ -147,8 +146,6 @@ export const graphSend = z
   .refine((v) => v === null || v === undefined || v === "" || isPlainEmptyObject(v), {
     message: "Graph sendMail returned an unexpected non-empty body",
   });
-
-// ---- normalized message shapes ----
 
 export interface ComposioMessage {
   id: string;
@@ -456,8 +453,6 @@ export function graphSummaryOf(data: z.infer<typeof graphMessage>): ComposioSumm
   };
 }
 
-// ---- folders ----
-
 const GMAIL_SYSTEM: Record<string, [string, string]> = {
   INBOX: ["INBOX", "inbox"],
   SENT: ["Sent", "sent"],
@@ -694,7 +689,6 @@ export async function resolveGraphFolder(
   };
 }
 
-/** Resolves a mailbox folder name/alias/id canonically and reports whether it designates Trash. */
 export async function resolveFolderTarget(
   deps: AppDeps,
   account: MailAccountRow,

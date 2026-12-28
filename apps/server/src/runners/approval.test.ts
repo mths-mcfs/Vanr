@@ -1,5 +1,3 @@
-// The command policy of a sector's runner execution is the sector's own (`policy.commands`), never the agent's;
-// outside a sector it is the agent's. The workspace that requires approval still holds over both.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { judgeCommand } from "@vanr/engine/command-policy";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
@@ -69,7 +67,6 @@ test("each sector runs under its own command rules, and the agent's rules stay o
     ],
     sandboxed: true,
   });
-  // A sector without its own rules gets the default, not the agent's manual mode and deny list.
   expect(await policy(B)).toEqual({ mode: "auto", rules: [], sandboxed: true });
   expect(await policy(null)).toEqual({
     mode: "manual",

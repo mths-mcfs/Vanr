@@ -1,7 +1,3 @@
-// A memory as it leaves the server. Its origin names the channel it came from, and that name shows only to whoever
-// reads that channel: a person's answer and a channel's broadcast both go through here, for memories and for the
-// reviews of a memory write alike. The channel is found from the message the memory came from or, without one,
-// from the run that wrote it (a delegation's run counts the channel it was asked from).
 import type { ConflictingMemory, Memory, MemoryReview } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { contentSha256 } from "@vanr/engine/memory";
@@ -12,7 +8,6 @@ import type { MemoryReviewRow } from "./memory-reviews";
 
 const { memories, messages, runs, channels } = schema;
 
-/** Who reads the memory: a person (their readable channels) or everyone in one channel (a broadcast there). */
 export type OriginViewer = { workspaceId: string; userId: string } | { channelId: string };
 
 interface Source {
@@ -21,7 +16,6 @@ interface Source {
   runId: string | null;
 }
 
-/** For each source, whether the viewer may see the name of its origin's channel. */
 async function originShown(db: Db, viewer: OriginViewer, sources: Source[]): Promise<boolean[]> {
   const named = sources.filter((s) => s.channel);
   const messageIds = [...new Set(named.flatMap((s) => (s.messageId ? [s.messageId] : [])))];
@@ -141,7 +135,6 @@ function reviewOf(row: MemoryReviewRow, conflicting: ConflictingMemory | null): 
   };
 }
 
-/** Loads viewer-visible conflicting memories referenced by contradiction reviews (strictly store & channel scoped). */
 async function conflictingMap(
   db: Db,
   viewer: OriginViewer,
@@ -175,7 +168,6 @@ function matchingConflict(
   } else if (review.scope === "agent") {
     if (target.agentId !== review.agentId) return null;
   } else if (review.scope !== "workspace") {
-    // A review has no sector or process to match a precedent against: it never shows one.
     return null;
   }
   return conflictingOf(target);

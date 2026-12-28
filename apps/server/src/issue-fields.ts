@@ -1,7 +1,3 @@
-// Typed fields of the issues and saved views. A field belongs to the workspace (name, kind and, on a
-// `select`, the options with ids); each issue's value is in `issues.fields`, checked here against the kind.
-// A view keeps an AND/OR filter that the web app applies to the issues the person sees (the list is already
-// scoped to them); the server only checks its shape.
 import type {
   IssueField,
   IssueFieldValue,
@@ -22,7 +18,6 @@ type ViewRow = typeof issueViews.$inferSelect;
 export const FIELD_KINDS = ["text", "number", "date", "select", "checkbox", "url", "person"] as const;
 export const MAX_FIELDS = 30;
 export const MAX_OPTIONS = 50;
-/** Removed options have their own cap: the list everyone loads doesn't grow without end. */
 export const MAX_RETIRED_OPTIONS = 200;
 export const FIELD_TEXT_MAX = 2000;
 
@@ -46,7 +41,6 @@ const badValue = (def: FieldRow) =>
     kind: def.kind,
   });
 
-/** A real calendar date (`2026-02-30` doesn't pass). */
 function isDate(s: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
   const d = new Date(`${s}T00:00:00Z`);
@@ -95,10 +89,6 @@ async function valueFor(db: Db, workspaceId: string, def: FieldRow, raw: unknown
   }
 }
 
-/**
- * New values over the current ones: only the fields sent change, `null` clears one, a field that isn't the
- * workspace's answers 400. Values of fields that no longer exist leave too.
- */
 export async function mergeFieldValues(
   db: Db,
   workspaceId: string,
@@ -117,7 +107,6 @@ export async function mergeFieldValues(
   return out;
 }
 
-/** Field values over the current ones: `null` clears a field, the rest set it. */
 export function patchFields(
   current: Record<string, IssueFieldValue>,
   patch: Record<string, IssueFieldValue | null>,
@@ -130,10 +119,6 @@ export function patchFields(
   return out;
 }
 
-/**
- * Checks the values sent for an edit: a field that isn't the workspace's answers 400, each value is read for its
- * field's kind. Answers them (`null` kept, it clears) with the fields' names, for `patchFields` under the lock.
- */
 export async function checkFieldPatch(
   db: Db,
   workspaceId: string,
@@ -156,8 +141,6 @@ export const fieldValuesSchema = z.record(
   z.union([z.string().max(FIELD_TEXT_MAX), z.number(), z.boolean(), z.null()]),
 );
 
-// ---- the views' filter ----
-
 export const FILTER_KEYS = [
   "status",
   "column",
@@ -170,7 +153,6 @@ export const FILTER_KEYS = [
   "title",
 ] as const;
 export const FILTER_OPS = ["is", "is_not", "contains", "lt", "gt", "empty", "not_empty"] as const;
-/** The most rules in a whole filter, the groups' rules counted in. */
 export const FILTER_MAX_RULES = 30;
 const ruleSchema = z
   .object({
@@ -181,10 +163,8 @@ const ruleSchema = z
   .strict();
 
 const match = z.enum(["all", "any"]);
-/** A group inside the filter holds only rules: two levels at most ("(A and B) or C"), in the shape itself. */
 const innerGroup = z.object({ match, rules: z.array(ruleSchema).max(FILTER_MAX_RULES) }).strict();
 
-/** A view's filter: its shape, two levels at most and 30 rules at most in all. */
 export const filterSchema = z
   .object({ match, rules: z.array(z.union([ruleSchema, innerGroup])).max(FILTER_MAX_RULES) })
   .strict()

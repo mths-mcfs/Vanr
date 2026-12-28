@@ -1,6 +1,3 @@
-// Assignment trail (`assignment_events`): append only, the UI reads it and draws the trail. It is not engine state:
-// the engine decides from the plan and the assignment tables. Each event also goes out on the channel
-// (`assignment.trail_event`), and an event with a `key` is not duplicated when the engine step runs again.
 import type { AssignmentEvent, AssignmentEventKind } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { and, asc, desc, eq, gt, lt, sql } from "drizzle-orm";
@@ -11,16 +8,11 @@ type AssignmentActor = schema.AssignmentActor;
 
 export type EventRow = typeof assignmentEvents.$inferSelect;
 
-/** Event kinds (the type lives in the contract, which draws the trail). */
 export type { AssignmentEventKind };
 
 export const SYSTEM: AssignmentActor = { type: "system", id: null };
 
-/**
- * An event as the reader gets it. A cap's warning and hit record the usage they saw; its dollars and job tokens reach
- * only whoever has view_usage (`seesSpend`). The channel event reaches everyone in the channel, so it never carries
- * them.
- */
+/** Masks dollar/token spend unless `seesSpend`; channel broadcasts omit them. */
 export function toEvent(row: EventRow, seesSpend: boolean): AssignmentEvent {
   return {
     seq: row.seq,
@@ -38,7 +30,6 @@ function withoutSpend(data: Record<string, unknown>): Record<string, unknown> {
   return { ...data, usage: { ...usage, dollars: null, jobTokens: null } };
 }
 
-/** Appends an event and notifies the channel. With a repeated `key`, it does not record again (returns null). */
 export async function assignmentEvent(
   deps: AppDeps,
   assignment: { id: string; channelId: string; threadId: string },
@@ -74,10 +65,6 @@ export async function assignmentEvent(
   return row;
 }
 
-/**
- * One page of the trail, always in ascending order. With `after`: what came after (the news). Without
- * it: the `limit` most recent ones, or the ones before `before` (see older).
- */
 export async function eventsOf(
   deps: AppDeps,
   assignmentId: string,
@@ -114,7 +101,6 @@ export async function lastEvent(deps: AppDeps, assignmentId: string): Promise<Ev
   return row ?? null;
 }
 
-/** How far the person has seen (0: never opened it). */
 export async function seenBy(deps: AppDeps, assignmentId: string, userId: string): Promise<number> {
   const [row] = await deps.db
     .select({ seq: assignmentSeen.seq })
@@ -123,7 +109,6 @@ export async function seenBy(deps: AppDeps, assignmentId: string, userId: string
   return row?.seq ?? 0;
 }
 
-/** Marks as seen up to `seq` (never goes back). */
 export async function markSeen(
   deps: AppDeps,
   assignmentId: string,

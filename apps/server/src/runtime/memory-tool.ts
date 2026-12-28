@@ -1,7 +1,4 @@
-// Memory tool: the six commands of the API's `memory_20250818` with our own handler over Postgres. The model
-// sees /memories with three stores (agent, you, workspace); each file is a memory item. The workspace's store
-// is read only for the agent (it changes by proposal); a write with flag A goes to the review queue; every
-// write becomes an immutable version. The return texts follow the tool's docs.
+// `memory_20250818` over Postgres: workspace store read-only; Flag A writes go to review.
 
 import type { MemoryScope } from "@vanr/contract";
 import {
@@ -60,12 +57,8 @@ type Input = z.infer<typeof input>;
 
 const REMEMBERED = /^remembered\/(mem_[A-Za-z0-9_-]+)\.md$/;
 
-/**
- * The store of each scope for this run. With no person in the run (a routine, another agent) or after another
- * person joined the run's conversation, there is no `you`. Opening the person's store pins the run to them.
- */
+/** Returns null for `you` on triggerless/multi-user runs; pins run to user. */
 function storeFor(ctx: ToolContext, scope: MemoryScope): Store | null {
-  // The agent's store as this run's channel sees it: a lesson confined to another channel isn't there.
   if (scope === "agent")
     return { scope: "agent", workspaceId: ctx.workspaceId, agentId: ctx.agent.id, seenFrom: ctx.channel.id };
   if (scope === "workspace") return { scope: "workspace", workspaceId: ctx.workspaceId };
@@ -84,7 +77,6 @@ function parse(raw: string): MemoryPath {
   }
 }
 
-/** The store and path of a file (not a folder), already checked. */
 function fileTarget(ctx: ToolContext, raw: string): { store: Store; scope: MemoryScope; path: string } {
   const p = parse(raw);
   if (p.kind === "root" || p.path === "") throw new ToolInputError(`Error: ${raw} is a directory`);
@@ -114,7 +106,6 @@ async function findFile(ctx: ToolContext, store: Store, path: string): Promise<M
 
 const size = (n: number) => (n < 1024 ? `${n}B` : `${(n / 1024).toFixed(1)}K`);
 
-/** The listing under the folder, up to `levels` levels, as in the memory tool's docs (`size\tpath`). */
 function listing(scope: MemoryScope, dir: string, rows: Entry[], levels: number): string[] {
   const out = new Map<string, number>();
   const depth = dir === "" ? 0 : dir.split("/").length;
@@ -156,7 +147,6 @@ async function view(ctx: ToolContext, raw: string, range?: [number, number]): Pr
   const store = storeFor(ctx, p.scope);
   if (!store) throw new ToolInputError(missing(raw));
   if (p.path !== "") {
-    // The file first, by the path's index: reading a file doesn't load the whole store.
     const file = await findFile(ctx, store, p.path);
     if (file) {
       const lines = file.text.split("\n").length;
@@ -176,7 +166,6 @@ async function view(ctx: ToolContext, raw: string, range?: [number, number]): Pr
   ].join("\n");
 }
 
-/** The origin of everything the tool writes: the run's person, the channel, the run and what it read from outside. */
 async function originOf(ctx: ToolContext) {
   return {
     by: ctx.personId ? { type: "person" as const, id: ctx.personId } : null,
@@ -190,10 +179,6 @@ async function originOf(ctx: ToolContext) {
 
 const agentAuthor = (ctx: ToolContext): Author => ({ type: "agent", id: ctx.agent.id, runId: ctx.runId });
 
-/**
- * The write counts now (a run without A) or becomes a review request (a run with A). Returns the text for the
- * model in both cases; in a review, it makes clear that nothing changed yet.
- */
 async function write(
   ctx: ToolContext,
   store: Store,
@@ -283,8 +268,7 @@ async function write(
         },
         { ...meta, checkContradiction: true },
       );
-      // Undo by the receipt only in the agent's store: the receipt stays in the channel, and the name of a
-      // person's file is not for everyone (they undo it by the versions, on their page).
+      // Channel receipt undo is agent-store only so personal file paths never leak.
       if (store.scope === "agent")
         await ctx.recordAction({
           kind: "memory_recorded",
@@ -301,7 +285,7 @@ async function write(
         ...meta,
         op,
         expectedSha256: contentSha256(args.current.text),
-        // a rename in between (a remembered note has none: null) would make this change another file
+        // Guards against concurrent rename modifying a different file.
         expectedPath: args.current.path,
         store,
         checkContradiction: op === "update",
@@ -447,10 +431,6 @@ export const memoryTool = defineStored<Input>({
   run: runMemory,
 });
 
-/**
- * The workspace's memory is read only for the agent: changing one of its files is a proposal, and a person
- * with `manage_agents` accepts or rejects it, like the instructions and the workspace's context.
- */
 export const proposeWorkspaceMemory = defineStored({
   name: "propose_workspace_memory_change",
   description:
@@ -468,7 +448,6 @@ export const proposeWorkspaceMemory = defineStored({
     if (p.kind !== "store" || p.scope !== "workspace" || p.path === "")
       throw new ToolInputError("Error: propose changes only to files in /memories/workspace");
     if (p.path.startsWith("remembered/")) throw new ToolInputError("Error: pick another folder");
-    // the same limit the write after approval checks (bytes, not characters)
     if (utf8Bytes(inp.text) > MEMORY_ITEM_MAX_BYTES)
       throw new ToolInputError(`Error: a memory file holds up to ${MEMORY_ITEM_MAX_BYTES} bytes`);
     const current = await itemAtPath(

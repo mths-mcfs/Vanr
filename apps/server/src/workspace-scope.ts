@@ -9,12 +9,10 @@ type Permission = keyof typeof PERMISSIONS;
 
 export const WORKSPACE = "/api/v1/workspaces/:workspaceId";
 
-/** A non-member gets 404: a workspace that doesn't exist and someone else's are indistinguishable. */
 const workspaceNotFound = () => new HttpError(404, "not_found", "Workspace not found");
 
 const SEEN_EVERY_MS = 60_000;
 
-/** Requires a session and membership in the workspace. Updates `lastOnlineAt` at most once a minute. */
 export function registerWorkspaceScope(app: Hono<AppEnv>) {
   const scope: MiddlewareHandler<AppEnv> = async (c, next) => {
     const user = requireUser(c);

@@ -1,9 +1,4 @@
-// Usage ledger in Postgres. It passes the same `ledgerContract` as the in-memory reference,
-// on PGlite and on a real Postgres.
-//
-// The cap's atomicity comes from the counter row: `reserve` locks (`FOR UPDATE`) the counter of each
-// scope, in key order to avoid deadlocks, adds spent + open reservations and only then records the
-// reservation. Parallel reservations of the same scope go through one at a time.
+// Postgres usage ledger: `reserve` locks scope counters `FOR UPDATE` in COLLATE "C" order to prevent deadlocks.
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import {
@@ -34,22 +29,14 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 const toMicros = (amountUsd: number) => Math.round(amountUsd * 1_000_000);
 
-/**
- * An estimate in micros, rounded up: a fraction of a micro costs a whole one, but a decimal amount the float only
- * misses by its last bits (4.03 * 1e6 = 4030000.0000000005) stays the micro it means.
- */
+/** Rounds up to micros while tolerating IEEE-754 decimal overshoot (e.g. 4.03 * 1e6). */
 export function estimateMicros(usd: number): number {
   const micros = usd * 1_000_000;
   const near = Math.round(micros);
   return Math.abs(micros - near) <= Math.abs(micros) * Number.EPSILON * 4 ? near : Math.ceil(micros);
 }
 
-/**
- * Bounds of what enters the ledger. One reservation or call above $10,000, or above 100 million tokens in
- * one field, is a bug or an attack, not usage; a negative or non-finite value would lower the spending (a
- * negative reservation frees room under the cap). Both are rejected before touching the database. A cap only
- * has to be a finite number of at least 0.
- */
+/** Hard caps reject bugs/negative values before touching DB (negative reservations would free budget). */
 export const LEDGER_LIMITS = { maxUsd: 10_000, maxTokens: 100_000_000 } as const;
 
 const TOKEN_FIELDS = [
@@ -65,7 +52,6 @@ function assertUsd(name: string, value: number) {
     throw new RangeError(`${name} must be a number between 0 and ${LEDGER_LIMITS.maxUsd} (got ${value})`);
 }
 
-/** The call's lines, rejected when a count or a cost is negative, non-finite, fractional or absurd. */
 function checkedLines(book: PriceBook, call: ModelCall, ceilingUsd?: number) {
   const out = usageLines(call.priceBook ?? book, call, ceilingUsd);
   for (const line of out) {
@@ -82,12 +68,7 @@ function checkedLines(book: PriceBook, call: ModelCall, ceilingUsd?: number) {
 }
 const scopeKey = (s: Pick<BudgetScope, "kind" | "id">) => `${s.kind}:${s.id}`;
 
-/**
- * Spending of a scope before the period's counter existed. Only read when the counter is born, before
- * any new row goes into it (`settle` locks the counters before recording the rows).
- *   Agent in the month: `runs.cost_usd` (the ledger was born in the middle of the month).
- *   Channel in the month: the channel's ledger rows in the month (spending from before the cap, or from before this code).
- */
+/** Seeds pre-counter spending once when a period counter row is first created. */
 async function legacySpent(tx: Tx, scope: BudgetScope, at: Date): Promise<number> {
   if (scope.period !== "month" || (scope.kind !== "agent" && scope.kind !== "channel")) return 0;
   const from = periodStart(scope, at) as Date;
@@ -106,11 +87,7 @@ async function legacySpent(tx: Tx, scope: BudgetScope, at: Date): Promise<number
   return Number(row?.cost ?? 0);
 }
 
-/**
- * Scalar subquery for unledgered legacy runs' cost in USD within `[start, end)`. The first branch matches
- * `runs_unledgered_cost_idx` (`WHERE cost_usd <> 0 AND NOT ledgered`) for an index-only scan over unledgered
- * candidates; the second branch rechecks any `ledgered = true` run whose `usage_lines` were deleted or reparented.
- */
+/** Uses `runs_unledgered_cost_idx` and rechecks `ledgered = true` rows missing `usage_lines`. */
 function unledgeredRunsSql(workspaceId: string, start: string, end: string) {
   return sql<number | string | null>`(
     select sum(c.cost_usd) from (
@@ -133,16 +110,12 @@ function unledgeredRunsSql(workspaceId: string, start: string, end: string) {
   )`;
 }
 
-/**
- * What the workspace scope counts, in micros: the authoritative `workspace:<id>` counter plus any append-only
- * deltas from direct SQL writes (excluding platform embeddings), plus any unledgered legacy runs in the period.
- */
+/** Workspace spend in micros: counter + append-only deltas + unledgered legacy runs. */
 export async function workspaceSpent(tx: Tx | Db, scope: BudgetScope, at: Date): Promise<number> {
   const from = periodStart(scope, at) ?? new Date(0);
   const to =
     scope.period === "month" ? new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth() + 1, 1)) : null;
-  // One statement, so one snapshot: a run whose rows a settle commits meanwhile counts by its counter/deltas
-  // or by its legacy cost, never by both or neither. Bound as text: the postgres driver takes no Date in a raw template.
+  // Single snapshot avoids double/under-counting concurrent settles; bind dates as text for postgres.js.
   const start = from.toISOString();
   const end = (to ?? new Date("9999-12-31T00:00:00Z")).toISOString();
   const key = scopeKey(scope);
@@ -166,10 +139,6 @@ export async function workspaceSpent(tx: Tx | Db, scope: BudgetScope, at: Date):
   return Number(row?.lines ?? 0) + toMicros(Number(row?.runs ?? 0));
 }
 
-/**
- * A sector's spend in the month of `at`, in micros, read in O(1) from the authoritative `sector:<id>` counter
- * plus any append-only deltas from direct SQL writes.
- */
 async function sectorSpent(tx: Tx | Db, sectorId: string, at: Date): Promise<number> {
   const scope = `sector:${sectorId}`;
   const period = periodKey({ period: "month" }, at);
@@ -184,10 +153,7 @@ async function sectorSpent(tx: Tx | Db, sectorId: string, at: Date): Promise<num
   return Number(row?.spent ?? 0);
 }
 
-/**
- * A sector's month in one statement, so one snapshot: spent and still reserved, in micros. A sector's holds count
- * whatever month they were opened in: one opened before midnight on the 31st settles in the new month.
- */
+/** Single-snapshot sector spend + all open holds (holds span month boundaries). */
 export async function sectorMonth(
   db: Db,
   sectorId: string,
@@ -210,7 +176,6 @@ export async function sectorMonth(
   return { spent: Number(row?.spent ?? 0), reserved: Number(row?.reserved ?? 0) };
 }
 
-/** What the scope's reservations still open at `at` hold in its period (a sector's: in any), in micros. */
 export async function reservedMicros(
   tx: Tx | Db,
   scope: Pick<BudgetScope, "kind" | "id" | "period">,
@@ -231,7 +196,6 @@ export async function reservedMicros(
   return Number(open?.sum ?? 0);
 }
 
-/** Counter of the scope in the period, locked until the end of the transaction; born with the legacy spending. */
 async function lockCounter(tx: Tx, workspaceId: string, scope: BudgetScope, at: Date): Promise<number> {
   const key = { scope: scopeKey(scope), period: periodKey(scope, at) };
   const where = and(eq(budgetCounters.scope, key.scope), eq(budgetCounters.period, key.period));
@@ -239,7 +203,6 @@ async function lockCounter(tx: Tx, workspaceId: string, scope: BudgetScope, at: 
   let [row] = await select();
   if (!row) {
     const seed = toMicros(await legacySpent(tx, scope, at));
-    // Two transactions can get here together: the second waits for the first on the conflict and does not write.
     await tx
       .insert(budgetCounters)
       .values({ ...key, workspaceId, spentMicros: seed })
@@ -249,13 +212,12 @@ async function lockCounter(tx: Tx, workspaceId: string, scope: BudgetScope, at: 
   return row?.spentMicros ?? 0;
 }
 
-/** Binary UTF-8 comparison matching PostgreSQL `COLLATE "C"` so counter locks always follow a single total order. */
+/** UTF-8 binary comparison matching Postgres `COLLATE "C"` lock order. */
 const compareUtf8 = (a: string, b: string) =>
   a === b ? 0 : Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
 
 const counterKey = (s: BudgetScope, at?: Date) => `${scopeKey(s)}\0${at ? periodKey(s, at) : s.period}`;
 
-/** All scopes sorted in `COLLATE "C"` order by `(scope, period)`, preserving duplicate keys (e.g. tighter caps). */
 const sortByKey = (scopes: readonly BudgetScope[], at?: Date) =>
   [...scopes].sort((a, b) => {
     const k = compareUtf8(scopeKey(a), scopeKey(b));
@@ -263,7 +225,6 @@ const sortByKey = (scopes: readonly BudgetScope[], at?: Date) =>
     return compareUtf8(at ? periodKey(a, at) : a.period, at ? periodKey(b, at) : b.period);
   });
 
-/** Distinct `(scope, period)` entries in `COLLATE "C"` order, for locking and incrementing each counter once. */
 const uniqueByKey = (scopes: readonly BudgetScope[], at?: Date) => {
   const seen = new Set<string>();
   const unique: BudgetScope[] = [];
@@ -276,10 +237,6 @@ const uniqueByKey = (scopes: readonly BudgetScope[], at?: Date) => {
   return unique;
 };
 
-/**
- * The one sector a call is for: the call's own, the reservation's, or the one its sector scope names. Two different
- * ones are a caller's bug: the line would count for one sector and the cap hold for another.
- */
 function oneSector(scopes: readonly BudgetScope[], ...given: (string | null | undefined)[]): string | null {
   const named = [...given, ...scopes.filter((s) => s.kind === "sector").map((s) => s.id)];
   const ids = [...new Set(named.filter((id): id is string => !!id))];
@@ -287,10 +244,7 @@ function oneSector(scopes: readonly BudgetScope[], ...given: (string | null | un
   return ids[0] ?? null;
 }
 
-/**
- * The scopes a reservation holds: the call's, plus its sector even with the cap off, so a delete sees the call in
- * flight and a cap set meanwhile counts it.
- */
+/** Includes sector even when uncapped so delete sees in-flight calls and new caps count them. */
 function heldScopes(scopes: readonly BudgetScope[], sectorId: string | null): readonly BudgetScope[] {
   if (!sectorId || scopes.some((s) => s.kind === "sector")) return scopes;
   return [...scopes, { kind: "sector", id: sectorId, limitUsd: 0, period: "month" }];
@@ -301,11 +255,6 @@ interface WriteCounterTarget {
   workspaceId: string;
 }
 
-/**
- * All counters a settle/record write locks and updates directly in `COLLATE "C"` order: caller scopes, the
- * authoritative `sector:<id>` monthly counter (even without a cap), and the authoritative `workspace:<id>`
- * monthly counter whenever any line is billable to the workspace.
- */
 function writeTargets(
   scopes: readonly BudgetScope[],
   scopeWorkspaceId: string,
@@ -343,11 +292,7 @@ function writeTargets(
   return unique;
 }
 
-/**
- * Acquires `workspaces FOR KEY SHARE` in `COLLATE "C"` order before locking `budget_counters`,
- * matching `DELETE FROM workspaces`'s parent-before-child cascade order so concurrent workspace deletion
- * never deadlocks (`40P01`) with ledger writes.
- */
+/** Locks `workspaces FOR KEY SHARE` in `COLLATE "C"` order before `budget_counters` (matches workspace DELETE cascade order). */
 async function lockWorkspaces(tx: Tx, workspaceIds: readonly string[]): Promise<void> {
   const ids = [...new Set(workspaceIds)].sort(compareUtf8);
   for (const id of ids) {
@@ -357,20 +302,13 @@ async function lockWorkspaces(tx: Tx, workspaceIds: readonly string[]): Promise<
       .where(eq(workspaces.id, id))
       .for("key share");
     if (!row) {
-      // Under READ COMMITTED, if a concurrent transaction deleted and recreated this workspace ID
-      // before committing, the first FOR KEY SHARE waits on the deleted tuple and returns 0 rows.
-      // Re-read once on a fresh snapshot so a recreated workspace is still locked before counters.
+      // Re-read once on READ COMMITTED if a workspace ID was deleted and recreated while waiting.
       await tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, id)).for("key share");
     }
   }
 }
 
-/**
- * The sector's row, locked before any counter (`FOR NO KEY UPDATE`): the sector's reservations go one at a time
- * whatever month they count in, a delete (`FOR UPDATE`) waits for one in flight and then sees it open, and a pause
- * or a new cap committed first is what the reservation reads. A settle's line only takes `FOR KEY SHARE` on the row,
- * which this lock lets through. A sector that doesn't exist reserves nothing.
- */
+/** Locks sector `FOR NO KEY UPDATE` before counters so reservations serialize and deletes wait cleanly. */
 async function lockSector(tx: Tx, workspaceId: string, sectorId: string) {
   const [row] = await tx
     .select({ status: sectors.status, archivedAt: sectors.archivedAt, cap: sectors.budgetPerMonthUsd })
@@ -381,10 +319,7 @@ async function lockSector(tx: Tx, workspaceId: string, sectorId: string) {
   return { stopped: row.status === "paused" || row.archivedAt !== null, cap: row.cap };
 }
 
-/**
- * Locks (and creates, with the seed) every counter before recording the call's rows: the channel's seed
- * reads the ledger, and a counter born after the rows would count the same call twice.
- */
+/** Lock and seed all counters before inserting usage lines so channel seeds never double-count. */
 async function lockTargets(tx: Tx, targets: readonly WriteCounterTarget[], at: Date) {
   for (const { scope, workspaceId } of targets) await lockCounter(tx, workspaceId, scope, at);
 }
@@ -487,10 +422,6 @@ async function writeLines(
   return { totalMicros, workspaceMicros, sectorMicros, runIds: [...runIdSet] };
 }
 
-/**
- * Best-effort hint update marking written runs as `ledgered = true` without ever waiting on a row lock.
- * Skipping a locked run is exact on read because `unledgeredRunsSql` verifies `NOT EXISTS (usage_lines)`.
- */
 async function markRunsLedgered(tx: Tx, runIds: readonly string[]) {
   if (runIds.length === 0) return;
   const ids = [...new Set(runIds)].sort(compareUtf8);
@@ -521,7 +452,6 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
       return db.transaction(async (tx) => {
         let scopes = asked;
         if (sectorId) {
-          // The sector's cap is the one saved now, not the caller's copy: a cap lowered or set meanwhile holds.
           const live = await lockSector(tx, workspaceId, sectorId);
           const cap: BudgetScope = { kind: "sector", id: sectorId, limitUsd: live.cap ?? 0, period: "month" };
           scopes = [...asked.filter((s) => s.kind !== "sector"), ...(live.cap === null ? [] : [cap])];
@@ -539,11 +469,8 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
             };
           }
         }
-        // Without a sector lock, lock workspaces before budget_counters; locking workspaces after
-        // sectors inverts DELETE FROM workspaces's parent-before-child cascade order.
+        // Without sector lock, lock workspaces before budget_counters to match DELETE FROM workspaces order.
         if (!sectorId) await lockWorkspaces(tx, [workspaceId]);
-        // Lock every distinct counter once in COLLATE "C" order, then check every requested scope
-        // (preserving tighter limits when a caller passes duplicate `(scope, period)` entries).
         const locked = new Map<string, number>();
         for (const scope of uniqueByKey(scopes, at)) {
           locked.set(counterKey(scope, at), await lockCounter(tx, workspaceId, scope, at));
@@ -555,8 +482,7 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
           let spent = spentByKey.get(k);
           if (spent === undefined) {
             if (scope.kind === "workspace") {
-              // Single-statement MVCC snapshot across budget_counters, usage_counter_deltas, runs,
-              // usage_run_recheck, and usage_lines so concurrent line insert/delete never double- or under-counts.
+              // Single-statement MVCC snapshot across counters, deltas, runs, recheck, and lines.
               spent = await workspaceSpent(tx, scope, at);
             } else if (scope.kind === "sector") {
               spent = await sectorSpent(tx, scope.id, at);
@@ -596,7 +522,6 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
           at,
           expiresAt: reservation.expiresAt,
         });
-        // The sector's link, capped or not: a delete sees the call in flight, and a cap set meanwhile counts it.
         const held = heldScopes(scopes, sectorId);
         if (held.length)
           await tx
@@ -632,9 +557,7 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
           .set({ status: "settled" })
           .where(and(eq(usageReservations.id, reservation.id), eq(usageReservations.status, "open")))
           .returning({ id: usageReservations.id });
-        // What the lines hold (each rounded to the micro), so the run's total matches the ledger's.
         const cost = out.reduce((sum, l) => sum + toMicros(l.costUsd), 0) / 1_000_000;
-        // Already recorded (or released, or workspace deleted): repeating does not record again.
         if (!claimed) return { costUsd: cost };
         await lockTargets(tx, targets, call.at);
         const written = await writeLines(tx, out, reservation, sectorId);
@@ -688,7 +611,6 @@ export function postgresLedger(db: Db, book: PriceBook): UsageLedger {
   };
 }
 
-/** Reservations recorded or released more than a day ago serve no purpose anymore: drop them. */
 export async function purgeReservations(db: Db, now: Date): Promise<void> {
   const before = new Date(now.getTime() - 24 * 60 * 60_000);
   await db.delete(usageReservations).where(lt(usageReservations.expiresAt, before));

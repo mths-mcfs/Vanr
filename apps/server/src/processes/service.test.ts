@@ -1,6 +1,3 @@
-// Processes on PGlite through the routes: who reads and who changes (sector members, leads, admins, other
-// workspaces), the draft only for those who change it, immutable versions with their hash, restore, the kill switch,
-// archive versus delete, the drafter and the dry-run simulator writing nothing.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { SectorBudgetPort } from "@vanr/contract";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
@@ -18,10 +15,8 @@ let opened: OpenDb;
 let app: Hono<AppEnv>;
 let motor: ProcessMotor;
 let connectorCalls = 0;
-/** What the drafter's model was shown, call by call. */
 const completerSaw: { context: unknown; caller: unknown }[] = [];
 
-// Ana owns the workspace, Lia leads Sales, Bia is a member of Sales, Rui is in no sector, Caio owns another workspace.
 const ana = { id: "u_ana", name: "Ana" };
 const lia = { id: "u_lia", name: "Lia" };
 const bia = { id: "u_bia", name: "Bia" };
@@ -75,7 +70,6 @@ beforeAll(async () => {
     { workspaceId: ws, sectorId: sales, userId: lia.id, role: "lead" },
     { workspaceId: ws, sectorId: sales, userId: bia.id, role: "member" },
   ]);
-  // The routes' id-only signals to the browsers go nowhere here.
   const deps = {
     db,
     now: () => new Date(),
@@ -110,7 +104,6 @@ beforeAll(async () => {
   registerWorkspaceScope(app);
   registerProcesses(app, {
     motor: () => motor,
-    // A model that never answers with a spec: the rules draft, and the test reads what it was shown.
     completer: async ({ context, caller }) => {
       completerSaw.push({ context, caller });
       return "no spec here";
@@ -173,11 +166,9 @@ describe("who may read and change processes", () => {
     expect((await call(bia, "PATCH", `${ws}/processes/${p.id}`, { name: "X" })).status).toBe(403);
     expect((await call(bia, "POST", `${ws}/processes/${p.id}/publish`, {})).status).toBe(403);
     expect((await call(bia, "POST", `${ws}/processes`, { sectorId: sales, name: "Y" })).status).toBe(403);
-    // Outside the sector and outside the workspace: the process does not exist.
     expect((await call(rui, "GET", `${ws}/processes/${p.id}`)).status).toBe(404);
     expect((await call(caio, "GET", `${other}/processes/${p.id}`)).status).toBe(404);
     expect((await call(rui, "GET", `${ws}/processes`)).json.processes).toEqual([]);
-    // The admin sees every sector's processes, draft included.
     const asAdmin = await call(ana, "GET", `${ws}/processes/${p.id}`);
     expect(asAdmin.json.process.draftSpec).not.toBeNull();
     const listed = await call(bia, "GET", `${ws}/processes?sectorId=${sales}`);
@@ -209,7 +200,6 @@ describe("versions", () => {
     expect(v1.json.version).toMatchObject({ n: 1, note: "first", restoredFrom: null });
     expect(v1.json.version.specHash).toBe(specHash(v1.json.version.spec));
     expect(v1.json.process).toMatchObject({ status: "active", version: 1, draftSpec: null });
-    // Nothing new to publish.
     const again = await call(lia, "POST", `${ws}/processes/${p.id}/publish`, {});
     expect(again.json.error.code).toBe("process.no_draft");
     const edit = await call(lia, "PATCH", `${ws}/processes/${p.id}`, {
@@ -219,7 +209,6 @@ describe("versions", () => {
     const v2 = await call(lia, "POST", `${ws}/processes/${p.id}/publish`, {});
     expect(v2.json.version.n).toBe(2);
     expect(v2.json.version.specHash).not.toBe(v1.json.version.specHash);
-    // The same spec as the published one, key order aside, is not a new version.
     await call(lia, "PATCH", `${ws}/processes/${p.id}`, { draftSpec: v2.json.version.spec });
     expect((await call(lia, "POST", `${ws}/processes/${p.id}/publish`, {})).json.error.code).toBe(
       "process.unchanged",
@@ -371,7 +360,6 @@ describe("the drafter and the dry run", () => {
     });
     expect(sim.status).toBe(200);
     expect(sim.json.simulation.status).toBe("succeeded");
-    // Sending is K3 on the server, whatever the spec declared.
     expect(sim.json.simulation.wouldDo).toEqual([
       { tool: "gmail.send", title: "Email the customer", effect: "K3", decision: "ask" },
       { tool: "stripe.refund", title: "Refund the card", effect: "K3", decision: "ask" },
@@ -380,7 +368,6 @@ describe("the drafter and the dry run", () => {
     expect(await counts()).toEqual(before);
     expect(connectorCalls).toBe(callsBefore);
 
-    // A dry run through the motor keeps only its own run record: no step rows, keys, decisions or calls.
     await call(lia, "POST", `${ws}/processes/${p.id}/publish`, {});
     const mid = await counts();
     const dry = await call(lia, "POST", `${ws}/processes/${p.id}/runs`, {
@@ -394,7 +381,6 @@ describe("the drafter and the dry run", () => {
     )[0];
     expect(run?.status).toBe("succeeded");
     expect(run?.wouldDo?.map((w) => w.decision)).toEqual(["ask", "ask", "ask"]);
-    // Not even a run event: a routine never fires on a dry run.
     const after = await counts();
     expect({ ...after, runs: after.runs - 1 }).toEqual(mid);
     expect(connectorCalls).toBe(callsBefore);

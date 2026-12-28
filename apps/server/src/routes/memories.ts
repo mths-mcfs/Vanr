@@ -1,5 +1,3 @@
-// Memory: the three stores (agent, person, workspace) and the precedents of sectors and processes, editing with
-// the hash precondition, immutable versions and restore, the review queue; feedback on an answer and reminders.
 import { can, type MemoryVersion, type Message, type Reminder } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -38,25 +36,13 @@ import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { memories, processes, reminders } = schema;
 
-/** The longest text of a short note (`remember`) and of feedback on an answer; a file goes up to 100 kB. */
 export const MEMORY_NOTE_MAX = 4000;
-/** The longest reason of a change and note of a rejected review. */
 export const MEMORY_REASON_MAX = 500;
-/** The longest reminder text. */
 export const REMINDER_TEXT_MAX = 500;
-/** How far ahead a reminder may be set. */
 export const REMINDER_HORIZON_MS = 366 * 24 * 3600 * 1000;
-/** How many items a store listing returns. */
 export const STORE_LIST_LIMIT = 2000;
-/** How many reminders the list returns. */
 export const REMINDER_LIST_LIMIT = 500;
 
-/**
- * A memory item the person may see: in the agent's store (a workspace member), in the workspace's (a member), in
- * their own store (only its owner; for anyone else, 404) or a precedent of a sector or of one of its processes (a
- * member of the sector or an admin; for anyone else, 404). `editable` says whether they may also change it: a
- * precedent, only the sector's lead or an admin.
- */
 export async function memoryFor(deps: AppDeps, me: WorkspaceMember, id: string) {
   // A lesson confined to a channel the person doesn't read is a 404, as if it weren't there.
   const [row] = await deps.db
@@ -78,7 +64,6 @@ export async function memoryFor(deps: AppDeps, me: WorkspaceMember, id: string) 
   return { row, agent, editable: can(me.role, "manage_agents") || agent.ownerUserId === me.userId };
 }
 
-/** A memory the person may change; an archived agent's store is read-only. */
 async function editableMemory(deps: AppDeps, me: WorkspaceMember, id: string) {
   const found = await memoryFor(deps, me, id);
   if (!found.editable) throw forbidden();
@@ -88,7 +73,6 @@ async function editableMemory(deps: AppDeps, me: WorkspaceMember, id: string) {
 
 const person = (me: WorkspaceMember): Author => ({ type: "person", id: me.userId });
 
-/** memory.recorded goes to the channel the memory came from, if any (only the agent's store). */
 export async function publishMemory(deps: AppDeps, row: MemoryRow) {
   if (!row.originMessageId || row.scope !== "agent" || !row.agentId) return;
   const [origin] = await deps.db
@@ -109,7 +93,6 @@ export async function publishMemory(deps: AppDeps, row: MemoryRow) {
   });
 }
 
-/** A file path inside a store (`clients/acme.md`), by the same rules as the memory tool. */
 function storePath(raw: string): string {
   try {
     return memoryFilePath(raw.replace(/^\/+/, ""));
@@ -157,10 +140,6 @@ function toVersion(v: MemoryVersionRow): MemoryVersion {
   };
 }
 
-/**
- * The sector's precedents to a member of it or an admin (404 for anyone else, as if the sector weren't there), and
- * the store of the sector or of one of its processes (404 for a process of another sector).
- */
 async function precedentStoreFor(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -205,7 +184,6 @@ function toReminder(row: typeof reminders.$inferSelect): Reminder {
 }
 
 export function registerMemories(app: Hono<AppEnv>) {
-  // The agent's store (the person's and the workspace's have their own routes).
   app.get(`${WORKSPACE}/agents/:agentId/memories`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -234,7 +212,6 @@ export function registerMemories(app: Hono<AppEnv>) {
     return c.json({ memories: await viewMemories(db, me, rows) }, 200, { "cache-control": "no-store" });
   });
 
-  // The person's store: what the agents kept about them. Only they see it.
   app.get(`${WORKSPACE}/memories/mine`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -258,7 +235,6 @@ export function registerMemories(app: Hono<AppEnv>) {
     return c.json({ memories: await viewMemories(db, me, rows) }, 200, { "cache-control": "no-store" });
   });
 
-  // The workspace's store: every member reads it (the agents too); only who manages agents writes.
   app.get(`${WORKSPACE}/memories/workspace`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -281,7 +257,6 @@ export function registerMemories(app: Hono<AppEnv>) {
     return c.json({ memories: await viewMemories(db, me, rows) }, 200, { "cache-control": "no-store" });
   });
 
-  // A sector's precedents, or (with `processId`) one of its processes': members of the sector and admins read.
   app.get(`${WORKSPACE}/memories/sectors/:sectorId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -299,15 +274,13 @@ export function registerMemories(app: Hono<AppEnv>) {
         : await db
             .select()
             .from(memories)
-            // In force now, as `PrecedentPort.find` reads it: a predecessor whose successor starts later is
-            // archived and still in force until then.
+            // A predecessor whose successor starts later remains valid until then.
             .where(q.activeOnly === "true" ? and(base, validAtSql(deps.now())) : base)
             .orderBy(desc(memories.updatedAt), desc(memories.id))
             .limit(STORE_LIST_LIMIT);
     return c.json({ memories: await viewMemories(db, me, rows) }, 200, { "cache-control": "no-store" });
   });
 
-  // A new precedent of the sector or of one of its processes: the sector's lead or an admin.
   app.post(`${WORKSPACE}/memories/sectors/:sectorId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -399,7 +372,6 @@ export function registerMemories(app: Hono<AppEnv>) {
     return c.json(await viewMemory(deps.db, me, row), 201);
   });
 
-  // One PATCH changes the text (with the hash precondition), the path, the pin, validity or the archive.
   app.patch(`${WORKSPACE}/memories/:memoryId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -408,7 +380,6 @@ export function registerMemories(app: Hono<AppEnv>) {
       c,
       z
         .object({
-          // The same cap as feedback (4000) on short notes; a file goes up to 100 kB.
           text: (row.path ? z.string() : z.string().trim())
             .min(1)
             .max(row.path || isPrecedentScope(row.scope) ? MEMORY_ITEM_MAX_BYTES : MEMORY_NOTE_MAX)
@@ -431,11 +402,9 @@ export function registerMemories(app: Hono<AppEnv>) {
           "Nothing to change",
         ),
     );
-    // Validate explicit request bounds upfront; `changeMemory` re-validates against the locked row AFTER
-    // clearing expired `validUntil` on `archived: false` or applying `archiveValidityPatch` on `archived: true`.
+    // `changeMemory` revalidates bounds against the locked row after archive validity patches.
     const temporal = parseTemporalWindow(input.validFrom, input.validUntil);
     const textChanged = input.text !== undefined && input.text !== row.text;
-    // `changeMemory` checks the same against the locked row; this answers before anything is locked.
     if (isPrecedentScope(row.scope))
       refusePrecedentReshape(row, {
         ...(textChanged ? { text: input.text } : {}),
@@ -473,7 +442,6 @@ export function registerMemories(app: Hono<AppEnv>) {
     return c.json(await viewMemory(deps.db, me, updated));
   });
 
-  // Brings back the text before the last edit by a person (it is a new version).
   app.post(`${WORKSPACE}/memories/:memoryId/revert`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -491,7 +459,6 @@ export function registerMemories(app: Hono<AppEnv>) {
     return c.json(await viewMemory(deps.db, me, updated));
   });
 
-  // One item of any store the person may see (after the fixed paths `mine` and `workspace`).
   app.get(`${WORKSPACE}/memories/:memoryId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -507,7 +474,6 @@ export function registerMemories(app: Hono<AppEnv>) {
     return c.json({ versions });
   });
 
-  // Restoring is rewriting: the chosen version comes back as a new version; no version changes.
   app.post(`${WORKSPACE}/memories/:memoryId/versions/:versionId/restore`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -524,8 +490,6 @@ export function registerMemories(app: Hono<AppEnv>) {
     await publishMemory(deps, updated);
     return c.json(await viewMemory(deps.db, me, updated));
   });
-
-  // ---- review queue (a run's write under flag A) ----
 
   app.get(`${WORKSPACE}/memory-reviews`, async (c) => {
     const me = requireMember(c);
@@ -571,10 +535,7 @@ export function registerMemories(app: Hono<AppEnv>) {
     return c.json(await viewMemoryReview(deps.db, me, row), 200, { "cache-control": "no-store" });
   });
 
-  // Feedback on an agent's answer: it goes into the answer's thread and becomes a lesson for the agent. Everything
-  // that can reject it (the body, the message, the channel, the store's room and size) is checked before anything
-  // shows: the lesson is written first (the store's checks), the message goes out after it, and a message that
-  // can't go out takes the lesson back, so the two exist together or not at all.
+  // Write lesson before posting feedback; compensate only if the message was not inserted.
   app.post(`${WORKSPACE}/messages/:messageId/feedback`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -586,13 +547,10 @@ export function registerMemories(app: Hono<AppEnv>) {
     const target = await messageInWorkspace(db, me.workspaceId, param(c, "messageId"));
     if (!target) throw notFound("Message not found");
     if (target.authorKind !== "agent") throw badRequest("Only agent replies take feedback");
-    // The lesson goes into the agent's store, which is read-only once the agent is archived.
     requireActiveAgent(await agentInWorkspace(db, me.workspaceId, target.authorId));
     const viewer = { workspaceId: me.workspaceId, userId: me.userId, channelId: target.channelId };
-    // The right to write, without joining the channel yet (joining is an effect).
     const { channel } = await readableChannel(db, viewer);
-    // Feedback given where not everyone reads (a private channel, a DM) stays there: the lesson is used in that
-    // channel's runs and shown only to its readers.
+    // Feedback from private channels or DMs stays confined to that channel's runs and readers.
     const confined = channel.kind === "dm" || channel.visibility === "private";
     const at = deps.now();
     const lesson = await createMemory(
@@ -661,8 +619,6 @@ export function registerMemories(app: Hono<AppEnv>) {
     return c.json(posted, 201);
   });
 
-  // ---- reminders ----
-
   app.post(`${WORKSPACE}/reminders`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -680,7 +636,6 @@ export function registerMemories(app: Hono<AppEnv>) {
         .strict(),
     );
     const viewer = { workspaceId: me.workspaceId, userId: me.userId, channelId: input.channelId };
-    // The right to write is checked here; joining a public channel (an effect) waits until nothing can reject it.
     const { channel } = await readableChannel(db, viewer);
     const at = new Date(input.at);
     const nowMs = deps.now().getTime();
@@ -716,7 +671,6 @@ export function registerMemories(app: Hono<AppEnv>) {
     return c.json(toReminder(row), 201);
   });
 
-  // The reminders the person created and the agents' ones in the conversations they read.
   app.get(`${WORKSPACE}/reminders`, async (c) => {
     const me = requireMember(c);
     const { db } = c.get("deps");

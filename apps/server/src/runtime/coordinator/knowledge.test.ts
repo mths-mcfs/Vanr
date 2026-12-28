@@ -1,7 +1,3 @@
-// The Principal Agent's knowledge tools on the real server (PGlite), called as the runtime calls them (`runTool`,
-// with the gate): a Base built in conversation and read back from the database, a column that never overwrites a
-// schema saved meanwhile, Bases and watchers that answer only to who reaches them, and the promotion of a wiki page,
-// which always asks the person who asked, is never remembered, and gets that far only for a governor.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { gate } from "@vanr/engine/effects";
@@ -33,7 +29,6 @@ const email = (who: string) => `${who}${++n}@knowledge-tools.test`;
 const db = () => server.deps.db;
 const W = (ws: string) => `/api/v1/workspaces/${ws}/wiki`;
 
-/** Ana owns the workspace; Beto leads Sales; Carla is in no sector. Lia is the Principal Agent. */
 async function world() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Bakery");
@@ -66,10 +61,6 @@ const tableOf = async (databaseId: string) => {
   if (!t) throw new Error("no table");
   return t;
 };
-/**
- * The server's deps with a write that lands right before the `nth` transaction the call opens (1: the first), so
- * the reads before it happened and the transaction's own locked reads see it.
- */
 function racingAt(nth: number, before: () => Promise<unknown>): RunningServer["deps"] {
   let opened = 0;
   const db = new Proxy(server.deps.db, {
@@ -86,7 +77,6 @@ function racingAt(nth: number, before: () => Promise<unknown>): RunningServer["d
 
 const baseId = (text: string) => /Base (dbs_\w+)/.exec(text)?.[1] ?? "";
 
-/** Makes a page official without the check (a page that already went through it). */
 const official = (workspaceId: string, slug: string) =>
   db()
     .update(knowledgePages)
@@ -139,7 +129,6 @@ describe("knowledge tools: Bases built in conversation", () => {
       expect(added.isError).toBe(false);
       const t2 = await tableOf(id);
       expect(t2.schemaVersion).toBe(t1.schemaVersion + 1);
-      // Every column read stays as it was, ids included; the new one comes last.
       expect(t2.defs.slice(0, 3)).toEqual(t1.defs);
       expect(t2.defs.map((d) => d.name)).toEqual(["Name", "Stage", "Value", "Closed on"]);
 
@@ -208,7 +197,6 @@ describe("knowledge tools: Bases built in conversation", () => {
       expect(stale.content).toContain("nothing was saved");
       expect(await tableOf(id)).toMatchObject({ schemaVersion: before.schemaVersion, defs: before.defs });
 
-      // Someone saves the columns after the tool read them and before its write: refused, theirs stays.
       const theirs = { id: "prop_theirs", name: "Theirs", type: "text" as const };
       const raced = racing(server, () =>
         db()
@@ -252,7 +240,6 @@ describe("knowledge tools: Bases built in conversation", () => {
           })
         ).content,
       );
-      // Carla is in no sector: no Base in Sales, no write to Sales's Base, no watcher on it.
       const intoSales = await carla("create_base", { title: "Mine", sector: w.salesSlug });
       expect(intoSales.content).toContain("not found");
       const write = await carla("add_base_column", { base: salesBase, column: { name: "X", type: "text" } });
@@ -271,7 +258,6 @@ describe("knowledge tools: Bases built in conversation", () => {
       expect((await tableOf(salesBase)).defs.map((d) => d.name)).toEqual(["Name", "Amount"]);
       expect(await db().select().from(dbViews).where(eq(dbViews.databaseId, salesBase))).toHaveLength(1);
 
-      // Ana's Base inside a page only she reads.
       const wiki = wikiApi(w.ana.browser);
       const secret = await wiki.setWikiPageAccess(
         w.workspaceId,
@@ -290,9 +276,7 @@ describe("knowledge tools: Bases built in conversation", () => {
         column: { name: "Bonus", type: "number" },
       });
       expect(asBeto.content).toBe(`Base ${payroll} not found.`);
-      // Beto can't put a Base inside it either.
       expect((await beto("create_base", { title: "Spy", page: secret.slug })).isError).toBe(true);
-      // A linked Base Beto may read doesn't open the private source to him.
       const linked = await createDatabase(server.deps, {
         workspaceId: w.workspaceId,
         title: "Payroll mirror",
@@ -311,7 +295,6 @@ describe("knowledge tools: Bases built in conversation", () => {
         (await ana("add_base_column", { base: payroll, column: { name: "Bonus", type: "number" } })).isError,
       ).toBe(false);
 
-      // Once its page is in the trash, the Base answers as missing even to its owner.
       await db()
         .update(knowledgePages)
         .set({ deletedAt: new Date() })
@@ -409,7 +392,6 @@ describe("knowledge tools: Bases built in conversation", () => {
         },
       );
       const salesBase = baseId((await beto("create_base", { title: "Quotes", sector: w.salesSlug })).content);
-      // A Sales page everyone reads: a watcher on it takes its sector, even over the workspace's Base.
       const salesPremise = await route(w.beto, "POST", `${W(w.workspaceId)}/pages`, {
         title: "Sales premise",
         body: "Quotes flow.",
@@ -457,7 +439,6 @@ describe("knowledge tools: Bases built in conversation", () => {
         "Sales named",
         "Sales page",
       ]);
-      // Carla reads the workspace's Base and the Sales page, but isn't in Sales: neither sector watcher shows.
       expect((await names(w.carla)).sort()).toEqual(["On premise", "Open"]);
       await db()
         .update(knowledgePages)
@@ -473,7 +454,6 @@ describe("knowledge tools: Bases built in conversation", () => {
 });
 
 describe("knowledge tools: promote_wiki_page (S1)", () => {
-  /** A draft no official page contradicts. */
   const cleanDraft = async (w: Awaited<ReturnType<typeof world>>) =>
     (
       await wikiApi(w.ana.browser).createWikiPage(w.workspaceId, {
@@ -482,7 +462,6 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       })
     ).slug;
 
-  /** A draft that an official page contradicts (the fake model is told so). */
   async function conflictedDraft(w: Awaited<ReturnType<typeof world>>) {
     const wiki = wikiApi(w.ana.browser);
     await wiki.createWikiPage(w.workspaceId, {
@@ -509,7 +488,6 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       const { ctx, call } = await w.session(w.ana);
       const tool = toolNamed(w, "promote_wiki_page");
 
-      // Through runTool: one request, with nothing to remember, even with a standing rule that would match anything.
       const asked: ApprovalRequest[] = [];
       let consulted = 0;
       const over = (decide: "approved" | "rejected"): Partial<ToolContext> => ({
@@ -522,7 +500,6 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
           return { id: `apr_${asked.length}`, decision: decide, reason: null, byName: "Ana" };
         },
       });
-      // An override on a clean check pins none: the approval can't turn into one at the commit.
       const cleanOverride = await planOf(ctx(), tool, {
         page: clean,
         override: true,
@@ -550,7 +527,6 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       expect(asked.every((a) => a.rule === null)).toBe(true);
       expect(consulted).toBe(0);
 
-      // A conflicting official page. Without an override the call is refused with the findings, and nobody is asked.
       const conflicted = await conflictedDraft(w);
       const bare = await planOf(ctx(), tool, { page: conflicted });
       expect([bare.effect, bare.destination.kind, bare.policy]).toEqual(["K0", "none", undefined]);
@@ -561,7 +537,6 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       expect(asked).toHaveLength(2);
       expect((await pageRow(w.workspaceId, conflicted)).docStatus).toBe("draft");
 
-      // With an override, the preview names the conflicts and the gate asks; the plan pins what the check saw.
       const overriding = {
         page: conflicted,
         override: true,
@@ -596,7 +571,6 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       expect(forced.content).toContain("promoted over its conflicts");
       expect((await pageRow(w.workspaceId, conflicted)).docStatus).toBe("official");
 
-      // `run` never promotes without a person's approval, whatever the gate said.
       const third = await wikiApi(w.ana.browser).createWikiPage(w.workspaceId, {
         title: "Ovens",
         body: "Clean ovens nightly.",
@@ -636,7 +610,6 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
         await official(w.workspaceId, slug);
       };
 
-      // Through runTool: the person approves what they saw; a new official page lands before the approval.
       let asked = 0;
       const out = await call("promote_wiki_page", overriding, {
         async requestApproval(req) {
@@ -650,7 +623,6 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       expect(out.isError).toBe(true);
       expect((await pageRow(w.workspaceId, conflicted)).docStatus).toBe("draft");
 
-      // Straight into `run` with the approved plan: the official pages changed, so nothing is promoted.
       const planned = await planOf(ctx(), tool, overriding);
       await newConflict("Store refunds");
       const ran = await tool.run(ctx(), overriding, { payload: planned.payload, approved: true });
@@ -698,7 +670,6 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
         expect(out.content).toContain("changed against the official pages since it was approved");
       };
 
-      // (1) The link's target goes to the trash between the plan and the run.
       const planned = await planOf(ctx(), tool, overriding);
       await trash("policy-target", new Date());
       const ran = await tool.run(ctx(), overriding, { payload: planned.payload, approved: true });
@@ -706,12 +677,10 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       expect((await pageRow(w.workspaceId, linked)).docStatus).toBe("draft");
       await trash("policy-target", null);
 
-      // (1b) ...or after the check, right before the promotion's transaction (the run's second one).
       stopped(await approvedRun(racingAt(2, () => trash("policy-target", new Date()))));
       expect((await pageRow(w.workspaceId, linked)).docStatus).toBe("draft");
       await trash("policy-target", null);
 
-      // (2) A contradicting page made official once the run started, before `promotePage` checks.
       const later = racingAt(1, async () => {
         const slug = (
           await wiki.createWikiPage(w.workspaceId, {
@@ -732,7 +701,6 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
         ).filter((e) => e.type === "wiki.promotion_overridden"),
       ).toEqual([]);
 
-      // Nothing changed: the same approval goes through, over the conflict the person saw.
       const fine = await approvedRun();
       expect(fine.content).toContain("promoted over its conflicts");
       expect((await pageRow(w.workspaceId, linked)).docStatus).toBe("official");
@@ -745,15 +713,12 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
     async () => {
       const w = await world();
       const clean = await cleanDraft(w);
-      // Beto (a plain workspace member) can't make a workspace page official: refused before any request
-      // (toolRun's requestApproval throws if asked).
       const beto = await w.session(w.beto);
       const member = await beto.call("promote_wiki_page", { page: clean });
       expect(member.isError).toBe(true);
       expect(member.content).toContain("admin");
       expect((await pageRow(w.workspaceId, clean)).docStatus).toBe("draft");
 
-      // A private page of Ana's reads as missing to Beto, even as a lead.
       const wiki = wikiApi(w.ana.browser);
       const secret = await wiki.setWikiPageAccess(
         w.workspaceId,
@@ -768,7 +733,6 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
         `Page ${secret.slug} not found.`,
       );
 
-      // The lead of Sales governs a Sales page: asked, approved, official.
       const made = await route(w.beto, "POST", `${W(w.workspaceId)}/pages`, {
         title: "Sales discounts",
         body: "Discounts stop at fifteen percent for wholesale.",
@@ -781,11 +745,9 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
           return { id: "apr_1", decision: "approved", reason: null, byName: "Beto" };
         },
       };
-      // Carla, outside Sales, is refused there too.
       const carla = await (await w.as(w.carla))("promote_wiki_page", { page: salesPage });
       expect(carla.isError).toBe(true);
 
-      // Planned while Beto led Sales, run after he lost the lead: the run checks again and promotes nothing.
       const tool = toolNamed(w, "promote_wiki_page");
       const planned = await planOf(beto.ctx(), tool, { page: salesPage });
       expect(planned.policy).toBe("ask");
@@ -800,14 +762,12 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       );
       expect(typeof demoted === "string" ? null : demoted.isError).toBe(true);
       expect((await pageRow(w.workspaceId, salesPage)).docStatus).toBe("draft");
-      // And demoted, the whole call is refused before any request.
       expect((await beto.call("promote_wiki_page", { page: salesPage }, approve)).isError).toBe(true);
 
       await db()
         .update(sectorMembers)
         .set({ role: "lead" })
         .where(and(eq(sectorMembers.sectorId, w.sales), eq(sectorMembers.userId, w.beto.user.id)));
-      // A locked page stays as it is for a lead who isn't an admin: refused before any request.
       await db().update(knowledgePages).set({ locked: true }).where(eq(knowledgePages.slug, salesPage));
       const locked = await beto.call("promote_wiki_page", { page: salesPage });
       expect([locked.isError, locked.content]).toEqual([true, "This page is locked."]);
@@ -850,7 +810,6 @@ describe("knowledge tools: promote_wiki_page (S1)", () => {
       expect(plan.preview.body).toContain("No conflicts found:");
       expect(plan.preview.body).not.toContain("Simulated check");
 
-      // S5: if the workspace falls back to testModel=true between plan and run, commit is refused.
       const switched = await tool.run(ctx(), { page: clean }, { payload: plan.payload, approved: true });
       expect(typeof switched === "string" ? false : switched.isError).toBe(true);
       expect((await pageRow(w.workspaceId, clean)).docStatus).toBe("draft");

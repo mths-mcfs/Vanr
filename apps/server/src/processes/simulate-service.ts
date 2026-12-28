@@ -1,6 +1,3 @@
-// The dry run of a process as one person asks for it, shared by the HTTP route and the Principal Agent's
-// `simulate_process`: the draft (only for whoever may change the process) or a published version, walked against the
-// policies the person can read. Nothing is written, called or sent.
 import type { Db } from "@vanr/engine/db";
 import { validateProcessSpec } from "@vanr/engine/process-spec";
 import type { WorkspaceMember } from "../context";
@@ -11,14 +8,11 @@ import { MAX_INPUT_BYTES, type Simulation, simulateProcess } from "./simulate";
 
 export interface SimulateRequest {
   input: Record<string, unknown>;
-  /** A published version; without it (and without `draft`), the current one. */
   version?: number;
   draft?: boolean;
-  /** The answer each `wait_decision` step gets, by step id; otherwise `approve`. */
   answers?: Record<string, string>;
 }
 
-/** A launch's or a simulation's input past `MAX_INPUT_BYTES` answers 413 before anything runs. */
 export function boundedInput(value: Record<string, unknown>): Record<string, unknown> {
   if (Buffer.byteLength(JSON.stringify(value)) > MAX_INPUT_BYTES)
     throw new HttpError(413, "process.input_too_large", `The input passes ${MAX_INPUT_BYTES} bytes`, {
@@ -43,7 +37,7 @@ export async function simulateFor(
   const checked = validateProcessSpec(raw);
   if (!checked.ok)
     throw new HttpError(400, "process.invalid_spec", "The process can't run yet", { issues: checked.issues });
-  // The caller's own reading of the policies: a page they can't read is checked only in a live run.
+  // Use caller's policy visibility; restricted pages are evaluated only in live runs.
   const scope = { workspaceId: access.workspaceId, sectorId: access.sectorId };
   const viewer = { workspaceId: me.workspaceId, userId: me.userId };
   return simulateProcess({

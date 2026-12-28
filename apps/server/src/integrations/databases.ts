@@ -1,7 +1,4 @@
-// Postgres databases a workspace connects for its agents to query. Read only: every agent query is the guarded
-// run of integrations/sql-identity (one statement that only reads, the catalog's customer code, the plan check),
-// in a READ ONLY transaction with a time limit. The connection goes through the integrations' network rule,
-// and no error, tool result or log carries the database's password.
+// Read-only external Postgres connections: agent queries run through sql-identity and the network rule without leaking passwords.
 import type {
   AgentDatabase,
   DatabaseConnectInput,
@@ -112,7 +109,6 @@ export async function databaseById(db: Db, workspaceId: string, id: string): Pro
   return row;
 }
 
-/** The form's fields or the URL `postgres://user:password@host:port/database?sslmode=`. */
 function targetOf(input: DatabaseConnectInput): SqlTarget {
   let t: Partial<SqlTarget> = {
     host: input.host?.trim(),
@@ -148,13 +144,11 @@ function targetOf(input: DatabaseConnectInput): SqlTarget {
   return { host, port, database, username, password, sslmode };
 }
 
-/** The driver's message without the password, for an error the person sees (it comes from the outside server). */
 const driverText = (err: unknown, target: SqlTarget) =>
   outsideText(err, [target.password]) || "Database unreachable";
 
 async function open(deps: AppDeps, target: SqlTarget): Promise<GuardedConnection> {
-  // The network rule (TLS unless the installation allows plain text, no internal host unless it allows the local
-  // network), then the connection goes to the checked IP: resolving again in the driver would let the name switch.
+  // Connect directly to the validated IP so the driver cannot re-resolve DNS (rebinding).
   const address = await socketAddress(
     target.host,
     target.sslmode !== "disable",
@@ -178,7 +172,6 @@ function targetFor(deps: AppDeps, row: DatabaseRow): SqlTarget {
   };
 }
 
-/** One read-only session on the connection's database. */
 async function withDatabase<T>(
   deps: AppDeps,
   target: SqlTarget,
@@ -196,7 +189,6 @@ async function withDatabase<T>(
 const authFailed = (err: unknown) =>
   err instanceof Error && /password authentication|no pg_hba|role .* does not exist/i.test(err.message);
 
-/** Tests the connection, finds out whether the user can write and suggests columns to hide. */
 async function inspect(deps: AppDeps, target: SqlTarget) {
   try {
     return await withDatabase(deps, target, 15_000, async (s) => {
@@ -287,7 +279,6 @@ export async function updateDatabase(
   return updated ?? row;
 }
 
-/** A session on a saved connection: a rejected password marks it for reconnecting. */
 async function guarded<T>(
   deps: AppDeps,
   row: DatabaseRow,
@@ -340,7 +331,6 @@ export const databasePolicyInput = z
   .partial()
   .strict();
 
-/** The first time: every table there is now, the suggested columns hidden, 200 queries a day. */
 async function defaultPolicy(deps: AppDeps, row: DatabaseRow): Promise<schema.DatabasePolicyRow> {
   // A catalog read that fails fails the request: a policy saved empty would never read the catalog again.
   const tables = await tablesOf(deps, row);
@@ -396,8 +386,6 @@ export async function setAgentDatabase(
   });
 }
 
-// ---- The agent's tools ----
-
 function explainFailure(f: GuardFailure): string {
   switch (f.reason) {
     case "multiple_statements":
@@ -436,7 +424,6 @@ interface AgentDb {
 
 type DbRun = Pick<ToolContext, "deps" | "agent" | "workspaceId" | "channel">;
 
-/** The databases the agent reads, only of the run's workspace and not turned off in the run's channel. */
 async function agentDbs(ctx: DbRun): Promise<AgentDb[]> {
   const links = await ctx.deps.db
     .select()
@@ -485,7 +472,6 @@ async function pick(
   return found;
 }
 
-/** An HTTP error of a database call, as the tool's answer (its message never carries the password). */
 async function asToolError<T>(work: () => Promise<T>): Promise<T | { content: string; isError: true }> {
   try {
     return await work();
@@ -540,22 +526,16 @@ const dbDescribe = define({
   },
 });
 
-/** Runs the checked statement as a subquery with a row cap: the agent never pulls a whole table into memory. */
 const capped = (s: GuardedSession): GuardedSession => ({
   ...s,
   run: (statement) => s.run(`select * from (${statement}\n) as agent_query limit ${ROW_CAP + 1}`),
 });
 
-/** A guarded query's answer: its rows (at most `ROW_CAP`), or why it gave none. */
 export type QueryOutcome =
   | { ok: true; fields: string[]; rows: Record<string, unknown>[]; truncated: boolean }
   | { ok: false; error: string; quota?: true };
 
-/**
- * One read-only query on the connection under `policy`, the day's quota spent by `who` (an agent or a sector). The
- * guard's text check runs first and costs nothing; anything that reaches the database counts, a plan rejection or a
- * failure too.
- */
+/** Text check runs free; any query reaching the database reserves quota before running, even if rejected by the plan check or failing. */
 export async function queryWithPolicy(
   deps: AppDeps,
   row: DatabaseRow,
@@ -563,10 +543,8 @@ export async function queryWithPolicy(
   statement: string,
   who: UsagePrincipal & { workspaceId: string },
 ): Promise<QueryOutcome> {
-  // What the text alone rejects never reaches the database, and doesn't count against the day's quota.
   const checked = guardStatement(statement);
   if ("failure" in checked) return { ok: false, error: explainFailure(checked.failure) };
-  // The quota is reserved before running: a query that the plan rejects or that fails also counts.
   const usage = { ...who, resourceId: row.id, kind: "db_query" as const };
   if (policy.queriesPerDay === null) await recordUsage(deps, usage);
   else if (!(await reserveUsage(deps, { ...usage, cap: policy.queriesPerDay })))
@@ -581,7 +559,6 @@ export async function queryWithPolicy(
       try {
         return await guardedQuery(capped(s), statement, policy);
       } catch (err) {
-        // The planner's or the executor's error (a missing column, the timeout): the model can correct it.
         return { error: outsideText(err, [password]) || "The query failed" };
       }
     }),
@@ -623,17 +600,12 @@ const dbQuery = define({
 
 export const DATABASE_TOOLS: readonly ToolDef<unknown>[] = [dbTables, dbDescribe, dbQuery];
 
-/** Does the agent read any database in this run (its workspace, and not turned off in its channel)? */
 export async function hasDatabases(run: DbRun): Promise<boolean> {
   return (await agentDbs(run)).length > 0;
 }
 
-// ---- A sector's own data sources (process runs, no agent) ----
-
-/** A `data_source` grant's limits: a whole `DatabasePolicyRow`, each name read as the guard compares it. */
 const sectorDatabasePolicy = databasePolicyInput.required();
 
-/** What a process step may do with a granted data source: it only reads. */
 export const SECTOR_DB_ACTIONS = [
   "tables",
   "query",
@@ -641,11 +613,7 @@ export const SECTOR_DB_ACTIONS = [
 
 export type SectorDataSource = { row: DatabaseRow; policy: schema.DatabasePolicyRow };
 
-/**
- * The data source the sector holds a live grant of (any mode: a data source only reads), the sector active (not
- * paused or archived), the source of the same workspace and active, with limits that parse whole. Anything else is
- * a refusal with its reason: a grant with no limits or broken ones reads nothing.
- */
+/** Resolves a live sector data source grant; fails closed if the grant lacks or has malformed limits. */
 export async function sectorDataSource(
   db: Db,
   where: { workspaceId: string; sectorId: string },

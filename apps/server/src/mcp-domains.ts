@@ -1,7 +1,3 @@
-// Read-only domain readers for the opt-in MCP scopes (bases, drive, memories, calendar). Every query reuses
-// Vanr's viewer-scoped helpers so workspace isolation, private channel confinement, personal memory privacy
-// and calendar participant rules stay identical to the HTTP routes, with zero writes and bounded text output.
-
 import type { ActorRef, BaseLinkedRow, CalendarEvent, FileKind, Memory, MemoryScope } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { isTextual } from "@vanr/engine/file-type";
@@ -59,8 +55,6 @@ export async function orMissing<T>(read: Promise<T>, onMissing: () => Error = to
 
 const personRef = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 const escapeLike = (s: string) => s.replace(/[%_\\]/g, "\\$&");
-
-// ---- bases ----
 
 async function resolveBaseTable(
   deps: AppDeps,
@@ -367,8 +361,6 @@ export async function readBaseMarkdown(
   );
 }
 
-// ---- drive ----
-
 export const DRIVE_FILE_KINDS = [
   "document",
   "table",
@@ -505,8 +497,6 @@ export async function readFileMarkdown(
   return cut(`${metaLines.join("\n")}\n\n${notice}`);
 }
 
-// ---- memories ----
-
 export const MEMORY_SCOPES = ["workspace", "person", "agent"] as const satisfies readonly MemoryScope[];
 
 function formatMemoryMarkdown(m: Memory): string {
@@ -612,8 +602,6 @@ export async function readMemoryMarkdown(
   const viewed = await viewMemory(deps.db, me, row);
   return formatMemoryMarkdown(viewed);
 }
-
-// ---- calendar ----
 
 function formatEventMarkdown(event: CalendarEvent): string {
   const lines = [

@@ -1,7 +1,3 @@
-// The session and the bill of the agent's cloud machine. The machine opens on first use, stays on while the agent
-// works and pauses on its own after the workspace's idle time (the provider does that; here we persist the
-// confirmed deadline in `cloud_pause_at`). Each closed session becomes minutes per day in `cloud_usage`; before
-// every op the server checks the workspace's daily limit, the agent's monthly budget, and the network policy.
 import type { CloudEnvironmentUsage } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import type { NetworkPolicyFrame, OpArgs } from "@vanr/engine/runner-protocol";
@@ -23,7 +19,6 @@ import { networkPolicyFor } from "./network";
 const { agents, agentEnvironments, cloudUsage, sandboxPolicies } = schema;
 
 const MIN = 60_000;
-/** Slack past the command's time before the automatic pause (a command can't pause halfway). */
 const EXEC_MARGIN_MS = 60_000;
 
 interface CloudLimits {
@@ -55,7 +50,6 @@ export function sameNetworkPolicy(a: NetworkPolicyFrame | null, b: NetworkPolicy
   return da.length === db.length && da.every((d, i) => d === db[i]);
 }
 
-/** True when `next` may forbid traffic that `prev` (or an unknown legacy policy) allowed. */
 export function isNetworkTightened(prev: NetworkPolicyFrame | null, next: NetworkPolicyFrame): boolean {
   if (!prev) return true;
   if (sameNetworkPolicy(prev, next)) return false;
@@ -80,7 +74,6 @@ async function readCloudLimits(
   };
 }
 
-/** Splits `[from, to]` into UTC day buckets whose integer seconds sum to `round((to - from) / 1000)`. */
 export function splitByDay(from: Date, to: Date): { day: string; seconds: number }[] {
   const startMs = from.getTime();
   const endMs = to.getTime();
@@ -111,7 +104,6 @@ export function splitByDay(from: Date, to: Date): { day: string; seconds: number
   return slices.filter((s) => s.whole > 0).map((s) => ({ day: s.day, seconds: s.whole }));
 }
 
-/** Adds `from`..`to` to the days (UTC) it fell on. */
 async function charge(db: Db | Tx, workspaceId: string, agentId: string, from: Date, to: Date) {
   for (const { day, seconds } of splitByDay(from, to)) {
     await db
@@ -124,22 +116,17 @@ async function charge(db: Db | Tx, workspaceId: string, agentId: string, from: D
   }
 }
 
-/** Ops in progress per agent, in this process: with one running, the machine didn't pause for being idle. */
 const inflight = new Map<string, number>();
 const busy = (agentId: string) => (inflight.get(agentId) ?? 0) > 0;
-/** The furthest pause deadline an op in progress was given, per agent: a later, shorter op doesn't move it closer. */
 const deadlines = new Map<string, number>();
-/** Sandboxes whose last `setNetwork` failed ambiguously before confirmed destruction in DB. */
 const uncertainNetworkSandboxes = new Set<string>();
 const effectiveCloudNetwork = (row: EnvironmentRow): NetworkPolicyFrame | null =>
   row.cloudSandboxId && uncertainNetworkSandboxes.has(row.cloudSandboxId) ? null : row.cloudNetwork;
 
-/** Test-only hook to simulate a process restart dropping in-memory uncertain sandbox tracking. */
 export function resetUncertainNetworkSandboxesForTest() {
   uncertainNetworkSandboxes.clear();
 }
 
-/** Confirmed persisted deadline when present; legacy rows (`cloudPauseAt IS NULL`) fall back to `cloudSeenAt + idleMs`. */
 const pauseDeadlineFor = (row: EnvironmentRow, idleMs: number) =>
   row.cloudPauseAt ? row.cloudPauseAt.getTime() : (row.cloudSeenAt?.getTime() ?? 0) + idleMs;
 
@@ -176,7 +163,6 @@ async function closeSession(
   });
 }
 
-/** An open session whose automatic pause has passed: closes it and charges up to the pause. */
 async function settleIfOpen(
   deps: AppDeps,
   workspaceId: string,
@@ -195,7 +181,6 @@ async function settleIfOpen(
   return fresh ?? row;
 }
 
-/** Seconds used in the day and in the month, with the open session up to `now`. */
 async function readUsed(db: Db | Tx, row: EnvironmentRow | undefined, agentId: string, now: Date) {
   const [today] = await db
     .select({ s: cloudUsage.seconds })
@@ -205,12 +190,10 @@ async function readUsed(db: Db | Tx, row: EnvironmentRow | undefined, agentId: s
     .select({ s: sql<number>`coalesce(sum(${cloudUsage.seconds}), 0)::int` })
     .from(cloudUsage)
     .where(and(eq(cloudUsage.agentId, agentId), like(cloudUsage.day, `${monthOf(now)}-%`)));
-  // The open session may have started last month: the month counts only this month's part.
   const monthStart = Date.parse(`${monthOf(now)}-01T00:00:00.000Z`);
   const open = row?.cloudSince
     ? Math.max(0, Math.round((now.getTime() - Math.max(monthStart, row.cloudSince.getTime())) / 1000))
     : 0;
-  // The open session may have started yesterday: the day counts only today's part.
   const midnight = Date.parse(`${dayOf(now)}T00:00:00.000Z`);
   const openToday = row?.cloudSince
     ? Math.max(0, Math.round((now.getTime() - Math.max(midnight, row.cloudSince.getTime())) / 1000))
@@ -239,14 +222,7 @@ async function usageSnapshot(deps: AppDeps, workspaceId: string, agentId: string
   );
 }
 
-/**
- * Pauses or deletes the machine and, once the provider confirmed it, closes the open session and charges up to now.
- * When the provider refuses (or the installation has none now), nothing is forgotten: the session keeps counting
- * until the machine's own idle pause, and a machine that wasn't deleted keeps its id, so the next close tries again.
- * In the agent's turn with the admissions: a machine an op is opening is closed once it has its id, and the
- * decision reads the environment again there (a delete skips an agent back on the cloud, a pause one started
- * again). Returns whether the machine is closed.
- */
+/** Pauses or deletes the machine and charges session on confirmation; retains session/id on failure for retry. */
 export function closeCloud(deps: AppDeps, agentId: string, how: "pause" | "kill"): Promise<boolean> {
   return oneAtATime(agentId, async () => {
     const [row] = await deps.db
@@ -307,19 +283,7 @@ async function closeNow(
   return true;
 }
 
-/**
- * Reconciles a cloud agent's machine against the current effective network policy.
- * - Widening on a running machine writes `cloudNetwork: null` before calling `setNetwork` (write-ahead
- *   invalidation) and updates `cloudNetwork` after success; if write-ahead fails, `setNetwork` is never called.
- *   On `setNetwork` or final DB write failure it pauses (or kills) fail-closed while DB already holds `null`.
- * - Tightening on a running machine pauses immediately (falling back to kill) and preserves the previous
- *   `cloudNetwork` so the next admission kills and recreates cleanly.
- * - Unknown (`cloudNetwork === null`) or uncertain sandboxes are always killed when the effective policy is not
- *   `open`, even if paused/idle-settled or after a server restart; under `open` (when not uncertain in memory)
- *   a running sandbox with `cloudNetwork === null` applies `setNetwork(id, open)` and persists `open`.
- * - Orphaned/retained sandboxes (`!row.cloud && row.cloudSandboxId`) left behind after a failed delete kill
- *   are always force-killed regardless of network mode or idle expiry.
- */
+/** Reconciles cloud sandbox network policy: write-ahead `cloudNetwork: null` before widening; pauses/kills on tighten; kills unknown or orphaned sandboxes when not `open`. */
 export function reconcileCloudNetwork(deps: AppDeps, workspaceId: string, agentId: string): Promise<boolean> {
   return oneAtATime(agentId, async () => {
     const [row] = await deps.db
@@ -335,8 +299,6 @@ export function reconcileCloudNetwork(deps: AppDeps, workspaceId: string, agentI
     const network = await networkPolicyFor(deps, { workspaceId, agentId, sectorId: null });
     if (sameNetworkPolicy(storedNetwork, network)) return true;
     if (uncertain || (row.cloudNetwork === null && network.mode !== "open")) {
-      // Previous widening failed ambiguously or DB holds unknown `cloudNetwork: null`: always kill when the
-      // policy is not `open` (or still uncertain in memory), even if paused/idle-settled or after a restart.
       const killed = await closeNow(deps, row, "kill");
       if (!killed && row.cloudNetwork !== null) {
         await deps.db
@@ -354,8 +316,7 @@ export function reconcileCloudNetwork(deps: AppDeps, workspaceId: string, agentI
       return (await closeNow(deps, row, "pause")) || (await closeNow(deps, row, "kill"));
     }
     if (!deps.cloud) return false;
-    // Write-ahead invalidation: durably persist `cloudNetwork: null` before mutating the provider.
-    // If this write fails, abort without calling `setNetwork` so DB stays 100% truthful across restarts.
+    // Write-ahead invalidation: persist `cloudNetwork: null` before calling `setNetwork`; abort on DB failure.
     if (row.cloudNetwork !== null) {
       try {
         await deps.db
@@ -376,7 +337,6 @@ export function reconcileCloudNetwork(deps: AppDeps, workspaceId: string, agentI
       return true;
     } catch (err) {
       log.warn("cloud.reconcile_network_failed", { err, agentId });
-      // DB already durably contains `cloudNetwork: null` from the write-ahead step above.
       uncertainNetworkSandboxes.add(id);
       const closed = (await closeNow(deps, row, "pause")) || (await closeNow(deps, row, "kill"));
       if (closed) uncertainNetworkSandboxes.delete(id);
@@ -385,10 +345,8 @@ export function reconcileCloudNetwork(deps: AppDeps, workspaceId: string, agentI
   });
 }
 
-/** Reconciles every cloud sandbox in `workspaceId` after a workspace network/sandbox policy update. */
 export async function reconcileWorkspaceCloudNetwork(deps: AppDeps, workspaceId: string): Promise<boolean> {
-  // Include rows whose cloudSandboxId is still null so admissions mid-create queue and reconcile right after,
-  // and rows whose cloud flag was cleared while a cloudSandboxId is still retained after a failed kill.
+  // Include in-flight creates (null sandboxId) and retained orphans after failed kills.
   const rows = await deps.db
     .select({ agentId: agentEnvironments.agentId })
     .from(agentEnvironments)
@@ -402,7 +360,6 @@ export async function reconcileWorkspaceCloudNetwork(deps: AppDeps, workspaceId:
   return results.every(Boolean);
 }
 
-/** What the screen shows: the machine's state and the minutes used against the day's limit and the month's budget. */
 export async function cloudUsageOf(
   deps: AppDeps,
   workspaceId: string,
@@ -428,10 +385,6 @@ export async function cloudUsageOf(
   };
 }
 
-/**
- * Opening the session (checking the limit, starting or creating the machine), closing it, settling usage,
- * reconciling network policies and an op's end are one at a time per agent, in this process.
- */
 const opening = new Map<string, Promise<unknown>>();
 async function oneAtATime<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
   const before = opening.get(agentId) ?? Promise.resolve();
@@ -445,12 +398,6 @@ async function oneAtATime<T>(agentId: string, fn: () => Promise<T>): Promise<T> 
   }
 }
 
-/**
- * A session on the agent's machine: checks the limit, opens the session (creates or starts the machine again),
- * applies the workspace's and the agent's network, runs `fn` and moves the automatic pause back to the idle time.
- * `opMs`: how long the op may take (the machine doesn't pause in the middle of it). `note`: the machine was gone
- * or replaced under a tightened network policy.
- */
 async function withCloud<T>(
   deps: AppDeps,
   input: { workspaceId: string; agentId: string; opMs: number; signal?: AbortSignal },
@@ -467,7 +414,6 @@ async function withCloud<T>(
       .where(eq(agentEnvironments.agentId, agentId));
     if (!found || found.workspaceId !== workspaceId || !found.cloud)
       throw new ToolInputError("You have no environment. Ask a person to give you one in your settings.");
-    // Read in the same turn as every other admission: an op that waited behind environment_stop doesn't run.
     if (found.status === "stopped")
       throw new ToolInputError("Your environment is stopped. Call environment_start first.");
     if (found.status === "archived") throw new ToolInputError("Not done: this agent was archived.");
@@ -487,7 +433,6 @@ async function withCloud<T>(
     const idleMs = limits.idleMinutes * MIN;
     const monthly = snap.month >= limits.monthlyMinutes * 60;
     if (monthly || snap.day >= limits.dailyMinutes * 60) {
-      // An op still running keeps its machine: the idle pause comes after it ends.
       if (row.cloudSince && !busy(agentId)) await closeNow(deps, row, "pause");
       throw new ToolInputError(
         monthly
@@ -498,8 +443,6 @@ async function withCloud<T>(
     let network = await networkPolicyFor(deps, { workspaceId, agentId, sectorId: null });
     let id = row.cloudSandboxId;
     let note: string | null = null;
-    // Never longer than what is left of the day's limit or the month's budget, never shorter than an op in
-    // progress was promised.
     const leftMs =
       Math.min(limits.monthlyMinutes * 60 - snap.month, limits.dailyMinutes * 60 - snap.day) * 1000;
     const promised = Math.max(0, (deadlines.get(agentId) ?? 0) - now.getTime());
@@ -570,8 +513,7 @@ async function withCloud<T>(
 
       const storedNetwork = effectiveCloudNetwork(row);
       if (id && !isNetworkTightened(storedNetwork, network) && dbCloudNetwork !== null) {
-        // Write-ahead invalidation: durably persist `cloudNetwork: null` before calling resume/keepAlive/setNetwork.
-        // If this write fails, abort immediately with zero provider mutations.
+        // Write-ahead invalidation before resume/keepAlive/setNetwork; abort on DB failure.
         await deps.db
           .update(agentEnvironments)
           .set({ cloudNetwork: null, updatedAt: deps.now() })
@@ -681,7 +623,6 @@ async function withCloud<T>(
           }
         }
       } else if (id && isNetworkTightened(storedNetwork, network)) {
-        // Active sandbox with tighter or unknown policy: close/kill immediately and create a clean one.
         if (!(await closeNow(deps, row, "kill", markClosed))) {
           throw new Error("Could not replace the cloud sandbox after a network policy restriction.");
         }
@@ -791,7 +732,6 @@ async function withCloud<T>(
           throw dbErr;
         }
       }
-      // The network may have changed since the last time (a domain allowed, a workspace that turned it off).
       try {
         await provider.setNetwork(id, network);
         await deps.db
@@ -799,8 +739,7 @@ async function withCloud<T>(
           .set({ cloudNetwork: network, updatedAt: deps.now() })
           .where(and(eq(agentEnvironments.agentId, agentId), eq(agentEnvironments.cloudSandboxId, id)));
       } catch (err) {
-        // Fail closed even when another op is in flight: never let processes continue under stale rules.
-        // DB already durably contains `cloudNetwork: null` from the write-ahead step (or createFresh) above.
+        // Fail closed even with another op in flight; DB already holds `cloudNetwork: null`.
         uncertainNetworkSandboxes.add(id);
         try {
           const [fresh] = await deps.db
@@ -844,7 +783,6 @@ async function withCloud<T>(
         }
         throw new ToolInputError("The run was stopped before the cloud command started.");
       }
-      // Counts the op before letting go of the turn: whoever comes next doesn't close the session as idle mid-op.
       inflight.set(agentId, (inflight.get(agentId) ?? 0) + 1);
       admitted = true;
       return { id, note, deadlineAt: activeDeadlineAt };
@@ -860,17 +798,12 @@ async function withCloud<T>(
   try {
     return { data: await fn(provider, id, remainingMs), note };
   } finally {
-    // In the agent's turn: an op admitted meanwhile sets its own deadline after this one, not before.
     await oneAtATime(agentId, () => endOp(deps, provider, { workspaceId, agentId, id })).catch((err) =>
       log.warn("cloud.end_failed", { err, agentId }),
     );
   }
 }
 
-/**
- * The end of an op: the last one moves the automatic pause back to the idle time, never past what is left of the
- * day's limit or the month's budget. With less left than that, the machine pauses now, so the bill stops there.
- */
 async function endOp(
   deps: AppDeps,
   provider: ComputerProvider,
@@ -941,7 +874,6 @@ async function endOp(
   }
 }
 
-/** A file or command op on the agent's machine (the same ones a paired runner takes). */
 export async function cloudCall<O extends CloudOp>(
   deps: AppDeps,
   input: { workspaceId: string; agentId: string; op: O; args: OpArgs<O>; timeoutMs?: number } & CloudCallOpts,
@@ -954,7 +886,6 @@ export async function cloudCall<O extends CloudOp>(
       connectTimeoutMs: remainingMs(),
     }),
   );
-  // The machine was made again: the command says so on stderr, as the runner warns about a read-only folder.
   if (note && input.op === "exec") {
     const r = data as CloudResults["exec"];
     r.stderr = `${note}\n${r.stderr}`;
@@ -962,7 +893,6 @@ export async function cloudCall<O extends CloudOp>(
   return data;
 }
 
-/** An action on the machine's screen, in the same session and the same minute count as the commands. */
 export async function cloudScreen(
   deps: AppDeps,
   input: { workspaceId: string; agentId: string; action: ScreenAction; signal?: AbortSignal },

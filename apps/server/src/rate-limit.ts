@@ -1,5 +1,3 @@
-// In-process keyed sliding-window rate limiter with bounded bucket memory.
-
 export interface RateLimitConfig {
   max: number;
   windowMs: number;
@@ -9,9 +7,7 @@ export interface RateLimitConfig {
 export type RateLimitVerdict = { ok: true } | { ok: false; retryAfterSeconds: number };
 
 export interface SlidingWindowLimiter {
-  /** Rejects without consuming a slot if the key is already at `max` in the current window. */
   check(key: string, now: number): RateLimitVerdict;
-  /** Records a hit when within the window; otherwise returns `retryAfterSeconds`. */
   take(key: string, now: number): RateLimitVerdict;
 }
 

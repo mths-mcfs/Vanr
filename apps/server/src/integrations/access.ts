@@ -1,7 +1,4 @@
-// An agent's access: raw scopes (agent_grants) and the per-resource view the screen uses. The Principal Agent reads
-// as having no connector scope and no own account, whatever is stored (`grantsOf`, `agentConnections`).
-// `*` grants everything; `tool:x` grants and `deny:x` denies a tool by name; on a connection,
-// `connector:*` is the whole connection and `<base>:read|write` a level.
+// Principal Agent always resolves with no connector scopes or own accounts, regardless of stored grants.
 import type { AccessInput, AccessLevel, AgentAccess, ScopeGrant } from "@vanr/contract";
 import type { ChannelRule } from "@vanr/engine/action-credential";
 import { type Db, schema } from "@vanr/engine/db";
@@ -25,7 +22,6 @@ async function storedGrants(db: Db, agentId: string): Promise<ScopeGrant[]> {
   return rows.sort((a, b) => (a.connectionId + a.scope).localeCompare(b.connectionId + b.scope));
 }
 
-/** Whether the agent is its workspace's Principal Agent now (archived or not). */
 async function isPrincipal(db: Db, agentId: string): Promise<boolean> {
   const [row] = await db.select({ isPrimary: agents.isPrimary }).from(agents).where(eq(agents.id, agentId));
   return row?.isPrimary === true;
@@ -44,7 +40,6 @@ function principalGrants(stored: readonly ScopeGrant[]): ScopeGrant[] {
   return [...scopes].sort().map((scope) => ({ connectionId: "", scope }));
 }
 
-/** The agent's scopes as every reader applies them: the Principal Agent's carry no connector (`principalGrants`). */
 export async function grantsOf(db: Db, agentId: string): Promise<ScopeGrant[]> {
   const stored = await storedGrants(db, agentId);
   return (await isPrincipal(db, agentId)) ? principalGrants(stored) : stored;
@@ -66,7 +61,6 @@ export async function activeConnections(db: Db, workspaceId: string): Promise<Co
     .orderBy(connections.createdAt);
 }
 
-/** An agent's own accounts. The Principal Agent has none it may use: it never acts through an account. */
 export async function agentConnections(db: Db, agentId: string): Promise<ConnectionRow[]> {
   return (await isPrincipal(db, agentId)) ? [] : ownedConnections(db, agentId);
 }
@@ -80,10 +74,7 @@ export async function ownedConnections(db: Db, agentId: string): Promise<Connect
     .orderBy(connections.createdAt);
 }
 
-/**
- * The agent's channel rules in its workspace (seam 7): each one only lowers, in its channel, what the workspace
- * granted on a connection, a mailbox or a database (`*` = all of them).
- */
+/** Channel-scoped rules that can only lower workspace grants on a connection, mailbox, or database (`*` = all). */
 export async function channelRulesOf(db: Db, workspaceId: string, agentId: string): Promise<ChannelRule[]> {
   return db
     .select({
@@ -95,11 +86,7 @@ export async function channelRulesOf(db: Db, workspaceId: string, agentId: strin
     .where(and(eq(agentChannelAccess.agentId, agentId), eq(agentChannelAccess.workspaceId, workspaceId)));
 }
 
-/**
- * Writes the whole list (replaces what was there). `grants` may be computed from the current list: it is read
- * under the agent's row lock, so two saves of the same agent's access don't lose each other's change. A list
- * the caller computed from its own read comes with that read's version, checked under the same lock.
- */
+/** Replaces the full grant list under the agent's row lock so concurrent saves do not overwrite each other. */
 export async function replaceGrants(
   db: Db,
   workspaceId: string,
@@ -128,7 +115,6 @@ export async function replaceGrants(
   });
 }
 
-/** Scope valid for the workspace: a known built-in, a special one, or one of its active connections. */
 export function validateGrants(
   grants: readonly ScopeGrant[],
   active: readonly ConnectionRow[],
@@ -185,7 +171,6 @@ export function accessView(grants: readonly ScopeGrant[], active: readonly Conne
   };
 }
 
-/** Applies the access PUT over the current scopes and returns the new list. */
 export function applyAccessInput(
   current: readonly ScopeGrant[],
   input: AccessInput,
@@ -229,11 +214,8 @@ export function applyAccessInput(
   return next;
 }
 
-/** What the agent may use, already resolved for the runtime. */
 interface Allowance {
-  /** Built-in tool granted? */
   builtin(tool: string): boolean;
-  /** Level granted on a connection (null = nothing). */
   connection(conn: ConnectionRow): "read" | "write" | null;
   denied(tool: string): boolean;
 }
@@ -253,7 +235,6 @@ export function allowance(grants: readonly ScopeGrant[]): Allowance {
       const scope = builtinScopeOf(tool);
       if (scope === null) return true;
       const area = scope.slice(0, scope.indexOf(":"));
-      // Writing in an area includes reading in it.
       return (
         all || own.has(scope) || named("tool", tool) || (scope.endsWith(":read") && own.has(`${area}:write`))
       );

@@ -1,6 +1,4 @@
-// SMTP sending over Nodemailer's connection: TLS from the start, STARTTLS or plain text, and one message per
-// connection. The envelope goes as it was approved: nothing parses it, and either every recipient is accepted or
-// nothing is sent.
+// Single-message-per-connection SMTP sender: sends the approved envelope verbatim (all-or-nothing recipients).
 import { once } from "node:events";
 import { connect, isIP } from "node:net";
 import { Readable } from "node:stream";
@@ -21,28 +19,18 @@ export class SmtpError extends Error {
 export interface SmtpOptions {
   host: string;
   port: number;
-  /**
-   * `tls`: TLS from the start (465). `starttls`: upgrades to TLS after EHLO (587). `none`: plain text, only
-   * when the installation allows it (`policy.allowPlaintext`).
-   */
   security: "tls" | "starttls" | "none";
-  /** Where the connection may go: checked by `socketAddress` before connecting, to the IP it checked. */
   policy: NetPolicy;
   user: string;
   password: string;
   timeoutMs?: number;
 }
 
-/** One bare `addr-spec` of two dot-atoms: no display name, list, group, comment, quoted string or domain literal. */
 const ATOM = String.raw`[^\s\p{Cc}<>()[\],;:\\"@.]+`;
 const BARE_ADDRESS = new RegExp(`^${ATOM}(?:\\.${ATOM})*@${ATOM}(?:\\.${ATOM})*$`, "u");
 
-/** True when `address` is one bare `addr-spec` with no group, colon, display name, comment, or control chars. */
 export const isBareAddress = (address: string): boolean => BARE_ADDRESS.test(address);
 
-/**
- * Strips trailing dots and IPv6 brackets and lowercases a host string before IP checks and TLS SNI.
- */
 export function normalizeMailHost(host: string): string {
   return host
     .trim()
@@ -52,9 +40,6 @@ export function normalizeMailHost(host: string): string {
     .toLowerCase();
 }
 
-/**
- * TLS SNI value per RFC 6066 §3: normalized DNS hostname without trailing dot, or undefined for IP literals.
- */
 export function tlsServerName(host: string): string | undefined {
   const normalized = normalizeMailHost(host);
   if (!normalized || isIP(normalized)) return undefined;
@@ -82,7 +67,6 @@ const KINDS: Record<string, SmtpError["kind"]> = {
   ETIMEDOUT: "unreachable",
 };
 
-/** Transport-independent error thrown when a send may have been accepted by the provider. */
 export class MailSendUncertainError extends HttpError {
   constructor(message = "Mail delivery outcome is unknown") {
     super(502, "mail.send_uncertain", message);
@@ -91,7 +75,6 @@ export class MailSendUncertainError extends HttpError {
 }
 
 const ambiguousSmtpErrors = new WeakSet<Error>();
-/** True when a send failed after dispatch without a definitive refusal (delivery outcome unknown). */
 export const isMailSendUncertain = (err: unknown): boolean =>
   err instanceof MailSendUncertainError || (err instanceof Error && ambiguousSmtpErrors.has(err));
 /** @deprecated Use `isMailSendUncertain`. */

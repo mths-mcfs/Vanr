@@ -1,7 +1,3 @@
-// The runners' connections and the RPC over them. `call` sends a `request` and waits for the `result`; a
-// caller that asked for a stream gets the `output` frames on the way. A runner serves at most MAX_INFLIGHT
-// requests at a time; the rest wait for a slot here. If the runner drops, everything pending fails with `offline`.
-
 import type { RunTerminalReason } from "@vanr/contract";
 import { newId } from "@vanr/engine/ids";
 import {
@@ -42,18 +38,13 @@ export interface RunnerSocketData {
   lastFrameAt: number;
   helloTimer: ReturnType<typeof setTimeout> | null;
   pingTimer: ReturnType<typeof setInterval> | null;
-  /** The close handler ran: an `hello` still awaiting must not register it nor arm a timer. */
   closed: boolean;
 }
 
-/** Connection transitions a runner may have waiting at once; a runner reconnecting in a loop past it is turned away (close 1013). */
 export const MAX_TRANSITIONS = 8;
-/** Single-controller lease TTL for interactive terminal keyboard takeover (refreshed on input/resize). */
 export const TERMINAL_LEASE_MS = 2 * 60_000;
-/** Token bucket rate limit for keyboard input chunks per active interactive terminal session. */
 export const TERMINAL_INPUT_RATE_PER_SEC = 40;
 export const TERMINAL_INPUT_BURST = 60;
-/** Max UTF-8 bytes kept in the ephemeral in-memory live-only output buffer per active attempt. */
 export const TERMINAL_LIVE_BUFFER_MAX_BYTES = 64 * 1024;
 
 export interface TerminalLiveChunk {
@@ -75,7 +66,6 @@ export interface TerminalBinding {
   runId: string;
   attemptId: string;
   initiatedBy: string | null;
-  /** Invoked synchronously before forwarding human `terminal.input` to the runner. */
   onInput?: () => void;
 }
 
@@ -116,7 +106,6 @@ interface ActiveTerminal {
   leaseExpiresAt: number | null;
   inputBucket: InputBucket;
   onInput?: () => void;
-  /** Ephemeral live-only output buffer (post-input chunks, NEVER persisted to DB/run_events). */
   liveChunks: { endOffset: number; data: string; bytes: number }[];
   liveBytes: number;
   liveOffset: number;
@@ -140,7 +129,6 @@ const clampRows = (rows: number) =>
 
 export type RunnerSocket = ServerWebSocket<RunnerSocketData>;
 
-/** The runner's refusals that it answers before it starts what was asked: nothing of the request happened. */
 const REFUSED_BEFORE_START: ReadonlySet<RunnerErrorCode> = new Set([
   "no_slot",
   "paused",
@@ -152,7 +140,6 @@ const REFUSED_BEFORE_START: ReadonlySet<RunnerErrorCode> = new Set([
 ]);
 
 export class RunnerCallError extends Error {
-  /** The request reached the runner (it failed after the send): what it asked for may have happened. */
   reached = false;
   constructor(
     readonly code: RunnerErrorCode,
@@ -162,15 +149,12 @@ export class RunnerCallError extends Error {
   }
 }
 
-/** Agent tool called by the harness on the runner during a `harness.turn`. */
 type HarnessToolHandler = (name: string, input: unknown) => Promise<{ content: string; isError: boolean }>;
 
 interface Pending {
   runnerId: string;
   op: RunnerOp;
-  /** The connection the request went out on: only frames from it count for the request. */
   socket: RunnerSocket;
-  /** The agent the request is for (null: the runner itself). */
   agentId: string | null;
   resolve: (data: unknown) => void;
   reject: (err: RunnerCallError) => void;
@@ -188,19 +172,12 @@ interface CallOptions {
   onHarnessTool?: HarnessToolHandler;
   signal?: AbortSignal;
   authorized?: () => boolean;
-  /** Binds an `exec` request to its workspace/run/attempt so interactive terminal input can route to it. */
   terminal?: TerminalBinding;
-  /** The sector the request runs for, as `authorizeSectorScope` checked it; only a runner with the feature gets it. */
   sector?: AuthorizedSectorScope;
-  /** A key the caller keeps across retries (its own durable step): the runner answers a repeat with the first result. */
   idempotencyKey?: string;
 }
 
-/**
- * The capabilities a request needs from the runner. A runner without them would drop the sector (it does not know
- * the field), the op, or refuse the sector acting with no agent, so the request never goes out: it fails closed
- * until the runner updates itself.
- */
+/** Fails closed if the connected runner lacks required capabilities for the frame or sector op. */
 function missingFeature(
   has: (feature: string) => boolean,
   op: RunnerOp,
@@ -228,10 +205,8 @@ function missingFeatureError(feature: string): RunnerCallError {
   );
 }
 
-/** Room past a validation's own time limit for its snapshot and its answer. */
 const VALIDATE_RUN_ALLOWANCE_MS = 15_000;
 
-/** The call's deadline when the caller names none: a validation gets its own time limit plus the allowance. */
 export function defaultDeadlineMs(op: RunnerOp, args: Record<string, unknown>): number {
   if (op !== "validate.run") return 60_000;
   const asked = typeof args.timeoutSeconds === "number" ? args.timeoutSeconds : VALIDATE_RUN_DEFAULT_SECONDS;
@@ -240,14 +215,9 @@ export function defaultDeadlineMs(op: RunnerOp, args: Record<string, unknown>): 
 
 const IDEMPOTENT: ReadonlySet<string> = new Set(IDEMPOTENT_OPS);
 const SECTOR_SELF: ReadonlySet<string> = new Set(SECTOR_PRINCIPAL_OPS);
-/** The ops a `removalSectorScope` goes with: they only take something out of the sector's partition. */
 const REMOVAL_OPS: ReadonlySet<string> = new Set(["secret.remove", "staging.discard"]);
 
-/**
- * Why the runner would drop the request's frame (it parses it whole, so the call would just time out), or why
- * the scope does not belong to this call: it was authorized for one agent on one runner, or for the sector itself
- * (no agent on the call, and only a validation or a staging).
- */
+/** Rejects malformed frames or mismatched agent/runner/principal sector scopes before send. */
 function invalidRequest(runnerId: string, op: RunnerOp, opts: CallOptions): string | null {
   const key = opts.idempotencyKey;
   if (key !== undefined && (!IDEMPOTENCY_KEY_RE.test(key) || !IDEMPOTENT.has(op)))
@@ -277,17 +247,10 @@ export class RunnerHub {
     { agentId: string | null; go: () => void; cancel: (err: RunnerCallError) => void }[]
   >();
   private readonly grants = new Map<string, object>();
-  /** Connections the server cut (revoked, removed, re-paired): nothing they send counts any more. */
   private readonly cut = new WeakSet<RunnerSocket>();
-  /** Each runner's connection transitions, one at a time: the tail of the chain and how many wait on it. */
   private readonly transitions = new Map<string, { tail: Promise<void>; size: number }>();
 
-  /**
-   * Runs `step` after the runner's earlier connection transitions (a hello that registers, a close that
-   * unregisters, each with its writes and presence events), so a close never runs in the middle of a hello.
-   * Per runner: the others don't wait. False when the runner already has MAX_TRANSITIONS waiting (the step
-   * doesn't run); the entry goes away once nothing is waiting.
-   */
+  /** Serializes per-runner connect/disconnect transitions (capped at MAX_TRANSITIONS). */
   transition(runnerId: string, step: () => Promise<void>): Promise<boolean> {
     const queue = this.transitions.get(runnerId) ?? { tail: Promise.resolve(), size: 0 };
     if (queue.size >= MAX_TRANSITIONS) return Promise.resolve(false);
@@ -303,17 +266,14 @@ export class RunnerHub {
     return queue.tail.then(() => true);
   }
 
-  /** The runners with a transition waiting (tests). */
   pendingTransitions(): number {
     return this.transitions.size;
   }
 
-  /** Resolves when every runner's transitions ran (the server's stop waits for it). */
   async settled(): Promise<void> {
     while (this.transitions.size) await Promise.all([...this.transitions.values()].map((q) => q.tail));
   }
 
-  /** The socket closed: what it had pending fails now, before its turn to unregister comes. */
   failSocket(ws: RunnerSocket) {
     for (const [id, p] of this.pending) {
       if (p.socket !== ws) continue;
@@ -327,12 +287,10 @@ export class RunnerHub {
     }
   }
 
-  /** What the connected runner said it can do beyond the protocol, in its hello. */
   has(runnerId: string, feature: string): boolean {
     return this.features.get(runnerId)?.includes(feature) ?? false;
   }
 
-  /** Whether the connected runner explicitly opted in to local Code Mode (`codeMode: true`). */
   hasCodeMode(runnerId: string): boolean {
     return this.codeModes.get(runnerId) === true;
   }
@@ -345,7 +303,6 @@ export class RunnerHub {
     return [...this.sockets.keys()];
   }
 
-  /** Registers the runner's connection and returns the previous one (which must be rejected with `replaced`). */
   register(
     runnerId: string,
     ws: RunnerSocket,
@@ -363,7 +320,6 @@ export class RunnerHub {
     return previous && previous !== ws ? previous : null;
   }
 
-  /** Removes the connection (if it is still the current one). Returns true when the runner went offline. */
   unregister(ws: RunnerSocket): boolean {
     const id = ws.data.runnerId;
     if (!id || this.sockets.get(id) !== ws) return false;
@@ -396,14 +352,12 @@ export class RunnerHub {
     ws.close(code, "closed");
   }
 
-  /** The socket is the runner's current connection and the server didn't cut it. */
   isCurrent(ws: RunnerSocket): boolean {
     return (
       !ws.data.closed && !this.cut.has(ws) && !!ws.data.runnerId && this.sockets.get(ws.data.runnerId) === ws
     );
   }
 
-  /** Captures the connection and access under which an operation was authorized, including before DB waits. */
   authorization(runnerId: string, agentId?: string): () => boolean {
     const keys = [runnerId, `${runnerId}/${agentId ?? ""}`];
     const grants = keys.map((key) => this.grants.get(key));
@@ -418,7 +372,6 @@ export class RunnerHub {
     if (used >= MAX_INFLIGHT) {
       await new Promise<void>((resolve, reject) => {
         const list = this.waiting.get(runnerId) ?? [];
-        // A reused signal keeps no listener once the slot comes: `go` takes it off.
         const cancel = (err: RunnerCallError) => {
           signal?.removeEventListener("abort", onAbort);
           this.waiting.set(
@@ -455,7 +408,6 @@ export class RunnerHub {
     opts: CallOptions = {},
   ): Promise<T> {
     const canceled = () => new RunnerCallError("canceled", "Canceled");
-    // A request whose caller already gave up never goes out.
     if (opts.signal?.aborted) throw canceled();
     if (!this.isOnline(runnerId)) throw new RunnerCallError("offline", "The runner is offline");
     const missing = missingFeature((f) => this.has(runnerId, f), op, args as Record<string, unknown>, opts);
@@ -471,8 +423,7 @@ export class RunnerHub {
       if (opts.signal?.aborted) throw canceled();
       if (!authorized()) throw new RunnerCallError("canceled", "Canceled: the access it ran under changed");
       return await new Promise<T>((resolve, reject) => {
-        // Given up while waiting: the runner is told to stop, the deadline goes and the call ends now; an answer
-        // that comes after it finds no request and is dropped.
+        // On abort, tell the runner to stop and drop the pending entry immediately.
         onAbort = () => {
           const p = this.pending.get(id);
           if (!p) return;
@@ -559,20 +510,17 @@ export class RunnerHub {
         } else delivered = true;
       });
     } catch (err) {
-      // A timeout, a cancel, the runner dropping or its error answer: the request had gone out. A refusal the
-      // runner gives before doing anything (busy, paused, turned off) didn't start it.
+      // Only `REFUSED_BEFORE_START` guarantees the request did not execute.
       if (delivered && err instanceof RunnerCallError && !REFUSED_BEFORE_START.has(err.code))
         err.reached = true;
       throw err;
     } finally {
-      // However the call ended (result, error, deadline, runner gone, server stopping).
       this.deleteTerminal(id);
       opts.signal?.removeEventListener("abort", onAbort);
       release();
     }
   }
 
-  /** The answer to a request: it counts only from the runner the request went to (another one's is dropped). */
   onResult(
     from: RunnerSocket,
     frame:
@@ -592,7 +540,6 @@ export class RunnerHub {
     else p.reject(new RunnerCallError(frame.error.code, frame.error.message));
   }
 
-  /** A piece of a request's output (and optional PTY lifecycle state): only from the runner the request went to. */
   onOutput(
     from: RunnerSocket,
     frame: { id: string; stream: "stdout" | "stderr"; chunk: string; terminal?: TerminalState },
@@ -609,8 +556,7 @@ export class RunnerHub {
       ownedTerm.interactive = true;
       ownedTerm.reason = frame.terminal.reason ?? "pty";
     }
-    // Deliver any chunk carried on this frame BEFORE closing the terminal so the final output tail reaches
-    // live SSE subscribers prior to EOF.
+    // Deliver trailing chunk before closing the terminal so SSE receives it before EOF.
     if (frame.chunk) p.onOutput?.(frame.stream, frame.chunk);
     if (ownedTerm && frame.terminal && !(frame.terminal.state === "ready" && frame.terminal.interactive)) {
       ownedTerm.interactive = false;
@@ -721,11 +667,6 @@ export class RunnerHub {
     return true;
   }
 
-  /**
-   * Appends post-input interactive PTY output to the ephemeral in-memory live buffer (capped at 64 KB)
-   * strictly while an active unexpired lease is held, and fans out exclusively to active subscribers
-   * whose `(userId, leaseId)` still matches the holder.
-   */
   pushTerminalLiveOutput(
     workspaceId: string,
     runId: string,
@@ -736,7 +677,6 @@ export class RunnerHub {
     if (!data) return;
     const term = this.terminalForRun(workspaceId, runId, now);
     if (!term || term.attemptId !== attemptId || !term.interactive) return;
-    // Never buffer or fan out output when no unexpired lease is currently held.
     if (term.controllerUserId === null || term.leaseId === null) return;
     if (term.liveBufferLeaseId !== term.leaseId) {
       this.clearLiveBuffer(term);
@@ -766,10 +706,6 @@ export class RunnerHub {
     }
   }
 
-  /**
-   * Subscribes the authorized active lease holder to ephemeral post-input PTY output after `afterOffset`.
-   * Rejects anyone who does not hold the exact `(userId, attemptId, leaseId)`.
-   */
   subscribeTerminalLiveOutput(
     workspaceId: string,
     runId: string,
@@ -877,7 +813,6 @@ export class RunnerHub {
     }
     if (term.controllerUserId !== null) {
       if (term.controllerUserId === userId && term.leaseId === leaseId) {
-        // Idempotent retry of the same tab's acquisition (e.g. after a lost HTTP response).
         term.leaseExpiresAt = now + TERMINAL_LEASE_MS;
         return { ok: true, status: this.getTerminalStatus(workspaceId, runId, now) };
       }
@@ -1003,7 +938,6 @@ export class RunnerHub {
     };
   }
 
-  /** Only valid for the request this same runner is serving. */
   private pendingOf(from: RunnerSocket, id: string): Pending | null {
     const p = this.pending.get(id);
     return p && p.socket === from ? p : null;
@@ -1016,7 +950,6 @@ export class RunnerHub {
     p?.onHarnessEvent?.(frame.event);
   }
 
-  /** The harness called a tool: runs it and returns the result to the runner. */
   onHarnessTool(from: RunnerSocket, frame: { id: string; callId: string; name: string; input: unknown }) {
     const handler = this.pendingOf(from, frame.id)?.onHarnessTool;
     const runnerId = from.data.runnerId ?? "";
@@ -1037,11 +970,7 @@ export class RunnerHub {
     );
   }
 
-  /**
-   * The right a request ran under ended (the agent moved to another runner or lost it, the runner's access was
-   * reduced): its pending requests fail with `canceled` and the runner is told to stop them. With no `agentId`,
-   * every pending request of the runner. `exceptOp` preserves only results already in flight, never queued work.
-   */
+  /** Cancels pending calls on revoked/changed access; `exceptOp` keeps in-flight `access.reduce`. */
   cancelPending(runnerId: string, agentId?: string, exceptOp?: "access.reduce") {
     this.grants.set(agentId === undefined ? runnerId : `${runnerId}/${agentId}`, {});
     for (const w of [...(this.waiting.get(runnerId) ?? [])])
@@ -1073,7 +1002,6 @@ export class RunnerHub {
     }
   }
 
-  /** The server is stopping: every pending call fails and every runner connection closes. */
   closeAll() {
     for (const id of this.sockets.keys()) this.failAll(id, "offline", "The server is stopping");
     for (const ws of this.sockets.values()) ws.close(1001, "server stopping");

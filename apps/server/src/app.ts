@@ -52,25 +52,14 @@ import { createStatic } from "./static";
 import { wikiTxWriter } from "./wiki-official";
 import { registerWorkspaceScope } from "./workspace-scope";
 
-/** Paths that accept multipart (a file upload to the Drive). Every other write is JSON only. */
 const MULTIPART = [/\/files\/files$/, /\/files\/[^/]+\/files$/, /\/wiki\/import\/vault$/];
-/**
- * Auth paths whose request may create a user: email sign-up, social sign-in with an ID token and the OAuth
- * callbacks (the first social login creates the user).
- */
 const CREATES_USER = /^\/api\/auth\/(sign-up\/|sign-in\/social$|callback\/|oauth2\/callback\/)/;
-/** A part of a chunked upload: raw bytes. A form from another site doesn't send that type without a preflight. */
 const RAW_PART = /\/files\/uploads\/[^/]+$/;
-/** Binary XLSX uploads for Bases: raw bytes only (a cross-site HTML form cannot send these types without preflight). */
 const RAW_XLSX = /^\/api\/v1\/workspaces\/[^/]+\/bases(?:\/[^/]+\/tables\/[^/]+)?\/import\.xlsx$/;
 const isRawXlsxType = (type: string) =>
   /^application\/(?:octet-stream|vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet)(?:\s*;|$)/i.test(
     type,
   );
-/**
- * The signed webhooks: they authenticate by their secret's signature, never by the session cookie, and read the body
- * as text, so any content-type is a sender's choice and not a CSRF risk.
- */
 const SIGNED_HOOK = /^\/api\/v1\/(?:hooks|webhooks\/bridges)\//;
 
 function sanitizeAuthRequest(c: Ctx): Request {
@@ -107,9 +96,7 @@ export function createApp(
     await next();
   });
 
-  // Better Auth answers at /api/auth/* in its own format. With closed sign-up, the requests that may
-  // create a user pass the sign-up gate (signup-queue.ts): on a new installation, deciding that a person is
-  // the first user and creating them is one step. With open sign-up, and for a sign-in, nothing waits.
+  // Closed sign-up serializes first-user creation; open sign-up and sign-in bypass the queue.
   const gate = signupGate(deps, opts.signupQueue, opts.firstUser);
   app.on(["GET", "POST"], "/api/auth/*", (c) => {
     const req = sanitizeAuthRequest(c);
@@ -129,12 +116,10 @@ export function createApp(
       edition: deps.config.edition,
       database,
       modules: [],
-      // A first user's INSERT that the database hasn't answered for too long holds sign-up closed.
       signup: opts.firstUser.health(opts.signupQueue.stuckInsertMs),
     });
   });
 
-  // Writes are JSON only: a form from another site cannot send application/json (CSRF).
   app.use("/api/*", async (c, next) => {
     const method = c.req.method;
     if (method === "POST" || method === "PUT" || method === "PATCH") {
@@ -157,8 +142,7 @@ export function createApp(
     await next();
   });
 
-  // Better Auth's session (cookie). App routes that require a login call requireUser. A signed webhook never
-  // reads it: the cookie a browser attaches to a cross-site request neither identifies nor renews anything there.
+  // Signed webhooks authenticate by signature and never read or renew the session cookie.
   app.use("/api/v1/*", async (c, next) => {
     if (SIGNED_HOOK.test(c.req.path)) return next();
     const session = await deps.auth.api.getSession({ headers: c.req.raw.headers });
@@ -170,7 +154,6 @@ export function createApp(
     await next();
   });
 
-  // Cookie-free signed webhooks are mounted before authenticated workspace routes.
   registerDeskWebhooks(app);
 
   registerWorkspaceScope(app);

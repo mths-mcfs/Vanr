@@ -1,10 +1,3 @@
-// HTTP + DB + realtime integration tests for PR-6:
-// - GET /my-work (buckets, archived/closed exclusion, private/sector ACL)
-// - POST /issues/bulk (atomic batch updates, rollback on invisible/forbidden/invalid/subtasks, 100-ID cap,
-//   D4 session cleanup, column auto-delegation rollback)
-// - /work-templates CRUD + atomic apply (project & task templates, D1/D7 ACL, rollback on invalid target)
-// - GET /calendar dueSlots interval overlap (startDate..dueDate, ACL isolation)
-// - /issue-views project scoping, layout-only views without filter predicates, SQL ACL before LIMIT
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type {
   BulkUpdateIssuesResult,
@@ -83,7 +76,6 @@ function statusOf(list: ProjectStatus[], stage: ProjectStatus["stage"]): Project
   );
 }
 
-/** Captures all hub emissions during `fn` without touching socket networking. */
 async function captureHubEvents(fn: () => Promise<void>) {
   const { hub } = server.deps;
   const events: { target: string; type: string; payload: Record<string, unknown> }[] = [];
@@ -168,7 +160,6 @@ beforeAll(async () => {
       jsonInit("POST", { name: "Product Roadmap", sectorId: activeSectorId, visibility: "sector" }),
     ),
   );
-  // Caio is a viewer on privProj; Bia is outside privProj and activeSectorId.
   const addCaio = await api(
     ana,
     `/projects/${privProj.project.id}/members`,
@@ -244,7 +235,6 @@ describe("GET /my-work", () => {
         projectId: privProj.project.id,
         assignee: { type: "person", id: ana.user.id },
       });
-      // Closed (done & canceled) -> excluded.
       const doneTask = await mkTask(ana, {
         title: "Already done",
         projectId: wsProj.project.id,
@@ -259,7 +249,6 @@ describe("GET /my-work", () => {
         assignee: { type: "person", id: ana.user.id },
         dueDate: "2026-11-10",
       });
-      // Archived task -> excluded.
       const archivedTask = await mkTask(ana, {
         title: "Archived work",
         projectId: wsProj.project.id,
@@ -269,7 +258,6 @@ describe("GET /my-work", () => {
       expect(
         (await api(ana, `/issues/${archivedTask.id}`, jsonInit("PATCH", { archived: true }))).status,
       ).toBe(200);
-      // Task inside an archived project -> excluded.
       const inArchivedProj = await mkTask(ana, {
         title: "In archived project",
         projectId: archivedProj.project.id,
@@ -280,21 +268,18 @@ describe("GET /my-work", () => {
         (await api(ana, `/projects/${archivedProj.project.id}`, jsonInit("PATCH", { archived: true })))
           .status,
       ).toBe(200);
-      // Assigned to Bia in private project (Bia cannot see privProj!) -> excluded from Bia's my-work.
       const hiddenFromBia = await mkTask(ana, {
         title: "Secret task assigned to Bia",
         projectId: privProj.project.id,
         assignee: { type: "person", id: bia.user.id },
         dueDate: "2026-11-10",
       });
-      // Assigned to Bia in sector project (Bia is not in activeSectorId!) -> excluded from Bia's my-work.
       const hiddenSectorForBia = await mkTask(ana, {
         title: "Sector task assigned to Bia",
         projectId: sectorProj.project.id,
         assignee: { type: "person", id: bia.user.id },
         dueDate: "2026-11-10",
       });
-      // Assigned to Bia in workspace project -> visible in Bia's my-work.
       const visibleForBia = await mkTask(ana, {
         title: "Public task for Bia",
         projectId: wsProj.project.id,
@@ -302,7 +287,6 @@ describe("GET /my-work", () => {
         dueDate: "2026-11-10",
       });
 
-      // Invalid `today` query is rejected with 400.
       expect((await api(ana, "/my-work?today=2026-02-30")).status).toBe(400);
       expect((await api(ana, "/my-work?today=not-a-date")).status).toBe(400);
 
@@ -323,7 +307,6 @@ describe("GET /my-work", () => {
       expect(allAnaIds).not.toContain(inArchivedProj.id);
       expect(allAnaIds).not.toContain(visibleForBia.id);
 
-      // ACL isolation: Bia sees ONLY visibleForBia, never privProj or sectorProj tasks.
       const biaWork = await readJson<MyWorkResponse>(await api(bia, "/my-work?today=2026-11-10"));
       const allBiaIds = [...biaWork.overdue, ...biaWork.today, ...biaWork.upcoming, ...biaWork.noDate].map(
         (i) => i.id,
@@ -364,8 +347,6 @@ describe("POST /issues/bulk", () => {
         priority: "low",
       });
 
-      // 1. Atomic rollback when ONE ID is invisible (Bia passes [t1, hiddenPriv]):
-      // 404, ZERO writes on t1, ZERO realtime events!
       const rollbackEvents = await captureHubEvents(async () => {
         const res = await api(
           bia,
@@ -383,7 +364,6 @@ describe("POST /issues/bulk", () => {
       expect(t1AfterRollback?.priority).toBe("low");
       expect(t1AfterRollback?.labels).toEqual(["keep", "drop"]);
 
-      // 2. Atomic rollback when Caio (viewer on privProj) includes hiddenPriv (403):
       const viewerRes = await api(
         caio,
         "/issues/bulk",
@@ -394,7 +374,6 @@ describe("POST /issues/bulk", () => {
         "low",
       );
 
-      // 3. Atomic rollback on columnId belonging to another project (404):
       const wrongColRes = await api(
         ana,
         "/issues/bulk",
@@ -408,7 +387,6 @@ describe("POST /issues/bulk", () => {
         t1.columnId,
       );
 
-      // 4. Atomic rollback on date range violation (400 issue.date_range):
       await api(ana, `/issues/${t2.id}`, jsonInit("PATCH", { dueDate: "2026-12-01" }));
       const badDateRes = await api(
         ana,
@@ -424,7 +402,6 @@ describe("POST /issues/bulk", () => {
         (await server.deps.db.select().from(issues).where(eq(issues.id, t1.id)))[0]?.startDate,
       ).toBeNull();
 
-      // 5. Atomic rollback when moving a parent that has subtasks across projects (409 issue.has_subtasks):
       const parent = await mkTask(ana, { title: "Parent", projectId: wsProj.project.id });
       await mkTask(ana, { title: "Child", parentId: parent.id });
       const hasSubRes = await api(
@@ -441,7 +418,6 @@ describe("POST /issues/bulk", () => {
         wsProj.project.id,
       );
 
-      // 6. Limit of 100 issueIds (101 rejected with 400):
       const tooMany = await api(
         ana,
         "/issues/bulk",
@@ -452,7 +428,6 @@ describe("POST /issues/bulk", () => {
       );
       expect(tooMany.status).toBe(400);
 
-      // 7. Successful bulk update (status, priority, dates, assignee, labelsAdd/labelsRemove, dedupe):
       const doneCol = statusOf(wsProj.statuses, "done");
       const okEvents = await captureHubEvents(async () => {
         const res = await api(
@@ -487,8 +462,6 @@ describe("POST /issues/bulk", () => {
       expect(t1Done?.completedAt).not.toBeNull();
       expect(t2Done?.labels).toEqual(["keep", "shipped"]);
 
-      // 8. Bulk project move into private project clears delegate and cancels open agent sessions (D4)
-      // and bulk archive sets archivedAt:
       const delegated = await mkTask(ana, {
         title: "Delegated task",
         projectId: wsProj.project.id,
@@ -525,8 +498,6 @@ describe("POST /issues/bulk", () => {
         .select()
         .from(issueSessions)
         .where(eq(issueSessions.issueId, delegated.id));
-      // S5: verify the seeded active session was canceled with `undelegated` and no open sessions remain
-      // (a `create` session started by POST /issues may already have finished as `complete`).
       const seededAfter = sessionsAfter.find((s) => s.id === seededSessionId);
       expect(seededAfter).toMatchObject({ state: "canceled", reason: "undelegated" });
       expect(
@@ -570,7 +541,6 @@ describe("POST /issues/bulk", () => {
         ),
       );
 
-      // Owner doesn't see ana's private channel -> 404 and ZERO sessions opened on `good`.
       const res = await api(
         owner,
         "/issues/bulk",
@@ -623,8 +593,6 @@ describe("POST /issues/bulk", () => {
         const [firstId, secondId] = [t1.id, t2.id].sort();
         if (!firstId || !secondId) throw new Error("Expected two task IDs");
 
-        // Mutate the second task's startDate right as the bulk transaction begins (after read-only planning
-        // passed for both tasks) so the first task opens a DM inside tx and the second triggers rollback.
         let injected = false;
         const origDb = server.deps.db;
         const racingDb = new Proxy(origDb, {
@@ -714,7 +682,6 @@ describe("POST /issues/bulk", () => {
         ),
       );
 
-      // 1. Bulk move to global board with nonexistent columnId -> 404 and global board_columns stays 0.
       const bulkMissing = await emptyApi(
         owner,
         "/issues/bulk",
@@ -723,7 +690,6 @@ describe("POST /issues/bulk", () => {
       expect(bulkMissing.status).toBe(404);
       expect(await countGlobalCols()).toBe(0);
 
-      // 2. Task template apply failing on source ACL (bia cannot see private project template) -> 404, 0 columns.
       const { template: privTpl } = await readJson<{ template: WorkTemplate }>(
         await emptyApi(
           owner,
@@ -744,7 +710,6 @@ describe("POST /issues/bulk", () => {
       expect(applyAclFail.status).toBe(404);
       expect(await countGlobalCols()).toBe(0);
 
-      // 3. Task template apply failing on nonexistent global columnId -> 404, 0 columns.
       const applyBadCol = await emptyApi(
         owner,
         `/work-templates/${privTpl.id}/apply`,
@@ -753,7 +718,6 @@ describe("POST /issues/bulk", () => {
       expect(applyBadCol.status).toBe(404);
       expect(await countGlobalCols()).toBe(0);
 
-      // 4. Valid apply to global board seeds the 5 default columns inside the transaction and succeeds.
       const applyOk = await emptyApi(
         owner,
         `/work-templates/${privTpl.id}/apply`,
@@ -794,7 +758,6 @@ describe("POST /issues/bulk", () => {
       );
       const [firstId, secondId] = [tA.id, tB.id].sort();
 
-      // Fail ONLY the first `messages` insert for `issue-work:*` during post-commit delivery.
       let failedFirst = false;
       const origDb = server.deps.db;
       const flakyDb = new Proxy(origDb, {
@@ -861,8 +824,6 @@ describe("POST /issues/bulk", () => {
       expect(firstSess).toMatchObject({ state: "error", reason: "interrupted", messageId: null });
       const secondMessageId = must(secondSess?.messageId ?? undefined, "second session messageId");
 
-      // S12: verify the second message was dispatched to the agent and wait with a bounded deadline for
-      // background `admitIssueWork` to transition the second session to `active` or `complete` (never `error`).
       const dispatches = await origDb
         .select()
         .from(messageDispatches)
@@ -891,7 +852,6 @@ describe("/work-templates CRUD & atomic apply", () => {
   test(
     "enforces D7 & project ACL on CRUD, emits scoped realtime events, and hides private project templates",
     async () => {
-      // Any workspace member creates a global template -> emits work_template.list_updated.
       let globalTpl!: WorkTemplate;
       const createEvents = await captureHubEvents(async () => {
         const res = await api(
@@ -919,7 +879,6 @@ describe("/work-templates CRUD & atomic apply", () => {
         expect.objectContaining({ target: `workspace:${workspaceId}`, type: "work_template.list_updated" }),
       );
 
-      // D7: member (even author) cannot edit or delete global template (403); owner/admin can.
       expect(
         (await api(bia, `/work-templates/${globalTpl.id}`, jsonInit("PATCH", { name: "Nope" }))).status,
       ).toBe(403);
@@ -934,7 +893,6 @@ describe("/work-templates CRUD & atomic apply", () => {
         "Global Bug Triage",
       );
 
-      // Project-scoped template ACL: viewer (caio) -> 403, outsider (bia) -> 404, manager (ana) -> 201.
       const taskBody = {
         kind: "task",
         name: "Private Release Task",
@@ -950,20 +908,17 @@ describe("/work-templates CRUD & atomic apply", () => {
         expect(res.status).toBe(201);
         privTpl = (await readJson<{ template: WorkTemplate }>(res)).template;
       });
-      // Private project template emits audience-scoped project.updated (never toWorkspace, never to Bia).
       expect(privEvents.some((e) => e.target === `workspace:${workspaceId}`)).toBe(false);
       expect(privEvents.some((e) => e.target === `user:${bia.user.id}`)).toBe(false);
       expect(privEvents.some((e) => e.target === `user:${ana.user.id}` && e.type === "project.updated")).toBe(
         true,
       );
 
-      // Listing: Bia sees only globalTpl, NOT privTpl; `?projectId=privProj` returns 404 for Bia.
       const biaList = await readJson<{ templates: WorkTemplate[] }>(await api(bia, "/work-templates"));
       expect(biaList.templates.map((t) => t.id)).toContain(globalTpl.id);
       expect(biaList.templates.map((t) => t.id)).not.toContain(privTpl.id);
       expect((await api(bia, `/work-templates?projectId=${privProj.project.id}`)).status).toBe(404);
 
-      // Caio (viewer on privProj) sees privTpl in listing, gets 403 on PATCH/DELETE; Bia gets 404 on PATCH/DELETE.
       const caioList = await readJson<{ templates: WorkTemplate[] }>(
         await api(caio, `/work-templates?projectId=${privProj.project.id}&kind=task`),
       );
@@ -977,7 +932,6 @@ describe("/work-templates CRUD & atomic apply", () => {
       );
       expect((await api(bia, `/work-templates/${privTpl.id}`, { method: "DELETE" })).status).toBe(404);
 
-      // Manager (ana) deletes privTpl; owner deletes globalTpl.
       expect((await api(ana, `/work-templates/${privTpl.id}`, { method: "DELETE" })).status).toBe(204);
       expect((await api(owner, `/work-templates/${globalTpl.id}`, { method: "DELETE" })).status).toBe(204);
     },
@@ -987,7 +941,6 @@ describe("/work-templates CRUD & atomic apply", () => {
   test(
     "atomically applies a project template (custom statuses, root tasks, subtasks, checklists) and a task template with full rollback on invalid destination",
     async () => {
-      // 1. Project template with custom statuses, 2 tasks, 2 subtasks, 1 checklist with 2 items.
       const projTplRes = await api(
         ana,
         "/work-templates",
@@ -1029,7 +982,6 @@ describe("/work-templates CRUD & atomic apply", () => {
       expect(projTplRes.status).toBe(201);
       const projTpl = (await readJson<{ template: WorkTemplate }>(projTplRes)).template;
 
-      // Apply with archived sector -> 409 sector.archived and ZERO projects/tasks created.
       const beforeProjCount = (
         await server.deps.db.select().from(projects).where(eq(projects.workspaceId, workspaceId))
       ).length;
@@ -1043,7 +995,6 @@ describe("/work-templates CRUD & atomic apply", () => {
         (await server.deps.db.select().from(projects).where(eq(projects.workspaceId, workspaceId))).length,
       ).toBe(beforeProjCount);
 
-      // Apply into activeSectorId without explicit visibility -> D1 defaults to `sector`!
       const appliedProjRes = await api(
         ana,
         `/work-templates/${projTpl.id}/apply`,
@@ -1068,7 +1019,7 @@ describe("/work-templates CRUD & atomic apply", () => {
       const projIssues = (
         await readJson<{ issues: Issue[] }>(await api(ana, `/issues?projectId=${newProjId}`))
       ).issues;
-      expect(projIssues).toHaveLength(4); // 2 root tasks + 2 subtasks
+      expect(projIssues).toHaveLength(4);
       const prep = must(
         projIssues.find((i) => i.title === "Prepare launch"),
         "Prepare launch task",
@@ -1092,7 +1043,6 @@ describe("/work-templates CRUD & atomic apply", () => {
       expect(checklists[0]?.title).toBe("Pre-flight");
       expect(checklists[0]?.items.map((x) => x.title)).toEqual(["DNS ready", "Support briefed"]);
 
-      // 2. Task template apply + rollback on invalid columnId / invisible template.
       const taskTpl = (
         await readJson<{ template: WorkTemplate }>(
           await api(
@@ -1116,7 +1066,6 @@ describe("/work-templates CRUD & atomic apply", () => {
         )
       ).template;
 
-      // Outsider Bia gets 404 trying to apply Ana's private project template.
       expect(
         (
           await api(
@@ -1127,7 +1076,6 @@ describe("/work-templates CRUD & atomic apply", () => {
         ).status,
       ).toBe(404);
 
-      // Invalid columnId (column from another project) -> 404 and ZERO issues created!
       const beforeIssues = (
         await server.deps.db.select().from(issues).where(eq(issues.workspaceId, workspaceId))
       ).length;
@@ -1147,7 +1095,6 @@ describe("/work-templates CRUD & atomic apply", () => {
         (await server.deps.db.select().from(issues).where(eq(issues.workspaceId, workspaceId))).length,
       ).toBe(beforeIssues);
 
-      // Valid task template apply into wsProj:
       const okApply = await api(
         ana,
         `/work-templates/${taskTpl.id}/apply`,
@@ -1190,7 +1137,6 @@ describe("Calendar dueSlots interval overlap", () => {
         return readJson<Issue>(res);
       };
 
-      // Range under test: 2027-03-10 to 2027-03-16.
       const startsBeforeEndsInside = await mkTask({
         title: "Overlap left",
         projectId: wsProj.project.id,
@@ -1250,7 +1196,6 @@ describe("Calendar dueSlots interval overlap", () => {
         priority: "high",
       });
 
-      // Bia cannot see privateOverlap.
       const biaCal = await readJson<CalendarRange>(await api(bia, `/calendar?${q}`));
       const biaIds = biaCal.dueItems.map((d) => d.issueId);
       expect(biaIds).toEqual(
@@ -1266,7 +1211,6 @@ describe("Project-scoped issue_views", () => {
   test(
     "supports layout-only views without filter predicates, enforces project ACL, and filters visible projects in SQL before LIMIT",
     async () => {
-      // Layout-only view on wsProj without `filter` field:
       const createRes = await api(
         bia,
         "/issue-views",
@@ -1293,7 +1237,6 @@ describe("Project-scoped issue_views", () => {
         shared: true,
       });
 
-      // Private project view ACL: viewer (caio) gets 403 on create; outsider (bia) gets 404.
       expect(
         (
           await api(
@@ -1326,7 +1269,6 @@ describe("Project-scoped issue_views", () => {
           }),
         ),
       );
-      // Bia gets 404 on PATCH/DELETE of privView; Caio (viewer) gets 403.
       expect((await api(bia, `/issue-views/${privView.id}`, jsonInit("PATCH", { name: "x" }))).status).toBe(
         404,
       );
@@ -1336,7 +1278,6 @@ describe("Project-scoped issue_views", () => {
       );
       expect((await api(caio, `/issue-views/${privView.id}`, { method: "DELETE" })).status).toBe(403);
 
-      // Manager of wsProj (ana, creator of wsProj) can edit & delete Bia's shared wsProj view; Caio (editor, non-author) gets 403.
       expect(
         (await api(caio, `/issue-views/${wsView.id}`, jsonInit("PATCH", { groupBy: "status" }))).status,
       ).toBe(403);
@@ -1344,8 +1285,6 @@ describe("Project-scoped issue_views", () => {
       expect(mgrEdit.status).toBe(200);
       expect((await readJson<IssueView>(mgrEdit)).groupBy).toBe("status");
 
-      // ACL BEFORE LIMIT proof: insert 205 newer views into privProj directly via DB.
-      // Because GET /issue-views filters via visibleProjectsSql BEFORE LIMIT 200, Bia MUST still receive wsView!
       const futureBase = Date.now() + 60_000;
       await server.deps.db.insert(issueViews).values(
         Array.from({ length: 205 }, (_, i) => ({
@@ -1366,7 +1305,6 @@ describe("Project-scoped issue_views", () => {
       expect(biaViews.map((v) => v.id)).toContain(wsView.id);
       expect(biaViews.some((v) => v.projectId === privProj.project.id)).toBe(false);
 
-      // Filter by `?projectId=wsProj` returns wsView and excludes global views.
       const globalView = await readJson<IssueView>(
         await api(bia, "/issue-views", jsonInit("POST", { name: "All Tasks List", viewType: "list" })),
       );
@@ -1380,7 +1318,6 @@ describe("Project-scoped issue_views", () => {
       expect(onlyGlobal.map((v) => v.id)).toContain(globalView.id);
       expect(onlyGlobal.some((v) => v.projectId !== null)).toBe(false);
 
-      // Clean up test bulk rows so subsequent tests stay lean.
       await server.deps.db
         .delete(issueViews)
         .where(and(eq(issueViews.workspaceId, workspaceId), eq(issueViews.projectId, privProj.project.id)));
@@ -1395,7 +1332,6 @@ describe("S6: project template stage coverage", () => {
   test(
     "rejects custom project statuses missing protected stages on create/update and defensively completes partial DB rows on apply",
     async () => {
-      // 1. POST with only a `done` status is rejected with 400 (all 5 stages protected by projects.ts required).
       const badCreate = await api(
         owner,
         "/work-templates",
@@ -1407,7 +1343,6 @@ describe("S6: project template stage coverage", () => {
       );
       expect(badCreate.status).toBe(400);
 
-      // 2. PATCH updating a valid project template to incomplete statuses is rejected and preserves payload.
       const { template: validTpl } = await readJson<{ template: WorkTemplate }>(
         await api(
           owner,
@@ -1432,8 +1367,6 @@ describe("S6: project template stage coverage", () => {
         .templates;
       expect(listAfter.find((t) => t.id === validTpl.id)?.name).toBe("Valid Project Tpl");
 
-      // 3. Defensive fallback on apply: a partial DB row missing open stages still creates all 5 protected
-      // stages so new tasks without an explicit columnId land in `todo` with `completedAt === null`.
       const legacyId = newId("wtpl");
       const now = server.deps.now();
       await server.deps.db.insert(workTemplates).values({

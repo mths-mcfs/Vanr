@@ -1,5 +1,3 @@
-// The runner hub on real runner sockets: a Bun server registers each connection under its runner id, and
-// the test plays the runner, reading the `request` frames and answering through the hub.
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { getEventListeners } from "node:events";
 import { openDb, schema } from "@vanr/engine/db";
@@ -65,7 +63,6 @@ beforeAll(() => {
 });
 afterAll(() => server.stop(true));
 
-/** The server's end of a runner's connection (where its frames come from). */
 function socketOf(id: string): RunnerSocket {
   const ws = sockets.get(id);
   if (!ws) throw new Error(`no socket for ${id}`);
@@ -78,7 +75,6 @@ interface Frame {
   [key: string]: unknown;
 }
 
-/** The runner's end: every frame the server sent, and a way to wait for the next ones. */
 async function runner(id: string, features: string[] = []) {
   const query = features.length ? `&f=${encodeURIComponent(features.join(","))}` : "";
   const ws = new WebSocket(`ws://localhost:${server.port}/?r=${id}${query}`);
@@ -149,7 +145,6 @@ describe("runner hub", () => {
     hub.onResult(socketOf("r1"), { id, ok: true, data: { exitCode: 0 } });
     expect(await call).toEqual({ exitCode: 0 });
     expect(chunks).toEqual(["stdout:file.txt\n"]);
-    // A late result for a request already settled changes nothing.
     hub.onResult(socketOf("r1"), { id, ok: false, error: { code: "internal", message: "late" } });
     r.ws.close();
   });
@@ -187,7 +182,6 @@ describe("runner hub", () => {
     const fresh = await runner("r4");
     expect(await call).toEqual({ code: "offline", message: "The runner reconnected" });
     expect(await old.closed).toBe(4000);
-    // The old socket closing doesn't take the new one offline.
     expect(hub.isOnline("r4")).toBe(true);
     expect(hub.online()).toContain("r4");
     fresh.ws.close();
@@ -211,7 +205,6 @@ describe("runner hub", () => {
       "canceled",
       false,
     ]);
-    // Gone out: a timeout, the runner's own error and a runner that drops may each have done it.
     expect(await reachedOf(hub.call("r7", "list", { path: "." }, { timeoutMs: 30 }))).toEqual([
       "timeout",
       true,
@@ -280,7 +273,6 @@ describe("runner hub", () => {
       code: "canceled",
       message: "Canceled",
     });
-    // The deadline the hub sets for the request (the only timer of an hour), seen through the timer functions.
     const hour = 3_600_000;
     const created = new Set<unknown>();
     const cleared = new Set<unknown>();
@@ -315,7 +307,6 @@ describe("runner hub", () => {
     expect(created.size).toBe(1);
     expect([...created].every((t) => cleared.has(t))).toBe(true);
     expect(getEventListeners(abort.signal, "abort").length).toBe(0);
-    // A late answer finds no request: nothing is resolved twice and nothing else goes to the runner.
     hub.onResult(socketOf("r11"), { id: request?.id ?? "", ok: true, data: "late" });
     expect(r.frames.length).toBe(2);
     r.ws.close();
@@ -338,7 +329,6 @@ describe("runner hub", () => {
     });
     const [request] = await r.until(1);
     const id = request?.id ?? "";
-    // Another runner naming this request gets the "turn is over" answer, not the handler.
     hub.onHarnessTool(socketOf("r9"), { id, callId: "x", name: "read", input: {} });
     hub.onHarnessEvent(socketOf("r9"), { id, event: { kind: "text", text: "spoofed" } });
     const [spoofed] = await other.until(1);
@@ -371,7 +361,6 @@ describe("runner hub", () => {
     const listeners = () => getEventListeners(abort.signal, "abort").length;
     const r = await runner("r10");
     const opts = { signal: abort.signal };
-    // Answered with a result and with an error.
     for (let i = 0; i < 20; i++) {
       const call = hub.call("r10", "list", { path: String(i) }, opts);
       const frames = await r.until(i + 1);
@@ -387,10 +376,8 @@ describe("runner hub", () => {
     });
     await failed;
     expect(listeners()).toBe(0);
-    // Past its deadline.
     await failure(hub.call("r10", "list", { path: "t" }, { ...opts, timeoutMs: 20 }));
     expect(listeners()).toBe(0);
-    // Waiting for a slot, then served.
     const busy = Array.from({ length: MAX_INFLIGHT }, () => hub.call("r10", "list", { path: "busy" }, opts));
     const queued = hub.call("r10", "list", { path: "queued" }, opts);
     while (
@@ -407,14 +394,12 @@ describe("runner hub", () => {
     hub.onResult(socketOf("r10"), { id: q?.id ?? "", ok: true, data: null });
     await queued;
     expect(listeners()).toBe(0);
-    // The runner drops.
     const dropped = failure(hub.call("r10", "list", { path: "drop" }, opts));
     while (!r.frames.some((f) => (f.args as { path?: string } | undefined)?.path === "drop"))
       await Bun.sleep(2);
     r.ws.close();
     await dropped;
     expect(listeners()).toBe(0);
-    // The server stops (closeAll) with a call in flight.
     const s = await runner("r11");
     const stopping = failure(hub.call("r11", "list", { path: "." }, opts));
     await s.until(1);
@@ -457,7 +442,6 @@ describe("runner hub", () => {
       failure(hub.call("access-reduce", "list", { path: "." })),
     );
     await r.until(MAX_INFLIGHT);
-    // Even another management operation that has not started must lose its old authorization.
     calls.push(failure(hub.call("access-reduce", "access.reduce", { disableTool: "browser" })));
     hub.cancelPending("access-reduce", undefined, "access.reduce");
     expect((await Promise.all(calls)).map((err) => err.code)).toEqual(Array(MAX_INFLIGHT).fill("canceled"));
@@ -508,7 +492,6 @@ describe("runner hub", () => {
     const requestId = req?.id ?? "";
     const t0 = 1_700_000_000_000;
 
-    // Before runner confirmation, takeover is rejected.
     expect(hub.getTerminalStatus("w1", "run_1", t0)).toMatchObject({
       active: true,
       interactive: false,
@@ -517,7 +500,6 @@ describe("runner hub", () => {
     });
     expect(hub.takeoverTerminal("w1", "run_1", "u1", "acquire", "ta_1", "lease-a", t0).ok).toBe(false);
 
-    // Foreign runner cannot spoof terminal ready state.
     hub.onOutput(socketOf("term-foreign"), {
       id: requestId,
       stream: "stdout",
@@ -526,7 +508,6 @@ describe("runner hub", () => {
     });
     expect(hub.getTerminalStatus("w1", "run_1", t0).interactive).toBe(false);
 
-    // Owning runner confirms interactive PTY ready.
     hub.onOutput(socketOf("term-1"), {
       id: requestId,
       stream: "stdout",
@@ -541,21 +522,17 @@ describe("runner hub", () => {
       leaseId: null,
     });
 
-    // Input before acquiring lease fails.
     expect(hub.sendTerminalInput("w1", "run_1", "u1", "ta_1", "lease-a", "a", t0)).toMatchObject({
       ok: false,
       status: 409,
       code: "terminal.not_controller",
     });
 
-    // u1 tab A acquires single controller lease; u2 AND u1 tab B are blocked while tab A holds it.
     const acquired = hub.takeoverTerminal("w1", "run_1", "u1", "acquire", "ta_1", "lease-a", t0);
     expect(acquired.ok).toBe(true);
     if (acquired.ok) expect(acquired.status.leaseId).toBe("lease-a");
-    // Same (userId, leaseId) retry is idempotent and refreshes TTL.
     const retrySameTab = hub.takeoverTerminal("w1", "run_1", "u1", "acquire", "ta_1", "lease-a", t0 + 500);
     expect(retrySameTab.ok).toBe(true);
-    // Same user with a different leaseId (second tab) is rejected on acquire, release, input, and resize.
     expect(hub.takeoverTerminal("w1", "run_1", "u1", "acquire", "ta_1", "lease-b", t0 + 600)).toMatchObject({
       ok: false,
       code: "terminal.held",
@@ -586,7 +563,6 @@ describe("runner hub", () => {
       },
     );
 
-    // Resize clamps out-of-range dimensions and forwards terminal.resize; input fires onInput synchronously.
     const resized = hub.resizeTerminal("w1", "run_1", "u1", "ta_1", "lease-a", 999, 1, t0 + 2000);
     expect(resized).toMatchObject({ ok: true, cols: 300, rows: 5 });
     const sentInput = hub.sendTerminalInput("w1", "run_1", "u1", "ta_1", "lease-a", "ok\n", t0 + 3000);
@@ -596,7 +572,6 @@ describe("runner hub", () => {
     expect(r.frames[1] as unknown).toEqual({ type: "terminal.resize", requestId, cols: 300, rows: 5 });
     expect(r.frames[2] as unknown).toEqual({ type: "terminal.input", requestId, data: "ok\n" });
 
-    // Mismatched attemptId or runnerId target expectation is rejected cleanly across takeover, input, resize.
     expect(
       hub.takeoverTerminal("w1", "run_1", "u1", "release", "ta_stale", "lease-a", t0 + 3500),
     ).toMatchObject({
@@ -616,7 +591,6 @@ describe("runner hub", () => {
       }),
     ).toMatchObject({ ok: false, code: "terminal.not_interactive" });
 
-    // releaseTerminalIfHeldBy respects leaseId so a stale lease L1 never clears a newer lease L2 of the same user.
     expect(
       hub.releaseTerminalIfHeldBy("w1", "run_1", "u1", t0 + 3600, {
         attemptId: "ta_1",
@@ -629,8 +603,6 @@ describe("runner hub", () => {
       leaseId: "lease-a",
     });
 
-    // Ephemeral live-only output stream delivers post-input chunks strictly to matching (userId, leaseId)
-    // and closes immediately when the lease expires.
     const liveReceived: { offset: number; data: string }[] = [];
     let closedCount = 0;
     expect(
@@ -669,8 +641,6 @@ describe("runner hub", () => {
     hub.pushTerminalLiveOutput("w1", "run_1", "ta_1", "Confirm? ", t0 + 3700);
     expect(liveReceived).toEqual([{ offset: 19, data: "Confirm? " }]);
 
-    // Major 1: Lease expires after TERMINAL_LEASE_MS -> buffer is wiped, between-lease output is NOT buffered,
-    // and the next controller u2 receives zero chunks from u1 or the unleased gap.
     const expiredAt = t0 + 3000 + TERMINAL_LEASE_MS + 1;
     expect(hub.getTerminalStatus("w1", "run_1", expiredAt).controllerUserId).toBeNull();
     expect(closedCount).toBe(1);
@@ -694,7 +664,6 @@ describe("runner hub", () => {
       u2Sub.unsubscribe();
     }
 
-    // Major 1: Explicit release also wipes the live buffer and drops between-lease output before the next lease.
     hub.pushTerminalLiveOutput("w1", "run_1", "ta_1", "u2-private-prompt\n", expiredAt + 30);
     expect(hub.takeoverTerminal("w1", "run_1", "u2", "release", "ta_1", "lease-u2", expiredAt + 40).ok).toBe(
       true,
@@ -725,7 +694,6 @@ describe("runner hub", () => {
       u2SecondSub.unsubscribe();
     }
 
-    // Rate limit trips after burst on the same timestamp.
     let limited = false;
     for (let i = 0; i < TERMINAL_INPUT_BURST + 5; i++) {
       const res = hub.sendTerminalInput("w1", "run_1", "u2", "ta_1", "lease-u2-second", "x", expiredAt + 70);
@@ -736,7 +704,6 @@ describe("runner hub", () => {
     }
     expect(limited).toBe(true);
 
-    // Abort immediately clears terminal binding and controller lease.
     abort.abort();
     await expect(call).rejects.toThrow("Canceled");
     expect(hub.getTerminalStatus("w1", "run_1", expiredAt)).toMatchObject({
@@ -821,8 +788,6 @@ describe("runner hub", () => {
   });
 });
 
-// A runner that lacks a capability would drop the sector scope (it does not know the field) or the op: the request
-// never goes out to it.
 describe("sector scope and capabilities over wire v2", () => {
   const frame = { workspaceId: "w1", sectorId: "sec_a", secretAllowlist: ["API"], folders: ["/srv/shared"] };
   const scopeFor = (runnerId: string, agentId = "a1", f: object = frame) =>
@@ -875,11 +840,9 @@ describe("sector scope and capabilities over wire v2", () => {
         data: { status: "promoted" },
       });
       expect(await call).toEqual({ status: "promoted" });
-      // A sector request with no agent is refused here, before it goes out.
       expect(await failure(hub.call("new-runner", "exec", { command: "ls" }, { sector }))).toMatchObject({
         code: "bad_request",
       });
-      // Without a sector, nothing of one goes on the frame.
       const plain = hub.call("new-runner", "exec", { command: "ls" }, { agent: lia });
       const frames = await r.until(2);
       expect(frames[1]).not.toHaveProperty("scope");
@@ -977,8 +940,6 @@ describe("sector scope and capabilities over wire v2", () => {
   });
 });
 
-// The sector itself on the runner (G11): no agent on the frame, only validations and stagings, only to a runner that
-// says it takes them, and only with a scope `authorizeSectorPrincipal` made from the sector's live grants.
 describe("the sector itself, with no agent", () => {
   const ALL = [SECTOR_SCOPE_FEATURE, SECTOR_PRINCIPAL_FEATURE, VALIDATE_RUN_FEATURE, STAGING_OVERLAY_FEATURE];
   const frame = { workspaceId: "w1", sectorId: "sec_a", secretAllowlist: [], folders: ["/srv/app"] };
@@ -1130,7 +1091,6 @@ describe("the sector itself, with no agent", () => {
       };
       const revoke = (id: string) =>
         db.update(schema.sectorGrants).set({ revokedAt: new Date() }).where(eq(schema.sectorGrants.id, id));
-      // No agent is granted to any sector here: the sector's own runner and folder grants are all it takes.
       const a = await sectorOf("sec_live_a");
       expect(await validate("sec_live_a")).toEqual({ outcome: "passed" });
       await revoke(a.folder);

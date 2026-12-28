@@ -1,8 +1,3 @@
-// Network of the agent's processes on the runner. The policy that goes with each `exec`,
-// `job.start` and `harness.turn` joins the workspace's mode (Settings › Runners), the workspace's domain list
-// and the domains allowed for the agent. A host the sandbox proxy blocked becomes a domain request:
-// an amber card in the conversation (or only the row in the agent's list, when it came from a job), which whoever
-// edits the agent allows or denies. Denied stays denied until someone removes it from the list: the agent does not ask again.
 import type { NetworkRequest } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -15,13 +10,8 @@ const { sandboxPolicies, networkRequests, messages } = schema;
 
 export type NetworkRequestRow = typeof networkRequests.$inferSelect;
 
-/** New requests per command: the rest of the blocked hosts only shows in the tool result. */
 const FRESH_MAX = 5;
 
-/**
- * The domains a command reaches: the workspace's, plus the ones allowed in the same scope (the sector's own
- * requests in a sector, the agent's own outside one). A domain allowed for one sector opens nothing for another.
- */
 export async function networkPolicyFor(
   deps: AppDeps,
   scope: { workspaceId: string; agentId: string; sectorId: string | null },
@@ -65,21 +55,16 @@ export function toNetworkRequest(row: NetworkRequestRow): NetworkRequest {
   };
 }
 
-/** Host as the proxy logged it (`api.example.com:443`) to the list domain (`api.example.com`). */
 export function domainOf(host: string): string | null {
   const d = host.trim().toLowerCase().replace(/:\d+$/, "").replace(/\.$/, "");
   return DOMAIN_RE.test(d) && !d.startsWith("*.") ? d : null;
 }
 
 export interface BlockedOutcome {
-  /** Requests created now (each one becomes a card). */
   fresh: NetworkRequestRow[];
-  /** Already requested and waiting on someone. */
   pending: string[];
-  /** Allowed after the command started: running it again is enough. */
   allowed: string[];
   denied: string[];
-  /** IP addresses or names outside the domain format: they cannot be requested. */
   other: string[];
 }
 
@@ -88,7 +73,6 @@ export async function recordBlocked(
   input: {
     workspaceId: string;
     agentId: string;
-    /** The sector the command ran for; null for the agent's own. */
     sectorId: string | null;
     hosts: readonly string[];
     context: string;
@@ -152,7 +136,6 @@ export async function recordBlocked(
   return out;
 }
 
-/** Updates the card (the whole request lives in the meta) and notifies the channel; the workspace only learns that it changed. */
 export async function publishNetwork(
   deps: AppDeps,
   row: NetworkRequestRow,
@@ -175,7 +158,6 @@ const NEXT: Record<"allowed" | "denied" | "removed", NetworkRequestRow["status"]
   removed: ["allowed", "denied"],
 };
 
-/** Decides a request. It only leaves the expected state: with two people deciding at the same time, the first one wins. */
 export async function decideNetwork(
   deps: AppDeps,
   row: NetworkRequestRow,
@@ -192,7 +174,6 @@ export async function decideNetwork(
   return updated;
 }
 
-/** Text for the model after a command that hit the proxy. */
 export function blockedText(o: BlockedOutcome): string {
   const lines: string[] = [];
   if (o.fresh.length)

@@ -1,23 +1,4 @@
-// Manual, admin-only, ACL-bound, SSRF-guarded Wiki Git Sync using isomorphic-git (MIT).
-//
-// Design invariants (D5-3):
-// - Workspace admins (`configure`) ONLY can read/write config, credentials, and trigger sync.
-// - Manual trigger ONLY (no background polling, no auto-push on page edit).
-// - ACL-bound: ONLY exports workspace-wide pages (`access IS NULL`). Private and channel-restricted
-//   pages are never exported, and incoming pulls never overwrite or expose restricted pages.
-//   Page ACL and version are rechecked at the point of each DB and Git effect, and persisted
-//   conflict previews are filtered against live page read ACLs on every GET.
-// - Encrypted credential storage with ZERO DB migrations: reuses `connections` (`connector = "wiki_git"`)
-//   with AES-256-GCM sealing (`createSealer(authSecret, "wiki-git")`) bound to the remote URL.
-//   Raw PATs/tokens are never returned in API responses, conflict previews, error messages, or logs.
-// - SSRF-guarded custom `isomorphic-git` `HttpClient` routed strictly through `guardedFetch`
-//   (`integrations/net.ts` + `packages/engine/src/net-address.ts`), blocking private/loopback/link-local/
-//   CGNAT/ULA/metadata IPs, plaintext HTTP, query strings, userinfo credentials, DNS rebinding, and
-//   redirects to blocked targets. Production defaults NEVER weaken.
-// - Whole-operation deadline, ownership-fenced atomic lease, and config-version fenced finalization.
-// - Pre-decode Git packfile object/size/bomb bounding + bounded in-memory FS + explicit 3-way conflict
-//   preservation (including first-pull collisions, missing tracked branches, unsupported paths, and
-//   frontmatter/property validation errors).
+// Manual admin-only Wiki Git Sync (workspace-wide pages only, URL-bound sealed PATs, SSRF-guarded HttpClient, fenced lease).
 
 import { createHash, randomUUID } from "node:crypto";
 import type {
@@ -71,35 +52,22 @@ import { checkLinks } from "./wiki-links";
 
 const { connections, knowledgePages } = schema;
 
-/** Internal connector key in `connections` (filtered out from MCP connector listings & agent grants). */
 export const WIKI_GIT_CONNECTOR = "wiki_git" as const;
 
 const rowIdFor = (workspaceId: string) => `wiki_git:${workspaceId}`;
 const configLabelFor = (version: number) => `Wiki Git Sync v${version}`;
 
-/** Hard resource and safety limits for Wiki Git Sync. */
 export const WIKI_GIT_LIMITS = {
-  /** Total virtual FS + packfile transfer cap per sync (20 MiB). */
   maxRepoBytes: 20 * 1024 * 1024,
-  /** Maximum bytes for a single markdown blob (1 MiB). */
   maxBlobBytes: 1 * 1024 * 1024,
-  /** Maximum bytes for a single non-blob Git object (commit/tree/delta) (2 MiB). */
   maxObjectBytes: 2 * 1024 * 1024,
-  /** Maximum aggregate decoded bytes across pack inflation and markdown tree decoding (16 MiB). */
   maxDecodedBytes: 16 * 1024 * 1024,
-  /** Maximum Git objects allowed inside a fetched packfile before inflating. */
   maxObjects: 5_000,
-  /** Maximum markdown files synced per workspace repository. */
   maxFiles: 500,
-  /** Maximum canonical relative path length in characters. */
   maxPathLength: 240,
-  /** Maximum folder nesting depth. */
   maxDepth: 10,
-  /** Maximum stored conflict content preview characters per side. */
   maxConflictContentChars: 100_000,
-  /** Maximum conflicts persisted in lastSync summary. */
   maxConflicts: 100,
-  /** Whole-operation sync deadline & lease TTL (60 s). */
   timeoutMs: 60_000,
 } as const;
 
@@ -117,21 +85,16 @@ export type WikiGitLimits = {
   timeoutMs: number;
 };
 
-/**
- * Production network policy for Wiki Git Sync: HTTPS only, public IPs only.
- * Never weakened by selfhost env defaults; tests inject explicit overrides via `WikiGitTestOverrides`.
- */
+/** Always HTTPS + public IPs only (never weakened by selfhost defaults). */
 export const DEFAULT_GIT_NET_POLICY: NetPolicy = {
   allowPrivate: false,
   allowPlaintext: false,
 };
 
-/** Explicit test-only dependency injection hooks (production routes never pass this). */
 export interface WikiGitTestOverrides {
   httpClient?: HttpClient;
   netPolicy?: NetPolicy;
   limits?: Partial<WikiGitLimits>;
-  /** Optional test hooks to inject deterministic mid-sync concurrency races. */
   onAfterFetch?: () => Promise<void>;
   onBeforeCommitWrite?: (tx: Pick<Db, "select" | "update">) => Promise<void>;
   onBeforeTrash?: () => Promise<void>;
@@ -144,11 +107,8 @@ interface ManifestEntry {
   pageId: string;
   slug: string;
   sha256: string;
-  /** SHA-256 of Vanr's rendered markdown at last convergence (prevents false YAML-formatting diffs). */
   localSha256: string;
-  /** SHA-256 of the remote repository file at last convergence. */
   remoteSha256: string;
-  /** Deflated base64 of the canonical markdown+frontmatter at last convergence (3-way merge base). */
   contentDeflated: string;
 }
 
@@ -164,7 +124,6 @@ interface StoredWikiGitSecret {
   lastSyncAt: string | null;
   lastError: string | null;
   lastSync: WikiGitSyncSummary | null;
-  /** Internal map from conflict path -> pageId so GET can recheck live read ACLs before returning previews. */
   conflictPageIds: Record<string, string>;
   manifest: Record<string, ManifestEntry>;
 }
@@ -298,7 +257,6 @@ function scrubGitSecrets(raw: string, secrets: ReadonlyArray<string | null | und
   return text;
 }
 
-/** Strips URL-embedded `user:pass@` and Authorization tokens, then redacts all secret encodings (capped for errors/logs). */
 export function redactGitText(raw: unknown, secrets: ReadonlyArray<string | null | undefined>): string {
   const msg = raw instanceof Error ? raw.message : String(raw);
   const scrubbed = msg
@@ -307,10 +265,7 @@ export function redactGitText(raw: unknown, secrets: ReadonlyArray<string | null
   return outsideText(scrubbed, secrets);
 }
 
-/**
- * Redacts all secret encodings from multi-line conflict previews independently of `outsideText`'s
- * 300-character error cap, preserving Markdown newlines and enforcing `maxChars` directly.
- */
+/** Redacts secrets from multiline previews independent of error-cap truncation. */
 export function redactGitPreview(
   raw: string,
   secrets: ReadonlyArray<string | null | undefined>,
@@ -343,7 +298,6 @@ function redactConflict(
   };
 }
 
-/** Strictly validates a git branch name (rejecting `..`, control chars, `.lock`, etc.). */
 export function validateGitBranch(raw: string | undefined): string {
   const branch = (raw ?? "main").trim();
   if (
@@ -360,11 +314,7 @@ export function validateGitBranch(raw: string | undefined): string {
   return branch;
 }
 
-/**
- * Validates and canonicalizes a repository-relative POSIX path.
- * Rejects absolute paths, drive letters, backslashes, NUL/control bytes, `..`, `.`, `.git`,
- * hidden dotfiles, excessive length, or excessive nesting depth.
- */
+/** Rejects absolute paths, drive letters, backslashes, control bytes, `..`, `.git`, dotfiles, and deep paths. */
 export function validateCanonicalGitPath(
   rawPath: string,
   limits: Pick<WikiGitLimits, "maxPathLength" | "maxDepth"> = WIKI_GIT_LIMITS,
@@ -386,7 +336,6 @@ export function validateCanonicalGitPath(
   return parts.join("/");
 }
 
-/** Validates an optional repository subfolder (`baseDir`), returning `""` or canonical `a/b`. */
 export function validateGitBaseDir(raw: string | undefined): string {
   const trimmed = (raw ?? "").trim().replace(/^\/+|\/+$/g, "");
   if (trimmed === "") return "";
@@ -400,10 +349,6 @@ export function validateGitBaseDir(raw: string | undefined): string {
   return checked.slice(0, -"/probe.md".length);
 }
 
-/**
- * Validates a Git remote URL strictly through Vanr's SSRF guard (`checkServerUrl`).
- * Production always enforces HTTPS + public IPs + no embedded `user:pass@` credentials + no query strings.
- */
 export async function validateGitRemoteUrl(
   raw: string,
   policy: NetPolicy = DEFAULT_GIT_NET_POLICY,
@@ -450,8 +395,6 @@ export async function validateGitRemoteUrl(
   url.hash = "";
   return url.toString();
 }
-
-// ---- SSRF-guarded isomorphic-git HttpClient ----
 
 async function collectRequestBody(
   body: AsyncIterableIterator<Uint8Array> | undefined,
@@ -536,11 +479,7 @@ async function* singleChunk(bytes: Uint8Array): AsyncIterableIterator<Uint8Array
   if (bytes.byteLength > 0) yield bytes;
 }
 
-/**
- * Builds an `isomorphic-git` `HttpClient` strictly routed through `guardedFetch` (SSRF, DNS rebinding,
- * redirect validation, cross-origin credential stripping), enforcing cumulative transfer caps,
- * a single whole-operation deadline, pre-decode packfile bounds, and credential redaction on all errors.
- */
+/** isomorphic-git HttpClient over `guardedFetch` with transfer caps, deadline, pack bounds, and secret redaction. */
 export function createGuardedGitHttpClient(opts: {
   fetchFn: typeof fetch;
   policy?: NetPolicy;
@@ -572,7 +511,6 @@ export function createGuardedGitHttpClient(opts: {
       if (remainingMs <= 0 || opts.signal?.aborted) {
         throw new HttpError(504, "wiki.git.timeout", "Git remote timed out");
       }
-      // Pre-validate URL before even buffering body.
       parseServerUrl(req.url, policy.allowPrivate, policy.allowPlaintext);
       const bodyBytes = await collectRequestBody(req.body, maxBytes, deadlineMs, now);
       const timeoutSignal = AbortSignal.timeout(Math.max(1, remainingMs));
@@ -581,7 +519,6 @@ export function createGuardedGitHttpClient(opts: {
       if (req.signal) signals.push(req.signal);
       const signal = signals.length === 1 ? timeoutSignal : AbortSignal.any(signals);
       const headers = new Headers(req.headers);
-      // Do not forward arbitrary host overrides; guardedFetch pins Host from the validated URL.
       headers.delete("host");
       let res: Response;
       try {
@@ -605,8 +542,7 @@ export function createGuardedGitHttpClient(opts: {
         throw new HttpError(502, "wiki.git.unreachable", redactGitText(err, secrets) || "Git remote failed");
       }
       const data = await readBoundedResponse(res, downloaded, maxBytes, deadlineMs, now);
-      // Inspect and bound packfiles BEFORE handing bytes to isomorphic-git for indexing/inflation.
-      // Pass the exact inspected single buffer directly to isomorphic-git (zero re-read divergence).
+      // Inspect packfile before isomorphic-git; pass the exact same buffer (zero re-read divergence).
       const ct = (res.headers.get("content-type") ?? "").toLowerCase();
       const method = (req.method ?? "GET").toUpperCase();
       const isUploadPackResult =
@@ -638,8 +574,6 @@ export function createGuardedGitHttpClient(opts: {
     },
   };
 }
-
-// ---- Bounded Virtual In-Memory FS for isomorphic-git ----
 
 function fsError(code: string, message: string): NodeJS.ErrnoException {
   const err = new Error(message) as NodeJS.ErrnoException;
@@ -679,11 +613,6 @@ function makeStat(type: "file" | "dir", size: number, ino: number, mtimeMs: numb
   };
 }
 
-/**
- * Bounded in-memory PromiseFsClient for isomorphic-git.
- * Never touches the host filesystem, rejects path traversal and symlinks, and caps total stored bytes
- * and file count so malicious remotes cannot exhaust memory or disk.
- */
 export function createMemoryGitFs(maxTotalBytes: number, maxEntries = 10_000) {
   const dirs = new Set<string>(["/"]);
   const files = new Map<string, { data: Uint8Array; ino: number; mtimeMs: number }>();
@@ -823,14 +752,10 @@ export function createMemoryGitFs(maxTotalBytes: number, maxEntries = 10_000) {
       async symlink(_target: string, _path: string) {
         throw fsError("EPERM", "Symlinks are forbidden in Wiki Git sync");
       },
-      async chmod() {
-        // No-op in virtual FS.
-      },
+      async chmod() {},
     },
   };
 }
-
-// ---- Storage helpers (zero migrations, reusing `connections`) ----
 
 function emptyConfig(): WikiGitConfig {
   return {
@@ -975,7 +900,6 @@ async function writeStoredRow(
     });
 }
 
-/** Verifies admin permission (`configure`) live in DB inside a transaction. */
 async function requireAdminInDb(db: Db, workspaceId: string, userId: string): Promise<void> {
   const role = await db.transaction((tx) => memberLock.role(tx, workspaceId, userId));
   if (!role || !can(role, "configure")) {
@@ -983,11 +907,7 @@ async function requireAdminInDb(db: Db, workspaceId: string, userId: string): Pr
   }
 }
 
-/**
- * Filters persisted conflict local previews against current page ACLs.
- * Any page that became restricted, was trashed, or is not currently readable by `viewer` has its
- * `localContent` and `slug` stripped before returning from GET.
- */
+/** Strips `localContent`/`slug` for conflicts whose pages are unreadable or trashed. */
 async function filterSummaryForViewer(
   deps: AppDeps,
   workspaceId: string,
@@ -1104,7 +1024,6 @@ export async function saveWikiGitConfig(
   let token: string | null;
   if (input.token === undefined) {
     if (remoteUrlChanged) {
-      // Never transfer an existing PAT to a different remote URL without explicit re-entry.
       if (prev?.token) {
         throw new HttpError(
           400,
@@ -1159,8 +1078,6 @@ export async function deleteWikiGitConfig(deps: AppDeps, me: WorkspaceMember): P
       ),
     );
 }
-
-// ---- Per-workspace ownership-fenced atomic sync lease & whole-operation deadline ----
 
 interface SyncDeadline {
   monoDeadline: number;
@@ -1239,7 +1156,6 @@ async function acquireSyncLock(
       if (activeWorkspaceSyncs.get(workspaceId)?.owner === owner) {
         activeWorkspaceSyncs.delete(workspaceId);
       }
-      // Distinguish deleted/changed config from an active sync lease.
       const [row] = await deps.db
         .select({ label: connections.label, vettedAt: connections.vettedAt })
         .from(connections)
@@ -1279,12 +1195,7 @@ function assertNotExpired(deps: AppDeps, deadline: SyncDeadline): void {
   }
 }
 
-/**
- * Verifies this worker still owns an unexpired lease on the exact config version started with.
- * When `lockRow` is true (inside a committing Wiki write transaction), executes `SELECT ... FOR SHARE`
- * on the `connections` row so PostgreSQL holds the row lock until commit/rollback, blocking any
- * concurrent config edit, delete, or lease takeover under `READ COMMITTED`.
- */
+/** Verifies lease and configVersion; `lockRow` takes `FOR SHARE` inside write transactions. */
 async function assertLeaseHeldInDb(
   db: Pick<Db, "select">,
   deps: AppDeps,
@@ -1331,11 +1242,7 @@ async function assertLeaseHeld(deps: AppDeps, workspaceId: string, lease: SyncLe
   return assertLeaseHeldInDb(deps.db, deps, workspaceId, lease);
 }
 
-/**
- * Persists sync results or sanitized error status ONLY if the row still exists, matches our
- * exact configVersion, and is still held by our unexpired lease owner token. Never uses upsert,
- * so a deleted config is never resurrected and an admin edit mid-sync is never overwritten.
- */
+/** Updates only if row still exists with matching configVersion and unexpired lease token (never upserts). */
 async function finalizeSyncRow(
   deps: AppDeps,
   workspaceId: string,
@@ -1386,8 +1293,6 @@ async function releaseSyncLock(deps: AppDeps, workspaceId: string, lease: SyncLe
     )
     .catch((err) => log.warn("wiki.git_lock_release_failed", { workspaceId, err }));
 }
-
-// ---- Markdown serialization & Git tree helpers ----
 
 const VANR_ID_KEY = "vanr_id";
 
@@ -1450,11 +1355,6 @@ interface ParsedRemoteNote {
 
 type ParseNoteOutcome = { ok: true; note: ParsedRemoteNote } | { ok: false; detail: string };
 
-/**
- * Parses a remote markdown note safely.
- * Reports YAML frontmatter parse errors and rejected/over-limit typed properties explicitly
- * rather than silently dropping them or mutating `defs`.
- */
 function parseRemoteNoteSafe(relPath: string, content: string, defs: readonly PropDef[]): ParseNoteOutcome {
   const cleanText = normalizeEol(content).replace(/^\uFEFF/, "");
   if (cleanText.includes("\0")) {
@@ -1516,7 +1416,6 @@ function parseRemoteNoteSafe(relPath: string, content: string, defs: readonly Pr
   };
 }
 
-/** Semantic comparison between an existing local page and a parsed remote note (ignoring vanr_id formatting). */
 function samePageSemantics(page: WikiRow, note: ParsedRemoteNote, defs: readonly PropDef[]): boolean {
   if (page.folder !== note.folder || page.title !== note.title) return false;
   if (normalizeEol(page.body) !== normalizeEol(note.body)) return false;
@@ -1536,11 +1435,7 @@ interface RejectedTreeEntry {
   isHidden: boolean;
 }
 
-/**
- * Walks a Git commit tree safely without checking out files to disk.
- * Rejects symlinks (mode 120000), submodules (mode 160000), path traversals, dotfiles,
- * oversized blobs, aggregate decoded memory overruns, non-UTF-8 files, NUL bytes, and case collisions.
- */
+/** Walks tree without checkout; rejects symlinks, submodules, dotfiles, oversized blobs, and collisions. */
 async function readRemoteMarkdownTree(
   fs: ReturnType<typeof createMemoryGitFs>,
   dir: string,
@@ -1570,7 +1465,6 @@ async function readRemoteMarkdownTree(
       checkDeadline();
       const fullPath = prefix ? `${prefix}/${entry.path}` : entry.path;
 
-      // Never follow or accept symlinks (120000) or submodules (160000).
       if (entry.mode === "120000" || entry.mode === "160000" || entry.type === "commit") {
         const rel = stripBaseDir(baseDir, fullPath);
         const coversBaseDir = baseDir !== "" && (fullPath === baseDir || baseDir.startsWith(`${fullPath}/`));
@@ -1666,7 +1560,6 @@ async function readRemoteMarkdownTree(
 
   await walk(treeOid, "", 0);
 
-  // Detect case-colliding paths (e.g., Docs/Note.md vs docs/note.md) and preserve both sides without deleting.
   for (const colliding of byLower.values()) {
     if (colliding.length < 2) continue;
     for (const p of colliding) {
@@ -1686,10 +1579,6 @@ function gitTreeSortKey(entry: TreeEntry): string {
   return entry.type === "tree" ? `${entry.path}/` : entry.path;
 }
 
-/**
- * Applies file writes and deletions directly to a Git tree object (creating new blobs & trees while
- * leaving every untouched file/directory in the repo intact).
- */
 async function buildUpdatedTree(
   fs: ReturnType<typeof createMemoryGitFs>,
   dir: string,
@@ -1786,14 +1675,9 @@ interface StagedRemoteDelete {
   relPath: string;
   fullPath: string;
   prevManifestEntry: ManifestEntry;
-  /** When set, this old path is being removed atomically as part of moving `pageId` to `movedToPath`. */
   movedToPath?: string;
 }
 
-/**
- * Runs a manual, ACL-bound, SSRF-guarded Wiki Git sync for the workspace.
- * Only workspace admins (`configure`) may invoke this.
- */
 export async function syncWikiGit(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -1817,7 +1701,6 @@ export async function syncWikiGit(
   const secretsForRedaction = secretsOf(secretState);
   const viewer: WikiViewer = { workspaceId: me.workspaceId, userId: me.userId };
 
-  // Start the monotonic whole-operation deadline & AbortController BEFORE initial DNS validation and lease acquisition!
   const deadline = startSyncDeadline(deps, limits.timeoutMs);
   let lease: SyncLease;
   try {
@@ -1860,7 +1743,6 @@ export async function syncWikiGit(
     if (conflicts.length < limits.maxConflicts) {
       const index = conflicts.length;
       conflicts.push(redactConflict(conflict, secretsForRedaction, limits.maxConflictContentChars));
-      // Key internal pageId by conflict index (independent of redacted display path or slug).
       if (pageId) conflictPageIds[`idx:${index}`] = pageId;
     }
   };
@@ -1869,7 +1751,6 @@ export async function syncWikiGit(
     assertNotExpired(deps, lease);
     await git.init({ fs, dir, defaultBranch: secretState.branch });
 
-    // 1. Discover remote branch ref and fetch if non-empty.
     const refName = `refs/heads/${secretState.branch}`;
     const refs = await git.listServerRefs({
       http,
@@ -1885,7 +1766,6 @@ export async function syncWikiGit(
     const remoteFiles = new Map<string, string>();
     const rejectedEntries: RejectedTreeEntry[] = [];
 
-    // Guard against a missing previously-tracked branch: NEVER silently trash synced pages.
     const hadTrackedState =
       secretState.lastCommitSha !== null || Object.keys(secretState.manifest).length > 0;
     if (!remoteHeadOid && hadTrackedState) {
@@ -1971,7 +1851,6 @@ export async function syncWikiGit(
     }
     await assertLeaseHeld(deps, me.workspaceId, lease);
 
-    // 2. Load workspace pages and enforce ACL boundary (ONLY workspace-wide pages `access IS NULL`).
     const allLivePages = await deps.db
       .select()
       .from(knowledgePages)
@@ -1995,7 +1874,6 @@ export async function syncWikiGit(
     const schemaNow = await propSchemaOf(deps.db, me.workspaceId);
     let defs: PropDef[] = schemaNow.defs;
 
-    // 3. Map each eligible local page to its stable repo-relative path (preserving tracked manifest paths first!).
     const manifestByPageId = new Map<string, { path: string; entry: ManifestEntry }>();
     for (const [path, entry] of Object.entries(secretState.manifest)) {
       manifestByPageId.set(entry.pageId, { path, entry });
@@ -2022,7 +1900,6 @@ export async function syncWikiGit(
       return true;
     };
 
-    // Pass 3a: preserve exact tracked repository paths for pages whose folder did not change.
     const unassigned: WikiRow[] = [];
     for (const p of sortedEligible) {
       const tracked = manifestByPageId.get(p.id);
@@ -2036,7 +1913,6 @@ export async function syncWikiGit(
       unassigned.push(p);
     }
 
-    // Pass 3b: assign canonical paths to untracked or folder-moved pages.
     for (const p of unassigned) {
       const folderPart = p.folder ? `${p.folder.split("/").map(fileSafe).join("/")}/` : "";
       let rel = `${folderPart}${fileSafe(p.title)}.md`;
@@ -2046,8 +1922,7 @@ export async function syncWikiGit(
       assignLocalPath(p, rel);
     }
 
-    // Protect ANY tracked/local path matching or descending from ANY rejected remote tree entry
-    // (symlinks, submodules, hidden dirs, over-depth dirs, invalid paths, case collisions — case-insensitively).
+    // Protect local/tracked paths matching rejected remote entries (case-insensitive).
     const rejectedByLower = new Map<string, RejectedTreeEntry>();
     const rejectedDirPrefixes: { prefix: string; entry: RejectedTreeEntry }[] = [];
     let rootRejection: RejectedTreeEntry | null = null;
@@ -2073,9 +1948,7 @@ export async function syncWikiGit(
       return null;
     };
 
-    // Pre-pass 3.5: Resolve stable page IDs & title collisions on untracked remote files BEFORE classification.
-    // Prevents a first pull with a different filename and matching title/ID from silently overwriting
-    // an existing workspace page without a merge base.
+    // Resolve ID/title collisions before classification so first pulls never overwrite without a merge base.
     const eligibleByKey = new Map<string, WikiRow>(eligiblePages.map((p) => [pageKey(p.folder, p.title), p]));
     const preHandledPaths = new Set<string>();
     const nextManifest: Record<string, ManifestEntry> = {};
@@ -2083,8 +1956,8 @@ export async function syncWikiGit(
     for (const [relPath, remoteContent] of [...remoteFiles.entries()].sort(([a], [b]) =>
       a.localeCompare(b),
     )) {
-      if (secretState.manifest[relPath]) continue; // Tracked path goes through 3-way reconciliation below.
-      if (localByPath.has(relPath)) continue; // Same-path collision handled in reconciliation below.
+      if (secretState.manifest[relPath]) continue;
+      if (localByPath.has(relPath)) continue;
 
       const parsedOutcome = parseRemoteNoteSafe(relPath, remoteContent, defs);
       if (!parsedOutcome.ok) {
@@ -2103,7 +1976,6 @@ export async function syncWikiGit(
       }
 
       const parsed = parsedOutcome.note;
-      // Restricted page collision by stable ID or (folder, title).
       if (
         (parsed.vanrId && restrictedPageIds.has(parsed.vanrId)) ||
         restrictedKeys.has(pageKey(parsed.folder, parsed.title))
@@ -2129,7 +2001,6 @@ export async function syncWikiGit(
         const existingLocalPath = localPathByPageId.get(matchedPage.id);
         if (existingLocalPath && existingLocalPath !== relPath) {
           if (samePageSemantics(matchedPage, parsed, defs)) {
-            // Identical content on both sides -> converge cleanly under the remote path without duplicating/deleting.
             const moved = localByPath.get(existingLocalPath);
             if (moved) {
               localByPath.delete(existingLocalPath);
@@ -2149,7 +2020,6 @@ export async function syncWikiGit(
               preHandledPaths.add(existingLocalPath);
             }
           } else {
-            // Both sides already have different content and lack a common merge base -> require explicit conflict decision.
             const localEntry = localByPath.get(existingLocalPath);
             recordConflict(
               {
@@ -2172,8 +2042,7 @@ export async function syncWikiGit(
       }
     }
 
-    // Detect cross-side case collisions between local paths and remote paths (e.g., local `Alpha.md` vs
-    // remote `alpha.md`) BEFORE classification so sync NEVER writes both casings into the repository!
+    // Detect cross-side case collisions before classification so both casings are never pushed.
     const remoteByLower = new Map<string, string>();
     for (const rp of remoteFiles.keys()) {
       if (!preHandledPaths.has(rp)) remoteByLower.set(rp.toLowerCase(), rp);
@@ -2203,7 +2072,6 @@ export async function syncWikiGit(
       }
     }
 
-    // 4. Plan 3-way reconciliation across union(base, local, remote).
     const allPaths = new Set<string>([
       ...Object.keys(secretState.manifest),
       ...localByPath.keys(),
@@ -2240,7 +2108,6 @@ export async function syncWikiGit(
       return restrictedKeys.has(pageKey(folder, noteTitle));
     };
 
-    // Emit conflicts for non-hidden rejected remote tree entries not already represented in `allPaths`.
     const surfacedRejected = new Set<string>();
 
     for (const relPath of [...allPaths].sort()) {
@@ -2251,7 +2118,6 @@ export async function syncWikiGit(
       const local = localByPath.get(relPath);
       const remote = remoteFiles.get(relPath);
 
-      // Guard against unsupported/rejected/case-colliding remote tree entries: preserve both sides!
       const rej = matchingRejectionFor(relPath);
       if (rej) {
         surfacedRejected.add(rej.path.toLowerCase());
@@ -2272,7 +2138,6 @@ export async function syncWikiGit(
         continue;
       }
 
-      // ACL protection: if previously tracked page became restricted, never export, delete, or overwrite it.
       if (baseEntry && restrictedPageIds.has(baseEntry.pageId)) {
         if (remote !== undefined && remote !== baseContent) {
           const { baseTitle } = titleFromRelPath(relPath);
@@ -2297,7 +2162,6 @@ export async function syncWikiGit(
         ? remote === undefined || sha256Hex(remote) !== baseEntry.remoteSha256
         : remote !== undefined;
 
-      // Case 1: Both sides identical (or neither changed since last convergence).
       if (
         (localContent !== undefined && remote !== undefined && localContent === remote) ||
         (!localChanged && !remoteChanged && local !== undefined && remote !== undefined)
@@ -2317,12 +2181,10 @@ export async function syncWikiGit(
         continue;
       }
 
-      // Case 2: Both gone.
       if (localContent === undefined && remote === undefined) {
         continue;
       }
 
-      // Case 3: Only local changed (remote unchanged since base).
       if (localChanged && !remoteChanged) {
         if (direction === "pull") {
           if (baseEntry) nextManifest[relPath] = baseEntry;
@@ -2350,7 +2212,6 @@ export async function syncWikiGit(
           });
           nextManifest[relPath] = nextEntry;
         } else if (baseEntry) {
-          // Local page was either deleted OR moved to another folder/path (`movedToPath`).
           const movedTo = localPathByPageId.get(baseEntry.pageId);
           stagedDeletes.push({
             pageId: baseEntry.pageId,
@@ -2363,7 +2224,6 @@ export async function syncWikiGit(
         continue;
       }
 
-      // Case 4: Only remote changed (local unchanged since base).
       if (!localChanged && remoteChanged) {
         if (direction === "push") {
           if (baseEntry) nextManifest[relPath] = baseEntry;
@@ -2413,17 +2273,14 @@ export async function syncWikiGit(
               prevManifestEntry: baseEntry,
             });
           } else {
-            // Truly new remote page (identity collisions against existing local pages were already resolved above).
             pagesToCreate.push({ path: relPath, note: parsed, content: remote });
           }
         } else if (local) {
-          // Remote deleted an unmodified tracked page -> move to wiki trash (rechecked under page lock!).
           pagesToTrash.push({ path: relPath, row: local.page, prevManifestEntry: baseEntry });
         }
         continue;
       }
 
-      // Case 5: Both sides changed differently (or first sync same-path collision with no merge base).
       if (baseEntry) nextManifest[relPath] = baseEntry;
 
       if (localContent === undefined || remote === undefined) {
@@ -2455,7 +2312,6 @@ export async function syncWikiGit(
         continue;
       }
 
-      // If no base (first sync on same filename), check semantic identity before declaring a conflict.
       if (baseContent === undefined && local) {
         const parsedOutcome = parseRemoteNoteSafe(relPath, remote, defs);
         if (!parsedOutcome.ok) {
@@ -2488,7 +2344,6 @@ export async function syncWikiGit(
         }
       }
 
-      // Attempt clean 3-way merge when we have a common base and valid non-clashing frontmatter.
       let mergedSuccessfully = false;
       if (baseContent !== undefined && local) {
         const baseFm = splitFrontmatter(baseContent);
@@ -2575,7 +2430,6 @@ export async function syncWikiGit(
       }
     }
 
-    // Surface any remaining non-hidden rejected remote tree entries (symlinks, submodules, case collisions, invalid UTF-8).
     for (const rej of rejectedEntries) {
       if (rej.isHidden || surfacedRejected.has(rej.path.toLowerCase())) continue;
       surfacedRejected.add(rej.path.toLowerCase());
@@ -2591,7 +2445,6 @@ export async function syncWikiGit(
       });
     }
 
-    // Verify lease is still valid before committing ANY local database mutations.
     await assertLeaseHeld(deps, me.workspaceId, lease);
 
     const fenceWriteTx = async (tx: Pick<Db, "select" | "update">) => {
@@ -2601,7 +2454,6 @@ export async function syncWikiGit(
       await assertLeaseHeldInDb(tx, deps, me.workspaceId, lease, { lockRow: true });
     };
 
-    // 5. Commit local wiki writes (pulls & clean 3-way merges).
     const schemaChanged = JSON.stringify(defs) !== JSON.stringify(schemaNow.defs);
     let createdCount = 0;
     let updatedCount = 0;
@@ -2666,7 +2518,6 @@ export async function syncWikiGit(
           note: "git sync",
           inTx: async (tx, locked) => {
             await fenceWriteTx(tx);
-            // Enforce workspace-wide ACL inside locked transaction so a concurrent restriction cannot be bypassed.
             if (locked.access !== null) {
               throw new HttpError(
                 409,
@@ -2754,7 +2605,6 @@ export async function syncWikiGit(
       try {
         await trashPage(deps, item.row, me, async (tx, locked) => {
           await fenceWriteTx(tx);
-          // Recheck workspace-wide ACL and exact planned version under the committing page lock!
           if (locked.access !== null) {
             throw new HttpError(
               409,
@@ -2803,14 +2653,12 @@ export async function syncWikiGit(
           continue;
         }
         if (err instanceof HttpError && err.status === 404) {
-          // Already trashed concurrently.
           continue;
         }
         throw err;
       }
     }
 
-    // 6. Recheck workspace-wide ACL, planned version, and lease right at the point of Git push!
     if ((stagedWrites.length > 0 || stagedDeletes.length > 0) && overrides?.onBeforePush) {
       await overrides.onBeforePush();
     }
@@ -2848,7 +2696,6 @@ export async function syncWikiGit(
       for (const write of stagedWrites) {
         const current = freshById.get(write.pageId);
         if (!current || current.deletedAt !== null) {
-          // Page was trashed/deleted mid-sync -> do not push stale bytes.
           if (write.prevManifestEntry) nextManifest[write.relPath] = write.prevManifestEntry;
           else delete nextManifest[write.relPath];
           const { baseTitle } = titleFromRelPath(write.relPath);
@@ -2864,7 +2711,6 @@ export async function syncWikiGit(
           continue;
         }
         if (current.access !== null) {
-          // Page became restricted mid-sync -> MUST NOT export!
           skippedRestricted++;
           if (write.prevManifestEntry) nextManifest[write.relPath] = write.prevManifestEntry;
           else delete nextManifest[write.relPath];
@@ -2880,7 +2726,6 @@ export async function syncWikiGit(
           continue;
         }
         if (current.version !== write.plannedVersion) {
-          // Page was edited concurrently -> skip exporting stale snapshot and report conflict.
           if (write.prevManifestEntry) nextManifest[write.relPath] = write.prevManifestEntry;
           else delete nextManifest[write.relPath];
           recordConflict(
@@ -2906,8 +2751,7 @@ export async function syncWikiGit(
       for (const del of stagedDeletes) {
         const current = freshById.get(del.pageId);
         if (del.movedToPath) {
-          // Authorized folder move: permit deleting old remote path ONLY when the new path write
-          // for the exact same page passed live ACL & version checks and is staged in this commit!
+          // Permit deleting old remote path only when the moved page's new write passed ACL/version checks.
           const movedWrite = acceptedWriteByPageId.get(del.pageId);
           if (
             !movedWrite ||
@@ -2925,7 +2769,6 @@ export async function syncWikiGit(
           continue;
         }
         if (current && current.deletedAt === null) {
-          // Page was restored or became restricted mid-sync -> do not delete from remote!
           if (current.access !== null) skippedRestricted++;
           nextManifest[del.relPath] = del.prevManifestEntry;
           continue;
@@ -2971,7 +2814,6 @@ export async function syncWikiGit(
         if (overrides?.onBeforeGitUpload) {
           await overrides.onBeforeGitUpload();
         }
-        // Final upload-time ACL, version, and lease recheck IMMEDIATELY before git.push!
         await assertLeaseHeld(deps, me.workspaceId, lease);
         const uploadCheckIds = [
           ...new Set([...acceptedWrites.map((w) => w.pageId), ...acceptedDeletes.map((d) => d.pageId)]),
@@ -3054,7 +2896,6 @@ export async function syncWikiGit(
         }
 
         if (uploadAborted) {
-          // Roll back unpushed manifest updates so nothing is marked synced when upload is aborted.
           for (const write of acceptedWrites) {
             if (write.prevManifestEntry) nextManifest[write.relPath] = write.prevManifestEntry;
             else delete nextManifest[write.relPath];
@@ -3128,7 +2969,6 @@ export async function syncWikiGit(
     };
   } catch (err) {
     const safeError = redactGitText(err, secretsForRedaction) || "Wiki Git sync failed";
-    // Persist sanitized failure status ONLY if our lease & config version are still active (never upserts!).
     const failedSecret: StoredWikiGitSecret = {
       ...secretState,
       lastError: safeError,

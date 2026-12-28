@@ -1,4 +1,3 @@
-// Real binary round-trip and Drive integration tests for PDF, DOCX, PPTX, and XLSX artifact generation.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { FileDetail } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -134,7 +133,7 @@ describe("drive-artifacts pure binary writers", () => {
 
     const zip = unzipSync(artifact.bytes);
     const slideFiles = Object.keys(zip).filter((k) => /^ppt\/slides\/slide\d+\.xml$/.test(k));
-    expect(slideFiles.length).toBe(3); // cover + 2 content slides
+    expect(slideFiles.length).toBe(3);
     const allSlideXml = slideFiles.map((k) => decoder.decode(zip[k])).join("\n");
     expect(allSlideXml).toContain("Revisão Executiva Q4");
     expect(allSlideXml).toContain("Fator λ estabilizado em € 98");
@@ -190,27 +189,21 @@ describe("drive-artifacts pure binary writers", () => {
     const ws = wb.worksheets[0];
     if (!ws) throw new Error("missing sheet");
 
-    // Header formula-like text must be neutralized
     expect(ws.getRow(1).getCell(5).value).toBe("'=HeaderInject");
 
-    // Untrusted plain string cells must be prefixed with apostrophe, NOT formulas
     expect(ws.getRow(2).getCell(1).value).toBe('\'=HYPERLINK("https://evil.example","Click")');
     expect(ws.getRow(2).getCell(5).value).toBe("'+cmd|'/C calc'!A0");
     expect(ws.getRow(3).getCell(1).value).toBe("'-1+1");
     expect(ws.getRow(3).getCell(5).value).toBe("'@SUM(1,1)");
-    // Plain negative number string is safe
     expect(ws.getRow(4).getCell(1).value).toBe("-42");
 
-    // Typed numbers & booleans preserved
     expect(ws.getRow(2).getCell(2).value).toBe(10);
     expect(ws.getRow(2).getCell(3).value).toBe(true);
     expect(ws.getRow(3).getCell(3).value).toBe(false);
 
-    // Explicit formula cells stored as real formulas cleanly separate from plain strings
     expect(ws.getRow(2).getCell(4).value).toEqual({ formula: "B2*2" });
     expect(ws.getRow(3).getCell(4).value).toEqual({ formula: "SUM(B2:B3)" });
 
-    // Reserved Excel worksheet name "History" (case-insensitive) is normalized and deduplicated cleanly
     const historyArtifact = await generateArtifact({
       format: "xlsx",
       title: "Audit Log",
@@ -229,7 +222,6 @@ describe("drive-artifacts pure binary writers", () => {
     expect(historyWb.worksheets.map((s) => s.name)).toEqual(["History (1)", "history (1) 2"]);
     expect(historyWb.worksheets[0]?.getRow(2).getCell(1).value).toBe("Created");
 
-    // Nested whitespace + apostrophes at sheet name edges are stripped in one pass while keeping internal apostrophes
     const quoteArtifact = await generateArtifact({
       format: "xlsx",
       title: "Apostrophes",
@@ -248,8 +240,6 @@ describe("drive-artifacts pure binary writers", () => {
     );
     expect(quoteWb.worksheets.map((s) => s.name)).toEqual(["Resumo", "O'Brien", "History (1)"]);
 
-    // Whole-code-point UTF-16 truncation within 31 code units (including deduplication suffixes)
-    // never splits an astral surrogate pair or produces U+FFFD when round-tripped through ExcelJS.
     const astralArtifact = await generateArtifact({
       format: "xlsx",
       title: "Astral Sheets",
@@ -284,7 +274,6 @@ describe("drive-artifacts pure binary writers", () => {
     expect(artifactFileName("pdf", "../../../evil/path.exe", "Fallback")).toBe("evil-path.exe.pdf");
     expect(artifactFileName("xlsx", "report.XLSX", "Fallback")).toBe("report.xlsx");
 
-    // maxPages guard
     await expect(
       generateArtifact(
         {
@@ -299,7 +288,6 @@ describe("drive-artifacts pure binary writers", () => {
       ),
     ).rejects.toMatchObject({ status: 400, code: "artifact.too_many_pages" });
 
-    // maxBytes guard (simulates MAX_UPLOAD_BYTES limit)
     await expect(
       generateArtifact(
         {
@@ -311,7 +299,6 @@ describe("drive-artifacts pure binary writers", () => {
       ),
     ).rejects.toMatchObject({ status: 413, code: "file.too_large" });
 
-    // NUL byte rejected
     await expect(
       generateArtifact({
         format: "docx",
@@ -320,7 +307,6 @@ describe("drive-artifacts pure binary writers", () => {
       }),
     ).rejects.toBeInstanceOf(HttpError);
 
-    // Too many slides rejected
     await expect(
       generateArtifact({
         format: "pptx",
@@ -329,7 +315,6 @@ describe("drive-artifacts pure binary writers", () => {
       }),
     ).rejects.toMatchObject({ status: 400, code: "artifact.invalid_spec" });
 
-    // XML-1.0-disallowed control characters rejected (while \t, \n, \r remain valid)
     await expect(
       generateArtifact({
         format: "docx",
@@ -350,7 +335,6 @@ describe("drive-artifacts pure binary writers", () => {
     });
     expect(validControls.bytes.byteLength).toBeGreaterThan(0);
 
-    // Table rows wider than headers/columns rejected across all 4 formats (shorter rows stay allowed)
     await expect(
       generateArtifact({
         format: "pdf",
@@ -379,7 +363,6 @@ describe("drive-artifacts pure binary writers", () => {
       }),
     ).rejects.toMatchObject({ status: 400, code: "artifact.invalid_spec" });
 
-    // Shorter rows continue to be accepted and padded cleanly
     const shortRowDocx = await generateArtifact({
       format: "docx",
       title: "Short row",
@@ -387,7 +370,6 @@ describe("drive-artifacts pure binary writers", () => {
     });
     expect(shortRowDocx.bytes.byteLength).toBeGreaterThan(0);
 
-    // Empty-row table cell bomb (400 tables × 20 headers × 500 empty [] rows) rejected before allocation
     const emptyRows = Array.from({ length: 500 }, () => [] as string[]);
     const headers20 = Array.from({ length: 20 }, (_, i) => `H${i + 1}`);
     await expect(
@@ -402,7 +384,6 @@ describe("drive-artifacts pure binary writers", () => {
       }),
     ).rejects.toMatchObject({ status: 400, code: "artifact.too_many_cells" });
 
-    // Single PDF table row exceeding usable page height (686pt on Letter) rejected cleanly
     const giantCell = Array.from({ length: 70 }, (_, i) => `Line ${i + 1}`).join("\n");
     await expect(
       generateArtifact({
@@ -413,7 +394,6 @@ describe("drive-artifacts pure binary writers", () => {
       }),
     ).rejects.toMatchObject({ status: 400, code: "artifact.row_too_tall" });
 
-    // Single PPTX table row (or header) exceeding continuation slide usable height rejected cleanly
     const tallPptxCell = `${"A\n".repeat(99)}A`;
     await expect(
       generateArtifact({
@@ -432,7 +412,6 @@ describe("drive-artifacts pure binary writers", () => {
   });
 
   test("PPTX splits overflowing slide tables across continuation slides and enforces total slide cap", async () => {
-    // 35 rows below subtitle + bullets must paginate across continuation slides repeating the header
     const rows = Array.from({ length: 35 }, (_, i) => [`Row ${i + 1}`, `Value ${i + 1}`]);
     const artifact = await generateArtifact({
       format: "pptx",
@@ -448,14 +427,12 @@ describe("drive-artifacts pure binary writers", () => {
     });
     const zip = unzipSync(artifact.bytes);
     const slideFiles = Object.keys(zip).filter((k) => /^ppt\/slides\/slide\d+\.xml$/.test(k));
-    // Cover + original slide + at least 2 continuation slides
     expect(slideFiles.length).toBeGreaterThanOrEqual(4);
     const allSlideXml = slideFiles.map((k) => decoder.decode(zip[k])).join("\n");
     expect(allSlideXml).toContain("Regional Metrics (cont.)");
     expect(allSlideXml).toContain("Row 1");
     expect(allSlideXml).toContain("Row 35");
 
-    // Pre-validation rejects decks whose continuation slides push total resulting slides past maxSlides (100)
     await expect(
       generateArtifact({
         format: "pptx",
@@ -496,7 +473,6 @@ describe("generate_drive_artifact server tool integration", () => {
       const lia = await seedAgent(server, ws, ana, { channels: [general] });
       const run = await toolRun(server, { workspaceId: ws, agent: lia, channelId: general, asker: beto });
 
-      // 1. Draft mode refuses write tool
       const draftRes = await run.call(
         "generate_drive_artifact",
         {
@@ -507,7 +483,6 @@ describe("generate_drive_artifact server tool integration", () => {
       );
       expect(draftRes.content).toBe(DRAFT_REFUSAL);
 
-      // 2. Generate all 4 formats in Drive
       const pdfRes = await run.call("generate_drive_artifact", {
         title: "Relatório Ação",
         spec: {
@@ -540,7 +515,6 @@ describe("generate_drive_artifact server tool integration", () => {
       });
       expect(xlsxRes.isError).toBe(false);
 
-      // Read back PDF bytes through real Drive HTTP blob route and verify with unpdf
       const listed = await wikiApi(beto.browser).listFiles(ws);
       const pdfFile = listed.find((f) => f.title === "Relatório Ação");
       expect(pdfFile).toBeDefined();
@@ -554,7 +528,6 @@ describe("generate_drive_artifact server tool integration", () => {
       const extracted = await extractText(parsedPdf, { mergePages: true });
       expect(extracted.text).toContain("Relatório Ação λ €");
 
-      // 3. Versioning: save v2 with parentVersion=1, reject stale parentVersion=1, undo restores v1 bytes
       const v2 = await run.call("generate_drive_artifact", {
         title: "Relatório Ação v2",
         fileId: String(pdfFile?.id),
@@ -584,7 +557,6 @@ describe("generate_drive_artifact server tool integration", () => {
       )) as FileDetail;
       expect(detailAfterUndo.version).toBe(3);
 
-      // 4. Private channel visibility: artifact generated in private channel stays hidden from non-members
       const secretCh = await seedChannel(server, ws, {
         name: "board",
         visibility: "private",
@@ -607,7 +579,6 @@ describe("generate_drive_artifact server tool integration", () => {
       expect((await wikiApi(beto.browser).listFiles(ws)).some((f) => f.title === "Board Pack")).toBe(false);
       expect((await wikiApi(ana.browser).listFiles(ws)).some((f) => f.title === "Board Pack")).toBe(true);
 
-      // 5. Revoking drive:write blocks generate_drive_artifact
       await server.deps.db.delete(schema.agentGrants).where(eq(schema.agentGrants.agentId, lia.id));
       await server.deps.db
         .insert(schema.agentGrants)

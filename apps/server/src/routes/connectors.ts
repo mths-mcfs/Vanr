@@ -1,8 +1,3 @@
-// The workspace's connectors (catalog and own MCP server), the GitHub App, and each agent's access: raw scopes,
-// the per-resource view of the access tab, the repositories and the agent's own identity. Reading is for
-// members; connecting, changing and disconnecting a workspace connection is `configure`; an agent's access and
-// repositories are `manage_agents`; an agent's own identity is whoever edits the agent. Every id in a path is
-// looked up inside the caller's workspace: an id of another workspace is 404.
 import {
   type AccessInput,
   type AgentAccess,
@@ -86,7 +81,6 @@ const { connections, agents } = schema;
 
 const nextPath = z.string().trim().min(1).max(500);
 const toolAccess = z.enum(["read", "write", "approval", "off"]);
-/** The answer to a task's questions: each field's value is checked against the stored form. */
 const taskInput = z.object({
   responses: z
     .record(
@@ -158,7 +152,6 @@ const channelRules = z.object({
     .max(500),
 }) satisfies z.ZodType<{ channels: ChannelAccessRule[] }>;
 
-/** Connections that already count (an OAuth that didn't come back stays out). */
 async function liveConnections(deps: AppDeps, workspaceId: string) {
   return (await activeConnections(deps.db, workspaceId)).filter((c) => c.status !== "pending");
 }
@@ -169,21 +162,18 @@ async function accessOf(deps: AppDeps, workspaceId: string, agentId: string): Pr
   return accessView(await grantsOf(deps.db, agentId), await liveConnections(deps, workspaceId));
 }
 
-/** Who starts a round trip, with the session the callback must come back in. */
 function withSession(c: Ctx, me: WorkspaceMember): Starter {
   const sessionId = c.get("sessionId");
   if (!sessionId) throw unauthorized();
   return { ...me, sessionId };
 }
 
-/** Who comes back from a round trip: the account and the session of the request that carries the callback. */
 const viewerOf = (c: Ctx) => ({ userId: c.get("user")?.id ?? "", sessionId: c.get("sessionId") ?? "" });
 
 const redirect = (to: string) =>
   new Response(null, { status: 302, headers: { location: to, "cache-control": "no-store" } });
 
 export function registerConnectors(app: Hono<AppEnv>) {
-  // The OAuth client's document (CIMD): public, without a session. The authorization server fetches it here.
   app.get("/api/v1/oauth/client-metadata.json", (c) => {
     const deps = c.get("deps");
     c.header("cache-control", "public, max-age=3600");
@@ -199,11 +189,9 @@ export function registerConnectors(app: Hono<AppEnv>) {
 
   app.get("/api/v1/connectors/catalog", (c) => {
     requireUser(c);
-    // The connectors' OAuth uses dynamic client registration: it doesn't depend on the server's configuration.
     return c.json(catalogResponse(true));
   });
 
-  // Back from OAuth (catalog connector or own MCP server). A browser navigation: it answers with a redirect.
   app.get("/api/v1/connectors/oauth/callback", async (c) => {
     const q = c.req.query();
     return redirect(
@@ -227,8 +215,6 @@ export function registerConnectors(app: Hono<AppEnv>) {
       }),
     );
   });
-
-  // ---- Catalog connectors ----
 
   app.get(`${WORKSPACE}/connectors`, async (c) => {
     const me = requireMember(c);
@@ -263,8 +249,6 @@ export function registerConnectors(app: Hono<AppEnv>) {
     return c.json({ consentUrl });
   });
 
-  // ---- Own MCP server ----
-
   app.get(`${WORKSPACE}/connectors/custom`, async (c) => {
     const me = requireMember(c);
     const rows = await liveConnections(c.get("deps"), me.workspaceId);
@@ -277,7 +261,6 @@ export function registerConnectors(app: Hono<AppEnv>) {
     return c.json(await connectCustom(c.get("deps"), me, input));
   });
 
-  /** An own MCP server of the workspace; `live` leaves out one whose OAuth hasn't come back (no secret yet). */
   const customById = async (deps: AppDeps, workspaceId: string, id: string, live = false) => {
     const row = await connectionById(deps, workspaceId, id);
     if (!row.custom || (live && row.status === "pending")) throw notFound("Server not found");
@@ -306,8 +289,6 @@ export function registerConnectors(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // ---- connectors' long tasks (the MCP Tasks extension) ----
-
   app.post(`${WORKSPACE}/connector-tasks/:taskId/input`, async (c) => {
     const me = requireMember(c);
     const input = await readJson(c, taskInput);
@@ -318,8 +299,6 @@ export function registerConnectors(app: Hono<AppEnv>) {
     const me = requireMember(c);
     return c.json(await cancelConnectorTask(c.get("deps"), me, param(c, "taskId")));
   });
-
-  // ---- the agent's own mailbox: only whoever edits the agent ----
 
   app.get(`${WORKSPACE}/agents/:agentId/mail-inbox`, async (c) =>
     c.json(await inboxView(c.get("deps"), requireMember(c), param(c, "agentId"))),
@@ -332,8 +311,7 @@ export function registerConnectors(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // The mailbox provider's webhook (AgentMail signs in the Svix format; the Standard Webhooks `webhook-*` headers
-  // are taken too). No session: the signature is the only credential.
+  // Svix / Standard Webhooks signature is the sole credential (no session).
   app.post("/api/v1/hooks/agent-mail", async (c) => {
     const raw = await readBodyText(c.req.raw, MAX_INBOX_WEBHOOK_BODY);
     const header = (name: string) => c.req.header(`svix-${name}`) ?? c.req.header(`webhook-${name}`);
@@ -345,8 +323,6 @@ export function registerConnectors(app: Hono<AppEnv>) {
     return out.status === 200 ? c.json(out.body) : c.json(errorBody(out.code, out.message), out.status);
   });
 
-  // The extra scope step: the workspace authorizes what the service asked for (a workspace account: `configure`;
-  // an agent's own account: whoever edits the agent).
   app.post(`${WORKSPACE}/connectors/:connectorId/scope`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -364,8 +340,6 @@ export function registerConnectors(app: Hono<AppEnv>) {
     await disconnect(deps, await connectionById(deps, me.workspaceId, param(c, "connectorId")));
     return c.body(null, 204);
   });
-
-  // ---- GitHub App ----
 
   app.get(`${WORKSPACE}/github-app`, async (c) => {
     const me = requireMember(c);
@@ -393,8 +367,6 @@ export function registerConnectors(app: Hono<AppEnv>) {
     return c.json(await repositoriesOf(c.get("deps"), me.workspaceId));
   });
 
-  // ---- The agent's access ----
-
   app.get(`${WORKSPACE}/agents/:agentId/repositories`, async (c) => {
     const me = requireMember(c);
     const agent = await agentInWorkspace(c.get("deps").db, me.workspaceId, param(c, "agentId"));
@@ -419,8 +391,6 @@ export function registerConnectors(app: Hono<AppEnv>) {
     await db.update(agents).set({ repositories }).where(eq(agents.id, agent.id));
     return c.json({ repositories });
   });
-
-  // ---- The agent's own identity (seam 7) ----
 
   app.get(`${WORKSPACE}/agents/:agentId/identity`, async (c) => {
     const me = requireMember(c);

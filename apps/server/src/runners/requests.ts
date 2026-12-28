@@ -1,6 +1,3 @@
-// An agent's requests that depend on a person and on the agent's runner: a secret and the browser. The secret
-// goes sealed from the person's browser straight to the runner; the server keeps only the request and the
-// name. A browser intervention waits for the person to take over, do it and hand the control back.
 import type { BrowserIntervention, SecretRequest } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, gt, inArray, lte, sql } from "drizzle-orm";
@@ -18,9 +15,7 @@ export type SecretRequestRow = typeof secretPrompts.$inferSelect;
 export type InterventionRow = typeof browserInterventions.$inferSelect;
 
 export const SECRET_TTL_MS = 30 * 60 * 1000;
-/** How long the agent's request waits for someone to take over. */
 export const INTERVENTION_TTL_MS = 15 * 60 * 1000;
-/** The time of whoever took over, counted from the takeover: waiting in the queue doesn't eat into it. */
 export const INTERVENTION_TAKEN_MS = 15 * 60 * 1000;
 
 export function toSecretRequest(row: SecretRequestRow): SecretRequest {
@@ -43,11 +38,9 @@ export function toSecretRequest(row: SecretRequestRow): SecretRequest {
   };
 }
 
-/** The target as the runner and the sealed box know it: `env` or `file:<path>`. */
 export const secretTarget = (row: Pick<SecretRequestRow, "target" | "filePath">) =>
   row.target === "env" ? "env" : `file:${row.filePath ?? ""}`;
 
-/** Updates the card (the whole request lives in the meta), tells the channel and the person. */
 export async function publishSecret(
   deps: AppDeps,
   row: SecretRequestRow,
@@ -107,10 +100,6 @@ export function toIntervention(row: InterventionRow): BrowserIntervention {
   };
 }
 
-/**
- * Who waits for the end of each browser intervention: the `browser_ask_person` tool and the browser tools that
- * arrived with the person in control (from any run of the agent).
- */
 const interventionWaiters = new Map<string, Set<(row: InterventionRow) => void>>();
 
 // Control belongs to the granting session in this server process. Unbound controls after a restart are released.
@@ -252,14 +241,12 @@ export async function publishIntervention(deps: AppDeps, row: InterventionRow) {
       deps.hub.toUser(row.workspaceId, u, { type: "browser_intervention.updated", intervention });
   const groupKey = `intervention:${row.id}`;
   const open = isOpen(row.status);
-  // Who drives changed (took over, handed back, expired): the scope's open Chrome follows the new rule.
   await pushPolicy(deps, row.agentId, row.sectorId);
   if (!open) {
     controlSessions.get(deps)?.delete(row.id);
     for (const finish of [...(interventionWaiters.get(row.id) ?? [])]) finish(row);
     await closeNotifications(deps, row.workspaceId, groupKey);
   } else if (row.status === "active") {
-    // The person took over the browser: the request was met, the notice leaves "blocked on you".
     await closeNotifications(deps, row.workspaceId, groupKey);
   } else if (row.status === "pending" && row.targetUserId && row.kind !== "intervention") {
     await notify(deps, {
@@ -282,7 +269,6 @@ export async function publishIntervention(deps: AppDeps, row: InterventionRow) {
   await refreshStream(deps, row.agentId);
 }
 
-/** Moves the state if it is still one of the expected ones; returns the new row (null = it already changed). */
 export async function moveIntervention(
   deps: AppDeps,
   id: string,
@@ -329,7 +315,6 @@ export async function moveIntervention(
   return row ?? null;
 }
 
-/** The tick's sweep: expired secret requests and browser interventions. */
 export async function expireRunnerRequests(deps: AppDeps, agentId?: string) {
   const now = deps.now();
   const secrets = await deps.db

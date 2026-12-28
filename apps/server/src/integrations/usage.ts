@@ -1,10 +1,4 @@
-// Daily quota of the integrations (emails sent, database queries), counted in `integration_usage`
-// over a 24 h window. Checking and recording happen together, in a transaction that holds a lock per
-// (principal, resource, kind): without it, N parallel calls read the same total before any of them
-// records and all of them go over the limit.
-//
-// The principal is an agent, or a sector using a resource granted to it with no agent (a process run): a sector's
-// rows carry `agent_id` null and count apart from every agent's, so one sector's quota never spends another's.
+// 24h integration quota under a per-(principal, resource, kind) transaction lock; sector rows use null agent_id to stay isolated.
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, count, eq, gte, isNull, sql } from "drizzle-orm";
@@ -15,12 +9,10 @@ type Kind = (typeof integrationUsage.$inferInsert)["kind"];
 
 const WINDOW_MS = 24 * 3600_000;
 
-/** Who spends the quota: an agent, or a sector on its own (no agent). */
 export type UsagePrincipal = { agentId: string; sectorId?: never } | { sectorId: string; agentId?: never };
 
 type UsageInput = UsagePrincipal & { workspaceId: string; resourceId: string; kind: Kind };
 
-/** The principal's columns, its lock key and the rows that count against it. */
 function scopeOf(input: UsageInput) {
   if (input.sectorId !== undefined)
     return {
@@ -36,7 +28,6 @@ function scopeOf(input: UsageInput) {
   };
 }
 
-/** Reserves one use within the quota. Returns the reservation id, or null when the day's quota is used up. */
 export async function reserveUsage(
   deps: AppDeps,
   input: UsageInput & { cap: number },
@@ -72,12 +63,10 @@ export async function reserveUsage(
   });
 }
 
-/** Gives the reservation back (the send failed before it went out). */
 export async function releaseUsage(deps: AppDeps, id: string): Promise<void> {
   await deps.db.delete(integrationUsage).where(eq(integrationUsage.id, id));
 }
 
-/** Recording without a quota (a query with no configured limit: the use still shows on the screen). */
 export async function recordUsage(deps: AppDeps, input: UsageInput): Promise<void> {
   await deps.db.insert(integrationUsage).values({
     id: newId("use"),

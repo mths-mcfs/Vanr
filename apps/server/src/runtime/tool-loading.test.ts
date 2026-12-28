@@ -30,7 +30,6 @@ describe("tool-loading", () => {
   test("includes code_run in DEFAULT_PINNED and keeps code_run and runner_code_mode pinned above 3,000 tokens", async () => {
     expect(DEFAULT_PINNED).toContain(CODE_RUN_TOOL);
 
-    // Build enough tools to exceed DEFER_FROM_TOKENS (3,000 tokens).
     const specs: ToolSpec[] = [
       dummySpec("search"),
       dummySpec(CODE_RUN_TOOL),
@@ -39,7 +38,6 @@ describe("tool-loading", () => {
       ...Array.from({ length: 30 }, (_, i) => dummySpec(`tool_${i}`, 600)),
     ];
 
-    // Even when the agent's 30-day history fills all pinned slots with other tools, code_run and runner_code_mode stay pinned.
     const loaded = await withLoading(
       specs,
       ["tool_0", "tool_1", "tool_2", "tool_3", "tool_4", "tool_5", "tool_6"],
@@ -55,7 +53,6 @@ describe("tool-loading", () => {
   });
 });
 
-// The ports are never called: only the tools' definitions matter here.
 const unused = () => {
   throw new Error("not used");
 };
@@ -75,7 +72,6 @@ describe("pinned tools of the Principal Agent", () => {
   });
   afterAll(() => opened?.close());
 
-  /** `n` gate decisions of `agentId` on each tool, a day ago. */
   async function used(agentId: string, tools: Record<string, number>) {
     const rows = Object.entries(tools).flatMap(([tool, n]) =>
       Array.from({ length: n }, () => ({
@@ -91,7 +87,6 @@ describe("pinned tools of the Principal Agent", () => {
     await opened.db.insert(schema.gateDecisions).values(rows);
   }
 
-  /** The Principal Agent's real definitions: the common tools and every coordinator tool. */
   const principalSpecs = () => toolSpecs([...AGENT_TOOLS, ...coordinatorTools(ports)]);
   const kept = (specs: ToolSpec[]) => specs.filter((s) => !s.deferLoading).map((s) => s.name);
 
@@ -99,7 +94,6 @@ describe("pinned tools of the Principal Agent", () => {
     const agentId = newId("agt");
     expect(PRINCIPAL_PINNED).toHaveLength(PINNED_MAX);
     expect(await pinnedTools(opened.db, agentId, now, { isPrimary: true })).toEqual(PRINCIPAL_PINNED);
-    // Any other agent keeps the default list.
     expect(await pinnedTools(opened.db, agentId, now)).toEqual(DEFAULT_PINNED);
     expect(await pinnedTools(opened.db, agentId, now, { isPrimary: false })).toEqual(DEFAULT_PINNED);
   });
@@ -116,7 +110,6 @@ describe("pinned tools of the Principal Agent", () => {
     });
     const principal = await pinnedTools(opened.db, agentId, now, { isPrimary: true });
     expect(principal.slice(0, PINNED_MAX)).toEqual([...PRINCIPAL_CORE, "get_process", "list_desk_bridges"]);
-    // The same history for an agent that isn't the Principal: the history alone, then the defaults.
     const other = await pinnedTools(opened.db, agentId, now, { isPrimary: false });
     expect(other.slice(0, PINNED_MAX)).toEqual([
       "get_process",
@@ -132,7 +125,6 @@ describe("pinned tools of the Principal Agent", () => {
     const specs = principalSpecs();
     expect(await definitionTokens(specs)).toBeGreaterThan(DEFER_FROM_TOKENS);
     const agentId = newId("agt");
-    // A month of heavy use of other tools, as on a busy workspace.
     await used(agentId, { get_process: 30, list_desk_bridges: 20, create_base: 10, promote_wiki_page: 9 });
 
     const principal = kept(
@@ -144,13 +136,11 @@ describe("pinned tools of the Principal Agent", () => {
     expect(principal).not.toContain("create_sector");
     expect(principal).not.toContain("simulate_process");
 
-    // A fresh Principal Agent, with no decision on file yet: the same core, then search and ask_user.
     const fresh = kept(
       await withLoading(specs, await pinnedTools(opened.db, newId("agt"), now, { isPrimary: true })),
     );
     expect(new Set(fresh)).toEqual(new Set([...PRINCIPAL_PINNED, CODE_RUN_TOOL]));
 
-    // Any other agent with the same tools keeps the old rule: the core defers.
     const other = kept(await withLoading(specs, await pinnedTools(opened.db, agentId, now)));
     for (const name of PRINCIPAL_CORE) expect(other).not.toContain(name);
   });

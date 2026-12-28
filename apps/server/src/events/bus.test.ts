@@ -1,9 +1,3 @@
-// The domain event bus on PGlite: who gets each event, retries with backoff, the dead letter, the lease that
-// brings back a row whose worker died, the fencing of a worker whose lease was taken over, the decision wake
-// relay that survives a crash between its effect and its acknowledgement (P7), the producer's own delivery
-// right after its commit, and a clean start and stop. Then the producers on a test server: Issues (with the
-// `issue.created` routine trigger, P9), Bases and Calendar record their events in the mutation's transaction. The race of two buses on one row is in
-// test/domain-events-lock.test.ts, on a real Postgres.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { ActorRef, DomainEventInput } from "@vanr/contract";
 import { type Db, insertDomainEvent, openDb, schema } from "@vanr/engine/db";
@@ -57,14 +51,12 @@ async function rowOf(id: string) {
   if (!row) throw new Error("no event");
   return row;
 }
-/** Moves the row's deadline (its lease or its backoff) into the past: time passed. */
 const due = (id: string) =>
   db
     .update(domainEvents)
     .set({ availableAt: sql`now() - interval '1 second'` })
     .where(eq(domainEvents.id, id));
 
-/** A subscriber that records what it got. */
 function recorder(name: string, extra: Partial<Subscriber> = {}) {
   const got: BusEvent[] = [];
   const sub: Subscriber = {
@@ -77,7 +69,6 @@ function recorder(name: string, extra: Partial<Subscriber> = {}) {
   return { sub, got };
 }
 
-/** The database a worker uses until it dies: every call after `kill` throws, as a lost connection does. */
 function killable(target: Db) {
   let dead = false;
   const proxied = new Proxy(target, {
@@ -99,7 +90,6 @@ describe("who gets an event", () => {
     expect(takes(sub({ types: ["base.*"] }), e)).toBe(true);
     expect(takes(sub({ types: ["*"] }), e)).toBe(true);
     expect(takes(sub({ types: ["base.row_created", "issue.*"] }), e)).toBe(false);
-    // A prefix stops at the dot: `base.*` is not `baseline.x`.
     expect(takes(sub({ types: ["base.*"] }), { ...e, type: "baseline.x" })).toBe(false);
     expect(takes(sub({ workspaceId: "w2" }), e)).toBe(false);
     expect(takes(sub({}), { ...e, untrusted: true })).toBe(false);
@@ -192,7 +182,6 @@ describe("retries", () => {
       lastError: "flaky: boom 1",
       claimedBy: null,
     });
-    // Not due before its backoff: about a minute away.
     const wait = row.availableAt.getTime() - Date.now();
     expect(wait).toBeGreaterThan(50_000);
     expect(wait).toBeLessThan(70_000);
@@ -203,7 +192,6 @@ describe("retries", () => {
     expect(await bus.tick()).toBe(0);
     row = await rowOf(id);
     expect(row).toMatchObject({ status: "pending", attempts: 2, lastError: "flaky: boom 2" });
-    // The second backoff doubles the first.
     expect(row.availableAt.getTime() - Date.now()).toBeGreaterThan(110_000);
 
     await due(id);
@@ -218,7 +206,6 @@ describe("retries", () => {
     expect(flaky.got.map((e) => e.attempt)).toEqual([3]);
   });
 
-  // `healthy` returns at once; the others outlive the 200ms lease, then return (`slow-success…`) or throw.
   test.each([
     { names: ["fail", "healthy"], maxAttempts: 2, deliveredTo: ["healthy"] },
     { names: ["slow-success", "healthy", "fail"], maxAttempts: 2, deliveredTo: ["slow-success", "healthy"] },
@@ -230,7 +217,6 @@ describe("retries", () => {
   ])(
     "subscribers that outlive their lease don't keep a healthy one from running: $names",
     async ({ names, maxAttempts, deliveredTo }) => {
-      // One attempt per tick.
       const bus = new DomainEventBus(db, { leaseMs: 200, maxAttempts, batch: 1 });
       const calls: [number, string][] = [];
       for (const name of names) {
@@ -246,7 +232,6 @@ describe("retries", () => {
       }
       const id = await emit();
       for (let n = 0; n <= maxAttempts && (await rowOf(id)).status !== "dead"; n++) await bus.tick();
-      // The first attempt's lease runs out before it reaches the healthy one; the next attempt starts with it.
       expect(calls.filter(([, name]) => name === "healthy")).toEqual([[2, "healthy"]]);
       expect(await rowOf(id)).toMatchObject({ status: "dead", deliveredTo });
     },
@@ -328,7 +313,6 @@ describe("crashes", () => {
     });
     const staleTick = stale.tick();
     await atEffect;
-    // Its lease runs out while it is stuck; another worker takes the row and fails it.
     await due(id);
     const fresh = new DomainEventBus(db, { workerId: "fresh", baseBackoffMs: 60_000 });
     fresh.subscribe({
@@ -340,7 +324,6 @@ describe("crashes", () => {
     await fresh.tick();
     resume();
     expect(await staleTick).toBe(0);
-    // The stale worker's success didn't overwrite the fresh worker's outcome.
     expect(await rowOf(id)).toMatchObject({
       status: "pending",
       attempts: 2,
@@ -373,7 +356,6 @@ describe("crashes", () => {
 });
 
 describe("decision wake relay (P7)", () => {
-  /** DBOS 5.3's mailbox: `send` delivers once per destination and idempotency key. */
   function mailbox() {
     const keys = new Set<string>();
     const delivered: { workflowId: string; message: unknown; topic: string }[] = [];
@@ -409,7 +391,6 @@ describe("decision wake relay (P7)", () => {
       ...relay,
       async handle(e) {
         await relay.handle(e);
-        // The send went out; the worker dies before it records the delivery.
         dying.kill();
       },
     });
@@ -430,7 +411,6 @@ describe("decision wake relay (P7)", () => {
     second.subscribe(decisionWakeRelay(box.target));
     expect(await second.tick()).toBe(1);
 
-    // Sent twice under the same key, delivered once, and the row settled.
     expect(box.calls).toEqual([`wake:${id}`, `wake:${id}`]);
     expect(box.delivered).toEqual([
       {
@@ -457,7 +437,6 @@ describe("decision wake relay (P7)", () => {
         async send(workflowId, message, topic, key) {
           statusAtSend[workflowId] = (await rowOf(id)).status;
           await box.target.send(workflowId, message, topic, key);
-          // The run forks onto a new version while the first send is on its way.
           if (workflowId === "proc:run_1") current = "proc:run_1:f1";
         },
         workflowFor: async () => current,
@@ -499,7 +478,6 @@ describe("decision wake relay (P7)", () => {
       deliveredTo: ["process.decision_wake"],
       lastError: "audit: audit down",
     });
-    // The retry runs only the subscriber that failed.
     await due(id);
     await bus.tick();
     expect(box.calls).toHaveLength(1);
@@ -536,7 +514,6 @@ describe("the producer's own delivery", () => {
     const id = await emit();
     expect(await deliverNow(db, id, [mine.sub])).toBe(true);
     expect(mine.got).toHaveLength(1);
-    // No attempt counted, back to pending for the bus.
     expect(await rowOf(id)).toMatchObject({
       status: "pending",
       attempts: 0,
@@ -635,7 +612,6 @@ describe("start and stop", () => {
     const b = await emit();
     for (let i = 0; i < 100 && seen.length < 2; i++) await Bun.sleep(10);
     expect(seen).toEqual([a, b]);
-    // Stopping while the second delivery is in flight: stop resolves only after it.
     const stopped = bus.stop();
     let done = false;
     stopped.then(() => {
@@ -648,15 +624,12 @@ describe("start and stop", () => {
     expect(finished).toBe(true);
     expect((await rowOf(b)).status).toBe("delivered");
 
-    // Nothing runs after stop.
     const c = await emit();
     await Bun.sleep(80);
     expect(seen).toEqual([a, b]);
     expect((await rowOf(c)).status).toBe("pending");
   });
 });
-
-// ---- the producers: each mutation records its event in its own transaction ----
 
 describe("the producers", () => {
   let server: RunningServer;
@@ -710,7 +683,6 @@ describe("the producers", () => {
         actor: person(ana),
         dedupeKey: `issue.created:${issue.id}`,
         payload: { number: issue.number, title: "Broken login", labels: ["bug"], channelId: null },
-        // The routines heard of it right after the commit; the bus delivers it to everyone else.
         status: "pending",
         deliveredTo: ["routines.issue_created"],
       });
@@ -760,7 +732,6 @@ describe("the producers", () => {
       try {
         const issue = await createIssue(deps, { workspaceId, title: "Slow page", author: person(ana) });
         expect(await fires()).toEqual([{ key: `event:issue.created:${issue.id}` }]);
-        // The worker died after the routine fired and before it recorded the delivery: the bus runs it again.
         const [event] = await eventsOf(issue.id);
         if (!event) throw new Error("no event");
         await deps.db.update(domainEvents).set({ deliveredTo: [] }).where(eq(domainEvents.id, event.id));
@@ -768,7 +739,6 @@ describe("the producers", () => {
         bus.subscribe(issueRoutines(deps));
         expect(await bus.tick()).toBeGreaterThanOrEqual(1);
         expect(await fires()).toEqual([{ key: `event:issue.created:${issue.id}` }]);
-        // An issue an agent opens records its event and fires nothing, from the bus too.
         const byAgent = await createIssue(deps, {
           workspaceId,
           title: "From an agent",
@@ -825,7 +795,6 @@ describe("the producers", () => {
           { databaseId: base.id, tableId: table.id, version: 2 },
         ],
       ]);
-      // A database of no sector records events of no sector.
       await deps.db
         .update(schema.dbDatabases)
         .set({ sectorId: null })

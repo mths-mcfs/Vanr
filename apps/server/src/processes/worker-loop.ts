@@ -1,16 +1,4 @@
-// Sector ephemeral tool-using subagent workers (`agent_task` with tools/skills/maxTurns) and parallel `fan_out`
-// (`map` and `orchestrate` modes).
-//
-// Security & operational guarantees (issue #349 S6-S12):
-// - Strict read-only sector tools (`search_wiki`, `read_wiki_page`, `query_base`, `search_precedents`, `use_skill`,
-//   `connector_read`). Wiki reads strictly require `access == null` and workspace/sector scope. Base reads reuse
-//   `baseReadable`, reject cross-base columns (`readsOtherBases`), and run pure-read `queryRows` without
-//   `refreshVolatile`. `connector_read` requires effective class === "K0" and raw Effect Gate decision === "allow".
-// - Persistent provenance tracking: `connector_read` marks `readExternal = true` (Flag A); workspace reads mark
-//   `readPrivate = true` (Flag B). Flag A flows from inputs & all workers into reduction and downstream steps.
-// - Unified sector-wide worker concurrency via `admitWorker` (parent fan_out holds no worker permit while waiting).
-// - Cancellation, pause draining, incremental checkpoint persistence, fail-closed crash replay (`interrupted_paid_step`),
-//   output bounding under `MAX_STEP_OUTPUT_BYTES` (64 KiB), and settled cost accounting including billed failures.
+// Ephemeral sector workers (`agent_task`) and `fan_out`: read-only tools, Flag A/B tainting.
 import { effectiveFilter, type Filter, type Sort } from "@vanr/engine/bases/view";
 import { schema } from "@vanr/engine/db";
 import { RiskTracker } from "@vanr/engine/effects";
@@ -58,7 +46,6 @@ export const WORKER_DEFAULT_TURNS = 4;
 export const WORKER_MAX_TURNS = 8;
 export const FAN_OUT_DEFAULT_MAX_ITEMS = 50;
 export const FAN_OUT_MAX_ITEMS = 100;
-/** Leaves headroom below `MAX_STEP_OUTPUT_BYTES` (64 KiB) for server-owned `_risk` metadata. */
 export const FAN_OUT_OUTPUT_TARGET_BYTES = MAX_STEP_OUTPUT_BYTES - 2048;
 const WORKER_TOOL_RESULT_MAX_CHARS = 12_000;
 const CHECKPOINT_ITEM_MAX_BYTES = 4_000;
@@ -78,7 +65,7 @@ const isPlain = (v: unknown): v is Record<string, unknown> =>
   !Array.isArray(v) &&
   (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 
-/** Trims a UTF-8 string so `Buffer.byteLength(out)` is strictly <= `maxBytes` without splitting surrogate pairs. */
+/** Trims UTF-8 strictly <= `maxBytes` without splitting surrogate pairs. */
 export function trimToUtf8Bytes(s: string, maxBytes: number): string {
   if (Buffer.byteLength(s) <= maxBytes) return s;
   if (maxBytes <= 0) return "";
@@ -99,10 +86,6 @@ export function trimToUtf8Bytes(s: string, maxBytes: number): string {
   return end > 0 ? `${s.slice(0, end)}${ellipsis}` : ellipsis;
 }
 
-/**
- * Resolves a dotted path like `$.input.items`, `input.items`, `$.steps.fetch.rows`, or `steps.fetch.rows`
- * against `{ input, steps }` using own-property plain-object traversal only.
- */
 export function resolveItemsPath(
   scope: { input: Record<string, unknown>; steps: Record<string, Record<string, unknown>> },
   rawPath: string,
@@ -124,15 +107,13 @@ export function resolveItemsPath(
   return at;
 }
 
-// ---- Read-only sector connector hook (S7) ----
-
 export interface SectorConnectorReadRequest {
   stepCtx: StepContext;
   service: string;
   action: string;
   input: Record<string, unknown>;
   risk: RiskTracker;
-  /** Called right after gate approval and right before any external call, so Flag A is raised even on errors. */
+  /** Fires post-gate, pre-call so Flag A is raised even if the call throws. */
   onDispatched: (source: string) => void;
 }
 
@@ -140,8 +121,6 @@ export type SectorConnectorReader = (req: SectorConnectorReadRequest) => Promise
   text: string;
   source: string;
 }>;
-
-// ---- Output types & bounding (S11) ----
 
 export interface FanOutItemResult {
   id: string;
@@ -189,7 +168,7 @@ export interface WorkerProgress {
   risk?: StepRiskProvenance;
 }
 
-/** True when a running attempt previously persisted `inFlight: true` before crashing (S10). */
+/** True when an attempt crashed after persisting `inFlight: true` (fail closed). */
 export function isInterruptedPaidStep(checkpoint: Record<string, unknown> | null | undefined): boolean {
   if (!checkpoint || !isPlain(checkpoint)) return false;
   const progress = checkpoint._progress;
@@ -237,11 +216,6 @@ function readFanOutProgress(checkpoint: Record<string, unknown> | null | undefin
   };
 }
 
-/**
- * Bounds a `fan_out` step output so `sizeWithin(out, maxBytes) <= maxBytes` (well under the motor's 64 KiB cap),
- * always retaining every item's `id` and `status` and reserving space for `summary` before distributing remaining
- * bytes fairly across per-item `output`/`error` fields via water-filling (S11).
- */
 export function boundFanOutOutput(
   raw: {
     mode: "map" | "orchestrate";
@@ -289,7 +263,6 @@ export function boundFanOutOutput(
   );
   if (sizeWithin(full, maxBytes) <= maxBytes) return full;
 
-  // Compute worst-case skeleton with empty payloads and truncation flags set.
   const makeSkeleton = (items: FanOutItemResult[]) =>
     build(
       items.map((item) => ({
@@ -309,7 +282,6 @@ export function boundFanOutOutput(
   let working = normalized;
   let skeletonBytes = sizeWithin(makeSkeleton(working), maxBytes + 1);
   if (skeletonBytes > maxBytes) {
-    // Only possible with very long roles; trim roles while always preserving every item id and status.
     working = working.map((item) => ({
       ...item,
       ...(item.role ? { role: trimToUtf8Bytes(item.role, 40) } : {}),
@@ -322,7 +294,6 @@ export function boundFanOutOutput(
   let summaryTruncated = false;
   if (raw.summary !== undefined) {
     const rawSummaryBytes = Buffer.byteLength(raw.summary);
-    // Reserve up to 25% of remaining room (capped at 12 KiB) for summary, giving unused room back to items.
     const summaryCap = Math.min(12_000, Math.floor(available * 0.25));
     const summaryGrant = Math.min(rawSummaryBytes, summaryCap);
     finalSummary = trimToUtf8Bytes(raw.summary, summaryGrant);
@@ -363,8 +334,6 @@ export function boundFanOutOutput(
   return build(boundedItems, finalSummary, summaryTruncated, anyTruncated);
 }
 
-// ---- Orchestrate planner output validation ----
-
 const FENCE_RE = /^```(?:json)?\s*([\s\S]*?)\s*```$/;
 
 const subtaskSchema = z
@@ -377,10 +346,7 @@ const subtaskSchema = z
   })
   .strict();
 
-/**
- * Parses and validates the planner JSON array for `fan_out` `orchestrate` mode.
- * Caps subtask count to `maxItems`, rejects empty/duplicate IDs, and intersects subtask skills with step `allowedSkills`.
- */
+/** Parses planner JSON; caps to `maxItems`, rejects dup/empty IDs, intersects `allowedSkills`. */
 export function parseOrchestratePlan(
   rawText: string,
   maxItems: number,
@@ -418,8 +384,6 @@ export function parseOrchestratePlan(
   }
   return { ok: true, subtasks };
 }
-
-// ---- Live control & checkpoint persistence (S9 & S10) ----
 
 type ControlState =
   | { kind: "ok" }
@@ -489,8 +453,6 @@ async function persistStepProgress(
   });
 }
 
-// ---- The 6 strict read-only sector lookup tools ----
-
 interface WorkerToolRuntime {
   deps: AppDeps;
   stepCtx: StepContext;
@@ -542,7 +504,7 @@ const searchWikiWorkerTool: SectorWorkerToolDef<{ query: string; limit: number }
         and(
           eq(knowledgePages.workspaceId, rt.stepCtx.workspaceId),
           isNull(knowledgePages.deletedAt),
-          // Strictly public + sector pages with no access list (never restricted pages).
+          // Strictly pages without an access list (never restricted pages).
           isNull(knowledgePages.access),
           or(isNull(knowledgePages.sectorId), eq(knowledgePages.sectorId, rt.stepCtx.sectorId)),
           or(
@@ -650,7 +612,7 @@ const queryBaseWorkerTool: SectorWorkerToolDef<{
         views.find((v) => v.id === input.view || v.name.toLowerCase() === input.view?.toLowerCase()) ?? null;
       if (!view) throw new ToolInputError(`View "${input.view}" not found.`);
     }
-    // Only the Base's own table (never a linked view pointing to another Base).
+    // Own table only (never linked views to other Bases).
     const [table] = await db
       .select()
       .from(dbTables)
@@ -664,7 +626,7 @@ const queryBaseWorkerTool: SectorWorkerToolDef<{
       .orderBy(asc(dbTables.createdAt))
       .limit(1);
     if (!table) throw new ToolInputError(`Base "${input.base}" has no readable table.`);
-    // Only the table's own columns: never relations, formulas, or rollups that read another Base.
+    // Exclude relations, formulas, and rollups reading other Bases.
     const own = table.defs.filter((d) => !readsOtherBases(d));
     const isOwn = (ref: string) => own.some((d) => d.id === ref || d.name === ref);
     let filter: Filter | null = input.filter === undefined ? null : toFilter(table, input.filter);
@@ -823,7 +785,6 @@ function buildToolSet(
   skillsList?: readonly string[],
 ): { map: Map<SectorWorkerTool, SectorWorkerToolDef<unknown>>; specs: ToolSpec[] } {
   const names = new Set<SectorWorkerTool>(tools ?? []);
-  // If step configures skills, automatically expose `use_skill` so the worker can read them.
   if (skillsList && skillsList.length > 0) names.add("use_skill");
   const map = new Map<SectorWorkerTool, SectorWorkerToolDef<unknown>>();
   const specs: ToolSpec[] = [];
@@ -836,8 +797,6 @@ function buildToolSet(
   }
   return { map, specs };
 }
-
-// ---- Bounded Sector Ephemeral Worker Loop ----
 
 export interface SectorWorkerRunInput {
   stepCtx: StepContext;
@@ -853,7 +812,6 @@ export interface SectorWorkerRunInput {
   maxTurns?: number;
   untrusted: boolean;
   connectorRead?: SectorConnectorReader;
-  /** Called right before the first model turn is sent (e.g. to mark `inFlight: true`). */
   onBeforeTurn?: (turnIndex: number) => Promise<void>;
 }
 
@@ -929,11 +887,6 @@ function mergeRisk(a: StepRiskProvenance | undefined, b: StepRiskProvenance | un
 
 const personOf = (ctx: StepContext) => (ctx.actor?.type === "person" ? ctx.actor.id : null);
 
-/**
- * Runs one bounded, ephemeral, read-only tool-using worker on the sector's provider/profile and budget.
- * Checks `sectorStopped` and run cancellation before every turn, propagates `signal`, tracks Flag A/B provenance,
- * and accumulates settled `costUsd` across all turns including billed failures (S7, S8, S9, S12).
- */
 export async function runSectorWorker(
   deps: AppDeps,
   opts: SectorWorkerRunInput,
@@ -1018,7 +971,7 @@ export async function runSectorWorker(
       if (turn.code === "canceled" || opts.signal.aborted) {
         return { kind: "canceled", turns, costUsd, risk: currentRisk() };
       }
-      // Distinguish mid-step sector pause from budget exhaustion when sector scope rejects.
+      // Distinguish mid-step sector pause from budget exhaustion on sector rejection.
       if (turn.code === "budget" && turn.scope === "sector") {
         const recheck = await checkLiveControl(deps, opts.stepCtx, opts.signal);
         if (recheck.kind === "paused") {
@@ -1130,8 +1083,6 @@ export async function runSectorWorker(
     risk: currentRisk(),
   };
 }
-
-// ---- Parallel `fan_out` execution (`map` & `orchestrate`) ----
 
 export interface FanOutExecutionInput {
   stepCtx: StepContext;
@@ -1280,16 +1231,10 @@ function checkpointItem(item: FanOutItemResult): FanOutItemResult {
   return item;
 }
 
-/**
- * Executes a `fan_out` step (`map` or `orchestrate`) under one sector-wide worker admission cap (S6),
- * strict K0 `connector_read` (S7), persistent Flag A/B provenance (S8), pause/cancel draining (S9),
- * incremental progress + fail-closed interrupted paid step safety (S10), 64 KiB output bounding (S11),
- * and full billed-failure cost tracking (S12).
- */
 export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput): Promise<StepResult> {
   const { stepCtx } = opts;
 
-  // S10: Fail closed when re-entering an attempt that crashed while a paid call was in flight.
+  // Fail closed when re-entering an attempt that crashed with a paid call in flight.
   if (isInterruptedPaidStep(opts.checkpoint)) {
     throw new StepError(
       "process.interrupted_paid_step",
@@ -1341,7 +1286,6 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
   else stepCtx.signal.addEventListener("abort", onParentAbort, { once: true });
 
   try {
-    // ---- Step 1: Resolve work items (map or orchestrate planner) ----
     let workItems: WorkItem[];
     if (opts.mode === "map") {
       const resolved = resolveItemsPath({ input: stepCtx.input, steps: stepCtx.steps }, opts.itemsPath ?? "");
@@ -1379,7 +1323,7 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
           await enqueueSave(false);
           throw new StepPaused(ctrl.reason, totalCostUsd);
         }
-        // Mark inFlight before making the paid planner turn (S10).
+        // Mark inFlight before making the paid planner turn.
         await enqueueSave(true);
         let planTurn:
           | { control: Exclude<ControlState, { kind: "ok" }> }
@@ -1476,7 +1420,6 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
       });
     }
 
-    // ---- Step 2: Dispatch pending workers under per-step & sector-wide caps (S6, S9, S10, S12) ----
     const pending = workItems.filter((item) => !Object.hasOwn(progress.completed, item.id));
     const liveResults = new Map<string, FanOutItemResult>();
     let nextIndex = 0;
@@ -1585,7 +1528,6 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
           localController.signal,
         );
       } catch (err) {
-        // `admitWorker` throws on abort while waiting in queue — clean cancellation or fail_fast.
         if (localController.signal.aborted) {
           if (!failFastError) canceled = true;
           return;
@@ -1605,7 +1547,7 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
 
     const poolSize = Math.min(perStepPool, Math.max(1, pending.length));
     const pool = Array.from({ length: poolSize }, () => runner());
-    // S9: ALWAYS wait for every in-flight worker to settle before releasing permits or returning.
+    // Drain all in-flight workers before releasing permits or returning.
     const settled = await Promise.allSettled(pool);
     await saveChain;
 
@@ -1636,7 +1578,6 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
       throw new StepError("process.fan_out_item_failed", failFastError, false, totalCostUsd);
     }
 
-    // Reassemble ordered item results matching workItems order.
     const orderedResults: FanOutItemResult[] = workItems.map(
       (item) =>
         liveResults.get(item.id) ??
@@ -1650,7 +1591,6 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
         },
     );
 
-    // ---- Step 3: Optional reduction (S8 carries Flag A from planner inputs & all workers) ----
     let summary: string | undefined;
     if (opts.reduceInstructions) {
       const ctrl = await checkLiveControl(deps, stepCtx, localController.signal);
@@ -1753,10 +1693,6 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
   }
 }
 
-/**
- * Runs a tool-using `agent_task` step via `runSectorWorker` with S10 crash-replay protection
- * (`inFlight: true` persisted before paid turns), S9 pause/cancel handling, S8 provenance, and S12 cost tracking.
- */
 export async function runSectorAgentTaskWorker(
   deps: AppDeps,
   opts: {
@@ -1858,9 +1794,7 @@ export async function runSectorAgentTaskWorker(
   let json: unknown = null;
   try {
     json = JSON.parse(text);
-  } catch {
-    // Plain text output.
-  }
+  } catch {}
   const output: Record<string, unknown> =
     json !== null && typeof json === "object" && !Array.isArray(json)
       ? { text, json: json as Record<string, unknown>, turns: totalTurns }

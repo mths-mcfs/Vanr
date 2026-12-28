@@ -2,7 +2,6 @@ import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { type ZodType, z } from "zod";
 
-/** Error with the API envelope: {"error":{"code","message","params?"}}. */
 export class HttpError extends Error {
   constructor(
     readonly status: ContentfulStatusCode,
@@ -27,16 +26,12 @@ export function errorBody(code: string, message: string, params?: Record<string,
   return { error: params ? { code, message, params } : { code, message } };
 }
 
-/** Largest JSON body a regular route reads (uploads and imports have routes of their own). */
 export const JSON_BODY_LIMIT = 1024 * 1024;
 
 const tooLarge = (limit: number) =>
   new HttpError(413, "payload_too_large", "The request body is too large", { limitBytes: limit });
 
-/**
- * The body as text, up to `limit` bytes: a larger Content-Length is rejected before reading, and a body without
- * one stops being read once it passes the limit (it never sits whole in memory).
- */
+/** Rejects oversized Content-Length upfront and cancels stream once `limit` is exceeded. */
 export async function readBodyText(req: Request, limit: number): Promise<string> {
   const declared = Number(req.headers.get("content-length") ?? Number.NaN);
   if (declared > limit) throw tooLarge(limit);
@@ -58,24 +53,16 @@ export async function readBodyText(req: Request, limit: number): Promise<string>
   return Buffer.concat(chunks, size).toString("utf8");
 }
 
-/**
- * Bodies a border middleware already read and checked (the wiki's NUL check), by request. Only what was handed
- * over here is reused by `readJson`; any other text in Hono's body cache is ignored and the body is read again.
- */
+/** Only middleware-vetted bodies registered via `handOverBody` are reused; Hono's cache is ignored. */
 const preRead = new WeakMap<Request, string>();
 
-/** A middleware that read the request's body hands it to the route's `readJson`, which still applies its cap. */
 export function handOverBody(req: Request, text: string): void {
   preRead.set(req, text);
 }
 
 const isJsonType = (type: string | undefined) => /^application\/json\s*(?:;|$)/i.test(type ?? "");
 
-/**
- * Reads and validates the JSON body, of at most `limit` bytes (413 `payload_too_large` past it) and sent as
- * application/json (415 `unsupported_media_type` otherwise). An empty body becomes {} (the client sends {} on
- * a POST without data).
- */
+/** Reads JSON up to `limit` (413/415); empty body becomes `{}`. */
 export async function readJson<S extends ZodType>(
   c: Context,
   schema: S,
@@ -85,7 +72,6 @@ export async function readJson<S extends ZodType>(
   const empty = !req.body || req.headers.get("content-length") === "0";
   if (!empty && !isJsonType(c.req.header("content-type")))
     throw new HttpError(415, "unsupported_media_type", "Send JSON (application/json)");
-  // A body a border middleware handed over (handOverBody) is reused under the same cap; otherwise it is read.
   const handed = preRead.get(req);
   let text = "";
   if (handed !== undefined) {
@@ -113,7 +99,6 @@ export function readQuery<S extends ZodType>(c: Context, schema: S): z.infer<S> 
   return parsed.data;
 }
 
-/** Required route parameter (Hono types it as string | undefined outside the typed handler). */
 export function param(c: Context, name: string): string {
   const value = c.req.param(name);
   if (!value) throw badRequest(`Missing ${name}`);

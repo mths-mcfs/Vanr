@@ -1,10 +1,4 @@
-// The agent's session tied to an issue. Delegating opens a session; it moves with the run that serves the
-// request: `pending` (request posted) → `active` (run going) ⇄ `awaiting_input` (a question or an approval)
-// → `complete`, `error` or `canceled`. `stale` is worked out when read: an open session with no news (a step,
-// the run's ping or a change) for STALE_MS.
-//
-// Whoever sees the issue sees the session's state (the board shows it). Its activities come from the run's
-// steps and show only to whoever reads the session's conversation: the delegator's DM doesn't leak.
+// Issue-bound agent sessions; state is visible with the issue, run activities require session channel access.
 import {
   type ActorRef,
   can,
@@ -47,7 +41,6 @@ const { boardColumns, budgetCounters, channels, issueSessions, issues, messageDi
 export type SessionRow = typeof issueSessions.$inferSelect;
 type StoredState = SessionRow["state"];
 
-/** Open with no news for 30 min: stopped (the process that ran it fell or hung). */
 export const STALE_MS = 30 * 60_000;
 const OPEN: readonly StoredState[] = ["pending", "active", "awaiting_input"];
 const isOpen = (s: StoredState) => OPEN.includes(s);
@@ -60,7 +53,6 @@ const DELEGATION_LABELS: [keyof DelegationLimit, string][] = [
   ["escalate", "When to escalate"],
 ];
 
-/** The delegation limit without empty fields; `null` when nothing is left. */
 export function cleanDelegation(d: DelegationLimit | null | undefined): Record<string, string> | null {
   if (!d) return null;
   const out: Record<string, string> = {};
@@ -71,7 +63,6 @@ export function cleanDelegation(d: DelegationLimit | null | undefined): Record<s
   return Object.keys(out).length ? out : null;
 }
 
-/** The request the agent reads: the title, the description, the criteria and the delegation limit. */
 export function sessionBrief(issue: IssueRow, delegation: Record<string, string> | null): string {
   const criteria = issue.criteria.map((x) => `- [${x.done ? "x" : " "}] ${x.text}`).join("\n");
   const limit = delegation
@@ -92,7 +83,6 @@ type SessionInput = {
   issue: IssueRow;
   agent: AgentRow;
   trigger: IssueSessionTrigger;
-  /** Null only for a run nobody asked for. */
   by: IssueViewer | null;
   keepOpen?: boolean;
   run?: { runId: string; channelId: string };
@@ -109,15 +99,7 @@ export type Locked = {
   kept: boolean;
 };
 
-/**
- * The one way a session opens or attaches, whatever delegated (create, PATCH, a column, a mention, ask, or the agent's
- * own `create_issue`). Under the issue's lock and its row lock it reads the issue as saved, checks that this request's
- * delegation is still the last one (a mention asks an agent beside the delegate), that the agent and the person are
- * inside the issue's scope, and takes the brief and the cap from that row. A request is then posted in the person's
- * DM with the agent and handed to the runtime; with `run`, the agent took the issue in the middle of that run, so the
- * session is the run's from the start and nothing is posted. `keepOpen`: an open session of the agent stays instead
- * of being replaced. Null when a later delegation won.
- */
+/** Opens/attaches a session under issue locks if `delegationRev` is still latest; null when superseded. */
 export async function startSession(deps: AppDeps, input: SessionInput): Promise<SessionRow | null> {
   const { issue, agent } = input;
   const plan = await planSession(deps, input, issue.columnId);
@@ -145,7 +127,6 @@ export async function startSession(deps: AppDeps, input: SessionInput): Promise<
         if (saved.projectId !== null && !lockedProjects.has(saved.projectId)) {
           throw new ProjectLockRetryError([...lockedProjects, saved.projectId]);
         }
-        // The delegation this request wrote is still the last one (same agent or not): its revision didn't move.
         if (
           input.trigger !== "mention" &&
           (saved.delegationRev !== issue.delegationRev || peopleOf(saved).delegate?.id !== agent.id)
@@ -168,10 +149,6 @@ export async function startSession(deps: AppDeps, input: SessionInput): Promise<
   return locked ? deliverSession(deps, plan, locked) : null;
 }
 
-/**
- * An edit that delegates to `agent`: the edit, the stage check and the session commit in one transaction, under the
- * edit's row lock, so an edit refused there (a close got in first) saves nothing. The request goes out after it.
- */
 export async function updateAndStartSession(
   deps: AppDeps,
   row: IssueRow,
@@ -215,7 +192,6 @@ export async function updateAndStartSession(
   return updated;
 }
 
-/** Before any lock: the agent and the person can talk, the issue reads open in `columnId`, the DM is open. */
 export async function planSession(
   deps: AppDeps,
   input: SessionInput,
@@ -227,7 +203,6 @@ export async function planSession(
   if (by) await requireCanTalk(db, agent, by.userId);
   const cols = await columnsForBoard(db, input.issue.workspaceId, input.issue.projectId);
   if (isClosed(cols.find((c) => c.id === columnId)?.stage)) throw closedIssue();
-  // The request goes in the person's DM with the agent; the agent's own run already has its conversation.
   let channel: SessionPlan["channel"] = null;
   if (!run) {
     if (!by) throw new Error("a request is posted by a person");
@@ -243,10 +218,6 @@ export async function planSession(
   return { input, channel, channelId };
 }
 
-/**
- * Under the issue's row lock, in the caller's transaction: the session opens on the issue as `saved` there. With an
- * edit, `before` is the row the edit found under its lock.
- */
 export async function openLocked(
   tx: Db,
   deps: AppDeps,
@@ -256,8 +227,7 @@ export async function openLocked(
 ): Promise<Locked> {
   const { agent, by, run, trigger } = plan.input;
   const at = deps.now();
-  // Closed, or closed since this request read it (a close raced it, and the edit would reopen it): nothing is saved,
-  // nothing opens and nothing is posted.
+  // Abort without writing if a concurrent close won.
   const stages = new Map(
     (
       await tx
@@ -290,7 +260,6 @@ export async function openLocked(
     const [open] = await tx.select().from(issueSessions).where(mine);
     if (open) return { opened: open, saved, brief: null, kept: true };
   }
-  // The winner's session ends the other agents' (a mention leaves the delegate's) and replaces its own.
   if (trigger !== "mention")
     await tx
       .update(issueSessions)
@@ -329,14 +298,11 @@ export async function openLocked(
   return { opened, saved, brief, kept: false };
 }
 
-/** After the commit: the request goes to the person's DM and the runtime, or the issue is only published. */
 export async function deliverSession(deps: AppDeps, plan: SessionPlan, locked: Locked): Promise<SessionRow> {
-  // What the agent reads is the issue as saved under the lock, not as this request first read it.
   const { channel, input } = plan;
   const { by } = input;
   const { opened: row, saved, brief, kept } = locked;
   if (kept) return row;
-  // A newer delegation that committed since replaced this session: its brief is stale and isn't posted.
   const [now] = await deps.db
     .select({ state: issueSessions.state })
     .from(issueSessions)
@@ -356,7 +322,6 @@ export async function deliverSession(deps: AppDeps, plan: SessionPlan, locked: L
       meta: { workedIssue: { issueId: saved.id, number: saved.number, sessionId: row.id } },
     }));
   } catch (err) {
-    // No request reached the agent: the session ends with the reason instead of waiting for a run that won't come.
     await endUntaken(deps, row).catch((e) =>
       log.error("issue.publish_failed", { issueId: saved.id, err: e }),
     );
@@ -375,8 +340,6 @@ export async function deliverSession(deps: AppDeps, plan: SessionPlan, locked: L
     log.error("runtime.route_failed", { messageId: message.id, err });
     routed = false;
   }
-  // Nothing serves the request when the agent got no dispatch at all (archived meanwhile), or when routing fell
-  // before a run took it: the session doesn't stay pending.
   const states = (
     await deps.db
       .select({ state: messageDispatches.state })
@@ -388,7 +351,6 @@ export async function deliverSession(deps: AppDeps, plan: SessionPlan, locked: L
   return withMessage ?? row;
 }
 
-/** A session no run took ends in error (interrupted): nothing will serve its request. */
 export async function endUntaken(deps: AppDeps, row: SessionRow) {
   const at = deps.now();
   const ended = await deps.db
@@ -401,11 +363,7 @@ export async function endUntaken(deps: AppDeps, row: SessionRow) {
   if (ended.length) await publishIssue(deps, row.issueId);
 }
 
-/**
- * An issue request is taken into a run only while its own session is open, and the session is tied to that run and
- * set to the run's phase in the same write: a delegation taken back before the run took it starts no work outside
- * its cap, and no later write of another run moves it. Any other message is always taken.
- */
+/** Admits an issue request only while its session is open, binding `runId` atomically. */
 export async function admitIssueWork(
   deps: AppDeps,
   row: { meta: { workedIssue?: { sessionId: string; issueId: string } } },
@@ -429,10 +387,6 @@ export async function admitIssueWork(
   return taken.length > 0;
 }
 
-/**
- * The issue requests among these messages that no run admitted: pending, taken back or ended before a run took them.
- * They stay out of every other run's history. Only admission writes a session's `runId`.
- */
 export async function untakenRequests(
   db: Db,
   rows: { id: string; meta: { workedIssue?: { sessionId?: string } } }[],
@@ -459,23 +413,15 @@ const PHASE_STATE: Record<RunPhase, StoredState> = {
   canceled: "canceled",
 };
 
-/**
- * The run changed phase: its open sessions (by `runId`) or those of the request messages it took (`messageIds`)
- * move with it. Only an open session changes: one already over (or replaced) stays as it is. With no run (the
- * agent didn't even start: budget, audience, personal plan) the session closes with the reason.
- */
+/** Moves open sessions tied to this run or request messages; closed sessions stay closed. */
 export async function syncSessions(
   deps: AppDeps,
   input: {
     workspaceId: string;
     runId: string | null;
     messageIds?: readonly string[];
-    /**
-     * Also the sessions the run's agent took itself (tied to the run, with no request message). Default: yes. A
-     * request's session moves only with its message: one tied to the run while the run closed isn't the run's.
-     */
+    /** Defaults true; request-message sessions only move with their message. */
     wholeRun?: boolean;
-    /** Only this agent's sessions (another agent held back from the same message leaves them alone). */
     agentId?: string;
     phase: RunPhase;
     reason?: string | null;
@@ -505,8 +451,7 @@ export async function syncSessions(
         eq(issueSessions.workspaceId, input.workspaceId),
         inArray(issueSessions.state, [...OPEN]),
         input.agentId ? eq(issueSessions.agentId, input.agentId) : undefined,
-        // Only the run a session is tied to moves it (admission ties it). One no run took only closes, when the
-        // run that would have taken it fails or stops: a late write never puts a released one back to work.
+        // Only the bound run moves a session; unbound sessions only close when dispatch fails.
         input.runId
           ? input.phase === "failed" || input.phase === "canceled"
             ? or(isNull(issueSessions.runId), eq(issueSessions.runId, input.runId))
@@ -519,10 +464,6 @@ export async function syncSessions(
   for (const issueId of new Set(changed.map((c) => c.issueId))) await publishIssue(deps, issueId);
 }
 
-/**
- * The delegate was taken off: the issue's open sessions end, under the lock a delegation opens them with, and only
- * while no newer delegation saved another delegate.
- */
 export async function endSessionsIfUndelegated(deps: AppDeps, issue: IssueRow) {
   const at = deps.now();
   const issueId = issue.id;
@@ -541,10 +482,6 @@ export async function endSessionsIfUndelegated(deps: AppDeps, issue: IssueRow) {
   });
 }
 
-/**
- * The brief carries the issue's text into the person's DM with the agent: both have to be inside the issue's channel
- * (the same rule as reading the issue), or the text would leave it.
- */
 export async function requireInScope(
   db: Db,
   issue: Pick<IssueRow, "workspaceId" | "channelId"> & { projectId?: string | null },
@@ -555,10 +492,6 @@ export async function requireInScope(
     throw forbidden("The agent or you aren't in this issue's scope");
 }
 
-/**
- * At boot: a session still open on a run that already ended (the server fell between the run's end and the
- * session's) takes the run's outcome, so none stays open on a run that is over.
- */
 export async function settleSessionsOfEndedRuns(
   deps: AppDeps,
   activeStatuses: readonly string[],
@@ -584,10 +517,6 @@ export async function settleSessionsOfEndedRuns(
   `);
 }
 
-/**
- * The requests a closing run didn't hear go to the next run: their open sessions let go of this run (still tied to
- * it, they would end with it), back to pending.
- */
 export async function releaseSessions(
   deps: AppDeps,
   runId: string,
@@ -606,7 +535,6 @@ export async function releaseSessions(
     );
 }
 
-/** With no cap on the issue, the scope only adds up the session's cost in the ledger. */
 const NO_CAP_USD = 1_000_000_000;
 
 export const sessionScope = (s: { id: string; capUsd: number | null }): BudgetScope => ({
@@ -616,10 +544,6 @@ export const sessionScope = (s: { id: string; capUsd: number | null }): BudgetSc
   period: "total",
 });
 
-/**
- * The open sessions this run serves (a second request can join a run already going): each call reserves in every
- * one of them and adds up in each, so no session's cap is passed because another one still has room.
- */
 export async function sessionScopesOfRun(deps: Pick<AppDeps, "db">, runId: string): Promise<BudgetScope[]> {
   const open = await deps.db
     .select({ id: issueSessions.id, capUsd: issueSessions.capUsd })
@@ -628,7 +552,6 @@ export async function sessionScopesOfRun(deps: Pick<AppDeps, "db">, runId: strin
   return open.map(sessionScope);
 }
 
-/** What each session spent in the ledger (every call of its runs, consultations included). */
 async function spentBySession(db: Db, ids: string[]): Promise<Map<string, number>> {
   const out = new Map<string, number>();
   if (ids.length === 0) return out;
@@ -673,14 +596,12 @@ async function runInfo(db: Db, runIds: string[]): Promise<Map<string, RunInfo>> 
 const latest = (...ds: (Date | null | undefined)[]) =>
   new Date(Math.max(...ds.map((d) => (d ? d.getTime() : 0))));
 
-/** The state shown: the stored one, or `stale` when the open session went without news. */
 function shownState(row: SessionRow, last: Date, now: Date): IssueSessionState {
   if ((row.state === "active" || row.state === "pending") && now.getTime() - last.getTime() > STALE_MS)
     return "stale";
   return row.state;
 }
 
-/** Only who sees the workspace's spend (view_usage) reads what a session spent. */
 export const seesSessionSpend = (viewer: IssueViewer) =>
   viewer.role !== undefined && can(viewer.role, "view_usage");
 
@@ -717,14 +638,12 @@ export async function toSessions(
       updatedAt: r.updatedAt.toISOString(),
       lastActivityAt: last.toISOString(),
       endedAt: r.endedAt?.toISOString() ?? null,
-      // What the ledger booked to the session: a run that served it spent part of its cost before the session.
       costUsd: seesSpend ? (spent.get(r.id) ?? 0) : null,
       capUsd: r.capUsd,
     };
   });
 }
 
-/** The latest session of each issue (for the board and `toIssues`); the rows are issues the reader sees. */
 export async function latestSessions(
   deps: AppDeps,
   issueRows: IssueRow[],
@@ -747,10 +666,8 @@ export async function latestSessions(
   return out;
 }
 
-/** Attaches run activities across all sessions in batched queries; `null` when viewer cannot read them. */
 async function attachActivities(deps: AppDeps, viewer: IssueViewer, list: IssueSession[]): Promise<void> {
-  // What the agent did shows only to whoever asked for the session, and only while they read its conversation and
-  // the run itself (the shared run rule). Anyone who reads the issue still sees the session's state.
+  // Activities require requester access to the session conversation and run; state follows issue visibility.
   const candidateChannelIds = [
     ...new Set(list.flatMap((s) => (s.channelId && s.requestedBy === viewer.userId ? [s.channelId] : []))),
   ];
@@ -841,7 +758,6 @@ async function attachActivities(deps: AppDeps, viewer: IssueViewer, list: IssueS
   }
 }
 
-/** The sessions of an issue the person sees, newest first, with the activities they may see. */
 export async function sessionsOfIssue(
   deps: AppDeps,
   viewer: IssueViewer,
@@ -863,10 +779,6 @@ export async function sessionsOfIssue(
   return list;
 }
 
-/**
- * "My sessions": the ones the person delegated and those of the issues they are the assignee of, among the
- * issues they still see (one of a channel they left drops out). All the open ones; of the ended, the latest 50.
- */
 export async function mySessions(deps: AppDeps, viewer: IssueViewer): Promise<IssueSession[]> {
   const mine = or(
     eq(issueSessions.requestedBy, viewer.userId),

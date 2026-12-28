@@ -1,5 +1,4 @@
-// Workspace mutations of a process step (`mutate_workspace`), in the motor's transaction under the same access,
-// scope and lock rules as the routes: every target/operation the spec allows, an unknown pair fails closed.
+// Step mutations run in the motor tx under route access/lock rules; unknown ops fail closed.
 import { type ActorRef, can, type MemoryKind, type RecurrenceRule } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -188,7 +187,7 @@ async function baseWritable(
 }
 async function actorActive(tx: Tx, workspaceId: string, actor: ActorRef): Promise<boolean> {
   if (actor.type === "person") {
-    // The workspace row first, as `members.ts#lockedRoles` does (`workspaces -> members`).
+    // Lock order: workspaces -> members (matches members.ts#lockedRoles).
     await tx
       .select({ id: workspaces.id })
       .from(workspaces)

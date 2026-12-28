@@ -1,5 +1,3 @@
-// Memory consolidation: the job asks the runtime for the proposal (`complete`). Applying, discarding, listing and
-// cleaning the model's proposal, over a consolidation the job saved or one saved the way the job saves it.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -97,7 +95,6 @@ function remember(
   );
 }
 
-/** A consolidation as the job leaves it when the model answered: `ready`, with the hashes of what it read. */
 async function readyConsolidation(agent: AgentRow, read: MemoryRow[], items: Item[]): Promise<Consolidation> {
   const [row] = await server.deps.db
     .insert(memoryConsolidations)
@@ -218,7 +215,6 @@ describe("starting", () => {
     expect(ready.tier1Stats?.deduplicated).toBe(1);
     expect(toConsolidation(ready).tier1?.skippedLlm).toBe(true);
 
-    // Applying archives the expired item and supersedes duplicates with bitemporal lineage.
     const applied = await applyConsolidation(deps, me, agent, started.id);
     expect(applied.status).toBe("applied");
     expect((await memoryOf(expired.id)).archived).toBe(true);
@@ -265,7 +261,6 @@ describe("starting", () => {
     await startConsolidation(deps, me, agent);
     await deps.runtime.settle();
     expect(sentPrompts).toHaveLength(1);
-    // Expired and superseded items must NOT be sent to Tier-2 LLM!
     expect(sentPrompts[0]).not.toContain(expired.id);
     expect(sentPrompts[0]).not.toContain(oldLink.id);
     expect(sentPrompts[0]).toContain(uniqueA.id);
@@ -309,16 +304,13 @@ describe("cleaning the model's proposal", () => {
     const read = [a, b, c, d, e];
     const out = normalizeItems(
       [
-        // Merging a trusted item with an untrusted one: the result is untrusted, whatever the model says.
         {
           action: "merge",
           sources: [a.id, b.id, "mem_elsewhere"],
           text: "  Alpha and beta ",
           reason: " Same ",
         },
-        // `a` was used already; a merge left with one source is a rewrite.
         { action: "merge", sources: [a.id, c.id], text: "Gamma, better" },
-        // A rewrite of two is a merge, but both were taken; a keep of two and a merge without text are dropped.
         { action: "rewrite", sources: [a.id, b.id], text: "Again" },
         { action: "keep", sources: [d.id, e.id] },
         { action: "merge", sources: [d.id, e.id], text: "   " },
@@ -526,7 +518,6 @@ describe("applying", () => {
     const applied = await applyConsolidation(depsAtApply, me, agent, row.id);
     expect(applied.status).toBe("applied");
 
-    // Superseded active sources get validUntil = min(source.validUntil, applyAt) = applyAt.
     const afterA = await memoryOf(srcA.id);
     const afterB = await memoryOf(srcB.id);
     expect(afterA.archived).toBe(true);
@@ -534,12 +525,10 @@ describe("applying", () => {
     expect(afterB.archived).toBe(true);
     expect(afterB.validUntil?.toISOString()).toBe(applyAt.toISOString());
 
-    // Already-expired dropped source preserves its original past expiration date.
     const afterExpired = await memoryOf(expiredDrop.id);
     expect(afterExpired.archived).toBe(true);
     expect(afterExpired.validUntil?.toISOString()).toBe(pastExpiry.toISOString());
 
-    // Merged replacement inherits the earliest finite expiration (never silently dropped to NULL).
     if (!afterA.supersededBy) throw new Error("expected supersededBy");
     const merged = await memoryOf(afterA.supersededBy);
     expect(merged.archived).toBe(false);
@@ -563,7 +552,6 @@ describe("applying", () => {
         item("keep", [other], other.text),
       ],
     );
-    // User extends validUntil into the future without modifying text!
     await server.deps.db.update(memories).set({ validUntil: future }).where(eq(memories.id, reactivated.id));
 
     expect(await failure(applyConsolidation(server.deps, me, agent, row.id))).toEqual({
@@ -584,7 +572,6 @@ describe("applying", () => {
     expect(preDistinct.decided).toHaveLength(0);
     expect(preDistinct.remaining.map((r) => r.id).sort()).toEqual([acme1.id, beta.id].sort());
 
-    // Same normalized subject (`"Acme"` vs `"  acme "`) DOES deduplicate while `"Beta"` stays untouched.
     const acme2 = await remember(agent, "  prefers email! ", { about: "  acme " });
     const preMixed = runTier1PrePass([acme1, acme2, beta], server.deps.now());
     expect(preMixed.stats.deduplicated).toBe(1);
@@ -600,10 +587,8 @@ describe("applying", () => {
     const nextMonth = new Date("2027-01-10T12:00:00.000Z");
     const depsAtNow = { ...server.deps, now: () => now };
 
-    // Case 1: Permanent duplicate + expiring duplicate -> merged fact stays permanent (validUntil: null).
     const permanent = await remember(agent, "Office opens at 9.", { about: "hq", validUntil: null });
     const expiring = await remember(agent, "office opens at 9!", { about: "hq", validUntil: tomorrow });
-    // Case 2: Two finite-expiry duplicates -> merged fact keeps the LATEST validUntil (nextMonth).
     const finiteSooner = await remember(agent, "Holiday discount applies.", {
       about: "promo",
       validUntil: tomorrow,
@@ -631,7 +616,6 @@ describe("applying", () => {
     const mergedFinite = await memoryOf(finiteAfter.supersededBy);
     expect(mergedFinite.archived).toBe(false);
     expect(mergedFinite.validUntil?.toISOString()).toBe(nextMonth.toISOString());
-    // Ensure all original duplicates were superseded properly.
     expect((await memoryOf(expiring.id)).supersededBy).toBe(mergedPerm.id);
     expect((await memoryOf(finiteLater.id)).supersededBy).toBe(mergedFinite.id);
   });
@@ -652,18 +636,15 @@ describe("applying", () => {
       validFrom: nextYear,
     });
 
-    // Only 1 currently-effective note (the 2 future-scheduled notes are excluded) -> too_small!
     expect(await failure(startConsolidation(depsAtNow, me, agent))).toEqual({
       status: 409,
       code: "memory_consolidation.too_small",
     });
 
-    // Direct Tier-1 pre-pass also excludes future-scheduled notes (never merged with identical active note!).
     const pre = runTier1PrePass([activeA, futureDup, futureOther], now);
     expect(pre.decided).toHaveLength(0);
     expect(pre.remaining.map((r) => r.id)).toEqual([activeA.id]);
 
-    // Add a second active note so consolidation runs; future notes must stay untouched and out of Tier-2 prompt.
     const activeB = await remember(agent, "Escalations go to on-call.", { about: "ops" });
     const sentPrompts: string[] = [];
     const depsWithCapture = {
@@ -729,14 +710,12 @@ describe("applying", () => {
       channelId: null,
     });
 
-    // Tier-1 groups strictly by channelId: only confinedA1 + confinedA2 merge; privB and unconfined never merge across boundaries.
     const pre = runTier1PrePass([confinedA1, confinedA2, confinedB, unconfined], server.deps.now());
     expect(pre.stats.deduplicated).toBe(1);
     expect(pre.decided).toHaveLength(1);
     expect(pre.decided[0]?.sources.sort()).toEqual([confinedA1.id, confinedA2.id].sort());
     expect(pre.remaining.map((r) => r.id).sort()).toEqual([confinedB.id, unconfined.id].sort());
 
-    // Applying the confined-channel merge preserves `channelId: privA.id` on the replacement (never leaks to null).
     const confinedRow = await readyConsolidation(agent, [confinedA1, confinedA2], pre.decided);
     const applied = await applyConsolidation(server.deps, me, agent, confinedRow.id);
     expect(applied.status).toBe("applied");
@@ -752,7 +731,6 @@ describe("applying", () => {
     expect(replacement.archived).toBe(false);
     expect(replacement.channelId).toBe(privA.id);
 
-    // Cross-channel merge proposal (confinedB + unconfined) is refused atomically without changing either note.
     const badRow = await readyConsolidation(
       agent,
       [confinedB, unconfined],
@@ -775,8 +753,6 @@ describe("applying", () => {
     const applyAt = new Date("2026-12-10T12:00:00.000Z");
     const depsAtApply = { ...server.deps, now: () => applyAt };
 
-    // 1. Merge combining a permanent source + an expiring source: after the expiring source passes validUntil,
-    //    apply MUST abort cleanly (409 changed) so the permanent source is NEVER archived into an expired merge.
     const permanent = await remember(agent, "Core SLA response window is 4 hours.", { validUntil: null });
     const expiring = await remember(agent, "Holiday SLA exception ends at 11am.", {
       validFrom: proposeAt,
@@ -809,7 +785,6 @@ describe("applying", () => {
       .where(and(eq(memories.agentId, agent.id), eq(memories.source, "consolidation")));
     expect(createdConsolidations).toHaveLength(0);
 
-    // 2. Rewrite of a source that expired before apply is also rejected cleanly without mutating the note.
     const rewriteRow = await readyConsolidation(
       agent,
       [expiring],
@@ -821,7 +796,6 @@ describe("applying", () => {
     });
     expect((await memoryOf(expiring.id)).text).toBe("Holiday SLA exception ends at 11am.");
 
-    // 3. Merge where one source was superseded before apply is also rejected cleanly leaving the other intact.
     const liveA = await remember(agent, "Support desk opens at 8am.");
     const liveB = await remember(agent, "Support desk handles billing questions.");
     const successor = await remember(agent, "Billing questions route to finance.");
@@ -859,8 +833,6 @@ describe("applying", () => {
       [item("merge", [permanent, expiring], "Combined policy with short-lived promo.")],
     );
 
-    // Start with clock BEFORE tExpire; advance clock PAST tExpire right when the `memories` row lock
-    // (`FOR NO KEY UPDATE`) resolves — simulating the source expiring while waiting on the row lock.
     let currentClock = tBefore;
     let clockAdvancedAtLock = false;
     const lockAwareDb = new Proxy(server.deps.db, {
@@ -895,7 +867,6 @@ describe("applying", () => {
                                   const rows = await (
                                     bTarget as { for: (...a: unknown[]) => Promise<unknown> }
                                   ).for(...fArgs);
-                                  // Advance wall clock right as the memories row lock is acquired!
                                   currentClock = tAfter;
                                   clockAdvancedAtLock = true;
                                   return rows;

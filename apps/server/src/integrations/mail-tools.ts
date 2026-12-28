@@ -1,11 +1,4 @@
-// The agent's email tools over the mailboxes the workspace gave it. The mailbox's policy (folders, senders, day
-// window, recipients, send quota) holds on every call, and so does the run's channel: a channel rule on the
-// mailbox (or on every connection) can only turn it off, leave it read-only or make every write ask a person.
-// A send never goes out from here: it is queued in the outbox, with its undo window and its receipt.
-//
-// Effect class (seam 1): reading is K0 and raises A (the content comes from outside and the From is not
-// authenticated); a draft and organizing are K1; sending, replying and forwarding are K2 for the workspace and
-// whoever is already in the thread and K3 for a new address (destinations.ts); deleting is K3.
+// Agent email tools: enforce mailbox policies, narrow-only channel rules, and outbox queueing (never direct send).
 import { effectiveLevel } from "@vanr/engine/action-credential";
 import { schema } from "@vanr/engine/db";
 import type { Preview } from "@vanr/engine/effects";
@@ -40,7 +33,6 @@ import { releaseUsage, reserveUsage } from "./usage";
 const { mailConnections, outbox } = schema;
 type MailboxRow = Awaited<ReturnType<typeof mailboxesOf>>[number];
 
-/** IMAP uids are numbers; Composio message ids are opaque strings. */
 const UID = z.union([z.number().int().positive(), z.string().min(1).max(1024)]);
 
 export const FOLDER = z
@@ -64,20 +56,14 @@ const SUBJECT = z
   .max(300)
   .regex(/^[^\r\n\0]*$/, "The subject can't have a line break");
 
-/** What the mailbox tools read of a run: its agent, its workspace and the channel it runs in. */
 type MailRun = Pick<ToolContext, "deps" | "agent" | "workspaceId" | "channel">;
 
 interface Box {
   account: MailAccountRow;
   box: MailboxRow;
-  /** The run's channel asks a person for every write on this mailbox. */
   channelAsks: boolean;
 }
 
-/**
- * The agent's own mailboxes, of the run's workspace, active and by IMAP or Composio, as the run's channel leaves
- * them: a channel can turn a mailbox off or leave it read-only, never widen it.
- */
 async function boxesOf(ctx: MailRun): Promise<Box[]> {
   const boxes = (await mailboxesOf(ctx.deps.db, ctx.agent.id)).filter(
     (b) => b.level !== "none" && b.workspaceId === ctx.workspaceId,
@@ -140,10 +126,7 @@ function folderAllowed(policy: schema.MailPolicyRow, folder: string) {
     throw new ToolInputError(`The folder ${folder} is not available. Allowed: ${policy.folders.join(", ")}`);
 }
 
-/**
- * A message inside the policy: its sender allowed (the strict one: a From that isn't one unambiguous mailbox
- * matches no list) and inside the day window.
- */
+/** Strictly checks unambiguous From allowlist and day window. */
 export function visible(policy: schema.MailPolicyRow, mail: ParsedMail, now: Date): boolean {
   if (
     policy.senderAllowlist.length > 0 &&
@@ -181,7 +164,6 @@ export async function readOne(
   };
 }
 
-/** A message by uid / Composio id from either backend; `writable` only matters to IMAP's open. */
 export async function readOneFor(
   deps: AppDeps,
   account: MailAccountRow,
@@ -210,7 +192,6 @@ export interface OutgoingMail {
   threadId?: string | null;
 }
 
-/** The message as it leaves the mailbox: from the policy's sender (else the account), with a fresh Message-ID. */
 export function composeMail(
   deps: AppDeps,
   account: MailAccountRow,
@@ -277,11 +258,7 @@ async function send(ctx: ToolContext, b: Box, mail: OutgoingMail): Promise<strin
 
 const account = z.string().min(1).max(254).describe("Mailbox address");
 
-/**
- * The plan of a send: K2 if every recipient is of the workspace, of the thread or of the mailbox's list; K3 if
- * there is a new address (the destination is not allowed: without A it asks a person, with A the gate denies).
- * A mailbox in "ask" mode adds the request.
- */
+/** Plans a send: K2 for known recipients, K3 for new addresses (blocked if untrusted content was read). */
 async function outgoing(
   ctx: ToolContext,
   b: Box & { mode: "ask" | "run" },
@@ -316,7 +293,7 @@ async function outgoing(
       scope: `mail:${b.account.id}:${card.action}`,
       params: { from, to: mail.to, cc: mail.cc, subject: mail.subject },
     },
-    // "Always allow" covers this mailbox and exactly these recipients (only in K2).
+    // "Always allow" covers this mailbox and exact recipients only (K2).
     ...(fresh.length === 0
       ? {
           rule: {
@@ -328,12 +305,10 @@ async function outgoing(
   };
 }
 
-/** A write in "ask" mode (the account's or the channel's rule): the plan asks a person. */
 const askedBy = (b: { mode: "ask" | "run" }): ToolPlan => (b.mode === "ask" ? { policy: "ask" } : {});
 
 const READ_UNTRUSTED = (what: string) => [{ flag: "A" as const, source: what }];
 
-/** The mailbox's folders the policy leaves open. */
 export async function allowedFolders(deps: AppDeps, account: MailAccountRow, policy: schema.MailPolicyRow) {
   const folders =
     account.via === "composio"
@@ -344,7 +319,6 @@ export async function allowedFolders(deps: AppDeps, account: MailAccountRow, pol
     .map((f) => ({ name: f.name, special: f.special }));
 }
 
-/** The folder of a role (`sent`, `drafts`, `trash`) in either backend. */
 async function folderOfRole(
   deps: AppDeps,
   account: MailAccountRow,
@@ -368,7 +342,6 @@ export const searchQuery = z.object({
   limit: z.number().int().min(1).max(30).default(10),
 });
 
-/** The newest messages that match, inside the policy (folder, senders, day window), at most `limit`. */
 export async function searchMailbox(
   deps: AppDeps,
   account: MailAccountRow,
@@ -470,7 +443,6 @@ const mailSearch = define({
   },
 });
 
-/** A message as the reader sees it: its headers, its attachments by name, its text. */
 const messageText = (mail: ParsedMail) =>
   [
     `From: ${mail.from}`,
@@ -665,17 +637,12 @@ const mailOrganize = define({
   },
 });
 
-/**
- * The folders the server marks as trash (RFC 6154 `\Trash`; a server may mark several), or "Trash" when it marks
- * none, as `folderByRole` falls back.
- */
 async function trashFolders(imap: ImapClient): Promise<string[]> {
   // `\Trash` on its own: a folder may announce it next to another role (`\Sent \Trash`).
   const marked = (await imap.folders()).filter((f) => f.roles.includes("trash")).map((f) => f.name);
   return marked.length > 0 ? marked : ["Trash"];
 }
 
-/** Folder names normalized (trim, collapse spaces, case-fold) plus canonical trash aliases. */
 const isTrash = (trash: readonly string[], folder: string) => {
   const key = normalizeFolderKey(folder);
   return TRASH_ALIASES.has(key) || trash.some((t) => normalizeFolderKey(t) === key);
@@ -687,7 +654,6 @@ const isTrash = (trash: readonly string[], folder: string) => {
  */
 const plannedTrash = new WeakSet<object>();
 
-/** Deleting (or moving to the trash) needs "can delete" on the mailbox and the action not turned off. */
 function assertDeletable(b: Box) {
   if (modeOf(b, "delete") === "off") throw new ToolInputError(`You can't delete in ${b.account.address}.`);
 }
@@ -731,7 +697,6 @@ const replyInput = z.object({
   replyAll: z.boolean().default(false),
 });
 
-/** Who is already in the message's conversation: its sender (the strict one) and its recipients. */
 const participants = (mail: ParsedMail) => [
   ...(mail.fromAddress ? [mail.fromAddress] : []),
   ...mail.to,
@@ -812,7 +777,6 @@ const forwardInput = z.object({
   text: z.string().max(50_000).default(""),
 });
 
-/** The text a forward sends: the agent's note and the original message quoted. */
 const forwardText = (mail: ParsedMail, text: string) =>
   [
     text,
@@ -949,8 +913,6 @@ const ALL: readonly [MailAction, ToolDef<unknown>][] = [
   ["delete", mailDelete],
 ];
 
-/** Only the tools some mailbox of the agent allows in the run's channel. */
-/** Every mail tool, whatever the mailboxes allow (the draft allowlist walks them). */
 export const MAIL_TOOLS: readonly ToolDef<unknown>[] = ALL.map(([, tool]) => tool);
 
 export async function mailToolsFor(ctx: MailRun): Promise<ToolDef<unknown>[]> {

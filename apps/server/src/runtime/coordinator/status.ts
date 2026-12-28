@@ -1,7 +1,4 @@
-// The Principal Agent's first tools across sectors: each sector's state, its processes, starting one, and how much of
-// its work decided itself.
-// Starting a process takes the same authority as the HTTP route: a lead of the sector or whoever configures the
-// workspace (a plain member reads and simulates only), read again in the launch's transaction (`authorize`).
+// Status and launch tools; launch rechecks authority inside its tx.
 import { type ActorRef, can, type ProcessLaunchResult, type ProcessRunMode } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { isStorable } from "@vanr/engine/props";
@@ -28,12 +25,9 @@ import {
 
 const { sectors, sectorMembers, processes, processRuns } = schema;
 
-/** The biggest process input the agent may send, as JSON. */
 export const PROCESS_INPUT_MAX_CHARS = 16_000;
 
 const RUNS_IN_FLIGHT = ["queued", "running", "waiting"] as const;
-
-// ---- list_sectors_status ----
 
 export const listSectorsStatus = (ports: CoordinatorPorts) =>
   scoped({
@@ -110,8 +104,6 @@ export const listSectorsStatus = (ports: CoordinatorPorts) =>
     },
   });
 
-// ---- list_sector_processes ----
-
 export const listSectorProcesses = () =>
   scoped({
     name: "list_sector_processes",
@@ -150,8 +142,6 @@ export const listSectorProcesses = () =>
     },
   });
 
-// ---- trigger_sector_process ----
-
 const processInput = z
   .record(z.string().min(1).max(64), z.unknown())
   .refine((v) => Object.keys(v).length <= 50, "At most 50 fields")
@@ -164,7 +154,6 @@ const triggerInput = z
     sector: sectorRef,
     process: z.string().trim().min(1).max(200),
     input: processInput.optional(),
-    /** The same key starts the process once: a retry gets the first run. */
     idempotencyKey: z
       .string()
       .regex(/^[A-Za-z0-9._:-]{1,128}$/, "1-128 letters, digits, '.', '_', ':' or '-'")
@@ -176,7 +165,6 @@ const triggerInput = z
 
 type TriggerInput = z.infer<typeof triggerInput>;
 
-/** The exact start a plan pins (what an approval covers), or why it can't start. */
 type PlannedStart =
   | {
       sectorId: string;
@@ -188,7 +176,6 @@ type PlannedStart =
     }
   | { refused: string };
 
-/** Whether the person may start the sector's processes: a lead of it, or whoever configures the workspace. */
 async function startsIn(ctx: ToolContext, r: Requester, sector: SectorRow): Promise<boolean> {
   if (can(r.role, "configure")) return true;
   const [m] = await ctx.deps.db
@@ -215,10 +202,6 @@ const startable = (sector: SectorRow, process: ProcessRow): string | null => {
   return null;
 };
 
-/**
- * The start the call asks for, by names. Whoever may start it over HTTP may start it through the Principal Agent: the
- * sector's leads and whoever configures the workspace. A plain member sees the sector and is refused.
- */
 async function planStart(
   ctx: ToolContext,
   input: TriggerInput,
@@ -235,8 +218,7 @@ async function planStart(
     if (why || process.version === null) return { payload: { refused: why ?? "" } };
     if (!(await startsIn(ctx, r, sector))) return { payload: { refused: notStarter(sector) } };
     const mode = input.dryRun ? "dry_run" : "live";
-    // Scoped to the person and the mode: one person's key never hands them another's run, and a dry run never stands
-    // in for the live one.
+    // Scope dedupeKey by userId and mode to isolate users and dry/live runs.
     const dedupeKey = input.idempotencyKey ? `coordinator:${r.userId}:${mode}:${input.idempotencyKey}` : null;
     const payload = { sectorId: sector.id, processId: process.id, version: process.version };
     return { payload: { ...payload, input: input.input ?? {}, mode, dedupeKey }, sector, process };
@@ -246,10 +228,7 @@ async function planStart(
   }
 }
 
-/**
- * The planned start checked again by its ids right before it runs: the state may change after an approval, and a
- * rename or a new version must not swap in another process than the one planned.
- */
+/** Rechecks planned IDs before launch so renames/new versions cannot swap processes. */
 async function recheckStart(ctx: ToolContext, planned: Exclude<PlannedStart, { refused: string }>) {
   const r = await coordinatorRequester(ctx);
   const gone = new ToolInputError("The process planned is no longer there to start; ask again.");
@@ -304,12 +283,10 @@ export const triggerSectorProcess = (ports: CoordinatorPorts) =>
     name: "trigger_sector_process",
     description:
       "Start one of a sector's processes (sector by id or slug, process by id or exact name) with an input object. Pass an idempotencyKey so a retry doesn't start it twice; dryRun shows what it would do without doing it.",
-    // A started process can't be undone and may act outside: a tainted run asks a person first (as `start_job`).
     effect: "K2",
     input: triggerInput,
     async plan(ctx, input) {
       const { payload, sector, process } = await planStart(ctx, input);
-      // A refused call does nothing: it reads as such, and its refusal comes back from `run`, scoped.
       if ("refused" in payload || !sector || !process)
         return { effect: "K0", destination: { kind: "none" }, payload };
       return {
@@ -324,8 +301,7 @@ export const triggerSectorProcess = (ports: CoordinatorPorts) =>
       const payload = (planned?.payload as PlannedStart | undefined) ?? (await planStart(ctx, input)).payload;
       if ("refused" in payload) throw new ToolInputError(payload.refused);
       const { sector, process, requester } = await recheckStart(ctx, payload);
-      // The run is the requester's, as a launch from the route or a routine is: its workspace writes stand on that
-      // person (S7). `trigger: "coordinator"` keeps that the Principal Agent started it.
+      // Run acts as requester; `trigger: "coordinator"` marks Principal Agent origin.
       const startedBy: ActorRef = { type: "person", id: requester.userId };
       let result: ProcessLaunchResult;
       try {
@@ -340,16 +316,14 @@ export const triggerSectorProcess = (ports: CoordinatorPorts) =>
           authorize: { userId: requester.userId },
         });
       } catch (err) {
-        // The person's role, read again in the launch's transaction, no longer lets them start it: nothing started.
         if (err instanceof HttpError && (err.status === 403 || err.status === 404))
           throw new ToolInputError(notStarter(sector));
         log.error("coordinator.launch_failed", { processId: process.id, err });
         const failed = new ToolInputError(`"${process.name}" could not start now. Try again later.`);
-        // The launch may have started the run before it failed: a retry with the same key finds it.
         failed.reached = true;
         throw failed;
       }
-      // A run in another sector would mean the port answered for the wrong process: never show it.
+      // Fail closed if port returns a run for the wrong process or sector.
       if (result.ok && (result.run.processId !== process.id || result.run.sectorId !== sector.id)) {
         log.error("coordinator.launch_mismatch", { processId: process.id, runId: result.run.id });
         throw new ToolInputError(`"${process.name}" could not start now. Try again later.`);
@@ -357,8 +331,6 @@ export const triggerSectorProcess = (ports: CoordinatorPorts) =>
       return launchOutcome(result, process.name, sector.name);
     },
   });
-
-// ---- inspect_knowledge_coverage ----
 
 export const inspectKnowledgeCoverage = (ports: CoordinatorPorts) =>
   scoped({

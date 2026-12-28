@@ -68,7 +68,6 @@ const memberTarget = z.union([
   z.object({ agentId: z.string().min(1).max(64) }).strict(),
 ]);
 
-/** Unread messages per channel: from someone else, outside threads, after the last read. */
 async function unreadByChannel(db: Db, userId: string, channelIds: string[]): Promise<Map<string, number>> {
   const out = new Map<string, number>();
   if (channelIds.length === 0) return out;
@@ -173,7 +172,6 @@ async function directoryOf(db: Db, workspaceId: string, channelId: string): Prom
   );
 }
 
-/** The pins with their messages, hydrated in one pass, in the order given. */
 async function pinsOf(db: Db, rows: (typeof pins.$inferSelect)[], viewerId: string): Promise<MessagePin[]> {
   if (rows.length === 0) return [];
   const found = await db
@@ -217,11 +215,7 @@ async function readableMessage(c: Ctx, messageId: string, missing = "Message not
   return row;
 }
 
-/**
- * A message the person may react to: they read it and are in its channel, as the screen asks (a public channel
- * they haven't joined shows its messages without reactions). Taking back one's own reaction only needs to read
- * the message: whoever left a public channel can still remove what they added.
- */
+/** Reacting requires channel membership; removing one's own reaction only requires read access. */
 async function reactableMessage(c: Ctx, messageId: string) {
   const me = requireMember(c);
   const row = await readableMessage(c, messageId);
@@ -288,7 +282,6 @@ async function dmPartners(
   const agentIds = new Set<string>();
   for (const channelId of channelIds) {
     const list = byChannel.get(channelId) ?? [];
-    // A DM with oneself has a single row.
     const other = list.find((r) => !(r.type === "person" && r.id === userId)) ?? list[0];
     picked.set(channelId, other);
     if (other?.type === "agent") agentIds.add(other.id);
@@ -309,7 +302,6 @@ async function dmPartners(
   return out;
 }
 
-/** The workspace's owners only (archived channels are theirs to see and bring back). */
 function requireWorkspaceOwner(c: Ctx) {
   const me = requireMember(c);
   if (me.role !== "owner") throw forbidden("Only the workspace's owners can do that");
@@ -384,7 +376,6 @@ export function registerChat(app: Hono<AppEnv>) {
     return c.json(toChannel(row, true, null), 201);
   });
 
-  // Private channels archived when their last member left: only the workspace's owners see them and bring them back.
   app.get(`${WORKSPACE}/archived-channels`, async (c) => {
     const me = requireWorkspaceOwner(c);
     const rows = await c
@@ -412,8 +403,7 @@ export function registerChat(app: Hono<AppEnv>) {
     });
   });
 
-  // Restoring makes the owner its member (otherwise nobody could read it). A name another channel took since is a
-  // 409 channel.name_taken: the owner renames that one first, nothing is renamed behind their back.
+  // Restore adds the owner back; name collisions fail with 409 channel.name_taken.
   app.post(`${WORKSPACE}/archived-channels/:channelId/restore`, async (c) => {
     const me = requireWorkspaceOwner(c);
     const { db, hub } = c.get("deps");
@@ -469,7 +459,6 @@ export function registerChat(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // Name and topic: the channel's members change them. #general keeps its name.
   app.patch(`${WORKSPACE}/channels/:channelId`, async (c) => {
     const me = requireMember(c);
     const { db } = c.get("deps");
@@ -515,7 +504,6 @@ export function registerChat(app: Hono<AppEnv>) {
     }
     const [row] = await db.select().from(channels).where(eq(channels.id, channel.id));
     if (!row) throw notFound("Channel not found");
-    // The web app replaces the whole channel in its cache: the unread count must be the real one, not zero.
     const unread = isMember ? await unreadByChannel(db, me.userId, [row.id]) : new Map<string, number>();
     return c.json(toChannel(row, isMember, general, unread.get(row.id) ?? 0));
   });
@@ -547,7 +535,6 @@ export function registerChat(app: Hono<AppEnv>) {
     return c.json({ members: rows satisfies ChannelMember[] });
   });
 
-  // Adding someone (a person or an agent): whoever is already in the channel adds them.
   app.post(`${WORKSPACE}/channels/:channelId/members`, async (c) => {
     const me = requireMember(c);
     const { db } = c.get("deps");
@@ -595,8 +582,7 @@ export function registerChat(app: Hono<AppEnv>) {
       userId: me.userId,
       channelId,
     }).catch(async (err: unknown) => {
-      // Leaving again a private channel one already left (a retry after the seats weren't let go): it is a 404 as
-      // for anyone outside it, and the rounds of its debates that still wait on them go on.
+      // Leaving an already-left private channel stays 404 while still releasing debate seats.
       if (err instanceof HttpError && err.status === 404 && type === "person" && id === me.userId) {
         hub.dropUser(me.workspaceId, id, channelId);
         await wikiLive.recheckUser(me.workspaceId, id);
@@ -619,8 +605,7 @@ export function registerChat(app: Hono<AppEnv>) {
       hub.dropUser(me.workspaceId, id, channel.id);
       await wikiLive.recheckUser(me.workspaceId, id);
     }
-    // A debate of the channel whose round waited on them goes on without them. Also when they were already out (a
-    // retry after this failed): it touches only the rounds still waiting on someone who can't read the debate.
+    // Release debate seats even on retries after a partial failure.
     if (type === "person")
       await releaseSeats(c.get("deps"), {
         workspaceId: me.workspaceId,
@@ -654,7 +639,6 @@ export function registerChat(app: Hono<AppEnv>) {
       }),
     );
     const rows = await listMessages(db, { channelId: channel.id, ...q });
-    // In a thread, the root comes before the first page.
     if (q.threadId && !q.before) {
       const root = await messageInWorkspace(db, me.workspaceId, q.threadId);
       if (root && root.channelId === channel.id && root.threadId === null) rows.unshift(root);
@@ -677,21 +661,18 @@ export function registerChat(app: Hono<AppEnv>) {
         replyTo: z.string().min(1).max(64).optional(),
         attachments: z.array(z.string().min(1).max(64)).max(10).optional(),
         spawnsThread: z.boolean().optional(),
-        /** With the agent at work in this conversation: `now` joins the run, `queue` waits for its end. */
         delivery: z.enum(["now", "queue"]).optional(),
       }),
     );
     const body = input.body.trim();
     if (!body && !input.attachments?.length) throw badRequest("Message is empty", { field: "body" });
-    // Read only: a channel that isn't readable answers 404 first, and the person joins a public channel only once
-    // the post was accepted (a post rejected below, or a bad attachment or thread, doesn't make them a member).
+    // Validate readability without joining; join only after the post is accepted.
     const { channel, isMember } = await readableChannel(deps.db, {
       workspaceId: me.workspaceId,
       userId: me.userId,
       channelId: param(c, "channelId"),
     });
-    // The person's part of the post, after its own effects: the join (a public channel, only once the post was
-    // accepted) and the routing. A routing failure doesn't fail the post; it leaves it unsettled for a resend.
+    // Join and route after post; routing errors leave the post unsettled for resend.
     const then: PostEffects = async (message) => {
       if (!isMember) await joinChannel(deps.db, channel.id, me.userId);
       try {
@@ -707,12 +688,10 @@ export function registerChat(app: Hono<AppEnv>) {
         return false;
       }
     };
-    // A resend of a post already accepted answers it as it is, whatever changed in the channel since; what the
-    // first request left undone (it failed after the post was written) runs now, the join and the routing too.
+    // Resending an accepted clientId returns the existing post and completes deferred join/routing.
     const resent = await byClientId(deps.db, channel.id, me.userId, input.clientId);
     if (resent) return c.json(await resumePost(deps, resent, channel, then), 200);
     const assignment = await assignmentPostMeta(deps, me, input.threadId, body);
-    // An attachment is a file of this channel (or of the whole workspace): whoever reads the message can open it.
     const attached: FileRef[] = [];
     for (const id of new Set(input.attachments ?? [])) {
       const file = await fileFor(deps.db, me.workspaceId, id, { type: "person", id: me.userId });
@@ -753,7 +732,6 @@ export function registerChat(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // A message that waited for the run's end (delivery "queue") joins it now. Only its author.
   app.post(`${WORKSPACE}/messages/:messageId/steer`, async (c) => {
     const me = requireMember(c);
     const row = await readableMessage(c, param(c, "messageId"));
@@ -822,7 +800,6 @@ export function registerChat(app: Hono<AppEnv>) {
     return c.json({ reactions });
   });
 
-  // DMs
   app.get(`${WORKSPACE}/dms`, async (c) => {
     const me = requireMember(c);
     const { db } = c.get("deps");
@@ -850,7 +827,6 @@ export function registerChat(app: Hono<AppEnv>) {
     return c.json({ dms });
   });
 
-  // Opens (or reuses) the DM. The key sorts the pair so both sides land in the same channel.
   app.post(`${WORKSPACE}/dms`, async (c) => {
     const me = requireMember(c);
     const target = await readJson(c, memberTarget);
@@ -905,7 +881,6 @@ export function registerChat(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // Pins
   app.get(`${WORKSPACE}/channels/:channelId/pinned-messages`, async (c) => {
     const me = requireMember(c);
     const { db } = c.get("deps");
@@ -965,7 +940,6 @@ export function registerChat(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // Following a thread: the root message must exist and be readable.
   const follow = async (c: Ctx, following: boolean) => {
     const me = requireMember(c);
     const deps = c.get("deps");

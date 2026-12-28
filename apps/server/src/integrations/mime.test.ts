@@ -1,5 +1,3 @@
-// buildMail keeps plain text messages byte-compatible and emits valid multipart/mixed attachments while
-// rejecting header injection in attachment names and content types.
 import { describe, expect, test } from "bun:test";
 import { HttpError } from "../http";
 import { buildMail, parseMail } from "./mime";

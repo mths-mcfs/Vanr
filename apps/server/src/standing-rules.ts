@@ -1,11 +1,4 @@
-// A narrow "always allow". The person who approves can remember the request: the agent runs the same tool with
-// the same predicate (the post's channel, the email's account and recipients, the exact command) without asking,
-// for 30 days. The rule is only looked up after the gate and only where the request would come from a workspace
-// rule, at K1/K2 and in a run without A (`rememberable` in effects.ts): it never covers K3, a request asked for
-// risk, nor a run that read outside content. The list is editable: whoever answers for the agent revokes.
-// The Principal Agent never has one: its approvals are each requester's (control.ts), and a rule would let it act
-// for everyone without asking. The runtime offers none for it, the route refuses to remember one, and a rule left from
-// before the agent took the role never matches.
+// 30-day "always allow" rules (K1/K2, no flag A); never applies to the Principal Agent.
 import { createHash } from "node:crypto";
 import { type ApprovalRule, can, PERMISSIONS } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
@@ -19,13 +12,9 @@ const { approvalRules, agents, members } = schema;
 
 export type ApprovalRuleRow = typeof approvalRules.$inferSelect;
 
-/** The predicate can be long (a whole command): the index keeps its hash. */
 const keyOf = (key: string) => createHash("sha256").update(key).digest("hex");
 
-/**
- * The live rule (not revoked, not expired) that matches the call, read from the database on every call (no cache:
- * a revoked or expired rule stops matching at once). Found: one statement matches and counts the use.
- */
+/** Uncached DB lookup so revocations/expiries apply immediately; matches and increments count atomically. */
 export async function matchRule(
   db: Db,
   q: { workspaceId: string; agentId: string; tool: string; key: string; at: Date },
@@ -41,8 +30,7 @@ export async function matchRule(
         eq(approvalRules.ruleKey, keyOf(q.key)),
         isNull(approvalRules.revokedAt),
         gt(approvalRules.expiresAt, q.at),
-        // Void once whoever remembered it no longer answers for the agent: they left the workspace, or they
-        // neither own the agent now nor manage agents. Void too while the agent is the Principal Agent.
+        // Void once creator loses agent authority or while agent is the Principal Agent.
         exists(
           db
             .select({ one: sql`1` })
@@ -66,7 +54,6 @@ export async function matchRule(
   return row ?? null;
 }
 
-/** Remembers (or renews for 30 more days) the rule of this predicate. */
 export async function rememberRule(
   db: Db,
   r: {
@@ -111,12 +98,10 @@ export async function rememberRule(
   return row;
 }
 
-/** Whoever answers for the agent or manages agents sees and revokes its rules. */
 function mayManage(me: WorkspaceMember, ownerUserId: string | undefined): boolean {
   return ownerUserId === me.userId || can(me.role, "manage_agents");
 }
 
-/** The live rules the person may see (those of their agents; all of them for whoever manages agents). */
 export async function rulesView(
   db: Db,
   me: WorkspaceMember,
@@ -132,7 +117,6 @@ export async function rulesView(
         isNull(approvalRules.revokedAt),
         gt(approvalRules.expiresAt, at),
         agentId ? eq(approvalRules.agentId, agentId) : undefined,
-        // Before the limit: whoever doesn't manage agents only reads the rules of the agents they own.
         can(me.role, "manage_agents")
           ? undefined
           : inArray(
@@ -166,10 +150,6 @@ export async function rulesView(
     }));
 }
 
-/**
- * Revokes the rule (only whoever answers for the agent or manages agents). The revoke is one conditional
- * statement: revoking twice, or at the same time as a use is counted, leaves one revoke and the uses counted.
- */
 export async function revokeRule(
   db: Db,
   me: WorkspaceMember,

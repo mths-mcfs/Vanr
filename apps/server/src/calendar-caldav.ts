@@ -1,13 +1,4 @@
-// Pure-TS MIT CalDAV read-only busy-time sync built on fast-xml-parser, Vanr's fetchExternal and busyFromIcs.
-//
-// Security boundaries:
-// - Every request goes through Vanr's `deps.fetchExternal` (enforcing private-network SSRF protection and IP pinning).
-// - Strict same-origin credential binding: Basic Authorization is bound to the initial validated origin (scheme, host,
-//   port) across discovery, current-user-principal, calendar-home-set, calendar collections, HTTP redirects and REPORT.
-//   If any discovery href or HTTP redirect resolves to a different origin, we abort immediately without ever connecting
-//   to or forwarding credentials to that origin.
-// - Total wall-clock timeout, cumulative byte cap across all XML responses, calendar count cap, busy interval cap and
-//   shared ICS recurrence expansion budget match the incoming ICS limits.
+// Read-only CalDAV busy-time sync over fetchExternal with strict same-origin Basic Auth binding.
 
 import { isIP } from "node:net";
 import { busyFromIcs, ICS_EXPAND_STEPS } from "@vanr/engine/ics";
@@ -55,10 +46,6 @@ const storedSourceSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 
-/**
- * Encodes an outside calendar source for the sealed `outside_calendars.url` column.
- * ICS calendars stay plain URL strings for full backward compatibility; CalDAV calendars use a versioned JSON object.
- */
 export function encodeOutsideSource(source: OutsideCalendarSource): string {
   if (source.kind === "ics") return source.url;
   const payload: OutsideCalDavSource = {
@@ -71,7 +58,6 @@ export function encodeOutsideSource(source: OutsideCalendarSource): string {
   return JSON.stringify(payload);
 }
 
-/** Decodes either a legacy plain ICS URL string or a versioned JSON payload from the sealed `url` column. */
 export function decodeOutsideSource(opened: string): OutsideCalendarSource {
   const trimmed = opened.trim();
   if (trimmed.startsWith("{")) {
@@ -346,11 +332,6 @@ function calendarQueryBody(range: { from: Date; to: Date }): string {
 </c:calendar-query>`;
 }
 
-/**
- * Resolves a CalDAV href (from XML discovery or HTTP Location) against `base` and enforces:
- * - http(s) rules and no embedded URL credentials (`parseServerUrl`),
- * - exact same-origin match with `initialOrigin` (scheme + host + port).
- */
 export function resolveSameOriginUrl(
   href: string,
   base: URL,
@@ -383,10 +364,6 @@ export interface CalDavSyncOptions {
   busyMax: number;
 }
 
-/**
- * Performs read-only CalDAV discovery + REPORT calendar-query and returns busy intervals in `[from, to)`.
- * Enforces strict same-origin credential binding, SSRF/private-network checks, time cap, byte cap, and ICS limits.
- */
 export async function fetchCalDavBusy(
   deps: AppDeps,
   source: OutsideCalDavSource,
@@ -474,10 +451,7 @@ export async function fetchCalDavBusy(
             );
           }
         } else if (finalUrl.origin !== initialOrigin) {
-          // A transport or egress guard (`guardedFetch` -> `pinned()` in integrations/net.ts) may rewrite
-          // a hostname request to its resolved IP while keeping the exact same scheme, port, path, and
-          // query. Allow only that pinned-IP rewrite (and only public IPs unless `allowPrivateNetworks` is
-          // enabled); reject any other origin mismatch or IP-to-different-IP switch.
+          // Allow guardedFetch pinned-IP rewrites (same scheme/port/path/query); reject any other origin change.
           const currentHost = current.hostname.replace(/^\[|\]$/g, "");
           const finalHost = finalUrl.hostname.replace(/^\[|\]$/g, "");
           const isPinnedIp =

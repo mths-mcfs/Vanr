@@ -1,13 +1,8 @@
-// Structured log, one JSON object per line, on stderr. No console.log scattered around.
-//
-// What goes in is redacted on the way out, in three passes: errors and other objects become plain JSON (without
-// the values of a failed query), fields whose name says credential lose their value, and what looks like a
-// credential inside any text is cut. LogTape carries the record; its redaction package does the last two.
+// Structured stderr JSON logger with 3-pass redaction (query params, secret keys, secret patterns).
 import { configureSync, getLogger, type LogLevel, type LogRecord } from "@logtape/logtape";
 import { type RedactionPattern, redactByField, redactByPattern } from "@logtape/redaction";
 import { pgCode } from "./db-errors";
 
-/** Our levels (in `LOG_LEVEL` and in the line) and LogTape's. */
 const LEVELS: readonly { name: string; level: LogLevel }[] = [
   { name: "debug", level: "debug" },
   { name: "info", level: "info" },
@@ -17,15 +12,10 @@ const LEVELS: readonly { name: string; level: LogLevel }[] = [
 
 const REDACTED = "[redacted]";
 
-/**
- * A failed query's message is `Failed query: <sql>\nparams: <values>` (Drizzle): the SQL keeps its
- * placeholders, but the values are what the user typed (a password hash, a token, an email). They never reach
- * the log: everything from `params:` on is cut, in the message and in the stack that repeats it.
- */
+/** Strips Drizzle `params:` values from messages and stacks so user inputs never reach logs. */
 const PARAMS = /(\r?\n|\\n)params:[\s\S]*$/;
 export const withoutParams = (message: string) => message.replace(PARAMS, `$1params: ${REDACTED}`);
 
-/** Field names that hold a credential, whatever their case and wherever they are (`headers.Cookie`, `clientSecret`). */
 const SECRET_FIELDS = [
   /cookie/i,
   /authorization/i,
@@ -38,25 +28,18 @@ const SECRET_FIELDS = [
   /(?:api|private|access|signing|encryption|master|service|auth)[-_ ]?key/i,
 ];
 
-/**
- * Credentials inside a text. Each pattern starts at a fixed word or a non-word character and has no nested
- * repetition, so a long text costs linear time.
- */
+/** Linear-time regexes (anchored starts, no nested repetition) for credentials inside text. */
 const SECRET_TEXT: RedactionPattern[] = [
-  // Private keys, even cut before their end.
   {
     pattern: /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|$)/g,
     replacement: REDACTED,
   },
-  // A header written out: to the end of the line, because a cookie may hold quotes, spaces and semicolons.
   {
     pattern: /((?:authorization|cookie)\\?["']?\s*[:=]\s*)[^\r\n]+/gi,
     replacement: `$1${REDACTED}`,
   },
   { pattern: /\b(Bearer\s+)[^\s"'\\,;<>)}\]]+/gi, replacement: `$1${REDACTED}` },
-  // user:password@ in an address.
   { pattern: /(:\/\/[^\s:@/]{0,256}:)[^\s@/]{1,512}@/g, replacement: `$1${REDACTED}@` },
-  // Keys known by their prefix: Anthropic, OpenAI, OpenRouter, Stripe, webhook secrets, GitHub, Slack, AWS, Google.
   { pattern: /sk-ant-[\w-]+/gi, replacement: REDACTED },
   { pattern: /(?<![A-Za-z0-9])sk-[\w-]{6,}/g, replacement: REDACTED },
   { pattern: /(?<![A-Za-z0-9])[srp]k_(?:live|test)_\w+/g, replacement: REDACTED },
@@ -65,10 +48,8 @@ const SECRET_TEXT: RedactionPattern[] = [
   { pattern: /(?<![A-Za-z0-9])xox[a-z]-[\w-]{6,}/g, replacement: REDACTED },
   { pattern: /(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])/g, replacement: REDACTED },
   { pattern: /(?<![A-Za-z0-9])(?:AIza[\w-]{30,}|ya29\.[\w-]+)/g, replacement: REDACTED },
-  // A JWT.
   { pattern: /(?<![\w-])eyJ[\w-]{5,}\.[\w-]+(?:\.[\w-]*)?/g, replacement: REDACTED },
-  // `password=...`, `"api_key": "..."`, `?token=...`: the whole quoted value, or up to a space or `&`. A query's
-  // placeholder (`"token" = $1`) stays.
+  // Leave SQL placeholders ("token" = $1) intact while redacting literal values.
   {
     pattern:
       /((?:password|passwd|passphrase|\bpwd|secret|token|(?:api|private|access)[-_]?key)\\?["']?\s*[:=]\s*)(?!\$\d)(?:\\"(?:[^"\\]|\\[^"])*|"(?:[^"\\]|\\[\s\S])*|'[^'\r\n]*|[^\s&"']+)/gi,
@@ -76,22 +57,15 @@ const SECRET_TEXT: RedactionPattern[] = [
   },
 ];
 
-/**
- * A field may be a socket or a whole response: past these, what is left is dropped, so logging
- * it costs a bounded time.
- */
 const MAX_DEPTH = 12;
 const MAX_VALUES = 2_000;
 interface Walk {
-  /** The objects from the top down to this one, so a loop ends and a repeated object doesn't. */
   path: Set<object>;
-  /** How many more values fit in the line. */
   left: number;
 }
 const UNREADABLE = "[unreadable]";
 const TRUNCATED = "[truncated]";
 
-/** The error's message without the values it repeats: a failed query's, or the input Postgres couldn't read (class 22). */
 function errorMessage(err: Error): string {
   const message = withoutParams(err.message);
   const code = "code" in err ? err.code : null;
@@ -100,10 +74,7 @@ function errorMessage(err: Error): string {
     : message;
 }
 
-/**
- * An error's line has only what diagnoses it. A library hangs the rest on it too (`path` is the whole address of a
- * failed `fetch`, a device's push endpoint included; a response, a query's values), and none of that is logged.
- */
+/** Keeps diagnostic error fields only; drops extra properties (e.g. fetch URLs or responses). */
 function plainError(err: Error, walk: Walk, depth: number) {
   const message = errorMessage(err);
   let stack = err.stack;
@@ -132,7 +103,6 @@ function plainError(err: Error, walk: Walk, depth: number) {
   };
 }
 
-/** An object's own fields as plain data; one whose getter throws doesn't take the others down. */
 function plainFields(from: object, walk: Walk, depth: number): Record<string, unknown> {
   const read = (key: string) => {
     try {
@@ -158,7 +128,6 @@ function plainFields(from: object, walk: Walk, depth: number): Record<string, un
   return Object.fromEntries(out);
 }
 
-/** The value as plain JSON data. */
 function plain(value: unknown, walk: Walk, depth: number): unknown {
   if (walk.left-- <= 0) return TRUNCATED;
   if (typeof value === "string") return withoutParams(value);
@@ -204,13 +173,11 @@ function writeLine(record: LogRecord) {
 }
 
 configureSync({
-  // A second copy of this module in the process (the tests) sets the same thing again.
   reset: true,
   sinks: {
     stderr: redactByField(writeLine, {
       ...LIMITS,
       fieldPatterns: SECRET_FIELDS,
-      // Whether there is one isn't a secret (`hasToken: true`, `token: null`).
       action: (value) => (value == null || typeof value === "boolean" ? value : REDACTED),
     }),
   },
@@ -225,7 +192,6 @@ configureSync({
 });
 const logger = getLogger("vanr");
 
-/** One line. The fields are built only when the level is on. */
 const write =
   (level: "debug" | "info" | "warn" | "error") =>
   (msg: string, fields: Record<string, unknown> = {}): void => {

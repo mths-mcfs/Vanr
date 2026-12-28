@@ -1,9 +1,4 @@
-// An agent's draft that only the person who asked sees. The run writes to `agent_drafts` instead of posting
-// (runtime.ts, `draftTarget`); here are the reading, the posting and the discarding. Only the draft's person sees it
-// (anyone else gets 404), and the state change is atomic: two clicks on "Post" make one message.
-//
-// The run opens to the channel only once its drafts' messages are written (`messageId`, run-access.ts): a post that
-// is slow or fails never shows the run before the message exists.
+// Requester-only agent reply drafts; the run stays hidden until every draft message is written.
 import type { Message, MessageMeta, ReplyDraft } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { and, asc, eq, isNull, or } from "drizzle-orm";
@@ -27,16 +22,12 @@ export const toDraft = (row: DraftRow): ReplyDraft => ({
   createdAt: row.createdAt.toISOString(),
 });
 
-/**
- * A draft still to decide: pending, or closed for a post whose message never went in (a click midway, or the process
- * fell before the insert). The second is listed too, so its person can post it again or discard it.
- */
+/** Pending drafts plus closed drafts whose message insert never landed (retryable or discardable). */
 const undecided = or(
   eq(agentDrafts.status, "pending"),
   and(eq(agentDrafts.status, "posted"), isNull(agentDrafts.messageId)),
 );
 
-/** The person's undecided drafts in this channel (the channel and its threads), oldest first. */
 export async function myDrafts(deps: AppDeps, me: WorkspaceMember, channelId: string): Promise<ReplyDraft[]> {
   const { channel } = await readableChannel(deps.db, {
     workspaceId: me.workspaceId,
@@ -51,7 +42,6 @@ export async function myDrafts(deps: AppDeps, me: WorkspaceMember, channelId: st
   return rows.map(toDraft);
 }
 
-/** The person's draft in this workspace; someone else's (or one that doesn't exist) is 404, without saying which. */
 async function mine(deps: AppDeps, me: WorkspaceMember, draftId: string): Promise<DraftRow> {
   const [row] = await deps.db
     .select()
@@ -71,10 +61,7 @@ const clientIdOf = (row: DraftRow) => `draft:${row.id}`;
 
 const gone = () => conflict("draft.gone", "This draft was already posted or discarded");
 
-/**
- * The draft's decision, once: a post closes a pending draft; a discard also takes one closed for a post whose message
- * never went in (that post's insert then finds the draft discarded and writes nothing). Whoever comes after gets 409.
- */
+/** Transitions once; discard also claims uninserted posted drafts so a late insert aborts. */
 async function close(deps: AppDeps, row: DraftRow, status: "posted" | "discarded"): Promise<void> {
   const [done] = await deps.db
     .update(agentDrafts)
@@ -86,12 +73,7 @@ async function close(deps: AppDeps, row: DraftRow, status: "posted" | "discarded
   if (!done) throw gone();
 }
 
-/**
- * Posts the draft as the agent's message (with the text the person left). The message says it went through them
- * (`meta.draft`) and whether the text changed. The message and the draft's link to it are one write: once the message
- * exists the draft is posted and its run public. The post's effects (unread counts, notices, search) come after; one
- * that fails doesn't undo the post and runs again apart.
- */
+/** Posts draft message and links `messageId` in one write so run visibility opens atomically. */
 export async function postDraft(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -104,11 +86,10 @@ export async function postDraft(
     userId: me.userId,
     channelId: row.channelId,
   });
-  // Closed without a message: another click is midway, or the process fell before the insert. It posts again with
-  // the same client id, which returns the message if it already went out.
+  // Reuse clientId so retries return the existing message if the insert landed.
   if (row.status !== "posted" || row.messageId) await close(deps, row, "posted");
   const text = body?.trim() || row.body;
-  // Changed before posting: the run stays the person's (`publishedDraftRuns`), so the post doesn't point to it.
+  // Edited drafts keep the run private to the requester.
   const edited = text !== row.body;
   const link = (q: Pick<typeof deps.db, "update">, messageId: string) =>
     q
@@ -122,9 +103,8 @@ export async function postDraft(
       channel,
       author: { type: "agent", id: row.agentId },
       body: text,
-      // The same client id: a retry after a failure midway doesn't post twice.
       clientId: clientIdOf(row),
-      // The message goes in only while the draft is still being posted: a discard that came first wins.
+      // Guard ensures a concurrent discard beats the insert.
       guard: async (tx) => {
         const [still] = await tx
           .select({ id: agentDrafts.id })
@@ -141,12 +121,10 @@ export async function postDraft(
       runId: edited ? undefined : row.runId,
     });
     message = posted.message;
-    // A message written before the link was part of its insert: link it now.
     if (!posted.created) await link(deps.db, message.id);
   } catch (err) {
     const written = await byClientId(deps.db, channel.id, row.agentId, clientIdOf(row));
     if (!written) {
-      // The message didn't go in: the draft waits again, and its run stays the person's alone.
       await deps.db
         .update(agentDrafts)
         .set({ status: "pending", decidedAt: null })
@@ -155,7 +133,6 @@ export async function postDraft(
         );
       throw err;
     }
-    // The message is out and linked; one of its effects failed. The post stands, and the effects run again apart.
     log.warn("draft.post_effects_failed", { draftId: row.id, messageId: written.id, err: String(err) });
     void resumePost(deps, written, channel).catch((again: unknown) =>
       log.error("draft.post_effects_failed_again", { draftId: row.id, err: String(again) }),

@@ -1,5 +1,3 @@
-// What moves an assignment: start and resume (the agent in the thread, or a job on the runner), stop, close,
-// submit, the commands that wait for a person and the end of the jobs.
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -50,11 +48,8 @@ const {
   knowledgePages,
 } = schema;
 
-// ---- waits (the agent's tool holds until a person decides) ----
-
 const waiters = new Map<string, (value: string | null) => void>();
 
-/** Waits for the decision `id` (a choice, a command). null: the run stopped first. */
 export function waitFor(id: string, signal: AbortSignal): Promise<string | null> {
   return new Promise((resolve) => {
     const onAbort = () => {
@@ -78,8 +73,6 @@ export function wake(id: string, value: string | null): boolean {
   return true;
 }
 
-// ---- autonomy stats ----
-
 async function bump(deps: AppDeps, assignmentId: string, field: "auto" | "asked" | "blocked") {
   const col = assignmentCommandStats[field];
   await deps.db
@@ -88,8 +81,6 @@ async function bump(deps: AppDeps, assignmentId: string, field: "auto" | "asked"
     .onConflictDoUpdate({ target: assignmentCommandStats.assignmentId, set: { [field]: sql`${col} + 1` } });
 }
 
-// ---- commands: what asks a person ----
-
 const LOW_RISK = [
   /^(ls|pwd|cat|head|tail|wc|echo|grep|rg|find|tree|stat|file|du|df|which|env|date|whoami|uname)(\s|$)/,
   /^git (status|log|diff|show|branch|remote -v|rev-parse)(\s|$)/,
@@ -97,7 +88,6 @@ const LOW_RISK = [
   /^(pytest|go test|cargo test|cargo check|tsc --noEmit|node --version|python3? --version)(\s|$)/,
 ];
 
-/** Low risk: only reads or runs tests, with no redirect to a file and nothing risky chained on. */
 export function isLowRisk(command: string): boolean {
   if (/[>`]|\$\(|\bsudo\b|\brm\b|\bcurl\b|\bwget\b|\bchmod\b|\bmv\b/.test(command)) return false;
   return command
@@ -107,7 +97,6 @@ export function isLowRisk(command: string): boolean {
     .every((part) => LOW_RISK.some((re) => re.test(part)));
 }
 
-/** "Always" saves a rule: the first two words and the rest free (`npm test *`). */
 export function ruleFor(command: string): string {
   const words = command.trim().split(/\s+/);
   return words.length > 2 ? `${words.slice(0, 2).join(" ")} *` : words.join(" ");
@@ -155,7 +144,6 @@ export async function notifyOwner(
   });
 }
 
-/** A command card that waits for a person (from the agent on the server, or blocked in a job). */
 export async function askCommand(
   deps: AppDeps,
   row: AssignmentRow,
@@ -178,11 +166,7 @@ export async function askCommand(
   return announceCommand(deps, row, cmd);
 }
 
-/**
- * Posts a pending command's card, tells the owner and marks the card on the row. The card's client id is the
- * command's: after a crash between the row and its card, the engine posts it again and gets the same message.
- * The owner is told before the mark, so a crash in between tells again (the notice's count grows) instead of never.
- */
+/** Posts card (idempotent clientId); notifies owner before marking so crashes resend. */
 export async function announceCommand(
   deps: AppDeps,
   row: AssignmentRow,
@@ -212,10 +196,6 @@ export async function announceCommand(
   return { ...cmd, messageId: card.id };
 }
 
-/**
- * Before the agent runs a command in an assignment: lets it through on its own (a rule, low risk, full
- * autonomy) or asks and waits. Outside an assignment it does nothing.
- */
 export async function assignmentGate(ctx: ToolContext, tool: string, command: string): Promise<void> {
   if (!ctx.threadId) return;
   const row = await assignmentOfThread(ctx.deps.db, ctx.threadId);
@@ -248,8 +228,6 @@ export async function assignmentGate(ctx: ToolContext, tool: string, command: st
   );
 }
 
-// ---- jobs on the runner ----
-
 const jobPrompt = async (deps: AppDeps, row: AssignmentRow, extra: string) => {
   const files = await assignmentFiles(deps, row);
   return [
@@ -264,18 +242,11 @@ const jobPrompt = async (deps: AppDeps, row: AssignmentRow, extra: string) => {
     .join("\n\n");
 };
 
-/** The statuses in which the assignment can get a new job on the runner. */
 const JOB_STATUSES: readonly AssignmentRow["status"][] = ["active", "wrapping_up"];
 
 const jobQueues = new Map<string, Promise<unknown>>();
 
-/**
- * One job operation per assignment at a time. Starting rereads the status and the slot and only then creates
- * the job; canceling waits for a start in progress and catches the job it created. Without the queue, three
- * messages at once opened three jobs in the same session, and closing in the middle of a start left a job
- * running on the closed assignment. The queue is in memory because the server is a single process (the
- * runners talk to it through the `RunnerHub`).
- */
+/** Per-assignment in-memory queue (single process): serializes job starts and cancels. */
 export function withAssignmentJobs<T>(assignmentId: string, fn: () => Promise<T>): Promise<T> {
   const run = (jobQueues.get(assignmentId) ?? Promise.resolve()).then(fn, fn);
   const tail = run.then(
@@ -289,7 +260,6 @@ export function withAssignmentJobs<T>(assignmentId: string, fn: () => Promise<T>
   return run;
 }
 
-/** The assignment as it is now in the database, if it still takes a new job. */
 async function openForJob(deps: AppDeps, assignmentId: string): Promise<AssignmentRow> {
   const [fresh] = await deps.db.select().from(assignments).where(eq(assignments.id, assignmentId));
   if (!fresh || !JOB_STATUSES.includes(fresh.status))
@@ -297,14 +267,11 @@ async function openForJob(deps: AppDeps, assignmentId: string): Promise<Assignme
   return fresh;
 }
 
-/** Starts (or resumes) the assignment's job on the runner. Resuming uses the last job's session. */
 export interface AssignmentJobInput {
   extra: string;
   resumedJobId?: string | null;
   title?: string;
-  /** Fixed id of the job (the engine): repeated, it returns the same job. */
   id?: string;
-  /** Plan item; without it, the item in progress (or the next one to do). */
   planItemId?: string | null;
 }
 
@@ -323,8 +290,7 @@ async function startAssignmentJobNow(
   row: AssignmentRow,
   input: AssignmentJobInput,
 ): Promise<JobRow> {
-  // Every job of an assignment starts here, under the assignment's job lock that the archive's cancel also takes:
-  // an archived agent's runs nothing on the runner.
+  // Under job lock shared with archive cancel: archived agents start no jobs.
   const agent = await agentOf(deps.db, row);
   if (agent.archivedAt) throw new HttpError(409, "agent.archived", "This agent was archived");
   if (row.executor === "agent")
@@ -336,7 +302,7 @@ async function startAssignmentJobNow(
   const runner = await runnerOfAssignment(deps.db, row);
   if (!runner) throw new HttpError(409, "assignment.needs_environment", "Pick a runner for this assignment");
   if (!deps.runners.isOnline(runner.id)) throw new HttpError(409, "runner.offline", "The runner is offline");
-  // Claude Code and Codex use the personal plan of whoever paired the runner: only on that person's assignments.
+  // Personal runner plans may run only on the plan owner's assignments.
   if (!canUsePlan(row.ownerId, runner))
     throw new HttpError(409, "assignment.personal_plan", "That runner's plan is personal to who paired it");
   if ((await runningJobsOf(deps.db, row.id)).length > 0)
@@ -349,7 +315,6 @@ async function startAssignmentJobNow(
     .limit(1);
   const session = row.resumeJobs && last?.session ? last.session : undefined;
   const ref = { id: agent.id, handle: agent.handle };
-  // The assignment files go to the working folder before the job (best effort).
   for (const f of await assignmentFiles(deps, row)) {
     const path = `${row.checkoutPath ? `${row.checkoutPath.replace(/\/+$/, "")}/` : ""}.vanr/${f.name}`;
     await deps.runners
@@ -392,12 +357,10 @@ async function startAssignmentJobNow(
   }
 }
 
-/** Cancels the assignment's jobs that still run (after a start in progress). Returns how many. */
 export function cancelJobs(deps: AppDeps, row: AssignmentRow, only?: string): Promise<number> {
   return withAssignmentJobs(row.id, () => cancelJobsNow(deps, row, only));
 }
 
-/** Cancels the assignment's running jobs, or only the job `only` among them. */
 async function cancelJobsNow(deps: AppDeps, row: AssignmentRow, only?: string): Promise<number> {
   const running = (await runningJobsOf(deps.db, row.id)).filter((j) => only === undefined || j.id === only);
   const agent = await agentOf(deps.db, row);
@@ -410,7 +373,6 @@ async function cancelJobsNow(deps: AppDeps, row: AssignmentRow, only?: string): 
         { agent: { id: agent.id, handle: agent.handle }, timeoutMs: 15_000 },
       )
       .catch(async () => {
-        // Runner offline: the job is canceled here; an end that arrives later is ignored.
         await deps.db
           .update(runnerJobs)
           .set({ status: "canceled", endedAt: deps.now() })
@@ -420,12 +382,6 @@ async function cancelJobsNow(deps: AppDeps, row: AssignmentRow, only?: string): 
   return running.length;
 }
 
-/**
- * Stops the agent's run in the assignment's thread (if there is one), at once and in the person's name, only for
- * someone who may stop that run anywhere (`mayStopRun`): the callers already checked that they may act on the
- * assignment (`actOn`), so both rules hold. A pause or a close by someone who passes only `actOn` still ends the run:
- * the engine halts the run of a paused or closed assignment (`halt` in the motor), in nobody's name.
- */
 export function stopAgentRun(
   deps: AppDeps,
   row: AssignmentRow,
@@ -437,14 +393,11 @@ export function stopAgentRun(
   return !!info && mayStopRun(person, info) && deps.runtime.cancel(runId, person.userId);
 }
 
-// ---- submission ----
-
 export async function createSubmission(
   deps: AppDeps,
   row: AssignmentRow,
   input: { note: string; checklist: string[]; fileIds?: string[]; auto: boolean },
 ) {
-  // A new submission takes the place of the one still waiting.
   await deps.db
     .update(assignmentSubmissions)
     .set({ status: "superseded" })
@@ -467,19 +420,13 @@ export async function createSubmission(
   return announceSubmission(deps, row, submission, true);
 }
 
-/**
- * Moves the assignment to wrapping up, posts a pending submission's card, tells the owner and marks the card on the
- * row, in that order: the mark is last, so a crash anywhere before it leaves a submission without a card, which
- * the engine announces again. The card's client id is the submission's, so the repost gets the same message.
- */
+/** Moves to wrapping_up, posts card (idempotent), notifies owner, marks last for crash replay. */
 export async function announceSubmission(
   deps: AppDeps,
   row: AssignmentRow,
   submission: typeof assignmentSubmissions.$inferSelect,
-  /** Move the assignment to wrapping up (a new submission does; reposting a lost card only from active). */
   move: boolean,
 ) {
-  // Only from active (or wrapping up, a submission replacing another): a paused or closed assignment stays so.
   const next = move
     ? ((await moveAssignment(
         deps,
@@ -504,16 +451,9 @@ export async function announceSubmission(
   return { submission: { ...submission, messageId: card.id }, assignment: next };
 }
 
-// ---- wiki ----
-
 class AudienceChanged extends Error {}
 
-/**
- * Copies the assignment's files to a wiki page. A private channel's assignment goes to a page only the channel's
- * readers read (the page follows the channel's members from then on); a public one's to the workspace. The
- * page of an earlier copy is reused only while its readers are within that audience: one someone opened up
- * (or a public channel's copy after the channel went private) gets a new restricted page instead.
- */
+/** Private channel copies stay restricted; reused pages outside audience trigger a new copy. */
 export async function copyToWiki(deps: AppDeps, row: AssignmentRow, actorUserId: string): Promise<string> {
   const files = await assignmentFiles(deps, row);
   const body = files.map((f) => f.content.trim()).join("\n\n---\n\n");
@@ -527,8 +467,7 @@ export async function copyToWiki(deps: AppDeps, row: AssignmentRow, actorUserId:
       .from(knowledgePages)
       .where(and(eq(knowledgePages.id, row.wikiPageId), isNull(knowledgePages.deletedAt)));
     if (page && audienceWithin(page.access, access)) {
-      // The access may change between this read and the write (a change of access is not a version): checked
-      // again on the locked row, and a page that no longer fits gets a new restricted one instead.
+      // Re-checked on locked row; a widened page gets a new restricted copy instead.
       const saved = await savePage(deps, {
         row: page,
         author,
@@ -562,9 +501,6 @@ export async function copyToWiki(deps: AppDeps, row: AssignmentRow, actorUserId:
   return page.id;
 }
 
-// ---- end of the jobs ----
-
-/** The assignment's item in progress, or the next to do (a job with no item chosen goes to it). */
 export async function currentItem(deps: AppDeps, assignmentId: string): Promise<string | null> {
   const items = (await planOf(deps, assignmentId)).filter(
     (i) => i.status !== "dropped" && i.status !== "done",
@@ -572,7 +508,6 @@ export async function currentItem(deps: AppDeps, assignmentId: string): Promise<
   return (items.find((i) => i.status === "doing") ?? items[0])?.id ?? null;
 }
 
-/** The item the agent was working on in the run (the turn the engine sent). */
 async function itemOfRun(deps: AppDeps, runId: string): Promise<string | null> {
   const [w] = await deps.db
     .select({ itemId: assignmentWork.itemId })
@@ -583,18 +518,7 @@ async function itemOfRun(deps: AppDeps, runId: string): Promise<string | null> {
 
 const endQueues = new Map<string, Promise<void>>();
 
-/**
- * The end of one of the assignment's jobs. It can run more than once for the same job (the listener, the
- * runner's reconnection and, after a crash in the middle, the engine's `reap`), so:
- * - one at a time per job (an in-memory queue: the server is a single process) and nothing after
- *   `settledAt`, which is the "processed" mark;
- * - what must not be lost (proofs, cost in the ledger, the item done, the cards of blocked commands) is
- *   idempotent and runs before the mark, so the pass after a crash redoes what was missing;
- * - the `job_done` event (a fixed key) only decides the notices (finding, failure message, notification): a
- *   crash after it loses the notice, never the data.
- * With the runner as executor, a job that ended well marks the item done (the verifier is the one who
- * approves it). The usage goes to the ledger on the plan of whoever paired the runner (tokens, USD 0).
- */
+/** Idempotent per-job end handler (single process): durable writes and ledger run before `settledAt`. */
 export function jobEnded(deps: AppDeps, job: JobRow): Promise<void> {
   if (!job.assignmentId) return Promise.resolve();
   const run = (endQueues.get(job.id) ?? Promise.resolve()).then(() => processJobEnd(deps, job.id));
@@ -616,7 +540,6 @@ async function processJobEnd(deps: AppDeps, jobId: string): Promise<void> {
   const at = deps.now();
   const agent = { type: "agent" as const, id: job.agentId };
 
-  // Data that must not be lost, idempotent.
   await addJobProofs(deps, row.id, {
     id: job.id,
     itemId: job.planItemId,
@@ -625,8 +548,7 @@ async function processJobEnd(deps: AppDeps, jobId: string): Promise<void> {
     agentId: job.agentId,
   });
   if (job.usage && !job.costRecordedAt) {
-    // Record and then mark: a crash between the two counts the cost twice, never zero (the cap errs on the
-    // safe side).
+    // Record ledger before marking so a crash double-counts instead of billing zero.
     await deps.ledger.record(
       {
         workspaceId: row.workspaceId,
@@ -652,7 +574,6 @@ async function processJobEnd(deps: AppDeps, jobId: string): Promise<void> {
   }
   const open = !isClosed(row);
   if (open && denied.length) {
-    // Commands the permission check blocked become cards (one per command: the second pass doesn't duplicate).
     const asked = new Set(
       (
         await deps.db
@@ -665,9 +586,7 @@ async function processJobEnd(deps: AppDeps, jobId: string): Promise<void> {
       if (!asked.has(command)) await askCommand(deps, row, { command, tool: "Bash", jobId: job.id });
   }
   if (open && row.executor !== "agent" && job.planItemId) {
-    // The runner as executor: ended well and with no blocked command, the item is done; otherwise it goes back.
     const done = job.status === "done" && denied.length === 0;
-    // Only an item still being worked on: one the person dropped (or marked done) meanwhile stays as it is.
     const moved = await touchItem(
       deps,
       row.id,
@@ -691,7 +610,6 @@ async function processJobEnd(deps: AppDeps, jobId: string): Promise<void> {
   }
   deps.hub.toChannel(row.channelId, { type: "job.updated", job: toJob(job) });
 
-  // Notices: only once, by the event's key.
   const first = await assignmentEvent(deps, row, {
     kind: "job_done",
     actor: agent,
@@ -743,10 +661,7 @@ async function processJobEnd(deps: AppDeps, jobId: string): Promise<void> {
   await settleJob(deps, job);
 }
 
-/**
- * Closes the job's work and marks the end as processed. Only after that does the engine decide the next step:
- * before, it would see the job ended without the blocked command's card and open another.
- */
+/** Settles job before the engine decides next step, avoiding duplicate blocked-command jobs. */
 export async function settleJob(deps: AppDeps, job: JobRow): Promise<void> {
   const workId = workIdOfJob(job.id);
   await deps.db
@@ -784,8 +699,6 @@ onJobDone((deps, job) =>
   }),
 );
 
-// ---- create ----
-
 export interface NewAssignment {
   workspaceId: string;
   agentId: string;
@@ -797,16 +710,13 @@ export interface NewAssignment {
   executor: "agent" | "claude_code" | "codex";
   runnerId: string | null;
   commandPolicy: "always" | "when_safe" | "never";
-  /** A message that already exists and becomes the thread's root; without it, the plan card is the root. */
   threadId?: string | null;
   plan?: string[];
 }
 
-/** Creates the proposed assignment with the plan card (the thread's root, or inside the given thread). */
 export async function createAssignment(deps: AppDeps, input: NewAssignment): Promise<AssignmentRow> {
   const id = newId("asg");
   const channel = await channelOf(deps, input.workspaceId, input.channelId);
-  // The agent and the runner are the workspace's: another workspace's id is a 404, never a link to it.
   await agentInWorkspace(deps.db, input.workspaceId, input.agentId);
   const runnerName = input.runnerId
     ? (await runnerInWorkspace(deps.db, input.workspaceId, input.runnerId)).name
@@ -857,7 +767,6 @@ export async function createAssignment(deps: AppDeps, input: NewAssignment): Pro
       data: { version: w.version, added: w.added, removed: [], edited: [] },
     });
   }
-  // The thread exists from the proposal on (the assignments tab), with the assignment's title.
   const [root] = await deps.db.select().from(schema.messages).where(eq(schema.messages.id, row.threadId));
   if (root)
     await ensureThread(deps.db, {
@@ -876,10 +785,6 @@ async function channelOf(deps: AppDeps, workspaceId: string, channelId: string) 
   return channel;
 }
 
-/**
- * A job the agent itself starts (start_job). It doesn't wait: the turn ends, the engine waits for the job (it
- * survives a server crash) and the next turn brings the result.
- */
 export async function runAgentJob(
   ctx: ToolContext,
   row: AssignmentRow,
@@ -888,7 +793,7 @@ export async function runAgentJob(
   const runner = await runnerOfAssignment(ctx.deps.db, row);
   if (!runner) throw new ToolInputError("This assignment has no runner. Ask the owner to pick one.");
   if (!ctx.deps.runners.isOnline(runner.id)) throw new ToolInputError("The runner is offline.");
-  // Claude Code and Codex use the personal plan of whoever paired the runner: only on that person's assignments.
+  // Personal runner plans may run only on the plan owner's assignments.
   if (!canUsePlan(row.ownerId, runner))
     throw new ToolInputError(
       "That runner's plan is personal to who paired it; only their assignments can use it.",
@@ -901,7 +806,7 @@ export async function runAgentJob(
   let job: JobRow;
   try {
     job = await withAssignmentJobs(row.id, async () => {
-      // Read under the job lock the archive's cancel also takes: an archived agent starts no job.
+      // Under job lock shared with archive cancel: archived agents start no job.
       const [current] = await ctx.deps.db
         .select({ archivedAt: agents.archivedAt })
         .from(agents)

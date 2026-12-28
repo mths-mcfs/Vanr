@@ -1,12 +1,4 @@
-// Long tasks of MCP servers (the 2026-07-28 Tasks extension). A `tools/call` may come back with a handle instead
-// of the result. The call waits a little (CONNECTOR_TASK_INLINE_MS), polling `tasks/get` at the interval the
-// server asks for and answering its questions through the conversation; if it ends, the model gets the result as
-// from an ordinary call. Otherwise the handle stays in `connector_tasks`, a card goes to the conversation and the
-// runtime's tick keeps polling: each due task is taken with `FOR UPDATE SKIP LOCKED` and a lease (`lease_until`),
-// so two instances (or the tick and the call still waiting) never poll the same one. When it ends, the result
-// becomes the agent's message in the conversation and the card changes. Questions on the way become a form on the
-// card, which the person who asked answers (`tasks/update`), or the agent's owner when no person started the run;
-// that person, or whoever configures or manages agents, cancels.
+// MCP Tasks (2026-07-28): polls long-running tool handles inline briefly, then hands due tasks to the runtime tick under FOR UPDATE SKIP LOCKED leases.
 
 import { type ConnectorTaskCard, type ConnectorTaskInput, can } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -36,7 +28,6 @@ import {
 import { type ToolAccess, type ToolUse, toolAccess } from "./tools";
 
 const { connectorTasks, connections, messages, channels, runs, agents, questions } = schema;
-/** A run that may still be waiting for the answer to a question. */
 const LIVE_RUN = ["queued", "running", "paused_for_input", "paused_for_approval"] as const;
 type ConnectorTaskRow = typeof connectorTasks.$inferSelect;
 type Status = schema.ConnectorTaskStatus;
@@ -52,12 +43,10 @@ const RESULT_MAX = 2000;
 const NO_TOOL = "the agent no longer has this tool";
 const CHANGED = "the tool's access changed";
 
-/** Why a task the access check stopped ends. */
 const stopped = (access: Exclude<ToolAccess, { ok: true }>) =>
   access.why === "archived" ? "the agent was archived" : access.why === "changed" ? CHANGED : NO_TOOL;
 const OPEN: Status[] = ["working", "input_required"];
 
-/** Ended without a card yet (inline): nothing for the tick to publish. */
 const DONE = { nextPollAt: null, leaseUntil: null };
 
 /** The server's requests not yet answered: a poll that only repeats an answered key asks nothing new. */
@@ -67,7 +56,7 @@ const fresh = (task: McpTask, answered: readonly string[]): McpInputRequests =>
 const pollDelay = (ms: number | null) => Math.min(Math.max(ms ?? 1000, 10), 60_000);
 const after = (now: Date, ms: number) => new Date(now.getTime() + ms);
 
-/** Who the task's questions wait on: the person who asked, or (rule A3) the agent's owner when no person did. */
+/** Task questions wait on the requester, or on the agent's owner when no person started the run. */
 const askedOf = (row: ConnectorTaskRow): Asked => ({
   agentId: row.agentId,
   askedOwner: row.requestedBy === null,
@@ -75,10 +64,7 @@ const askedOf = (row: ConnectorTaskRow): Asked => ({
 });
 const answererOf = (deps: AppDeps, row: ConnectorTaskRow) => answererNow(deps.db, askedOf(row));
 
-/**
- * Rule A3 when the agent changes hands: the open questions asked of its owner, and the cards of its open tasks no
- * person asked for, go to the new owner.
- */
+/** Transfers open owner-targeted questions and task cards when an agent changes owners. */
 export async function followOwner(deps: AppDeps, agentId: string): Promise<void> {
   const [agent] = await deps.db
     .select({ ownerUserId: agents.ownerUserId })
@@ -133,10 +119,7 @@ async function refreshCard(deps: AppDeps, row: ConnectorTaskRow): Promise<void> 
   if (m) deps.hub.toChannel(m.channelId, { type: "connector.task", messageId: m.id, taskId: row.id });
 }
 
-/**
- * Writes only while the task is still in one of the `from` states (by default, open). Whoever cancels during a
- * poll wins: the answer that arrives later doesn't reopen the task. `null` = it changed before.
- */
+/** Conditional update by state so concurrent cancels win over late poll responses; returns null if state already changed. */
 async function update(
   deps: AppDeps,
   id: string,
@@ -176,10 +159,6 @@ const resultText = (t: McpTask) =>
     t.result?.text || (t.status === "completed" ? "(empty result)" : (t.error ?? t.statusMessage ?? t.status))
   ).slice(0, RESULT_MAX);
 
-/**
- * The call came back with a task. Records the handle at once (if the server falls midway, the tick goes on) and
- * waits a little; the model gets the result, or the notice that it will come in the conversation later.
- */
 export async function followTask(
   ctx: ToolContext,
   conn: ConnectionRow,
@@ -187,8 +166,7 @@ export async function followTask(
   tool: ToolUse & { label: string },
   first: McpTask,
 ): Promise<{ content: string; isError: boolean }> {
-  // A private draft follows no task: its card and its result would go to the channel. The service already started
-  // it, and the model is told so.
+  // Private drafts cannot post task cards or results to the channel.
   if (ctx.draftFor)
     return {
       content: `${conn.label} started a long task for "${tool.label}", and it may go on there; this private draft doesn't follow it or post its result. ${DRAFT_REFUSAL}`,
@@ -199,7 +177,6 @@ export async function followTask(
   const now = deps.now();
   const title = `${conn.label}: ${tool.label}`;
   const requestedBy = ctx.personId ?? ctx.testerId ?? null;
-  // The person who asked, or (rule A3) whoever owns the agent when each question is asked.
   const to = requestedBy ? { to: requestedBy } : { toOwner: true as const };
   const [created] = await deps.db
     .insert(connectorTasks)
@@ -314,7 +291,6 @@ export async function followTask(
       task = await client.getTask(task.taskId);
     }
   } catch (err) {
-    // Network or server down midway: the task goes on at the server; the tick tries again.
     log.warn("connector.task_inline_failed", { taskId: created.id, err });
   }
   // Open, whatever the call saw last: an end it couldn't write is read again by the tick, with its result.
@@ -343,7 +319,6 @@ export async function followTask(
   };
 }
 
-/** Takes the due tasks (open ones to poll, ended ones to publish), without the ones another tick or the call holds. */
 async function claimDue(deps: AppDeps): Promise<ConnectorTaskRow[]> {
   const now = deps.now();
   return deps.db.transaction(async (tx) => {
@@ -374,7 +349,6 @@ async function claimDue(deps: AppDeps): Promise<ConnectorTaskRow[]> {
   });
 }
 
-/** A card not yet in the conversation (the call fell before posting it): posted now. */
 async function ensureCard(deps: AppDeps, row: ConnectorTaskRow): Promise<ConnectorTaskRow> {
   if (row.messageId) return row;
   const [channel] = await deps.db.select().from(channels).where(eq(channels.id, row.channelId));
@@ -392,11 +366,7 @@ async function ensureCard(deps: AppDeps, row: ConnectorTaskRow): Promise<Connect
   return (await update(deps, row.id, { messageId: message.id }, null)) ?? row;
 }
 
-/**
- * The result becomes the agent's message: it stays in the history the model reads on the next run. The text is
- * the outside server's, so it goes marked (`untrusted` raises flag A in the run that reads it, and the model gets
- * it as data, not as its own speech) and an `@name` in it is no mention.
- */
+/** Posts the external result as untrusted data (no `@` mention trigger). */
 async function postResult(deps: AppDeps, row: ConnectorTaskRow): Promise<void> {
   const [channel] = await deps.db.select().from(channels).where(eq(channels.id, row.channelId));
   if (!channel || channel.archivedAt) return;
@@ -417,11 +387,6 @@ async function resultPosted(deps: AppDeps, row: ConnectorTaskRow): Promise<boole
   return (await byClientId(deps.db, row.channelId, row.agentId, `connector-task-result:${row.id}`)) !== null;
 }
 
-/**
- * The end reaches the conversation: the result, then the card. One step, under the task's lease (the claim of the
- * tick, or the write that ended it) and on the row as it is now. Until it is done the row stays due and the tick
- * repeats it, backing off like a failed poll.
- */
 async function publish(deps: AppDeps, id: string): Promise<void> {
   const [row] = await deps.db.select().from(connectorTasks).where(eq(connectorTasks.id, id));
   if (!row || OPEN.includes(row.status) || row.nextPollAt === null) return;
@@ -453,7 +418,6 @@ async function publish(deps: AppDeps, id: string): Promise<void> {
   }
 }
 
-/** Ends a task still in one of the `from` states and publishes the end, holding the lease until it is out. */
 async function end(
   deps: AppDeps,
   id: string,
@@ -487,8 +451,7 @@ async function apply(deps: AppDeps, row: ConnectorTaskRow, task: McpTask, client
   }
   if (task.status === "input_required") {
     const forms = formsOf(asked);
-    // The same cap as the call's: a server that keeps asking on the card is stopped too, even when each round is
-    // one this workspace declines without asking.
+    // Enforce the same round cap on card-based prompts.
     if (forms.unsupported.length > 0 || row.rounds >= MAX_INPUT_ROUNDS) {
       await client.cancelTask(task.taskId).catch(() => {});
       await end(deps, row.id, {
@@ -538,15 +501,13 @@ async function pollOne(deps: AppDeps, claimed: ConnectorTaskRow): Promise<void> 
   }
   const now = deps.now();
   const [conn] = await deps.db.select().from(connections).where(eq(connections.id, row.connectionId));
-  // Only the ones still open (`update` checks): one cancelled midway stays cancelled.
   const finish = async (status: Status, message: string) => {
     await end(deps, row.id, { status, statusMessage: message, isError: true });
   };
   if (!conn || conn.revokedAt) return finish("failed", "connection removed");
   try {
     const client = await mcpFor(deps, conn, { timeoutMs: POLL_TIMEOUT_MS });
-    // The call's own check, again: an archived agent, a tool the agent no longer has or whose access changed,
-    // stops the task here.
+    // Recheck agent and tool access on every poll.
     const access = await toolAccess(deps, row);
     if (!access.ok) {
       await client.cancelTask(row.remoteTaskId).catch(() => {});
@@ -571,12 +532,7 @@ async function pollOne(deps: AppDeps, claimed: ConnectorTaskRow): Promise<void> 
   }
 }
 
-/**
- * The runtime's tick: polls the due tasks, publishes the ended ones and expires the ones past their deadline
- * waiting for an answer. A
- * question the call was asking through the conversation (`input_required` without a form) whose run ended
- * (server restart, run canceled) goes back to `working`: the tick polls and asks on the card.
- */
+/** Runtime tick: polls due tasks, publishes ended ones, expires timed-out prompts, and resumes orphaned form-less `input_required` tasks. */
 export async function pollConnectorTasks(deps: AppDeps): Promise<number> {
   const now = deps.now();
   await deps.db
@@ -594,7 +550,6 @@ export async function pollConnectorTasks(deps: AppDeps): Promise<number> {
         ),
       ),
     );
-  // Published by the claim below, like every end.
   await deps.db
     .update(connectorTasks)
     .set({
@@ -608,7 +563,6 @@ export async function pollConnectorTasks(deps: AppDeps): Promise<number> {
     })
     .where(and(eq(connectorTasks.status, "input_required"), lt(connectorTasks.expiresAt, now)));
   const due = await claimDue(deps);
-  // Side by side, each request under POLL_TIMEOUT_MS: a slow server doesn't hold the tick the routines share.
   await Promise.all(
     due.map((row) =>
       pollOne(deps, row).catch((err) => log.warn("connector.task_poll_failed", { taskId: row.id, err })),
@@ -642,10 +596,6 @@ async function clientOf(deps: AppDeps, row: ConnectorTaskRow): Promise<McpClient
   return mcpFor(deps, conn);
 }
 
-/**
- * Answers the task's questions. Checks each value against the stored form (not against what the browser sent) and
- * takes the task with a conditional update: of two answers at once, only one goes to the server.
- */
 export async function answerConnectorTask(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -659,8 +609,7 @@ export async function answerConnectorTask(
   const answerer = me.userId;
   if (row.status !== "input_required" || !row.forms)
     throw new HttpError(409, "connector_task.not_waiting", "This task is not waiting for an answer");
-  // The call's own check, again: a tool the agent no longer has, or whose access changed (one that now asks for
-  // approval), takes no answer, and the task ends. An archived agent's task is refused at the claim below.
+  // Recheck tool access before forwarding an answer; archival is enforced at the claim below.
   const access = await toolAccess(deps, row);
   if (!access.ok && access.why !== "archived") {
     const ended = await end(
@@ -710,7 +659,6 @@ export async function answerConnectorTask(
     await client.updateTask(row.remoteTaskId, responses);
   } catch (err) {
     log.warn("connector.task_answer_failed", { taskId: row.id, err });
-    // The server refused it (its own error, or the credential): the question goes back to the card.
     const refused =
       (err instanceof McpError && err.code !== null) ||
       err instanceof McpAuthRequired ||
@@ -736,7 +684,6 @@ export async function answerConnectorTask(
   return cardOf(next ?? claimed, answerer);
 }
 
-/** Cancels at the server and here. The person asked, whoever configures the workspace or manages agents. */
 export async function cancelConnectorTask(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -747,14 +694,12 @@ export async function cancelConnectorTask(
   const allowed = answerer === me.userId || can(me.role, "configure") || can(me.role, "manage_agents");
   if (!allowed) throw forbidden("Only the person who was asked or an admin can cancel");
   const claimed = await end(deps, row.id, { status: "cancelled", statusMessage: "cancelled" });
-  // Already ended: the answer is its card as the conversation shows it. Publishing stays with the tick.
   if (!claimed) {
     const [card] = await deps.db
       .select({ meta: messages.meta })
       .from(connectorTasks)
       .innerJoin(messages, eq(messages.id, connectorTasks.messageId))
       .where(eq(connectorTasks.id, row.id));
-    // Written only by this module, from `cardOf`.
     if (card?.meta.connectorTask) return card.meta.connectorTask as ConnectorTaskCard;
     throw new HttpError(409, "connector_task.finished", "This task already finished");
   }

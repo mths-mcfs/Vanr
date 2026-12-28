@@ -1,8 +1,3 @@
-// "What the agents will do": the future runs of the routines the person sees (by the scheduler's rule, the same
-// anchor and the same `count`), the ones already in the queue, the routines that only run when something happens,
-// the due dates of the issues with their assignee and delegate, and the open agent sessions. The screen separates
-// people from agents with it. Every issue and session here is one the person sees (`visibleIssuesSql`), and what the
-// latest runs cost shows only with view_usage, among the runs the person reads.
 import type { CalendarRange, RoutineTarget } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { occurrences } from "@vanr/engine/recurrence";
@@ -32,13 +27,11 @@ import { openIssueStageSql, visibleIssuesSql } from "./work-access";
 
 const { routines, routineExecutions, issues, issueSessions } = schema;
 
-/** Cap per routine in the range: a routine that runs every minute doesn't fill the week. */
 export const ROUTINE_TIMES_MAX = 200;
 const OPEN_SESSIONS = ["pending", "active", "awaiting_input"] as const;
 
 type Slot = Omit<CalendarRange["routines"][number], "estimate" | "canSkip" | "skipped">;
 
-/** The routine's timed trigger and target; an unreadable one is left out of the calendar instead of failing it. */
 function readable(r: RoutineRow): {
   timed: ReturnType<typeof timedTrigger>;
   target: RoutineTarget;
@@ -60,7 +53,6 @@ export async function routineSlots(
   to: Date,
 ): Promise<Pick<CalendarRange, "routines" | "eventRoutines">> {
   const now = deps.now();
-  // Only the future: what has passed ran (or didn't) and is in the routine's history.
   const start = from > now ? from : now;
   const list: Slot[] = [];
   const eventRoutines: CalendarRange["eventRoutines"] = [];
@@ -94,12 +86,10 @@ export async function routineSlots(
       const at = new Date(timed.at);
       if (at >= start && at < to) list.push({ ...base, at: at.toISOString() });
     }
-    // A routine with many triggers: the timed one goes on the calendar, each of the others under "on event".
     for (const t of triggers)
       if (!isTimed(t))
         eventRoutines.push({ routineId: r.id, name: r.name, agentId: r.agentId, kind: t.kind });
   }
-  // Already recorded and waiting their turn (a retry, the "queue one" queue).
   const ids = [...targets.keys()];
   if (ids.length) {
     const when = sql<Date>`coalesce(${routineExecutions.notBefore}, ${routineExecutions.scheduledFor}, ${routineExecutions.at})`;
@@ -136,7 +126,6 @@ export async function routineSlots(
   return { routines: await withCosts(deps, me, visible, list, start, to, access), eventRoutines };
 }
 
-/** The runs someone chose to skip, as `routineId|ISO time`: the agenda strikes them through, the feed leaves them out. */
 export async function skippedRuns(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -161,10 +150,6 @@ export async function skippedRuns(
   return new Set(rows.map((s) => `${s.routineId}|${s.at?.toISOString()}`));
 }
 
-/**
- * Each future run with the routine's estimated cost and "skip this one": whoever may change the routine skips a
- * time, and the skipped time stays on the screen, struck through, to undo.
- */
 async function withCosts(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -208,7 +193,6 @@ async function withCosts(
     .sort((a, b) => a.at.localeCompare(b.at));
 }
 
-/** Due items of the open issues the person sees whose startDate..dueDate range overlaps [fromDate, toDate]. */
 export async function dueSlots(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -242,7 +226,6 @@ export async function dueSlots(
   }));
 }
 
-/** Open agent sessions of the issues the person sees, at their latest news (state, without content). */
 export async function sessionSlots(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -260,7 +243,6 @@ export async function sessionSlots(
         isNull(issues.archivedAt),
         openIssueStageSql(me.workspaceId),
         inArray(issueSessions.state, [...OPEN_SESSIONS]),
-        // The latest news is never before the row's own change: a session changed after `to` is out of range.
         lt(issueSessions.updatedAt, to),
       ),
     )

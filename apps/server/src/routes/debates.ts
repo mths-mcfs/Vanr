@@ -1,11 +1,4 @@
-// Debates: open, list the ones the person sees, read, post, skip the turn, conclude, cancel, resume, the people at
-// the table, issues from the synthesis, the verdict, the blind review, the metrics and the debate suggestions the
-// agents leave in a chat.
-//
-// Who sees a debate is debates.ts's rule: the list filters with `visibleDebates` (SQL) and a read goes through
-// `visibleDebateById` (`canSeeDebate`); for everyone else the debate doesn't exist (404). While a debate is open its
-// agents speak under pseudonyms: every answer here goes out through `toDebate`, `toPost` and `toDetail`, which mask
-// the author (and the run) of an agent's post, and no error says who wrote what.
+// Debates: visibility uses visibleDebates/canSeeDebate (404 otherwise); open debates mask agent authors and runs with pseudonyms.
 import { createHash } from "node:crypto";
 import type {
   AcceptedDebateSuggestion,
@@ -106,7 +99,6 @@ const {
 } = schema;
 const person = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 const ids = z.array(z.string().min(1).max(64)).max(20);
-/** Sectors at one debate's table. */
 export const DEBATE_SECTORS_MAX = 8;
 const seatSchema = z.object({ type: z.enum(["agent", "person", "sector"]), id: z.string().min(1) });
 
@@ -132,11 +124,7 @@ async function checkAgents(
   await requirePlanOwners(deps.db, rows, initiatedBy);
 }
 
-/**
- * The sectors seated at a debate: each one of the workspace, live, and one the person reads (an admin, or one of its
- * members). Any other answers 404, the same as one that doesn't exist, before any 400 of the body: the debate
- * spends from each seated sector's month, and a refusal must not tell a foreign sector apart from a missing one.
- */
+/** Checks seated sectors return 404 before body 400s so foreign sectors stay indistinguishable from missing ones. */
 async function checkSectors(deps: AppDeps, me: WorkspaceMember, sectorIds: readonly string[]) {
   const unique = [...new Set(sectorIds)];
   if (unique.length === 0) return;
@@ -151,7 +139,6 @@ async function checkSectors(deps: AppDeps, me: WorkspaceMember, sectorIds: reado
   }
 }
 
-/** The people called to the table: the workspace's, and able to read the debate's channel when it has one. */
 async function checkPeople(deps: AppDeps, workspaceId: string, userIds: string[], channelId: string | null) {
   if (userIds.length === 0) return;
   const rows = await deps.db
@@ -165,7 +152,6 @@ async function checkPeople(deps: AppDeps, workspaceId: string, userIds: string[]
       throw badRequest("That person can't read this debate's channel", { field: "userIds" });
 }
 
-/** Who runs the debate: whoever opened or asked for it, whoever leads it, or an admin. */
 function isHost(row: DebateRow, me: WorkspaceMember) {
   const createdByMe = row.createdBy.type === "person" && row.createdBy.id === me.userId;
   return (
@@ -180,14 +166,12 @@ function requireHost(row: DebateRow, me: WorkspaceMember) {
   if (!isHost(row, me)) throw forbidden("Only who opened the debate or an admin can do that");
 }
 
-/** Who puts a person at the table, themselves included (#173, card A4, pending: recommendation (a)). */
 const seatsPeople = (row: DebateRow, me: WorkspaceMember) => isHost(row, me);
 
 const isClosed = (row: Pick<DebateRow, "status">) => row.status === "done" || row.status === "canceled";
 const closedError = () => conflict("debate.closed", "This debate is closed");
 const turnChanged = () => conflict("debate.turn_changed", "The turn changed; reload the debate");
 
-/** The person holds a speaker slot and hasn't answered in this round yet (the rounds run in parallel). */
 function isMyTurn(row: DebateRow, userId: string) {
   return (
     row.status === "open" &&
@@ -196,7 +180,6 @@ function isMyTurn(row: DebateRow, userId: string) {
   );
 }
 
-/** The person's claim in the round: it shows beside the agents', but not in the majority (that is the agents'). */
 async function personClaim(
   deps: AppDeps,
   row: DebateRow,
@@ -229,10 +212,6 @@ async function personClaim(
 const debateOf = (c: Ctx, me: WorkspaceMember) =>
   visibleDebateById(c.get("deps").db, me, param(c, "debateId"));
 
-/**
- * Changes the debate under its lock (debates.ts, `changeDebate`): `decide` reads the locked row and either returns
- * what to write, throws the rejection, or returns null for "nothing to change". The debate as it is after it.
- */
 async function changeLocked(
   deps: AppDeps,
   row: DebateRow,
@@ -270,14 +249,12 @@ const createBody = z
   })
   .strict() satisfies z.ZodType<CreateDebateBody>;
 
-/** Some agent or sector at the table votes: a table of devil's advocates and checkers has no majority. */
 function requireDebater(speakers: readonly DebateSpeaker[], roles: Readonly<Record<string, DebateRole>>) {
   const seats = speakers.filter(modelSeat);
   if (seats.length && !seats.some((s) => (roles[speakerKey(s)] ?? "debater") === "debater"))
     throw new HttpError(400, "debate.no_debaters", "Keep at least one agent or sector as a debater");
 }
 
-/** The table the body asks for, in speaking order: its `speakers`, or the agents then the sectors. */
 const tableOf = (input: z.infer<typeof createBody>): DebateSpeaker[] =>
   input.speakers?.length
     ? input.speakers
@@ -288,7 +265,6 @@ const tableOf = (input: z.infer<typeof createBody>): DebateSpeaker[] =>
 
 function checkRoles(input: z.infer<typeof createBody>) {
   const speakers = tableOf(input);
-  // An agent may only read the debate (`agentIds` without a speaker slot), as before sectors sat at debates.
   if (!input.agentIds.length && !input.sectorIds?.length && !speakers.some(modelSeat))
     throw new HttpError(400, "debate.no_seats", "Seat at least one agent or sector");
   const roles: Record<string, DebateRole> = {};
@@ -421,10 +397,8 @@ const overridesBody = z
   })
   .strict() satisfies z.ZodType<DebateSuggestionOverrides>;
 
-/** The issue a debate came from, read from its saved origin (outside data for this code). */
 const issueOrigin = z.object({ issueId: z.string() });
 
-/** The suggestion an agent left in a message's meta, read through its schema (the saved row is outside data). */
 const suggestionMeta = z.object({
   title: z.string(),
   goal: z.string().optional(),
@@ -486,8 +460,6 @@ async function releaseSuggestion(deps: AppDeps, messageId: string) {
     .where(eq(messages.id, messageId));
 }
 
-/** Writes the answered suggestion into the message (only its own keys) and tells the channel. */
-/** The id of the debate a suggestion opens: derived from its message, so it is the same on every accept. */
 const suggestionDebateId = (messageId: string) =>
   `deb_${createHash("sha256").update(`debate-suggestion:${messageId}`).digest("hex").slice(0, 16)}`;
 
@@ -524,7 +496,6 @@ export function registerDebates(app: Hono<AppEnv>) {
     return c.json<{ debates: Debate[] }>({ debates: await toDebatesFor(db, rows, me) });
   });
 
-  // The ceiling of what opening a debate can cost, for the dialog to show before opening.
   app.get(`${WORKSPACE}/debates/estimate`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -554,14 +525,12 @@ export function registerDebates(app: Hono<AppEnv>) {
       sectors: seated,
       lead,
     });
-    // The cap is an amount: it follows view_usage, as every other spend.
     return c.json<DebateEstimate>({
       calls: estimate.calls,
       upToUsd: seesSpend(me) ? estimate.upToUsd : null,
     });
   });
 
-  // What the debate promises (a decision), over the debates the person sees.
   app.get(`${WORKSPACE}/debates/metrics`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -599,7 +568,6 @@ export function registerDebates(app: Hono<AppEnv>) {
         field: "speakers",
       });
     checkRoles(input);
-    // A cross-sector debate is summed up by the workspace's Principal Agent.
     const principal = sectorIds.length ? await principalOf(deps.db, me.workspaceId) : null;
     if (sectorIds.length && !principal) throw notFound("The workspace has no Principal Agent");
     await checkAgents(
@@ -696,8 +664,6 @@ export function registerDebates(app: Hono<AppEnv>) {
     );
   });
 
-  // The round runs in parallel: whoever holds a speaker slot and hasn't answered in this round gives their position
-  // (hidden until the round closes); otherwise it is a comment (it doesn't change the queue).
   app.post(`${WORKSPACE}/debates/:debateId/posts`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -719,7 +685,6 @@ export function registerDebates(app: Hono<AppEnv>) {
       if (!target) throw notFound("Post not found");
     }
     const myTurn = isMyTurn(row, me.userId);
-    // Only a person at the table, on their turn, asks for another round; a comment from outside doesn't move it.
     if (input.wantsExtraRound && !myTurn)
       throw conflict(
         "debate.out_of_turn",
@@ -733,8 +698,7 @@ export function registerDebates(app: Hono<AppEnv>) {
       if (!commented) throw closedError();
       return c.json<DebatePost>(toPost(commented.post, commented.debate), 201);
     }
-    // The position, leaving the queue and the request for one more round (on the last one, up to the maximum) go in
-    // together (answerRound): the round doesn't close without them.
+    // Save position, dequeue, and extend round atomically in answerRound.
     const extend = input.wantsExtraRound && row.round >= row.roundLimit && row.roundLimit < MAX_ROUNDS;
     const answered = await answerRound(
       deps,
@@ -753,8 +717,7 @@ export function registerDebates(app: Hono<AppEnv>) {
       extend ? { roundLimit: row.roundLimit + 1 } : {},
     );
     if (!answered) throw turnChanged();
-    // The answer is saved: the debate moves on even if closing the notice fails (the step's own notice for
-    // this person is only created after the close, never closed by it).
+    // Saved answer stands even if closing the turn notice fails.
     try {
       await closeNotifications(deps, me.workspaceId, turnKey(row.id), me.userId);
     } finally {
@@ -778,7 +741,6 @@ export function registerDebates(app: Hono<AppEnv>) {
     return c.json<DebateDetail>(await toDetail(deps, saved, me));
   });
 
-  // Ends the debate now and goes to the synthesis.
   app.post(`${WORKSPACE}/debates/:debateId/conclude`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -803,7 +765,6 @@ export function registerDebates(app: Hono<AppEnv>) {
     return c.json<DebateDetail>(await toDetail(deps, saved, me));
   });
 
-  // Stalled (an agent failed): tries again from whoever stalled it.
   app.post(`${WORKSPACE}/debates/:debateId/resume`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -851,8 +812,7 @@ export function registerDebates(app: Hono<AppEnv>) {
           ...speakersToAdd,
         ]),
       ];
-      // Any agent leaving changes the role list against the old and new letters, which names a pseudonym (#173, E10).
-      // A sector's role counts as an agent's: its letter is recast with the agents'.
+      // Recast role keys against old/new letters whenever an agent or sector changes.
       const heldRole = fresh.speakers.some((s) => modelSeat(s) && fresh.roles[speakerKey(s)]);
       if (removeAgents.size > 0 && heldRole && isAnonymous(fresh))
         throw conflict(
@@ -862,7 +822,6 @@ export function registerDebates(app: Hono<AppEnv>) {
       const speakers = fresh.speakers.filter((s) => !gone(s));
       for (const id of agentsToAdd)
         if (!speakers.some((s) => s.type === "agent" && s.id === id)) speakers.push({ type: "agent", id });
-      // Whoever takes a speaker slot goes in at the end of the order.
       for (const id of speakersToAdd)
         if (!speakers.some((s) => s.type === "person" && s.id === id)) speakers.push({ type: "person", id });
       const roles = Object.fromEntries(
@@ -875,22 +834,18 @@ export function registerDebates(app: Hono<AppEnv>) {
         userIds,
         speakers,
         pendingSpeakers: fresh.pendingSpeakers.filter((s) => !gone(s)),
-        // Every agent and sector at the table has a pseudonym, as when it opened: the readers and the speakers.
         pseudonyms: recastPseudonyms(
           fresh.pseudonyms,
           [...agentIds, ...speakers.filter((s) => s.type === "agent").map((s) => s.id), ...fresh.sectorIds],
           await freezePseudonyms(tx, fresh),
         ),
-        // A cross-sector debate keeps its lead (the Principal Agent), who doesn't sit at the table.
         leadAgentId:
           fresh.leadAgentId && (agentIds.includes(fresh.leadAgentId) || fresh.sectorIds.length > 0)
             ? fresh.leadAgentId
             : (agentIds[0] ?? null),
-        // The step decides again whether someone is still missing (an agent thinks, a person answers, synthesis).
         ...(fresh.phase === "human_turn" ? { phase: "debating" as const } : {}),
       };
     });
-    // Whoever left the table loses the turn's notice with it.
     try {
       for (const id of unseat) await closeNotifications(deps, me.workspaceId, turnKey(row.id), id);
     } finally {
@@ -899,7 +854,6 @@ export function registerDebates(app: Hono<AppEnv>) {
     return c.json<DebateDetail>(await toDetail(deps, saved, me));
   });
 
-  // Items of the synthesis become issues (sub-issues of the source issue, when the debate came from one).
   app.post(`${WORKSPACE}/debates/:debateId/issues`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -928,8 +882,7 @@ export function registerDebates(app: Hono<AppEnv>) {
         ))
           ? matchedAgent
           : undefined;
-      // A step is its title, as the debate page reads it: one this debate already made is linked, never made again.
-      // Only one the host reads: a hidden one is not named back to them.
+      // Deduplicate issues already created by this debate without revealing hidden ones.
       const [made] = await deps.db
         .select({ id: issues.id, number: issues.number, title: issues.title })
         .from(issues)
@@ -948,7 +901,6 @@ export function registerDebates(app: Hono<AppEnv>) {
           workspaceId: me.workspaceId,
           title: item.title,
           description: [item.description, item.step].filter(Boolean).join("\n\n"),
-          // The named agent is the delegate; no session starts here.
           delegate: agent ? { type: "agent", id: agent.id } : null,
           parentId,
           projectId,
@@ -1163,7 +1115,6 @@ export function registerDebates(app: Hono<AppEnv>) {
     return c.json<DebateDetail>(await toDetail(deps, saved, me));
   });
 
-  // The verdict: whoever runs the debate accepts it, or reverts it later.
   app.post(`${WORKSPACE}/debates/:debateId/verdict`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -1188,8 +1139,6 @@ export function registerDebates(app: Hono<AppEnv>) {
     return c.json<DebateDetail>(await toDetail(deps, saved, me));
   });
 
-  // The blind read: the synthesis against a single agent's answer (the lead's round 0), in an order drawn once per
-  // person. The person picks without knowing which is which.
   app.get(`${WORKSPACE}/debates/:debateId/review`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -1230,8 +1179,7 @@ export function registerDebates(app: Hono<AppEnv>) {
     if (!mine) throw conflict("debate.review_not_started", "Open the blind review first");
     const choice = pick === "tie" ? "tie" : (pick === "a") === mine.debateFirst ? "debate" : "single";
     const updated = { ...mine, pick: choice, at: deps.now().toISOString() } as const;
-    // Only this person's entry changes in the database: writing back the list read before would lose the pick of
-    // whoever picked at the same time.
+    // Atomic per-user JSON patch avoids clobbering concurrent blind-review picks.
     const patch = JSON.stringify({ pick: updated.pick, at: updated.at });
     await deps.db
       .update(debates)
@@ -1269,7 +1217,6 @@ export function registerDebates(app: Hono<AppEnv>) {
       await releaseSuggestion(deps, row.id);
       throw err;
     }
-    // What the debate opened with, the overrides included.
     const accepted: DebateSuggestion = {
       ...suggestion,
       state: "accepted",
@@ -1358,7 +1305,6 @@ async function createDestination(
 
 const DAY_MS = 86_400_000;
 
-/** The synthesis (decision and summary) and a single agent's answer (round 0 of the synthesis' lead). */
 async function reviewPair(deps: AppDeps, row: DebateRow): Promise<{ debate: string; single: string }> {
   if (row.status !== "done") throw conflict("debate.not_done", "The debate has no verdict yet");
   const structured = z
@@ -1402,7 +1348,6 @@ function reviewView(
 const END_REASONS = ["budget", "concluded", "deadline", "max_rounds", "no_change", "unanimous"] as const;
 const endReason = z.enum(END_REASONS);
 
-/** The debates' numbers; their mean cost only for whoever has view_usage (`seesSpend`). */
 async function debateMetrics(
   deps: AppDeps,
   rows: DebateRow[],
@@ -1458,7 +1403,6 @@ async function debateMetrics(
       : rows.length
         ? Math.round(((cost?.total ?? 0) / rows.length) * 1_000_000) / 1_000_000
         : 0,
-    // Many debates with a challenge and almost no change of position: the debate is theater.
     theater: challenged.length >= 10 && changedDebates / challenged.length < 0.1,
   };
 }

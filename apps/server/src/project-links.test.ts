@@ -1,6 +1,3 @@
-// HTTP + DB integration tests for PR-5: private Drive uploads with `projectId`,
-// comment attachment ACL filtering & unlinking, ACL-safe links (Wiki, Base, Base row, URL),
-// and task comments with `@pessoa` mentions + typed `pageRefs`.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type {
   AppNotification,
@@ -148,7 +145,6 @@ beforeAll(async () => {
     ),
   );
 
-  // Caio is a read-only viewer on privProj; Bia is not a member of privProj or engSectorId.
   const addCaio = await api(
     ana,
     `/projects/${privProj.project.id}/members`,
@@ -156,7 +152,6 @@ beforeAll(async () => {
   );
   expect(addCaio.status).toBe(201);
 
-  // Active agent named "scout" for homonymous pageRef & @mention differentiation tests.
   scoutAgentId = newId("agt");
   await swapPrincipal(server.deps.db, {
     id: scoutAgentId,
@@ -177,7 +172,6 @@ describe("PR-5: private Drive uploads with projectId", () => {
   test(
     "multipart upload with private/sector projectId enforces ACL, hides in Drive & search, and blocks viewer",
     async () => {
-      // Viewer on privProj cannot upload (403); non-member gets 404.
       expect(
         (await uploadMultipart(caio, "blocked.txt", "nope", { projectId: privProj.project.id })).status,
       ).toBe(403);
@@ -188,7 +182,6 @@ describe("PR-5: private Drive uploads with projectId", () => {
         (await uploadMultipart(bia, "sec.txt", "nope", { projectId: sectorProj.project.id })).status,
       ).toBe(404);
 
-      // Manager/editor uploads a private-project file and a sector-project file.
       const privRes = await uploadMultipart(
         ana,
         "board-q4-secret.txt",
@@ -206,7 +199,6 @@ describe("PR-5: private Drive uploads with projectId", () => {
       const secFile = await readJson<FileDetail>(secRes);
       expect(secFile.projectId).toBe(sectorProj.project.id);
 
-      // Non-member Bia cannot see privFile in list, get, download, blob or search.
       const biaList = await readJson<{ files: File[] }>(await api(bia, "/files"));
       expect(biaList.files.some((f) => f.id === privFile.id)).toBe(false);
       expect(biaList.files.some((f) => f.id === secFile.id)).toBe(false);
@@ -214,7 +206,6 @@ describe("PR-5: private Drive uploads with projectId", () => {
       expect((await api(bia, `/files/${privFile.id}/download`)).status).toBe(404);
       expect((await api(bia, `/files/${privFile.id}/blob`)).status).toBe(404);
 
-      // Viewer Caio CAN view & download privFile, but CANNOT upload a new version or trash it (403).
       expect((await api(caio, `/files/${privFile.id}`)).status).toBe(200);
       expect((await api(caio, `/files/${privFile.id}/download`)).status).toBe(200);
       const verForm = new FormData();
@@ -224,7 +215,6 @@ describe("PR-5: private Drive uploads with projectId", () => {
       );
       expect((await api(caio, `/files/${privFile.id}`, { method: "DELETE" })).status).toBe(403);
 
-      // Private and sector project files produce ZERO search chunks in search_chunks.
       const privChunks = await server.deps.db
         .select({ id: searchChunks.id })
         .from(searchChunks)
@@ -249,7 +239,6 @@ describe("PR-5: private Drive uploads with projectId", () => {
     async () => {
       const payload = new TextEncoder().encode("RESUMABLE_PRIVATE_PAYLOAD");
 
-      // Viewer rejected at start (403); non-member rejected at start (404).
       expect(
         (
           await api(
@@ -279,7 +268,6 @@ describe("PR-5: private Drive uploads with projectId", () => {
         ).status,
       ).toBe(404);
 
-      // Happy path: Ana starts, uploads part, completes -> projectId persisted and propagated.
       const startRes = await api(
         ana,
         "/files/uploads",
@@ -311,7 +299,6 @@ describe("PR-5: private Drive uploads with projectId", () => {
       expect(created.projectId).toBe(privProj.project.id);
       expect((await api(bia, `/files/${created.id}`)).status).toBe(404);
 
-      // Conflicting projectId when starting a new version of an existing project file returns 400.
       const conflictRes = await api(
         ana,
         "/files/uploads",
@@ -325,8 +312,6 @@ describe("PR-5: private Drive uploads with projectId", () => {
       );
       expect(conflictRes.status).toBe(400);
 
-      // Revocation race: add Bia as editor on a fresh private project, start + upload parts, then demote to viewer
-      // before /complete -> /complete must reject with 403 and create no file!
       const raceProj = await readJson<{ project: Project }>(
         await api(ana, "/projects", jsonInit("POST", { name: "Race Proj", visibility: "private" })),
       );
@@ -357,7 +342,6 @@ describe("PR-5: private Drive uploads with projectId", () => {
         ).status,
       ).toBe(200);
 
-      // Demote Bia to viewer before completing.
       expect(
         (
           await api(
@@ -370,7 +354,6 @@ describe("PR-5: private Drive uploads with projectId", () => {
       const demotedComplete = await api(bia, `/files/uploads/${raceStart.id}/complete`, jsonInit("POST", {}));
       expect(demotedComplete.status).toBe(403);
 
-      // Remove Bia entirely -> 404 on complete and still no resultFileId.
       expect(
         (await api(ana, `/projects/${raceProj.project.id}/members/${bia.user.id}`, { method: "DELETE" }))
           .status,
@@ -406,7 +389,6 @@ describe("PR-5: comment attachments filtering and unlinking", () => {
           jsonInit("POST", { title: "Attachment visibility", projectId: wsProj.project.id }),
         ),
       );
-      // S4: cross-project / cross-channel files cannot be newly attached to a workspace-project comment.
       expect(
         (
           await api(
@@ -426,8 +408,6 @@ describe("PR-5: comment attachments filtering and unlinking", () => {
         ).status,
       ).toBe(400);
 
-      // Attach pub + priv while the task lives in privProj, then move to wsProj (and include chanFile in DB to
-      // exercise read-time batch ACL filtering across all three scopes after a scope transition).
       const movedIssue = await readJson<Issue>(
         await api(
           ana,
@@ -455,7 +435,6 @@ describe("PR-5: comment attachments filtering and unlinking", () => {
           .status,
       ).toBe(200);
 
-      // Ana sees all 3; Caio (privProj viewer, not in secretChannel) sees pub + priv; Bia sees ONLY pub!
       const anaAct = await readJson<{ activity: IssueActivity[] }>(
         await api(ana, `/issues/${movedIssue.id}/activity`),
       );
@@ -476,7 +455,6 @@ describe("PR-5: comment attachments filtering and unlinking", () => {
       ]);
       expect(biaAct.activity.find((a) => a.id === comment.id)?.attachments).toEqual([pubFile.id]);
 
-      // Bia cannot probe/unlink privFile from the comment (404) even though Bia can edit movedIssue!
       expect(
         (
           await api(bia, `/issues/${movedIssue.id}/activity/${comment.id}/attachments/${privFile.id}`, {
@@ -485,7 +463,6 @@ describe("PR-5: comment attachments filtering and unlinking", () => {
         ).status,
       ).toBe(404);
 
-      // Ana unlinks pubFile from the comment -> removed from activity, preserved intact in Drive, emits issue.updated.
       const unlinkRes = await api(
         ana,
         `/issues/${movedIssue.id}/activity/${comment.id}/attachments/${pubFile.id}`,
@@ -503,7 +480,6 @@ describe("PR-5: comment attachments filtering and unlinking", () => {
         .limit(1);
       expect(evt?.payload).toMatchObject({ changes: ["activity_attachments"], activityId: comment.id });
 
-      // Private project task: viewer Caio gets 403 trying to unlink; non-member Bia gets 404.
       const privIssue = await readJson<Issue>(
         await api(
           ana,
@@ -532,7 +508,6 @@ describe("PR-5: comment attachments filtering and unlinking", () => {
           })
         ).status,
       ).toBe(404);
-      // Unlinking an already-removed attachment or a system timeline event returns 404.
       expect(
         (
           await api(ana, `/issues/${wsIssue.id}/activity/${comment.id}/attachments/${pubFile.id}`, {
@@ -558,7 +533,6 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
   test(
     "enforces ACL on create and read, omits private/trashed targets completely, validates URLs, and handles dedupe/delete",
     async () => {
-      // Seed Wiki pages: workspace page, private page (Ana only), and trashed page.
       const pubPageId = newId("kp");
       const privPageId = newId("kp");
       const trashedPageId = newId("kp");
@@ -591,8 +565,6 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
         },
       ]);
 
-      // Seed Bases:
-      // 1) Public base with a row
       const pubBaseRes = await api(ana, "/bases", jsonInit("POST", { title: "Customers" }));
       expect(pubBaseRes.status).toBe(201);
       const pubBase = await readJson<Base>(pubBaseRes);
@@ -606,7 +578,6 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
       expect(pubRowRes.status).toBe(201);
       const pubRow = await readJson<BaseRow>(pubRowRes);
 
-      // 2) Linked-view database showing pubTableId
       const viewBase = await createDatabase(server.deps, {
         workspaceId,
         title: "Regional Dashboard",
@@ -614,7 +585,6 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
         actor: { type: "person", id: ana.user.id },
       });
 
-      // 3) Private-page-embedded base + row
       const privPageBaseRow = await createDatabase(server.deps, {
         workspaceId,
         title: "Board Metrics",
@@ -632,7 +602,6 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
       expect(privPageRowRes.status).toBe(201);
       const privPageRow = await readJson<BaseRow>(privPageRowRes);
 
-      // 4) Private-project-file-backed base
       const privDriveFile = await readJson<FileDetail>(
         await uploadMultipart(ana, "sheet.csv", "a,b\n1,2", { projectId: privProj.project.id }),
       );
@@ -653,7 +622,6 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
         await api(ana, "/issues", jsonInit("POST", { title: "Board task", projectId: privProj.project.id })),
       );
 
-      // URL validation: reject javascript:, data:, file:, malformed.
       for (const bad of [
         "javascript:alert(1)",
         "data:text/html,<b>x</b>",
@@ -670,8 +638,6 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
         expect(body.error.code).toBe("invalid_url");
       }
 
-      // Reject trashed wiki page, private wiki page by unauthorized user, private base by unauthorized user,
-      // and mismatched (databaseId, rowId) pair.
       expect(
         (
           await api(
@@ -722,7 +688,6 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
         ).status,
       ).toBe(404);
 
-      // Viewer Caio cannot create or delete links on privIssue (403); non-member Bia gets 404.
       expect(
         (
           await api(
@@ -734,7 +699,6 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
       ).toBe(403);
       expect((await api(bia, `/issues/${privIssue.id}/links`)).status).toBe(404);
 
-      // Ana links all valid kinds on wsIssue (including private targets she CAN read).
       const linkPubWiki = await readJson<{ link: IssueLink }>(
         await api(
           ana,
@@ -748,7 +712,6 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
         targetMeta: { slug: "launch-playbook" },
         label: "Launch Playbook",
       });
-      // Deduplication: posting identical link returns 200 with existing link id.
       const dupWikiRes = await api(
         ana,
         `/issues/${wsIssue.id}/links`,
@@ -831,11 +794,9 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
         tableId: pubTableId,
       });
 
-      // Ana sees all 9 links.
       const anaLinks = await readJson<{ links: IssueLink[] }>(await api(ana, `/issues/${wsIssue.id}/links`));
       expect(anaLinks.links).toHaveLength(9);
 
-      // Bia sees ONLY the 5 authorized links; private wiki, private-page base, private-file base, and private row are OMITTED!
       const biaLinks = await readJson<{ links: IssueLink[] }>(await api(bia, `/issues/${wsIssue.id}/links`));
       expect(biaLinks.links.map((l) => l.id)).toEqual([
         linkPubWiki.link.id,
@@ -851,7 +812,6 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
       expect(serializedBia).not.toContain("Private Sheet Base");
       expect(serializedBia).not.toContain("Secret Row");
 
-      // Trashing pubPage hides its link even for Ana immediately!
       await server.deps.db
         .update(knowledgePages)
         .set({ deletedAt: new Date() })
@@ -861,7 +821,6 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
       );
       expect(anaAfterTrash.links.some((l) => l.id === linkPubWiki.link.id)).toBe(false);
 
-      // Deleting a link using the wrong issueId or foreign workspaceId returns 404.
       expect(
         (await api(ana, `/issues/${otherIssue.id}/links/${linkUrl.link.id}`, { method: "DELETE" })).status,
       ).toBe(404);
@@ -876,7 +835,6 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
         ).status,
       ).toBe(404);
 
-      // Deleting on the owning issue returns 204 and removes it.
       expect(
         (await api(ana, `/issues/${wsIssue.id}/links/${linkUrl.link.id}`, { method: "DELETE" })).status,
       ).toBe(204);
@@ -884,7 +842,6 @@ describe("PR-5: ACL-safe links (Wiki, Base, Base row, URL)", () => {
         await api(ana, `/issues/${wsIssue.id}/links`),
       );
       expect(afterDelete.links.some((l) => l.id === linkUrl.link.id)).toBe(false);
-      // Keep references used.
       expect(linkPrivWiki.link.id).toBeTruthy();
       expect(linkPrivPageBase.link.id).toBeTruthy();
       expect(linkPrivFileBase.link.id).toBeTruthy();
@@ -924,7 +881,6 @@ describe("PR-5: comments with @pessoa mentions and typed pageRefs", () => {
         await api(ana, "/issues", jsonInit("POST", { title: "Docs review", projectId: wsProj.project.id })),
       );
 
-      // Bia cannot attach privPageId in pageRefs (404).
       expect(
         (
           await api(
@@ -938,7 +894,6 @@ describe("PR-5: comments with @pessoa mentions and typed pageRefs", () => {
         ).status,
       ).toBe(404);
 
-      // Ana posts a comment referencing BOTH homonymPageId ("scout") and privPageId ("scout-roadmap") with spoofed title/slug.
       const commentRes = await api(
         ana,
         `/issues/${issue.id}/comments`,
@@ -952,20 +907,17 @@ describe("PR-5: comments with @pessoa mentions and typed pageRefs", () => {
       );
       expect(commentRes.status).toBe(201);
       const comment = await readJson<IssueActivity>(commentRes);
-      // Authoritative live slug & title stored.
       expect(comment.pageRefs).toEqual([
         { pageId: homonymPageId, slug: "scout", title: "Scout" },
         { pageId: privPageId, slug: "scout-roadmap", title: "Scout Private Roadmap" },
       ]);
 
-      // ZERO agent sessions triggered even though page slug/title matches active agent `scout`!
       const sessions = await server.deps.db
         .select()
         .from(issueSessions)
         .where(eq(issueSessions.issueId, issue.id));
       expect(sessions).toHaveLength(0);
 
-      // Rename homonymPageId -> GET /activity returns live updated title/slug and omits privPageId for Bia!
       await server.deps.db
         .update(knowledgePages)
         .set({ title: "Scout Playbook v2", slug: "scout-playbook-v2" })
@@ -996,7 +948,6 @@ describe("PR-5: comments with @pessoa mentions and typed pageRefs", () => {
       const anaHandle = await handleOf(ana);
       const caioHandle = await handleOf(caio);
       const biaHandle = await handleOf(bia);
-      // 1) Workspace task assigned to Bia (watcher): Ana mentions @caio (non-watcher), @bia (watcher), @ana (self), and @scout (agent).
       const wsIssue = await readJson<Issue>(
         await api(
           ana,
@@ -1018,7 +969,6 @@ describe("PR-5: comments with @pessoa mentions and typed pageRefs", () => {
       expect(commentRes.status).toBe(201);
       await settle(server);
 
-      // Caio gets a mention notification with neutral preview (`latest: {}`, zero title/comment body leak).
       const caioInbox = await readJson<{ items: AppNotification[] }>(
         await api(caio, "/notifications?filter=all"),
       );
@@ -1029,7 +979,6 @@ describe("PR-5: comments with @pessoa mentions and typed pageRefs", () => {
       expect(caioMention?.source).toMatchObject({ issueId: wsIssue.id, issueSeq: wsIssue.number });
       expect(caioMention?.latest).toEqual({});
 
-      // Bia (who is ALSO assignee/watcher!) gets ONLY ONE comment notification (mention, NOT a duplicate issue_discussion).
       const biaInbox = await readJson<{ items: AppNotification[] }>(
         await api(bia, "/notifications?filter=all"),
       );
@@ -1040,13 +989,11 @@ describe("PR-5: comments with @pessoa mentions and typed pageRefs", () => {
       expect(biaCommentNotices[0]?.kind).toBe("mention");
       expect(biaCommentNotices[0]?.latest).toEqual({});
 
-      // Ana (self) gets NO mention notification.
       const anaInbox = await readJson<{ items: AppNotification[] }>(
         await api(ana, "/notifications?filter=all"),
       );
       expect(anaInbox.items.some((n) => n.source.issueId === wsIssue.id && n.kind === "mention")).toBe(false);
 
-      // 2) Private project task: mentioning @bia (not a member of privProj) sends ZERO notifications to Bia!
       const privIssue = await readJson<Issue>(
         await api(
           ana,
@@ -1066,14 +1013,11 @@ describe("PR-5: comments with @pessoa mentions and typed pageRefs", () => {
         await api(bia, "/notifications?filter=all"),
       );
       expect(biaAfterPriv.items.some((n) => n.source.issueId === privIssue.id)).toBe(false);
-      // Caio IS a viewer on privProj, so Caio sees the issue and DOES get the mention!
       const caioAfterPriv = await readJson<{ items: AppNotification[] }>(
         await api(caio, "/notifications?filter=all"),
       );
       expect(caioAfterPriv.items.some((n) => n.source.issueId === privIssue.id)).toBe(true);
 
-      // 3) Post-mention revocation: create a fresh workspace project, mention @bia, verify Bia sees notice,
-      // insert a pending push subscription + delivery, THEN turn the project private (excluding Bia)!
       const revProj = await readJson<{ project: Project }>(
         await api(ana, "/projects", jsonInit("POST", { name: "Soon Private", visibility: "workspace" })),
       );
@@ -1084,7 +1028,6 @@ describe("PR-5: comments with @pessoa mentions and typed pageRefs", () => {
           jsonInit("POST", { title: "Top Secret Plan", projectId: revProj.project.id }),
         ),
       );
-      // Register a push subscription for Bia and set quiet hours off, then schedule a pending delivery before turning private.
       await server.deps.db.insert(pushSubscriptions).values({
         id: newId("psub"),
         userId: bia.user.id,
@@ -1106,7 +1049,6 @@ describe("PR-5: comments with @pessoa mentions and typed pageRefs", () => {
       expect(revNotice).toBeDefined();
       const revNoticeId = revNotice?.id ?? "";
 
-      // Queue a fresh pending push delivery for revNotice to prove drainDeliveries revalidates source.issueId after revocation.
       const pendingDeliveryId = newId("ndl");
       const now = server.deps.now();
       await server.deps.db.insert(notificationDeliveries).values({
@@ -1121,7 +1063,6 @@ describe("PR-5: comments with @pessoa mentions and typed pageRefs", () => {
         createdAt: now,
       });
 
-      // Turn revProj private (Ana becomes sole manager; Bia loses access immediately!).
       const turnPrivate = await api(
         ana,
         `/projects/${revProj.project.id}`,
@@ -1129,7 +1070,6 @@ describe("PR-5: comments with @pessoa mentions and typed pageRefs", () => {
       );
       expect(turnPrivate.status).toBe(200);
 
-      // Revalidation across inbox list, counts, single-notification actions, read-all, and push delivery:
       const biaAfterRevoke = await readJson<{ items: AppNotification[] }>(
         await api(bia, "/notifications?filter=all"),
       );
@@ -1189,7 +1129,6 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
         .where(eq(dbRows.tableId, bulkTable.id));
       expect(rows).toHaveLength(100);
 
-      // Link all 100 rows to the task (seed first 98 in batch, create last 2 via HTTP to keep test fast).
       await server.deps.db.insert(issueLinks).values(
         rows.slice(0, 98).map((r) => ({
           id: newId("ilnk"),
@@ -1214,7 +1153,6 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
         expect(res.status).toBe(201);
       }
 
-      // At 100 links: duplicate still returns 200; a 101st new URL fails with 409 issue.too_many_links.
       const dupAtCap = await api(
         ana,
         `/issues/${task.id}/links`,
@@ -1234,7 +1172,6 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
       expect(overCap.status).toBe(409);
       expect((await readJson<{ error: { code: string } }>(overCap)).error.code).toBe("issue.too_many_links");
 
-      // Delete the Base permanently via API -> GET /links returns 0 -> POST of new URL prunes orphans and succeeds with 201!
       expect((await api(ana, `/bases/${bulkBase.id}`, { method: "DELETE" })).status).toBe(204);
       const afterDeleteList = await readJson<{ links: IssueLink[] }>(
         await api(ana, `/issues/${task.id}/links`),
@@ -1253,7 +1190,6 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
       expect(afterPruneList.links).toHaveLength(1);
       expect(afterPruneList.links[0]?.url).toBe("https://vanr.dev/after-delete");
 
-      // Preserve trashed (deletedAt IS NOT NULL) and hidden/private targets when enforcing the 100-link cap.
       const task2 = await readJson<Issue>(
         await api(
           ana,
@@ -1312,10 +1248,8 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
         })),
       );
 
-      // Move the second page to trash (soft delete, recoverable).
       expect((await api(owner, "/wiki/pages/s1-trashed-preserved", { method: "DELETE" })).status).toBe(204);
 
-      // Bia only sees 98 links (private + trashed hidden), yet adding a 101st MUST fail with 409 and preserve both!
       expect(
         (await readJson<{ links: IssueLink[] }>(await api(bia, `/issues/${task2.id}/links`))).links,
       ).toHaveLength(98);
@@ -1333,7 +1267,6 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
         .where(and(eq(issueLinks.workspaceId, workspaceId), eq(issueLinks.issueId, task2.id)));
       expect(storedLinks).toHaveLength(100);
 
-      // Restoring the trashed wiki page makes its preserved link reappear cleanly for Ana.
       await server.deps.db
         .update(knowledgePages)
         .set({ deletedAt: null })
@@ -1383,7 +1316,6 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
       expect(bin.editable).toBe(true);
       expect(bin.deletable).toBe(true);
 
-      // Demote Bia from editor to viewer on the private project.
       const demoteRes = await api(
         ana,
         `/projects/${demoteProj.project.id}/members/${bia.user.id}`,
@@ -1391,14 +1323,12 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
       );
       expect(demoteRes.status).toBe(200);
 
-      // Drive list MUST report deletable: false for both files authored by Bia.
       const biaList = await readJson<{ files: File[] }>(await api(bia, "/files"));
       const listedDoc = biaList.files.find((f) => f.id === doc.id);
       const listedBin = biaList.files.find((f) => f.id === bin.id);
       expect(listedDoc?.deletable).toBe(false);
       expect(listedBin?.deletable).toBe(false);
 
-      // Drive detail MUST report editable: false and deletable: false for both files.
       const docDetail = await readJson<FileDetail>(await api(bia, `/files/${doc.id}`));
       expect(docDetail.editable).toBe(false);
       expect(docDetail.deletable).toBe(false);
@@ -1406,7 +1336,6 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
       expect(binDetail.editable).toBe(false);
       expect(binDetail.deletable).toBe(false);
 
-      // Write mutations (new version, resumable new version, delete) are all rejected with 403.
       expect(
         (
           await api(
@@ -1427,7 +1356,6 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
       ).toBe(403);
       expect((await api(bia, `/files/${doc.id}`, { method: "DELETE" })).status).toBe(403);
 
-      // Workspace owner still gets editable: true and deletable: true.
       const ownerDetail = await readJson<FileDetail>(await api(owner, `/files/${bin.id}`));
       expect(ownerDetail.editable).toBe(true);
       expect(ownerDetail.deletable).toBe(true);
@@ -1463,7 +1391,6 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
         .where(and(eq(files.id, uploaded.id), eq(files.workspaceId, workspaceId)));
       if (!fileRow) throw new Error("Expected uploaded file row");
 
-      // Instrument tx to capture exact SQL statement order inside trashFile and restoreFile.
       const traceDb = (log: string[]) => {
         const realDb = server.deps.db;
         return new Proxy(realDb, {
@@ -1511,7 +1438,6 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
       expect(trashProjectLockIdx).toBeGreaterThanOrEqual(0);
       expect(trashFileUpdateIdx).toBeGreaterThan(trashProjectLockIdx);
 
-      // Demote Bia while the file is in trash: restore MUST fail with 403 inside the transaction.
       expect(
         (
           await api(
@@ -1523,7 +1449,6 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
       ).toBe(200);
       expect((await api(bia, `/files/${uploaded.id}/restore`, jsonInit("POST", {}))).status).toBe(403);
 
-      // Re-promote Bia to editor and verify restoreFile acquires projects FOR SHARE -> pg_advisory_xact_lock -> files FOR NO KEY UPDATE.
       expect(
         (
           await api(
@@ -1551,7 +1476,6 @@ describe("PR-5 Round 1 fixes (S1, S2, S3)", () => {
       expect(restoreQuotaLockIdx).toBeGreaterThan(restoreProjectLockIdx);
       expect(restoreFilesLockIdx).toBeGreaterThan(restoreQuotaLockIdx);
 
-      // Demote Bia again while file is live: DELETE MUST fail with 403.
       expect(
         (
           await api(
@@ -1578,7 +1502,6 @@ describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
       const pubY2 = await readJson<FileDetail>(await uploadMultipart(ana, "pub-y2.txt", "y2"));
       const pubY3 = await readJson<FileDetail>(await uploadMultipart(ana, "pub-y3.txt", "y3"));
 
-      // Task starts in privProj with invisible-to-Bia privFile (X) and visible pubY1 (Y1), then moves to wsProj.
       const task = await readJson<Issue>(
         await api(
           ana,
@@ -1594,7 +1517,6 @@ describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
         (await api(ana, `/issues/${task.id}`, jsonInit("PATCH", { projectId: wsProj.project.id }))).status,
       ).toBe(200);
 
-      // Combining fileIds with addFileIds/removeFileIds is rejected with 400.
       expect(
         (
           await api(
@@ -1605,7 +1527,6 @@ describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
         ).status,
       ).toBe(400);
 
-      // Bia only sees pubY1; adding pubY2 and pubY3 concurrently via two tabs preserves hidden privFile and both new files.
       const [resA, resB] = await Promise.all([
         api(bia, `/issues/${task.id}`, jsonInit("PATCH", { addFileIds: [pubY2.id] })),
         api(bia, `/issues/${task.id}`, jsonInit("PATCH", { addFileIds: [pubY3.id] })),
@@ -1619,7 +1540,6 @@ describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
       expect(anaView.files).toContain(pubY2.id);
       expect(anaView.files).toContain(pubY3.id);
 
-      // Bia cannot unlink hidden privFile (404), and unlinking visible pubY1 leaves privFile + Drive file intact.
       expect(
         (await api(bia, `/issues/${task.id}`, jsonInit("PATCH", { removeFileIds: [privFile.id] }))).status,
       ).toBe(404);
@@ -1650,7 +1570,6 @@ describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
         ),
       );
 
-      // Matching scope succeeds for both resumable session creation and multipart upload.
       const okSess = await api(
         ana,
         "/files/uploads",
@@ -1668,7 +1587,6 @@ describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
       });
       expect(okMulti.status).toBe(200);
 
-      // Combining fileId and issueId on createFileUpload is rejected with 400.
       const createdMulti = await readJson<FileDetail>(okMulti);
       expect(
         (
@@ -1685,7 +1603,6 @@ describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
         ).status,
       ).toBe(400);
 
-      // Move task to private project remotely; stale uploads targeting old wsProj MUST fail with 409 issue.scope_changed.
       expect(
         (await api(ana, `/issues/${task.id}`, jsonInit("PATCH", { projectId: privProj.project.id }))).status,
       ).toBe(200);
@@ -1718,14 +1635,12 @@ describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
   test(
     "S2 (Round 2): persists issueId on upload_sessions and rejects /complete with 409 issue.scope_changed (zero Drive file) if task moves to private project mid-upload",
     async () => {
-      // Unscoped task (no projectId, no channelId)
       const task = await readJson<Issue>(
         await api(ana, "/issues", jsonInit("POST", { title: "Mid-upload scope drift" })),
       );
       expect(task.projectId ?? null).toBeNull();
       expect(task.channelId).toBeNull();
 
-      // Start resumable upload bound to task.id while task is unscoped, then upload bytes
       const startRes = await api(
         ana,
         "/files/uploads",
@@ -1752,12 +1667,10 @@ describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
       });
       expect(partRes.status).toBe(200);
 
-      // Move task to private project BEFORE /complete
       expect(
         (await api(ana, `/issues/${task.id}`, jsonInit("PATCH", { projectId: privProj.project.id }))).status,
       ).toBe(200);
 
-      // Completing the stale session MUST reject with 409 issue.scope_changed and create ZERO Drive file
       const completeRes = await api(ana, `/files/uploads/${session.id}/complete`, jsonInit("POST"));
       expect(completeRes.status).toBe(409);
       expect((await readJson<{ error: { code: string } }>(completeRes)).error.code).toBe(
@@ -1777,7 +1690,6 @@ describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
       expect(storedAfter?.issueId).toBe(task.id);
       expect(storedAfter?.resultFileId).toBeNull();
 
-      // Linking an already-existing global Drive file to the moved private task still succeeds
       const existingGlobal = await readJson<FileDetail>(
         await uploadMultipart(ana, "existing-global.txt", "global"),
       );
@@ -1803,7 +1715,6 @@ describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
         await uploadMultipart(ana, "s4-chan.txt", "chan", { channelId: secretChannelId }),
       );
 
-      // createIssue rejects cross-project and cross-channel files.
       expect(
         (
           await api(
@@ -1831,7 +1742,6 @@ describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
         ).status,
       ).toBe(400);
 
-      // Global + same-project files succeed on privProj task; cross-channel rejected via addFileIds and legacy fileIds.
       const privTask = await readJson<Issue>(
         await api(
           ana,

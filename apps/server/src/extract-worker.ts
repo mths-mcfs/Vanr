@@ -1,5 +1,3 @@
-// Extraction worker: the PDF parser and the zip run off the server thread, with a deadline (the
-// caller ends the Worker when the deadline passes).
 import { DEFAULT_LIMITS, extractPages } from "./drive-extract-core";
 
 declare const self: Worker;

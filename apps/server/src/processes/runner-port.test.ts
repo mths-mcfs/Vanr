@@ -1,7 +1,3 @@
-// The runner port's mapping (a check's answer to a Business CI outcome, the staged write a step asks for, the pin a
-// person approves) and the motor's use of it on PGlite with a scripted runner: checks block or wait for a person,
-// and a staged write is promoted once on a yes, discarded on a no, a cancel, a refusal or a conflict, and replayed
-// under its key after an answer that never came back, without writing twice.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { SectorBudgetPort, SectorBudgetStatus } from "@vanr/contract";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
@@ -182,7 +178,6 @@ describe("mapping", () => {
       diffSha256: "a".repeat(64),
       manifest: [{ path: "a.txt", change: "added", baseSha256: null, stagedSha256: "b".repeat(64), size: 1 }],
     };
-    // Keys in another order, as jsonb gives them back.
     const reordered = JSON.parse(
       JSON.stringify({
         staging: {
@@ -210,8 +205,6 @@ describe("mapping", () => {
   });
 });
 
-// ---- the motor with a scripted runner ----
-
 let opened: OpenDb;
 let deps: AppDeps;
 let ws = "";
@@ -234,19 +227,13 @@ const budget: SectorBudgetPort = {
   check: async ({ sectorId }) => ({ ok: true, status: status(sectorId) }),
 };
 
-/** A runner in memory: the folder's files, its stagings, its keyed promote answers, and what it was asked. */
 const runner = {
   disk: new Map<string, string>(),
   stagings: new Map<string, Map<string, string | null>>(),
   ledger: new Map<string, { stagingId: string; result: StagingPromoteResult }>(),
   calls: [] as string[],
   applied: 0,
-  /**
-   * The next promotes' fates, one each (then "ok"): run and answer, run but lose the answer, refused before it
-   * reaches (a revoked grant), the runner offline (never reached), or conflict.
-   */
   promoteAs: [] as ("ok" | "lost" | "refused" | "offline" | "conflict")[],
-  /** Discards that fail (the runner offline) before one goes through. */
   discardFailures: 0,
 };
 let seq = 0;
@@ -297,7 +284,6 @@ const port: RunnerPort = {
   async promote(_where, pin, key) {
     runner.calls.push(`promote:${key}`);
     const fate = runner.promoteAs.shift() ?? "ok";
-    // Refused on the server or never sent: the runner's ledger is not asked.
     if (fate === "refused") throw new RunnerPortError("runner.no_folder_grant", "The runner refuses", false);
     if (fate === "offline") throw new RunnerPortError("runner.offline", "The runner is offline", false);
     const kept = runner.ledger.get(key);
@@ -490,7 +476,6 @@ describe("business_ci checks in the motor", () => {
     const [item] = await itemsOf(gap);
     expect(item).toMatchObject({ kind: "knowledge_gap" });
     expect(JSON.stringify(item)).toContain("could not run: the runner is offline");
-    // A yes runs the checks again; one that still can't run fails the step instead of asking twice.
     await decide(gap, "approve");
     expect(await runOf(gap)).toMatchObject({ status: "failed", errorCode: "business_ci.gap_unresolved" });
     expect(runner.calls.filter((c) => c === "check:offline")).toHaveLength(2);
@@ -527,8 +512,6 @@ describe("staged writes in the motor", () => {
     runner.discardFailures = 1;
     await decide(id, "reject");
     expect(await runOf(id)).toMatchObject({ status: "failed", errorCode: "process.effect_rejected" });
-    // The first discard failed; the ended run's sweep read the pin back (an added file: null hashes kept) and
-    // dropped it, then forgot it.
     const discards = runner.calls.filter((c) => c.startsWith("discard:"));
     expect(discards).toHaveLength(2);
     expect(runner.stagings.has(String(discards[0]?.slice("discard:".length)))).toBe(false);
@@ -546,7 +529,6 @@ describe("staged writes in the motor", () => {
     expect((await runOf(id))?.status).toBe("canceled");
     expect(runner.calls.filter((c) => c.startsWith("discard:"))).toHaveLength(1);
     expect(runner.calls.some((c) => c.startsWith("promote:"))).toBe(false);
-    // The waiting step no longer names a staging: a later look at the ended run asks the runner nothing.
     expect(pinOf((await stepOf(id, "edit"))?.output)).toBeNull();
   });
 
@@ -599,7 +581,6 @@ describe("staged writes in the motor", () => {
     const promotes = runner.calls.filter((c) => c.startsWith("promote:"));
     expect(promotes).toEqual([`promote:process:${id}:edit`, `promote:process:${id}:edit`]);
     expect(runner.applied).toBe(1);
-    // The second attempt took the claimed key's pin: it staged nothing new and asked no one again.
     expect(runner.calls.filter((c) => c.startsWith("stage:"))).toHaveLength(1);
     expect(await itemsOf(id)).toHaveLength(1);
     const [key] = await deps.db
@@ -633,7 +614,6 @@ describe("staged writes in the motor", () => {
     expect(promotes).toEqual(Array(3).fill(`promote:process:${id}:edit`));
     expect(runner.applied).toBe(1);
     expect(runner.disk.get("a.txt")).toBe("new");
-    // Nothing was discarded while the write's fate was open: only what is left after the confirmed promote.
     const lastPromote = runner.calls.lastIndexOf(`promote:process:${id}:edit`);
     expect(runner.calls.findIndex((c) => c.startsWith("discard:"))).toBeGreaterThan(lastPromote);
     expect((await keyOf(id))?.status).toBe("done");
@@ -657,13 +637,11 @@ describe("staged writes in the motor", () => {
     await settled(offline, ["succeeded", "failed"]);
     expect(await runOf(offline)).toMatchObject({ status: "failed", errorCode: "process.runner_unanswered" });
     expect((await keyOf(offline))?.status).toBe("pending");
-    // The run's end sweep leaves it too: the staging may hold what the runner could not confirm.
     expect(runner.calls.some((c) => c.startsWith("discard:"))).toBe(false);
   });
 });
 
 describe("the hub-backed port", () => {
-  /** A runner behind the hub: `staging.create` answers a key it kept with the staging it made then, even a gone one. */
   const box = {
     ledger: new Map<string, string>(),
     stagings: new Map<string, Map<string, string | null>>(),
@@ -751,8 +729,6 @@ describe("the hub-backed port", () => {
     const write = { runnerId: "rnr_port", folder: "/srv/app", files };
     const key = "process:prun_crash:edit:1:stage";
 
-    // The first run of the attempt fails after creating its staging, and drops it; the step's failure is never
-    // recorded (a crash), so the same attempt runs again with the same key.
     box.failWrites = 1;
     const first = await real.stage(where, write, key).catch((err: unknown) => err);
     expect(first).toBeInstanceOf(RunnerPortError);
@@ -763,7 +739,6 @@ describe("the hub-backed port", () => {
     expect(change.pin.stagingId).not.toBe(gone);
     expect(box.stagings.get(change.pin.stagingId)?.get("sub/a.txt")).toBe("new");
     expect(change.pin.manifest.map((f) => f.path)).toEqual(["sub/a.txt"]);
-    // The fresh staging is made without the key, whose ledger entry still names the gone one.
     const creates = box.calls.filter((c) => c.op === "staging.create");
     expect(creates).toEqual([
       { op: "staging.create", key },

@@ -1,15 +1,4 @@
-// The process motor's runner: a sector's `business_ci` checks (`validate.run`) and its reversible file edits
-// (`staging.*`) on a runner folder granted to it, run by the sector itself with no agent and no bot account (G11).
-//
-// - Every call reads the sector's live grants first (`authorizeSectorPrincipal`): an active sector, a live `runner`
-//   grant on a runner still in the workspace, and the folder among its live `runner_folder` grants. A revoked grant,
-//   or a paused or archived sector, refuses the next call, a promote after a person's approval included.
-// - A discard is the one call that skips those checks: it only drops what the sector staged, in the runner's own
-//   home (`removalSectorScope`), so a revoked grant never leaves a staging behind.
-// - A staged write is a `connector_action` on the service `runner:<runnerId>` with the action `write_files` and the
-//   input `{ folder, files: [{ path, content }] }` (`content: null` deletes the file). The motor stages it before
-//   the effect gate, shows the person the runner's real diff, and pins the staging id, each file's staged hash and
-//   the diff's hash in the approval's payload hash: what the person approves is exactly what gets promoted.
+// Sector runner calls recheck live grants; discard skips them only to drop staged files.
 
 import { sha256Hex } from "@vanr/engine/ids";
 import {
@@ -31,15 +20,11 @@ import type { AppDeps } from "../context";
 import { RunnerCallError } from "../runners/hub";
 import { authorizeSectorPrincipal, removalSectorScope } from "../runners/sector-scope";
 
-/** A step's reversible write: the runner, one of the sector's granted folders on it, and each file's new text. */
 export interface StagedWrite extends RunnerWriteInput {
   runnerId: string;
 }
 
-/**
- * The staged write a `connector_action` step asks for, or null when its service is no runner. A runner step with
- * another action, or an input of another shape, is an error: nothing about it is guessed (the spec refuses both).
- */
+/** Returns null for non-runner services; rejects unknown actions or malformed inputs. */
 export function stagedWriteOf(
   step: Extract<ProcessStep, { kind: "connector_action" }>,
 ): { ok: true; write: StagedWrite } | { ok: false; error: string } | null {
@@ -60,10 +45,7 @@ const manifestEntry = z.strictObject({
   size: z.number(),
 });
 
-/**
- * What a person approves about a staging: where it is, each file's change with the hash of the content it stages,
- * and the hash of the diff they read. It goes into the gated call's input, so the approval's payload hash pins it.
- */
+/** Pinned into gated call input so approval's payload hash binds staging, hashes, and diff. */
 export const stagingPinSchema = z.strictObject({
   runnerId: z.string().min(1).max(64),
   folder: z.string().min(1).max(1024),
@@ -73,7 +55,6 @@ export const stagingPinSchema = z.strictObject({
 });
 export type StagingPin = z.infer<typeof stagingPinSchema>;
 
-/** The pin a step row or an effect key keeps under `staging`; null when there is none or it is not one. */
 export function pinOf(value: unknown): StagingPin | null {
   const staging =
     typeof value === "object" && value !== null ? (value as { staging?: unknown }).staging : null;
@@ -81,10 +62,7 @@ export function pinOf(value: unknown): StagingPin | null {
   return parsed.success ? parsed.data : null;
 }
 
-/**
- * The same staged changes: same staging, same files with the same content, same diff. Field by field: a pin read
- * back from jsonb has its keys in another order.
- */
+/** Field-by-field comparison because jsonb may reorder object keys. */
 export const samePin = (a: StagingPin, b: StagingPin) =>
   a.runnerId === b.runnerId &&
   a.folder === b.folder &&
@@ -105,12 +83,10 @@ export const samePin = (a: StagingPin, b: StagingPin) =>
 
 export interface StagedChange {
   pin: StagingPin;
-  /** The runner's diff (secrets masked), cut at its own limit. */
   diff: string;
   truncated: boolean;
 }
 
-/** What a check came to: `failed` ran and said no; `unavailable` never gave an answer about the work. */
 export type CheckRun =
   | { name: string; outcome: "passed"; exitCode: number | null; durationMs: number }
   | {
@@ -123,7 +99,6 @@ export type CheckRun =
     }
   | { name: string; outcome: "unavailable"; reason: string };
 
-/** A refusal or a failure of a runner call; `reached: false` proves nothing of it happened on the runner. */
 export class RunnerPortError extends Error {
   constructor(
     readonly code: string,
@@ -140,24 +115,16 @@ interface Where {
   signal?: AbortSignal;
 }
 
-/** The sector's runner, for the motor. Each call rereads the sector's grants; none takes an agent. */
 export interface RunnerPort {
-  /** One `business_ci` check. Never throws: anything that stops it from answering is `unavailable`. */
   check(where: Where, check: BusinessCiCheck): Promise<CheckRun>;
-  /** A new staging with the write's files (one per `key`: a retry under it gets the same staging), and its diff. */
   stage(where: Where, write: StagedWrite, key: string): Promise<StagedChange>;
-  /** The staging's changes as they are now. */
   diff(where: Where, pin: StagingPin): Promise<StagedChange>;
-  /** Promotes the staging once under `key`: a retry with it gets the first answer back. */
   promote(where: Where, pin: StagingPin, key: string): Promise<StagingPromoteResult>;
-  /** Drops the staging, even after the sector lost its grants; one already gone is fine. */
   discard(where: Where, pin: Pick<StagingPin, "runnerId" | "stagingId">): Promise<void>;
 }
 
-/** The tail of a check's output a person reads in a finding: the runner already masked secrets in it. */
 const tail = (text: string, n = 400) => (text.length > n ? `…${text.slice(-n)}` : text);
 
-/** A validation's answer as a check's outcome: only a check that started and finished can pass or fail. */
 export function checkRunOf(name: string, r: ValidateRunResult): CheckRun {
   if (!r.started || r.outcome === "timed_out" || r.outcome === "canceled")
     return {
@@ -177,7 +144,6 @@ export function checkRunOf(name: string, r: ValidateRunResult): CheckRun {
   };
 }
 
-/** A Business CI finding about a check, shaped like a policy's finding (no policy, no rule) plus the check's name. */
 export interface CheckFinding {
   outcome: "blocked" | "gap_evidence";
   message: string;
@@ -186,7 +152,6 @@ export interface CheckFinding {
   check: string;
 }
 
-/** A Business CI finding for each check that did not pass: a failure blocks, a check that can't run is a gap. */
 export function checkFindings(runs: readonly CheckRun[]): CheckFinding[] {
   return runs.flatMap((r): CheckFinding[] => {
     if (r.outcome === "passed") return [];
@@ -232,7 +197,6 @@ const callError = (err: unknown): RunnerPortError =>
     ? new RunnerPortError(`runner.${err.code}`, err.message, err.reached)
     : new RunnerPortError("runner.error", err instanceof Error ? err.message : String(err), true);
 
-/** The hub-backed port: the sector's principal on each call, from its live grants. */
 export function runnerPort(getDeps: () => AppDeps): RunnerPort {
   const scopeFor = async (where: Where, runnerId: string, folder: string) => {
     const res = await authorizeSectorPrincipal(getDeps().db, {
@@ -328,8 +292,7 @@ export function runnerPort(getDeps: () => AppDeps): RunnerPort {
             await put(stagingId, first);
           } catch (err) {
             if (!(err instanceof RunnerPortError && err.code === "runner.not_found")) throw err;
-            // The key's staging is gone: an earlier run of this attempt discarded it and stopped before the step
-            // could record failing, and the runner's ledger still answers the key with it. A fresh one, unkeyed.
+            // Keyed staging was discarded before failure saved; runner ledger returns gone id, so create unkeyed.
             ({ stagingId } = await create());
             await put(stagingId, first);
           }
@@ -379,12 +342,8 @@ export function runnerPort(getDeps: () => AppDeps): RunnerPort {
   return port;
 }
 
-/**
- * Why the runner's manifest is not exactly the write asked for, or null when it is: every staged path is one of the
- * write's files, with the hash of that file's text (or deleted where the text is null).
- */
+/** Verifies runner manifest matches requested file paths and hashes exactly (null = delete). */
 export function stagedMismatch(write: StagedWrite, manifest: readonly StagingManifestEntry[]): string | null {
-  // The spec takes only plain paths (no `.`, `..` or empty parts), which the runner keeps as they are.
   const asked = new Map(write.files.map((f) => [f.path, f.content]));
   for (const entry of manifest) {
     if (!asked.has(entry.path)) return `The runner staged ${entry.path}, which the step does not write`;

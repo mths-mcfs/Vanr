@@ -1,9 +1,4 @@
-// Bounded Git Smart HTTP packfile inspector.
-// Strictly validates git-upload-pack pkt-line / side-band framing (including terminal 0000 flush
-// and channel-3 fatal error fail-closed), object counts, per-object & aggregate inflated bytes,
-// OFS_DELTA / REF_DELTA base references (including REF_DELTA-of-delta chains via bounded OID
-// reconstruction), delta chain depth, and reconstructed target sizes BEFORE isomorphic-git indexes
-// or inflates a packfile.
+// Bounded Git packfile inspector: validates pkt-line/side-band framing, delta chains, and inflated sizes before isomorphic-git.
 import { createInflate } from "node:zlib";
 import { HttpError } from "./http";
 
@@ -17,10 +12,10 @@ export interface PackBoundLimits {
 
 export const DEFAULT_MAX_DELTA_DEPTH = 50;
 
-const PACK_MAGIC_0 = 0x50; // 'P'
-const PACK_MAGIC_1 = 0x41; // 'A'
-const PACK_MAGIC_2 = 0x43; // 'C'
-const PACK_MAGIC_3 = 0x4b; // 'K'
+const PACK_MAGIC_0 = 0x50;
+const PACK_MAGIC_1 = 0x41;
+const PACK_MAGIC_2 = 0x43;
+const PACK_MAGIC_3 = 0x4b;
 
 const OBJ_COMMIT = 1;
 const OBJ_TREE = 2;
@@ -70,13 +65,7 @@ function isControlPktLine(payload: Uint8Array): boolean {
   );
 }
 
-/**
- * Extracts raw PACK bytes from a Git Smart HTTP upload-pack response.
- * Fails closed on malformed/truncated pkt-line framing, missing terminal `0000` flush packet in
- * side-band responses, fatal side-band channel 3 errors, unexpected payloads, or trailing garbage.
- * Supports side-band-64k pkt-line framing (channel 1 = pack data) and raw PACK payloads.
- * Returns null only for valid packless protocol responses (e.g., pure NAK/ACK).
- */
+/** Extracts PACK bytes; fails closed on missing 0000 flush, channel-3 errors, or trailing garbage. */
 export function extractPackBytes(
   response: Uint8Array,
   maxBytes: number,
@@ -111,7 +100,6 @@ export function extractPackBytes(
       break;
     }
 
-    // Raw non-sideband PACK directly following control pkt-lines (e.g., NAK\nPACK...).
     if (!sawSideBand && isPackHeaderAt(response, offset)) {
       const pack = response.subarray(offset);
       if (pack.byteLength > maxBytes) {
@@ -145,7 +133,6 @@ export function extractPackBytes(
 
     const pktLen = Number.parseInt(lenHex, 16);
     if (pktLen === 0 || pktLen === 1 || pktLen === 2) {
-      // flush-pkt (0000) / delim-pkt (0001) / response-end-pkt (0002)
       offset += 4;
       if (pktLen === 2 || (sawSideBandPack && pktLen === 0)) {
         sawTerminalEnd = true;
@@ -184,7 +171,6 @@ export function extractPackBytes(
       continue;
     }
     if (band === 0x02) {
-      // Side-band channel 2 (progress).
       sawSideBand = true;
       continue;
     }
@@ -229,10 +215,6 @@ export function extractPackBytes(
   return out;
 }
 
-/**
- * Decodes a little-endian 7-bit Git delta header varint starting at `pos`.
- * Returns `{ value, nextPos }` or throws 502 on malformed/overflowing varints.
- */
 function readDeltaSizeVarint(buf: Uint8Array, startPos: number): { value: number; nextPos: number } {
   let pos = startPos;
   let value = 0;
@@ -251,11 +233,6 @@ function readDeltaSizeVarint(buf: Uint8Array, startPos: number): { value: number
   throw new HttpError(502, "wiki.git.invalid_pack", "Truncated Git delta size header");
 }
 
-/**
- * Streaming verifier for Git delta instruction payloads: decodes the two leading varints
- * (`sourceSize`, `targetSize`) and verifies that copy/insert instructions emit exactly `targetSize`
- * bytes without ever allocating the reconstructed output buffer.
- */
 class DeltaStreamInspector {
   private stage: "src" | "dst" | "op" | "copy_hdr" | "insert_skip" = "src";
   private varShift = 0;
@@ -351,9 +328,7 @@ class DeltaStreamInspector {
         continue;
       }
 
-      // stage === "op"
       if ((b & 0x80) !== 0) {
-        // Copy from base object
         this.copyCmd = b;
         let need = 0;
         if (b & 0x01) need++;
@@ -365,7 +340,6 @@ class DeltaStreamInspector {
         if (b & 0x40) need++;
         this.copyBytes = [];
         if (need === 0) {
-          // Copy 0x10000 bytes from offset 0
           const cpSize = 0x10000;
           if (cpSize > this.sourceSize) {
             throw new HttpError(
@@ -388,7 +362,6 @@ class DeltaStreamInspector {
           this.stage = "copy_hdr";
         }
       } else if (b > 0) {
-        // Insert literal bytes
         this.emittedTarget += b;
         if (this.emittedTarget > this.targetSize || this.emittedTarget > this.maxTargetBytes) {
           throw new HttpError(
@@ -418,10 +391,6 @@ class DeltaStreamInspector {
   }
 }
 
-/**
- * Applies a pre-validated Git delta byte stream onto `baseBytes` into a strictly bounded output
- * buffer of exact size `targetSize`. Only called AFTER `DeltaStreamInspector` has verified all caps.
- */
 function applyValidatedDelta(baseBytes: Uint8Array, deltaBytes: Uint8Array, targetSize: number): Uint8Array {
   const src = readDeltaSizeVarint(deltaBytes, 0);
   const dst = readDeltaSizeVarint(deltaBytes, src.nextPos);
@@ -491,10 +460,6 @@ function concatChunks(chunks: readonly Uint8Array[], totalLen: number): Uint8Arr
   return out;
 }
 
-/**
- * Inflates one zlib-compressed Git pack object starting at `offset` with a strict native
- * `maxOutputLength` cap so compressed bombs abort immediately without buffering unbounded memory.
- */
 async function inflatePackEntryBounded(
   pack: Uint8Array,
   offset: number,
@@ -577,7 +542,7 @@ async function inflatePackEntryBounded(
 
     // Feed slices incrementally so a tiny bomb never pushes megabytes synchronously.
     const SLICE = 16 * 1024;
-    const end = Math.max(offset, pack.byteLength - 20); // trailing 20-byte pack checksum
+    const end = Math.max(offset, pack.byteLength - 20);
     const feed = (pos: number) => {
       if (settled) return;
       if (nowMs() >= deadlineMs) {
@@ -626,19 +591,6 @@ type PendingDelta =
       targetSize: number;
     };
 
-/**
- * Inspects a Git Smart HTTP upload-pack response BEFORE isomorphic-git indexes or inflates it.
- * Enforces hard caps on:
- * - strict pkt-line / side-band framing (terminal 0000 flush, fail-closed on channel 3 error)
- * - object count (`limits.maxObjects`)
- * - per-blob and per-object inflated & reconstructed sizes (`limits.maxBlobBytes`, `limits.maxObjectBytes`)
- * - OFS_DELTA / REF_DELTA base references (including REF_DELTA-of-delta chains via bounded OID reconstruction)
- * - delta chain depth (`maxDeltaDepth`, default 50)
- * - aggregate inflated AND reconstructed bytes across ALL objects (`limits.maxDecodedBytes`)
- * - whole-operation monotonic deadline (`deadlineMs`)
- *
- * Returns the exact inspected `response` buffer so callers pass the identical bytes to isomorphic-git.
- */
 export async function inspectAndBoundPackPayload(
   response: Uint8Array,
   limits: PackBoundLimits & { maxRepoBytes: number },
@@ -726,7 +678,6 @@ export async function inspectAndBoundPackPayload(
       });
     }
     // Reconstruct bounded target bytes and register its exact Git SHA-1 OID so downstream
-    // REF_DELTA entries referencing this delta resolve cleanly!
     const reconstructedBytes = applyValidatedDelta(deltaBase.bytes, deltaBytes, targetSize);
     const deltaOid = hashGitObject(deltaBase.type, reconstructedBytes);
     const meta: PackObjectMeta = {
@@ -746,7 +697,6 @@ export async function inspectAndBoundPackPayload(
     }
 
     const entryOffset = offset;
-    // Parse Git pack entry header: [1-bit cont][3-bit type][4-bit size], then 7-bit size varint.
     let byte = pack[offset++] ?? 0;
     const objType = (byte >> 4) & 0x07;
     if (objType === 0 || objType === 5) {
@@ -815,7 +765,6 @@ export async function inspectAndBoundPackPayload(
           );
         }
       } else if (pendingOffsets.has(baseOffset)) {
-        // Earlier entry is a deferred REF_DELTA; resolve this OFS_DELTA in the fixpoint pass.
         pendingOfsBaseOffset = baseOffset;
       } else {
         throw new HttpError(
@@ -841,7 +790,6 @@ export async function inspectAndBoundPackPayload(
           );
         }
       } else {
-        // Base OID may appear later in the same packfile; defer until fixpoint pass.
         pendingRefBaseOid = baseOid;
       }
     }
@@ -943,12 +891,10 @@ export async function inspectAndBoundPackPayload(
     }
   }
 
-  // Reject trailing unparsed bytes between the final object and the 20-byte pack checksum.
   if (offset !== packBodyEnd) {
     throw new HttpError(502, "wiki.git.invalid_pack", "Unexpected trailing bytes in Git packfile");
   }
 
-  // Resolve any forward-referenced REF_DELTA (and dependent OFS_DELTA) entries until fixpoint.
   while (pendingDeltas.length > 0) {
     checkDeadline(deadlineMs, nowMs);
     let resolvedAny = false;

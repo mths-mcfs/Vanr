@@ -1,7 +1,4 @@
-// Wiki inline mention search (`GET /wiki/mentions`) and batch ACL resolution (`POST /wiki/mentions/resolve`).
-// Every query runs inside a REPEATABLE READ snapshot and enforces the active reader's ACL per entity kind.
-// Inaccessible, deleted, archived, or foreign-workspace references always resolve to `accessible: false`
-// with `label: null`, `subtitle: null` and `href: null` so restricted metadata never leaks.
+// Mention search/resolve in REPEATABLE READ; inaccessible targets return `accessible: false` with nulls.
 import {
   WIKI_MENTION_SEARCH_KINDS,
   type WikiMentionCandidate,
@@ -25,12 +22,10 @@ export const DEFAULT_MENTIONS_LIMIT = 20;
 export const MAX_MENTIONS_LIMIT = 50;
 export const MAX_RESOLVE_REFS = 200;
 
-/** Escapes PostgreSQL `LIKE`/`ILIKE` wildcard and escape characters (`\`, `%`, `_`). */
 export function escapeLike(value: string): string {
   return value.replace(/[%_\\]/g, "\\$&");
 }
 
-/** Clamps a requested search limit to `[1, MAX_MENTIONS_LIMIT]`, defaulting to `DEFAULT_MENTIONS_LIMIT`. */
 export function sanitizeMentionsLimit(raw: unknown): number {
   if (raw === undefined || raw === null || raw === "") return DEFAULT_MENTIONS_LIMIT;
   const n = typeof raw === "number" ? raw : Number(raw);
@@ -66,12 +61,6 @@ function visibleAgentsSql(workspaceId: string, userId: string): SQL {
   ) as SQL;
 }
 
-/**
- * Databases readable by `viewer`:
- * - belongs to `viewer.workspaceId`
- * - if embedded in a wiki page (`pageId`), that page is active and passes `readablePagesSql(viewer)`
- * - if backed by a Drive file (`sourceFileId`), that file is active and passes `visibleFilesSql`
- */
 export function visibleDatabasesSql(viewer: { workspaceId: string; userId: string }): SQL {
   return and(
     eq(dbDatabases.workspaceId, viewer.workspaceId),
@@ -175,7 +164,6 @@ function rowDisplayTitle(raw: string | null): string {
   return trimmed || "Untitled";
 }
 
-/** Searches active, reader-visible mention candidates across one or all supported kinds. */
 export async function searchWikiMentions(
   db: Db,
   me: WorkspaceMember,
@@ -510,10 +498,6 @@ export async function searchWikiMentions(
   });
 }
 
-/**
- * Deduplicates and resolves a batch of opaque `@(vanr:<kind>:<id>)` mentions in at most one query per kind
- * inside a single REPEATABLE READ snapshot, strictly enforcing the current reader's ACL.
- */
 export async function resolveWikiMentions(
   db: Db,
   me: WorkspaceMember,

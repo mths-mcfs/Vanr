@@ -1,14 +1,4 @@
-// The guarded run of an agent's query on a connected database: one read-only transaction where the search_path
-// is fixed, the customer's code the query could reach is looked up by identity in the catalog, and only then the
-// query is planned (EXPLAIN, checked by `checkPlan`) and executed.
-//
-// Why before planning: the plan prints a function by the name it resolved to, so `lower(id)` reads the same
-// whether it is pg_catalog's or a customer's `public.lower(integer)`; and the planner itself runs an IMMUTABLE
-// function with constant arguments, so a customer function can read a masked column before any check sees it.
-// The catalog says which functions exist: a customer routine that shares a name with a call in the query, or
-// that an allowed relation depends on, makes the query rejected before it is planned. For the same reason a
-// relation outside the policy is refused before planning: a view expands to the tables under it, so the plan
-// can't name it, and its calls would already have run.
+// Runs agent SQL in one read-only transaction: pins search_path, rejects reachable custom code and out-of-policy relations before planning, then EXPLAIN-checks and executes.
 import { randomBytes } from "node:crypto";
 import { isIP } from "node:net";
 import type { SqlTarget } from "@vanr/engine/sqlconn";
@@ -23,19 +13,11 @@ import {
   relationText,
 } from "./sql-guard";
 
-/** What the guarded run needs from ONE read-only transaction on the customer's database. */
 export interface GuardedSession {
-  /** A catalog read the guard writes itself, with bound parameters (extended protocol). */
   rows(text: string, params: unknown[]): Promise<Record<string, unknown>[]>;
-  /**
-   * `PREPARE name AS` the checked statement: parsed and rewritten (its views expanded and their relations locked),
-   * never planned, so no call is folded. Parsing still runs the input of a typed literal (a domain's CHECK through
-   * array_in, record_in, range_in): `customCode` refuses such a type first. The guard deallocates it.
-   */
+  /** `PREPARE` expands views and locks relations without planning; `customCode` rejects unsafe input types first. */
   prepare(name: string, statement: string): Promise<void>;
-  /** `EXPLAIN (VERBOSE, FORMAT JSON)` of the checked statement: the plan's JSON. */
   explain(statement: string): Promise<unknown>;
-  /** Runs the checked statement as is (extended protocol, no parameters). */
   run(statement: string): Promise<{ fields: string[]; rows: Record<string, unknown>[] }>;
 }
 
@@ -44,7 +26,6 @@ export interface QueryPolicy {
   maskedColumns: readonly string[];
 }
 
-/** Schemas whose routines are the database's own. */
 const NATIVE_SCHEMAS = ["pg_catalog", "information_schema"];
 
 /**
@@ -66,10 +47,8 @@ const IMPLIED_FUNCTIONS: Record<string, readonly string[]> = {
   collation: ["pg_collation_for"],
 };
 
-/** Operators a query uses without writing them: comparisons (IN, BETWEEN, ORDER BY, joins) and LIKE. */
 const IMPLIED_OPERATORS = ["=", "<>", "<", ">", "<=", ">=", "~~", "~~*", "!~~", "!~~*", "~", "!~", "||"];
 
-/** The policy's relations by exact catalog identity; an entry that doesn't parse names nothing. */
 const allowedRelations = (policy: Pick<QueryPolicy, "tables">): Relation[] =>
   policy.tables.map(parseRelation).filter((r) => r !== null);
 
@@ -87,14 +66,7 @@ export function fixedSearchPath(policy: Pick<QueryPolicy, "tables">): string {
   ].join(", ");
 }
 
-/**
- * `rel(oid)`: the policy's relations, found by exact schema ($1) and name ($2), compared byte for byte as the plan
- * check compares them (no folding: "Sales View" never stands for "sales view", `Étage` is not `étage`), plus every
- * relation the rules of those views reach, views under views included. With `throughPolicies`, also every relation
- * the row security policies of those relations read: a policy's `exists (select … from t2)` applies t2's own rules
- * and policies, so their code counts. `only` narrows the policy's relations the walk starts from (a condition on
- * `c`, the relation).
- */
+/** Byte-exact closure of allowed relations, views, and (optionally) RLS policy relations. */
 const allowedClosure = (only = "", throughPolicies = true) => `with recursive rel(oid) as (
          select c.oid
            from rows from (pg_catalog.unnest($1::pg_catalog.text[]), pg_catalog.unnest($2::pg_catalog.text[]))
@@ -129,18 +101,9 @@ const LOCKED_HERE = `and exists (select from pg_catalog.pg_locks l
               and l.pid operator(pg_catalog.=) pg_catalog.pg_backend_pid()
               and l.relation operator(pg_catalog.=) c.oid)`;
 
-/** A policy relation named like a word of the query ($3): one the query can reach without a view in between. */
 const NAMED_BY_A_WORD = `and c.relname operator(pg_catalog.=) any ($3::pg_catalog.name[])`;
 
-/**
- * The first relation the query reaches that the policy doesn't allow, as `schema.name`, or null. Runs before any
- * planning: the statement is only prepared, and the relations it locked are read back. A view the policy doesn't
- * list is refused here, because the plan shows only the tables under it, and planning would already have run the
- * IMMUTABLE calls in it. A CTE or a function in FROM locks nothing; a view under an allowed view the query uses is
- * allowed, since its rules are checked with that view's (step 4 of `customCode`), but named on its own it is not.
- * A relation a row security policy reads gets no pass here: one the agent may read is in its policy.
- * The system schemas are left to the plan check.
- */
+/** Uses PREPARE locks before planning to reject out-of-policy relations/views and RLS-referenced relations. */
 async function outsideRelation(
   session: GuardedSession,
   statement: string,
@@ -171,8 +134,7 @@ async function outsideRelation(
       [relations.map((r) => r.schema), relations.map((r) => r.name), NATIVE_SCHEMAS, [...new Set(words)]],
     );
   } catch (err) {
-    // Back to before the read, then deallocate. If that fails too, the connection is gone and took the statement
-    // along; the error the caller sees stays the read's.
+    // Roll back to savepoint before deallocating while preserving the original read error.
     await session
       .rows("rollback to savepoint vanr_guard_locks", [])
       .then(() => session.rows(`deallocate ${name}`, []))
@@ -184,7 +146,6 @@ async function outsideRelation(
   return outside ? relationText({ schema: String(outside.schema), name: String(outside.name) }) : null;
 }
 
-/** A customer routine the query could reach, as `schema.name(args)`, or null. Runs before any planning. */
 async function customCode(
   session: GuardedSession,
   statement: string,
@@ -199,7 +160,6 @@ async function customCode(
   ];
   const ops = [...new Set([...operators, ...IMPLIED_OPERATORS])];
 
-  // 1. A customer function (any schema, any argument types) with the name of something the query calls.
   const [fn] = await session.rows(
     `select n.nspname as schema, p.proname as name, pg_catalog.pg_get_function_identity_arguments(p.oid) as args
        from pg_catalog.pg_proc p
@@ -212,7 +172,6 @@ async function customCode(
   );
   if (fn) return `${fn.schema}.${fn.name}(${fn.args})`;
 
-  // 2. A customer operator with a name the query uses, written in a language other than C (an extension's).
   const [op] = await session.rows(
     `select n.nspname as schema, o.oprname as name
        from pg_catalog.pg_operator o
@@ -228,7 +187,6 @@ async function customCode(
   );
   if (op) return `${op.schema}.operator(${op.name})`;
 
-  // 3. A cast that runs a customer function outside C: a cast can apply without being written.
   const [cast] = await session.rows(
     `select n.nspname as schema, f.proname as name
        from pg_catalog.pg_cast c
@@ -243,8 +201,7 @@ async function customCode(
   );
   if (cast) return `${cast.schema}.${cast.name} (cast)`;
 
-  // 4. A customer function or operator an allowed relation depends on: the rules of a view (and of the views
-  //    under it) and the row security policies. The plan shows a view's calls only after inlining or folding.
+  // 4. Custom routines/operators referenced by allowed views or RLS policies (before inlining/folding).
   const relations = allowedRelations(policy);
   const [dep] = await session.rows(
     `${allowedClosure()},
@@ -273,13 +230,7 @@ async function customCode(
   );
   if (dep) return `${dep.schema}.${dep.name} (used by an allowed relation)`;
 
-  // 5. A customer function a type the query reaches runs on input: a domain's CHECK constraints, and a type's
-  //    I/O functions outside C. A literal cast ('(x)'::comp, '{x}'::dom[]), a column cast (name::dom) or a
-  //    record filled from JSON runs them, while parsing or while running, and nothing checks what they read.
-  //    Reached: every type named like a word of the query (a table's name is also its row type), the types and
-  //    relations the rules of the allowed views it names use, and the row security policies of those relations
-  //    and the ones under them; from each, an array's element, a domain's base, a composite's columns and a
-  //    range's subtype. A table with such a domain column rejects every query that names it.
+  // 5. Domain CHECK constraints and non-C type I/O run on casts before plan checks; reject any reachable type using them.
   const [typed] = await session.rows(
     `${allowedClosure(NAMED_BY_A_WORD)},
        code_of(classid, objid) as (
@@ -360,15 +311,6 @@ async function customCode(
   return null;
 }
 
-/**
- * Runs an agent's query under the policy, all in the session's one read-only transaction:
- *   1. `guardStatement`: one statement that only reads (no database round trip);
- *   2. the search_path is fixed (`fixedSearchPath`) for the rest of the transaction;
- *   3. the customer's code the query could reach is looked up by identity: rejected before planning;
- *   4. the statement is prepared, never planned, and a relation it reaches outside the policy rejects it;
- *   5. EXPLAIN, and `checkPlan` on it (tables, masked columns, the allowlist of functions);
- *   6. the statement runs, with the same search_path.
- */
 export async function guardedQuery(
   session: GuardedSession,
   sql: string,
@@ -390,12 +332,10 @@ export async function guardedQuery(
 const explainSql = (statement: string) => `explain (verbose, format json) ${statement}`;
 const prepareSql = (name: string, statement: string) => `prepare ${name} as ${statement}`;
 
-/** What the PGlite session uses of a PGlite transaction (its `query` binds parameters). */
 interface PgliteQueryable {
   query<T>(text: string, params?: unknown[]): Promise<{ rows: T[]; fields: { name: string }[] }>;
 }
 
-/** The session on a PGlite transaction already in read-only mode (tests, and the in-memory "customer"). */
 export function pgliteGuardedSession(tx: PgliteQueryable): GuardedSession {
   return {
     rows: async (text, params) => (await tx.query<Record<string, unknown>>(text, params)).rows,
@@ -432,19 +372,13 @@ export function postgresGuardedSession(tx: postgres.TransactionSql): GuardedSess
   };
 }
 
-/**
- * One connection to a customer's database. Every use is ONE read-only transaction with a statement timeout, and
- * the session is the guarded one: catalog reads with bound parameters, the plan, and the checked statement.
- */
 export interface GuardedConnection {
   readOnly<T>(timeoutMs: number, fn: (s: GuardedSession) => Promise<T>): Promise<T>;
   close(): Promise<void>;
 }
 
-/** Opens a connection to `target` (its `address` already checked by the network rule). */
 export type GuardedConnector = (target: SqlTarget) => Promise<GuardedConnection>;
 
-/** Statement timeout for the current transaction, never below 100 ms. */
 const timeoutSql = (ms: number) => `set local statement_timeout = ${Math.max(100, Math.floor(ms))}`;
 
 /**
@@ -453,10 +387,8 @@ const timeoutSql = (ms: number) => `set local statement_timeout = ${Math.max(100
  */
 const SEAL_READ_ONLY = "select 1";
 
-/** The postgres.js options of a connection to `t`: the checked address and port, the name for TLS. */
 export function postgresOptions(t: SqlTarget) {
-  // postgres.js splits a host string on `:` for a port, which cuts an IPv6 address: a one-element list goes to
-  // the address as is (its types only declare the string form).
+  // Single-element host array prevents postgres.js from splitting IPv6 literals on `:`.
   const to = { host: [t.address ?? t.host], port: [t.port] } as unknown as { host: string; port: number };
   return {
     ...to,
@@ -479,7 +411,6 @@ export function postgresOptions(t: SqlTarget) {
   };
 }
 
-/** A real Postgres, one connection per use (the caller closes it), to the checked address with the name for TLS. */
 export const postgresGuardedConnector: GuardedConnector = async (t) => {
   const sql = postgres(postgresOptions(t));
   return {
@@ -496,14 +427,12 @@ export const postgresGuardedConnector: GuardedConnector = async (t) => {
   };
 };
 
-/** What the PGlite connector uses of a PGlite instance. */
 interface PgliteLike {
   transaction<T>(
     fn: (tx: PgliteQueryable & { exec(sql: string): Promise<unknown> }) => Promise<T>,
   ): Promise<T>;
 }
 
-/** An already open PGlite as the customer's database (tests): the target is ignored. */
 export function pgliteGuardedConnector(pg: PgliteLike): GuardedConnector {
   return async () => ({
     readOnly: (timeoutMs, fn) =>

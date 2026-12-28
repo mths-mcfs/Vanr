@@ -1,11 +1,4 @@
-// Remote MCP client ("streamable" HTTP transport): JSON-RPC over POST and the reply in JSON or SSE. Only what the
-// product uses: listing and calling tools, and long tasks.
-//
-// Two modes. 2026-07-28 (no session): `server/discover` first and, on every request, the client's version and
-// capabilities in `_meta`; the result says what it is in `resultType` (`complete`, `input_required` with questions
-// and a `requestState`, or `task` with the Tasks extension's handle). The older one (2025-06-18): `initialize` and
-// the session in the Mcp-Session-Id header. A server that doesn't know `server/discover` (400, 404 or 405 without a
-// modern error, or an unknown method) gets the older mode.
+// Streamable HTTP MCP client supporting 2026-07-28 stateless discovery and legacy 2025-06-18 sessions.
 
 import { PRODUCT } from "@vanr/product";
 import { z } from "zod";
@@ -16,14 +9,12 @@ export const MCP_PROTOCOL = "2025-06-18";
 export const MCP_MODERN = "2026-07-28";
 const TASKS_EXTENSION = "io.modelcontextprotocol/tasks";
 const CLIENT_INFO = { name: `${PRODUCT.slug}-server`, version: "1.0.0" };
-/** What this client fulfils: form questions (they become a card) and long tasks. */
 const CLIENT_CAPABILITIES = { elicitation: { form: {} }, extensions: { [TASKS_EXTENSION]: {} } };
 const META = {
   "io.modelcontextprotocol/protocolVersion": MCP_MODERN,
   "io.modelcontextprotocol/clientInfo": CLIENT_INFO,
   "io.modelcontextprotocol/clientCapabilities": CLIENT_CAPABILITIES,
 };
-/** Without `ttlMs` in the discover, the mode found holds for 10 minutes for the same address. */
 const MODE_TTL_MS = 10 * 60_000;
 const MODE_CACHE_MAX = 500;
 export type McpMode = "modern" | "legacy";
@@ -65,7 +56,6 @@ export class McpError extends Error {
   }
 }
 
-/** The server didn't answer within the request's time: it may still be working, or have acted. */
 export class McpTimeout extends McpError {}
 
 const toolSchema = z.object({
@@ -91,11 +81,9 @@ export interface McpCallResult {
   isError: boolean;
 }
 
-/** A request from the server to the client inside `inputRequests` (MRTR). Only the form is fulfilled. */
 const inputRequestSchema = z.object({ method: z.string(), params: z.unknown().optional() });
 const inputRequestsSchema = z.record(z.string().max(200), inputRequestSchema);
 export type McpInputRequests = z.infer<typeof inputRequestsSchema>;
-/** The answer to each request, under the same key (`ElicitResult`: accept with content, decline or cancel). */
 export type McpInputResponses = Record<
   string,
   { action: "accept"; content: Record<string, unknown> } | { action: "decline" | "cancel" }
@@ -115,7 +103,6 @@ const taskSchema = z.object({
   result: z.unknown().optional(),
   error: z.object({ code: z.number(), message: z.string() }).optional(),
 });
-/** A task's state (the Tasks extension), with the final result already read when it ended. */
 export interface McpTask {
   taskId: string;
   status: McpTaskStatus;
@@ -127,13 +114,11 @@ export interface McpTask {
   error: string | null;
 }
 
-/** What a `tools/call` returns: the result, questions for the person, or a long task. */
 export type McpCallOutcome =
   | McpCallResult
   | { kind: "input_required"; inputRequests: McpInputRequests; requestState: string | null }
   | { kind: "task"; task: McpTask };
 
-/** A request repeated after the answers (MRTR): the `requestState` goes back exactly as it came. */
 export interface McpRetry {
   inputResponses: McpInputResponses;
   requestState: string | null;
@@ -160,17 +145,12 @@ export interface McpClientOptions {
    * after resolving the name, the connection to that IP, https unless plain text is allowed).
    */
   policy: NetPolicy;
-  /** E.g. Authorization: Bearer <key or token>. */
   headers?: Record<string, string>;
-  /** Time a request may take, its body included (default 20 s). */
   timeoutMs?: number;
-  /** Bytes a response body may hold (default `MCP_MAX_RESPONSE_BYTES`). */
   maxResponseBytes?: number;
-  /** Forces a mode (tests); without it, the client probes `server/discover`. */
   mode?: McpMode;
 }
 
-/** Forgets the modes found (tests). */
 export function resetMcpModes(): void {
   modeCache.clear();
 }
@@ -205,15 +185,12 @@ function toTask(raw: unknown): McpTask {
   };
 }
 
-/** A tool list or a tool result above 8 MiB is a server misbehaving: the client stops reading. */
 export const MCP_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
-/** Reads `resource_metadata="…"` from WWW-Authenticate (RFC 9728). */
 export function resourceMetadataFrom(header: string | null): string | null {
   return challengeParam(header, "resource_metadata");
 }
 
-/** One parameter of the `Bearer` (or `DPoP`) challenge of WWW-Authenticate, quoted or not. */
 export function challengeParam(header: string | null, name: string): string | null {
   if (!header) return null;
   const re = new RegExp(`(?:^|[\\s,])${name}\\s*=\\s*(?:"((?:[^"\\\\]|\\\\.)*)"|([^\\s,]+))`, "i");
@@ -222,7 +199,6 @@ export function challengeParam(header: string | null, name: string): string | nu
   return (m[1] ?? m[2] ?? "").replace(/\\(.)/g, "$1");
 }
 
-/** Joins the `data:` lines of each SSE event and returns the ones that are JSON. */
 export function parseSse(text: string): unknown[] {
   const out: unknown[] = [];
   for (const block of text.split(/\r?\n\r?\n/)) {
@@ -234,14 +210,11 @@ export function parseSse(text: string): unknown[] {
     if (!data) continue;
     try {
       out.push(JSON.parse(data));
-    } catch {
-      // an event that is not JSON-RPC (ping, comment): ignore it
-    }
+    } catch {}
   }
   return out;
 }
 
-/** The body field each method's `Mcp-Name` mirrors (2026-07-28 Streamable HTTP, with the Tasks binding). */
 const NAME_SOURCE: Record<string, string> = {
   "tools/call": "name",
   "prompts/get": "name",
@@ -260,7 +233,6 @@ export const headerValue = (v: string) =>
     ? v
     : `=?base64?${Buffer.from(v).toString("base64")}?=`;
 
-/** An argument as its header carries it: strings as they are, numbers in decimal, booleans as words. */
 function headerPrimitive(v: unknown): string | undefined {
   if (typeof v === "string") return v;
   if (typeof v === "boolean") return v ? "true" : "false";
@@ -293,7 +265,6 @@ export function paramHeaders(inputSchema: unknown, args: Record<string, unknown>
   return out;
 }
 
-/** The modern mode's routing headers: `Mcp-Method` on every request, `Mcp-Name` where the method names one. */
 function routingHeaders(method: string, params: Record<string, unknown>): Record<string, string> {
   const field = Object.hasOwn(NAME_SOURCE, method) ? NAME_SOURCE[method] : undefined;
   const name = field ? params[field] : undefined;
@@ -395,9 +366,7 @@ export class McpClient {
       let raw: unknown = null;
       try {
         raw = JSON.parse(said);
-      } catch {
-        // not JSON: only the status says what happened
-      }
+      } catch {}
       const rpc = rpcResponse.safeParse(raw);
       if (rpc.success && rpc.data.error)
         throw new McpError(rpc.data.error.message, res.status, rpc.data.error.code);
@@ -442,7 +411,6 @@ export class McpClient {
     throw new McpError(`MCP server did not answer ${method}`);
   }
 
-  /** Probes `server/discover`; `legacy` when the server doesn't know the new mode. */
   private async discover(): Promise<{ mode: McpMode; ttlMs: number }> {
     try {
       const raw = await this.request("server/discover", {}, "modern");
@@ -452,8 +420,7 @@ export class McpClient {
       return { mode: "legacy", ttlMs: MODE_TTL_MS };
     } catch (err) {
       if (!(err instanceof McpError)) throw err;
-      // A refused version (-32022), an unknown method (-32601), headers the server can't match (-32020: a server
-      // that speaks both versions may still take `initialize`) or HTTP 400/404/405 without a modern error.
+      // Version/method/header mismatch errors or 400/404/405 without modern error fall back to legacy initialize.
       const modernError = err.code === -32021;
       const fallback =
         err.code === -32022 ||
@@ -465,10 +432,6 @@ export class McpClient {
     }
   }
 
-  /**
-   * Agrees on the mode once (and opens the session with `initialize` in the older one); a caller can await it to
-   * tell a failure before any tool call.
-   */
   init(): Promise<McpMode> {
     this.ready ??= (async (): Promise<McpMode> => {
       const cached = modeCache.get(this.opts.url);
@@ -500,7 +463,6 @@ export class McpClient {
     return this.ready;
   }
 
-  /** The mode agreed with the server (after the first call). */
   get protocol(): McpMode | null {
     return this.mode;
   }
@@ -520,10 +482,6 @@ export class McpClient {
     return tools;
   }
 
-  /**
-   * Calls a tool. In the 2026-07-28 mode the server may ask the person for data (`input_required`) or return a
-   * long task (`task`); `retry` repeats the call with the answers.
-   */
   async callTool(
     name: string,
     args: Record<string, unknown>,
@@ -559,7 +517,6 @@ export class McpClient {
     return toTask(await this.request("tasks/get", { taskId }, mode));
   }
 
-  /** Answers the questions of a task stopped in `input_required`. */
   async updateTask(taskId: string, inputResponses: McpInputResponses): Promise<void> {
     const mode = await this.init();
     await this.request("tasks/update", { taskId, inputResponses }, mode);

@@ -1,8 +1,3 @@
-// Read-decide-write on the runners' rows at the same time, on PGlite: a job's end and a late event, two lines at
-// once, a fixed-id start twice, a pairing polled twice, a credential rotated twice, an agent moved while another
-// change takes it elsewhere, and two writers on the same card's meta. PGlite runs one statement at a time but the
-// steps of two requests interleave, so each check here fails when the step reads, decides and writes apart. The
-// row and advisory locks themselves are proved on a real Postgres (test/runners-postgres.test.ts, forced).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -85,7 +80,6 @@ describe("a job's row", () => {
         const row = await rowOf(id);
         expect(row?.status).toBe("done");
         expect(row?.endedAt).not.toBeNull();
-        // The line counts only if it came first.
         if (row?.tailLine) expect(row.outputTail).toEqual(["late"]);
         await applyJobEvent(server.deps, RUNNER, { jobId: id, kind: "line", line: "after the end" });
         expect((await rowOf(id))?.outputTail).not.toContain("after the end");
@@ -123,7 +117,6 @@ describe("a job's row", () => {
       prompt: "make",
       id,
     };
-    // The runner is offline: whoever inserted fails the job; the other returns the same row.
     const results = await Promise.allSettled([startJob(server.deps, input), startJob(server.deps, input)]);
     expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
     expect(
@@ -132,10 +125,6 @@ describe("a job's row", () => {
   });
 });
 
-/**
- * Holds the first select the server makes through its deps until `release` (a request that read and must wait
- * before it decides), while the next requests go through. `done` puts the database back.
- */
 function holdFirstSelect() {
   const db = server.deps.db;
   let release!: () => void;
@@ -212,7 +201,6 @@ describe("pairing and credentials", () => {
       {},
     );
     const token = await post("/api/v1/runner-pairings/token", { deviceCode: start.body.deviceCode });
-    // A reads the runner and holds; B mints and rotates; then A goes on with what it read.
     const hold = holdFirstSelect();
     try {
       const a = mintSession(server.url, token.body.token);
@@ -221,7 +209,6 @@ describe("pairing and credentials", () => {
       hold.release();
       expect(b.status).toBe(200);
       expect(await a).toMatchObject({ status: 409, body: { error: { code: "runner.busy" } } });
-      // B's credential is the one that holds.
       hold.done();
       expect((await mintSession(server.url, b.body.credential)).status).toBe(200);
     } finally {
@@ -252,8 +239,6 @@ describe("an agent and a card changed by two writers", () => {
       .update(schema.agents)
       .set({ environmentId: runnerA })
       .where(eq(schema.agents.id, agentId));
-    // Right after the move reads the agents on A (its 4th select: the member, the two runners, the agents),
-    // another change takes Lia to C.
     const db = server.deps.db;
     let selects = 0;
     server.deps.db = new Proxy(db, {

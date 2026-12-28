@@ -1,4 +1,3 @@
-// Named checklists on tasks and structured work tags over HTTP.
 import {
   type IssueChecklistInput,
   type IssueChecklistItemInput,
@@ -81,8 +80,6 @@ const createTagBody = z
   .strict() satisfies z.ZodType<WorkTagInput>;
 
 export function registerProjectExtras(app: Hono<AppEnv>) {
-  // ---- Checklists ----
-
   app.get(CHECKLISTS, async (c) => {
     const me = requireMember(c);
     const checklists = await listIssueChecklists(c.get("deps").db, me, param(c, "issueId"));
@@ -114,8 +111,6 @@ export function registerProjectExtras(app: Hono<AppEnv>) {
     await deleteIssueChecklist(c.get("deps"), me, param(c, "issueId"), param(c, "checklistId"));
     return c.body(null, 204);
   });
-
-  // ---- Checklist items ----
 
   app.post(`${CHECKLIST}/items`, async (c) => {
     const me = requireMember(c);
@@ -155,8 +150,6 @@ export function registerProjectExtras(app: Hono<AppEnv>) {
     );
     return c.body(null, 204);
   });
-
-  // ---- Work tags ----
 
   app.get(WORK_TAGS, async (c) => {
     const me = requireMember(c);

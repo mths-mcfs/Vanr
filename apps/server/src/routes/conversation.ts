@@ -1,5 +1,3 @@
-// The conversation's routes that aren't about one message: the recap with sources (recap.ts) and the agent's draft
-// that only the person who asked sees (drafts.ts).
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv } from "../context";
@@ -8,7 +6,6 @@ import { param, readJson } from "../http";
 import { recapConversation } from "../recap";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
-/** The same cap as a message's text (routes/chat.ts). */
 const MAX_BODY = 20_000;
 
 export function registerConversation(app: Hono<AppEnv>) {

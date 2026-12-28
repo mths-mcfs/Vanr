@@ -1,8 +1,3 @@
-// The Principal Agent's sector configuration tools, called as the runtime calls them (`runTool`, with the gate) on
-// the real server. Every production change asks the person who asked, every time, with nothing to remember (S1); only
-// an admin creates a sector, grants it resources and sets its budget, policy, credential and runner (S3); money shows
-// only to whoever may see usage (S10); a member reads only their own sectors; a role lost while the card waited stops
-// the change.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { CoveragePort, SectorBudgetPort } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
@@ -71,10 +66,6 @@ const ports: CoordinatorPorts = {
   },
 };
 
-/**
- * Ana owns the workspace and Eva is an admin. Beto leads Sales; Carla is a plain member of Sales; Dani belongs to no
- * sector. Sales runs on Sonnet with a granted credential and runner; Support is someone else's; Ops is paused.
- */
 async function world() {
   const ana = await signedIn(server, "Ana", email("ana"));
   const { workspaceId, general } = await seedWorkspace(server, ana, "Bakery");
@@ -178,10 +169,6 @@ const sectorRow = async (id: string) => {
   return row;
 };
 
-/**
- * Calls the tool as `who`, answering its approval card with `decision`; returns what the card asked and the result.
- * The standing-rule lookup always finds a rule: a call that could be remembered would skip the card.
- */
 async function asking(
   w: World,
   who: Person,
@@ -232,7 +219,6 @@ describe("coordinator sector tools", () => {
       for (const [name, input] of writes) {
         const tool = w.tools.find((t) => t.name === name);
         if (!tool) throw new Error(name);
-        // The plan the gate sees: an internal write that asks by policy and names no rule.
         const plan = await planOf(s.ctx(), tool, tool.input.parse(input));
         expect(plan.policy, name).toBe("ask");
         expect(plan.rule, name).toBeUndefined();
@@ -247,7 +233,6 @@ describe("coordinator sector tools", () => {
         });
         expect(decision.kind, name).toBe("ask");
 
-        // Through the runtime: the card goes to the person, offers no rule, and the rule on file never settles it.
         const rejected = await asking(w, w.ana, name, input, "rejected");
         expect(
           rejected.cards.map((c) => [c.tool, c.gateReason, c.rule]),
@@ -256,7 +241,6 @@ describe("coordinator sector tools", () => {
         expect(rejected.ruleLookups, name).toEqual([]);
         expect(rejected.result.isError, name).toBe(true);
       }
-      // Nothing changed while every card was rejected.
       const sales = await sectorRow(w.sector.sales);
       expect(sales.status).toBe("active");
       expect(sales.budgetPerMonthUsd).toBe(50);
@@ -407,7 +391,6 @@ describe("coordinator sector tools", () => {
         .where(eq(sectorGrants.id, w.credentialGrant));
       expect(stillLive?.revokedAt).toBeNull();
 
-      // A plain member of the sector changes nothing at all, and pauses nothing.
       for (const [name, input] of [
         ["update_sector", { sector: "sales", name: "Sales 2" }],
         ["pause_sector", { sector: "sales" }],
@@ -417,7 +400,6 @@ describe("coordinator sector tools", () => {
         expect(out.result.content, name).toContain("Only Sales's leads and workspace admins change it");
       }
 
-      // The lead's own fields: an internal write with no card.
       const renamed = await asking(w, w.beto, "update_sector", {
         sector: "sales",
         name: "Sales & Partners",
@@ -455,7 +437,6 @@ describe("coordinator sector tools", () => {
         credentialId: w.credential,
         runnerId: w.runner,
       });
-      // A credential the sector wasn't granted is refused (fail closed) and changes nothing.
       const other = newId("cred");
       await server.deps.db.insert(schema.credentials).values({
         id: other,
@@ -480,7 +461,6 @@ describe("coordinator sector tools", () => {
     "S5/O1: admin sets maxConcurrency with approval; lead model edit skips approval and keeps maxConcurrency",
     async () => {
       const w = await world();
-      // Admin creates a sector with maxConcurrency.
       const created = await asking(w, w.ana, "create_sector", {
         name: "Workers",
         executionProfile: { maxConcurrency: 6 },
@@ -492,7 +472,6 @@ describe("coordinator sector tools", () => {
         .where(and(eq(sectors.workspaceId, w.workspaceId), eq(sectors.slug, "workers")));
       expect(workers?.executionProfile).toEqual({ maxConcurrency: 6 });
 
-      // Admin sets maxConcurrency = 4 on sales (asks for approval).
       const set = await asking(w, w.ana, "update_sector", {
         sector: "sales",
         executionProfile: { maxConcurrency: 4 },
@@ -507,7 +486,6 @@ describe("coordinator sector tools", () => {
         maxConcurrency: 4,
       });
 
-      // Lead edits effort without touching maxConcurrency: no approval card and maxConcurrency stays 4.
       const leadEdit = await asking(w, w.beto, "update_sector", {
         sector: "sales",
         executionProfile: { effort: "low" },
@@ -522,7 +500,6 @@ describe("coordinator sector tools", () => {
         maxConcurrency: 4,
       });
 
-      // Admin resets maxConcurrency to default with null (asks for approval).
       const cleared = await asking(w, w.ana, "update_sector", {
         sector: "sales",
         executionProfile: { maxConcurrency: null },
@@ -548,7 +525,6 @@ describe("coordinator sector tools", () => {
           .update(members)
           .set({ role: "member" })
           .where(and(eq(members.workspaceId, w.workspaceId), eq(members.userId, w.eva.user.id)));
-      // Eva asks as an admin and loses the role before she approves: the plan no longer matches the card.
       const s = await w.session(w.eva);
       const lost = await s.call(
         "update_sector",
@@ -563,7 +539,6 @@ describe("coordinator sector tools", () => {
       expect(lost.isError).toBe(true);
       expect((await sectorRow(w.sector.sales)).budgetPerMonthUsd).toBe(50);
 
-      // The run itself reads her role again, whatever payload it is handed.
       const tool = w.tools.find((t) => t.name === "pause_sector");
       if (!tool) throw new Error("pause_sector");
       const out = await tool.run(
@@ -600,7 +575,6 @@ describe("coordinator sector tools", () => {
       expect((await (await w.session(w.dani)).call("summarize_sector_activity", {})).content).toBe(
         "No sectors you can see.",
       );
-      // The service itself answers 404 for a sector the person may not see, as for one that doesn't exist.
       const betoMember = {
         workspaceId: w.workspaceId,
         userId: w.beto.user.id,
@@ -706,7 +680,6 @@ describe("coordinator sector tools", () => {
       expect(lead).not.toContain("$");
       expect(lead).not.toContain("spent");
 
-      // The service leaves the money fields out altogether, not as null.
       const asMember = {
         workspaceId: w.workspaceId,
         userId: w.beto.user.id,
@@ -769,7 +742,6 @@ describe("coordinator sector tools", () => {
       expect(ok({ ...grant, policy: { note: "a\u0000b" } })).toBe(false);
       expect(ok({ ...grant, policy: { "a\u0000b": 1 } })).toBe(false);
 
-      // Through the runtime: refused as invalid input, before any card or write.
       const w = await world();
       const out = await asking(w, w.ana, "manage_sector_grant", {
         ...grant,

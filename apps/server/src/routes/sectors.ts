@@ -1,6 +1,3 @@
-// Sectors over HTTP: CRUD, the kill switch, members, grants and the month's budget. The rules of who may do what
-// live in sectors.ts; a sector of another workspace answers 404, like one that doesn't exist. The cap, the spend and
-// the holds are for whoever may `view_usage` (admins), as with agents: anyone else reads the cap as null.
 import type { SectorExecutionProfile, SectorInput, SectorPatch, SectorPolicy } from "@vanr/contract";
 import { can } from "@vanr/contract";
 import { BROWSER_LEVELS, SITES_MAX, siteRule } from "@vanr/engine/browser-policy";
@@ -39,7 +36,6 @@ import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope"
 
 const SECTOR = `${WORKSPACE}/sectors/:sectorId`;
 
-/** A monthly cap: a finite amount of at least 0, or null for none. */
 const budget = z.number().finite().min(0).max(1_000_000).nullable();
 
 const policy = z
@@ -98,7 +94,6 @@ const executionProfile = z
   })
   .strict() satisfies z.ZodType<SectorExecutionProfile>;
 
-/** A grant's limits (quotas, allowed operations): a JSON object of at most 8 KB. */
 const grantPolicy = z
   .record(z.string(), z.unknown())
   .refine((p) => JSON.stringify(p).length <= 8192, "The grant's limits are too large");
@@ -108,13 +103,11 @@ const description = z.string().max(2000);
 
 const access = (c: Ctx) => sectorAccess(c.get("deps").db, requireMember(c), param(c, "sectorId"));
 
-/** Tells the workspace's browsers the sector changed (its row, members or grants), and hands the row on. */
 function changed(c: Ctx, row: SectorRow): SectorRow {
   sectorChanged(c.get("deps"), row.workspaceId, row.id);
   return row;
 }
 
-/** The sector as the caller may see it. */
 const shown = (c: Ctx, row: SectorRow) => ({
   sector: toSector(row, can(requireMember(c).role, "view_usage")),
 });
@@ -194,7 +187,6 @@ export function registerSectors(app: Hono<AppEnv>) {
     return c.json(shown(c, changed(c, await updateSector(db, a, patch, now()))));
   });
 
-  // Delete only works for a sector with no history (409 `sector.has_history`): archive keeps it.
   app.delete(SECTOR, async (c) => {
     const a = await access(c);
     await deleteSector(c.get("deps").db, a);
@@ -224,12 +216,10 @@ export function registerSectors(app: Hono<AppEnv>) {
     const a = await access(c);
     const deps = c.get("deps");
     const row = await resumeSector(deps.db, a, deps.now());
-    // Committed: the sector's paused process runs look again now, not at their next check.
     await deps.processes?.resumeSectorPaused(row.workspaceId, row.id);
     return c.json(shown(c, changed(c, row)));
   });
 
-  // The month's spend and holds: whoever sees the workspace's usage.
   app.get(`${SECTOR}/budget`, async (c) => {
     const a = await access(c);
     const me = requirePermission(c, "view_usage");
@@ -323,7 +313,6 @@ export function registerSectors(app: Hono<AppEnv>) {
   });
 }
 
-// The same checks for the Principal Agent's sector tools (runtime/coordinator/sectors.ts).
 export {
   budget as sectorBudgetInput,
   executionProfile as sectorProfileInput,

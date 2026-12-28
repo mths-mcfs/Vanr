@@ -1,5 +1,4 @@
-// Assignment state that the engine and the UI read the same way: waiting on a person, stuck item, stale
-// and the latest activity. No dependency on the engine (the UI imports it without starting DBOS).
+// Shared state helpers kept free of engine/DBOS imports so the UI can import them.
 import { schema } from "@vanr/engine/db";
 import { eq, max, or } from "drizzle-orm";
 import type { AppDeps } from "../context";
@@ -8,16 +7,12 @@ import type { PlanItemRow } from "./plan";
 
 const { assignmentEvents, messages, runnerJobs } = schema;
 
-/** With no activity for longer than this, the active assignment is stale. */
 export const STALE_MS = 30 * 60_000;
-/** Turns on an item without a person touching it: past this, the item is stuck and the assignment waits for someone. */
 export const MAX_TURNS = 4;
-/** Validation rounds of an item (rejected, fix, again). */
 export const MAX_ROUNDS = 3;
 
 export type StateItem = Pick<PlanItemRow, "status" | "passes" | "checks" | "turns" | "kind">;
 
-/** What waits on a person: blocking decisions (with a deadline), reviews and commands, the submission. */
 export interface PersonPending {
   decisions: { id: string; deadlineAt: Date | null }[];
   others: number;
@@ -30,7 +25,6 @@ export function itemStuck(i: StateItem): "turns" | "rounds" | null {
   return i.kind !== "fix" && i.passes !== true && i.checks >= MAX_ROUNDS ? "rounds" : null;
 }
 
-/** Waits on a person: decision, review, command, submission, item blocked on you or stuck. */
 export function waitingOnPerson(s: { person: PersonPending; items: readonly StateItem[] }): boolean {
   return (
     s.person.decisions.length > 0 ||
@@ -40,7 +34,6 @@ export function waitingOnPerson(s: { person: PersonPending; items: readonly Stat
   );
 }
 
-/** Active, waiting on nobody, no timer requested and no activity for more than 30 min. */
 export function isStale(
   s: {
     status: AssignmentRow["status"];
@@ -60,7 +53,6 @@ export function isStale(
   );
 }
 
-/** Latest activity: assignment event, message in the thread or job row. */
 export async function lastActivityOf(
   deps: Pick<AppDeps, "db">,
   row: AssignmentRow,

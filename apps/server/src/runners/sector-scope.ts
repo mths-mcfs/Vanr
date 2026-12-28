@@ -1,6 +1,4 @@
-// The sector a runner request runs for, checked here before it goes out. The runner partitions the agent's
-// folders, browser, CLI state and secrets by this scope and opens only the secrets it allows, so the scope must be
-// what the server decided, never a sector id taken as is from a request body, a tool's input or the model.
+// Server-derived sector scopes for runner requests; never construct from untrusted input or model arguments.
 import type { SectorPolicy } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { MAX_SECTOR_FOLDERS, MAX_SECTOR_SECRETS, type SectorScope } from "@vanr/engine/runner-protocol";
@@ -8,16 +6,11 @@ import { and, type Column, eq, inArray, isNull } from "drizzle-orm";
 
 declare const checked: unique symbol;
 
-/**
- * A sector scope the server checked, for one agent on one runner, or for the sector itself (`agentId: null`, no
- * agent on the request). `RunnerHub.call` takes no other, and refuses it for another agent or runner; only
- * `authorizeSectorScope` and `authorizeSectorPrincipal` make one (and `removalSectorScope`, which opens nothing).
- */
+/** Verified scope bound to one agent+runner (or sector principal with `agentId: null`); required by `RunnerHub.call`. */
 export interface AuthorizedSectorScope {
   readonly frame: SectorScope;
   readonly agentId: string | null;
   readonly runnerId: string;
-  /** Made by `removalSectorScope`: the hub sends it only with an op that takes something out (`REMOVAL_OPS`). */
   readonly removalOnly?: true;
   readonly [checked]: true;
 }
@@ -31,16 +24,9 @@ export type SectorScopeRefusal =
   | "no_folder_grant"
   | "too_many_grants";
 
-/** A `runner_folder` grant names the runner and one of its folders, as the person allowed it there. */
 export const runnerFolderResource = (runnerId: string, path: string) => `${runnerId}:${path}`;
 
-/**
- * The agent may work for the sector on the runner: the sector belongs to the workspace, is neither archived nor
- * paused, and has a live `use` or `write` grant for this runner (a `read` grant runs nothing). No agent is granted to
- * a sector (0021): the scope is bound to the asking agent, and the sector's grants decide what it opens.
- * Its folders are its live `use`/`write` `runner_folder` grants on this runner, and its secrets the ones its
- * policy's `secretAllowlist` names (none when the list is missing). A sector past the wire's caps gets no scope.
- */
+/** Authorizes an agent to act for a live, unpaused sector with a `use`/`write` runner grant; folders and secret allowlists come from live grants and policy. */
 export function authorizeSectorScope(
   db: Db,
   input: { workspaceId: string; sectorId: string; agentId: string; runnerId: string },
@@ -48,12 +34,7 @@ export function authorizeSectorScope(
   return authorize(db, input);
 }
 
-/**
- * The sector itself may work on the runner, with no agent (a process's `validate.run` and stagings, G11): the same
- * checks as `authorizeSectorScope`, and the runner must still be one of the workspace's
- * (neither revoked nor removed). With `folder`, that folder must be one of the sector's live `runner_folder` grants
- * on the runner. Read again before every call: a revoked grant, a paused or archived sector refuses the next one.
- */
+/** Authorizes a sector itself (no agent) for process validation/stagings; rechecked before every call against live runner and folder grants. */
 export async function authorizeSectorPrincipal(
   db: Db,
   input: { workspaceId: string; sectorId: string; runnerId: string; folder?: string },
@@ -120,15 +101,10 @@ async function authorize(
   return { ok: true, scope };
 }
 
-/**
- * The rows of one scope in a runner table (`runner_secrets`, `secret_prompts`, `browser_interventions`,
- * `browser_log_entries`, `network_requests`): a sector's, or the agent's own outside any sector (`null`). A sector
- * never reads the agent's own rows, nor the agent's own the sector's.
- */
+/** Partitions runner table rows by sectorId or null (agent's own scope). */
 export const inScope = (column: Column, sectorId: string | null) =>
   sectorId === null ? isNull(column) : eq(column, sectorId);
 
-/** The sector's local rules; a sector gone from the workspace has none (the runner request is refused anyway). */
 export async function sectorPolicyOf(db: Db, workspaceId: string, sectorId: string): Promise<SectorPolicy> {
   const { sectors } = schema;
   const [row] = await db
@@ -138,12 +114,7 @@ export async function sectorPolicyOf(db: Db, workspaceId: string, sectorId: stri
   return row?.policy ?? {};
 }
 
-/**
- * A scope that can only take something out of the sector's partition on the runner (a secret from its vault, or,
- * with `agentId: null`, a staging the sector made): no folder and no secret to open. It skips the pause and grant
- * checks of `authorizeSectorScope` on purpose, so a paused sector, or one whose grants were revoked, can still
- * have a secret deleted or a staging discarded; the sector must still exist in the workspace.
- */
+/** Removal-only scope (secret delete / staging discard): skips pause and grant checks so paused or revoked sectors can still clean up. */
 export async function removalSectorScope(
   db: Db,
   input: { workspaceId: string; sectorId: string; agentId: string | null; runnerId: string },

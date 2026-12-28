@@ -1,8 +1,4 @@
-// Delivery outside the app: push and the "waiting for you" email. Notifying schedules (one pending row per
-// notification and channel, at the right time after the quiet hours) and the tick, or the notify itself when
-// the time already came, takes the due rows with `FOR UPDATE SKIP LOCKED`. Before sending, everything is
-// checked again: the notification may have been read, resolved or snoozed, and the person may have changed
-// their preferences.
+// Out-of-app push/email delivery: claims due rows via `FOR UPDATE SKIP LOCKED` and re-checks state/preferences before sending.
 import type { AppNotification, NotificationSettings } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -32,32 +28,15 @@ type Delivery = typeof notificationDeliveries.$inferSelect;
 type Channel = "push" | "email";
 
 const BATCH = 50;
-/**
- * A row stuck in "sending" (the process died halfway) goes back to the queue after this. The deadline counts
- * from the last renewal, which happens before each delivery, not from the start of the batch.
- */
 const STUCK_MS = 5 * 60_000;
 const MAX_ATTEMPTS = 3;
-/**
- * A new attempt of an email goes out only while the provider still keeps its idempotency key (Resend keeps
- * it 24 hours from the first attempt): past this age the attempt could send a second email, so the delivery
- * ends failed with `email_outcome_unknown` instead. An email a day late is worth less than the risk of sending
- * it twice. The age counts from `firstAttemptAt`, written before the first call to the provider, so a long
- * postponement (quiet hours, do not disturb) before it doesn't count. The first attempt is never rejected for
- * its age. The hour of margin covers the backoff between attempts and the clocks.
- */
+/** Stops email retries after 23h (inside Resend's 24h idempotency window) to avoid duplicate sends. */
 const EMAIL_RETRY_MAX_AGE_MS = 23 * 3600_000;
-/** A subscription that fails this many times in a row (other than 404/410) is removed. */
 const MAX_SUB_FAILURES = 5;
 
 const channelIdOf = (row: Row) => (typeof row.source.channelId === "string" ? row.source.channelId : null);
 const issueIdOf = (row: Row) => (typeof row.source.issueId === "string" ? row.source.issueId : null);
 
-/**
- * Schedules push and email for the notification that just changed. One pending row per notification and
- * channel: a burst of the same notification goes out as a single one. The email goes out once per episode
- * (since `createdAt`). `reminder`: the person asked for the reminder, so the push goes out even from "FYI".
- */
 export async function scheduleDeliveries(
   deps: AppDeps,
   row: Row,
@@ -97,8 +76,7 @@ export async function scheduleDeliveries(
         .returning({ id: notificationDeliveries.id });
       if (!created) return false;
       if (channel === "email") {
-        // Check after inserting: an open delivery may have finished while the INSERT waited.
-        // Keep terminal failures too: the provider may have accepted an attempt whose answer was lost.
+        // Re-check after insert; keep terminal failures so lost responses are never resent.
         const [already] = await tx
           .select({ id: notificationDeliveries.id })
           .from(notificationDeliveries)
@@ -121,11 +99,9 @@ export async function scheduleDeliveries(
     });
     if (inserted && at <= now) kick = true;
   }
-  // Already due: sends now in the background instead of waiting for the tick (tests wait with settle).
   if (kick) deps.runtime.track(drainDeliveries(deps), "notify.deliver");
 }
 
-/** Takes up to `BATCH` due deliveries, locked with SKIP LOCKED (another process takes the others). */
 async function claim(deps: AppDeps): Promise<Delivery[]> {
   const now = deps.now();
   await deps.db
@@ -169,7 +145,6 @@ export async function drainDeliveries(deps: AppDeps): Promise<number> {
     const batch = await claim(deps);
     if (batch.length === 0) break;
     for (const d of batch) {
-      // Renews this row's deadline; if another drain took it back already, it is no longer ours.
       if (!(await renew(deps, d))) continue;
       let outcome: Outcome;
       try {
@@ -185,10 +160,7 @@ export async function drainDeliveries(deps: AppDeps): Promise<number> {
   return total;
 }
 
-/**
- * Whoever took the row owns it while `attempts` is the claim's: every claim adds one, so a slow drain that
- * lost the row neither renews it nor writes over the other.
- */
+/** Ownership fence via `attempts` counter incremented on every claim. */
 const ownedBy = (d: Delivery) =>
   and(
     eq(notificationDeliveries.id, d.id),
@@ -235,7 +207,6 @@ async function deliver(deps: AppDeps, d: Delivery): Promise<Outcome> {
   if (row.doneAt) return { status: "skipped", note: "done" };
   if (row.mutedUntil && row.mutedUntil > now) return { status: "skipped", note: "snoozed" };
   if (row.readAt) return { status: "skipped", note: "read" };
-  // The request may have ended before the tick closed the notification: no notice of a resolved request.
   if (row.waiting) {
     const state = (await requestStates(db, [row])).get(waitingKeyOf(row));
     if (requestEnded(state, row.updatedAt, now)) return { status: "skipped", note: "request_closed" };
@@ -270,7 +241,6 @@ async function deliver(deps: AppDeps, d: Delivery): Promise<Outcome> {
   const reminder = d.cause === "reminder";
   const allowed = d.channel === "push" && reminder ? settings.push : wantsChannel(d.channel, view, settings);
   if (!allowed) return { status: "skipped", note: "preference" };
-  // Quiet hours turned on after scheduling: waits until they end, unless it is critical.
   if (!row.critical) {
     const quiet = silenceUntil(settings, await timezoneFor(db, row.workspaceId, row.userId), now);
     if (quiet && quiet > now) return { status: "later", at: quiet, note: "quiet" };
@@ -317,7 +287,6 @@ async function sendPush(
     workspaceId: row.workspaceId,
     critical: row.critical,
   };
-  // Every device at once: the delivery lasts one send (10 s at most), not one per device.
   const statuses = await Promise.all(
     subs.map((sub) =>
       deps.push.send(sub, payload).catch((err) => {
@@ -337,7 +306,6 @@ async function sendPush(
         .set({ failures: 0, lastSuccessAt: deps.now() })
         .where(eq(pushSubscriptions.id, sub.id));
     } else if (status === 404 || status === 410) {
-      // The subscription died (permission revoked, browser cleared): trying again is useless.
       await deps.db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, sub.id));
     } else if (sub.failures + 1 >= MAX_SUB_FAILURES) {
       await deps.db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, sub.id));
@@ -379,8 +347,7 @@ async function sendEmail(
     settingsLink,
     n,
   });
-  // Written before the provider is called (an attempt it accepted and whose answer was lost still counts), and
-  // read back under the claim: a drain that lost the row since sends nothing, and the window is the row's own.
+  // Persist `firstAttemptAt` before calling provider so retries stay inside the idempotency window.
   const now = deps.now();
   const [stamped] = await deps.db
     .update(notificationDeliveries)
@@ -398,15 +365,10 @@ async function sendEmail(
     text: mail.text,
     kind: "notification",
     link,
-    // Every attempt of this delivery carries the same key, so an accepted attempt that timed out here is
-    // not sent twice.
     idempotencyKey: `notification-delivery/${d.id}`,
   });
-  // A provider that already had this key with another payload sent the first attempt: no second email.
   if (sent.ok)
     return sent.alreadyAccepted ? { status: "sent", note: "email_already_accepted" } : { status: "sent" };
-  // A rejection worth retrying goes back to the queue with the same growing wait as a push; a final one is
-  // recorded as failed with its reason.
   return sent.retry
     ? { status: "retry", note: `email_${sent.reason}` }
     : { status: "failed", note: `email_${sent.reason}` };

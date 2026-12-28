@@ -129,7 +129,6 @@ describe("QuickJsSandbox: async bindings, discovery & FIFO serialization", () =>
       },
     );
     expect(okValue(outcome)).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
-    // Strict FIFO: call 2 never starts before call 1 ends, and call 3 never starts before call 2 ends.
     expect(events).toEqual(["start:1", "end:1", "start:2", "end:2", "start:3", "end:3"]);
   });
 
@@ -371,8 +370,6 @@ describe("QuickJsSandbox: lifecycle, cancellation, missing artifacts & admission
     );
 
     expect(okValue(outcome)).toBe("early-done");
-    // By the time run() returns, the child is already reaped, the queued 2nd call never started,
-    // and any started in-flight call has aborted and fully settled.
     expect(processGone(pid)).toBe(true);
     expect(started).not.toContain("second");
     if (started.includes("first")) {
@@ -416,7 +413,6 @@ describe("QuickJsSandbox: lifecycle, cancellation, missing artifacts & admission
 
     expect(failOutcome(outcome).kind).toBe("killed");
     expect(pid).toBeGreaterThan(0);
-    // Child PID is already completely reaped and in-flight call settled before run() resolved.
     expect(processGone(pid)).toBe(true);
     expect(callSettled).toBe(true);
     expect(calls).toEqual([{ tool: "search", args: { step: 1 } }]);
@@ -449,13 +445,11 @@ describe("QuickJsSandbox: lifecycle, cancellation, missing artifacts & admission
       throw err;
     };
 
-    // Constructing both QuickJsSandbox and createCodeRunTool must NOT invoke WASM resolution or throw.
     const sandbox = new QuickJsSandbox({ resolveWasmPath: throwingResolver });
     const tool = createCodeRunTool({ sandbox: { resolveWasmPath: throwingResolver } });
     expect(tool.name).toBe("code_run");
     expect(resolveCalls).toBe(0);
 
-    // Calling run() resolves lazily and fails closed with SandboxUnavailable.
     const outcome = await sandbox.run("return 1;", {
       timeoutMs: 5_000,
       signal: new AbortController().signal,
@@ -494,7 +488,6 @@ describe("QuickJsSandbox: lifecycle, cancellation, missing artifacts & admission
     });
     await firstEntered;
 
-    // Same runId blocked by per-run cap (1).
     const sameRunBlocked = await runSandbox("return 2;", {
       runId: "run_a",
       sandbox: { admission },
@@ -504,7 +497,6 @@ describe("QuickJsSandbox: lifecycle, cancellation, missing artifacts & admission
       error: { name: "SandboxBusy", message: expect.stringContaining("already has") },
     });
 
-    // Different runId acquires 2nd global slot; a 3rd run hits global cap (2).
     let releaseSecond!: () => void;
     const secondEntered = new Promise<void>((resolve) => {
       releaseSecond = resolve;
@@ -554,7 +546,6 @@ describe("QuickJsSandbox: lifecycle, cancellation, missing artifacts & admission
   });
 
   test("delivers long script error frames (> 67,120 bytes serialized) even when args/result/log limits are tiny", async () => {
-    // Each \u0001 escapes to 6 ASCII bytes in JSON, so 12,000 chars serializes to > 72,000 bytes (> 67,120).
     const { outcome } = await runSandbox('throw new Error("\\u0001".repeat(12_000));', {
       sandbox: { maxArgsChars: 64, maxResultChars: 64, maxLogLineChars: 64 },
     });
@@ -581,9 +572,6 @@ describe("QuickJsSandbox: lifecycle, cancellation, missing artifacts & admission
       return { outcome, logs };
     };
 
-    // 1. Marker straddling maxLogLineChars (120) and hard wire cap (65,536) in console.log
-    // Marker length is 21, so starting at 108 straddles 120 (108..129); after replacing with "[redacted]" (10 chars),
-    // the full "[redacted]" fits before 120 and ZERO fragments of the marker survive.
     const logRes = await runWithRedact(`
       console.log("L".repeat(108) + ${JSON.stringify(marker)} + "TAIL");
       console.log("W".repeat(65_528) + ${JSON.stringify(marker)} + "TAIL");
@@ -598,7 +586,6 @@ describe("QuickJsSandbox: lifecycle, cancellation, missing artifacts & admission
       expect(logRes.logs.map((l) => l.text).join("\n")).not.toContain(part);
     }
 
-    // 2. Marker straddling MAX_ERROR_CHARS (10,000) in thrown error
     const errRes = await runWithRedact(
       `throw new Error("E".repeat(${MAX_ERROR_CHARS - 12}) + ${JSON.stringify(marker)} + "TAIL");`,
     );
@@ -609,7 +596,6 @@ describe("QuickJsSandbox: lifecycle, cancellation, missing artifacts & admission
       expect(errFail.error.message).not.toContain(part);
     }
 
-    // 3. Marker straddling hard wire cap (65,536) in thrown error -> fixed sentinel, zero fragments
     const wireErrRes = await runWithRedact(
       `throw new Error("X".repeat(65_528) + ${JSON.stringify(marker)} + "TAIL");`,
     );

@@ -1,5 +1,3 @@
-// Agents: registry, channels, harness, credentials, runs, usage, the agent's inbox, the team and skills.
-
 import {
   AGENT_BODIES,
   AGENT_EXTRAS,
@@ -112,7 +110,6 @@ function toInstructionVersion(v: InstructionVersionRow): InstructionVersion {
 }
 
 const part = z.string().trim().min(1).max(32);
-/** The free parts stay free text; the body, the ink, the mouth and the extra take only the contract's lists. */
 const appearance = z
   .object({
     color: part,
@@ -221,7 +218,6 @@ function modelRunsOnTarget(target: AnsweringTarget, model: string): boolean {
   return false;
 }
 
-/** A credential only runs its own provider's models: the pair is refused here, before a run fails on it. */
 async function requireModelRuns(
   deps: AppDeps,
   payer: Pick<AgentRow, "workspaceId" | "credentialId">,
@@ -265,7 +261,6 @@ async function requireModelRuns(
   throw badRequest("The agent's credential does not run this model", { field: "model" });
 }
 
-/** The agent, if its model, credential and advisor are still the ones that were checked: another edit may have landed. */
 const samePair = (row: AgentRow) =>
   and(
     eq(agents.id, row.id),
@@ -274,7 +269,6 @@ const samePair = (row: AgentRow) =>
     sql`${agents.advisorModel} is not distinct from ${row.advisorModel}`,
   );
 const pairChanged = () => conflict("agent.changed", "Someone else just changed this agent. Try again.");
-/** A workspace has exactly one active agent, its Principal Agent: another one is never created. */
 const singleton = () =>
   conflict("agent.singleton", "This workspace already has its Principal Agent; it has no other agents");
 
@@ -345,7 +339,6 @@ async function workspaceChannelIds(db: Db, workspaceId: string, ids: string[]): 
   return rows.map((r) => r.id);
 }
 
-/** Of these channels, the private ones the person is not a member of. */
 function privateChannelsOutside(db: Db, userId: string, ids: string[]) {
   return db
     .select({ id: channels.id })
@@ -398,10 +391,6 @@ async function busyFor(deps: AppDeps, me: WorkspaceMember): Promise<Set<string>>
   return new Set(active.filter((a) => shown.has(a.runId)).map((a) => a.agentId));
 }
 
-/**
- * What a live run already did, by the activity contract over its events: whoever opens the conversation mid-run
- * sees the steps and the plan instead of an empty screen. Only for a run the caller already found readable.
- */
 async function timelineOf(
   db: Db,
   runId: string,
@@ -417,7 +406,6 @@ async function timelineOf(
   return { activities: activitiesFromSteps(runId, steps), plan: planFromSteps(steps) };
 }
 
-/** A run as the person reads it: its spend (cost and tokens) only with view_usage (`seesSpend`). */
 export function toRun(row: typeof runs.$inferSelect, sees: boolean): Run {
   return {
     id: row.id,
@@ -508,7 +496,6 @@ export function registerAgents(app: Hono<AppEnv>) {
     }
     const at = now();
     if (!q.workspaceId) {
-      // Another provider's models only show to whoever sets agents up in a workspace with its key.
       const providers = (await credentialProvidersOf(db, user.id)).add("anthropic");
       const models = nativeModelsFor(providers, at);
       const rawDefault = await defaultModelOf(db, user.id);
@@ -627,7 +614,6 @@ export function registerAgents(app: Hono<AppEnv>) {
         (cred.extra.customModels ?? []).some((m) => m.id === input.model);
       if (!knownCustom) throw badRequest("Unknown model", { field: "model" });
     }
-    // A workspace has one agent, its Principal Agent: a second one is refused before anything else is checked.
     if (await principalOf(db, me.workspaceId)) throw singleton();
     if ((await takenHandles(db, me.workspaceId)).has(input.handle)) {
       throw conflict("agent.handle_taken", "That @ is already in use", { handle: input.handle });
@@ -687,7 +673,6 @@ export function registerAgents(app: Hono<AppEnv>) {
           { id, workspaceId: me.workspaceId, instructions: input.instructions ?? "" },
           { type: "person", id: me.userId },
         );
-        // The Principal Agent's grants: every built-in area, no connector and no `*` (as `ensurePrincipal`).
         await tx.insert(agentGrants).values(
           BUILTIN_SCOPES.map((scope) => ({
             agentId: id,
@@ -711,7 +696,6 @@ export function registerAgents(app: Hono<AppEnv>) {
       if (isUniqueViolation(err)) {
         // A Principal created past the lock (a write that doesn't take it): the singleton index still decides.
         if (pgConstraint(err) === "agents_workspace_singleton_uq") throw singleton();
-        // Two creations with the same @ at once: the unique index decides.
         throw conflict("agent.handle_taken", "That @ is already in use", { handle: input.handle });
       }
       throw err;
@@ -763,9 +747,7 @@ export function registerAgents(app: Hono<AppEnv>) {
     requireAgentEditor(me, row);
     requireActiveAgent(row);
     const input = await readJson(c, updateInput);
-    // Whoever manages agents changes everything. The owner without that role only touches the appearance and
-    // who may talk to the agent: name, instructions, model, key and budget stay with the workspace. Who may talk to
-    // the Principal Agent is the workspace's too: it acts across every sector.
+    // Non-admin owners cannot edit Principal Agent settings or audience (it acts across all sectors).
     if (!can(me.role, "manage_agents")) {
       const restricted = Object.entries(input).filter(
         ([key, value]) =>
@@ -781,7 +763,6 @@ export function registerAgents(app: Hono<AppEnv>) {
     const credentialId = input.credentialId === undefined ? row.credentialId : input.credentialId;
     const binds =
       input.model !== undefined || input.credentialId !== undefined || input.advisor !== undefined;
-    // All or nothing: no run starts on the new model with the old budget, and a refused edit leaves nothing behind.
     const updated = await withKeysHeld(deps, me.workspaceId, async (held) => {
       const { tx } = held;
       await requireCredential(tx, me.workspaceId, input.credentialId);
@@ -793,7 +774,6 @@ export function registerAgents(app: Hono<AppEnv>) {
           await requireModelRuns(deps, payer, model, held);
         advised = advisorColumns(model, input.advisor, row, await supportsAdvisorFor(tx, payer, target));
       }
-      // Instructions only change through the versioned writer (author, reason, undo).
       if (input.instructions !== undefined)
         await writeInstructions(tx, now(), {
           agentId: row.id,
@@ -823,7 +803,6 @@ export function registerAgents(app: Hono<AppEnv>) {
       if (!saved) throw binds ? pairChanged() : notFound("Agent not found");
       return saved;
     });
-    // Who may talk to the agent changed: whoever no longer may stops watching its browser now.
     if (input.audience !== undefined || input.ownerUserId !== undefined) await recheckLiveViews(deps);
     if (input.ownerUserId !== undefined && input.ownerUserId !== row.ownerUserId)
       await followOwner(deps, row.id);
@@ -838,8 +817,6 @@ export function registerAgents(app: Hono<AppEnv>) {
     );
   });
 
-  // Archive: the agent leaves the lists, its runs stop and what they wait on closes; its @ stays reserved. The
-  // Principal Agent, the workspace's only agent, always answers 409 `agent.principal` (`archiveAgent`).
   app.delete(`${WORKSPACE}/agents/:agentId`, async (c) => {
     const me = requirePermission(c, "manage_agents");
     await archiveAgent(c.get("deps"), me.workspaceId, param(c, "agentId"), me.userId);
@@ -853,14 +830,12 @@ export function registerAgents(app: Hono<AppEnv>) {
     return c.json({ channels: await agentChannels(db, row.id, channelViewer(me)) });
   });
 
-  // Replaces the whole channel list (DMs stay out) and the reply mode of each one.
   app.put(`${WORKSPACE}/agents/:agentId/channels`, async (c) => {
     const me = requireMember(c);
     const { db } = c.get("deps");
     const row = await agentInWorkspace(db, me.workspaceId, param(c, "agentId"));
     requireAgentEditor(me, row);
     requireActiveAgent(row);
-    // Where the Principal Agent answers is the workspace's to decide, not its owner's.
     if (row.isPrimary && !can(me.role, "manage_agents")) throw forbidden();
     const input = await readJson(
       c,
@@ -887,16 +862,13 @@ export function registerAgents(app: Hono<AppEnv>) {
     await workspaceChannelIds(db, me.workspaceId, [...wanted.keys()]);
     const viewer = channelViewer(me);
     await db.transaction(async (tx) => {
-      // The links are read under the agent's lock, in the same transaction as the writes: what counts as added is
-      // decided on the list the writes act on. A private channel the person doesn't read stays as it is.
+      // Read links under the agent lock; hidden private channels remain untouched.
       const [locked] = await tx.select().from(agents).where(eq(agents.id, row.id)).for("update");
       if (!locked) throw notFound("Agent not found");
-      // An archive that landed after the first read wins: nothing is written.
       requireActiveAgent(locked);
       const visible = new Set((await agentChannels(tx, row.id, viewer)).map((ch) => ch.id));
       const added = [...wanted.keys()].filter((id) => !visible.has(id));
-      // Stricter than the source: an owner without manage_agents only adds a private channel they belong to, so
-      // they can't put their agent where they can't read. Removing one, and changing its reply mode, stay open.
+      // Owners without manage_agents may only add private channels they belong to.
       if (!viewer.seesAll && added.length && (await privateChannelsOutside(tx, me.userId, added)).length)
         throw forbidden();
       const drop = [...visible].filter((id) => !wanted.has(id));
@@ -968,8 +940,7 @@ export function registerAgents(app: Hono<AppEnv>) {
         .strict(),
     );
     const remote = input.harness !== "model";
-    // As in PATCH: the owner without manage_agents doesn't change the harness or the model (the fallback stays
-    // theirs), or /runtime would be a way around the edit's rule.
+    // Enforce the same owner restriction as PATCH so `/runtime` cannot bypass it.
     if (!can(me.role, "manage_agents")) {
       const modelChanged =
         input.model !== undefined &&
@@ -980,13 +951,11 @@ export function registerAgents(app: Hono<AppEnv>) {
     const option =
       view.options.find((o) => o.kind === input.harness) ??
       (input.harness !== "model" ? await executorOptionFor(deps, row, input.harness, me.userId) : undefined);
-    // Choosing again the harness already saved asks for nothing (e.g. only changing the model).
     if (remote && input.harness !== row.harnessKind && !option?.available) {
       throw conflict("harness.unavailable", "This harness is not available on the agent's environment", {
         reason: option?.reason ?? "",
       });
     }
-    // The plan is personal: switching to Claude Code or Codex asks to accept the notice.
     if (remote && input.harness !== row.harnessKind && input.agreeToPlanTerms !== true)
       throw conflict("harness.terms_required", "Accept the plan terms to use this harness");
     if (input.model !== undefined) {
@@ -997,7 +966,6 @@ export function registerAgents(app: Hono<AppEnv>) {
         throw badRequest("Unknown model", { field: "model" });
       }
     }
-    // The model the API will run, when it changes: a new one, or the saved one coming back with the harness.
     const toApi =
       !remote &&
       (input.harness !== row.harnessKind || (input.model !== undefined && input.model !== row.model));
@@ -1007,19 +975,16 @@ export function registerAgents(app: Hono<AppEnv>) {
         .update(agents)
         .set(
           // The owner without the role writes only the fallback: the harness, the model and the advisor were checked
-          // against an earlier read, and writing them back would undo an admin's change made in between.
           can(me.role, "manage_agents")
             ? {
                 harnessKind: input.harness,
                 ...(remote && input.model !== undefined
                   ? { harnessModel: input.model || null }
-                  : // Another harness without a model: the previous executor's model doesn't carry over.
-                    input.model === undefined && input.harness !== row.harnessKind
+                  : input.model === undefined && input.harness !== row.harnessKind
                     ? { harnessModel: null }
                     : {}),
                 ...(apiModel !== undefined ? { model: apiModel } : {}),
                 ...fallback,
-                // As in PATCH: a new model or non-Anthropic credential turns off an advisor that no longer holds.
                 ...(remote ? {} : advisorColumns(apiModel ?? row.model, undefined, row, supportsAdvisor)),
                 updatedAt: now(),
               }
@@ -1030,9 +995,7 @@ export function registerAgents(app: Hono<AppEnv>) {
       if (!saved) throw pairChanged();
       return saved;
     };
-    // The API's model is checked against the agent's key with the keys held; nothing else here depends on them. Back
-    // from a runner without a model, a saved one the key no longer runs gives way to its provider's default, as on a
-    // new agent: refusing would leave no way back, the model's list only shows on this harness.
+    // Returning from a runner with an unsupported saved model resets to provider default instead of locking the user out.
     const updated = !toApi
       ? await write(db)
       : await withKeysHeld(deps, me.workspaceId, async (held) => {
@@ -1047,8 +1010,6 @@ export function registerAgents(app: Hono<AppEnv>) {
         });
     return c.json(await harnessView(deps, updated, me.userId));
   });
-
-  // ---- credentials ----
 
   app.get(`${WORKSPACE}/credentials`, async (c) => {
     const me = requirePermission(c, "manage_credentials");
@@ -1237,7 +1198,6 @@ export function registerAgents(app: Hono<AppEnv>) {
     return c.json(toCredential(row));
   });
 
-  // Without purge the key is revoked (out of use, still in the list); with purge, it leaves the database.
   app.delete(`${WORKSPACE}/credentials/:credentialId`, async (c) => {
     const me = requirePermission(c, "manage_credentials");
     const { db, evictCredential, now } = c.get("deps");
@@ -1270,13 +1230,10 @@ export function registerAgents(app: Hono<AppEnv>) {
     const me = requirePermission(c, "manage_agents");
     const deps = c.get("deps");
     const input = await readJson(c, z.object({ url: z.string().min(1).max(500) }).strict());
-    // A private repository is read with the workspace's own GitHub App installation, as the skill import does.
     const ref = parseGithubUrl(input.url);
     const token = await repoReadToken(deps, me.workspaceId, ref.owner);
     return c.json({ files: await importInstructions(deps.fetchExternal, ref, token) });
   });
-
-  // ---- runs ----
 
   app.get(`${WORKSPACE}/runs`, async (c) => {
     const me = requireMember(c);
@@ -1315,8 +1272,6 @@ export function registerAgents(app: Hono<AppEnv>) {
     });
   });
 
-  // Stops the run: whoever started it, the agent's owner or whoever manages agents.
-  // A run that already ended answers 409 run.already_ended (the client drops the row and reloads).
   app.post(`${WORKSPACE}/runs/:runId/cancel`, async (c) => {
     const me = requireMember(c);
     const { db, runtime } = c.get("deps");
@@ -1328,8 +1283,7 @@ export function registerAgents(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // Someone else's private draft runs of this agent, for whoever may stop them (the agent's owner, whoever manages
-  // agents): only how many, never whose, which run or what they hold. The person who asked sees their own run.
+  // Returns only the count of other users' private drafts, never IDs, owners, or content.
   const othersDrafts = async (c: Context<AppEnv>) => {
     const me = requireMember(c);
     const { db, runtime } = c.get("deps");
@@ -1369,7 +1323,6 @@ export function registerAgents(app: Hono<AppEnv>) {
     });
   });
 
-  // "Working now": the live runs in the conversations the person can read.
   app.get(`${WORKSPACE}/active-runs`, async (c) => {
     const me = requireMember(c);
     const { db, runtime } = c.get("deps");
@@ -1402,7 +1355,6 @@ export function registerAgents(app: Hono<AppEnv>) {
       .where(
         and(
           eq(runs.workspaceId, me.workspaceId),
-          // Per agent: a sector's own run (no agent) is not an agent's spend.
           isNotNull(runs.agentId),
           gte(runs.createdAt, monthStart(now())),
           outsideAnonymousDebate(),
@@ -1416,7 +1368,6 @@ export function registerAgents(app: Hono<AppEnv>) {
     });
   });
 
-  // The instructions' timeline: each version with author, reason and source (edit, proposal, restore).
   app.get(`${WORKSPACE}/agents/:agentId/instruction-versions`, async (c) => {
     const me = requireMember(c);
     const { db } = c.get("deps");
@@ -1430,7 +1381,6 @@ export function registerAgents(app: Hono<AppEnv>) {
     return c.json({ versions: rows.map(toInstructionVersion) });
   });
 
-  // Going back to a version = writing a new one with its text. Who changes instructions: whoever manages agents.
   app.post(`${WORKSPACE}/agents/:agentId/instruction-versions/:instructionVersionId/restore`, async (c) => {
     const me = requirePermission(c, "manage_agents");
     const { db, now } = c.get("deps");
@@ -1465,8 +1415,7 @@ export function registerAgents(app: Hono<AppEnv>) {
     const { db, now } = c.get("deps");
     const row = await agentInWorkspace(db, me.workspaceId, param(c, "agentId"));
     const { limit } = readQuery(c, z.object({ limit: z.coerce.number().int().min(1).max(50).default(10) }));
-    // Stricter than the source: the person's own runs, under the same rule as GET /runs, so one of a private
-    // channel they left doesn't show its question or its place.
+    // Scoped to readable runs so private channels the user left stay hidden.
     const mine = await db
       .select({ run: runs })
       .from(runs)
@@ -1494,8 +1443,6 @@ export function registerAgents(app: Hono<AppEnv>) {
     };
     return c.json(out);
   });
-
-  // ---- team ----
 
   app.get(`${WORKSPACE}/team`, async (c) => {
     const me = requireMember(c);
@@ -1534,8 +1481,6 @@ export function registerAgents(app: Hono<AppEnv>) {
     };
     return c.json(team);
   });
-
-  // ---- skills per agent ----
 
   app.get(`${WORKSPACE}/agents/:agentId/skills`, async (c) => {
     const me = requireMember(c);

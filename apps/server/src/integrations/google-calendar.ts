@@ -1,7 +1,4 @@
-// Google Calendar API client: OAuth with offline access, incremental reads (`syncToken`; a 410 asks for a full
-// read again), event writes and the push channel (`watch`). Only the primary calendar. The addresses are Google's
-// fixed ones, so the fetch is the plain one (without the internal network guard, which is for addresses that come
-// from outside). The tests swap the fetch for a simulated API.
+// Google Calendar API client (primary calendar only, fixed Google endpoints).
 import { z } from "zod";
 
 const AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -12,9 +9,7 @@ const EVENTS_SCOPE = "https://www.googleapis.com/auth/calendar.events";
 export const GOOGLE_SCOPES = `openid email ${EVENTS_SCOPE}`;
 const TIMEOUT_MS = 20_000;
 
-/** The `syncToken` is no longer valid (410): the read starts over. */
 export class GoogleGone extends Error {}
-/** Google refused the refresh token: the person connects again. */
 export class GoogleReconnect extends Error {}
 export class GoogleError extends Error {
   constructor(
@@ -27,7 +22,6 @@ export class GoogleError extends Error {
 
 export interface GoogleTokens {
   accessToken: string;
-  /** Comes only when the code is exchanged (and sometimes on a refresh). */
   refreshToken?: string;
   expiresAt: Date;
 }
@@ -46,7 +40,6 @@ const googleEvent = z.object({
   start: when.optional(),
   end: when.optional(),
   recurringEventId: z.string().optional(),
-  /** `transparent`: marked Free, so it doesn't block time. */
   transparency: z.string().optional(),
   extendedProperties: z.object({ private: z.record(z.string(), z.string()).optional() }).optional(),
 });
@@ -58,10 +51,7 @@ const eventPage = z.object({
 });
 export type GooglePage = z.infer<typeof eventPage>;
 
-/**
- * What goes to Google for an event here. `origin` marks the copy sent from here (the read recognizes it and
- * doesn't bring it back); null for an event that came from there and was edited here.
- */
+/** Event payload; `origin` marks Vanr-written copies so imports skip them (null for imported events edited here). */
 export interface GoogleEventInput {
   summary: string;
   description: string | null;
@@ -69,7 +59,6 @@ export interface GoogleEventInput {
   start: { dateTime: string } | { date: string };
   end: { dateTime: string } | { date: string };
   origin: string | null;
-  /** On a copy sent from here: the entry, occurrence and link it is a copy of, so that link finds it again. */
   entry?: string | null;
 }
 
@@ -83,7 +72,6 @@ const tokenResponse = z.object({
 
 export interface GoogleCalendarApi {
   authUrl(input: { state: string; redirectUri: string }): string;
-  /** Exchanges the returned code for the tokens and the account's email (from the `id_token`, straight from Google). */
   exchange(input: { code: string; redirectUri: string }): Promise<Required<GoogleTokens> & { email: string }>;
   refresh(refreshToken: string): Promise<GoogleTokens>;
   /** With `timeMin`/`timeMax` (never with a `syncToken`): only the events in that span, for days the window adds. */
@@ -96,11 +84,8 @@ export interface GoogleCalendarApi {
    * calendar, even of a deleted event, gives `GoogleError` 409.
    */
   insert(token: string, e: GoogleEventInput, id?: string): Promise<{ id: string }>;
-  /** The event as Google saved it. */
   patch(token: string, id: string, e: GoogleEventInput): Promise<GoogleEvent>;
-  /** The event with this id (a deleted one comes as `cancelled`); null when the calendar has none. */
   get(token: string, id: string): Promise<GoogleEvent | null>;
-  /** Deleted there (404, 410) counts as deleted. */
   remove(token: string, id: string): Promise<void>;
   watch(
     token: string,
@@ -113,16 +98,12 @@ export interface GoogleCalendarApi {
 const VANR_ORIGIN = "vanrOrigin";
 const VANR_ENTRY = "vanrEntry";
 
-/** Vanr's mark on an event read from Google, when it is one of Vanr's copies. */
 export const vanrMark = (e: GoogleEvent | null | undefined) => ({
   origin: e?.extendedProperties?.private?.[VANR_ORIGIN],
   entry: e?.extendedProperties?.private?.[VANR_ENTRY],
 });
 
-/**
- * On a copy, `confirmed` also brings back one deleted there while the one here still holds (patch). An import keeps
- * the status its person gave it in Google (a tentative event stays tentative).
- */
+/** Copies send `confirmed` so patches restore deleted remote events; imports keep their Google status. */
 const body = (e: GoogleEventInput) => ({
   summary: e.summary,
   description: e.description ?? "",

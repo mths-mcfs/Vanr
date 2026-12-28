@@ -1,5 +1,3 @@
-// The workspace's mail accounts and each agent's mailbox. IMAP/SMTP with an app password (the path that works
-// without a platform credential) or Composio when the installation has the key.
 import type {
   AgentMailbox,
   ConnectImapInput,
@@ -40,7 +38,6 @@ interface Preset {
   appPasswordGuide: string | null;
 }
 
-// Each provider's public servers (each one's documentation, Oct/2026).
 const MAIL_PRESETS: readonly Preset[] = [
   {
     id: "gmail",
@@ -88,7 +85,6 @@ const MAIL_PRESETS: readonly Preset[] = [
 
 const smtpSecurity = z.enum(["none", "tls", "starttls"]) satisfies z.ZodType<SmtpOptions["security"]>;
 
-/** The IMAP account's secret (sealed in the database). */
 const imapSecret = z.object({
   via: z.literal("imap"),
   imap: z.object({ host: z.string(), port: z.number(), secure: z.boolean() }),
@@ -103,14 +99,12 @@ const mailSecret = z.discriminatedUnion("via", [imapSecret, composioSecret]);
 type MailSecret = z.infer<typeof mailSecret>;
 
 const mailSealer = (deps: AppDeps): Sealer => createSealer(deps.config.authSecret, "mail");
-/** Opens what this module sealed and checks its shape: a row that doesn't match is not trusted. */
 const openSecret = (deps: AppDeps, row: MailAccountRow): MailSecret | null =>
   row.secret ? mailSecret.parse(JSON.parse(mailSealer(deps).open(row.secret))) : null;
 
 export function mailProviders(deps: AppDeps): MailProviders {
   const cfg = deps.config.integrations.composio;
   return {
-    // Only the provider with an auth config: without it, `connectComposio` rejects (mail.composio_unavailable).
     composio: cfg ? (["gmail", "outlook"] as const).filter((p) => !!cfg.authConfigs[p]) : [],
     imap: true,
     presets: [
@@ -185,10 +179,7 @@ export async function mailAccountById(db: Db, workspaceId: string, id: string): 
   return row;
 }
 
-/**
- * How to talk to the server. Loopback with the local network and plain text both allowed (test server, local
- * bridge) goes without TLS; the rest uses TLS on IMAP and, on SMTP, direct TLS on 465 and STARTTLS on the others.
- */
+/** Plaintext only on loopback when allowed; otherwise TLS (IMAP) and direct TLS on 465 or STARTTLS (SMTP). */
 async function transport(host: string, imapPort: number, smtpHost: string, smtpPort: number, net: NetPolicy) {
   await assertReachableHost(host, net.allowPrivate, "mail.blocked_host");
   await assertReachableHost(smtpHost, net.allowPrivate, "mail.blocked_host");
@@ -208,14 +199,9 @@ function mailSecrets(secret: Pick<ImapSecret, "username" | "password">): string[
   return [p, p.replace(/\\/g, "\\\\").replace(/"/g, '\\"'), `\0${u}\0${p}`, `${u}\0${p}`, `${u}:${p}`];
 }
 
-/** The network rule refused the mail server (internal host, no TLS): `socketAddress` in integrations/net.ts. */
 const netRefusal = (err: unknown): err is HttpError =>
   err instanceof HttpError && (err.code === "blocked_host" || err.code === "tls_required");
 
-/**
- * The mail server couldn't be used: the network rule's refusal with its reason under the mail code, or the
- * server's own words without the password we sent it.
- */
 const mailUnreachable = (err: unknown, secret: Pick<ImapSecret, "username" | "password">) =>
   netRefusal(err)
     ? new HttpError(400, `mail.${err.code}`, err.message)
@@ -225,7 +211,6 @@ const mailUnreachable = (err: unknown, secret: Pick<ImapSecret, "username" | "pa
         outsideText(err, mailSecrets(secret)) || "Mail server unreachable",
       );
 
-/** Opens the account's IMAP session; a rejected login marks the account to reconnect. */
 export async function withImap<T>(
   deps: AppDeps,
   row: MailAccountRow,
@@ -282,7 +267,6 @@ export async function folderByRole(imap: ImapClient, role: "sent" | "drafts" | "
   return folders.find((f) => f.special === role)?.name ?? fallback;
 }
 
-/** Errors of sends that had already gone out when they failed (the error stays the one that happened). */
 const sentOutErrors = new WeakSet<Error>();
 
 /**
@@ -324,7 +308,6 @@ export async function transmitMail(
   }
 }
 
-/** Did the failure come after SMTP accepted (the copy in Sent, the IMAP session closing)? */
 export const sentOutOf = (err: unknown) => err instanceof Error && sentOutErrors.has(err);
 
 export async function connectImap(
@@ -352,7 +335,6 @@ export async function connectImap(
     username: input.username?.trim() || address,
     password: input.password,
   };
-  // Checks the password before keeping it: logs in and lists the folders.
   let imap: ImapClient | null = null;
   try {
     imap = await ImapClient.open({
@@ -398,10 +380,6 @@ export async function connectImap(
 
 const composioStart = z.object({ id: z.string(), redirect_url: z.string().url() });
 
-/**
- * Composio: creates the connected account and returns the authorization link. The callback verifies
- * authorization and the authenticated mailbox before marking it active.
- */
 export async function connectComposio(
   deps: AppDeps,
   me: Starter,
@@ -610,10 +588,7 @@ export async function foldersOf(deps: AppDeps, row: MailAccountRow): Promise<Mai
   return withImap(deps, row, async (imap) => (await imap.folders()).map(toFolder));
 }
 
-/**
- * The agent's mailboxes. The Principal Agent has none, whatever was set before it took the role: every reader (its
- * tools, email-triggered runs, the outbox, a routine's mail trigger) goes through here.
- */
+/** Principal Agent has no mailboxes regardless of stored rows. */
 export async function mailboxesOf(db: Db, agentId: string): Promise<MailboxRow[]> {
   const rows = await db
     .select({ box: agentMailboxes, isPrimary: agents.isPrimary })
