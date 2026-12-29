@@ -113,4 +113,19 @@ describe("desk open audience and multimodal attachment schemas", () => {
       ).ok,
     ).toBe(false);
   });
+
+  test("parses DeskConfigInput with reapproveViewFilters and rejects invalid flag types", () => {
+    const input = {
+      debounceMs: 0,
+      bases: [{ databaseId: "db_1", viewIds: ["dbv_1"], columns: ["p_name"], reapproveViewFilters: true }],
+    };
+    expect(s.parse(C.DeskConfigInput, input)).toEqual(input);
+    expect(
+      C.DeskConfigInput.check(
+        { bases: [{ databaseId: "db_1", viewIds: ["v"], columns: ["c"], reapproveViewFilters: "yes" }] },
+        "$",
+      ).ok,
+    ).toBe(false);
+    expect(s.parse(C.UpdateDeskBridgeInput, { deskConfig: input })).toEqual({ deskConfig: input });
+  });
 });

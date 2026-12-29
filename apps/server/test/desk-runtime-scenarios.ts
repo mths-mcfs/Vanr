@@ -408,11 +408,19 @@ export function registerDeskScenarios(
         expect(world.asked()).toHaveLength(0);
         const cid = res.body.conversationId as string;
         const conv = `${world.w}/desk/conversations/${cid}`;
-        const sent = await call(world.member, "POST", `${conv}/messages`, {
+        expect(
+          (
+            await call(world.member, "POST", `${conv}/messages`, {
+              direction: "outbound",
+              body: "Denied outsider",
+            })
+          ).status,
+        ).toBe(404);
+        const sent = await call(world.admin, "POST", `${conv}/messages`, {
           direction: "outbound",
           body: "Operator reply",
         });
-        const note = await call(world.member, "POST", `${conv}/messages`, {
+        const note = await call(world.admin, "POST", `${conv}/messages`, {
           direction: "internal_note",
           body: "Note",
         });
@@ -425,10 +433,13 @@ export function registerDeskScenarios(
           .set({ deliveryStatus: "failed" })
           .where(eq(msgs.id, sent.body.message.id));
         expect(
-          (await call(world.member, "POST", `${conv}/messages/${sent.body.message.id}/retry`)).status,
+          (await call(world.admin, "POST", `${conv}/messages/${sent.body.message.id}/retry`)).status,
         ).toBe(200);
         await world.joinSector(world.member);
-        const unbound = await call(world.member, "POST", `${conv}/draft`, {
+        expect(
+          (await call(world.member, "POST", `${conv}/draft`, { instruction: "[[reply:Nope]]" })).status,
+        ).toBe(404);
+        const unbound = await call(world.admin, "POST", `${conv}/draft`, {
           instruction: "[[reply:Draft text]]",
         });
         expect([unbound.status, unbound.body.error?.params?.field]).toEqual([400, "sectorId"]);

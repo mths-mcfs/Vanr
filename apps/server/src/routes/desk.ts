@@ -9,6 +9,7 @@ import {
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
+import { requireDeskConversationAccess } from "../desk/access";
 import { deskConversationRuntime, deskSectorResources } from "../desk/outcomes";
 import { errorBody, HttpError, param, readJson, readQuery } from "../http";
 import { imageResponse } from "../images";
@@ -231,13 +232,13 @@ export function registerDesk(app: Hono<AppEnv>) {
         ...(c.req.query("q") ? { q: c.req.query("q") } : {}),
         ...(Number.isFinite(lim) ? { limit: lim } : {}),
       };
-      return c.json({ conversations: await desk.listDeskConversations(d, me.workspaceId, filter) });
+      return c.json({ conversations: await desk.listDeskConversations(d, me, filter) });
     }),
   );
   app.get(
     `${C}/:conversationId`,
     mem(async (d, me, c) => {
-      const row = await desk.deskConversationById(d.db, me.workspaceId, param(c, "conversationId"));
+      const { conversation: row } = await requireDeskConversationAccess(d.db, me, param(c, "conversationId"));
       return c.json({
         conversation: {
           ...desk.toDeskConversation(row),
@@ -262,14 +263,7 @@ export function registerDesk(app: Hono<AppEnv>) {
   app.get(
     `${C}/:conversationId/messages`,
     mem(async (d, me, c) =>
-      c.json(
-        await desk.listDeskMessages(
-          d,
-          me.workspaceId,
-          param(c, "conversationId"),
-          readQuery(c, listMsgsQuery),
-        ),
-      ),
+      c.json(await desk.listDeskMessages(d, me, param(c, "conversationId"), readQuery(c, listMsgsQuery))),
     ),
   );
   app.post(

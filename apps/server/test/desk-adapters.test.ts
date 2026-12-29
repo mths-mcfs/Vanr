@@ -79,16 +79,16 @@ async function team() {
   const patchBr = (id: string, body: Record<string, unknown>) =>
     call(admin, "PATCH", `${w}/desk/bridges/${id}`, body);
   const send = (cid: string, direction: "outbound" | "internal_note", body: string) =>
-    call(member, "POST", `${w}/desk/conversations/${cid}/messages`, { direction, body });
+    call(admin, "POST", `${w}/desk/conversations/${cid}/messages`, { direction, body });
   const sendRow = async (cid: string, body: string) => {
     const r = await send(cid, "outbound", body);
     await settle(server);
     return msgRow(r.body.message.id);
   };
   const retry = (cid: string, mid: string) =>
-    call(member, "POST", `${w}/desk/conversations/${cid}/messages/${mid}/retry`);
+    call(admin, "POST", `${w}/desk/conversations/${cid}/messages/${mid}/retry`);
   const msgsOf = async (cid: string) =>
-    (await call(member, "GET", `${w}/desk/conversations/${cid}/messages`)).body.messages as {
+    (await call(admin, "GET", `${w}/desk/conversations/${cid}/messages`)).body.messages as {
       externalMessageId: string | null;
       body: string;
       attachments: { url?: string }[];

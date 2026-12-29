@@ -2,7 +2,9 @@
 import {
   can,
   type DecisionItem,
+  type DeskBaseGrant,
   type DeskConfig,
+  type DeskConfigInput,
   type RiskReason,
   type UpdateDeskBridgeInput,
 } from "@vanr/contract";
@@ -199,13 +201,27 @@ async function processNames(ctx: ToolContext, ids: (string | null)[]) {
   return new Map(rows.map((p) => [p.id, p.name]));
 }
 
-function grantsOf(cfg: DeskConfig): string[] {
+function grantsOf(cfg: DeskConfig | DeskConfigInput, resolvedBases?: readonly DeskBaseGrant[]): string[] {
   const out: string[] = [];
   out.push(cfg.debounceMs === undefined ? "default debounce" : `debounce ${cfg.debounceMs} ms`);
   out.push(cfg.model ? `model ${cfg.model}` : "the sector's model");
   if (cfg.bases?.length)
     out.push(
-      `Bases ${cfg.bases.map((b) => `${b.databaseId} (views ${b.viewIds.join(", ")}; columns ${b.columns.join(", ")})`).join("; ")}`,
+      `Bases ${cfg.bases
+        .map((b) => {
+          const reapprove = "reapproveViewFilters" in b && b.reapproveViewFilters === true;
+          const snaps = resolvedBases?.find((r) => r.databaseId === b.databaseId)?.viewFilterSnapshots;
+          const filterNote =
+            reapprove && snaps
+              ? `; reapprove view filters: ${b.viewIds
+                  .map((v) => `${v}=${JSON.stringify(snaps[v]?.filter ?? null)}`)
+                  .join(", ")}`
+              : reapprove
+                ? "; reapprove view filters"
+                : "";
+          return `${b.databaseId} (views ${b.viewIds.join(", ")}; columns ${b.columns.join(", ")}${filterNote})`;
+        })
+        .join("; ")}`,
     );
   if (cfg.calendarAvailability?.calendarIds.length)
     out.push(`calendars ${cfg.calendarAvailability.calendarIds.join(", ")}`);
@@ -297,7 +313,12 @@ type BindingChange = Pick<
 >;
 
 type PlannedChange =
-  | { bridgeId: string; expectedVersion: number; change: BindingChange }
+  | {
+      bridgeId: string;
+      expectedVersion: number;
+      change: BindingChange;
+      expectedFilterHashes?: Record<string, string>;
+    }
   | { refused: string };
 
 async function findBridge(ctx: ToolContext, ref: string): Promise<PlainBridge> {
@@ -363,7 +384,18 @@ async function planChange(
       input.calendarAvailability !== undefined ||
       input.tools !== undefined
     ) {
-      const next: DeskConfig = { ...bridge.deskConfig };
+      const next: DeskConfigInput = {
+        ...bridge.deskConfig,
+        ...(bridge.deskConfig.bases
+          ? {
+              bases: bridge.deskConfig.bases.map((g) => ({
+                databaseId: g.databaseId,
+                viewIds: [...g.viewIds],
+                columns: [...g.columns],
+              })),
+            }
+          : {}),
+      };
       if (input.debounceMs !== undefined) next.debounceMs = input.debounceMs;
       if (input.model === null) delete next.model;
       else if (input.model !== undefined) next.model = input.model;
@@ -371,11 +403,28 @@ async function planChange(
       if (input.calendarAvailability !== undefined) next.calendarAvailability = input.calendarAvailability;
       if (input.tools !== undefined) next.tools = input.tools;
       change.deskConfig = next;
-      lines.push(...grantsOf(next));
     }
-    await refusing(() => resolveDeskBinding(ctx.deps.db, ctx.workspaceId, bridge, change));
+    const resolved = await refusing(() => resolveDeskBinding(ctx.deps.db, ctx.workspaceId, bridge, change));
+    let expectedFilterHashes: Record<string, string> | undefined;
+    if (change.deskConfig) {
+      lines.push(...grantsOf(change.deskConfig, resolved.deskConfig?.bases));
+      if (resolved.deskConfig?.bases?.length) {
+        expectedFilterHashes = {};
+        for (const grant of resolved.deskConfig.bases) {
+          for (const viewId of grant.viewIds) {
+            const hash = grant.viewFilterSnapshots?.[viewId]?.filterHash;
+            if (hash) expectedFilterHashes[`${grant.databaseId}:${viewId}`] = hash;
+          }
+        }
+      }
+    }
     return {
-      payload: { bridgeId: bridge.id, expectedVersion: bridge.version, change },
+      payload: {
+        bridgeId: bridge.id,
+        expectedVersion: bridge.version,
+        change,
+        ...(expectedFilterHashes && Object.keys(expectedFilterHashes).length ? { expectedFilterHashes } : {}),
+      },
       bridge,
       lines,
     };
@@ -414,10 +463,16 @@ export const configureDeskBridgeTool = () =>
       const me = await asMember(ctx, r);
       await refusing(
         () =>
-          updateDeskBridge(ctx.deps, me, payload.bridgeId, {
-            ...payload.change,
-            expectedVersion: payload.expectedVersion,
-          }),
+          updateDeskBridge(
+            ctx.deps,
+            me,
+            payload.bridgeId,
+            {
+              ...payload.change,
+              expectedVersion: payload.expectedVersion,
+            },
+            payload.expectedFilterHashes ? { expectedFilterHashes: payload.expectedFilterHashes } : undefined,
+          ),
         (err) =>
           err.code === "version.stale"
             ? "The channel changed since this was planned; ask again."

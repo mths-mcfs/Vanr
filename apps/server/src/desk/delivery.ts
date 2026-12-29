@@ -5,6 +5,7 @@ import { and, asc, eq, gt, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
+import { assertDeskConversationAccess, lockBridgeSectorShare, lockWorkspaceKeyShare } from "./access";
 
 const { externalBridges: bridges, externalConversations: convs, externalMessages: msgs } = schema;
 
@@ -458,6 +459,8 @@ export async function authorizeManualRetry(
   if (!me.userId?.trim()) throw forbidden("A workspace member is required to authorize manual retry");
   return deps.db.transaction(async (tx) => {
     const db = tx as unknown as Db;
+    await lockWorkspaceKeyShare(db, me.workspaceId);
+    const lockedSectorId = await lockBridgeSectorShare(db, me.workspaceId, convRef.bridgeId);
     const bridge = await checkWritableBridge(db);
     const [conv] = await tx
       .select()
@@ -472,6 +475,7 @@ export async function authorizeManualRetry(
       )
       .for("share");
     if (!conv) throw notFound("Conversation not found");
+    await assertDeskConversationAccess(db, me, conv, bridge, { lock: "share", lockedSectorId });
     const [existing] = await tx
       .select()
       .from(msgs)

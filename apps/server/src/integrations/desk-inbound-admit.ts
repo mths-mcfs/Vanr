@@ -3,6 +3,14 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
+import {
+  assertDeskConversationAccess,
+  type DeskViewer,
+  emitDeskConversationEvent,
+  lockBridgeSectorShare,
+  lockWorkspaceKeyShare,
+  requireDeskConversationAccess,
+} from "../desk/access";
 import { badRequest, HttpError, notFound } from "../http";
 import { requireActiveDeskPlugin } from "../plugins/desk-adapter";
 import { checkOpenDailyContactCap, checkOpenSenderRateLimit, evaluateAudienceGate } from "./desk-audience";
@@ -84,9 +92,63 @@ export async function checkWritableDeskBridge(
   return bridge;
 }
 
+export async function saveAuthorizedDeskNote(
+  deps: AppDeps,
+  me: DeskViewer,
+  conversationId: string,
+  fields: Omit<
+    typeof msgs.$inferInsert,
+    | "id"
+    | "workspaceId"
+    | "conversationId"
+    | "bridgeId"
+    | "destinationEpoch"
+    | "direction"
+    | "deliveryStatus"
+    | "createdAt"
+    | "updatedAt"
+  >,
+  opts?: { expectedSectorId?: string },
+): Promise<MsgRow> {
+  const msg = await deps.db.transaction(async (tx) => {
+    const txDb = tx as unknown as Db;
+    const { conversation, bridge } = await requireDeskConversationAccess(txDb, me, conversationId, {
+      lock: "share",
+    });
+    if (opts?.expectedSectorId !== undefined && bridge.sectorId !== opts.expectedSectorId) {
+      throw notFound("Conversation not found");
+    }
+    const now = deps.now();
+    const [row] = await tx
+      .insert(msgs)
+      .values({
+        id: newId("ems"),
+        workspaceId: conversation.workspaceId,
+        conversationId: conversation.id,
+        bridgeId: bridge.id,
+        destinationEpoch: conversation.destinationEpoch,
+        direction: "internal_note",
+        deliveryStatus: "internal",
+        createdAt: now,
+        updatedAt: now,
+        ...fields,
+      })
+      .returning();
+    if (!row) throw new Error("Failed to insert Desk message");
+    return row;
+  });
+  await emitDeskConversationEvent(deps, me.workspaceId, {
+    type: "desk.message_created",
+    conversationId: msg.conversationId,
+    messageId: msg.id,
+    bridgeId: msg.bridgeId,
+  });
+  return msg;
+}
+
 export async function saveHumanOutboundDeskMessage(
   deps: AppDeps,
-  wsId: string,
+  me: DeskViewer,
   conv: Pick<ConvRow, "id" | "workspaceId" | "bridgeId" | "destinationEpoch">,
   fields: {
     senderType: "person";
@@ -103,7 +165,23 @@ export async function saveHumanOutboundDeskMessage(
   const preview = (fields.body || attachmentSummary(fields.attachmentsJson)).slice(0, 160);
   return deps.db.transaction(async (tx) => {
     const db = tx as unknown as Db;
-    const bridge = await checkWritableDeskBridge(db, wsId, conv, assertProvider, true);
+    await lockWorkspaceKeyShare(db, me.workspaceId);
+    const lockedSectorId = await lockBridgeSectorShare(db, me.workspaceId, conv.bridgeId);
+    const bridge = await checkWritableDeskBridge(db, me.workspaceId, conv, assertProvider, true);
+    const [liveConv] = await tx
+      .select()
+      .from(convs)
+      .where(
+        and(
+          eq(convs.id, conv.id),
+          eq(convs.workspaceId, me.workspaceId),
+          eq(convs.bridgeId, bridge.id),
+          eq(convs.destinationEpoch, bridge.destinationEpoch),
+        ),
+      )
+      .for("no key update");
+    if (!liveConv) throw notFound("Conversation not found");
+    await assertDeskConversationAccess(db, me, liveConv, bridge, { lock: "share", lockedSectorId });
     if (
       bridge.provider === "instagram_meta" &&
       fields.attachmentsJson.some((a) => normalizeKind(a.kind) === "document")
@@ -127,7 +205,7 @@ export async function saveHumanOutboundDeskMessage(
           : {}),
         updatedAt: now,
       })
-      .where(and(eq(convs.id, conv.id), eq(convs.workspaceId, wsId)))
+      .where(and(eq(convs.id, conv.id), eq(convs.workspaceId, me.workspaceId)))
       .returning({ id: convs.id, autoReplyOverride: convs.autoReplyOverride });
     if (!touched) throw notFound("Conversation not found");
     const [msg] = await tx
@@ -146,6 +224,7 @@ export async function saveHumanOutboundDeskMessage(
           target: target.target,
           isGroup: target.isGroup,
           isAutoReply: false,
+          authorizedByUserId: fields.senderId,
         },
         createdAt: now,
         updatedAt: now,

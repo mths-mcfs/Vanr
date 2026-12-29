@@ -493,6 +493,65 @@ describe("desk tools: admin-only, asked every time, never a secret", () => {
     SERVER_TEST_MS,
   );
 
+  test(
+    "configure_desk_bridge discloses filter reapproval in preview and rejects if the view filter changes before approval executes",
+    async () => {
+      const w = await world();
+      const base = await createDatabase(server.deps, {
+        workspaceId: w.workspaceId,
+        title: "Catalog",
+        actor: { type: "person", id: w.ana.user.id },
+        defs: [
+          { id: "p_name", name: "Name", type: "text" },
+          { id: "p_pub", name: "Public", type: "checkbox" },
+        ],
+        titlePropId: "p_name",
+      });
+      const [table] = await server.deps.db
+        .select()
+        .from(schema.dbTables)
+        .where(eq(schema.dbTables.databaseId, base.id));
+      const [view] = await server.deps.db
+        .select()
+        .from(schema.dbViews)
+        .where(eq(schema.dbViews.databaseId, base.id));
+      if (!table || !view) throw new Error("missing base view");
+      await server.deps.db
+        .update(schema.dbViews)
+        .set({ config: { filter: { prop: "p_pub", op: "eq", value: true } } })
+        .where(eq(schema.dbViews.id, view.id));
+
+      const owner = await w.session(w.ana);
+      const previews: string[] = [];
+      const mutateDuringApproval = {
+        async requestApproval(req: ApprovalRequest) {
+          previews.push(req.preview.body ?? "");
+          await server.deps.db
+            .update(schema.dbViews)
+            .set({ config: { filter: null } })
+            .where(eq(schema.dbViews.id, view.id));
+          return { id: "apr_mut", decision: "approved" as const, reason: null, byName: "Ana" };
+        },
+      };
+      const staleApproval = await owner.call(
+        "configure_desk_bridge",
+        {
+          bridge: w.bridgeId,
+          bases: [
+            { databaseId: base.id, viewIds: [view.id], columns: ["p_name"], reapproveViewFilters: true },
+          ],
+        },
+        mutateDuringApproval,
+      );
+      expect(previews[0]).toContain("reapprove view filters");
+      expect(previews[0]).toContain('"p_pub"');
+      expect(staleApproval.isError).toBe(true);
+      expect(staleApproval.content).toContain("no longer what was approved");
+      expect((await w.bridgeRow()).deskConfig.bases).toBeUndefined();
+    },
+    SERVER_TEST_MS,
+  );
+
   test("every tool's input schema is a plain object at the top", () => {
     for (const spec of toolSpecs(tools)) {
       expect([spec.name, spec.inputSchema.type]).toEqual([spec.name, "object"]);

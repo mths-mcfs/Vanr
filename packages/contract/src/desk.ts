@@ -1,3 +1,4 @@
+import type { BaseFilter } from "./bases.ts";
 import type { InjectionSignal } from "./browser.ts";
 import type { ProcessRunStatus } from "./processes.ts";
 
@@ -66,10 +67,34 @@ export interface DeskOutboundPersona {
   tone?: string | null;
 }
 
+export type DeskCatalogDriftReason =
+  | "snapshot_missing"
+  | "snapshot_corrupted"
+  | "view_missing"
+  | "filter_invalid"
+  | "view_filter_changed";
+
+export interface DeskViewFilterSnapshot {
+  filter: BaseFilter | null;
+  filterHash: string;
+  schemaVersion: number;
+  capturedAt: string;
+}
+
+export interface DeskBaseGrantInput {
+  columns: string[];
+  databaseId: string;
+  viewIds: string[];
+  reapproveViewFilters?: boolean;
+}
+
 export interface DeskBaseGrant {
   columns: string[];
   databaseId: string;
   viewIds: string[];
+  viewFilterSnapshots?: Record<string, DeskViewFilterSnapshot>;
+  viewFilterDrifted?: boolean;
+  driftedViewIds?: string[];
 }
 
 export type DeskWeekday = "MO" | "TU" | "WE" | "TH" | "FR" | "SA" | "SU";
@@ -125,6 +150,19 @@ export interface DeskOpenPolicy {
   pauseOnHumanReply?: boolean;
 }
 
+export interface DeskConfigInput {
+  bases?: DeskBaseGrantInput[];
+  calendarAvailability?: { calendarIds: string[] } | null;
+  debounceMs?: number;
+  model?: string;
+  tools?: string[];
+  openPolicy?: DeskOpenPolicy;
+  timezone?: string;
+  businessHours?: DeskBusinessHours | null;
+  processReplyTemplate?: string | null;
+  prefixTokenLimit?: number;
+}
+
 export interface DeskConfig {
   bases?: DeskBaseGrant[];
   calendarAvailability?: { calendarIds: string[] } | null;
@@ -156,6 +194,7 @@ export interface DeskBridge {
   intakeProcessId?: string | null;
   outboundPersona?: DeskOutboundPersona | null;
   deskConfig?: DeskConfig;
+  viewFilterDrifted?: boolean;
   destinationEpoch: number;
   version: number;
   webhookUrl: string;
@@ -198,7 +237,7 @@ export interface DeskBridgeInputFields {
   sectorId?: string | null;
   intakeProcessId?: string | null;
   outboundPersona?: DeskOutboundPersona | null;
-  deskConfig?: DeskConfig;
+  deskConfig?: DeskConfigInput;
 }
 
 export interface UpdateDeskBridgeInput extends DeskBridgeInputFields {
@@ -264,11 +303,20 @@ export interface DeskSectorCalendar {
   ownerName: string;
 }
 
+export interface DeskBridgeFilterDrift {
+  bridgeId: string;
+  databaseId: string;
+  viewIds: string[];
+  reasons: DeskCatalogDriftReason[];
+}
+
 export interface DeskSectorResources {
   sectorId: string;
   faq: { compiledAt: string; pages: DeskFaqPage[] };
   calendars: DeskSectorCalendar[];
   reachableBaseIds: string[];
+  viewFilterDrifted?: boolean;
+  driftedBridges?: DeskBridgeFilterDrift[];
 }
 
 export interface UpdateDeskConversationInput {

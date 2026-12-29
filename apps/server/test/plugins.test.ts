@@ -4926,14 +4926,14 @@ describe("Desk bridge plugin adapter", () => {
     expect(incoming.status).toBe(200);
     const convId = (incoming as { body: { conversationId: string } }).body.conversationId;
 
-    const convs = await call(member, "GET", `${w}/desk/conversations`);
+    const convs = await call(admin, "GET", `${w}/desk/conversations`);
     const conv = (
       convs.body.conversations as { id: string; externalKey: string; contactName: string }[]
     ).find((c) => c.id === convId);
     expect(conv?.externalKey).toBe("tg:777");
     expect(conv?.contactName).toBe("Maria Silva");
 
-    const sent = await call(member, "POST", `${w}/desk/conversations/${convId}/messages`, {
+    const sent = await call(admin, "POST", `${w}/desk/conversations/${convId}/messages`, {
       direction: "outbound",
       body: "Ola Maria!",
     });
@@ -4957,7 +4957,7 @@ describe("Desk bridge plugin adapter", () => {
     );
     expect(pausedIn.status).toBe(409);
 
-    const pausedOut = await call(member, "POST", `${w}/desk/conversations/${convId}/messages`, {
+    const pausedOut = await call(admin, "POST", `${w}/desk/conversations/${convId}/messages`, {
       direction: "outbound",
       body: "Should fail",
     });
@@ -5047,7 +5047,7 @@ describe("Desk bridge plugin adapter", () => {
     );
     expect(inbound.status).toBe(200);
     const convId = (inbound as { body: { conversationId: string } }).body.conversationId;
-    const sent = await call(member, "POST", `${w}/desk/conversations/${convId}/messages`, {
+    const sent = await call(admin, "POST", `${w}/desk/conversations/${convId}/messages`, {
       direction: "outbound",
       body: "Oi pessoal!",
     });
@@ -5494,7 +5494,7 @@ describe("Desk bridge plugin adapter", () => {
     const lowerConv = (lowerIn as { body: { conversationId: string } }).body.conversationId;
     expect(upperConv).not.toBe(lowerConv);
 
-    const convs = await call(member, "GET", `${w}/desk/conversations`);
+    const convs = await call(admin, "GET", `${w}/desk/conversations`);
     const convList = convs.body.conversations as {
       id: string;
       externalKey: string;
@@ -5602,7 +5602,7 @@ describe("Desk bridge plugin adapter", () => {
     externalCalls.length = 0;
     const outMsg = await createDeskMessage(
       outboundDriftDeps,
-      { workspaceId, userId: member.user.id, role: "member", handle: "member" },
+      { workspaceId, userId: admin.user.id, role: "owner", handle: "admin" },
       upperConv,
       { direction: "outbound", body: "Blocked before step B" },
     );

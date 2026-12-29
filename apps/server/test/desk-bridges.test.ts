@@ -265,6 +265,7 @@ describe("WhatsApp Cloud webhooks, realtime events, internal notes & drafts", ()
       ).toBe(403);
       await call(t.admin, "POST", `${t.w}/desk/bridges/${bridgeId}/resume`);
 
+      await t.memberInSector();
       const sock = await TestSocket.open(t.member.browser, t.workspaceId);
       try {
         const stBody = waCloud({ phone: "pn-200", statusOnly: true });
@@ -328,7 +329,6 @@ describe("WhatsApp Cloud webhooks, realtime events, internal notes & drafts", ()
         expect([note.status, note.body.message.deliveryStatus]).toEqual([201, "internal"]);
         expect((await t.retryMsg(cid, note.body.message.id)).status).toBe(409);
 
-        await t.memberInSector();
         const drafted = await call(t.member, "POST", `${t.w}/desk/conversations/${cid}/draft`, {
           instruction: "[[reply:Checking your refund now.]]",
           saveAsNote: true,
@@ -415,6 +415,7 @@ describe("UAZAPI/Z-API, destination_epoch isolation, auto-reply & outbox crash s
     "auto-reply excludes internal notes; outbox handles 429/408/4xx/5xx, backoff pause & crash recovery",
     async () => {
       const t = await team();
+      await t.memberInSector();
       const { body: created } = await t.mkBridge({
         platform: "whatsapp",
         provider: "uazapi",
@@ -545,6 +546,7 @@ describe("Round 8 regression coverage", () => {
     "persisted retry budget across recovery, operator retry reset, held-response settlement event, transactional rollback, and GET 501 gate",
     async () => {
       const t = await team();
+      await t.memberInSector();
       const { body: created } = await t.mkBridge({
         platform: "whatsapp",
         provider: "uazapi",
@@ -553,6 +555,7 @@ describe("Round 8 regression coverage", () => {
         apiToken: synth("uaz", "r8", "tok", "01"),
         autoReplyEnabled: true,
         allowlist: ["5511977770000"],
+        sectorId: t.bound.sectorId,
       });
       const bridgeId: string = created.bridge.id;
       const hookUrl: string = created.tokenizedWebhookUrl;
@@ -662,6 +665,7 @@ describe("Round 8 regression coverage", () => {
         label: "R9Revoke",
         baseUrl: "https://uaz.example",
         apiToken: synth("uaz", "r9", "tok", "01"),
+        sectorId: t.bound.sectorId,
       });
       const revBridgeId: string = revCreated.bridge.id;
       const { conversationId: revCid } = (await (
@@ -679,7 +683,7 @@ describe("Round 8 regression coverage", () => {
       ).json()) as { conversationId: string };
       await settle(server);
       const revEvents: Record<string, unknown>[] = [];
-      const origToWs = server.deps.hub.toWorkspace.bind(server.deps.hub);
+      const origToUser = server.deps.hub.toUser.bind(server.deps.hub);
       let revRelease: (() => void) | undefined;
       try {
         let revStarted!: () => void;
@@ -697,10 +701,10 @@ describe("Round 8 regression coverage", () => {
         const revSend = await t.sendMsg(revCid, "outbound", "in-flight-during-revoke");
         expect(revSend.status).toBe(201);
         await onRevStart;
-        server.deps.hub.toWorkspace = ((wsId, ev) => {
+        server.deps.hub.toUser = ((wsId, userId, ev, opts) => {
           if (wsId === t.workspaceId) revEvents.push(ev as Record<string, unknown>);
-          return origToWs(wsId, ev);
-        }) as typeof server.deps.hub.toWorkspace;
+          return origToUser(wsId, userId, ev, opts);
+        }) as typeof server.deps.hub.toUser;
         expect((await call(t.admin, "DELETE", `${t.w}/desk/bridges/${revBridgeId}`)).status).toBe(204);
         revRelease?.();
         await settle(server);
@@ -714,7 +718,7 @@ describe("Round 8 regression coverage", () => {
           revEvents.some((e) => e.type === "desk.conversation_updated" && e.conversationId === revCid),
         ).toBe(false);
       } finally {
-        server.deps.hub.toWorkspace = origToWs;
+        server.deps.hub.toUser = origToUser;
         revRelease?.();
       }
 
@@ -842,6 +846,7 @@ describe("Round 8 regression coverage", () => {
       });
       await server.deps.db.insert(schema.externalMessages).values(bulk);
 
+      await t.memberInSector();
       const pDef = await call(t.member, "GET", `${t.w}/desk/conversations/${convId}/messages`);
       expect(pDef.body.messages).toHaveLength(100);
       expect([pDef.body.messages[0].body, pDef.body.messages.at(-1).body]).toEqual(["msg-106", "msg-205"]);
@@ -893,7 +898,6 @@ describe("Round 8 regression coverage", () => {
         })
         .where(eq(schema.externalConversations.id, advCid));
 
-      await t.memberInSector();
       const prompts: string[] = [];
       const origComplete = server.deps.runtime.completeForSector.bind(server.deps.runtime);
       server.deps.runtime.completeForSector = (async (req) => {

@@ -9,6 +9,7 @@ import {
   recoverPendingDeskDeliveries,
 } from "../src/integrations/desk-bridges";
 import type { RunningServer } from "../src/server";
+import { seedDeskSector } from "./desk-kit";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
 import { call, ws } from "./route-calls";
 import { memberOf, seedWorkspace } from "./seed";
@@ -46,10 +47,13 @@ async function team() {
   const admin = await signedIn(server, "Ana", `ana${n}@media.test`);
   const { workspaceId } = await seedWorkspace(server, admin);
   const member = await memberOf(server, workspaceId, "Beto", `beto${n}@media.test`);
+  const sectorId = await seedDeskSector(server, workspaceId);
+  await server.deps.db.insert(schema.sectorMembers).values({ workspaceId, sectorId, userId: member.user.id });
   const w = ws(workspaceId);
-  const mkBridge = (body: Record<string, unknown>) => call(admin, "POST", `${w}/desk/bridges`, body);
+  const mkBridge = (body: Record<string, unknown>) =>
+    call(admin, "POST", `${w}/desk/bridges`, { sectorId, ...body });
   const msgsOf = async (cid: string) =>
-    (await call(member, "GET", `${w}/desk/conversations/${cid}/messages`)).body.messages as {
+    (await call(admin, "GET", `${w}/desk/conversations/${cid}/messages`)).body.messages as {
       id: string;
       externalMessageId: string | null;
       body: string;
@@ -60,7 +64,7 @@ async function team() {
       deliveryError: string | null;
     }[];
   const convOf = async (cid: string) =>
-    (await call(member, "GET", `${w}/desk/conversations/${cid}`)).body.conversation as {
+    (await call(admin, "GET", `${w}/desk/conversations/${cid}`)).body.conversation as {
       id: string;
       lastMessagePreview: string | null;
     };
@@ -793,7 +797,7 @@ describe("Desk bridges media", () => {
         subject: "Attachments",
       });
       externalCalls.length = 0;
-      const rejected = await call(t.member, "POST", `${t.w}/desk/conversations/${convId}/messages`, {
+      const rejected = await call(t.admin, "POST", `${t.w}/desk/conversations/${convId}/messages`, {
         direction: "outbound",
         body: "See attached",
         attachments: [{ kind: "image", url: "https://cdn.example/email.png", name: "email.png" }],
