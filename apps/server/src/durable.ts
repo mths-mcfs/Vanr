@@ -11,6 +11,7 @@ export interface DurableConfig {
   url: string;
   version: string;
   poolSize: number;
+  executorId?: string;
 }
 
 /** Uses non-blocking `pg_try_advisory_lock` loop because `CREATE INDEX CONCURRENTLY` deadlocks against blocking locks. */
@@ -185,6 +186,7 @@ export async function launchDurable(cfg: DurableConfig): Promise<{ stop(): Promi
       systemDatabaseSchemaName: DURABLE_SCHEMA,
       systemDatabasePoolSize: cfg.poolSize,
       applicationVersion: cfg.version,
+      ...(cfg.executorId ? { executorID: cfg.executorId } : {}),
       runMigrations: false,
       logLevel: "warn",
     });

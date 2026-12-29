@@ -39,7 +39,7 @@ import {
   stopInfo,
   type UnresolvedFinish,
 } from "./state";
-import { createSweeper, type Sweeper } from "./sweep";
+import { createSweeper, type StartBackgroundOptions, type Sweeper } from "./sweep";
 import type { ApprovalOutcome, ApprovalRequest } from "./tools";
 
 export {
@@ -122,8 +122,8 @@ export class AgentRuntime implements RuntimePort {
     return cleanupInterruptedRuns(this.host);
   }
 
-  startBackground(): Promise<void> {
-    return this.sweeper.startBackground();
+  startBackground(opts?: StartBackgroundOptions): Promise<void> {
+    return this.sweeper.startBackground(opts);
   }
 
   async start(): Promise<void> {

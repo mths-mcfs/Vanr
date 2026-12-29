@@ -109,6 +109,7 @@ function plainFields(from: object, walk: Walk, depth: number): Record<string, un
     try {
       return plain(Reflect.get(from, key), walk, depth + 1);
     } catch {
+      walk.left--;
       return UNREADABLE;
     }
   };
@@ -198,8 +199,11 @@ const write =
   (msg: string, fields: Record<string, unknown> = {}): void => {
     const ctx = getLogContext();
     logger[level](withoutParams(msg), () => {
-      const merged = ctx ? { ...ctx, ...fields } : fields;
-      return plainFields(merged, { path: new Set([fields]), left: MAX_VALUES }, 0);
+      if (!ctx) return plainFields(fields, { path: new Set([fields]), left: MAX_VALUES }, 0);
+      const sanitizedCtx = plainFields(ctx, { path: new Set([ctx]), left: MAX_VALUES }, 0);
+      const budget = Math.max(1, MAX_VALUES - Object.keys(sanitizedCtx).length);
+      const sanitized = plainFields(fields, { path: new Set([fields]), left: budget }, 0);
+      return { ...sanitizedCtx, ...sanitized };
     });
   };
 

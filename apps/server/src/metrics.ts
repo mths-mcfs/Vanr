@@ -97,7 +97,12 @@ export function normalizeRoutePath(rawPath: string): string {
 
   for (let i = 0; i < segments.length; i++) {
     const segment = segments[i];
-    if (segment !== undefined && isDynamicSegment(segment)) segments[i] = ":id";
+    if (segment === undefined) continue;
+    if (segments[i - 1] === "runner-pairings" && segment !== "token" && !segment.startsWith(":")) {
+      segments[i] = ":id";
+      continue;
+    }
+    if (isDynamicSegment(segment)) segments[i] = ":id";
   }
   return `/${segments.join("/")}`;
 }
@@ -154,6 +159,7 @@ export class MetricsRegistry {
   private aiCostUsdTotal = 0;
 
   private boundedRoute(rawPath: string): string {
+    if (rawPath === OTHER_ROUTE_LABEL) return OTHER_ROUTE_LABEL;
     const route = normalizeRoutePath(rawPath);
     if (this.knownRoutes.has(route)) return route;
     if (this.knownRoutes.size < MAX_ROUTE_LABELS) {

@@ -28,6 +28,7 @@ import type { Mailer } from "./mailer";
 import type { MessageRow } from "./messages";
 import type { PushSender } from "./notify/push";
 import type { ProcessMotor } from "./processes/motor";
+import type { AsyncRateLimitStore } from "./rate-limit";
 import type { Hub } from "./realtime/hub";
 import type { ComputerProvider } from "./runners/cloud-provider";
 import type { RunnerHub } from "./runners/hub";
@@ -67,6 +68,7 @@ export interface AppDeps {
   assignmentVerifier?: Verifier;
   /** Unset in hand-built test deps (process routes return 503). */
   processes?: ProcessMotor;
+  rateLimitStore?: AsyncRateLimitStore;
 }
 
 export interface CompleteInput {

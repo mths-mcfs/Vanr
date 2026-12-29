@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { acquireWithRetry, INSTANCE_LOCK, InstanceLocked } from "../src/instance-lock";
+import { acquireWithRetry, executorLockKey, INSTANCE_LOCK, InstanceLocked } from "../src/instance-lock";
 
 describe("instance-lock", () => {
   test("preserves INSTANCE_LOCK key and InstanceLocked error messages", () => {
@@ -139,5 +139,32 @@ describe("instance-lock", () => {
       }),
     ).rejects.toMatchObject({ name: "AbortError" });
     expect(Date.now() - startedAt).toBeLessThan(1_000);
+  });
+
+  test("acquireWithRetry rejects when aborted while tryLock is in flight and resolves true", async () => {
+    const controller = new AbortController();
+    let resolveTryLock!: (value: boolean) => void;
+    const pending = acquireWithRetry(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveTryLock = resolve;
+        }),
+      { waitMs: 500, signal: controller.signal },
+    );
+
+    controller.abort();
+    resolveTryLock(true);
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  test("executorLockKey derives deterministic distinct non-reserved 63-bit keys", () => {
+    const a1 = executorLockKey("replica-a");
+    const a2 = executorLockKey("replica-a");
+    const b = executorLockKey("replica-b");
+    expect(a1).toBe(a2);
+    expect(a1).not.toBe(b);
+    expect(a1).toBeGreaterThan(0n);
+    expect(a1).toBeLessThanOrEqual(0x7fff_ffff_ffff_ffffn);
+    expect(a1).not.toBe(BigInt(INSTANCE_LOCK));
   });
 });

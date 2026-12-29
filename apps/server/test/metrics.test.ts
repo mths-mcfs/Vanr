@@ -46,6 +46,18 @@ describe("normalizeRoutePath", () => {
     ["/api/v1/hooks/agent-mail", "/api/v1/hooks/agent-mail"],
     ["/api/v1/hooks/google-calendar", "/api/v1/hooks/google-calendar"],
     ["/api/v1/hooks/agent-mail/extra-secret", "/api/v1/hooks/agent-mail/:id"],
+    ["/api/v1/runner-pairings/A3K9P2", "/api/v1/runner-pairings/:id"],
+    ["/api/v1/runner-pairings/A3K9P2/deny", "/api/v1/runner-pairings/:id/deny"],
+    [
+      "/api/v1/workspaces/ws_1/runner-pairings/A3K9P2/confirm",
+      "/api/v1/workspaces/:id/runner-pairings/:id/confirm",
+    ],
+    ["/api/v1/runner-pairings/token", "/api/v1/runner-pairings/token"],
+    ["/api/v1/runner-pairings/:pairingCode", "/api/v1/runner-pairings/:pairingCode"],
+    [
+      "/api/v1/workspaces/:workspaceId/runner-pairings/:pairingCode/confirm",
+      "/api/v1/workspaces/:workspaceId/runner-pairings/:pairingCode/confirm",
+    ],
   ])("%s -> %s", (input, expected) => {
     expect(normalizeRoutePath(input)).toBe(expected);
   });
@@ -80,6 +92,7 @@ describe("MetricsRegistry", () => {
 
   test("caps distinct route labels at MAX_ROUTE_LABELS and funnels overflow into __other__", () => {
     const registry = createMetricsRegistry();
+    registry.recordHttpRequest({ method: "GET", path: OTHER_ROUTE_LABEL, status: 404, durationMs: 1 });
     for (let i = 0; i < MAX_ROUTE_LABELS; i++) {
       registry.recordHttpRequest({ method: "GET", path: `/api/v1/route-${i}`, status: 200, durationMs: 5 });
     }
@@ -101,7 +114,7 @@ describe("MetricsRegistry", () => {
     expect(routes.has(OTHER_ROUTE_LABEL)).toBe(true);
 
     const overflow = snap.httpRequests.find((entry) => entry.route === OTHER_ROUTE_LABEL);
-    expect(overflow).toEqual({ method: "GET", route: OTHER_ROUTE_LABEL, statusClass: "4xx", count: 15 });
+    expect(overflow).toEqual({ method: "GET", route: OTHER_ROUTE_LABEL, statusClass: "4xx", count: 16 });
     const first = snap.httpRequests.find((entry) => entry.route === "/api/v1/route-0");
     expect(first?.count).toBe(2);
 

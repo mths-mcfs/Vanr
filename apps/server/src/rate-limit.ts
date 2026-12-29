@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { log } from "./logger";
+
 export interface RateLimitConfig {
   max: number;
   windowMs: number;
@@ -32,16 +35,31 @@ export interface AsyncRateLimitStore {
   take(key: string, now: number, window: RateLimitWindow): Promise<RateLimitVerdict>;
 }
 
-export interface SqlExecutor {
+export interface SqlQueryExecutor {
   unsafe<T extends unknown[] = Record<string, unknown>[]>(
     query: string,
     parameters?: (string | number | boolean | null)[],
   ): Promise<T>;
 }
 
+export interface SqlExecutor extends SqlQueryExecutor {
+  begin<T>(fn: (tx: SqlQueryExecutor) => Promise<T>): Promise<T>;
+}
+
 const DEFAULT_MAX_BUCKETS = 10_000;
 const DEFAULT_TABLE_NAME = "vanr_rate_limits";
 const TABLE_NAME_RE = /^[a-z_][a-z0-9_]{0,62}$/;
+const RESERVED_LOCK_MIN = 7_310_010n;
+const RESERVED_LOCK_MAX = 7_310_029n;
+
+export function rateLimitLockKey(tableName: string): bigint {
+  const digest = createHash("sha256").update(`vanr:rate_limit:${tableName}`, "utf8").digest();
+  let key = digest.readBigUInt64BE(0) & 0x7fff_ffff_ffff_ffffn;
+  if (key === 0n || (key >= RESERVED_LOCK_MIN && key <= RESERVED_LOCK_MAX)) {
+    key += 1_000_000n;
+  }
+  return key;
+}
 
 function resolveWindow(config: RateLimitConfig): RateLimitWindow {
   return {
@@ -151,6 +169,55 @@ export function createAsyncSlidingWindowLimiter(
   };
 }
 
+export async function checkSharedOrLocal(
+  shared: AsyncRateLimitStore | undefined,
+  local: SlidingWindowLimiter,
+  config: RateLimitConfig,
+  namespace: string,
+  key: string,
+  now: number,
+): Promise<RateLimitVerdict> {
+  if (!shared) return local.check(key, now);
+  const window = resolveWindow(config);
+  try {
+    return await shared.check(`${namespace}:${key}`, now, window);
+  } catch (err) {
+    log.warn("rate_limit.store_error", { op: "check", namespace, err });
+    return { ok: false, retryAfterSeconds: defaultRetryAfter(window.windowMs) };
+  }
+}
+
+export async function takeSharedOrLocal(
+  shared: AsyncRateLimitStore | undefined,
+  local: SlidingWindowLimiter,
+  config: RateLimitConfig,
+  namespace: string,
+  key: string,
+  now: number,
+): Promise<RateLimitVerdict> {
+  if (!shared) return local.take(key, now);
+  const window = resolveWindow(config);
+  try {
+    return await shared.take(`${namespace}:${key}`, now, window);
+  } catch (err) {
+    log.warn("rate_limit.store_error", { op: "take", namespace, err });
+    return { ok: false, retryAfterSeconds: defaultRetryAfter(window.windowMs) };
+  }
+}
+
+export interface BoundRateLimiter {
+  check(shared: AsyncRateLimitStore | undefined, key: string, now: number): Promise<RateLimitVerdict>;
+  take(shared: AsyncRateLimitStore | undefined, key: string, now: number): Promise<RateLimitVerdict>;
+}
+
+export function createBoundRateLimiter(config: RateLimitConfig, namespace: string): BoundRateLimiter {
+  const local = createSlidingWindowLimiter(config);
+  return {
+    check: (shared, key, now) => checkSharedOrLocal(shared, local, config, namespace, key, now),
+    take: (shared, key, now) => takeSharedOrLocal(shared, local, config, namespace, key, now),
+  };
+}
+
 interface TakeRow {
   allowed?: unknown;
   soonest_expires_at?: unknown;
@@ -170,6 +237,8 @@ export function createPostgresRateLimitStore(
     throw new Error(`Invalid rate limit table name: ${tableName}`);
   }
   const quotedTable = `"${tableName}"`;
+  const lockKey = rateLimitLockKey(tableName).toString();
+  const lockSql = "SELECT pg_advisory_xact_lock($1::bigint)";
   const checkSql = `SELECT hits FROM ${quotedTable} WHERE bucket_key = $1`;
   const takeSql = [
     `WITH pruned AS (DELETE FROM ${quotedTable} WHERE expires_at <= $2::bigint AND bucket_key <> $1),`,
@@ -219,13 +288,10 @@ export function createPostgresRateLimitStore(
       if (window.max <= 0 || window.maxBuckets <= 0) {
         return { ok: false, retryAfterSeconds: defaultRetryAfter(window.windowMs) };
       }
-      const rows = await sql.unsafe<TakeRow[]>(takeSql, [
-        key,
-        now,
-        window.windowMs,
-        window.max,
-        window.maxBuckets,
-      ]);
+      const rows = await sql.begin(async (tx) => {
+        await tx.unsafe(lockSql, [lockKey]);
+        return tx.unsafe<TakeRow[]>(takeSql, [key, now, window.windowMs, window.max, window.maxBuckets]);
+      });
       const row = rows[0];
       if (!row) {
         return { ok: false, retryAfterSeconds: defaultRetryAfter(window.windowMs) };

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createRealtime, type SocketLike } from "@vanr/client";
 import type postgres from "postgres";
 import {
   type BrokerEnvelope,
@@ -111,9 +112,10 @@ describe("realtime broker", () => {
     expect(Buffer.byteLength(encodedCompact, "utf8")).toBeLessThanOrEqual(MAX_PG_NOTIFY_BYTES);
     expect(decodeBrokerEnvelope(encodedCompact)).toEqual({
       originNodeId: "node_a",
-      kind: "channel",
+      kind: "resync",
+      scope: "channel",
       channelId: "ch_1",
-      event: { type: "resync_required", originalType: "message.posted" },
+      originalType: "message.posted",
     });
   });
 
@@ -357,9 +359,10 @@ describe("realtime broker", () => {
     expect(Buffer.byteLength(sent[0]?.payload ?? "", "utf8")).toBeLessThanOrEqual(MAX_PG_NOTIFY_BYTES);
     expect(decodeBrokerEnvelope(sent[0]?.payload ?? "")).toEqual({
       originNodeId: "node_a",
-      kind: "channel",
+      kind: "resync",
+      scope: "channel",
       channelId: "ch_big",
-      event: { type: "resync_required", originalType: "wiki.updated" },
+      originalType: "wiki.updated",
     });
 
     onNotify("{bad-json");
@@ -396,5 +399,128 @@ describe("realtime broker", () => {
       }),
     ).rejects.toThrow("listen failed");
     expect(failedEnds).toBe(1);
+  });
+
+  test("propagates channel removal, workspace removal, and sign-out across hubs before subsequent events", async () => {
+    const broker = createInMemoryBroker();
+    const hubA = new Hub({ broker, nodeId: "node_a" });
+    const hubB = new Hub({ broker, nodeId: "node_b" });
+
+    const cChannel = await connectTo(hubB, "w1", "u_chan", "s_chan");
+    const cWorkspace = await connectTo(hubB, "w1", "u_ws", "s_ws");
+    const cSession = await connectTo(hubB, "w1", "u_sess", "s_sess");
+    const closedCodes: Record<string, number> = {};
+    cWorkspace.ws.addEventListener("close", (ev) => {
+      closedCodes.ws = ev.code;
+    });
+    cSession.ws.addEventListener("close", (ev) => {
+      closedCodes.sess = ev.code;
+    });
+
+    hubB.subscribe(cChannel.socket, "ch_priv");
+    hubB.subscribe(cWorkspace.socket, "ch_priv");
+    hubB.subscribe(cSession.socket, "ch_priv");
+
+    hubA.dropUser("w1", "u_chan", "ch_priv");
+    hubA.toChannel("ch_priv", { type: "message.posted", secret: "after-channel-drop" });
+
+    hubA.dropUser("w1", "u_ws");
+    hubA.toWorkspace("w1", { type: "workspace.updated", secret: "after-ws-drop" });
+
+    hubA.dropSession("s_sess");
+    hubA.toChannel("ch_priv", { type: "message.posted", secret: "after-session-drop" });
+
+    await settle();
+
+    expect(cChannel.frames).toContainEqual({ type: "unsubscribed", channelId: "ch_priv" });
+    expect(JSON.stringify(cChannel.frames)).not.toContain("after-channel-drop");
+    expect(JSON.stringify(cChannel.frames)).not.toContain("after-session-drop");
+    expect(closedCodes.ws).toBe(4003);
+    expect(closedCodes.sess).toBe(4401);
+    expect(JSON.stringify(cWorkspace.frames)).not.toContain("after-ws-drop");
+    expect(JSON.stringify(cSession.frames)).not.toContain("after-session-drop");
+
+    cChannel.ws.close();
+    await hubA.close();
+    await hubB.close();
+    await broker.close();
+  });
+
+  test("oversized channel, user, and workspace broker events trigger real RealtimeClient resync with zero ignored frames", async () => {
+    const encodedBroker: RealtimeBroker = (() => {
+      const handlers = new Set<(env: BrokerEnvelope) => void>();
+      return {
+        publish(envelope) {
+          const decoded = decodeBrokerEnvelope(encodeBrokerEnvelope(envelope));
+          if (!decoded) return;
+          for (const h of [...handlers]) h(decoded);
+        },
+        subscribe(handler) {
+          handlers.add(handler);
+          return () => handlers.delete(handler);
+        },
+        async close() {
+          handlers.clear();
+        },
+      };
+    })();
+
+    const hubA = new Hub({ broker: encodedBroker, nodeId: "node_a" });
+    const hubB = new Hub({ broker: encodedBroker, nodeId: "node_b" });
+
+    let clientSocket!: SocketLike;
+    const ignored: unknown[] = [];
+    const channelResyncs: { channelId: string; reason: string }[] = [];
+    let reconnects = 0;
+
+    const client = createRealtime({
+      baseUrl: `http://localhost:${server.port}`,
+      workspaceId: "w_big",
+      createSocket: () => {
+        const fake: SocketLike = {
+          readyState: 1,
+          send() {},
+          close() {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        };
+        clientSocket = fake;
+        return fake;
+      },
+      onIgnoredFrame: (info) => ignored.push(info),
+      onChannelResync: (channelId, reason) => channelResyncs.push({ channelId, reason }),
+      onReconnect: () => {
+        reconnects++;
+      },
+    });
+    client.start();
+    clientSocket.onopen?.({});
+    clientSocket.onmessage?.({ data: JSON.stringify({ type: "ready", workspaceId: "w_big", userId: "u1" }) });
+    client.subscribe("ch_big");
+
+    const remoteConn = await connectTo(hubB, "w_big", "u1", "s_big");
+    hubB.subscribe(remoteConn.socket, "ch_big");
+
+    const huge = "x".repeat(MAX_PG_NOTIFY_BYTES + 500);
+    hubA.toChannel("ch_big", { type: "message.posted", body: huge });
+    hubA.toUser("w_big", "u1", { type: "notification.created", body: huge });
+    hubA.toWorkspace("w_big", { type: "workspace.updated", body: huge });
+
+    await settle();
+    for (const frame of remoteConn.frames) {
+      clientSocket.onmessage?.({ data: JSON.stringify(frame) });
+    }
+
+    expect(ignored).toEqual([]);
+    expect(channelResyncs).toEqual([{ channelId: "ch_big", reason: "evicted" }]);
+    expect(reconnects).toBe(2);
+
+    client.stop();
+    remoteConn.ws.close();
+    await hubA.close();
+    await hubB.close();
+    await encodedBroker.close();
   });
 });

@@ -1,9 +1,23 @@
+import { createHash } from "node:crypto";
 import postgres from "postgres";
 
 export const INSTANCE_LOCK = 7_310_012;
+const RESERVED_LOCK_MIN = 7_310_010n;
+const RESERVED_LOCK_MAX = 7_310_029n;
+
+export type InstanceLockMode = "exclusive" | "shared";
+
+export function executorLockKey(instanceId: string): bigint {
+  const digest = createHash("sha256").update(`vanr:executor:${instanceId}`, "utf8").digest();
+  let key = digest.readBigUInt64BE(0) & 0x7fff_ffff_ffff_ffffn;
+  if (key === 0n || (key >= RESERVED_LOCK_MIN && key <= RESERVED_LOCK_MAX)) {
+    key += 1_000_000n;
+  }
+  return key;
+}
 
 export class InstanceLocked extends Error {
-  constructor(lockKey: number = INSTANCE_LOCK) {
+  constructor(lockKey: number | bigint = INSTANCE_LOCK) {
     super(
       lockKey === INSTANCE_LOCK
         ? `A server instance already runs on this database (advisory lock ${INSTANCE_LOCK} is held). ` +
@@ -23,7 +37,8 @@ export interface HoldInstanceLockOptions {
   pollMs?: number;
   signal?: AbortSignal;
   onWaiting?: (info: { elapsedMs: number; attempt: number }) => void;
-  lockKey?: number;
+  lockKey?: number | bigint;
+  mode?: InstanceLockMode;
   applicationName?: string;
 }
 
@@ -77,7 +92,9 @@ export async function acquireWithRetry(
   while (true) {
     if (signal?.aborted) throw abortError(signal);
     attempt++;
-    if (await tryLock()) return true;
+    const locked = await tryLock();
+    if (signal?.aborted) throw abortError(signal);
+    if (locked) return true;
     const current = now();
     const remainingMs = deadline - current;
     if (waitMs === 0 || remainingMs <= 0) return false;
@@ -93,6 +110,8 @@ export async function holdInstanceLock(
   opts: HoldInstanceLockOptions = {},
 ): Promise<InstanceLock> {
   const lockKey = opts.lockKey ?? INSTANCE_LOCK;
+  const lockParam = typeof lockKey === "bigint" ? lockKey.toString() : lockKey;
+  const mode = opts.mode ?? "exclusive";
   const applicationName = opts.applicationName ?? "vanr_instance";
   let acquired = false;
   let releasing = false;
@@ -111,7 +130,10 @@ export async function holdInstanceLock(
   let ok = false;
   try {
     ok = await acquireWithRetry(async () => {
-      const [row] = await sql<{ ok: boolean }[]>`select pg_try_advisory_lock(${lockKey}) as ok`;
+      const [row] =
+        mode === "shared"
+          ? await sql<{ ok: boolean }[]>`select pg_try_advisory_lock_shared(${lockParam}::bigint) as ok`
+          : await sql<{ ok: boolean }[]>`select pg_try_advisory_lock(${lockParam}::bigint) as ok`;
       return row?.ok === true;
     }, opts);
   } finally {
@@ -128,7 +150,10 @@ export async function holdInstanceLock(
     async release() {
       if (releasing) return;
       releasing = true;
-      await sql`select pg_advisory_unlock(${lockKey})`.catch(() => null);
+      await (mode === "shared"
+        ? sql`select pg_advisory_unlock_shared(${lockParam}::bigint)`
+        : sql`select pg_advisory_unlock(${lockParam}::bigint)`
+      ).catch(() => null);
       await sql.end({ timeout: 5 });
     },
   };

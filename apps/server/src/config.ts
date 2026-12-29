@@ -122,6 +122,8 @@ const EnvSchema = z.object({
   INSTANCE_LOCK_WAIT_MS: z.coerce.number().int().min(0).max(300_000).default(0),
   DRAIN_GRACE_MS: z.coerce.number().int().min(0).max(60_000).default(0),
   INSTANCE_MODE: z.enum(["single", "cluster"]).default("single"),
+  INSTANCE_ID: z.string().optional(),
+  DBOS__VMID: z.string().optional(),
   REALTIME_BROKER: z.enum(["memory", "postgres"]).default("memory"),
 });
 
@@ -163,6 +165,7 @@ export interface Config {
   metricsToken: string | null;
   cluster: {
     mode: "single" | "cluster";
+    instanceId: string | null;
     instanceLockWaitMs: number;
     drainGraceMs: number;
     realtimeBroker: "memory" | "postgres";
@@ -295,8 +298,16 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
   const trustedOrigins = parseOrigins(e.TRUSTED_ORIGINS);
   if (production && !trustedOrigins.length)
     throw new Error("TRUSTED_ORIGINS is required in production (comma-separated origins)");
+  const rawInstanceId = e.INSTANCE_ID?.trim() || e.DBOS__VMID?.trim() || null;
+  if (rawInstanceId && !/^[A-Za-z0-9._-]{1,64}$/.test(rawInstanceId)) {
+    throw new Error("INSTANCE_ID must be 1..64 characters of [A-Za-z0-9._-]");
+  }
   if (e.INSTANCE_MODE === "cluster" && !e.DATABASE_URL)
     throw new Error("INSTANCE_MODE=cluster requires DATABASE_URL (Postgres)");
+  if (e.INSTANCE_MODE === "cluster" && (!rawInstanceId || rawInstanceId === "local"))
+    throw new Error(
+      "INSTANCE_MODE=cluster requires a stable non-'local' INSTANCE_ID (or DBOS__VMID) per replica",
+    );
   if (e.REALTIME_BROKER === "postgres" && !e.DATABASE_URL)
     throw new Error("REALTIME_BROKER=postgres requires DATABASE_URL (Postgres)");
   return {
@@ -340,6 +351,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     metricsToken: e.METRICS_TOKEN?.trim() || null,
     cluster: {
       mode: e.INSTANCE_MODE,
+      instanceId: rawInstanceId,
       instanceLockWaitMs: e.INSTANCE_LOCK_WAIT_MS,
       drainGraceMs: e.DRAIN_GRACE_MS,
       realtimeBroker: e.REALTIME_BROKER,

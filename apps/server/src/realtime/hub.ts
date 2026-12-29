@@ -371,6 +371,11 @@ export class Hub implements Publisher {
   }
 
   dropSession(sessionId: string): void {
+    this.dropSessionLocal(sessionId);
+    this.publishBroker({ originNodeId: this.nodeId, kind: "drop_session", sessionId });
+  }
+
+  private dropSessionLocal(sessionId: string): void {
     for (const ws of this.sockets()) if (ws.data.sessionId === sessionId) this.cut(ws, 4401, "session ended");
     this.sessionBudgets.delete(sessionId);
     this.pruneExpiredReplayBudgets();
@@ -389,6 +394,17 @@ export class Hub implements Publisher {
   }
 
   dropUser(workspaceId: string, userId: string, channelId?: string): void {
+    this.dropUserLocal(workspaceId, userId, channelId);
+    this.publishBroker({
+      originNodeId: this.nodeId,
+      kind: "drop_user",
+      workspaceId,
+      userId,
+      ...(channelId ? { channelId } : {}),
+    });
+  }
+
+  private dropUserLocal(workspaceId: string, userId: string, channelId?: string): void {
     for (const ws of [...(this.byUser.get(`${workspaceId}:${userId}`) ?? [])]) {
       for (const lost of channelId ? [channelId] : [...ws.data.channels]) {
         if (!ws.data.channels.has(lost)) continue;
@@ -496,16 +512,83 @@ export class Hub implements Publisher {
 
   private applyRemote(envelope: BrokerEnvelope): void {
     if (envelope.originNodeId === this.nodeId) return;
-    if (envelope.kind === "channel" && envelope.channelId) {
+    if (envelope.kind === "drop_session") {
+      this.dropSessionLocal(envelope.sessionId);
+      return;
+    }
+    if (envelope.kind === "drop_user") {
+      this.dropUserLocal(envelope.workspaceId, envelope.userId, envelope.channelId);
+      return;
+    }
+    if (envelope.kind === "resync") {
+      this.deliverResync(envelope);
+      return;
+    }
+    if (envelope.kind === "channel") {
       this.deliverChannel(envelope.channelId, envelope.event, envelope.exceptUserId);
       return;
     }
-    if (envelope.kind === "user" && envelope.workspaceId && envelope.userId) {
+    if (envelope.kind === "user") {
       this.deliverUser(envelope.workspaceId, envelope.userId, envelope.event, envelope.channelId);
       return;
     }
-    if (envelope.kind === "workspace" && envelope.workspaceId) {
+    if (envelope.kind === "workspace") {
       this.deliverWorkspace(envelope.workspaceId, envelope.event);
+    }
+  }
+
+  private bumpChannelForResync(channelId: string): number {
+    let stream = this.streams.get(channelId);
+    if (!stream) {
+      stream = { nextSeq: 1, buffer: [] };
+      this.streams.set(channelId, stream);
+    }
+    const seq = stream.nextSeq++;
+    stream.buffer.length = 0;
+    return seq;
+  }
+
+  private deliverResync(envelope: Extract<BrokerEnvelope, { kind: "resync" }>): void {
+    if (envelope.scope === "channel" && envelope.channelId) {
+      const seq = this.bumpChannelForResync(envelope.channelId);
+      const frame = JSON.stringify({
+        type: "subscribed",
+        channelId: envelope.channelId,
+        epoch: this.streamEpoch,
+        seq,
+        resync: true,
+        reason: "evicted",
+      });
+      for (const ws of this.byChannel.get(envelope.channelId) ?? []) {
+        if (envelope.exceptUserId && ws.data.userId === envelope.exceptUserId) continue;
+        send(ws, frame);
+      }
+      return;
+    }
+    if (envelope.scope === "user" && envelope.workspaceId && envelope.userId) {
+      if (envelope.channelId) {
+        const seq = this.bumpChannelForResync(envelope.channelId);
+        const channelFrame = JSON.stringify({
+          type: "subscribed",
+          channelId: envelope.channelId,
+          epoch: this.streamEpoch,
+          seq,
+          resync: true,
+          reason: "evicted",
+        });
+        const fallbackFrame = JSON.stringify({ type: "resync", scope: "user" });
+        for (const ws of this.byUser.get(`${envelope.workspaceId}:${envelope.userId}`) ?? []) {
+          send(ws, ws.data.channels.has(envelope.channelId) ? channelFrame : fallbackFrame);
+        }
+        return;
+      }
+      const frame = JSON.stringify({ type: "resync", scope: "user" });
+      for (const ws of this.byUser.get(`${envelope.workspaceId}:${envelope.userId}`) ?? []) send(ws, frame);
+      return;
+    }
+    if (envelope.scope === "workspace" && envelope.workspaceId) {
+      const frame = JSON.stringify({ type: "resync", scope: "workspace" });
+      for (const ws of this.byWorkspace.get(envelope.workspaceId) ?? []) send(ws, frame);
     }
   }
 

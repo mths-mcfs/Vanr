@@ -5,15 +5,50 @@ import type { RealtimeEvent } from "./hub";
 export const MAX_PG_NOTIFY_BYTES = 7_500;
 export const PG_REALTIME_CHANNEL = "vanr_realtime";
 
-export interface BrokerEnvelope {
-  originNodeId: string;
-  kind: "channel" | "user" | "workspace";
-  channelId?: string;
-  workspaceId?: string;
-  userId?: string;
-  exceptUserId?: string;
-  event: RealtimeEvent;
-}
+export type BrokerEnvelope =
+  | {
+      originNodeId: string;
+      kind: "channel";
+      channelId: string;
+      exceptUserId?: string;
+      event: RealtimeEvent;
+    }
+  | {
+      originNodeId: string;
+      kind: "user";
+      workspaceId: string;
+      userId: string;
+      channelId?: string;
+      event: RealtimeEvent;
+    }
+  | {
+      originNodeId: string;
+      kind: "workspace";
+      workspaceId: string;
+      event: RealtimeEvent;
+    }
+  | {
+      originNodeId: string;
+      kind: "resync";
+      scope: "channel" | "user" | "workspace";
+      channelId?: string;
+      workspaceId?: string;
+      userId?: string;
+      exceptUserId?: string;
+      originalType?: string;
+    }
+  | {
+      originNodeId: string;
+      kind: "drop_session";
+      sessionId: string;
+    }
+  | {
+      originNodeId: string;
+      kind: "drop_user";
+      workspaceId: string;
+      userId: string;
+      channelId?: string;
+    };
 
 export interface RealtimeBroker {
   publish(envelope: BrokerEnvelope): void | Promise<void>;
@@ -49,13 +84,41 @@ function isNonEmptyString(value: unknown): value is string {
 
 export function encodeBrokerEnvelope(envelope: BrokerEnvelope): string {
   const payload = JSON.stringify(envelope);
-  if (Buffer.byteLength(payload, "utf8") <= MAX_PG_NOTIFY_BYTES) {
+  if (
+    Buffer.byteLength(payload, "utf8") <= MAX_PG_NOTIFY_BYTES ||
+    envelope.kind === "resync" ||
+    envelope.kind === "drop_session" ||
+    envelope.kind === "drop_user"
+  ) {
     return payload;
   }
-  const compact: BrokerEnvelope = {
-    ...envelope,
-    event: { type: "resync_required", originalType: envelope.event.type },
-  };
+  const compact: BrokerEnvelope =
+    envelope.kind === "channel"
+      ? {
+          originNodeId: envelope.originNodeId,
+          kind: "resync",
+          scope: "channel",
+          channelId: envelope.channelId,
+          ...(envelope.exceptUserId !== undefined ? { exceptUserId: envelope.exceptUserId } : {}),
+          originalType: envelope.event.type,
+        }
+      : envelope.kind === "user"
+        ? {
+            originNodeId: envelope.originNodeId,
+            kind: "resync",
+            scope: "user",
+            workspaceId: envelope.workspaceId,
+            userId: envelope.userId,
+            ...(envelope.channelId !== undefined ? { channelId: envelope.channelId } : {}),
+            originalType: envelope.event.type,
+          }
+        : {
+            originNodeId: envelope.originNodeId,
+            kind: "resync",
+            scope: "workspace",
+            workspaceId: envelope.workspaceId,
+            originalType: envelope.event.type,
+          };
   return JSON.stringify(compact);
 }
 
@@ -67,8 +130,77 @@ export function decodeBrokerEnvelope(raw: string): BrokerEnvelope | null {
     return null;
   }
   if (!isRecord(parsed)) return null;
-  const { originNodeId, kind, channelId, workspaceId, userId, exceptUserId, event } = parsed;
+  const {
+    originNodeId,
+    kind,
+    scope,
+    channelId,
+    workspaceId,
+    userId,
+    exceptUserId,
+    sessionId,
+    originalType,
+    event,
+  } = parsed;
   if (!isNonEmptyString(originNodeId)) return null;
+
+  if (kind === "drop_session") {
+    if (!isNonEmptyString(sessionId)) return null;
+    return { originNodeId, kind, sessionId };
+  }
+
+  if (kind === "drop_user") {
+    if (!isNonEmptyString(workspaceId) || !isNonEmptyString(userId)) return null;
+    if (channelId !== undefined && !isNonEmptyString(channelId)) return null;
+    return {
+      originNodeId,
+      kind,
+      workspaceId,
+      userId,
+      ...(channelId !== undefined ? { channelId } : {}),
+    };
+  }
+
+  if (kind === "resync") {
+    if (originalType !== undefined && !isNonEmptyString(originalType)) return null;
+    if (scope === "channel") {
+      if (!isNonEmptyString(channelId)) return null;
+      if (exceptUserId !== undefined && typeof exceptUserId !== "string") return null;
+      return {
+        originNodeId,
+        kind,
+        scope,
+        channelId,
+        ...(exceptUserId !== undefined ? { exceptUserId } : {}),
+        ...(originalType !== undefined ? { originalType } : {}),
+      };
+    }
+    if (scope === "user") {
+      if (!isNonEmptyString(workspaceId) || !isNonEmptyString(userId)) return null;
+      if (channelId !== undefined && !isNonEmptyString(channelId)) return null;
+      return {
+        originNodeId,
+        kind,
+        scope,
+        workspaceId,
+        userId,
+        ...(channelId !== undefined ? { channelId } : {}),
+        ...(originalType !== undefined ? { originalType } : {}),
+      };
+    }
+    if (scope === "workspace") {
+      if (!isNonEmptyString(workspaceId)) return null;
+      return {
+        originNodeId,
+        kind,
+        scope,
+        workspaceId,
+        ...(originalType !== undefined ? { originalType } : {}),
+      };
+    }
+    return null;
+  }
+
   if (!isRecord(event) || !isNonEmptyString(event.type)) return null;
 
   if (kind === "channel") {

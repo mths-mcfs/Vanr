@@ -519,6 +519,7 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
       if (reservation && !billedUsage(err)) await host.deps.ledger.release(reservation);
       const untouched = !usedTools && !turnText.trim() && !live.controller.signal.aborted;
       if (err instanceof HarnessError && remote && live.agent.harnessFallback && untouched) {
+        metrics.recordAiCall({ outcome: "error" });
         remote = null;
         live.plan = null;
         usageModel = live.agent.model;
@@ -570,14 +571,11 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
     const callCost = reservation
       ? await settleCall(host, reservation, call)
       : await recordPlanCall(host, call, usageModel);
+    metrics.recordAiCall({ outcome: result ? "ok" : aiOutcome(failed), costUsd: callCost });
     cost += callCost;
     params.onUsageUpdate(usage, cost);
     await params.persistUsage();
-    if (!result) {
-      metrics.recordAiCall({ outcome: aiOutcome(failed), costUsd: callCost });
-      throw failed;
-    }
-    metrics.recordAiCall({ outcome: "ok", costUsd: callCost });
+    if (!result) throw failed;
     const text = result.content
       .flatMap((c) => (c.type === "text" ? [c.text] : []))
       .join("")

@@ -174,4 +174,53 @@ describe("log-context", () => {
       password: R,
     });
   });
+
+  test("defensive field traversal catches throwing getters and hostile proxies inside runWithLogContext", async () => {
+    const throwingFields: Record<string, unknown> = { ok: "yes" };
+    Object.defineProperty(throwingFields, "boom", {
+      enumerable: true,
+      get() {
+        throw new Error("getter exploded");
+      },
+    });
+    let proxyReads = 0;
+    const hostileProxy = new Proxy(
+      {},
+      {
+        ownKeys() {
+          return Array.from({ length: 2_500 }, (_, i) => `k${i}`);
+        },
+        getOwnPropertyDescriptor(_target, prop) {
+          return { enumerable: true, configurable: true, value: String(prop) };
+        },
+        get(_target, prop) {
+          proxyReads++;
+          if (prop === "k0") throw new Error("proxy trap exploded");
+          return `val-${String(prop)}`;
+        },
+      },
+    ) as Record<string, unknown>;
+
+    const { lines } = await captureLines(() => {
+      runWithLogContext({ requestId: "req-safe-1", runId: "run-safe-1" }, () => {
+        log.info("with_getter", throwingFields);
+        log.info("with_proxy", hostileProxy);
+      });
+    });
+
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatchObject({
+      msg: "with_getter",
+      requestId: "req-safe-1",
+      runId: "run-safe-1",
+      ok: "yes",
+    });
+    expect(lines[1]).toMatchObject({
+      msg: "with_proxy",
+      requestId: "req-safe-1",
+      runId: "run-safe-1",
+      "…": "[truncated]",
+    });
+    expect(proxyReads).toBeLessThan(2_100);
+  });
 });

@@ -2,6 +2,7 @@ import { isIP } from "node:net";
 import { schema } from "@vanr/engine/db";
 import { inArray, sql } from "drizzle-orm";
 import { Hono } from "hono";
+import { routePath } from "hono/route";
 import { registerArchivedAgentGuard } from "./agents";
 import type { LeaderRole } from "./cluster/leader";
 import type { AppDeps, AppEnv, Ctx } from "./context";
@@ -10,7 +11,12 @@ import { redactDeskWebhookPath, resolveVerifiedClientAddress } from "./integrati
 import { runWithLogContext, sanitizeRequestId } from "./log-context";
 import { log } from "./logger";
 import { memoryTxWriter } from "./memory/agent-memory";
-import { metrics as defaultMetrics, isMetricsAuthorized, type MetricsRegistry } from "./metrics";
+import {
+  metrics as defaultMetrics,
+  isMetricsAuthorized,
+  type MetricsRegistry,
+  OTHER_ROUTE_LABEL,
+} from "./metrics";
 import { registerPluginApi } from "./plugins/api-gateway";
 import { builderCompleter } from "./processes/completer";
 import { registerAccount } from "./routes/account";
@@ -140,9 +146,11 @@ export function createApp(deps: AppDeps, opts: CreateAppOptions) {
           headers,
         });
       }
+      const matched = routePath(c);
+      const route = !matched || matched === "*" || matched === "/*" ? OTHER_ROUTE_LABEL : matched;
       registry.recordHttpRequest({
         method: c.req.method,
-        path: c.req.path,
+        path: route,
         status: c.res.status,
         durationMs: performance.now() - started,
       });
@@ -182,16 +190,21 @@ export function createApp(deps: AppDeps, opts: CreateAppOptions) {
   });
 
   app.get("/api/v1/ready", async (c) => {
-    const { state, role } = readiness();
-    if (state !== "ready") {
-      return c.json({ ready: false, reason: state, role, database: "skipped" }, 503);
+    const before = readiness();
+    if (before.state !== "ready") {
+      return c.json({ ready: false, reason: before.state, role: before.role, database: "skipped" }, 503);
     }
     try {
       await deps.db.execute(sql`select 1`);
-      return c.json({ ready: true, role, database: "ok" });
     } catch {
-      return c.json({ ready: false, reason: "database_error", role, database: "error" }, 503);
+      const after = readiness();
+      return c.json({ ready: false, reason: "database_error", role: after.role, database: "error" }, 503);
     }
+    const after = readiness();
+    if (after.state !== "ready") {
+      return c.json({ ready: false, reason: after.state, role: after.role, database: "ok" }, 503);
+    }
+    return c.json({ ready: true, role: after.role, database: "ok" });
   });
 
   app.get("/api/v1/metrics", async (c) => {

@@ -1,8 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { schema } from "@vanr/engine/db";
+import { openDb, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
+import { emptyUsage, ModelError, type ModelProvider } from "@vanr/engine/models/types";
+import { eq } from "drizzle-orm";
+import { createSingleLeaderElector } from "../src/cluster/leader";
 import { loadConfig } from "../src/config";
+import { executorLockKey, type HoldInstanceLockOptions } from "../src/instance-lock";
 import { metrics } from "../src/metrics";
+import { type AsyncRateLimitStore, createMemoryRateLimitStore } from "../src/rate-limit";
+import { createInMemoryBroker } from "../src/realtime/broker";
+import { type Live, RunCanceled, type RuntimeHost } from "../src/runtime/state";
+import { runTurns } from "../src/runtime/turn";
+import { runLeaderServices } from "../src/server";
 import { holdNextIndexWrite, body as read, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { principalIn, seedWorkspace } from "./seed";
 
@@ -44,6 +53,7 @@ describe("loadConfig observability and cluster fail-closed rules", () => {
       metricsToken: string | null;
       cluster: {
         mode: "single" | "cluster";
+        instanceId: string | null;
         instanceLockWaitMs: number;
         drainGraceMs: number;
         realtimeBroker: "memory" | "postgres";
@@ -55,7 +65,13 @@ describe("loadConfig observability and cluster fail-closed rules", () => {
       env: {},
       expected: {
         metricsToken: null,
-        cluster: { mode: "single", instanceLockWaitMs: 0, drainGraceMs: 0, realtimeBroker: "memory" },
+        cluster: {
+          mode: "single",
+          instanceId: null,
+          instanceLockWaitMs: 0,
+          drainGraceMs: 0,
+          realtimeBroker: "memory",
+        },
       },
     },
     {
@@ -63,7 +79,13 @@ describe("loadConfig observability and cluster fail-closed rules", () => {
       env: { METRICS_TOKEN: "   " },
       expected: {
         metricsToken: null,
-        cluster: { mode: "single", instanceLockWaitMs: 0, drainGraceMs: 0, realtimeBroker: "memory" },
+        cluster: {
+          mode: "single",
+          instanceId: null,
+          instanceLockWaitMs: 0,
+          drainGraceMs: 0,
+          realtimeBroker: "memory",
+        },
       },
     },
     {
@@ -71,18 +93,43 @@ describe("loadConfig observability and cluster fail-closed rules", () => {
       env: { METRICS_TOKEN: "  sec-tok-123  ", INSTANCE_LOCK_WAIT_MS: "1500", DRAIN_GRACE_MS: "2500" },
       expected: {
         metricsToken: "sec-tok-123",
-        cluster: { mode: "single", instanceLockWaitMs: 1500, drainGraceMs: 2500, realtimeBroker: "memory" },
+        cluster: {
+          mode: "single",
+          instanceId: null,
+          instanceLockWaitMs: 1500,
+          drainGraceMs: 2500,
+          realtimeBroker: "memory",
+        },
       },
     },
     {
       name: "rejects INSTANCE_MODE=cluster when DATABASE_URL is absent",
-      env: { INSTANCE_MODE: "cluster" },
+      env: { INSTANCE_MODE: "cluster", INSTANCE_ID: "node-1" },
       error: /INSTANCE_MODE=cluster requires DATABASE_URL/,
     },
     {
       name: "rejects INSTANCE_MODE=cluster when DATABASE_URL is empty",
-      env: { INSTANCE_MODE: "cluster", DATABASE_URL: "" },
+      env: { INSTANCE_MODE: "cluster", INSTANCE_ID: "node-1", DATABASE_URL: "" },
       error: /INSTANCE_MODE=cluster requires DATABASE_URL/,
+    },
+    {
+      name: "rejects INSTANCE_MODE=cluster when INSTANCE_ID is missing",
+      env: { INSTANCE_MODE: "cluster", DATABASE_URL: "postgres://vanr:pass@localhost:5432/vanr" },
+      error: /requires a stable non-'local' INSTANCE_ID/,
+    },
+    {
+      name: "rejects INSTANCE_MODE=cluster when INSTANCE_ID is 'local'",
+      env: {
+        INSTANCE_MODE: "cluster",
+        INSTANCE_ID: "local",
+        DATABASE_URL: "postgres://vanr:pass@localhost:5432/vanr",
+      },
+      error: /requires a stable non-'local' INSTANCE_ID/,
+    },
+    {
+      name: "rejects invalid INSTANCE_ID characters",
+      env: { INSTANCE_ID: "bad id/with spaces" },
+      error: /INSTANCE_ID must be 1..64 characters/,
     },
     {
       name: "rejects REALTIME_BROKER=postgres when DATABASE_URL is absent",
@@ -95,10 +142,11 @@ describe("loadConfig observability and cluster fail-closed rules", () => {
       error: /REALTIME_BROKER=postgres requires DATABASE_URL/,
     },
     {
-      name: "accepts cluster mode and postgres broker with DATABASE_URL",
+      name: "accepts cluster mode and postgres broker with DATABASE_URL and INSTANCE_ID",
       env: {
         DATABASE_URL: "postgres://vanr:pass@localhost:5432/vanr",
         INSTANCE_MODE: "cluster",
+        INSTANCE_ID: "replica-1",
         REALTIME_BROKER: "postgres",
         INSTANCE_LOCK_WAIT_MS: "5000",
         DRAIN_GRACE_MS: "1000",
@@ -107,9 +155,28 @@ describe("loadConfig observability and cluster fail-closed rules", () => {
         metricsToken: null,
         cluster: {
           mode: "cluster",
+          instanceId: "replica-1",
           instanceLockWaitMs: 5000,
           drainGraceMs: 1000,
           realtimeBroker: "postgres",
+        },
+      },
+    },
+    {
+      name: "accepts DBOS__VMID as fallback replica identity in cluster mode",
+      env: {
+        DATABASE_URL: "postgres://vanr:pass@localhost:5432/vanr",
+        INSTANCE_MODE: "cluster",
+        DBOS__VMID: "pod-0",
+      },
+      expected: {
+        metricsToken: null,
+        cluster: {
+          mode: "cluster",
+          instanceId: "pod-0",
+          instanceLockWaitMs: 0,
+          drainGraceMs: 0,
+          realtimeBroker: "memory",
         },
       },
     },
@@ -409,10 +476,409 @@ describe("metrics endpoint", () => {
         });
         expect(acceptTieRes.status).toBe(200);
         expect(acceptTieRes.headers.get("content-type")).toBe("text/plain; version=0.0.4; charset=utf-8");
+
+        const secretCode = "A3K9P2";
+        await ana.browser.json(`/api/v1/runner-pairings/${secretCode}`, "GET");
+        await ana.browser.json(`/api/v1/runner-pairings/${secretCode}/deny`, "POST", {});
+        await ana.browser.json(
+          `/api/v1/workspaces/${workspaceId}/runner-pairings/${secretCode}/confirm`,
+          "POST",
+          {},
+        );
+        await fetch(`${server.url}/unmatched-secret-path/${secretCode}`);
+
+        const afterProm = await (
+          await fetch(`${server.url}/api/v1/metrics`, { headers: { authorization: `Bearer ${token}` } })
+        ).text();
+        const afterJson = JSON.stringify(
+          await read(
+            await fetch(`${server.url}/api/v1/metrics?format=json`, {
+              headers: { authorization: `Bearer ${token}` },
+            }),
+          ),
+        );
+        expect(afterProm).not.toContain(secretCode);
+        expect(afterJson).not.toContain(secretCode);
+        expect(afterProm).toContain('route="/api/v1/runner-pairings/:pairingCode"');
       } finally {
         await server.stop();
       }
     },
     SERVER_TEST_MS,
   );
+});
+
+describe("readiness race, cluster safety, and AI metrics completeness", () => {
+  test(
+    "readiness probe re-checks state after DB await and returns 503 draining if stop() began mid-probe",
+    async () => {
+      const server = await startTestServer({ env: { DRAIN_GRACE_MS: "200" } });
+      let pingStarted!: () => void;
+      const reachedPing = new Promise<void>((r) => {
+        pingStarted = r;
+      });
+      let releasePing!: () => void;
+      const heldPing = new Promise<void>((r) => {
+        releasePing = r;
+      });
+
+      const originalExecute = server.deps.db.execute.bind(server.deps.db);
+      let intercept = true;
+      server.deps.db.execute = (async (...args: Parameters<typeof originalExecute>) => {
+        if (intercept) {
+          intercept = false;
+          pingStarted();
+          await heldPing;
+        }
+        return originalExecute(...args);
+      }) as typeof server.deps.db.execute;
+
+      const probePromise = fetch(`${server.url}/api/v1/ready`, { headers: { connection: "close" } });
+      await reachedPing;
+      const stopping = server.stop();
+      await Bun.sleep(20);
+      releasePing();
+
+      const res = await probePromise;
+      expect(res.status).toBe(503);
+      expect(await read(res)).toEqual({
+        ready: false,
+        reason: "draining",
+        role: "leader",
+        database: "ok",
+      });
+      await stopping;
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "cluster mode blocks closed-signup boot on empty DB, preserves live runs/evals across joining replicas, and wires shared rate limits",
+    async () => {
+      const sharedDb = await openDb({ kind: "pglite", dataDir: null });
+      const lockCalls: HoldInstanceLockOptions[] = [];
+      const noopCloseDb = { db: sharedDb.db, kind: "postgres" as const, close: async () => {} };
+      const memoryRateLimit = createMemoryRateLimitStore();
+      const sharedRateLimit: AsyncRateLimitStore = {
+        check: async (k, now, w) => memoryRateLimit.check(k, now, w),
+        take: async (k, now, w) => memoryRateLimit.take(k, now, w),
+      };
+      const clusterSteps = {
+        holdInstanceLock: async (_url: string, _onLost?: () => void, opts?: HoldInstanceLockOptions) => {
+          lockCalls.push(opts ?? {});
+          return { release: async () => {} };
+        },
+        openDb: async () => noopCloseDb,
+        createLeaderElector: () => createSingleLeaderElector(),
+        createRealtimeBroker: async () => createInMemoryBroker(),
+        createRateLimitStore: async () => ({ store: sharedRateLimit, close: async () => {} }),
+      };
+
+      try {
+        await expect(
+          startTestServer({
+            env: {
+              DATABASE_URL: "postgres://cluster-double.invalid/vanr",
+              INSTANCE_MODE: "cluster",
+              INSTANCE_ID: "replica-a",
+              SIGNUP_OPEN: "false",
+            },
+            engine: "local",
+            steps: clusterSteps,
+          }),
+        ).rejects.toThrow(/requires at least one existing user/);
+
+        const replicaA = await startTestServer({
+          env: {
+            DATABASE_URL: "postgres://cluster-double.invalid/vanr",
+            INSTANCE_MODE: "cluster",
+            INSTANCE_ID: "replica-a",
+            REALTIME_BROKER: "postgres",
+            SIGNUP_OPEN: "true",
+          },
+          engine: "local",
+          steps: clusterSteps,
+        });
+        try {
+          expect(replicaA.deps.rateLimitStore).toBe(sharedRateLimit);
+          expect(lockCalls.some((c) => c.mode === "shared")).toBe(true);
+          expect(
+            lockCalls.some((c) => c.mode === "exclusive" && c.lockKey === executorLockKey("replica-a")),
+          ).toBe(true);
+
+          const ana = await signedIn(replicaA, "Ana", "cluster@vanr.test");
+          const { workspaceId, general } = await seedWorkspace(replicaA, ana);
+          const agent = await principalIn(replicaA, workspaceId);
+
+          const liveRunId = newId("run");
+          const liveEvalId = newId("evl");
+          await sharedDb.db.insert(schema.runs).values({
+            id: liveRunId,
+            workspaceId,
+            agentId: agent.id,
+            channelId: general,
+            model: agent.model,
+            status: "running",
+          });
+          await sharedDb.db.insert(schema.agentEvals).values({
+            id: liveEvalId,
+            workspaceId,
+            agentId: agent.id,
+            beforeText: "a",
+            textAfter: "b",
+            status: "running",
+          });
+
+          const replicaB = await startTestServer({
+            env: {
+              DATABASE_URL: "postgres://cluster-double.invalid/vanr",
+              INSTANCE_MODE: "cluster",
+              INSTANCE_ID: "replica-b",
+              REALTIME_BROKER: "postgres",
+              SIGNUP_OPEN: "false",
+            },
+            engine: "local",
+            steps: clusterSteps,
+          });
+          try {
+            const [runAfter] = await sharedDb.db
+              .select({ status: schema.runs.status })
+              .from(schema.runs)
+              .where(eq(schema.runs.id, liveRunId));
+            const [evalAfter] = await sharedDb.db
+              .select({ status: schema.agentEvals.status })
+              .from(schema.agentEvals)
+              .where(eq(schema.agentEvals.id, liveEvalId));
+            expect(runAfter?.status).toBe("running");
+            expect(evalAfter?.status).toBe("running");
+          } finally {
+            await replicaB.stop();
+          }
+        } finally {
+          await replicaA.stop();
+        }
+      } finally {
+        await sharedDb.close();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test("runLeaderServices stops remaining services immediately when leadership drops mid-batch", async () => {
+    let leader = true;
+    const ran: string[] = [];
+    await runLeaderServices(
+      [
+        {
+          name: "first",
+          run: async () => {
+            ran.push("first");
+            leader = false;
+          },
+        },
+        {
+          name: "second",
+          run: async () => {
+            ran.push("second");
+          },
+        },
+      ],
+      () => leader,
+      () => {},
+    );
+    expect(ran).toEqual(["first"]);
+  });
+
+  test("runTurns records AI metrics across harness fallback, billed failure, cancellation, and persistUsage failure", async () => {
+    const baseLive = (): Live =>
+      ({
+        runId: newId("run"),
+        workspaceId: "ws_1",
+        threadId: null,
+        agent: {
+          id: "agt_1",
+          handle: "lia",
+          name: "Lia",
+          model: "claude-sonnet-4-5",
+          harnessFallback: true,
+        },
+        channel: { id: "ch_1", sectorId: null },
+        trigger: {
+          id: "msg_1",
+          authorKind: "person",
+          authorId: "u_1",
+          body: "hi",
+          meta: {},
+        },
+        controller: new AbortController(),
+        inbox: [],
+        handled: [],
+        plan: null,
+        assignment: null,
+        replyMeta: null,
+      }) as unknown as Live;
+
+    const settledCost = 0.042;
+    const baseHost = (): RuntimeHost =>
+      ({
+        deps: {
+          config: { toolSearch: "off" },
+          db: {
+            select: () => ({
+              from: () => ({
+                where: async () => [{ name: "Ana" }],
+              }),
+            }),
+          } as unknown as RuntimeHost["deps"]["db"],
+          hub: { toChannel() {}, toUser() {}, toWorkspace() {} },
+          runners: {
+            isOnline: () => true,
+            has: () => false,
+          },
+          ledger: {
+            reserve: async () => ({ ok: true, reservation: { id: "res_1" } }),
+            settle: async () => ({ costUsd: settledCost }),
+            release: async () => {},
+          },
+          now: () => new Date(),
+        },
+        opts: {},
+        budgetCheck: async () => {},
+        reserveCall: async () => ({ ok: true, reservation: { id: "res_1" } }),
+        track() {},
+      }) as unknown as RuntimeHost;
+
+    const okProvider = (): ModelProvider => ({
+      kind: "fake",
+      stream: async function* () {
+        yield {
+          type: "turn",
+          stop: "end_turn",
+          raw: null,
+          content: [{ type: "text", text: "done" }],
+          usage: { inputTokens: 10, outputTokens: 5, cachedTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+
+    const failingProvider = (makeErr: () => unknown): ModelProvider => ({
+      kind: "fake",
+      stream: () => ({
+        [Symbol.asyncIterator]: () => ({
+          next: () => Promise.reject(makeErr()),
+        }),
+      }),
+    });
+
+    const runCase = async (opts: {
+      provider: ModelProvider;
+      remote?: boolean;
+      persistThrows?: boolean;
+      abortBefore?: boolean;
+    }) => {
+      metrics.reset();
+      const live = baseLive();
+      if (opts.abortBefore) live.controller.abort(new RunCanceled());
+      const host = baseHost();
+      const fakeRemote = opts.remote
+        ? ({
+            kind: "remote",
+            runner: { id: "r1", workspaceId: "ws_1" },
+            executor: "antigravity",
+            model: "sonnet",
+          } as unknown as Parameters<typeof runTurns>[0]["remote"])
+        : null;
+      return {
+        result: runTurns({
+          host,
+          live,
+          system: "sys",
+          systemTokens: 10,
+          tools: [],
+          baseSpecs: [],
+          pinned: [],
+          remote: fakeRemote,
+          provider: opts.provider,
+          modelProvider: async () => okProvider(),
+          initialBudget: { effectiveWindow: 100_000, turnMaxTokens: 1000, specs: [], historyBudget: 50_000 },
+          historyEntries: [],
+          persistCompactionArchive: async () => {},
+          displayTimeoutMs: 10_000,
+          maxTurns: 2,
+          usageModel: "claude-sonnet-4-5",
+          usage: emptyUsage(),
+          cost: 0,
+          partial: "",
+          step: async () => {},
+          persistUsage: async () => {
+            if (opts.persistThrows) throw new Error("persist boom");
+          },
+          post: async () => null,
+          postCard: async () => ({}) as never,
+          onUsageUpdate() {},
+          onPartialUpdate() {},
+          onMetaUpdate() {},
+          onLastReply() {},
+        }),
+      };
+    };
+
+    const { result: fallbackRun } = await runCase({ provider: okProvider(), remote: true });
+    await fallbackRun;
+    const fallbackSnap = metrics.snapshot({
+      outboxPending: 0,
+      outboxFailed: 0,
+      activeRuns: 0,
+      runnersConnected: 0,
+      browserSocketsConnected: 0,
+    });
+    expect(fallbackSnap.aiCalls).toEqual({ ok: 1, error: 1, budget: 0, canceled: 0 });
+    expect(fallbackSnap.aiCostUsdTotal).toBeCloseTo(settledCost, 6);
+
+    const billedErrProvider = failingProvider(() => {
+      const err = new ModelError("network", "dropped mid-stream");
+      (err as unknown as { usage: unknown }).usage = {
+        inputTokens: 10,
+        outputTokens: 2,
+        cachedTokens: 0,
+        cacheWriteTokens: 0,
+      };
+      return err;
+    });
+    const { result: billedFailRun } = await runCase({ provider: billedErrProvider });
+    await expect(billedFailRun).rejects.toThrow("dropped mid-stream");
+    const billedSnap = metrics.snapshot({
+      outboxPending: 0,
+      outboxFailed: 0,
+      activeRuns: 0,
+      runnersConnected: 0,
+      browserSocketsConnected: 0,
+    });
+    expect(billedSnap.aiCalls).toEqual({ ok: 0, error: 1, budget: 0, canceled: 0 });
+    expect(billedSnap.aiCostUsdTotal).toBeCloseTo(settledCost, 6);
+
+    const cancelProvider = failingProvider(() => new RunCanceled());
+    const { result: cancelRun } = await runCase({ provider: cancelProvider, abortBefore: true });
+    await expect(cancelRun).rejects.toBeInstanceOf(RunCanceled);
+    const cancelSnap = metrics.snapshot({
+      outboxPending: 0,
+      outboxFailed: 0,
+      activeRuns: 0,
+      runnersConnected: 0,
+      browserSocketsConnected: 0,
+    });
+    expect(cancelSnap.aiCalls).toEqual({ ok: 0, error: 0, budget: 0, canceled: 1 });
+
+    const { result: persistFailRun } = await runCase({ provider: okProvider(), persistThrows: true });
+    await expect(persistFailRun).rejects.toThrow("persist boom");
+    const persistSnap = metrics.snapshot({
+      outboxPending: 0,
+      outboxFailed: 0,
+      activeRuns: 0,
+      runnersConnected: 0,
+      browserSocketsConnected: 0,
+    });
+    expect(persistSnap.aiCalls).toEqual({ ok: 1, error: 0, budget: 0, canceled: 0 });
+    expect(persistSnap.aiCostUsdTotal).toBeCloseTo(settledCost, 6);
+  });
 });

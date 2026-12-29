@@ -347,6 +347,7 @@ async function executeBoundedTurn(
     );
     let settledCost = 0;
     let settledUsage: Usage | undefined;
+    let recordedMetric = false;
     try {
       if (req.signal?.aborted) {
         await host.deps.ledger.release(reservation);
@@ -355,6 +356,7 @@ async function executeBoundedTurn(
           .set({ status: "canceled", finishedAt: host.deps.now(), errorCode: "canceled", error: "Canceled" })
           .where(eq(runs.id, runId));
         metrics.recordAiCall({ outcome: "canceled" });
+        recordedMetric = true;
         return { ok: false, code: "canceled", error: "Canceled", costUsd: 0, runId };
       }
       const timeout = AbortSignal.timeout(req.timeoutMs ?? CONSULT_TIMEOUT_MS);
@@ -380,6 +382,11 @@ async function executeBoundedTurn(
         priceBook: req.provider.priceBook,
         assignmentId: req.assignmentId,
       });
+      metrics.recordAiCall({
+        outcome: turn.failed ? (req.signal?.aborted ? "canceled" : "error") : "ok",
+        costUsd: settledCost,
+      });
+      recordedMetric = true;
       const end = turn.failed ? {} : { status: "done" as const, finishedAt: host.deps.now() };
       await db
         .update(runs)
@@ -387,7 +394,6 @@ async function executeBoundedTurn(
         .where(eq(runs.id, runId));
       if (turn.failed) throw turn.failed;
       if (req.payer.agent) await budgetNotices(host, req.payer.agent, req.channelId, req.initiatedBy);
-      metrics.recordAiCall({ outcome: "ok", costUsd: settledCost });
       return {
         ok: true,
         runId,
@@ -408,7 +414,9 @@ async function executeBoundedTurn(
         .update(runs)
         .set({ status: code, finishedAt: host.deps.now(), errorCode: code, error })
         .where(eq(runs.id, runId));
-      metrics.recordAiCall({ outcome: canceled ? "canceled" : "error", costUsd: settledCost });
+      if (!recordedMetric) {
+        metrics.recordAiCall({ outcome: canceled ? "canceled" : "error", costUsd: settledCost });
+      }
       return {
         ok: false,
         code,
