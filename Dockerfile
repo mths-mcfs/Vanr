@@ -14,8 +14,10 @@ COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
 COPY packages/client/package.json packages/client/
 COPY packages/contract/package.json packages/contract/
+COPY packages/core/package.json packages/core/
 COPY packages/desk-runtime/package.json packages/desk-runtime/
 COPY packages/engine/package.json packages/engine/
+COPY packages/liquid-glass/package.json packages/liquid-glass/
 COPY packages/product/package.json packages/product/
 COPY packages/ui/package.json packages/ui/
 
@@ -41,8 +43,8 @@ RUN bun install --frozen-lockfile --production --filter @vanr/server \
 
 # Runtime sources. Tests and other apps stay out of the final image.
 COPY apps/server/src ./apps/server/src
-COPY apps/runner/src ./apps/runner/src
 COPY packages/contract/src ./packages/contract/src
+COPY packages/core/src ./packages/core/src
 COPY packages/desk-runtime/src ./packages/desk-runtime/src
 COPY packages/engine/src ./packages/engine/src
 COPY packages/engine/drizzle ./packages/engine/drizzle
