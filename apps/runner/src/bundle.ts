@@ -1,9 +1,9 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PRODUCT } from "@vanr/product";
+import { RUNNER_BUNDLE_NAME } from "@vanr/product";
 
-export const BUNDLE_NAME = `${PRODUCT.runnerName}.mjs`;
+export { RUNNER_BUNDLE_NAME as BUNDLE_NAME };
 
 function legalBanner(): string {
   const notice = readFileSync(fileURLToPath(new URL("./code-mode/NOTICE", import.meta.url)), "utf8").trim();
@@ -43,6 +43,14 @@ if (import.meta.main) {
   const dir = fileURLToPath(new URL("../dist/", import.meta.url));
   mkdirSync(dir, { recursive: true });
   const bytes = await bundleRunner();
-  writeFileSync(join(dir, BUNDLE_NAME), bytes);
-  console.log(`dist/${BUNDLE_NAME} (${bytes.byteLength} bytes)`);
+  const target = join(dir, RUNNER_BUNDLE_NAME);
+  const tmp = `${target}.tmp.${process.pid}`;
+  try {
+    writeFileSync(tmp, bytes);
+    renameSync(tmp, target);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+  console.log(`dist/${RUNNER_BUNDLE_NAME} (${bytes.byteLength} bytes)`);
 }

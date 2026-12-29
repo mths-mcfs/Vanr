@@ -1,7 +1,6 @@
 // Signed runner update manifests; without RUNNER_SIGNING_KEY, no manifest or welcome hint is served.
 import { compareVersions, signManifest, type UpdateManifest } from "@vanr/engine/runner-update";
-import { PRODUCT } from "@vanr/product";
-import { RUNNER_VERSION } from "@vanr/runner/config";
+import { PRODUCT, RUNNER_VERSION } from "@vanr/product";
 import type { AppDeps } from "../context";
 import { runnerBundle } from "./install";
 
