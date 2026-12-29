@@ -172,6 +172,7 @@ export class AgentRuntime implements RuntimePort {
       completeForSector: bind("completeForSector"),
       runFor: bind("runFor"),
       activeRun: bind("activeRun"),
+      activeRunCount: bind("activeRunCount"),
       activeRuns: bind("activeRuns"),
       liveRun: bind("liveRun"),
       liveInfo: bind("liveInfo"),
@@ -294,6 +295,10 @@ export class AgentRuntime implements RuntimePort {
 
   activeRun(agentId: string, channelId: string, threadId: string | null): string | null {
     return this.byKey.get(`${agentId}:${channelId}:${threadId ?? "-"}`) ?? null;
+  }
+
+  activeRunCount(): number {
+    return this.live.size;
   }
 
   dropFences(match: { key: string } | { prefix: string }): void {

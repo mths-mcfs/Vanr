@@ -84,6 +84,14 @@ Server conventions:
 - **File-size ratchet:** `scripts/ci/check-file-sizes.ts` enforces `MAX_LINES = 800` for production `.ts`/`.tsx` files. New files cannot exceed 800 lines; legacy files listed in `scripts/ci/file-size-baseline.json` cannot grow and must be removed from the baseline once they shrink to 800 or fewer. Run `bun scripts/ci/check-file-sizes.ts --write-baseline` only to refresh legacy caps after a deliberate shrink or move.
 - **Fail-closed configuration:** production settings are validated strictly in `apps/server/src/config.ts`; missing secrets or unsafe URLs fail startup instead of silently degrading.
 
+## Observability and multi-instance evolution
+
+- **Correlation (`log-context.ts`, `logger.ts`):** HTTP middleware sanitizes `X-Request-Id` (replacing missing/invalid values with a UUID), echoes it in responses, and binds `AsyncLocalStorage` context (`requestId`, `runId`, `processRunId`, `workspaceId`) so `app.onError`, agent turns (`runtime/executor.ts`, `runtime/complete.ts`), and process steps (`processes/motor-exec.ts`) emit correlated JSON logs automatically.
+- **Readiness (`GET /api/v1/ready`):** separated from `/api/v1/health`, reports `503` while `starting`, `draining` (during `DRAIN_GRACE_MS` on shutdown), `stopped`, or on database error, and `200 { ready: true, role, database: "ok" }` once ready.
+- **Metrics (`GET /api/v1/metrics`, `metrics.ts`):** fail-closed — returns `404` when `METRICS_TOKEN` is unset and `401` on invalid Bearer token. Serves Prometheus text (`text/plain; version=0.0.4`) or JSON (`?format=json` / `Accept: application/json`) with HTTP request/duration, AI call/cost, and live gauges (`outboxPending`, `outboxFailed`, `activeRuns`, `runnersConnected`, `browserSocketsConnected`).
+- **Single-instance handoff:** `INSTANCE_LOCK_WAIT_MS` retries the Postgres advisory lock during rolling restarts (`instance-lock.ts`); `DRAIN_GRACE_MS` marks `/api/v1/ready` as `draining` before refusing new requests in `server.ts`.
+- **Cluster mode and shared state:** `INSTANCE_MODE=cluster` skips the exclusive instance lock and uses `LeaderElector` (`cluster/leader.ts`) so only the leader runs periodic file/search sweeps; `REALTIME_BROKER=postgres` attaches the Postgres `LISTEN`/`NOTIFY` broker (`realtime/broker.ts`) to `Hub` (`Publisher`); `RateLimitStore` (`rate-limit.ts`) supports Postgres-backed sliding windows. Both `INSTANCE_MODE=cluster` and `REALTIME_BROKER=postgres` fail startup without `DATABASE_URL`.
+
 ## Web client (`apps/web/src/`)
 
 The web app uses React and Vite and talks to the server through `@vanr/client`. `apps/web/src/app/areas.ts` maps each area (`chat`, `wiki`, `files`, `work`, `agents`, `control`, `sectors`, `processes`, `decisions`, `debates`, `desk`, `shell`, `account`) to a lazy `import()` of its `areas/<area>/module.ts`. A route loads only its area module, so heavy editors, calendars, graph views and whiteboards stay out of unrelated screens.

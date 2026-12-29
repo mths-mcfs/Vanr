@@ -6,11 +6,12 @@ import { PRICES } from "@vanr/engine/models/prices";
 import type { ModelProvider } from "@vanr/engine/models/types";
 import { createSealer } from "@vanr/engine/seal";
 import { count } from "drizzle-orm";
-import { createApp } from "./app";
+import { createApp, type ReadinessState } from "./app";
 import { createEngine } from "./assignments/motor";
 import type { Verifier } from "./assignments/verify";
 import { createAuth, type PasswordHasher, type SignupDecision } from "./auth";
 import { resumeRecalcs, stopRecalcs } from "./bases/write";
+import { createPostgresLeaderElector, createSingleLeaderElector, type LeaderRole } from "./cluster/leader";
 import type { Config } from "./config";
 import type { AppDeps, RuntimePort } from "./context";
 import { registerDebateWorkflow } from "./debates";
@@ -28,10 +29,12 @@ import { type GuardedConnector, postgresGuardedConnector } from "./integrations/
 import { routedBlobs } from "./integrations/storage";
 import { log } from "./logger";
 import { createMailer, type Mailer } from "./mailer";
+import { metrics } from "./metrics";
 import { createProviderLookup, testModelCheck } from "./models";
 import { loadVapid, webPushSender } from "./notify/push";
 import { processExecutors } from "./processes/executors";
 import { ProcessMotor, type ProcessMotorOptions } from "./processes/motor";
+import { createPostgresNotifyBroker } from "./realtime/broker";
 import {
   browserClose,
   browserMessage,
@@ -110,6 +113,7 @@ export interface RunningServer {
   mailer: Mailer;
   routes: { method: string; path: string }[];
   runtime: AgentRuntime;
+  role?: () => LeaderRole;
   stop(): Promise<void>;
 }
 
@@ -143,21 +147,45 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
 async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   const { config } = opts;
   const steps: BootSteps = { holdInstanceLock, openDb, loadVapid, ...opts.steps };
-  // Postgres single-instance lock precedes migration and cleanupInterruptedRuns().
   const lock =
-    config.db.kind === "postgres"
+    config.db.kind === "postgres" && config.cluster.mode === "single"
       ? await steps.holdInstanceLock(
           config.db.url,
           opts.onInstanceLockLost ?? (() => log.error("server.instance_lock_lost")),
+          {
+            waitMs: config.cluster.instanceLockWaitMs,
+            onWaiting: (info) => log.info("server.instance_lock_waiting", info),
+          },
         )
       : null;
   if (lock) undo.push(() => lock.release());
   const opened = await steps.openDb(config.db);
   undo.push(() => opened.close());
+  const elector =
+    config.db.kind === "postgres" && config.cluster.mode === "cluster"
+      ? createPostgresLeaderElector({ url: config.db.url })
+      : createSingleLeaderElector();
+  elector.onChange((role) => log.info("server.leader_role_changed", { role }));
+  undo.push(() => elector.stop());
+  await elector.start();
+  const broker =
+    config.db.kind === "postgres" && config.cluster.realtimeBroker === "postgres"
+      ? await createPostgresNotifyBroker({ url: config.db.url })
+      : null;
+  if (broker) undo.push(() => broker.close());
   const mailer = createMailer(config.mail, opts.memoryMail);
-  const hub = new Hub();
-  let handler: (req: Request, srv: Bun.Server<SocketData>) => Response | Promise<Response> = () =>
-    new Response("starting", { status: 503 });
+  const hub = broker ? new Hub({ broker }) : new Hub();
+  undo.push(() => hub.close());
+  let readinessState: ReadinessState = "starting";
+  let handler: (req: Request, srv: Bun.Server<SocketData>) => Response | Promise<Response> = (req) => {
+    if (new URL(req.url).pathname === "/api/v1/ready") {
+      return Response.json(
+        { ready: false, reason: "starting", role: "stopped", database: "skipped" },
+        { status: 503 },
+      );
+    }
+    return new Response("starting", { status: 503 });
+  };
 
   const runnersHub = new RunnerHub();
   // Drain runner transitions after listener stops and before DB closes.
@@ -422,18 +450,20 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   let timer = setTimeout(cycle, opts.fileServicesMs ?? 60_000);
   function cycle() {
     work = (async () => {
-      for (const run of [
-        expireUploads,
-        purgeTrash,
-        purgeWikiTrash,
-        extractPending,
-        backfillSearch,
-        searchTick,
-      ]) {
-        try {
-          await run(deps);
-        } catch (err) {
-          log.error("server.file_service_failed", { service: run.name, err });
+      if (elector.isLeader()) {
+        for (const run of [
+          expireUploads,
+          purgeTrash,
+          purgeWikiTrash,
+          extractPending,
+          backfillSearch,
+          searchTick,
+        ]) {
+          try {
+            await run(deps);
+          } catch (err) {
+            log.error("server.file_service_failed", { service: run.name, err });
+          }
         }
       }
       if (!stopped) timer = setTimeout(cycle, opts.fileServicesMs ?? 60_000);
@@ -475,18 +505,29 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   await runtime.startBackground();
   undo.push(() => stopRecalcs(deps));
   await resumeRecalcs(deps);
-  const app = createApp(deps, { firstUser, signupQueue: signupLimits });
+  const app = createApp(deps, {
+    firstUser,
+    signupQueue: signupLimits,
+    readiness: () => ({ state: readinessState, role: elector.role() }),
+    metrics,
+  });
   handler = (req, srv) => app.fetch(req, { remoteAddress: srv.requestIP(req)?.address ?? null });
   depsRef = deps;
-  log.info("server.started", { url: publicUrl, db: opened.kind });
+  readinessState = "ready";
+  log.info("server.started", { url: publicUrl, db: opened.kind, mode: config.cluster.mode });
 
-  // First stop step: refuse new traffic and halt recalculations before awaiting handlers.
   undo.push(async () => {
+    readinessState = "draining";
+    if (config.cluster.drainGraceMs > 0) await Bun.sleep(config.cluster.drainGraceMs);
     closing = true;
     const halting = stopRecalcs(deps);
     runnersHub.closeAll();
-    while (admitted.size > 0) await Promise.allSettled([...admitted]);
-    await halting;
+    try {
+      while (admitted.size > 0) await Promise.allSettled([...admitted]);
+      await halting;
+    } finally {
+      readinessState = "stopped";
+    }
   });
   let stopping: Promise<void> | null = null;
   return {
@@ -496,6 +537,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     mailer,
     routes: app.routes.map((r) => ({ method: r.method, path: r.path })),
     runtime,
+    role: () => elector.role(),
     stop: () => {
       stopping ??= undoAll(undo);
       return stopping;
