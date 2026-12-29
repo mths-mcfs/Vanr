@@ -209,6 +209,27 @@ describe("a model that rejects images", () => {
       [reply.usage],
       1,
     ],
+    [
+      "a multiple images rejection",
+      new ModelError("bad_request", "This model does not support multiple images"),
+      1,
+      [reply.usage],
+      1,
+    ],
+    [
+      "an input images rejection",
+      new ModelError("bad_request", "This model does not support input images"),
+      1,
+      [reply.usage],
+      1,
+    ],
+    [
+      "a provided image rejection",
+      new ModelError("bad_request", "This model does not support the provided image"),
+      1,
+      [reply.usage],
+      1,
+    ],
   ])("%s is retried once without the images", async (_, error, released, settled, maxSteps) => {
     const { log, result } = run({ images: pngs(6) }, [error, reply], { maxSteps });
     const r = await result;
