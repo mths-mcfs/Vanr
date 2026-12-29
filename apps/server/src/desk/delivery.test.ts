@@ -787,7 +787,7 @@ describe("Desk outbound ownership, Emenda E3, inbound dedupe and manual retry", 
       await settle(server);
 
       const batchKey = `desk-batch:${cid}:b1`;
-      const handoffAt = new Date("2026-12-29T12:00:00Z");
+      const handoffAt = new Date(Date.now() - 60_000);
       await server.deps.db.insert(domainEvents).values({
         id: newId("dev"),
         workspaceId: ctx.workspaceId,
@@ -909,6 +909,172 @@ describe("Desk outbound ownership, Emenda E3, inbound dedupe and manual retry", 
         "revoked",
         "bridge_paused",
       ]);
+
+      await server.deps.db
+        .update(externalBridges)
+        .set({ enabled: true, autoReplyEnabled: false })
+        .where(eq(externalBridges.id, ctx.bridgeId));
+      const [disabledAutoBridge] = await server.deps.db
+        .select()
+        .from(externalBridges)
+        .where(eq(externalBridges.id, ctx.bridgeId));
+      if (!disabledAutoBridge) throw new Error("expected bridge");
+
+      const overrideBatchKey = `desk-batch:${cid}:b2`;
+      await server.deps.db.insert(domainEvents).values({
+        id: newId("dev"),
+        workspaceId: ctx.workspaceId,
+        sectorId: disabledAutoBridge.sectorId,
+        type: "desk.handoff_requested",
+        subjectKind: "desk_conversation",
+        subjectId: cid,
+        source: `desk:${ctx.bridgeId}`,
+        dedupeKey: `${overrideBatchKey}:handoff`,
+        untrusted: true,
+        payload: { bridgeId: ctx.bridgeId, conversationId: cid, batchKey: overrideBatchKey },
+      });
+      await server.deps.db
+        .update(externalConversations)
+        .set({ status: "open", autoReplyOverride: "on", updatedAt: handoffAt })
+        .where(eq(externalConversations.id, cid));
+      const overrideClosingId = newId("ems");
+      await server.deps.db.insert(externalMessages).values({
+        id: overrideClosingId,
+        workspaceId: ctx.workspaceId,
+        conversationId: cid,
+        bridgeId: ctx.bridgeId,
+        destinationEpoch: disabledAutoBridge.destinationEpoch,
+        direction: "outbound",
+        senderType: "agent",
+        body: "Fechamento com override on.",
+        deliveryStatus: "pending",
+        deliveryPayloadJson: {
+          expectedVersion: disabledAutoBridge.version,
+          target: "5511999990001",
+          isAutoReply: true,
+          isClosingReply: true,
+          closingBatchKey: overrideBatchKey,
+        },
+        runId: overrideBatchKey,
+        createdAt: handoffAt,
+        updatedAt: handoffAt,
+      });
+      await server.deps.db
+        .update(externalConversations)
+        .set({ status: "pending", autoReplyOverride: "off", updatedAt: handoffAt })
+        .where(eq(externalConversations.id, cid));
+      const thirdIn = await postHook(ctx.hookUrl, ctx.uaz("wamid.closing-in-3", "Mais uma duvida"));
+      expect(thirdIn.status).toBe(200);
+      const overrideConv = await convRow(cid);
+      const overrideMsg = await msgRow(overrideClosingId);
+      if (!overrideConv || !overrideMsg) throw new Error("expected override conv and msg");
+      expect(overrideConv.updatedAt.getTime()).toBeGreaterThan(overrideMsg.createdAt.getTime());
+      expect(
+        await isAuthorizedClosingReply(server.deps.db, overrideMsg, disabledAutoBridge, overrideConv),
+      ).toBe(true);
+      externalCalls.length = 0;
+      expect(await recoverPendingDeskDeliveries(server.deps, { forceExpired: true })).toBe(1);
+      await settle(server);
+      const sentOverride = await msgRow(overrideClosingId);
+      expect(externalCalls).toHaveLength(1);
+      expect([sentOverride?.deliveryStatus, sentOverride?.deliveryError]).toEqual(["sent", null]);
+
+      const epochClosingId = newId("ems");
+      await server.deps.db.insert(externalMessages).values({
+        id: epochClosingId,
+        workspaceId: ctx.workspaceId,
+        conversationId: cid,
+        bridgeId: ctx.bridgeId,
+        destinationEpoch: disabledAutoBridge.destinationEpoch,
+        direction: "outbound",
+        senderType: "agent",
+        body: "Epoch changed closing reply",
+        deliveryStatus: "pending",
+        deliveryPayloadJson: {
+          expectedVersion: disabledAutoBridge.version,
+          target: "5511999990001",
+          isAutoReply: true,
+          isClosingReply: true,
+          closingBatchKey: overrideBatchKey,
+        },
+        runId: overrideBatchKey,
+        createdAt: handoffAt,
+        updatedAt: handoffAt,
+      });
+      const epochClosingRow = await msgRow(epochClosingId);
+      if (!epochClosingRow) throw new Error("expected epoch closing row");
+      expect(
+        await isAuthorizedClosingReply(server.deps.db, epochClosingRow, disabledAutoBridge, {
+          ...overrideConv,
+          destinationEpoch: disabledAutoBridge.destinationEpoch + 1,
+        }),
+      ).toBe(false);
+      await server.deps.db
+        .update(externalBridges)
+        .set({ destinationEpoch: disabledAutoBridge.destinationEpoch + 1 })
+        .where(eq(externalBridges.id, ctx.bridgeId));
+      externalCalls.length = 0;
+      await recoverPendingDeskDeliveries(server.deps, { forceExpired: true });
+      await settle(server);
+      const revokedEpoch = await msgRow(epochClosingId);
+      expect(externalCalls).toHaveLength(0);
+      expect([revokedEpoch?.deliveryStatus, revokedEpoch?.deliveryError]).toEqual([
+        "revoked",
+        "bridge_config_changed",
+      ]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "cleanupAbandonedDelivery returns true only when transitioning owned sending row to ambiguous",
+    async () => {
+      const ctx = await setupDesk();
+      const convId = newId("ecv");
+      await server.deps.db.insert(externalConversations).values({
+        id: convId,
+        workspaceId: ctx.workspaceId,
+        bridgeId: ctx.bridgeId,
+        platform: "whatsapp",
+        destinationEpoch: ctx.bridge.destinationEpoch,
+        externalKey: "chat:5511999990077",
+        contactHandle: "5511999990077",
+      });
+      const msgId = newId("ems");
+      await server.deps.db.insert(externalMessages).values({
+        id: msgId,
+        workspaceId: ctx.workspaceId,
+        conversationId: convId,
+        bridgeId: ctx.bridgeId,
+        destinationEpoch: ctx.bridge.destinationEpoch,
+        direction: "outbound",
+        senderType: "person",
+        body: "Cleanup return value",
+        deliveryStatus: "pending",
+        deliveryPayloadJson: { expectedVersion: ctx.bridge.version, target: "5511999990077" },
+      });
+      const claim = await claimPendingDelivery(server.deps.db, msgId, { leaseMs: 60_000 });
+      if (!claim) throw new Error("expected claim");
+      expect(await cleanupAbandonedDelivery(server.deps.db, claim.ownership, false, 60_000)).toBe(false);
+      expect((await msgRow(msgId))?.deliveryClaimToken).toBeNull();
+
+      const claim2 = await claimPendingDelivery(server.deps.db, msgId, { leaseMs: 60_000 });
+      if (!claim2) throw new Error("expected claim2");
+      await fencedDeliveryLaunch({
+        db: server.deps.db,
+        ownership: claim2.ownership,
+        leaseMs: 60_000,
+        prevAttempts: 0,
+        alreadySending: false,
+        signal: new AbortController().signal,
+        abortReason: () => "aborted",
+        checkGate: async () => ({ ok: true }),
+        launch: async () => "ok",
+        onSending: () => {},
+      });
+      expect(await cleanupAbandonedDelivery(server.deps.db, claim2.ownership, true, 60_000)).toBe(true);
+      expect((await msgRow(msgId))?.deliveryStatus).toBe("ambiguous");
+      expect(await cleanupAbandonedDelivery(server.deps.db, claim2.ownership, true, 60_000)).toBe(false);
     },
     SERVER_TEST_MS,
   );

@@ -10,40 +10,28 @@ import type {
 import { classify, notificationWorkState } from "@vanr/core/notify-rules";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import {
-  and,
-  desc,
-  eq,
-  getTableColumns,
-  gt,
-  inArray,
-  isNotNull,
-  isNull,
-  lte,
-  or,
-  type SQL,
-  sql,
-} from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, isNull, lte, or, type SQL, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
-import { canAccessDeskConversationById, visibleDeskConversationsSql } from "../desk/access";
-import { seesIssue, visibleIssuesSql } from "../work-access";
+import { accessibleSourceSql, seesNotificationIssue } from "./access";
 import { drainDeliveries, scheduleDeliveries } from "./delivery";
+import { reclassifyNotifications } from "./reclassify";
 import { requestEnded, requestStates, waitingKeyOf } from "./requests";
-import { parseSettings, settingsFor } from "./settings";
+import { settingsFor } from "./settings";
 
-const { notifications, issues, externalConversations } = schema;
+export { accessibleSourceSql, seesNotificationIssue } from "./access";
+
+const { notifications } = schema;
 type Row = typeof notifications.$inferSelect;
 type Actor = { type: "person" | "agent"; id: string };
 
 const MENTION_KINDS: readonly NotificationKind[] = ["mention", "dm"];
 const MAX_ACTORS = 5;
 const MAX_COUNTED = 50;
-const RECLASSIFY_CHUNK = 1_000;
 const countedOf = (source: Record<string, unknown>): string[] =>
   Array.isArray(source.counted) ? source.counted.filter((id): id is string => typeof id === "string") : [];
 
 export function toNotification(row: Row): AppNotification {
-  const { counted: _counted, ...source } = row.source;
+  const { counted: _counted, autoReminder: _autoReminder, ...source } = row.source;
   return {
     id: row.id,
     kind: row.kind as NotificationKind,
@@ -69,36 +57,6 @@ export function toNotification(row: Row): AppNotification {
 
 const visible = (now: Date): SQL =>
   sql`${notifications.doneAt} is null and (${notifications.mutedUntil} is null or ${notifications.mutedUntil} <= ${now.toISOString()}::timestamptz)`;
-
-export function accessibleSourceSql(workspaceId: string, userId: string): SQL {
-  const issueId = sql`case when jsonb_typeof(${notifications.source} -> 'issueId') = 'string' then ${notifications.source} ->> 'issueId' else null end`;
-  const conversationId = sql`case when jsonb_typeof(${notifications.source} -> 'conversationId') = 'string' then ${notifications.source} ->> 'conversationId' else null end`;
-  return sql`(${issueId} is null or exists (
-    select 1 from ${issues}
-    where ${issues.id} = ${issueId}
-      and ${visibleIssuesSql({ workspaceId, userId })}
-  )) and (${conversationId} is null or exists (
-    select 1 from ${externalConversations}
-    where ${externalConversations.id} = ${conversationId}
-      and ${visibleDeskConversationsSql({ workspaceId, userId })}
-  ))`;
-}
-
-export async function seesNotificationIssue(db: Db, row: Row): Promise<boolean> {
-  const issueId = typeof row.source.issueId === "string" ? row.source.issueId : null;
-  if (issueId) {
-    const [issue] = await db
-      .select({ workspaceId: issues.workspaceId, projectId: issues.projectId, channelId: issues.channelId })
-      .from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.workspaceId, row.workspaceId)));
-    if (!issue || !(await seesIssue(db, issue, { workspaceId: row.workspaceId, userId: row.userId }))) {
-      return false;
-    }
-  }
-  const conversationId = typeof row.source.conversationId === "string" ? row.source.conversationId : null;
-  if (conversationId) return canAccessDeskConversationById(db, row.workspaceId, row.userId, conversationId);
-  return true;
-}
 
 export function filterSql(filter: NotificationFilter): SQL | undefined {
   switch (filter) {
@@ -213,6 +171,8 @@ export interface NotifyInput {
   once?: boolean;
   dedupeToken?: string;
   remindAt?: Date | null;
+  autoReminder?: boolean;
+  replaceSource?: boolean;
 }
 
 function classifyFor(input: NotifyInput, waiting: boolean, settings: NotificationSettings) {
@@ -290,6 +250,30 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
         const waiting = input.waiting ?? (reopened ? false : old.waiting);
         const c = classifyFor(input, waiting, settings);
         const snoozed = old.mutedUntil && old.mutedUntil > at ? old.mutedUntil : null;
+        const remindAt = nextReminder(old.remindAt, input.remindAt, at, reopened);
+        const keptOldRemindAt =
+          !reopened &&
+          old.remindAt !== null &&
+          remindAt !== null &&
+          remindAt.getTime() === old.remindAt.getTime() &&
+          (input.remindAt === undefined ||
+            (input.remindAt !== null && old.remindAt > at && old.remindAt < input.remindAt));
+        const isAutoReminder =
+          remindAt === null
+            ? false
+            : keptOldRemindAt
+              ? old.source.autoReminder === true
+              : Boolean(input.autoReminder);
+        const { autoReminder: _inputAuto, ...cleanInputSource } = input.source as Record<string, unknown>;
+        const { autoReminder: _oldAuto, ...cleanOldSource } = old.source;
+        const baseSource = input.replaceSource
+          ? cleanInputSource
+          : { ...cleanOldSource, ...cleanInputSource };
+        const source: Record<string, unknown> = {
+          ...baseSource,
+          ...(dedupeId ? { counted: [...countedOf(old.source), dedupeId].slice(-MAX_COUNTED) } : {}),
+          ...(isAutoReminder ? { autoReminder: true } : {}),
+        };
         const [updated] = await tx
           .update(notifications)
           .set({
@@ -302,16 +286,12 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
             reason: c.reason,
             ruleId: c.ruleId,
             priority: input.priority ?? null,
-            source: {
-              ...old.source,
-              ...input.source,
-              ...(dedupeId ? { counted: [...countedOf(old.source), dedupeId].slice(-MAX_COUNTED) } : {}),
-            },
+            source,
             latest: mergeLatest(reopened ? {} : old.latest, input.latest),
             readAt: null,
             doneAt: null,
             mutedUntil: reopened || cancelsSnooze(input.kind) ? null : snoozed,
-            remindAt: nextReminder(old.remindAt, input.remindAt, at, reopened),
+            remindAt,
             updatedAt: at,
             ...(reopened ? { createdAt: at } : {}),
           })
@@ -321,6 +301,13 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
       }
       const waiting = input.waiting ?? false;
       const c = classifyFor(input, waiting, settings);
+      const isAutoReminder = Boolean(input.autoReminder && input.remindAt);
+      const { autoReminder: _inputAuto, ...cleanInputSource } = input.source as Record<string, unknown>;
+      const source: Record<string, unknown> = {
+        ...cleanInputSource,
+        ...(dedupeId ? { counted: [dedupeId] } : {}),
+        ...(isAutoReminder ? { autoReminder: true } : {}),
+      };
       const inserted = await tx
         .insert(notifications)
         .values({
@@ -337,7 +324,7 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
           priority: input.priority ?? null,
           remindAt: input.remindAt ?? null,
           actors: input.actor ? [input.actor] : [],
-          source: dedupeId ? { ...input.source, counted: [dedupeId] } : input.source,
+          source,
           latest: input.latest,
           createdAt: at,
           updatedAt: at,
@@ -442,16 +429,52 @@ async function wakeSnoozed(deps: AppDeps) {
 
 async function wakeReminders(deps: AppDeps) {
   const at = deps.now();
-  const rows = await deps.db
-    .update(notifications)
-    .set({ remindAt: null, readAt: null, mutedUntil: null, updatedAt: at })
-    .where(
-      and(isNotNull(notifications.remindAt), lte(notifications.remindAt, at), isNull(notifications.doneAt)),
-    )
-    .returning();
-  await publishNotifications(deps, rows);
-  for (const row of rows) {
-    if (await seesNotificationIssue(deps.db, row)) await scheduleDeliveries(deps, row, { reminder: true });
+  const woken = await deps.db.transaction(async (tx) => {
+    const due = await tx
+      .select({ id: notifications.id, source: notifications.source })
+      .from(notifications)
+      .where(
+        and(
+          isNotNull(notifications.remindAt),
+          lte(notifications.remindAt, at),
+          isNull(notifications.doneAt),
+          or(
+            isNull(notifications.mutedUntil),
+            lte(notifications.mutedUntil, at),
+            sql`coalesce(${notifications.source} ->> 'autoReminder', 'false') <> 'true'`,
+          ),
+        ),
+      )
+      .for("update");
+    if (due.length === 0) return [];
+    const autoById = new Map(due.map((d) => [d.id, d.source.autoReminder === true]));
+    const rows = await tx
+      .update(notifications)
+      .set({
+        remindAt: null,
+        readAt: null,
+        mutedUntil: null,
+        source: sql`${notifications.source} - 'autoReminder'`,
+        updatedAt: at,
+      })
+      .where(
+        inArray(
+          notifications.id,
+          due.map((d) => d.id),
+        ),
+      )
+      .returning();
+    return rows.map((row) => ({ row, wasAuto: autoById.get(row.id) === true }));
+  });
+  if (woken.length === 0) return;
+  await publishNotifications(
+    deps,
+    woken.map((item) => item.row),
+  );
+  for (const { row, wasAuto } of woken) {
+    if (await seesNotificationIssue(deps.db, row)) {
+      await scheduleDeliveries(deps, row, { reminder: !wasAuto });
+    }
   }
 }
 
@@ -495,226 +518,13 @@ export async function notificationTick(deps: AppDeps) {
   await drainDeliveries(deps);
 }
 
-const reclassifyColumns = {
-  id: notifications.id,
-  kind: notifications.kind,
-  reason: notifications.reason,
-  priority: notifications.priority,
-  waiting: notifications.waiting,
-  tab: notifications.tab,
-  ruleId: notifications.ruleId,
-  source: notifications.source,
-  actors: notifications.actors,
-};
-
-interface ReclassifyPatch {
-  v_id: string;
-  v_tab: Row["tab"];
-  v_rule_id: string | null;
-  v_kind: string;
-  v_reason: string;
-  v_priority: Row["priority"];
-  v_waiting: boolean;
-  v_channel_id: string | null;
-  v_actors: Actor[];
-}
-
-function buildReclassifyPatches(
-  rows: {
-    id: string;
-    kind: string;
-    reason: string;
-    priority: Row["priority"];
-    waiting: boolean;
-    tab: Row["tab"];
-    ruleId: string | null;
-    source: Record<string, unknown>;
-    actors: Actor[];
-  }[],
-  rules: NotificationSettings["rules"],
-): ReclassifyPatch[] {
-  const patches: ReclassifyPatch[] = [];
-  for (const row of rows) {
-    const channelId = typeof row.source.channelId === "string" ? row.source.channelId : null;
-    const c = classify(
-      {
-        kind: row.kind as NotificationKind,
-        reason: (row.reason || undefined) as NotificationReason | undefined,
-        priority: (row.priority ?? undefined) as NotificationPriority | undefined,
-        waiting: row.waiting,
-        channelId,
-        agentId: row.actors.find((a) => a.type === "agent")?.id ?? null,
-      },
-      rules,
-    );
-    if (c.tab === row.tab && c.ruleId === row.ruleId) continue;
-    patches.push({
-      v_id: row.id,
-      v_tab: c.tab,
-      v_rule_id: c.ruleId,
-      v_kind: row.kind,
-      v_reason: row.reason,
-      v_priority: row.priority,
-      v_waiting: row.waiting,
-      v_channel_id: channelId,
-      v_actors: row.actors,
-    });
-  }
-  return patches;
-}
-
-async function applyReclassifyPatches(
-  deps: AppDeps,
-  workspaceId: string,
-  userId: string,
-  rules: NotificationSettings["rules"],
-  patches: ReclassifyPatch[],
-): Promise<{ count: number; missedIds: string[] }> {
-  if (patches.length === 0) return { count: 0, missedIds: [] };
-  const rulesJson = JSON.stringify(rules);
-  let count = 0;
-  const missedIds: string[] = [];
-  for (let i = 0; i < patches.length; i += RECLASSIFY_CHUNK) {
-    const slice = patches.slice(i, i + RECLASSIFY_CHUNK);
-    const rows = await deps.db.transaction(async (tx) => {
-      const [ns] = await tx
-        .select({
-          stale: sql<boolean>`coalesce(${schema.notificationSettings.settings} -> 'rules', '[]'::jsonb) is distinct from ${rulesJson}::jsonb`,
-        })
-        .from(schema.notificationSettings)
-        .where(
-          and(
-            eq(schema.notificationSettings.workspaceId, workspaceId),
-            eq(schema.notificationSettings.userId, userId),
-          ),
-        )
-        .for("share");
-      if (ns?.stale) return null;
-      return tx
-        .update(notifications)
-        .set({
-          tab: sql`v.v_tab`,
-          ruleId: sql`v.v_rule_id`,
-        })
-        .from(
-          sql`jsonb_to_recordset(${JSON.stringify(slice)}::jsonb) as v(
-            v_id text,
-            v_tab text,
-            v_rule_id text,
-            v_kind text,
-            v_reason text,
-            v_priority text,
-            v_waiting boolean,
-            v_channel_id text,
-            v_actors jsonb
-          )`,
-        )
-        .where(
-          and(
-            sql`${notifications.id} = v.v_id`,
-            isNull(notifications.doneAt),
-            sql`${notifications.kind} = v.v_kind`,
-            sql`${notifications.reason} = v.v_reason`,
-            sql`${notifications.priority} is not distinct from v.v_priority`,
-            sql`${notifications.waiting} = v.v_waiting`,
-            sql`(case when jsonb_typeof(${notifications.source} -> 'channelId') = 'string' then ${notifications.source} ->> 'channelId' else null end) is not distinct from v.v_channel_id`,
-            sql`${notifications.actors} = v.v_actors`,
-            sql`(${notifications.tab} <> v.v_tab or ${notifications.ruleId} is distinct from v.v_rule_id)`,
-          ),
-        )
-        .returning(getTableColumns(notifications));
-    });
-    if (rows === null) {
-      for (let j = i; j < patches.length; j++) {
-        const patch = patches[j];
-        if (patch) missedIds.push(patch.v_id);
-      }
-      break;
-    }
-    if (rows.length > 0) {
-      await publishNotifications(deps, rows);
-      count += rows.length;
-    }
-    if (rows.length < slice.length) {
-      const hit = new Set(rows.map((r) => r.id));
-      for (const p of slice) {
-        if (!hit.has(p.v_id)) missedIds.push(p.v_id);
-      }
-    }
-  }
-  return { count, missedIds };
-}
-
-async function latestSettings(
-  db: Db,
-  workspaceId: string,
-  userId: string,
-  fallback: NotificationSettings,
-): Promise<NotificationSettings> {
-  const [row] = await db
-    .select({ settings: schema.notificationSettings.settings })
-    .from(schema.notificationSettings)
-    .where(
-      and(
-        eq(schema.notificationSettings.workspaceId, workspaceId),
-        eq(schema.notificationSettings.userId, userId),
-      ),
-    );
-  return row ? parseSettings(row.settings) : fallback;
-}
-
-export async function reclassify(
+export function reclassify(
   deps: AppDeps,
   workspaceId: string,
   userId: string,
   settings: NotificationSettings,
 ) {
-  const rows = await deps.db
-    .select(reclassifyColumns)
-    .from(notifications)
-    .where(
-      and(
-        eq(notifications.workspaceId, workspaceId),
-        eq(notifications.userId, userId),
-        isNull(notifications.doneAt),
-      ),
-    )
-    .limit(5000);
-  const patches = buildReclassifyPatches(rows, settings.rules);
-  const first = await applyReclassifyPatches(deps, workspaceId, userId, settings.rules, patches);
-  let changed = first.count;
-  if (first.missedIds.length > 0) {
-    const freshRows: typeof rows = [];
-    for (let i = 0; i < first.missedIds.length; i += RECLASSIFY_CHUNK) {
-      const batch = await deps.db
-        .select(reclassifyColumns)
-        .from(notifications)
-        .where(
-          and(
-            eq(notifications.workspaceId, workspaceId),
-            eq(notifications.userId, userId),
-            inArray(notifications.id, first.missedIds.slice(i, i + RECLASSIFY_CHUNK)),
-            isNull(notifications.doneAt),
-          ),
-        );
-      freshRows.push(...batch);
-    }
-    if (freshRows.length > 0) {
-      const currentSettings = await latestSettings(deps.db, workspaceId, userId, settings);
-      const retryPatches = buildReclassifyPatches(freshRows, currentSettings.rules);
-      if (retryPatches.length > 0) {
-        const retried = await applyReclassifyPatches(
-          deps,
-          workspaceId,
-          userId,
-          currentSettings.rules,
-          retryPatches,
-        );
-        changed += retried.count;
-      }
-    }
-  }
-  return changed;
+  return reclassifyNotifications(deps, workspaceId, userId, settings, publishNotifications);
 }
 
 const RETENTION_DAYS = 90;

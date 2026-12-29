@@ -1450,6 +1450,104 @@ describe("ingestDeskMessageMedia and awaitPendingDeskMedia (PGlite)", () => {
     });
     expect(await raceBlobs.keys()).toEqual([winnerKey]);
     expect(Array.from((await raceBlobs.get(winnerKey))?.bytes ?? [])).toEqual(Array.from(winnerBytes));
+
+    const partialMsgId = await seedMessage([
+      { kind: "image", name: "partial.png", mimeType: "image/png", mediaStatus: "pending" },
+    ]);
+    const partialStore = memoryBlobs();
+    const partialBlobs = {
+      ...partialStore,
+      put: async (...args: Parameters<typeof partialStore.put>) => {
+        await partialStore.put(...args);
+        throw new Error("partial_metadata_failure");
+      },
+    };
+    await expect(
+      ingestDeskMessageMedia({ ...deps, blobs: partialBlobs } as AppDeps, {
+        workspaceId: wsId,
+        messageId: partialMsgId,
+        expectedEpoch: 1,
+        provider: "uazapi",
+        baseUrl: "https://uaz.example.com",
+        apiToken: "tok",
+        inlineBlobs: [pngBytes],
+      }),
+    ).rejects.toThrow("partial_metadata_failure");
+    expect(await partialStore.keys()).toEqual([]);
+
+    const uncertainWinMsgId = await seedMessage([
+      { kind: "image", name: "commit-drop.png", mimeType: "image/png", mediaStatus: "pending" },
+    ]);
+    const uncertainWinBlobs = memoryBlobs();
+    const commitDropDb = new Proxy(opened.db, {
+      get(target, prop) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof opened.db.transaction>) => {
+            await target.transaction(...args);
+            throw new Error("connection_lost_after_commit");
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const uncertainDeps = { ...deps, db: commitDropDb, blobs: uncertainWinBlobs } as AppDeps;
+    await expect(
+      ingestDeskMessageMedia(uncertainDeps, {
+        workspaceId: wsId,
+        messageId: uncertainWinMsgId,
+        expectedEpoch: 1,
+        provider: "uazapi",
+        baseUrl: "https://uaz.example.com",
+        apiToken: "tok",
+        inlineBlobs: [pngBytes],
+      }),
+    ).rejects.toThrow("connection_lost_after_commit");
+    expect(await uncertainWinBlobs.keys()).toHaveLength(1);
+    const readable = await readDeskAttachmentBlob(
+      { ...deps, blobs: uncertainWinBlobs } as AppDeps,
+      wsId,
+      convId,
+      uncertainWinMsgId,
+      "0",
+    );
+    expect(readable.contentType).toBe("image/jpeg");
+    expect(readable.bytes.byteLength).toBeGreaterThan(0);
+
+    const unreadableDbMsgId = await seedMessage([
+      { kind: "image", name: "db-down.png", mimeType: "image/png", mediaStatus: "pending" },
+    ]);
+    const unreadableBlobs = memoryBlobs();
+    let txThrew = false;
+    const dbDown = new Proxy(opened.db, {
+      get(target, prop) {
+        if (prop === "transaction") {
+          return async () => {
+            txThrew = true;
+            throw new Error("tx_lost");
+          };
+        }
+        if (prop === "select" && txThrew) {
+          return () => {
+            throw new Error("db_unreachable");
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await expect(
+      ingestDeskMessageMedia({ ...deps, db: dbDown, blobs: unreadableBlobs } as AppDeps, {
+        workspaceId: wsId,
+        messageId: unreadableDbMsgId,
+        expectedEpoch: 1,
+        provider: "uazapi",
+        baseUrl: "https://uaz.example.com",
+        apiToken: "tok",
+        inlineBlobs: [pngBytes],
+      }),
+    ).rejects.toThrow("tx_lost");
+    expect(await unreadableBlobs.keys()).toHaveLength(1);
   });
 
   test("readDeskAttachmentBlob serves ready image blobs and rejects bad indices, cross-tenant, and non-image or missing slots", async () => {

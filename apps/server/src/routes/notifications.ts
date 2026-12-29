@@ -1,6 +1,6 @@
 import type { NotificationFilter, NotificationSettings } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, type SQL, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
@@ -70,7 +70,13 @@ async function mine(deps: AppDeps, me: WorkspaceMember, id: string) {
   return row;
 }
 
-async function change(deps: AppDeps, id: string, set: Partial<typeof notifications.$inferInsert>) {
+async function change(
+  deps: AppDeps,
+  id: string,
+  set: Partial<{
+    [K in keyof typeof notifications.$inferInsert]: (typeof notifications.$inferInsert)[K] | SQL;
+  }>,
+) {
   const [row] = await deps.db
     .update(notifications)
     .set({ ...set, updatedAt: deps.now() })
@@ -215,7 +221,10 @@ export function registerNotifications(app: Hono<AppEnv>) {
     if (when && when <= deps.now())
       throw new HttpError(400, "notification.remind_past", "Reminder must be in the future");
     if (when && row.doneAt) throw new HttpError(409, "notification.done", "Notification is done");
-    const updated = await change(deps, row.id, { remindAt: when });
+    const updated = await change(deps, row.id, {
+      remindAt: when,
+      source: sql`${notifications.source} - 'autoReminder'`,
+    });
     return c.json(toNotification(updated));
   });
 

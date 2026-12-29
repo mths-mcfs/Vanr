@@ -1,0 +1,79 @@
+import { type Db, schema } from "@vanr/engine/db";
+import { and, eq, type SQL, sql } from "drizzle-orm";
+import { canAccessDeskConversationById, visibleDeskConversationsSql } from "../desk/access";
+import { seesIssue, visibleIssuesSql } from "../work-access";
+
+const { notifications, issues, externalConversations } = schema;
+type NotificationRow = typeof notifications.$inferSelect;
+
+export const DESK_NOTIFICATION_KINDS = ["desk_handoff", "desk_gap", "desk_delivery_failed"] as const;
+const DESK_KIND_SET: ReadonlySet<string> = new Set(DESK_NOTIFICATION_KINDS);
+
+export function isDeskNotificationKind(kind: string): boolean {
+  return DESK_KIND_SET.has(kind);
+}
+
+function validConversationId(raw: unknown): string | null {
+  return typeof raw === "string" && raw.trim().length > 0 ? raw : null;
+}
+
+export function accessibleSourceSql(workspaceId: string, userId: string): SQL {
+  const issueId = sql`case when jsonb_typeof(${notifications.source} -> 'issueId') = 'string' then ${notifications.source} ->> 'issueId' else null end`;
+  const hasConversationRef = sql`(${notifications.source} ? 'conversationId' and jsonb_typeof(${notifications.source} -> 'conversationId') <> 'null')`;
+  const isDeskKind = sql`${notifications.kind} in ('desk_handoff', 'desk_gap', 'desk_delivery_failed')`;
+  const validConversationSql = sql`(
+    jsonb_typeof(${notifications.source} -> 'conversationId') = 'string'
+    and btrim(${notifications.source} ->> 'conversationId') <> ''
+    and exists (
+      select 1 from ${externalConversations}
+      where ${externalConversations.id} = ${notifications.source} ->> 'conversationId'
+        and ${visibleDeskConversationsSql({ workspaceId, userId })}
+    )
+  )`;
+  return sql`(${issueId} is null or exists (
+    select 1 from ${issues}
+    where ${issues.id} = ${issueId}
+      and ${visibleIssuesSql({ workspaceId, userId })}
+  )) and (
+    (not ${isDeskKind} and not ${hasConversationRef})
+    or ${validConversationSql}
+  )`;
+}
+
+export async function seesNotificationSource(
+  db: Db,
+  row: Pick<NotificationRow, "workspaceId" | "userId" | "kind" | "source">,
+): Promise<{ ok: true } | { ok: false; reason: "issue_access" | "desk_access" }> {
+  const issueId = typeof row.source.issueId === "string" ? row.source.issueId : null;
+  if (issueId) {
+    const [issue] = await db
+      .select({ workspaceId: issues.workspaceId, projectId: issues.projectId, channelId: issues.channelId })
+      .from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.workspaceId, row.workspaceId)));
+    if (!issue || !(await seesIssue(db, issue, { workspaceId: row.workspaceId, userId: row.userId }))) {
+      return { ok: false, reason: "issue_access" };
+    }
+  }
+  const rawConversationId = row.source.conversationId;
+  const hasConversationRef =
+    Object.hasOwn(row.source, "conversationId") &&
+    rawConversationId !== undefined &&
+    rawConversationId !== null;
+  if (isDeskNotificationKind(row.kind) || hasConversationRef) {
+    const conversationId = validConversationId(rawConversationId);
+    if (
+      !conversationId ||
+      !(await canAccessDeskConversationById(db, row.workspaceId, row.userId, conversationId))
+    ) {
+      return { ok: false, reason: "desk_access" };
+    }
+  }
+  return { ok: true };
+}
+
+export async function seesNotificationIssue(
+  db: Db,
+  row: Pick<NotificationRow, "workspaceId" | "userId" | "kind" | "source">,
+): Promise<boolean> {
+  return (await seesNotificationSource(db, row)).ok;
+}

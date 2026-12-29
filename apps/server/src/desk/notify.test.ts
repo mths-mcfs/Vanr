@@ -16,8 +16,9 @@ import {
 } from "../integrations/desk-bridges";
 import { bindDeskRuntime, resetDeskRuntimeForTest } from "../integrations/desk-compiler";
 import { resendMailer } from "../mailer";
+import { seesNotificationIssue } from "../notify/access";
 import { drainDeliveries } from "../notify/delivery";
-import { countsFor, listNotifications } from "../notify/notifications";
+import { countsFor, listNotifications, notificationTick } from "../notify/notifications";
 import type { RunningServer } from "../server";
 import { DEFAULT_DESK_GAP_REPLY, DEFAULT_DESK_HANDOFF_REPLY } from "./context";
 import {
@@ -366,6 +367,7 @@ describe("desk notifications & ACL recipient resolution", () => {
           conversationId: t.conversationId,
           bridgeId: t.bridgeId,
           messageId: "ems_fail_1",
+          attempt: 1,
           status: "failed",
           error: "HTTP 400",
         });
@@ -598,6 +600,549 @@ describe("desk notifications & ACL recipient resolution", () => {
         storedMimeType: "image/jpeg",
       });
       expect("storedBlobToken" in (serialized.attachments[0] ?? {})).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "manual retry failure on a new attempt reopens a completed delivery notification while replaying the same attempt dedupes",
+    async () => {
+      const t = await setupDeskTeam({ withLead: true });
+      await notifyDeskDeliveryFailed(server.deps, {
+        workspaceId: t.workspaceId,
+        conversationId: t.conversationId,
+        bridgeId: t.bridgeId,
+        messageId: "ems_retry_1",
+        attempt: 1,
+        status: "failed",
+        error: "HTTP 500",
+      });
+      const [first] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(
+          and(
+            eq(notifications.workspaceId, t.workspaceId),
+            eq(notifications.userId, t.lead.user.id),
+            eq(notifications.groupKey, `desk_delivery_failed:${t.conversationId}`),
+          ),
+        );
+      if (!first) throw new Error("expected first delivery failure notification");
+      await server.deps.db.update(notifications).set({ doneAt: clock }).where(eq(notifications.id, first.id));
+
+      await notifyDeskDeliveryFailed(server.deps, {
+        workspaceId: t.workspaceId,
+        conversationId: t.conversationId,
+        bridgeId: t.bridgeId,
+        messageId: "ems_retry_1",
+        attempt: 2,
+        status: "failed",
+        error: "HTTP 502",
+      });
+      const [reopened] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(eq(notifications.id, first.id));
+      expect(reopened?.doneAt).toBeNull();
+      expect(reopened?.count).toBe(1);
+      expect(reopened?.latest).toEqual({ text: "HTTP 502" });
+
+      await notifyDeskDeliveryFailed(server.deps, {
+        workspaceId: t.workspaceId,
+        conversationId: t.conversationId,
+        bridgeId: t.bridgeId,
+        messageId: "ems_retry_1",
+        attempt: 2,
+        status: "failed",
+        error: "HTTP 502 replay",
+      });
+      const [replayed] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(eq(notifications.id, first.id));
+      expect(replayed?.count).toBe(1);
+      expect(replayed?.latest).toEqual({ text: "HTTP 502" });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "unexpected error escaping after sending transitions to ambiguous and notifies desk_delivery_failed",
+    async () => {
+      const t = await setupDeskTeam({ withLead: true });
+      const msgId = newId("ems");
+      await server.deps.db.insert(externalMessages).values({
+        id: msgId,
+        workspaceId: t.workspaceId,
+        conversationId: t.conversationId,
+        bridgeId: t.bridgeId,
+        destinationEpoch: 1,
+        direction: "outbound",
+        senderType: "person",
+        body: "Crash after sending",
+        deliveryStatus: "pending",
+        deliveryPayloadJson: { expectedVersion: 1, target: "55119000001" },
+      });
+      let txCall = 0;
+      let failNextSelect = false;
+      const crashDb = new Proxy(server.deps.db, {
+        get(target, prop) {
+          if (prop === "transaction") {
+            return async (...args: Parameters<typeof server.deps.db.transaction>) => {
+              txCall++;
+              if (txCall === 2) {
+                failNextSelect = true;
+                throw "abort_now";
+              }
+              return target.transaction(...args);
+            };
+          }
+          if (prop === "select" && failNextSelect) {
+            failNextSelect = false;
+            return () => {
+              throw new Error("post_abort_db_boom");
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const tracked: Promise<unknown>[] = [];
+      const deps = {
+        ...server.deps,
+        db: crashDb,
+        runtime: {
+          ...server.deps.runtime,
+          track(work: Promise<unknown>) {
+            tracked.push(work.catch(() => {}));
+          },
+        },
+      };
+      expect(await recoverPendingDeskDeliveries(deps, { forceExpired: true })).toBe(1);
+      await Promise.all(tracked);
+
+      const [after] = await server.deps.db
+        .select()
+        .from(externalMessages)
+        .where(eq(externalMessages.id, msgId));
+      expect([after?.deliveryStatus, after?.deliveryError]).toEqual([
+        "ambiguous",
+        "ambiguous_send_after_crash",
+      ]);
+      const list = await listNotifications(server.deps.db, {
+        workspaceId: t.workspaceId,
+        userId: t.lead.user.id,
+        filter: "action_needed",
+        limit: 20,
+        now: clock,
+      });
+      expect(
+        list.items.some(
+          (n) =>
+            n.kind === "desk_delivery_failed" &&
+            n.source.conversationId === t.conversationId &&
+            n.latest.text === "ambiguous_send_after_crash",
+        ),
+      ).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "fail-closed desk conversation reference check hides and skips malformed or missing conversationId",
+    async () => {
+      const t = await setupDeskTeam({ withLead: true });
+      await server.deps.db.insert(notificationSettings).values({
+        workspaceId: t.workspaceId,
+        userId: t.lead.user.id,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          emailDelayMinutes: 0,
+          push: false,
+          kinds: { desk_handoff: { email: true } },
+        },
+      });
+      const badRows = [
+        { id: newId("ntf"), source: {} as Record<string, unknown> },
+        { id: newId("ntf"), source: { conversationId: "" } as Record<string, unknown> },
+        { id: newId("ntf"), source: { conversationId: 123 } as Record<string, unknown> },
+      ];
+      for (const bad of badRows) {
+        await server.deps.db.insert(notifications).values({
+          id: bad.id,
+          workspaceId: t.workspaceId,
+          userId: t.lead.user.id,
+          kind: "desk_handoff",
+          groupKey: `desk_handoff:bad:${bad.id}`,
+          tab: "action_needed",
+          reason: "desk_handoff",
+          critical: true,
+          source: bad.source,
+          latest: { text: "bad" },
+          createdAt: clock,
+          updatedAt: clock,
+        });
+        await server.deps.db.insert(notificationDeliveries).values({
+          id: newId("ndl"),
+          workspaceId: t.workspaceId,
+          userId: t.lead.user.id,
+          notificationId: bad.id,
+          channel: "email",
+          dueAt: clock,
+          createdAt: clock,
+        });
+      }
+      const listed = await listNotifications(server.deps.db, {
+        workspaceId: t.workspaceId,
+        userId: t.lead.user.id,
+        filter: "all",
+        limit: 20,
+        now: clock,
+      });
+      expect(listed.items).toHaveLength(0);
+      expect((await countsFor(server.deps.db, t.workspaceId, t.lead.user.id, clock)).all).toBe(0);
+      for (const bad of badRows) {
+        expect(
+          await seesNotificationIssue(server.deps.db, {
+            workspaceId: t.workspaceId,
+            userId: t.lead.user.id,
+            kind: "desk_handoff",
+            source: bad.source,
+          }),
+        ).toBe(false);
+      }
+      expect(await drainDeliveries(server.deps)).toBe(0);
+      for (const bad of badRows) {
+        const [d] = await server.deps.db
+          .select()
+          .from(notificationDeliveries)
+          .where(eq(notificationDeliveries.notificationId, bad.id));
+        expect([d?.status, d?.note]).toEqual(["skipped", "desk_access"]);
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "prevents stale-sector routing, cross-sector decisionId leaks, and stale source key retention",
+    async () => {
+      const t = await setupDeskTeam({ withLead: true });
+      const sectorBId = await seedDeskSector(server, t.workspaceId, { name: "Sector B" });
+      const leadB = await memberOf(server, t.workspaceId, "Lead B", `leadb${seq}@desk-notify.test`);
+      await server.deps.db
+        .insert(sectorMembers)
+        .values({ workspaceId: t.workspaceId, sectorId: sectorBId, userId: leadB.user.id, role: "lead" });
+
+      const rebound = await call(t.owner, "PATCH", `${t.w}/desk/bridges/${t.bridgeId}`, {
+        sectorId: sectorBId,
+      });
+      expect(rebound.status).toBe(200);
+      const staleRouted = await notifyDeskHandoff(server.deps, {
+        workspaceId: t.workspaceId,
+        conversationId: t.conversationId,
+        bridgeId: t.bridgeId,
+        sectorId: t.sectorId,
+        decisionId: "dec_old",
+        eventId: "dev_stale_sector",
+        reason: "customer_request",
+        summary: "Stale sector A event",
+      });
+      expect(staleRouted).toEqual([]);
+      const leadBNotifications = await listNotifications(server.deps.db, {
+        workspaceId: t.workspaceId,
+        userId: leadB.user.id,
+        filter: "all",
+        limit: 20,
+        now: clock,
+      });
+      expect(leadBNotifications.items).toHaveLength(0);
+
+      const t2 = await setupDeskTeam({ withLead: true });
+      await server.deps.db
+        .update(externalConversations)
+        .set({ assignedUserId: t2.outsider.user.id })
+        .where(eq(externalConversations.id, t2.conversationId));
+      const externalRecipients = await notifyDeskHandoff(server.deps, {
+        workspaceId: t2.workspaceId,
+        conversationId: t2.conversationId,
+        bridgeId: t2.bridgeId,
+        sectorId: t2.sectorId,
+        decisionId: "dec_secret",
+        eventId: "dev_ext_1",
+        reason: "customer_request",
+        summary: "Assigned outside sector",
+      });
+      expect(externalRecipients).toEqual([t2.outsider.user.id]);
+      const [outsiderRow] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(
+          and(eq(notifications.workspaceId, t2.workspaceId), eq(notifications.userId, t2.outsider.user.id)),
+        );
+      expect(outsiderRow?.source.sectorId).toBe(t2.sectorId);
+      expect("decisionId" in (outsiderRow?.source ?? {})).toBe(false);
+
+      const t3 = await setupDeskTeam({ withLead: true });
+      await notifyDeskHandoff(server.deps, {
+        workspaceId: t3.workspaceId,
+        conversationId: t3.conversationId,
+        bridgeId: t3.bridgeId,
+        sectorId: t3.sectorId,
+        decisionId: "dec_first",
+        eventId: "dev_clear_1",
+        reason: "customer_request",
+        summary: "First handoff with decision",
+      });
+      const [withDecision] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(and(eq(notifications.workspaceId, t3.workspaceId), eq(notifications.userId, t3.lead.user.id)));
+      expect(withDecision?.source.decisionId).toBe("dec_first");
+
+      await notifyDeskHandoff(server.deps, {
+        workspaceId: t3.workspaceId,
+        conversationId: t3.conversationId,
+        bridgeId: t3.bridgeId,
+        sectorId: t3.sectorId,
+        decisionId: null,
+        eventId: "dev_clear_2",
+        reason: "out_of_scope",
+        summary: "Follow-up without decision",
+      });
+      const [clearedDecision] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(and(eq(notifications.workspaceId, t3.workspaceId), eq(notifications.userId, t3.lead.user.id)));
+      expect("decisionId" in (clearedDecision?.source ?? {})).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "automatic SLA reminders respect active snoozes, per-kind push disable, and fyi rules while manual reminders still wake",
+    async () => {
+      const tSnooze = await setupDeskTeam({ withLead: true });
+      await notifyDeskHandoff(server.deps, {
+        workspaceId: tSnooze.workspaceId,
+        conversationId: tSnooze.conversationId,
+        bridgeId: tSnooze.bridgeId,
+        sectorId: tSnooze.sectorId,
+        eventId: "dev_sla_snooze",
+        reason: "customer_request",
+        summary: "Snoozed handoff",
+      });
+      const [snoozeRow] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(
+          and(
+            eq(notifications.workspaceId, tSnooze.workspaceId),
+            eq(notifications.userId, tSnooze.lead.user.id),
+          ),
+        );
+      if (!snoozeRow) throw new Error("expected snoozed notification");
+      expect(snoozeRow.source.autoReminder).toBe(true);
+      const snoozeUntil = new Date(clock.getTime() + 60 * 60_000);
+      await server.deps.db
+        .update(notifications)
+        .set({ mutedUntil: snoozeUntil, readAt: clock })
+        .where(eq(notifications.id, snoozeRow.id));
+      clock = new Date(clock.getTime() + DESK_HANDOFF_SLA_MS + 1_000);
+      await notificationTick(server.deps);
+      const [stillSnoozed] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(eq(notifications.id, snoozeRow.id));
+      expect(stillSnoozed?.mutedUntil?.toISOString()).toBe(snoozeUntil.toISOString());
+      expect(stillSnoozed?.remindAt).not.toBeNull();
+      expect(stillSnoozed?.source.autoReminder).toBe(true);
+
+      const manualSnoozeAt = new Date(clock.getTime() + 5 * 60_000);
+      const manualSnoozeRes = await call(
+        tSnooze.lead,
+        "POST",
+        `${tSnooze.w}/notifications/${snoozeRow.id}/remind`,
+        { at: manualSnoozeAt.toISOString() },
+      );
+      expect(manualSnoozeRes.status).toBe(200);
+      const [snoozeAfterManual] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(eq(notifications.id, snoozeRow.id));
+      expect("autoReminder" in (snoozeAfterManual?.source ?? {})).toBe(false);
+
+      const tPushOff = await setupDeskTeam({ withLead: true });
+      await server.deps.db.insert(notificationSettings).values({
+        workspaceId: tPushOff.workspaceId,
+        userId: tPushOff.lead.user.id,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          push: true,
+          email: false,
+          kinds: { desk_handoff: { push: false } },
+        },
+      });
+      await notifyDeskHandoff(server.deps, {
+        workspaceId: tPushOff.workspaceId,
+        conversationId: tPushOff.conversationId,
+        bridgeId: tPushOff.bridgeId,
+        sectorId: tPushOff.sectorId,
+        eventId: "dev_sla_push_off",
+        reason: "customer_request",
+        summary: "Push disabled handoff",
+      });
+      const [pushOffRow] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(
+          and(
+            eq(notifications.workspaceId, tPushOff.workspaceId),
+            eq(notifications.userId, tPushOff.lead.user.id),
+          ),
+        );
+      if (!pushOffRow) throw new Error("expected pushOff notification");
+      clock = new Date(clock.getTime() + DESK_HANDOFF_SLA_MS + 1_000);
+      await notificationTick(server.deps);
+      expect(
+        await server.deps.db
+          .select()
+          .from(notificationDeliveries)
+          .where(
+            and(
+              eq(notificationDeliveries.notificationId, pushOffRow.id),
+              eq(notificationDeliveries.channel, "push"),
+            ),
+          ),
+      ).toHaveLength(0);
+
+      const tFyi = await setupDeskTeam({ withLead: true });
+      await server.deps.db.insert(notificationSettings).values({
+        workspaceId: tFyi.workspaceId,
+        userId: tFyi.lead.user.id,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          push: true,
+          email: false,
+          rules: [{ id: "r_fyi", kind: "desk_handoff", tab: "fyi" }],
+        },
+      });
+      await notifyDeskHandoff(server.deps, {
+        workspaceId: tFyi.workspaceId,
+        conversationId: tFyi.conversationId,
+        bridgeId: tFyi.bridgeId,
+        sectorId: tFyi.sectorId,
+        eventId: "dev_sla_fyi",
+        reason: "customer_request",
+        summary: "FYI routed handoff",
+      });
+      const [fyiRow] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(
+          and(eq(notifications.workspaceId, tFyi.workspaceId), eq(notifications.userId, tFyi.lead.user.id)),
+        );
+      if (!fyiRow) throw new Error("expected fyi notification");
+      expect(fyiRow.tab).toBe("fyi");
+      clock = new Date(clock.getTime() + DESK_HANDOFF_SLA_MS + 1_000);
+      await notificationTick(server.deps);
+      expect(
+        await server.deps.db
+          .select()
+          .from(notificationDeliveries)
+          .where(
+            and(
+              eq(notificationDeliveries.notificationId, fyiRow.id),
+              eq(notificationDeliveries.channel, "push"),
+            ),
+          ),
+      ).toHaveLength(0);
+
+      const manualAt = new Date(clock.getTime() + 5 * 60_000);
+      const manualRes = await call(
+        tPushOff.lead,
+        "POST",
+        `${tPushOff.w}/notifications/${pushOffRow.id}/remind`,
+        {
+          at: manualAt.toISOString(),
+        },
+      );
+      expect(manualRes.status).toBe(200);
+      const [afterManualSet] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(eq(notifications.id, pushOffRow.id));
+      expect("autoReminder" in (afterManualSet?.source ?? {})).toBe(false);
+      clock = new Date(manualAt.getTime() + 1_000);
+      await notificationTick(server.deps);
+      const manualDeliveries = await server.deps.db
+        .select()
+        .from(notificationDeliveries)
+        .where(
+          and(
+            eq(notificationDeliveries.notificationId, pushOffRow.id),
+            eq(notificationDeliveries.channel, "push"),
+            eq(notificationDeliveries.cause, "reminder"),
+          ),
+        );
+      expect(manualDeliveries).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "truncates excerpts without lone surrogates and omits latest.title on handoff notifications",
+    async () => {
+      const t = await setupDeskTeam({ withLead: true });
+      const exact180 = `${"a".repeat(178)}😀?`;
+      const over180 = `${"a".repeat(178)}😀?!`;
+      const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+      await notifyDeskHandoff(server.deps, {
+        workspaceId: t.workspaceId,
+        conversationId: t.conversationId,
+        bridgeId: t.bridgeId,
+        sectorId: t.sectorId,
+        eventId: "dev_unicode_h",
+        reason: "customer_request",
+        summary: exact180,
+      });
+      await notifyDeskGap(server.deps, {
+        workspaceId: t.workspaceId,
+        conversationId: t.conversationId,
+        bridgeId: t.bridgeId,
+        sectorId: t.sectorId,
+        eventId: "dev_unicode_g",
+        question: exact180,
+        summary: over180,
+      });
+
+      const [handoff] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(
+          and(
+            eq(notifications.workspaceId, t.workspaceId),
+            eq(notifications.userId, t.lead.user.id),
+            eq(notifications.groupKey, `desk_handoff:${t.conversationId}`),
+          ),
+        );
+      const [gap] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(
+          and(
+            eq(notifications.workspaceId, t.workspaceId),
+            eq(notifications.userId, t.lead.user.id),
+            eq(notifications.groupKey, `desk_gap:${t.conversationId}`),
+          ),
+        );
+      expect(handoff?.latest.title).toBeUndefined();
+      expect(loneSurrogate.test(String(handoff?.latest.text ?? ""))).toBe(false);
+      expect(handoff?.latest.text).toBe(exact180);
+      expect(loneSurrogate.test(String(gap?.latest.title ?? ""))).toBe(false);
+      expect(loneSurrogate.test(String(gap?.latest.text ?? ""))).toBe(false);
+      expect(gap?.latest.title).toBe(exact180);
+      expect(gap?.latest.text).toBe(`${"a".repeat(178)}😀…`);
     },
     SERVER_TEST_MS,
   );

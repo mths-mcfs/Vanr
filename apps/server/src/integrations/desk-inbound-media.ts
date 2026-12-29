@@ -577,8 +577,9 @@ async function runIngestDeskMedia(deps: AppDeps, input: IngestDeskMediaInput): P
 
   if (signal.aborted) return current;
 
-  const stagedBlobs = new Map<number, string>();
+  const stagedBlobs = new Map<number, { key: string; token: string }>();
   let wonIndices = new Set<number>();
+  let txUncertain = false;
   let saved:
     | { status: "stale" }
     | { status: "noop"; attachments: StoredDeskAttachment[] }
@@ -595,13 +596,14 @@ async function runIngestDeskMedia(deps: AppDeps, input: IngestDeskMediaInput): P
       if (signal.aborted) return current;
       const token = newId("dmb");
       const key = deskMediaBlobKey(input.workspaceId, input.messageId, i, token);
+      stagedBlobs.set(i, { key, token });
       await deps.blobs.put(key, imageBytes, "image/jpeg");
-      stagedBlobs.set(i, key);
       const item = next[i];
       if (item) next[i] = { ...item, storedBlobToken: token };
     }
     if (signal.aborted) return current;
 
+    txUncertain = true;
     saved = await deps.db.transaction(async (tx) => {
       const [bridge] = await tx
         .select({ id: bridges.id, provider: bridges.provider, destinationEpoch: bridges.destinationEpoch })
@@ -655,10 +657,35 @@ async function runIngestDeskMedia(deps: AppDeps, input: IngestDeskMediaInput): P
         wonIndices: won,
       };
     });
+    txUncertain = false;
     if (saved.status === "updated") wonIndices = new Set(saved.wonIndices);
   } finally {
-    for (const [index, key] of stagedBlobs) {
-      if (!wonIndices.has(index)) await deps.blobs.delete(key).catch(() => {});
+    if (stagedBlobs.size > 0) {
+      if (txUncertain) {
+        let persistedTokens: Set<string> | null = null;
+        try {
+          const [row] = await deps.db
+            .select({ attachmentsJson: msgs.attachmentsJson })
+            .from(msgs)
+            .where(and(eq(msgs.workspaceId, input.workspaceId), eq(msgs.id, input.messageId)));
+          persistedTokens = new Set(
+            (row?.attachmentsJson ?? [])
+              .map((item) => item.storedBlobToken)
+              .filter((token): token is string => typeof token === "string" && token.length > 0),
+          );
+        } catch {
+          persistedTokens = null;
+        }
+        if (persistedTokens !== null) {
+          for (const { key, token } of stagedBlobs.values()) {
+            if (!persistedTokens.has(token)) await deps.blobs.delete(key).catch(() => {});
+          }
+        }
+      } else {
+        for (const [index, { key }] of stagedBlobs) {
+          if (!wonIndices.has(index)) await deps.blobs.delete(key).catch(() => {});
+        }
+      }
     }
   }
 

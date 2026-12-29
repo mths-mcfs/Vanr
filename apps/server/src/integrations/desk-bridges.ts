@@ -1514,6 +1514,7 @@ function scheduleOutbound(
             conversationId: claimed.conversationId,
             bridgeId: claimed.bridgeId,
             messageId: claimed.id,
+            attempt: ownership.attempt,
             status: outcome.status,
             error,
           }).catch((err) =>
@@ -1682,7 +1683,36 @@ function scheduleOutbound(
         });
       } finally {
         claims.delete(claimed.id);
-        if (!settled) await cleanupAbandonedDelivery(deps.db, ownership, sending, lim.outboundClaimLeaseMs);
+        if (!settled) {
+          const becameAmbiguous = await cleanupAbandonedDelivery(
+            deps.db,
+            ownership,
+            sending,
+            lim.outboundClaimLeaseMs,
+          );
+          if (becameAmbiguous) {
+            await emitDeskConversationEvent(deps, claimed.workspaceId, {
+              type: "desk.conversation_updated",
+              conversationId: claimed.conversationId,
+              bridgeId: claimed.bridgeId,
+            });
+            await notifyDeskDeliveryFailed(deps, {
+              workspaceId: claimed.workspaceId,
+              conversationId: claimed.conversationId,
+              bridgeId: claimed.bridgeId,
+              messageId: claimed.id,
+              attempt: ownership.attempt,
+              status: "ambiguous",
+              error: "ambiguous_send_after_crash",
+            }).catch((err) =>
+              log.warn("desk.notify_failed", {
+                kind: "desk_delivery_failed",
+                messageId: claimed.id,
+                err,
+              }),
+            );
+          }
+        }
       }
     },
   );
@@ -1728,6 +1758,7 @@ export async function recoverPendingDeskDeliveries(
       conversationId: r.cid,
       bridgeId: r.bid,
       messageId: r.id,
+      attempt: r.attempt,
       status: "ambiguous",
       error: "ambiguous_send_after_crash",
     }).catch((err) => log.warn("desk.notify_failed", { kind: "desk_delivery_failed", messageId: r.id, err }));

@@ -1,6 +1,7 @@
 import { can, type NotificationPriority } from "@vanr/contract";
+import { storableText } from "@vanr/core/props";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { notify } from "../notify/notifications";
 import { canAccessDeskConversation } from "./access";
@@ -15,8 +16,8 @@ const URGENT_HANDOFF_REASONS = new Set(["sensitive", "customer_request", "budget
 const EXCERPT_LIMIT = 180;
 
 const excerpt = (text: string): string => {
-  const trimmed = text.trim();
-  return trimmed.length > EXCERPT_LIMIT ? `${trimmed.slice(0, EXCERPT_LIMIT - 1)}…` : trimmed;
+  const chars = Array.from(storableText(text).trim());
+  return chars.length > EXCERPT_LIMIT ? `${chars.slice(0, EXCERPT_LIMIT - 1).join("")}…` : chars.join("");
 };
 
 export type DeskRecipientTier = "assignee" | "sector_lead" | "admin";
@@ -98,6 +99,35 @@ export async function resolveDeskNotificationRecipients(
   return { ...base, tier: "admin", userIds: adminIds };
 }
 
+async function decisionVisibleRecipients(
+  db: Db,
+  workspaceId: string,
+  sectorId: string,
+  userIds: readonly string[],
+): Promise<Set<string>> {
+  if (userIds.length === 0) return new Set();
+  const wsMembers = await db
+    .select({ userId: members.userId, role: members.role })
+    .from(members)
+    .where(and(eq(members.workspaceId, workspaceId), inArray(members.userId, [...userIds])));
+  const visible = new Set(wsMembers.filter((m) => can(m.role, "configure")).map((m) => m.userId));
+  const remaining = userIds.filter((id) => !visible.has(id));
+  if (remaining.length > 0) {
+    const inSector = await db
+      .select({ userId: sectorMembers.userId })
+      .from(sectorMembers)
+      .where(
+        and(
+          eq(sectorMembers.workspaceId, workspaceId),
+          eq(sectorMembers.sectorId, sectorId),
+          inArray(sectorMembers.userId, remaining),
+        ),
+      );
+    for (const row of inSector) visible.add(row.userId);
+  }
+  return visible;
+}
+
 async function emitDeskNotification(
   deps: AppDeps,
   input: {
@@ -116,10 +146,17 @@ async function emitDeskNotification(
 ): Promise<string[]> {
   const target = await resolveDeskNotificationRecipients(deps.db, input.workspaceId, input.conversationId);
   if (!target || target.userIds.length === 0) return [];
+  if (input.sectorId !== undefined && target.sectorId !== input.sectorId) return [];
   const label = input.contactLabel?.trim() || target.contactLabel;
-  const sectorId = input.sectorId ?? target.sectorId;
+  const sectorId = target.sectorId;
+  const decisionVisibility =
+    input.decisionId && sectorId
+      ? await decisionVisibleRecipients(deps.db, input.workspaceId, sectorId, target.userIds)
+      : null;
   const remindAt = new Date(deps.now().getTime() + input.slaMs);
   for (const userId of target.userIds) {
+    const includeDecisionId =
+      Boolean(input.decisionId) && (!decisionVisibility || decisionVisibility.has(userId));
     await notify(deps, {
       workspaceId: input.workspaceId,
       userId,
@@ -129,14 +166,16 @@ async function emitDeskNotification(
       groupKey: `${input.kind}:${input.conversationId}`,
       dedupeToken: input.dedupeToken,
       remindAt,
+      autoReminder: true,
+      replaceSource: true,
       source: {
         conversationId: input.conversationId,
         bridgeId: target.bridgeId,
         ...(sectorId ? { sectorId } : {}),
-        ...(input.decisionId ? { decisionId: input.decisionId } : {}),
+        ...(includeDecisionId && input.decisionId ? { decisionId: input.decisionId } : {}),
         label,
       },
-      latest: { title: input.title ?? label, text: excerpt(input.text) },
+      latest: { ...(input.title ? { title: input.title } : {}), text: excerpt(input.text) },
     });
   }
   return target.userIds;
@@ -208,6 +247,7 @@ export function notifyDeskDeliveryFailed(
     conversationId: string;
     bridgeId: string;
     messageId: string;
+    attempt: number;
     status: "failed" | "ambiguous";
     error?: string | null;
   },
@@ -217,7 +257,7 @@ export function notifyDeskDeliveryFailed(
     conversationId: input.conversationId,
     kind: "desk_delivery_failed",
     priority: "critical",
-    dedupeToken: `desk_delivery:${input.messageId}:${input.status}`,
+    dedupeToken: `desk_delivery:${input.messageId}:a${input.attempt}:${input.status}`,
     slaMs: DESK_DELIVERY_FAILED_SLA_MS,
     text: input.error?.trim() || input.status,
   });
