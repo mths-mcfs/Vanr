@@ -21,7 +21,7 @@ import {
   settleOutboundDelivery,
 } from "./delivery";
 
-const { externalBridges, externalConversations, externalMessages, members } = schema;
+const { externalBridges, externalConversations, externalMessages, members, sectorMembers } = schema;
 
 let server: RunningServer;
 let model: ScriptedDesk;
@@ -50,6 +50,7 @@ async function setupDesk() {
   const member = await memberOf(server, workspaceId, "Beto", `deliv-beto${n}@desk.test`);
   const w = ws(workspaceId);
   const sectorId = await seedDeskSector(server, workspaceId);
+  await server.deps.db.insert(sectorMembers).values({ workspaceId, sectorId, userId: member.user.id });
   const created = await call(admin, "POST", `${w}/desk/bridges`, {
     platform: "whatsapp",
     provider: "uazapi",

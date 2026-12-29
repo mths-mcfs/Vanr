@@ -161,6 +161,7 @@ export const deskConfigBody = z
             databaseId: textField(80),
             viewIds: idList(MAX_VIEWS, 1),
             columns: idList(MAX_COLUMNS, 1),
+            reapproveViewFilters: z.boolean().optional(),
           })
           .strict(),
       )

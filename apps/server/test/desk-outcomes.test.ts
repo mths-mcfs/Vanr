@@ -149,6 +149,14 @@ describe("desk outcomes", () => {
         handoffDecisionId: item?.id,
         processRun: null,
       });
+      expect((await call(world.member, "GET", `${world.w}/desk/conversations/${cid}`)).status).toBe(404);
+      expect(
+        (
+          await call(world.admin, "PATCH", `${world.w}/desk/conversations/${cid}`, {
+            assignedUserId: world.member.user.id,
+          })
+        ).status,
+      ).toBe(200);
       expect((await conversation(world, world.member, cid)).runtime).toMatchObject({
         sectorName: "Sales",
         handoffDecisionId: null,
@@ -253,6 +261,14 @@ describe("desk outcomes", () => {
         processName: "Trial signup",
         status: run?.status,
       });
+      expect((await call(world.member, "GET", `${world.w}/desk/conversations/${cid}`)).status).toBe(404);
+      expect(
+        (
+          await call(world.admin, "PATCH", `${world.w}/desk/conversations/${cid}`, {
+            assignedUserId: world.member.user.id,
+          })
+        ).status,
+      ).toBe(200);
       expect((await conversation(world, world.member, cid)).runtime.processRun).toBeNull();
 
       const sub = deskOutcomes(server.deps, recorder);
@@ -280,6 +296,7 @@ describe("desk outcomes", () => {
     "a paused or archived sector reads as stopped, with its name, and a run a routine started on the conversation's event counts",
     async () => {
       const world = await deskWorld(server, model, { intake: true });
+      await world.joinSector(world.member);
       await publishIntake(world);
       const res = await world.post(`[[reply:Hello ${world.tag}]]`);
       const cid = res.body.conversationId as string;
@@ -436,6 +453,7 @@ describe("desk outcomes", () => {
     "a process request starts nothing once the bridge is paused or no longer allowed to trigger the process",
     async () => {
       const world = await deskWorld(server, model, { intake: true });
+      await world.joinSector(world.member);
       await publishIntake(world);
       await world.post(`[[process:Wants a trial]] [[reply:Starting ${world.tag}]]`);
       await settle(server);

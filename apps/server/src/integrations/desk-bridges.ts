@@ -7,7 +7,15 @@ import { newId } from "@vanr/engine/ids";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
 import { and, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
-import { seesSector } from "../decisions/service";
+import {
+  canAccessDeskConversation,
+  emitDeskBridgeEvent,
+  emitDeskConversationEvent,
+  lockWorkspaceKeyShare,
+  requireDeskConversationAccess,
+  visibleDeskConversationsSql,
+} from "../desk/access";
+import { attachDeskBridgeFilterDrift } from "../desk/catalog-projection";
 import {
   authorizeManualRetry,
   claimPendingDelivery,
@@ -23,7 +31,7 @@ import {
   selectDuePendingDeliveryIds,
   settleOutboundDelivery,
 } from "../desk/delivery";
-import { badRequest, conflict, forbidden, HttpError, notFound } from "../http";
+import { badRequest, conflict, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import {
   type PluginInboundEvent,
@@ -67,6 +75,7 @@ import {
 import {
   admitDeskInboundMessage,
   checkWritableDeskBridge,
+  saveAuthorizedDeskNote,
   saveHumanOutboundDeskMessage,
 } from "./desk-inbound-admit";
 import {
@@ -106,7 +115,11 @@ type MsgRow = typeof msgs.$inferSelect;
 type DeliveryPayload = NonNullable<MsgRow["deliveryPayloadJson"]>;
 type BridgePatch = Partial<typeof bridges.$inferInsert>;
 type Secrets = { apiToken: string; webhookSecret: string; verifyToken?: string; clientToken?: string };
-type RuntimeOpts = { fetch?: typeof fetch; resolve?: Resolver };
+type RuntimeOpts = {
+  fetch?: typeof fetch;
+  resolve?: Resolver;
+  expectedFilterHashes?: Readonly<Record<string, string>>;
+};
 export interface DeskWebhookHeaders {
   hubSignature256?: string | null;
   uazapiSecret?: string | null;
@@ -304,8 +317,6 @@ const tokenHookUrl = (d: AppDeps, p: T.DeskProvider, id: string, sec: string) =>
   META.has(p) || p === "email_imap" ? null : `${hookUrl(d, id)}/${encodeURIComponent(sec)}`;
 export const redactDeskWebhookPath = (path: string) =>
   path.replace(/^(\/api\/v1\/webhooks\/bridges\/[^/]+)\/[^/]+/, "$1/[redacted]");
-const emit = (d: AppDeps, wsId: string, type: string, data: Record<string, string>) =>
-  d.hub.toWorkspace(wsId, { type, ...data });
 const byBridge = (wsId: string, id: string) => and(eq(bridges.id, id), eq(bridges.workspaceId, wsId));
 const byConv = (wsId: string, id: string) => and(eq(convs.id, id), eq(convs.workspaceId, wsId));
 const rej = <S extends number>(status: S, code: string, message: string) => ({ status, code, message });
@@ -497,7 +508,11 @@ export async function listDeskBridges(deps: AppDeps, wsId: string): Promise<T.De
     .from(bridges)
     .where(eq(bridges.workspaceId, wsId))
     .orderBy(desc(bridges.createdAt));
-  return rows.map((r) => toDeskBridge(deps, r));
+  return attachDeskBridgeFilterDrift(
+    deps.db,
+    wsId,
+    rows.map((r) => toDeskBridge(deps, r)),
+  );
 }
 
 function providerTestSpec(b: Pick<BridgeRow, "provider" | "baseUrl" | "accountRef">, s: Secrets) {
@@ -533,18 +548,14 @@ export async function createDeskBridge(
   opts?: RuntimeOpts,
 ): Promise<T.DeskBridgeCreated> {
   assertProvider(input.platform, input.provider);
-  const binding = await resolveDeskBinding(deps.db, me.workspaceId, null, input);
   const isEmail = input.provider === "email_imap";
   const isPlugin = input.provider === "plugin_adapter";
-  let mailConnectionId: string | null = null;
-  let pluginInstallationId: string | null = null;
   let baseUrl: string | null = null;
   let accountRef = input.accountRef?.trim() || null;
   let webhookSecret = "";
   let verifyToken: string | null = null;
   let secrets: Secrets;
   if (isEmail) {
-    mailConnectionId = (await requireActiveImapConn(deps.db, me.workspaceId, input.mailConnectionId)).id;
     accountRef = normalizeEmailAuthServId(input.accountRef);
     secrets = { apiToken: "", webhookSecret: "" };
   } else if (isPlugin) {
@@ -552,8 +563,6 @@ export async function createDeskBridge(
       throw badRequest("mailConnectionId is only supported for email_imap", { field: "mailConnectionId" });
     if (input.clientToken?.trim())
       throw badRequest("clientToken is not supported for plugin_adapter", { field: "clientToken" });
-    const pluginRow = await requireActiveDeskPlugin(deps.db, me.workspaceId, input.pluginInstallationId);
-    pluginInstallationId = pluginRow.id;
     const apiToken = input.apiToken?.trim() ?? "";
     if (apiToken && apiToken.length < MIN_PLUGIN_BRIDGE_TOKEN_LEN) {
       throw badRequest(`API token must be at least ${MIN_PLUGIN_BRIDGE_TOKEN_LEN} characters`, {
@@ -561,15 +570,7 @@ export async function createDeskBridge(
       });
     }
     const rawUrl = input.baseUrl?.trim();
-    if (rawUrl) {
-      baseUrl = await validateUrl(deps, input.provider, rawUrl, opts);
-      if (!apiToken && pluginRow.sealedSecrets !== null) {
-        throw badRequest(
-          "A bridge apiToken is required when setting a custom baseUrl on a plugin with configured secrets",
-          { field: "apiToken" },
-        );
-      }
-    }
+    if (rawUrl) baseUrl = await validateUrl(deps, input.provider, rawUrl, opts);
     webhookSecret = nextSecret(input.webhookSecret, null, false, "webhookSecret", "whsec");
     secrets = {
       apiToken,
@@ -607,36 +608,60 @@ export async function createDeskBridge(
     };
   }
   const now = deps.now();
-  const [row] = await deps.db
-    .insert(bridges)
-    .values({
-      id: newId("ebr"),
-      workspaceId: me.workspaceId,
-      platform: input.platform,
-      provider: input.provider,
-      label: input.label.trim(),
-      mailConnectionId,
-      pluginInstallationId,
-      baseUrl,
-      accountRef,
-      sealedSecrets: sealSec(deps, secrets),
-      webhookSecretHash: webhookSecret ? sha256Hex(webhookSecret) : "",
-      verifyTokenHash: verifyToken ? sha256Hex(verifyToken) : null,
-      autoReplyEnabled: input.autoReplyEnabled ?? false,
-      audienceMode: input.audienceMode ?? "allowlist",
-      allowlistJson: normAudienceList(input.allowlist, isPlugin),
-      blocklistJson: normAudienceList(input.blocklist, isPlugin),
-      enabled: input.enabled ?? true,
-      ...binding,
-      createdBy: me.userId,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .returning();
-  if (!row) throw new Error("Failed to create bridge");
-  emit(deps, me.workspaceId, "desk.bridge_updated", { bridgeId: row.id });
+  const row = await deps.db.transaction(async (tx) => {
+    const txDb = tx as unknown as Db;
+    await lockWorkspaceKeyShare(txDb, me.workspaceId);
+    let mailConnectionId: string | null = null;
+    let pluginInstallationId: string | null = null;
+    if (isEmail) {
+      mailConnectionId = (await requireActiveImapConn(txDb, me.workspaceId, input.mailConnectionId)).id;
+    } else if (isPlugin) {
+      const pluginRow = await requireActiveDeskPlugin(txDb, me.workspaceId, input.pluginInstallationId, {
+        lock: "share",
+      });
+      pluginInstallationId = pluginRow.id;
+      if (baseUrl && !secrets.apiToken && pluginRow.sealedSecrets !== null) {
+        throw badRequest(
+          "A bridge apiToken is required when setting a custom baseUrl on a plugin with configured secrets",
+          { field: "apiToken" },
+        );
+      }
+    }
+    const binding = await resolveDeskBinding(txDb, me.workspaceId, null, input, now);
+    const [created] = await tx
+      .insert(bridges)
+      .values({
+        id: newId("ebr"),
+        workspaceId: me.workspaceId,
+        platform: input.platform,
+        provider: input.provider,
+        label: input.label.trim(),
+        mailConnectionId,
+        pluginInstallationId,
+        baseUrl,
+        accountRef,
+        sealedSecrets: sealSec(deps, secrets),
+        webhookSecretHash: webhookSecret ? sha256Hex(webhookSecret) : "",
+        verifyTokenHash: verifyToken ? sha256Hex(verifyToken) : null,
+        autoReplyEnabled: input.autoReplyEnabled ?? false,
+        audienceMode: input.audienceMode ?? "allowlist",
+        allowlistJson: normAudienceList(input.allowlist, isPlugin),
+        blocklistJson: normAudienceList(input.blocklist, isPlugin),
+        enabled: input.enabled ?? true,
+        ...binding,
+        createdBy: me.userId,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
+    if (!created) throw new Error("Failed to create bridge");
+    return created;
+  });
+  await emitDeskBridgeEvent(deps, me.workspaceId, row.id);
+  const rawBridge = toDeskBridge(deps, row, secrets);
+  const [bridge] = await attachDeskBridgeFilterDrift(deps.db, me.workspaceId, [rawBridge]);
   return {
-    bridge: toDeskBridge(deps, row, secrets),
+    bridge: bridge ?? rawBridge,
     webhookSecret,
     verifyToken,
     tokenizedWebhookUrl: tokenHookUrl(deps, row.provider, row.id, webhookSecret),
@@ -826,7 +851,17 @@ export async function updateDeskBridge(
     );
     set("autoReplyEnabled", input.autoReplyEnabled);
     set("enabled", input.enabled);
-    Object.assign(patch, await resolveDeskBinding(tx as unknown as Db, me.workspaceId, curRow, input));
+    Object.assign(
+      patch,
+      await resolveDeskBinding(
+        tx as unknown as Db,
+        me.workspaceId,
+        curRow,
+        input,
+        deps.now(),
+        opts?.expectedFilterHashes,
+      ),
+    );
     if (destChanged) {
       patch.destinationEpoch = curRow.destinationEpoch + 1;
       if (isEmail) patch.mailCursorJson = null;
@@ -885,13 +920,19 @@ export async function updateDeskBridge(
         : input.autoReplyEnabled === false
           ? "auto_reply_disabled"
           : "bridge_config_changed";
-    return { response: { bridge: toDeskBridge(deps, updated, nextSec), ...extra }, reason, destChanged };
+    return {
+      response: { bridge: toDeskBridge(deps, updated, nextSec), ...extra },
+      reason,
+      destChanged,
+      nextSectorId: updated.sectorId,
+    };
   });
   if (pre.provider === "email_imap" && res.destChanged) resetDeskEmailPollState(bridgeId);
   abortBridge(bridgeId, res.reason);
   cancelDeskBridgeTurns(deps, bridgeId, res.reason);
-  emit(deps, me.workspaceId, "desk.bridge_updated", { bridgeId });
-  return res.response;
+  await emitDeskBridgeEvent(deps, me.workspaceId, bridgeId);
+  const [hydrated] = await attachDeskBridgeFilterDrift(deps.db, me.workspaceId, [res.response.bridge]);
+  return { ...res.response, bridge: hydrated ?? res.response.bridge };
 }
 
 export async function rotateDeskBridgeSecret(
@@ -925,14 +966,14 @@ export async function rotateDeskBridgeSecret(
 }
 
 export async function deleteDeskBridge(deps: AppDeps, me: WorkspaceMember, bridgeId: string): Promise<void> {
-  const row = await deskBridgeById(deps.db, me.workspaceId, bridgeId);
-  await deps.db.delete(bridges).where(byBridge(me.workspaceId, row.id));
+  const [row] = await deps.db.delete(bridges).where(byBridge(me.workspaceId, bridgeId)).returning();
+  if (!row) throw notFound("Bridge not found");
   abortBridge(row.id, "bridge_deleted");
   cancelDeskBridgeTurns(deps, row.id, "bridge_deleted");
   resetDeskEmailPollState(row.id);
   rates.i.delete(row.id);
   rates.o.delete(row.id);
-  emit(deps, me.workspaceId, "desk.bridge_updated", { bridgeId: row.id });
+  await emitDeskBridgeEvent(deps, me.workspaceId, row.id, { deletedSectorId: row.sectorId });
 }
 
 export async function testDeskBridge(
@@ -1368,17 +1409,21 @@ async function evalLiveGate(
   p: DeliveryPayload,
   opts?: { url?: string | null; lock?: boolean; expectedManifestHash?: string },
 ) {
+  const authorizerId = p.authorizedByUserId ?? msg.authorizedByUserId;
+  if (opts?.lock) await lockWorkspaceKeyShare(db, msg.workspaceId);
   let sector: Pick<typeof sectors.$inferSelect, "id" | "status" | "archivedAt"> | undefined;
-  if (p.isAutoReply) {
+  let preSectorId: string | null = null;
+  if (p.isAutoReply || authorizerId) {
     const [pre] = await db
       .select({ sectorId: bridges.sectorId })
       .from(bridges)
       .where(byBridge(msg.workspaceId, msg.bridgeId));
-    if (pre?.sectorId) {
+    preSectorId = pre?.sectorId ?? null;
+    if (preSectorId) {
       const sq = db
         .select({ id: sectors.id, status: sectors.status, archivedAt: sectors.archivedAt })
         .from(sectors)
-        .where(and(eq(sectors.workspaceId, msg.workspaceId), eq(sectors.id, pre.sectorId)));
+        .where(and(eq(sectors.workspaceId, msg.workspaceId), eq(sectors.id, preSectorId)));
       [sector] = opts?.lock ? await sq.for("share") : await sq;
     }
   }
@@ -1408,14 +1453,20 @@ async function evalLiveGate(
       return { ok: false as const, reason: "plugin_unavailable", deleted: false };
     }
   }
+  let conv: ConvRow | undefined;
+  const loadConv = async () => {
+    if (conv) return conv;
+    const cq = db.select().from(convs).where(byConv(msg.workspaceId, msg.conversationId));
+    [conv] = opts?.lock ? await cq.for("share") : await cq;
+    return conv;
+  };
   if (p.isAutoReply) {
     if (b.sectorId === null) return { ok: false as const, reason: "bridge_unbound", deleted: false };
     if (sector && sector.id !== b.sectorId)
       return { ok: false as const, reason: "bridge_config_changed", deleted: false };
     if (!sector || sectorStopped(sector))
       return { ok: false as const, reason: "sector_paused", deleted: false };
-    const cq = db.select().from(convs).where(byConv(msg.workspaceId, msg.conversationId));
-    const [c] = opts?.lock ? await cq.for("share") : await cq;
+    const c = await loadConv();
     if (!c) return { ok: false as const, reason: "conversation_deleted", deleted: true };
     if (!autoReplyOn(b, c) && !(await closingReply(db, msg, c)))
       return { ok: false as const, reason: "auto_reply_disabled", deleted: false };
@@ -1424,14 +1475,17 @@ async function evalLiveGate(
     const revoked = await creatorRevoked(db, b, opts?.lock === true);
     if (revoked) return { ok: false as const, reason: revoked, deleted: false };
   }
-  if (p.authorizedByUserId) {
-    const aq = db
-      .select({ userId: members.userId })
-      .from(members)
-      .where(and(eq(members.workspaceId, b.workspaceId), eq(members.userId, p.authorizedByUserId)))
-      .limit(1);
-    const authorizer = (opts?.lock ? await aq.for("share") : await aq)[0];
-    if (!authorizer) return { ok: false as const, reason: "authorizer_revoked", deleted: false };
+  if (authorizerId) {
+    const c = await loadConv();
+    if (!c) return { ok: false as const, reason: "conversation_deleted", deleted: true };
+    const allowed = await canAccessDeskConversation(
+      db,
+      { workspaceId: b.workspaceId, userId: authorizerId },
+      c,
+      b,
+      opts?.lock ? { lock: "share", lockedSectorId: preSectorId } : undefined,
+    );
+    if (!allowed) return { ok: false as const, reason: "authorizer_revoked", deleted: false };
   }
   return { ok: true as const, bridge: b, mailAccount };
 }
@@ -1465,7 +1519,8 @@ function scheduleOutbound(
           recordedAt: deps.now().toISOString(),
         });
         if (!outcome.applied) return;
-        emit(deps, claimed.workspaceId, "desk.conversation_updated", {
+        await emitDeskConversationEvent(deps, claimed.workspaceId, {
+          type: "desk.conversation_updated",
           conversationId: claimed.conversationId,
           bridgeId: claimed.bridgeId,
         });
@@ -1663,7 +1718,11 @@ export async function recoverPendingDeskDeliveries(
     localClaims: claims,
   });
   for (const r of transitioned)
-    emit(deps, r.wsId, "desk.conversation_updated", { conversationId: r.cid, bridgeId: r.bid });
+    await emitDeskConversationEvent(deps, r.wsId, {
+      type: "desk.conversation_updated",
+      conversationId: r.cid,
+      bridgeId: r.bid,
+    });
   const due = await selectDuePendingDeliveryIds(deps.db, {
     leaseMs: lim.outboundClaimLeaseMs,
     limit,
@@ -1672,37 +1731,6 @@ export async function recoverPendingDeskDeliveries(
   let count = 0;
   for (const id of due) if (await dispatchOutbound(deps, id, opts, opts?.forceExpired)) count++;
   return count;
-}
-
-async function saveMsg(
-  deps: AppDeps,
-  c: Pick<ConvRow, "id" | "workspaceId" | "bridgeId" | "destinationEpoch">,
-  fields: Omit<
-    typeof msgs.$inferInsert,
-    "id" | "workspaceId" | "conversationId" | "bridgeId" | "destinationEpoch" | "createdAt" | "updatedAt"
-  >,
-): Promise<MsgRow> {
-  const now = deps.now();
-  const [row] = await deps.db
-    .insert(msgs)
-    .values({
-      id: newId("ems"),
-      workspaceId: c.workspaceId,
-      conversationId: c.id,
-      bridgeId: c.bridgeId,
-      destinationEpoch: c.destinationEpoch,
-      createdAt: now,
-      updatedAt: now,
-      ...fields,
-    })
-    .returning();
-  if (!row) throw new Error("Failed to insert Desk message");
-  emit(deps, c.workspaceId, "desk.message_created", {
-    conversationId: c.id,
-    messageId: row.id,
-    bridgeId: c.bridgeId,
-  });
-  return row;
 }
 
 function turnHooks(deps: AppDeps, opts?: RuntimeOpts): DeskTurnHooks {
@@ -1950,12 +1978,14 @@ export async function receiveDeskWebhook(
       processed++;
       lastConvId = out.conv.id;
       lastMsgId = out.msg.id;
-      emit(deps, out.bridge.workspaceId, "desk.message_created", {
+      await emitDeskConversationEvent(deps, out.bridge.workspaceId, {
+        type: "desk.message_created",
         conversationId: out.conv.id,
         messageId: out.msg.id,
         bridgeId: out.bridge.id,
       });
-      emit(deps, out.bridge.workspaceId, "desk.conversation_updated", {
+      await emitDeskConversationEvent(deps, out.bridge.workspaceId, {
+        type: "desk.conversation_updated",
         conversationId: out.conv.id,
         bridgeId: out.bridge.id,
       });
@@ -2006,7 +2036,7 @@ export async function receiveDeskWebhook(
 
 export async function listDeskConversations(
   deps: AppDeps,
-  wsId: string,
+  me: WorkspaceMember,
   f: {
     platform?: T.DeskPlatform;
     bridgeId?: string;
@@ -2016,7 +2046,7 @@ export async function listDeskConversations(
     limit?: number;
   },
 ): Promise<T.DeskConversation[]> {
-  const conds = [eq(convs.workspaceId, wsId)];
+  const conds = [visibleDeskConversationsSql(me)];
   if (f.platform) conds.push(eq(convs.platform, f.platform));
   if (f.bridgeId) conds.push(eq(convs.bridgeId, f.bridgeId));
   if (f.status) conds.push(eq(convs.status, f.status));
@@ -2040,38 +2070,36 @@ export async function listDeskConversations(
   return rows.map(toDeskConversation);
 }
 
-export async function deskConversationById(db: Db, wsId: string, id: string): Promise<ConvRow> {
-  const [row] = await db.select().from(convs).where(byConv(wsId, id));
-  if (!row) throw notFound("Conversation not found");
-  return row;
-}
-
 export async function updateDeskConversation(
   deps: AppDeps,
   me: WorkspaceMember,
   id: string,
   input: T.UpdateDeskConversationInput,
 ): Promise<T.DeskConversation> {
-  const existing = await deskConversationById(deps.db, me.workspaceId, id);
-  if (input.assignedUserId) {
-    const m = await deps.db
-      .select({ u: members.userId })
-      .from(members)
-      .where(and(eq(members.workspaceId, me.workspaceId), eq(members.userId, input.assignedUserId)));
-    if (!m[0]) throw notFound("Assignee not found in this workspace");
-  }
-  const [updated] = await deps.db
-    .update(convs)
-    .set({
-      updatedAt: deps.now(),
-      ...(input.status !== undefined ? { status: input.status } : {}),
-      ...(input.assignedUserId !== undefined ? { assignedUserId: input.assignedUserId } : {}),
-      ...(input.autoReplyOverride !== undefined ? { autoReplyOverride: input.autoReplyOverride } : {}),
-      ...(input.markRead ? { unreadCount: 0 } : {}),
-    })
-    .where(byConv(me.workspaceId, existing.id))
-    .returning();
-  if (!updated) throw notFound("Conversation not found");
+  const updated = await deps.db.transaction(async (tx) => {
+    const txDb = tx as unknown as Db;
+    const { conversation: existing } = await requireDeskConversationAccess(txDb, me, id, { lock: "update" });
+    if (input.assignedUserId) {
+      const m = await tx
+        .select({ u: members.userId })
+        .from(members)
+        .where(and(eq(members.workspaceId, me.workspaceId), eq(members.userId, input.assignedUserId)));
+      if (!m[0]) throw notFound("Assignee not found in this workspace");
+    }
+    const [row] = await tx
+      .update(convs)
+      .set({
+        updatedAt: deps.now(),
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.assignedUserId !== undefined ? { assignedUserId: input.assignedUserId } : {}),
+        ...(input.autoReplyOverride !== undefined ? { autoReplyOverride: input.autoReplyOverride } : {}),
+        ...(input.markRead ? { unreadCount: 0 } : {}),
+      })
+      .where(byConv(me.workspaceId, existing.id))
+      .returning();
+    if (!row) throw notFound("Conversation not found");
+    return row;
+  });
   if (input.autoReplyOverride === "off")
     cancelDeskConversationTurns(
       deps,
@@ -2080,7 +2108,8 @@ export async function updateDeskConversation(
       updated.id,
       "auto_reply_disabled",
     );
-  emit(deps, me.workspaceId, "desk.conversation_updated", {
+  await emitDeskConversationEvent(deps, me.workspaceId, {
+    type: "desk.conversation_updated",
     conversationId: updated.id,
     bridgeId: updated.bridgeId,
   });
@@ -2089,11 +2118,12 @@ export async function updateDeskConversation(
 
 export async function listDeskMessages(
   deps: AppDeps,
-  wsId: string,
+  me: WorkspaceMember,
   cid: string,
   q: T.DeskMessagesQuery = {},
 ): Promise<T.DeskMessagePage> {
-  await deskConversationById(deps.db, wsId, cid);
+  await requireDeskConversationAccess(deps.db, me, cid);
+  const wsId = me.workspaceId;
   const limit = Math.min(Math.max(Math.trunc(q.limit ?? 100), 1), 200);
   const where = [eq(msgs.workspaceId, wsId), eq(msgs.conversationId, cid)];
   if (q.before) {
@@ -2131,12 +2161,14 @@ export function pollDeskEmailBridges(
       maxPerPoll: lim.mailMaxPerPoll,
       enqueue,
       onCreated: async (bridge, conv, msg, senderId, senderAuthenticated, inlineBlobs) => {
-        emit(deps, bridge.workspaceId, "desk.message_created", {
+        await emitDeskConversationEvent(deps, bridge.workspaceId, {
+          type: "desk.message_created",
           conversationId: conv.id,
           messageId: msg.id,
           bridgeId: bridge.id,
         });
-        emit(deps, bridge.workspaceId, "desk.conversation_updated", {
+        await emitDeskConversationEvent(deps, bridge.workspaceId, {
+          type: "desk.conversation_updated",
           conversationId: conv.id,
           bridgeId: bridge.id,
         });
@@ -2175,7 +2207,7 @@ export async function createDeskMessage(
   input: T.CreateDeskMessageInput,
   opts?: RuntimeOpts,
 ): Promise<T.DeskMessage> {
-  const conv = await deskConversationById(deps.db, me.workspaceId, cid);
+  const { conversation: conv } = await requireDeskConversationAccess(deps.db, me, cid);
   const senderName =
     (await deps.db.select({ name: users.name }).from(users).where(eq(users.id, me.userId)))[0]?.name ??
     me.handle;
@@ -2212,13 +2244,11 @@ export async function createDeskMessage(
     attachmentsJson,
   };
   if (input.direction === "internal_note")
-    return toDeskMessage(
-      await saveMsg(deps, conv, { ...base, direction: "internal_note", deliveryStatus: "internal" }),
-    );
+    return toDeskMessage(await saveAuthorizedDeskNote(deps, me, conv.id, base));
   const target = await resolveTargetOf(deps.db, conv);
   const { msg, bridge, pausedAutoReply } = await saveHumanOutboundDeskMessage(
     deps,
-    me.workspaceId,
+    me,
     conv,
     base,
     target,
@@ -2227,12 +2257,17 @@ export async function createDeskMessage(
   );
   if (pausedAutoReply)
     cancelDeskConversationTurns(deps, bridge.id, bridge.destinationEpoch, conv.id, "human_replied");
-  emit(deps, me.workspaceId, "desk.message_created", {
+  await emitDeskConversationEvent(deps, me.workspaceId, {
+    type: "desk.message_created",
     conversationId: conv.id,
     messageId: msg.id,
     bridgeId: bridge.id,
   });
-  emit(deps, me.workspaceId, "desk.conversation_updated", { conversationId: conv.id, bridgeId: bridge.id });
+  await emitDeskConversationEvent(deps, me.workspaceId, {
+    type: "desk.conversation_updated",
+    conversationId: conv.id,
+    bridgeId: bridge.id,
+  });
   await dispatchOutbound(deps, msg.id, opts);
   return toDeskMessage(msg);
 }
@@ -2244,7 +2279,7 @@ export async function getDeskAttachmentBlob(
   mid: string,
   rawIndex: string,
 ): Promise<{ bytes: Uint8Array; contentType: string }> {
-  const conv = await deskConversationById(deps.db, me.workspaceId, cid);
+  const { conversation: conv } = await requireDeskConversationAccess(deps.db, me, cid);
   return readDeskAttachmentBlob(deps, me.workspaceId, conv.id, mid, rawIndex);
 }
 
@@ -2255,7 +2290,7 @@ export async function retryDeskMessage(
   mid: string,
   opts?: RuntimeOpts,
 ): Promise<T.DeskMessage> {
-  const convRef = await deskConversationById(deps.db, me.workspaceId, cid);
+  const { conversation: convRef } = await requireDeskConversationAccess(deps.db, me, cid);
   const { reset, bridge, conv } = await authorizeManualRetry(
     deps,
     me,
@@ -2264,7 +2299,8 @@ export async function retryDeskMessage(
     (tx) => checkWritableDeskBridge(tx, me.workspaceId, convRef, assertProvider, true),
     resolveTargetOf,
   );
-  emit(deps, me.workspaceId, "desk.conversation_updated", {
+  await emitDeskConversationEvent(deps, me.workspaceId, {
+    type: "desk.conversation_updated",
     conversationId: conv.id,
     bridgeId: bridge.id,
   });
@@ -2278,24 +2314,7 @@ export async function createDeskDraft(
   cid: string,
   input: T.CreateDeskDraftInput,
 ): Promise<T.DeskDraftResult> {
-  const conv = await deskConversationById(deps.db, me.workspaceId, cid);
-  const bridge = await deskBridgeById(deps.db, me.workspaceId, conv.bridgeId);
-  const [sector] = bridge.sectorId
-    ? await deps.db
-        .select()
-        .from(sectors)
-        .where(and(eq(sectors.workspaceId, me.workspaceId), eq(sectors.id, bridge.sectorId)))
-    : [];
-  if (!sector)
-    throw badRequest("Bind this bridge to a sector before asking for a draft", { field: "sectorId" });
-  if (!(await seesSector(deps.db, me, sector.id)))
-    throw forbidden("Only the sector's members and workspace admins ask for its drafts");
-  if (sectorStopped(sector))
-    throw new HttpError(409, "desk.sector_paused", "This bridge's sector is paused or archived");
-  const done = await runDeskDraft(deps, bridge, sector, conv, {
-    userId: me.userId,
-    instruction: input.instruction,
-  });
+  const done = await runDeskDraft(deps, me, cid, { instruction: input.instruction });
   if (!done.ok)
     throw done.code === "budget" || done.code === "routine_budget"
       ? new HttpError(409, "desk.draft_budget", done.error)
@@ -2303,15 +2322,19 @@ export async function createDeskDraft(
   const text = done.text.trim();
   const note = input.saveAsNote
     ? toDeskMessage(
-        await saveMsg(deps, conv, {
-          direction: "internal_note",
-          senderType: "agent",
-          senderId: null,
-          senderName: sector.name,
-          body: text,
-          deliveryStatus: "internal",
-          runId: done.runId,
-        }),
+        await saveAuthorizedDeskNote(
+          deps,
+          me,
+          cid,
+          {
+            senderType: "agent",
+            senderId: null,
+            senderName: done.sectorName,
+            body: text,
+            runId: done.runId,
+          },
+          { expectedSectorId: done.sectorId },
+        ),
       )
     : undefined;
   return { text, agentId: null, runId: done.runId, ...(note ? { note } : {}) };

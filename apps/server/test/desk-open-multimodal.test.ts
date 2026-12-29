@@ -57,6 +57,7 @@ async function setupWorkspace() {
   const { workspaceId } = await seedWorkspace(server, admin);
   const member = await memberOf(server, workspaceId, "Beto", `beto${n}@open-desk.test`);
   const sectorId = await seedDeskSector(server, workspaceId, { name: "Comercial" });
+  await server.deps.db.insert(schema.sectorMembers).values({ workspaceId, sectorId, userId: member.user.id });
   const w = ws(workspaceId);
   const me: WorkspaceMember = { workspaceId, userId: admin.user.id, role: "owner", handle: "ana" };
   const mkBridge = (body: Record<string, unknown>) =>

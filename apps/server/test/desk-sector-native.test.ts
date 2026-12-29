@@ -99,7 +99,7 @@ describe("a bridge with no agent answers for its sector", () => {
   );
 
   test(
-    "only the sector's members and workspace admins draft: an outsider gets 403 before any model call or reservation",
+    "only the sector's members and workspace admins draft: an outsider gets 404 before any model call or reservation",
     async () => {
       const world = await deskWorld(server, model);
       const res = await world.post("[[reply:Hello]]");
@@ -115,7 +115,7 @@ describe("a bridge with no agent answers for its sector", () => {
       try {
         const asked = model.requests.length;
         const outsider = await call(world.member, "POST", `${conv}/draft`, { instruction: "Be brief" });
-        expect([outsider.status, outsider.body.error?.code]).toEqual([403, "forbidden"]);
+        expect([outsider.status, outsider.body.error?.code]).toEqual([404, "not_found"]);
         expect([model.requests.length - asked, reserved]).toEqual([0, []]);
 
         const admin = await call(world.admin, "POST", `${conv}/draft`, { instruction: "Be brief" });

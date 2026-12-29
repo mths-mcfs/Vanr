@@ -14,6 +14,7 @@ import { notFound } from "../http";
 import { log } from "../logger";
 import { decisionChanged } from "../realtime/signals";
 import { externalFaqPages } from "../wiki/official";
+import { sectorDeskFilterDrift } from "./catalog-projection";
 
 const {
   dbDatabases,
@@ -332,10 +333,13 @@ export async function deskSectorResources(
       ),
     )
     .orderBy(asc(dbDatabases.id));
+  const driftedBridges = await sectorDeskFilterDrift(db, me.workspaceId, sectorId);
   return {
     sectorId,
     faq: { compiledAt: deps.now().toISOString(), pages },
     calendars,
     reachableBaseIds: bases.map((b) => b.id),
+    viewFilterDrifted: driftedBridges.length > 0,
+    driftedBridges,
   };
 }

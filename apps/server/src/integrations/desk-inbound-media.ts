@@ -7,6 +7,7 @@ import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
 import sharp from "sharp";
 import type { AppDeps } from "../context";
+import { emitDeskConversationEvent } from "../desk/access";
 import { extractInWorker, MAX_AUDIO_BYTES, WHISPER_TIMEOUT_MS } from "../drive/extract";
 import { HttpError } from "../http";
 import { deskMediaBlobKey, hasPendingDeskMedia } from "./desk-inbound-media-helpers";
@@ -642,7 +643,7 @@ async function runIngestDeskMedia(deps: AppDeps, input: IngestDeskMediaInput): P
   if (saved.status === "stale") return current;
   if (saved.status === "noop") return saved.attachments;
 
-  deps.hub.toWorkspace(input.workspaceId, {
+  await emitDeskConversationEvent(deps, input.workspaceId, {
     type: "desk.conversation_updated",
     conversationId: saved.conversationId,
     bridgeId: saved.bridgeId,

@@ -67,7 +67,7 @@ function makeFakeDeps(
     env?: Record<string, string | undefined>;
     db?: OpenDb["db"];
     fetchExternal?: typeof fetch;
-    events?: Array<{ workspaceId: string; event: Record<string, unknown> }>;
+    events?: Array<{ workspaceId: string; userId?: string; event: Record<string, unknown> }>;
   } = {},
 ) {
   const blobs = memoryBlobs();
@@ -86,6 +86,9 @@ function makeFakeDeps(
     hub: {
       toWorkspace: (workspaceId: string, event: Record<string, unknown>) => {
         events.push({ workspaceId, event });
+      },
+      toUser: (workspaceId: string, userId: string, event: Record<string, unknown>) => {
+        events.push({ workspaceId, userId, event });
       },
     },
   } as unknown as AppDeps;
@@ -828,6 +831,7 @@ describe("ingestDeskMessageMedia and awaitPendingDeskMedia (PGlite)", () => {
   let otherWsId = "";
   let bridgeId = "";
   let convId = "";
+  let adminUserId = "";
   let pngBytes: Uint8Array;
 
   beforeAll(async () => {
@@ -841,10 +845,23 @@ describe("ingestDeskMessageMedia and awaitPendingDeskMedia (PGlite)", () => {
     );
     wsId = newId("ws");
     otherWsId = newId("ws");
+    adminUserId = newId("usr");
+    await opened.db.insert(schema.users).values({
+      id: adminUserId,
+      email: "admin-media@desk.test",
+      name: "Admin Media",
+      emailVerified: true,
+    });
     await opened.db.insert(schema.workspaces).values([
       { id: wsId, name: "Desk Test" },
       { id: otherWsId, name: "Other WS" },
     ]);
+    await opened.db.insert(schema.members).values({
+      workspaceId: wsId,
+      userId: adminUserId,
+      role: "owner",
+      handle: "admin_media",
+    });
     bridgeId = newId("ebr");
     convId = newId("ecv");
     await opened.db.insert(schema.externalBridges).values({
@@ -956,6 +973,7 @@ describe("ingestDeskMessageMedia and awaitPendingDeskMedia (PGlite)", () => {
     expect(events).toEqual([
       {
         workspaceId: wsId,
+        userId: adminUserId,
         event: { type: "desk.conversation_updated", conversationId: convId, bridgeId },
       },
     ]);

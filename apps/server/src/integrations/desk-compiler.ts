@@ -1,8 +1,6 @@
 import { createHash } from "node:crypto";
 import type * as T from "@vanr/contract";
-import type { ActorRef, FaqCompilerPort, SectorBudgetPort } from "@vanr/contract";
-import { effectiveFilter, filterKind } from "@vanr/core/bases/view";
-import type { PropDef } from "@vanr/core/props";
+import type { FaqCompilerPort, SectorBudgetPort } from "@vanr/contract";
 import {
   batchIdempotencyKey,
   type CalendarQuery,
@@ -27,15 +25,15 @@ import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { DEFAULT_MODEL, utilityModelFor } from "@vanr/engine/models/catalog";
 import type { ModelProvider } from "@vanr/engine/models/types";
-import { and, asc, desc, eq, gte, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, lt, ne, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { workspaceBudgetScope } from "../agents";
-import { cellText, namesOf } from "../bases/core";
-import { queryRows } from "../bases/query";
 import { BUSY_LIMIT, busyOf, expand } from "../calendar/calendar";
 import { googleBusyOf } from "../calendar/google";
 import { unreadOutside } from "../calendar/ics";
 import type { AppDeps } from "../context";
+import { emitDeskConversationEvent } from "../desk/access";
+import { captureDeskBaseGrants, searchDeskCatalogProjection } from "../desk/catalog-projection";
 import {
   buildDeskTurnContext,
   deskConfigBody,
@@ -93,9 +91,6 @@ export {
 
 const {
   calendarEntries,
-  dbDatabases,
-  dbTables,
-  dbViews,
   externalBridges: bridges,
   externalConversations: convs,
   externalMessages: msgs,
@@ -104,7 +99,6 @@ const {
   outsideCalendars,
   pluginInstallations,
   processes,
-  sectorGrants,
   sectorMembers,
   sectors,
   workspaces,
@@ -127,7 +121,7 @@ export interface DeskBindingInput {
   sectorId?: string | null;
   intakeProcessId?: string | null;
   outboundPersona?: T.DeskOutboundPersona | null;
-  deskConfig?: T.DeskConfig;
+  deskConfig?: T.DeskConfigInput;
 }
 export type DeskBindingPatch = Partial<
   Pick<BridgeRow, "sectorId" | "intakeProcessId" | "outboundPersona" | "deskConfig">
@@ -147,46 +141,18 @@ function normPersona(p: z.output<typeof deskPersonaBody> | null): T.DeskOutbound
   return { name: p.name, signature: p.signature || null, tone: p.tone || null };
 }
 
-const derived = (d: PropDef) => d.type === "relation" || d.type === "formula" || d.type === "rollup";
-const searchable = (d: PropDef) => !derived(d) && filterKind(d) === "text";
-
-async function checkDeskConfig(db: Db, workspaceId: string, raw: T.DeskConfig): Promise<T.DeskConfig> {
+async function checkDeskConfig(
+  db: Db,
+  workspaceId: string,
+  raw: T.DeskConfigInput,
+  now: Date,
+  currentBases?: readonly T.DeskBaseGrant[],
+  expectedFilterHashes?: Readonly<Record<string, string>>,
+): Promise<T.DeskConfig> {
   const cfg = parsed(deskConfigBody, raw, "deskConfig");
-  for (const grant of cfg.bases ?? []) {
-    const [base] = await db
-      .select({ id: dbDatabases.id, kind: dbDatabases.kind })
-      .from(dbDatabases)
-      .where(and(eq(dbDatabases.workspaceId, workspaceId), eq(dbDatabases.id, grant.databaseId)));
-    if (base?.kind !== "database")
-      throw badRequest("A granted Base does not exist in this workspace", { field: "deskConfig" });
-    const [table] = await db
-      .select({ id: dbTables.id, defs: dbTables.defs })
-      .from(dbTables)
-      .where(and(eq(dbTables.workspaceId, workspaceId), eq(dbTables.databaseId, base.id)));
-    if (!table) throw badRequest("A granted Base has no data source", { field: "deskConfig" });
-    const views = await db
-      .select({ id: dbViews.id })
-      .from(dbViews)
-      .where(
-        and(
-          eq(dbViews.workspaceId, workspaceId),
-          eq(dbViews.databaseId, base.id),
-          eq(dbViews.tableId, table.id),
-          inArray(dbViews.id, grant.viewIds),
-        ),
-      );
-    if (views.length !== grant.viewIds.length)
-      throw badRequest("A granted view is not one of the Base's own views", { field: "deskConfig" });
-    const granted = grant.columns.map((c) => table.defs.find((d) => d.id === c));
-    if (granted.some((d) => !d))
-      throw badRequest("A granted column is not a property of the Base", { field: "deskConfig" });
-    if (granted.some((d) => d && derived(d)))
-      throw badRequest("A relation, formula or rollup column reads other Bases and can't be granted", {
-        field: "deskConfig",
-      });
-    if (!granted.some((d) => d && searchable(d)))
-      throw badRequest("Grant at least one text column to search the Base by", { field: "deskConfig" });
-  }
+  const bases = cfg.bases
+    ? await captureDeskBaseGrants(db, workspaceId, cfg.bases, now, currentBases, expectedFilterHashes)
+    : undefined;
   const calendarIds = cfg.calendarAvailability?.calendarIds ?? [];
   if (calendarIds.length) {
     const found = await db
@@ -196,14 +162,16 @@ async function checkDeskConfig(db: Db, workspaceId: string, raw: T.DeskConfig): 
     if (found.length !== calendarIds.length)
       throw badRequest("A granted calendar does not exist in this workspace", { field: "deskConfig" });
   }
-  return cfg;
+  return bases !== undefined ? { ...cfg, bases } : (cfg as T.DeskConfig);
 }
 
 export async function resolveDeskBinding(
   db: Db,
   workspaceId: string,
-  current: Pick<BridgeRow, "sectorId" | "intakeProcessId"> | null,
+  current: Pick<BridgeRow, "sectorId" | "intakeProcessId" | "deskConfig"> | null,
   input: DeskBindingInput,
+  now = new Date(),
+  expectedFilterHashes?: Readonly<Record<string, string>>,
 ): Promise<DeskBindingPatch> {
   const patch: DeskBindingPatch = {};
   const sectorId =
@@ -261,7 +229,14 @@ export async function resolveDeskBinding(
         : parsed(deskPersonaBody, input.outboundPersona, "outboundPersona"),
     );
   if (input.deskConfig !== undefined)
-    patch.deskConfig = await checkDeskConfig(db, workspaceId, input.deskConfig);
+    patch.deskConfig = await checkDeskConfig(
+      db,
+      workspaceId,
+      input.deskConfig,
+      now,
+      current?.deskConfig?.bases,
+      expectedFilterHashes,
+    );
   return patch;
 }
 
@@ -470,100 +445,20 @@ async function liveBridge(db: Db, snap: Snapshot): Promise<BridgeRow> {
   return b;
 }
 
-async function baseReachable(
-  db: Db,
-  workspaceId: string,
-  sectorId: string,
-  base: { id: string; sectorId: string | null },
-) {
-  if (base.sectorId === sectorId) return true;
-  const [grant] = await db
-    .select({ id: sectorGrants.id })
-    .from(sectorGrants)
-    .where(
-      and(
-        eq(sectorGrants.workspaceId, workspaceId),
-        eq(sectorGrants.sectorId, sectorId),
-        eq(sectorGrants.resourceKind, "database"),
-        eq(sectorGrants.resourceId, base.id),
-        isNull(sectorGrants.revokedAt),
-      ),
-    );
-  return Boolean(grant);
-}
-
-const CELL_MAX = 500;
-
 export async function deskCatalogSearch(
   deps: AppDeps,
   snap: Snapshot,
   query: CatalogQuery,
   signal: AbortSignal,
 ): Promise<DeskRow[]> {
-  const bridge = await liveBridge(deps.db, snap);
-  const now = deps.now().getTime();
-  const me: ActorRef = { type: "person", id: "" };
-  const out: DeskRow[] = [];
-  const seen = new Set<string>();
-  for (const grant of bridge.deskConfig.bases ?? []) {
-    signal.throwIfAborted();
-    const [base] = await deps.db
-      .select({ id: dbDatabases.id, kind: dbDatabases.kind, sectorId: dbDatabases.sectorId })
-      .from(dbDatabases)
-      .where(and(eq(dbDatabases.workspaceId, snap.workspaceId), eq(dbDatabases.id, grant.databaseId)));
-    if (base?.kind !== "database") continue;
-    if (!(await baseReachable(deps.db, snap.workspaceId, snap.sectorId, base))) continue;
-    const [table] = await deps.db
-      .select()
-      .from(dbTables)
-      .where(and(eq(dbTables.workspaceId, snap.workspaceId), eq(dbTables.databaseId, base.id)));
-    if (!table || !grant.viewIds.length) continue;
-    const views = await deps.db
-      .select()
-      .from(dbViews)
-      .where(
-        and(
-          eq(dbViews.workspaceId, snap.workspaceId),
-          eq(dbViews.databaseId, base.id),
-          eq(dbViews.tableId, table.id),
-          inArray(dbViews.id, grant.viewIds),
-        ),
-      )
-      .orderBy(asc(dbViews.id));
-    const cols = grant.columns.flatMap((id) => table.defs.filter((d) => d.id === id && !derived(d)));
-    const match = cols.filter(searchable);
-    if (!match.length || !views.length) continue;
-    const names = await namesOf(deps.db, snap.workspaceId);
-    for (const view of views) {
-      signal.throwIfAborted();
-      const page = await queryRows(
-        deps.db,
-        table,
-        {
-          filter: effectiveFilter(view.config, table.defs),
-          within: { or: match.map((d) => ({ prop: d.id, op: "contains", value: query.query })) },
-          sorts: view.config.sorts,
-          limit: query.limit,
-        },
-        { now, me },
-      );
-      for (const r of page.rows) {
-        if (seen.has(r.id)) continue;
-        seen.add(r.id);
-        const row: Record<string, string | number | boolean | null> = {};
-        for (const def of cols) {
-          const raw = r.props[def.id];
-          if (def.type === "number")
-            row[def.name] = typeof raw === "number" && Number.isFinite(raw) ? raw : null;
-          else if (def.type === "checkbox") row[def.name] = typeof raw === "boolean" ? raw : null;
-          else row[def.name] = cellText(def, r, names).slice(0, CELL_MAX) || null;
-        }
-        out.push(row);
-        if (out.length >= query.limit) return out;
-      }
-    }
-  }
-  return out;
+  return deps.db.transaction(
+    async (tx) => {
+      const txDb = tx as unknown as Db;
+      const bridge = await liveBridge(txDb, snap);
+      return searchDeskCatalogProjection({ ...deps, db: txDb }, bridge, snap, query, signal);
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
 }
 
 const DEFAULT_SLOT_MINUTES = 30;
@@ -1342,14 +1237,17 @@ async function runTurn(
     });
     return;
   }
-  const emit = (type: string, data: Record<string, string>) =>
-    deps.hub.toWorkspace(snap.workspaceId, { type, ...data });
   if (saved.messageId)
-    emit("desk.message_created", {
+    await emitDeskConversationEvent(deps, snap.workspaceId, {
+      type: "desk.message_created",
       conversationId: conv.id,
       messageId: saved.messageId,
       bridgeId: bridge.id,
     });
-  emit("desk.conversation_updated", { conversationId: conv.id, bridgeId: bridge.id });
+  await emitDeskConversationEvent(deps, snap.workspaceId, {
+    type: "desk.conversation_updated",
+    conversationId: conv.id,
+    bridgeId: bridge.id,
+  });
   if (saved.messageId) await lane.hooks.dispatch(saved.messageId);
 }
